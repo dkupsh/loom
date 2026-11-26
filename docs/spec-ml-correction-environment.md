@@ -424,9 +424,9 @@ RootRecipe =
 An `Assignment` loads a mapping. It may be **full**, binding every
 realization, or **partial**, binding a subset and leaving the rest unbound.
 Keys are canonical typed keys of the realization and of a value in its
-frozen domain `D_s`, and each realization appears at most once. An assignment
-need not be valid: overuse, unrouted obligations, and other violations are
-what correction fixes.
+frozen domain `D_s`, and each realization appears at most once. A full
+assignment must respect hard resident claims and may carry only violations
+admitted by `C`'s temporary-violation policy.
 
 Every recipe's restart ordinal keys its exact-repair stream at handoff.
 

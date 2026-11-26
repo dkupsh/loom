@@ -2078,10 +2078,10 @@ invocation, outside DSE, imports `P` from its reference at Spatial Input
 Admission.
 
 Before it prepares any ranking seed, the root-complete adapter completes
-those checks. Under `LearnedCorrection`, it also completes the policy
-contract's `OutOfCatalog` check of each frozen problem.
-
-An `OutOfCatalog` result makes the whole adapter invocation `Unsupported`.
+those checks. Under `LearnedCorrection`, it also completes both static
+observation checks of the policy contract on every frozen problem. Either
+`OutOfCatalog` or `ObservationUnrepresentable { member }` makes the whole
+adapter invocation `Unsupported` before ranking or search.
 
 The bundle is an ordinary exact Artifact plan input.
 

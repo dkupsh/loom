@@ -35,8 +35,8 @@ One contract version pins all of the following together:
 * the module interface.
 
 A bundle is meaningful only under the exact contract it was encoded for.
-Changing any of these is a new contract version, and bundles are never
-migrated between versions.
+Except for the architecture digest bootstrap below, changing any of these
+requires a new contract version. Bundles are never migrated between versions.
 
 The **operation table** is the canonical list of Dataflow operation names in
 the checked-in file `config/ml/correction-policy-operations.1.0.json`, a JSON
@@ -79,13 +79,20 @@ its value:
 | 10 | other tensor, buffer or not | dtype and shape as for a parameter, then the SHA-256 of its contiguous little-endian bytes |
 
 An attribute of any other type fails `adopt`. Lengths and counts are
-big-endian `uint64`. Layer widths, head counts, and other sizes
-are attributes and tensor shapes, so the digest pins them; only parameter
-values are free. It is a constant of this contract version's native implementation,
-taken once from the reference export of the recipe's module source when the
-version is registered. Parameters do not enter it. Because the architecture is fixed,
-scoring cost is a function of the observation size alone. A PyTorch pin
-change that alters those code records requires a new contract version.
+big-endian `uint64`. Layer widths, head counts, and other sizes are
+attributes and tensor shapes, so the digest pins them. Parameter values
+are free. Scoring cost is a function of observation size for a fixed
+architecture.
+
+The native implementation takes the registered 1.0 digest from the reference
+export of the recipe's pinned module source at
+`python/loomml/rllib/correction/actor.py`. The generator scripts that module
+at this path. The module path is part of the architecture pin because moving
+or renaming the source changes the digest. Version 1.0 may regenerate its
+digest only before the full training run starts. Smoke bundles are discarded.
+The digest is frozen from the start of the full training run. Any change to
+the digest after that point, including a PyTorch pin change that alters the
+code records, requires a new contract version.
 
 A realization covering exactly one Dataflow operation takes that operation's
 table ordinal. A realization covering several operations takes `Composite`.
@@ -107,12 +114,15 @@ The observation is a pure function of three inputs:
 ```text
 ObservationOutcome = Observation(CorrectionObservation)
                    | OutOfCatalog { realization, operation name }
+                   | ObservationUnrepresentable { member }
 ```
 
 `OutOfCatalog` arises only when a single-operation realization's operation is
-absent from the operation table. It therefore depends on the frozen problem
-alone, and the profile detects it before search. Every state-dependent column
-uses a closed contract-owned enum that is total over owner facts.
+absent from the operation table. `ObservationUnrepresentable` identifies a
+member whose column, index, or count can exceed its native width under the
+frozen problem's bounds. Both checks depend only on the frozen problem and
+yield `Unsupported` before search. Every state-dependent column uses a
+closed contract-owned enum that is total over owner facts.
 
 ```text
 CorrectionObservation {
@@ -261,11 +271,11 @@ computed:
 
 The observation has no size cap. Its only limits are integer
 representability in the native column widths and resource exhaustion.
-Every column, index, and count is bounded by frozen-problem sizes, so
-representability is a static check of the frozen problem, made with
-`OutOfCatalog` before search, and worker memory admission bounds the
-buffers. Neither is ever a silent truncation or a refusal disguised as a
-policy limit.
+Every column, index, and count is bounded by frozen-problem sizes.
+Representability is checked before search and a failure reports
+`ObservationUnrepresentable { member }`. Worker memory admission bounds the
+buffers. Members are never silently truncated, and the policy imposes no
+additional limit.
 
 ## Candidate Features
 

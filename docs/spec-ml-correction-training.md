@@ -111,8 +111,9 @@ Each root source is one recipe kind of
     are skipped. Each remaining count yields one root that keeps the
     witness's bindings except that many anchors, which stay unbound. The anchors are drawn from a stream keyed by
     `(corpus seed, witness, count)`.
-  * **full mappings to fix,** such as another mapper's invalid output or a
-    state from an earlier run.
+  * **full mappings to fix,** such as a state from an earlier run. They must
+    respect hard resident claims and may carry only violations admitted by
+    `C`'s temporary-violation policy, as the environment requires.
 
   Every `Assignment` root uses restart ordinal 0. Partial and full starts
   vary which parts of a mapping the policy must build or fix, which helps it

@@ -85,10 +85,11 @@ under the rules of [Input Admission](spec-pnr.md#input-admission). Strict
 import follows the one bundle import rule of
 [Model Parameters and Training](spec-dse-feedback.md#model-parameters-and-training).
 
-The contract's observation has static checks over the frozen problem:
-`OutOfCatalog`, and representability of every column, index, and count in
-its native width, each of which is bounded by frozen-problem sizes. When
-either fails, the invocation is `Unsupported` before search begins.
+The contract's observation has static checks over the frozen problem.
+`OutOfCatalog` identifies an operation absent from the operation table.
+`ObservationUnrepresentable { member }` identifies a member whose column,
+index, or count can exceed its native width under the frozen problem's bounds.
+Either reason makes the invocation `Unsupported` before search begins.
 Observation construction therefore cannot fail during a run.
 
 The identity rule for `P` is owned by [Spatial PnR](spec-pnr.md#spatial-pnr).
