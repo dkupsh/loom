@@ -26,6 +26,9 @@ Each persistent fact has one owner:
   contract, while `ModelParameterBundle`
   owns one immutable typed payload reference under that exact contract as
   specified by [Evaluation and DSE](spec-dse-feedback.md#model-parameters-and-training);
+* `SpatialCorrectionTrace` owns the learned decisions of one Spatial PnR
+  inference invocation, as specified by
+  [Decision Trace](spec-pnr-provider-learned-correction.md#decision-trace);
 * the architecture-only `fabric.system` owns each InstructionCore
   Architectural Contract and Microarchitectural Realization, plus the exact
   Transport Architecture;
@@ -82,6 +85,14 @@ architecture-only fabric.system + exact Interconnect Implementation/refinement
 Canonical Dataflow Program + exact Fabric architecture
   -> TechMapping
   -> SpatialMapping
+external Mapping-provider-policy training
+  -> ModelParameterBundle (authored through its contract)
+Canonical Dataflow Program + TechMapping + Fabric + MappingConstraintSet
+  + ModelParameterBundle
+  -> SpatialMapping + SpatialCorrectionTrace        (learned correction)
+Canonical Dataflow Program + TechMapping + Fabric + MappingConstraintSet
+  + SpatialCorrectionTrace
+  -> SpatialMapping                                 (replay)
 logical thread definition + architecture-only fabric.system
   + exact Transport Architecture + exact SpatialMapping imports
   -> SystemMapping
@@ -157,7 +168,9 @@ semantic contract. Key boundaries are:
 * the final-link frontend consumes exact compatible relocatable payloads and
   derives one merged LLVM module without selecting Fabric or Mapping;
 * TechMapping consumes exact Dataflow and Fabric;
-* Spatial PnR consumes exact `D/T/F/C/K` under the Spatial
+* Spatial PnR consumes exact `D/T/F/C/K`, plus exactly one of `P` and `Q`
+  under learned correction ([Spatial PnR](spec-pnr.md#spatial-pnr)), under
+  the Spatial
   `loom.mapping_constraints 1.3` root;
 * System PnR consumes exact `D/F/R/H/C/K` under the System root; the finalized SystemMapping
   persists only its exact `D/F`, root launches, derived spatial imports, and
@@ -220,8 +233,12 @@ record referenced by that manifest; its local paths, module closure, generated
 scripts, raw outputs, and completion record are never copied into semantic
 lineage.
 
-Training occurrence, dataset, trainer, configuration, seed, and attempt facts
-therefore remain manifest lineage. They are not copied into a parameter bundle;
+For in-plan Evaluation-predictor training, the training occurrence, dataset,
+trainer, configuration, seed, and attempt facts therefore remain manifest
+lineage. External Mapping-provider-policy training keeps them in its
+training owner's non-Artifact run record instead, as
+[Training Boundary](spec-ml-boundary.md#training-boundary) states. Neither
+copies them into a parameter bundle;
 two occurrences producing the same canonical payload under the same exact
 registry-owned parameter contract converge on one bundle identity.
 
@@ -229,6 +246,13 @@ One code revision plus one resolved semantic configuration and identical input
 artifacts must produce identical semantic outputs. Wall time, host parallelism,
 licenses, paths, and storage locations can affect whether an attempt completes,
 but not which formal result is selected.
+
+A producer that acts on learned decisions is the one exception, under
+[Inference Boundary](spec-ml-boundary.md#inference-boundary). Its inference
+invocation is not reproducible by itself. It publishes a trace of its
+decisions for every outcome its profile names, and its replay invocation
+over that trace satisfies the rule above for the parts the profile marks
+replayable. Spatial PnR under learned correction is the current such producer.
 
 ## Artifact Identity Contract
 

@@ -11,21 +11,69 @@ digests; this document introduces no new persistent schema:
 
 ```text
 Spatial:
-  loom.spatial_pnr.config.15.11
+  loom.spatial_pnr.config.16.0
   loom.spatial_pnr.freeze.2.26
-  loom.mapping.pnr.objective 3.4
+  loom.mapping.pnr.objective 3.5
   selected FabricPhysicalTimingProfile descriptor and digest
 
 System:
-  loom.system_pnr.config.8.5
+  loom.system_pnr.config.8.6
   loom.system_pnr_search_domain.4.0
-  loom.mapping.pnr.objective 3.4
+  loom.mapping.pnr.objective 3.5
   exact selected SpatialMapping references
 ```
 
 Any incompatible change to finite domain construction, formal candidate order,
 work consumption, PRNG use, routing cost, repair extraction, or publication
 requires changing the descriptor that owns that behavior.
+
+## Spatial Slot Search
+
+The Spatial search policy of `loom.spatial_pnr.config.16.0` holds a closed
+slot-search union. The slot search is the work a Spatial restart slot does
+from its start until the incumbent handoff:
+
+```text
+ResolvedSpatialPnrSlotSearch =
+    Annealing {
+      action_proposal: ResolvedPnrActionProposalPolicy
+      annealing: ResolvedPnrAnnealingPolicy
+    }                                                  // tag 0
+  | LearnedCorrection {
+      correction: ResolvedPnrCorrectionPolicy
+    }                                                  // tag 1
+```
+
+The authoring kind is `slot_search.kind: annealing | learned_correction`;
+each arm's record is flattened as
+[Resolved Configuration](spec-config-ssot.md) states. Every builtin preset
+selects `Annealing`. Learned correction is selected only
+by explicit authoring.
+
+The initializer record stays outside the union because both arms use it:
+`seed_attempt_count` sets the restart count, and
+`assignment_attempt_limit_per_seed` bounds relation initialization in the
+`Annealing` arm and every binding probe's dependency-closure reconciliation
+of attachments and logical memory bindings in both
+arms. In the canonical bytes of `loom.spatial_pnr.config.16.0`, the search
+policy encodes the initializer record, then the routing record with its
+negotiation, then the slot-search union, then the remaining search fields in
+their 15.x order, from exact repair on. The union is its tag as a big-endian
+`uint32`, then its arm: for `Annealing`, the action-proposal weights and then
+the annealing record, each in its 15.x field order; for `LearnedCorrection`,
+`step_limit_floor`, `steps_per_anchor`, and `no_progress_step_limit` as
+big-endian `uint64`.
+
+The `Annealing` arm is this document's relation initialization, coupled
+initial route closure, and transactional annealing. The `LearnedCorrection`
+arm replaces all three: a learned policy builds the mapping from an empty
+start and corrects it, as
+[Learned Correction PnR Profile](spec-pnr-provider-learned-correction.md)
+owns. Every other Spatial stage in this document, from incumbent handoff
+through verification, applies to both arms unchanged.
+
+The System search policy of `loom.system_pnr.config.8.6` keeps its own
+action-proposal and annealing records and has no slot-search union.
 
 ## Capability Matrix
 
@@ -40,31 +88,35 @@ requires changing the descriptor that owns that behavior.
 | Focused Evaluation closure | Absent | Absent |
 | Online Evaluation objective | Absent | Absent |
 | Flat Spatial reopening | Absent | Absent |
+| Learned correction slot search | Optional; owned by [Learned Correction PnR Profile](spec-pnr-provider-learned-correction.md) | Absent |
 
 Both providers consume the config-owned `completion_goal`. The
 `exhaust_configured_work` goal executes every configured restart and annealing
 slot. The `first_verified_candidate` goal follows the same canonical work
 order, may stop annealing when a feasible incumbent is available, and stops
-later restarts only after final closure, independent verification,
-finalization, and publication. The latter returns retained candidates with
-`SemanticLimitReached`; it is a bounded usable prefix, not an exhaustive
-search claim.
+later restarts only as
+[Search Policy And Determinism](spec-pnr.md#search-policy-and-determinism)
+allows: after final closure, independent verification, finalization, and
+publication, which returns retained candidates with `SemanticLimitReached`
+as a bounded usable prefix, not an exhaustive search claim; or after a sound
+whole-domain proof closes the result prefix, which reports its proof
+outcome.
 An earlier restart's failure to establish progress remains in that restart's
 diagnostics. Once a later restart publishes an independently verified candidate,
 the FirstVerified invocation reports `SemanticLimitReached`, including when
 the successful restart is the final configured slot. Earlier proof debt does
 not replace the achieved stopping condition with `ProofNotEstablished`.
 
-Objective registry 3.3 separates proven closed waits, proof debt, and exact
-runtime counterexamples.
+Since objective registry 3.3, the registry separates proven closed waits,
+proof debt, and exact runtime counterexamples.
 `HardProgressViolation` is nonzero only for `ProvenClosedWaitSet`;
 `ProgressProofDebt` is nonzero only for `ProofNotEstablished`.
 `RuntimeCounterexampleViolation` is nonzero only when every literal of a
 persisted runtime no-good still holds. It is a hard violation and is never in
 the temporary-violation policy. `ProgressCapacityShortfall` and
 `ProgressRouteAnchorCount` refine the progress ordering without becoming
-legality owners. Spatial and System config descriptors 15.5 and 8.4 select
-these dimensions before ordinary QoR. Final Spatial
+legality owners. Since Spatial and System config descriptors 15.5 and 8.4,
+the configs select these dimensions before ordinary QoR. Final Spatial
 publication independently rebuilds the Mapping closure and admits only
 `ProvenNoClosedWaitSet`; an ordinary Mapping carrying proof debt remains
 importable but unpublished without identity-bound retirement evidence.
@@ -116,6 +168,13 @@ Every domain is canonicalized by its complete typed key before a local dense
 ordinal is assigned. Dense ordinals are removable hot indexes and cannot cross
 an invocation boundary.
 
+After a Spatial freeze without a whole-domain proof, the builtin's
+pre-restart checks run in this order, and the first that fails decides the
+outcome: exact-repair capability admission, then the Dataflow progress
+basis. Routing capability is not among them: config adoption, under
+[Input Admission](spec-pnr.md#input-admission), already rejects every
+unsupported routing kernel.
+
 ## Deterministic Streams
 
 The selected protocol is
@@ -147,11 +206,28 @@ NegotiationIteration
 ConsecutiveNoProgressIteration
 NoProgressTrendTransition
 CalibrationProposal
+TemperatureLevel
 ProposalPerLevelBase
 ProposalPerMovableDecision
 ExactRepairRegionDecision
 ExactRepairSolverCall
+CorrectionStep
 ```
+
+These are the config-owned budget units. The public work catalog that PnR
+Candidate Generators report is owned by
+[Candidate Generators](spec-dse-feedback.md#candidate-generators). Some
+budget units bound work without a public row. Internal accounted work, such
+as local-transfer adoption probes and final closure attempts, is never
+reported there.
+
+In Spatial PnR, only the `LearnedCorrection` stage charges `CorrectionStep`,
+only the `Annealing` stage charges the calibration, temperature-level, and
+proposal units, and
+only relation initialization charges `AssignmentAttemptPerSeed`. Each
+restart slot of either arm plans and consumes one `SeedAttempt`.
+System PnR never charges `CorrectionStep`. A unit that is not charged reports
+zero planned and zero consumed.
 
 Work is charged in canonical discovery order before execution. Cache hits,
 deduplication, failed publication, and parallel completion do not refund it.
@@ -209,8 +285,9 @@ constructing that payload.
 
 The Spatial provider allocates exactly `seed_attempt_count` isolated restart
 slots. Slots may execute in parallel, but their results are reduced by original
-restart ordinal. An uncapped completed candidate passes independent Mapping
-finalization and progress admission on its existing worker before waiting for
+restart ordinal. Under `ExhaustConfiguredWork`, an uncapped completed candidate passes
+independent Mapping finalization and progress admission on its existing
+worker before waiting for
 unfinished peers. A publication cap admits only the first canonical candidate
 restarts once all earlier slot outcomes are known. A finalized restart retains
 its Artifact reference and compact objective/violation summary and releases its
@@ -238,10 +315,12 @@ counts so this transfer remains independently auditable.
 allocation and invocation pool. A wave contains at most the admitted worker
 count; the owner joins it before admitting another wave. Isolated search may
 finish out of order, but Mapping finalization, progress admission, and result
-publication run only in the canonical ordinal reducer. The least ordinal with
-an independently finalized Mapping closes the result prefix after every earlier
-slot is terminal. Candidate disposition without established progress is not a
-verified result. A global infeasibility result also closes the prefix. The
+publication run only in the canonical ordinal reducer. The least ordinal whose
+Mapping is published after successful progress admission closes the result
+prefix after every earlier slot is terminal; a finalized Artifact that fails
+progress admission does not, because candidate disposition without
+established progress is not a verified result. A sound whole-domain proof
+also closes the prefix. The
 memory-calibration restart uses this same reducer and is never executed twice.
 A positive memory grant can therefore spend its deadline in restart zero before
 any parallel wave is admissible; the reservation is not relaxed to bypass that
@@ -262,7 +341,10 @@ The original invocation stop and deadline still produce a typed interruption.
 
 A plan publication bound remains independent of exhaustive restart execution
 and cannot reduce, serialize, or reclassify its configured work. The existing
-publication admission count is unchanged. Worker allocation and host-process
+publication admission count is unchanged: the cap counts canonical slots
+admitted to finalization, before progress admission and reference
+deduplication, so a slot that then fails progress admission still uses its
+place. The same count applies in replay. Worker allocation and host-process
 observations cannot change restart streams or candidate identity; scheduling
 and speculative cancellation affect actual work, which is recorded in full.
 
@@ -272,8 +354,9 @@ Each slot executes:
 canonical relation initialization
   -> coupled initial route closure
   -> transactional annealing
-  -> restore best feasible incumbent when one exists
+  -> incumbent handoff (best feasible, else best fully routed, else terminal)
   -> bounded repair/global-closure loop
+  -> route lengthening
   -> candidate invariant verification
 ```
 
@@ -311,11 +394,27 @@ allocation Actions with weights from config. An Action and every incident
 route, capacity, tag, packed-row, timing, and progress update commit in one
 transaction. Rejection restores the exact prior state.
 
-The search records the best feasible candidate under the selected total
-ordering independently of the current annealing state. It continues the
-configured quality work after first reaching zero violations. At restart end,
-the best feasible incumbent is restored; if no feasible candidate was seen,
-the best current state may enter repair but cannot be published.
+The search records the best feasible candidate by the selected weighted
+levels, where only a strict improvement replaces it, independently of the
+current annealing state. Under `ExhaustConfiguredWork` it continues the
+configured quality work after first reaching zero violations. Under
+`FirstVerifiedCandidate` it hands off immediately when the seed already has
+every violation at zero, before calibration, and when an accepted proposal
+first reaches zero violations, mid-level included. It also
+retains the best fully routed state by the selected weighted levels, where
+only a strict improvement replaces it, so ties keep the first. At restart
+end, annealing hands off the first of these that exists: the best feasible
+incumbent, then the best fully routed state, then the terminal current
+state.
+
+Under `FirstVerifiedCandidate` with exact repair enabled, annealing also has
+a **repair-ready handoff**. After each completed temperature level, when
+every Mapping violation except `CapacityOveruse` is zero, annealing stops and
+hands off its current state, and the restart tail starts with the ordinary
+exact-repair dispatch before global closure: atomic capacity repair when
+atomic overuse is present, and transport repair otherwise. Every other completion uses the handoff
+above. Whatever the handoff, publication requires the tail's successful
+final closure and verification.
 
 ### PathFinder Routing
 
@@ -343,10 +442,39 @@ unit exactly like one unit of route overuse. Route costs are finite Q-scaled
 values with one largest finite value. The multiplicative price schedule is
 unbounded in principle. A route sums one price per selected arc and a
 multicast net sums one such route per sink, so the schedule is capped with a
-declared summation headroom rather than at the largest finite value: a
+declared summation headroom rather than at the largest finite value. The
+largest finite cost is `2^64 - 2`, since `2^64 - 1` is the A* infinity
+sentinel, and the negotiated price cap is that value shifted right by 20
+bits, so any sum of up to `2^20` priced terms stays finite: a
 negotiation advance whose staged price would exceed that cap freezes every
 pressure at its current value instead of failing, and the frozen prices then
-terminate the session through the ordinary no-progress accounting. Nothing is
+terminate the session through the ordinary no-progress accounting.
+
+That accounting works on **rank-eligible** iterations, whose projection has
+compatible route terminals and an acyclic selected handshake graph. A
+consecutive no-progress counter resets when an eligible iteration strictly
+improves the best eligible selected rank, and increments otherwise,
+ineligible iterations included. A trend window holds the last
+`no_progress_trend_window` transitions, each improved, regressed, or equal
+against the previous eligible rank, or ineligible. Negotiation stops for no
+progress when the counter reaches `no_progress_iteration_limit`, the window
+is full, and its improved transitions are no more than its regressed plus
+ineligible ones. Each successful exact regional conflict-closure expansion
+clears the counter, the window, the best and previous eligible ranks, and
+the best temporary capture; the iteration budget is not reset, and
+installing a retained omission clears nothing. The first eligible iteration
+after a clear counts as an improvement and adds no transition; an
+ineligible iteration always adds one.
+
+The closure requirement follows the execution context: Search admits a
+policy-admitted temporary projection, exact repair requires exact regional
+closure, and final closure requires full closure. Under the Search
+requirement PathFinder captures the best eligible projection whose
+violations the temporary policy admits, replacing it only on a strict
+improvement of the selected rank, so ties keep the first. At the
+no-progress stop or the iteration limit it restores that capture and
+returns success without closure; without a capture, the typed failure
+applies. Nothing is
 committed until every staged price is admitted, so a frozen advance leaves the
 current prices, pressures, and cost revisions unchanged. Endpoint A* drops a label whose accumulated
 distance, priority, or timing penalty would exceed the largest finite value:
@@ -415,6 +543,43 @@ between net routes. An unreachable ordinary route under retained omissions
 returns typed `NonClosure`, since these temporary search restrictions do not
 prove the binding assignment infeasible.
 
+A traversal's **replication group** is the frozen fan-out domain of its
+Fabric owner: all switch traversals from one input of one switch occurrence
+form one group, and all legs of one transfer pattern form one group; every
+other traversal has none.
+
+A sink is **progress-ready** when its external-sink progress prerequisites
+are resolved, or when it has a local progress boundary. A progress-ready
+sink whose endpoint is the net's source or already lies on the retained
+RouteTree is attached by reusing that path when the active cut passes and
+every progress prerequisite is satisfied, with no endpoint search. Every
+other sink is reached by search: each Endpoint A* search runs from the
+net's **attachment frontier** toward all progress-ready unresolved sinks
+together, the sink it reaches first is grafted, and the loop repeats until
+every sink is attached. A sink that a sink-specific cut names gets a search
+of its own. Equal-cost targets are ordered by sink obligation ordinal, then
+by endpoint key. With no
+retained route, the frontier is the net's source endpoint. Otherwise it is
+every active endpoint of the retained RouteTree whose path does not use the
+traversal of an active caller-supplied route cut, one that applies to the
+whole net or to the sink being routed, in canonical endpoint order. An
+endpoint that already has a child qualifies only when its outgoing
+traversal belongs to a replication group, so the branch can fan out there,
+and Endpoint A* expands such an endpoint only along traversals in that same
+replication group; an endpoint without retained children has no such
+restriction. Omitted traversals need no frontier filter, because no
+retained path contains one. The found path is grafted at the last retained
+endpoint it passes through, and the completed source-to-sink path must
+satisfy the active cut; otherwise the route fails.
+
+Global routing closure first projects the current routes. When their
+terminals are compatible, the selected handshake graph is acyclic, and no
+unrouted obligation, route or tag-resident capacity overuse, unassigned tag,
+or tag conflict remains in the active region, it keeps the routes and
+returns closed after zero negotiation iterations, with no endpoint search.
+The enclosing closure attempt is still charged, and the remaining violation
+checks and verification still run.
+
 The negotiated router observes the invocation-local `ExecutionControlView`
 between its atomic work units only: before each negotiation iteration and
 between the net routes of one iteration, never inside an endpoint A* search.
@@ -473,9 +638,12 @@ solver-call exhaustion or any non-proof-bearing status returns the public
 `max_solver_calls` was consumed. The canonical protocol preserves the distinct
 typed causes `SolverCallLimitReached`, `SolverUnknown`, and
 `FeasibleWithoutOptimalityProof`. Summary diagnostics record the proof phase,
-actual and logical solver-call counts, the last CP-SAT status, and observed
+physical and logical solver-call counts, the last CP-SAT status, and observed
 deterministic work and solver time. The enclosing transport repair also
-records its cumulative actual and logical calls against its own call limit.
+records its cumulative physical and logical calls. Every repair runs against
+the restart's remaining logical-call budget of
+[Final Spatial Closure](#final-spatial-closure) and has no call limit of its
+own.
 Incomplete solves include the final response's branch, conflict, and
 propagation counts and solution information. These retain the work reported
 by the solver before termination, including whether it performed branching.
@@ -486,6 +654,11 @@ The result vocabulary is:
 Repaired
 RegionInfeasibleUnderFixedBoundary
 UnknownBudgetExhausted
+TimedOut             // execution control stopped repair
+RoutingIncomplete    // bounded assignments exhausted after a routing
+                     // attempt met a selected handshake cycle
+ProofNotEstablished  // a runtime-counterexample repair whose clause is not
+                     // live, or whose parent has unrelated atomic overuse
 RegionTooLarge
 UnsupportedEncoding
 InternalError
@@ -508,7 +681,7 @@ a solution hint. Each proven block refreshes that hint after fixing its
 prefix; a feasible but unproven block may refresh the hint when it is split.
 Hints preserve an incumbent across solver restarts and never fix decisions or
 replace the required optimality proofs. All retries retain the same per-call
-deterministic-time and invocation solver-call bounds.
+deterministic-time bound and the restart's logical-call budget.
 
 Transport repair first tests the current exact assignment. Failed route probes
 add an invocation-local search no-good over the complete observed placement,
@@ -526,11 +699,111 @@ legal even when its selected objective rank does not improve. Objective
 preference cannot turn that complete legal assignment into a hard no-good;
 the cold global closure and verifier remain the publication gates.
 
+### Route Lengthening
+
+Route lengthening runs once per slot, after global closure succeeds, on a
+candidate whose Mapping violations are all zero. It never runs on an
+incomplete or infeasible candidate.
+
+Lengthening exists to absorb early operands, so it visits only the sink
+obligations of operand edges with a positive
+`OperandArrivalMismatchCycles` term whose net has a selected external
+RouteTree; an edge on a register-FIFO local transfer stays in the measure but
+is not lengthened. It is one pass over them, in canonical
+net order and then canonical sink order, computed once at pass start.
+
+A sink's **private branch** is the traversals of its RouteTree path that no
+other sink of the same net uses. For each visited sink with a nonempty
+private branch, the alternative is exactly one Endpoint A* search for that
+sink, under the ordinary PathFinder costs and tie order, with the private
+branch's traversals omitted for that search only, as in the witnessed
+omission trials above. The transaction removes the private branch, keeps
+every other sink's path, and runs the search from the
+[attachment frontier](#pathfinder-routing) of the retained tree, grafting
+the found path as that rule defines. No other alternative is generated.
+
+The alternative is committed, in one transaction with exact rollback, only
+when the tentative candidate has every Mapping violation at zero, every `K`
+clause that reads a projection the tentative route or its dependent
+selections change still holds on the transaction overlay, and the
+weighted-level values of its selected total ordering strictly improve; the
+semantic key does not take part. The violation check is explicit,
+because a custom ordering need not rank every violation first, so
+lengthening can change only efficiency and timing measures, never validity.
+An unreachable sink keeps its route.
+
+Each search charges `EndpointExpansion` at its existing site, against the
+existing limit. When that limit is reached, the pass stops and keeps the
+alternatives already committed. That stop is not a slot failure, and the
+candidate proceeds to invariant verification.
+
 ### Final Spatial Closure
 
-Repair and global closure alternate until global closure succeeds, a typed
-incomplete result prevents continuation, or the restart-wide solver-call limit
-is consumed. Successful repair always requires another global closure.
+The tail partitions every Mapping violation it observes into two classes:
+
+* **Atomic capacity overuse:** overuse of compute instruction contexts and
+  of selectable memory operation plans, memory dispatch, and memory exposure
+  providers.
+* **Transport violation:** every other violation: unrouted obligations, route
+  and tag-resident capacity overuse, unassigned and conflicting tags, hard
+  progress, progress proof debt, runtime counterexamples, and a selected
+  handshake cycle.
+
+An internal error or execution-control stop in repair or global closure is
+handled first, as an internal failure or an interruption; the rules below
+apply only to ordinary closure success and typed search failures.
+
+Repair and global closure alternate until global closure succeeds with no
+violation left or a typed incomplete result prevents continuation. The
+restart-wide solver-call limit is checked only when another repair is
+required, so a repair that succeeds on the last call still proceeds to
+global closure when dispatch requires no further repair. Each round of the
+loop takes the first rule that applies:
+
+1. With atomic capacity overuse, or a pending transport-repair request, exact
+   repair runs, atomic capacity repair for atomic overuse and transport
+   repair otherwise. Any repair run consumes a pending transport-repair
+   request. With repair disabled, atomic overuse ends the restart
+   incomplete. `Repaired` makes global closure due and returns to dispatch,
+   where remaining atomic overuse takes priority.
+2. Otherwise global closure runs. When it leaves a transport violation, or
+   fails with one present, it requests transport repair; with repair
+   disabled, it ends the restart incomplete instead. When it succeeds and
+   neither class remains, the loop ends and candidate verification runs.
+   When it fails with no transport violation present, the restart ends
+   incomplete, reaching a semantic limit exactly for a work limit.
+
+Solver calls are counted as **logical calls**: a canonical solve that a memo
+satisfies debits the same logical call as a cold solve, and physical solver
+calls are reported separately as diagnostics. `max_solver_calls`, semantic
+work accounting, and the guard below all use logical calls. Every repair that
+returns `Repaired` has spent at least one logical call against the
+restart's limit; the transport current-assignment test is itself a
+fixed-assignment CP-SAT call. A `Repaired` that spent no logical call is an
+`InternalError`. The restart's `max_solver_calls` therefore bounds the
+successful repairs, and the closure attempts by one more.
+
+A repair-ready handoff enters the tail with a pending transport-repair
+request. The tail starts at the first applicable rule, so an ordinary
+handoff without atomic overuse starts with global closure, and a
+repair-ready handoff starts with repair.
+
+An incomplete restart **reaches a semantic limit**, for the reducer of
+[Generation Outcomes And Candidate Completeness](spec-pnr.md#generation-outcomes-and-candidate-completeness),
+when it ends by exhausting the restart's solver calls before a required
+repair, by a repair result of `UnknownBudgetExhausted`, `RoutingIncomplete`,
+or `RegionTooLarge`, or by a global-closure work limit, including a work
+limit met with repair disabled. It reaches none when it ends with
+`RegionInfeasibleUnderFixedBoundary`, `ProofNotEstablished`, or
+`UnsupportedEncoding`, when atomic overuse or a violation left by a
+successful global closure meets disabled repair, or when the final check
+finds a residual violation or a failed progress admission. An
+invariant-check or independent-verification disagreement with the candidate
+is an `InternalError`, as
+[Final Closure And Independent Verification](spec-pnr.md#final-closure-and-independent-verification)
+states.
+An execution-control stop during the tail, `TimedOut` included, reports the
+restart as interrupted.
 
 The final candidate must have all Mapping violations at zero. Candidate
 invariants are checked before materialization. The cold SpatialMapping verifier
@@ -549,7 +822,10 @@ scheduling cannot change candidate identity, formal work accounting, or the
 first-incomplete diagnostic. Draft materialization, SystemMapping
 finalization, and publication run only in the ordinal reduction. The migration
 slot executes before the fresh slots because its direct-publication trial and
-its annealed candidate share one state. `FirstVerifiedCandidate` remains a
+its annealed candidate share one state. The direct-publication trial runs
+the ordinary System global closure on its initialized candidate before
+verification and finalization, as every migrated candidate must; only its
+successful publication closes a `FirstVerifiedCandidate` prefix. `FirstVerifiedCandidate` remains a
 serial bounded-prefix execution. Worker allocation is bounded by the
 configured candidate-worker request and the fresh restart count and is
 diagnostic only.
@@ -612,9 +888,18 @@ and independent Mapping verification repeat the cold path; a cache or delta
 record is never a legality owner.
 
 System exact repair is disabled. A final global Action that reaches a semantic
-work limit yields an incomplete restart. Capacity overuse, unresolved progress,
-or verifier rejection prevents publication. Other restarts continue, and any
-verified candidate remains available to the aggregate result.
+work limit yields an incomplete restart that **reaches a semantic limit**,
+for the reducer of
+[Generation Outcomes And Candidate Completeness](spec-pnr.md#generation-outcomes-and-candidate-completeness).
+Residual capacity overuse, unresolved progress, and a reopen with no
+remaining slot reach none. Residual capacity overuse or
+unresolved progress prevents publication as a typed incomplete restart;
+other restarts continue, and any verified candidate remains available to
+the aggregate result. A cold-verifier or exact-`K` disagreement with an
+accepted candidate, on the migration direct-publication path included, is an
+`InternalError`, as
+[Final Closure And Independent Verification](spec-pnr.md#final-closure-and-independent-verification)
+states.
 
 ## Builtin Policies
 
@@ -649,21 +934,43 @@ preset disables repair while retaining its other limits.
 
 ## Builtin Objective Closure
 
-The builtin catalog contains all five violations and all seven Mapping
-measures from objective registry 3.0. Its weighted levels in canonical catalog
-order are traversal, schedule, closure, timing, and search energy. The selected
-total ordering is:
+This section is the sole owner of the builtin weighted levels and total
+orderings. The builtin catalog contains every violation and every measure of
+objective registry 3.5. Every rank level gives each of its terms weight one:
+
+| Level | Terms |
+|---|---|
+| handshake | `SelectedHandshakeViolation` |
+| closure | every other violation except `ProgressProofDebt` |
+| proof debt | `ProgressProofDebt` |
+| progress capacity | `ProgressCapacityShortfall` |
+| progress anchors | `ProgressRouteAnchorCount` |
+| Spatial throughput | `ResourceMinimumInitiationIntervalCycles`, `TransportBitCycleDemand`, `OperandArrivalMismatchCycles` |
+| System throughput | the Spatial throughput terms plus `RecurrenceMinimumInitiationIntervalCycles` |
+| latency | `WorstRouteArrivalDelayQuanta`, `TotalRouteNegativeSlackQuanta` |
+| schedule | `StaticSchedulePressure` |
+| traversal | `TotalSelectedTraversalClaim` |
+| ingress | `SharedOperandIngressPressure` |
+
+The selected total orderings are:
 
 ```text
-closure -> timing -> schedule -> traversal
+Spatial: handshake -> closure -> proof debt -> progress capacity
+           -> progress anchors -> Spatial throughput -> latency
+           -> schedule -> traversal -> ingress
+System:  the same, with System throughput in place of Spatial throughput
 ```
 
-Closure gives every violation equal weight. Timing gives every cycle,
-throughput, transport, arrival, and slack measure equal rank weight. Search
-energy gives violations weight `2^48`, schedule and non-transport timing
-measures weight `2^32`, and traversal plus transport bit-cycle demand weight
-`1`. Checked wide arithmetic rejects overflow. These weights guide search only;
-final legality still requires zero violations.
+The first three levels carry only violation terms and precede every level
+that carries a measure. Throughput precedes latency, so a schedule that
+stalls never outranks one that is only slower.
+
+The Spatial and System search-energy levels give every violation weight
+`2^48`; traversal, transport bit-cycle demand, and shared operand ingress
+pressure weight `1`; and every other measure weight `2^32`. Spatial search
+energy omits `RecurrenceMinimumInitiationIntervalCycles`. Checked wide
+arithmetic rejects overflow. These weights guide search only; final legality
+still requires zero violations.
 
 ## Publication And Replay
 
@@ -675,6 +982,7 @@ Mapping content.
 
 Replay requires exact semantic inputs, config bytes and digest, provider-owned
 descriptors, objective registry, physical timing profile and digest, pinned
-solver build, and owner-local work limits. Worker count may change only physical
+solver build, owner-local work limits, and the invocation's publication cap,
+when present. Worker count may change only physical
 scheduling. A replay mismatch is an internal provider error; it cannot be
 explained by cache state or host concurrency.

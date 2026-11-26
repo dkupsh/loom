@@ -1,0 +1,501 @@
+# Correction Policy Contract
+
+This document owns the parameter contract
+`ModelParameterContractRef("loom.pnr.correction_policy", 1.0, 0)`. That
+contract defines what a correction policy bundle means:
+
+* the observation the policy reads;
+* the candidate features derived from that observation;
+* the network recipe;
+* the action distribution and the module interface;
+* inference through libtorch; and
+* the payload, an exported TorchScript module.
+
+The contract is consumed by the
+[Learned Correction PnR Profile](spec-pnr-provider-learned-correction.md) at
+inference and by the
+[Correction Training Environment](spec-ml-correction-environment.md) during
+training. It is registered in the Mapping-provider-policy form under
+[Model Parameters and Training](spec-dse-feedback.md#model-parameters-and-training).
+
+This document does not own:
+
+* step support, decoding, or termination, which the profile owns; or
+* the training-only critic and outcome heads, or parameter initialization,
+  which [Correction Policy Training](spec-ml-correction-training.md) owns.
+
+## Contract Scope
+
+One contract version pins all of the following together:
+
+* the observation catalog, including the closed enums below;
+* the operation table;
+* the candidate-feature definition;
+* `CorrectionPolicyRecipe 1.0`, pinned by the architecture digest; and
+* the module interface.
+
+A bundle is meaningful only under the exact contract it was encoded for.
+Changing any of these is a new contract version, and bundles are never
+migrated between versions.
+
+The **operation table** is the canonical list of Dataflow operation names in
+the checked-in file `config/ml/correction-policy-operations.1.0.json`, a JSON
+array of strings. The file is its only owner and is immutable under this
+contract version. It is written when the contract's native implementation
+registers version 1.0, and holds every Dataflow operation name that the
+TechMapping owner can realize at that revision, in lexicographic order of
+UTF-8 bytes. Version 1.0 cannot be registered without it. The table ends with one reserved entry, `Composite`. Its
+**operation-table digest** is the SHA-256 of its canonical bytes: the names
+in table order, each as a big-endian `uint32` length followed by its UTF-8
+bytes. The native build compiles the table from that file.
+
+The **architecture digest** is the SHA-256 of three parts, each as a
+big-endian `uint64` length followed by its bytes:
+
+1. the exported archive's TorchScript code records, the `code/` entries
+   excluding debug records, in archive-path order, each length-prefixed the
+   same way;
+2. the scripted module's attribute tree, encoded below; and
+3. the code's tensor constants, in the archive's constants-table order, each
+   encoded as a tensor value below.
+
+The attribute tree is encoded depth-first. A module is its attribute count
+followed by its attributes, submodules included, sorted by UTF-8 name bytes.
+Each attribute is its length-prefixed UTF-8 name, a one-byte type tag, and
+its value:
+
+| Tag | Type | Value |
+|---:|---|---|
+| 0 | `None` | nothing |
+| 1 | boolean | big-endian `int64`, 0 or 1 |
+| 2 | integer | big-endian `int64` |
+| 3 | float | IEEE-754 binary64 bit pattern, big-endian |
+| 4 | string | length-prefixed UTF-8 |
+| 5 | tuple | element count, then each element as a tag and value |
+| 6 | list | element count, then each element as a tag and value |
+| 7 | dict | entry count, then each key and value as tags and values, sorted by the key's encoded bytes |
+| 8 | submodule | its encoded module |
+| 9 | parameter | dtype as its length-prefixed c10 `ScalarType` name, then shape as a dimension count and big-endian `int64` sizes |
+| 10 | other tensor, buffer or not | dtype and shape as for a parameter, then the SHA-256 of its contiguous little-endian bytes |
+
+An attribute of any other type fails `adopt`. Lengths and counts are
+big-endian `uint64`. Layer widths, head counts, and other sizes
+are attributes and tensor shapes, so the digest pins them; only parameter
+values are free. It is a constant of this contract version's native implementation,
+taken once from the reference export of the recipe's module source when the
+version is registered. Parameters do not enter it. Because the architecture is fixed,
+scoring cost is a function of the observation size alone. A PyTorch pin
+change that alters those code records requires a new contract version.
+
+A realization covering exactly one Dataflow operation takes that operation's
+table ordinal. A realization covering several operations takes `Composite`.
+
+Observation construction, candidate features, and the candidate set have one
+native Loom implementation, which serves both training, through `loomml._core`, and the
+deployed provider. The network has one implementation: the PyTorch module
+trained under RLlib, exported unchanged as the bundle's TorchScript module.
+
+## Observation
+
+The observation is a pure function of three inputs:
+
+* the frozen Spatial problem;
+* the current `SpatialCandidateState`; and
+* the correction run state: its counters, run-start objective, and
+  feasible-incumbent flag.
+
+```text
+ObservationOutcome = Observation(CorrectionObservation)
+                   | OutOfCatalog { realization, operation name }
+```
+
+`OutOfCatalog` arises only when a single-operation realization's operation is
+absent from the operation table. It therefore depends on the frozen problem
+alone, and the profile detects it before search. Every state-dependent column
+uses a closed contract-owned enum that is total over owner facts.
+
+```text
+CorrectionObservation {
+  nodes:                 column store over node blocks
+  arcs:                  (source node, target node, arc kind, arc attribute)
+  global:                fixed-width scalar features
+  class_support:         FabricOccurrence node -> packed bitset over the
+                         problem's hardware classes
+  domain_exclusions:     sorted (anchor, FabricOccurrence node,
+                         instruction-context ordinal) values that match
+                         the anchor's class but are not in D_s(a)
+}
+```
+
+Node blocks appear in this fixed order, and nodes within a block appear in
+canonical owner-key order:
+
+```text
+FabricOccurrence   // every frozen-problem occurrence, including each FU
+                   // occurrence inside a PE
+FabricLink         // every physical traversal of the frozen routing topology
+Realization        // every compute and memory realization of T
+Net                // every residual logical net
+```
+
+The node kind and arc kind enums are:
+
+```text
+CorrectionNodeKind =
+    SpatialPe | TemporalPe | FunctionUnit | MemoryEngine | Switch
+  | BoundaryPort | OtherOccurrence          // FabricOccurrence
+  | RoutingLink                             // FabricLink
+  | ComputeRealization | MemoryRealization  // Realization
+  | LogicalNet                              // Net
+
+CorrectionArcKind =
+    FabricForward | FabricReverse      // occurrence <-> traversal, through the
+                                       // occurrences owning its source and
+                                       // destination endpoints
+  | Contains | ContainedIn            // PE <-> each FU occurrence inside it
+  | DataflowForward | DataflowReverse  // realization <-> net, along and
+                                       // against dataflow; attribute below
+  | PlacedOn | Hosts                   // realization <-> its bound FU or
+                                       // memory occurrence, attribute:
+                                       // instruction-context ordinal, or -1
+                                       // for memory
+  | RoutedOver                         // net -> traversal its current,
+                                       // possibly partial, RouteTree uses
+
+CorrectionTagState = Untagged | Assigned | Unassigned | Conflicting
+```
+
+Every node carries the same column set. A column that does not apply to a
+node's block holds `-1`, and absence is never encoded as zero. Numeric
+columns hold exact integers; the model's embedding normalizes them.
+
+| Column | Blocks | Width | Meaning |
+|---|---|---|---|
+| `Kind` | all | int8 | `CorrectionNodeKind` ordinal |
+| `Operation` | realization | int16 | operation-table ordinal |
+| `CoveredOperations` | realization | int32 | number of Dataflow operations covered |
+| `BitWidth` | link, realization, net | int16 | datapath width in bits; for a realization, the widest of its data ports as TechMapping projects them, or `-1` without a data port |
+| `ContextCapacity` | occurrence | int32 | resident units offered under the owner's capacity relation: a PE's resident contexts, or memory resident rows or operation ports; `-1` on every other occurrence kind (FU, Switch, BoundaryPort, Other), which has no resident capacity relation |
+| `ContextOccupied` | occurrence | int32 | resident units consumed by current bindings, in the same units; `-1` where `ContextCapacity` is `-1` |
+| `Overuse` | occurrence, link | int32 | for a PE or memory occurrence, resident occupancy beyond capacity; for a link, the maximum over the cells of its positive-amount claims, or 0 when it has none; `-1` on every other occurrence kind |
+| `RoutePressure` | link | int32 | number of nets whose RouteTree, or selected local transfer, uses the traversal |
+| `RouteHeadroom` | link | int32 | minimum over the traversal's positive-amount capacity claims of `floor((capacity - occupancy) / amount)`, floored at 0; `-1` when it has none |
+| `DomainSize` | realization | int32 | size of `D_s` |
+| `Movable` | realization | int8 | 1 for an anchor |
+| `HardwareClass` | realization | int32 | ordinal of the realization's hardware class in the frozen problem |
+| `ResidentDemand` | realization | int32 | resident units the realization consumes when bound, in its occurrence's units |
+| `Bound` | realization | int8 | 1 when the realization is bound, 0 when it is unbound |
+| `FanIn`, `FanOut` | realization | int32 | incident net counts |
+| `Sinks`, `UnroutedSinks` | net | int32 | sink count, and count of non-pending sinks that are not routed |
+| `TagState` | net | int8 | `CorrectionTagState` ordinal, derived by precedence: `Untagged` when no segment requires a tag; otherwise `Conflicting` when any segment is in a tag conflict; otherwise `Unassigned` when any required tag is unassigned; otherwise `Assigned` |
+
+Every member uses the narrowest fixed-width type that holds its full range,
+so observations cost as little memory as possible:
+
+| Member | Width |
+|---|---|
+| node columns | the column's width above, signed so that `-1` is representable |
+| arc source and target | int32 node index |
+| arc kind | int8 |
+| arc attribute | int16 |
+| `class_support` | packed bits in `uint8` bytes |
+| `domain_exclusions` entry | int32 anchor ordinal, int32 occurrence node index, int16 instruction-context ordinal |
+| `global` | binary32 |
+
+Members keep these widths in environment buffers, RLlib episodes, and
+sample batches. A consumer widens a member only where a computation requires
+it, never for storage or transport. A value outside its member's width is the
+representability failure stated below.
+
+Each realization-net incidence has one `DataflowForward` arc in the
+direction of dataflow and one `DataflowReverse` arc against it. For the
+net's producer, the forward arc runs realization to net and carries the
+producer's result ordinal. For each sink, the forward arc runs net to
+realization and carries the consumer's operand ordinal. Each reverse arc
+carries its forward arc's attribute. The arc's direction therefore tells
+producer from sink. Every arc of any other kind without an attribute above
+carries `-1`.
+
+An unbound realization has no `PlacedOn` or `Hosts` arc. A net whose
+producer is bound may already route some sinks while others are pending; its
+`RoutedOver` arcs cover exactly the traversals of its current RouteTree, and
+a pending sink contributes none. A net on a selected register-FIFO local
+transfer has `RoutedOver` arcs to the option's write and read traversals,
+and its sinks count as routed.
+
+The global features have a fixed width of 43 values, in this order:
+
+1. For each of the 8 closed violation kinds of objective registry 3.5, in
+   registry order: `log1p(v)` and `v / (v + N)`, where `N` is the anchor
+   count.
+2. For each of the 11 measures of registry 3.5, in registry order: whether
+   the measure appears in a term of a level of `C`'s selected total
+   ordering, and `log((v + 1) / (a + 1))`, where `a` is the run-start value.
+   The log term is `0` when the measure does not appear.
+3. The unplaced count `p`: `log1p(p)` and `p / (p + N)`.
+4. The remaining fraction of the correction step limit.
+5. The remaining fraction of the no-progress limit.
+6. Whether a feasible incumbent exists.
+
+The observation stores no domain lists and no action mask. Both are
+computed:
+
+* **Hardware classes.** Two realizations share a class exactly when their
+  frozen domains `D_s` name the same FU or memory occurrences.
+  `class_support(o)` holds the classes whose domains include occurrence `o`.
+  The classes are local to the frozen problem and are used only for this
+  computation, never as model input.
+* **Domains.** `D_s(a)` is every `(o, c)` such that `o` supports `a`'s class
+  and `c` is an instruction context of `o`'s PE (`0` through that PE's
+  `ContextCapacity - 1`), or `-1` for a memory occurrence, minus `a`'s
+  `domain_exclusions`, in canonical order: occurrence-major, then context.
+  The exclusions are usually empty; they keep the computed domain exact.
+* **Resident resources.** A compute value's resident resource is its PE and
+  context, so the profile's room and exchange relations are read at the PE,
+  across all of its FUs.
+* **Choices.** An anchor's `PlacedOn` arc gives its current binding, so
+  the profile's
+  [Correction Choices](spec-pnr-provider-learned-correction.md#correction-choices)
+  and [Step Support](spec-pnr-provider-learned-correction.md#step-support)
+  follow exactly.
+
+The observation has no size cap. Its only limits are integer
+representability in the native column widths and resource exhaustion.
+Every column, index, and count is bounded by frozen-problem sizes, so
+representability is a static check of the frozen problem, made with
+`OutOfCatalog` before search, and worker memory admission bounds the
+buffers. Neither is ever a silent truncation or a refusal disguised as a
+policy limit.
+
+## Candidate Features
+
+The hardware scorer reads candidate-relative features for every value of the
+selected anchor's `D_s`, in canonical domain order. A value is a hardware element:
+an FU occurrence together with an instruction context for a compute anchor,
+or a memory occurrence.
+
+```text
+CandidateFeatures(anchor, value) {
+  has_producers, producer_reach_fraction,
+  producer_mean_log_distance, producer_max_log_distance
+  has_consumers, consumer_reach_fraction,
+  consumer_mean_log_distance, consumer_max_log_distance
+  placement_overuse, placement_route_pressure, placement_free_contexts
+  context_state                    // CorrectionContextState ordinal
+}
+
+CorrectionContextState = Memory | Free | Occupied
+```
+
+A value's **resident occurrence** is its PE for a compute value and its
+memory occurrence otherwise; a bound realization's resident occurrence is
+that of its binding. A distance `hops` is the number of `FabricLink`
+traversals on the shortest directed `FabricForward` path between resident
+occurrences. Distances run from the anchor's producers to the value, and
+from the value to its consumers. They are never derived from coordinates.
+Each distance is encoded as `log1p(hops)`.
+
+The edge cases are fixed:
+
+* Producers and consumers are realizations only, each distinct realization
+  counted once however many incidences connect it to the anchor, and the
+  anchor itself is excluded. A graph-ingress or graph-egress endpoint has no
+  Dataflow arc and enters no producer or consumer statistic.
+* With no producers, `has_producers` is 0 and the other producer features are
+  0.
+* An unbound or unreachable endpoint lowers the reach fraction and is
+  excluded from the distance statistics.
+* With no reachable endpoint, both distance statistics are 0.
+
+The same rules apply to consumers.
+
+The three placement features are read from the value's resident occurrence
+node:
+
+* `placement_overuse` is its `Overuse`;
+* `placement_route_pressure` is the sum of `RoutePressure` over the links
+  adjacent to it; and
+* `placement_free_contexts` is `ContextCapacity - ContextOccupied`.
+
+`context_state` is `Memory` for a memory value. For a compute value it is
+`Occupied` when a `PlacedOn` arc to any FU of the value's PE carries the
+value's instruction-context ordinal, and `Free` otherwise.
+
+The features are a pure function of the observation and are invariant under
+node relabeling. Training obtains them from the native implementation
+through the Python boundary and never reimplements them. Caches are not part
+of the contract.
+
+## Recipe
+
+`CorrectionPolicyRecipe 1.0` has the following structure. The module source
+is the sole owner of the exact equations: activation functions, MLP depths,
+embedding widths, the attention form and how it reads arc attributes,
+pooling, and logit-scale parameterization. The contract's architecture digest
+pins them, as [Contract Scope](#contract-scope) defines.
+
+```text
+encoder:
+  categorical columns -> embeddings with a dedicated absence row
+  numeric columns     -> signed log1p projection plus absence indicator
+  width 64; 6 edge-aware graph-transformer blocks; 4 heads; FFN 256;
+  pre-LayerNorm; residual; arc-kind embeddings
+  typed global exchange after blocks 2 and 4:
+    per (graph, node block) mean, max, log-count, presence
+    -> gated broadcast update
+  context = pooled node blocks ++ projection(global features)
+
+heads:
+  anchor:    MLP(anchor embedding ++ context) -> scalar per anchor
+  hardware:  MLP(value embedding)
+             + bilinear(anchor query, value key) / sqrt(64)
+             + PairResidual(query, key, CandidateFeatures)
+             -> scalar per supported value
+  value embedding = occurrence embedding + context_state embedding
+  PairResidual = MLP width 128 over [q, k, q*k, q-k, CandidateFeatures]
+  logit_scale in [1, 8] multiplies anchor and hardware scores
+```
+
+## Action Distribution
+
+The policy defines one autoregressive distribution over the profile's step
+support. One action is a joint choice of a software element, an anchor
+realization, and a hardware element, a value of that anchor's domain. The
+distribution factors that joint choice into the software element and the
+hardware element given it. Every factor ranges only over supported values:
+
+```text
+P(anchor)           = softmax(anchor logits)
+P(value | anchor)   = softmax(value logits over D_s(anchor),
+                              masked to the anchor's choices)
+```
+
+Masks are computed from the observation, never stored:
+
+* **Anchors.** Every anchor always has a choice, so the anchor factor is
+  unmasked.
+* **Hardware mask.** Over the chosen anchor's computed domain `D_s(a)`,
+  which holds exactly its type-compatible values, the mask removes its
+  current binding. Occupied values stay available, because placing onto
+  one is an Exchange or a displacement. The native candidate set computes
+  the mask for the chosen anchor when it is needed, as
+  [Module Interface](#module-interface) defines; the module never derives it.
+
+A masked entry's logit is exactly negative infinity, so its probability is
+exactly zero. Every supported entry's logit is finite. A taken action's
+log-probability is the sum of the log-probabilities of the factors it took,
+each under its mask.
+
+A value that passes the mask is still refused when room would require
+unbinding a fixed realization, which the `Movable` and `Hosts` columns show,
+or when it fails a root relation the observation does not encode, such as a
+caller-constraint clause. That step is non-advancing, as the profile's
+[Transition](spec-pnr-provider-learned-correction.md#transition) defines.
+
+The profile's decoding samples each factor in turn.
+
+## Module Interface
+
+The policy is one TorchScript module, exported from the training module's
+actor with `torch.jit.script`. Its two methods are pure functions with
+exactly these signatures:
+
+```text
+anchor_logits(input: Dict[str, Tensor]) -> Tensor
+value_logits(input: Dict[str, Tensor], anchor: int,
+             candidates: Dict[str, Tensor]) -> Tensor
+```
+
+`input` holds the observation with exactly these entries:
+
+| Key | Type | Content |
+|---|---|---|
+| `node.<Column>` | `[nodes]` at the column's width | one entry per node column except `HardwareClass`, in node order |
+| `arc.source`, `arc.target` | `int32 [arcs]` | node indices |
+| `arc.kind` | `int8 [arcs]` | `CorrectionArcKind` ordinal |
+| `arc.attribute` | `int16 [arcs]` | arc attribute |
+| `global` | `float32 [43]` | global features |
+
+`anchor` is the anchor ordinal: the index among realization nodes with
+`Movable` equal to 1, in node order. `candidates` holds the selected
+anchor's **candidate set**, one row per value of `D_s(anchor)` in canonical
+domain order:
+
+| Key | Type | Content |
+|---|---|---|
+| `occurrence` | `int32 [n]` | node index of the value's FU or memory occurrence |
+| `context` | `int16 [n]` | instruction-context ordinal, or `-1` |
+| `features` | `float32 [n, 11]` | the numeric candidate features, in declaration order |
+| `context_state` | `int8 [n]` | `CorrectionContextState` ordinal |
+| `supported` | `bool [n]` | true exactly for the anchor's choices |
+
+The candidate set is a pure function of the observation and the anchor. It
+has one native implementation, which the deployed provider calls and
+`loomml._core` exposes to training, so neither the module nor training
+derives `D_s` or the mask. `HardwareClass`, `class_support`, and
+`domain_exclusions` are inputs of that native function, not of the module.
+
+`anchor_logits` returns `float32 [anchors]`. `value_logits` returns
+`float32 [n]`, exactly negative infinity where `supported` is false. The
+consumer samples each factor in decoding order, and the value index it
+samples is the action's value ordinal.
+
+## Inference
+
+The deployed provider runs the module through libtorch inside its own
+process. Training runs the same module in PyTorch, so the network has no
+second implementation and no parity check between two.
+
+Inference need not be deterministic. Thread count, instruction-set dispatch,
+and the runtime's random source may change scores and samples between runs
+or hosts. Reproducibility comes from the profile's
+[Decision Trace](spec-pnr-provider-learned-correction.md#decision-trace),
+not from inference.
+
+Scores only choose actions. Every objective comparison, incumbent selection,
+and legality decision stays exact and owned by the profile. A nonfinite
+logit on a supported entry, or a masked entry whose logit is not exactly
+negative infinity, is reported to the consumer as an error and is never
+clamped.
+
+## Payload
+
+The payload is the TorchScript archive written by `torch.jit.save`, with one
+extra file `loom_contract`. Its bytes are exactly the UTF-8 text
+`loom.pnr.correction_policy 1.0 ` followed by the 64 lowercase hexadecimal
+digits of the operation-table digest, with no trailing newline, and `adopt`
+compares them byte for byte. It contains only the actor.
+Training-only heads are never exported.
+
+`adopt` loads the archive through libtorch and rejects it, without repair,
+unless all of the following hold:
+
+* it loads, and its `loom_contract` names this contract version and the
+  native operation-table digest;
+* it hashes to the contract's architecture digest, and every tensor is
+  dense and contiguous;
+* it exposes the interface methods with exactly the interface signatures;
+  and
+* every parameter is finite, and the logit scale is within its range.
+
+The contract is registered in every build. Only `adopt` needs libtorch; in a
+build without it, `adopt` reports `Unsupported`, never an unknown contract.
+
+For this contract, `encode` returns the adopted archive's bytes unchanged,
+so the shared adopt and re-encode check holds trivially. The bundle's
+identity is the digest of exactly the exported bytes; re-exporting the same
+weights is a different bundle. The contract's `maximum_payload_bytes` is
+268435456 (256 MiB).
+
+## Validation Anchors
+
+Retained evidence must cover:
+
+* rejection by `adopt` of an archive with a foreign contract, a missing
+  interface method, or a nonfinite parameter;
+* agreement between the exported module under libtorch and the training
+  module on a fixed real-problem panel, under the rule owned by
+  [Bundle Export](spec-ml-correction-training.md#bundle-export); and
+* exact correspondence between the observation's support encoding and the
+  profile's step support. This must hold on a real problem with
+  exchangeable and occupied values.

@@ -64,6 +64,21 @@ unsupported models, execution failure, and cancellation remain typed outcomes,
 never fallback scores. The stopping policy is invocation provenance and is
 not part of a candidate Artifact identity.
 
+`--loom-mapping-correction-policy=<ModelParameterBundle root>` supplies the
+exact policy bundle `P` of
+[Spatial PnR](spec-pnr.md#spatial-pnr). The driver requires it exactly when
+the resolved Spatial slot search is `learned_correction`, and rejects it
+otherwise, before any plan is built. It forwards the root to the joint-plan
+owner, which binds that one exact bundle to every Spatial PnR invocation of
+the plan, so the resolved plan identity records it. Like `C`, it never enters
+ResolvedConfig, candidate identity, or Mapping bytes. Each such invocation
+publishes its `SpatialCorrectionTrace` whenever its outcome publishes one,
+and the plan's invocation lineage records each published trace; replaying a built application replays that lineage, as
+[Invocation and Recovery Records](spec-dse-feedback.md#invocation-and-recovery-records)
+owns, never this option. The direct
+`loom-application-build` driver exposes the same option as
+`--mapping-correction-policy`.
+
 The initial EDA-style builtin presets are:
 
 ```text
@@ -170,7 +185,7 @@ compatible extension. The ResolvedConfig schema owns the canonical composition
 of component domains. Each domain owner defines its fields, types, units,
 defaults, validation rules, and semantic effect exactly once.
 
-The current schema is `loom.config.resolved 11.6`. Version 2.0 was an
+The current schema is `loom.config.resolved 12.0`. Version 2.0 was an
 incompatible replacement for the earlier provisional schema: it removed the
 authoring-only `config_id`, the free global `addr_bits`, `index_width`, and
 `mem_bus_width` knobs, the string `ranking_policy`, and the floating-point
@@ -382,6 +397,26 @@ ResolvedConfig, Fabric-template component-view, and Fabric identities.
 Ordinary parsing does not accept an 11.5 profile as current or insert the
 missing record.
 
+Version 12.0 is an incompatible change to the Spatial PnR domain. Its
+`search_policy` replaces the direct `action_proposal` and `annealing` records
+with the required `slot_search` record owned by
+[Spatial Slot Search](spec-pnr-provider-builtin.md#spatial-slot-search).
+That record is flattened as follows:
+
+* `slot_search.kind` is `annealing` or `learned_correction`.
+* The `annealing` arm carries `slot_search.action_proposal` and
+  `slot_search.annealing`, with their 11.6 fields unchanged. The initializer
+  record stays outside `slot_search`, because both arms use it.
+* The `learned_correction` arm carries `slot_search.correction`, with
+  `step_limit_floor`, `steps_per_anchor`, and `no_progress_step_limit`.
+
+Version 12.0 also adopts objective registry 3.5 and its
+`OperandArrivalMismatchCycles` measure. Both PnR domains split the builtin
+timing level into a throughput level that precedes a latency level. The
+11.6 to 12.0 transition is explicit re-resolution, under which every builtin
+preset resolves to the `annealing` arm. Ordinary parsing does not accept an
+11.6 profile as current.
+
 ResolvedConfig does not promote runtime feedback or duplicate its provenance.
 Feedback remains invocation-local until the Mapping owner verifies replayed
 Evidence, complete certificate anchors, and the exact Request-scoped
@@ -407,12 +442,15 @@ noncanonical, or unregistered owner record is invalid. The
 
 `hardware_target` resolves the authoring selection described above. It is not
 part of either PnR component view: Spatial and System PnR consume the exact
-finalized Fabric identity as a separate input. The two PnR policy domains use
-the same closed field types and codecs but remain separate values, so they may
-select different search policies and objective closures without introducing a
-second schema. Fabric template expansion consumes the resolved template
-identity, schema version, and complete typed parameter record. Preset defaults
-are authoring provenance and cannot replace those resolved parameters.
+finalized Fabric identity as a separate input. The two PnR policy domains share
+the closed field types and codecs of their common records but remain separate
+values. They may therefore select different search policies and objective
+closures without a second schema. Only the Spatial search policy carries the
+slot-search union; the System search policy keeps its action-proposal
+and annealing records directly. Fabric template expansion consumes the
+resolved template identity, schema version, and complete typed parameter
+record. Preset defaults are authoring provenance and cannot replace those
+resolved parameters.
 Compiler and execution tools that consume a ResolvedConfig have no second
 builtin-preset selector. When they expose a Fabric root reference, it is a
 projection of the target built from that exact resolved record.
@@ -512,10 +550,12 @@ PnR component view. A component cannot observe the original catalog ordinals
 or the digest of the complete DSE view.
 
 The designated default profile is `balanced_explore`. Its initial PnR policy
-uses `PathFinder` with the `Multiplicative` price kernel, admits every closed
-Mapping violation kind only as a temporary search state, gives every admitted
-violation a positive SearchEnergy term, and orders closure before cycle and
-physical timing, static schedule pressure, and selected traversal claim.
+uses `PathFinder` with the `Multiplicative` price kernel, admits as a
+temporary search state every closed Mapping violation kind eligible for
+temporary admission, which excludes `RuntimeCounterexampleViolation` and
+`SelectedHandshakeViolation`, and gives every violation a positive
+SearchEnergy term. Its levels and orderings are those of
+[Builtin Objective Closure](spec-pnr-provider-builtin.md#builtin-objective-closure).
 Spatial PnR enables bounded `CpSat` repair; System PnR explicitly disables it.
 The current PnR views contain no Evaluation, focused-closure, or route-guidance
 binding. All numeric values,
@@ -523,6 +563,10 @@ including seeds, proposal weights, semantic work limits, cooling parameters,
 PathFinder pressure parameters, and repair bounds, are emitted explicitly by
 the 3.0 resolver. No PnR kernel supplies a missing value or chooses a profile
 default.
+
+The Spatial search policy places its action-proposal and annealing records
+inside the slot-search union owned by
+[Spatial Slot Search](spec-pnr-provider-builtin.md#spatial-slot-search).
 
 The annealing authoring record includes `temperature_level_limit`. It bounds
 the number of temperature levels independently of calibrated energy magnitude,
@@ -701,6 +745,13 @@ codebase semantic/build identity
 + exact immutable external Evidence when consumed
 -> deterministic semantic artifacts and projections
 ```
+
+Learned inference is the one exception, under
+[Inference Boundary](spec-ml-boundary.md#inference-boundary): a Spatial PnR
+inference invocation under learned correction is not reproducible from these
+inputs, and its deterministic replay takes the exact correction trace `Q`
+for the slots the trace marks replayable, as
+[Spatial PnR](spec-pnr.md#spatial-pnr) states.
 
 Randomized components use versioned PRNG protocols, explicit seeds, canonical
 ordering, and deterministic semantic work budgets from their typed views.

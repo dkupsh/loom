@@ -2017,8 +2017,8 @@ the ordinary TechMapping owner explicitly.
 
 The built-in root-complete Spatial PnR generator composes the next boundary in
 the same typed plan. Its implementation semantic identity is
-`loom.mapping.root_complete_spatial_pnr.generator.v31`; the direct constrained
-Spatial provider uses `loom.mapping.spatial_pnr.generator.v22`. It consumes the
+`loom.mapping.root_complete_spatial_pnr.generator.v32`; the direct constrained
+Spatial provider uses `loom.mapping.spatial_pnr.generator.v23`. It consumes the
 finite TechMapping output and the same exact Fabric Artifact. Each `T` already
 binds one unique Canonical Dataflow identity, so the descriptor strictly
 recovers `D` from `T` instead of accepting a second `D` slot. It mechanically
@@ -2026,9 +2026,64 @@ publishes the exact empty Spatial
 MappingConstraintSet for `D/T/F` through the constraint owner, then delegates
 to the ordinary Spatial PnR owner with the descriptor's resolved Spatial PnR
 config view. Its finite output contains only ordinary SpatialMapping
-Artifacts. A constrained invocation remains a direct five-authority Spatial
-PnR call; the central plan does not interpret absent constraints as empty and
+Artifacts. A constrained invocation remains a direct Spatial PnR call; the
+central plan does not interpret absent constraints as empty and
 does not acquire a constraint language, Mapping state, or search algorithm.
+
+The root-complete adapter and the direct constrained Spatial provider each
+declare one static input slot,
+`policy_bundle: ZeroOrOne loom.model_parameter_bundle 1.0`. The slot carries
+the exact Mapping-provider-policy contract
+`("loom.pnr.correction_policy", 1.0, 0)`.
+
+Every plan that binds one of these generators binds `policy_bundle`
+explicitly: the empty binding under `Annealing`, and one bundle under
+`LearnedCorrection`.
+
+Under `LearnedCorrection`, each generator's output also contains the
+`SpatialCorrectionTrace` of every Spatial invocation it ran. Lineage
+validation and journal replay re-run those invocations with their recorded
+traces, so replayed outputs equal the recorded ones without repeating policy
+inference. This includes plans emitted by the joint-application and
+FU reverse-synthesis builders. A `LearnedCorrection` view that receives the
+empty binding is `Invalid` under the cardinality rule below.
+
+Two other paths reach these generators indirectly:
+
+* **Kind 20 `joint_mapping_frontier`** invokes root-complete Spatial PnR
+  internally. It declares the same `policy_bundle: ZeroOrOne` slot, validated
+  the same way, and forwards the adopted bundle unchanged to every nested
+  Spatial invocation.
+* **`buildFuReverseSynthesisCandidateWorkflow`** takes an optional exact
+  bundle reference and binds it to every kind 7 node it emits.
+
+Plan admission treats this slot like any other, validating only that it is
+ready and total. Validation of the bound bundle follows the existing split of
+generator-boundary checks, and each check runs once per invocation:
+
+* **The `ModelParameterBundle` Artifact-family importer, at the generator
+  boundary.** It strict-imports the
+  bundle under the one bundle import rule of
+  [Model Parameters and Training](#model-parameters-and-training), and checks
+  its exact contract against the slot.
+* **The descriptor callback.** It applies the bundle cardinality rule of
+  [Input Admission](spec-pnr.md#input-admission) against the descriptor's
+  resolved Spatial PnR config view.
+
+Three consumers reuse the adopted bundle without importing it again: the
+callback, the Spatial invocation, which receives it with the exact `P`
+identity, and finalized-work record publication. Cold recovery revalidates
+the bundle through the same Artifact-family importer. A direct Spatial
+invocation, outside DSE, imports `P` from its reference at Spatial Input
+Admission.
+
+Before it prepares any ranking seed, the root-complete adapter completes
+those checks. Under `LearnedCorrection`, it also completes the policy
+contract's `OutOfCatalog` check of each frozen problem.
+
+An `OutOfCatalog` result makes the whole adapter invocation `Unsupported`.
+
+The bundle is an ordinary exact Artifact plan input.
 
 The root-complete adapter preserves the resolved completion goal. Under
 `ExhaustConfiguredWork`, it may construct an initial routed candidate for each
@@ -2089,7 +2144,7 @@ traversals completed. An empty TechMapping input frontier is ordinary
 The built-in root-complete System PnR generator composes the final Mapping
 boundary without widening the central plan. Its descriptor has kind 9,
 spelling `mapping.root_complete_system_pnr`, implementation semantic identity
-`loom.mapping.root_complete_system_pnr.generator.v13`, and exact input slots
+`loom.mapping.root_complete_system_pnr.generator.v14`, and exact input slots
 `dataflow: ExactlyOne`, `spatial_mapping: FiniteSet`, and
 `fabric: ExactlyOne`, `physical_timing_profile: FiniteSet`, and
 `migration_seed: ZeroOrOne`. Its sole output slot is
@@ -2107,8 +2162,9 @@ root-free Dataflow input completes with an empty output set. The descriptor
 references the same complete PnR work-unit catalog used by the Spatial PnR
 generator: seed attempt, assignment attempt per seed, endpoint expansion,
 negotiation iteration, calibration proposal, proposal-per-level base,
-proposal-per-movable-decision, exact-repair region decision, and exact-repair
-solver call at ordinals 0 through 8. The ordinary
+proposal-per-movable-decision, exact-repair region decision, exact-repair
+solver call, and correction step at ordinals 0 through 9. System PnR never
+charges a correction step and reports it as zero. The ordinary
 System PnR owner supplies those counts; the adapter neither aggregates nor
 reclassifies them. A root-free invocation reports the same catalog with zero
 planned and consumed work. Outputs carry MechanicalDerivation lineage; the
@@ -2125,7 +2181,7 @@ not registered.
 The built-in application-scoped System PnR generator is the strict-scope
 counterpart. Its descriptor has kind 22, spelling
 `mapping.application_system_pnr`, implementation semantic identity
-`loom.mapping.application_system_pnr.generator.v12`, and exact input slots
+`loom.mapping.application_system_pnr.generator.v13`, and exact input slots
 `dataflow: ExactlyOne`, `spatial_mapping: FiniteSet`, `fabric: ExactlyOne`, and
 `physical_timing_profile: FiniteSet`, `system_constraints: ExactlyOne`, and
 `migration_seed: ZeroOrOne`. The constraint root must bind exactly that
@@ -2776,9 +2832,9 @@ Candidate generation preserves domain semantics while using one central plan.
 Generator capability is registered through a static typed descriptor rather
 than a persistent Artifact:
 
-Candidate-generator descriptor registry schema 3.4 is the exact current
+Candidate-generator descriptor registry schema 3.5 is the exact current
 registry namespace. Its descriptor reference uses the shared owner-local
-registry framing with `loom.candidate_generator_descriptor`, version 3.4, and
+registry framing with `loom.candidate_generator_descriptor`, version 3.5, and
 the generator kind. Registry 3.2 admitted exact occurrence-scoped
 HardwareImplementation 4.1 slots, assigns kind 16 to the per-SpatialCore
 portable RTL generator, and binds the current Mapping search and feedback
@@ -2786,8 +2842,10 @@ semantics. Registry 3.3 binds ordered canonical restart completion and exact
 first-verified frontier stopping. Registry 3.4 binds geometric capacity growth
 in RouteTree mutation preflight and complete retained storage accounting for
 RouteTreeTransactionScratch. Positive memory grants admit workers using that
-full retained capacity, which may reduce the admitted worker count. Earlier
-registry references are unsupported.
+full retained capacity, which may reduce the admitted worker count. Registry
+3.5 adds the Spatial `policy_bundle` slot to kinds 0, 7, and 20, the
+`SpatialCorrectionTrace` output of those kinds under learned correction, and
+the PnR correction-step work row. Earlier registry references are unsupported.
 The registry version
 fixes the entire descriptor, including its implementation semantic identity;
 changing that identity alone cannot version a binding or invocation.
@@ -4420,35 +4478,78 @@ neither calls another evaluator or copies its formulas. Owner-typed parameters,
 feature views and predictions are ephemeral in-process values, not generic
 persistent vectors, property bags, or raw-byte APIs.
 
+The record above is the Evaluation-predictor form of the descriptor. A
+contract whose consumer is a Mapping provider profile, rather than an
+Evaluation model, registers in the same registry in the
+Mapping-provider-policy form:
+
+```text
+MappingProviderPolicyContractDescriptor {
+  reference: ModelParameterContractRef
+  semantic_definition
+  maximum_payload_bytes: positive uint64
+  adopt(canonical payload bytes) -> owner-typed immutable parameters
+  encode(owner-typed immutable parameters) -> canonical payload bytes
+}
+```
+
+One reference resolves to exactly one form.
+
+A Mapping-provider-policy contract has no prediction cases, ground-truth
+models, feature projection, inference outcome, target key, or sample-group
+key.
+
+The prediction, feature-projection, inference, calibration, ground-truth-key,
+model-slot, and trainer rules of this section apply only to the
+Evaluation-predictor form. The registry framing, bundle schema, authoring,
+import, and identity rules apply to both forms.
+
+The contract's owner document owns the policy's input view and native
+inference kernel. The consuming provider profile owns how scores drive
+search. Its bundles use the bundle schema, authoring, and import rules
+below without change. A Mapping-provider-policy bundle is never bound to an
+Evaluation model-input slot, and no in-plan trainer descriptor produces one.
+[Machine Learning Boundary](spec-ml-boundary.md#training-boundary) owns how
+its payloads are trained and authored.
+
+The current Mapping-provider-policy contract is
+`ModelParameterContractRef("loom.pnr.correction_policy", 1.0, 0)`, owned by
+[Correction Policy Contract](spec-ml-correction-policy.md).
+
 The complete contract-reference canonical key uses the shared owner-local
 registry reference framing with `owner_local_contract_kind` as its final
-field. Registry admission requires a known owner and local kind, nonempty
-prediction-case and ground-truth-model sets, a total condition-pattern table
-over the prediction cases and the ground-truth models' derived case set,
-nonempty prediction-schema descriptor bytes, a positive payload bound when
-present, and all typed operations above.
+field. Registry admission requires a known owner and local kind and the
+typed operations of the reference's form. For the Evaluation-predictor form,
+it additionally requires all of:
+
+* nonempty prediction-case and ground-truth-model sets;
+* a total condition-pattern table over the prediction cases and the
+  ground-truth models' derived case set;
+* nonempty prediction-schema descriptor bytes; and
+* a positive payload bound when present.
+
 Duplicate references or an
 owner whose registered descriptor changes under one exact version are
 incompatible registry errors. Sample-group keys compare by the returned
 contract-owned canonical bytes and are never persisted as another dataset
 identity.
 
-The owner-typed parameter payload embeds the contract-owned nonempty
-ground-truth target key. `parameter_ground_truth_target_key` recovers it
-without interpreting a trainer-private layout.
-`ground_truth_target_key` derives the corresponding key from an exact admitted
-ground-truth Request. It includes the exact model descriptor, provider
-semantic/build identity, normalization contract, and fidelity that define the
-observation function. It excludes subjects, implementation-flow choices,
-library and platform cohorts, operating-condition values, replicate indexes,
-attempts, and host execution controls; those result-affecting semantic facts
-must instead be consumed as typed features where applicable. Every trainer and
-calibration validator requires exact key equality for every sample. Pooling
-observations from another provider or fidelity therefore requires a distinct
-parameter contract whose feature view explicitly carries source-model identity;
-matching metric names or case shape cannot silently merge targets.
-An optional prior bundle must expose the same target key as every Training
-sample before it can initialize fitting.
+For the Evaluation-predictor form, the owner-typed parameter payload embeds the
+contract-owned nonempty ground-truth target key.
+`parameter_ground_truth_target_key` recovers it without interpreting a
+trainer-private layout. `ground_truth_target_key` derives the corresponding key
+from an exact admitted ground-truth Request. It includes the exact model
+descriptor, provider semantic/build identity, normalization contract, and
+fidelity that define the observation function. It excludes subjects,
+implementation-flow choices, library and platform cohorts, operating-condition
+values, replicate indexes, attempts, and host execution controls; those
+result-affecting semantic facts must instead be consumed as typed features
+where applicable. Every trainer and calibration validator requires exact key
+equality for every sample. Pooling observations from another provider or
+fidelity therefore requires a distinct parameter contract whose feature view
+explicitly carries source-model identity; matching metric names or case shape
+cannot silently merge targets. An optional prior bundle must expose the same
+target key as every Training sample before it can initialize fitting.
 
 `infer` returns `OutOfDomain` when a structurally valid prediction case lies
 outside the admitted training-support region encoded by the exact parameters.
@@ -4491,8 +4592,9 @@ One model-parameter trainer descriptor produces bundles for exactly one
 `ModelParameterContractRef`; its bundle output slot carries that exact ref and
 every output candidate must carry it. Plan resolution compares a producer
 slot's contract with every consuming bundle-input slot before execution.
-`RequestVerifier` alone strict-imports each bound bundle and checks its actual
-contract against the consumer slot when constructing an exact Request.
+For Evaluation-predictor bundles, `RequestVerifier` alone strict-imports each
+bound bundle and checks its actual contract against the consumer slot when
+constructing an exact Request.
 `EvaluationPlanAdmission` does not repeat either check; it owns only
 authorization, readiness, semantic work, and the calibration partition check
 below. The generic plan does not acquire a parameter-specific type-refinement

@@ -411,7 +411,9 @@ profiles:
   transport across the complete heterogeneous system without carrying
   protocol implementation identity.
 
-The closed Spatial PnR contract has exact `D/T/F/C/K` inputs: Canonical
+The closed Spatial PnR contract has exact `D/T/F/C/K` inputs, plus exactly
+one of the policy bundle `P` and its decision trace `Q` when `C` selects
+learned correction: Canonical
 Dataflow Program, TechMapping, Fabric, the mechanically derived Resolved PnR
 config view, and one MappingConstraintSet. System PnR has the corresponding
 six-input `D/F/R/H/C/K` contract. `docs/spec-pnr.md` owns the fixed
@@ -441,7 +443,14 @@ targets are owned by
 Provider-independent PnR semantics are owned by
 [Place And Route](spec-pnr.md), while observable bounded-search behavior of the
 in-tree implementation is owned by
-[Builtin Mapping PnR Replay Profile](spec-pnr-provider-builtin.md). Native
+[Builtin Mapping PnR Replay Profile](spec-pnr-provider-builtin.md). The
+optional learned Spatial slot search is owned by
+[Learned Correction PnR Profile](spec-pnr-provider-learned-correction.md). Its
+policy contract, training environment, and training are owned by
+[Correction Policy Contract](spec-ml-correction-policy.md),
+[Correction Training Environment](spec-ml-correction-environment.md), and
+[Correction Policy Training](spec-ml-correction-training.md), under the
+boundary set by [Machine Learning Boundary](spec-ml-boundary.md). Native
 state layout remains an implementation detail. The production
 semantic-realization generator is owned by
 [TechMapping Generation](spec-tech-mapping.md).
@@ -825,7 +834,10 @@ Operator-corpus contracts are specified by
 [CMSIS Compiler Contract](spec-cmsis-dropin-compiler.md) and
 [LoomBench](spec-loombench.md). Complete application conformance is specified
 separately by the
-[Real Application Portfolio](spec-application-portfolio.md).
+[Real Application Portfolio](spec-application-portfolio.md). Generated
+workloads for training and coverage are specified by
+[Synthetic Workloads](spec-synthetic-workloads.md); they are never members of
+either corpus.
 
 ## Initial Integration Gates
 
@@ -945,6 +957,37 @@ Bridge source, typed bindings, generated configuration projections, and build
 identity remain Loom-owned; Loom does not maintain a gem5 patch stack or edit
 the pinned submodule source. A gem5 upgrade is a separate exact dependency
 change with Runtime ABI and System simulation conformance.
+
+The learned-correction training harness, the `loomml` package owned by
+[Machine Learning Boundary](spec-ml-boundary.md#python-boundary), has these
+pinned dependencies:
+
+* **nanobind.** An unmodified upstream submodule at `externals/nanobind`,
+  pinned to commit `e136c5acd22477cd5ec9843713897d0b52a4274a`. It builds
+  only the `loomml._core` extension.
+* **Ray.** The fork `github.com/dkupsh/ray` at `externals/ray`, pinned to
+  commit `455077546c3e4050571f2b0d87af4a0cc6c0c026` over upstream tag
+  `ray-2.59.0`. Its patch stack is confined to `rllib/`:
+  * unpadded variable-length `Dict` observation members, through sampling
+    and connectors;
+  * complete-episode fragment and batch carriers;
+  * wide-integer batches; and
+  * learner connectors.
+
+  A fork upgrade rebases that stack onto one exact upstream release tag and
+  re-pins both commits together.
+* **Python runtime packages.** PyTorch, PyTorch Geometric, Gymnasium, and
+  their transitive dependencies are pinned only by the harness lock file
+  `python/loomml/requirements.lock`, which is their sole version owner.
+
+None of these is linked by a Loom tool, a deployed artifact, or a native
+semantic owner, with one exception: the learned-correction provider runs
+policy inference through **libtorch**, the C++ distribution of the PyTorch
+release the lock file pins, so training and deployment share one runtime
+version. Loom links libtorch only when a build enables learned correction.
+A build without it has full product functionality except learned-correction
+inference: Input Admission rejects a policy bundle as `Unsupported`, while
+replay of a decision trace still runs.
 
 ## Verification Boundary
 

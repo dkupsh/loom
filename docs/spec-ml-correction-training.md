@@ -1,0 +1,634 @@
+# Correction Policy Training
+
+This document owns how correction policies are trained and evaluated:
+
+* the root corpus and its splits;
+* the curriculum;
+* the learning algorithm and its recipe;
+* sampling;
+* checkpoints;
+* bundle export;
+* the evaluation protocol; and
+* the training run record.
+
+Training runs over the
+[Correction Training Environment](spec-ml-correction-environment.md). It
+produces bundles under the
+[Correction Policy Contract](spec-ml-correction-policy.md) for the
+[Learned Correction PnR Profile](spec-pnr-provider-learned-correction.md).
+
+Training is outside the semantic stack, as
+[Training Boundary](spec-ml-boundary.md#training-boundary) states. Nothing in
+this document is an Artifact except the exported `ModelParameterBundle`.
+
+## Corpus
+
+### Problem Population
+
+Correction problems are exact Spatial PnR tuples built only through ordinary
+owners:
+
+* **Workloads.** Two disjoint populations with fixed roles:
+  * **Synthetic workloads** from
+    [Synthetic Workloads](spec-synthetic-workloads.md) are the only
+    workloads Train and Validation use. The corpus configuration owns how
+    archetypes, compositions, element types, and target sizes are sampled;
+    target sizes are set relative to the paired Fabric's capacity. A
+    workload's **size bin** is `ceil(log2(T))` of its target size `T`.
+  * **Real workloads**, the kernels of [LoomBench](spec-loombench.md), the
+    CMSIS suites, and the
+    [Real Application Portfolio](spec-application-portfolio.md), are used
+    only by Test. No real workload, and no root derived from one, ever
+    enters Train or Validation, so the primary comparison measures
+    transfer to workloads the policy never saw.
+
+  The corpus never authors Dataflow IR directly.
+* **Pre-generation.** The synthetic pool is generated in full, and every
+  root is constructed, before training starts; a training run never
+  generates a workload. Each split's synthetic pool is one generation run
+  over that split's lineages, so the generator's uniqueness check stays
+  within a split and cross-split collisions are judged by the rules below.
+  The pool is large: the corpus configuration sets an admitted-workload
+  target for each `(archetype, size bin)` and each `(combinator, size bin)`
+  cell, 100 by default. A workload counts toward the cell of
+  every archetype and combinator in its composition tree. A cell below its
+  target is reported in the manifest, never silently filled from another
+  cell.
+* **Fabrics.** Fabrics are finalized through the `fabric_template` generator
+  family. They vary in:
+  * array size, from 4x4 to 32x32 resident sites;
+  * interconnect: the four interconnect variants, `v` from one through
+    four, where variant `v` sets both `spatial_mesh_lanes_per_direction` and
+    `temporal_mesh_lanes_per_direction` to `v`; corpus Fabrics use only
+    these equal settings;
+  * capability scarcity: the fraction of sites retaining expensive
+    operations; and
+  * Spatial versus Temporal PEs.
+
+  The corpus configuration owns each split's Fabric list, sampled over these
+  axes within the split's interconnect variants, and the pairing. Each
+  synthetic identity is generated for one paired Fabric of its split, which
+  sets its target size from that Fabric's capacity. Each real workload is
+  paired with every Test Fabric.
+* **TechMapping.** Produced by the ordinary TechMapping owner under the
+  TechMapping config the corpus configuration names, in one invocation per
+  reachable graph of the workload's Dataflow program, each covering that
+  graph alone. Each generated candidate of each invocation's canonical set
+  is its own problem. `K` is the exact empty
+  constraint set.
+* **Config.** `C` is the correction environment's adopted config.
+* **Timing profile.** Each problem uses its Fabric's normalized topology
+  profile `loom.fabric.physical_timing.normalized_topology.1.0`, published as
+  its Artifact and recorded in its `CorrectionProblemRef`. The Test arms use
+  that same profile.
+
+A tuple whose upstream owner fails is excluded. The exclusion stays in the
+manifest's `failed_pairs`, with the workload, the Fabric, the failing owner,
+and its typed reason.
+
+### Root Sources
+
+Each root source is one recipe kind of
+[Problems And Roots](spec-ml-correction-environment.md#problems-and-roots).
+
+* **`Empty`.** One root per builtin restart ordinal of `C`. This is the
+  deployed start: the policy builds the whole mapping. The roots of one
+  problem differ only in the restart ordinal that keys their exact-repair
+  stream.
+* **`RestartStart`.** One root per builtin restart ordinal of `C`: the
+  builtin initializer's full mapping, which the policy fixes.
+* **`AnnealingFailure`.** One root per restart slot of the annealing
+  counterpart of `C` whose annealing stage handed off without a feasible
+  incumbent. The corpus configuration names the builtin preset whose
+  action-proposal and annealing records form the counterpart's `Annealing`
+  arm. These are full mappings the builtin annealer leaves unsolved.
+* **`Assignment`.** One root per assignment the corpus lists for a problem:
+  * **witness-derived partial mappings:** the witnesses are the finalized
+    SpatialMapping set of one invocation of the annealing counterpart of
+    `C` on the same problem. For
+    each witness, the removal count takes the values 2, 4, 8, `ceil(N/8)`,
+    and `ceil(N/4)`, where `N` is the anchor count; counts at or above `N`
+    are skipped. Each remaining count yields one root that keeps the
+    witness's bindings except that many anchors, which stay unbound. The anchors are drawn from a stream keyed by
+    `(corpus seed, witness, count)`.
+  * **full mappings to fix,** such as another mapper's invalid output or a
+    state from an earlier run.
+
+  Every `Assignment` root uses restart ordinal 0. Partial and full starts
+  vary which parts of a mapping the policy must build or fix, which helps it
+  generalize.
+
+A witness is hidden supervision. Its bindings for the anchors a root leaves
+unbound, and the witness itself, never enter an observation, an `info`
+member, a learning target, or a training metric.
+
+Every candidate root is constructed by the environment before admission, in
+one order: source in the table order of the curriculum's source mix, then
+restart ordinal, then listing order. A candidate is retained in the
+manifest, with its reason, when it:
+
+* fails construction, including every check of the environment's
+  [Construction](spec-ml-correction-environment.md#construction), among them
+  a run that would end at run start;
+* exceeds the corpus configuration's construction work limit: a ceiling,
+  per named builtin semantic work unit, on that unit's consumed count during
+  the root's construction; or
+* duplicates an admitted root of the same problem by exact start assignment
+  and restart ordinal.
+
+Which problems contribute no roots is owned by the environment's
+[Construction](spec-ml-correction-environment.md#construction) pre-restart
+checks.
+
+### Splits
+
+Splits are assigned before any workload is generated, by the corpus
+configuration:
+
+* **Fabric interconnect variants.** Each of the four interconnect
+  variants is assigned to exactly one split: two train, one validates, and
+  one tests.
+* **Workloads.** Each synthetic
+  [lineage](spec-synthetic-workloads.md#identity-and-signatures) is assigned
+  to exactly one of Train, Validation, and Test's synthetic holdout, which
+  serves in-distribution diagnostics. Every real workload is assigned to
+  Test, a real-application kernel together with its whole application.
+
+A problem is generated only from a Fabric and a workload of the same split.
+A problem and all of its roots therefore stay in one split.
+
+Every workload, real or synthetic, has the Dataflow semantic signature, the
+opcode-free topology signature, and the graph topology signatures that
+[Identity And Signatures](spec-synthetic-workloads.md#identity-and-signatures)
+defines. Problems are built per graph, so collisions are judged at two
+levels: two workloads collide when a whole-program signature matches, and
+two graphs collide when their graph topology signatures match. Exclusion
+follows the level:
+
+* A real workload or graph is never excluded.
+* A synthetic workload that collides with any real workload, in any split,
+  is excluded from every split; a synthetic graph that collides with any
+  real graph has its problems excluded from every split. Neither training
+  nor the synthetic-holdout report therefore sees a near-copy of a real
+  kernel, and no problem has both real and synthetic workloads.
+* Two synthetic workloads, or two synthetic graphs, that collide across
+  splits are both excluded at their level.
+
+### Manifests
+
+```text
+CorrectionCorpusManifest            // loom.ml.correction_corpus 1.0
+{
+  split: Train | Validation | Test
+  config: { descriptor, digest, canonical bytes }   // C
+  environment_descriptor_version
+  counterpart_config: { descriptor, digest, canonical bytes }
+  synthetic_manifests: [ SyntheticWorkloadManifest digest ]
+  lineages: [ lineage ]                  // the split's assigned lineages
+  cell_coverage: [ { cell, target, admitted } ]
+  excluded_workloads: [ { workload, graph | whole program, typed reason } ]
+  failed_pairs: [ { workload, fabric, failing owner, typed reason } ]
+  problems: [ { problem: CorrectionProblemRef,
+                workloads: [ { workload identity, real | synthetic } ] } ]
+                                         // every generated problem of the
+                                         // split, independent of roots, with
+                                         // the workloads that produced it
+  admitted: [ { root file SHA-256, problem, source, feasibility,
+                anchor count, net count, start occupied resident
+                occurrence count, resident occurrence count,
+                start unplaced count,
+                start violation counts } ]
+  rejected: [ { candidate root or problem, typed reason } ]
+  generator revision, corpus seed
+}
+```
+
+A manifest's digest is the SHA-256 of its canonical JSON bytes: sorted keys,
+no insignificant whitespace, UTF-8. The **corpus digest** is the SHA-256 of
+the concatenated raw 32-byte Train, Validation, and Test manifest digests, in
+that order.
+
+Data is selected only through a manifest. Recursive discovery of root files
+is forbidden, because it would also find holdouts and rejected candidates. A
+relocated corpus resolves each file by its recorded digest.
+
+## Curriculum
+
+The curriculum is a probability distribution over admitted Train roots. The
+training controller installs it into every environment copy.
+
+A root's **size class** is `ceil(log2(anchor count))`.
+
+Two Train-only band axes describe each root:
+
+* **Geometry:** `log(anchors) + log(1 + nets) + start occupancy fraction`.
+  The occupancy fraction, derived from the manifest's two occurrence
+  counts, is the fraction of resident occurrences, PEs and memory
+  occurrences, that hold at least one realization; a PE holds one when any
+  FU inside it does.
+* **Burden:** the start unplaced count plus the start count summed over all
+  8 violation kinds, divided by `N`.
+
+Each axis is cut into tertiles by rank over the Train manifest. Ties are
+ordered by the root file SHA-256. The root at zero-based rank `r` of `n` takes
+band `floor(3r / n)`. The axis's **cut values** are the values of the first
+roots of bands 1 and 2, `c1 <= c2`; the cut of an empty band is the next
+band's, or positive infinity when there is none. A **cell** is the
+tuple `(size class, source, geometry band, burden band)`.
+
+A cell's probability is the product of three normalized factors:
+
+* **Size weight.** Proportional to the median anchor count of the size
+  class, normalized over populated classes.
+* **Source mass.** Taken within the size class from the nominal mix below,
+  renormalized over the sources populated in that class. Mass never moves
+  across classes.
+* **Stage mass.** The product of the current stage's masses for the cell's
+  two bands, normalized over the band pairs populated within that
+  `(size class, source)`.
+
+Within a cell, sampling is uniform over problems, then over roots. Every
+populated cell keeps positive probability at every stage.
+
+| Source | Nominal mass |
+|---|---:|
+| `Empty` | 0.40 |
+| `RestartStart` | 0.15 |
+| `AnnealingFailure` | 0.20 |
+| `Assignment` | 0.25 |
+
+The curriculum has three stages:
+
+| Stage | Low band | Mid band | High band |
+|---|---:|---:|---:|
+| foundation | 0.60 | 0.30 | 0.10 |
+| expansion | 0.30 | 0.40 | 0.30 |
+| hard | 0.15 | 0.25 | 0.60 |
+
+Stage advancement is gated on the correction policy's own validity. An
+episode is **eligible** when all three hold:
+
+* it terminated with a `CorrectionEnding` while the current stage was in
+  force;
+* both of its band indices are at or below the current stage ordinal; and
+* its root was not feasible at the start, so feasibility it hands off is
+  the policy's own.
+
+An eligible episode **succeeds** when it handed off a feasible incumbent. An
+episode that never reached a complete state has no handoff and fails.
+
+The window spans training iterations within a stage. The controller
+evaluates it after each training iteration, and clears it when the stage
+advances.
+
+The controller advances only when the window holds at least 400 eligible
+episodes and at least 85% of the 400 most recent succeeded.
+
+That feasibility is measured at handoff, before the repair tail, so repair
+alone cannot advance a stage. Row counts and wall time never advance a
+stage.
+
+## Learning Algorithm
+
+Training is PPO on the RLlib new API stack of the pinned Ray fork, run as one
+Tune trial per run. Loom does not reimplement any part of the algorithm.
+Sampling, advantage estimation, the PPO loss, KL adaptation, learning-rate
+scheduling, gradient clipping, minibatching, checkpointing, and metrics
+aggregation are RLlib's.
+
+Loom supplies only RLlib extension points, each adding a feature RLlib lacks:
+
+| Extension | RLlib extension point | Feature |
+|---|---|---|
+| environment | registered env creator | the correction environment |
+| policy module | Torch `RLModule` | encoder, anchor and hardware heads, critic, and outcome heads |
+| action distribution | Torch action distribution | the contract's masked autoregressive distribution |
+| PPO learner | subclass of the PPO Torch learner | outcome-head losses, gradient channels, parameter groups, and the KL coefficient floor |
+| curriculum | callbacks | root distribution installation and the stage gate |
+| diagnostics | callbacks and the metrics logger | the required diagnostics of the run record |
+
+An extension never replaces behavior RLlib already provides. A feature that
+is not specific to Loom, such as unpadded variable-length `Dict` members,
+belongs in the fork rather than in `loomml.rllib`. No offline objective is
+used: demonstrations, teacher trajectories, and witness supervision are not
+training inputs.
+
+```text
+CorrectionTrainingRecipe            // loom.ml.correction_training 1.0
+```
+
+Recipe fields are RLlib PPO settings, except the one marked as an extension:
+
+| RLlib setting | Default |
+|---|---|
+| `gamma` | 1, required: the shaping's return identity needs it, so any other value is rejected before training starts |
+| `lambda_` | 0.97 |
+| `clip_param` | 0.1 |
+| `num_epochs` | 6 |
+| `use_kl_loss` | true |
+| `kl_coeff` | 0.2, adapted by RLlib |
+| `kl_target` | 0.005 |
+| KL coefficient floor (extension) | 0.2 |
+| `entropy_coeff` | 0 |
+| `vf_loss_coeff` | 3 |
+| `vf_clip_param` | 16 |
+| `lr` | schedule `[[0, 1e-7], [100000, 3e-5]]` over RLlib's lifetime sampled env steps |
+| `grad_clip`, `grad_clip_by` | 40, `global_norm` |
+| `batch_mode` | `complete_episodes` |
+| `rollout_fragment_length` | 64, the minimum steps per env-runner sample |
+| `train_batch_size_per_learner` | 8192 |
+| `minibatch_size` | 4096 |
+
+The KL floor is applied after RLlib's own coefficient update, and only bounds
+it from below.
+
+The action distribution's `kl` is the chain-rule sum along the taken action's
+prefix: the anchor factor's KL, plus the value factor's KL given the taken
+anchor. Each term is computed exactly over its factor's support. Its
+`entropy` follows the same convention: the anchor factor's entropy plus the
+taken anchor's value-factor entropy. The curriculum reads each episode's
+root digest from reset `info`.
+
+The value side is training state and is never exported. It has two kinds
+of head, and no head shares a parameter with another; they share only the
+encoder:
+
+* **Scalar critic.** It owns the value trunk and its readout, reads the
+  encoder output through a stop-gradient, and is the only value that enters
+  GAE.
+* **Outcome heads.** These predict the terminal outcome in the same three
+  violation groups as the shaping potential, plus quality:
+  * **overuse:** the `CapacityOveruse` count;
+  * **other:** the sum of every other violation count;
+  * **unrouted:** the `UnroutedObligation` count;
+  * **quality:** `NestedSaturation` of the measure levels, defined only for
+    a feasible outcome.
+
+  Each count head predicts `v / (v + N)` with squared error, and `P(v = 0)`
+  with binary cross-entropy. The quality head predicts its value with squared
+  error. Count targets come from the eight exact violation counts, and the
+  quality target from the quality value, that the environment reports in
+  terminal `info`; each reaches every row of that episode in the batch,
+  which always holds the whole episode. An infeasible episode carries no
+  quality target.
+
+Every value head reads the pooled embedding: the mean, the size-normalized
+sum, and the maximum over the graph's rows, then a layer norm. Its prediction
+therefore does not depend on node order, and its input scale does not depend
+on graph size. Each outcome head adds one hidden layer of its own and a
+readout that starts at its target's prior: zero weights, with the prior level
+in the bias. A count head's priors are the means, over the admitted Train
+roots, of the start value of `v / (v + N)` and of the indicator `v = 0`; the
+`v / (v + N)` readout's bias is its prior, and the `P(v = 0)` readout's bias
+is the logit of its prior clamped to `[1/1000, 999/1000]`. The quality
+head's bias is the fixed value `1/2`.
+
+### Gradient Channels
+
+The actor, encoder, and scalar critic train through RLlib's PPO loss, the
+**main channel**. Each outcome head's own parameters train only on its own
+loss. On the shared encoder, each outcome head contributes one **outcome
+channel**, so that no channel pushes against the policy or a higher-priority
+head. Channels have this priority order and budget:
+
+| Channel | Budget |
+|---|---:|
+| overuse | 15% |
+| other | 3% |
+| unrouted | 2% |
+| quality | 1% |
+
+On every encoder tensor, in priority order, a channel's raw gradient `g` is
+replaced by its nearest gradient that has no negative inner product with the
+clipped main gradient or with any higher channel's final gradient:
+
+```text
+R        = rows: clipped main gradient, then each higher channel's final
+           gradient, on this tensor
+project(g) = g + R^T l,  l = argmin over l >= 0 of |g + R^T l|
+```
+
+A component that agrees with the references is kept; only opposition is
+removed. `l` is solved as nonnegative least squares after a QR reduction of
+`R^T`, so nearly parallel references keep their conditioning. The projected
+channel is then capped at its budget, as a fraction of the clipped main
+gradient, per tensor and globally over the encoder. Conflict is judged on the
+capped result: a capped tensor that still has a negative inner product with
+the main gradient or a higher channel contributes nothing on that tensor.
+
+The outcome heads' own parameters, and the actor hardware head's
+anchor-conditioned terms (the bilinear term and `PairResidual`), each form an
+optimizer parameter group at 10 times the scheduled learning rate. At the
+base rate they stay near their initialization. Every other parameter uses
+the scheduled rate.
+
+### Initialization
+
+* Every typed global-exchange update projection and the `PairResidual`
+  output layer start at zero.
+* Exchange gates start at one, so each branch starts silent but receives
+  gradient.
+* Outcome readouts start at their priors, as above.
+* All other tensors use the framework's default initialization under the run
+  seed.
+
+## Sampling
+
+Sampling is RLlib's. Env runners are CPU processes with accelerator devices
+hidden, and learners own the accelerators.
+
+When acting, the env runner's RLModule scores anchors, samples one, obtains
+that anchor's candidate set from `loomml._core` on the observation copy, and
+samples its value, as the contract's
+[Module Interface](spec-ml-correction-policy.md#module-interface) defines.
+The env-runner connector records in the episode, at contract widths, the
+taken anchor's candidate set and the behavior policy's distribution inputs:
+its anchor logits and the taken anchor's masked value logits. These are
+RLlib's action distribution inputs, so its PPO loss computes the ratio and
+both KL terms from them. Learners read the candidate set from the batch to
+score the taken anchor's values and never recompute it. Learners allocate
+accelerators only after the corpus, curriculum, and environment fingerprint
+are sealed. RLlib synchronizes weights to env runners after each update.
+
+Learner batches hold only complete, terminated episodes: the recipe sets
+RLlib's `batch_mode` to `complete_episodes`, so an env runner returns only
+episodes that have terminated. GAE runs over whole episodes with no
+fragment-end bootstrap, and an episode that shutdown or a tail
+`InternalError` discards never reaches a learner.
+
+Validation evaluation runs in a separate CPU process, through the native
+kernel, on bundles exported from checkpoints, so it never shares learner
+devices.
+
+## Checkpoints
+
+A checkpoint is an RLlib Algorithm checkpoint. RLlib's own components carry
+module parameters, optimizer state, learner state including the KL
+coefficient and learning-rate schedule position, connector state, and metrics
+state.
+
+Loom adds one checkpointable training-state component holding:
+
+* the corpus digest, and the corpus digests of every run in its warm-start
+  lineage;
+* the environment fingerprint;
+* curriculum controller state, including stage and window; and
+* each `(env runner, vector)` slot's next local episode index.
+
+Restoration reads this component first and refuses a checkpoint whose
+corpus digest or environment fingerprint differs from the run's, before
+RLlib restores anything. Episodes in progress at a checkpoint are not saved;
+after a resume, each slot starts a new episode at its recorded index.
+
+A warm start loads module weights from another run's checkpoint through
+RLlib's component restore. A run that supports a Validation or Test claim may
+warm start only from a checkpoint whose own corpus digest, and every digest
+in its recorded warm-start lineage, equals the run's corpus digest.
+Otherwise some training in that lineage could have seen the current
+holdouts.
+
+A checkpoint is not a bundle and is never imported into the semantic stack.
+
+## Bundle Export
+
+Export turns a checkpoint's actor into a bundle:
+
+1. Script the actor module with `torch.jit.script` and save it with
+   `torch.jit.save`, adding the `loom_contract` extra file.
+2. Run the contract's `adopt` through libtorch, exposed by `loomml._core`.
+3. Check the loaded module against the training module on a panel of at
+   least 64 correction states drawn from Validation problems, including
+   exchangeable and occupied values. Both modules must mask exactly the same
+   entries, and every unmasked logit `s` of the loaded module must lie within
+   `1e-3 * (1 + |s|)` of the training module's.
+4. Publish the payload through the Blob Store and the
+   `ModelParameterBundle` root through ordinary authoring.
+
+The panel check guards the export, not a second implementation: both sides
+run the same module. A failed check refuses export.
+
+## Evaluation Protocol
+
+### Primary Comparison
+
+The primary claim compares the deployed provider against the builtin
+provider on the Test manifest's `problems`, not on roots. Each exact problem
+runs once per arm, and its recorded workloads place its result in the real
+or the synthetic-holdout report. Both arms run the ordinary Spatial PnR
+invocation on each problem:
+
+* **Learned correction:** the Test manifest's `C`, the config the policy was
+  trained under, with the bundle.
+* **Annealing:** the annealing counterpart of that `C`, which differs only in
+  its Spatial slot search, as for `AnnealingFailure` roots. It is adopted
+  from the Test manifest's `counterpart_config` bytes after checking them
+  against the digest.
+
+The arms therefore share restart count, repair, route lengthening,
+completion goal, and limits, and differ only in the slot search, which in the
+learned arm replaces initialization, initial route closure, and annealing.
+They run under one identical per-problem execution deadline, which is the
+equal wall-time budget the comparison claims. The first-candidate metric
+reruns both arms with only `completion_goal` changed to
+`first_verified_candidate`.
+
+The report includes:
+
+* the verified-Mapping rate, with timeouts, `Unsupported`, and errors in the
+  denominator;
+* the selected-total-ordering objective on problems both arms map, each arm
+  contributing its best verified Mapping under that ordering, ties broken by
+  canonical Artifact reference order; a verified Mapping retained at
+  interruption counts here and in the verified-Mapping rate;
+* wall time to the first verified candidate under `FirstVerifiedCandidate`;
+  and
+* each arm's semantic work accounting.
+
+Work units differ between arms, so equal-work comparison is not claimed.
+
+### Diagnostics
+
+Root-level recovery is the rate at which environment episodes run with the
+exported bundle hand off a feasible incumbent. It is reported on Validation
+roots by source, size class, and band. A Validation root with axis value `x` takes band 0 when
+`x < c1`, band 1 when `c1 <= x < c2`, and band 2 otherwise, so equal cut
+values leave band 1 empty. It is diagnostic evidence about correction alone. It is never a
+substitute for the provider comparison.
+
+### Split Use
+
+* Validation outcomes rank checkpoints by the learned arm's verified-Mapping
+  rate on Validation `problems`, ties going to the earlier checkpoint. They
+  never feed training or the curriculum.
+* Test is evaluated once per bundle claim. A Test outcome never feeds
+  training, the curriculum, or checkpoint selection.
+* The primary comparison is reported on Test's real workloads. Test's
+  held-out synthetic lineages are reported separately, as in-distribution
+  evidence, and never replace it.
+
+An evaluation claim records:
+
+* the bundle root;
+* the descriptor and canonical bytes of each arm's config view under each
+  completion goal, each checked against its digest, so every run's `C` can
+  be adopted again;
+* the Test manifest digest;
+* the deadline;
+* each problem's outcome class in every run, and the learned arm's
+  `SpatialCorrectionTrace` root for each of its runs whenever the profile
+  publishes one, so every learned result can be replayed; and
+* a host description.
+
+## Training Run Record
+
+Each run writes one `TrainingRunRecord`. It is a non-Artifact canonical JSON
+file containing:
+
+* a descriptive run name and the experiment-tracker project;
+* the environment fingerprint;
+* the corpus manifest digests;
+* the recipe;
+* the run seed;
+* the Loom source revision and pinned dependency revisions;
+* resources;
+* the checkpoint lineage; and
+* the exported bundle roots.
+
+Bundles do not reference it, because a bundle's identity excludes provenance.
+
+Run diagnostics are delivered through Tune's experiment-tracker callback
+to the project named in the run's nonsemantic training configuration.
+Diagnostics never pass through `ResolvedConfig` or `--loom-local-config`. A
+tracker delivery failure fails the run. A reported finished status is not
+evidence of delivery.
+
+Diagnostics are reported per iteration and broken down by source, size
+class, band, and stage. Required diagnostics:
+
+* exposure by source, size class, band, and stage;
+* sampled and trained step counts;
+* start and terminal exact objectives, and the feasible outcome rate;
+* correction endings, refused-step rate, and Exchange rate;
+* KL and clip fraction;
+* for every outcome channel: its raw, projected, and capped gradient norms,
+  the number of tensors the projection changed, and the cosine of its raw
+  gradient with the main gradient;
+* for the critic and every outcome head: explained variance and prediction
+  error;
+* for both actor factors (anchor and value): entropy and
+  top-two score margin; and
+* collection and learner wall time and memory.
+
+## Validation Anchors
+
+Retained evidence must cover:
+
+* manifest-only selection, and rejection of a cross-split signature collision;
+* refusal of a checkpoint whose corpus digest or environment fingerprint
+  differs, before RLlib restores anything;
+* refusal of export on a parity failure; and
+* after projection and capping, an outcome channel has no negative inner
+  product with the main gradient or a higher channel on any encoder tensor,
+  including with nearly parallel references;
+* curriculum normalization over populated cells, with renormalization inside a
+  size class when a source is absent.

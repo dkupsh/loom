@@ -10,8 +10,13 @@ solver.
 The observable finite-search behavior of the in-tree provider is owned by
 [Builtin Mapping PnR Replay Profile](spec-pnr-provider-builtin.md). That profile
 may select algorithms and limits, but it cannot redefine Mapping legality or
-the independent verifiers defined here. C++ data layout and machine scheduling
-are implementation details and are not specification state.
+the independent verifiers defined here. When the resolved search policy
+selects learned correction, the Spatial slot search, from the slot's start
+until incumbent handoff, is instead owned by
+[Learned Correction PnR Profile](spec-pnr-provider-learned-correction.md),
+which reuses every later builtin stage and is bound by the same limits. C++
+data layout and machine scheduling are implementation details and are not
+specification state.
 
 The words **must**, **must not**, **required**, **shall**, **shall not**,
 **should**, **should not**, **recommended**, **may**, and **optional** are
@@ -274,21 +279,55 @@ SpatialPnr(D, T, F, C, K)
 `D` is one Canonical Dataflow Program, `T` one independently verified
 TechMapping over `D`, `F` one finalized Fabric Artifact, `C` one adopted
 Spatial PnR config component view, and `K` one finalized Spatial
-MappingConstraintSet over the exact `D/T/F` tuple. All upstream identities must
+MappingConstraintSet over the exact `D/T/F` tuple. Every Spatial form also
+takes one exact `FabricPhysicalTimingProfileView` of `F`, its explicit freeze
+input as [Objective Projection](#objective-projection) requires; the tuple
+leaves it implicit. All upstream identities must
 match exactly. The empty constraint set is a real Artifact; absence is invalid.
 
 The current in-tree Spatial config descriptor is
-`loom.spatial_pnr.config.15.10`. A config digest from another domain or version
+`loom.spatial_pnr.config.16.0`. A config digest from another domain or version
 cannot be adopted. The config is invocation input and does not enter the
 semantic identity of a published SpatialMapping.
+
+When `C` selects the `LearnedCorrection` slot search, the invocation
+carries exactly one more exact input, in one of two forms:
+
+```text
+SpatialPnr(D, T, F, C, K, P)   // inference
+SpatialPnr(D, T, F, C, K, Q)   // replay
+```
+
+`P` is one `ModelParameterBundle` under a Mapping-provider-policy contract
+accepted by
+[Learned Correction PnR Profile](spec-pnr-provider-learned-correction.md).
+An inference invocation publishes one `SpatialCorrectionTrace` `Q` beside its
+results, recording every learned decision, for every outcome that
+[Decision Trace](spec-pnr-provider-learned-correction.md#decision-trace)
+says publishes one. A replay invocation takes such a
+`Q` instead of `P` and re-executes the recorded decisions without inference,
+as [Decision Trace](spec-pnr-provider-learned-correction.md#decision-trace)
+defines. `Q` names the bundle that made its decisions, but replay needs
+neither that bundle nor an inference runtime. Replay of a learned-correction
+result always supplies its `Q`.
+
+Like `C` and `K`, `P` and `Q` are invocation inputs. Neither enters
+SpatialMapping identity, and neither can affect legality or verification.
+
+Every Spatial form may also take an invocation-local **publication cap**,
+the most candidates it publishes, which the DSE plan sets. It is absent or
+positive; Input Admission rejects zero. Like `C`, it never
+enters SpatialMapping identity, it changes the canonical candidate set, and a
+replay invocation supplies the cap its trace recorded.
 
 Each published result must be a finalized SpatialMapping that independently
 passes base verification and exact `K` admission. Mutable candidates, solver
 assignments, route-price history, no-goods, and proof caches are never outputs.
-Every terminal outcome, including success, reports deterministic invocation
-work for seed preparation, placement assignment, endpoint expansion,
-negotiation, annealing, exact repair, final closure, independent verification,
-Artifact finalization, and publication. A zero exact-repair count means the
+Every terminal outcome, including success, reports exact semantic work
+accounting, deterministic as far as
+[Search Policy And Determinism](#search-policy-and-determinism) states, for seed preparation, placement assignment, endpoint expansion,
+negotiation, annealing or correction, exact repair, final closure,
+independent verification, Artifact finalization, and publication. A zero exact-repair count means the
 candidate closed without invoking repair; it never means repair or final
 verification was disabled.
 
@@ -310,7 +349,7 @@ The current descriptors are:
 
 ```text
 loom.system_pnr_search_domain.4.0
-loom.system_pnr.config.8.5
+loom.system_pnr.config.8.6
 ```
 
 The System config may carry a canonical root-keyed binding-partition intent.
@@ -480,8 +519,29 @@ Before mutable state is allocated, an invocation must reject:
 * an empty required root domain;
 * a selected objective source without a complete Mapping owner;
 * a routing, repair, or search capability the selected provider does not
-  implement; and
+  implement;
+* under `LearnedCorrection`, anything other than exactly one of a policy
+  bundle and a correction trace;
+* a policy bundle or correction trace under any other slot search;
+* a policy bundle that carries a contract the selected profile does not
+  accept, or fails strict import;
+* a correction trace that fails the admission checks of
+  [Decision Trace](spec-pnr-provider-learned-correction.md#decision-trace);
+  and
 * arithmetic domains that cannot be represented without saturation.
+
+Frozen-input validation during Spatial freeze belongs to Input Admission: an
+`Invalid` it reaches is an Input Admission failure. A policy bundle in a
+build without the inference runtime is `Unsupported`.
+A correction trace needs no inference runtime.
+
+Input Admission imports a policy bundle from its reference and applies the
+cardinality and contract rules above. When a DSE Candidate Generator invokes
+Spatial PnR, the generator boundary has already applied all three, as
+described in
+[Candidate Generators](spec-dse-feedback.md#candidate-generators). Input
+Admission then accepts the adopted parameters handed over with the exact
+bundle identity and does not repeat those checks.
 
 An invalid owner tuple is `Invalid`. A well-formed capability selection absent
 from the provider is `Unsupported` where that outcome exists, or a fail-closed
@@ -492,7 +552,11 @@ typed error and diagnostic through Action rollback. It terminates the affected
 search as an internal failure; it cannot become an intrinsic-invalid Action,
 a cached inactive Action, a rejected exact binding assignment, or proof of
 infeasibility. Endpoint accumulation and negotiated-price overflow follow this
-same rule. The finite-cost domain remains checked without saturation.
+same rule, except for the two bounded cases the replay profile defines in
+place of an arithmetic failure: an Endpoint A* label that would exceed the
+largest finite cost is dropped, and a staged price beyond the declared
+headroom freezes the pressures. The finite-cost domain remains checked
+without saturation.
 
 ## Generation Outcomes And Candidate Completeness
 
@@ -501,7 +565,9 @@ The semantic outcome classes are:
 ```text
 Generated {
   independently verified candidates
-  provider termination: FixedWorkCompleted | SemanticLimitReached
+  provider termination: FixedWorkCompleted      // tag 0
+                      | SemanticLimitReached    // tag 1
+                      | ProofNotEstablished     // tag 2
   exact work accounting
 }
 
@@ -513,7 +579,9 @@ ProvenInfeasible {
 
 Incomplete {
   independently verified retained candidates, if any
-  ProofNotEstablished | NoPreparedSeed | SemanticLimitReached
+  ProofNotEstablished      // tag 0
+  | NoPreparedSeed         // tag 1
+  | SemanticLimitReached   // tag 2
   exact work accounting
 }
 
@@ -533,7 +601,45 @@ Provider APIs may use domain-specific typed variants, but they must preserve
 these distinctions. `Generated` says every returned member is valid; it does
 not claim the mathematical candidate domain was exhausted. The termination
 field says whether the provider completed its configured finite work or hit a
-semantic work limit.
+semantic work limit. The builtin reducer derives it over the result
+restarts:
+
+1. Under `FirstVerifiedCandidate` it is `SemanticLimitReached`.
+2. Otherwise it is `ProofNotEstablished` when any result restart ended
+   incomplete without reaching a semantic limit, whatever its typed reason,
+   or produced a candidate that failed progress admission at finalization.
+3. Otherwise it is `SemanticLimitReached` when any result restart reached a
+   semantic limit.
+4. Otherwise it is `FixedWorkCompleted`.
+
+The returned candidates remain valid either way, and each restart's
+diagnostics keep its own reason.
+
+After restart processing, with no candidate, no whole-domain proof, and no
+interruption, the outcome is `Incomplete`. A typed outcome reached before any
+restart, such as `ProofNotEstablished` for a cyclic Dataflow progress basis,
+keeps its own reason and does not enter this reduction. The reducer reads two facts of each result restart, whether it
+prepared a seed and whether it reached a semantic limit, and derives the
+reason:
+
+1. `NoPreparedSeed` when no result restart prepared a seed and none reached
+   a semantic limit.
+2. Otherwise `ProofNotEstablished` when any result restart ended incomplete
+   without reaching a semantic limit, or produced a candidate that failed
+   progress admission at finalization.
+3. Otherwise `SemanticLimitReached` when any result restart reached a
+   semantic limit.
+4. Otherwise `ProofNotEstablished`.
+
+A builtin restart prepares a seed when its initializer produces one. Seed
+construction that exhausts its budget reaches a semantic limit, and so do
+the restart-tail results that
+[Final Spatial Closure](spec-pnr-provider-builtin.md#final-spatial-closure)
+and
+[System Restart Sequence](spec-pnr-provider-builtin.md#system-restart-sequence)
+name. A
+provider profile that replaces the initializer states both facts for its
+own slots.
 
 `Interrupted` is an execution outcome, not a semantic search result. Tech,
 Spatial, and System owners observe cancellation only at their atomic work
@@ -903,15 +1009,32 @@ A selected-handshake witness that passes through register-FIFO pairings is
 repaired one pairing at a time: the lowest net whose pairing lies on the
 witnessed cycle is routed externally, the pending handshake graph is
 re-materialized, and the next witness names its own cut, so nets off every
-witness keep their local disposition. After annealing restores its best
-feasible incumbent, the provider adopts admitted local transfers in canonical
-net and option order: an alternative resident under the current placements, or
-one reached by relocating exactly one endpoint onto its peer's PE, is committed
-when the selected handshake graph stays acyclic and the selected total ordering
-does not worsen; a declined alternative keeps its external route. The register
-FIFOs of one PE bank are interchangeable for that decision, so one free FIFO
-stands for every alternative that pairs the same writer and reader under the
-same placements.
+witness keep their local disposition. After the Spatial slot search hands
+off its best feasible incumbent, the provider adopts admitted local
+transfers. An alternative is either resident under the current placements or
+reached by relocating exactly one endpoint onto its peer's PE. It is
+committed when the tentative candidate keeps every Mapping violation at zero,
+its selected handshake graph stays acyclic, and the weighted-level values of
+the selected total ordering do not worsen; equality commits, and the
+semantic key does not take part. The violation check is explicit, because a custom ordering
+need not rank every violation; a declined alternative rolls back and keeps
+its external route.
+
+Adoption runs at most two passes over the logical nets in canonical order,
+skipping a net that already uses a register FIFO, carries route constraints,
+or has no admitted option. An option is admitted when its register FIFO is
+free and its writer-reader pairing under the same placements duplicates no
+earlier alternative. A net's alternatives are its resident alternatives in
+canonical option order, then its relocation alternatives in canonical option
+order. A relocation moves the option's one non-resident endpoint by the
+first relation-legal compute choice onto the option's placement. The first
+committed alternative ends that net's turn. The first pass admits relocations. A
+relocation can drop the pairing of another net incident to the moved
+realization, so when the first pass committed any relocation, a second pass
+admits resident alternatives only; it only adds pairings and therefore
+terminates. Each probe charges one local-transfer adoption probe. The register
+FIFOs of one PE bank are interchangeable for that decision, so one free FIFO stands for every alternative that pairs the same
+writer and reader under the same placements.
 
 Co-location, a register-file name, or common ownership is not a local transfer.
 No edge may be absent from both the local and external projections or appear in
@@ -1198,16 +1321,14 @@ legality.
 
 ## Objective Projection
 
-The Mapping objective registry is `loom.mapping.pnr.objective 3.4`. It owns
+The Mapping objective registry is `loom.mapping.pnr.objective 3.5`. It owns
 eight violation sources: the five structural/hard sources above,
 `ProgressProofDebt`, which is nonzero exactly for a selected
 `ProofNotEstablished` activity witness, and
 `RuntimeCounterexampleViolation`, which counts persisted no-good clauses whose
 exact literals all still hold, plus `SelectedHandshakeViolation`, which is one
 exactly when the selected Fabric handshake graph is cyclic. It also owns these
-ten nonnegative
-measures in stable
-ordinal order:
+eleven nonnegative measures in stable ordinal order:
 
 | Ordinal | Measure |
 |---:|---|
@@ -1221,6 +1342,10 @@ ordinal order:
 | 7 | `SharedOperandIngressPressure` |
 | 8 | `ProgressCapacityShortfall` |
 | 9 | `ProgressRouteAnchorCount` |
+| 10 | `OperandArrivalMismatchCycles` |
+
+Version 3.5 compatibly appends `OperandArrivalMismatchCycles`. Existing
+ordinals and meanings are unchanged.
 
 `HardProgressViolation` is derived only from `ProvenClosedWaitSet`.
 `ProgressProofDebt` is derived only from `ProofNotEstablished`; it remains a
@@ -1305,6 +1430,55 @@ width, including layout padding; Fabric endpoint and traversal widths are
 capacity bounds and never redefine it. These are cycle and throughput costs,
 not physical combinational delay.
 
+`OperandArrivalMismatchCycles` measures throughput lost to operands that
+arrive at different cycles. Routes are elastic, so an early operand waits in
+the buffering on its path; once that buffering is full, backpressure stalls
+its producer. The measure counts the cycles by which early operands exceed
+their buffering. It is evaluated in exact integers over the **realization
+graph**: one vertex per realization and per graph-boundary input, and one
+edge per Dataflow operand edge between different vertices, without retained
+initialized feedback edges. Operand edges inside one realization have no
+route and are not edges of this graph. An edge's **path** is the traversals
+of its net's selected RouteTree from the root to the edge's sink, rebuilt by
+walking `parentOrdinal`. For a net on a register-FIFO local transfer, it is
+the selected option's write traversal, register FIFO, and read traversal. The **counted edges** are its edges whose endpoints
+are bound and whose path is selected,
+excluding edges into a graph-boundary output and edges whose endpoints
+share a strongly connected component of the realization graph. The
+recurrence therefore runs over an acyclic graph, even while a search state
+carries unresolved progress:
+
+```text
+ready(e)  = start(r) + latency(r, x)    // e leaves realization r carrying
+                                        // the result of its actor x
+ready(e)  = 0                           // e leaves a graph-boundary input
+arrive(e) = ready(e) + cycles(e)
+            // cycles(e): registered traversals on e's path
+start(r)  = max over r's counted incoming edges e of arrive(e)
+            // 0 for a realization without counted incoming edges
+early(e)  = start(sink(e)) - arrive(e)
+buffer(e) = FIFO slots on e's path + the sink's operand-buffer depth
+OperandArrivalMismatchCycles = sum over counted edges e of
+                               max(0, early(e) - buffer(e))
+```
+
+A realization starts as one unit, when its last counted operand arrives.
+`latency(r, x)` is the latest publication offset of actor `x`'s result over
+the transitions of its selected timing: the compute realization's selected
+UsePattern, or `x`'s memory operation entry in a memory realization. An edge
+leaving a memory operation dispatched through a `BoundaryProxy` has no local
+timing, because SystemMapping owns that service, and is not counted. Nor is
+an edge whose producing result has no Fabric-owned publication offset, such
+as an ordered-cardinality result of `dataflow.parallelize` or
+`dataflow.serialize`.
+
+Latencies, cycle counts, and buffer depths come from the selected Fabric
+UsePatterns, resource timing, route timing, and FIFO occurrences. An edge
+that is not counted contributes nothing. Route lengthening can
+reduce the measure, because a longer path adds registered traversals and
+FIFO slots that absorb an early operand. System PnR sums the measure over the
+unique selected SpatialMappings.
+
 Physical timing comes from one exact Fabric-owned
 `FabricPhysicalTimingProfileView`. It binds the Fabric identity, required
 combinational-delay budget, every exact traversal delay in integer provider
@@ -1340,13 +1514,13 @@ Spatial policy may select recurrence only when every admitted candidate has a
 complete local timing owner; an external manager dispatch then terminates as
 `ProofNotEstablished` rather than receiving a provisional latency.
 
-Both builtin total orderings place hard closure first, followed by proof-debt
-witness count, capacity shortfall, and route-anchor count, before timing,
-static schedule, traversal, and `SharedOperandIngressPressure`. Search energy
-contains the same visible dimensions; PathFinder and annealing may not add an
-unprojected activity penalty. `SharedOperandIngressPressure` remains the last
-tie-break level and cannot override route, capacity, timing, or activity
-quality.
+The builtin levels and total orderings are owned by
+[Builtin Objective Closure](spec-pnr-provider-builtin.md#builtin-objective-closure).
+Both place every violation level before every measure level, and keep
+`SharedOperandIngressPressure` as the last tie-break level, so it cannot
+override route, capacity, timing, or activity quality. Search energy contains
+the same visible dimensions; PathFinder and annealing may not add an
+unprojected activity penalty.
 
 The selected total ordering ranks candidates. The selected search energy may
 guide stochastic acceptance but cannot legalize a violation. Final independent
@@ -1365,10 +1539,23 @@ limit independently of the proposal counts.
 ## Search Policy And Determinism
 
 Determinism is a global semantic requirement; algorithm choice is not. For one
-exact invocation tuple, config bytes, provider/replay profile, and semantic
-work limits, the canonical candidate set, termination class, work accounting,
-and publication order must be independent of worker count, task completion
-order, cache hits, allocator behavior, host topology, and wall-clock timing.
+exact invocation tuple, including any publication cap, config bytes,
+provider/replay profile, and semantic work limits, the canonical candidate set, termination class, work accounting
+of the canonical result prefix, and publication order must be independent of
+worker count, task completion order, cache hits, allocator behavior, host
+topology, and wall-clock timing, for an execution that is not interrupted.
+Work that speculative slots beyond the prefix executed is
+execution-dependent; it is reported in full as actual work and is never part
+of this guarantee. An interrupted execution preserves canonical work order
+and reports its actual stop frontier, but its class, work, and retained
+candidates depend on when it stopped.
+
+Learned correction meets this requirement through its trace. Its policy
+inference may vary between runs, so an inference invocation is not
+reproducible by itself. It publishes the `Q` it took whenever its outcome
+publishes one, and the replay invocation over that `Q` is deterministic in
+every respect above, for the slots and under the interruption rule of
+[Decision Trace](spec-pnr-provider-learned-correction.md#decision-trace).
 
 The provider profile owns every behavior that can change a bounded candidate
 prefix, including candidate order, PRNG protocol, action order, router and
@@ -1384,10 +1571,12 @@ global spec owns only these invariants:
 * search always retains the best feasible incumbent found in a restart;
 * `ExhaustConfiguredWork` does not stop quality optimization merely because a
   legal candidate was found;
-* `FirstVerifiedCandidate` may stop annealing when a feasible incumbent is
-  available, but may stop later restart slots only after that incumbent passes
-  final global closure, independent verification, finalization, and
-  publication;
+* `FirstVerifiedCandidate` may stop a slot's search when a feasible
+  incumbent is available, but may stop later restart slots only after a
+  Mapping from the slot's handoff passes final global closure, independent
+  verification, finalization, and publication, or after a sound
+  whole-domain proof closes the result prefix; only the first of these
+  reports `SemanticLimitReached`;
 * a first-candidate result reports `SemanticLimitReached`, never exhaustive
   completion or infeasibility;
 * the selected incumbent always receives final global closure and independent
@@ -1397,9 +1586,11 @@ global spec owns only these invariants:
 * a temporary cut or repair witness cannot become a persistent Mapping fact.
 
 Provider-specific work limits, route negotiation, annealing, and exact repair
-are specified only in
-[Builtin Mapping PnR Replay Profile](spec-pnr-provider-builtin.md). The global
-contract intentionally defines no FrozenModel layout, CSR/SoA representation,
+are specified only in [Builtin Mapping PnR Replay
+Profile](spec-pnr-provider-builtin.md). The learned Spatial slot search
+and its work charging are specified only in [Learned Correction PnR
+Profile](spec-pnr-provider-learned-correction.md). The global contract
+intentionally defines no FrozenModel layout, CSR/SoA representation,
 thread-count formula, PathFinder recurrence, annealing schedule, CP-SAT
 parameter block, or cache structure.
 
@@ -1467,7 +1658,9 @@ never enter Mapping identity.
 ## Final Closure And Independent Verification
 
 Before publication, the provider must apply one final global closure to the
-selected best feasible incumbent. That closure uses the ordinary candidate
+state its slot search handed off: the best feasible incumbent when one
+exists, and otherwise the provider profile's fallback handoff, which may
+first become feasible in that closure. That closure uses the ordinary candidate
 transaction and exact selected routing semantics. It must not silently keep a
 partial RouteTree, provisional tag, over-capacity resource, unclosed service,
 or unresolved progress proof.
@@ -1555,7 +1748,9 @@ Any missing Evidence, constraint lineage, occurrence, storage equality,
 producer, sink, traversal, or attachment leaves projection
 `ProofNotEstablished` and publishes no partial clause. A successful projection
 domain-separates a canonical digest of the complete typed certificate and
-publishes the literal set by canonical union with the current constraint set.
+returns its invocation-local anchors with that digest. The literals become a
+durable restriction only through the promotion rule of
+[MappingConstraintSet Artifact Family](#mappingconstraintset-artifact-family).
 The diagnostic JSON and legacy single-traversal retry view derive from those
 literals; neither is a second semantic owner. This boundary does not infer a
 storage resize or mark the Fabric intrinsically infeasible.
