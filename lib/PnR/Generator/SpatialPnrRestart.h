@@ -6,6 +6,18 @@
 
 namespace loom::pnr::detail {
 
+enum class SpatialRestartSeedFailureKind : std::uint8_t {
+  ProvenInfeasible,
+  SemanticLimit,
+  Rejected,
+  Internal,
+  Interrupted,
+};
+
+/// Classifies the ordinary seed owner's typed outcome without a restart tail.
+std::pair<SpatialRestartSeedFailureKind, std::string>
+classifySpatialRestartSeedFailure(llvm::Error error);
+
 enum class SpatialRestartDisposition : std::uint8_t {
   Candidate,
   ProgressRejected,

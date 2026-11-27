@@ -22,13 +22,7 @@ namespace {
 
 using namespace detail;
 
-enum class AttemptFailureKind : std::uint8_t {
-  ProvenInfeasible,
-  SemanticLimit,
-  Rejected,
-  Internal,
-  Interrupted,
-};
+using AttemptFailureKind = SpatialRestartSeedFailureKind;
 
 struct AttemptFailure final {
   AttemptFailureKind kind = AttemptFailureKind::Internal;
@@ -604,6 +598,15 @@ initialTailStage(const SpatialCandidateState &candidate,
 }
 
 } // namespace
+
+std::pair<detail::SpatialRestartSeedFailureKind, std::string>
+detail::classifySpatialRestartSeedFailure(llvm::Error error) {
+  if (error.isA<llvm::ErrorList>())
+    return {SpatialRestartSeedFailureKind::Internal,
+            llvm::toString(std::move(error))};
+  auto classified = classifyAttemptFailure(std::move(error));
+  return {classified.kind, std::move(classified.diagnostic)};
+}
 
 SpatialRestartTailResult SpatialRestartTailScratch::run(
     SpatialCandidateState &candidate, std::uint32_t attempt,

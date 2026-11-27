@@ -7,6 +7,9 @@
 
 namespace loom::pnr {
 
+inline constexpr llvm::StringLiteral spatialCorrectionDescriptor =
+    "loom.spatial_pnr.correction 1.0";
+
 struct SpatialCorrectionAnchor final {
   SpatialRealizationKind kind;
   PnrIndex realization;
@@ -101,6 +104,11 @@ struct SpatialCorrectionHandoff final {
 llvm::Expected<std::uint64_t>
 spatialCorrectionStepLimit(const ResolvedPnrCorrectionPolicy &policy,
                            std::uint64_t count);
+
+/// Provider input admission bounds this work before the first freeze.
+llvm::Expected<std::uint64_t>
+spatialCorrectionInputStepLimit(const ResolvedPnrCorrectionPolicy &policy,
+                               const mapping::TechMappingView &techMapping);
 
 /// One restart's correction state. Stage callers pass a completed decoded
 /// action to step(), or use run() to invoke a decoder at the scoring boundary.

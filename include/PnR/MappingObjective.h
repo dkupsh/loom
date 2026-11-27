@@ -141,6 +141,11 @@ public:
       const ::loom::mapping::MappingProgressClosure &progressClosure) const;
   llvm::Expected<dse::ObjectiveWideValue>
   selectedEnergy(const dse::ObjectiveVector &vector) const;
+  llvm::Expected<dse::ObjectiveWideValue>
+  weightedLevelValue(const dse::ObjectiveVector &vector,
+                     std::uint32_t weightedLevel) const {
+    return program_.weightedLevelValue(vector, weightedLevel);
+  }
   llvm::Expected<dse::ObjectiveSignedDifference>
   selectedEnergyDifference(const dse::ObjectiveVector &left,
                            const dse::ObjectiveVector &right) const;

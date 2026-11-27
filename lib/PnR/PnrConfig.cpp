@@ -1002,6 +1002,18 @@ llvm::Expected<ResolvedPnrConfigView> adoptResolvedSystemPnrConfigView(
                    canonicalViewBytes, digest);
 }
 
+bool sameSpatialPnrConfigOutsideSlotSearch(const ResolvedPnrConfigView &a,
+                                           const ResolvedPnrConfigView &b) {
+  if (a.domain() != PnrConfigDomain::Spatial ||
+      b.domain() != PnrConfigDomain::Spatial)
+    return false;
+  auto policy = a.policy();
+  policy.search.searchMode = b.policy().search.searchMode;
+  return llvm::ArrayRef(encodeView(a.domain(), policy,
+                                   a.selectedObjectiveCatalogs(), {})) ==
+         b.canonicalViewBytes();
+}
+
 llvm::Expected<ResolvedPnrConfigView> specializeResolvedSystemPnrConfigView(
     const ResolvedPnrConfigView &base,
     llvm::ArrayRef<SystemBindingPartitionIntent> partitions) {

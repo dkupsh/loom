@@ -542,12 +542,7 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
   if (policy) {
     if (inputs.preparedCanonicalSeed)
       return invalidInput("correction does not accept a transferred seed");
-    const auto realizationCount = llvm::checkedAddUnsigned<std::uint64_t>(
-        inputs.techMapping.computeRealizations().size(),
-        inputs.techMapping.memoryRealizations().size());
-    if (!realizationCount)
-      return invalidInput("correction realization count overflows");
-    auto limit = spatialCorrectionStepLimit(*policy, *realizationCount);
+    auto limit = spatialCorrectionInputStepLimit(*policy, inputs.techMapping);
     if (!limit)
       return invalidInput(llvm::toString(limit.takeError()));
     if (replay) {

@@ -146,3 +146,5 @@ add_subdirectory(CpSat)
 add_subdirectory(Generator)
 
 add_subdirectory(Observation)
+
+add_subdirectory(CorrectionEnvironment)

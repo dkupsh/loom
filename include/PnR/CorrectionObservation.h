@@ -176,9 +176,18 @@ correctionObservationAdmission(const FrozenSpatialPnrProblem &problem);
 CorrectionObservation
 buildCorrectionObservation(const SpatialCorrectionRun &run);
 
+/// Projects a settled outcome of this run, including a post-tail candidate.
+CorrectionObservation
+buildCorrectionObservation(const SpatialCorrectionRun &run,
+                           const SpatialCandidateState &outcome);
+
 /// Update the run-dependent global features in an existing observation.
 void updateCorrectionObservationGlobal(CorrectionObservation &observation,
                                        const SpatialCorrectionRun &run);
+
+/// Update only the two budget counters after a non-advancing step.
+void updateCorrectionObservationCounters(CorrectionObservation &observation,
+                                         const SpatialCorrectionRun &run);
 
 /// The ordinal is relative to the Movable nodes in observation order.
 CorrectionCandidateSet

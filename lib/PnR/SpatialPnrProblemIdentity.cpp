@@ -84,6 +84,10 @@ llvm::Error invalid(const llvm::Twine &message) {
 
 } // namespace
 
+llvm::StringRef loom::pnr::spatialPnrFreezeDescriptor() {
+  return freezeSemanticIdentity;
+}
+
 llvm::Error loom::pnr::detail::SpatialPnrProblemIdentity::validateInputs(
     const dataflow::CanonicalDataflowProgramView &dataflow,
     const TechMappingView &techMapping, const FabricArtifactView &fabric,

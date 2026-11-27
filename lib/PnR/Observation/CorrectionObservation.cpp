@@ -262,11 +262,21 @@ detail::projectCorrectionMeasures(const SpatialCandidateState &candidate) {
   return result;
 }
 
-void updateCorrectionObservationGlobal(CorrectionObservation &observation,
-                                       const SpatialCorrectionRun &run) {
+void updateCorrectionObservationCounters(CorrectionObservation &observation,
+                                         const SpatialCorrectionRun &run) {
+  const auto *policy = run.candidate().problem().config().policy()
+                           .search.correctionPolicy();
+  observation.global[40] =
+      remainingFraction(run.stepLimit(), run.decisions().size());
+  observation.global[41] =
+      remainingFraction(policy->noProgressStepLimit, run.nonImprovingSteps());
+}
+
+static void projectGlobal(CorrectionObservation &observation,
+                          const SpatialCorrectionRun &run,
+                          const SpatialCandidateState &candidate) {
   static_assert(resolvedPnrViolationKindCount == 8);
   static_assert(mappingMeasureKindCount == 11);
-  const auto &candidate = run.candidate();
   const auto anchors = run.anchors().size();
   auto output = observation.global.begin();
   for (const auto &violation : mappingViolationDescriptors()) {
@@ -287,26 +297,33 @@ void updateCorrectionObservationGlobal(CorrectionObservation &observation,
   const auto unplaced = candidate.unplacedCount();
   *output++ = std::log1p(static_cast<long double>(unplaced));
   *output++ = countFraction(unplaced, anchors);
-  *output++ = remainingFraction(run.stepLimit(), run.decisions().size());
-  *output++ = remainingFraction(candidate.problem()
-                                    .config()
-                                    .policy()
-                                    .search.correctionPolicy()
-                                    ->noProgressStepLimit,
-                                run.nonImprovingSteps());
+  assert(output == observation.global.begin() + 40);
+  updateCorrectionObservationCounters(observation, run);
+  output += 2;
   *output++ = run.hasFeasibleIncumbent();
   assert(output == observation.global.end());
 }
 
+void updateCorrectionObservationGlobal(CorrectionObservation &observation,
+                                       const SpatialCorrectionRun &run) {
+  projectGlobal(observation, run, run.candidate());
+}
+
 CorrectionObservation
 buildCorrectionObservation(const SpatialCorrectionRun &run) {
-  const auto &candidate = run.candidate();
+  return buildCorrectionObservation(run, run.candidate());
+}
+
+CorrectionObservation
+buildCorrectionObservation(const SpatialCorrectionRun &run,
+                           const SpatialCandidateState &candidate) {
+  assert(&candidate.problem() == &run.candidate().problem());
   const auto &frozen = candidate.problem().correctionObservation();
   assert(!frozen.failure);
   CorrectionObservation observation = frozen.base;
   projectBindings(observation, frozen, candidate);
   projectRoutes(observation, frozen, candidate);
-  updateCorrectionObservationGlobal(observation, run);
+  projectGlobal(observation, run, candidate);
   return observation;
 }
 

@@ -1496,6 +1496,8 @@ private:
 using FrozenSpatialPnrProblemHandle =
     std::shared_ptr<const FrozenSpatialPnrProblem>;
 
+llvm::StringRef spatialPnrFreezeDescriptor();
+
 llvm::Expected<FrozenSpatialPnrProblemHandle> freezeSpatialPnrProblem(
     const ::dataflow::CanonicalDataflowProgramView &dataflow,
     const ::loom::mapping::TechMappingView &techMapping,

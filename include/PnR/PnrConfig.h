@@ -128,6 +128,10 @@ llvm::Expected<ResolvedPnrConfigView> adoptResolvedSystemPnrConfigView(
     llvm::ArrayRef<std::uint8_t> canonicalViewBytes,
     const ComponentViewDigest &digest);
 
+/// Compares the canonical Spatial configuration with the slot search erased.
+bool sameSpatialPnrConfigOutsideSlotSearch(const ResolvedPnrConfigView &a,
+                                           const ResolvedPnrConfigView &b);
+
 /// Returns the same System provider policy with one canonical, Dataflow-rooted
 /// partition intent. The resulting component digest changes mechanically.
 llvm::Expected<ResolvedPnrConfigView> specializeResolvedSystemPnrConfigView(

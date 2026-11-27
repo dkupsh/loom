@@ -53,6 +53,17 @@ spatialCorrectionStepLimit(const ResolvedPnrCorrectionPolicy &policy,
   return std::max(policy.stepLimitFloor, *scaled);
 }
 
+llvm::Expected<std::uint64_t> spatialCorrectionInputStepLimit(
+    const ResolvedPnrCorrectionPolicy &policy,
+    const mapping::TechMappingView &techMapping) {
+  const auto count = llvm::checkedAddUnsigned<std::uint64_t>(
+      techMapping.computeRealizations().size(),
+      techMapping.memoryRealizations().size());
+  if (!count)
+    return correctionError("correction realization count overflows");
+  return spatialCorrectionStepLimit(policy, *count);
+}
+
 llvm::Expected<SpatialCorrectionStartKind>
 SpatialCorrectionRun::start(FrozenSpatialPnrProblemHandle problem,
                             SpatialPnrWorkLedgerView work,
