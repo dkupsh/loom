@@ -106,6 +106,7 @@ add_executable(loom-spatial-memory-service-handshake-test
   SpatialMemoryActionTestSupport.cpp
   SpatialMemoryMappingArtifactTestSupport.cpp
   SpatialMemoryServiceHandshakeTest.cpp
+  SpatialCorrectionMemoryTest.cpp
   TechMappingCandidateTestSupport.cpp
 )
 

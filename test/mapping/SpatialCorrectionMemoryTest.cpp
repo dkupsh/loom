@@ -1,0 +1,416 @@
+#include "TechMappingCandidateTestSupport.h"
+
+#include "ADG/Builder.h"
+#include "ADG/MemoryLibrary.h"
+#include "SpatialCandidateSelectionTestSupport.h"
+
+#include "Common/ArtifactStore.h"
+#include "Config/ResolvedConfig.h"
+#include "Dataflow/IR/DataflowCanonicalArtifact.h"
+#include "Dataflow/IR/DataflowDialect.h"
+#include "Dataflow/IR/DataflowReferenceCodec.h"
+#include "Fabric/Artifact/FabricArtifact.h"
+#include "Fabric/IR/FabricDialect.h"
+#include "Fabric/IR/FabricOps.h"
+#include "Fabric/Identity/FabricRefBytes.h"
+#include "Generator/SpatialPnrAccounting.h"
+#include "Mapping/Artifact/MappingArtifact.h"
+#include "Mapping/Artifact/MappingConstraintSet.h"
+#include "Mapping/IR/MappingDialect.h"
+#include "Mapping/Tech/TechMappingConfig.h"
+#include "Mapping/Tech/TechMappingGenerator.h"
+#include "PnR/MappingObjective.h"
+#include "PnR/PnrConfig.h"
+#include "PnR/SpatialCorrection.h"
+#include "PnR/SpatialPnrGenerator.h"
+#include "PnR/SpatialPnrProblem.h"
+#include "SpatialBindingRelationModel.h"
+
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/DLTI/DLTI.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/MLIRContext.h"
+#include "mlir/Parser/Parser.h"
+
+#include "llvm/ADT/SmallString.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/raw_ostream.h"
+
+#include <cstdint>
+#include <cstdlib>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace loom::test {
+namespace {
+
+[[noreturn]] void fail(llvm::StringRef message) {
+  llvm::errs() << "spatial correction memory test: " << message << '\n';
+  std::exit(1);
+}
+
+template <typename T> T take(llvm::Expected<T> value) {
+  if (!value)
+    fail(llvm::toString(value.takeError()));
+  return std::move(*value);
+}
+
+void requireSuccess(llvm::Error error) {
+  if (error)
+    fail(llvm::toString(std::move(error)));
+}
+
+class TemporaryDirectory final {
+public:
+  TemporaryDirectory() {
+    llvm::SmallString<128> path;
+    if (std::error_code error = llvm::sys::fs::createUniqueDirectory(
+            "loom-spatial-memory-mapping-artifact", path))
+      fail("cannot create ArtifactStore directory: " + error.message());
+    path_ = path.str().str();
+  }
+
+  ~TemporaryDirectory() {
+    if (std::error_code error = llvm::sys::fs::remove_directories(path_))
+      llvm::errs() << "cannot remove test directory: " << error.message()
+                   << '\n';
+  }
+
+  llvm::StringRef path() const { return path_; }
+
+private:
+  std::string path_;
+};
+
+mlir::MLIRContext makeContext() {
+  mlir::DialectRegistry registry;
+  registry.insert<::dataflow::DataflowDialect, ::mapping::MappingDialect,
+                  ::fabric::FabricDialect, mlir::arith::ArithDialect,
+                  mlir::DLTIDialect, mlir::func::FuncDialect,
+                  mlir::LLVM::LLVMDialect, mlir::memref::MemRefDialect>();
+  return mlir::MLIRContext(registry, mlir::MLIRContext::Threading::DISABLED);
+}
+
+dataflow::CanonicalDataflowArtifact
+buildMemoryDataflow(mlir::MLIRContext &context, bool thirdOwner = false) {
+  std::string program = R"mlir(
+module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
+  dataflow.graph private @root(%start: none, %index: index, %m: memref<4xi32>, %ref: memref<4xi32>)
+      -> i32 attributes {input_segments = array<i32: 1, 0, 2>,
+      result_segments = array<i32: 1, 0, 0>} {
+    %v, %done = dataflow.load %m[%index] %start : memref<4xi32>
+    dataflow.graph.return values(%v : i32) streams() memories() complete(%done : none)
+  }
+  dataflow.graph private @view(%start: none, %index: index, %m: memref<4xi32>)
+      -> i32 attributes {input_segments = array<i32: 1, 0, 1>,
+      result_segments = array<i32: 1, 0, 0>} {
+    %view = memref.cast %m : memref<4xi32> to memref<?xi32>
+    %v, %done = dataflow.load %view[%index] %start : memref<?xi32>
+    dataflow.graph.return values(%v : i32) streams() memories() complete(%done : none)
+  }
+  dataflow.thread private @worker domain(#dataflow.thread_domain<dense>)(%index: index, %m: memref<4xi32>, %ref: memref<4xi32>) ctrl (%ctrl: none) {
+    %v0, %done0 = dataflow.graph.launch @root deps(%ctrl)
+        values(%index) stream_inputs() memories(%m, %ref) stream_outputs()
+        : (none, index, memref<4xi32>, memref<4xi32>) -> (i32, none)
+    %v1, %done1 = dataflow.graph.launch @view deps(%done0)
+        values(%index) stream_inputs() memories(%ref) stream_outputs()
+        : (none, index, memref<4xi32>) -> (i32, none)
+    dataflow.thread.yield %done1 : none
+  }
+  func.func private @host(%index: index, %m: memref<4xi32>, %ref: memref<4xi32>) {
+    %token = dataflow.thread.launch @worker(%index, %m, %ref)
+        : (index, memref<4xi32>, memref<4xi32>) -> !dataflow.thread_token
+    return
+  }
+}
+)mlir";
+  if (thirdOwner) {
+    const auto graphEntry = program.find("  dataflow.thread");
+    program.insert(graphEntry, R"mlir(
+  dataflow.graph private @third(%start: none, %index: index, %m: memref<4xi32>)
+      -> (i32, i32)
+      attributes {input_segments = array<i32: 1, 0, 1>, result_segments = array<i32: 2, 0, 0>} {
+    %v, %done = dataflow.load %m[%index] %start : memref<4xi32>
+    dataflow.graph.return values(%v, %v : i32, i32) streams()
+        memories()
+        complete(%done : none)
+  }
+)mlir");
+    const std::string yield = "dataflow.thread.yield %done1 : none";
+    program.replace(program.find(yield), yield.size(), R"mlir(
+    %v2a, %v2b, %done2 = dataflow.graph.launch @third deps(%done1)
+        values(%index) stream_inputs() memories(%m) stream_outputs()
+        : (none, index, memref<4xi32>) -> (i32, i32, none)
+    dataflow.thread.yield %done2 : none
+)mlir");
+  }
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(program, &context);
+  if (!module)
+    fail("cannot parse aggregate memory Dataflow fixture");
+  return take(dataflow::finalizeCanonicalDataflow(*module));
+}
+
+::fabric::UnsignedDomain singleton(std::uint64_t value) {
+  return take(::fabric::UnsignedDomain::fromCanonical({{value, value}}));
+}
+
+loom::fabric::FinalizedFabricRoot buildMemoryFabric(ArtifactStore &store,
+                                                    bool temporal,
+                                                    unsigned engineCount,
+                                                    unsigned capacity) {
+  adg::LocalMemoryParameters parameters;
+  parameters.capacityBytes = 4096;
+  parameters.interface = {
+      adg::MemoryAccessDomainParameters{128, 128, 16, singleton(64)}, 128, 128};
+  parameters.managerEndpoint = false;
+  if (temporal)
+    parameters.temporal = adg::TemporalMemoryParameters{4, capacity};
+  const auto memory = take(adg::makeGeneral64LocalMemory(parameters));
+  std::vector<adg::PortType> inputs;
+  std::vector<adg::PortType> outputs;
+  for (unsigned i = 0; i != engineCount; ++i) {
+    inputs.insert(inputs.end(), memory.inputTypes().begin(),
+                  memory.inputTypes().end());
+    outputs.insert(outputs.end(), memory.outputTypes().begin(),
+                   memory.outputTypes().end());
+  }
+  adg::DesignBuilder builder(store);
+  auto core =
+      take(builder.createSpatialCore("correction-memory", inputs, outputs));
+  std::vector<adg::SpatialValue> egress;
+  for (unsigned i = 0; i != engineCount; ++i) {
+    std::vector<adg::SpatialValue> ingress;
+    for (unsigned j = 0; j != memory.inputTypes().size(); ++j)
+      ingress.push_back(take(core.input(i * memory.inputTypes().size() + j)));
+    auto result = take(core.addMemory(ingress, memory));
+    egress.insert(egress.end(), result.values().begin(), result.values().end());
+  }
+  requireSuccess(core.close(egress));
+  return take(std::move(builder).finalize()).roots().front();
+}
+
+void checkResidentClaims(bool temporal, bool thirdOwner) {
+  using namespace loom;
+  using namespace loom::pnr;
+  TemporaryDirectory directory;
+  ArtifactStore store(directory.path());
+  auto context = makeContext();
+  const auto dataflow = buildMemoryDataflow(context, thirdOwner);
+  take(::dataflow::publishCanonicalDataflow(dataflow, store));
+  const auto fabric = buildMemoryFabric(store, temporal, thirdOwner ? 3 : 2,
+                                        thirdOwner ? 2 : 1);
+  auto resolved = loom::test::buildSpatialPnrTestResolvedConfig();
+  auto &search = resolved.dse.spatialPnr.search;
+  search.searchMode =
+      ResolvedSpatialPnrSlotSearch{ResolvedPnrCorrectionPolicy{16, 0, 16}};
+  search.completionGoal = ResolvedPnrCompletionGoal::ExhaustConfiguredWork;
+  search.exactRepair = {ResolvedPnrExactRepairKind::Disabled, 0, 0};
+  resolved.dse.techMapping.candidatePublicationLimit = 1;
+  const auto techConfig =
+      take(loom::mapping::projectResolvedTechMappingConfigView(resolved));
+  std::vector<::dataflow::GraphRef> covers;
+  for (const auto &graph : dataflow.view().graphs())
+    covers.push_back(graph.ref);
+  const auto generated = loom::mapping::generateTechMappings(
+      {dataflow.view(), covers, fabric.view(), techConfig, store});
+  const auto *techs =
+      std::get_if<loom::mapping::GeneratedTechMappings>(&generated);
+  if (!techs || techs->candidates.empty())
+    fail("resident claim fixture did not produce TechMapping");
+  const auto tech =
+      take(loom::mapping::importTechMapping(techs->candidates.front(), store));
+  const auto bytes = [](llvm::ArrayRef<std::uint8_t> data) {
+    std::string result = "[";
+    for (auto [i, byte] : llvm::enumerate(data)) {
+      if (i)
+        result += ", ";
+      result += std::to_string(static_cast<std::int8_t>(byte));
+    }
+    return result + "]";
+  };
+  const auto identity = [&](const ArtifactIdentity &id) {
+    return "#mapping.artifact_identity<" + bytes(id.bytes()) + ">";
+  };
+  const auto freeze = [&](const std::string &clauses) {
+    const std::string text =
+        "module { mapping.constraints.spatial dataflow(" +
+        identity(dataflow.view().identity()) + ") tech_mapping(" +
+        identity(tech.view().identity()) + ") fabric(" +
+        identity(fabric.view().identity()) + ") { " + clauses + " } }";
+    auto module = mlir::parseSourceString<mlir::ModuleOp>(text, &context);
+    if (!module)
+      fail("cannot parse resident claim constraints");
+    const auto constraints =
+        take(loom::mapping::finalizeSpatialMappingConstraintSet(
+            *module->getOps<::mapping::ConstraintsSpatialOp>().begin(),
+            dataflow.view(), tech.view(), fabric.view(), store));
+    return take(freezeSpatialPnrProblem(
+        dataflow.view(), tech.view(), fabric.view(),
+        take(projectResolvedSpatialPnrConfigView(resolved)),
+        constraints.view()));
+  };
+
+  const auto native = freeze("");
+  SpatialCorrectionRun run(0);
+  SpatialPnrGenerationAccounting work;
+  if (take(run.start(native, detail::canonicalSpatialWorkLedger(work))) !=
+          SpatialCorrectionStartKind::Ready ||
+      run.anchors().size() != (thirdOwner ? 3U : 2U))
+    fail("resident claims correction start inventory is wrong");
+
+  const auto apply = [&](SpatialCorrectionRun &run,
+                         SpatialCorrectionAction action,
+                         SpatialCorrectionResolution resolution,
+                         SpatialCorrectionProbeOutcome outcome) {
+    const auto step = take(run.step(action));
+    llvm::outs() << "anchor=" << action.anchor << " value=" << action.value
+                 << " resolution=" << static_cast<int>(step.resolution)
+                 << " outcome=" << static_cast<int>(step.outcome)
+                 << " unplaced=" << run.candidate().unplacedCount()
+                 << " unrouted=" << run.candidate().unroutedObligationCount()
+                 << '\n';
+    if (step.resolution != resolution || step.outcome != outcome)
+      fail("unexpected correction resolution or probe outcome");
+    requireSuccess(run.candidate().verify());
+    SpatialActionExecutorScratch cold;
+    auto restored = take(cold.restoreCandidate(take(run.captureCandidate())));
+    requireSuccess(restored->verify());
+    requireSuccess(cold.verifyCandidateProjection());
+    if (run.objective().codes() != cold.currentObjective().codes())
+      fail("resident claim mutation disagreed with cold objective");
+  };
+  using Resolution = SpatialCorrectionResolution;
+  using Outcome = SpatialCorrectionProbeOutcome;
+  apply(run, {0, 0}, Resolution::Move, Outcome::Committed);
+  if (thirdOwner) {
+    apply(run, {1, 0}, Resolution::Move, Outcome::Committed);
+    apply(run, {2, 0}, Resolution::Displace, Outcome::Committed);
+    if (run.currentValue(run.anchors()[0]) != 0 ||
+        run.currentValue(run.anchors()[1]) ||
+        run.currentValue(run.anchors()[2]) != 0)
+      fail("Temporal Memory did not choose the highest canonical resident "
+           "victim");
+    llvm::outs() << "Temporal Memory retained low resident and displaced high "
+                    "resident\n";
+    return;
+  }
+
+  apply(run, {1, 1}, Resolution::Move, Outcome::Committed);
+  apply(run, {1, 0}, Resolution::Exchange, Outcome::Committed);
+  if (run.currentValue(run.anchors()[0]) != 1 ||
+      run.currentValue(run.anchors()[1]) != 0)
+    fail("blocker-before-anchor Exchange did not commit both choices");
+  llvm::outs() << "blocker-before-anchor Exchange committed atomically\n";
+
+  SpatialCorrectionRun displace(0);
+  if (take(displace.start(native, {})) != SpatialCorrectionStartKind::Ready)
+    fail("could not restart displacement fixture");
+  apply(displace, {0, 0}, Resolution::Move, Outcome::Committed);
+  apply(displace, {1, 0}, Resolution::Displace, Outcome::Committed);
+  if (displace.currentValue(displace.anchors()[0]) ||
+      displace.currentValue(displace.anchors()[1]) != 0)
+    fail("displacement did not unbind the occupied claim");
+
+  const auto occurrenceOf = [&](PnrIndex owner, PnrIndex value) {
+    const auto choice = native->bindingRelations().memoryChoices(owner)[value];
+    return native->realizations().memoryPlacements()[choice.placement].memory;
+  };
+  const auto frozenFixed = freeze(
+      "mapping.constraint.domain_restriction projection(memory_placement) "
+      "subject(#mapping.memory_realization_ref<" +
+      std::to_string(
+          native->realizations().memoryRealizations()[0].reference.entity) +
+      ">) admissible_domain([#mapping.fabric_memory_occurrence_ref<" +
+      bytes(::loom::fabric::canonicalFabricBytes(occurrenceOf(0, 0))) + ">])");
+  SpatialPnrGenerationAccounting fixedWork;
+  SpatialCorrectionRun fixed(0);
+  if (take(fixed.start(frozenFixed,
+                       detail::canonicalSpatialWorkLedger(fixedWork))) !=
+          SpatialCorrectionStartKind::Ready ||
+      fixed.anchors().size() != 1)
+    fail("fixed claim fixture did not bind its singleton");
+  const auto before = fixedWork;
+  const auto beforeObjective = fixed.objective();
+  apply(fixed, {0, 0}, Resolution::Refusal, Outcome::NotProbed);
+  if (fixed.currentValue({SpatialRealizationKind::Memory, 0}) != 0 ||
+      fixed.candidate().unplacedCount() != 1 ||
+      fixedWork.plannedCorrectionSteps != 1 || fixedWork.correctionSteps != 1 ||
+      fixedWork.endpointExpansionSlots != before.endpointExpansionSlots ||
+      fixedWork.negotiationIterationSlots != before.negotiationIterationSlots ||
+      fixed.objective().codes() != beforeObjective.codes())
+    fail("fixed refusal changed candidate or charged probe work");
+
+  std::string clauses;
+  for (const auto &use : native->memory().rootedUses()) {
+    const auto owner =
+        native->realizations().memoryActorRealizations()[use.actor];
+    const auto &binding =
+        native->memory().logicalBindings()[*use.logicalBinding].logicalMemory;
+    const auto *root = std::get_if<::dataflow::LogicalMemoryRootRef>(&binding);
+    const auto reference =
+        root ? *root : std::get<::dataflow::LogicalMemoryViewRef>(binding).root;
+    const auto subject = "#mapping.logical_memory_root_ref<" +
+                         bytes(take(::dataflow::encodeDataflowReference(
+                             dataflow.view().identity(), reference))) +
+                         ">";
+    const auto service = ::loom::fabric::FabricMemoryServiceRef::local(
+        occurrenceOf(owner, owner));
+    const auto value = "#mapping.fabric_memory_service_ref<" +
+                       bytes(::loom::fabric::canonicalFabricBytes(service)) +
+                       ">";
+    clauses += "mapping.constraint.domain_restriction "
+               "projection(memory_bound_services) "
+               "subject(" +
+               subject + ") admissible_domain([" + value + "]) ";
+  }
+  const auto constrained = freeze(clauses);
+  SpatialCorrectionRun refused(0);
+  if (take(refused.start(constrained, {})) !=
+          SpatialCorrectionStartKind::Ready ||
+      refused.anchors().size() != 2)
+    fail("constrained problem no longer has two anchors");
+  apply(refused, {0, 0}, Resolution::Move, Outcome::Committed);
+  apply(refused, {1, 1}, Resolution::Move, Outcome::Committed);
+  const auto restoredCapture = take(refused.captureCandidate());
+  apply(refused, {1, 0}, Resolution::Exchange, Outcome::IntrinsicInvalid);
+  SpatialActionExecutorScratch priorExecutor;
+  const auto prior = take(priorExecutor.restoreCandidate(restoredCapture));
+  if (refused.objective().codes() != priorExecutor.currentObjective().codes() ||
+      refused.candidate().portAttachmentSelections() !=
+          prior->portAttachmentSelections() ||
+      refused.candidate().graphBoundaryAttachmentSelections() !=
+          prior->graphBoundaryAttachmentSelections())
+    fail("failed Exchange changed objective or attachments");
+  for (PnrIndex owner = 0; owner < refused.anchors().size(); ++owner)
+    if (refused.candidate().memoryBinding(owner).placement !=
+        prior->memoryBinding(owner).placement)
+      fail("failed Exchange changed first or second binding");
+  for (PnrIndex net = 0; net < native->transfers().logicalNets().size(); ++net)
+    if (refused.candidate().routeTree(net).nodeStorage() !=
+            prior->routeTree(net).nodeStorage() ||
+        refused.candidate().tagValues(net) != prior->tagValues(net))
+      fail("failed Exchange changed routes or tag selections");
+  for (PnrIndex binding = 0;
+       binding < native->memory().logicalBindings().size(); ++binding) {
+    const auto actual = refused.candidate().logicalMemoryBinding(binding);
+    const auto expected = prior->logicalMemoryBinding(binding);
+    if (actual.target != expected.target ||
+        actual.physicalOffsetBytes != expected.physicalOffsetBytes)
+      fail("failed Exchange changed allocations");
+  }
+  llvm::outs()
+      << "fixed-root refusal and exact failed Exchange rollback passed\n";
+}
+
+} // namespace
+
+void checkSpatialCorrectionMemoryClaims() {
+  checkResidentClaims(false, false);
+  checkResidentClaims(true, true);
+}
+
+} // namespace loom::test

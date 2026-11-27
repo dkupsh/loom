@@ -11,6 +11,7 @@
 #include "PnR/Generator/SpatialPnrAccounting.h"
 #include "PnR/MappingObjective.h"
 #include "PnR/SpatialBindingRelationModel.h"
+#include "PnR/SpatialCorrection.h"
 #include "PnR/SpatialCorrectionStart.h"
 #include "PnR/SpatialMappingMaterializer.h"
 #include "PnR/SpatialMappingWarmSeed.h"
@@ -946,6 +947,331 @@ void partialCandidateWorkflow() {
   require(tagChecked && !tagEqual.candidate->isComplete(),
           "Physical Tag Equal did not reject and roll back completing member");
   requireColdObjective(*tagEqual.candidate, tagEqualExecutor);
+  auto learned = resolved;
+  auto &search = learned.dse.spatialPnr.search;
+  search.searchMode =
+      ResolvedSpatialPnrSlotSearch{ResolvedPnrCorrectionPolicy{1, 0, 1}};
+  search.initializer.seedAttemptCount = 4;
+  search.exactRepair = {ResolvedPnrExactRepairKind::Disabled, 0, 0};
+  search.completionGoal = ResolvedPnrCompletionGoal::FirstVerifiedCandidate;
+  // Preserve each logical terminal's published PE-local port on both
+  // interchangeable placements. The partial-state fixture above also
+  // exercises alternate, temporarily unrouted attachments.
+  std::string portClauses;
+  for (const auto [ordinal, demand] :
+       llvm::enumerate(base->ports().portDemands())) {
+    const auto publishedOption = published->portAttachment(ordinal);
+    const auto publishedEndpoint =
+        base->ports().attachmentOptions()[publishedOption].endpoint;
+    const auto endpoints = base->routing().routingEndpoints();
+    std::string values;
+    for (PnrIndex option :
+         base->bindingRelations().portAttachmentChoices(ordinal)) {
+      const auto endpoint = base->ports().attachmentOptions()[option].endpoint;
+      const auto &reference = endpoints[endpoint].reference;
+      if (reference.ordinal != endpoints[publishedEndpoint].reference.ordinal)
+        continue;
+      if (!values.empty())
+        values += ", ";
+      values += "#mapping.fabric_transport_endpoint_ref<" +
+                byteList(loom::fabric::canonicalFabricBytes(reference)) + ">";
+    }
+    std::string subject = "#mapping.spatial_transfer_terminal<producer = " +
+                          producer(demand.logicalNet);
+    if (const auto *sink =
+            std::get_if<::dataflow::ActorTokenOperandRef>(&demand.terminal))
+      subject += ", consumer = #mapping.graph_consumer_endpoint_ref<" +
+                 byteList(take(::dataflow::encodeDataflowReference(
+                     dataflow.identity(),
+                     ::dataflow::CanonicalGraphConsumerEndpointRef(*sink)))) +
+                 ">";
+    portClauses += "mapping.constraint.domain_restriction "
+                   "projection(spatial_transfer_attachment) subject(" +
+                   subject + ">) admissible_domain([" + values + "])\n";
+  }
+  const auto learnedProblem = freeze(learned, portClauses);
+  const auto selected = published->computeBinding(0);
+  const auto value = learnedProblem->bindingRelations().computeChoiceOrdinal(
+      0, selected.placement, selected.instructionContext);
+  require(value.has_value(),
+          "published realization missing from correction domain");
+  const SpatialCorrectionAction action{0, *value};
+
+  SpatialPnrGenerationAccounting correctionWork;
+  SpatialCorrectionRun run(0);
+  require(take(run.start(learnedProblem,
+                         canonicalSpatialWorkLedger(correctionWork))) ==
+                  SpatialCorrectionStartKind::Ready &&
+              run.anchors().size() == 1 && run.supports(action),
+          "native correction did not enter the expected step support");
+  const auto learnedRoot = take(run.captureCandidate());
+  SpatialPnrGenerationAccounting externalWork;
+  SpatialCorrectionRun external(0);
+  requireSuccess(
+      external.start(learnedRoot, canonicalSpatialWorkLedger(externalWork)));
+  auto unsupported = external.step({1, 0});
+  require(!unsupported, "unsupported anchor advanced correction");
+  bool typedUnsupported = false;
+  requireSuccess(llvm::handleErrors(
+      unsupported.takeError(), [&](const SpatialUnsupportedCorrectionAction &) {
+        typedUnsupported = true;
+      }));
+  require(typedUnsupported && externalWork.plannedCorrectionSteps == 0 &&
+              !external.candidate().isComplete(),
+          "unsupported anchor failure charged or changed correction");
+  const auto committed = take(external.step(action));
+  require(committed.outcome == SpatialCorrectionProbeOutcome::Committed &&
+              committed.resolution == SpatialCorrectionResolution::Move &&
+              committed.improving &&
+              external.statistics().ending ==
+                  SpatialCorrectionEnding::FirstFeasible,
+          "placing the final anchor did not take FirstFeasible over StepLimit");
+  requireSuccess(run.run([&](const SpatialCorrectionRun &) { return action; }));
+  comparePartialState(run.candidate(), external.candidate());
+  SpatialActionExecutorScratch coldExecutor;
+  auto coldCandidate =
+      take(coldExecutor.restoreCandidate(take(run.captureCandidate())));
+  requireColdObjective(*coldCandidate, coldExecutor);
+  require(
+      run.objective().codes() == coldExecutor.currentObjective().codes() &&
+          run.decisions() == llvm::ArrayRef(action) &&
+          correctionWork.correctionSteps == 1 &&
+          correctionWork.plannedCorrectionSteps == 1,
+      "native external and decoded transitions disagree on objective or work");
+  auto nativeHandoff = take(run.handoff());
+  require(nativeHandoff &&
+              nativeHandoff->kind == SpatialCorrectionHandoffKind::Feasible &&
+              nativeHandoff->candidate->isComplete(),
+          "FirstFeasible failed to select a complete, feasible incumbent");
+
+  auto &limits = std::get<ResolvedPnrCorrectionPolicy>(
+      std::get<ResolvedSpatialPnrSlotSearch>(search.searchMode));
+  search.completionGoal = ResolvedPnrCompletionGoal::ExhaustConfiguredWork;
+  limits.stepsPerAnchor = 4;
+  const auto refusedProblem = freeze(learned, portClauses + tagEquality);
+  SpatialPnrGenerationAccounting refusedWork;
+  SpatialCorrectionRun refused(0);
+  require(take(refused.start(refusedProblem,
+                             canonicalSpatialWorkLedger(refusedWork))) ==
+                  SpatialCorrectionStartKind::Ready &&
+              refused.stepLimit() == 4,
+          "step limit did not use anchor count");
+  const auto beforeRefusal = take(refused.captureCandidate());
+  require(take(refused.step(action)).outcome ==
+                  SpatialCorrectionProbeOutcome::IntrinsicInvalid &&
+              refused.statistics().ending ==
+                  SpatialCorrectionEnding::NoProgressLimitReached &&
+              refusedWork.correctionSteps == 1 &&
+              refusedWork.plannedCorrectionSteps == 1 &&
+              refused.decisions().size() == 1 && !take(refused.handoff()),
+          "a probed refusal did not consume work or end without a handoff");
+  auto refusedBaseline = take(coldExecutor.restoreCandidate(beforeRefusal));
+  comparePartialState(refused.candidate(), *refusedBaseline);
+  requireColdObjective(*refusedBaseline, coldExecutor);
+
+  limits.stepsPerAnchor = 0;
+  SpatialCorrectionRun stepLimited(0);
+  require(take(stepLimited.start(freeze(learned, portClauses + tagEquality),
+                                 {})) == SpatialCorrectionStartKind::Ready &&
+              take(stepLimited.step(action)).outcome ==
+                  SpatialCorrectionProbeOutcome::IntrinsicInvalid &&
+              stepLimited.statistics().ending ==
+                  SpatialCorrectionEnding::StepLimitReached,
+          "NoProgress overlapped and displaced the StepLimit ending");
+
+  SpatialPnrGenerationAccounting stoppedWork;
+  bool stopBeforeScoring = false;
+  ExecutionControlView stopControl(&stopBeforeScoring, [](const void *p) {
+    return *static_cast<const bool *>(p);
+  });
+  SpatialCorrectionRun stopped(0);
+  requireSuccess(stopped.start(
+      learnedRoot, canonicalSpatialWorkLedger(stoppedWork), stopControl));
+  stopBeforeScoring = true;
+  requireSuccess(stopped.run([&](const SpatialCorrectionRun &) {
+    fail("decoder called after the correction boundary requested stop");
+    return action;
+  }));
+  require(stopped.interrupted() && stoppedWork.plannedCorrectionSteps == 0,
+          "pre-scoring interruption planned a correction step");
+
+  SpatialPnrGenerationAccounting inFlightWork;
+  struct StopOnExpansion final {
+    const SpatialPnrGenerationAccounting *work;
+    bool scoringFinished = false;
+  } stopOnExpansion{&inFlightWork};
+  ExecutionControlView probeControl(&stopOnExpansion, [](const void *context) {
+    const auto &stop = *static_cast<const StopOnExpansion *>(context);
+    return stop.scoringFinished && stop.work->endpointExpansionSlots > 0;
+  });
+  SpatialCorrectionRun inFlight(0);
+  requireSuccess(inFlight.start(
+      learnedRoot, canonicalSpatialWorkLedger(inFlightWork), probeControl));
+  requireSuccess(inFlight.run([&](const SpatialCorrectionRun &) {
+    stopOnExpansion.scoringFinished = true;
+    return action;
+  }));
+  auto originalRoot = take(coldExecutor.restoreCandidate(learnedRoot));
+  comparePartialState(inFlight.candidate(), *originalRoot);
+  require(inFlight.interrupted() && inFlight.decisions().empty() &&
+              inFlightWork.plannedCorrectionSteps == 1 &&
+              inFlightWork.correctionSteps == 0 &&
+              inFlightWork.endpointExpansionSlots > 0,
+          "interrupted binding probe retained a decision or lost live work");
+
+  const std::string fixedPlacement =
+      "mapping.constraint.domain_restriction projection(compute_placement) "
+      "subject(#mapping.compute_realization_ref<" +
+      std::to_string(tech.view().computeRealizations().front().entityId) +
+      ">) admissible_domain([#mapping.fabric_fu_occurrence_ref<" +
+      byteList(loom::fabric::canonicalFabricBytes(
+          learnedProblem->realizations()
+              .computePlacements()[selected.placement]
+              .fu)) +
+      ">])";
+  SpatialCorrectionRun fixed(0);
+  require(take(fixed.start(freeze(learned, portClauses + fixedPlacement),
+                           {})) == SpatialCorrectionStartKind::Ready &&
+              fixed.anchors().empty() &&
+              fixed.statistics().ending == SpatialCorrectionEnding::NoAnchors &&
+              take(fixed.handoff())->candidate->isComplete(),
+          "NoAnchors did not hand off the complete canonical start");
+  requireSuccess(fixed.run([&](const SpatialCorrectionRun &) {
+    fail("NoAnchors invoked the decoder");
+    return action;
+  }));
+
+  SpatialCorrectionRun unrouted(0);
+  require(
+      take(unrouted.start(freeze(learned), {})) ==
+              SpatialCorrectionStartKind::Ready &&
+          take(unrouted.step(action)).outcome ==
+              SpatialCorrectionProbeOutcome::Committed &&
+          unrouted.candidate().unroutedObligationCount() > 0,
+      "retained incomplete routing did not reach a placement-complete state");
+  auto completeHandoff = take(unrouted.handoff());
+  require(
+      completeHandoff &&
+          completeHandoff->kind == SpatialCorrectionHandoffKind::Complete &&
+          completeHandoff->candidate->isComplete() &&
+          completeHandoff->objective.codes() == unrouted.objective().codes(),
+      "unrouted complete incumbent was lost or changed at ordinary handoff");
+  comparePartialState(unrouted.candidate(), *completeHandoff->candidate);
+  requireSuccess(completeHandoff->candidate->verify());
+
+  const auto invoke =
+      [&](const FrozenSpatialPnrProblemHandle &frozen,
+          const SpatialPnrCorrectionInputs &decisions,
+          std::optional<std::uint64_t> memory) -> SpatialPnrGenerationOutcome {
+    const auto timing =
+        take(loom::fabric::projectNormalizedFabricPhysicalTimingProfile(
+            fabric.view()));
+    const auto schema = loom::mapping::mappingConstraintSetSchema;
+    auto constraints = take(loom::mapping::importSpatialMappingConstraintSet(
+        {schema.identity.str(), schema.version,
+         frozen->constraintSetIdentity()},
+        store));
+    SpatialPnrGenerationInputs inputs{
+        dataflow,         tech.view(),        fabric.view(), timing,
+        frozen->config(), constraints.view(), store};
+    inputs.candidateWorkerCount = 4;
+    inputs.preparedActiveProblem = frozen;
+    inputs.executionBudget.memoryBytes = memory;
+    inputs.correction = &decisions;
+    return generateSpatialMappings(inputs);
+  };
+
+  const auto exhaustive = freeze(learned, portClauses);
+  std::array<std::vector<SpatialCorrectionAction>, 4> recorded;
+  std::array<std::optional<SpatialCorrectionEnding>, 4> endings;
+  const auto decode = [&](std::uint32_t attempt, const SpatialCorrectionRun &) {
+    require(attempt < recorded.size(),
+            "correction decoder saw a foreign ordinal");
+    return llvm::Expected<SpatialCorrectionAction>(action);
+  };
+  const auto record = [&](std::uint32_t attempt,
+                          llvm::ArrayRef<SpatialCorrectionAction> decisions,
+                          std::optional<SpatialCorrectionEnding> ending) {
+    recorded[attempt].assign(decisions.begin(), decisions.end());
+    endings[attempt] = ending;
+  };
+  const SpatialPnrCorrectionInputs inference{
+      SpatialCorrectionInference{decode, 8192}, record};
+  const auto inferred = invoke(exhaustive, inference, std::nullopt);
+  const auto *generated = std::get_if<GeneratedSpatialMappings>(&inferred);
+  if (!generated) {
+    std::visit(
+        [](const auto &outcome) {
+          using T = std::decay_t<decltype(outcome)>;
+          if constexpr (std::is_same_v<T, InvalidSpatialPnrGeneration> ||
+                        std::is_same_v<T, InternalSpatialPnrGeneration> ||
+                        std::is_same_v<T, IncompleteSpatialPnrGeneration> ||
+                        std::is_same_v<T, UnsupportedSpatialPnrGeneration>)
+            llvm::errs() << outcome.diagnostic << '\n';
+        },
+        inferred);
+    fail("correction handoff did not publish through builtin closure");
+  }
+  require(generated->candidates.size() == 1 &&
+              generated->accounting.preparedSeeds == 4 &&
+              generated->accounting.plannedSeedAttemptSlots == 4 &&
+              generated->accounting.seedAttemptSlots == 4 &&
+              generated->accounting.correctionSteps == 4 &&
+              generated->accounting.plannedCorrectionSteps == 4 &&
+              generated->accounting.initializerAssignmentAttempts == 0,
+          "native correction restart used noncanonical seed or step work");
+  const auto finalized = take(loom::mapping::importSpatialMapping(
+      generated->candidates.front(), store));
+  require(finalized.view().computeBindings().size() == 1,
+          "correction did not publish an independently imported Mapping");
+
+  std::array<std::optional<SpatialRecordedCorrectionSlot>, 4> slots;
+  for (std::size_t i = 0; i < slots.size(); ++i)
+    slots[i] = SpatialRecordedCorrectionSlot{recorded[i], endings[i]};
+  const SpatialPnrCorrectionInputs recordedInputs{
+      SpatialCorrectionReplay{slots}, {}};
+  const auto reserved = invoke(exhaustive, recordedInputs, 1);
+  const auto *restoredMappings =
+      std::get_if<GeneratedSpatialMappings>(&reserved);
+  require(restoredMappings &&
+              restoredMappings->candidates == generated->candidates &&
+              restoredMappings->accounting == generated->accounting &&
+              restoredMappings->termination == generated->termination,
+          "worker reservation changed recorded-decision execution");
+  slots[0].reset();
+  const auto omitted = invoke(exhaustive, recordedInputs, 1);
+  const auto *remainingMappings =
+      std::get_if<GeneratedSpatialMappings>(&omitted);
+  require(remainingMappings &&
+              remainingMappings->candidates == generated->candidates &&
+              remainingMappings->accounting.seedAttemptSlots == 3 &&
+              remainingMappings->accounting.correctionSteps == 3,
+          "recordedInputs executed an omitted restart while resolving memory");
+
+  const std::array<SpatialCorrectionAction, 1> unsupportedTrace = {{{1, 0}}};
+  slots[0] = SpatialRecordedCorrectionSlot{unsupportedTrace, endings[1]};
+  const auto mismatched = invoke(exhaustive, recordedInputs, std::nullopt);
+  const auto *invalid = std::get_if<InvalidSpatialPnrGeneration>(&mismatched);
+  require(invalid &&
+              invalid->reason ==
+                  InvalidSpatialPnrGenerationReason::CorrectionTraceMismatch &&
+              invalid->accounting.correctionSteps == 3,
+          "replay charged an unsupported recorded action");
+
+  const auto noCompletion = invoke(refusedProblem, inference, std::nullopt);
+  const auto *incomplete =
+      std::get_if<IncompleteSpatialPnrGeneration>(&noCompletion);
+  require(incomplete && incomplete->accounting.preparedSeeds == 0 &&
+              incomplete->accounting.publicationSlots == 0 &&
+              incomplete->accounting.correctionSteps == 4 &&
+              incomplete->reason ==
+                  IncompleteSpatialPnrGenerationReason::SemanticLimitReached,
+          "no-completion correction improperly entered the restart tail");
+  llvm::outs() << "native correction Mapping "
+               << byteList(generated->candidates.front().artifact.bytes())
+               << " with " << generated->accounting.correctionSteps
+               << " steps\n";
+
   llvm::outs() << "partial Physical Tag Equal deferred then rejected\n";
   llvm::outs() << "partial candidate replay preserved routed boundary sink, "
                << pending << " pending sinks, and endpoint work\n";
