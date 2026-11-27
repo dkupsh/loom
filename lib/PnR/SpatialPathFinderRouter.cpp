@@ -951,15 +951,74 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
     };
     if (llvm::Error error = collectHandshakeContributors())
       return completeIterationFailure(std::move(error));
+    const auto expandConflicts =
+        [&](llvm::ArrayRef<PnrIndex> cycleNets) -> llvm::Expected<bool> {
+      if (!regionalRouting ||
+          closureRequirement != SpatialRoutingClosureRequirement::ExactRegional)
+        return false;
+      const std::uint64_t previousNetCount = routingRegionNets_.size();
+      auto expanded = expandExactRegionalConflictClosure(
+          candidate, costs, exactRegionalLogicalNetLimit, cycleNets);
+      if (!expanded)
+        return completeIterationFailure(expanded.takeError());
+      if (!*expanded)
+        return false;
+      loom::mapping_debug::emit(
+          !cycleNets.empty() ? loom::mapping_debug::Level::Summary
+                             : loom::mapping_debug::Level::Decision,
+          loom::mapping_debug::Stage::SpatialPnr,
+          loom::mapping_debug::Event::ActionProposal,
+          [&](llvm::json::Object &fields) {
+            fields["search_scope"] = "route_conflict_closure";
+            fields["iteration"] = iteration;
+            fields["session_iteration"] = sessionIteration;
+            fields["previous_logical_net_count"] = previousNetCount;
+            fields["logical_net_count"] = routingRegionNets_.size();
+            fields["logical_net_limit"] = exactRegionalLogicalNetLimit;
+            if (!cycleNets.empty()) {
+              llvm::json::Array cycleNetOrdinals;
+              for (PnrIndex logicalNet : cycleNets)
+                cycleNetOrdinals.push_back(logicalNet);
+              fields["cycle_contributing_logical_nets"] =
+                  std::move(cycleNetOrdinals);
+            }
+          });
+      bestRankObjective.reset();
+      previousRankObjective.reset();
+      bestTemporaryObjective.reset();
+      bestTemporaryProjection.reset();
+      capturedSinkPathOffsets_.clear();
+      capturedForwardArcs_.clear();
+      consecutiveNoProgressIterations = 0;
+      trendHead = 0;
+      trendCount = 0;
+      trendImprovedCount = 0;
+      trendIneligibleCount = 0;
+      trendRegressedCount = 0;
+      if (completedIterations == limits.iterationLimit)
+        return iterationLimitFailure(std::move(frozenHandshakeCycle));
+      if (llvm::Error error = costs.advancePathFinderIteration())
+        return completeIterationFailure(std::move(error));
+      if (llvm::Error error = consumeIteration())
+        return std::move(error);
+      return true;
+    };
+    if (regionalRouting && !handshakeContributors.empty()) {
+      // Mark all current capacity and tag incidences before admitting trials.
+      auto region = projectRoutingRegion(candidate, costs, activeLogicalNets());
+      if (!region)
+        return completeIterationFailure(region.takeError());
+      auto expanded = expandConflicts(handshakeCycleLogicalNets);
+      if (!expanded)
+        return expanded.takeError();
+      if (*expanded)
+        continue;
+    }
     bool retainedCyclicHandshakeTrial = false;
     // Close the witnessed repair region before choosing its first omission.
     // Otherwise an initially smaller region would dictate which user group
     // can be retained even though earlier groups belong to the same witness.
-    if (!handshakeContributors.empty() &&
-        (!regionalRouting ||
-         llvm::all_of(handshakeCycleLogicalNets, [&](PnrIndex logicalNet) {
-           return routingRegionNetMarks_[logicalNet] != 0;
-         }))) {
+    if (!handshakeContributors.empty()) {
       std::map<PnrIndex, std::vector<PnrIndex>> traversalUsers;
       for (const detail::HandshakeCycleRouteTraversal &contributor :
            handshakeContributors)
@@ -1262,60 +1321,12 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
         conflictAnalysis.emplace();
       }
     }
-    const bool expandHandshakeRegion = !deferHandshakeCycleUntilClose &&
-                                       !handshakeCycleLogicalNets.empty();
-    if (hasCapacityOveruse || expandHandshakeRegion) {
-      if (regionalRouting &&
-          closureRequirement ==
-              SpatialRoutingClosureRequirement::ExactRegional) {
-        const std::uint64_t previousNetCount = routingRegionNets_.size();
-        auto expanded = expandExactRegionalConflictClosure(
-            candidate, costs, exactRegionalLogicalNetLimit,
-            expandHandshakeRegion
-                ? llvm::ArrayRef<PnrIndex>(handshakeCycleLogicalNets)
-                : llvm::ArrayRef<PnrIndex>{});
-        if (!expanded)
-          return completeIterationFailure(expanded.takeError());
-        if (*expanded) {
-          loom::mapping_debug::emit(
-              expandHandshakeRegion ? loom::mapping_debug::Level::Summary
-                                    : loom::mapping_debug::Level::Decision,
-              loom::mapping_debug::Stage::SpatialPnr,
-              loom::mapping_debug::Event::ActionProposal,
-              [&](llvm::json::Object &fields) {
-                fields["search_scope"] = "route_conflict_closure";
-                fields["iteration"] = iteration;
-                fields["session_iteration"] = sessionIteration;
-                fields["previous_logical_net_count"] = previousNetCount;
-                fields["logical_net_count"] = routingRegionNets_.size();
-                fields["logical_net_limit"] = exactRegionalLogicalNetLimit;
-                if (expandHandshakeRegion) {
-                  llvm::json::Array cycleNets;
-                  for (PnrIndex logicalNet : handshakeCycleLogicalNets)
-                    cycleNets.push_back(logicalNet);
-                  fields["cycle_contributing_logical_nets"] =
-                      std::move(cycleNets);
-                }
-              });
-          bestRankObjective.reset();
-          previousRankObjective.reset();
-          bestTemporaryObjective.reset();
-          bestTemporaryProjection.reset();
-          consecutiveNoProgressIterations = 0;
-          trendHead = 0;
-          trendCount = 0;
-          trendImprovedCount = 0;
-          trendIneligibleCount = 0;
-          trendRegressedCount = 0;
-          if (completedIterations == limits.iterationLimit)
-            return iterationLimitFailure(std::move(frozenHandshakeCycle));
-          if (llvm::Error error = costs.advancePathFinderIteration())
-            return completeIterationFailure(std::move(error));
-          if (llvm::Error error = consumeIteration())
-            return std::move(error);
-          continue;
-        }
-      }
+    if (hasCapacityOveruse || !handshakeCycleLogicalNets.empty()) {
+      auto expanded = expandConflicts(handshakeCycleLogicalNets);
+      if (!expanded)
+        return expanded.takeError();
+      if (*expanded)
+        continue;
     }
     const std::uint64_t tagPressureEvents = reportSpatialTagDomainPressure(
         candidate, costs, tagSummary, iteration, sessionIteration);
@@ -1503,17 +1514,8 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
       emitStatistics(loom::mapping_debug::ClosureStatus::Closed);
       return SpatialPathFinderClosureResult{completedIterations, true};
     }
-    if (!hasCapacityOveruse && !retainedCyclicHandshakeTrial) {
-      if (bestTemporaryObjective) {
-        if (llvm::Error error = restoreCapturedRoutes(
-                move, candidate, costs, activeLogicalNets(),
-                *bestTemporaryObjective, *bestTemporaryProjection, tagSummary))
-          return completeIterationFailure(std::move(error));
-        if (llvm::Error error = consumeIteration())
-          return std::move(error);
-        emitStatistics(loom::mapping_debug::ClosureStatus::TemporaryMapping);
-        return SpatialPathFinderClosureResult{completedIterations, false};
-      }
+    if (!hasCapacityOveruse && !retainedCyclicHandshakeTrial &&
+        !bestTemporaryObjective) {
       if (!projection->routeTerminalsCompatible) {
         emitStatistics(loom::mapping_debug::ClosureStatus::RouteTerminalMismatch);
         return pathFinderError(

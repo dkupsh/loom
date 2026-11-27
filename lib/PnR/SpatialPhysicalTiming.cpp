@@ -34,6 +34,18 @@ llvm::Expected<std::uint64_t> add(std::uint64_t lhs, std::uint64_t rhs,
   return lhs + rhs;
 }
 
+RouteCost timingCost(std::uint64_t delay, std::uint64_t required,
+                     std::uint64_t criticality) {
+  const unsigned __int128 scaled =
+      static_cast<unsigned __int128>(delay) * routeCostScale;
+  const unsigned __int128 normalized = (scaled + required - 1) / required;
+  const unsigned __int128 weight =
+      static_cast<unsigned __int128>(criticality) + 1;
+  if (normalized > maxFiniteRouteCost / weight)
+    return routeCostInfinity;
+  return static_cast<RouteCost>(normalized * weight);
+}
+
 } // namespace
 
 llvm::Error detail::observeSpatialPhysicalTimingEndpoint(
@@ -81,35 +93,17 @@ detail::physicalTimingDrivenTraversalCost(std::uint64_t delayQuanta,
     return invalid("physical traversal delay is zero");
   if (requiredQuanta == 0)
     return invalid("physical timing provider has a zero delay budget");
-  const unsigned __int128 scaled =
-      static_cast<unsigned __int128>(delayQuanta) * routeCostScale;
-  const unsigned __int128 normalized =
-      (scaled + requiredQuanta - 1) / requiredQuanta;
-  const unsigned __int128 critical =
-      normalized * (static_cast<unsigned __int128>(structuralCriticality) + 1);
-  if (critical > maxFiniteRouteCost)
-    return invalid("critical physical traversal cost exceeds the finite route "
-                   "domain");
-  return static_cast<RouteCost>(critical);
+  return timingCost(delayQuanta, requiredQuanta, structuralCriticality);
 }
 
 llvm::Expected<RouteCost> detail::physicalTimingDrivenNegativeSlackCost(
     std::uint64_t excessDeltaQuanta, std::uint64_t requiredQuanta,
     std::uint64_t structuralCriticality) {
-  if (excessDeltaQuanta == 0)
-    return RouteCost{0};
   if (requiredQuanta == 0)
     return invalid("physical timing provider has a zero delay budget");
-  const unsigned __int128 scaled =
-      static_cast<unsigned __int128>(excessDeltaQuanta) * routeCostScale;
-  const unsigned __int128 normalized =
-      (scaled + requiredQuanta - 1) / requiredQuanta;
-  const unsigned __int128 critical =
-      normalized * (static_cast<unsigned __int128>(structuralCriticality) + 1);
-  if (critical > maxFiniteRouteCost)
-    return invalid("critical negative-slack cost exceeds the finite route "
-                   "domain");
-  return static_cast<RouteCost>(critical);
+  if (excessDeltaQuanta == 0)
+    return RouteCost{0};
+  return timingCost(excessDeltaQuanta, requiredQuanta, structuralCriticality);
 }
 
 namespace {

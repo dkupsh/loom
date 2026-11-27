@@ -922,8 +922,9 @@ SpatialRestartResult runSpatialRestartImpl(
         return restartInternal(
             InternalSpatialPnrGenerationReason::AccountingOverflow,
             std::move(accounting), std::move(error));
+      const std::uint64_t priorSolverCalls = accounting.exactRepairSolverCalls;
       const std::uint64_t remainingSolverCalls =
-          search.exactRepair.maxSolverCalls - accounting.exactRepairSolverCalls;
+          search.exactRepair.maxSolverCalls - priorSolverCalls;
       reporter.restartClock();
       auto repaired = repair.repair(*seed->candidate, attempt,
                                     remainingSolverCalls, exactRepairStream,
@@ -932,26 +933,31 @@ SpatialRestartResult runSpatialRestartImpl(
       if (!repaired)
         return restartInternal(InternalSpatialPnrGenerationReason::ExactRepair,
                                std::move(accounting), repaired.takeError());
-      if (repaired->solverCalls > remainingSolverCalls)
-        return restartInternal(
-            InternalSpatialPnrGenerationReason::ExactRepair,
-            std::move(accounting),
-            "exact repair exceeded the restart solver-call budget");
-      if (executionControl.stopRequested())
+      if (repaired->kind != SpatialExactRepairResultKind::InternalError &&
+          (repaired->logicalSolverCalls !=
+               accounting.exactRepairSolverCalls - priorSolverCalls ||
+           repaired->logicalSolverCalls > remainingSolverCalls))
+        return restartInternal(InternalSpatialPnrGenerationReason::ExactRepair,
+                               std::move(accounting),
+                               "exact repair result disagrees with the restart "
+                               "solver-call ledger");
+      if (repaired->kind == SpatialExactRepairResultKind::TimedOut ||
+          executionControl.stopRequested())
         return restartInterrupted(SpatialPnrInterruptionStage::ExactRepair,
                                   std::move(accounting),
                                   std::move(seed->candidate));
       switch (repaired->kind) {
       case SpatialExactRepairResultKind::Repaired:
-        if (repaired->solverCalls == 0)
+        if (repaired->logicalSolverCalls == 0)
           return restartInternal(
               InternalSpatialPnrGenerationReason::ExactRepair,
               std::move(accounting),
-              "successful exact repair consumed no solver call");
+              "successful exact repair consumed no logical solver call");
         finalClosureRequired = true;
         continue;
-      case SpatialExactRepairResultKind::UnknownBudgetExhausted:
       case SpatialExactRepairResultKind::TimedOut:
+        llvm_unreachable("exact-repair timeout handled as interruption");
+      case SpatialExactRepairResultKind::UnknownBudgetExhausted:
       case SpatialExactRepairResultKind::RoutingIncomplete:
       case SpatialExactRepairResultKind::RegionTooLarge:
         return {SpatialRestartDisposition::Incomplete,

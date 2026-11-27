@@ -195,14 +195,6 @@ completeEndpointExpansionFailure(SpatialPnrWorkLedgerView workLedger,
   return classified;
 }
 
-llvm::Expected<RouteCost> addFiniteCost(RouteCost lhs, RouteCost rhs,
-                                        llvm::StringRef operation) {
-  if (lhs == routeCostInfinity || rhs == routeCostInfinity ||
-      lhs > maxFiniteRouteCost - rhs)
-    return overflow(operation, " exceeds the largest finite route cost");
-  return lhs + rhs;
-}
-
 /// A label whose accumulated cost is not representable is strictly worse than
 /// every finite alternative, so the search drops it instead of failing: the
 /// negotiation prices, not the topology, made that path unreachable.
@@ -211,35 +203,6 @@ std::optional<RouteCost> representableSum(RouteCost lhs, RouteCost rhs) {
       lhs > maxFiniteRouteCost - rhs)
     return std::nullopt;
   return lhs + rhs;
-}
-
-/// Consumes a representability overflow and reports it; every other failure
-/// is handed back to the caller unchanged.
-bool consumeRepresentabilityOverflow(llvm::Error &error) {
-  bool overflowed = false;
-  error = llvm::handleErrors(
-      std::move(error),
-      [&](std::unique_ptr<EndpointRouteSearchFailure> failure) -> llvm::Error {
-        if (failure->kind() != EndpointRouteSearchFailureKind::ArithmeticOverflow)
-          return llvm::Error(std::move(failure));
-        overflowed = true;
-        return llvm::Error::success();
-      });
-  if (overflowed)
-    llvm::consumeError(std::move(error));
-  return overflowed;
-}
-
-llvm::Expected<RouteCost>
-computeArcSearchCost(const EndpointRouteSearchRequest &request, PnrIndex arc,
-                     bool current, RouteCost physicalTimingCost) {
-  const RouteCost resourceCost =
-      current ? request.currentArcCosts[arc] : request.lowerBoundArcCosts[arc];
-  if (!request.physicalTimingEnabled)
-    return resourceCost;
-  return addFiniteCost(resourceCost, physicalTimingCost,
-                       current ? "current physical arc cost"
-                               : "lower-bound physical arc cost");
 }
 
 bool isCanonicalEndpointSet(llvm::ArrayRef<PnrIndex> endpoints) {
@@ -685,8 +648,10 @@ bool EndpointRouteSearchScratch::arcEligible(
         (std::uint64_t{1} << (traversal % 64))) == 0))
     return false;
   const PnrIndex source = graph_.arcSources[arc];
-  if (!enforceSourceReplication || !isSource(source))
+  if (!enforceSourceReplication)
     return true;
+  if (!isSource(source))
+    return !llvm::binary_search(request.excludedAttachmentEndpoints, source);
   const PnrIndex required = sourceReplicationGroups_[source];
   return required == getInvalidPnrIndex() ||
          graph_.traversalReplicationGroups[graph_.arcs[arc].traversal] ==
@@ -695,22 +660,21 @@ bool EndpointRouteSearchScratch::arcEligible(
 
 llvm::Expected<RouteCost> EndpointRouteSearchScratch::searchArcCost(
     const EndpointRouteSearchRequest &request, PnrIndex arc, bool current) {
+  const RouteCost resourceCost =
+      current ? request.currentArcCosts[arc] : request.lowerBoundArcCosts[arc];
   if (!request.physicalTimingEnabled)
-    return computeArcSearchCost(request, arc, current, 0);
+    return resourceCost;
   if (timingArcCostEpochs_[arc] != timingArcCostGeneration_) {
     auto timingCost = detail::physicalTimingDrivenTraversalCost(
         request.arcTimingDelayQuanta[arc], request.requiredTimingQuanta,
         request.timingCriticality);
-    if (!timingCost) {
-      llvm::consumeError(timingCost.takeError());
-      return overflow(
-          "physical traversal cost exceeds the largest finite route "
-          "cost");
-    }
+    if (!timingCost)
+      return timingCost.takeError();
     timingArcCosts_[arc] = *timingCost;
     timingArcCostEpochs_[arc] = timingArcCostGeneration_;
   }
-  return computeArcSearchCost(request, arc, current, timingArcCosts_[arc]);
+  return representableSum(resourceCost, timingArcCosts_[arc])
+      .value_or(routeCostInfinity);
 }
 
 llvm::Error EndpointRouteSearchScratch::buildHeuristic(
@@ -737,12 +701,8 @@ llvm::Error EndpointRouteSearchScratch::buildHeuristic(
         continue;
       const PnrIndex predecessor = graph_.arcSources[arc];
       auto arcCost = searchArcCost(request, arc, false);
-      if (!arcCost) {
-        llvm::Error error = arcCost.takeError();
-        if (consumeRepresentabilityOverflow(error))
-          continue;
-        return error;
-      }
+      if (!arcCost)
+        return arcCost.takeError();
       const auto candidate = representableSum(endpointCost, *arcCost);
       if (!candidate || *candidate >= heuristic(predecessor))
         continue;
@@ -1154,11 +1114,10 @@ EndpointRouteSearchScratch::searchTimingAware(
             : 0;
     auto initialCost = detail::physicalTimingDrivenNegativeSlackCost(
         sourceExcess, request.requiredTimingQuanta, request.timingCriticality);
-    if (!initialCost) {
-      llvm::consumeError(initialCost.takeError());
-      return overflow("physical timing source slack penalty exceeds the "
-                      "largest finite route cost");
-    }
+    if (!initialCost)
+      return initialCost.takeError();
+    if (*initialCost == routeCostInfinity)
+      continue;
     auto inserted = addLabel(source, false, sourceArrival, *initialCost,
                              invalidLabel, invalidLabel);
     if (!inserted)
@@ -1228,22 +1187,21 @@ EndpointRouteSearchScratch::searchTimingAware(
       auto terminalPenalty = detail::physicalTimingDrivenNegativeSlackCost(
           terminalExcess - oldExcess, request.requiredTimingQuanta,
           request.timingCriticality);
-      std::optional<RouteCost> targetCost;
-      if (terminalPenalty)
-        targetCost = representableSum(label.distance, *terminalPenalty);
-      else
-        llvm::consumeError(terminalPenalty.takeError());
-      if (!targetCost) {
-        // Unrepresentable terminal cost: this label cannot be the best target.
-      } else if (*targetCost < bestCost ||
-          (*targetCost == bestCost &&
-           (bestTargetLabel == invalidLabel ||
-            std::make_tuple(targetPreferenceRank(label.endpoint),
-                            label.endpoint, terminalArrival, labelOrdinal) <
-                std::make_tuple(targetPreferenceRank(
-                                    timingLabels_[bestTargetLabel].endpoint),
-                                timingLabels_[bestTargetLabel].endpoint,
-                                bestTargetArrival, bestTargetLabel)))) {
+      if (!terminalPenalty)
+        return completeEndpointExpansionFailure(workLedger_,
+                                                terminalPenalty.takeError());
+      const auto targetCost =
+          representableSum(label.distance, *terminalPenalty);
+      if (targetCost &&
+          (*targetCost < bestCost ||
+           (*targetCost == bestCost &&
+            (bestTargetLabel == invalidLabel ||
+             std::make_tuple(targetPreferenceRank(label.endpoint),
+                             label.endpoint, terminalArrival, labelOrdinal) <
+                 std::make_tuple(targetPreferenceRank(
+                                     timingLabels_[bestTargetLabel].endpoint),
+                                 timingLabels_[bestTargetLabel].endpoint,
+                                 bestTargetArrival, bestTargetLabel))))) {
         bestTargetLabel = labelOrdinal;
         bestCost = *targetCost;
         bestTargetArrival = terminalArrival;
@@ -1260,8 +1218,9 @@ EndpointRouteSearchScratch::searchTimingAware(
       if (!arcEligible(arc, request, true))
         continue;
       const PnrIndex successor = graph_.arcs[arc].target;
-      if (request.forbidSourceReentry && isSource(successor) &&
-          successor != label.endpoint)
+      if (request.forbidSourceReentry && successor != label.endpoint &&
+          (isSource(successor) ||
+           llvm::binary_search(request.excludedAttachmentEndpoints, successor)))
         continue;
       if (request.arcTimingDelayQuanta[arc] >
           std::numeric_limits<std::uint64_t>::max() - label.arrivalQuanta)
@@ -1280,17 +1239,13 @@ EndpointRouteSearchScratch::searchTimingAware(
       auto penalty = detail::physicalTimingDrivenNegativeSlackCost(
           newExcess - oldExcess, request.requiredTimingQuanta,
           request.timingCriticality);
-      if (!penalty) {
-        llvm::consumeError(penalty.takeError());
-        continue;
-      }
+      if (!penalty)
+        return completeEndpointExpansionFailure(workLedger_,
+                                                penalty.takeError());
       auto arcCost = searchArcCost(request, arc, true);
-      if (!arcCost) {
-        llvm::Error error = arcCost.takeError();
-        if (consumeRepresentabilityOverflow(error))
-          continue;
-        return completeEndpointExpansionFailure(workLedger_, std::move(error));
-      }
+      if (!arcCost)
+        return completeEndpointExpansionFailure(workLedger_,
+                                                arcCost.takeError());
       auto distance = representableSum(label.distance, *arcCost);
       if (distance)
         distance = representableSum(*distance, *penalty);
@@ -1356,8 +1311,12 @@ EndpointRouteSearchScratch::search(const EndpointRouteSearchRequest &request) {
     return invalid(
         "target traversal requirements must match the target endpoint domain");
   if (!isCanonicalEndpointSet(request.sourceEndpoints) ||
-      !isCanonicalEndpointSet(request.targetEndpoints))
-    return invalid("source and target endpoint sets must be sorted and unique");
+      !isCanonicalEndpointSet(request.targetEndpoints) ||
+      !isCanonicalEndpointSet(request.excludedAttachmentEndpoints))
+    return invalid("endpoint sets must be sorted and unique");
+  if (!request.excludedAttachmentEndpoints.empty() &&
+      request.excludedAttachmentEndpoints.back() >= graph_.endpointCount)
+    return invalid("excluded attachment endpoint is out of range");
   if (request.lowerBoundArcCosts.size() != graph_.arcs.size() ||
       request.currentArcCosts.size() != graph_.arcs.size())
     return invalid("lower-bound and current cost arrays must contain E rows");
@@ -1554,19 +1513,17 @@ EndpointRouteSearchScratch::search(const EndpointRouteSearchRequest &request) {
       if (!arcEligible(arc, request, true))
         continue;
       const PnrIndex successor = graph_.arcs[arc].target;
-      if (request.forbidSourceReentry && isSource(successor) &&
-          successor != endpoint)
+      if (request.forbidSourceReentry && successor != endpoint &&
+          (isSource(successor) ||
+           llvm::binary_search(request.excludedAttachmentEndpoints, successor)))
         continue;
       const RouteCost successorHeuristic = queryForwardHeuristic(successor);
       if (successorHeuristic == routeCostInfinity)
         continue;
       auto arcCost = searchArcCost(request, arc, true);
-      if (!arcCost) {
-        llvm::Error error = arcCost.takeError();
-        if (consumeRepresentabilityOverflow(error))
-          continue;
-        return completeEndpointExpansionFailure(workLedger_, std::move(error));
-      }
+      if (!arcCost)
+        return completeEndpointExpansionFailure(workLedger_,
+                                                arcCost.takeError());
       const auto candidateDistance =
           representableSum(endpointDistance, *arcCost);
       if (!candidateDistance)

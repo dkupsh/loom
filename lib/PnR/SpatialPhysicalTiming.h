@@ -44,6 +44,8 @@ observeSpatialPhysicalTimingEndpoint(std::uint64_t arrivalQuanta,
                                      std::uint64_t requiredQuanta,
                                      SpatialLogicalNetPhysicalTiming &timing);
 
+/// Timing costs use infinity for an unrepresentable path term and return
+/// errors for invalid timing inputs.
 llvm::Expected<RouteCost>
 physicalTimingDrivenTraversalCost(std::uint64_t delayQuanta,
                                   std::uint64_t requiredQuanta,

@@ -82,13 +82,11 @@ private:
   llvm::Error planRegionDecision();
   llvm::Error consumePendingRegionDecisions();
 
-  llvm::Expected<SpatialExactRepairResult>
-  repairTransportClosure(SpatialCandidateState &candidate,
-                         std::uint64_t restartOrdinal,
-                         std::uint64_t solverCallLimit,
-                         DeterministicPnrRandomStream &exactRepairStream,
-                         std::optional<PnrIndex> runtimeCounterexampleClause,
-                         llvm::ArrayRef<PnrIndex> preferredBindingDecisions = {});
+  llvm::Expected<SpatialExactRepairResult> repairTransportClosure(
+      SpatialCandidateState &candidate, std::uint64_t restartOrdinal,
+      std::uint64_t solverCallLimit, std::int32_t solverSeed,
+      std::optional<PnrIndex> runtimeCounterexampleClause,
+      llvm::ArrayRef<PnrIndex> preferredBindingDecisions = {});
 
   llvm::Expected<SpatialExactRepairResult> repairTransportClosureRegion(
       SpatialCandidateState &candidate, std::uint64_t restartOrdinal,

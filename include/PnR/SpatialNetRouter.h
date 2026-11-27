@@ -177,6 +177,7 @@ private:
   std::vector<SourceCandidate> sourceCandidates_;
   std::vector<PnrIndex> sourceEndpoints_;
   std::vector<PnrIndex> sourceReplicationGroups_;
+  std::vector<PnrIndex> excludedAttachmentEndpoints_;
   std::vector<std::uint64_t> sourceTimingArrivalQuanta_;
   std::vector<TargetCandidate> targetCandidates_;
   std::vector<PnrIndex> targetEndpoints_;

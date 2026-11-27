@@ -131,6 +131,8 @@ struct EndpointRouteSearchRequest final {
   llvm::ArrayRef<PnrIndex> sourceReplicationGroups;
   llvm::ArrayRef<PnrIndex> targetEndpoints;
   llvm::ArrayRef<PnrIndex> targetPreferenceRanks;
+  /// Canonical retained endpoints that cannot start or extend a new branch.
+  llvm::ArrayRef<PnrIndex> excludedAttachmentEndpoints;
   llvm::ArrayRef<RouteCost> lowerBoundArcCosts;
   llvm::ArrayRef<RouteCost> currentArcCosts;
   std::uint32_t requiredPayloadWidthBits = 0;
@@ -149,8 +151,8 @@ struct EndpointRouteSearchRequest final {
   /// it does not change the routing topology or traversal costs.
   llvm::ArrayRef<std::uint64_t> requiredTraversalBits;
   /// A constrained branch search may begin at any node of an existing route
-  /// tree, but may not leave one source and re-enter another source: doing so
-  /// would satisfy a path predicate before the branch's actual divergence.
+  /// tree, but may not leave one source and re-enter the retained tree: doing
+  /// so would satisfy a path predicate before the branch's actual divergence.
   bool forbidSourceReentry = false;
   /// Empty means no target requires the monotonic traversal predicate.
   /// Otherwise this canonical target-parallel array contains only zero or

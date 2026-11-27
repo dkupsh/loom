@@ -121,6 +121,8 @@ llvm::Expected<SpatialExactRepairResult> SpatialExactRepairScratch::repair(
     return repairError("CpSat_3_0 is not selected by SearchPolicy");
   if (solverCallLimit == 0 || solverCallLimit > policy.maxSolverCalls)
     return repairError("solver-call limit exceeds SearchPolicy");
+  const std::int32_t solverSeed =
+      detail::projectCpSatRandomSeed(exactRepairStream.nextU64());
   if (executionControl_.stopRequested())
     return repairResult(SpatialExactRepairResultKind::TimedOut, 0, 0, 0,
                         "exact repair started after its execution deadline");
@@ -138,8 +140,7 @@ llvm::Expected<SpatialExactRepairResult> SpatialExactRepairScratch::repair(
           "runtime-counterexample repair parent has an unrelated atomic "
           "capacity violation");
     return repairTransportClosure(candidate, restartOrdinal, solverCallLimit,
-                                  exactRepairStream,
-                                  runtimeCounterexampleClause,
+                                  solverSeed, runtimeCounterexampleClause,
                                   preferredRuntimeBindingDecisions);
   }
   if (candidate.progressProofDebtWitnessCount() != 0 &&
@@ -155,7 +156,7 @@ llvm::Expected<SpatialExactRepairResult> SpatialExactRepairScratch::repair(
   if (candidate.atomicCapacityOveruse() == 0 &&
       candidate.hasTransportClosureViolation())
     return repairTransportClosure(candidate, restartOrdinal, solverCallLimit,
-                                  exactRepairStream, std::nullopt);
+                                  solverSeed, std::nullopt);
   if (candidate.atomicCapacityOveruse() == 0)
     return repairResult(SpatialExactRepairResultKind::UnsupportedEncoding, 0, 0,
                         0, "candidate has no supported exact-repair witness");
@@ -362,8 +363,6 @@ llvm::Expected<SpatialExactRepairResult> SpatialExactRepairScratch::repair(
   if (llvm::Error error = consumePendingRegionDecisions())
     return error;
 
-  const std::int32_t solverSeed =
-      detail::projectCpSatRandomSeed(exactRepairStream.nextU64());
   auto solved = detail::solveCanonicalCpSat(
       model.Build(), canonicalVariables, mutationCount->objective.index(),
       solverCallLimit, solverSeed, workLedger_,
@@ -372,26 +371,28 @@ llvm::Expected<SpatialExactRepairResult> SpatialExactRepairScratch::repair(
     return repairResult(SpatialExactRepairResultKind::InternalError,
                         *regionDecisionCount, 0, 0,
                         llvm::toString(solved.takeError()));
+  const auto solvedResult =
+      [&](SpatialExactRepairResultKind kind, std::uint64_t actionCount = 0,
+          std::string detail = {}, std::uint64_t endpointExpansions = 0,
+          std::uint64_t negotiationIterations = 0) {
+        return repairResult(kind, *regionDecisionCount, solved->solverCalls,
+                            actionCount, std::move(detail), endpointExpansions,
+                            negotiationIterations, solved->logicalSolverCalls);
+      };
   if (solved->kind == detail::CpSatCanonicalResultKind::Interrupted)
-    return repairResult(SpatialExactRepairResultKind::TimedOut,
-                        *regionDecisionCount, solved->solverCalls, 0,
+    return solvedResult(SpatialExactRepairResultKind::TimedOut, 0,
                         "atomic exact repair reached its deadline between "
-                        "solver calls",
-                        0, 0, solved->logicalSolverCalls);
+                        "solver calls");
   if (solved->kind == detail::CpSatCanonicalResultKind::Infeasible)
-    return repairResult(
-        SpatialExactRepairResultKind::RegionInfeasibleUnderFixedBoundary,
-        *regionDecisionCount, solved->solverCalls);
+    return solvedResult(
+        SpatialExactRepairResultKind::RegionInfeasibleUnderFixedBoundary);
   if (solved->kind != detail::CpSatCanonicalResultKind::Assignment)
-    return repairResult(SpatialExactRepairResultKind::UnknownBudgetExhausted,
-                        *regionDecisionCount, solved->solverCalls, 0,
+    return solvedResult(SpatialExactRepairResultKind::UnknownBudgetExhausted, 0,
                         (llvm::Twine("atomic exact repair incomplete: ") +
                          detail::cpSatCanonicalResultKindSpelling(solved->kind))
-                            .str(),
-                        0, 0, solved->logicalSolverCalls);
+                            .str());
   if (solved->assignment.size() != decisions_.size())
-    return repairResult(SpatialExactRepairResultKind::InternalError,
-                        *regionDecisionCount, solved->solverCalls, 0,
+    return solvedResult(SpatialExactRepairResultKind::InternalError, 0,
                         "canonical solver assignment has the wrong size");
 
   actions_.clear();
@@ -400,8 +401,7 @@ llvm::Expected<SpatialExactRepairResult> SpatialExactRepairScratch::repair(
     const std::int64_t selected = solved->assignment[local];
     const auto choices = bindings.computeChoices(decision);
     if (selected < 0 || static_cast<std::size_t>(selected) >= choices.size())
-      return repairResult(SpatialExactRepairResultKind::InternalError,
-                          *regionDecisionCount, solved->solverCalls, 0,
+      return solvedResult(SpatialExactRepairResultKind::InternalError, 0,
                           "canonical solver assignment escaped its domain");
     const detail::SpatialComputeBindingChoice &choice = choices[selected];
     const SpatialComputeBindingSelection &current =
@@ -426,19 +426,16 @@ llvm::Expected<SpatialExactRepairResult> SpatialExactRepairScratch::repair(
       actions_.push_back(
           SpatialTransportRoutingAction{SpatialWholeNetRoutingAction{net}});
   if (actions_.empty())
-    return repairResult(SpatialExactRepairResultKind::InternalError,
-                        *regionDecisionCount, solved->solverCalls, 0,
+    return solvedResult(SpatialExactRepairResultKind::InternalError, 0,
                         "exact repair produced an empty ActionBatch");
 
   if (llvm::Error error =
           actionExecutor_.prepare(candidate, workLedger_, executionControl_))
-    return repairResult(SpatialExactRepairResultKind::InternalError,
-                        *regionDecisionCount, solved->solverCalls,
+    return solvedResult(SpatialExactRepairResultKind::InternalError,
                         actions_.size(), llvm::toString(std::move(error)));
   const auto executedResult = [&](SpatialExactRepairResultKind kind,
                                   std::string detail = {}) {
-    return repairResult(kind, *regionDecisionCount, solved->solverCalls,
-                        actions_.size(), std::move(detail),
+    return solvedResult(kind, actions_.size(), std::move(detail),
                         actionExecutor_.endpointExpansionCount(),
                         actionExecutor_.negotiationIterationCount());
   };

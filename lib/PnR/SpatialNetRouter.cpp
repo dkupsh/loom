@@ -90,6 +90,8 @@ SpatialNetRouterScratch::prepare(const FrozenSpatialPnrProblem &problem,
   sourceEndpoints_.reserve(endpointCount);
   sourceReplicationGroups_.clear();
   sourceReplicationGroups_.reserve(endpointCount);
+  excludedAttachmentEndpoints_.clear();
+  excludedAttachmentEndpoints_.reserve(endpointCount);
   sourceTimingArrivalQuanta_.clear();
   sourceTimingArrivalQuanta_.reserve(endpointCount);
   targetCandidates_.clear();
@@ -216,6 +218,7 @@ llvm::Error SpatialNetRouterScratch::collectSourceFrontier(
   sourceCandidates_.clear();
   sourceEndpoints_.clear();
   sourceReplicationGroups_.clear();
+  excludedAttachmentEndpoints_.clear();
   const FrozenSpatialRoutingGraph &routing = preparedProblem_->routing();
 
   if (tree.isUnrouted()) {
@@ -228,8 +231,10 @@ llvm::Error SpatialNetRouterScratch::collectSourceFrontier(
         auto blocked = pathUsesTraversal(tree, node.endpoint, cut->traversal);
         if (!blocked)
           return blocked.takeError();
-        if (*blocked)
+        if (*blocked) {
+          excludedAttachmentEndpoints_.push_back(node.endpoint);
           continue;
+        }
       }
       PnrIndex replicationGroup = getInvalidPnrIndex();
       if (node.firstChild != getInvalidPnrIndex()) {
@@ -242,8 +247,10 @@ llvm::Error SpatialNetRouterScratch::collectSourceFrontier(
         if (traversal >= routing.traversalReplicationGroups().size())
           return netRouterError("RouteTree traversal is out of range");
         replicationGroup = routing.traversalReplicationGroups()[traversal];
-        if (replicationGroup == getInvalidPnrIndex())
+        if (replicationGroup == getInvalidPnrIndex()) {
+          excludedAttachmentEndpoints_.push_back(node.endpoint);
           continue;
+        }
       }
       sourceCandidates_.push_back({node.endpoint, replicationGroup});
     }
@@ -257,6 +264,7 @@ llvm::Error SpatialNetRouterScratch::collectSourceFrontier(
     sourceEndpoints_.push_back(source.endpoint);
     sourceReplicationGroups_.push_back(source.replicationGroup);
   }
+  llvm::sort(excludedAttachmentEndpoints_);
   if (sourceEndpoints_.empty())
     return unreachable("the current RouteTree has no legal branch point");
   return llvm::Error::success();
@@ -697,7 +705,8 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::routeSelectedSinks(
           candidate.logicalNetSinkEndpoint(logicalNet, sink);
       if (target != source && !tree.findNode(target))
         continue;
-      if (cut && (!cut->sinkObligation || *cut->sinkObligation == sink)) {
+      if (target != source && cut &&
+          (!cut->sinkObligation || *cut->sinkObligation == sink)) {
         auto blocked = pathUsesTraversal(tree, target, cut->traversal);
         if (!blocked)
           return blocked.takeError();
@@ -814,6 +823,7 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::routeSelectedSinks(
     routeRequest.sourceReplicationGroups = sourceReplicationGroups_;
     routeRequest.targetEndpoints = targetEndpoints_;
     routeRequest.targetPreferenceRanks = targetPreferenceRanks_;
+    routeRequest.excludedAttachmentEndpoints = excludedAttachmentEndpoints_;
     routeRequest.lowerBoundArcCosts = costs.lowerBoundArcCosts();
     routeRequest.currentArcCosts = costs.currentArcCosts();
     routeRequest.requiredPayloadWidthBits =
@@ -864,6 +874,14 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::routeSelectedSinks(
     }
     const llvm::ArrayRef<PnrIndex> branch =
         result->forwardArcs.drop_front(pathBegin);
+    if (activeCut && attachment != source) {
+      auto blocked = pathUsesTraversal(tree, attachment, activeCut->traversal);
+      if (!blocked)
+        return blocked.takeError();
+      if (*blocked)
+        return unreachable("the retained route to the branch point uses the "
+                           "forbidden traversal");
+    }
     const auto selectedTarget =
         llvm::lower_bound(targetEndpoints_, result->target);
     if (selectedTarget == targetEndpoints_.end() ||
@@ -1000,15 +1018,6 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::routeSelectedSinks(
     if (llvm::Error error = updateTagUsesForBranch(
             candidate.routeTree(logicalNet), costs, attachment, branch))
       return std::move(error);
-    if (activeCut) {
-      auto blocked = pathUsesTraversal(candidate.routeTree(logicalNet),
-                                       result->target, activeCut->traversal);
-      if (!blocked)
-        return blocked.takeError();
-      if (*blocked)
-        return netRouterError(
-            "route search retained its forbidden branch traversal");
-    }
     unresolvedSinks_[sink] = 0;
     --unresolvedCount;
     totalCost = *nextTotal;
@@ -1020,6 +1029,7 @@ std::size_t SpatialNetRouterScratch::retainedStorageBytes() const {
   return endpointSearch_.retainedStorageBytes() +
          retainedBytes(sourceCandidates_) + retainedBytes(sourceEndpoints_) +
          retainedBytes(sourceReplicationGroups_) +
+         retainedBytes(excludedAttachmentEndpoints_) +
          retainedBytes(sourceTimingArrivalQuanta_) +
          retainedBytes(targetCandidates_) + retainedBytes(targetEndpoints_) +
          retainedBytes(targetPreferenceRanks_) +

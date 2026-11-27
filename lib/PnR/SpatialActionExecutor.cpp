@@ -1737,6 +1737,12 @@ llvm::Expected<SpatialActionProbe> SpatialActionExecutorScratch::probeBatch(
   auto closed = move.close();
   if (!closed)
     return restoreAfterFailure(move, closed.takeError(), negotiatedRouting);
+  if (!*closed && context == SpatialActionExecutionContext::ExactRepair)
+    return restoreAfterFailure(
+        move,
+        llvm::make_error<SpatialPathFinderClosureFailure>(
+            std::vector<PnrIndex>{}),
+        negotiatedRouting);
   if (!*closed)
     return restoreAfterFailure(
         move,

@@ -88,249 +88,6 @@ bool insertCutCertificate(
 } // namespace
 
 llvm::Expected<SpatialExactRepairResult>
-SpatialExactRepairScratch::repairTransportClosure(
-    SpatialCandidateState &candidate, std::uint64_t restartOrdinal,
-    std::uint64_t solverCallLimit,
-    DeterministicPnrRandomStream &exactRepairStream,
-    std::optional<PnrIndex> runtimeCounterexampleClause,
-    llvm::ArrayRef<PnrIndex> preferredBindingDecisions) {
-  const std::int32_t solverSeed =
-      detail::projectCpSatRandomSeed(exactRepairStream.nextU64());
-  std::uint64_t maximumRegionDecisionCount = 0;
-  std::uint64_t totalSolverCalls = 0;
-  std::uint64_t totalLogicalSolverCalls = 0;
-  std::uint64_t totalEndpointExpansions = 0;
-  std::uint64_t totalNegotiationIterations = 0;
-
-  const auto accumulate = [](std::uint64_t value, std::uint64_t &total) {
-    if (value > std::numeric_limits<std::uint64_t>::max() - total)
-      return false;
-    total += value;
-    return true;
-  };
-
-  llvm::Expected<std::optional<SpatialTransportWitness>> primaryWitness =
-      runtimeCounterexampleClause
-          ? llvm::Expected<std::optional<SpatialTransportWitness>>(
-                SpatialTransportWitness{
-                    ResolvedPnrViolationKind::RuntimeCounterexampleViolation,
-                    *runtimeCounterexampleClause})
-          : firstSpatialTransportWitness(candidate);
-  if (!primaryWitness)
-    return primaryWitness.takeError();
-  if (!*primaryWitness)
-    return repairResult(
-        SpatialExactRepairResultKind::InternalError, 0, 0, 0,
-        "transport repair could not locate its primary witness");
-
-  std::vector<detail::SpatialRuntimeCounterexampleBreaker> runtimeBreakers;
-  if ((*primaryWitness)->kind ==
-      ResolvedPnrViolationKind::RuntimeCounterexampleViolation) {
-    auto derived = detail::enumerateSpatialRuntimeCounterexampleBreakers(
-        candidate, (*primaryWitness)->ordinal, preferredBindingDecisions);
-    if (!derived)
-      return derived.takeError();
-    runtimeBreakers = std::move(*derived);
-    if (runtimeBreakers.empty())
-      return repairResult(
-          SpatialExactRepairResultKind::ProofNotEstablished, 0, 0, 0,
-          "runtime-counterexample clause has no finite breaker");
-  }
-
-  const std::size_t branchCount =
-      runtimeBreakers.empty() ? 1 : runtimeBreakers.size();
-  std::uint64_t lastActionCount = 0;
-  bool sawIncompleteBreakerRouting = false;
-  bool sawIncompleteExactProof = false;
-  bool sawOversizedRegion = false;
-  for (std::size_t branch = 0; branch < branchCount; ++branch) {
-    if (executionControl_.stopRequested())
-      return repairResult(SpatialExactRepairResultKind::TimedOut,
-                          maximumRegionDecisionCount, totalSolverCalls,
-                          lastActionCount,
-                          "runtime-counterexample repair reached its deadline "
-                          "between finite breaker branches",
-                          totalEndpointExpansions, totalNegotiationIterations,
-                          totalLogicalSolverCalls);
-    const detail::SpatialRuntimeCounterexampleBreaker *runtimeBreaker =
-        runtimeBreakers.empty() ? nullptr : &runtimeBreakers[branch];
-    if (runtimeBreaker &&
-        runtimeBreaker->kind ==
-            detail::SpatialRuntimeCounterexampleBreakerKind::MappingIdentity) {
-      // Monotone expansion accounting is local to one owner region. The
-      // invocation ledger still accounts for every branch's actual work.
-      accountedRegionDecisionCount_ = 0;
-      pendingRegionDecisionCount_ = 0;
-      std::fill(accountedRegionDecisions_.begin(),
-                accountedRegionDecisions_.end(), 0);
-      std::fill(accountedRegionNets_.begin(), accountedRegionNets_.end(), 0);
-    }
-    std::vector<SpatialFixedTerminalCutCertificate> certificates;
-    std::vector<PnrIndex> handshakeCycleNets;
-    const std::uint64_t branchStartLogicalSolverCalls = totalLogicalSolverCalls;
-    const std::uint64_t remainingBranches = branchCount - branch;
-    const std::uint64_t remainingGlobalCalls =
-        solverCallLimit - totalLogicalSolverCalls;
-    const std::uint64_t branchSolverCallLimit =
-        runtimeBreaker ? std::max<std::uint64_t>(1, remainingGlobalCalls /
-                                                        remainingBranches)
-                       : remainingGlobalCalls;
-    while (totalLogicalSolverCalls - branchStartLogicalSolverCalls <
-           branchSolverCallLimit) {
-      if (executionControl_.stopRequested())
-        return repairResult(
-            SpatialExactRepairResultKind::TimedOut, maximumRegionDecisionCount,
-            totalSolverCalls, lastActionCount,
-            "runtime-counterexample repair reached its deadline "
-            "between exact assignments",
-            totalEndpointExpansions, totalNegotiationIterations,
-            totalLogicalSolverCalls);
-      bool requiresRegionExpansion = false;
-      const std::size_t certificateCountBefore = certificates.size();
-      const std::size_t handshakeCycleNetCountBefore =
-          handshakeCycleNets.size();
-      auto attempt = repairTransportClosureRegion(
-          candidate, restartOrdinal,
-          branchSolverCallLimit -
-              (totalLogicalSolverCalls - branchStartLogicalSolverCalls),
-          solverSeed, certificates, handshakeCycleNets, requiresRegionExpansion,
-          runtimeBreaker);
-      if (!attempt)
-        return attempt.takeError();
-      lastActionCount = attempt->actionCount;
-      maximumRegionDecisionCount =
-          std::max(maximumRegionDecisionCount, attempt->regionDecisions);
-      if (!accumulate(attempt->solverCalls, totalSolverCalls) ||
-          !accumulate(attempt->logicalSolverCalls, totalLogicalSolverCalls) ||
-          !accumulate(attempt->endpointExpansions, totalEndpointExpansions) ||
-          !accumulate(attempt->negotiationIterations,
-                      totalNegotiationIterations))
-        return repairResult(SpatialExactRepairResultKind::InternalError,
-                            maximumRegionDecisionCount, totalSolverCalls,
-                            attempt->actionCount,
-                            "expanded route repair work accounting overflows",
-                            totalEndpointExpansions, totalNegotiationIterations,
-                            totalLogicalSolverCalls);
-
-      if (attempt->kind == SpatialExactRepairResultKind::UnknownBudgetExhausted)
-        loom::mapping_debug::emit(
-            loom::mapping_debug::Level::Summary,
-            loom::mapping_debug::Stage::SpatialPnr,
-            loom::mapping_debug::Event::MappingFailure,
-            [&](llvm::json::Object &fields) {
-              fields["failure_scope"] = "route_exact_repair";
-              fields["restart"] = restartOrdinal;
-              fields["solver_seed"] = solverSeed;
-              fields["branch"] = branch;
-              fields["branch_max_solver_calls"] = branchSolverCallLimit;
-              fields["solver_calls"] = totalSolverCalls;
-              fields["logical_solver_calls"] = totalLogicalSolverCalls;
-              fields["max_solver_calls"] = solverCallLimit;
-              fields["diagnostic"] = attempt->detail;
-            });
-
-      if (requiresRegionExpansion) {
-        const bool certificatesExpanded =
-            learnedCutCertificates_.size() > certificateCountBefore;
-        const bool handshakeCycleExpanded =
-            handshakeCycleNets.size() > handshakeCycleNetCountBefore;
-        if (!certificatesExpanded && !handshakeCycleExpanded)
-          return repairResult(
-              SpatialExactRepairResultKind::InternalError,
-              maximumRegionDecisionCount, totalSolverCalls,
-              attempt->actionCount,
-              "route witness cannot expand its bounded repair region",
-              totalEndpointExpansions, totalNegotiationIterations,
-              totalLogicalSolverCalls);
-        certificates = learnedCutCertificates_;
-        continue;
-      }
-
-      if (runtimeBreaker &&
-          runtimeBreaker->kind ==
-              detail::SpatialRuntimeCounterexampleBreakerKind::MappingIdentity &&
-          attempt->kind == SpatialExactRepairResultKind::RegionTooLarge) {
-        sawOversizedRegion = true;
-        break;
-      }
-      if (runtimeBreaker &&
-          attempt->kind ==
-              SpatialExactRepairResultKind::RegionInfeasibleUnderFixedBoundary)
-        break;
-      if (runtimeBreaker &&
-          attempt->kind == SpatialExactRepairResultKind::RoutingIncomplete) {
-        sawIncompleteBreakerRouting = true;
-        break;
-      }
-      if (runtimeBreaker &&
-          attempt->kind ==
-              SpatialExactRepairResultKind::UnknownBudgetExhausted) {
-        sawIncompleteExactProof = true;
-        break;
-      }
-      attempt->regionDecisions = maximumRegionDecisionCount;
-      attempt->solverCalls = totalSolverCalls;
-      attempt->logicalSolverCalls = totalLogicalSolverCalls;
-      attempt->endpointExpansions = totalEndpointExpansions;
-      attempt->negotiationIterations = totalNegotiationIterations;
-      return std::move(*attempt);
-    }
-
-    if (totalLogicalSolverCalls >= solverCallLimit)
-      return repairResult(
-          SpatialExactRepairResultKind::UnknownBudgetExhausted,
-          maximumRegionDecisionCount, totalSolverCalls, lastActionCount,
-          "runtime-counterexample repair exhausted its shared solver-call "
-          "budget before every finite breaker branch was decided",
-          totalEndpointExpansions, totalNegotiationIterations,
-          totalLogicalSolverCalls);
-  }
-
-  if (!runtimeBreakers.empty())
-    if (sawIncompleteExactProof)
-      return repairResult(
-          SpatialExactRepairResultKind::UnknownBudgetExhausted,
-          maximumRegionDecisionCount, totalSolverCalls, lastActionCount,
-          "no finite runtime-counterexample breaker repaired the candidate, "
-          "and at least one branch did not complete its bounded exact proof",
-          totalEndpointExpansions, totalNegotiationIterations,
-          totalLogicalSolverCalls);
-  if (!runtimeBreakers.empty())
-    if (sawIncompleteBreakerRouting)
-      return repairResult(
-          SpatialExactRepairResultKind::RoutingIncomplete,
-          maximumRegionDecisionCount, totalSolverCalls, lastActionCount,
-          "no finite runtime-counterexample breaker repaired the candidate, "
-          "and at least one branch had incomplete negotiated routing",
-          totalEndpointExpansions, totalNegotiationIterations,
-          totalLogicalSolverCalls);
-  if (sawOversizedRegion)
-    return repairResult(
-        SpatialExactRepairResultKind::RegionTooLarge,
-        maximumRegionDecisionCount, totalSolverCalls, lastActionCount,
-        "no owner region repaired the candidate and at least one dependency "
-        "closure exceeded the unchanged region limit",
-        totalEndpointExpansions, totalNegotiationIterations,
-        totalLogicalSolverCalls);
-  if (!runtimeBreakers.empty())
-    return repairResult(
-        SpatialExactRepairResultKind::RegionInfeasibleUnderFixedBoundary,
-        maximumRegionDecisionCount, totalSolverCalls, lastActionCount,
-        "every finite runtime-counterexample breaker is infeasible under the "
-        "fixed region boundary",
-        totalEndpointExpansions, totalNegotiationIterations,
-        totalLogicalSolverCalls);
-
-  return repairResult(
-      SpatialExactRepairResultKind::UnknownBudgetExhausted,
-      maximumRegionDecisionCount, totalSolverCalls, 0,
-      "route exact repair exhausted its solver-call budget before "
-      "closing a certificate-expanded region",
-      totalEndpointExpansions, totalNegotiationIterations,
-      totalLogicalSolverCalls);
-}
-
-llvm::Expected<SpatialExactRepairResult>
 SpatialExactRepairScratch::repairTransportClosureRegion(
     SpatialCandidateState &candidate, std::uint64_t restartOrdinal,
     std::uint64_t solverCallLimit, std::int32_t solverSeed,
@@ -1170,6 +927,7 @@ SpatialExactRepairScratch::repairTransportClosureRegion(
               static_cast<std::uint32_t>(primaryWitnessKind);
           fields["witness_ordinal"] = primaryWitnessOrdinal;
           fields["solver_calls"] = solverCalls;
+          fields["logical_solver_calls"] = logicalSolverCalls;
         });
     return executedResult(SpatialExactRepairResultKind::Repaired,
                           std::move(detail));
@@ -1388,6 +1146,7 @@ SpatialExactRepairScratch::repairTransportClosureRegion(
           fields["mutation_count"] = *solved->objectiveValue;
           fields["action_count"] = lastActionCount;
           fields["solver_calls"] = solverCalls;
+          fields["logical_solver_calls"] = logicalSolverCalls;
         });
     loom::mapping_debug::emit(
         loom::mapping_debug::Level::Detail,
@@ -1808,6 +1567,7 @@ SpatialExactRepairScratch::repairTransportClosureRegion(
                   static_cast<std::uint32_t>(primaryWitnessKind);
               fields["witness_ordinal"] = primaryWitnessOrdinal;
               fields["solver_calls"] = solverCalls;
+              fields["logical_solver_calls"] = logicalSolverCalls;
             });
         return executedResult(SpatialExactRepairResultKind::Repaired);
       } else {
@@ -1861,6 +1621,7 @@ SpatialExactRepairScratch::repairTransportClosureRegion(
               static_cast<std::uint32_t>(primaryWitnessKind);
           fields["witness_ordinal"] = primaryWitnessOrdinal;
           fields["solver_calls"] = solverCalls;
+          fields["logical_solver_calls"] = logicalSolverCalls;
           fields["fixed_terminal_cut"] = fixedTerminalCut;
           fields["regional_limit"] = regionalLimit;
           fields["region_decisions"] = rejectedRegionDecisionCount;
@@ -1888,12 +1649,12 @@ SpatialExactRepairScratch::repairTransportClosureRegion(
         return commitBestLegalFallback(
             "committed the best legal route-repair fallback before the "
             "regional closure limit");
-      return repairResult(SpatialExactRepairResultKind::RegionTooLarge,
-                          rejectedRegionDecisionCount, solverCalls,
-                          lastActionCount,
-                          "route conflict closure exceeds max_region_decisions",
-                          actionExecutor_.endpointExpansionCount(),
-                          actionExecutor_.negotiationIterationCount());
+      return repairResult(
+          SpatialExactRepairResultKind::RegionTooLarge,
+          rejectedRegionDecisionCount, solverCalls, lastActionCount,
+          "route conflict closure exceeds max_region_decisions",
+          actionExecutor_.endpointExpansionCount(),
+          actionExecutor_.negotiationIterationCount(), logicalSolverCalls);
     }
     if (fixedTerminalCut && bestLegalFallbackObjective)
       return commitBestLegalFallback(

@@ -470,6 +470,17 @@ llvm::Expected<CpSatCanonicalResult> loom::pnr::detail::solveCanonicalCpSat(
     // The recorded completion fits the caller's call budget, so this budget
     // provably reaches the same result; a smaller budget must still run and
     // observe its own typed exhaustion.
+    if (executionControl.stopRequested())
+      return CpSatCanonicalResult{
+          CpSatCanonicalResultKind::Interrupted, {}, std::nullopt, 0, 0};
+    if (llvm::Error error =
+            workLedger.plan(SpatialPnrWorkKind::ExactRepairSolverCall,
+                            memo->logicalSolverCalls))
+      return std::move(error);
+    if (llvm::Error error =
+            workLedger.consume(SpatialPnrWorkKind::ExactRepairSolverCall,
+                               memo->logicalSolverCalls))
+      return std::move(error);
     CpSatCanonicalResult replay = *memo;
     replay.solverCalls = 0;
     return replay;

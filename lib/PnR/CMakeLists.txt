@@ -65,6 +65,7 @@ add_mlir_library(LoomPnR
   SpatialPnrTagContinuityIndex.cpp
   SpatialPnrTransferIndex.cpp
   SpatialRouteCostState.cpp
+  SpatialPathFinderPrices.cpp
   SpatialRouteCostTagProjection.cpp
   SpatialRootSupplyAdmission.cpp
   SpatialRouteConstraintModel.cpp
