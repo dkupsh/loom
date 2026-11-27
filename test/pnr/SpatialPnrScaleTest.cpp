@@ -14,6 +14,9 @@
 #include "PnR/PnrConfig.h"
 #include "PnR/SpatialCandidateInitializer.h"
 #include "PnR/SpatialCanonicalSeed.h"
+#include "PnR/SpatialCorrectionStart.h"
+
+#include "../../lib/PnR/SpatialBindingRelationModel.h"
 #include "PnR/SpatialPnrGenerator.h"
 
 #include "llvm/ADT/SmallString.h"
@@ -628,6 +631,87 @@ void irregularMeshProducesTypedOutcome() {
                    totalWallNanoseconds, generated->accounting);
 }
 
+void partialBindingBatch() {
+  using namespace loom::pnr;
+  TemporaryDirectory directory;
+  loom::ArtifactStore store(directory.path());
+  auto context = makeContext();
+  const auto dataflow = buildSyncChain(context, 2);
+  take(::dataflow::publishCanonicalDataflow(dataflow, store));
+  const auto fabric = buildBoundedMeshFabric(store, 2, 2, 2, 2);
+  const auto tech = generateTechMapping(dataflow.view(), fabric.view(), store);
+  const auto constraints =
+      take(loom::mapping::finalizeEmptySpatialMappingConstraintSet(
+          dataflow.view(), tech.view(), fabric.view(), store));
+  const auto problem =
+      take(freezeSpatialPnrProblem(dataflow.view(), tech.view(), fabric.view(),
+                                   scalePnrConfig(), constraints.view()));
+  const auto &bindings = problem->bindingRelations();
+  if (bindings.computeDecisionCount() != 2)
+    fail("batch fixture did not freeze exactly two compute roots");
+  const auto firstDomain = bindings.computeChoices(0);
+  const auto secondDomain = bindings.computeChoices(1);
+  if (firstDomain.size() < 2 || secondDomain.size() < 2)
+    fail("batch fixture lacks two movable roots");
+  const auto contexts = problem->realizations().computeInstructionContexts();
+  const auto first = firstDomain.front();
+  const auto second = llvm::find_if(secondDomain, [&](const auto &choice) {
+    return contexts[choice.instructionContext] ==
+           contexts[first.instructionContext];
+  });
+  if (second == secondDomain.end())
+    fail("batch fixture lacks distinct roots claiming one resident context");
+
+  SpatialActionExecutorScratch executor;
+  auto start = take(createSpatialCorrectionStart(problem, executor));
+  if (start.kind != SpatialCorrectionStartKind::Ready ||
+      start.candidate->unplacedCount() != 2)
+    fail("batch fixture did not start with two unbound roots");
+  auto &state = *start.candidate;
+  auto bindFirst = take(executor.probe(
+      state, SpatialRealizationBindingAction(SpatialComputeBindingAction{
+                 0, first.placement, first.instructionContext})));
+  requireSuccess(bindFirst.commit());
+  const SpatialMappingAction bindSecond =
+      SpatialRealizationBindingAction(SpatialComputeBindingAction{
+          1, second->placement, second->instructionContext});
+  const auto before = executor.currentObjective();
+  const auto priorWork = executor.endpointExpansionCount();
+  auto refused = executor.probe(state, bindSecond);
+  if (refused)
+    fail(
+        "single binding claimed a resident context still held by another root");
+  bool intrinsic = false;
+  requireSuccess(llvm::handleErrors(
+      refused.takeError(), [&](const SpatialActionTransitionFailure &failure) {
+        intrinsic = failure.kind() ==
+                    SpatialActionTransitionFailureKind::IntrinsicInvalid;
+      }));
+  if (!intrinsic || executor.endpointExpansionCount() != priorWork)
+    fail("root relation refusal entered routing or lost its type");
+
+  const std::array<SpatialMappingAction, 2> batch{
+      SpatialRealizationBindingAction(
+          SpatialUnbindRealizationAction{SpatialRealizationKind::Compute, 0}),
+      bindSecond};
+  auto discarded = take(executor.probeBatch(state, batch));
+  requireSuccess(discarded.discard());
+  if (state.computeBinding(0).placement != first.placement ||
+      state.computeBinding(1).placement != getInvalidPnrIndex() ||
+      executor.currentObjective().codes() != before.codes())
+    fail("mixed binding batch did not roll back its full overlay");
+  requireSuccess(state.verify());
+  auto accepted = take(executor.probeBatch(state, batch));
+  requireSuccess(accepted.commit());
+  if (state.computeBinding(0).placement != getInvalidPnrIndex() ||
+      state.computeBinding(1).placement != second->placement)
+    fail("mixed binding batch did not transfer the shared resident context");
+  requireSuccess(state.verify());
+  requireSuccess(executor.verifyCandidateProjection());
+  llvm::outs() << "partial batch refused occupied binding before routing and "
+                  "transferred the context atomically\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -636,6 +720,8 @@ int main(int argc, char **argv) {
   const llvm::StringRef name(argv[1]);
   if (name == "tech")
     techMappingCompletesWithinBudget();
+  else if (name == "partial-binding-batch")
+    partialBindingBatch();
   else if (name == "regular")
     regularMeshProducesTypedOutcome();
   else if (name == "irregular")

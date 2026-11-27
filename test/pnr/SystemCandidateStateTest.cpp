@@ -71,6 +71,7 @@ using namespace loom::pnr::test::fixture;
 
 void memoryServiceWorkflow();
 void operandArrivalWorkflow();
+void partialCandidateWorkflow();
 
 void graphBindingWorkflow() {
   using loom::pnr::test::countOccurrences;
@@ -1745,6 +1746,8 @@ int main(int argc, char **argv) {
     graphBindingWorkflow();
   else if (workflow == "operand-arrival")
     operandArrivalWorkflow();
+  else if (workflow == "partial-candidate")
+    partialCandidateWorkflow();
   else
     fail("unknown workflow name");
   return EXIT_SUCCESS;

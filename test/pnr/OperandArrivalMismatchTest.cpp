@@ -7,7 +7,12 @@
 #include "Fabric/IR/OperationResourceContract.h"
 #include "Mapping/Artifact/MappingConstraintSet.h"
 #include "Mapping/Artifact/SystemMappingConstraintSet.h"
+#include "Mapping/IR/MappingDialect.h"
+#include "PnR/Generator/SpatialPnrAccounting.h"
 #include "PnR/MappingObjective.h"
+#include "PnR/SpatialBindingRelationModel.h"
+#include "PnR/SpatialCorrectionStart.h"
+#include "PnR/SpatialMappingMaterializer.h"
 #include "PnR/SpatialMappingWarmSeed.h"
 #include "PnR/SpatialOperandArrival.h"
 #include "PnR/SpatialPnrStages.h"
@@ -495,4 +500,453 @@ void operandArrivalWorkflow() {
                                    store, expected);
   }
   checkRouteLengthening(context, store, resolved);
+}
+
+namespace {
+
+loom::fabric::FinalizedFabricRoot buildPartialJoinFabric(ArtifactStore &store) {
+  const auto bits = take(adg::PortType::bits(128));
+  const auto narrow = take(adg::PortType::bits(32));
+  const auto tag = take(adg::PortType::bits(4));
+  const auto tagged = take(adg::PortType::taggedBits(128, 4));
+  adg::DesignBuilder design(store);
+  auto core = take(design.createSpatialCore("tagged-partial-join",
+                                            {bits, bits, bits, tag},
+                                            {bits, bits, bits, bits, tag}));
+  const auto fanout = [&](adg::SpatialValue input, unsigned count) {
+    return take(core.addSwitch(
+        {input}, adg::SwitchSpec::spatial(
+                     {bits}, std::vector(count, bits),
+                     std::vector(count, std::vector<std::uint32_t>{0}))));
+  };
+
+  const auto start = fanout(take(core.input(0)), 2);
+  const auto a = fanout(take(core.input(1)), 3);
+  const auto b = fanout(take(core.input(2)), 2);
+  std::array<std::vector<adg::SpatialValue>, 3> outputs;
+  for (unsigned copy = 0; copy < 2; ++copy) {
+    auto pe = take(core.addPe(
+        {start[copy], a[copy], b[copy]},
+        adg::PeSpec::spatial({bits, bits, bits}, {bits, bits, bits})));
+    auto fu = take(
+        pe.addFu({take(pe.input(0)), take(pe.input(1)), take(pe.input(2))},
+                 adg::FuSpec{{narrow, narrow, narrow}, {bits, bits, bits}}));
+    auto sync = take(fu.addOperation(
+        {take(fu.input(0)), take(fu.input(1)), take(fu.input(2))},
+        adg::OperationCapabilitySpec{
+            ::fabric::ImplementationFamilyId::TokenSync,
+            ::fabric::RoutedTokenParams{128, 3},
+            {::dataflow::OperationSchemaId::DataflowSync},
+            {narrow, narrow, narrow},
+            ::fabric::oneCycleElasticOperationResourceContract()}));
+    requireSuccess(fu.addCapabilityTemplate({{sync}, {}}));
+    requireSuccess(fu.close(
+        {take(sync.output(0)), take(sync.output(1)), take(sync.output(2))}));
+    requireSuccess(pe.close());
+    for (unsigned port = 0; port < outputs.size(); ++port)
+      outputs[port].push_back(take(pe.output(port)));
+  }
+  std::vector<adg::SpatialValue> egress;
+  for (const auto &sources : outputs)
+    egress.push_back(take(core.addSwitch(
+        sources, adg::SwitchSpec::spatial({bits, bits}, {bits}, {{0, 1}})))[0]);
+  auto withTag = take(core.addBoundary(
+      {a[2], take(core.input(3))}, adg::BoundarySpec::s2t(bits, tag, tagged)));
+  auto registered =
+      take(core.addFifo(withTag.front(), {tagged, 1, false, std::nullopt}))
+          .value();
+  auto withoutTag = take(core.addBoundary(
+      {registered}, adg::BoundarySpec::t2s(tagged, {bits, tag})));
+  egress.insert(egress.end(), withoutTag.values().begin(),
+                withoutTag.values().end());
+  requireSuccess(core.close(egress));
+  return take(std::move(design).finalize()).roots().front();
+}
+
+void comparePartialState(const SpatialCandidateState &lhs,
+                         const SpatialCandidateState &rhs) {
+  require(lhs.unplacedCount() == rhs.unplacedCount() &&
+              lhs.unroutedObligationCount() == rhs.unroutedObligationCount() &&
+              lhs.portAttachmentSelections() ==
+                  rhs.portAttachmentSelections() &&
+              lhs.graphBoundaryAttachmentSelections() ==
+                  rhs.graphBoundaryAttachmentSelections() &&
+              lhs.registerFifoTransferSelections() ==
+                  rhs.registerFifoTransferSelections(),
+          "capture changed placement completeness or attachments");
+  for (PnrIndex root = 0; root < lhs.computeBindingSelections().size(); ++root)
+    require(lhs.computeBinding(root).placement ==
+                    rhs.computeBinding(root).placement &&
+                lhs.computeBinding(root).instructionContext ==
+                    rhs.computeBinding(root).instructionContext,
+            "capture changed compute binding");
+  for (PnrIndex net = 0; net < lhs.problem().transfers().logicalNets().size();
+       ++net) {
+    const auto &left = lhs.routeTree(net);
+    const auto &right = rhs.routeTree(net);
+    require(left.sourceEndpoint() == right.sourceEndpoint() &&
+                left.nodeStorage() == right.nodeStorage() &&
+                lhs.tagValues(net) == rhs.tagValues(net) &&
+                lhs.tagNodeSegments(net) == rhs.tagNodeSegments(net) &&
+                lhs.logicalNetRouteClaimBits(net) ==
+                    rhs.logicalNetRouteClaimBits(net),
+            "capture changed route storage, tags, or route claims");
+    for (PnrIndex sink = 0; sink < left.sinkObligationCount(); ++sink)
+      require(lhs.sinkReady(net, sink) == rhs.sinkReady(net, sink) &&
+                  left.sinkEndpoint(sink) == right.sinkEndpoint(sink),
+              "capture changed sink readiness or route");
+  }
+  require(lhs.handshake().topologicalOrder() ==
+                  rhs.handshake().topologicalOrder() &&
+              lhs.handshake().cycleWitness() == rhs.handshake().cycleWitness(),
+          "capture changed handshake state");
+}
+
+void requireColdObjective(SpatialCandidateState &candidate,
+                          SpatialActionExecutorScratch &executor) {
+  requireSuccess(candidate.verify());
+  requireSuccess(executor.verifyCandidateProjection());
+  SpatialCandidateScratch scratch;
+  requireSuccess(scratch.prepare(candidate.problem()));
+  auto move = take(candidate.beginMove(scratch));
+  const auto projected = take(move.projectCurrentRoutes());
+  const auto cold =
+      take(candidate.problem().objectiveProgram().evaluateSpatialProjection(
+          candidate, projected));
+  require(cold.codes() == executor.currentObjective().codes(),
+          "partial incremental objective differs from the cold projection");
+  move.rollback();
+}
+
+} // namespace
+
+void partialCandidateWorkflow() {
+  using namespace loom::pnr::test::fixture;
+  TemporaryDirectory directory;
+  ArtifactStore store(directory.path());
+  auto context = makeContext();
+  const auto artifact = buildLengtheningJoin(context);
+  (void)take(::dataflow::publishCanonicalDataflow(artifact, store));
+  const auto &dataflow = artifact.view();
+  const auto fabric = buildPartialJoinFabric(store);
+  auto resolved = loom::pnr::test::buildSystemCandidateResolvedConfig();
+  const auto spatialReference =
+      generateSpatialMapping(dataflow, fabric, resolved, store);
+  const auto spatial =
+      take(loom::mapping::importSpatialMapping(spatialReference, store));
+  const auto tech = take(loom::mapping::importTechMapping(
+      {loom::mapping::mappingArtifactSchema.identity.str(),
+       loom::mapping::mappingArtifactSchema.version,
+       spatial.view().techMappingIdentity()},
+      store));
+  const auto empty =
+      take(loom::mapping::finalizeEmptySpatialMappingConstraintSet(
+          dataflow, tech.view(), fabric.view(), store));
+  const auto base = take(freezeSpatialPnrProblem(
+      dataflow, tech.view(), fabric.view(),
+      take(projectResolvedSpatialPnrConfigView(resolved)), empty.view()));
+  const auto seed = take(projectFinalizedSpatialMappingWarmSeed(spatial, base));
+  const auto published = take(seed.materializeCandidate());
+  const auto producer = [&](PnrIndex net) {
+    return "#mapping.graph_producer_endpoint_ref<" +
+           byteList(take(::dataflow::encodeDataflowReference(
+               dataflow.identity(),
+               base->transfers().logicalNets()[net].producer))) +
+           ">";
+  };
+  std::string boundaryClauses;
+  for (auto [ordinal, boundary] :
+       llvm::enumerate(base->ports().graphBoundaries())) {
+    std::string subject = "#mapping.spatial_transfer_terminal<producer = " +
+                          producer(boundary.logicalNet);
+    if (const auto *egress =
+            std::get_if<::dataflow::GraphEgressTokenRef>(&boundary.terminal))
+      subject += ", consumer = #mapping.graph_consumer_endpoint_ref<" +
+                 byteList(take(::dataflow::encodeDataflowReference(
+                     dataflow.identity(),
+                     ::dataflow::CanonicalGraphConsumerEndpointRef(*egress)))) +
+                 ">";
+    subject += ">";
+    const auto option = published->graphBoundaryAttachment(ordinal);
+    const auto endpoint = base->ports().attachmentOptions()[option].endpoint;
+    boundaryClauses +=
+        "mapping.constraint.domain_restriction "
+        "projection(spatial_transfer_attachment) subject(" +
+        subject +
+        ") admissible_domain([#mapping.fabric_transport_endpoint_ref<" +
+        byteList(loom::fabric::canonicalFabricBytes(
+            base->routing().routingEndpoints()[endpoint].reference)) +
+        ">])\n";
+  }
+  const auto freeze = [&](const ResolvedConfig &config,
+                          llvm::StringRef extra = "") {
+    const auto identity = [](const ArtifactIdentity &value) {
+      return "#mapping.artifact_identity<" + byteList(value.bytes()) + ">";
+    };
+    std::string text = "module { mapping.constraints.spatial dataflow(" +
+                       identity(dataflow.identity()) + ") tech_mapping(" +
+                       identity(tech.view().identity()) + ") fabric(" +
+                       identity(fabric.view().identity()) + ") {\n" +
+                       boundaryClauses + extra.str() + "} }";
+    auto module = mlir::parseSourceString<mlir::ModuleOp>(text, &context);
+    require(static_cast<bool>(module),
+            "cannot parse partial candidate constraints");
+    const auto constraints =
+        take(loom::mapping::finalizeSpatialMappingConstraintSet(
+            *module->getOps<::mapping::ConstraintsSpatialOp>().begin(),
+            dataflow, tech.view(), fabric.view(), store));
+    return take(freezeSpatialPnrProblem(
+        dataflow, tech.view(), fabric.view(),
+        take(projectResolvedSpatialPnrConfigView(config)), constraints.view()));
+  };
+  const auto problem = freeze(resolved);
+  SpatialActionExecutorScratch originalExecutor;
+  SpatialPnrGenerationAccounting startWork;
+  auto start = take(createSpatialCorrectionStart(
+      problem, originalExecutor, canonicalSpatialWorkLedger(startWork)));
+  require(start.kind == SpatialCorrectionStartKind::Ready &&
+              start.candidate->unplacedCount() == 1,
+          "canonical start did not leave the two-valued realization unbound");
+  auto &original = *start.candidate;
+
+  PnrIndex mixedNet = getInvalidPnrIndex();
+  PnrIndex boundarySink = getInvalidPnrIndex();
+  unsigned pending = 0;
+  for (PnrIndex net = 0; net < problem->transfers().logicalNets().size();
+       ++net) {
+    auto &tree = original.routeTree(net);
+    for (PnrIndex sink = 0; sink < tree.sinkObligationCount(); ++sink) {
+      if (!original.sinkReady(net, sink)) {
+        ++pending;
+        require(!tree.sinkEndpoint(sink), "pending sink was routed");
+      } else if (!original.netFullyReady(net)) {
+        mixedNet = net;
+        boundarySink = sink;
+      }
+    }
+  }
+  llvm::outs() << "partial root pending=" << pending
+               << " mixed_net=" << mixedNet << " boundary_sink=" << boundarySink
+               << " ready_unrouted=" << original.unroutedObligationCount()
+               << " expansions=" << originalExecutor.endpointExpansionCount();
+  if (mixedNet != getInvalidPnrIndex())
+    llvm::outs()
+        << " source=" << original.logicalNetSourceEndpoint(mixedNet)
+        << " sink=" << original.logicalNetSinkEndpoint(mixedNet, boundarySink)
+        << " selected="
+        << original.routeTree(mixedNet).sinkEndpoint(boundarySink).has_value();
+  llvm::outs() << '\n';
+  require(pending > 0 && mixedNet != getInvalidPnrIndex() &&
+              original.routeTree(mixedNet).sinkEndpoint(boundarySink) &&
+              original.unroutedObligationCount() == 0 &&
+              originalExecutor.endpointExpansionCount() > 0,
+          "boundary sink was not routed beside pending sinks");
+  require(startWork.endpointExpansionSlots ==
+                  originalExecutor.endpointExpansionCount() &&
+              startWork.plannedEndpointExpansionSlots ==
+                  startWork.endpointExpansionSlots &&
+              startWork.initializerAssignmentAttempts == 0 &&
+              startWork.plannedInitializerAssignmentAttempts == 0 &&
+              startWork.correctionSteps == 0 &&
+              startWork.plannedCorrectionSteps == 0,
+          "start routing did not use the ordinary endpoint ledger");
+  requireColdObjective(original, originalExecutor);
+  require(take(spatialMappingViolationsAreZero(original)),
+          "unplaced realizations entered the objective's violation vector");
+  requireFailureContains(original.snapshotFullyRouted(), "incompletely routed");
+  requireFailureContains(
+      finalizeSpatialMappingCandidate(original, dataflow, tech.view(),
+                                      fabric.view(), empty.view(), store),
+      "unbound realizations");
+  SpatialExactRepairScratch repair;
+  auto repairStream = DeterministicPnrRandomStream::create(
+      resolved.dse.spatialPnr.determinism.masterSeed, 0,
+      PnrRandomStreamPurpose::ExactRepair);
+  requireFailureContains(repair.repair(original, 0, 1, repairStream),
+                         "requires a complete placement");
+  SpatialRestartTailScratch tail;
+  SpatialPnrGenerationAccounting tailWork;
+  require(tail.run(original, 0, SpatialSlotHandoff::Ordinary, tailWork).kind ==
+              SpatialRestartTailResult::Kind::Internal,
+          "partial candidate entered the restart tail");
+
+  require(!original.tagValues(mixedNet).empty() &&
+              llvm::any_of(original.tagValues(mixedNet),
+                           [](const auto &value) { return value.has_value(); }),
+          "pending net's boundary branch did not allocate a real Physical Tag");
+  llvm::outs() << "partial tagged boundary selected "
+               << original.tagValues(mixedNet).size() << " tag segments\n";
+  const llvm::APInt selectedTag(4, 3);
+  auto retag = take(originalExecutor.probe(
+      original, SpatialTransportRoutingAction(
+                    SpatialPhysicalTagAction{mixedNet, 0, selectedTag})));
+  requireSuccess(retag.commit());
+  require(original.tagValues(mixedNet).front() &&
+              ::fabric::comparePhysicalTagValues(
+                  *original.tagValues(mixedNet).front(), selectedTag) == 0,
+          "fixture did not commit the selected route-local Physical Tag");
+  requireColdObjective(original, originalExecutor);
+  auto capture = take(originalExecutor.captureCandidate());
+  SpatialActionExecutorScratch replayExecutor;
+  auto replay = take(replayExecutor.restoreCandidate(capture));
+  comparePartialState(original, *replay);
+  const auto domain = problem->bindingRelations().computeChoices(0);
+  require(domain.size() == 2, "partial fixture must expose two compute values");
+  const SpatialMappingAction first =
+      SpatialRealizationBindingAction(SpatialComputeBindingAction{
+          0, domain[0].placement, domain[0].instructionContext});
+  const SpatialMappingAction release = SpatialRealizationBindingAction(
+      SpatialUnbindRealizationAction{SpatialRealizationKind::Compute, 0});
+  const SpatialMappingAction second =
+      SpatialRealizationBindingAction(SpatialComputeBindingAction{
+          0, domain[1].placement, domain[1].instructionContext});
+  for (const auto &action : {first, release, second, release, first}) {
+    auto liveProbe = take(originalExecutor.probe(original, action));
+    auto replayProbe = take(replayExecutor.probe(*replay, action));
+    require(liveProbe.objective().codes() == replayProbe.objective().codes(),
+            "capture replay selected a different objective");
+    requireSuccess(liveProbe.commit());
+    requireSuccess(replayProbe.commit());
+    comparePartialState(original, *replay);
+    requireColdObjective(original, originalExecutor);
+    llvm::outs() << "partial replay unplaced=" << original.unplacedCount()
+                 << " ready_unrouted=" << original.unroutedObligationCount()
+                 << " expansions=" << originalExecutor.endpointExpansionCount()
+                 << '\n';
+    require(originalExecutor.endpointExpansionCount() ==
+                replayExecutor.endpointExpansionCount(),
+            "capture replay charged different endpoint work");
+  }
+  require(original.isComplete(),
+          "binding the last anchor did not complete placement");
+  const auto completeCapture = take(originalExecutor.captureCandidate());
+  auto completeReplay = take(replayExecutor.restoreCandidate(completeCapture));
+  comparePartialState(original, *completeReplay);
+  requireColdObjective(*completeReplay, replayExecutor);
+  requireSuccess(published->enableUnbinding());
+  SpatialActionExecutorScratch publishedExecutor;
+  requireSuccess(publishedExecutor.prepare(*published));
+  const auto routedCapture = take(publishedExecutor.captureCandidate());
+  auto routedReplay = take(replayExecutor.restoreCandidate(routedCapture));
+  comparePartialState(*published, *routedReplay);
+  require(routedReplay->isComplete() &&
+              routedReplay->unroutedObligationCount() == 0,
+          "capture did not restore a fully routed complete candidate");
+
+  auto rootAgain = take(replayExecutor.restoreCandidate(capture));
+  require(!rootAgain->isComplete() &&
+              rootAgain->routeTree(mixedNet).sinkEndpoint(boundarySink),
+          "replaying actions mutated the retained root capture");
+
+  struct StopAfterRoute final {
+    const SpatialActionExecutorScratch *executor;
+    std::uint64_t initialExpansions;
+  };
+  SpatialActionExecutorScratch interruptedExecutor;
+  StopAfterRoute stop{&interruptedExecutor,
+                      originalExecutor.endpointExpansionCount()};
+  ExecutionControlView control(&stop, [](const void *context) {
+    const auto &stop = *static_cast<const StopAfterRoute *>(context);
+    return stop.executor->endpointExpansionCount() > stop.initialExpansions;
+  });
+  auto interrupted =
+      take(interruptedExecutor.restoreCandidate(capture, {}, control));
+  stop.initialExpansions = interruptedExecutor.endpointExpansionCount();
+  auto interruptedProbe = interruptedExecutor.probe(*interrupted, first);
+  require(!interruptedProbe, "binding continued routing after a stop request");
+  bool interruptedKind = false;
+  requireSuccess(llvm::handleErrors(
+      interruptedProbe.takeError(),
+      [&](const SpatialActionTransitionFailure &failure) {
+        interruptedKind =
+            failure.kind() == SpatialActionTransitionFailureKind::Interrupted;
+      }));
+  require(interruptedKind && interruptedExecutor.endpointExpansionCount() >
+                                 stop.initialExpansions,
+          "interruption lost typed outcome or completed endpoint work");
+  comparePartialState(*rootAgain, *interrupted);
+  requireColdObjective(*interrupted, interruptedExecutor);
+
+  auto limited = resolved;
+  limited.dse.spatialPnr.search.routing.endpointExpansionLimit = 1;
+  auto &admitted = limited.dse.spatialPnr.temporaryViolations.admitted;
+  if (!llvm::is_contained(admitted,
+                          ResolvedPnrViolationKind::UnroutedObligation))
+    admitted.insert(admitted.begin(),
+                    ResolvedPnrViolationKind::UnroutedObligation);
+  SpatialActionExecutorScratch permissiveExecutor;
+  auto permissive =
+      take(createSpatialCorrectionStart(freeze(limited), permissiveExecutor));
+  require(permissive.kind == SpatialCorrectionStartKind::Ready &&
+              permissive.candidate->unroutedObligationCount() == 1,
+          "admitted route failure was not retained as exactly one ready "
+          "obligation");
+  requireColdObjective(*permissive.candidate, permissiveExecutor);
+  admitted.erase(
+      llvm::find(admitted, ResolvedPnrViolationKind::UnroutedObligation));
+  SpatialActionExecutorScratch strictExecutor;
+  auto strict =
+      take(createSpatialCorrectionStart(freeze(limited), strictExecutor));
+  require(strict.kind == SpatialCorrectionStartKind::UnplacedRealizations &&
+              strict.semanticLimitReached,
+          "non-admitted ready route work limit did not end start construction");
+  PnrIndex peer = 0;
+  while (peer == mixedNet || rootAgain->netFullyReady(peer))
+    ++peer;
+  const std::string equality =
+      "mapping.constraint.equal projection(net_selected_physical_traversals) "
+      "subjects([" +
+      producer(mixedNet) + ", " + producer(peer) + "])\n";
+  SpatialActionExecutorScratch equalExecutor;
+  auto equal = take(
+      createSpatialCorrectionStart(freeze(resolved, equality), equalExecutor));
+  require(equal.kind == SpatialCorrectionStartKind::Ready &&
+              equal.candidate->routeTree(mixedNet).sinkEndpoint(boundarySink) &&
+              !equal.candidate->netFullyReady(mixedNet) &&
+              !equal.candidate->netFullyReady(peer),
+          "whole-net Equal inspected an incomplete member projection");
+  const auto equalRoot = take(equalExecutor.captureCandidate());
+  auto equalResult = equalExecutor.probe(*equal.candidate, first);
+  require(!equalResult, "completed unequal route sets passed Equal");
+  bool checked = false;
+  auto remaining = llvm::handleErrors(
+      equalResult.takeError(),
+      [&](const SpatialActionTransitionFailure &failure) {
+        checked = failure.kind() ==
+                      SpatialActionTransitionFailureKind::IntrinsicInvalid &&
+                  llvm::StringRef(failure.message()).contains("Equal");
+      });
+  requireSuccess(std::move(remaining));
+  require(checked,
+          "last ready member did not trigger the whole-net Equal verifier");
+  auto equalBaseline = take(replayExecutor.restoreCandidate(equalRoot));
+  comparePartialState(*equal.candidate, *equalBaseline);
+  requireColdObjective(*equal.candidate, equalExecutor);
+  const std::string tagEquality =
+      "mapping.constraint.equal projection(net_assigned_tag_values) "
+      "subjects([" +
+      producer(mixedNet) + ", " + producer(peer) + "])\n";
+  SpatialActionExecutorScratch tagEqualExecutor;
+  auto tagEqual = take(createSpatialCorrectionStart(
+      freeze(resolved, tagEquality), tagEqualExecutor));
+  require(tagEqual.kind == SpatialCorrectionStartKind::Ready &&
+              !tagEqual.candidate->tagValues(mixedNet).empty(),
+          "Physical Tag Equal inspected a pending member");
+  auto tagRefusal = tagEqualExecutor.probe(*tagEqual.candidate, first);
+  require(!tagRefusal,
+          "complete unequal Physical Tag projections passed Equal");
+  bool tagChecked = false;
+  requireSuccess(llvm::handleErrors(
+      tagRefusal.takeError(),
+      [&](const SpatialActionTransitionFailure &failure) {
+        tagChecked = failure.kind() ==
+                         SpatialActionTransitionFailureKind::IntrinsicInvalid &&
+                     llvm::StringRef(failure.message()).contains("equality");
+      }));
+  require(tagChecked && !tagEqual.candidate->isComplete(),
+          "Physical Tag Equal did not reject and roll back completing member");
+  requireColdObjective(*tagEqual.candidate, tagEqualExecutor);
+  llvm::outs() << "partial Physical Tag Equal deferred then rejected\n";
+  llvm::outs() << "partial candidate replay preserved routed boundary sink, "
+               << pending << " pending sinks, and endpoint work\n";
 }

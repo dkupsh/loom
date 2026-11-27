@@ -1,0 +1,2 @@
+# RUN: %loom-system-candidate-state-test partial-candidate
+# RUN: %loom-spatial-pnr-scale-test partial-binding-batch
