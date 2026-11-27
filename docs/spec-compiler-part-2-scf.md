@@ -268,6 +268,14 @@ creates a library model. Target compilation and a source-backed native oracle
 must consume the same production canonicalizer so their finite direct-call
 lineage cannot diverge.
 
+An admitted [CMSIS-DSP typed runner](spec-cmsis-dropin-compiler.md#canonical-source-inventory)
+supplies concrete direct calls in the source entering this pipeline. Ordinary
+workload-backed validation follows the finite direct lineage to the same
+manifest-owned public protocol. Raising retains its calls, invokes, and
+exception continuations under the existing rules. An application capture
+owner that requires unwind-aware instrumentation still refuses the affected
+invoke until it can preserve both continuations.
+
 LLVM leading- and trailing-zero count intrinsics with
 `is_zero_poison = false` normalize mechanically to `math.ctlz` and
 `math.cttz`. The poison-flagged forms retain their LLVM spelling and project

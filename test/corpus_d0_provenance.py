@@ -140,11 +140,7 @@ def _compiler_runtime(tools: dict[str, str]) -> dict:
     return runtime
 
 
-def _unity_build_evidence(build_dir: Path) -> dict:
-    source_dir = build_dir.parent / "harness" / "source"
-    if (build_dir / "TestCases").resolve(strict=True) != source_dir / "TestCases":
-        raise ValueError("CMSIS-NN Unity logical source path differs")
-
+def _ninja_build_evidence(build_dir: Path, include_configuration_inputs: bool = False) -> dict:
     # The Ninja recipes include the launcher and dependency flags that the
     # CMake compilation database omits. Ninja's dependency log also records
     # actual preprocessor and linker inputs, including generated sources.
@@ -161,15 +157,32 @@ def _unity_build_evidence(build_dir: Path) -> dict:
         for line in dependencies.splitlines()
         if line.startswith("    ")
     }
+    if include_configuration_inputs:
+        configure = _query(["ninja", "-C", str(build_dir), "-t", "query", "build.ninja"])
+        inputs.update(
+            (build_dir / line[6:]).resolve(strict=True)
+            for line in configure.splitlines()
+            if line.startswith("    | ")
+        )
     if not inputs:
-        raise ValueError("CMSIS-NN Unity build lacks recorded dependencies")
+        raise ValueError("corpus Ninja build lacks recorded dependencies")
     return {
-        "harness_sha256": _tree_digest(source_dir),
         "build_files": build_files,
         "dependency_inputs_sha256": _digest([
             (str(path), file_digest(path)) for path in sorted(inputs)
         ]),
     }
+
+
+def _unity_build_evidence(build_dir: Path) -> dict:
+    source_dir = build_dir.parent / "harness" / "source"
+    if (build_dir / "TestCases").resolve(strict=True) != source_dir / "TestCases":
+        raise ValueError("CMSIS-NN Unity logical source path differs")
+    return {"harness_sha256": _tree_digest(source_dir), **_ninja_build_evidence(build_dir)}
+
+
+def dsp_build_evidence(build_dir: Path) -> dict:
+    return _ninja_build_evidence(build_dir, include_configuration_inputs=True)
 
 
 class D0Selection:
@@ -196,7 +209,7 @@ class D0Selection:
                 "tree_sha256": _tree_digest(externals / "unity"),
             }
         build_tools = {}
-        if "cmsis-nn" in suites:
+        if suites & {"cmsis-nn", "cmsis-dsp"}:
             for name, path in (
                 ("python", sys.executable),
                 ("cmake", shutil.which("cmake")),
@@ -204,7 +217,15 @@ class D0Selection:
             ):
                 if path is not None:
                     build_tools[name] = {"path": path, "sha256": file_digest(Path(path))}
+        if "cmsis-dsp" in suites:
+            import pyparsing
+
+            parser = Path(pyparsing.__file__).resolve().parent
+            build_tools["pyparsing"] = {
+                "path": str(parser), "tree_sha256": _tree_digest(parser),
+            }
         self.unity_build_evidence = cache(_unity_build_evidence)
+        self.dsp_build_evidence = cache(dsp_build_evidence)
         config_name = str(config) if config is not None else None
         config_path = Path(config_name) if config_name is not None else None
         self.compiler_runtime = _digest(_compiler_runtime(tools))

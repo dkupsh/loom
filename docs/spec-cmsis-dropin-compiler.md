@@ -365,6 +365,32 @@ than repaired or counted by multiplication. Package-descriptor-only sources
 and target-specific providers participate through the same exact source and
 link closure.
 
+The versioned CMSIS-DSP embedded typed runner is an ephemeral source
+projection for an official descriptor workload with one exact selected test
+leaf. A recipe binds the authoritative manifest row, descriptor selection and
+vector ordinal, runtime ID, complete group and suite registrations, suite
+declaration, driver and pattern data, and pinned source closure. Each
+supported suite has an audited receiver binding for its original lifecycle
+and test methods. The provider verifies the generated registrations against
+the selected tree and checks the effective include order at build admission.
+A per-target declaration overlay is shared by all participating translation
+units. The bridge introduces no state or virtual slots.
+
+The projection keeps the original entry, constructors, memory and pattern
+objects, tests, assertions, and destruction order. The embedded entry binds
+IO to FPGA and memory to ArrayMemory. Each group in the selected path has its
+own typed visit that preserves the original descriptor reads, registration
+lookup, and EndGroup order. Suite execution retains the original parameter
+loop, cache-priming and timed call sites, handlers, memory-error reporting,
+cleanup, and result reporting. Native source replay consumes the same linked
+application. Stock descriptor applications supply independent comparison of
+ordered protocol bytes, lifecycle events, and outcomes on target and native
+executions, including normal and exceptional paths. The provider refuses a
+requested projection if any receiver, declaration, registration, or bound
+input differs from the recipe. Strict inventory resume verifies the recipe
+and its generated inputs, compiled target, and effective build provenance.
+Unsupported cases retain their ordinary typed outcomes.
+
 The RISC-V standard `_Float16` cohort uses the original target ISA and ABI.
 Its provider compiles and links the pinned compiler-rt builtins required for
 half-to-single, single-to-half, and double-to-half conversions when the

@@ -65,7 +65,12 @@ import corpus_inventory  # noqa: E402
 import corpus_compilation_environment  # noqa: E402
 import corpus_target_profile  # noqa: E402
 from corpus_d0_evidence import PRE_MAPPING_COUNT_FIELDS, read_d0_evidence  # noqa: E402
-from corpus_d0_provenance import CompilerRuntimeError, D0Selection, artifact_evidence  # noqa: E402
+from corpus_d0_provenance import (  # noqa: E402
+    CompilerRuntimeError,
+    D0Selection,
+    artifact_evidence,
+    dsp_build_evidence,
+)
 from corpus_gate_outcome import CaseOutcome, CaseResult  # noqa: E402
 from corpus_gate_report import (  # noqa: E402
     CorpusGateReportContext,
@@ -89,6 +94,7 @@ from corpus_gate_scheduler import (  # noqa: E402
 )
 from corpus_workload_provider import (  # noqa: E402
     CmakeToolchain,
+    CmsisDspHarness,
     ProducedWorkload,
     WorkloadProviderError,
     cmake_build_command,
@@ -100,6 +106,7 @@ from corpus_workload_provider import (  # noqa: E402
     supports_cmsis_nn_harness,
     supports_cmsis_dsp_harness,
     validate_cmsis_nn_harness_row,
+    verify_typed_cmsis_dsp_build,
 )
 
 
@@ -1180,17 +1187,40 @@ def prepare_workload_providers(
                 time.monotonic() + timeout,
                 CATEGORY_FINAL_LINK,
             )
+            typed_recipes = (
+                harness.typed_recipe_digests if isinstance(harness, CmsisDspHarness) else None
+            )
+            typed_build = None
+            if typed_recipes:
+                try:
+                    typed_build = dsp_build_evidence(target_build)
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    typed_build = StepFailure(
+                        CATEGORY_FINAL_LINK_ARTIFACT, f"cannot attest CMSIS-DSP typed build: {exc}"
+                    )
             for case in provider_cases:
                 target_executable = harness.executable(target_build, case.executable)
                 if target_executable.is_file():
+                    typed_evidence = None
                     try:
+                        if typed_recipes and case.executable in typed_recipes:
+                            if isinstance(typed_build, StepFailure):
+                                results[case.identity] = typed_build
+                                continue
+                            typed_evidence = {
+                                **verify_typed_cmsis_dsp_build(
+                                    target_build, case, external_root,
+                                    typed_recipes[case.executable],
+                                ),
+                                "build": typed_build,
+                            }
                         protocol_symbols = harness.protocol_symbols(case.executable)
                         if not protocol_symbols:
                             raise WorkloadProviderError(
                                 "multi-call CMSIS-DSP workload requires an "
                                 "atomic protocol wrapper"
                             )
-                    except (GateConfigError, WorkloadProviderError) as exc:
+                    except (GateConfigError, OSError, ValueError) as exc:
                         results[case.identity] = StepFailure(
                             CATEGORY_FINAL_LINK_ARTIFACT, str(exc)
                         )
@@ -1205,6 +1235,7 @@ def prepare_workload_providers(
                         inline_definition_sources=harness.inline_definitions(
                             case.executable
                         ),
+                        typed_runner_evidence=typed_evidence,
                     )
                     continue
                 if failure is None:
@@ -1349,6 +1380,8 @@ def run_case(
                 return finish(produced.category, produced.detail)
             protocol_symbols = produced.protocol_symbols
             expected_entry_result = produced.expected_entry_result
+            if d0_selection is not None and produced.typed_runner_evidence is not None:
+                d0_selection = {**d0_selection, "typed_runner_evidence": produced.typed_runner_evidence}
             prepared = import_produced_workload(
                 produced,
                 toolchain,

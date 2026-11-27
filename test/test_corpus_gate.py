@@ -874,6 +874,38 @@ class InventoryAggregationTest(CorpusGateTestBase):
             any(flag.startswith("-DLOOM_CMSIS_NN_SOURCE=") for flag in configure)
         )
 
+    def test_cmsis_dsp_typed_runner_binds_manifest_and_registration(self) -> None:
+        workload = next(row for row in _OPERATOR_WORKLOADS if row.case == "arm-abs-f64")
+        externals = corpus_inventory.resolve_externals_root(ROOT)
+        harness = corpus_gate.materialize_cmsis_dsp_harness(
+            (workload,), externals, self.work / "typed"
+        )
+        directory = harness.generated_directory(workload.executable)
+        recipe = json.loads((directory / "typed" / "recipe.json").read_bytes())
+        self.assertEqual(recipe["selection"], workload.as_dict())
+        self.assertEqual(recipe["test_id"], 22)
+        self.assertEqual(recipe["group_path"], ["Root", "DSPTests", "BasicTests"])
+        self.assertEqual(harness.protocol_symbols(workload.executable), ("arm_abs_f64",))
+        self.assertIn("GeneratedInclude/TestDrive.h", recipe["bound_inputs"])
+        self.assertIn("GeneratedSource/TestDesc.cpp", recipe["bound_inputs"])
+        self.assertIn("shared/Patterns.h", recipe["bound_inputs"])
+
+        changes = (
+            dataclasses.replace(workload, compiler_flags=("-fno-exceptions",)),
+            dataclasses.replace(workload, protocol=workload.protocol * 2),
+            dataclasses.replace(
+                workload, producer=dataclasses.replace(workload.producer, vector_ordinal=1)
+            ),
+        )
+        for changed in changes:
+            with self.subTest(selection=changed):
+                rejected = self.work / "refused"
+                with self.assertRaisesRegex(
+                    corpus_gate.WorkloadProviderError, "manifest selection differs"
+                ):
+                    corpus_gate.materialize_cmsis_dsp_harness((changed,), externals, rejected)
+                self.assertFalse(rejected.exists())
+
     def test_cmsis_dsp_source_options_do_not_depend_on_case_selection(self) -> None:
         inventory = corpus_inventory.load_workload_inventory(ROOT)
         mfcc = next(

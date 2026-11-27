@@ -21,6 +21,7 @@ from corpus_d0_evidence import read_d0_evidence
 from corpus_d0_provenance import artifact_evidence
 from corpus_workload_provider import (
     WorkloadProviderError, cmake_provider_directory, effective_protocol_symbols,
+    supports_typed_cmsis_dsp_runner, verify_typed_cmsis_dsp_build,
 )
 
 PORTFOLIO = ROOT / "test" / "applications" / "manifest.json"
@@ -152,6 +153,22 @@ def corpus_outcomes(args, cases, externals: Path) -> tuple[Path, dict]:
             actual = {key: recorded.get(key) for key in described}
             if actual != described:
                 raise ValueError(f"{case.identity}: d0 source selection provenance differs")
+            if supports_typed_cmsis_dsp_runner(case):
+                build = cmake_provider_directory(root, case.suite, case.target_profile) / "target"
+                if result["status"] == "pass" or (build / "workloads" / case.executable).is_file():
+                    try:
+                        typed_evidence = {
+                            **verify_typed_cmsis_dsp_build(build, case, externals),
+                            "build": context.dsp_build_evidence(build),
+                        }
+                    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                        raise ValueError(
+                            f"{case.identity}: cannot attest CMSIS-DSP typed build: {exc}"
+                        ) from exc
+                    if recorded.get("typed_runner_evidence") != typed_evidence:
+                        raise ValueError(f"{case.identity}: d0 typed runner provenance differs")
+            elif "typed_runner_evidence" in recorded:
+                raise ValueError(f"{case.identity}: d0 outcome has unexpected typed runner evidence")
         if result["status"] == "pass":
             if args.corpus_report and isinstance(
                 case.producer, corpus_inventory.CmsisNnWorkloadProducer

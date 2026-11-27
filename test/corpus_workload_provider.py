@@ -30,6 +30,7 @@ import corpus_dsp_pid
 import corpus_dsp_protocol
 import corpus_dsp_stateful
 import corpus_dsp_transform
+import corpus_dsp_typed_runner
 import corpus_nn_workload_provider
 from corpus_nn_workload_provider import CmsisNnHarness
 from corpus_workload_errors import WorkloadProviderError
@@ -45,6 +46,7 @@ class CmsisDspHarness:
     protocol_sources: tuple[Path, ...]
     expected_entry_results: tuple[int | None, ...] = ()
     inline_definition_sets: tuple[tuple[Path, ...], ...] = ()
+    typed_recipe_digests: dict[str, str] | None = None
 
     def generated_directory(self, target: str) -> Path:
         return self.source_dir / "generated" / "targets" / self._target(target)
@@ -89,6 +91,7 @@ class ProducedWorkload:
     protocol_symbols: tuple[str, ...]
     expected_entry_result: int | None = None
     inline_definition_sources: tuple[Path, ...] = ()
+    typed_runner_evidence: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -389,6 +392,28 @@ def effective_protocol_symbols(
     raise WorkloadProviderError(f"no protocol provider owns {workload.identity}")
 
 
+def supports_typed_cmsis_dsp_runner(workload: corpus_inventory.ProgramWorkload) -> bool:
+    return (
+        corpus_dsp_typed_runner.applies(workload)
+        and _cmsis_dsp_direct_protocol_family(workload) is None
+    )
+
+
+def verify_typed_cmsis_dsp_build(
+    build: Path,
+    workload: corpus_inventory.ProgramWorkload,
+    external_root: Path,
+    expected_recipe: str | None = None,
+) -> dict:
+    producer = workload.producer
+    assert isinstance(producer, corpus_inventory.CmsisDspWorkloadProducer)
+    descriptor = Path(producer.definition).relative_to("externals/cmsis-dsp/Testing")
+    shared = _cmsis_dsp_shared_name(descriptor, producer.test_class)
+    return corpus_dsp_typed_runner.verify_build(
+        build, workload, external_root / "cmsis-dsp", shared, expected_recipe,
+    )
+
+
 def _cmsis_dsp_first_parameter(suite: object) -> int:
     parameter_id = suite.data.get("PARAMID")
     matching = [values for _, name, values in suite.parameters if name == parameter_id]
@@ -570,11 +595,9 @@ def materialize_cmsis_dsp_harness(
         )
 
     testing_root = external_root / "cmsis-dsp" / "Testing"
-    parser_module, codegen_module, tree_module = _load_cmsis_dsp_codegen(testing_root)
     source_dir = destination / "source"
     generated_root = source_dir / "generated" / "targets"
     shared_root = source_dir / "generated" / "shared"
-    generated_root.mkdir(parents=True)
     parsed: dict[Path, object] = {}
     shared: dict[tuple[Path, str], Path] = {}
     targets: list[str] = []
@@ -585,6 +608,7 @@ def materialize_cmsis_dsp_harness(
     expected_entry_results: list[int | None] = []
     inline_definition_sets: list[tuple[Path, ...]] = []
     cmake_targets: list[corpus_dsp_cmake.CmakeTarget] = []
+    typed_recipe_digests: dict[str, str] = {}
     operator_compile_options: dict[Path, tuple[str, ...]] = {}
     try:
         compile_option_authority = corpus_inventory.load_workload_inventory(
@@ -594,6 +618,24 @@ def materialize_cmsis_dsp_harness(
         raise WorkloadProviderError(
             f"cannot resolve CMSIS-DSP source compile options: {exc}"
         ) from exc
+    authority = {workload.identity: workload for workload in compile_option_authority}
+    typed_selections = []
+    for workload in workloads:
+        authoritative = authority.get(workload.identity)
+        if supports_typed_cmsis_dsp_runner(workload) or (
+            authoritative is not None and supports_typed_cmsis_dsp_runner(authoritative)
+        ):
+            typed_selections.append((workload, authoritative))
+    if typed_selections:
+        corpus_dsp_typed_runner.verify_source(testing_root)
+        for workload, authoritative in typed_selections:
+            corpus_dsp_typed_runner.verify_selection(workload, authoritative)
+    parser_module, codegen_module, tree_module = _load_cmsis_dsp_codegen(testing_root)
+    if typed_selections:
+        for module in (parser_module, codegen_module, tree_module):
+            if Path(module.__file__).resolve().parent != testing_root.resolve() / "TestScripts":
+                raise WorkloadProviderError("CMSIS-DSP typed runner script owner differs")
+    generated_root.mkdir(parents=True)
     for owner in compile_option_authority:
         if owner.suite != "cmsis-dsp" or owner.target_profile != target_profile:
             continue
@@ -1581,6 +1623,13 @@ def materialize_cmsis_dsp_harness(
             expected_entry_results.append(None)
             protocol_sources.append(protocol_source)
             inline_definition_sets.append(())
+            typed_runner = None
+            if corpus_dsp_typed_runner.applies(workload):
+                typed_runner = corpus_dsp_typed_runner.materialize(
+                    workload, testing_root, selected, tree_module.TreeElem,
+                    generated, shared_include,
+                )
+                typed_recipe_digests[target] = typed_runner.recipe_sha256
             cmake_targets.append(
                 corpus_dsp_cmake.CmakeTarget(
                     target=target,
@@ -1588,6 +1637,7 @@ def materialize_cmsis_dsp_harness(
                     shared=shared_generated,
                     test_class=workload.producer.test_class,
                     source_group=source_group,
+                    typed_runner=typed_runner,
                 )
             )
 
@@ -1624,6 +1674,7 @@ int main() { return testmain(patternData); }
         tuple(protocol_sources),
         tuple(expected_entry_results),
         tuple(inline_definition_sets),
+        typed_recipe_digests,
     )
 
 

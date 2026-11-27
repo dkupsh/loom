@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
+from corpus_dsp_typed_runner import TypedRunner
+
 
 @dataclass(frozen=True)
 class CmakeTarget:
@@ -19,6 +21,7 @@ class CmakeTarget:
     direct_support_sources: tuple[Path, ...] = ()
     direct_include_directories: tuple[Path, ...] = ()
     compiler_flags: tuple[str, ...] = ()
+    typed_runner: TypedRunner | None = None
 
     def __post_init__(self) -> None:
         if (self.source_group is None) == (self.direct_source is None):
@@ -43,7 +46,7 @@ def render_harness(
 ) -> str:
     suite_libraries: dict[Path, tuple[str, str, str]] = {}
     for item in targets:
-        if item.source_group is None:
+        if item.source_group is None or item.typed_runner is not None:
             continue
         assert item.test_class is not None
         suite_libraries.setdefault(
@@ -94,10 +97,38 @@ target_link_libraries({item.target} PRIVATE CMSISDSP)
             )
             continue
         assert item.source_group is not None
-        library = suite_libraries[item.shared][0]
         generated_source = _quote(item.generated / "GeneratedSource")
         generated_include = _quote(item.generated / "GeneratedInclude")
         shared_include = _quote(item.shared / "GeneratedInclude")
+        if item.typed_runner is not None:
+            typed = item.typed_runner
+            sources = "\n".join(f'  "{_quote(path)}"' for path in typed.sources)
+            suite_source = (
+                "${LOOM_CMSIS_DSP_SOURCE}/Testing/Source/"
+                f"{item.source_group}/{item.test_class}.cpp"
+            )
+            target_blocks.append(
+                f'''add_executable({item.target}
+  "${{CMAKE_CURRENT_SOURCE_DIR}}/OperatorMain.cpp"
+  "${{LOOM_CMSIS_DSP_SOURCE}}/Testing/patterndata.c"
+  "{generated_source}/TestDesc.cpp"
+  "{suite_source}"
+{sources})
+target_include_directories({item.target} PRIVATE
+  "{generated_include}"
+  "{_quote(typed.include)}"
+  "{shared_include}"
+  "${{LOOM_CMSIS_DSP_SOURCE}}/Testing/Include/{item.source_group}")
+target_compile_definitions({item.target} PRIVATE EMBEDDED NOTIMING)
+target_compile_options({item.target} PRIVATE
+  "-ffile-prefix-map=${{CMAKE_CURRENT_SOURCE_DIR}}=/loom/cmsis-dsp"
+  "-ffile-compilation-dir=/loom/cmsis-dsp")
+set_property(SOURCE "{suite_source}" PROPERTY COMPILE_OPTIONS -fno-inline-functions)
+target_link_libraries({item.target} PRIVATE CMSISDSP)
+'''
+            )
+            continue
+        library = suite_libraries[item.shared][0]
         target_blocks.append(
             f'''add_executable({item.target}
   "${{CMAKE_CURRENT_SOURCE_DIR}}/OperatorMain.cpp"
