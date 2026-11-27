@@ -230,6 +230,8 @@ llvm::Error forEachSelectedTraversal(const SpatialCandidateState &candidate,
       net.sinkCount > sinks.size() - net.sinkOffset)
     return invalid("logical net sink terminal range is inconsistent");
   for (PnrIndex sink = 0; sink < net.sinkCount; ++sink) {
+    if (!candidate.sinkReady(logicalNet, sink))
+      continue;
     auto attachment = selectedAttachment(candidate, sinks[net.sinkOffset + sink]);
     if (!attachment)
       return attachment.takeError();

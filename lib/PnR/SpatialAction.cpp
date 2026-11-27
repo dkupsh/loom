@@ -62,6 +62,9 @@ ActionKey anchorKey(const SpatialRealizationBindingAction &action) {
         using T = std::decay_t<decltype(value)>;
         if constexpr (std::is_same_v<T, SpatialComputeBindingAction>)
           return ActionKey{{0, value.realization}};
+        else if constexpr (std::is_same_v<T, SpatialUnbindRealizationAction>)
+          return ActionKey{
+              {static_cast<std::uint8_t>(value.kind), value.realization}};
         else
           return ActionKey{{1, value.realization}};
       },
@@ -74,6 +77,8 @@ ActionKey choiceKey(const SpatialRealizationBindingAction &action) {
         using T = std::decay_t<decltype(value)>;
         if constexpr (std::is_same_v<T, SpatialComputeBindingAction>)
           return ActionKey{{value.placement, value.instructionContext}};
+        else if constexpr (std::is_same_v<T, SpatialUnbindRealizationAction>)
+          return ActionKey{{getInvalidPnrIndex()}};
         else
           return ActionKey{{value.placement}};
       },
@@ -319,6 +324,10 @@ loom::pnr::spatialActionKey(const SpatialMappingAction &action) {
                                              SpatialComputeBindingAction>)
                   return {{0, 0, choice.realization, choice.placement,
                            choice.instructionContext, 0}};
+                else if constexpr (std::is_same_v<
+                                       Choice, SpatialUnbindRealizationAction>)
+                  return {{0, static_cast<std::uint8_t>(choice.kind),
+                           choice.realization, getInvalidPnrIndex(), 0, 1}};
                 else
                   return {{0, 1, choice.realization, choice.placement, 0, 0}};
               },
@@ -332,7 +341,8 @@ loom::pnr::spatialActionKey(const SpatialMappingAction &action) {
                                              SpatialWholeNetRoutingAction>)
                   return {{1, 0, choice.logicalNet,
                            static_cast<std::uint8_t>(choice.disposition),
-                           choice.registerFifoTransfer, 0}};
+                           choice.registerFifoTransfer,
+                           static_cast<std::uint8_t>(choice.scope)}};
                 else if constexpr (std::is_same_v<
                                        Choice, SpatialSingleSinkRoutingAction>)
                   return {
@@ -445,6 +455,12 @@ bool loom::pnr::isIdentitySpatialAction(const SpatialCandidateState &candidate,
       return current.placement == compute->placement &&
              current.instructionContext == compute->instructionContext;
     }
+    if (const auto *unbind =
+            std::get_if<SpatialUnbindRealizationAction>(realization))
+      return (unbind->kind == SpatialRealizationKind::Compute
+                  ? candidate.computeBinding(unbind->realization).placement
+                  : candidate.memoryBinding(unbind->realization).placement) ==
+             getInvalidPnrIndex();
     const auto &memory = std::get<SpatialMemoryBindingAction>(*realization);
     return candidate.memoryBinding(memory.realization).placement ==
            memory.placement;

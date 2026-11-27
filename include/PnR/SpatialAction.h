@@ -26,8 +26,16 @@ struct SpatialMemoryBindingAction final {
   PnrIndex placement;
 };
 
+enum class SpatialRealizationKind : std::uint8_t { Compute, Memory };
+
+struct SpatialUnbindRealizationAction final {
+  SpatialRealizationKind kind;
+  PnrIndex realization;
+};
+
 using SpatialRealizationBindingAction =
-    std::variant<SpatialComputeBindingAction, SpatialMemoryBindingAction>;
+    std::variant<SpatialComputeBindingAction, SpatialMemoryBindingAction,
+                 SpatialUnbindRealizationAction>;
 
 enum class SpatialWholeNetDispositionKind : std::uint8_t {
   Preferred,
@@ -35,11 +43,14 @@ enum class SpatialWholeNetDispositionKind : std::uint8_t {
   RegisterFifo,
 };
 
+enum class SpatialWholeNetRoutingScope : std::uint8_t { Reroute, MissingOnly };
+
 struct SpatialWholeNetRoutingAction final {
   PnrIndex logicalNet;
   SpatialWholeNetDispositionKind disposition =
       SpatialWholeNetDispositionKind::Preferred;
   PnrIndex registerFifoTransfer = getInvalidPnrIndex();
+  SpatialWholeNetRoutingScope scope = SpatialWholeNetRoutingScope::Reroute;
 };
 
 /// One way an external net can adopt an admitted register-FIFO option: the

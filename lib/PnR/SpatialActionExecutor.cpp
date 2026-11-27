@@ -4,14 +4,15 @@
 
 #include "InitializerRelationSolver.h"
 #include "SpatialActionExecutorInternal.h"
-#include "SpatialCandidateStateInternal.h"
 #include "SpatialBindingRelationModel.h"
+#include "SpatialCandidateStateInternal.h"
 #include "SpatialCandidateTopologyPreference.h"
 #include "SpatialLocalTransferIndex.h"
 #include "SpatialMemoryConstraintModel.h"
 #include "SpatialProgressIndex.h"
 #include "SpatialRouteConstraintModel.h"
 #include "SpatialRouteCostStateInternal.h"
+#include "SpatialTagConstraintModel.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -330,6 +331,7 @@ SpatialActionExecutorScratch::prepare(SpatialCandidateState &candidate,
             explicitMemoryExposureMarks_.end(), 0);
   netEpoch_ = 0;
   dependencyEpoch_ = 0;
+  executionControl_ = executionControl;
   candidate_ = &candidate;
   return llvm::Error::success();
 }
@@ -444,21 +446,44 @@ llvm::Error SpatialActionExecutorScratch::markNet(PnrIndex logicalNet) {
     return executorError("Action dependency net is out of range");
   if (globalRouting_)
     return llvm::Error::success();
-  for (PnrIndex member :
-       candidate_->problem().routeConstraints().equalityClosure(logicalNet)) {
-    if (member >= netMarks_.size())
-      return executorError("route equality closure net is out of range");
-    if (netMarks_[member] == netEpoch_) {
-      pendingRouteKinds_[member] = PendingRouteKind::WholeNet;
-      pendingRouteAnchors_[member] = getInvalidPnrIndex();
-      continue;
-    }
-    netMarks_[member] = netEpoch_;
-    pendingRouteKinds_[member] = PendingRouteKind::WholeNet;
-    pendingRouteAnchors_[member] = getInvalidPnrIndex();
-    affectedNets_.push_back(member);
-  }
+  if (candidate_->supportsUnbinding())
+    markWholeNetDependency(logicalNet);
+  else
+    for (PnrIndex member :
+         candidate_->problem().routeConstraints().equalityClosure(logicalNet))
+      markWholeNetDependency(member);
   return llvm::Error::success();
+}
+
+void SpatialActionExecutorScratch::markWholeNetDependency(PnrIndex logicalNet) {
+  assert(logicalNet < netMarks_.size());
+  pendingRouteKinds_[logicalNet] = PendingRouteKind::WholeNet;
+  pendingRouteAnchors_[logicalNet] = getInvalidPnrIndex();
+  if (netMarks_[logicalNet] == netEpoch_)
+    return;
+  netMarks_[logicalNet] = netEpoch_;
+  affectedNets_.push_back(logicalNet);
+}
+
+void SpatialActionExecutorScratch::expandReadyRouteRelations(
+    const SpatialCandidateState &candidate) {
+  const auto &constraints = candidate.problem().routeConstraints();
+  for (std::size_t cursor = 0; cursor < affectedNets_.size(); ++cursor) {
+    const PnrIndex net = affectedNets_[cursor];
+    for (PnrIndex ordinal : constraints.netRelations(net)) {
+      const auto &relation = constraints.relations()[ordinal];
+      if (relation.kind != detail::SpatialRouteConstraintRelationKind::Equal)
+        continue;
+      const auto members = constraints.relationMembers(relation);
+      if (!llvm::all_of(members, [&](PnrIndex member) {
+            return candidate.netFullyReady(member);
+          }))
+        continue;
+      for (PnrIndex member : members)
+        if (netMarks_[member] != netEpoch_)
+          markWholeNetDependency(member);
+    }
+  }
 }
 
 llvm::Error SpatialActionExecutorScratch::markWholeNet(
@@ -473,6 +498,12 @@ llvm::Error SpatialActionExecutorScratch::markWholeNet(
   }
   if (llvm::Error error = markNet(action.logicalNet))
     return error;
+  if (action.scope == SpatialWholeNetRoutingScope::MissingOnly) {
+    if (!candidate_->supportsUnbinding())
+      return executorError(
+          "missing-sink routing requires a correction candidate");
+    pendingRouteKinds_[action.logicalNet] = PendingRouteKind::MissingSinks;
+  }
   explicitNetDispositionMarks_[action.logicalNet] = dependencyEpoch_;
   explicitNetDispositions_[action.logicalNet] = action.disposition;
   explicitRegisterFifoTransfers_[action.logicalNet] =
@@ -826,109 +857,6 @@ llvm::Error SpatialActionExecutorScratch::selectExternalAttachments(
   return llvm::Error::success();
 }
 
-llvm::Error SpatialActionExecutorScratch::applyComputeBinding(
-    SpatialMoveTransaction &move, SpatialCandidateState &candidate,
-    SpatialComputeBindingAction action) {
-  if (action.realization >=
-      candidate.problem().realizations().computeRealizations().size())
-    return executorError("compute realization is out of range");
-  const PnrIndex oldPlacement =
-      candidate.computeBinding(action.realization).placement;
-  const PnrIndex oldContext =
-      candidate.computeBinding(action.realization).instructionContext;
-  if (llvm::Error error = move.setComputeBinding(
-          action.realization, action.placement, action.instructionContext))
-    return error;
-  if (oldPlacement != action.placement ||
-      oldContext != action.instructionContext)
-    markChangedBindingRoot(action.realization);
-  if (oldPlacement == action.placement)
-    return llvm::Error::success();
-
-  const auto &problem = candidate.problem();
-  const auto &ports = problem.ports();
-  const auto offsets = ports.computeRealizationDemandOffsets();
-  for (PnrIndex demand : ports.computeRealizationDemands().slice(
-           offsets[action.realization],
-           offsets[action.realization + 1] - offsets[action.realization])) {
-    const FrozenSpatialPortDemand &record = ports.portDemands()[demand];
-    if (llvm::Error error = markNet(record.logicalNet))
-      return error;
-  }
-  return llvm::Error::success();
-}
-
-llvm::Error SpatialActionExecutorScratch::applyMemoryBinding(
-    SpatialMoveTransaction &move, SpatialCandidateState &candidate,
-    SpatialMemoryBindingAction action) {
-  if (action.realization >=
-      candidate.problem().realizations().memoryRealizations().size())
-    return executorError("memory realization is out of range");
-  const PnrIndex oldPlacement =
-      candidate.memoryBinding(action.realization).placement;
-  if (llvm::Error error =
-          move.setMemoryBinding(action.realization, action.placement))
-    return error;
-  if (oldPlacement != action.placement)
-    markChangedBindingRoot(
-        candidate.problem().bindingRelations().computeDecisionCount() +
-        action.realization);
-  if (oldPlacement == action.placement)
-    return llvm::Error::success();
-
-  const auto &problem = candidate.problem();
-  const auto &ports = problem.ports();
-  const auto &realizations = problem.realizations();
-  const FrozenSpatialMemoryRealization &owner =
-      realizations.memoryRealizations()[action.realization];
-  const auto demandOffsets = ports.memoryRealizationDemandOffsets();
-  for (PnrIndex demand : ports.memoryRealizationDemands().slice(
-           demandOffsets[action.realization],
-           demandOffsets[action.realization + 1] -
-               demandOffsets[action.realization])) {
-    const FrozenSpatialPortDemand &record = ports.portDemands()[demand];
-    if (llvm::Error error = markNet(record.logicalNet))
-      return error;
-  }
-
-  const auto &handshake = problem.handshake();
-  const auto &memory = problem.memory();
-  const PnrIndex operationDomainOffset =
-      handshake.memoryPlacementDomainOffsets()[action.placement];
-  for (PnrIndex localActor = 0; localActor < owner.actorCount; ++localActor) {
-    const PnrIndex actor = owner.actorOffset + localActor;
-    const FrozenSpatialMemoryOperationHandshakeDomain &planDomain =
-        handshake.memoryOperationDomains()[operationDomainOffset + localActor];
-    const PnrIndex currentPlan = candidate.memoryOperationPlan(actor);
-    const PnrIndex replacementPlan =
-        rangeContains(planDomain.planOffset, planDomain.planCount, currentPlan)
-            ? currentPlan
-            : planDomain.planOffset;
-    if (llvm::Error error = move.setMemoryOperationPlan(actor, replacementPlan))
-      return error;
-
-    for (PnrIndex use = memory.actorUseOffsets()[actor];
-         use < memory.actorUseOffsets()[actor + 1]; ++use) {
-      if (memory.rootedUses()[use].logicalBinding)
-        markChangedLogicalMemoryBinding(
-            *memory.rootedUses()[use].logicalBinding);
-      auto dispatchDomain = candidate.memoryDispatchDomain(use);
-      if (!dispatchDomain)
-        return dispatchDomain.takeError();
-      const PnrIndex currentDispatch = candidate.memoryUseDispatches_[use];
-      const PnrIndex replacementDispatch =
-          rangeContains((*dispatchDomain)->optionOffset,
-                        (*dispatchDomain)->optionCount, currentDispatch)
-              ? currentDispatch
-              : (*dispatchDomain)->optionOffset;
-      if (llvm::Error error =
-              move.setMemoryUseDispatch(use, replacementDispatch))
-        return error;
-    }
-  }
-  return llvm::Error::success();
-}
-
 llvm::Error
 SpatialActionExecutorScratch::apply(SpatialMoveTransaction &move,
                                     SpatialCandidateState &candidate,
@@ -944,6 +872,9 @@ SpatialActionExecutorScratch::apply(SpatialMoveTransaction &move,
                 if constexpr (std::is_same_v<Choice,
                                              SpatialComputeBindingAction>)
                   return applyComputeBinding(move, candidate, choice);
+                else if constexpr (std::is_same_v<
+                                       Choice, SpatialUnbindRealizationAction>)
+                  return applyUnbinding(move, candidate, choice);
                 else
                   return applyMemoryBinding(move, candidate, choice);
               },
@@ -1074,6 +1005,15 @@ llvm::Error SpatialActionExecutorScratch::reconcileBindingRelations(
             ? candidate.computeBinding(record.realization).placement
             : candidate.memoryBinding(record.realization).placement;
     const PnrIndex option = candidate.portAttachment(demand);
+    if (candidate.supportsUnbinding() && placement == getInvalidPnrIndex())
+      return move.setPortAttachment(demand, getInvalidPnrIndex());
+    if (candidate.supportsUnbinding() && option == getInvalidPnrIndex()) {
+      if (relationDecisionMarks_[decision] != dependencyEpoch_) {
+        relationDecisionMarks_[decision] = dependencyEpoch_;
+        relationDecisionQueue_.push_back(decision);
+      }
+      return llvm::Error::success();
+    }
     if (option >= ports.attachmentOptions().size())
       return executorError("PortDemand selected a foreign attachment");
     const FrozenSpatialAttachmentOption &attachment =
@@ -1082,7 +1022,8 @@ llvm::Error SpatialActionExecutorScratch::reconcileBindingRelations(
             FrozenSpatialAttachmentOwnerKind::PlacementDomain ||
         attachment.owner >= ports.placementDomains().size())
       return executorError("PortDemand attachment owner is malformed");
-    if (ports.placementDomains()[attachment.owner].placement == placement ||
+    if ((!candidate.supportsUnbinding() &&
+         ports.placementDomains()[attachment.owner].placement == placement) ||
         relationDecisionMarks_[decision] == dependencyEpoch_)
       return llvm::Error::success();
     relationDecisionMarks_[decision] = dependencyEpoch_;
@@ -1124,6 +1065,13 @@ llvm::Error SpatialActionExecutorScratch::reconcileBindingRelations(
                bindings.relations().relations()[relation])) {
         if (member.decision >= relationDecisionMarks_.size())
           return executorError("binding relation member is out of range");
+        if (candidate.supportsUnbinding() &&
+            member.decision >= bindings.portDecisionOffset() &&
+            member.decision < bindings.graphBoundaryDecisionOffset() &&
+            !candidate.terminalReady(
+                {FrozenSpatialTerminalBindingKind::PortDemand,
+                 member.decision - bindings.portDecisionOffset()}))
+          continue;
         if (member.decision < bindings.portDecisionOffset() ||
             relationDecisionMarks_[member.decision] == dependencyEpoch_)
           continue;
@@ -1150,12 +1098,21 @@ llvm::Error SpatialActionExecutorScratch::reconcileBindingRelations(
         fields["affected_attachment_count"] = relationDecisionQueue_.size();
         fields["released_attachment_count"] = releasedRelationDecisions_.size();
       });
-  auto solved = relationSolver_->solveCanonicalWithReleasedChoices(
-      candidate.problem()
-          .config()
-          .policy()
-          .search.initializer.assignmentAttemptLimitPerSeed,
-      fixedRelationChoices_, releasedRelationDecisions_);
+  const auto limit = candidate.problem()
+                         .config()
+                         .policy()
+                         .search.initializer.assignmentAttemptLimitPerSeed;
+  auto solved =
+      candidate.supportsUnbinding()
+          ? relationSolver_->solvePartialWithReleasedChoices(
+                limit, fixedRelationChoices_, releasedRelationDecisions_,
+                [&](PnrIndex relation) {
+                  return bindings.relationIsStructural(relation) &&
+                         bindings.relations().relations()[relation].kind !=
+                             detail::InitializerRelationKind::Equal;
+                })
+          : relationSolver_->solveCanonicalWithReleasedChoices(
+                limit, fixedRelationChoices_, releasedRelationDecisions_);
   if (!solved)
     return classifyRelationFailure(solved.takeError());
 
@@ -1163,6 +1120,8 @@ llvm::Error SpatialActionExecutorScratch::reconcileBindingRelations(
     const PnrIndex selected =
         solved->choices[bindings.portDecisionOffset() + demand];
     const auto choices = bindings.portAttachmentChoices(demand);
+    if (candidate.supportsUnbinding() && selected == getInvalidPnrIndex())
+      continue;
     if (selected >= choices.size())
       return executorError("relation solver returned a foreign attachment");
     if (candidate.portAttachment(demand) == choices[selected])
@@ -1208,15 +1167,21 @@ llvm::Error SpatialActionExecutorScratch::routeAffectedNets(
   if (llvm::Error error = router_.beginConstraintSweep(affectedNets_))
     return error;
   for (PnrIndex logicalNet : affectedNets_) {
+    if (candidate.supportsUnbinding() && executionControl_.stopRequested())
+      return llvm::make_error<SpatialActionTransitionFailure>(
+          SpatialActionTransitionFailureKind::Interrupted,
+          "Spatial routing interrupted before routing a net");
     if (llvm::Error error = routeCosts_->selectLogicalNet(logicalNet))
       return error;
-    if (pendingRouteKinds_[logicalNet] == PendingRouteKind::WholeNet) {
+    if (pendingRouteKinds_[logicalNet] == PendingRouteKind::WholeNet ||
+        pendingRouteKinds_[logicalNet] == PendingRouteKind::MissingSinks) {
       std::optional<PnrIndex> selectedLocal;
       const SpatialWholeNetDispositionKind disposition =
           explicitNetDispositionMarks_[logicalNet] == dependencyEpoch_
               ? explicitNetDispositions_[logicalNet]
               : SpatialWholeNetDispositionKind::Preferred;
-      if (disposition == SpatialWholeNetDispositionKind::Preferred) {
+      if (disposition == SpatialWholeNetDispositionKind::Preferred &&
+          candidate.netFullyReady(logicalNet)) {
         if (context == SpatialActionExecutionContext::LocalTransferAdoption) {
           if (candidate.usesRegisterFifo(logicalNet))
             selectedLocal = candidate.registerFifoTransfer(logicalNet);
@@ -1301,8 +1266,21 @@ llvm::Error SpatialActionExecutorScratch::routeAffectedNets(
       if (llvm::Error error =
               move.setRegisterFifoTransfer(logicalNet, std::nullopt))
         return error;
+    if (candidate.supportsUnbinding() &&
+        (pendingRouteKinds_[logicalNet] == PendingRouteKind::WholeNet ||
+         pendingRouteKinds_[logicalNet] == PendingRouteKind::MissingSinks)) {
+      if (llvm::Error error = routeReadyNet(move, candidate, logicalNet,
+                                            endpointLimit, admitsUnrouted))
+        return error;
+      if (llvm::Error error = routeCosts_->acceptSelectedLogicalNet())
+        return error;
+      if (llvm::Error error = router_.finishConstraintNet(logicalNet))
+        return error;
+      continue;
+    }
     llvm::Expected<RouteCost> route = [&]() -> llvm::Expected<RouteCost> {
       switch (pendingRouteKinds_[logicalNet]) {
+      case PendingRouteKind::MissingSinks:
       case PendingRouteKind::WholeNet:
         return router_.routeWholeNetInMove(move, candidate, *routeCosts_,
                                            logicalNet, endpointLimit);
@@ -1548,8 +1526,21 @@ llvm::Expected<SpatialActionProbe> SpatialActionExecutorScratch::probeBatch(
     return executorError("another Action probe is active");
   if (candidate_ != &candidate || !routeCosts_ || !currentObjective_)
     return executorError("executor was not prepared for this candidate");
-  if (llvm::Error error = validateCanonicalSpatialActionBatch(actions))
+  if (llvm::Error error = candidate.supportsUnbinding()
+                              ? verifyRealizationOverlay(candidate, actions)
+                              : validateCanonicalSpatialActionBatch(actions))
     return std::move(error);
+  if (!candidate.isComplete() &&
+      (context == SpatialActionExecutionContext::ExactRepair ||
+       context == SpatialActionExecutionContext::FinalClosure ||
+       context == SpatialActionExecutionContext::LocalTransferAdoption))
+    return executorError("this Action context requires a complete placement");
+  if (candidate.supportsUnbinding()) {
+    if (executionControl_.stopRequested())
+      return llvm::make_error<SpatialActionTransitionFailure>(
+          SpatialActionTransitionFailureKind::Interrupted,
+          "Spatial Action interrupted before applying its bindings");
+  }
   auto routeCut =
       resolveRuntimeLiteralBreaker(candidate, context, runtimeBreaker);
   if (!routeCut)
@@ -1571,15 +1562,39 @@ llvm::Expected<SpatialActionProbe> SpatialActionExecutorScratch::probeBatch(
     if (llvm::Error error = apply(move, candidate, action))
       return restoreAfterFailure(move, std::move(error), false);
   }
-  if (llvm::Error error =
-          reconcileExplicitLogicalMemoryBindings(move, candidate))
-    return restoreAfterFailure(move, std::move(error), false);
-  if (llvm::Error error = reconcileExplicitMemoryExposures(move, candidate))
-    return restoreAfterFailure(move, std::move(error), false);
-  if (llvm::Error error = reconcileExplicitMemoryDispatches(move, candidate))
-    return restoreAfterFailure(move, std::move(error), false);
-  if (llvm::Error error = reconcileBindingRelations(move, candidate))
-    return restoreAfterFailure(move, std::move(error), false);
+  if (candidate.supportsUnbinding()) {
+    if (llvm::Error error = reconcileBindingRelations(move, candidate))
+      return restoreAfterFailure(move, std::move(error), false);
+    if (llvm::Error error = reconcilePartialMemory(move, candidate))
+      return restoreAfterFailure(move, std::move(error), false);
+    if (candidate.isComplete()) {
+      if (llvm::Error error =
+              reconcileExplicitLogicalMemoryBindings(move, candidate))
+        return restoreAfterFailure(move, std::move(error), false);
+      if (llvm::Error error = reconcileExplicitMemoryExposures(move, candidate))
+        return restoreAfterFailure(move, std::move(error), false);
+      if (llvm::Error error =
+              reconcileExplicitMemoryDispatches(move, candidate))
+        return restoreAfterFailure(move, std::move(error), false);
+    }
+  } else {
+    if (llvm::Error error =
+            reconcileExplicitLogicalMemoryBindings(move, candidate))
+      return restoreAfterFailure(move, std::move(error), false);
+    if (llvm::Error error = reconcileExplicitMemoryExposures(move, candidate))
+      return restoreAfterFailure(move, std::move(error), false);
+    if (llvm::Error error = reconcileExplicitMemoryDispatches(move, candidate))
+      return restoreAfterFailure(move, std::move(error), false);
+    if (llvm::Error error = reconcileBindingRelations(move, candidate))
+      return restoreAfterFailure(move, std::move(error), false);
+  }
+  if (candidate.supportsUnbinding()) {
+    expandReadyRouteRelations(candidate);
+    // Binding setters release local disposition claims before route search.
+    if (llvm::Error error = routeCosts_->synchronizeCandidateTraversals(
+            move.touchedRouteTraversals()))
+      return restoreAfterFailure(move, std::move(error), false);
+  }
   llvm::sort(affectedNets_);
   affectedNets_.erase(
       std::unique(affectedNets_.begin(), affectedNets_.end()),
@@ -1607,6 +1622,10 @@ llvm::Expected<SpatialActionProbe> SpatialActionExecutorScratch::probeBatch(
         move,
         executorError(
             "runtime-counterexample route breaker is outside its probe region"),
+        false);
+  if (negotiatedRouting && !candidate.isComplete())
+    return restoreAfterFailure(
+        move, executorError("global routing requires a complete placement"),
         false);
   if (negotiatedRouting) {
     const auto &routing = candidate.problem().config().policy().search.routing;
@@ -1653,11 +1672,15 @@ llvm::Expected<SpatialActionProbe> SpatialActionExecutorScratch::probeBatch(
   auto closed = move.close();
   if (!closed) {
     auto error = closed.takeError();
-    if (context == SpatialActionExecutionContext::LocalTransferAdoption)
+    if (context == SpatialActionExecutionContext::LocalTransferAdoption ||
+        candidate.supportsUnbinding())
       error = llvm::handleErrors(
           std::move(error),
           [](const detail::SpatialRouteConstraintViolation &failure) {
             return detail::intrinsicTransitionFailure(failure.message());
+          },
+          [](const detail::SpatialTagRelationViolation &failure) {
+            return detail::intrinsicTransitionFailure(failure.description());
           });
     return restoreAfterFailure(move, std::move(error), negotiatedRouting);
   }

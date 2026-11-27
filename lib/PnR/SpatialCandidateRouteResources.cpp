@@ -55,13 +55,15 @@ llvm::Error SpatialMoveTransaction::collectRouteTraversalDeltas() {
         return candidateError(
             "register-FIFO transfer also has a proposed external route");
       }
-    } else if (!route.initiallyRouted() && route.proposedRouted()) {
+    } else if (!state_->supportsUnbinding_ && !route.initiallyRouted() &&
+               route.proposedRouted()) {
       if (proposedUnroutedObligationCount < sinkCount) {
         rollbackAppliedRouteResources();
         return candidateError("unrouted obligation count underflows u64");
       }
       proposedUnroutedObligationCount -= sinkCount;
-    } else if (route.initiallyRouted() && !route.proposedRouted()) {
+    } else if (!state_->supportsUnbinding_ && route.initiallyRouted() &&
+               !route.proposedRouted()) {
       if (sinkCount > std::numeric_limits<std::uint64_t>::max() -
                           proposedUnroutedObligationCount) {
         rollbackAppliedRouteResources();
@@ -129,7 +131,9 @@ llvm::Error SpatialMoveTransaction::collectRouteTraversalDeltas() {
         return error;
       }
   }
-  state_->unroutedObligationCount_ = proposedUnroutedObligationCount;
+  state_->unroutedObligationCount_ =
+      state_->supportsUnbinding_ ? state_->countReadyUnroutedObligations()
+                                 : proposedUnroutedObligationCount;
   routeViolationApplied_ = true;
   routeDeltasCollected_ = true;
   return llvm::Error::success();

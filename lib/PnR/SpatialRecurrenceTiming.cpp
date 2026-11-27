@@ -224,6 +224,8 @@ memoryPublicationLatency(const SpatialCandidateState &candidate,
   for (PnrIndex use = offsets[actor.ownerActor];
        use < offsets[actor.ownerActor + 1]; ++use) {
     const PnrIndex optionOrdinal = candidate.memoryUseDispatch(use);
+    if (candidate.supportsUnbinding() && optionOrdinal == getInvalidPnrIndex())
+      return std::optional<std::uint64_t>{};
     if (optionOrdinal >= problem.memory().dispatchOptions().size())
       return projectionInvalid("memory use selects a foreign dispatch option");
     const FrozenSpatialMemoryDispatchOption &option =

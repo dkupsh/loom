@@ -4,6 +4,7 @@
 #include "PnR/HandshakeCandidateState.h"
 #include "PnR/RouteTreeState.h"
 #include "PnR/SpatialPnrProblem.h"
+#include "PnR/SpatialPnrWorkLedger.h"
 #include "PnR/SpatialProgressState.h"
 #include "PnR/SpatialRecurrenceTiming.h"
 #include "PnR/SpatialRouteResourceState.h"
@@ -311,6 +312,22 @@ public:
   create(const FrozenSpatialPnrProblem &,
          SpatialCandidateInitialization) = delete;
 
+  /// Construct an empty placement with canonical graph-boundary attachments.
+  static llvm::Expected<SpatialCandidateStateHandle>
+  createUnbound(FrozenSpatialPnrProblemHandle problem);
+  /// Enables correction mutations on a committed candidate from another
+  /// Spatial owner, retaining its current decisions and derived state.
+  llvm::Error enableUnbinding();
+  bool supportsUnbinding() const { return supportsUnbinding_; }
+  std::size_t unplacedCount() const;
+  bool isComplete() const { return unplacedCount() == 0; }
+  bool terminalReady(FrozenSpatialTerminalBinding terminal) const;
+  bool sourceReady(PnrIndex logicalNet) const;
+  bool sinkReady(PnrIndex logicalNet, PnrIndex sink) const;
+  bool netFullyReady(PnrIndex logicalNet) const;
+  bool memoryUseOwnerBound(PnrIndex use) const;
+  bool logicalMemoryReady(PnrIndex binding) const;
+
   /// Reconstructs an independent candidate from this candidate's selected
   /// decisions and complete RouteTrees. Rebuildable capacity, tag, handshake,
   /// timing, and objective state is derived again from its semantic owners.
@@ -324,7 +341,6 @@ public:
   static llvm::Expected<SpatialCandidateStateHandle>
   materializeFullyRouted(const SpatialFullyRoutedSnapshot &snapshot);
 
-  SpatialCandidateState(const SpatialCandidateState &) = delete;
   SpatialCandidateState(SpatialCandidateState &&) = delete;
   SpatialCandidateState &operator=(const SpatialCandidateState &) = delete;
   SpatialCandidateState &operator=(SpatialCandidateState &&) = delete;
@@ -544,6 +560,17 @@ public:
   beginMove(SpatialCandidateScratch &) && = delete;
 
 private:
+  SpatialCandidateState(const SpatialCandidateState &) = default;
+  llvm::Expected<SpatialCandidateStateHandle> cloneCommitted() const;
+
+  static llvm::Expected<SpatialCandidateStateHandle>
+  createImpl(FrozenSpatialPnrProblemHandle problem,
+             SpatialCandidateInitialization initialization,
+             bool supportsUnbinding);
+  std::uint64_t countReadyUnroutedObligations() const;
+  std::vector<std::uint8_t> tagRelationNetReadiness() const;
+  llvm::Expected<std::uint64_t> measureReadyOperandIngressPressure() const;
+
   SpatialCandidateState(
       FrozenSpatialPnrProblemHandle problem,
       std::vector<SpatialComputeBindingSelection> computeBindings,
@@ -723,6 +750,7 @@ private:
   std::vector<PnrIndex> runtimeCounterexampleClauseTrueCounts_;
   std::vector<std::uint8_t> runtimeCounterexampleClauseViolated_;
   std::uint64_t runtimeCounterexampleViolation_ = 0;
+  bool supportsUnbinding_ = false;
   SpatialMoveTransaction *activeTransaction_ = nullptr;
 
   friend class SpatialActionDomainScratch;
@@ -887,6 +915,7 @@ private:
   std::uint64_t initialUnroutedObligationCount_ = 0;
   std::uint64_t initialAtomicCapacityOveruse_ = 0;
   std::uint64_t initialStaticSchedulePressure_ = 0;
+  std::uint64_t initialSharedOperandIngressPressure_ = 0;
   std::uint64_t initialWorstRouteArrivalDelayQuanta_ = 0;
   std::uint64_t initialTotalRouteNegativeSlackQuanta_ = 0;
   std::uint64_t initialRuntimeCounterexampleViolation_ = 0;

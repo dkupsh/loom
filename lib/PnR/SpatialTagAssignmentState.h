@@ -41,6 +41,7 @@ struct SpatialTagAssignmentScratchStorage final {
   std::vector<PnrIndex> rebuiltNets;
   std::vector<PnrIndex> synchronizedNets;
   std::vector<PnrIndex> changedDomains;
+  std::vector<std::uint8_t> oldNetReadiness;
   SpatialTagContinuityScratch continuityScratch;
   SpatialTagInterferenceUpdateScratch interferenceScratch;
   SpatialTagColoringCache stagedColoringCache;
@@ -58,6 +59,7 @@ struct SpatialTagAssignmentStateStorage final {
   SpatialTagColoringCache coloringCache;
   std::vector<PnrIndex> residentCounts;
   std::vector<std::uint8_t> classBuilt;
+  std::vector<std::uint8_t> netReadiness;
   std::uint64_t unassignedCount = 0;
   std::uint64_t conflictCount = 0;
   std::uint64_t residentCapacityOveruse = 0;

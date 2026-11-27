@@ -36,6 +36,8 @@ llvm::Expected<bool> SpatialCandidateState::runtimeCounterexampleLiteralHolds(
         tagValues) const {
   if (literal.kind ==
       FrozenNoGoodResolvedLiteral::Kind::SpatialMappingIdentityEquals) {
+    if (!isComplete())
+      return false;
     if (!literal.importedMapping)
       return candidateError(
           "runtime-counterexample SpatialMapping cache is absent");
@@ -53,6 +55,11 @@ llvm::Expected<bool> SpatialCandidateState::runtimeCounterexampleLiteralHolds(
     return candidateError(
         "runtime-counterexample literal has a foreign RouteTree");
 
+  if (!literal.sink &&
+      literal.kind !=
+          FrozenNoGoodResolvedLiteral::Kind::TransferAttachmentEquals &&
+      !netFullyReady(literal.logicalNet))
+    return false;
   if (usesRegisterFifo(literal.logicalNet))
     return false;
 

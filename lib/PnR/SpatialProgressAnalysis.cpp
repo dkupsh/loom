@@ -139,6 +139,9 @@ llvm::Expected<bool> loom::pnr::spatialRouteProgressDependencySatisfied(
       std::get_if<FrozenSpatialExternalSinkPrerequisite>(&prerequisite);
   if (external && external->sink >= net.sinkCount)
     return invalid("external progress prerequisite is out of range");
+  if (!candidate.sinkReady(logicalNet, dependentSink) ||
+      (external && !candidate.sinkReady(logicalNet, external->sink)))
+    return true;
   auto localBoundary = spatialTerminalProvidesLocalProgressBoundary(
       candidate, candidate.problem()
                      .transfers()
@@ -439,6 +442,8 @@ loom::pnr::projectSpatialNetCapacityProofInputs(
         return std::move(error);
 
     const auto endpoint = tree.sinkEndpoint(sink);
+    if (!endpoint && candidate.supportsUnbinding())
+      continue;
     if (!endpoint)
       return invalid("routed capacity proof channel has no sink endpoint");
     auto slot = tree.findNode(*endpoint);

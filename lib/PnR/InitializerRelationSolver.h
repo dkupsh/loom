@@ -99,8 +99,8 @@ public:
   PnrIndex decisionCount() const {
     return static_cast<PnrIndex>(decisionChoiceOffsets_.size() - 1);
   }
-  bool relationSatisfied(PnrIndex relation,
-                         llvm::ArrayRef<PnrIndex> choices) const;
+  bool relationSatisfied(PnrIndex relation, llvm::ArrayRef<PnrIndex> choices,
+                         bool skipAbsent = false) const;
   llvm::Error verifyChoices(llvm::ArrayRef<PnrIndex> choices) const;
 
 private:
@@ -183,6 +183,11 @@ public:
       llvm::ArrayRef<PnrIndex> releasedDecisions,
       llvm::function_ref<llvm::Expected<bool>(llvm::ArrayRef<PnrIndex>)>
           validateCompleteAssignment);
+  llvm::Expected<InitializerRelationSolveResult>
+  solvePartialWithReleasedChoices(
+      std::uint64_t assignmentLimit, llvm::ArrayRef<PnrIndex> fixedChoices,
+      llvm::ArrayRef<PnrIndex> releasedDecisions,
+      llvm::function_ref<bool(PnrIndex)> checkBoundSubset);
   llvm::Expected<InitializerRelationSolveResult> solveCanonicalWithFixedChoices(
       std::uint64_t assignmentLimit, llvm::ArrayRef<PnrIndex> fixedChoices,
       llvm::function_ref<llvm::Expected<bool>(llvm::ArrayRef<PnrIndex>)>
@@ -326,6 +331,13 @@ private:
       llvm::ArrayRef<PnrIndex> preferredChoices,
       llvm::function_ref<llvm::Expected<bool>(llvm::ArrayRef<PnrIndex>)>
           validateCompleteAssignment);
+
+  llvm::Expected<InitializerRelationSolveResult> solveReleasedChoices(
+      std::uint64_t assignmentLimit, llvm::ArrayRef<PnrIndex> fixedChoices,
+      llvm::ArrayRef<PnrIndex> releasedDecisions,
+      llvm::function_ref<llvm::Expected<bool>(llvm::ArrayRef<PnrIndex>)>
+          validateCompleteAssignment,
+      llvm::function_ref<bool(PnrIndex)> checkBoundSubset);
 
   const InitializerRelationModel *model_ = nullptr;
   std::vector<PnrIndex> decisionChoiceOffsets_;

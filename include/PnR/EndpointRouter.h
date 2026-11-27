@@ -228,6 +228,11 @@ public:
   std::size_t retainedStorageBytes() const;
 
 private:
+  friend class SpatialNetRouterScratch;
+
+  void restoreExpansionCount(std::uint64_t count) {
+    endpointExpansionCount_ = count;
+  }
   struct RouteQueueEntry final {
     RouteCost key = 0;
     PnrIndex state = 0;

@@ -148,7 +148,6 @@ private:
 class SpatialTagAssignmentState final {
 public:
   SpatialTagAssignmentState(SpatialTagAssignmentState &&) noexcept;
-  SpatialTagAssignmentState(const SpatialTagAssignmentState &) = delete;
   SpatialTagAssignmentState &
   operator=(const SpatialTagAssignmentState &) = delete;
   SpatialTagAssignmentState &operator=(SpatialTagAssignmentState &&) = delete;
@@ -169,6 +168,7 @@ public:
   bool domainValueConflicts(PnrIndex domain, const llvm::APInt &value) const;
 
 private:
+  SpatialTagAssignmentState(const SpatialTagAssignmentState &);
   explicit SpatialTagAssignmentState(
       std::unique_ptr<detail::SpatialTagAssignmentStateStorage> storage);
 
@@ -176,7 +176,8 @@ private:
   create(const FrozenSpatialPnrProblem &problem,
          llvm::ArrayRef<RouteTreeStateHandle> routes);
   llvm::Expected<SpatialTagAssignmentState>
-  projectVerifiedRoutes(llvm::ArrayRef<const RouteTreeState *> routes) const;
+  projectVerifiedRoutes(llvm::ArrayRef<const RouteTreeState *> routes,
+                        llvm::ArrayRef<std::uint8_t> netReadiness) const;
   llvm::Expected<SpatialTagAssignmentSummary>
   summarizeCurrentState(bool includeDomainDetails) const;
   llvm::Expected<SpatialTagAssignmentDelta>
@@ -196,7 +197,8 @@ private:
       llvm::ArrayRef<std::optional<RouteTreeTransaction>> routeTransactions,
       llvm::ArrayRef<PnrIndex> touchedRoutes,
       llvm::ArrayRef<SpatialTagValueUpdate> valueUpdates,
-      SpatialTagAssignmentScratch &scratch);
+      SpatialTagAssignmentScratch &scratch,
+      llvm::ArrayRef<std::uint8_t> netReadiness);
   void commit(SpatialTagAssignmentScratch &scratch) noexcept;
   void rollback(SpatialTagAssignmentScratch &scratch) noexcept;
 

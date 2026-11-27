@@ -57,6 +57,19 @@ llvm::Error increment(PnrIndex &value, PnrIndex amount,
   return llvm::Error::success();
 }
 
+std::pair<PnrIndex, PnrIndex>
+contextEnvelopeSlice(llvm::ArrayRef<PnrIndex> offsets, PnrIndex context) {
+  if (context == getInvalidPnrIndex())
+    return {0, 0};
+  return {offsets[context], offsets[context + 1] - offsets[context]};
+}
+
+std::optional<PnrIndex> planEnvelope(llvm::ArrayRef<PnrIndex> envelopes,
+                                     PnrIndex plan) {
+  if (plan == getInvalidPnrIndex())
+    return std::nullopt;
+  return envelopes[plan];
+}
 
 } // namespace
 
@@ -66,6 +79,8 @@ SpatialMoveTransaction::SpatialMoveTransaction(
       initialUnroutedObligationCount_(state_->unroutedObligationCount_),
       initialAtomicCapacityOveruse_(state_->atomicCapacityOveruse_),
       initialStaticSchedulePressure_(state_->staticSchedulePressure_),
+      initialSharedOperandIngressPressure_(
+          state_->sharedOperandIngressPressure_),
       initialWorstRouteArrivalDelayQuanta_(
           state_->worstRouteArrivalDelayQuanta_),
       initialTotalRouteNegativeSlackQuanta_(
@@ -95,6 +110,8 @@ SpatialMoveTransaction::SpatialMoveTransaction(
       initialUnroutedObligationCount_(other.initialUnroutedObligationCount_),
       initialAtomicCapacityOveruse_(other.initialAtomicCapacityOveruse_),
       initialStaticSchedulePressure_(other.initialStaticSchedulePressure_),
+      initialSharedOperandIngressPressure_(
+          other.initialSharedOperandIngressPressure_),
       initialWorstRouteArrivalDelayQuanta_(
           other.initialWorstRouteArrivalDelayQuanta_),
       initialTotalRouteNegativeSlackQuanta_(
@@ -601,18 +618,24 @@ llvm::Error SpatialMoveTransaction::setRegisterFifoTransfer(
   affectedPairingGroups.erase(
       std::unique(affectedPairingGroups.begin(), affectedPairingGroups.end()),
       affectedPairingGroups.end());
-  auto oldPairingPressure = detail::measureSpatialOperandIngressPressure(
-      *state_->problem_, state_->portAttachments_,
-      state_->registerFifoTransfers_, affectedPairingGroups);
+  auto oldPairingPressure =
+      state_->supportsUnbinding_
+          ? llvm::Expected<std::uint64_t>(0)
+          : detail::measureSpatialOperandIngressPressure(
+                *state_->problem_, state_->portAttachments_,
+                state_->registerFifoTransfers_, affectedPairingGroups);
   if (!oldPairingPressure)
     return oldPairingPressure.takeError();
 
   recordRegisterFifoTransfer(logicalNet);
   markNet(logicalNet);
   state_->registerFifoTransfers_[logicalNet] = replacement;
-  auto newPairingPressure = detail::measureSpatialOperandIngressPressure(
-      *state_->problem_, state_->portAttachments_,
-      state_->registerFifoTransfers_, affectedPairingGroups);
+  auto newPairingPressure =
+      state_->supportsUnbinding_
+          ? llvm::Expected<std::uint64_t>(0)
+          : detail::measureSpatialOperandIngressPressure(
+                *state_->problem_, state_->portAttachments_,
+                state_->registerFifoTransfers_, affectedPairingGroups);
   if (!newPairingPressure)
     return newPairingPressure.takeError();
   if (*oldPairingPressure > state_->sharedOperandIngressPressure_)
@@ -661,7 +684,8 @@ llvm::Error SpatialMoveTransaction::setRegisterFifoTransfer(
             recordTraversalSelectionDelta(selected.readTraversal, 0, 1))
       return error;
   }
-  if (state_->routeTrees_[logicalNet]->isUnrouted()) {
+  if (!state_->supportsUnbinding_ &&
+      state_->routeTrees_[logicalNet]->isUnrouted()) {
     const std::uint64_t sinkCount =
         state_->problem_->transfers().logicalNets()[logicalNet].sinkCount;
     if (!oldOption && newOption) {
@@ -689,20 +713,27 @@ llvm::Error SpatialMoveTransaction::setComputeBinding(
   if (realization >= realizations.size())
     return candidateError("compute realization is out of range");
   const auto &record = realizations[realization];
-  if (!rangeContains(record.placementOffset, record.placementCount, placement))
-    return candidateError("new compute placement is outside its domain");
-  const auto &placementRecord =
-      state_->problem_->realizations().computePlacements()[placement];
-  if (!rangeContains(placementRecord.contextOffset,
-                     placementRecord.contextCount, instructionContext))
-    return candidateError("new instruction context is outside its domain");
+  const bool unbinding = state_->supportsUnbinding_ &&
+                         placement == getInvalidPnrIndex() &&
+                         instructionContext == getInvalidPnrIndex();
+  if (!unbinding) {
+    if (!rangeContains(record.placementOffset, record.placementCount,
+                       placement))
+      return candidateError("new compute placement is outside its domain");
+    const auto &placementRecord =
+        state_->problem_->realizations().computePlacements()[placement];
+    if (!rangeContains(placementRecord.contextOffset,
+                       placementRecord.contextCount, instructionContext))
+      return candidateError("new instruction context is outside its domain");
+  }
   const auto old = state_->computeBindings_[realization];
   if (old.placement == placement &&
       old.instructionContext == instructionContext)
     return llvm::Error::success();
   const auto relationChoice =
-      state_->problem_->bindingRelations().computeChoiceOrdinal(
-          realization, placement, instructionContext);
+      unbinding ? std::optional(getInvalidPnrIndex())
+                : state_->problem_->bindingRelations().computeChoiceOrdinal(
+                      realization, placement, instructionContext);
   if (!relationChoice)
     return candidateError("new compute binding has no relation-domain choice");
   auto schedulePressure =
@@ -747,18 +778,20 @@ llvm::Error SpatialMoveTransaction::setComputeBinding(
   const auto overuse =
       state_->problem_->capacity().computeInstructionContextOveruse();
   if (llvm::Error error = replaceContribution(
-          overuse[old.instructionContext], overuse[instructionContext],
+          old.instructionContext == getInvalidPnrIndex()
+              ? 0
+              : overuse[old.instructionContext],
+          unbinding ? 0 : overuse[instructionContext],
           state_->atomicCapacityOveruse_, "compute capacity overuse"))
     return error;
   const auto envelopeOffsets =
       state_->problem_->capacity().computeInstructionContextEnvelopeOffsets();
+  const auto [oldOffset, oldCount] =
+      contextEnvelopeSlice(envelopeOffsets, old.instructionContext);
+  const auto [newOffset, newCount] =
+      contextEnvelopeSlice(envelopeOffsets, instructionContext);
   if (llvm::Error error = state_->replaceResourceTimeEnvelopeSlice(
-          envelopeOffsets[old.instructionContext],
-          envelopeOffsets[old.instructionContext + 1] -
-              envelopeOffsets[old.instructionContext],
-          envelopeOffsets[instructionContext],
-          envelopeOffsets[instructionContext + 1] -
-              envelopeOffsets[instructionContext]))
+          oldOffset, oldCount, newOffset, newCount))
     return error;
   state_->computeBindings_[realization] = {placement, instructionContext};
   state_->bindingRelationChoices_[realization] = *relationChoice;
@@ -775,13 +808,17 @@ llvm::Error SpatialMoveTransaction::setMemoryBinding(PnrIndex realization,
   if (realization >= realizations.size())
     return candidateError("memory realization is out of range");
   const auto &record = realizations[realization];
-  if (!rangeContains(record.placementOffset, record.placementCount, placement))
+  const bool unbinding =
+      state_->supportsUnbinding_ && placement == getInvalidPnrIndex();
+  if (!unbinding &&
+      !rangeContains(record.placementOffset, record.placementCount, placement))
     return candidateError("new memory placement is outside its domain");
   if (state_->memoryBindings_[realization].placement == placement)
     return llvm::Error::success();
   const auto relationChoice =
-      state_->problem_->bindingRelations().memoryChoiceOrdinal(realization,
-                                                               placement);
+      unbinding ? std::optional(getInvalidPnrIndex())
+                : state_->problem_->bindingRelations().memoryChoiceOrdinal(
+                      realization, placement);
   if (!relationChoice)
     return candidateError("new memory binding has no relation-domain choice");
   auto schedulePressure =
@@ -804,12 +841,17 @@ SpatialMoveTransaction::setPortAttachment(PnrIndex demand,
                                           PnrIndex attachmentOption) {
   if (llvm::Error error = ensureCollecting())
     return error;
+  const bool releasing =
+      state_->supportsUnbinding_ && attachmentOption == getInvalidPnrIndex();
   if (demand >= state_->portAttachments_.size() ||
-      attachmentOption >= state_->problem_->ports().attachmentOptions().size())
+      (!releasing && attachmentOption >=
+                         state_->problem_->ports().attachmentOptions().size()))
     return candidateError("new PortDemand attachment is out of range");
   const auto relationChoice =
-      state_->problem_->bindingRelations().portAttachmentChoiceOrdinal(
-          demand, attachmentOption);
+      releasing
+          ? std::optional(getInvalidPnrIndex())
+          : state_->problem_->bindingRelations().portAttachmentChoiceOrdinal(
+                demand, attachmentOption);
   if (!relationChoice)
     return candidateError(
         "new PortDemand attachment has no relation-domain choice");
@@ -826,9 +868,12 @@ SpatialMoveTransaction::setPortAttachment(PnrIndex demand,
 
   const auto affectedPairingGroups =
       state_->problem_->ports().operandPairingGroupsForDemand(demand);
-  auto oldPairingPressure = detail::measureSpatialOperandIngressPressure(
-      *state_->problem_, state_->portAttachments_,
-      state_->registerFifoTransfers_, affectedPairingGroups);
+  auto oldPairingPressure =
+      state_->supportsUnbinding_
+          ? llvm::Expected<std::uint64_t>(0)
+          : detail::measureSpatialOperandIngressPressure(
+                *state_->problem_, state_->portAttachments_,
+                state_->registerFifoTransfers_, affectedPairingGroups);
   if (!oldPairingPressure)
     return oldPairingPressure.takeError();
 
@@ -849,9 +894,12 @@ SpatialMoveTransaction::setPortAttachment(PnrIndex demand,
   state_->bindingRelationChoices_
       [state_->problem_->bindingRelations().portDecisionOffset() + demand] =
       *relationChoice;
-  auto newPairingPressure = detail::measureSpatialOperandIngressPressure(
-      *state_->problem_, state_->portAttachments_,
-      state_->registerFifoTransfers_, affectedPairingGroups);
+  auto newPairingPressure =
+      state_->supportsUnbinding_
+          ? llvm::Expected<std::uint64_t>(0)
+          : detail::measureSpatialOperandIngressPressure(
+                *state_->problem_, state_->portAttachments_,
+                state_->registerFifoTransfers_, affectedPairingGroups);
   if (!newPairingPressure)
     return newPairingPressure.takeError();
   if (*oldPairingPressure > state_->sharedOperandIngressPressure_)
@@ -906,8 +954,11 @@ llvm::Error SpatialMoveTransaction::setMemoryOperationPlan(PnrIndex actor,
                                                            PnrIndex plan) {
   if (llvm::Error error = ensureCollecting())
     return error;
+  const bool releasing =
+      state_->supportsUnbinding_ && plan == getInvalidPnrIndex();
   if (actor >= state_->memoryOperationPlans_.size() ||
-      plan >= state_->problem_->handshake().memoryOperationPlans().size())
+      (!releasing &&
+       plan >= state_->problem_->handshake().memoryOperationPlans().size()))
     return candidateError("new memory operation plan is out of range");
   const PnrIndex old = state_->memoryOperationPlans_[actor];
   state_->memoryOperationPlans_[actor] = plan;
@@ -926,14 +977,15 @@ llvm::Error SpatialMoveTransaction::setMemoryOperationPlan(PnrIndex actor,
     return error;
   const auto overuse =
       state_->problem_->capacity().memoryOperationPlanOveruse();
-  if (llvm::Error error = replaceContribution(overuse[old], overuse[plan],
-                                              state_->atomicCapacityOveruse_,
-                                              "memory capacity overuse"))
+  if (llvm::Error error = replaceContribution(
+          old == getInvalidPnrIndex() ? 0 : overuse[old],
+          releasing ? 0 : overuse[plan], state_->atomicCapacityOveruse_,
+          "memory capacity overuse"))
     return error;
   const auto planEnvelopes =
       state_->problem_->capacity().memoryOperationPlanEnvelopes();
   if (llvm::Error error = state_->replaceResourceTimeEnvelope(
-          planEnvelopes[old], planEnvelopes[plan]))
+          planEnvelope(planEnvelopes, old), planEnvelope(planEnvelopes, plan)))
     return error;
   state_->memoryOperationPlans_[actor] = plan;
   return llvm::Error::success();
@@ -944,7 +996,8 @@ llvm::Error SpatialMoveTransaction::setLogicalMemoryBinding(
   if (llvm::Error error = ensureCollecting())
     return error;
   if (binding >= state_->logicalMemoryBindings_.size() ||
-      target >= state_->problem_->memory().bindingTargets().size())
+      (target >= state_->problem_->memory().bindingTargets().size() &&
+       !(state_->supportsUnbinding_ && target == getInvalidPnrIndex())))
     return candidateError("new logical memory binding is out of range");
 
   const SpatialLogicalMemoryBindingSelection replacement{target,
@@ -955,7 +1008,9 @@ llvm::Error SpatialMoveTransaction::setLogicalMemoryBinding(
     return llvm::Error::success();
 
   state_->logicalMemoryBindings_[binding] = replacement;
-  if (llvm::Error error = state_->validateLogicalMemoryBinding(binding)) {
+  if (llvm::Error error = target == getInvalidPnrIndex()
+                              ? llvm::Error::success()
+                              : state_->validateLogicalMemoryBinding(binding)) {
     state_->logicalMemoryBindings_[binding] = old;
     return error;
   }
@@ -972,15 +1027,20 @@ SpatialMoveTransaction::setMemoryUseDispatch(PnrIndex use,
                                              PnrIndex dispatchOption) {
   if (llvm::Error error = ensureCollecting())
     return error;
+  const bool releasing =
+      state_->supportsUnbinding_ && dispatchOption == getInvalidPnrIndex();
   if (use >= state_->memoryUseDispatches_.size() ||
-      dispatchOption >= state_->problem_->memory().dispatchOptions().size())
+      (!releasing &&
+       dispatchOption >= state_->problem_->memory().dispatchOptions().size()))
     return candidateError("new memory dispatch is out of range");
-  auto domain = state_->memoryDispatchDomain(use);
-  if (!domain)
-    return domain.takeError();
-  if (!rangeContains((*domain)->optionOffset, (*domain)->optionCount,
-                     dispatchOption))
-    return candidateError("new memory dispatch is outside its domain");
+  if (!releasing) {
+    auto domain = state_->memoryDispatchDomain(use);
+    if (!domain)
+      return domain.takeError();
+    if (!rangeContains((*domain)->optionOffset, (*domain)->optionCount,
+                       dispatchOption))
+      return candidateError("new memory dispatch is outside its domain");
+  }
 
   const PnrIndex old = state_->memoryUseDispatches_[use];
   if (old == dispatchOption)
@@ -1000,7 +1060,8 @@ SpatialMoveTransaction::setMemoryExposureSelection(PnrIndex exposure,
   if (llvm::Error error = ensureCollecting())
     return error;
   if (exposure >= state_->memoryExposureSelections_.size() ||
-      exposureOption >= state_->problem_->memory().exposureOptions().size())
+      (exposureOption >= state_->problem_->memory().exposureOptions().size() &&
+       !(state_->supportsUnbinding_ && exposureOption == getInvalidPnrIndex())))
     return candidateError("new memory exposure selection is out of range");
   const PnrIndex old = state_->memoryExposureSelections_[exposure];
   if (old == exposureOption)
@@ -1282,8 +1343,8 @@ llvm::Error SpatialMoveTransaction::validateAffectedState() const {
       return error;
   if (!scratch_->affectedLogicalMemories_.empty())
     if (llvm::Error error = state_->problem_->memoryConstraints().verify(
-            state_->logicalMemoryBindings_,
-            *scratch_->memoryConstraintScratch_))
+            state_->logicalMemoryBindings_, *scratch_->memoryConstraintScratch_,
+            state_->supportsUnbinding_))
       return error;
 
   for (PnrIndex logicalNet : scratch_->affectedNets_) {
@@ -1304,8 +1365,10 @@ llvm::Error SpatialMoveTransaction::validateAffectedState() const {
       return candidateError(
           "route source disagrees with its selected attachment");
     for (PnrIndex sink = 0; sink < net.sinkCount; ++sink)
-      if (route.sinkEndpoint(sink) !=
-          state_->logicalNetSinkEndpoint(logicalNet, sink))
+      if ((!state_->supportsUnbinding_ || route.sinkEndpoint(sink)) &&
+          (!state_->sinkReady(logicalNet, sink) ||
+           route.sinkEndpoint(sink) !=
+               state_->logicalNetSinkEndpoint(logicalNet, sink)))
         return candidateError(
             "route sink disagrees with its selected attachment");
   }
@@ -1329,10 +1392,20 @@ llvm::Expected<bool> SpatialMoveTransaction::close() {
     closed_ = true;
     return true;
   }
+  if (state_->supportsUnbinding_) {
+    auto pressure = state_->measureReadyOperandIngressPressure();
+    if (!pressure)
+      return pressure.takeError();
+    state_->sharedOperandIngressPressure_ = *pressure;
+  }
+  auto tagReadiness = state_->tagRelationNetReadiness();
+  if (!tagReadiness.empty())
+    if (llvm::Error error = captureSwitchHandshakeBaseline())
+      return error;
   if (llvm::Error error = state_->tagAssignments_.stageRouteUpdates(
           state_->routeTrees_, scratch_->routeTransactions_,
           scratch_->touchedRoutes_, physicalTagValueUpdates_,
-          scratch_->tagScratch_))
+          scratch_->tagScratch_, tagReadiness))
     return std::move(error);
   tagDeltasCollected_ = true;
   for (PnrIndex logicalNet :
@@ -1626,7 +1699,9 @@ bool SpatialMoveTransaction::hasSemanticChange() const {
 bool SpatialMoveTransaction::hasPhysicalTagValueChange() const {
   assert(scratch_ && closed_ &&
          "Physical Tag comparison requires a closed move");
-  return !physicalTagValueUpdates_.empty();
+  return !physicalTagValueUpdates_.empty() ||
+         (state_->supportsUnbinding_ && tagDeltasCollected_ &&
+          !state_->tagAssignments_.changedNets(scratch_->tagScratch_).empty());
 }
 
 llvm::Error SpatialMoveTransaction::commit() {
@@ -1689,12 +1764,12 @@ void SpatialMoveTransaction::rollback() noexcept {
       const auto current = state_->computeBindings_[delta.index];
       const auto offsets = state_->problem_->capacity()
                                .computeInstructionContextEnvelopeOffsets();
+      const auto [newOffset, newCount] =
+          contextEnvelopeSlice(offsets, current.instructionContext);
+      const auto [oldOffset, oldCount] =
+          contextEnvelopeSlice(offsets, delta.oldValue1);
       if (llvm::Error error = state_->replaceResourceTimeEnvelopeSlice(
-              offsets[current.instructionContext],
-              offsets[current.instructionContext + 1] -
-                  offsets[current.instructionContext],
-              offsets[delta.oldValue1],
-              offsets[delta.oldValue1 + 1] - offsets[delta.oldValue1])) {
+              newOffset, newCount, oldOffset, oldCount)) {
         assert(false && "validated compute resource-time rollback failed");
         llvm::consumeError(std::move(error));
       }
@@ -1727,7 +1802,8 @@ void SpatialMoveTransaction::rollback() noexcept {
       const auto envelopes =
           state_->problem_->capacity().memoryOperationPlanEnvelopes();
       if (llvm::Error error = state_->replaceResourceTimeEnvelope(
-              envelopes[current], envelopes[delta.oldValue0])) {
+              planEnvelope(envelopes, current),
+              planEnvelope(envelopes, delta.oldValue0))) {
         assert(false && "validated memory resource-time rollback failed");
         llvm::consumeError(std::move(error));
       }
@@ -1777,6 +1853,7 @@ void SpatialMoveTransaction::rollback() noexcept {
   state_->unroutedObligationCount_ = initialUnroutedObligationCount_;
   state_->atomicCapacityOveruse_ = initialAtomicCapacityOveruse_;
   state_->staticSchedulePressure_ = initialStaticSchedulePressure_;
+  state_->sharedOperandIngressPressure_ = initialSharedOperandIngressPressure_;
   for (auto [ordinal, logicalNet] :
        llvm::enumerate(scratch_->physicalTimingChangedNets_)) {
     state_->logicalNetWorstArrivalDelayQuanta_[logicalNet] =

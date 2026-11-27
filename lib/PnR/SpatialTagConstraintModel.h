@@ -7,6 +7,7 @@
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include <memory>
 #include <vector>
@@ -16,6 +17,24 @@ namespace loom::pnr {
 class FrozenSpatialTransferIndex;
 
 namespace detail {
+
+class SpatialTagRelationViolation final
+    : public llvm::ErrorInfo<SpatialTagRelationViolation> {
+public:
+  static char ID;
+  explicit SpatialTagRelationViolation(
+      llvm::StringRef message, std::errc code = std::errc::invalid_argument)
+      : message_(message), code_(code) {}
+  void log(llvm::raw_ostream &stream) const override { stream << message_; }
+  std::error_code convertToErrorCode() const override {
+    return std::make_error_code(code_);
+  }
+  llvm::StringRef description() const { return message_; }
+
+private:
+  std::string message_;
+  std::errc code_;
+};
 
 /// Dense removable relation index for the net-assigned Physical Tag set.
 /// SpatialTagAssignmentState remains the sole selected-value authority.

@@ -19,6 +19,7 @@ add_mlir_library(LoomPnR
   SpatialAction.cpp
   SpatialActionDomain.cpp
   SpatialActionExecutor.cpp
+  SpatialActionBinding.cpp
   SpatialActionProbe.cpp
   SpatialActionMemoryReconciliation.cpp
   SpatialActiveProblemStatistics.cpp
@@ -37,6 +38,9 @@ add_mlir_library(LoomPnR
   SpatialCandidateRouteResources.cpp
   SpatialCandidateScratch.cpp
   SpatialCandidateState.cpp
+  SpatialCandidateCapture.cpp
+  SpatialPartialCandidate.cpp
+  SpatialCorrectionStart.cpp
   SpatialRuntimeCounterexample.cpp
   SpatialGlobalRoutingClosure.cpp
   SpatialLocalTransferAdoption.cpp
@@ -75,6 +79,7 @@ add_mlir_library(LoomPnR
   SpatialRouteResourceState.cpp
   SpatialRouteTreePruning.cpp
   SpatialTagAssignment.cpp
+  SpatialTagAssignmentScratch.cpp
   SpatialTagAssignmentSummary.cpp
   SpatialTagColoring.cpp
   SpatialTagConstraintModel.cpp

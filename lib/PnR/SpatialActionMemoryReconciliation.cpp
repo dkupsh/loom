@@ -271,8 +271,9 @@ llvm::Error SpatialActionExecutorScratch::reconcileLogicalMemoryBinding(
     return std::optional<PnrIndex>{};
   };
   const auto selectionMatches = [&](PnrIndex use, PnrIndex option) {
-    return detail::memoryDispatchMatchesTarget(
-        memory, memory.dispatchOptions()[option], target);
+    return option != getInvalidPnrIndex() &&
+           detail::memoryDispatchMatchesTarget(
+               memory, memory.dispatchOptions()[option], target);
   };
 
   const auto bindingUses =
@@ -304,8 +305,11 @@ llvm::Error SpatialActionExecutorScratch::reconcileLogicalMemoryBinding(
     if (groupUses.empty() || groupUses.front() != use)
       continue;
 
-    const PnrIndex currentPattern =
-        patterns[candidate.memoryUseDispatch(groupUses.front())];
+    const PnrIndex firstSelection =
+        candidate.memoryUseDispatch(groupUses.front());
+    const PnrIndex currentPattern = firstSelection == getInvalidPnrIndex()
+                                        ? firstSelection
+                                        : patterns[firstSelection];
     const bool currentCompatible =
         llvm::all_of(groupUses, [&](PnrIndex member) {
           const PnrIndex option = candidate.memoryUseDispatch(member);
@@ -360,7 +364,8 @@ llvm::Error SpatialActionExecutorScratch::reconcileLogicalMemoryBinding(
           memory.bindingExposureOffsets()[binding]);
   for (PnrIndex exposure : exposures) {
     const PnrIndex current = candidate.memoryExposureSelection(exposure);
-    if (detail::memoryExposureMatchesTarget(target,
+    if (current != getInvalidPnrIndex() &&
+        detail::memoryExposureMatchesTarget(target,
                                             memory.exposureOptions()[current]))
       continue;
     std::optional<PnrIndex> replacement;
@@ -516,3 +521,65 @@ llvm::Error SpatialActionExecutorScratch::reconcileExplicitMemoryExposures(
   return llvm::Error::success();
 }
 
+llvm::Error SpatialActionExecutorScratch::reconcilePartialMemory(
+    SpatialMoveTransaction &move, SpatialCandidateState &candidate) {
+  const auto &problem = candidate.problem();
+  const auto &memory = problem.memory();
+  if (changedLogicalMemoryBindings_.empty())
+    return llvm::Error::success();
+  std::vector<PnrIndex> ready;
+  for (PnrIndex binding = 0; binding < memory.logicalBindings().size();
+       ++binding)
+    if (candidate.logicalMemoryReady(binding))
+      ready.push_back(binding);
+
+  auto solved = problem.memoryConstraints().solvePartialPlacement(
+      candidate.logicalMemoryBindings_, ready, changedLogicalMemoryBindings_,
+      problem.config()
+          .policy()
+          .search.initializer.assignmentAttemptLimitPerSeed,
+      [&](PnrIndex binding, PnrIndex target) {
+        return candidate.logicalMemoryBindingTargetSupported(binding, target);
+      },
+      *memoryConstraintScratch_);
+  if (!solved)
+    return llvm::handleErrors(
+        solved.takeError(),
+        [](const detail::SpatialMemoryConstraintSolveFailure &) -> llvm::Error {
+          return llvm::make_error<SpatialActionTransitionFailure>(
+              SpatialActionTransitionFailureKind::WorkLimit,
+              "Spatial memory closure exhausted its assignment work limit");
+        });
+  if (!*solved)
+    return intrinsicTransitionFailure(
+        "memory binding overlay has no compatible allocation");
+
+  const auto solution = memoryConstraintScratch_->solution();
+  for (PnrIndex binding = 0; binding < solution.size(); ++binding) {
+    const auto &selection = solution[binding];
+    if (llvm::Error error = move.setLogicalMemoryBinding(
+            binding, selection.target, selection.physicalOffsetBytes))
+      return error;
+    if (selection.target != getInvalidPnrIndex()) {
+      if (llvm::Error error =
+              reconcileLogicalMemoryBinding(move, candidate, binding))
+        return error;
+      continue;
+    }
+    const auto useOffsets = memory.bindingUseOffsets();
+    for (PnrIndex use : memory.bindingUses().slice(useOffsets[binding],
+                                                   useOffsets[binding + 1] -
+                                                       useOffsets[binding]))
+      if (llvm::Error error =
+              move.setMemoryUseDispatch(use, getInvalidPnrIndex()))
+        return error;
+    const auto exposureOffsets = memory.bindingExposureOffsets();
+    for (PnrIndex exposure : memory.bindingExposures().slice(
+             exposureOffsets[binding],
+             exposureOffsets[binding + 1] - exposureOffsets[binding]))
+      if (llvm::Error error =
+              move.setMemoryExposureSelection(exposure, getInvalidPnrIndex()))
+        return error;
+  }
+  return llvm::Error::success();
+}

@@ -134,6 +134,9 @@ public:
   std::size_t retainedStorageBytes() const;
 
 private:
+  friend class SpatialActionExecutorScratch;
+  void restoreRouteWork(std::uint64_t expansions, std::uint64_t queries);
+
   struct SourceCandidate final {
     PnrIndex endpoint = 0;
     PnrIndex replicationGroup = getInvalidPnrIndex();

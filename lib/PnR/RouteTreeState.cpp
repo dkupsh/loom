@@ -92,15 +92,17 @@ llvm::Error loom::pnr::detail::preflightRouteTreeStateCapacity(
 
 llvm::Expected<RouteTreeStateHandle>
 RouteTreeState::create(FrozenSpatialRoutingGraphHandle graph,
-                       PnrIndex sinkObligationCount) {
+                       PnrIndex sinkObligationCount, bool allowIncomplete) {
   if (!graph)
     return routeTreeError("FrozenSpatialRoutingGraph owner is null");
   if (llvm::Error error = detail::preflightRouteTreeStateCapacity(
           sizeValue(graph->routingEndpoints().size()), sinkObligationCount))
     return std::move(error);
-  return RouteTreeStateHandle(new RouteTreeState(
+  auto tree = RouteTreeStateHandle(new RouteTreeState(
       std::move(graph),
       std::vector<SinkBinding>(static_cast<std::size_t>(sinkObligationCount))));
+  tree->allowIncomplete_ = allowIncomplete;
+  return tree;
 }
 
 RouteTreeState::RouteTreeState(FrozenSpatialRoutingGraphHandle graph,
@@ -474,7 +476,7 @@ RouteTreeState::verifyState(bool allowRetainedInactiveStorage) const {
   if (boundCount != boundSinkObligationCount_ ||
       attachedCount != attachedSinkObligationCount_)
     return routeTreeError("sink binding accounting is inconsistent");
-  if (attachedCount != sinkBindings_.size())
+  if (attachedCount != (allowIncomplete_ ? boundCount : sinkBindings_.size()))
     return routeTreeError("sink obligation is not covered");
 
   for (std::size_t slot = 0; slot < nodes_.size(); ++slot) {
@@ -1173,8 +1175,10 @@ RouteTreeTransaction::prepare() {
           "explicit unrouted candidate retains physical bindings");
   } else {
     if (state_->sourceEndpoint_ == getInvalidPnrIndex() ||
-        state_->boundSinkObligationCount_ != state_->sinkBindings_.size() ||
-        state_->attachedSinkObligationCount_ != state_->sinkBindings_.size())
+        state_->attachedSinkObligationCount_ !=
+            state_->boundSinkObligationCount_ ||
+        (!state_->allowIncomplete_ &&
+         state_->attachedSinkObligationCount_ != state_->sinkBindings_.size()))
       return routeTreeError("sink obligation is not covered");
     const std::optional<PnrIndex> root =
         state_->lookupSlot(state_->sourceEndpoint_);
@@ -1385,4 +1389,10 @@ llvm::Error RouteTreeTransaction::rollbackTo(
   state_->boundSinkObligationCount_ = savepoint.boundSinkObligationCount;
   state_->attachedSinkObligationCount_ = savepoint.attachedSinkObligationCount;
   return llvm::Error::success();
+}
+
+llvm::Expected<RouteTreeStateHandle> RouteTreeState::cloneCommitted() const {
+  if (activeTransaction_)
+    return routeTreeError("cannot capture an active route transaction");
+  return RouteTreeStateHandle(new RouteTreeState(*this));
 }

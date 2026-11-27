@@ -16,6 +16,7 @@
 using namespace loom;
 using namespace loom::mapping;
 using namespace loom::pnr;
+char loom::pnr::detail::SpatialTagRelationViolation::ID;
 using namespace loom::pnr::detail;
 
 namespace {

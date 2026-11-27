@@ -155,7 +155,9 @@ struct RouteTreeTransactionSavepoint final {
 class RouteTreeState : public std::enable_shared_from_this<RouteTreeState> {
 public:
   static llvm::Expected<RouteTreeStateHandle>
-  create(FrozenSpatialRoutingGraphHandle graph, PnrIndex sinkObligationCount);
+  create(FrozenSpatialRoutingGraphHandle graph, PnrIndex sinkObligationCount,
+         bool allowIncomplete = false);
+  llvm::Expected<RouteTreeStateHandle> cloneCommitted() const;
   static llvm::Expected<RouteTreeStateHandle>
   create(const FrozenSpatialRoutingGraph &graph,
          PnrIndex sinkObligationCount) = delete;
@@ -166,7 +168,6 @@ public:
   create(const FrozenSpatialRoutingGraph &&graph,
          PnrIndex sinkObligationCount) = delete;
 
-  RouteTreeState(const RouteTreeState &) = delete;
   RouteTreeState(RouteTreeState &&) = delete;
   RouteTreeState &operator=(const RouteTreeState &) = delete;
   RouteTreeState &operator=(RouteTreeState &&) = delete;
@@ -199,6 +200,7 @@ public:
   beginTransaction(RouteTreeTransactionScratch &scratch) && = delete;
 
 private:
+  RouteTreeState(const RouteTreeState &) = default;
   void visitPrivateSinkNodes(PnrIndex sinkNode,
                              llvm::function_ref<void(PnrIndex)> visit) const;
 
@@ -221,6 +223,7 @@ private:
   llvm::Error verifyReplicationBranches() const;
   llvm::Error verifyState(bool allowRetainedInactiveStorage) const;
 
+  bool allowIncomplete_ = false;
   FrozenSpatialRoutingGraphHandle graph_;
   PnrIndex sourceEndpoint_ = getInvalidPnrIndex();
   std::vector<SinkBinding> sinkBindings_;
@@ -234,6 +237,7 @@ private:
   RouteTreeTransaction *activeTransaction_ = nullptr;
 
   friend class RouteTreeTransaction;
+  friend class SpatialCandidateState;
 };
 
 class RouteTreeTransaction {

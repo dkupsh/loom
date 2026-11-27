@@ -1453,10 +1453,13 @@ void loom::test::exerciseSpatialActionDomainAndObjective(
             if (current.placement == choice.placement &&
                 current.instructionContext == choice.instructionContext)
               fail("compute Action retained the current binding");
-          } else {
+          } else if constexpr (std::is_same_v<
+                                   T, pnr::SpatialMemoryBindingAction>) {
             if (first->memoryBinding(choice.realization).placement ==
                 choice.placement)
               fail("memory Action retained the current binding");
+          } else {
+            fail("Annealing proposed a realization unbinding");
           }
         },
         action);

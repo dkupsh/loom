@@ -1926,3 +1926,15 @@ void HandshakeCandidateTransaction::finish() {
   projectionScratch_ = nullptr;
   state_.reset();
 }
+
+llvm::Expected<HandshakeCandidateStateHandle>
+HandshakeCandidateState::cloneCommitted() const {
+  if (activeTransaction_)
+    return llvm::createStringError(std::errc::invalid_argument,
+                                   "cannot capture an active handshake move");
+  auto result =
+      HandshakeCandidateStateHandle(new HandshakeCandidateState(*this));
+  result->graph_ =
+      std::make_shared<detail::MaterializedHandshakeGraph>(*graph_);
+  return result;
+}

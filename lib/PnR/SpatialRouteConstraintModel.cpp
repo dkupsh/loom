@@ -555,7 +555,12 @@ SpatialRouteConstraintScratch::eligibleTraversals(
   for (PnrIndex relationOrdinal : model_->netRelations(logicalNet)) {
     const SpatialRouteConstraintRelation &relation =
         model_->relations()[relationOrdinal];
-    for (PnrIndex peer : model_->relationMembers(relation)) {
+    const auto members = model_->relationMembers(relation);
+    if (!llvm::all_of(members, [&](PnrIndex net) {
+          return candidate.netFullyReady(net);
+        }))
+      continue;
+    for (PnrIndex peer : members) {
       if (peer == logicalNet || pendingNets_[peer])
         continue;
       std::vector<std::uint64_t> &selected =
@@ -633,6 +638,9 @@ llvm::Error SpatialRouteConstraintScratch::verifyRelation(
   const SpatialRouteConstraintRelation &relation =
       model_->relations()[relationOrdinal];
   const auto members = model_->relationMembers(relation);
+  if (!llvm::all_of(members,
+                    [&](PnrIndex net) { return candidate.netFullyReady(net); }))
+    return llvm::Error::success();
   clearBits(referenceBits_);
   clearBits(seenBits_);
   bool first = true;

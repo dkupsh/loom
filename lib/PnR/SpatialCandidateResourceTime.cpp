@@ -92,6 +92,9 @@ SpatialCandidateState::deriveResourceTimeEnvelopeRefcounts() const {
   const auto contextOffsets =
       capacity.computeInstructionContextEnvelopeOffsets();
   for (const SpatialComputeBindingSelection &binding : computeBindings_) {
+    if (supportsUnbinding_ &&
+        binding.instructionContext == getInvalidPnrIndex())
+      continue;
     if (contextOffsets.empty() ||
         binding.instructionContext >= contextOffsets.size() - 1 ||
         contextOffsets[binding.instructionContext] >
@@ -107,6 +110,8 @@ SpatialCandidateState::deriveResourceTimeEnvelopeRefcounts() const {
 
   const auto planEnvelopes = capacity.memoryOperationPlanEnvelopes();
   for (PnrIndex plan : memoryOperationPlans_) {
+    if (supportsUnbinding_ && plan == getInvalidPnrIndex())
+      continue;
     if (plan >= planEnvelopes.size())
       return candidateError(
           "memory operation plan has no resource-time envelope");
@@ -120,6 +125,8 @@ SpatialCandidateState::deriveResourceTimeEnvelopeRefcounts() const {
     return candidateError("memory service-use envelope domain is incomplete");
   for (PnrIndex use = 0; use < memoryUseDispatches_.size(); ++use) {
     const PnrIndex option = memoryUseDispatches_[use];
+    if (supportsUnbinding_ && option == getInvalidPnrIndex())
+      continue;
     if (option >= optionPatterns.size())
       return candidateError(
           "memory dispatch has no resource-time pattern projection");

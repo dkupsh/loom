@@ -120,6 +120,13 @@ void encodeSpatialAction(llvm::json::Object &fields,
                   fields["realization"] = choice.realization;
                   fields["placement"] = choice.placement;
                   fields["instruction_context"] = choice.instructionContext;
+                } else if constexpr (std::is_same_v<
+                                         Choice,
+                                         SpatialUnbindRealizationAction>) {
+                  fields["action_kind"] = "unbind_realization";
+                  fields["realization_kind"] =
+                      static_cast<std::uint8_t>(choice.kind);
+                  fields["realization"] = choice.realization;
                 } else {
                   fields["action_kind"] = "memory_binding";
                   fields["realization"] = choice.realization;
@@ -364,6 +371,8 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
   if (!candidateHandle)
     return searchError("candidate owner is null");
   SpatialCandidateState &candidate = *candidateHandle;
+  if (!candidate.isComplete())
+    return searchError("Annealing requires a complete placement");
   const FrozenSpatialPnrProblem &problem = candidate.problem();
   const ResolvedPnrPolicyConfig &policy = problem.config().policy();
   if (seedAttemptOrdinal >= policy.search.initializer.seedAttemptCount)

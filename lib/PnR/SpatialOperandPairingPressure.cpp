@@ -26,6 +26,9 @@ groupPressure(const FrozenSpatialPnrProblem &problem,
     return invalid("pairing group is out of range");
   llvm::SmallVector<PnrIndex, 4> ingresses;
   for (PnrIndex demand : ports.operandPairingGroupMembers(group)) {
+    if (demand < portAttachments.size() &&
+        portAttachments[demand] == getInvalidPnrIndex())
+      continue;
     if (demand >= portAttachments.size() ||
         portAttachments[demand] >= ports.attachmentOptions().size())
       return invalid("pairing member attachment is out of range");

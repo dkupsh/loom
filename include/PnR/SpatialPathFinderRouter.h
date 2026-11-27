@@ -152,6 +152,8 @@ private:
 /// iteration; only a complete non-closed iteration advances P/H.
 class SpatialPathFinderRouterScratch final {
 public:
+  friend class SpatialActionExecutorScratch;
+
   SpatialPathFinderRouterScratch() = default;
   SpatialPathFinderRouterScratch(const SpatialPathFinderRouterScratch &) =
       delete;

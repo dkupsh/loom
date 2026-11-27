@@ -65,12 +65,14 @@ llvm::Expected<HandshakeCandidateStateHandle> createInitialHandshakeState(
     llvm::ArrayRef<PnrIndex> registerFifoTransfers) {
   std::vector<PnrIndex> selectedFragments;
   for (const SpatialComputeBindingSelection &binding : computeBindings)
-    llvm::append_range(
-        selectedFragments,
-        computePlacementFragments(problem->handshake(), binding.placement));
+    if (binding.placement != getInvalidPnrIndex())
+      llvm::append_range(
+          selectedFragments,
+          computePlacementFragments(problem->handshake(), binding.placement));
   for (PnrIndex plan : memoryOperationPlans)
-    llvm::append_range(selectedFragments,
-                       memoryPlanFragments(problem->handshake(), plan));
+    if (plan != getInvalidPnrIndex())
+      llvm::append_range(selectedFragments,
+                         memoryPlanFragments(problem->handshake(), plan));
 
   std::vector<PnrIndex> traversalUses(problem->routing().traversals().size(),
                                       0);
@@ -115,12 +117,14 @@ llvm::Expected<bool> projectHandshakeSelections(
     std::vector<PnrIndex> *frozenCycleWitness) {
   std::vector<PnrIndex> selectedFragments;
   for (const SpatialComputeBindingSelection &binding : computeBindings)
-    llvm::append_range(
-        selectedFragments,
-        computePlacementFragments(problem.handshake(), binding.placement));
+    if (binding.placement != getInvalidPnrIndex())
+      llvm::append_range(
+          selectedFragments,
+          computePlacementFragments(problem.handshake(), binding.placement));
   for (PnrIndex plan : memoryOperationPlans)
-    llvm::append_range(selectedFragments,
-                       memoryPlanFragments(problem.handshake(), plan));
+    if (plan != getInvalidPnrIndex())
+      llvm::append_range(selectedFragments,
+                         memoryPlanFragments(problem.handshake(), plan));
 
   std::vector<PnrIndex> traversalUses(problem.routing().traversals().size(), 0);
   const auto addTraversalUse = [&](PnrIndex traversal) -> llvm::Error {
@@ -176,6 +180,13 @@ llvm::Expected<bool> projectHandshakeSelections(
 llvm::Expected<SpatialCandidateStateHandle>
 SpatialCandidateState::create(FrozenSpatialPnrProblemHandle problem,
                               SpatialCandidateInitialization initialization) {
+  return createImpl(std::move(problem), initialization, false);
+}
+
+llvm::Expected<SpatialCandidateStateHandle>
+SpatialCandidateState::createImpl(FrozenSpatialPnrProblemHandle problem,
+                                  SpatialCandidateInitialization initialization,
+                                  bool supportsUnbinding) {
   if (!problem)
     return candidateError("FrozenSpatialPnrProblem owner is null");
   const auto &realizations = problem->realizations();
@@ -217,6 +228,10 @@ SpatialCandidateState::create(FrozenSpatialPnrProblemHandle problem,
   std::vector<PnrIndex> bindingRelationChoices;
   bindingRelationChoices.reserve(bindingRelations.decisionCount());
   for (auto [realization, binding] : llvm::enumerate(computeBindings)) {
+    if (supportsUnbinding && binding.placement == getInvalidPnrIndex()) {
+      bindingRelationChoices.push_back(getInvalidPnrIndex());
+      continue;
+    }
     const auto choice = bindingRelations.computeChoiceOrdinal(
         static_cast<PnrIndex>(realization), binding.placement,
         binding.instructionContext);
@@ -226,6 +241,10 @@ SpatialCandidateState::create(FrozenSpatialPnrProblemHandle problem,
     bindingRelationChoices.push_back(*choice);
   }
   for (auto [realization, binding] : llvm::enumerate(memoryBindings)) {
+    if (supportsUnbinding && binding.placement == getInvalidPnrIndex()) {
+      bindingRelationChoices.push_back(getInvalidPnrIndex());
+      continue;
+    }
     const auto choice = bindingRelations.memoryChoiceOrdinal(
         static_cast<PnrIndex>(realization), binding.placement);
     if (!choice)
@@ -234,6 +253,10 @@ SpatialCandidateState::create(FrozenSpatialPnrProblemHandle problem,
     bindingRelationChoices.push_back(*choice);
   }
   for (auto [demand, attachment] : llvm::enumerate(portAttachments)) {
+    if (supportsUnbinding && attachment == getInvalidPnrIndex()) {
+      bindingRelationChoices.push_back(getInvalidPnrIndex());
+      continue;
+    }
     const auto choice = bindingRelations.portAttachmentChoiceOrdinal(
         static_cast<PnrIndex>(demand), attachment);
     if (!choice)
@@ -280,7 +303,8 @@ SpatialCandidateState::create(FrozenSpatialPnrProblemHandle problem,
   routeTrees.reserve(problem->transfers().logicalNets().size());
   for (const FrozenSpatialLogicalNet &net :
        problem->transfers().logicalNets()) {
-    auto routeTree = RouteTreeState::create(routingOwner, net.sinkCount);
+    auto routeTree =
+        RouteTreeState::create(routingOwner, net.sinkCount, supportsUnbinding);
     if (!routeTree)
       return routeTree.takeError();
     routeTrees.push_back(std::move(*routeTree));
@@ -347,6 +371,10 @@ SpatialCandidateState::create(FrozenSpatialPnrProblemHandle problem,
       std::move(logicalNetNegativeSlackQuanta),
       physicalTiming->worstArrivalDelayQuanta,
       physicalTiming->totalNegativeSlackQuanta));
+  candidate->supportsUnbinding_ = supportsUnbinding;
+  if (supportsUnbinding)
+    candidate->unroutedObligationCount_ =
+        candidate->countReadyUnroutedObligations();
   for (PnrIndex index = 0; index < candidate->computeBindings_.size(); ++index)
     if (llvm::Error error = candidate->validateComputeBinding(index))
       return std::move(error);
@@ -400,195 +428,6 @@ SpatialCandidateState::create(FrozenSpatialPnrProblemHandle problem,
   if (llvm::Error error = candidate->verify())
     return std::move(error);
   return candidate;
-}
-
-llvm::Expected<SpatialFullyRoutedSnapshot>
-SpatialCandidateState::snapshotFullyRouted() const {
-  if (activeTransaction_)
-    return candidateError("cannot snapshot an active candidate transaction");
-  if (unroutedObligationCount_ != 0)
-    return candidateError("cannot snapshot an incompletely routed candidate");
-
-  SpatialFullyRoutedSnapshot snapshot;
-  snapshot.problem = problem_;
-  snapshot.computeBindings = computeBindings_;
-  snapshot.memoryBindings = memoryBindings_;
-  snapshot.portAttachments = portAttachments_;
-  snapshot.graphBoundaryAttachments = graphBoundaryAttachments_;
-  snapshot.memoryOperationPlans = memoryOperationPlans_;
-  snapshot.logicalMemoryBindings = logicalMemoryBindings_;
-  snapshot.memoryUseDispatches = memoryUseDispatches_;
-  snapshot.memoryExposureSelections = memoryExposureSelections_;
-  snapshot.registerFifoTransfers = registerFifoTransfers_;
-
-  const FrozenSpatialRoutingGraph &routing = problem_->routing();
-  const auto arcs = routing.routingArcs();
-  snapshot.routeSources.assign(routeTrees_.size(), getInvalidPnrIndex());
-  snapshot.routeTagValueOffsets.reserve(routeTrees_.size() + 1);
-  snapshot.routeTagValueOffsets.push_back(0);
-  std::vector<PnrIndex> reversePath;
-  for (PnrIndex logicalNet = 0; logicalNet != routeTrees_.size();
-       ++logicalNet) {
-    if (usesRegisterFifo(logicalNet)) {
-      snapshot.routeTagValueOffsets.push_back(snapshot.routeTagValues.size());
-      continue;
-    }
-    const RouteTreeState &sourceTree = routeTree(logicalNet);
-    const auto source = sourceTree.sourceEndpoint();
-    if (!source)
-      return candidateError("fully routed snapshot lacks a route source");
-    snapshot.routeSources[logicalNet] = *source;
-
-    const PnrIndex sinkCount =
-        problem_->transfers().logicalNets()[logicalNet].sinkCount;
-    for (PnrIndex sink = 0; sink != sinkCount; ++sink) {
-      const auto endpoint = sourceTree.sinkEndpoint(sink);
-      if (!endpoint)
-        return candidateError("fully routed snapshot lacks a route sink");
-
-      auto slot = sourceTree.findNode(*endpoint);
-      if (!slot)
-        return candidateError(
-            "fully routed snapshot sink is absent from its RouteTree");
-      reversePath.clear();
-      for (std::size_t depth = 0;; ++depth) {
-        if (depth > sourceTree.nodeStorage().size())
-          return candidateError("snapshot RouteTree contains a cycle");
-        const RouteTreeNode &node = sourceTree.node(*slot);
-        if (node.parentArc == getInvalidPnrIndex())
-          break;
-        if (node.parentArc >= arcs.size())
-          return candidateError("snapshot RouteTree arc is out of range");
-        reversePath.push_back(node.parentArc);
-        slot = sourceTree.parentNodeSlot(*slot);
-        if (!slot)
-          return candidateError("snapshot RouteTree parent is absent");
-      }
-      snapshot.sinkPaths.push_back({logicalNet, sink, *endpoint,
-                                    snapshot.arcPaths.size(),
-                                    reversePath.size()});
-      snapshot.arcPaths.insert(snapshot.arcPaths.end(), reversePath.rbegin(),
-                               reversePath.rend());
-    }
-    const auto values = tagValues(logicalNet);
-    snapshot.routeTagValues.insert(snapshot.routeTagValues.end(),
-                                   values.begin(), values.end());
-    snapshot.routeTagValueOffsets.push_back(snapshot.routeTagValues.size());
-  }
-  return snapshot;
-}
-
-llvm::Expected<SpatialCandidateStateHandle>
-SpatialCandidateState::materializeFullyRouted(
-    const SpatialFullyRoutedSnapshot &snapshot) {
-  if (!snapshot.problem)
-    return candidateError("fully routed snapshot has no problem owner");
-  if (snapshot.routeTagValueOffsets.size() !=
-          snapshot.problem->transfers().logicalNets().size() + 1 ||
-      snapshot.routeTagValueOffsets.empty() ||
-      snapshot.routeTagValueOffsets.front() != 0 ||
-      snapshot.routeTagValueOffsets.back() != snapshot.routeTagValues.size())
-    return candidateError("fully routed snapshot tag CSR is malformed");
-  const SpatialCandidateInitialization initialization{
-      snapshot.computeBindings,       snapshot.memoryBindings,
-      snapshot.portAttachments,       snapshot.graphBoundaryAttachments,
-      snapshot.memoryOperationPlans,  snapshot.logicalMemoryBindings,
-      snapshot.memoryUseDispatches,   snapshot.memoryExposureSelections,
-      snapshot.registerFifoTransfers,
-  };
-  auto cloned = create(snapshot.problem, initialization);
-  if (!cloned)
-    return cloned.takeError();
-
-  SpatialCandidateScratch scratch;
-  if (llvm::Error error = scratch.prepare(*snapshot.problem))
-    return std::move(error);
-  auto move = (*cloned)->beginMove(scratch);
-  if (!move)
-    return move.takeError();
-
-  const auto arcs = snapshot.problem->routing().routingArcs();
-  std::size_t nextSinkPath = 0;
-  for (PnrIndex logicalNet = 0; logicalNet != snapshot.routeSources.size();
-       ++logicalNet) {
-    const PnrIndex source = snapshot.routeSources[logicalNet];
-    if (source == getInvalidPnrIndex())
-      continue;
-    if (llvm::Error error = move->bindRouteSource(logicalNet, source))
-      return std::move(error);
-
-    for (; nextSinkPath != snapshot.sinkPaths.size() &&
-           snapshot.sinkPaths[nextSinkPath].logicalNet == logicalNet;
-         ++nextSinkPath) {
-      const SpatialFullyRoutedSnapshot::SinkPath &record =
-          snapshot.sinkPaths[nextSinkPath];
-      if (llvm::Error error =
-              move->bindRouteSink(logicalNet, record.sink, record.endpoint))
-        return std::move(error);
-      if (record.pathOffset > snapshot.arcPaths.size() ||
-          record.pathLength > snapshot.arcPaths.size() - record.pathOffset)
-        return candidateError("fully routed snapshot arc path is truncated");
-      const llvm::ArrayRef<PnrIndex> forwardPath =
-          llvm::ArrayRef<PnrIndex>(snapshot.arcPaths)
-              .slice(record.pathOffset, record.pathLength);
-      PnrIndex attachment = source;
-      std::size_t pathBegin = 0;
-      const RouteTreeState &targetTree = (*cloned)->routeTree(logicalNet);
-      for (auto [index, arc] : llvm::enumerate(forwardPath)) {
-        if (arc >= arcs.size())
-          return candidateError("snapshot RouteTree arc is out of range");
-        if (targetTree.findNode(arcs[arc].target)) {
-          attachment = arcs[arc].target;
-          pathBegin = index + 1;
-        }
-      }
-      if (llvm::Error error = move->attachRoutePath(
-              logicalNet, attachment, forwardPath.drop_front(pathBegin),
-              record.sink))
-        return std::move(error);
-    }
-  }
-  if (nextSinkPath != snapshot.sinkPaths.size())
-    return candidateError("fully routed snapshot sink is out of net order");
-
-  if (llvm::Error error = move->commit())
-    return std::move(error);
-
-  auto tagMove = (*cloned)->beginMove(scratch);
-  if (!tagMove)
-    return tagMove.takeError();
-  for (PnrIndex logicalNet = 0;
-       logicalNet != snapshot.problem->transfers().logicalNets().size();
-       ++logicalNet) {
-    const std::size_t begin = snapshot.routeTagValueOffsets[logicalNet];
-    const std::size_t end = snapshot.routeTagValueOffsets[logicalNet + 1];
-    if (begin > end || end > snapshot.routeTagValues.size())
-      return candidateError("fully routed snapshot tag slice is malformed");
-    if (end - begin != (*cloned)->tagValues(logicalNet).size())
-      return candidateError(
-          "fully routed snapshot tag slice disagrees with its RouteTree");
-    for (std::size_t local = 0; local != end - begin; ++local) {
-      const auto &value = snapshot.routeTagValues[begin + local];
-      if (!value)
-        continue;
-      if (llvm::Error error = tagMove->setPhysicalTagValue(
-              logicalNet, static_cast<PnrIndex>(local), *value))
-        return std::move(error);
-    }
-  }
-  if (llvm::Error error = tagMove->commit())
-    return std::move(error);
-  if (llvm::Error error = (*cloned)->verify())
-    return std::move(error);
-  return std::move(*cloned);
-}
-
-llvm::Expected<SpatialCandidateStateHandle>
-SpatialCandidateState::cloneFullyRouted() const {
-  auto snapshot = snapshotFullyRouted();
-  if (!snapshot)
-    return snapshot.takeError();
-  return materializeFullyRouted(*snapshot);
 }
 
 const SpatialComputeBindingSelection &
@@ -649,6 +488,9 @@ SpatialCandidateState::validateComputeBinding(PnrIndex realization) const {
     return candidateError("compute realization is out of range");
   const auto &record = realizations[realization];
   const auto binding = computeBindings_[realization];
+  if (supportsUnbinding_ && binding.placement == getInvalidPnrIndex() &&
+      binding.instructionContext == getInvalidPnrIndex())
+    return llvm::Error::success();
   if (!rangeContains(record.placementOffset, record.placementCount,
                      binding.placement))
     return candidateError("compute binding selects a foreign placement domain");
@@ -720,6 +562,8 @@ SpatialCandidateState::validateMemoryBinding(PnrIndex realization) const {
     return candidateError("memory realization is out of range");
   const auto &record = realizations[realization];
   const PnrIndex placement = memoryBindings_[realization].placement;
+  if (supportsUnbinding_ && placement == getInvalidPnrIndex())
+    return llvm::Error::success();
   if (!rangeContains(record.placementOffset, record.placementCount,
                      placement) ||
       problem_->realizations().memoryPlacements()[placement].realization !=
@@ -750,6 +594,11 @@ SpatialCandidateState::validatePortAttachment(PnrIndex demand) const {
     placementOffset = problem_->realizations()
                           .memoryRealizations()[record.realization]
                           .placementOffset;
+  }
+  if (supportsUnbinding_ && placement == getInvalidPnrIndex()) {
+    if (portAttachments_[demand] != getInvalidPnrIndex())
+      return candidateError("unbound realization retains an attachment");
+    return llvm::Error::success();
   }
   if (placement < placementOffset ||
       placement - placementOffset >= record.placementDomainCount)
@@ -792,6 +641,11 @@ SpatialCandidateState::validateMemoryOperationPlan(PnrIndex actor) const {
   if (!rangeContains(realization.actorOffset, realization.actorCount, actor))
     return candidateError("memory actor owner projection is inconsistent");
   const PnrIndex placement = memoryBindings_[owner].placement;
+  if (supportsUnbinding_ && placement == getInvalidPnrIndex()) {
+    if (memoryOperationPlans_[actor] != getInvalidPnrIndex())
+      return candidateError("unbound memory actor retains an operation plan");
+    return llvm::Error::success();
+  }
   const auto offsets = problem_->handshake().memoryPlacementDomainOffsets();
   if (placement + 1 >= offsets.size())
     return candidateError("memory placement has no operation-plan domain");
@@ -815,7 +669,9 @@ PnrIndex SpatialCandidateState::terminalEndpoint(
       binding.kind == FrozenSpatialTerminalBindingKind::PortDemand
           ? portAttachments_[binding.index]
           : graphBoundaryAttachments_[binding.index];
-  return problem_->ports().attachmentOptions()[option].endpoint;
+  return option == getInvalidPnrIndex()
+             ? getInvalidPnrIndex()
+             : problem_->ports().attachmentOptions()[option].endpoint;
 }
 
 std::uint32_t SpatialCandidateState::terminalPayloadWidth(
@@ -1013,20 +869,19 @@ SpatialCandidateState::projectVerifiedRoutes(
             "projected register-FIFO net also has an external route");
       continue;
     }
-    if (!routes[logicalNet]->isUnrouted()) {
-      const RouteTreeState &route = *routes[logicalNet];
+    const RouteTreeState &route = *routes[logicalNet];
+    if (route.isRouted())
       routeTerminalsCompatible &=
           route.sourceEndpoint() == logicalNetSourceEndpoint(logicalNet);
-      for (PnrIndex sink = 0; sink < logicalNets[logicalNet].sinkCount; ++sink)
-        routeTerminalsCompatible &= route.sinkEndpoint(sink) ==
-                                    logicalNetSinkEndpoint(logicalNet, sink);
-      continue;
+    for (PnrIndex sink = 0; sink < logicalNets[logicalNet].sinkCount; ++sink) {
+      const auto endpoint = route.sinkEndpoint(sink);
+      const bool ready = sinkReady(logicalNet, sink);
+      if (endpoint)
+        routeTerminalsCompatible &=
+            ready && *endpoint == logicalNetSinkEndpoint(logicalNet, sink);
+      else if (ready)
+        ++unrouted;
     }
-    if (logicalNets[logicalNet].sinkCount >
-        std::numeric_limits<std::uint64_t>::max() - unrouted)
-      return candidateError(
-          "projected unrouted obligation count overflows u64");
-    unrouted += logicalNets[logicalNet].sinkCount;
   }
 
   auto routeResources = SpatialRouteResourceState::projectVerifiedRoutes(
@@ -1049,7 +904,8 @@ SpatialCandidateState::projectVerifiedRoutes(
   }
   // Rebuild tag continuity and demands once for this independent projection.
   // Both the tag summary and handshake selection derive from that fresh owner.
-  auto projectedTags = tagAssignments_.projectVerifiedRoutes(routes);
+  auto projectedTags =
+      tagAssignments_.projectVerifiedRoutes(routes, tagRelationNetReadiness());
   if (!projectedTags)
     return projectedTags.takeError();
   auto tags = projectedTags->summarizeCurrentState(/*includeDomainDetails=*/true);
@@ -1178,7 +1034,9 @@ SpatialCandidateState::validateLogicalNet(PnrIndex logicalNet) const {
     return candidateError(
         "route source disagrees with its selected attachment");
   for (PnrIndex sink = 0; sink < net.sinkCount; ++sink)
-    if (route.sinkEndpoint(sink) != logicalNetSinkEndpoint(logicalNet, sink))
+    if ((!supportsUnbinding_ || route.sinkEndpoint(sink)) &&
+        (!sinkReady(logicalNet, sink) ||
+         route.sinkEndpoint(sink) != logicalNetSinkEndpoint(logicalNet, sink)))
       return candidateError(
           "route sink disagrees with its selected attachment");
   for (const RouteTreeNode &node : route.nodeStorage()) {
@@ -1312,6 +1170,9 @@ SpatialCandidateState::recomputeAtomicCapacityOveruse() const {
       problem_->capacity().memoryDispatchOptionPatterns();
   std::uint64_t total = 0;
   for (const SpatialComputeBindingSelection &binding : computeBindings_) {
+    if (supportsUnbinding_ &&
+        binding.instructionContext == getInvalidPnrIndex())
+      continue;
     if (binding.instructionContext >= compute.size())
       return candidateError(
           "compute binding has no capacity-envelope projection");
@@ -1321,6 +1182,8 @@ SpatialCandidateState::recomputeAtomicCapacityOveruse() const {
     total += compute[binding.instructionContext];
   }
   for (PnrIndex plan : memoryOperationPlans_) {
+    if (supportsUnbinding_ && plan == getInvalidPnrIndex())
+      continue;
     if (plan >= memory.size())
       return candidateError(
           "memory operation plan has no capacity-envelope projection");
@@ -1332,6 +1195,8 @@ SpatialCandidateState::recomputeAtomicCapacityOveruse() const {
   servicePatterns.reserve(memoryUseDispatches_.size() * 2);
   for (PnrIndex use = 0; use < memoryUseDispatches_.size(); ++use) {
     const PnrIndex option = memoryUseDispatches_[use];
+    if (supportsUnbinding_ && option == getInvalidPnrIndex())
+      continue;
     if (option >= dispatch.size())
       return candidateError(
           "memory dispatch has no capacity-envelope projection");
@@ -1360,6 +1225,8 @@ SpatialCandidateState::recomputeAtomicCapacityOveruse() const {
   for (PnrIndex exposure = 0; exposure < memoryExposureSelections_.size();
        ++exposure) {
     const PnrIndex option = memoryExposureSelections_[exposure];
+    if (supportsUnbinding_ && option == getInvalidPnrIndex())
+      continue;
     if (option >= problem_->memory().exposureOptions().size())
       return candidateError("memory exposure option is out of range");
     const PnrIndex provider =
@@ -1494,8 +1361,8 @@ llvm::Error SpatialCandidateState::verify() const {
       return error;
   if (llvm::Error error = verifyMemorySelections())
     return error;
-  if (llvm::Error error =
-          problem_->memoryConstraints().verify(logicalMemoryBindings_))
+  if (llvm::Error error = problem_->memoryConstraints().verify(
+          logicalMemoryBindings_, supportsUnbinding_))
     return error;
   if (llvm::Error error = verifyRegisterFifoTransfers())
     return error;
@@ -1507,20 +1374,7 @@ llvm::Error SpatialCandidateState::verify() const {
     return error;
   if (llvm::Error error = routeConstraints.verifyAll(*this))
     return error;
-  std::uint64_t expectedUnroutedObligationCount = 0;
-  const auto logicalNets = problem_->transfers().logicalNets();
-  for (PnrIndex index = 0; index < routeTrees_.size(); ++index) {
-    if (usesRegisterFifo(index))
-      continue;
-    if (!routeTrees_[index]->isUnrouted())
-      continue;
-    const std::uint64_t sinkCount = logicalNets[index].sinkCount;
-    if (sinkCount > std::numeric_limits<std::uint64_t>::max() -
-                        expectedUnroutedObligationCount)
-      return candidateError("unrouted obligation count overflows u64");
-    expectedUnroutedObligationCount += sinkCount;
-  }
-  if (unroutedObligationCount_ != expectedUnroutedObligationCount)
+  if (unroutedObligationCount_ != countReadyUnroutedObligations())
     return candidateError(
         "unrouted obligation count diverges from RouteTree state");
   auto expectedCapacityOveruse = recomputeAtomicCapacityOveruse();
@@ -1535,9 +1389,7 @@ llvm::Error SpatialCandidateState::verify() const {
   if (staticSchedulePressure_ != *expectedSchedulePressure)
     return candidateError(
         "static schedule pressure diverges from selected bindings");
-  auto expectedOperandIngressPressure =
-      detail::measureSpatialOperandIngressPressure(*problem_, portAttachments_,
-                                                   registerFifoTransfers_);
+  auto expectedOperandIngressPressure = measureReadyOperandIngressPressure();
   if (!expectedOperandIngressPressure)
     return expectedOperandIngressPressure.takeError();
   if (sharedOperandIngressPressure_ != *expectedOperandIngressPressure)

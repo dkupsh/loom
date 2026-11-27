@@ -895,6 +895,8 @@ finalizeSpatialMappingCandidate(
     const ::loom::mapping::SpatialMappingConstraintSetView &constraints,
     const ArtifactStore &store,
     const ::loom::fabric::FabricHandshakeContext *handshakeContext) {
+  if (!candidate.isComplete())
+    return invalid("candidate still has unbound realizations");
   if (llvm::Error error = candidate.verify())
     return std::move(error);
   const FrozenSpatialPnrProblem &problem = candidate.problem();

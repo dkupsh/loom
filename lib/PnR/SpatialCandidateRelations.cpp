@@ -25,7 +25,17 @@ SpatialCandidateState::verifyBindingRelation(PnrIndex relation) const {
       problem_->bindingRelations();
   if (relation >= model.relations().relations().size())
     return candidateError("binding relation is out of range");
-  if (!model.relationSatisfied(relation, bindingRelationChoices_))
+  const auto &record = model.relations().relations()[relation];
+  const bool checkBoundSubset =
+      model.relationIsStructural(relation) &&
+      record.kind != detail::InitializerRelationKind::Equal;
+  if (supportsUnbinding_ && !checkBoundSubset &&
+      llvm::any_of(model.relations().members(record), [&](const auto &member) {
+        return bindingRelationChoices_[member.decision] == getInvalidPnrIndex();
+      }))
+    return llvm::Error::success();
+  if (!model.relations().relationSatisfied(relation, bindingRelationChoices_,
+                                           supportsUnbinding_))
     return candidateError("hard equality or disjoint relation is violated");
   return llvm::Error::success();
 }
@@ -41,6 +51,9 @@ llvm::Error SpatialCandidateState::verifyBindingRelations() const {
     const auto expected = model.computeChoiceOrdinal(
         static_cast<PnrIndex>(realization), binding.placement,
         binding.instructionContext);
+    if (supportsUnbinding_ && binding.placement == getInvalidPnrIndex() &&
+        bindingRelationChoices_[realization] == getInvalidPnrIndex())
+      continue;
     if (!expected || bindingRelationChoices_[realization] != *expected)
       return candidateError(
           "compute binding diverges from its relation-domain choice");
@@ -49,6 +62,10 @@ llvm::Error SpatialCandidateState::verifyBindingRelations() const {
   for (auto [realization, binding] : llvm::enumerate(memoryBindings_)) {
     const auto expected = model.memoryChoiceOrdinal(
         static_cast<PnrIndex>(realization), binding.placement);
+    if (supportsUnbinding_ && binding.placement == getInvalidPnrIndex() &&
+        bindingRelationChoices_[memoryOffset + realization] ==
+            getInvalidPnrIndex())
+      continue;
     if (!expected ||
         bindingRelationChoices_[memoryOffset + realization] != *expected)
       return candidateError(
@@ -57,6 +74,10 @@ llvm::Error SpatialCandidateState::verifyBindingRelations() const {
   for (auto [demand, attachment] : llvm::enumerate(portAttachments_)) {
     const auto expected = model.portAttachmentChoiceOrdinal(
         static_cast<PnrIndex>(demand), attachment);
+    if (supportsUnbinding_ && attachment == getInvalidPnrIndex() &&
+        bindingRelationChoices_[model.portDecisionOffset() + demand] ==
+            getInvalidPnrIndex())
+      continue;
     if (!expected ||
         bindingRelationChoices_[model.portDecisionOffset() + demand] !=
             *expected)

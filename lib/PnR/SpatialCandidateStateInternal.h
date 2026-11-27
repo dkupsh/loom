@@ -23,6 +23,8 @@ inline bool rangeContains(PnrIndex offset, PnrIndex count, PnrIndex value) {
 inline llvm::ArrayRef<PnrIndex>
 computePlacementFragments(const FrozenSpatialHandshakeIndex &handshake,
                           PnrIndex placement) {
+  if (placement == getInvalidPnrIndex())
+    return {};
   const auto offsets = handshake.computePlacementFragmentOffsets();
   return handshake.computePlacementFragments().slice(
       offsets[placement], offsets[placement + 1] - offsets[placement]);
@@ -31,6 +33,8 @@ computePlacementFragments(const FrozenSpatialHandshakeIndex &handshake,
 inline llvm::ArrayRef<PnrIndex>
 memoryPlanFragments(const FrozenSpatialHandshakeIndex &handshake,
                     PnrIndex plan) {
+  if (plan == getInvalidPnrIndex())
+    return {};
   const auto record = handshake.memoryOperationPlans()[plan];
   return handshake.memoryPlanFragments().slice(record.fragmentOffset,
                                                record.fragmentCount);
@@ -46,6 +50,8 @@ localTransferFragments(const FrozenSpatialHandshakeIndex &handshake,
 
 inline std::optional<PnrIndex>
 attachmentTraversal(const FrozenSpatialPortIndex &ports, PnrIndex option) {
+  if (option == getInvalidPnrIndex())
+    return std::nullopt;
   return ports.attachmentOptions()[option].localTraversal;
 }
 

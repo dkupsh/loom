@@ -624,7 +624,8 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::routeSinkSet(
     return netRouterError("route cost state does not select the logical net");
   const FrozenSpatialLogicalNet &net =
       candidate.problem().transfers().logicalNets()[logicalNet];
-  if (!candidate.routeTree(logicalNet).isRouted() ||
+  if ((!candidate.supportsUnbinding() &&
+       !candidate.routeTree(logicalNet).isRouted()) ||
       net.sinkCount > unresolvedSinks_.size())
     return netRouterError("sink-set routing requires a complete current route");
   if (sinkObligations.empty())
@@ -634,7 +635,7 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::routeSinkSet(
             0);
   PnrIndex previous = getInvalidPnrIndex();
   for (PnrIndex sink : sinkObligations) {
-    if (sink >= net.sinkCount ||
+    if (sink >= net.sinkCount || !candidate.sinkReady(logicalNet, sink) ||
         (previous != getInvalidPnrIndex() && previous >= sink))
       return netRouterError(
           "sink-set routing domain is not canonical and unique");
@@ -642,7 +643,12 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::routeSinkSet(
     previous = sink;
   }
   for (PnrIndex sink : sinkObligations)
-    if (llvm::Error error = move.ripUpRouteSink(logicalNet, sink))
+    if (candidate.routeTree(logicalNet).sinkEndpoint(sink))
+      if (llvm::Error error = move.ripUpRouteSink(logicalNet, sink))
+        return std::move(error);
+  if (!candidate.routeTree(logicalNet).isRouted())
+    if (llvm::Error error = move.bindRouteSource(
+            logicalNet, candidate.logicalNetSourceEndpoint(logicalNet)))
       return std::move(error);
   return routeSelectedSinks(move, candidate, costs, logicalNet,
                             endpointExpansionLimit, cut, omittedTraversals);
@@ -1049,4 +1055,10 @@ std::size_t SpatialNetRouterScratch::retainedStorageBytes() const {
          tagContinuityScratch_.retainedStorageBytes() +
          private_->routeConstraints.retainedStorageBytes() +
          private_->routeTreePruning.retainedStorageBytes();
+}
+
+void SpatialNetRouterScratch::restoreRouteWork(std::uint64_t expansions,
+                                               std::uint64_t queries) {
+  endpointSearch_.restoreExpansionCount(expansions);
+  private_->endpointQueryCount = queries;
 }

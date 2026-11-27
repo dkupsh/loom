@@ -65,7 +65,7 @@ PnrIndex flatRoot(PnrIndex computeRootCount, bool memory, PnrIndex ordinal) {
   return memory ? computeRootCount + ordinal : ordinal;
 }
 
-llvm::Expected<::fabric::Schedule>
+llvm::Expected<std::optional<::fabric::Schedule>>
 selectedRootSchedule(const SpatialCandidateState &candidate, PnrIndex root,
                      std::optional<std::pair<PnrIndex, PnrIndex>> override) {
   const auto &problem = candidate.problem();
@@ -74,6 +74,8 @@ selectedRootSchedule(const SpatialCandidateState &candidate, PnrIndex root,
     PnrIndex placement = candidate.computeBinding(root).placement;
     if (override && override->first == root)
       placement = override->second;
+    if (candidate.supportsUnbinding() && placement == getInvalidPnrIndex())
+      return std::nullopt;
     if (placement >= problem.realizations().computePlacements().size())
       return invalid("selected compute placement is out of range");
     return problem.realizations().computePlacements()[placement].schedule;
@@ -82,6 +84,8 @@ selectedRootSchedule(const SpatialCandidateState &candidate, PnrIndex root,
   PnrIndex placement = candidate.memoryBinding(memory).placement;
   if (override && override->first == root)
     placement = override->second;
+  if (candidate.supportsUnbinding() && placement == getInvalidPnrIndex())
+    return std::nullopt;
   if (placement >= problem.realizations().memoryPlacements().size())
     return invalid("selected memory placement is out of range");
   return problem.realizations().memoryPlacements()[placement].schedule;
@@ -123,8 +127,10 @@ projectAfterRootChange(const SpatialCandidateState &candidate, PnrIndex root,
     auto otherSchedule = selectedRootSchedule(candidate, other, std::nullopt);
     if (!otherSchedule)
       return otherSchedule.takeError();
-    const bool oldCrossing = *oldSchedule != *otherSchedule;
-    const bool newCrossing = *newSchedule != *otherSchedule;
+    const bool oldCrossing =
+        *oldSchedule && *otherSchedule && *oldSchedule != *otherSchedule;
+    const bool newCrossing =
+        *newSchedule && *otherSchedule && *newSchedule != *otherSchedule;
     if (oldCrossing == newCrossing)
       continue;
     if (oldCrossing) {
@@ -274,12 +280,16 @@ detail::SpatialSchedulePressureIndex::build(
 std::uint64_t
 detail::SpatialSchedulePressureIndex::computePlacementContribution(
     PnrIndex placement) const {
-  return computePlacementContributions_.at(placement);
+  return placement == getInvalidPnrIndex()
+             ? 0
+             : computePlacementContributions_.at(placement);
 }
 
 std::uint64_t detail::SpatialSchedulePressureIndex::memoryPlacementContribution(
     PnrIndex placement) const {
-  return memoryPlacementContributions_.at(placement);
+  return placement == getInvalidPnrIndex()
+             ? 0
+             : memoryPlacementContributions_.at(placement);
 }
 
 llvm::ArrayRef<PnrIndex>
@@ -318,7 +328,7 @@ llvm::Expected<std::uint64_t> loom::pnr::detail::measureStaticSchedulePressure(
         selectedRootSchedule(candidate, edge.secondRoot, std::nullopt);
     if (!second)
       return second.takeError();
-    if (*first != *second)
+    if (*first && *second && *first != *second)
       if (llvm::Error error =
               addTo(result, edge.weight, "static schedule pressure"))
         return std::move(error);

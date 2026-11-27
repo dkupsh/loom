@@ -107,6 +107,8 @@ llvm::Expected<SpatialExactRepairResult> SpatialExactRepairScratch::repair(
     std::optional<PnrIndex> runtimeCounterexampleClause,
     ExecutionControlView executionControl,
     llvm::ArrayRef<PnrIndex> preferredRuntimeBindingDecisions) {
+  if (!candidate.isComplete())
+    return repairError("exact repair requires a complete placement");
   workLedger_ = workLedger;
   executionControl_ = executionControl;
   accountedRegionDecisionCount_ = 0;

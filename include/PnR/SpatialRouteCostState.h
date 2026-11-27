@@ -175,6 +175,7 @@ private:
   llvm::Error synchronizeCandidateSwitchRows(
       llvm::ArrayRef<PnrIndex> routeChangedLogicalNets);
   llvm::Error recomputeAllArcCosts(bool resetTagHistory);
+  llvm::Error recomputeCommittedCosts();
   /// Checks the arc cost invariant the endpoint router would otherwise scan
   /// per query (finite lower bound and current cost, current not below its
   /// lower bound) on the arcs this owner just wrote, then certifies both

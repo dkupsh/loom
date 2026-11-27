@@ -29,6 +29,15 @@ class SpatialMemoryConstraintScratch;
 
 class SpatialActionExecutorScratch;
 
+/// Immutable in-process capture of a candidate and its prepared router.
+class SpatialCandidateCapture final {
+  struct Storage;
+  std::shared_ptr<const Storage> storage_;
+  explicit SpatialCandidateCapture(std::shared_ptr<const Storage> storage)
+      : storage_(std::move(storage)) {}
+  friend class SpatialActionExecutorScratch;
+};
+
 enum class SpatialActionTransitionFailureKind : std::uint8_t {
   IntrinsicInvalid,
   WorkLimit,
@@ -141,6 +150,16 @@ public:
              std::optional<SpatialRuntimeLiteralBreaker> runtimeBreaker =
                  std::nullopt);
 
+  /// Checks decidable realization root relations on the complete batch
+  /// overlay before starting a candidate transaction or charging probe work.
+  llvm::Error
+  verifyRealizationOverlay(const SpatialCandidateState &candidate,
+                           llvm::ArrayRef<SpatialMappingAction> actions) const;
+  llvm::Expected<SpatialCandidateCapture> captureCandidate() const;
+  llvm::Expected<SpatialCandidateStateHandle>
+  restoreCandidate(const SpatialCandidateCapture &capture,
+                   SpatialPnrWorkLedgerView workLedger = {},
+                   ExecutionControlView executionControl = {});
   const dse::ObjectiveVector &currentObjective() const;
   /// Coldly reconstructs the bound candidate's route-cost projection.
   llvm::Error verifyCandidateProjection() const;
@@ -208,6 +227,7 @@ public:
 private:
   enum class PendingRouteKind : std::uint8_t {
     WholeNet,
+    MissingSinks,
     SingleSink,
     RootedSubtree,
   };
@@ -215,6 +235,14 @@ private:
   llvm::Error apply(SpatialMoveTransaction &move,
                     SpatialCandidateState &candidate,
                     const SpatialMappingAction &action);
+  llvm::Error applyUnbinding(SpatialMoveTransaction &move,
+                             SpatialCandidateState &candidate,
+                             SpatialUnbindRealizationAction action);
+  llvm::Error reconcilePartialMemory(SpatialMoveTransaction &move,
+                                     SpatialCandidateState &candidate);
+  llvm::Error routeReadyNet(SpatialMoveTransaction &move,
+                            SpatialCandidateState &candidate, PnrIndex net,
+                            std::uint64_t endpointLimit, bool admitsUnrouted);
   llvm::Error applyComputeBinding(SpatialMoveTransaction &move,
                                   SpatialCandidateState &candidate,
                                   SpatialComputeBindingAction action);
@@ -264,6 +292,8 @@ private:
   void markChangedBindingRoot(PnrIndex decision);
   void markExplicitAttachment(PnrIndex decision);
   llvm::Error markNet(PnrIndex logicalNet);
+  void markWholeNetDependency(PnrIndex logicalNet);
+  void expandReadyRouteRelations(const SpatialCandidateState &candidate);
   llvm::Error markWholeNet(SpatialWholeNetRoutingAction action);
   llvm::Error markLocalNet(PnrIndex logicalNet, PendingRouteKind kind,
                            PnrIndex localAnchor);
@@ -311,6 +341,7 @@ private:
   std::vector<PnrIndex> relationDecisionQueue_;
   std::vector<PnrIndex> releasedRelationDecisions_;
   std::vector<PnrIndex> changedBindingRoots_;
+  ExecutionControlView executionControl_;
   std::vector<SpatialLogicalMemoryBindingSelection>
       explicitLogicalMemorySelections_;
   std::vector<std::uint8_t> explicitLogicalMemoryMarks_;

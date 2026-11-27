@@ -167,7 +167,7 @@ public:
   static llvm::Expected<HandshakeCandidateStateHandle>
   create(FrozenSpatialHandshakeIndex &&index) = delete;
 
-  HandshakeCandidateState(const HandshakeCandidateState &) = delete;
+  llvm::Expected<HandshakeCandidateStateHandle> cloneCommitted() const;
   HandshakeCandidateState(HandshakeCandidateState &&) = delete;
   HandshakeCandidateState &operator=(const HandshakeCandidateState &) = delete;
   HandshakeCandidateState &operator=(HandshakeCandidateState &&) = delete;
@@ -207,6 +207,7 @@ public:
   beginTransaction(HandshakeCandidateScratch &scratch) && = delete;
 
 private:
+  HandshakeCandidateState(const HandshakeCandidateState &) = default;
   HandshakeCandidateState(
       FrozenSpatialHandshakeIndexHandle index,
       std::shared_ptr<detail::MaterializedHandshakeGraph> graph,

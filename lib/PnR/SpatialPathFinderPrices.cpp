@@ -185,3 +185,17 @@ llvm::Error SpatialRouteCostState::advancePathFinderIteration() {
   return currentArcCostsChanged ? currentArcCostRevisionOwner_.certify()
                                 : llvm::Error::success();
 }
+
+llvm::Error SpatialRouteCostState::recomputeCommittedCosts() {
+  assert(!selectedLogicalNet_ && "committed routes have no selected net");
+  for (PnrIndex traversal = 0; traversal < currentTraversalCosts_.size();
+       ++traversal) {
+    if (!problem_->activeRouting().traversalIsActive(traversal))
+      continue;
+    auto cost = computeTraversalCost(traversal, true, false);
+    if (!cost)
+      return cost.takeError();
+    currentTraversalCosts_[traversal] = *cost;
+  }
+  return recomputeAllArcCosts(false);
+}

@@ -620,6 +620,12 @@ SpatialRestartTailResult SpatialRestartTailScratch::run(
       canonicalSpatialWorkLedger(accounting);
   const auto &search = candidate.problem().config().policy().search;
 
+  if (!candidate.isComplete())
+    return internal(InternalSpatialPnrGenerationReason::CandidateVerification,
+                    llvm::createStringError(
+                        std::errc::invalid_argument,
+                        "restart handoff requires a complete placement"));
+
   if (executionControl.stopRequested())
     return interrupted(initialTailStage(candidate, handoff));
   SpatialLocalTransferAdoptionStatistics adoption;

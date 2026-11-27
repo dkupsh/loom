@@ -177,6 +177,7 @@ struct SpatialMemoryConstraintScratch::Storage final {
   std::uint64_t assignmentLimit = 0;
   std::uint64_t assignmentAttempts = 0;
   const SpatialMemoryConstraintModel *preparedModel = nullptr;
+  bool deferIncomplete = false;
 };
 
 SpatialMemoryConstraintScratch::SpatialMemoryConstraintScratch()
@@ -732,6 +733,7 @@ llvm::Expected<bool> SpatialMemoryConstraintModel::solveCanonicalClosure(
       assignmentLimit == 0)
     return runtimeInvalid("memory closure input is malformed");
 
+  storage.deferIncomplete = false;
   storage.assignmentLimit = assignmentLimit;
   storage.assignmentAttempts = 0;
   std::copy(current.begin(), current.end(), storage.workingSelections.begin());
@@ -789,6 +791,88 @@ llvm::Expected<bool> SpatialMemoryConstraintModel::solveCanonicalClosure(
   return solveClosureAt(0, current, targetSupported, scratch);
 }
 
+llvm::Expected<bool> SpatialMemoryConstraintModel::solvePartialPlacement(
+    llvm::ArrayRef<SpatialLogicalMemoryBindingSelection> current,
+    llvm::ArrayRef<PnrIndex> readyBindings,
+    llvm::ArrayRef<PnrIndex> changedBindings, std::uint64_t assignmentLimit,
+    llvm::function_ref<llvm::Expected<bool>(PnrIndex, PnrIndex)>
+        targetSupported,
+    SpatialMemoryConstraintScratch &scratch) const {
+  auto &storage = *scratch.storage_;
+  if (storage.preparedModel != this || current.size() != bindingRoots_.size())
+    return runtimeInvalid("partial placement memory input is malformed");
+  storage.deferIncomplete = true;
+  storage.assignmentLimit = assignmentLimit;
+  storage.assignmentAttempts = 0;
+  std::vector<std::uint8_t> ready(current.size(), 0);
+  std::vector<std::uint8_t> released(current.size(), 0);
+  for (PnrIndex binding : readyBindings) {
+    if (binding >= current.size())
+      return runtimeInvalid("ready memory binding is out of range");
+    ready[binding] = 1;
+  }
+  llvm::fill(storage.closureRootMarks, 0);
+  storage.closureRoots.clear();
+  const auto rootBindings = [&](PnrIndex root) {
+    return llvm::ArrayRef(rootBindings_)
+        .slice(rootBindingOffsets_[root],
+               rootBindingOffsets_[root + 1] - rootBindingOffsets_[root]);
+  };
+  const auto rootReady = [&](PnrIndex root) {
+    return llvm::all_of(rootBindings(root),
+                        [&](PnrIndex binding) { return ready[binding] != 0; });
+  };
+  const auto enqueue = [&](PnrIndex root) {
+    if (!storage.closureRootMarks[root]) {
+      storage.closureRootMarks[root] = 1;
+      storage.closureRoots.push_back(root);
+    }
+  };
+  for (PnrIndex binding : changedBindings) {
+    if (binding >= current.size())
+      return runtimeInvalid("changed memory binding is out of range");
+    released[binding] = 1;
+    const PnrIndex root = bindingRoots_[binding];
+    if (rootReady(root))
+      enqueue(root);
+  }
+  for (std::size_t cursor = 0; cursor < storage.closureRoots.size(); ++cursor) {
+    const PnrIndex root = storage.closureRoots[cursor];
+    const auto &domain = rootDomains_[root];
+    if (domain.servicesRestricted || domain.addressesRestricted)
+      for (PnrIndex binding : rootBindings(root))
+        released[binding] = 1;
+    for (PnrIndex ordinal : llvm::ArrayRef(rootRelations_)
+                                .slice(rootRelationOffsets_[root],
+                                       rootRelationOffsets_[root + 1] -
+                                           rootRelationOffsets_[root])) {
+      const auto &relation = relations_[ordinal];
+      const auto members =
+          llvm::ArrayRef(relationMembers_)
+              .slice(relation.memberOffset, relation.memberCount);
+      if (!llvm::all_of(members, rootReady))
+        continue;
+      for (PnrIndex member : members) {
+        enqueue(member);
+        for (PnrIndex binding : rootBindings(member))
+          released[binding] = 1;
+      }
+    }
+  }
+
+  llvm::fill(storage.fixedMarks, 0);
+  storage.closureBindings.clear();
+  for (PnrIndex binding = 0; binding < current.size(); ++binding) {
+    if (!ready[binding] || released[binding])
+      storage.workingSelections[binding] = {};
+    else
+      storage.workingSelections[binding] = current[binding];
+    if (ready[binding] && released[binding])
+      storage.closureBindings.push_back(binding);
+  }
+  return solveClosureAt(0, current, targetSupported, scratch);
+}
+
 llvm::Expected<bool> SpatialMemoryConstraintModel::solveClosureAt(
     std::size_t cursor,
     llvm::ArrayRef<SpatialLogicalMemoryBindingSelection> current,
@@ -797,7 +881,8 @@ llvm::Expected<bool> SpatialMemoryConstraintModel::solveClosureAt(
     SpatialMemoryConstraintScratch &scratch) const {
   auto &storage = *scratch.storage_;
   if (cursor == storage.closureBindings.size()) {
-    return constraintsSatisfied(storage.workingSelections, scratch);
+    return constraintsSatisfied(storage.workingSelections, scratch,
+                                storage.deferIncomplete);
   }
   const PnrIndex binding = storage.closureBindings[cursor];
   const auto collect = [&]() -> llvm::Expected<PnrIndex> {
@@ -815,8 +900,11 @@ llvm::Expected<bool> SpatialMemoryConstraintModel::solveClosureAt(
     if (!*supported)
       return false;
     storage.workingSelections[binding] = selection;
-    auto consistent = partialConstraintsSatisfied(
-        binding, storage.workingSelections, scratch);
+    auto consistent =
+        storage.deferIncomplete
+            ? constraintsSatisfied(storage.workingSelections, scratch, true)
+            : partialConstraintsSatisfied(binding, storage.workingSelections,
+                                          scratch);
     if (!consistent) {
       storage.workingSelections[binding] = {getInvalidPnrIndex(), 0};
       return consistent.takeError();
@@ -1140,10 +1228,24 @@ llvm::Expected<bool> SpatialMemoryConstraintModel::partialConstraintsSatisfied(
   return true;
 }
 
+bool SpatialMemoryConstraintModel::rootComplete(
+    PnrIndex root,
+    llvm::ArrayRef<SpatialLogicalMemoryBindingSelection> selections) const {
+  return llvm::all_of(
+      llvm::ArrayRef(rootBindings_)
+          .slice(rootBindingOffsets_[root],
+                 rootBindingOffsets_[root + 1] - rootBindingOffsets_[root]),
+      [&](PnrIndex binding) {
+        return selections[binding].target != getInvalidPnrIndex();
+      });
+}
+
 llvm::Expected<bool> SpatialMemoryConstraintModel::constraintsSatisfied(
     llvm::ArrayRef<SpatialLogicalMemoryBindingSelection> selections,
-    SpatialMemoryConstraintScratch &scratch) const {
+    SpatialMemoryConstraintScratch &scratch, bool deferIncomplete) const {
   for (PnrIndex root = 0; root < rootDomains_.size(); ++root) {
+    if (deferIncomplete && !rootComplete(root, selections))
+      continue;
     auto satisfied = rootDomainSatisfied(root, selections, scratch);
     if (!satisfied)
       return satisfied.takeError();
@@ -1151,6 +1253,12 @@ llvm::Expected<bool> SpatialMemoryConstraintModel::constraintsSatisfied(
       return false;
   }
   for (const SpatialMemoryConstraintRelation &relation : relations_) {
+    if (deferIncomplete &&
+        !llvm::all_of(
+            llvm::ArrayRef(relationMembers_)
+                .slice(relation.memberOffset, relation.memberCount),
+            [&](PnrIndex member) { return rootComplete(member, selections); }))
+      continue;
     auto satisfied = relationSatisfied(relation, selections, scratch);
     if (!satisfied)
       return satisfied.takeError();
@@ -1161,23 +1269,24 @@ llvm::Expected<bool> SpatialMemoryConstraintModel::constraintsSatisfied(
 }
 
 llvm::Error SpatialMemoryConstraintModel::verify(
-    llvm::ArrayRef<SpatialLogicalMemoryBindingSelection> selections) const {
+    llvm::ArrayRef<SpatialLogicalMemoryBindingSelection> selections,
+    bool deferIncomplete) const {
   SpatialMemoryConstraintScratch scratch;
   if (llvm::Error error = prepareScratch(scratch))
     return error;
-  return verify(selections, scratch);
+  return verify(selections, scratch, deferIncomplete);
 }
 
 llvm::Error SpatialMemoryConstraintModel::verify(
     llvm::ArrayRef<SpatialLogicalMemoryBindingSelection> selections,
-    SpatialMemoryConstraintScratch &scratch) const {
+    SpatialMemoryConstraintScratch &scratch, bool deferIncomplete) const {
   if (selections.size() != bindingRoots_.size())
     return runtimeInvalid("memory constraint selection shape is incomplete");
   if (scratch.storage_->preparedModel != this)
     return runtimeInvalid("memory constraint scratch is not prepared");
   if (!hasConstraints_)
     return llvm::Error::success();
-  auto satisfied = constraintsSatisfied(selections, scratch);
+  auto satisfied = constraintsSatisfied(selections, scratch, deferIncomplete);
   if (!satisfied)
     return satisfied.takeError();
   if (!*satisfied)

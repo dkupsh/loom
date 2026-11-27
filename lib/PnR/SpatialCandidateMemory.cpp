@@ -31,6 +31,22 @@ bool rangeContains(PnrIndex offset, PnrIndex count, PnrIndex value) {
 
 } // namespace
 
+bool SpatialCandidateState::memoryUseOwnerBound(PnrIndex use) const {
+  const PnrIndex actor = problem_->memory().rootedUses()[use].actor;
+  const PnrIndex owner =
+      problem_->realizations().memoryActorRealizations()[actor];
+  return memoryBinding(owner).placement != getInvalidPnrIndex();
+}
+
+bool SpatialCandidateState::logicalMemoryReady(PnrIndex binding) const {
+  const auto &memory = problem_->memory();
+  const auto offsets = memory.bindingUseOffsets();
+  return llvm::all_of(
+      memory.bindingUses().slice(offsets[binding],
+                                 offsets[binding + 1] - offsets[binding]),
+      [&](PnrIndex use) { return memoryUseOwnerBound(use); });
+}
+
 llvm::Expected<const FrozenSpatialMemoryDispatchDomain *>
 SpatialCandidateState::memoryDispatchDomain(PnrIndex useOrdinal) const {
   const auto &problem = *problem_;
@@ -70,6 +86,12 @@ SpatialCandidateState::validateLogicalMemoryBinding(PnrIndex binding) const {
   if (binding >= memory.logicalBindings().size())
     return candidateError("logical memory binding is out of range");
   const auto &selection = logicalMemoryBindings_[binding];
+  if (supportsUnbinding_ && !logicalMemoryReady(binding)) {
+    if (selection.target != getInvalidPnrIndex() ||
+        selection.physicalOffsetBytes != 0)
+      return candidateError("pending logical memory retains an allocation");
+    return llvm::Error::success();
+  }
   if (selection.target >= memory.bindingTargets().size())
     return candidateError("logical memory binding target is out of range");
   const auto &target = memory.bindingTargets()[selection.target];
@@ -95,6 +117,8 @@ llvm::Error SpatialCandidateState::validateLogicalMemoryBindingOverlap(
   if (binding >= logicalMemoryBindings_.size())
     return candidateError("logical memory binding is out of range");
   const auto &selection = logicalMemoryBindings_[binding];
+  if (supportsUnbinding_ && selection.target == getInvalidPnrIndex())
+    return llvm::Error::success();
   if (selection.target >= memory.bindingTargets().size())
     return candidateError("logical memory binding target is out of range");
   if (!std::holds_alternative<::loom::fabric::FabricMemoryServiceRegionRef>(
@@ -221,6 +245,14 @@ llvm::Expected<bool> SpatialCandidateState::logicalMemoryBindingTargetSupported(
 llvm::Error
 SpatialCandidateState::validateMemoryUseDispatch(PnrIndex useOrdinal) const {
   const auto &memory = problem_->memory();
+  const auto &use = memory.rootedUses()[useOrdinal];
+  if (supportsUnbinding_ &&
+      (!memoryUseOwnerBound(useOrdinal) ||
+       (use.logicalBinding && !logicalMemoryReady(*use.logicalBinding)))) {
+    if (memoryUseDispatches_[useOrdinal] != getInvalidPnrIndex())
+      return candidateError("pending memory use retains a dispatch");
+    return llvm::Error::success();
+  }
   auto domain = memoryDispatchDomain(useOrdinal);
   if (!domain)
     return domain.takeError();
@@ -229,7 +261,6 @@ SpatialCandidateState::validateMemoryUseDispatch(PnrIndex useOrdinal) const {
     return candidateError(
         "rooted memory use selects outside its dispatch domain");
   const auto &option = memory.dispatchOptions()[selected];
-  const auto &use = memory.rootedUses()[useOrdinal];
 
   if (!use.logicalBinding) {
     if (std::holds_alternative<::loom::fabric::LocalMemoryServiceRef>(
@@ -309,6 +340,11 @@ llvm::Error SpatialCandidateState::validateMemoryExposureSelection(
   if (exposure.logicalBinding >= logicalMemoryBindings_.size())
     return candidateError("memory exposure has a foreign logical binding");
   const PnrIndex selected = memoryExposureSelections_[exposureOrdinal];
+  if (supportsUnbinding_ && !logicalMemoryReady(exposure.logicalBinding)) {
+    if (selected != getInvalidPnrIndex())
+      return candidateError("pending logical memory retains an exposure");
+    return llvm::Error::success();
+  }
   if (selected >= memory.exposureOptions().size())
     return candidateError("memory exposure option is out of range");
   const auto &option = memory.exposureOptions()[selected];
@@ -339,6 +375,8 @@ llvm::Error SpatialCandidateState::rebuildMemoryServiceUsage() {
       memory.serviceUseGroups().size(), 0);
   for (PnrIndex use = 0; use < memoryUseDispatches_.size(); ++use) {
     const PnrIndex option = memoryUseDispatches_[use];
+    if (supportsUnbinding_ && option == getInvalidPnrIndex())
+      continue;
     if (option >= optionPatterns.size())
       return candidateError("memory dispatch option is out of range");
     const PnrIndex pattern = optionPatterns[option];
@@ -368,13 +406,18 @@ llvm::Error SpatialCandidateState::changeMemoryServiceUsage(
       problem_->capacity().memoryDispatchOptionPatterns();
   const auto optionOveruse = problem_->capacity().memoryDispatchOptionOveruse();
   if (use >= memory.rootedUseServiceGroups().size() ||
-      oldOption >= optionPatterns.size() ||
-      newOption >= optionPatterns.size() ||
+      (oldOption >= optionPatterns.size() &&
+       oldOption != getInvalidPnrIndex()) ||
+      (newOption >= optionPatterns.size() &&
+       newOption != getInvalidPnrIndex()) ||
       optionOveruse.size() != optionPatterns.size())
     return candidateError("memory service-use delta is out of range");
 
-  const PnrIndex oldPattern = optionPatterns[oldOption];
-  const PnrIndex newPattern = optionPatterns[newOption];
+  const auto pattern = [&](PnrIndex option) {
+    return option == getInvalidPnrIndex() ? option : optionPatterns[option];
+  };
+  const PnrIndex oldPattern = pattern(oldOption);
+  const PnrIndex newPattern = pattern(newOption);
   if (oldPattern == newPattern)
     return llvm::Error::success();
   const PnrIndex group = memory.rootedUseServiceGroups()[use];
@@ -473,6 +516,8 @@ llvm::Error SpatialCandidateState::rebuildMemoryExposureUsage() {
        ++exposure) {
     if (llvm::Error error = validateMemoryExposureSelection(exposure))
       return error;
+    if (memoryExposureSelections_[exposure] == getInvalidPnrIndex())
+      continue;
     const PnrIndex provider =
         memory.exposureOptions()[memoryExposureSelections_[exposure]].provider;
     const auto key =
@@ -491,10 +536,13 @@ void SpatialCandidateState::changeMemoryExposureUsage(PnrIndex exposure,
                                                       PnrIndex newOption) {
   const auto &memory = problem_->memory();
   assert(exposure < memory.exposures().size());
-  assert(oldOption < memory.exposureOptions().size());
-  assert(newOption < memory.exposureOptions().size());
-  const PnrIndex oldProvider = memory.exposureOptions()[oldOption].provider;
-  const PnrIndex newProvider = memory.exposureOptions()[newOption].provider;
+  const auto providerFor = [&](PnrIndex option) {
+    return option == getInvalidPnrIndex()
+               ? option
+               : memory.exposureOptions()[option].provider;
+  };
+  const PnrIndex oldProvider = providerFor(oldOption);
+  const PnrIndex newProvider = providerFor(newOption);
   if (oldProvider == newProvider)
     return;
 
@@ -531,8 +579,10 @@ void SpatialCandidateState::changeMemoryExposureUsage(PnrIndex exposure,
     assert(atomicCapacityOveruse_ >= oldOveruse);
     atomicCapacityOveruse_ = atomicCapacityOveruse_ - oldOveruse + newOveruse;
   };
-  updateProvider(oldProvider, false);
-  updateProvider(newProvider, true);
+  if (oldProvider != getInvalidPnrIndex())
+    updateProvider(oldProvider, false);
+  if (newProvider != getInvalidPnrIndex())
+    updateProvider(newProvider, true);
 }
 
 llvm::Error SpatialCandidateState::verifyMemorySelections() const {
@@ -559,6 +609,8 @@ llvm::Error SpatialCandidateState::verifyMemorySelections() const {
   for (PnrIndex use = 0; use < memoryUseDispatches_.size(); ++use) {
     if (llvm::Error error = validateMemoryUseDispatch(use))
       return error;
+    if (memoryUseDispatches_[use] == getInvalidPnrIndex())
+      continue;
     const PnrIndex pattern = optionPatterns[memoryUseDispatches_[use]];
     if (pattern == getInvalidPnrIndex())
       continue;
@@ -595,6 +647,8 @@ llvm::Error SpatialCandidateState::verifyMemorySelections() const {
        ++exposure) {
     if (llvm::Error error = validateMemoryExposureSelection(exposure))
       return error;
+    if (memoryExposureSelections_[exposure] == getInvalidPnrIndex())
+      continue;
     const PnrIndex provider =
         memory.exposureOptions()[memoryExposureSelections_[exposure]].provider;
     const auto key =
@@ -632,6 +686,8 @@ llvm::Error SpatialCandidateState::verifyMemorySelections() const {
   for (PnrIndex binding = 0; binding < logicalMemoryBindings_.size();
        ++binding) {
     const auto &selection = logicalMemoryBindings_[binding];
+    if (selection.target == getInvalidPnrIndex())
+      continue;
     const auto &target = memory.bindingTargets()[selection.target];
     if (!std::holds_alternative<::loom::fabric::FabricMemoryServiceRegionRef>(
             target.target))

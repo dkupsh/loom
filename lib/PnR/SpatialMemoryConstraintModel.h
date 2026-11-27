@@ -112,11 +112,21 @@ public:
           targetSupported,
       SpatialMemoryConstraintScratch &scratch) const;
 
-  llvm::Error
-  verify(llvm::ArrayRef<SpatialLogicalMemoryBindingSelection> selections) const;
+  llvm::Expected<bool> solvePartialPlacement(
+      llvm::ArrayRef<SpatialLogicalMemoryBindingSelection> current,
+      llvm::ArrayRef<PnrIndex> readyBindings,
+      llvm::ArrayRef<PnrIndex> changedBindings, std::uint64_t assignmentLimit,
+      llvm::function_ref<llvm::Expected<bool>(PnrIndex, PnrIndex)>
+          targetSupported,
+      SpatialMemoryConstraintScratch &scratch) const;
+
   llvm::Error
   verify(llvm::ArrayRef<SpatialLogicalMemoryBindingSelection> selections,
-         SpatialMemoryConstraintScratch &scratch) const;
+         bool deferIncomplete = false) const;
+  llvm::Error
+  verify(llvm::ArrayRef<SpatialLogicalMemoryBindingSelection> selections,
+         SpatialMemoryConstraintScratch &scratch,
+         bool deferIncomplete = false) const;
 
   bool hasConstraints() const { return hasConstraints_; }
 
@@ -165,9 +175,12 @@ private:
       PnrIndex binding,
       llvm::ArrayRef<SpatialLogicalMemoryBindingSelection> selections,
       SpatialMemoryConstraintScratch &scratch) const;
+  bool rootComplete(
+      PnrIndex root,
+      llvm::ArrayRef<SpatialLogicalMemoryBindingSelection> selections) const;
   llvm::Expected<bool> constraintsSatisfied(
       llvm::ArrayRef<SpatialLogicalMemoryBindingSelection> selections,
-      SpatialMemoryConstraintScratch &scratch) const;
+      SpatialMemoryConstraintScratch &scratch, bool deferIncomplete) const;
   llvm::Expected<bool>
   solveClosureAt(std::size_t cursor,
                  llvm::ArrayRef<SpatialLogicalMemoryBindingSelection> current,
