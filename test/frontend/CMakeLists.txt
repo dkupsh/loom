@@ -59,10 +59,17 @@ target_link_libraries(loom-pre-mapping-compilation-test PRIVATE
   LoomADGBuilder
   LoomCommon
   LoomFrontendCompilation
-  LLVMCore
-  LLVMIRReader
-  LLVMSupport
 )
+# The parser and verifier must use the same LLVM library as the frontend.
+if(LLVM_LINK_LLVM_DYLIB AND TARGET LLVM)
+  target_link_libraries(loom-pre-mapping-compilation-test PRIVATE LLVM)
+else()
+  target_link_libraries(loom-pre-mapping-compilation-test PRIVATE
+    LLVMCore
+    LLVMIRReader
+    LLVMSupport
+  )
+endif()
 
 add_executable(loom-pointer-service-boundary-test
   PointerServiceBoundaryTest.cpp
