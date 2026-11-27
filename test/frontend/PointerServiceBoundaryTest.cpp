@@ -3,11 +3,16 @@
 #include "Dataflow/IR/DataflowOps.h"
 #include "Frontend/Compilation/OwnershipCandidateGenerator.h"
 #include "Frontend/Compilation/PreMappingCompilation.h"
+#include "Frontend/IR/LoomDialect.h"
 #include "Frontend/Lowering/CanonicalDataflowLowering.h"
 #include "Simulator/SimulationArtifacts.h"
 #include "Simulator/SourceBackedDfgValidation.h"
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/InitAllDialects.h"
+#include "mlir/InitAllExtensions.h"
+#include "mlir/Parser/Parser.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
@@ -261,6 +266,150 @@ void pointerServiceBoundary() {
     fail("cannot remove artifact store: " + error.message());
 }
 
+void addressConstantSurvivesServicePrelude() {
+  mlir::DialectRegistry registry;
+  mlir::registerAllDialects(registry);
+  mlir::registerAllExtensions(registry);
+  registry.insert<dataflow::DataflowDialect, loom::LoomDialect>();
+  mlir::MLIRContext context(registry, mlir::MLIRContext::Threading::DISABLED);
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+module attributes {
+  llvm.data_layout = "e-p:64:64-p3:32:32",
+  llvm.target_triple = "riscv64-unknown-unknown-elf",
+  dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 32>>
+} {
+  llvm.func @fixed(%descriptor: !llvm.ptr, %element: i32) -> i32 {
+    %back = arith.constant -4 : i64
+    %base = llvm.load %descriptor : !llvm.ptr -> !llvm.ptr<3>
+    %next = llvm.getelementptr inbounds %base[%element]
+        : (!llvm.ptr<3>, i32) -> !llvm.ptr<3>, i32
+    %prev = llvm.getelementptr inbounds %next[%back]
+        : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i8
+    %value = llvm.load %prev : !llvm.ptr<3> -> i32
+    llvm.return %value : i32
+  }
+  llvm.func @unknown(%descriptor: !llvm.ptr, %byte: i32) -> i32 {
+    %base = llvm.load %descriptor : !llvm.ptr -> !llvm.ptr<3>
+    %address = llvm.getelementptr %base[%byte]
+        : (!llvm.ptr<3>, i32) -> !llvm.ptr<3>, i8
+    %value = llvm.load %address : !llvm.ptr<3> -> i32
+    llvm.return %value : i32
+  }
+  llvm.func @scaled(%descriptor: !llvm.ptr, %element: i32) -> i32 {
+    %scale = arith.constant 12 : i32
+    %bytes = arith.muli %element, %scale overflow<nsw> : i32
+    %base = llvm.load %descriptor : !llvm.ptr -> !llvm.ptr<3>
+    %address = llvm.getelementptr inbounds %base[%bytes]
+        : (!llvm.ptr<3>, i32) -> !llvm.ptr<3>, i8
+    %value = llvm.load %address : !llvm.ptr<3> -> i32
+    llvm.return %value : i32
+  }
+  llvm.func @unprojectable_capture(%descriptor: !llvm.ptr, %element: i32)
+      -> i32 {
+    %scale = arith.constant 12 : i32
+    %one_element = arith.constant 4 : i32
+    %scaled = arith.muli %element, %scale overflow<nsw> : i32
+    %bytes = arith.addi %scaled, %one_element overflow<nsw> : i32
+    %base = llvm.load %descriptor : !llvm.ptr -> !llvm.ptr<3>
+    %address = llvm.getelementptr inbounds %base[%bytes]
+        : (!llvm.ptr<3>, i32) -> !llvm.ptr<3>, i8
+    %value = llvm.load %address : !llvm.ptr<3> -> i32
+    llvm.return %value : i32
+  }
+}
+)mlir",
+                                                        &context);
+  if (!module)
+    fail("cannot parse the byte-offset ownership fixture");
+  auto program = take(loom::frontend::finalizeStructuredProgram(*module));
+  const auto project = [&](llvm::StringRef name, bool pointerAddressed) {
+    const auto function = findCallable(program, name);
+    auto domain = take(loom::frontend::enumerateSpatialOwnershipDecisionDomain(
+        program, function));
+    if (domain.size() != 2 || domain.front().rootRelativeIndexWidth() != 32 ||
+        !domain.back().addressProjection ||
+        !std::holds_alternative<
+            loom::frontend::PointerAddressedAddressProjection>(
+            *domain.back().addressProjection))
+      fail("explicit index width changed the exact address domain");
+    return loom::frontend::materializeStructuredSpatialOwnershipDecision(
+        program, {function}, pointerAddressed ? domain.back() : domain.front());
+  };
+
+  auto fixed = take(project("fixed", false));
+  auto lowered = take(
+      loom::lowering::lowerStructuredProgramToCanonicalDataflowWithProjection(
+          fixed.structuredProgram));
+  if (lowered.artifact.view().graphs().size() != 1)
+    fail("the aligned displacement did not reach one canonical graph");
+  unsigned indexedLoads = 0;
+  bool sawNegativeDisplacement = false;
+  for (const auto &actor : lowered.artifact.view().actors()) {
+    if (auto load = llvm::dyn_cast<dataflow::LoadOp>(actor.op))
+      indexedLoads += load.getAddr().getType().isIndex();
+    if (auto constant = llvm::dyn_cast<dataflow::ConstantOp>(actor.op))
+      if (auto integer =
+              llvm::dyn_cast<mlir::IntegerAttr>(constant.getConstValue()))
+        sawNegativeDisplacement |= integer.getValue().isAllOnes();
+    if (llvm::isa<mlir::LLVM::GEPOp, mlir::LLVM::LoadOp>(actor.op))
+      fail("the exact projection left its source GEP or raw load in the graph");
+  }
+  if (indexedLoads != 1 || !sawNegativeDisplacement)
+    fail("the graph did not retain the signed element displacement");
+
+  auto scaled = take(project("scaled", false));
+  auto loweredScale = take(
+      loom::lowering::lowerStructuredProgramToCanonicalDataflowWithProjection(
+          scaled.structuredProgram));
+  bool sawSourceScale = false;
+  bool sawExactDivision = false;
+  for (const auto &actor : loweredScale.artifact.view().actors()) {
+    if (auto scale = llvm::dyn_cast<mlir::arith::MulIOp>(actor.op))
+      sawSourceScale |=
+          scale.getOverflowFlags() == mlir::arith::IntegerOverflowFlags::nsw;
+    if (auto shift = llvm::dyn_cast<mlir::arith::ShRSIOp>(actor.op))
+      sawExactDivision |= shift.getIsExact();
+  }
+  if (!sawSourceScale || !sawExactDivision)
+    fail("the dynamic scale lost its source overflow or exact division flags");
+
+  const auto requireRefusal = [&](llvm::StringRef name,
+                                  llvm::StringRef diagnostic) {
+    auto refused = project(name, false);
+    if (refused)
+      fail("an unproved byte offset became a root-relative index");
+    bool typedRefusal = false;
+    llvm::Error unhandled = llvm::handleErrors(
+        refused.takeError(),
+        [&](const loom::frontend::SpatialOwnershipCandidateRejection &failure) {
+          typedRefusal =
+              failure.kind() ==
+                  loom::frontend::SpatialOwnershipCandidateRejectionKind::
+                      NonFinalizable &&
+              llvm::StringRef(failure.message()).contains(diagnostic);
+        });
+    if (unhandled)
+      fail(llvm::toString(std::move(unhandled)));
+    if (!typedRefusal)
+      fail("the unproved offset had no typed address-projection refusal");
+  };
+  requireRefusal("unknown", "root-relative address projection");
+  requireRefusal("unprojectable_capture", "selected Spatial boundary");
+
+  auto pointer = take(project("unknown", true));
+  auto preserved = take(
+      loom::lowering::lowerStructuredProgramToCanonicalDataflowWithProjection(
+          pointer.structuredProgram));
+  bool sawExactPointer = false;
+  for (const auto &actor : preserved.artifact.view().actors())
+    if (auto load = llvm::dyn_cast<dataflow::LoadOp>(actor.op))
+      if (auto type = llvm::dyn_cast<mlir::LLVM::LLVMPointerType>(
+              load.getAddr().getType()))
+        sawExactPointer |= type.getAddressSpace() == 3;
+  if (!sawExactPointer)
+    fail("the independent pointer-addressed projection lost address space 3");
+}
+
 void exactPointerAddressingFallback() {
   llvm::SmallString<128> directory;
   if (std::error_code error = llvm::sys::fs::createUniqueDirectory(
@@ -360,6 +509,7 @@ int main() {
       llvm::InitializeNativeTargetAsmPrinter())
     fail("cannot initialize the native target");
   pointerServiceBoundary();
+  addressConstantSurvivesServicePrelude();
   exactPointerAddressingFallback();
   llvm::outs() << "pointer service boundary anchor passed\n";
   return EXIT_SUCCESS;

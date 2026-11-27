@@ -41,6 +41,14 @@ CallableSpatialSlice
 deriveCallableSpatialSlice(mlir::LLVM::LLVMFuncOp function,
                            const CallableOwnershipBoundary &boundary);
 
+std::vector<mlir::Operation *>
+retainAddressIndexDependencies(mlir::ModuleOp module,
+                               llvm::ArrayRef<mlir::Operation *> selectedBody,
+                               std::vector<mlir::Value> &liveIns);
+
+std::optional<std::string>
+explainRootRelativeBoundaryRejection(mlir::Operation *spatial);
+
 std::optional<std::string>
 completeMemoryServiceBoundary(llvm::ArrayRef<mlir::Operation *> selectedBody,
                               std::vector<mlir::Value> &liveIns);

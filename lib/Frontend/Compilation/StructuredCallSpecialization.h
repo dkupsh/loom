@@ -48,10 +48,10 @@ std::optional<ExactDirectCallSiteInliningCandidate>
 findExactDirectCallSiteInliningCandidate(mlir::ModuleOp module,
                                          mlir::Operation *selection);
 
-/// Returns whether inlining the admitted exact call exposes an address-index
-/// decision owned by its callee body. The caller combines this with the
-/// selected scope's own address requirements before enumerating candidates.
-bool exactDirectCallSiteInliningRequiresCanonicalAddressIndexDecision(
+/// Checks for address-index decisions exposed by the exact inline, including
+/// recurrences in the enclosing selection that cross the original call.
+llvm::Expected<bool>
+exactDirectCallSiteInliningRequiresCanonicalAddressIndexDecision(
     mlir::ModuleOp module, mlir::Operation *selection,
     mlir::Operation *callSite);
 

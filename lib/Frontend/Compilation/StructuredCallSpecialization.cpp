@@ -297,14 +297,39 @@ findExactDirectCallSiteInliningCandidate(mlir::ModuleOp module,
   return ExactDirectCallSiteInliningCandidate{callSite, callee.getOperation()};
 }
 
-bool exactDirectCallSiteInliningRequiresCanonicalAddressIndexDecision(
+llvm::Expected<bool>
+exactDirectCallSiteInliningRequiresCanonicalAddressIndexDecision(
     mlir::ModuleOp module, mlir::Operation *selection,
     mlir::Operation *callSite) {
   std::optional<ExactDirectCallSiteInliningCandidate> candidate =
       findExactDirectCallSiteInliningCandidate(module, selection);
   if (!candidate || candidate->callSite != callSite)
     return false;
-  return requiresCanonicalAddressIndexDecision(candidate->callee);
+  if (requiresCanonicalAddressIndexDecision(candidate->callee))
+    return true;
+
+  // The standalone recurrence analysis cannot see through a call that uses
+  // a loop-carried pointer. Check the exact inline only when it can expose
+  // such a recurrence within the selected scope.
+  auto call = llvm::cast<mlir::LLVM::CallOp>(callSite);
+  if (selection == callSite ||
+      !llvm::any_of(call.getArgOperands().getTypes(), [](mlir::Type type) {
+        return llvm::isa<mlir::LLVM::LLVMPointerType>(type);
+      }))
+    return false;
+  auto loop = call->getParentOfType<mlir::scf::WhileOp>();
+  if (!loop || !selection->isAncestor(loop))
+    return false;
+
+  mlir::IRMapping mapping;
+  mlir::OwningOpRef<mlir::ModuleOp> scratch(
+      llvm::cast<mlir::ModuleOp>(module->clone(mapping)));
+  auto inlined = materializeExactDirectCallSiteInlining(
+      *scratch, mapping.lookup(selection), mapping.lookup(callSite));
+  if (!inlined)
+    return inlined.takeError();
+  return *inlined &&
+         requiresCanonicalAddressIndexDecision((*inlined)->selection);
 }
 
 llvm::Expected<std::optional<DirectCallInliningMaterialization>>

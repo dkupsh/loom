@@ -381,6 +381,8 @@ llvm::Error materializeThread(PreparedSpatialOwnershipSelection &prepared,
   for (auto [index, capture] : llvm::enumerate(captures))
     mapping.map(capture, boundary->captureArguments[index]);
   builder.setInsertionPointToEnd(boundary->spatialEntry);
+  for (mlir::Operation *dependency : prepared.addressIndexDependencies)
+    builder.clone(*dependency, mapping);
   for (mlir::Operation *operation : selectedBody)
     builder.clone(*operation, mapping);
   if (llvm::Error error =
@@ -1093,6 +1095,9 @@ materializePreparedOperation(PreparedSpatialOwnershipSelection &prepared,
   builder.setInsertionPointToEnd(boundary->spatialEntry);
   for (mlir::arith::ConstantOp constant : closure.constants)
     builder.clone(*constant, mapping);
+  for (mlir::Operation *dependency : prepared.addressIndexDependencies)
+    if (!mapping.contains(dependency->getResult(0)))
+      builder.clone(*dependency, mapping);
   auto exactClosure = llvm::dyn_cast<mlir::scf::ExecuteRegionOp>(operation);
   if (exactClosure) {
     if (!exactClosure.getRegion().hasOneBlock())
@@ -1255,6 +1260,10 @@ finalizeStructuredOwnershipCandidate(
   mlir::ModuleOp module = prepared.module.get();
   if (!prepared.materializedSpatialRegion)
     return invalid("ownership decision created no Spatial carrier");
+  if (auto rejection = detail::explainRootRelativeBoundaryRejection(
+          prepared.materializedSpatialRegion))
+    return reject(SpatialOwnershipCandidateRejectionKind::NonFinalizable,
+                  *rejection);
   if (std::optional<std::string> rejection =
           lowering::explainSpatialCarrierParallelRejection(
               prepared.materializedSpatialRegion))
@@ -1581,13 +1590,16 @@ enumerateSpatialOwnershipDecisionDomain(
   for (const std::optional<DirectCallInliningDecision> &callInlining :
        callInlinings) {
     bool requiresAddressDecision = scopeRequiresAddressDecision;
-    if (callInlining) {
+    if (callInlining && !requiresAddressDecision) {
       auto callEntity = view->resolve(callInlining->callSite);
       if (!callEntity)
         return callEntity.takeError();
-      requiresAddressDecision |= detail::
+      auto inliningRequiresAddressDecision = detail::
           exactDirectCallSiteInliningRequiresCanonicalAddressIndexDecision(
               parent.module(), operation, callEntity->operation);
+      if (!inliningRequiresAddressDecision)
+        return inliningRequiresAddressDecision.takeError();
+      requiresAddressDecision = *inliningRequiresAddressDecision;
     }
     llvm::SmallVector<std::optional<SpatialAddressProjection>, 3>
         addressProjections;
@@ -1931,6 +1943,10 @@ prepareSpatialOwnershipSelection(
     selectedOperation.push_back(operation);
     memoryServiceBody = selectedOperation;
   }
+  std::vector<mlir::Operation *> addressIndexDependencies;
+  if (!sourceInductions && !pointerAddressed)
+    addressIndexDependencies = detail::retainAddressIndexDependencies(
+        selection->clone.get(), memoryServiceBody, liveIns);
   if (std::optional<std::string> rejection =
           detail::completeMemoryServiceBoundary(memoryServiceBody, liveIns))
     return reject(SpatialOwnershipCandidateRejectionKind::NonFinalizable,
@@ -1941,6 +1957,7 @@ prepareSpatialOwnershipSelection(
       std::move(selection->clone),
       operation,
       std::move(callableSpatialBody),
+      std::move(addressIndexDependencies),
       std::move(liveIns),
       std::move(liveOuts),
       std::move(sourceInductions),

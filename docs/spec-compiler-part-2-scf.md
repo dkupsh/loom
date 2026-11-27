@@ -1714,6 +1714,16 @@ marker participates in Structured Program identity and is forbidden in a
 finalized Canonical Dataflow Program; it is not Mapping metadata or a second
 address-form authority.
 
+Outlining a selected scope preserves the scalar literals and source integer
+operations required to prove an exact element index. When an alignment proof
+depends on a literal displacement or scale outside the scope, materialization
+can clone the exact producer and its literals, preserving the operand widths
+and overflow flags. For a direct boundary capability, candidate preflight
+checks the projection again against the outlined body. An opaque live-in does
+not supply the alignment facts of its original producer. If exact call
+inlining exposes a pointer recurrence in the selected caller scope, that
+inline coordinate enumerates its address projections before materialization.
+
 A proven constant-stride pointer induction may be materialized as one
 loop-invariant base capability plus a fixed-width integer element-offset
 recurrence. Constant-stride means invariant for that loop; the stride may be a

@@ -862,6 +862,85 @@ void selectedDynamicPointerServiceCutIsNonFinalizable() {
     fail("dynamic pointer-service cut lacked typed NonFinalizable");
 }
 
+void inliningExposesCallerPointerRecurrence() {
+  mlir::DialectRegistry registry;
+  mlir::registerAllDialects(registry);
+  mlir::registerAllExtensions(registry);
+  mlir::MLIRContext context(registry, mlir::MLIRContext::Threading::DISABLED);
+  context.loadAllAvailableDialects();
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+module attributes {
+  llvm.data_layout = "e-p:64:64",
+  llvm.target_triple = "riscv64-unknown-unknown-elf"
+} {
+  llvm.func internal @write_next(%cursor: !llvm.ptr) {
+    %value = arith.constant 23 : i32
+    llvm.store %value, %cursor : i32, !llvm.ptr
+    llvm.return
+  }
+  llvm.func @write_range(%base: !llvm.ptr) {
+    %zero = arith.constant 0 : i32
+    %one = arith.constant 1 : i32
+    %count = arith.constant 4 : i32
+    %bytes = arith.constant 4 : i64
+    %unused:2 = scf.while (%ordinal = %zero, %cursor = %base)
+        : (i32, !llvm.ptr) -> (i32, !llvm.ptr) {
+      llvm.call @write_next(%cursor) : (!llvm.ptr) -> ()
+      %next = llvm.getelementptr inbounds %cursor[%bytes]
+          : (!llvm.ptr, i64) -> !llvm.ptr, i8
+      %step = arith.addi %ordinal, %one overflow<nsw, nuw> : i32
+      %more = arith.cmpi ult, %step, %count : i32
+      scf.condition(%more) %step, %next : i32, !llvm.ptr
+    } do {
+    ^bb0(%ordinal: i32, %cursor: !llvm.ptr):
+      scf.yield %ordinal, %cursor : i32, !llvm.ptr
+    }
+    llvm.return
+  }
+}
+)mlir",
+                                                        &context);
+  if (!module)
+    fail("cannot parse the inline pointer-recurrence fixture");
+  auto program = take(loom::frontend::finalizeStructuredProgram(*module));
+  const auto scope = findFunction(program, "write_range");
+  auto domain = take(
+      loom::frontend::enumerateSpatialOwnershipDecisionDomain(program, scope));
+  bool sawExactPointer = false;
+  const loom::frontend::SpatialOwnershipDecisionPoint *rootRelative = nullptr;
+  for (const auto &decision : domain) {
+    if (!decision.directCallInlining) {
+      if (decision.addressProjection)
+        fail("opaque callee uses entered the source recurrence proof");
+      continue;
+    }
+    if (!decision.addressProjection)
+      fail("the exact inline lacked an explicit address decision");
+    if (decision.rootRelativeIndexWidth() == 64 &&
+        !decision.directCallSpecializationShape)
+      rootRelative = &decision;
+    sawExactPointer |= std::holds_alternative<
+        loom::frontend::PointerAddressedAddressProjection>(
+        *decision.addressProjection);
+  }
+  if (!rootRelative || !sawExactPointer)
+    fail("the inline's address domain lost an exact projection");
+  auto materialized =
+      take(loom::frontend::materializeStructuredSpatialOwnershipDecision(
+          program, {scope}, *rootRelative));
+  unsigned stores = 0;
+  materialized.structuredProgram.module().walk(
+      [&](loom::SpatialRegionOp spatial) {
+        spatial.walk([&](mlir::LLVM::StoreOp) { ++stores; });
+        spatial.walk([&](mlir::scf::WhileOp loop) {
+          if (!loop.getInits()[1].getType().isInteger(64))
+            fail("the inline recurrence did not use the selected index width");
+        });
+      });
+  if (stores != 1)
+    fail("the exact inline did not materialize the callee store");
+}
+
 } // namespace
 
 int main() {
@@ -874,6 +953,7 @@ int main() {
   callablePreflightRejectsAnUnregisteredIntrinsic();
   topLevelCalleeAllocationUsesTheMaterializedGraphFrontier();
   selectedDynamicPointerServiceCutIsNonFinalizable();
+  inliningExposesCallerPointerRecurrence();
   finalLoweringInvariantIsNotCandidatePruning();
   llvm::outs() << "structured call ownership anchor passed\n";
   return EXIT_SUCCESS;

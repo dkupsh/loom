@@ -1,15 +1,22 @@
 #include "StructuredOwnershipAnalysis.h"
 
+#include "StructuredAddressIndexNarrowing.h"
 #include "StructuredCallSpecialization.h"
 
+#include "Frontend/Analysis/MemoryAddressProjection.h"
+#include "Frontend/IR/LoomDialect.h"
+#include "Frontend/IR/LoomOps.h"
 #include "Frontend/Lowering/CanonicalDataflowLowering.h"
 #include "Frontend/Lowering/GraphMemoryAddressing.h"
 
+#include "mlir/Analysis/TopologicalSortUtils.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/Twine.h"
 
@@ -75,7 +82,118 @@ llvm::SmallVector<mlir::Value, 8> deriveSelectionLiveIns(
   return liveIns;
 }
 
+std::pair<mlir::Value, mlir::Type>
+getSelectedRootRelativeAccess(mlir::Operation *operation) {
+  if (!operation->hasAttrOfType<mlir::UnitAttr>(rootRelativeAddressAttrName))
+    return {};
+  if (auto load = llvm::dyn_cast<mlir::LLVM::LoadOp>(operation))
+    return {load.getAddr(), load.getResult().getType()};
+  if (auto store = llvm::dyn_cast<mlir::LLVM::StoreOp>(operation))
+    return {store.getAddr(), store.getValue().getType()};
+  return {};
+}
+
+mlir::IntegerAttr getIntegerLiteral(mlir::Value value) {
+  auto constant = value.getDefiningOp<mlir::arith::ConstantOp>();
+  return constant ? llvm::dyn_cast<mlir::IntegerAttr>(constant.getValue())
+                  : mlir::IntegerAttr{};
+}
+
+bool hasLiteralAlignmentScale(mlir::Operation *operation, unsigned shift) {
+  if (auto left = llvm::dyn_cast<mlir::arith::ShLIOp>(operation)) {
+    auto amount = getIntegerLiteral(left.getRhs());
+    return amount && amount.getValue().uge(shift) &&
+           amount.getValue().ult(left.getType().getIntOrFloatBitWidth());
+  }
+  if (auto multiply = llvm::dyn_cast<mlir::arith::MulIOp>(operation))
+    return llvm::any_of(multiply->getOperands(), [&](mlir::Value operand) {
+      auto constant = getIntegerLiteral(operand);
+      return constant && constant.getValue().countTrailingZeros() >= shift;
+    });
+  return false;
+}
+
 } // namespace
+
+std::vector<mlir::Operation *>
+retainAddressIndexDependencies(mlir::ModuleOp module,
+                               llvm::ArrayRef<mlir::Operation *> selectedBody,
+                               std::vector<mlir::Value> &liveIns) {
+  auto indexWidth = getExplicitFixedAddressIndexWidth(module);
+  if (!indexWidth || liveIns.empty())
+    return {};
+
+  llvm::SmallPtrSet<mlir::Operation *, 32> selected;
+  for (mlir::Operation *topLevel : selectedBody)
+    topLevel->walk([&](mlir::Operation *nested) { selected.insert(nested); });
+  llvm::SmallDenseSet<mlir::Value, 8> inputs(liveIns.begin(), liveIns.end());
+  llvm::SetVector<mlir::Operation *> dependencies;
+  for (mlir::Operation *topLevel : selectedBody)
+    topLevel->walk([&](mlir::Operation *operation) {
+      auto [address, element] = getSelectedRootRelativeAccess(operation);
+      if (!address)
+        return;
+      auto projected = analysis::resolveLinearMemoryAddress(
+          address, element, *indexWidth, [&](mlir::Value value) {
+            return !isDefinedInSelection(value, selected);
+          });
+      if (!projected)
+        return;
+      for (const auto &term : projected->elementTerms) {
+        if (!term.exactSignedDivideShift || !inputs.contains(term.index))
+          continue;
+        auto *producer = term.index.getDefiningOp();
+        if (!producer ||
+            !(getIntegerLiteral(term.index) ||
+              hasLiteralAlignmentScale(producer, term.exactSignedDivideShift)))
+          continue;
+        // Clone the source operation and its literal operands verbatim.
+        // The remaining inputs retain their source integer widths and values.
+        for (mlir::Value operand : producer->getOperands()) {
+          if (getIntegerLiteral(operand))
+            dependencies.insert(operand.getDefiningOp());
+          else if (inputs.insert(operand).second)
+            liveIns.push_back(operand);
+        }
+        dependencies.insert(producer);
+      }
+    });
+  llvm::erase_if(liveIns, [&](mlir::Value input) {
+    return dependencies.contains(input.getDefiningOp());
+  });
+  auto ordered = mlir::topologicalSort(dependencies);
+  return {ordered.begin(), ordered.end()};
+}
+
+std::optional<std::string>
+explainRootRelativeBoundaryRejection(mlir::Operation *operation) {
+  auto spatial = llvm::cast<SpatialRegionOp>(operation);
+  auto width = getExplicitFixedAddressIndexWidth(
+      spatial->getParentOfType<mlir::ModuleOp>());
+  if (!width)
+    return std::nullopt;
+  mlir::Block &entry = spatial.getBody().front();
+  auto result = spatial.walk([&](mlir::Operation *access) {
+    auto [address, element] = getSelectedRootRelativeAccess(access);
+    if (!address)
+      return mlir::WalkResult::advance();
+    mlir::Value base = address;
+    while (auto gep = base.getDefiningOp<mlir::LLVM::GEPOp>())
+      base = gep.getBase();
+    auto argument = llvm::dyn_cast<mlir::BlockArgument>(base);
+    // Check the index proof for direct boundary roots. Other roots still
+    // require the existing, separate memory-service and fixed-base proofs.
+    if (!argument || argument.getOwner() != &entry)
+      return mlir::WalkResult::advance();
+    return analysis::resolveLinearMemoryAddress(address, element, *width)
+               ? mlir::WalkResult::advance()
+               : mlir::WalkResult::interrupt();
+  });
+  if (result.wasInterrupted())
+    return "cannot prove an exact root-relative address projection at the "
+           "selected Spatial boundary";
+  return std::nullopt;
+}
 
 std::optional<std::string>
 explainCallableOwnershipRejection(mlir::LLVM::LLVMFuncOp function) {
