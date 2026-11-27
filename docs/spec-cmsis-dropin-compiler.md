@@ -365,6 +365,11 @@ than repaired or counted by multiplication. Package-descriptor-only sources
 and target-specific providers participate through the same exact source and
 link closure.
 
+The RISC-V standard `_Float16` cohort uses the original target ISA and ABI.
+Its provider compiles and links the pinned compiler-rt builtins required for
+half-to-single, single-to-half, and double-to-half conversions when the
+selected target GCC runtime lacks them.
+
 The ownership domain starts at the typed public-call protocol, never at an
 upstream test method. A generated protocol wrapper is admissible only when its
 body is the mechanical ordered invocation of that exact public protocol; test

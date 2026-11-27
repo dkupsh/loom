@@ -1348,7 +1348,7 @@ class InventoryAggregationTest(CorpusGateTestBase):
         configure = configure_commands[0]
         self.assertEqual(
             [Path(command[command.index("-c") + 1]).name for command in helper_commands],
-            ["extendhfsf2.c", "truncsfhf2.c"],
+            ["extendhfsf2.c", "truncsfhf2.c", "truncdfhf2.c"],
         )
         for command in helper_commands:
             runtime_object = command[command.index("-o") + 1]

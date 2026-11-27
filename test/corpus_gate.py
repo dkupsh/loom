@@ -1013,7 +1013,7 @@ def _cmsis_float16_runtime(
     # half conversions to compiler helpers that its GCC runtime lacks.
     builtins = external_root / "llvm" / "compiler-rt" / "lib" / "builtins"
     objects = []
-    for symbol in ("extendhfsf2", "truncsfhf2"):
+    for symbol in ("extendhfsf2", "truncsfhf2", "truncdfhf2"):
         name = f"{symbol}.o"
         target = provider_root / name
         failure = run_step(
