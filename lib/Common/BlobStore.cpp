@@ -262,18 +262,6 @@ std::error_code publishNoReplace(int source, int directory,
   return std::error_code();
 }
 
-std::error_code publishAnonymousNoReplace(int source, int directory,
-                                          llvm::StringRef objectName) {
-  const std::string name = objectName.str();
-  int result;
-  do {
-    result = ::linkat(source, "", directory, name.c_str(), AT_EMPTY_PATH);
-  } while (result == -1 && errno == EINTR);
-  if (result == -1)
-    return llvm::errnoAsErrorCode();
-  return std::error_code();
-}
-
 llvm::Error discardTemporary(llvm::sys::fs::TempFile &temporary) {
   if (llvm::Error error = temporary.discard())
     return storeError("blob_store_io",
@@ -519,7 +507,7 @@ llvm::Expected<GeneratedBlobPublication> BlobStore::putGenerated(
   const std::string objectName = formatBlobDigestHex(digest);
 
   const std::error_code publishError =
-      publishAnonymousNoReplace(temporary, directory, objectName);
+      publishNoReplace(temporary, directory, objectName);
   if (!publishError) {
     auto published = openStoredObject(directory, objectName);
     if (!published)
