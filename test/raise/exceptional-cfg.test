@@ -1,0 +1,73 @@
+# RUN: split-file %s %t
+# RUN: %loom-raise %t/cleanup.ll -o %t/raised.mlir
+# RUN: loom-raise-opt %t/raised.mlir | FileCheck %s --implicit-check-not=scf.execute_region
+# RUN: loom-raise-opt %t/raised.mlir --convert-scf-to-cf --convert-arith-to-llvm --convert-cf-to-llvm -o %t/lowered.mlir
+# RUN: mlir-translate --mlir-to-llvmir %t/lowered.mlir -o %t/round-trip.ll
+# RUN: opt -passes=verify -disable-output %t/round-trip.ll
+
+# The landing pad begins a conditional cleanup with a single continuation.
+# Its value flows out to resume. Two invokes share the destination, so the
+# external entry must stay in the callable CFG when local control is lifted.
+# The ordinary diamond still structures in the same callable.
+# CHECK-LABEL: llvm.func @cleanup(
+# CHECK-SAME: personality = @personality
+# CHECK: llvm.invoke @may_throw() to ^{{bb[0-9]+}} unwind ^[[PAD:bb[0-9]+]]
+# CHECK: llvm.invoke %{{.+}}() to ^{{bb[0-9]+}} unwind ^[[PAD]]
+# CHECK: %[[SLOT:[^ ]+]] = llvm.alloca
+# CHECK: scf.if
+# CHECK: llvm.intr.lifetime.start %[[SLOT]]
+# CHECK: llvm.intr.lifetime.end %[[SLOT]]
+# CHECK: ^[[PAD]]:
+# CHECK-NEXT: %[[EXCEPTION:[^ ]+]] = llvm.landingpad cleanup
+# CHECK-NEXT: cf.cond_br
+# CHECK: llvm.call @release
+# CHECK: llvm.resume %[[EXCEPTION]]
+
+#--- cleanup.ll
+target datalayout = "e-m:e-p:64:64-i64:64-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+
+declare i32 @personality(...)
+declare void @may_throw()
+declare void @normal(i32)
+declare void @release()
+declare void @touch(ptr)
+declare void @llvm.lifetime.start.p0(ptr)
+declare void @llvm.lifetime.end.p0(ptr)
+
+define void @cleanup(i1 %ordinary, i1 %needs_release, ptr %callback) personality ptr @personality {
+entry:
+  invoke void @may_throw() to label %again unwind label %pad
+
+again:
+  invoke void %callback() to label %normal_branch unwind label %pad
+
+normal_branch:
+  %slot = alloca i32
+  br i1 %ordinary, label %left, label %right
+
+left:
+  call void @normal(i32 0)
+  br label %done
+
+right:
+  call void @normal(i32 1)
+  br label %done
+
+done:
+  call void @llvm.lifetime.start.p0(ptr %slot)
+  call void @touch(ptr %slot)
+  call void @llvm.lifetime.end.p0(ptr %slot)
+  ret void
+
+pad:
+  %exception = landingpad { ptr, i32 } cleanup
+  br i1 %needs_release, label %release, label %resume
+
+release:
+  call void @release()
+  br label %resume
+
+resume:
+  resume { ptr, i32 } %exception
+}

@@ -69,9 +69,19 @@ callable clone and is published only after the upstream transformation
 succeeds. Any transient structured region used to establish that boundary is
 inlined before publication. Profile-bearing control, an unsupported
 terminator, or an unproved loop-hint association prevents only a region whose
-boundary contains that obstacle. A candidate with no common continuation or
-no exact live-out boundary remains in `cf` form without preventing independent
-regions in the same callable from being recovered.
+boundary contains that obstacle. A block containing an LLVM landing pad stays
+in the callable CFG with the landing pad first at the invoke's unwind
+destination. This preserves its exceptional entry, personality, and clauses
+while allowing independent regions in that callable to structure. A
+candidate with no common continuation or no exact live-out boundary remains
+in `cf` form without preventing independent regions in the same callable
+from being recovered.
+
+LLVM lifetime intrinsics retain direct SSA operands that LLVM can export.
+When structuring forwards the same allocation through both paths of a
+selection, the marker can use that allocation directly if it dominates the
+marker. A proposed region whose lifetime operand cannot be preserved exactly
+keeps its original control.
 
 CFG structuring may preserve multiple PHI lanes for one recurrence. Mechanical
 raising removes a duplicate `scf.while` lane only when it has the same SSA
@@ -1768,6 +1778,8 @@ legal. D* remains target-independent software and contains no Mapping facts.
 Tests protect only stable contracts:
 
 * imported LLVM function ABI facts remain owned by the original `llvm.func`;
+* CFG recovery preserves the landing pad at an invoke's unwind destination
+  while recovering independent normal control in the same callable;
 * exact aliases normalize while non-equivalent LLVM operations remain
   preserved;
 * ordinary calls are not expanded from symbol names or arity;

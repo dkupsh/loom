@@ -114,6 +114,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/IR/Intrinsics.h"
 
 #include <cassert>
 #include <iterator>
@@ -198,6 +199,11 @@ bool acceptsBlockForStructuring(::mlir::Block &block, bool importedLLVMCallable,
   if (importedLLVMCallable && !holdsOnlyLLVMSpellableValues(block))
     return false;
   if (!block.getOps<::mlir::LLVM::BlockTagOp>().empty())
+    return false;
+  // The unwind edge names this block, whose first operation must remain the
+  // landing pad. Even extracting a local region at this entry would move the
+  // pad out of the externally visible block.
+  if (!block.getOps<::mlir::LLVM::LandingpadOp>().empty())
     return false;
 
   ::mlir::Operation *terminator = block.getTerminator();
@@ -870,6 +876,45 @@ bool structureLocalRegion(::mlir::Operation *clonedCallable,
   return true;
 }
 
+// LLVM lifetime markers require a direct allocation or poison operand.
+// Lifting can introduce a join result even when both paths yield the same
+// allocation. Recover that exact operand when it dominates the marker.
+// Leave the CFG in place if the clone cannot express a valid marker.
+bool preserveLifetimeOperands(::mlir::Region &region) {
+  ::mlir::DominanceInfo dominance(region.getParentOp());
+  auto result = region.walk([&](::mlir::Operation *op) {
+    if (!::mlir::isa<::mlir::LLVM::LifetimeStartOp,
+                     ::mlir::LLVM::LifetimeEndOp>(op))
+      return ::mlir::WalkResult::advance();
+
+    ::mlir::Value pointer = op->getOperand(0);
+    while (auto selection = pointer.getDefiningOp<::mlir::scf::IfOp>()) {
+      unsigned index =
+          ::mlir::cast<::mlir::OpResult>(pointer).getResultNumber();
+      ::mlir::Value thenValue = selection.thenYield().getOperand(index);
+      if (thenValue != selection.elseYield().getOperand(index))
+        return ::mlir::WalkResult::interrupt();
+      pointer = thenValue;
+    }
+
+    auto allocation = pointer.getDefiningOp<::mlir::LLVM::CallIntrinsicOp>();
+    bool isStructuredAlloca =
+        allocation &&
+        ::llvm::Intrinsic::lookupIntrinsicID(allocation.getIntrin()) ==
+            ::llvm::Intrinsic::structured_alloca;
+    if (!isStructuredAlloca &&
+        !::mlir::isa_and_nonnull<::mlir::LLVM::AllocaOp,
+                                ::mlir::LLVM::PoisonOp>(
+            pointer.getDefiningOp()))
+      return ::mlir::WalkResult::interrupt();
+    if (!dominance.dominates(pointer, op))
+      return ::mlir::WalkResult::interrupt();
+    op->setOperand(0, pointer);
+    return ::mlir::WalkResult::advance();
+  });
+  return !result.wasInterrupted();
+}
+
 bool structureCallableLocally(::mlir::Region &region, bool importedLLVMCallable,
                               ::mlir::IRRewriter &rewriter) {
   ::mlir::Operation *callable = region.getParentOp();
@@ -888,7 +933,8 @@ bool structureCallableLocally(::mlir::Region &region, bool importedLLVMCallable,
     (void)eraseUnanchoredUnreachableBlocks(clone.get(), cloneRegion, rewriter);
     LocalRegionPlan clonePlan = remapLocalRegionPlan(*localPlan, mapping);
     if (!structureLocalRegion(clone.get(), cloneRegion, clonePlan,
-                              importedLLVMCallable, rewriter)) {
+                              importedLLVMCallable, rewriter) ||
+        !preserveLifetimeOperands(cloneRegion)) {
       declined.emplace_back(localPlan->entry, localPlan->continuation);
       continue;
     }
@@ -943,7 +989,8 @@ bool structureCallableWhole(::mlir::Region &region, bool importedLLVMCallable,
           ::mlir::transformCFGToSCF(cloneRegion, structuring, dominance)))
     return false;
   makeResidualSwitchesRoundTripSafe(cloneRegion, rewriter);
-  if (structuring.firstUnprovenAssociationLoc() || !cloneAnnotations.empty())
+  if (structuring.firstUnprovenAssociationLoc() || !cloneAnnotations.empty() ||
+      !preserveLifetimeOperands(cloneRegion))
     return false;
 
   region.takeBody(cloneRegion);
