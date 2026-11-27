@@ -298,6 +298,7 @@ tools = [
     "loom-application-pair-outcome-test",
     "loom-frontend-dfg-integration-test",
     "loom-static-global-memory-test",
+    "loom-synthetic-shape-witness-test",
     "loom-lower",
     "loom-raise",
     "loom-raise-opt",

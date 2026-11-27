@@ -209,6 +209,7 @@ set(LOOM_TEST_DEPENDS
   loom-fabric-switch-resource-contract-test
   loom-frontend-dfg-integration-test
   loom-static-global-memory-test
+  loom-synthetic-shape-witness-test
   loom-structured-address-index-narrowing-test
   loom-structured-program-artifact-test
   loom-structured-thread-domain-test

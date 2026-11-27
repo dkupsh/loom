@@ -280,56 +280,50 @@ std::optional<std::int64_t> accessUnits(Value address, Value memory,
 /// other. The same definition covers an update lowered to two selective lanes.
 std::optional<Path> predicatedIncrement(const WitnessGraph &graph,
                                         CarryOp carry) {
-  auto unchanged = [&](Value value) {
-    llvm::DenseSet<Value> seen;
-    while (value && seen.insert(value).second) {
-      if (value == carry.getOutput())
-        return true;
-      if (!graph.producer(value))
-        return false;
-      value = forwardedOperand(value);
-    }
-    return false;
-  };
-  auto plusOne = [&](Value value) {
-    return findPath(graph, value, [&](Value current) {
-      auto add = current.getDefiningOp<AddIOp>();
-      return add &&
-             ((unchanged(add.getLhs()) && integerLiteral(add.getRhs()) == 1) ||
-              (unchanged(add.getRhs()) && integerLiteral(add.getLhs()) == 1));
-    });
-  };
-  std::optional<Path> branches;
-  auto selected = findPath(graph, carry.getCarry(), [&](Value value) {
-    Value first, second, decision;
-    if (auto select = value.getDefiningOp<SelectOp>()) {
-      first = select.getTrueValue();
-      second = select.getFalseValue();
-      decision = select.getCondition();
-    } else if (auto mux = value.getDefiningOp<MuxOp>();
-               mux && mux.getInputs().size() == 2) {
-      first = mux.getInputs()[0];
-      second = mux.getInputs()[1];
-      decision = mux.getSel();
-    } else {
-      return false;
-    }
+  Path support;
+  Operation *update =
+      graph.producer(traceTransfers(graph, carry.getCarry(), support));
+  Value first, second, decision;
+  if (auto select = dyn_cast_or_null<SelectOp>(update)) {
+    first = select.getTrueValue();
+    second = select.getFalseValue();
+    decision = select.getCondition();
+  } else if (auto mux = dyn_cast_or_null<MuxOp>(update);
+             mux && mux.getInputs().size() == 2) {
+    first = mux.getInputs()[0];
+    second = mux.getInputs()[1];
+    decision = mux.getSel();
+  } else {
+    return std::nullopt;
+  }
+  support.push_back(update);
+
+  first = traceTransfers(graph, first, support);
+  second = traceTransfers(graph, second, support);
+  if (second == carry.getOutput())
+    std::swap(first, second);
+  if (first != carry.getOutput())
+    return std::nullopt;
+  auto increment = dyn_cast_or_null<AddIOp>(graph.producer(second));
+  if (!increment)
+    return std::nullopt;
+
+  for (unsigned unchanged : {0u, 1u}) {
+    Path inputs;
+    if (traceTransfers(graph, increment->getOperand(unchanged), inputs) !=
+            carry.getOutput() ||
+        forwardedIntegerLiteral(graph, increment->getOperand(1 - unchanged),
+                                inputs) != 1)
+      continue;
     auto predicate = loadToValue(graph, decision);
     if (!predicate)
-      return false;
-    if (auto changed = plusOne(first); unchanged(second) && changed)
-      branches = std::move(changed);
-    else if (auto changed = plusOne(second); unchanged(first) && changed)
-      branches = std::move(changed);
-    if (!branches)
-      return false;
-    llvm::append_range(*branches, *predicate);
-    return true;
-  });
-  if (!selected)
-    return std::nullopt;
-  llvm::append_range(*selected, *branches);
-  return selected;
+      return std::nullopt;
+    support.push_back(increment);
+    llvm::append_range(support, inputs);
+    llvm::append_range(support, *predicate);
+    return support;
+  }
+  return std::nullopt;
 }
 
 Value stripForwarding(Value value) {

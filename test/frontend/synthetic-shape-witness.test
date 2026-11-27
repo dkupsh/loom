@@ -1,0 +1,4 @@
+# RUN: %loom-cc --target=riscv64-unknown-elf -march=rv64imafdc_zicsr_zifencei -mabi=lp64d -mcmodel=medany -mcpu=generic-rv64 -isystem %S/Inputs/minimal-c-runtime -emit-llvm -S -O1 -gline-tables-only %S/Inputs/synthetic_shape_witness.c -o %t.ll
+# RUN: timeout %loom-timeout-ultrafast loom-synthetic-shape-witness-test %t.ll
+
+# Shape admission uses the optimized, finalized graph and its source membership.

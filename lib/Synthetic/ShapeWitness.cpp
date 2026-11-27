@@ -76,19 +76,21 @@ llvm::Expected<std::optional<ShapeWitness>>
 findShapeWitness(const dataflow::CanonicalDataflowProgramView &program,
                  llvm::ArrayRef<dataflow::ActorRef> attributedActors,
                  const ShapeWitnessRequest &request) {
-  if (std::holds_alternative<RandomDagShape>(request))
-    return ShapeWitness{};
-
+  const bool requiresShape = !std::holds_alternative<RandomDagShape>(request);
   std::map<std::uint64_t, detail::WitnessGraph> graphs;
   for (dataflow::ActorRef ref : attributedActors) {
     auto actor = program.resolve(ref);
     if (!actor)
       return actor.takeError();
+    if (!requiresShape)
+      continue;
     auto &graph =
         graphs.try_emplace(actor->graph.entity.value(), program).first->second;
     if (graph.references.try_emplace(actor->op, ref).second)
       graph.actors.push_back(actor->op);
   }
+  if (!requiresShape)
+    return ShapeWitness{};
   for (auto &entry : graphs) {
     auto &graph = entry.second;
     auto matched = std::visit(

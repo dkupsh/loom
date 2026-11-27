@@ -42,6 +42,53 @@ Value forwardedOperand(Value value) {
   return {};
 }
 
+namespace {
+
+enum class ForwardingKind { Transfer, Literal };
+
+Value traceForwarding(const WitnessGraph &graph, Value value, Path &support,
+                      ForwardingKind kind) {
+  llvm::DenseSet<Value> seen;
+  while (value && seen.insert(value).second) {
+    Operation *op = value.getDefiningOp();
+    if (kind == ForwardingKind::Transfer && isa_and_nonnull<InvariantOp>(op))
+      return value;
+    Value forwarded = forwardedOperand(value);
+    if (!forwarded)
+      return value;
+    if (!graph.owns(op))
+      return {};
+    support.push_back(op);
+    value = forwarded;
+  }
+  return {};
+}
+
+std::optional<int64_t> directIntegerLiteral(Value value) {
+  if (auto c = value.getDefiningOp<dataflow::ConstantOp>()) {
+    if (auto integer = dyn_cast<IntegerAttr>(c.getConstValue()))
+      if (integer.getValue().isSignedIntN(64))
+        return integer.getValue().getSExtValue();
+    return std::nullopt;
+  }
+  APInt integer;
+  if (matchPattern(value, m_ConstantInt(&integer)) && integer.isSignedIntN(64))
+    return integer.getSExtValue();
+  return std::nullopt;
+}
+
+} // namespace
+
+Value traceTransfers(const WitnessGraph &graph, Value value, Path &support) {
+  return traceForwarding(graph, value, support, ForwardingKind::Transfer);
+}
+
+std::optional<int64_t> forwardedIntegerLiteral(const WitnessGraph &graph,
+                                               Value value, Path &support) {
+  value = traceForwarding(graph, value, support, ForwardingKind::Literal);
+  return value ? directIntegerLiteral(value) : std::nullopt;
+}
+
 std::optional<Path> findPath(const WitnessGraph &graph, Value from,
                              llvm::function_ref<bool(Value)> match,
                              PathKind kind) {
@@ -95,16 +142,8 @@ std::optional<Path> findPath(const WitnessGraph &graph, Value from,
 std::optional<int64_t> integerLiteral(Value value) {
   llvm::DenseSet<Value> seen;
   while (value && seen.insert(value).second) {
-    if (auto c = value.getDefiningOp<dataflow::ConstantOp>()) {
-      if (auto integer = dyn_cast<IntegerAttr>(c.getConstValue()))
-        if (integer.getValue().isSignedIntN(64))
-          return integer.getValue().getSExtValue();
-      return std::nullopt;
-    }
-    APInt integer;
-    if (matchPattern(value, m_ConstantInt(&integer)) &&
-        integer.isSignedIntN(64))
-      return integer.getSExtValue();
+    if (auto literal = directIntegerLiteral(value))
+      return literal;
     value = forwardedOperand(value);
   }
   return std::nullopt;

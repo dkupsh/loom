@@ -27,7 +27,7 @@ public:
 
   bool owns(Operation *op) const { return references.contains(op); }
   Operation *producer(Value value) const {
-    Operation *op = value.getDefiningOp();
+    Operation *op = value ? value.getDefiningOp() : nullptr;
     return owns(op) ? op : nullptr;
   }
 };
@@ -37,6 +37,13 @@ bool isAdd(Operation *op);
 bool isSub(Operation *op);
 bool isMultiply(Operation *op);
 Value forwardedOperand(Value value);
+
+/// Follow owned actors that forward a token's payload unchanged. Invariant
+/// replay is permitted only when proving a literal, since it can reuse an
+/// earlier token rather than forwarding the current iteration's value.
+Value traceTransfers(const WitnessGraph &graph, Value value, Path &support);
+std::optional<int64_t> forwardedIntegerLiteral(const WitnessGraph &graph,
+                                               Value value, Path &support);
 
 /// Walks backwards through owned operations. A payload path follows only the
 /// matching result port of forwarding actors, and never follows memory-order

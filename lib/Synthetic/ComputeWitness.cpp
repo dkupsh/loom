@@ -3,6 +3,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/MathExtras.h"
@@ -40,25 +41,133 @@ Path longestChain(const WitnessGraph &graph, Operation *op,
   return longest;
 }
 
-bool takeIndependentLanes(ArrayRef<Operation *> candidates, unsigned lanes,
-                          Path &chosen) {
-  if (lanes == 0)
-    return true;
-  for (std::size_t index = 0; index + lanes <= candidates.size(); ++index) {
-    Operation *op = candidates[index];
-    if (!llvm::all_of(chosen, [&](Operation *peer) {
-          return !hasOperand(op, peer->getResult(0)) &&
-                 !hasOperand(peer, op->getResult(0));
-        }))
-      continue;
-    chosen.push_back(op);
-    if (takeIndependentLanes(candidates.drop_front(index + 1), lanes - 1,
-                             chosen))
-      return true;
-    chosen.pop_back();
+// An edge means the two candidates cannot both be lanes. Solve maximum
+// independent set up to the requested cardinality.
+class LaneConflicts {
+public:
+  explicit LaneConflicts(ArrayRef<Operation *> candidates)
+      : neighbors(candidates.size()) {
+    llvm::DenseMap<Operation *, unsigned> indices;
+    for (auto [index, op] : llvm::enumerate(candidates))
+      indices.try_emplace(op, index);
+    for (auto [index, op] : llvm::enumerate(candidates))
+      for (Value operand : op->getOperands()) {
+        auto peer = indices.find(operand.getDefiningOp());
+        if (peer == indices.end() || peer->second == index ||
+            llvm::is_contained(neighbors[index], peer->second))
+          continue;
+        neighbors[index].push_back(peer->second);
+        neighbors[peer->second].push_back(index);
+      }
   }
-  return false;
-}
+
+  using Lanes = SmallVector<unsigned>;
+
+  Lanes take(unsigned count) {
+    return solve(llvm::BitVector(neighbors.size(), true), count);
+  }
+
+private:
+  llvm::BitVector component(const llvm::BitVector &available) const {
+    llvm::BitVector visited(available.size());
+    SmallVector<unsigned> queue{static_cast<unsigned>(available.find_first())};
+    visited.set(queue.front());
+    for (std::size_t i = 0; i < queue.size(); ++i)
+      for (unsigned peer : neighbors[queue[i]])
+        if (available[peer] && !visited.test(peer)) {
+          visited.set(peer);
+          queue.push_back(peer);
+        }
+    return visited;
+  }
+
+  unsigned cliqueBound(llvm::BitVector available) const {
+    // Partition the conflict graph into disjoint cliques. An independent
+    // set can use at most one candidate from each clique.
+    unsigned count = 0;
+    while (available.any()) {
+      unsigned first = available.find_first();
+      Lanes clique{first};
+      available.reset(first);
+      for (unsigned peer : neighbors[first])
+        if (available[peer] && llvm::all_of(clique, [&](unsigned member) {
+              return llvm::is_contained(neighbors[peer], member);
+            })) {
+          clique.push_back(peer);
+          available.reset(peer);
+        }
+      ++count;
+    }
+    return count;
+  }
+
+  void takeLane(llvm::BitVector &available, unsigned lane) const {
+    available.reset(lane);
+    for (unsigned peer : neighbors[lane])
+      available.reset(peer);
+  }
+
+  Lanes solve(llvm::BitVector available, unsigned count) {
+    if (!count || available.none())
+      return {};
+    auto key = std::make_pair(available, count);
+    if (auto known = memo.find(key); known != memo.end())
+      return known->second;
+    Lanes chosen;
+    while (chosen.size() < count && available.any()) {
+      unsigned pivot = available.find_first();
+      unsigned highest = 0;
+      bool reduced = false;
+      for (unsigned lane : available.set_bits()) {
+        unsigned degree = llvm::count_if(
+            neighbors[lane], [&](unsigned peer) { return available[peer]; });
+        // A leaf can replace its sole neighbor in any optimum that
+        // excludes it. An isolated vertex can always be added.
+        if (degree <= 1) {
+          chosen.push_back(lane);
+          takeLane(available, lane);
+          reduced = true;
+          break;
+        }
+        if (degree > highest) {
+          highest = degree;
+          pivot = lane;
+        }
+      }
+      if (reduced)
+        continue;
+
+      unsigned needed = count - chosen.size();
+      auto connected = component(available);
+      if (connected != available) {
+        auto part = solve(connected, needed);
+        llvm::append_range(chosen, part);
+        available.reset(connected);
+        continue;
+      }
+
+      // Every optimum either contains the pivot or excludes it.
+      unsigned bound = std::min(needed, cliqueBound(available));
+      llvm::BitVector withPivot = available;
+      takeLane(withPivot, pivot);
+      auto best = solve(std::move(withPivot), bound - 1);
+      best.push_back(pivot);
+      available.reset(pivot);
+      if (best.size() < bound && cliqueBound(available) > best.size()) {
+        auto without = solve(std::move(available), bound);
+        if (without.size() > best.size())
+          best = std::move(without);
+      }
+      llvm::append_range(chosen, best);
+      break;
+    }
+    memo.try_emplace(std::move(key), chosen);
+    return chosen;
+  }
+
+  SmallVector<SmallVector<unsigned>> neighbors;
+  llvm::DenseMap<std::pair<llvm::BitVector, unsigned>, Lanes> memo;
+};
 
 bool isMaximum(Operation *op) {
   return isa_and_nonnull<MaxSIOp, MaxUIOp, MaximumFOp, MaxNumFOp>(op);
@@ -271,18 +380,120 @@ bool argMaxTree(const WitnessGraph &graph, Value best, Value index,
   return true;
 }
 
-void computePaths(const WitnessGraph &graph, Value value, unsigned limit,
-                  Path &path,
-                  llvm::function_ref<void(Value, const Path &)> visit) {
-  visit(value, path);
-  Operation *op = graph.producer(value);
-  if (!limit || !isCompute(op) || llvm::is_contained(path, op))
-    return;
-  path.push_back(op);
-  for (Value operand : op->getOperands())
-    computePaths(graph, operand, limit - 1, path, visit);
-  path.pop_back();
-}
+class ReconvergentPaths {
+public:
+  explicit ReconvergentPaths(const WitnessGraph &graph) : graph(graph) {
+    // Only compute actors extend a path. Other owned producers can be splits.
+    llvm::DenseMap<Operation *, unsigned> dependencies;
+    Path ready;
+    for (Operation *op : graph.actors) {
+      unsigned count =
+          isCompute(op)
+              ? llvm::count_if(op->getOperands(),
+                               [&](Value value) {
+                                 return graph.producer(value) != nullptr;
+                               })
+              : 0;
+      if (count)
+        dependencies.try_emplace(op, count);
+      else
+        ready.push_back(op);
+    }
+    for (std::size_t i = 0; i < ready.size(); ++i) {
+      Operation *op = ready[i];
+      ranks.try_emplace(op, i + 1);
+      for (Value result : op->getResults())
+        for (Operation *user : result.getUsers())
+          if (auto pending = dependencies.find(user);
+              pending != dependencies.end() && --pending->second == 0)
+            ready.push_back(user);
+    }
+  }
+
+  std::optional<Path> match(Operation *join, Value shorter, Value longer,
+                            ReconvergentShape request) {
+    if (!graph.producer(shorter) || !graph.producer(longer))
+      return std::nullopt;
+    Cursor first{shorter, request.shortDepth},
+        second{longer, request.longDepth};
+    Path support{join};
+    if (ranks.contains(graph.producer(shorter)) &&
+        ranks.contains(graph.producer(longer))) {
+      if (matchRanked(first, second, support))
+        return support;
+    } else {
+      // Graph regions can have cycles. For inputs reaching a compute-only
+      // cycle, retain exact simple-path checking with explicit membership.
+      llvm::DenseSet<Operation *> used{join};
+      if (matchCyclic(first, second, used, support))
+        return support;
+    }
+    return std::nullopt;
+  }
+
+private:
+  using Cursor = std::pair<Value, unsigned>;
+
+  bool matchRanked(Cursor first, Cursor second, Path &support) {
+    auto [left, leftDepth] = first;
+    auto [right, rightDepth] = second;
+    Operation *leftOp = graph.producer(left);
+    Operation *rightOp = graph.producer(right);
+    if (!leftOp || !rightOp)
+      return false;
+    if (leftOp == rightOp) {
+      if (left != right || leftDepth || rightDepth)
+        return false;
+      support.push_back(leftOp);
+      return true;
+    }
+
+    // Advance the later actor first. It cannot appear on either remaining
+    // path, so only the two current values and depths determine feasibility.
+    if (ranks.lookup(leftOp) < ranks.lookup(rightOp))
+      return matchRanked(second, first, support);
+    if (!leftDepth || !isCompute(leftOp) ||
+        (rightDepth && !isCompute(rightOp)) ||
+        !visited.insert({first, second}).second)
+      return false;
+    for (Value operand : leftOp->getOperands())
+      if (matchRanked({operand, leftDepth - 1}, second, support)) {
+        support.push_back(leftOp);
+        return true;
+      }
+    return false;
+  }
+
+  bool matchCyclic(Cursor first, Cursor second,
+                   llvm::DenseSet<Operation *> &used, Path &support) {
+    auto [value, depth] = first;
+    Operation *op = graph.producer(value);
+    if (!op || used.contains(op))
+      return false;
+    if (!depth) {
+      if (second.second)
+        return matchCyclic(second, first, used, support);
+      if (value != second.first)
+        return false;
+      support.push_back(op);
+      return true;
+    }
+    if (!isCompute(op))
+      return false;
+    used.insert(op);
+    for (Value operand : op->getOperands())
+      if (matchCyclic({operand, depth - 1}, second, used, support)) {
+        support.push_back(op);
+        return true;
+      }
+    used.erase(op);
+    return false;
+  }
+
+  const WitnessGraph &graph;
+  llvm::DenseMap<Operation *, std::size_t> ranks;
+  llvm::DenseSet<std::pair<Cursor, Cursor>> visited;
+};
 
 void windowLoads(const WitnessGraph &graph, Value value,
                  llvm::DenseSet<Operation *> &seen,
@@ -328,38 +539,32 @@ std::optional<MultiplyAccumulate> matchAccumulation(const WitnessGraph &graph,
                                                     CarryOp carry) {
   if (!carry || isa<NoneType>(carry.getOutput().getType()))
     return std::nullopt;
-  std::optional<MultiplyAccumulate> match;
-  auto feedback = findPath(graph, carry.getCarry(), [&](Value value) {
-    Operation *update = graph.producer(value);
-    Path transfers;
-    if (auto fma = dyn_cast_or_null<math::FmaOp>(update)) {
-      if (!forwardOnly(fma.getC(), carry.getOutput(), graph, transfers))
-        return false;
-      match = MultiplyAccumulate{fma.getA(), fma.getB(), std::move(transfers)};
-      return true;
-    }
-    if (!isAdd(update))
-      return false;
-    for (unsigned sumInput : {0u, 1u}) {
-      Operation *mul = graph.producer(update->getOperand(1 - sumInput));
-      if (!isMultiply(mul))
-        continue;
-      transfers.clear();
-      if (!forwardOnly(update->getOperand(sumInput), carry.getOutput(), graph,
-                       transfers))
-        continue;
-      transfers.push_back(mul);
-      match = MultiplyAccumulate{mul->getOperand(0), mul->getOperand(1),
-                                 std::move(transfers)};
-      return true;
-    }
-    return false;
-  });
-  if (!feedback)
+  Path feedback;
+  Operation *update =
+      graph.producer(traceTransfers(graph, carry.getCarry(), feedback));
+  if (auto fma = dyn_cast_or_null<math::FmaOp>(update)) {
+    if (traceTransfers(graph, fma.getC(), feedback) != carry.getOutput())
+      return std::nullopt;
+    feedback.append({update, carry});
+    return MultiplyAccumulate{fma.getA(), fma.getB(), std::move(feedback)};
+  }
+  if (!isAdd(update))
     return std::nullopt;
-  llvm::append_range(match->operations, *feedback);
-  match->operations.push_back(carry);
-  return match;
+  for (unsigned sumInput : {0u, 1u}) {
+    Path transfers;
+    if (traceTransfers(graph, update->getOperand(sumInput), transfers) !=
+        carry.getOutput())
+      continue;
+    Operation *mul = graph.producer(
+        traceTransfers(graph, update->getOperand(1 - sumInput), transfers));
+    if (!isMultiply(mul))
+      continue;
+    llvm::append_range(feedback, transfers);
+    feedback.append({mul, update, carry});
+    return MultiplyAccumulate{mul->getOperand(0), mul->getOperand(1),
+                              std::move(feedback)};
+  }
+  return std::nullopt;
 }
 
 struct LanePair {
@@ -489,13 +694,19 @@ std::optional<Path> findWitness(const WitnessGraph &graph,
                                 SimdBandShape request) {
   if (request.lanes < 2)
     return std::nullopt;
-  Path candidates, lanes;
+  Path candidates;
   for (Operation *op : graph.actors)
     if (isCompute(op) && operationSchemaOf(op) == request.operation)
       candidates.push_back(op);
-  if (takeIndependentLanes(candidates, request.lanes, lanes))
-    return lanes;
-  return std::nullopt;
+  if (candidates.size() < request.lanes)
+    return std::nullopt;
+  auto indices = LaneConflicts(candidates).take(request.lanes);
+  if (indices.size() != request.lanes)
+    return std::nullopt;
+  Path lanes;
+  for (unsigned index : indices)
+    lanes.push_back(candidates[index]);
+  return lanes;
 }
 
 std::optional<Path> findWitness(const WitnessGraph &graph,
@@ -563,40 +774,15 @@ std::optional<Path> findWitness(const WitnessGraph &graph,
                                 ReconvergentShape request) {
   if (!request.shortDepth || request.shortDepth >= request.longDepth)
     return std::nullopt;
-  auto matchPaths = [&](Operation *join, Value shorter,
-                        Value longer) -> std::optional<Path> {
-    llvm::DenseMap<Value, Path> shortPaths;
-    Path walk;
-    computePaths(graph, shorter, request.shortDepth, walk,
-                 [&](Value value, const Path &path) {
-                   if (path.size() == request.shortDepth &&
-                       graph.producer(value))
-                     shortPaths.try_emplace(value, path);
-                 });
-    std::optional<Path> found;
-    computePaths(graph, longer, request.longDepth, walk,
-                 [&](Value value, const Path &path) {
-                   if (found || path.size() != request.longDepth)
-                     return;
-                   auto split = shortPaths.find(value);
-                   if (split == shortPaths.end() ||
-                       llvm::any_of(path, [&](Operation *op) {
-                         return llvm::is_contained(split->second, op);
-                       }))
-                     return;
-                   found = Path{join, graph.producer(value)};
-                   llvm::append_range(*found, split->second);
-                   llvm::append_range(*found, path);
-                 });
-    return found;
-  };
+  ReconvergentPaths paths(graph);
   for (Operation *join : graph.actors) {
     if (!isCompute(join) || join->getNumOperands() != 2)
       continue;
     for (unsigned shortOperand : {0u, 1u})
-      if (auto paths = matchPaths(join, join->getOperand(shortOperand),
-                                  join->getOperand(1 - shortOperand)))
-        return paths;
+      if (auto support =
+              paths.match(join, join->getOperand(shortOperand),
+                          join->getOperand(1 - shortOperand), request))
+        return support;
   }
   return std::nullopt;
 }
