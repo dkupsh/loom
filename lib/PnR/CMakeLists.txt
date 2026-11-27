@@ -55,6 +55,7 @@ add_mlir_library(LoomPnR
   SpatialPnrProblem.cpp
   SpatialPnrProblemIdentity.cpp
   SpatialPhysicalTiming.cpp
+  SpatialOperandArrival.cpp
   SpatialProgressAnalysis.cpp
   SpatialProgressIndex.cpp
   SpatialProgressState.cpp

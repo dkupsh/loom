@@ -407,6 +407,9 @@ generateSpatialMapping(const dataflow::CanonicalDataflowProgramView &dataflow,
                  outcome.diagnostic);
         },
         spatialOutcome);
+  require(spatialCandidates->accounting.plannedCorrectionSteps == 0 &&
+              spatialCandidates->accounting.correctionSteps == 0,
+          "Spatial annealing charged correction work");
   require(!spatialCandidates->candidates.empty(),
           "SpatialMapping fixture did not produce a candidate");
   return spatialCandidates->candidates.front();

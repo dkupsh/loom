@@ -74,7 +74,7 @@ struct ResolvedEvaluationConfig final {
 
 struct ResolvedConfig {
   static constexpr ArtifactSchemaDescriptor artifactSchema{
-      "loom.config.resolved", SchemaVersion{11, 5}};
+      "loom.config.resolved", SchemaVersion{12, 0}};
 
   ResolvedHardwareTargetConfig hardwareTarget;
   ResolvedDseConfig dse;
@@ -102,6 +102,8 @@ resolveConfigProfileWithProvenance(llvm::StringRef builtinPresetOrConfigPath);
 bool isBuiltinConfigProfile(llvm::StringRef builtinPresetOrConfigPath);
 
 llvm::Expected<ResolvedConfig> loadResolvedConfig(llvm::StringRef path);
+/// Parses a flattened current-schema object. To obtain a current identity
+/// from earlier authoring inputs, resolve the preset or authoring file again.
 llvm::Expected<ResolvedConfig> parseResolvedConfig(llvm::StringRef body,
                                                    llvm::StringRef sourceName);
 

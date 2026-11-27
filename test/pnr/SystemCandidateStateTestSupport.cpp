@@ -417,13 +417,13 @@ loom::ResolvedConfig loom::pnr::test::buildSystemCandidateResolvedConfig() {
   auto &search = resolved.dse.spatialPnr.search;
   search.initializer.seedAttemptCount = 1;
   search.routing.negotiationIterationLimit = 8;
-  search.actionProposal = {0, 1, 0};
-  search.annealing.calibrationProposalCount = 1;
-  search.annealing.fallbackTemperature = 1;
-  search.annealing.minimumTemperature = 1;
-  search.annealing.coolingRatio = {1, 2};
-  search.annealing.proposalsPerLevelBase = 1;
-  search.annealing.proposalsPerMovableDecision = 0;
+  search.annealingSearch().actionProposal = {0, 1, 0};
+  search.annealingSearch().annealing.calibrationProposalCount = 1;
+  search.annealingSearch().annealing.fallbackTemperature = 1;
+  search.annealingSearch().annealing.minimumTemperature = 1;
+  search.annealingSearch().annealing.coolingRatio = {1, 2};
+  search.annealingSearch().annealing.proposalsPerLevelBase = 1;
+  search.annealingSearch().annealing.proposalsPerMovableDecision = 0;
   search.exactRepair = {loom::ResolvedPnrExactRepairKind::CpSat, 256, 1024};
   resolved.dse.systemPnr.temporaryViolations.admitted = {
       loom::ResolvedPnrViolationKind::UnroutedObligation,
@@ -431,13 +431,13 @@ loom::ResolvedConfig loom::pnr::test::buildSystemCandidateResolvedConfig() {
   auto &systemSearch = resolved.dse.systemPnr.search;
   systemSearch.initializer.seedAttemptCount = 1;
   systemSearch.routing.negotiationIterationLimit = 8;
-  systemSearch.actionProposal = {0, 1, 0};
-  systemSearch.annealing.calibrationProposalCount = 1;
-  systemSearch.annealing.fallbackTemperature = 1;
-  systemSearch.annealing.minimumTemperature = 1;
-  systemSearch.annealing.coolingRatio = {1, 2};
-  systemSearch.annealing.proposalsPerLevelBase = 2;
-  systemSearch.annealing.proposalsPerMovableDecision = 0;
+  systemSearch.annealingSearch().actionProposal = {0, 1, 0};
+  systemSearch.annealingSearch().annealing.calibrationProposalCount = 1;
+  systemSearch.annealingSearch().annealing.fallbackTemperature = 1;
+  systemSearch.annealingSearch().annealing.minimumTemperature = 1;
+  systemSearch.annealingSearch().annealing.coolingRatio = {1, 2};
+  systemSearch.annealingSearch().annealing.proposalsPerLevelBase = 2;
+  systemSearch.annealingSearch().annealing.proposalsPerMovableDecision = 0;
   systemSearch.exactRepair = {loom::ResolvedPnrExactRepairKind::Disabled, 0, 0};
   return resolved;
 }

@@ -7,6 +7,8 @@
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <array>
@@ -59,12 +61,12 @@ void projectionAndAdoptionAreDomainTyped() {
   require(llvm::StringRef(reinterpret_cast<const char *>(
                               spatial.schemaDescriptorBytes().data()),
                           spatial.schemaDescriptorBytes().size()) ==
-              "loom.spatial_pnr.config.15.11",
+              "loom.spatial_pnr.config.16.0",
           "Spatial PnR view has the wrong schema descriptor");
   require(llvm::StringRef(reinterpret_cast<const char *>(
                               system.schemaDescriptorBytes().data()),
                           system.schemaDescriptorBytes().size()) ==
-              "loom.system_pnr.config.8.5",
+              "loom.system_pnr.config.8.6",
           "System PnR view has the wrong schema descriptor");
   require(system.systemBindingPartitions().empty(),
           "base System PnR view invented a partition intent");
@@ -129,6 +131,159 @@ void projectionAndAdoptionAreDomainTyped() {
       "requires a System PnR view");
 }
 
+std::vector<std::uint8_t>
+spatialWirePrefix(const loom::ResolvedPnrSearchPolicy &search) {
+  std::vector<std::uint8_t> bytes;
+  const auto append = [&](std::uint64_t value, unsigned width) {
+    for (unsigned byte = width; byte != 0; --byte)
+      bytes.push_back(static_cast<std::uint8_t>(value >> ((byte - 1) * 8)));
+  };
+  append(search.initializer.seedAttemptCount, 4);
+  append(search.initializer.assignmentAttemptLimitPerSeed, 8);
+  const auto &routing = search.routing;
+  const auto &pathFinder =
+      std::get<loom::ResolvedPathFinderPolicy>(routing.negotiation);
+  for (const std::uint64_t value :
+       {routing.endpointExpansionLimit, routing.negotiationIterationLimit,
+        routing.noProgressIterationLimit, routing.noProgressTrendWindow})
+    append(value, 8);
+  append(0, 4); // PathFinder
+  append(static_cast<std::uint32_t>(pathFinder.priceKernel), 4);
+  for (const auto value : {pathFinder.presentPressureInitial,
+                           pathFinder.presentPressureGrowth.numerator,
+                           pathFinder.presentPressureGrowth.denominator,
+                           pathFinder.historyPressureIncrement})
+    append(value, 8);
+
+  if (const auto *correction = search.correctionPolicy()) {
+    append(1, 4);
+    append(correction->stepLimitFloor, 8);
+    append(correction->stepsPerAnchor, 8);
+    append(correction->noProgressStepLimit, 8);
+  } else {
+    append(0, 4);
+    const auto &mode = search.annealingSearch();
+    const auto &action = mode.actionProposal;
+    const auto &annealing = mode.annealing;
+    for (const auto value :
+         {action.realizationBindingWeight, action.transportRoutingWeight,
+          action.resourceAllocationWeight, annealing.calibrationProposalCount,
+          annealing.positiveDeltaQuantile.numerator,
+          annealing.positiveDeltaQuantile.denominator,
+          annealing.targetInitialAcceptance.numerator,
+          annealing.targetInitialAcceptance.denominator,
+          annealing.fallbackTemperature, annealing.minimumTemperature,
+          annealing.coolingRatio.numerator, annealing.coolingRatio.denominator,
+          annealing.temperatureLevelLimit, annealing.proposalsPerLevelBase,
+          annealing.proposalsPerMovableDecision})
+      append(value, 8);
+  }
+  append(static_cast<std::uint32_t>(search.exactRepair.kind), 4);
+  if (search.exactRepair.kind == loom::ResolvedPnrExactRepairKind::CpSat) {
+    append(search.exactRepair.maxRegionDecisions, 8);
+    append(search.exactRepair.maxSolverCalls, 8);
+  }
+  append(static_cast<std::uint32_t>(search.completionGoal), 4);
+  return bytes;
+}
+
+void spatialSlotSearchIsClosedAndCanonical() {
+  using namespace loom;
+  using namespace loom::pnr;
+  for (llvm::StringRef preset :
+       {"report_only", "quick_explore", "balanced_explore",
+        "performance_explore", "implementation", "strict_implementation"}) {
+    const auto config = take(resolveConfigProfile(preset));
+    const auto &search = config.dse.spatialPnr.search;
+    const auto &slot =
+        std::get<ResolvedSpatialPnrSlotSearch>(search.searchMode);
+    require(std::holds_alternative<ResolvedPnrAnnealingSearch>(slot),
+            "builtin profile did not select Spatial annealing");
+    const auto view = take(projectResolvedSpatialPnrConfigView(config));
+    const auto expected = spatialWirePrefix(search);
+    require(view.canonicalViewBytes().take_front(expected.size()) ==
+                llvm::ArrayRef(expected),
+            "Spatial annealing policy is out of wire order");
+  }
+
+  auto config = defaultResolvedConfig();
+  const ResolvedPnrCorrectionPolicy correction{
+      UINT64_C(0x0102030405060708), UINT64_C(0xf1e2d3c4b5a69788), UINT64_MAX};
+  config.dse.spatialPnr.search.searchMode =
+      ResolvedSpatialPnrSlotSearch{correction};
+  const auto encoded = take(projectResolvedSpatialPnrConfigView(config));
+  const auto expected = spatialWirePrefix(config.dse.spatialPnr.search);
+  require(encoded.canonicalViewBytes().take_front(expected.size()) ==
+              llvm::ArrayRef(expected),
+          "Spatial correction policy is out of wire order");
+  const auto adopted = take(adoptResolvedSpatialPnrConfigView(
+      encoded.schemaDescriptorBytes(), encoded.canonicalViewBytes(),
+      encoded.digest()));
+  std::vector<std::uint8_t> invalidTag(encoded.canonicalViewBytes().begin(),
+                                       encoded.canonicalViewBytes().end());
+  constexpr unsigned tagStart = 4 + 8 + 4 * 8 + 2 * 4 + 4 * 8;
+  invalidTag[tagStart + 3] = 2;
+  const auto invalidDigest = take(
+      computeComponentViewDigest(encoded.schemaDescriptorBytes(), invalidTag));
+  requireRejected(
+      adoptResolvedSpatialPnrConfigView(encoded.schemaDescriptorBytes(),
+                                        invalidTag, invalidDigest),
+      "unknown Spatial slot-search union tag");
+  const auto *read = adopted.policy().search.correctionPolicy();
+  require(read && read->stepLimitFloor == correction.stepLimitFloor &&
+              read->stepsPerAnchor == correction.stepsPerAnchor &&
+              read->noProgressStepLimit == correction.noProgressStepLimit,
+          "Spatial correction fields did not survive canonical adoption");
+
+  requireRejected(
+      parseResolvedConfig("inherits: quick_explore", "unresolved authoring"),
+      "config_unknown_key");
+
+  const auto json = canonicalResolvedConfigJson(config);
+  const auto reparsed = take(parseResolvedConfig(json, "learned correction"));
+  require(take(projectResolvedSpatialPnrConfigView(reparsed)).digest() ==
+                  encoded.digest() &&
+              resolvedConfigIdentity(reparsed) ==
+                  resolvedConfigIdentity(config),
+          "flattened learned correction changed a selected dependency");
+  auto changed = config;
+  ++std::get<ResolvedPnrCorrectionPolicy>(
+        std::get<ResolvedSpatialPnrSlotSearch>(
+            changed.dse.spatialPnr.search.searchMode))
+        .stepsPerAnchor;
+  require(take(projectResolvedSpatialPnrConfigView(changed)).digest() !=
+                  encoded.digest() &&
+              take(projectResolvedSystemPnrConfigView(changed)).digest() ==
+                  take(projectResolvedSystemPnrConfigView(config)).digest(),
+          "correction field changed the wrong component closure");
+
+  auto object = take(llvm::json::parse(json));
+  auto &dse = *object.getAsObject()->getObject("dse");
+  auto &spatialSearch =
+      *dse.getObject("spatial_pnr")->getObject("search_policy");
+  auto &systemSearch = *dse.getObject("system_pnr")->getObject("search_policy");
+  auto &slot = *spatialSearch.getObject("slot_search");
+  systemSearch["slot_search"] = llvm::json::Object{{"kind", "annealing"}};
+  requireRejected(parseResolvedConfig(llvm::formatv("{0}", object).str(),
+                                      "System with a slot search"),
+                  "dse.system_pnr.search_policy.slot_search");
+  systemSearch.erase("slot_search");
+  slot["kind"] = "unregistered";
+  requireRejected(parseResolvedConfig(llvm::formatv("{0}", object).str(),
+                                      "unknown slot search"),
+                  "config_unknown_union");
+  slot["kind"] = "learned_correction";
+  slot["annealing"] = llvm::json::Object{};
+  requireRejected(parseResolvedConfig(llvm::formatv("{0}", object).str(),
+                                      "inactive annealing record"),
+                  "dse.spatial_pnr.search_policy.slot_search.annealing");
+  slot.erase("annealing");
+  slot.erase("correction");
+  requireRejected(parseResolvedConfig(llvm::formatv("{0}", object).str(),
+                                      "missing resolved correction record"),
+                  "config_missing_required_profile");
+}
+
 void selectedAndUnselectedRecordsHaveExactDependencies() {
   const loom::ResolvedConfig base = loom::defaultResolvedConfig();
   const loom::pnr::ResolvedPnrConfigView baseView =
@@ -162,12 +317,12 @@ void selectedAndUnselectedRecordsHaveExactDependencies() {
       static_cast<std::uint32_t>(catalogs.dimensions.size() - 1);
   catalogs.weightedLevels.insert(catalogs.weightedLevels.begin() + 7,
                                  {{{unselectedDimension, 1}}});
-  catalogs.totalOrderings[0].weightedLevels = {1, 10, 0, 5, 6,
-                                                8, 3,  2, 4};
-  catalogs.totalOrderings[1].weightedLevels = {1, 10, 0, 5, 6,
-                                                9, 3,  2, 4};
-  unselectedChange.dse.spatialPnr.objectiveSelection.selectedSearchEnergy = 11;
-  unselectedChange.dse.systemPnr.objectiveSelection.selectedSearchEnergy = 12;
+  for (auto &ordering : catalogs.totalOrderings)
+    for (auto &index : ordering.weightedLevels)
+      if (index >= 7)
+        ++index;
+  ++unselectedChange.dse.spatialPnr.objectiveSelection.selectedSearchEnergy;
+  ++unselectedChange.dse.systemPnr.objectiveSelection.selectedSearchEnergy;
 
   const loom::pnr::ResolvedPnrConfigView unselectedView =
       take(loom::pnr::projectResolvedSpatialPnrConfigView(unselectedChange));
@@ -186,7 +341,8 @@ void workBudgetIsDerivedFromTheSelectedPolicy() {
   config.dse.spatialPnr.search.routing.endpointExpansionLimit = 123;
   config.dse.spatialPnr.search.routing.noProgressIterationLimit = 17;
   config.dse.spatialPnr.search.routing.noProgressTrendWindow = 5;
-  config.dse.spatialPnr.search.annealing.temperatureLevelLimit = 19;
+  config.dse.spatialPnr.search.annealingSearch()
+      .annealing.temperatureLevelLimit = 19;
   config.dse.spatialPnr.search.exactRepair.maxSolverCalls = 456;
   const loom::pnr::ResolvedPnrConfigView view =
       take(loom::pnr::projectResolvedSpatialPnrConfigView(config));
@@ -199,6 +355,8 @@ void workBudgetIsDerivedFromTheSelectedPolicy() {
         return entry.limit;
     fail("derived work budget omitted a policy owner");
   };
+  require(find(loom::pnr::PnrWorkUnit::CorrectionStep) == 0,
+          "annealing acquired a correction step budget");
   require(find(loom::pnr::PnrWorkUnit::SeedAttempt) == 7,
           "seed-attempt budget was not derived");
   require(find(loom::pnr::PnrWorkUnit::EndpointExpansion) == 123,
@@ -235,7 +393,7 @@ void routingKernelsConsumeTheProjectedOwnerRecord() {
 void mappingObjectiveRegistryIsClosedAndTyped() {
   const auto &registry = loom::pnr::mappingObjectiveRegistryDescriptor();
   require(registry.identity == "loom.mapping.pnr.objective" &&
-              registry.schemaMajor == 3 && registry.schemaMinor == 4,
+              registry.schemaMajor == 3 && registry.schemaMinor == 5,
           "Mapping objective registry has the wrong identity");
 
   const auto violations = loom::pnr::mappingViolationDescriptors();
@@ -278,11 +436,11 @@ void mappingObjectiveRegistryIsClosedAndTyped() {
   }
 
   const auto measures = loom::pnr::mappingMeasureDescriptors();
-  require(measures.size() == 10 &&
+  require(measures.size() == 11 &&
               measures.front().kind ==
                   loom::pnr::MappingMeasureKind::TotalSelectedTraversalClaim &&
               measures.back().kind ==
-                  loom::pnr::MappingMeasureKind::ProgressRouteAnchorCount,
+                  loom::pnr::MappingMeasureKind::OperandArrivalMismatchCycles,
           "Mapping measure registry does not own the closed catalog");
 
   const loom::ResolvedConfig config = loom::defaultResolvedConfig();
@@ -311,39 +469,60 @@ void mappingObjectiveRegistryIsClosedAndTyped() {
       catalogs.weightedLevels[selectedOrdering.front()];
   const auto &ordinaryClosureLevel =
       catalogs.weightedLevels[selectedOrdering[1]];
-  require(catalogs.weightedLevels.size() == 12 &&
-              catalogs.weightedLevels[4].terms.size() == 1 &&
-              catalogs.weightedLevels[4].terms.front().dimension ==
-                  pressureDimension &&
-              catalogs.weightedLevels[4].terms.front().weight == 1 &&
-              catalogs.weightedLevels[0].terms.front().dimension ==
-                  debtDimension &&
-              catalogs.weightedLevels[1].terms.front().dimension ==
-                  handshakeDimension &&
-              catalogs.weightedLevels[5].terms.front().dimension ==
-                  shortfallDimension &&
-              catalogs.weightedLevels[6].terms.front().dimension ==
-                  anchorDimension &&
-              catalogs.totalOrderings.size() == 2 &&
-              llvm::equal(llvm::ArrayRef<std::uint32_t>(
-                              catalogs.totalOrderings[0].weightedLevels)
-                              .take_front(4),
-                          std::array<std::uint32_t, 4>{1, 9, 0, 5}) &&
-              catalogs.totalOrderings[0].weightedLevels.back() == 4 &&
-              catalogs.totalOrderings[1].weightedLevels.back() == 4 &&
-              handshakeLevel.terms.size() == 1 &&
-              handshakeLevel.terms.front().dimension == handshakeDimension &&
-              llvm::none_of(ordinaryClosureLevel.terms,
-                            [&](const loom::ResolvedWeightedObjectiveTerm &term) {
-                              return term.dimension == handshakeDimension;
-                            }),
-          "selected-handshake priority and Mapping objective levels are not "
-          "explicit");
+  require(
+      catalogs.weightedLevels.size() == 13 &&
+          catalogs.weightedLevels[4].terms.size() == 1 &&
+          catalogs.weightedLevels[4].terms.front().dimension ==
+              pressureDimension &&
+          catalogs.weightedLevels[4].terms.front().weight == 1 &&
+          catalogs.weightedLevels[0].terms.front().dimension == debtDimension &&
+          catalogs.weightedLevels[1].terms.front().dimension ==
+              handshakeDimension &&
+          catalogs.weightedLevels[5].terms.front().dimension ==
+              shortfallDimension &&
+          catalogs.weightedLevels[6].terms.front().dimension ==
+              anchorDimension &&
+          catalogs.totalOrderings.size() == 2 &&
+          llvm::equal(llvm::ArrayRef<std::uint32_t>(
+                          catalogs.totalOrderings[0].weightedLevels)
+                          .take_front(4),
+                      std::array<std::uint32_t, 4>{1, 10, 0, 5}) &&
+          catalogs.totalOrderings[0].weightedLevels.back() == 4 &&
+          catalogs.totalOrderings[1].weightedLevels.back() == 4 &&
+          handshakeLevel.terms.size() == 1 &&
+          handshakeLevel.terms.front().dimension == handshakeDimension &&
+          llvm::none_of(ordinaryClosureLevel.terms,
+                        [&](const loom::ResolvedWeightedObjectiveTerm &term) {
+                          return term.dimension == handshakeDimension;
+                        }),
+      "selected-handshake priority and Mapping objective levels are not "
+      "explicit");
+
+  using loom::pnr::MappingMeasureKind;
+  for (std::uint32_t ordering = 0; ordering != 2; ++ordering) {
+    auto program = take(loom::dse::ObjectiveProgram::get(catalogs));
+    auto early = program.makeVector();
+    auto late = program.makeVector();
+    std::array<std::uint64_t, loom::resolvedPnrViolationKindCount> violations{};
+    std::array<std::uint64_t, loom::pnr::mappingMeasureKindCount> values{};
+    values[static_cast<unsigned>(
+        MappingMeasureKind::WorstRouteArrivalDelayQuanta)] = 50;
+    if (auto error = program.evaluate({violations, values, {}}, early))
+      fail(llvm::toString(std::move(error)));
+    values.fill(0);
+    values[static_cast<unsigned>(
+        MappingMeasureKind::OperandArrivalMismatchCycles)] = 1;
+    if (auto error = program.evaluate({violations, values, {}}, late))
+      fail(llvm::toString(std::move(error)));
+    require(take(program.compareTotalOrdering(early, {}, late, {}, ordering)) <
+                0,
+            "latency outranked operand throughput");
+  }
 }
 
 void resolvedConfigUsesTheIndependentViolationCatalog() {
-  require(loom::ResolvedConfig::artifactSchema.version.major == 11 &&
-              loom::ResolvedConfig::artifactSchema.version.minor == 5,
+  require(loom::ResolvedConfig::artifactSchema.version.major == 12 &&
+              loom::ResolvedConfig::artifactSchema.version.minor == 0,
           "ResolvedConfig has the wrong schema version");
   const std::string canonical =
       loom::canonicalResolvedConfigJson(loom::defaultResolvedConfig());
@@ -356,7 +535,7 @@ void resolvedConfigUsesTheIndependentViolationCatalog() {
 
 void objectiveArithmeticIsPreflightedByThePnrView() {
   loom::ResolvedConfig config = loom::defaultResolvedConfig();
-  auto &energy = config.dse.objectiveCatalogs.weightedLevels[7];
+  auto &energy = config.dse.objectiveCatalogs.weightedLevels[8];
   energy.terms[0].weight = UINT64_MAX;
   energy.terms[1].weight = UINT64_MAX - 1;
   requireRejected(loom::pnr::projectResolvedSpatialPnrConfigView(config),
@@ -426,6 +605,7 @@ void malformedWireFailsClosed() {
 
 int main() {
   projectionAndAdoptionAreDomainTyped();
+  spatialSlotSearchIsClosedAndCanonical();
   selectedAndUnselectedRecordsHaveExactDependencies();
   workBudgetIsDerivedFromTheSelectedPolicy();
   routingKernelsConsumeTheProjectedOwnerRecord();

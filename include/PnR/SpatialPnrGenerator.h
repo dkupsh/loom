@@ -44,6 +44,7 @@ struct SpatialPnrGenerationAccounting final {
   std::uint64_t plannedAnnealingMovableProposalSlots = 0;
   std::uint64_t plannedExactRepairRegionDecisions = 0;
   std::uint64_t plannedExactRepairSolverCalls = 0;
+  std::uint64_t plannedCorrectionSteps = 0;
   std::uint64_t plannedLocalTransferAdoptionProbes = 0;
   std::uint64_t plannedFinalClosureAttempts = 0;
   std::uint64_t seedAttemptSlots = 0;
@@ -58,6 +59,7 @@ struct SpatialPnrGenerationAccounting final {
   std::uint64_t exactRepairInvocations = 0;
   std::uint64_t exactRepairRegionDecisions = 0;
   std::uint64_t exactRepairSolverCalls = 0;
+  std::uint64_t correctionSteps = 0;
   std::uint64_t localTransferAdoptionProbes = 0;
   std::uint64_t adoptedLocalTransfers = 0;
   std::uint64_t finalClosureAttempts = 0;
@@ -83,6 +85,7 @@ struct SpatialPnrGenerationAccounting final {
                rhs.plannedExactRepairRegionDecisions &&
            lhs.plannedExactRepairSolverCalls ==
                rhs.plannedExactRepairSolverCalls &&
+           lhs.plannedCorrectionSteps == rhs.plannedCorrectionSteps &&
            lhs.plannedLocalTransferAdoptionProbes ==
                rhs.plannedLocalTransferAdoptionProbes &&
            lhs.plannedFinalClosureAttempts == rhs.plannedFinalClosureAttempts &&
@@ -100,6 +103,7 @@ struct SpatialPnrGenerationAccounting final {
            lhs.exactRepairInvocations == rhs.exactRepairInvocations &&
            lhs.exactRepairRegionDecisions == rhs.exactRepairRegionDecisions &&
            lhs.exactRepairSolverCalls == rhs.exactRepairSolverCalls &&
+           lhs.correctionSteps == rhs.correctionSteps &&
            lhs.localTransferAdoptionProbes == rhs.localTransferAdoptionProbes &&
            lhs.adoptedLocalTransfers == rhs.adoptedLocalTransfers &&
            lhs.finalClosureAttempts == rhs.finalClosureAttempts &&
@@ -231,6 +235,7 @@ struct InterruptedSpatialPnrGeneration final {
 enum class UnsupportedSpatialPnrGenerationReason : std::uint8_t {
   RoutingNegotiation,
   ExactRepairCapability,
+  SlotSearchCapability,
 };
 
 struct UnsupportedSpatialPnrGeneration final {

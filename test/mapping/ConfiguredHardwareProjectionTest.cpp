@@ -525,13 +525,13 @@ void exactVectorMappingDerivesConfigurationAndExecutes() {
 
   auto &search = resolved.dse.spatialPnr.search;
   search.initializer.seedAttemptCount = 1;
-  search.actionProposal = {0, 1, 0};
-  search.annealing.calibrationProposalCount = 1;
-  search.annealing.fallbackTemperature = 1;
-  search.annealing.minimumTemperature = 1;
-  search.annealing.coolingRatio = {1, 2};
-  search.annealing.proposalsPerLevelBase = 1;
-  search.annealing.proposalsPerMovableDecision = 0;
+  search.annealingSearch().actionProposal = {0, 1, 0};
+  search.annealingSearch().annealing.calibrationProposalCount = 1;
+  search.annealingSearch().annealing.fallbackTemperature = 1;
+  search.annealingSearch().annealing.minimumTemperature = 1;
+  search.annealingSearch().annealing.coolingRatio = {1, 2};
+  search.annealingSearch().annealing.proposalsPerLevelBase = 1;
+  search.annealingSearch().annealing.proposalsPerMovableDecision = 0;
   search.exactRepair = {loom::ResolvedPnrExactRepairKind::Disabled, 0, 0};
   const auto pnrConfig =
       take(loom::pnr::projectResolvedSpatialPnrConfigView(resolved));
@@ -706,13 +706,13 @@ void exactVectorMappingDerivesConfigurationAndExecutes() {
   auto &systemSearch = resolved.dse.systemPnr.search;
   systemSearch.initializer.seedAttemptCount = 1;
   systemSearch.routing.negotiationIterationLimit = 8;
-  systemSearch.actionProposal = {0, 1, 0};
-  systemSearch.annealing.calibrationProposalCount = 1;
-  systemSearch.annealing.fallbackTemperature = 1;
-  systemSearch.annealing.minimumTemperature = 1;
-  systemSearch.annealing.coolingRatio = {1, 2};
-  systemSearch.annealing.proposalsPerLevelBase = 1;
-  systemSearch.annealing.proposalsPerMovableDecision = 0;
+  systemSearch.annealingSearch().actionProposal = {0, 1, 0};
+  systemSearch.annealingSearch().annealing.calibrationProposalCount = 1;
+  systemSearch.annealingSearch().annealing.fallbackTemperature = 1;
+  systemSearch.annealingSearch().annealing.minimumTemperature = 1;
+  systemSearch.annealingSearch().annealing.coolingRatio = {1, 2};
+  systemSearch.annealingSearch().annealing.proposalsPerLevelBase = 1;
+  systemSearch.annealingSearch().annealing.proposalsPerMovableDecision = 0;
   systemSearch.exactRepair = {loom::ResolvedPnrExactRepairKind::Disabled, 0, 0};
   const auto systemView = take(loom::fabric::requireSystemRoot(system.view()));
   std::vector<dataflow::RootThreadLaunchRef> rootThreads;

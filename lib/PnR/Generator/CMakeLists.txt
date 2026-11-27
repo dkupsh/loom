@@ -1,5 +1,6 @@
 add_mlir_library(LoomPnRGenerator
   FabricTopologyQualityDiagnostic.cpp
+  SpatialPnrAccounting.cpp
   SpatialPnrGenerator.cpp
   SpatialPnrExecution.cpp
   SystemPnrGenerator.cpp

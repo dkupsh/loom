@@ -35,6 +35,7 @@ struct SystemPnrGenerationAccounting final {
   std::uint64_t plannedAnnealingMovableProposalSlots = 0;
   std::uint64_t plannedExactRepairRegionDecisions = 0;
   std::uint64_t plannedExactRepairSolverCalls = 0;
+  std::uint64_t plannedCorrectionSteps = 0;
   std::uint64_t plannedFinalClosureAttempts = 0;
   std::uint64_t migrationSeedAttemptSlots = 0;
   std::uint64_t migrationSeedPrepared = 0;
@@ -62,6 +63,7 @@ struct SystemPnrGenerationAccounting final {
   std::uint64_t exactRepairInvocations = 0;
   std::uint64_t exactRepairRegionDecisions = 0;
   std::uint64_t exactRepairSolverCalls = 0;
+  std::uint64_t correctionSteps = 0;
   std::uint64_t finalClosureAttempts = 0;
   std::uint64_t finalVerificationAttempts = 0;
   std::uint64_t finalizedRestarts = 0;
@@ -86,6 +88,7 @@ struct SystemPnrGenerationAccounting final {
                rhs.plannedExactRepairRegionDecisions &&
            lhs.plannedExactRepairSolverCalls ==
                rhs.plannedExactRepairSolverCalls &&
+           lhs.plannedCorrectionSteps == rhs.plannedCorrectionSteps &&
            lhs.plannedFinalClosureAttempts == rhs.plannedFinalClosureAttempts &&
            lhs.migrationSeedAttemptSlots == rhs.migrationSeedAttemptSlots &&
            lhs.migrationSeedPrepared == rhs.migrationSeedPrepared &&
@@ -124,6 +127,7 @@ struct SystemPnrGenerationAccounting final {
            lhs.exactRepairInvocations == rhs.exactRepairInvocations &&
            lhs.exactRepairRegionDecisions == rhs.exactRepairRegionDecisions &&
            lhs.exactRepairSolverCalls == rhs.exactRepairSolverCalls &&
+           lhs.correctionSteps == rhs.correctionSteps &&
            lhs.finalClosureAttempts == rhs.finalClosureAttempts &&
            lhs.finalVerificationAttempts == rhs.finalVerificationAttempts &&
            lhs.finalizedRestarts == rhs.finalizedRestarts &&

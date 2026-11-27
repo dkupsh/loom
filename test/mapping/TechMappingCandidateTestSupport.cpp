@@ -1535,7 +1535,10 @@ void loom::test::exerciseSpatialAnnealingReplay(
   if (warmScratch && firstSearch.retainedStorageBytes() != warmStorage)
     fail("warm Spatial annealing replay changed retained storage");
   const std::uint64_t configuredCalibration =
-      problem->config().policy().search.annealing.calibrationProposalCount;
+      problem->config()
+          .policy()
+          .search.annealingSearch()
+          .annealing.calibrationProposalCount;
   if (firstStatistics.calibrationProposalSlots != 0 &&
       firstStatistics.calibrationProposalSlots != configuredCalibration)
     fail("Spatial annealing changed its fixed calibration schedule");

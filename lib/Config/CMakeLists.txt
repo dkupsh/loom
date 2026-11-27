@@ -2,6 +2,7 @@ add_library(LoomConfig
   DseConfigProjection.cpp
   ResolvedConfig.cpp
   ResolvedConfigJson.cpp
+  ResolvedPnrConfigParser.cpp
 )
 
 target_include_directories(LoomConfig PUBLIC

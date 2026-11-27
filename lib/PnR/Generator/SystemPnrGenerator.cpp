@@ -174,6 +174,8 @@ canonicalWorkLedger(SystemPnrGenerationAccounting &accounting) {
   bind(PnrWorkKind::ExactRepairSolverCall,
        accounting.plannedExactRepairSolverCalls,
        accounting.exactRepairSolverCalls);
+  bind(PnrWorkKind::CorrectionStep, accounting.plannedCorrectionSteps,
+       accounting.correctionSteps);
   bind(PnrWorkKind::FinalClosureAttempt, accounting.plannedFinalClosureAttempts,
        accounting.finalClosureAttempts);
   return PnrWorkLedgerView(counters);
@@ -308,6 +310,8 @@ void emitInvocationAccounting(const SystemPnrGenerationOutcome &outcome) {
         fields["planned_exact_repair_solver_calls"] =
             accounting.plannedExactRepairSolverCalls;
         fields["exact_repair_solver_calls"] = accounting.exactRepairSolverCalls;
+        fields["planned_correction_steps"] = accounting.plannedCorrectionSteps;
+        fields["correction_steps"] = accounting.correctionSteps;
         fields["planned_final_closure_attempts"] =
             accounting.plannedFinalClosureAttempts;
         fields["final_closure_attempts"] = accounting.finalClosureAttempts;
@@ -640,6 +644,10 @@ systemPnrInterruptionStageSpelling(SystemPnrInterruptionStage stage) {
 llvm::Error
 verifySystemPnrWorkAccounting(const SystemPnrGenerationAccounting &accounting,
                               bool requireClosedWork) {
+  if (accounting.plannedCorrectionSteps != 0 || accounting.correctionSteps != 0)
+    return llvm::createStringError(
+        std::make_error_code(std::errc::invalid_argument),
+        "System PnR cannot charge correction work");
   const std::array<std::pair<std::uint64_t, std::uint64_t>, 10> counters = {{
       {accounting.plannedSeedAttemptSlots, accounting.seedAttemptSlots},
       {accounting.plannedInitializerAssignmentAttempts,

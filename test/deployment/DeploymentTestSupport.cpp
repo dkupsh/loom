@@ -603,13 +603,13 @@ mapping::FinalizedSystemMapping buildSystemMapping(
   auto &search = resolved.dse.systemPnr.search;
   search.initializer.seedAttemptCount = 1;
   search.routing.negotiationIterationLimit = 8;
-  search.actionProposal = {1, 0, 0};
-  search.annealing.calibrationProposalCount = 1;
-  search.annealing.fallbackTemperature = 1;
-  search.annealing.minimumTemperature = 1;
-  search.annealing.coolingRatio = {1, 2};
-  search.annealing.proposalsPerLevelBase = 1;
-  search.annealing.proposalsPerMovableDecision = 0;
+  search.annealingSearch().actionProposal = {1, 0, 0};
+  search.annealingSearch().annealing.calibrationProposalCount = 1;
+  search.annealingSearch().annealing.fallbackTemperature = 1;
+  search.annealingSearch().annealing.minimumTemperature = 1;
+  search.annealingSearch().annealing.coolingRatio = {1, 2};
+  search.annealingSearch().annealing.proposalsPerLevelBase = 1;
+  search.annealingSearch().annealing.proposalsPerMovableDecision = 0;
   search.exactRepair = {ResolvedPnrExactRepairKind::Disabled, 0, 0};
   const auto config =
       take(test, pnr::projectResolvedSystemPnrConfigView(resolved));

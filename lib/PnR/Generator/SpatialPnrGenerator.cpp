@@ -141,6 +141,8 @@ void emitInvocationAccounting(const SpatialPnrGenerationAccounting &accounting,
         fields["planned_exact_repair_solver_calls"] =
             accounting.plannedExactRepairSolverCalls;
         fields["exact_repair_solver_calls"] = accounting.exactRepairSolverCalls;
+        fields["planned_correction_steps"] = accounting.plannedCorrectionSteps;
+        fields["correction_steps"] = accounting.correctionSteps;
         fields["planned_local_transfer_adoption_probes"] =
             accounting.plannedLocalTransferAdoptionProbes;
         fields["local_transfer_adoption_probes"] =
@@ -315,6 +317,8 @@ canonicalWorkLedger(SpatialPnrGenerationAccounting &accounting) {
   bind(SpatialPnrWorkKind::ExactRepairSolverCall,
        accounting.plannedExactRepairSolverCalls,
        accounting.exactRepairSolverCalls);
+  bind(SpatialPnrWorkKind::CorrectionStep, accounting.plannedCorrectionSteps,
+       accounting.correctionSteps);
   bind(SpatialPnrWorkKind::LocalTransferAdoptionProbe,
        accounting.plannedLocalTransferAdoptionProbes,
        accounting.localTransferAdoptionProbes);
@@ -1105,6 +1109,8 @@ accumulateRestartAccounting(const SpatialPnrGenerationAccounting &source,
                                 "planned exact repair region decisions");
   LOOM_ACCUMULATE_SPATIAL_FIELD(plannedExactRepairSolverCalls,
                                 "planned exact repair solver calls");
+  LOOM_ACCUMULATE_SPATIAL_FIELD(plannedCorrectionSteps,
+                                "planned correction steps");
   LOOM_ACCUMULATE_SPATIAL_FIELD(plannedLocalTransferAdoptionProbes,
                                 "planned local transfer adoption probes");
   LOOM_ACCUMULATE_SPATIAL_FIELD(plannedFinalClosureAttempts,
@@ -1133,6 +1139,7 @@ accumulateRestartAccounting(const SpatialPnrGenerationAccounting &source,
                                 "exact repair region decisions");
   LOOM_ACCUMULATE_SPATIAL_FIELD(exactRepairSolverCalls,
                                 "exact repair solver calls");
+  LOOM_ACCUMULATE_SPATIAL_FIELD(correctionSteps, "correction steps");
   LOOM_ACCUMULATE_SPATIAL_FIELD(localTransferAdoptionProbes,
                                 "local transfer adoption probes");
   LOOM_ACCUMULATE_SPATIAL_FIELD(adoptedLocalTransfers,
@@ -1355,43 +1362,6 @@ spatialPnrInterruptionStageSpelling(SpatialPnrInterruptionStage stage) {
   llvm_unreachable("unknown Spatial PnR interruption stage");
 }
 
-llvm::Error
-verifySpatialPnrWorkAccounting(const SpatialPnrGenerationAccounting &accounting,
-                               bool requireClosedWork) {
-  const std::array<std::pair<std::uint64_t, std::uint64_t>, 11> counters = {{
-      {accounting.plannedSeedAttemptSlots, accounting.seedAttemptSlots},
-      {accounting.plannedInitializerAssignmentAttempts,
-       accounting.initializerAssignmentAttempts},
-      {accounting.plannedEndpointExpansionSlots,
-       accounting.endpointExpansionSlots},
-      {accounting.plannedNegotiationIterationSlots,
-       accounting.negotiationIterationSlots},
-      {accounting.plannedCalibrationProposalSlots,
-       accounting.calibrationProposalSlots},
-      {accounting.plannedAnnealingBaseProposalSlots,
-       accounting.annealingBaseProposalSlots},
-      {accounting.plannedAnnealingMovableProposalSlots,
-       accounting.annealingMovableProposalSlots},
-      {accounting.plannedExactRepairRegionDecisions,
-       accounting.exactRepairRegionDecisions},
-      {accounting.plannedExactRepairSolverCalls,
-       accounting.exactRepairSolverCalls},
-      {accounting.plannedLocalTransferAdoptionProbes,
-       accounting.localTransferAdoptionProbes},
-      {accounting.plannedFinalClosureAttempts, accounting.finalClosureAttempts},
-  }};
-  for (const auto [planned, consumed] : counters) {
-    if (consumed > planned)
-      return llvm::createStringError(
-          std::make_error_code(std::errc::invalid_argument),
-          "Spatial PnR consumed work exceeds planned work");
-    if (requireClosedWork && planned != consumed)
-      return llvm::createStringError(
-          std::make_error_code(std::errc::invalid_argument),
-          "Spatial PnR completed with admitted work still live");
-  }
-  return llvm::Error::success();
-}
 
 namespace {
 
@@ -1413,6 +1383,11 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
   if (inputs.executionControl.stopRequested())
     return interruptedOutcome(SpatialPnrInterruptionStage::InputAdmission,
                               std::nullopt, accounting, {}, {}, resources);
+
+  if (inputs.config.policy().search.correctionPolicy())
+    return UnsupportedSpatialPnrGeneration{
+        UnsupportedSpatialPnrGenerationReason::SlotSearchCapability, accounting,
+        "Spatial PnR has no learned correction provider"};
 
   std::optional<FabricDerivedContextBundle> ownedContexts;
   const FabricDerivedContextBundle *derivedContexts = inputs.derivedContexts;

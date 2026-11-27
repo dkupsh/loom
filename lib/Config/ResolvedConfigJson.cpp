@@ -91,6 +91,30 @@ routingNegotiationJson(const loom::ResolvedRoutingNegotiationPolicy &policy) {
                             {"step_schedule", std::move(scheduleJson)}};
 }
 
+void addAnnealingSearchJson(llvm::json::Object &json,
+                            const loom::ResolvedPnrAnnealingSearch &search) {
+  json["action_proposal"] =
+      llvm::json::Object{{"realization_binding_weight",
+                          search.actionProposal.realizationBindingWeight},
+                         {"transport_routing_weight",
+                          search.actionProposal.transportRoutingWeight},
+                         {"resource_allocation_weight",
+                          search.actionProposal.resourceAllocationWeight}};
+  json["annealing"] = llvm::json::Object{
+      {"calibration_proposal_count", search.annealing.calibrationProposalCount},
+      {"positive_delta_quantile",
+       ratioJson(search.annealing.positiveDeltaQuantile)},
+      {"target_initial_acceptance",
+       ratioJson(search.annealing.targetInitialAcceptance)},
+      {"fallback_temperature", search.annealing.fallbackTemperature},
+      {"minimum_temperature", search.annealing.minimumTemperature},
+      {"cooling_ratio", ratioJson(search.annealing.coolingRatio)},
+      {"temperature_level_limit", search.annealing.temperatureLevelLimit},
+      {"proposals_per_level_base", search.annealing.proposalsPerLevelBase},
+      {"proposals_per_movable_decision",
+       search.annealing.proposalsPerMovableDecision}};
+}
+
 llvm::json::Object pnrPolicyJson(const loom::ResolvedPnrPolicyConfig &policy) {
   const loom::ResolvedPnrSearchPolicy &search = policy.search;
   llvm::json::Array temporaryViolations;
@@ -108,54 +132,43 @@ llvm::json::Object pnrPolicyJson(const loom::ResolvedPnrPolicyConfig &policy) {
         {"max_solver_calls", search.exactRepair.maxSolverCalls}};
   }
 
-  return llvm::json::Object{
-      {"search_policy",
+  llvm::json::Object searchJson{
+      {"completion_goal",
+       loom::resolvedPnrCompletionGoalSpelling(search.completionGoal)},
+      {"initializer",
        llvm::json::Object{
-           {"completion_goal",
-            loom::resolvedPnrCompletionGoalSpelling(search.completionGoal)},
-           {"initializer",
-            llvm::json::Object{
-                {"seed_attempt_count", search.initializer.seedAttemptCount},
-                {"assignment_attempt_limit_per_seed",
-                 search.initializer.assignmentAttemptLimitPerSeed}}},
-           {"action_proposal",
-            llvm::json::Object{
-                {"realization_binding_weight",
-                 search.actionProposal.realizationBindingWeight},
-                {"transport_routing_weight",
-                 search.actionProposal.transportRoutingWeight},
-                {"resource_allocation_weight",
-                 search.actionProposal.resourceAllocationWeight}}},
-           {"routing",
-            llvm::json::Object{
-                {"endpoint_expansion_limit",
-                 search.routing.endpointExpansionLimit},
-                {"negotiation_iteration_limit",
-                 search.routing.negotiationIterationLimit},
-                {"no_progress_iteration_limit",
-                 search.routing.noProgressIterationLimit},
-                {"no_progress_trend_window",
-                 search.routing.noProgressTrendWindow},
-                {"negotiation_policy",
-                 routingNegotiationJson(search.routing.negotiation)}}},
-           {"annealing",
-            llvm::json::Object{
-                {"calibration_proposal_count",
-                 search.annealing.calibrationProposalCount},
-                {"positive_delta_quantile",
-                 ratioJson(search.annealing.positiveDeltaQuantile)},
-                {"target_initial_acceptance",
-                 ratioJson(search.annealing.targetInitialAcceptance)},
-                {"fallback_temperature", search.annealing.fallbackTemperature},
-                {"minimum_temperature", search.annealing.minimumTemperature},
-                {"cooling_ratio", ratioJson(search.annealing.coolingRatio)},
-                {"temperature_level_limit",
-                 search.annealing.temperatureLevelLimit},
-                {"proposals_per_level_base",
-                 search.annealing.proposalsPerLevelBase},
-                {"proposals_per_movable_decision",
-                 search.annealing.proposalsPerMovableDecision}}},
-           {"exact_repair", std::move(exactRepair)}}},
+           {"seed_attempt_count", search.initializer.seedAttemptCount},
+           {"assignment_attempt_limit_per_seed",
+            search.initializer.assignmentAttemptLimitPerSeed}}},
+      {"routing",
+       llvm::json::Object{
+           {"endpoint_expansion_limit", search.routing.endpointExpansionLimit},
+           {"negotiation_iteration_limit",
+            search.routing.negotiationIterationLimit},
+           {"no_progress_iteration_limit",
+            search.routing.noProgressIterationLimit},
+           {"no_progress_trend_window", search.routing.noProgressTrendWindow},
+           {"negotiation_policy",
+            routingNegotiationJson(search.routing.negotiation)}}},
+      {"exact_repair", std::move(exactRepair)}};
+  if (const auto *system =
+          std::get_if<loom::ResolvedPnrAnnealingSearch>(&search.searchMode)) {
+    addAnnealingSearchJson(searchJson, *system);
+  } else if (const auto *correction = search.correctionPolicy()) {
+    searchJson["slot_search"] = llvm::json::Object{
+        {"kind", "learned_correction"},
+        {"correction",
+         llvm::json::Object{
+             {"step_limit_floor", correction->stepLimitFloor},
+             {"steps_per_anchor", correction->stepsPerAnchor},
+             {"no_progress_step_limit", correction->noProgressStepLimit}}}};
+  } else {
+    llvm::json::Object slot{{"kind", "annealing"}};
+    addAnnealingSearchJson(slot, search.annealingSearch());
+    searchJson["slot_search"] = std::move(slot);
+  }
+  return llvm::json::Object{
+      {"search_policy", std::move(searchJson)},
       {"determinism_policy",
        llvm::json::Object{
            {"master_seed", policy.determinism.masterSeed},

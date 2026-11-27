@@ -573,6 +573,9 @@ SpatialAnnealingSearchScratch::run(SpatialCandidateStateHandle &candidateHandle,
   SpatialCandidateState &candidate = *candidateHandle;
   const FrozenSpatialPnrProblem &problem = candidate.problem();
   const ResolvedPnrPolicyConfig &policy = problem.config().policy();
+  if (policy.search.correctionPolicy())
+    return searchError("slot search does not select annealing");
+  const auto &annealingSearch = policy.search.annealingSearch();
   if (seedAttemptOrdinal >= policy.search.initializer.seedAttemptCount)
     return searchError("seed attempt ordinal is outside the fixed slot set");
 
@@ -611,7 +614,7 @@ SpatialAnnealingSearchScratch::run(SpatialCandidateStateHandle &candidateHandle,
           actionExecutor_.prepare(candidate, workLedger, executionControl))
     return std::move(error);
 
-  const ResolvedPnrAnnealingPolicy &annealing = policy.search.annealing;
+  const ResolvedPnrAnnealingPolicy &annealing = annealingSearch.annealing;
   if (annealing.calibrationProposalCount >
       positiveCalibrationDeltas_.max_size())
     return searchError("calibration sample capacity exceeds host size_t");
@@ -831,8 +834,8 @@ SpatialAnnealingSearchScratch::run(SpatialCandidateStateHandle &candidateHandle,
     if (llvm::Error error =
             workLedger.plan(SpatialPnrWorkKind::CalibrationProposal))
       return std::move(error);
-    auto action =
-        actionDomain_.propose(policy.search.actionProposal, calibrationStream);
+    auto action = actionDomain_.propose(annealingSearch.actionProposal,
+                                        calibrationStream);
     if (!action)
       return action.takeError();
     if (llvm::Error error = addCount(statistics.calibrationProposalSlots, 1,
@@ -991,7 +994,7 @@ SpatialAnnealingSearchScratch::run(SpatialCandidateStateHandle &candidateHandle,
         actionExecutor_.physicalTimingValidationScanCount();
     const std::uint64_t movableDecisionCount =
         actionDomain_.selectableMovableDecisionCount(
-            policy.search.actionProposal);
+            annealingSearch.actionProposal);
     auto proposalCount =
         annealingProposalsPerLevel(annealing, movableDecisionCount);
     if (!proposalCount)
@@ -1041,7 +1044,7 @@ SpatialAnnealingSearchScratch::run(SpatialCandidateStateHandle &candidateHandle,
       if (llvm::Error error = workLedger.plan(workKind))
         return std::move(error);
       auto action =
-          actionDomain_.propose(policy.search.actionProposal, proposalStream);
+          actionDomain_.propose(annealingSearch.actionProposal, proposalStream);
       if (!action)
         return action.takeError();
       if (llvm::Error error = addCount(statistics.annealingProposalSlots, 1,

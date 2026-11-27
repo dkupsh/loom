@@ -1,2 +1,2 @@
 # RUN: rm -rf %t.store
-# RUN: loom-dse-invocation-manifest-test %t.store
+# RUN: loom-dse-invocation-manifest-test %t.store %S/Inputs/resolved-config-11.5.json %S/../common/config/resolved_inherit_quick.yaml

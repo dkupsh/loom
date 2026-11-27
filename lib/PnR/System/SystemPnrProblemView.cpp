@@ -37,6 +37,7 @@ FrozenSystemPnrProblem::FrozenSystemPnrProblem(
     std::vector<PnrIndex> spatialMappingTargetClasses,
     std::vector<std::uint64_t> spatialMappingWorstRouteArrivalDelayQuanta,
     std::vector<std::uint64_t> spatialMappingTotalRouteNegativeSlackQuanta,
+    std::vector<std::uint64_t> spatialMappingOperandArrivalMismatchCycles,
     std::vector<ComponentViewDigest::Storage>
         spatialMappingPhysicalTimingProfileDigests,
     std::vector<::loom::fabric::FabricPhysicalTimingProfileKind>
@@ -85,6 +86,8 @@ FrozenSystemPnrProblem::FrozenSystemPnrProblem(
           std::move(spatialMappingWorstRouteArrivalDelayQuanta)),
       spatialMappingTotalRouteNegativeSlackQuanta_(
           std::move(spatialMappingTotalRouteNegativeSlackQuanta)),
+      spatialMappingOperandArrivalMismatchCycles_(
+          std::move(spatialMappingOperandArrivalMismatchCycles)),
       spatialMappingPhysicalTimingProfileDigests_(
           std::move(spatialMappingPhysicalTimingProfileDigests)),
       spatialMappingPhysicalTimingProfileKinds_(

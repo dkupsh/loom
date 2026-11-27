@@ -8,6 +8,7 @@
 #include "PnR/System/SystemCandidateState.h"
 #include "PnR/System/SystemServiceRouter.h"
 
+#include "SpatialOperandArrival.h"
 #include "SpatialProgressAnalysis.h"
 
 #include "llvm/Support/ErrorHandling.h"
@@ -27,7 +28,7 @@ using namespace loom::pnr;
 namespace {
 
 constexpr MappingObjectiveRegistryDescriptor registry{
-    "loom.mapping.pnr.objective", 3, 4};
+    "loom.mapping.pnr.objective", 3, 5};
 
 constexpr std::array<MappingViolationDescriptor, resolvedPnrViolationKindCount>
     violations{{
@@ -89,15 +90,26 @@ llvm::Expected<std::uint64_t> recurrenceMinimumInitiationInterval(
 }
 
 llvm::Expected<std::uint64_t>
-systemSpatialPhysicalMeasure(const FrozenSystemPnrProblem &problem,
-                             llvm::ArrayRef<PnrIndex> graphChoices,
-                             MappingMeasureKind kind) {
+systemUniqueSpatialMappingMeasure(const FrozenSystemPnrProblem &problem,
+                                  llvm::ArrayRef<PnrIndex> graphChoices,
+                                  MappingMeasureKind kind) {
   if (graphChoices.size() != problem.graphDecisions().size())
     return objectiveError("System graph choice timing is incomplete");
-  const auto worst = problem.spatialMappingWorstRouteArrivalDelayQuanta();
-  const auto negative = problem.spatialMappingTotalRouteNegativeSlackQuanta();
-  if (worst.size() != problem.spatialMappings().size() ||
-      negative.size() != problem.spatialMappings().size())
+  llvm::ArrayRef<std::uint64_t> values;
+  switch (kind) {
+  case MappingMeasureKind::WorstRouteArrivalDelayQuanta:
+    values = problem.spatialMappingWorstRouteArrivalDelayQuanta();
+    break;
+  case MappingMeasureKind::TotalRouteNegativeSlackQuanta:
+    values = problem.spatialMappingTotalRouteNegativeSlackQuanta();
+    break;
+  case MappingMeasureKind::OperandArrivalMismatchCycles:
+    values = problem.spatialMappingOperandArrivalMismatchCycles();
+    break;
+  default:
+    llvm_unreachable("Mapping measure has no unique-SpatialMapping projection");
+  }
+  if (values.size() != problem.spatialMappings().size())
     return objectiveError("System SpatialMapping timing catalog is malformed");
   std::set<PnrIndex> selectedMappings;
   for (PnrIndex decision = 0; decision < graphChoices.size(); ++decision) {
@@ -108,16 +120,14 @@ systemSpatialPhysicalMeasure(const FrozenSystemPnrProblem &problem,
   }
   std::uint64_t result = 0;
   for (PnrIndex mapping : selectedMappings) {
-    if (mapping >= worst.size())
+    if (mapping >= values.size())
       return objectiveError("System graph choice names a foreign mapping");
     if (kind == MappingMeasureKind::WorstRouteArrivalDelayQuanta) {
-      result = std::max(result, worst[mapping]);
+      result = std::max(result, values[mapping]);
       continue;
     }
-    if (kind != MappingMeasureKind::TotalRouteNegativeSlackQuanta)
-      llvm_unreachable("physical measure helper received another kind");
-    if (llvm::Error error = checkedAdd(result, negative[mapping],
-                                       "System total route negative slack"))
+    if (llvm::Error error = checkedAdd(result, values[mapping],
+                                       "System SpatialMapping timing sum"))
       return std::move(error);
   }
   return result;
@@ -303,6 +313,8 @@ loom::pnr::spatialMappingMeasureValue(const SpatialCandidateState &candidate,
     return candidate.sharedOperandIngressPressure();
   case MappingMeasureKind::ProgressCapacityShortfall:
     return candidate.progressCapacityShortfall();
+  case MappingMeasureKind::OperandArrivalMismatchCycles:
+    return detail::projectSpatialOperandArrivalMismatch(candidate);
   case MappingMeasureKind::ProgressRouteAnchorCount:
     return candidate.progressRouteAnchorCount();
   }
@@ -365,8 +377,9 @@ loom::pnr::systemMappingMeasureValue(const SystemCandidateState &candidate,
     return candidate.transportBitCycleDemand();
   case MappingMeasureKind::WorstRouteArrivalDelayQuanta:
   case MappingMeasureKind::TotalRouteNegativeSlackQuanta:
-    return systemSpatialPhysicalMeasure(candidate.problem(),
-                                        candidate.graphChoices(), kind);
+  case MappingMeasureKind::OperandArrivalMismatchCycles:
+    return systemUniqueSpatialMappingMeasure(candidate.problem(),
+                                             candidate.graphChoices(), kind);
   case MappingMeasureKind::SharedOperandIngressPressure: {
     return systemSpatialSharedOperandIngressPressure(candidate.problem(),
                                                      candidate.graphChoices());
@@ -507,6 +520,14 @@ MappingObjectiveProgram::evaluateSpatialProjection(
     case MappingMeasureKind::ProgressCapacityShortfall:
       measures[ordinal] = projection.progressCapacityShortfall;
       break;
+    case MappingMeasureKind::OperandArrivalMismatchCycles: {
+      // The enclosing move owns the provisional RouteTrees in candidate.
+      auto mismatch = detail::projectSpatialOperandArrivalMismatch(candidate);
+      if (!mismatch)
+        return mismatch.takeError();
+      measures[ordinal] = *mismatch;
+      break;
+    }
     case MappingMeasureKind::ProgressRouteAnchorCount:
       measures[ordinal] = projection.progressRouteAnchorCount;
       break;
@@ -608,8 +629,9 @@ MappingObjectiveProgram::evaluateSystemProjection(
       measures[ordinal] = transportBitCycleDemand;
       break;
     case MappingMeasureKind::WorstRouteArrivalDelayQuanta:
-    case MappingMeasureKind::TotalRouteNegativeSlackQuanta: {
-      auto physical = systemSpatialPhysicalMeasure(
+    case MappingMeasureKind::TotalRouteNegativeSlackQuanta:
+    case MappingMeasureKind::OperandArrivalMismatchCycles: {
+      auto physical = systemUniqueSpatialMappingMeasure(
           problem, graphChoices, static_cast<MappingMeasureKind>(ordinal));
       if (!physical)
         return physical.takeError();

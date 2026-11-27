@@ -1,6 +1,8 @@
 #ifndef LOOM_LIB_PNR_SPATIALRECURRENCETIMINGINTERNAL_H
 #define LOOM_LIB_PNR_SPATIALRECURRENCETIMINGINTERNAL_H
 
+#include "SpatialOperandArrival.h"
+
 #include "Dataflow/IR/DataflowStaticScheduleAnalysis.h"
 #include "PnR/PnrIndex.h"
 #include "PnR/SpatialRecurrenceTiming.h"
@@ -104,6 +106,12 @@ public:
         const FrozenSpatialHandshakeIndex &handshake,
         const StaticScheduleAnalysis &schedule);
 
+  const OperandArrivalGraph &operandArrivalGraph() const {
+    return operandArrivalGraph_;
+  }
+  llvm::ArrayRef<std::uint32_t> operandBufferDepths() const {
+    return operandBufferDepths_;
+  }
   llvm::ArrayRef<FrozenRecurrenceActor> actors() const { return actors_; }
   llvm::ArrayRef<FrozenRecurrenceEdge> edges() const { return edges_; }
   llvm::ArrayRef<FrozenRecurrenceGraph> graphs() const { return graphs_; }
@@ -125,6 +133,8 @@ public:
   }
 
 private:
+  OperandArrivalGraph operandArrivalGraph_;
+  std::vector<std::uint32_t> operandBufferDepths_;
   std::vector<FrozenRecurrenceActor> actors_;
   std::vector<FrozenRecurrenceEdge> edges_;
   std::vector<FrozenRecurrenceGraph> graphs_;
@@ -136,6 +146,11 @@ private:
   std::vector<FrozenComputeActorArchitecturalTiming> computeTimings_;
   std::vector<std::optional<std::uint32_t>> computeResultPublicationLatencies_;
 };
+
+llvm::Expected<std::optional<std::uint64_t>>
+projectSpatialActorPublication(const SpatialCandidateState &candidate,
+                               std::size_t actorOrdinal,
+                               std::uint64_t resultOrdinal);
 
 llvm::Expected<SpatialRecurrenceTimingProjection>
 projectSpatialRecurrenceTiming(

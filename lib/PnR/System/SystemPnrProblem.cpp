@@ -1666,6 +1666,7 @@ llvm::Expected<FrozenSystemPnrProblemHandle> loom::pnr::freezeSystemPnrProblem(
 
   std::vector<std::uint64_t> spatialMappingWorstRouteArrivalDelayQuanta;
   std::vector<std::uint64_t> spatialMappingTotalRouteNegativeSlackQuanta;
+  std::vector<std::uint64_t> spatialMappingOperandArrivalMismatchCycles;
   std::vector<ComponentViewDigest::Storage>
       spatialMappingPhysicalTimingProfileDigests;
   std::vector<::loom::fabric::FabricPhysicalTimingProfileKind>
@@ -1673,6 +1674,8 @@ llvm::Expected<FrozenSystemPnrProblemHandle> loom::pnr::freezeSystemPnrProblem(
   spatialMappingWorstRouteArrivalDelayQuanta.reserve(
       catalogs->spatialCatalog->size());
   spatialMappingTotalRouteNegativeSlackQuanta.reserve(
+      catalogs->spatialCatalog->size());
+  spatialMappingOperandArrivalMismatchCycles.reserve(
       catalogs->spatialCatalog->size());
   spatialMappingPhysicalTimingProfileDigests.reserve(
       catalogs->spatialCatalog->size());
@@ -1683,6 +1686,8 @@ llvm::Expected<FrozenSystemPnrProblemHandle> loom::pnr::freezeSystemPnrProblem(
         entry.worstRouteArrivalDelayQuanta);
     spatialMappingTotalRouteNegativeSlackQuanta.push_back(
         entry.totalRouteNegativeSlackQuanta);
+    spatialMappingOperandArrivalMismatchCycles.push_back(
+        entry.operandArrivalMismatchCycles);
     spatialMappingPhysicalTimingProfileDigests.push_back(
         entry.physicalTimingProfileDigest);
     spatialMappingPhysicalTimingProfileKinds.push_back(
@@ -1702,6 +1707,7 @@ llvm::Expected<FrozenSystemPnrProblemHandle> loom::pnr::freezeSystemPnrProblem(
       std::move(catalogs->mappingTargetClasses),
       std::move(spatialMappingWorstRouteArrivalDelayQuanta),
       std::move(spatialMappingTotalRouteNegativeSlackQuanta),
+      std::move(spatialMappingOperandArrivalMismatchCycles),
       std::move(spatialMappingPhysicalTimingProfileDigests),
       std::move(spatialMappingPhysicalTimingProfileKinds),
       std::move(decisions->threads), std::move(decisions->threadChoices),

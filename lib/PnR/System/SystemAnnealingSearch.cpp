@@ -406,7 +406,8 @@ llvm::Expected<SystemAnnealingStatistics> SystemAnnealingSearchScratch::run(
     return statistics;
   };
   pendingReopenActions_.clear();
-  const ResolvedPnrAnnealingPolicy &annealing = policy.search.annealing;
+  const auto &annealingSearch = policy.search.annealingSearch();
+  const auto &annealing = annealingSearch.annealing;
   if (annealing.calibrationProposalCount >
       positiveCalibrationDeltas_.max_size())
     return invalid("calibration sample capacity exceeds host size_t");
@@ -425,7 +426,7 @@ llvm::Expected<SystemAnnealingStatistics> SystemAnnealingSearchScratch::run(
       return finishInterrupted();
     if (llvm::Error error = workLedger.plan(PnrWorkKind::CalibrationProposal))
       return std::move(error);
-    auto action = proposeSystemAction(policy.search.actionProposal,
+    auto action = proposeSystemAction(annealingSearch.actionProposal,
                                       actionDomain_.view(), calibrationStream);
     if (!action)
       return action.takeError();
@@ -499,7 +500,7 @@ llvm::Expected<SystemAnnealingStatistics> SystemAnnealingSearchScratch::run(
       return std::move(error);
     bool domainCurrent = true;
     const std::uint64_t movable = actionDomain_.selectableMovableDecisionCount(
-        policy.search.actionProposal);
+        annealingSearch.actionProposal);
     auto proposalCount = annealingProposalsPerLevel(annealing, movable);
     if (!proposalCount)
       return proposalCount.takeError();
@@ -535,7 +536,7 @@ llvm::Expected<SystemAnnealingStatistics> SystemAnnealingSearchScratch::run(
           return invalid("upstream reopen Action count overflows u64");
         ++statistics.upstreamReopenActionProposalCount;
       } else {
-        auto action = proposeSystemAction(policy.search.actionProposal,
+        auto action = proposeSystemAction(annealingSearch.actionProposal,
                                           actionDomain_.view(), proposalStream);
         if (!action)
           return action.takeError();

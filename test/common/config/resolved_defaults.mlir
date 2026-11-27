@@ -10,6 +10,8 @@
 // RUN: loom-config-test --resolved-identity > %t.identity
 // RUN: loom-config-test --resolved-identity --loom-accel-profile=%t.canonical.json > %t.reparsed.identity
 // RUN: diff %t.identity %t.reparsed.identity
+// RUN: %python -c 'import json,sys; c=json.load(sys.stdin); c["dse"]["spatial_pnr"]["search_policy"]["slot_search"]={"kind":"learned_correction"}; json.dump(c,sys.stdout)' < %t.canonical.json > %t.correction-profile.json
+// RUN: loom-config-test --resolved-json --loom-accel-profile=%t.correction-profile.json | FileCheck %s --check-prefix=CORRECTION-DEFAULTS
 
 // JSON-DAG: "hardware_target"
 // JSON-DAG: "template_identity": "loom.adg.builtin.general_purpose"
@@ -54,6 +56,8 @@
 // JSON-DAG: "candidate_evaluation_limit": 128
 // JSON-DAG: "candidate_publication_limit": 8
 // JSON-DAG: "spatial_pnr"
+// JSON-DAG: "slot_search"
+// JSON-DAG: "kind": "annealing"
 // JSON-DAG: "system_pnr"
 // JSON-DAG: "seed_attempt_count": 4
 // JSON-DAG: "assignment_attempt_limit_per_seed": 65536
@@ -68,9 +72,9 @@
 // JSON-DAG: "max_region_decisions": 256
 // JSON-DAG: "max_solver_calls": 1024
 // JSON-DAG: "selected_total_ordering": 0
-// JSON-DAG: "selected_search_energy": 10
-// JSON-DAG: "selected_total_ordering": 1
 // JSON-DAG: "selected_search_energy": 11
+// JSON-DAG: "selected_total_ordering": 1
+// JSON-DAG: "selected_search_energy": 12
 // JSON-NOT: "config_id"
 // JSON-NOT: "global"
 // JSON-NOT: "ranking_policy"
@@ -94,3 +98,7 @@
 // IMPLEMENTATION-DAG: "endpoint_expansion_limit": 2097152
 // IMPLEMENTATION-DAG: "max_region_decisions": 1024
 // IMPLEMENTATION-DAG: "max_solver_calls": 8192
+// CORRECTION-DEFAULTS-DAG: "kind": "learned_correction"
+// CORRECTION-DEFAULTS-DAG: "step_limit_floor": 64
+// CORRECTION-DEFAULTS-DAG: "steps_per_anchor": 2
+// CORRECTION-DEFAULTS-DAG: "no_progress_step_limit": 128

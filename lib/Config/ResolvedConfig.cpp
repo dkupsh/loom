@@ -1,4 +1,5 @@
 #include "Config/ResolvedConfig.h"
+#include "ResolvedConfigSyntax.h"
 
 #include "Common/ArtifactText.h"
 
@@ -29,7 +30,7 @@ profilePresetForName(llvm::StringRef spelling);
 static loom::ResolvedConfig
 builtinResolvedConfig(loom::ResolvedProfilePreset preset);
 
-namespace {
+namespace loom::config_detail {
 
 llvm::Error makeErr(const llvm::Twine &msg) {
   return llvm::createStringError(llvm::inconvertibleErrorCode(),
@@ -37,7 +38,7 @@ llvm::Error makeErr(const llvm::Twine &msg) {
 }
 
 llvm::Error diagnostic(llvm::StringRef code, const llvm::Twine &key,
-                       const llvm::Twine &detail = {}) {
+                       const llvm::Twine &detail) {
   const std::string keyString = key.str();
   const std::string detailString = detail.str();
   std::string message;
@@ -78,16 +79,6 @@ StringRef scalarValue(llvm::yaml::Node *node, llvm::SmallString<N> &storage) {
     return {};
   return stripQuotes(scalar->getValue(storage));
 }
-
-struct ConfigSyntax final {
-  enum class Kind { Null, Scalar, Mapping, Sequence };
-
-  Kind kind = Kind::Null;
-  std::string scalar;
-  bool quoted = false;
-  std::vector<std::pair<std::string, ConfigSyntax>> mapping;
-  std::vector<ConfigSyntax> sequence;
-};
 
 llvm::Expected<ConfigSyntax> materializeSyntax(llvm::yaml::Node *node,
                                                const llvm::Twine &path) {
@@ -226,6 +217,18 @@ llvm::Expected<std::uint64_t> requirePositiveU64(const ConfigSyntax *node,
   return value;
 }
 
+llvm::Expected<const std::vector<ConfigSyntax> *>
+requireSequence(const ConfigSyntax *node, const llvm::Twine &key) {
+  if (!node || node->kind != ConfigSyntax::Kind::Sequence)
+    return diagnostic("config_type_mismatch", key, "expected sequence");
+  return &node->sequence;
+}
+
+} // namespace loom::config_detail
+
+namespace {
+using namespace loom::config_detail;
+
 struct ConfigPatch {
   std::optional<loom::ResolvedProfilePreset> inheritedPreset;
   std::optional<loom::ResolvedHardwareTargetConfig> hardwareTarget;
@@ -254,56 +257,6 @@ struct ConfigPatch {
   std::optional<loom::ResolvedPnrPolicyConfig> systemPnr;
   std::set<std::string> touchedKeys;
 };
-
-class ClosedMapping final {
-public:
-  const ConfigSyntax *at(llvm::StringRef key) const {
-    auto found = fields_.find(key);
-    return found == fields_.end() ? nullptr : found->second;
-  }
-
-  static llvm::Expected<ClosedMapping>
-  parse(const ConfigSyntax *node, const llvm::Twine &prefix,
-        std::initializer_list<llvm::StringRef> required,
-        std::initializer_list<llvm::StringRef> optional = {}) {
-    const std::string prefixString = prefix.str();
-    if (!node || node->kind != ConfigSyntax::Kind::Mapping)
-      return diagnostic("config_type_mismatch", prefixString,
-                        "expected mapping");
-
-    ClosedMapping parsed;
-    llvm::StringSet<> allowed;
-    for (llvm::StringRef field : required)
-      allowed.insert(field);
-    for (llvm::StringRef field : optional)
-      allowed.insert(field);
-
-    for (const auto &[keyStorage, value] : node->mapping) {
-      StringRef key(keyStorage);
-      const std::string fieldKey =
-          (llvm::Twine(prefixString) + "." + key).str();
-      if (!allowed.count(key))
-        return diagnostic("config_unknown_key", fieldKey);
-      if (!parsed.fields_.try_emplace(key, &value).second)
-        return diagnostic("config_duplicate_key", fieldKey);
-    }
-    for (llvm::StringRef field : required)
-      if (!parsed.fields_.count(field))
-        return diagnostic("config_missing_required_profile", prefixString,
-                          field);
-    return parsed;
-  }
-
-private:
-  llvm::StringMap<const ConfigSyntax *> fields_;
-};
-
-llvm::Expected<const std::vector<ConfigSyntax> *>
-requireSequence(const ConfigSyntax *node, const llvm::Twine &key) {
-  if (!node || node->kind != ConfigSyntax::Kind::Sequence)
-    return diagnostic("config_type_mismatch", key, "expected sequence");
-  return &node->sequence;
-}
 
 llvm::Error touch(ConfigPatch &patch, llvm::StringRef canonicalKey) {
   patch.touchedKeys.insert(canonicalKey.str());
@@ -357,23 +310,6 @@ void applyPatch(loom::ResolvedConfig &config, const ConfigPatch &patch) {
     config.dse.spatialPnr = *patch.spatialPnr;
   if (patch.systemPnr)
     config.dse.systemPnr = *patch.systemPnr;
-}
-
-llvm::Expected<loom::ResolvedExactRatio>
-parseExactRatio(const ConfigSyntax *node, const llvm::Twine &key) {
-  auto fieldsOrErr =
-      ClosedMapping::parse(node, key, {"numerator", "denominator"});
-  if (!fieldsOrErr)
-    return fieldsOrErr.takeError();
-  auto numeratorOrErr =
-      requireU64(fieldsOrErr->at("numerator"), key + ".numerator");
-  if (!numeratorOrErr)
-    return numeratorOrErr.takeError();
-  auto denominatorOrErr =
-      requireU64(fieldsOrErr->at("denominator"), key + ".denominator");
-  if (!denominatorOrErr)
-    return denominatorOrErr.takeError();
-  return loom::ResolvedExactRatio{*numeratorOrErr, *denominatorOrErr};
 }
 
 llvm::Expected<loom::adg::BuiltinFuOccurrenceCounts>
@@ -948,440 +884,6 @@ parseObjectiveCatalogs(const ConfigSyntax *node) {
   return parsed;
 }
 
-llvm::Expected<loom::ResolvedPathFinderPriceKernel>
-parsePathFinderKernel(const ConfigSyntax *node, const llvm::Twine &key) {
-  auto valueOrErr = requireScalarString(node, key);
-  if (!valueOrErr)
-    return valueOrErr.takeError();
-  if (*valueOrErr == "multiplicative")
-    return loom::ResolvedPathFinderPriceKernel::Multiplicative;
-  if (*valueOrErr == "additive")
-    return loom::ResolvedPathFinderPriceKernel::Additive;
-  return diagnostic("config_unknown_enum", key, *valueOrErr);
-}
-
-llvm::Expected<loom::ResolvedRoutingNegotiationPolicy>
-parseRoutingNegotiationPolicy(const ConfigSyntax *node,
-                              const llvm::Twine &key) {
-  auto kindProbeOrErr = ClosedMapping::parse(
-      node, key, {"kind"},
-      {"price_kernel", "present_pressure_initial", "present_pressure_growth",
-       "history_pressure_increment", "direction_kernel", "step_schedule"});
-  if (!kindProbeOrErr)
-    return kindProbeOrErr.takeError();
-  auto kindOrErr =
-      requireScalarString(kindProbeOrErr->at("kind"), key + ".kind");
-  if (!kindOrErr)
-    return kindOrErr.takeError();
-
-  if (*kindOrErr == "pathfinder") {
-    auto fieldsOrErr = ClosedMapping::parse(
-        node, key,
-        {"kind", "price_kernel", "present_pressure_initial",
-         "present_pressure_growth", "history_pressure_increment"});
-    if (!fieldsOrErr)
-      return fieldsOrErr.takeError();
-    auto kernel = parsePathFinderKernel(fieldsOrErr->at("price_kernel"),
-                                        key + ".price_kernel");
-    auto initial = requireU64(fieldsOrErr->at("present_pressure_initial"),
-                              key + ".present_pressure_initial");
-    auto growth = parseExactRatio(fieldsOrErr->at("present_pressure_growth"),
-                                  key + ".present_pressure_growth");
-    auto history = requireU64(fieldsOrErr->at("history_pressure_increment"),
-                              key + ".history_pressure_increment");
-    if (!kernel)
-      return kernel.takeError();
-    if (!initial)
-      return initial.takeError();
-    if (!growth)
-      return growth.takeError();
-    if (!history)
-      return history.takeError();
-    return loom::ResolvedRoutingNegotiationPolicy{
-        loom::ResolvedPathFinderPolicy{*kernel, *initial, *growth, *history}};
-  }
-  if (*kindOrErr != "dual_subgradient")
-    return diagnostic("config_unknown_union", key + ".kind", *kindOrErr);
-
-  auto fieldsOrErr = ClosedMapping::parse(
-      node, key, {"kind", "direction_kernel", "step_schedule"});
-  if (!fieldsOrErr)
-    return fieldsOrErr.takeError();
-  auto directionProbeOrErr =
-      ClosedMapping::parse(fieldsOrErr->at("direction_kernel"),
-                           key + ".direction_kernel", {"kind"}, {"beta"});
-  if (!directionProbeOrErr)
-    return directionProbeOrErr.takeError();
-  auto directionName = requireScalarString(directionProbeOrErr->at("kind"),
-                                           key + ".direction_kernel.kind");
-  if (!directionName)
-    return directionName.takeError();
-
-  loom::ResolvedDualDirectionKernel direction;
-  std::optional<loom::ResolvedExactRatio> momentum;
-  if (*directionName == "projected_signed") {
-    direction = loom::ResolvedDualDirectionKernel::ProjectedSigned;
-  } else if (*directionName == "positive_violation_only") {
-    direction = loom::ResolvedDualDirectionKernel::PositiveViolationOnly;
-  } else if (*directionName == "momentum_deflected") {
-    direction = loom::ResolvedDualDirectionKernel::MomentumDeflected;
-    if (!directionProbeOrErr->at("beta"))
-      return diagnostic("config_missing_required_profile",
-                        key + ".direction_kernel", "beta");
-    auto momentumOrErr = parseExactRatio(directionProbeOrErr->at("beta"),
-                                         key + ".direction_kernel.beta");
-    if (!momentumOrErr)
-      return momentumOrErr.takeError();
-    momentum = *momentumOrErr;
-  } else {
-    return diagnostic("config_unknown_enum", key + ".direction_kernel.kind",
-                      *directionName);
-  }
-  if (direction != loom::ResolvedDualDirectionKernel::MomentumDeflected &&
-      directionProbeOrErr->at("beta"))
-    return diagnostic("config_inactive_union_field",
-                      key + ".direction_kernel.beta");
-
-  auto scheduleProbeOrErr = ClosedMapping::parse(
-      fieldsOrErr->at("step_schedule"), key + ".step_schedule", {"kind"},
-      {"step", "initial_step", "minimum_step", "decay", "numerator", "offset"});
-  if (!scheduleProbeOrErr)
-    return scheduleProbeOrErr.takeError();
-  auto scheduleName = requireScalarString(scheduleProbeOrErr->at("kind"),
-                                          key + ".step_schedule.kind");
-  if (!scheduleName)
-    return scheduleName.takeError();
-  loom::ResolvedDualStepSchedule schedule{};
-  if (*scheduleName == "constant") {
-    auto exactFields =
-        ClosedMapping::parse(fieldsOrErr->at("step_schedule"),
-                             key + ".step_schedule", {"kind", "step"});
-    if (!exactFields)
-      return exactFields.takeError();
-    auto step =
-        requireU64(exactFields->at("step"), key + ".step_schedule.step");
-    if (!step)
-      return step.takeError();
-    schedule = {loom::ResolvedDualStepScheduleKind::Constant, *step, 0, 0, 0};
-  } else if (*scheduleName == "geometric_decay") {
-    auto exactFields = ClosedMapping::parse(
-        fieldsOrErr->at("step_schedule"), key + ".step_schedule",
-        {"kind", "initial_step", "minimum_step", "decay"});
-    if (!exactFields)
-      return exactFields.takeError();
-    auto initial = requireU64(exactFields->at("initial_step"),
-                              key + ".step_schedule.initial_step");
-    auto minimum = requireU64(exactFields->at("minimum_step"),
-                              key + ".step_schedule.minimum_step");
-    auto decay =
-        parseExactRatio(exactFields->at("decay"), key + ".step_schedule.decay");
-    if (!initial)
-      return initial.takeError();
-    if (!minimum)
-      return minimum.takeError();
-    if (!decay)
-      return decay.takeError();
-    schedule = {loom::ResolvedDualStepScheduleKind::GeometricDecay, *initial,
-                *minimum, decay->numerator, decay->denominator};
-  } else if (*scheduleName == "harmonic_decay") {
-    auto exactFields = ClosedMapping::parse(
-        fieldsOrErr->at("step_schedule"), key + ".step_schedule",
-        {"kind", "numerator", "offset", "minimum_step"});
-    if (!exactFields)
-      return exactFields.takeError();
-    auto numerator = requireU64(exactFields->at("numerator"),
-                                key + ".step_schedule.numerator");
-    auto offset =
-        requireU64(exactFields->at("offset"), key + ".step_schedule.offset");
-    auto minimum = requireU64(exactFields->at("minimum_step"),
-                              key + ".step_schedule.minimum_step");
-    if (!numerator)
-      return numerator.takeError();
-    if (!offset)
-      return offset.takeError();
-    if (!minimum)
-      return minimum.takeError();
-    schedule = {loom::ResolvedDualStepScheduleKind::HarmonicDecay, *numerator,
-                *offset, *minimum, 0};
-  } else {
-    return diagnostic("config_unknown_union", key + ".step_schedule.kind",
-                      *scheduleName);
-  }
-
-  return loom::ResolvedRoutingNegotiationPolicy{
-      loom::ResolvedDualSubgradientPolicy{direction, momentum, schedule}};
-}
-
-llvm::Expected<loom::ResolvedPnrViolationKind>
-parseViolationKind(const ConfigSyntax *node, const llvm::Twine &key) {
-  auto valueOrErr = requireScalarString(node, key);
-  if (!valueOrErr)
-    return valueOrErr.takeError();
-  using Kind = loom::ResolvedPnrViolationKind;
-#define LOOM_MAPPING_VIOLATION(Name, Ordinal, DisplayName, ConfigSpelling)     \
-  if (*valueOrErr == ConfigSpelling)                                           \
-    return Kind::Name;
-#include "Common/MappingObjectiveKinds.def"
-  return diagnostic("config_unknown_enum", key, *valueOrErr);
-}
-
-llvm::Expected<loom::ResolvedPnrPolicyConfig>
-parsePnrPolicy(const ConfigSyntax *node, const llvm::Twine &key) {
-  auto fieldsOrErr = ClosedMapping::parse(
-      node, key,
-      {"search_policy", "determinism_policy", "temporary_violation_policy",
-       "selected_total_ordering", "selected_search_energy"});
-  if (!fieldsOrErr)
-    return fieldsOrErr.takeError();
-  auto searchOrErr = ClosedMapping::parse(
-      fieldsOrErr->at("search_policy"), key + ".search_policy",
-      {"completion_goal", "initializer", "action_proposal", "routing",
-       "annealing", "exact_repair"});
-  if (!searchOrErr)
-    return searchOrErr.takeError();
-
-  auto completionName =
-      requireScalarString(searchOrErr->at("completion_goal"),
-                          key + ".search_policy.completion_goal");
-  if (!completionName)
-    return completionName.takeError();
-  const auto completionGoal =
-      loom::parseResolvedPnrCompletionGoal(*completionName);
-  if (!completionGoal)
-    return diagnostic("config_unknown_enum",
-                      key + ".search_policy.completion_goal", *completionName);
-
-  auto initializerOrErr = ClosedMapping::parse(
-      searchOrErr->at("initializer"), key + ".search_policy.initializer",
-      {"seed_attempt_count", "assignment_attempt_limit_per_seed"});
-  if (!initializerOrErr)
-    return initializerOrErr.takeError();
-  auto seeds =
-      requireU32(initializerOrErr->at("seed_attempt_count"),
-                 key + ".search_policy.initializer.seed_attempt_count");
-  auto assignments = requireU64(
-      initializerOrErr->at("assignment_attempt_limit_per_seed"),
-      key + ".search_policy.initializer.assignment_attempt_limit_per_seed");
-  if (!seeds)
-    return seeds.takeError();
-  if (!assignments)
-    return assignments.takeError();
-
-  auto actionOrErr = ClosedMapping::parse(
-      searchOrErr->at("action_proposal"),
-      key + ".search_policy.action_proposal",
-      {"realization_binding_weight", "transport_routing_weight",
-       "resource_allocation_weight"});
-  if (!actionOrErr)
-    return actionOrErr.takeError();
-  auto realization = requireU64(
-      actionOrErr->at("realization_binding_weight"),
-      key + ".search_policy.action_proposal.realization_binding_weight");
-  auto transport = requireU64(
-      actionOrErr->at("transport_routing_weight"),
-      key + ".search_policy.action_proposal.transport_routing_weight");
-  auto resource = requireU64(
-      actionOrErr->at("resource_allocation_weight"),
-      key + ".search_policy.action_proposal.resource_allocation_weight");
-  if (!realization)
-    return realization.takeError();
-  if (!transport)
-    return transport.takeError();
-  if (!resource)
-    return resource.takeError();
-
-  auto routingOrErr = ClosedMapping::parse(
-      searchOrErr->at("routing"), key + ".search_policy.routing",
-      {"endpoint_expansion_limit", "negotiation_iteration_limit",
-       "no_progress_iteration_limit", "no_progress_trend_window",
-       "negotiation_policy"});
-  if (!routingOrErr)
-    return routingOrErr.takeError();
-  auto endpointLimit =
-      requireU64(routingOrErr->at("endpoint_expansion_limit"),
-                 key + ".search_policy.routing.endpoint_expansion_limit");
-  auto negotiationLimit =
-      requireU64(routingOrErr->at("negotiation_iteration_limit"),
-                 key + ".search_policy.routing.negotiation_iteration_limit");
-  auto noProgressLimit =
-      requireU64(routingOrErr->at("no_progress_iteration_limit"),
-                 key + ".search_policy.routing.no_progress_iteration_limit");
-  auto noProgressTrendWindow =
-      requireU64(routingOrErr->at("no_progress_trend_window"),
-                 key + ".search_policy.routing.no_progress_trend_window");
-  auto negotiation = parseRoutingNegotiationPolicy(
-      routingOrErr->at("negotiation_policy"),
-      key + ".search_policy.routing.negotiation_policy");
-  if (!endpointLimit)
-    return endpointLimit.takeError();
-  if (!negotiationLimit)
-    return negotiationLimit.takeError();
-  if (!noProgressLimit)
-    return noProgressLimit.takeError();
-  if (!noProgressTrendWindow)
-    return noProgressTrendWindow.takeError();
-  if (!negotiation)
-    return negotiation.takeError();
-  auto annealingOrErr = ClosedMapping::parse(
-      searchOrErr->at("annealing"), key + ".search_policy.annealing",
-      {"calibration_proposal_count", "positive_delta_quantile",
-       "target_initial_acceptance", "fallback_temperature",
-       "minimum_temperature", "cooling_ratio", "temperature_level_limit",
-       "proposals_per_level_base", "proposals_per_movable_decision"});
-  if (!annealingOrErr)
-    return annealingOrErr.takeError();
-  auto calibration =
-      requireU64(annealingOrErr->at("calibration_proposal_count"),
-                 key + ".search_policy.annealing.calibration_proposal_count");
-  auto quantile =
-      parseExactRatio(annealingOrErr->at("positive_delta_quantile"),
-                      key + ".search_policy.annealing.positive_delta_quantile");
-  auto acceptance = parseExactRatio(
-      annealingOrErr->at("target_initial_acceptance"),
-      key + ".search_policy.annealing.target_initial_acceptance");
-  auto fallback =
-      requireU64(annealingOrErr->at("fallback_temperature"),
-                 key + ".search_policy.annealing.fallback_temperature");
-  auto minimum =
-      requireU64(annealingOrErr->at("minimum_temperature"),
-                 key + ".search_policy.annealing.minimum_temperature");
-  auto cooling =
-      parseExactRatio(annealingOrErr->at("cooling_ratio"),
-                      key + ".search_policy.annealing.cooling_ratio");
-  auto temperatureLevelLimit =
-      requireU64(annealingOrErr->at("temperature_level_limit"),
-                 key + ".search_policy.annealing.temperature_level_limit");
-  auto levelBase =
-      requireU64(annealingOrErr->at("proposals_per_level_base"),
-                 key + ".search_policy.annealing.proposals_per_level_base");
-  auto perMovable = requireU64(
-      annealingOrErr->at("proposals_per_movable_decision"),
-      key + ".search_policy.annealing.proposals_per_movable_decision");
-  if (!calibration)
-    return calibration.takeError();
-  if (!quantile)
-    return quantile.takeError();
-  if (!acceptance)
-    return acceptance.takeError();
-  if (!fallback)
-    return fallback.takeError();
-  if (!minimum)
-    return minimum.takeError();
-  if (!cooling)
-    return cooling.takeError();
-  if (!temperatureLevelLimit)
-    return temperatureLevelLimit.takeError();
-  if (!levelBase)
-    return levelBase.takeError();
-  if (!perMovable)
-    return perMovable.takeError();
-
-  auto repairProbeOrErr = ClosedMapping::parse(
-      searchOrErr->at("exact_repair"), key + ".search_policy.exact_repair",
-      {"kind"}, {"max_region_decisions", "max_solver_calls"});
-  if (!repairProbeOrErr)
-    return repairProbeOrErr.takeError();
-  auto repairName = requireScalarString(
-      repairProbeOrErr->at("kind"), key + ".search_policy.exact_repair.kind");
-  if (!repairName)
-    return repairName.takeError();
-  loom::ResolvedPnrExactRepairPolicy repair{};
-  if (*repairName == "disabled") {
-    auto exactFields =
-        ClosedMapping::parse(searchOrErr->at("exact_repair"),
-                             key + ".search_policy.exact_repair", {"kind"});
-    if (!exactFields)
-      return exactFields.takeError();
-    repair = {loom::ResolvedPnrExactRepairKind::Disabled, 0, 0};
-  } else if (*repairName == "cp_sat") {
-    auto exactFields = ClosedMapping::parse(
-        searchOrErr->at("exact_repair"), key + ".search_policy.exact_repair",
-        {"kind", "max_region_decisions", "max_solver_calls"});
-    if (!exactFields)
-      return exactFields.takeError();
-    auto decisions =
-        requireU64(exactFields->at("max_region_decisions"),
-                   key + ".search_policy.exact_repair.max_region_decisions");
-    auto calls =
-        requireU64(exactFields->at("max_solver_calls"),
-                   key + ".search_policy.exact_repair.max_solver_calls");
-    if (!decisions)
-      return decisions.takeError();
-    if (!calls)
-      return calls.takeError();
-    repair = {loom::ResolvedPnrExactRepairKind::CpSat, *decisions, *calls};
-  } else {
-    return diagnostic("config_unknown_union",
-                      key + ".search_policy.exact_repair.kind", *repairName);
-  }
-
-  auto determinismOrErr = ClosedMapping::parse(
-      fieldsOrErr->at("determinism_policy"), key + ".determinism_policy",
-      {"master_seed", "prng_protocol", "acceptance_protocol"});
-  if (!determinismOrErr)
-    return determinismOrErr.takeError();
-  auto masterSeed = requireU64(determinismOrErr->at("master_seed"),
-                               key + ".determinism_policy.master_seed");
-  auto prng = requireScalarString(determinismOrErr->at("prng_protocol"),
-                                  key + ".determinism_policy.prng_protocol");
-  auto acceptanceProtocol =
-      requireScalarString(determinismOrErr->at("acceptance_protocol"),
-                          key + ".determinism_policy.acceptance_protocol");
-  if (!masterSeed)
-    return masterSeed.takeError();
-  if (!prng)
-    return prng.takeError();
-  if (!acceptanceProtocol)
-    return acceptanceProtocol.takeError();
-  if (*prng != "sha256_seeded_xoshiro256starstar_1_0")
-    return diagnostic("config_unknown_protocol",
-                      key + ".determinism_policy.prng_protocol", *prng);
-  if (*acceptanceProtocol != "exp_negative_q64_table_1_0")
-    return diagnostic("config_unknown_protocol",
-                      key + ".determinism_policy.acceptance_protocol",
-                      *acceptanceProtocol);
-
-  auto violationsOrErr =
-      requireSequence(fieldsOrErr->at("temporary_violation_policy"),
-                      key + ".temporary_violation_policy");
-  if (!violationsOrErr)
-    return violationsOrErr.takeError();
-  loom::ResolvedPnrTemporaryViolationPolicy violations;
-  for (const ConfigSyntax &violationNode : **violationsOrErr) {
-    auto violation =
-        parseViolationKind(&violationNode, key + ".temporary_violation_policy");
-    if (!violation)
-      return violation.takeError();
-    violations.admitted.push_back(*violation);
-  }
-
-  auto selectedOrdering = requireU32(fieldsOrErr->at("selected_total_ordering"),
-                                     key + ".selected_total_ordering");
-  auto selectedEnergy = requireU32(fieldsOrErr->at("selected_search_energy"),
-                                   key + ".selected_search_energy");
-  if (!selectedOrdering)
-    return selectedOrdering.takeError();
-  if (!selectedEnergy)
-    return selectedEnergy.takeError();
-  return loom::ResolvedPnrPolicyConfig{
-      {loom::ResolvedPnrInitializerPolicy{*seeds, *assignments},
-       loom::ResolvedPnrActionProposalPolicy{*realization, *transport,
-                                             *resource},
-       loom::ResolvedPnrRoutingPolicy{*endpointLimit, *negotiationLimit,
-                                      *noProgressLimit, *noProgressTrendWindow,
-                                      std::move(*negotiation)},
-       loom::ResolvedPnrAnnealingPolicy{
-           *calibration, *quantile, *acceptance, *fallback, *minimum, *cooling,
-           *temperatureLevelLimit, *levelBase, *perMovable},
-       repair, *completionGoal},
-      loom::ResolvedPnrDeterminismPolicy{
-          *masterSeed,
-          loom::ResolvedPnrPrngProtocol::Sha256SeededXoshiro256StarStar_1_0,
-          loom::ResolvedPnrAcceptanceProtocol::ExpNegativeQ64Table_1_0},
-      std::move(violations),
-      loom::ResolvedPnrObjectiveSelection{*selectedOrdering, *selectedEnergy}};
-}
-
 llvm::Error parseStructuredOwnership(ConfigPatch &patch,
                                      const ConfigSyntax *node) {
   auto fieldsOrErr = ClosedMapping::parse(node, "dse.structured_ownership", {},
@@ -1489,7 +991,8 @@ llvm::Error parseTechMapping(ConfigPatch &patch, const ConfigSyntax *node) {
   return llvm::Error::success();
 }
 
-llvm::Error parseDse(ConfigPatch &patch, const ConfigSyntax *node) {
+llvm::Error parseDse(ConfigPatch &patch, const ConfigSyntax *node,
+                     ConfigInputKind inputKind) {
   auto fieldsOrErr = ClosedMapping::parse(
       node, "dse", {},
       {"structured_ownership", "schedule", "memory_communication",
@@ -1528,7 +1031,8 @@ llvm::Error parseDse(ConfigPatch &patch, const ConfigSyntax *node) {
       return error;
   }
   if (const ConfigSyntax *spatial = fieldsOrErr->at("spatial_pnr")) {
-    auto policyOrErr = parsePnrPolicy(spatial, "dse.spatial_pnr");
+    auto policyOrErr = parsePnrPolicy(spatial, "dse.spatial_pnr",
+                                      PnrPolicyDomain::Spatial, inputKind);
     if (!policyOrErr)
       return policyOrErr.takeError();
     patch.spatialPnr = std::move(*policyOrErr);
@@ -1536,7 +1040,8 @@ llvm::Error parseDse(ConfigPatch &patch, const ConfigSyntax *node) {
       return error;
   }
   if (const ConfigSyntax *system = fieldsOrErr->at("system_pnr")) {
-    auto policyOrErr = parsePnrPolicy(system, "dse.system_pnr");
+    auto policyOrErr = parsePnrPolicy(system, "dse.system_pnr",
+                                      PnrPolicyDomain::System, inputKind);
     if (!policyOrErr)
       return policyOrErr.takeError();
     patch.systemPnr = std::move(*policyOrErr);
@@ -1698,7 +1203,8 @@ llvm::Error parseEvaluation(ConfigPatch &patch, const ConfigSyntax *node) {
 
 llvm::Expected<ConfigPatch>
 parseConfigPatchFromMapping(const ConfigSyntax &topMap,
-                            llvm::StringRef sourceName);
+                            llvm::StringRef sourceName,
+                            ConfigInputKind inputKind);
 
 llvm::Expected<ConfigPatch> parseConfigFilePatch(llvm::StringRef path) {
   auto bufferOrErr = llvm::MemoryBuffer::getFile(path);
@@ -1721,7 +1227,8 @@ llvm::Expected<ConfigPatch> parseConfigFilePatch(llvm::StringRef path) {
                       "multiple YAML documents are not supported");
   if (stream.failed())
     return diagnostic("config_parse_failed", path);
-  auto patchOrErr = parseConfigPatchFromMapping(*syntaxOrErr, path);
+  auto patchOrErr = parseConfigPatchFromMapping(*syntaxOrErr, path,
+                                                ConfigInputKind::Authoring);
   if (!patchOrErr)
     return patchOrErr.takeError();
   return *patchOrErr;
@@ -1729,7 +1236,8 @@ llvm::Expected<ConfigPatch> parseConfigFilePatch(llvm::StringRef path) {
 
 llvm::Expected<ConfigPatch>
 parseConfigPatchFromMapping(const ConfigSyntax &topMap,
-                            llvm::StringRef sourceName) {
+                            llvm::StringRef sourceName,
+                            ConfigInputKind inputKind) {
   if (topMap.kind != ConfigSyntax::Kind::Mapping)
     return diagnostic("config_type_mismatch", sourceName, "top-level mapping");
   ConfigPatch local;
@@ -1750,7 +1258,7 @@ parseConfigPatchFromMapping(const ConfigSyntax &topMap,
       if (llvm::Error err = touch(local, "hardware_target"))
         return err;
     } else if (key == "dse") {
-      if (llvm::Error err = parseDse(local, &value))
+      if (llvm::Error err = parseDse(local, &value, inputKind))
         return err;
     } else if (key == "evaluation") {
       if (llvm::Error err = parseEvaluation(local, &value))
@@ -1904,11 +1412,10 @@ loom::parseResolvedConfig(llvm::StringRef body, llvm::StringRef sourceName) {
   llvm::SourceMgr sourceMgr;
   llvm::yaml::Stream stream(body, sourceMgr);
   auto it = stream.begin();
-  if (it == stream.end())
-    return defaultResolvedConfig();
+  if (it == stream.end() || !it->getRoot())
+    return diagnostic("config_parse_failed", sourceName,
+                      "expected resolved object");
   llvm::yaml::Node *root = it->getRoot();
-  if (!root)
-    return defaultResolvedConfig();
   auto syntaxOrErr = materializeSyntax(root, sourceName);
   if (!syntaxOrErr)
     return syntaxOrErr.takeError();
@@ -1919,9 +1426,34 @@ loom::parseResolvedConfig(llvm::StringRef body, llvm::StringRef sourceName) {
   if (stream.failed())
     return diagnostic("config_parse_failed", sourceName);
 
-  auto patchOrErr = parseConfigPatchFromMapping(*syntaxOrErr, sourceName);
+  auto top = ClosedMapping::parse(&*syntaxOrErr, sourceName,
+                                  {"hardware_target", "dse", "evaluation"});
+  if (!top)
+    return top.takeError();
+  const auto *dse = top->at("dse");
+  auto closedDse = ClosedMapping::parse(
+      dse, "dse",
+      {"structured_ownership", "schedule", "memory_communication",
+       "dataflow_rewrite", "tech_mapping", "evaluation_and_objective_catalogs",
+       "spatial_pnr", "system_pnr"});
+  if (!closedDse)
+    return closedDse.takeError();
+
+  auto patchOrErr = parseConfigPatchFromMapping(*syntaxOrErr, sourceName,
+                                                ConfigInputKind::Resolved);
   if (!patchOrErr)
     return patchOrErr.takeError();
+  const auto &patch = *patchOrErr;
+  if (!patch.ownershipScopeExpansionLimit ||
+      !patch.scheduleScopeExpansionLimit ||
+      !patch.memoryCommunicationScopeExpansionLimit ||
+      !patch.dataflowRewriteScopeExpansionLimit ||
+      !patch.techMappingMatchRowAttemptLimit ||
+      !patch.techMappingPartialCoverExpansionLimit ||
+      !patch.techMappingCandidateEvaluationLimit ||
+      !patch.techMappingCandidatePublicationLimit)
+    return diagnostic("config_missing_required_profile", "dse",
+                      "resolved semantic work limits must be explicit");
   auto resolved = materializeResolvedConfig(std::move(*patchOrErr));
   if (!resolved)
     return resolved.takeError();

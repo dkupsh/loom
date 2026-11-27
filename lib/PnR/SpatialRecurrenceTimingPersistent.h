@@ -99,6 +99,11 @@ freezeSpatialMappingGraphRecurrenceTimingDemand(
     const ::loom::mapping::SpatialMappingView &mapping,
     ::dataflow::GraphRef graph);
 
+llvm::Expected<std::optional<std::uint64_t>>
+projectPersistentSpatialActorPublication(
+    const FrozenSpatialRecurrenceTimingDemand &demand, std::size_t actorOrdinal,
+    std::uint64_t resultOrdinal);
+
 llvm::Expected<SpatialRecurrenceTimingProjection>
 projectFrozenSpatialRecurrenceTimingDemand(
     const FrozenSpatialRecurrenceTimingDemand &demand,

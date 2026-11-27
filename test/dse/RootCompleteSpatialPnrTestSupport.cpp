@@ -254,13 +254,13 @@ ResolvedConfig buildSpatialResolvedConfig() {
   resolved.dse.spatialPnr.objectiveSelection = {0, 0};
   auto &search = resolved.dse.spatialPnr.search;
   search.initializer.seedAttemptCount = 2;
-  search.actionProposal = {0, 1, 0};
-  search.annealing.calibrationProposalCount = 1;
-  search.annealing.fallbackTemperature = 1;
-  search.annealing.minimumTemperature = 1;
-  search.annealing.coolingRatio = {1, 2};
-  search.annealing.proposalsPerLevelBase = 1;
-  search.annealing.proposalsPerMovableDecision = 0;
+  search.annealingSearch().actionProposal = {0, 1, 0};
+  search.annealingSearch().annealing.calibrationProposalCount = 1;
+  search.annealingSearch().annealing.fallbackTemperature = 1;
+  search.annealingSearch().annealing.minimumTemperature = 1;
+  search.annealingSearch().annealing.coolingRatio = {1, 2};
+  search.annealingSearch().annealing.proposalsPerLevelBase = 1;
+  search.annealingSearch().annealing.proposalsPerMovableDecision = 0;
   search.exactRepair = {ResolvedPnrExactRepairKind::Disabled, 0, 0};
   return resolved;
 }
@@ -287,10 +287,13 @@ pnr::ResolvedPnrConfigView buildFeedbackSpatialConfig() {
   resolved.dse.spatialPnr.search.routing.negotiationIterationLimit = 8;
   resolved.dse.spatialPnr.search.routing.negotiation = ResolvedPathFinderPolicy{
       ResolvedPathFinderPriceKernel::Additive, 1, {3, 2}, 1};
-  resolved.dse.spatialPnr.search.actionProposal = {3, 3, 2};
-  resolved.dse.spatialPnr.search.annealing.calibrationProposalCount = 16;
-  resolved.dse.spatialPnr.search.annealing.proposalsPerLevelBase = 64;
-  resolved.dse.spatialPnr.search.annealing.proposalsPerMovableDecision = 4;
+  resolved.dse.spatialPnr.search.annealingSearch().actionProposal = {3, 3, 2};
+  resolved.dse.spatialPnr.search.annealingSearch()
+      .annealing.calibrationProposalCount = 16;
+  resolved.dse.spatialPnr.search.annealingSearch()
+      .annealing.proposalsPerLevelBase = 64;
+  resolved.dse.spatialPnr.search.annealingSearch()
+      .annealing.proposalsPerMovableDecision = 4;
   return take(pnr::projectResolvedSpatialPnrConfigView(resolved));
 }
 

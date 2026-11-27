@@ -50,5 +50,8 @@ LOOM_MAPPING_MEASURE(ProgressCapacityShortfall, 8,
 LOOM_MAPPING_MEASURE(ProgressRouteAnchorCount, 9,
                      "ProgressRouteAnchorCount")
 
+LOOM_MAPPING_MEASURE(OperandArrivalMismatchCycles, 10,
+                     "OperandArrivalMismatchCycles")
+
 #undef LOOM_MAPPING_MEASURE
 #undef LOOM_MAPPING_VIOLATION

@@ -1,6 +1,7 @@
 #include "DSE/InvocationManifest.h"
 
 #include "Common/ArtifactStore.h"
+#include "Common/ArtifactText.h"
 #include "Common/BlobStore.h"
 #include "Common/ComponentViewDigest.h"
 #include "Config/ResolvedConfig.h"
@@ -13,6 +14,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 
 #include <array>
@@ -420,6 +422,62 @@ void testRunKeyAndRoundTrip(const ArtifactStore &store,
       reversedInputs, fixture.config, {fixture.preexistingEvidence}, store));
   if (changed.runKey() == manifest.occurrence().runKey)
     fail("producer identity did not change the run key");
+}
+
+void testHistoricalResolvedConfigReferences(const ArtifactStore &store,
+                                            const BlobStore &blobs,
+                                            llvm::StringRef historicalPath,
+                                            llvm::StringRef authoringPath) {
+  auto file = llvm::MemoryBuffer::getFile(historicalPath);
+  if (!file)
+    fail("cannot read historical ResolvedConfig body");
+  const auto body = (*file)->getBuffer();
+  const CanonicalSemanticBytes bytes(
+      std::vector<std::uint8_t>(body.bytes_begin(), body.bytes_end()));
+  const auto resolved = take(resolveConfigProfile(authoringPath));
+  const auto canonical = canonicalResolvedConfigJson(resolved);
+  const auto reparsed =
+      take(parseResolvedConfig(canonical, "resolved authoring"));
+  if (canonical == body ||
+      resolvedConfigIdentity(reparsed) != resolvedConfigIdentity(resolved))
+    fail("authoring re-resolution did not produce a new canonical config");
+  auto oldBody = parseResolvedConfig(body, "historical ResolvedConfig body");
+  if (oldBody)
+    fail("closed parser accepted historical direct Spatial annealing records");
+  requireErrorContains(oldBody.takeError(), "dse.spatial_pnr.search_policy");
+
+  Fixture fixture = makeFixture(store, blobs);
+  InvocationManifest manifest = take(InvocationManifest::get(
+      makeClosure(fixture, store, {fixture.source}), 0, std::nullopt,
+      fixture.config, fixture.records,
+      InvocationCompletedSelection{{fixture.selected},
+                                   {fixture.preexistingEvidence}},
+      store, blobs));
+  const auto current =
+      take(publishInvocationManifest(manifest, fixture.config, store, blobs));
+  const std::array<std::pair<std::uint32_t, llvm::StringRef>, 2> historical{{
+      {5, "dc1a5ea6175ec82064cc3072bba8a8d440e4ea672ac7f0fe4568c0a1d8ae26ac"},
+      {6, "cc37915c0223ad7f1d50b20407ccf8f033b99d2f97ac534dd04e833cc34279a7"},
+  }};
+  // The old emitter labeled this private-cache body 11.5. The same body
+  // under the historical 11.6 specification receives a distinct reference.
+  for (const auto &[minor, expectedIdentity] : historical) {
+    const ArtifactSchemaDescriptor schema{"loom.config.resolved", {11, minor}};
+    const auto identity = take(store.put(schema, bytes));
+    if (formatArtifactIdentityHex(identity) != expectedIdentity)
+      fail("historical artifact framing changed");
+    const ArtifactRootReference reference{schema.identity.str(), schema.version,
+                                          identity};
+    if (take(store.get(reference)).bytes() != bytes.bytes())
+      fail("historical ResolvedConfig did not survive exact store lookup");
+    auto rejected = InvocationManifestReference::get(
+        reference, current.blob(), current.occurrence(), store, blobs);
+    if (rejected)
+      fail("current invocation imported a historical ResolvedConfig reference");
+    requireErrorContains(
+        rejected.takeError(),
+        "manifest reference names a non-ResolvedConfig Artifact");
+  }
 }
 
 void testIncompleteWorkPreservation(const ArtifactStore &store,
@@ -844,8 +902,8 @@ void testStrictFailures(const ArtifactStore &store, const BlobStore &blobs) {
 } // namespace
 
 int main(int argc, char **argv) {
-  if (argc != 2)
-    fail("expected one ArtifactStore directory argument");
+  if (argc != 4)
+    fail("expected store, historical body, and original authoring paths");
   if (std::error_code error = llvm::sys::fs::create_directories(argv[1]))
     fail("unable to create ArtifactStore directory: " + error.message());
   registerOwner();
@@ -856,6 +914,7 @@ int main(int argc, char **argv) {
     fail("cannot create BlobStore directory: " + error.message());
   const BlobStore blobs(blobPath);
   testRunKeyAndRoundTrip(store, blobs);
+  testHistoricalResolvedConfigReferences(store, blobs, argv[2], argv[3]);
   testIncompleteWorkPreservation(store, blobs);
   testIncompleteReasonRoundTripCoverage(store, blobs);
   testOperationalObservationCompatibility(store, blobs);

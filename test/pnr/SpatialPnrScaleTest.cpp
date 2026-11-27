@@ -347,17 +347,17 @@ loom::pnr::ResolvedPnrConfigView scalePnrConfig() {
   auto &search = resolved.dse.spatialPnr.search;
   search.initializer.seedAttemptCount = 1;
   search.initializer.assignmentAttemptLimitPerSeed = UINT64_C(2000000);
-  search.actionProposal = {1, 1, 0};
+  search.annealingSearch().actionProposal = {1, 1, 0};
   search.routing.endpointExpansionLimit = UINT64_C(8000000);
   search.routing.negotiationIterationLimit = 64;
   search.routing.noProgressIterationLimit = 8;
   search.routing.noProgressTrendWindow = 4;
-  search.annealing.calibrationProposalCount = 1;
-  search.annealing.fallbackTemperature = 1;
-  search.annealing.minimumTemperature = 1;
-  search.annealing.coolingRatio = {1, 2};
-  search.annealing.proposalsPerLevelBase = 1;
-  search.annealing.proposalsPerMovableDecision = 2;
+  search.annealingSearch().annealing.calibrationProposalCount = 1;
+  search.annealingSearch().annealing.fallbackTemperature = 1;
+  search.annealingSearch().annealing.minimumTemperature = 1;
+  search.annealingSearch().annealing.coolingRatio = {1, 2};
+  search.annealingSearch().annealing.proposalsPerLevelBase = 1;
+  search.annealingSearch().annealing.proposalsPerMovableDecision = 2;
   search.exactRepair = {loom::ResolvedPnrExactRepairKind::CpSat, 256, 1024};
   return take(loom::pnr::projectResolvedSpatialPnrConfigView(resolved));
 }

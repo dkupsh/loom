@@ -190,37 +190,60 @@ parseResolvedPnrCompletionGoal(llvm::StringRef spelling) {
   return std::nullopt;
 }
 
+const ResolvedPnrCorrectionPolicy *
+ResolvedPnrSearchPolicy::correctionPolicy() const {
+  const auto *slot = std::get_if<ResolvedSpatialPnrSlotSearch>(&searchMode);
+  return slot ? std::get_if<ResolvedPnrCorrectionPolicy>(slot) : nullptr;
+}
+
+const ResolvedPnrAnnealingSearch &
+ResolvedPnrSearchPolicy::annealingSearch() const {
+  if (const auto *system = std::get_if<ResolvedPnrAnnealingSearch>(&searchMode))
+    return *system;
+  return std::get<ResolvedPnrAnnealingSearch>(
+      std::get<ResolvedSpatialPnrSlotSearch>(searchMode));
+}
+
+ResolvedPnrAnnealingSearch &ResolvedPnrSearchPolicy::annealingSearch() {
+  return const_cast<ResolvedPnrAnnealingSearch &>(
+      std::as_const(*this).annealingSearch());
+}
+
 ResolvedPnrPolicyConfig
 resolvedBuiltinSpatialPnrPolicy(ResolvedProfilePreset preset) {
   const BuiltinLimits limits = limitsFor(preset);
-  return {{ResolvedPnrInitializerPolicy{limits.seeds, limits.assignments},
+  return {
+      {ResolvedPnrInitializerPolicy{limits.seeds, limits.assignments},
+       ResolvedPnrRoutingPolicy{
+           limits.endpointExpansions, limits.negotiations,
+           builtinNoProgressIterationLimit, builtinNoProgressTrendWindow,
+           ResolvedPathFinderPolicy{
+               ResolvedPathFinderPriceKernel::Multiplicative, 1,
+               ResolvedExactRatio{3, 2}, 1}},
+       ResolvedSpatialPnrSlotSearch{ResolvedPnrAnnealingSearch{
            ResolvedPnrActionProposalPolicy{1, 3, 2},
-           ResolvedPnrRoutingPolicy{
-               limits.endpointExpansions, limits.negotiations,
-               builtinNoProgressIterationLimit, builtinNoProgressTrendWindow,
-               ResolvedPathFinderPolicy{
-                   ResolvedPathFinderPriceKernel::Multiplicative, 1,
-                   ResolvedExactRatio{3, 2}, 1}},
            ResolvedPnrAnnealingPolicy{
                limits.calibration, ResolvedExactRatio{3, 4},
                ResolvedExactRatio{4, 5}, 1024, 1, ResolvedExactRatio{19, 20},
-               limits.temperatureLevels, limits.levelBase, limits.perMovable},
-           ResolvedPnrExactRepairPolicy{
-               limits.repairKind, limits.repairDecisions, limits.solverCalls},
-           ResolvedPnrCompletionGoal::ExhaustConfiguredWork},
-          ResolvedPnrDeterminismPolicy{
-              0, ResolvedPnrPrngProtocol::Sha256SeededXoshiro256StarStar_1_0,
-              ResolvedPnrAcceptanceProtocol::ExpNegativeQ64Table_1_0},
-          allTemporaryViolations(),
-          ResolvedPnrObjectiveSelection{0, 10}};
+               limits.temperatureLevels, limits.levelBase, limits.perMovable}}},
+       ResolvedPnrExactRepairPolicy{limits.repairKind, limits.repairDecisions,
+                                    limits.solverCalls},
+       ResolvedPnrCompletionGoal::ExhaustConfiguredWork},
+      ResolvedPnrDeterminismPolicy{
+          0, ResolvedPnrPrngProtocol::Sha256SeededXoshiro256StarStar_1_0,
+          ResolvedPnrAcceptanceProtocol::ExpNegativeQ64Table_1_0},
+      allTemporaryViolations(),
+      ResolvedPnrObjectiveSelection{0, 11}};
 }
 
 ResolvedPnrPolicyConfig
 resolvedBuiltinSystemPnrPolicy(ResolvedProfilePreset preset) {
   ResolvedPnrPolicyConfig policy = resolvedBuiltinSpatialPnrPolicy(preset);
+  const auto annealing = policy.search.annealingSearch();
+  policy.search.searchMode = annealing;
   policy.search.exactRepair =
       ResolvedPnrExactRepairPolicy{ResolvedPnrExactRepairKind::Disabled, 0, 0};
-  policy.objectiveSelection = ResolvedPnrObjectiveSelection{1, 11};
+  policy.objectiveSelection = ResolvedPnrObjectiveSelection{1, 12};
   return policy;
 }
 
@@ -246,8 +269,9 @@ ResolvedObjectiveCatalogs resolvedBuiltinObjectiveCatalogs() {
   ResolvedWeightedObjectiveLevel closure;
   ResolvedWeightedObjectiveLevel traversal;
   ResolvedWeightedObjectiveLevel schedule;
-  ResolvedWeightedObjectiveLevel spatialTiming;
-  ResolvedWeightedObjectiveLevel timing;
+  ResolvedWeightedObjectiveLevel spatialThroughput;
+  ResolvedWeightedObjectiveLevel systemThroughput;
+  ResolvedWeightedObjectiveLevel latency;
   ResolvedWeightedObjectiveLevel spatialEnergy;
   ResolvedWeightedObjectiveLevel energy;
   ResolvedWeightedObjectiveLevel operandPairing;
@@ -287,30 +311,35 @@ ResolvedObjectiveCatalogs resolvedBuiltinObjectiveCatalogs() {
   for (std::uint32_t dimension = timingBegin;
        dimension != resolvedPnrViolationKindCount + mappingMeasureKindCount;
        ++dimension) {
+    const auto measure = static_cast<BuiltinMappingMeasureKind>(
+        dimension - resolvedPnrViolationKindCount);
     const bool recurrence =
-        dimension == resolvedPnrViolationKindCount +
-                         static_cast<std::uint32_t>(
-                             BuiltinMappingMeasureKind::
-                                 RecurrenceMinimumInitiationIntervalCycles);
+        measure ==
+        BuiltinMappingMeasureKind::RecurrenceMinimumInitiationIntervalCycles;
     const bool pairing = dimension == operandPairingDimension;
-    const bool progress =
-        dimension ==
-            resolvedPnrViolationKindCount +
-                static_cast<std::uint32_t>(
-                    BuiltinMappingMeasureKind::ProgressCapacityShortfall) ||
-        dimension ==
-            resolvedPnrViolationKindCount +
-                static_cast<std::uint32_t>(
-                    BuiltinMappingMeasureKind::ProgressRouteAnchorCount);
-    if (!recurrence && !pairing && !progress)
-      spatialTiming.terms.push_back({dimension, 1});
-    if (!pairing && !progress)
-      timing.terms.push_back({dimension, 1});
     const bool transport =
-        dimension ==
-        resolvedPnrViolationKindCount +
-            static_cast<std::uint32_t>(
-                BuiltinMappingMeasureKind::TransportBitCycleDemand);
+        measure == BuiltinMappingMeasureKind::TransportBitCycleDemand;
+    switch (measure) {
+    case BuiltinMappingMeasureKind::ResourceMinimumInitiationIntervalCycles:
+    case BuiltinMappingMeasureKind::TransportBitCycleDemand:
+    case BuiltinMappingMeasureKind::OperandArrivalMismatchCycles:
+      spatialThroughput.terms.push_back({dimension, 1});
+      systemThroughput.terms.push_back({dimension, 1});
+      break;
+    case BuiltinMappingMeasureKind::RecurrenceMinimumInitiationIntervalCycles:
+      systemThroughput.terms.push_back({dimension, 1});
+      break;
+    case BuiltinMappingMeasureKind::WorstRouteArrivalDelayQuanta:
+    case BuiltinMappingMeasureKind::TotalRouteNegativeSlackQuanta:
+      latency.terms.push_back({dimension, 1});
+      break;
+    case BuiltinMappingMeasureKind::TotalSelectedTraversalClaim:
+    case BuiltinMappingMeasureKind::StaticSchedulePressure:
+    case BuiltinMappingMeasureKind::SharedOperandIngressPressure:
+    case BuiltinMappingMeasureKind::ProgressCapacityShortfall:
+    case BuiltinMappingMeasureKind::ProgressRouteAnchorCount:
+      break;
+    }
     if (!recurrence)
       spatialEnergy.terms.push_back(
           {dimension, transport || pairing ? UINT64_C(1)
@@ -330,17 +359,21 @@ ResolvedObjectiveCatalogs resolvedBuiltinObjectiveCatalogs() {
            static_cast<std::uint32_t>(
                BuiltinMappingMeasureKind::ProgressRouteAnchorCount),
        1});
-  catalogs.weightedLevels = {
-      std::move(progressDebt),   std::move(selectedHandshake),
-      std::move(traversal),      std::move(schedule),
-      std::move(operandPairing),
-      std::move(progressCapacity), std::move(progressAnchors),
-      std::move(spatialTiming),  std::move(timing),
-      std::move(closure),        std::move(spatialEnergy),
-      std::move(energy)};
-  catalogs.totalOrderings = {
-      {{1, 9, 0, 5, 6, 7, 3, 2, 4}},
-      {{1, 9, 0, 5, 6, 8, 3, 2, 4}}};
+  catalogs.weightedLevels = {std::move(progressDebt),
+                             std::move(selectedHandshake),
+                             std::move(traversal),
+                             std::move(schedule),
+                             std::move(operandPairing),
+                             std::move(progressCapacity),
+                             std::move(progressAnchors),
+                             std::move(latency),
+                             std::move(spatialThroughput),
+                             std::move(systemThroughput),
+                             std::move(closure),
+                             std::move(spatialEnergy),
+                             std::move(energy)};
+  catalogs.totalOrderings = {{{1, 10, 0, 5, 6, 8, 7, 3, 2, 4}},
+                             {{1, 10, 0, 5, 6, 9, 7, 3, 2, 4}}};
   return catalogs;
 }
 
@@ -537,9 +570,19 @@ validateResolvedPnrPolicyConfig(const ResolvedPnrPolicyConfig &policy,
       policy.search.initializer.assignmentAttemptLimitPerSeed == 0)
     return invalid("initializer work limits must be positive");
 
-  if (llvm::Error error =
-          validateResolvedPnrActionProposalPolicy(policy.search.actionProposal))
-    return error;
+  if (const auto *correction = policy.search.correctionPolicy()) {
+    if (correction->stepLimitFloor == 0 || correction->noProgressStepLimit == 0)
+      return invalid(
+          "correction step floor and no-progress limit must be positive");
+  } else {
+    const auto &annealing = policy.search.annealingSearch();
+    if (llvm::Error error =
+            validateResolvedPnrActionProposalPolicy(annealing.actionProposal))
+      return error;
+    if (llvm::Error error =
+            validateResolvedPnrAnnealingPolicy(annealing.annealing))
+      return error;
+  }
 
   const ResolvedPnrRoutingPolicy &routing = policy.search.routing;
   if (routing.endpointExpansionLimit == 0 ||
@@ -561,9 +604,6 @@ validateResolvedPnrPolicyConfig(const ResolvedPnrPolicyConfig &policy,
       return error;
   }
 
-  if (llvm::Error error =
-          validateResolvedPnrAnnealingPolicy(policy.search.annealing))
-    return error;
   const ResolvedPnrExactRepairPolicy &repair = policy.search.exactRepair;
   if (repair.kind == ResolvedPnrExactRepairKind::Disabled) {
     if (repair.maxRegionDecisions != 0 || repair.maxSolverCalls != 0)

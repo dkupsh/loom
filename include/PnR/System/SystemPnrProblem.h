@@ -212,6 +212,10 @@ public:
   spatialMappingTotalRouteNegativeSlackQuanta() const {
     return spatialMappingTotalRouteNegativeSlackQuanta_;
   }
+  llvm::ArrayRef<std::uint64_t>
+  spatialMappingOperandArrivalMismatchCycles() const {
+    return spatialMappingOperandArrivalMismatchCycles_;
+  }
   llvm::ArrayRef<ComponentViewDigest::Storage>
   spatialMappingPhysicalTimingProfileDigests() const {
     return spatialMappingPhysicalTimingProfileDigests_;
@@ -294,6 +298,7 @@ private:
       std::vector<PnrIndex> spatialMappingTargetClasses,
       std::vector<std::uint64_t> spatialMappingWorstRouteArrivalDelayQuanta,
       std::vector<std::uint64_t> spatialMappingTotalRouteNegativeSlackQuanta,
+      std::vector<std::uint64_t> spatialMappingOperandArrivalMismatchCycles,
       std::vector<ComponentViewDigest::Storage>
           spatialMappingPhysicalTimingProfileDigests,
       std::vector<::loom::fabric::FabricPhysicalTimingProfileKind>
@@ -348,6 +353,7 @@ private:
   std::vector<PnrIndex> spatialMappingTargetClasses_;
   std::vector<std::uint64_t> spatialMappingWorstRouteArrivalDelayQuanta_;
   std::vector<std::uint64_t> spatialMappingTotalRouteNegativeSlackQuanta_;
+  std::vector<std::uint64_t> spatialMappingOperandArrivalMismatchCycles_;
   std::vector<ComponentViewDigest::Storage>
       spatialMappingPhysicalTimingProfileDigests_;
   std::vector<::loom::fabric::FabricPhysicalTimingProfileKind>

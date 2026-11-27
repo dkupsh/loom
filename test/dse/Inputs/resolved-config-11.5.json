@@ -1,0 +1,690 @@
+{
+  "dse": {
+    "dataflow_rewrite": {
+      "scope_expansion_limit": 256
+    },
+    "evaluation_and_objective_catalogs": {
+      "evidence_obligation_templates": [],
+      "model_authorizations": [],
+      "objective_dimensions": [
+        {
+          "direction": "minimize",
+          "lower_index": 0,
+          "origin": 0,
+          "quantum": 1,
+          "source_kind": "mapping_violation",
+          "source_ordinal": 0,
+          "upper_index": 18446744073709551615
+        },
+        {
+          "direction": "minimize",
+          "lower_index": 0,
+          "origin": 0,
+          "quantum": 1,
+          "source_kind": "mapping_violation",
+          "source_ordinal": 1,
+          "upper_index": 18446744073709551615
+        },
+        {
+          "direction": "minimize",
+          "lower_index": 0,
+          "origin": 0,
+          "quantum": 1,
+          "source_kind": "mapping_violation",
+          "source_ordinal": 2,
+          "upper_index": 18446744073709551615
+        },
+        {
+          "direction": "minimize",
+          "lower_index": 0,
+          "origin": 0,
+          "quantum": 1,
+          "source_kind": "mapping_violation",
+          "source_ordinal": 3,
+          "upper_index": 18446744073709551615
+        },
+        {
+          "direction": "minimize",
+          "lower_index": 0,
+          "origin": 0,
+          "quantum": 1,
+          "source_kind": "mapping_violation",
+          "source_ordinal": 4,
+          "upper_index": 18446744073709551615
+        },
+        {
+          "direction": "minimize",
+          "lower_index": 0,
+          "origin": 0,
+          "quantum": 1,
+          "source_kind": "mapping_violation",
+          "source_ordinal": 5,
+          "upper_index": 18446744073709551615
+        },
+        {
+          "direction": "minimize",
+          "lower_index": 0,
+          "origin": 0,
+          "quantum": 1,
+          "source_kind": "mapping_violation",
+          "source_ordinal": 6,
+          "upper_index": 18446744073709551615
+        },
+        {
+          "direction": "minimize",
+          "lower_index": 0,
+          "origin": 0,
+          "quantum": 1,
+          "source_kind": "mapping_violation",
+          "source_ordinal": 7,
+          "upper_index": 18446744073709551615
+        },
+        {
+          "direction": "minimize",
+          "lower_index": 0,
+          "origin": 0,
+          "quantum": 1,
+          "source_kind": "mapping_measure",
+          "source_ordinal": 0,
+          "upper_index": 18446744073709551615
+        },
+        {
+          "direction": "minimize",
+          "lower_index": 0,
+          "origin": 0,
+          "quantum": 1,
+          "source_kind": "mapping_measure",
+          "source_ordinal": 1,
+          "upper_index": 18446744073709551615
+        },
+        {
+          "direction": "minimize",
+          "lower_index": 0,
+          "origin": 0,
+          "quantum": 1,
+          "source_kind": "mapping_measure",
+          "source_ordinal": 2,
+          "upper_index": 18446744073709551615
+        },
+        {
+          "direction": "minimize",
+          "lower_index": 0,
+          "origin": 0,
+          "quantum": 1,
+          "source_kind": "mapping_measure",
+          "source_ordinal": 3,
+          "upper_index": 18446744073709551615
+        },
+        {
+          "direction": "minimize",
+          "lower_index": 0,
+          "origin": 0,
+          "quantum": 1,
+          "source_kind": "mapping_measure",
+          "source_ordinal": 4,
+          "upper_index": 18446744073709551615
+        },
+        {
+          "direction": "minimize",
+          "lower_index": 0,
+          "origin": 0,
+          "quantum": 1,
+          "source_kind": "mapping_measure",
+          "source_ordinal": 5,
+          "upper_index": 18446744073709551615
+        },
+        {
+          "direction": "minimize",
+          "lower_index": 0,
+          "origin": 0,
+          "quantum": 1,
+          "source_kind": "mapping_measure",
+          "source_ordinal": 6,
+          "upper_index": 18446744073709551615
+        },
+        {
+          "direction": "minimize",
+          "lower_index": 0,
+          "origin": 0,
+          "quantum": 1,
+          "source_kind": "mapping_measure",
+          "source_ordinal": 7,
+          "upper_index": 18446744073709551615
+        },
+        {
+          "direction": "minimize",
+          "lower_index": 0,
+          "origin": 0,
+          "quantum": 1,
+          "source_kind": "mapping_measure",
+          "source_ordinal": 8,
+          "upper_index": 18446744073709551615
+        },
+        {
+          "direction": "minimize",
+          "lower_index": 0,
+          "origin": 0,
+          "quantum": 1,
+          "source_kind": "mapping_measure",
+          "source_ordinal": 9,
+          "upper_index": 18446744073709551615
+        }
+      ],
+      "quality_gate_policies": [],
+      "resolved_plan_nodes": [],
+      "total_orderings": [
+        {
+          "weighted_levels": [
+            1,
+            9,
+            0,
+            5,
+            6,
+            7,
+            3,
+            2,
+            4
+          ]
+        },
+        {
+          "weighted_levels": [
+            1,
+            9,
+            0,
+            5,
+            6,
+            8,
+            3,
+            2,
+            4
+          ]
+        }
+      ],
+      "weighted_levels": [
+        {
+          "terms": [
+            {
+              "dimension": 5,
+              "weight": 1
+            }
+          ]
+        },
+        {
+          "terms": [
+            {
+              "dimension": 7,
+              "weight": 1
+            }
+          ]
+        },
+        {
+          "terms": [
+            {
+              "dimension": 8,
+              "weight": 1
+            }
+          ]
+        },
+        {
+          "terms": [
+            {
+              "dimension": 9,
+              "weight": 1
+            }
+          ]
+        },
+        {
+          "terms": [
+            {
+              "dimension": 15,
+              "weight": 1
+            }
+          ]
+        },
+        {
+          "terms": [
+            {
+              "dimension": 16,
+              "weight": 1
+            }
+          ]
+        },
+        {
+          "terms": [
+            {
+              "dimension": 17,
+              "weight": 1
+            }
+          ]
+        },
+        {
+          "terms": [
+            {
+              "dimension": 11,
+              "weight": 1
+            },
+            {
+              "dimension": 12,
+              "weight": 1
+            },
+            {
+              "dimension": 13,
+              "weight": 1
+            },
+            {
+              "dimension": 14,
+              "weight": 1
+            }
+          ]
+        },
+        {
+          "terms": [
+            {
+              "dimension": 10,
+              "weight": 1
+            },
+            {
+              "dimension": 11,
+              "weight": 1
+            },
+            {
+              "dimension": 12,
+              "weight": 1
+            },
+            {
+              "dimension": 13,
+              "weight": 1
+            },
+            {
+              "dimension": 14,
+              "weight": 1
+            }
+          ]
+        },
+        {
+          "terms": [
+            {
+              "dimension": 0,
+              "weight": 1
+            },
+            {
+              "dimension": 1,
+              "weight": 1
+            },
+            {
+              "dimension": 2,
+              "weight": 1
+            },
+            {
+              "dimension": 3,
+              "weight": 1
+            },
+            {
+              "dimension": 4,
+              "weight": 1
+            },
+            {
+              "dimension": 6,
+              "weight": 1
+            }
+          ]
+        },
+        {
+          "terms": [
+            {
+              "dimension": 0,
+              "weight": 281474976710656
+            },
+            {
+              "dimension": 1,
+              "weight": 281474976710656
+            },
+            {
+              "dimension": 2,
+              "weight": 281474976710656
+            },
+            {
+              "dimension": 3,
+              "weight": 281474976710656
+            },
+            {
+              "dimension": 4,
+              "weight": 281474976710656
+            },
+            {
+              "dimension": 5,
+              "weight": 281474976710656
+            },
+            {
+              "dimension": 6,
+              "weight": 281474976710656
+            },
+            {
+              "dimension": 7,
+              "weight": 281474976710656
+            },
+            {
+              "dimension": 8,
+              "weight": 1
+            },
+            {
+              "dimension": 9,
+              "weight": 4294967296
+            },
+            {
+              "dimension": 11,
+              "weight": 4294967296
+            },
+            {
+              "dimension": 12,
+              "weight": 1
+            },
+            {
+              "dimension": 13,
+              "weight": 4294967296
+            },
+            {
+              "dimension": 14,
+              "weight": 4294967296
+            },
+            {
+              "dimension": 15,
+              "weight": 1
+            },
+            {
+              "dimension": 16,
+              "weight": 4294967296
+            },
+            {
+              "dimension": 17,
+              "weight": 4294967296
+            }
+          ]
+        },
+        {
+          "terms": [
+            {
+              "dimension": 0,
+              "weight": 281474976710656
+            },
+            {
+              "dimension": 1,
+              "weight": 281474976710656
+            },
+            {
+              "dimension": 2,
+              "weight": 281474976710656
+            },
+            {
+              "dimension": 3,
+              "weight": 281474976710656
+            },
+            {
+              "dimension": 4,
+              "weight": 281474976710656
+            },
+            {
+              "dimension": 5,
+              "weight": 281474976710656
+            },
+            {
+              "dimension": 6,
+              "weight": 281474976710656
+            },
+            {
+              "dimension": 7,
+              "weight": 281474976710656
+            },
+            {
+              "dimension": 8,
+              "weight": 1
+            },
+            {
+              "dimension": 9,
+              "weight": 4294967296
+            },
+            {
+              "dimension": 10,
+              "weight": 4294967296
+            },
+            {
+              "dimension": 11,
+              "weight": 4294967296
+            },
+            {
+              "dimension": 12,
+              "weight": 1
+            },
+            {
+              "dimension": 13,
+              "weight": 4294967296
+            },
+            {
+              "dimension": 14,
+              "weight": 4294967296
+            },
+            {
+              "dimension": 15,
+              "weight": 1
+            },
+            {
+              "dimension": 16,
+              "weight": 4294967296
+            },
+            {
+              "dimension": 17,
+              "weight": 4294967296
+            }
+          ]
+        }
+      ]
+    },
+    "memory_communication": {
+      "scope_expansion_limit": 64
+    },
+    "schedule": {
+      "scope_expansion_limit": 64
+    },
+    "spatial_pnr": {
+      "determinism_policy": {
+        "acceptance_protocol": "exp_negative_q64_table_1_0",
+        "master_seed": 0,
+        "prng_protocol": "sha256_seeded_xoshiro256starstar_1_0"
+      },
+      "search_policy": {
+        "action_proposal": {
+          "realization_binding_weight": 1,
+          "resource_allocation_weight": 2,
+          "transport_routing_weight": 3
+        },
+        "annealing": {
+          "calibration_proposal_count": 64,
+          "cooling_ratio": {
+            "denominator": 20,
+            "numerator": 19
+          },
+          "fallback_temperature": 1024,
+          "minimum_temperature": 1,
+          "positive_delta_quantile": {
+            "denominator": 4,
+            "numerator": 3
+          },
+          "proposals_per_level_base": 64,
+          "proposals_per_movable_decision": 2,
+          "target_initial_acceptance": {
+            "denominator": 5,
+            "numerator": 4
+          },
+          "temperature_level_limit": 8
+        },
+        "completion_goal": "exhaust_configured_work",
+        "exact_repair": {
+          "kind": "cp_sat",
+          "max_region_decisions": 64,
+          "max_solver_calls": 128
+        },
+        "initializer": {
+          "assignment_attempt_limit_per_seed": 16384,
+          "seed_attempt_count": 2
+        },
+        "routing": {
+          "endpoint_expansion_limit": 65536,
+          "negotiation_iteration_limit": 16,
+          "negotiation_policy": {
+            "history_pressure_increment": 1,
+            "kind": "pathfinder",
+            "present_pressure_growth": {
+              "denominator": 2,
+              "numerator": 3
+            },
+            "present_pressure_initial": 1,
+            "price_kernel": "multiplicative"
+          },
+          "no_progress_iteration_limit": 8,
+          "no_progress_trend_window": 4
+        }
+      },
+      "selected_search_energy": 10,
+      "selected_total_ordering": 0,
+      "temporary_violation_policy": [
+        "unrouted_obligation",
+        "capacity_overuse",
+        "tag_unassigned",
+        "tag_conflict",
+        "hard_progress_violation",
+        "progress_proof_debt"
+      ]
+    },
+    "structured_ownership": {
+      "scope_expansion_limit": 64
+    },
+    "system_pnr": {
+      "determinism_policy": {
+        "acceptance_protocol": "exp_negative_q64_table_1_0",
+        "master_seed": 0,
+        "prng_protocol": "sha256_seeded_xoshiro256starstar_1_0"
+      },
+      "search_policy": {
+        "action_proposal": {
+          "realization_binding_weight": 1,
+          "resource_allocation_weight": 2,
+          "transport_routing_weight": 3
+        },
+        "annealing": {
+          "calibration_proposal_count": 64,
+          "cooling_ratio": {
+            "denominator": 20,
+            "numerator": 19
+          },
+          "fallback_temperature": 1024,
+          "minimum_temperature": 1,
+          "positive_delta_quantile": {
+            "denominator": 4,
+            "numerator": 3
+          },
+          "proposals_per_level_base": 64,
+          "proposals_per_movable_decision": 2,
+          "target_initial_acceptance": {
+            "denominator": 5,
+            "numerator": 4
+          },
+          "temperature_level_limit": 8
+        },
+        "completion_goal": "exhaust_configured_work",
+        "exact_repair": {
+          "kind": "disabled"
+        },
+        "initializer": {
+          "assignment_attempt_limit_per_seed": 16384,
+          "seed_attempt_count": 2
+        },
+        "routing": {
+          "endpoint_expansion_limit": 65536,
+          "negotiation_iteration_limit": 16,
+          "negotiation_policy": {
+            "history_pressure_increment": 1,
+            "kind": "pathfinder",
+            "present_pressure_growth": {
+              "denominator": 2,
+              "numerator": 3
+            },
+            "present_pressure_initial": 1,
+            "price_kernel": "multiplicative"
+          },
+          "no_progress_iteration_limit": 8,
+          "no_progress_trend_window": 4
+        }
+      },
+      "selected_search_energy": 11,
+      "selected_total_ordering": 1,
+      "temporary_violation_policy": [
+        "unrouted_obligation",
+        "capacity_overuse",
+        "tag_unassigned",
+        "tag_conflict",
+        "hard_progress_violation",
+        "progress_proof_debt"
+      ]
+    },
+    "tech_mapping": {
+      "candidate_evaluation_limit": 64,
+      "candidate_publication_limit": 8,
+      "match_row_attempt_limit": 65536,
+      "partial_cover_expansion_limit": 262144
+    }
+  },
+  "evaluation": {},
+  "hardware_target": {
+    "parameters": {
+      "acc_core_count": 8,
+      "cross_schedule_boundary_lanes_per_temporal_pe": 5,
+      "gateway_count": 4,
+      "interconnect_fifo_depth": 4,
+      "interconnect_fifo_queue_discipline": "per_tag_virtual_channel",
+      "interconnect_fifo_reserved_channels": 3,
+      "local_memory_port_variant": "shared_element_vector",
+      "memory_capacity_bytes": 262144,
+      "mesh_dimension": 6,
+      "private_caches": {
+        "associativity": 4,
+        "hit_latency_cycles": 1,
+        "in_order_miss_status_entries": 4,
+        "instruction_core_cache_bytes": 16384,
+        "line_bytes": 64,
+        "out_of_order_miss_status_entries": 8,
+        "spatial_memory_cache_bytes": 32768
+      },
+      "spatial_fu_occurrences": {
+        "dedicated_scalar_add": 4,
+        "loop_control": 7,
+        "mac": 14,
+        "special_math": 2,
+        "token_control": 8,
+        "vector_adapter": 4,
+        "vector_compute": 7,
+        "vector_structural": 4
+      },
+      "spatial_memory_count": 4,
+      "spatial_mesh_lanes_per_direction": 2,
+      "spatial_pe_count": 27,
+      "special_math_capability_profile": "portable_provider_closed",
+      "temporal_fu_occurrences": {
+        "dedicated_scalar_add": 2,
+        "loop_control": 3,
+        "mac": 5,
+        "special_math": 1,
+        "token_control": 3,
+        "vector_adapter": 2,
+        "vector_compute": 3,
+        "vector_structural": 2
+      },
+      "temporal_memory_count": 4,
+      "temporal_mesh_lanes_per_direction": 2,
+      "temporal_pe_count": 9,
+      "temporal_resident_contexts": 4
+    },
+    "schema_major": 8,
+    "schema_minor": 2,
+    "template_identity": "loom.adg.builtin.general_purpose"
+  }
+}

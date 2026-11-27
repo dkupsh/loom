@@ -23,6 +23,7 @@ enum class PnrWorkKind : std::uint8_t {
   ExactRepairSolverCall,
   LocalTransferAdoptionProbe,
   FinalClosureAttempt,
+  CorrectionStep,
   Count,
 };
 

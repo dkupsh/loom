@@ -88,6 +88,25 @@ struct ResolvedPnrAnnealingPolicy final {
   std::uint64_t proposalsPerMovableDecision;
 };
 
+struct ResolvedPnrAnnealingSearch final {
+  ResolvedPnrActionProposalPolicy actionProposal;
+  ResolvedPnrAnnealingPolicy annealing;
+};
+
+struct ResolvedPnrCorrectionPolicy final {
+  std::uint64_t stepLimitFloor;
+  std::uint64_t stepsPerAnchor;
+  std::uint64_t noProgressStepLimit;
+};
+
+enum class ResolvedSpatialPnrSlotSearchKind : std::uint32_t {
+  Annealing = 0,
+  LearnedCorrection = 1,
+};
+
+using ResolvedSpatialPnrSlotSearch =
+    std::variant<ResolvedPnrAnnealingSearch, ResolvedPnrCorrectionPolicy>;
+
 enum class ResolvedPnrExactRepairKind : std::uint32_t {
   Disabled,
   CpSat,
@@ -111,12 +130,17 @@ parseResolvedPnrCompletionGoal(llvm::StringRef spelling);
 
 struct ResolvedPnrSearchPolicy final {
   ResolvedPnrInitializerPolicy initializer;
-  ResolvedPnrActionProposalPolicy actionProposal;
   ResolvedPnrRoutingPolicy routing;
-  ResolvedPnrAnnealingPolicy annealing;
+  // Spatial encodes a tagged slot search. System retains a direct annealer.
+  std::variant<ResolvedSpatialPnrSlotSearch, ResolvedPnrAnnealingSearch>
+      searchMode;
   ResolvedPnrExactRepairPolicy exactRepair;
   ResolvedPnrCompletionGoal completionGoal =
       ResolvedPnrCompletionGoal::ExhaustConfiguredWork;
+
+  const ResolvedPnrCorrectionPolicy *correctionPolicy() const;
+  const ResolvedPnrAnnealingSearch &annealingSearch() const;
+  ResolvedPnrAnnealingSearch &annealingSearch();
 };
 
 enum class ResolvedPnrPrngProtocol : std::uint32_t {

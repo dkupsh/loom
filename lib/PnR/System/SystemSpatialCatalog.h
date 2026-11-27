@@ -34,6 +34,7 @@ struct SpatialCatalogEntry final {
       graphRecurrenceDemands;
   std::uint64_t worstRouteArrivalDelayQuanta = 0;
   std::uint64_t totalRouteNegativeSlackQuanta = 0;
+  std::uint64_t operandArrivalMismatchCycles = 0;
   ComponentViewDigest::Storage physicalTimingProfileDigest{};
   ::loom::fabric::FabricPhysicalTimingProfileKind physicalTimingProfileKind =
       ::loom::fabric::FabricPhysicalTimingProfileKind::NormalizedHeuristic;

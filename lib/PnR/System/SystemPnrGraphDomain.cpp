@@ -1,3 +1,4 @@
+#include "../SpatialOperandArrival.h"
 #include "../SpatialPhysicalTiming.h"
 #include "../StaticSchedulePressure.h"
 #include "PnR/SpatialRecurrenceTiming.h"
@@ -13,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -153,6 +155,7 @@ llvm::Expected<std::vector<SpatialCatalogEntry>> importSpatialCatalog(
     graphProgress.reserve(techView.covers().size());
     graphOperandIngressPressures.reserve(techView.covers().size());
     graphRecurrenceDemands.reserve(techView.covers().size());
+    std::uint64_t operandArrivalMismatch = 0;
     for (const ::dataflow::GraphRef graph : techView.covers()) {
       const std::array<::dataflow::GraphRef, 1> selected{graph};
       auto progress = ::loom::mapping::projectSpatialMappingProgress(
@@ -175,6 +178,14 @@ llvm::Expected<std::vector<SpatialCatalogEntry>> importSpatialCatalog(
           dataflow, techView, *spatialModule, (*spatial)->view(), graph);
       if (!recurrence)
         return recurrence.takeError();
+      auto mismatch = projectSpatialMappingGraphOperandArrivalMismatch(
+          **recurrence, techView, *spatialModule, (*spatial)->view());
+      if (!mismatch)
+        return mismatch.takeError();
+      if (*mismatch >
+          std::numeric_limits<std::uint64_t>::max() - operandArrivalMismatch)
+        return invalid("SpatialMapping operand arrival mismatch exceeds u64");
+      operandArrivalMismatch += *mismatch;
       graphRecurrenceDemands.push_back(std::move(*recurrence));
     }
     result.push_back(
@@ -189,6 +200,7 @@ llvm::Expected<std::vector<SpatialCatalogEntry>> importSpatialCatalog(
          std::move(graphRecurrenceDemands),
          0,
          0,
+         operandArrivalMismatch,
          {},
          ::loom::fabric::FabricPhysicalTimingProfileKind::NormalizedHeuristic});
   }

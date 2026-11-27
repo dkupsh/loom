@@ -546,13 +546,13 @@ void completeCandidateRoundTrip(
         loom::test::buildSpatialPnrTestResolvedConfig();
     auto &search = generatorResolved.dse.spatialPnr.search;
     search.initializer.seedAttemptCount = 2;
-    search.actionProposal = {0, 1, 0};
-    search.annealing.calibrationProposalCount = 1;
-    search.annealing.fallbackTemperature = 1;
-    search.annealing.minimumTemperature = 1;
-    search.annealing.coolingRatio = {1, 2};
-    search.annealing.proposalsPerLevelBase = 1;
-    search.annealing.proposalsPerMovableDecision = 0;
+    search.annealingSearch().actionProposal = {0, 1, 0};
+    search.annealingSearch().annealing.calibrationProposalCount = 1;
+    search.annealingSearch().annealing.fallbackTemperature = 1;
+    search.annealingSearch().annealing.minimumTemperature = 1;
+    search.annealingSearch().annealing.coolingRatio = {1, 2};
+    search.annealingSearch().annealing.proposalsPerLevelBase = 1;
+    search.annealingSearch().annealing.proposalsPerMovableDecision = 0;
     search.exactRepair = {loom::ResolvedPnrExactRepairKind::Disabled, 0, 0};
     const auto generatorConfig =
         take(loom::pnr::projectResolvedSpatialPnrConfigView(generatorResolved));

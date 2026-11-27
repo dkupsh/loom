@@ -33,8 +33,8 @@ struct ResolvedPnrConfigViewAccess final {
 namespace {
 
 constexpr llvm::StringLiteral spatialDescriptor =
-    "loom.spatial_pnr.config.15.11";
-constexpr llvm::StringLiteral systemDescriptor = "loom.system_pnr.config.8.5";
+    "loom.spatial_pnr.config.16.0";
+constexpr llvm::StringLiteral systemDescriptor = "loom.system_pnr.config.8.6";
 
 llvm::Error invalid(const llvm::Twine &detail) {
   return llvm::createStringError(llvm::inconvertibleErrorCode(),
@@ -64,6 +64,10 @@ validateDomainCapabilities(PnrConfigDomain domain,
             dimension.source))
       return unsupported(
           "PnR objective selection requires an unavailable Evaluation owner");
+  if ((domain == PnrConfigDomain::Spatial) !=
+      std::holds_alternative<ResolvedSpatialPnrSlotSearch>(
+          policy.search.searchMode))
+    return invalid("search policy belongs to another PnR domain");
   if (domain == PnrConfigDomain::Spatial &&
       !std::holds_alternative<ResolvedPathFinderPolicy>(
           policy.search.routing.negotiation))
@@ -235,27 +239,53 @@ void encodeNegotiation(Encoder &encoder,
   }
 }
 
-void encodePolicy(Encoder &encoder, const ResolvedPnrPolicyConfig &policy) {
+void encodeActionProposal(Encoder &encoder,
+                          const ResolvedPnrActionProposalPolicy &action) {
+  encoder.u64(action.realizationBindingWeight);
+  encoder.u64(action.transportRoutingWeight);
+  encoder.u64(action.resourceAllocationWeight);
+}
+
+void encodeAnnealing(Encoder &encoder,
+                     const ResolvedPnrAnnealingPolicy &annealing) {
+  encoder.u64(annealing.calibrationProposalCount);
+  encoder.ratio(annealing.positiveDeltaQuantile);
+  encoder.ratio(annealing.targetInitialAcceptance);
+  encoder.u64(annealing.fallbackTemperature);
+  encoder.u64(annealing.minimumTemperature);
+  encoder.ratio(annealing.coolingRatio);
+  encoder.u64(annealing.temperatureLevelLimit);
+  encoder.u64(annealing.proposalsPerLevelBase);
+  encoder.u64(annealing.proposalsPerMovableDecision);
+}
+
+void encodePolicy(Encoder &encoder, PnrConfigDomain domain,
+                  const ResolvedPnrPolicyConfig &policy) {
   const ResolvedPnrSearchPolicy &search = policy.search;
   encoder.u32(search.initializer.seedAttemptCount);
   encoder.u64(search.initializer.assignmentAttemptLimitPerSeed);
-  encoder.u64(search.actionProposal.realizationBindingWeight);
-  encoder.u64(search.actionProposal.transportRoutingWeight);
-  encoder.u64(search.actionProposal.resourceAllocationWeight);
+  if (domain == PnrConfigDomain::System)
+    encodeActionProposal(encoder, search.annealingSearch().actionProposal);
   encoder.u64(search.routing.endpointExpansionLimit);
   encoder.u64(search.routing.negotiationIterationLimit);
   encoder.u64(search.routing.noProgressIterationLimit);
   encoder.u64(search.routing.noProgressTrendWindow);
   encodeNegotiation(encoder, search.routing.negotiation);
-  encoder.u64(search.annealing.calibrationProposalCount);
-  encoder.ratio(search.annealing.positiveDeltaQuantile);
-  encoder.ratio(search.annealing.targetInitialAcceptance);
-  encoder.u64(search.annealing.fallbackTemperature);
-  encoder.u64(search.annealing.minimumTemperature);
-  encoder.ratio(search.annealing.coolingRatio);
-  encoder.u64(search.annealing.temperatureLevelLimit);
-  encoder.u64(search.annealing.proposalsPerLevelBase);
-  encoder.u64(search.annealing.proposalsPerMovableDecision);
+  if (domain == PnrConfigDomain::System) {
+    encodeAnnealing(encoder, search.annealingSearch().annealing);
+  } else if (const auto *correction = search.correctionPolicy()) {
+    encoder.u32(static_cast<std::uint32_t>(
+        ResolvedSpatialPnrSlotSearchKind::LearnedCorrection));
+    encoder.u64(correction->stepLimitFloor);
+    encoder.u64(correction->stepsPerAnchor);
+    encoder.u64(correction->noProgressStepLimit);
+  } else {
+    encoder.u32(static_cast<std::uint32_t>(
+        ResolvedSpatialPnrSlotSearchKind::Annealing));
+    const auto &annealingSearch = search.annealingSearch();
+    encodeActionProposal(encoder, annealingSearch.actionProposal);
+    encodeAnnealing(encoder, annealingSearch.annealing);
+  }
   encoder.u32(static_cast<std::uint32_t>(search.exactRepair.kind));
   if (search.exactRepair.kind == ResolvedPnrExactRepairKind::CpSat) {
     encoder.u64(search.exactRepair.maxRegionDecisions);
@@ -328,7 +358,7 @@ encodeView(PnrConfigDomain domain, const ResolvedPnrPolicyConfig &policy,
            const ResolvedObjectiveCatalogs &catalogs,
            llvm::ArrayRef<SystemBindingPartitionIntent> partitions) {
   Encoder encoder;
-  encodePolicy(encoder, policy);
+  encodePolicy(encoder, domain, policy);
   encodeClosure(encoder, policy, catalogs);
   if (domain == PnrConfigDomain::System) {
     encoder.u64(partitions.size());
@@ -421,38 +451,25 @@ decodeNegotiation(Decoder &decoder) {
       ResolvedDualSubgradientPolicy{direction, momentum, schedule}};
 }
 
-llvm::Expected<ResolvedPnrPolicyConfig> decodePolicy(Decoder &decoder) {
-  auto seeds = decoder.u32();
-  auto assignments = decoder.u64();
+llvm::Expected<ResolvedPnrActionProposalPolicy>
+decodeActionProposal(Decoder &decoder) {
+  if (decoder.remaining() < 3 * sizeof(std::uint64_t))
+    return invalid("truncated action-proposal policy");
   auto realization = decoder.u64();
   auto transport = decoder.u64();
   auto resource = decoder.u64();
-  auto endpointLimit = decoder.u64();
-  auto negotiationLimit = decoder.u64();
-  auto noProgressLimit = decoder.u64();
-  auto noProgressTrendWindow = decoder.u64();
-  if (!seeds)
-    return seeds.takeError();
-  if (!assignments)
-    return assignments.takeError();
   if (!realization)
     return realization.takeError();
   if (!transport)
     return transport.takeError();
   if (!resource)
     return resource.takeError();
-  if (!endpointLimit)
-    return endpointLimit.takeError();
-  if (!negotiationLimit)
-    return negotiationLimit.takeError();
-  if (!noProgressLimit)
-    return noProgressLimit.takeError();
-  if (!noProgressTrendWindow)
-    return noProgressTrendWindow.takeError();
-  auto negotiation = decodeNegotiation(decoder);
-  if (!negotiation)
-    return negotiation.takeError();
+  return ResolvedPnrActionProposalPolicy{*realization, *transport, *resource};
+}
 
+llvm::Expected<ResolvedPnrAnnealingPolicy> decodeAnnealing(Decoder &decoder) {
+  if (decoder.remaining() < 12 * sizeof(std::uint64_t))
+    return invalid("truncated annealing policy");
   auto calibration = decoder.u64();
   auto quantile = decoder.ratio();
   auto acceptance = decoder.ratio();
@@ -480,6 +497,97 @@ llvm::Expected<ResolvedPnrPolicyConfig> decodePolicy(Decoder &decoder) {
     return levelBase.takeError();
   if (!perMovable)
     return perMovable.takeError();
+  return ResolvedPnrAnnealingPolicy{*calibration,
+                                    *quantile,
+                                    *acceptance,
+                                    *fallback,
+                                    *minimum,
+                                    *cooling,
+                                    *temperatureLevelLimit,
+                                    *levelBase,
+                                    *perMovable};
+}
+
+llvm::Expected<ResolvedSpatialPnrSlotSearch>
+decodeSpatialSlotSearch(Decoder &decoder) {
+  auto tag = decoder.u32();
+  if (!tag)
+    return tag.takeError();
+  switch (static_cast<ResolvedSpatialPnrSlotSearchKind>(*tag)) {
+  case ResolvedSpatialPnrSlotSearchKind::Annealing: {
+    auto action = decodeActionProposal(decoder);
+    if (!action)
+      return action.takeError();
+    auto annealing = decodeAnnealing(decoder);
+    if (!annealing)
+      return annealing.takeError();
+    return ResolvedSpatialPnrSlotSearch{
+        ResolvedPnrAnnealingSearch{*action, *annealing}};
+  }
+  case ResolvedSpatialPnrSlotSearchKind::LearnedCorrection: {
+    if (decoder.remaining() < 3 * sizeof(std::uint64_t))
+      return invalid("truncated correction policy");
+    auto floor = decoder.u64();
+    auto perAnchor = decoder.u64();
+    auto noProgress = decoder.u64();
+    if (!floor)
+      return floor.takeError();
+    if (!perAnchor)
+      return perAnchor.takeError();
+    if (!noProgress)
+      return noProgress.takeError();
+    return ResolvedSpatialPnrSlotSearch{
+        ResolvedPnrCorrectionPolicy{*floor, *perAnchor, *noProgress}};
+  }
+  }
+  return invalid("unknown Spatial slot-search union tag");
+}
+
+llvm::Expected<ResolvedPnrPolicyConfig> decodePolicy(Decoder &decoder,
+                                                     PnrConfigDomain domain) {
+  auto seeds = decoder.u32();
+  if (!seeds)
+    return seeds.takeError();
+  auto assignments = decoder.u64();
+  if (!assignments)
+    return assignments.takeError();
+  ResolvedPnrActionProposalPolicy systemAction{};
+  if (domain == PnrConfigDomain::System) {
+    auto action = decodeActionProposal(decoder);
+    if (!action)
+      return action.takeError();
+    systemAction = *action;
+  }
+  if (decoder.remaining() < 4 * sizeof(std::uint64_t))
+    return invalid("truncated routing policy");
+  auto endpointLimit = decoder.u64();
+  auto negotiationLimit = decoder.u64();
+  auto noProgressLimit = decoder.u64();
+  auto noProgressTrendWindow = decoder.u64();
+  if (!endpointLimit)
+    return endpointLimit.takeError();
+  if (!negotiationLimit)
+    return negotiationLimit.takeError();
+  if (!noProgressLimit)
+    return noProgressLimit.takeError();
+  if (!noProgressTrendWindow)
+    return noProgressTrendWindow.takeError();
+  auto negotiation = decodeNegotiation(decoder);
+  if (!negotiation)
+    return negotiation.takeError();
+
+  decltype(ResolvedPnrSearchPolicy::searchMode) searchMode;
+  if (domain == PnrConfigDomain::Spatial) {
+    auto slotSearch = decodeSpatialSlotSearch(decoder);
+    if (!slotSearch)
+      return slotSearch.takeError();
+    searchMode = *slotSearch;
+  } else {
+    auto annealing = decodeAnnealing(decoder);
+    if (!annealing)
+      return annealing.takeError();
+    searchMode = ResolvedPnrAnnealingSearch{systemAction, *annealing};
+  }
 
   auto repairTag = decoder.u32();
   if (!repairTag)
@@ -542,14 +650,10 @@ llvm::Expected<ResolvedPnrPolicyConfig> decodePolicy(Decoder &decoder) {
 
   return ResolvedPnrPolicyConfig{
       {ResolvedPnrInitializerPolicy{*seeds, *assignments},
-       ResolvedPnrActionProposalPolicy{*realization, *transport, *resource},
        ResolvedPnrRoutingPolicy{*endpointLimit, *negotiationLimit,
                                 *noProgressLimit, *noProgressTrendWindow,
                                 std::move(*negotiation)},
-       ResolvedPnrAnnealingPolicy{
-           *calibration, *quantile, *acceptance, *fallback, *minimum, *cooling,
-           *temperatureLevelLimit, *levelBase, *perMovable},
-       repair, completionGoal},
+       std::move(searchMode), repair, completionGoal},
       ResolvedPnrDeterminismPolicy{
           *masterSeed,
           ResolvedPnrPrngProtocol::Sha256SeededXoshiro256StarStar_1_0,
@@ -697,7 +801,7 @@ struct DecodedPnrConfigView final {
 llvm::Expected<DecodedPnrConfigView>
 decodeView(PnrConfigDomain domain, llvm::ArrayRef<std::uint8_t> bytes) {
   Decoder decoder(bytes);
-  auto policy = decodePolicy(decoder);
+  auto policy = decodePolicy(decoder, domain);
   if (!policy)
     return policy.takeError();
   auto closure = decodeClosure(decoder);
@@ -934,20 +1038,29 @@ deriveDeterministicWorkBudgetView(const ResolvedPnrConfigView &view) {
        search.routing.noProgressIterationLimit},
       {PnrWorkUnit::NoProgressTrendTransition,
        search.routing.noProgressTrendWindow},
-      {PnrWorkUnit::CalibrationProposal,
-       search.annealing.calibrationProposalCount},
-      {PnrWorkUnit::TemperatureLevel, search.annealing.temperatureLevelLimit},
-      {PnrWorkUnit::ProposalPerLevelBase,
-       search.annealing.proposalsPerLevelBase},
-      {PnrWorkUnit::ProposalPerMovableDecision,
-       search.annealing.proposalsPerMovableDecision},
   };
+  const auto *correction = search.correctionPolicy();
+  const ResolvedPnrAnnealingPolicy annealing =
+      correction ? ResolvedPnrAnnealingPolicy{}
+                 : search.annealingSearch().annealing;
+  result.insert(
+      result.end(),
+      {
+          {PnrWorkUnit::CalibrationProposal,
+           annealing.calibrationProposalCount},
+          {PnrWorkUnit::TemperatureLevel, annealing.temperatureLevelLimit},
+          {PnrWorkUnit::ProposalPerLevelBase, annealing.proposalsPerLevelBase},
+          {PnrWorkUnit::ProposalPerMovableDecision,
+           annealing.proposalsPerMovableDecision},
+      });
   if (search.exactRepair.kind == ResolvedPnrExactRepairKind::CpSat) {
     result.push_back({PnrWorkUnit::ExactRepairRegionDecision,
                       search.exactRepair.maxRegionDecisions});
     result.push_back({PnrWorkUnit::ExactRepairSolverCall,
                       search.exactRepair.maxSolverCalls});
   }
+  if (!correction)
+    result.push_back({PnrWorkUnit::CorrectionStep, 0});
   return result;
 }
 

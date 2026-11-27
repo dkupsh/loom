@@ -446,6 +446,24 @@ const FrozenRecurrenceGraph *findGraph(const Index &index,
 
 } // namespace
 
+llvm::Expected<std::optional<std::uint64_t>>
+loom::pnr::detail::projectSpatialActorPublication(
+    const SpatialCandidateState &candidate, std::size_t actorOrdinal,
+    std::uint64_t resultOrdinal) {
+  const auto &actor =
+      candidate.problem().recurrenceTiming().actors()[actorOrdinal];
+  if (actor.ownerKind == FrozenRecurrenceActorOwnerKind::Compute) {
+    if (candidate.computeBinding(actor.owner).placement == getInvalidPnrIndex())
+      return std::optional<std::uint64_t>{};
+    return computePublicationLatency(
+        candidate, static_cast<PnrIndex>(actorOrdinal), actor, resultOrdinal);
+  }
+  if (candidate.memoryBinding(actor.owner).placement == getInvalidPnrIndex() ||
+      candidate.memoryOperationPlan(actor.ownerActor) == getInvalidPnrIndex())
+    return std::optional<std::uint64_t>{};
+  return memoryPublicationLatency(candidate, actor);
+}
+
 llvm::Expected<std::shared_ptr<const SpatialRecurrenceTimingIndex>>
 SpatialRecurrenceTimingIndex::build(
     const ::dataflow::CanonicalDataflowProgramView &dataflow,
@@ -722,6 +740,15 @@ SpatialRecurrenceTimingIndex::build(
                                *actorCount, *edgeOffset, *edgeCount,
                                *topologicalOffset, *topologicalCount});
   }
+  auto arrivalGraph = freezeOperandArrivalGraph(result->actors_, result->edges_,
+                                                transfers.logicalNets(),
+                                                transfers.logicalNetSinks());
+  if (!arrivalGraph)
+    return arrivalGraph.takeError();
+  result->operandArrivalGraph_ = std::move(*arrivalGraph);
+  for (const auto &placement : realizations.computePlacements())
+    result->operandBufferDepths_.push_back(
+        fabric.peOperandBufferSize(placement.parentPe));
   return std::shared_ptr<const SpatialRecurrenceTimingIndex>(std::move(result));
 }
 
@@ -1559,6 +1586,18 @@ llvm::Expected<std::optional<std::uint64_t>> projectFrozenActorPublication(
 }
 
 } // namespace
+
+llvm::Expected<std::optional<std::uint64_t>>
+loom::pnr::detail::projectPersistentSpatialActorPublication(
+    const FrozenSpatialRecurrenceTimingDemand &demand, std::size_t actorOrdinal,
+    std::uint64_t resultOrdinal) {
+  return projectFrozenActorPublication(
+      demand, static_cast<PnrIndex>(actorOrdinal), resultOrdinal, std::nullopt,
+      [](const ::dataflow::ContextualActorRef &)
+          -> llvm::Expected<std::optional<std::uint64_t>> {
+        return std::optional<std::uint64_t>{};
+      });
+}
 
 std::uint64_t
 loom::pnr::detail::FrozenSpatialRecurrenceTimingDemand::retainedBytes() const {

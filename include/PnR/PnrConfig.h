@@ -35,6 +35,7 @@ enum class PnrWorkUnit : std::uint32_t {
   ProposalPerMovableDecision,
   ExactRepairRegionDecision,
   ExactRepairSolverCall,
+  CorrectionStep,
 };
 
 llvm::ArrayRef<std::uint8_t> resolvedSpatialPnrConfigSchemaDescriptorBytes();

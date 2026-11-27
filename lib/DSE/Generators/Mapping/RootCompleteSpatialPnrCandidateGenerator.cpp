@@ -640,6 +640,11 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
   if (!config)
     return config.takeError();
 
+  if (config->policy().search.correctionPolicy())
+    return CandidateGeneratorProviderResult{
+        incomplete(CandidateGeneratorIncompleteReason::Unsupported, {}),
+        spatialPnrCandidateGeneratorWorkSummary({})};
+
   auto fabric = ::loom::fabric::importEntireFabricRoot(
       inputBindings[FabricInput].artifacts.front(), store);
   if (!fabric)

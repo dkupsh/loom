@@ -70,6 +70,7 @@
 using namespace loom::pnr::test::fixture;
 
 void memoryServiceWorkflow();
+void operandArrivalWorkflow();
 
 void graphBindingWorkflow() {
   using loom::pnr::test::countOccurrences;
@@ -596,6 +597,8 @@ void graphBindingWorkflow() {
       std::get_if<loom::pnr::GeneratedSystemMappings>(&fullyRebasedChild);
   require(
       fullyRebasedMappings && fullyRebasedMappings->candidates.size() == 1 &&
+          fullyRebasedMappings->accounting.plannedCorrectionSteps == 0 &&
+          fullyRebasedMappings->accounting.correctionSteps == 0 &&
           fullyRebasedMappings->accounting.migrationSeedPrepared == 1 &&
           fullyRebasedMappings->accounting.migrationSeedFallbacks == 0 &&
           fullyRebasedMappings->accounting.migrationPreservedThreadBindings ==
@@ -1734,6 +1737,8 @@ int main(int argc, char **argv) {
     memoryServiceWorkflow();
   else if (workflow == "graph-binding")
     graphBindingWorkflow();
+  else if (workflow == "operand-arrival")
+    operandArrivalWorkflow();
   else
     fail("unknown workflow name");
   return EXIT_SUCCESS;
