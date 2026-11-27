@@ -1,0 +1,330 @@
+"""Compile manifest-owned real workloads and project their native signatures."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "test"))
+import corpus_gate
+import corpus_inventory
+import corpus_compilation_environment
+from corpus_d0_evidence import read_d0_evidence
+from corpus_d0_provenance import artifact_evidence
+from corpus_workload_provider import WorkloadProviderError, effective_protocol_symbols
+
+PORTFOLIO = ROOT / "test" / "applications" / "manifest.json"
+
+
+class InvocationError(RuntimeError):
+    def __init__(self, stage: str, command: list[str], diagnostic: str):
+        super().__init__(
+            f"{shlex.join(command)}: {diagnostic.strip() or 'no diagnostic'}"
+        )
+        self.stage = stage
+
+
+def invoke(stage: str, command: list[str], log: Path | None = None) -> str:
+    try:
+        run = subprocess.run(
+            command, capture_output=True, text=True, errors="replace", timeout=600,
+            env=corpus_compilation_environment.environment(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise InvocationError(stage, command, str(exc)) from exc
+    if log is not None:
+        log.write_text(shlex.join(command) + "\n" + run.stdout + run.stderr)
+    if run.returncode:
+        raise InvocationError(
+            stage, command, f"exit {run.returncode}\n{run.stderr[-8000:]}"
+        )
+    return run.stdout
+
+
+def verify_counts(signature: dict, counts: dict, path: Path) -> dict:
+    actor_count = signature.pop("actor_count")
+    graph_count = len(signature["graph_topology_signatures"])
+    if (counts["actors"], counts["graphs"]) != (actor_count, graph_count):
+        raise ValueError(
+            f"{path}: owner counted {counts['actors']} actors and {counts['graphs']} "
+            f"graphs, native import counted {actor_count} actors and {graph_count} graphs"
+        )
+    return signature
+
+
+def signatures(binary: Path, directory: Path) -> dict:
+    counts_path = directory / "program.counts.json"
+    evidence = read_d0_evidence(counts_path)
+    if evidence.selected_root is None:
+        raise ValueError(f"{counts_path}: selected Dataflow root reference is missing")
+    command = [
+        str(binary), "signatures", str(directory / "program.dfg.mlir"),
+        str(directory / "artifact-store"), evidence.selected_root,
+    ]
+    parsed = json.loads(invoke("SignatureFailed", command))
+    return verify_counts(parsed, evidence.counts, counts_path)
+
+
+def corpus_outcomes(args, cases, externals: Path) -> tuple[Path, dict]:
+    if args.corpus_report:
+        report = json.loads(args.corpus_report.read_text())
+        if not isinstance(report, dict) or report.get("stage") != "d0":
+            raise ValueError("corpus report must come from the ordinary d0 gate")
+        results = report.get("cases")
+        if not isinstance(results, list) or any(
+            not isinstance(row, dict) or not isinstance(row.get("identity"), str)
+            for row in results
+        ):
+            raise ValueError("d0 report has invalid outcome rows")
+        root = args.corpus_report.resolve().parent
+        if any(not isinstance(row.get("d0_provenance"), dict) for row in results):
+            raise ValueError("d0 report lacks source-selection provenance; rerun the ordinary gate")
+        toolchain = corpus_gate.resolve_toolchain(args)
+        # The inventory's ordinary d0 invocation uses default acceleration
+        # settings and one candidate worker per case.
+        context = corpus_gate.d0_selection_context(cases, toolchain, externals, 1, None)
+    else:
+        root = args.output / "corpus"
+        root.mkdir()
+        try:
+            toolchain = corpus_gate.resolve_toolchain(args)
+        except corpus_gate.GateConfigError as exc:
+            return root, {
+                case.identity: {
+                    "status": "fail",
+                    "category": "ToolchainUnavailable",
+                    "detail": str(exc),
+                }
+                for case in cases
+            }
+        limits = corpus_gate.DfgExecutionLimits(
+            corpus_gate.DEFAULT_DFG_MAX_WAVEFRONT_STEPS,
+            corpus_gate.DEFAULT_DFG_MAX_EVENT_COUNT,
+            corpus_gate.DEFAULT_DFG_MAX_CAPTURE_BYTES,
+        )
+        results = [
+            result.as_dict()
+            for result in corpus_gate.run_cases(
+                cases,
+                "d0",
+                toolchain,
+                externals,
+                root,
+                args.jobs,
+                corpus_gate.default_case_timeout("d0"),
+                1,
+                None,
+                limits,
+                corpus_gate.DEFAULT_DFG_SIMULATION_TIMEOUT_SECONDS,
+            )
+        ]
+    by_identity = {row["identity"]: row for row in results}
+    if set(by_identity) != {case.identity for case in cases} or len(by_identity) != len(results):
+        raise ValueError("d0 outcome rows differ from the authoritative workload inventory")
+    for case in cases:
+        result = by_identity[case.identity]
+        if (result.get("suite"), result.get("case"), result.get("sources")) != (
+            case.suite, case.case, len(case.sources)
+        ) or result.get("status") not in ("pass", "fail", "unsupported"):
+            raise ValueError(f"{case.identity}: invalid d0 outcome row")
+        recorded = result["d0_provenance"]
+        if args.corpus_report:
+            try:
+                described = corpus_gate.describe_d0_selection(
+                    context, case, toolchain, externals
+                )
+            except OSError as exc:
+                raise ValueError(
+                    f"{case.identity}: cannot resolve the current d0 sources: {exc}"
+                ) from exc
+            if recorded.get("compiler_runtime_sha256") != described["compiler_runtime_sha256"]:
+                raise ValueError(f"{case.identity}: d0 compiler runtime provenance differs")
+            actual = {key: recorded.get(key) for key in described}
+            if actual != described:
+                raise ValueError(f"{case.identity}: d0 source selection provenance differs")
+        if result["status"] == "pass":
+            try:
+                expected_protocol = list(effective_protocol_symbols(case, externals))
+            except (OSError, WorkloadProviderError) as exc:
+                raise ValueError(
+                    f"{case.identity}: cannot resolve the current d0 operator protocol: {exc}"
+                ) from exc
+            if not expected_protocol or recorded.get("operator_protocol_symbols") != expected_protocol:
+                raise ValueError(f"{case.identity}: d0 operator protocol selection differs")
+            directory = corpus_gate.case_out_dir(root, case)
+            evidence = read_d0_evidence(directory / "program.counts.json")
+            if (
+                not evidence.selected_root
+                or recorded.get("artifact_evidence") != artifact_evidence(directory, evidence.selected_root)
+                or (result.get("category"), result.get("detail")) != (None, None)
+                or (result.get("graphs"), result.get("actors"))
+                    != (evidence.counts["graphs"], evidence.counts["actors"])
+            ):
+                raise ValueError(f"{case.identity}: d0 selected artifact provenance differs")
+        elif "artifact_evidence" in recorded or "operator_protocol_symbols" in recorded:
+            raise ValueError(f"{case.identity}: failed d0 outcome carries successful selection evidence")
+    return root, by_identity
+
+
+def corpus_row(binary: Path, root: Path, case, result: dict) -> dict:
+    row = {
+        "identity": case.identity, "suite": case.suite, "workload": case.case,
+        "manifest_row": case.as_dict(),
+    }
+    if "d0_provenance" in result:
+        row["d0_provenance"] = result["d0_provenance"]
+    directory = corpus_gate.case_out_dir(root, case)
+    if result["status"] != "pass":
+        row["failure"] = {
+            "category": result["category"],
+            "detail": result["detail"],
+            "status": result["status"],
+        }
+        return row
+    try:
+        row["signatures"] = signatures(binary, directory)
+    except (InvocationError, OSError, KeyError, TypeError, ValueError) as error:
+        row["signature_failure"] = {"category": "SignatureFailed", "detail": str(error)}
+    return row
+
+
+def portfolio_row(args, binary: Path, externals: Path, selection: dict) -> dict:
+    workspace = args.output / "portfolio"
+    application = selection["application_identity"]
+    input_name = selection["input_name"]
+    row = {
+        "identity": f"portfolio:{application}:{input_name}",
+        "suite": "portfolio",
+        "workload": selection["workload"],
+        "application": application,
+        "input": input_name,
+        "manifest_row": selection,
+    }
+    directory = workspace / application / input_name
+    directory.mkdir(parents=True)
+    tools = binary.parent
+    arguments = directory / "driver-arguments"
+    try:
+        invoke(
+            "PortfolioAdmissionFailed",
+            [
+                str(tools / "loom-application-build"),
+                f"--driver-arguments-output={arguments}",
+                f"--deployment-output={directory / 'deployment'}",
+                f"--portfolio-manifest={PORTFOLIO}",
+                f"--portfolio-repository-root={ROOT}",
+                f"--portfolio-cache-root={args.cache_root or externals.parent}",
+                f"--portfolio-application={application}",
+                f"--portfolio-input={input_name}",
+            ],
+            directory / "admission.log",
+        )
+        driver_args = [
+            os.fsdecode(arg) for arg in arguments.read_bytes().split(b"\0") if arg
+        ]
+        final_link = directory / "portfolio.elf"
+        driver_args[driver_args.index("-o") + 1] = str(final_link)
+        language = selection["build"]["language"]
+        driver = tools / ("loom-c++" if language == "c++" else "loom-cc")
+        invoke(
+            "FinalLinkFailed",
+            [str(driver), *driver_args, "-save-temps=obj"],
+            directory / "final-link.log",
+        )
+        bitcode = directory / "program.bc"
+        invoke(
+            "PayloadImportFailed",
+            corpus_gate.payload_import_command(
+                SimpleNamespace(payload=str(tools / "loom-payload")), final_link, bitcode
+            ),
+            directory / "payload-import.log",
+        )
+        store = directory / "artifact-store"
+        store.mkdir()
+        module = directory / "program.dfg.mlir"
+        counts = directory / "program.counts.json"
+        reference = directory / "dataflow.json"
+        command = corpus_gate.pre_mapping_command(
+            SimpleNamespace(pre_mapping=str(tools / "loom-pre-mapping")),
+            bitcode,
+            store,
+            module,
+            counts,
+            1,
+            selection["build"]["operator_protocol_symbols"],
+        )
+        command.append(f"--root-reference={reference}")
+        invoke("PreMappingFailed", command, directory / "pre-mapping.log")
+        # Both the independent root-reference export and the selected ordinary
+        # planning root must identify the emitted text and stored artifact.
+        signed = signatures(binary, directory)
+        parsed = json.loads(invoke(
+            "SignatureFailed", [str(binary), "signatures-reference", str(store), str(reference)]
+        ))
+        if signed != verify_counts(parsed, read_d0_evidence(counts).counts, counts):
+            raise ValueError("portfolio root export disagrees with planning selection")
+        row["signatures"] = signed
+    except (InvocationError, OSError, KeyError, TypeError, ValueError) as error:
+        category = error.stage if isinstance(error, InvocationError) else "SignatureFailed"
+        row["failure"] = {"category": category, "detail": str(error), "status": "fail"}
+    return row
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument("--riscv-gcc")
+    parser.add_argument("--gcc-toolchain")
+    parser.add_argument("--sysroot")
+    parser.add_argument("--cache-root", type=Path)
+    parser.add_argument("--corpus-report", type=Path)
+    args = parser.parse_args(argv)
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+    args.output = args.output.resolve()
+    binary = args.binary.resolve()
+    cases = corpus_inventory.load_workload_inventory(ROOT)
+    externals = corpus_inventory.resolve_externals_root(ROOT)
+    selection = json.loads(
+        invoke(
+            "PortfolioInventoryFailed",
+            [
+                str(binary.parent / "loom-application-manifest-inspect"),
+                f"--manifest={PORTFOLIO}",
+            ],
+        )
+    )
+    args.output.mkdir()
+    os.environ["TMPDIR"] = str(args.output)
+    root, outcomes = corpus_outcomes(args, cases, externals)
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        rows = list(
+            pool.map(lambda case: corpus_row(binary, root, case, outcomes[case.identity]), cases)
+        )
+        rows.extend(
+            pool.map(lambda entry: portfolio_row(args, binary, externals, entry), selection["rows"])
+        )
+    rows.sort(key=lambda row: row["identity"])
+    output = args.output / "inventory.json"
+    output.write_text(json.dumps({"workloads": rows}, sort_keys=True, separators=(",", ":")))
+    signed = sum("signatures" in row for row in rows)
+    print(f"{len(rows)} workloads, {signed} signed, {len(rows) - signed} unsigned: {output}")
+    return int(signed != len(rows))
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    except (InvocationError, corpus_inventory.InventoryError, OSError, ValueError) as exc:
+        print(f"real workload inventory: {exc}", file=sys.stderr)
+        raise SystemExit(2)

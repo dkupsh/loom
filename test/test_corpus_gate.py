@@ -373,17 +373,39 @@ class CorpusGateExecutionPolicyTest(unittest.TestCase):
 
 
 STUB = """#!/usr/bin/env python3
+import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import time
+
+args = sys.argv[1:]
+tool = Path(sys.argv[0])
+if args == ["--loom-frontend-revision"]:
+    print("a" * 64)
+    sys.exit(0)
+if args == ["--loom-frontend-libraries"]:
+    runtime = {"loaded": [sys.executable]}
+    if tool.name in ("stub-cc", "stub-cxx"):
+        runtime.update(
+            candidate_projection=str(tool.with_name("stub-projection")),
+            relocatable_payload=str(tool.with_name("stub-relocatable")),
+        )
+        runtime["loaded"].extend(
+            [runtime["relocatable_payload"], runtime["candidate_projection"]]
+        )
+    print(json.dumps(runtime))
+    sys.exit(0)
+if args == ["-print-resource-dir"]:
+    print(tool.parent / "resources")
+    sys.exit(0)
 
 log = os.environ.get("STUB_LOG")
 if log:
     with open(log, "a") as handle:
         handle.write(" ".join(sys.argv) + "\\n")
 
-args = sys.argv[1:]
 out = args[args.index("-o") + 1] if "-o" in args else None
 counts = next(
     (arg.split("=", 1)[1] for arg in args if arg.startswith("--counts=")),
@@ -497,6 +519,33 @@ class CorpusGateTestBase(unittest.TestCase):
         self.work = Path(self.temp.name)
         self.tools = self.work / "tools"
         self.tools.mkdir()
+        (self.tools / "resources" / "include").mkdir(parents=True)
+        for name in ("stub-projection", "stub-relocatable", "llvm-ar", "llvm-ranlib"):
+            (self.tools / name).write_text(name)
+        # The LLVM utility stand-ins are scripts, with no ELF loader trace of
+        # their own. Driver, payload and pre-mapping queries still run normally.
+        loader = mock.patch(
+            "corpus_d0_provenance._loader_dependencies",
+            return_value=[str(Path(sys.executable).resolve())],
+        )
+        loader.start()
+        self.addCleanup(loader.stop)
+        # Script stand-ins use test-only environment controls. Production
+        # compilation still receives only the corpus owner's explicit policy.
+        real_environment = corpus_gate.corpus_compilation_environment.environment
+
+        def stub_environment():
+            return {
+                **real_environment(),
+                **{key: value for key, value in os.environ.items()
+                   if key.startswith("STUB_")},
+            }
+
+        child_environment = mock.patch(
+            "corpus_compilation_environment.environment", side_effect=stub_environment
+        )
+        child_environment.start()
+        self.addCleanup(child_environment.stop)
         stubbed = (
             STUB.replace("VALID_LL", repr(VALID_LL))
             .replace("VALID_S0", repr(VALID_S0))
@@ -1080,6 +1129,11 @@ class InventoryAggregationTest(CorpusGateTestBase):
             if case.identity in (DSP_ABS_F32_WORKLOAD_ID, DSP_MFCC_Q31_WORKLOAD_ID)
         )
         self.assertEqual(len(workloads), 2)
+        external_root = corpus_inventory.resolve_externals_root(ROOT)
+        protocols = tuple(
+            corpus_workload_provider.effective_protocol_symbols(workload, external_root)
+            for workload in workloads
+        )
         harness = corpus_workload_provider.CmsisDspHarness(
             self.work / "source",
             tuple(workload.executable for workload in workloads),
@@ -1088,7 +1142,7 @@ class InventoryAggregationTest(CorpusGateTestBase):
                 (workload.producer.test_class, workload.producer.test_method)
                 for workload in workloads
             ),
-            ((), ()),
+            protocols,
             tuple(
                 self.work / f"protocol-{index}.cpp" for index in range(len(workloads))
             ),
@@ -1118,7 +1172,7 @@ class InventoryAggregationTest(CorpusGateTestBase):
             results = corpus_gate.prepare_workload_providers(
                 workloads,
                 self.toolchain(),
-                corpus_inventory.resolve_externals_root(ROOT),
+                external_root,
                 self.out_dir,
                 jobs=2,
                 timeout=timeout_seconds(Tier.ULTRAFAST),
@@ -1129,7 +1183,7 @@ class InventoryAggregationTest(CorpusGateTestBase):
         )
         self.assertEqual(
             results[workloads[0].identity].protocol_symbols,
-            tuple(call.symbol for call in workloads[0].protocol),
+            protocols[0],
         )
         self.assertIsInstance(results[workloads[1].identity], corpus_gate.StepFailure)
 
@@ -1194,9 +1248,13 @@ class InventoryAggregationTest(CorpusGateTestBase):
             (self.work / "protocol.cpp",),
         )
         configure_commands: list[list[str]] = []
+        helper_commands: list[list[str]] = []
 
         def run_provider_step(command, log_path, deadline, category):
             del log_path, deadline, category
+            if "-c" in command:
+                helper_commands.append(command)
+                return None
             if "--build" not in command:
                 configure_commands.append(command)
                 return None
@@ -1226,6 +1284,14 @@ class InventoryAggregationTest(CorpusGateTestBase):
         self.assertIsInstance(result, corpus_gate.ProducedWorkload)
         self.assertEqual(len(configure_commands), 1)
         configure = configure_commands[0]
+        self.assertEqual(
+            [Path(command[command.index("-c") + 1]).name for command in helper_commands],
+            ["extendhfsf2.c", "truncsfhf2.c"],
+        )
+        for command in helper_commands:
+            runtime_object = command[command.index("-o") + 1]
+            self.assertTrue(any(runtime_object in argument for argument in configure))
+            self.assertIn(f"-march={corpus_gate.TARGET_MARCH}", command)
         self.assertTrue(
             any("-D__ARM_FP16_FORMAT_IEEE=1" in argument for argument in configure)
         )

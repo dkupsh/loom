@@ -574,7 +574,8 @@ module {
         attributes {input_segments = array<i32: 2, 0, 0>,
                     result_segments = array<i32: 1, 0, 0>} {
       %difference = arith.subi %a, %b : i32 loc("motif.c":20:3)
-      %ret:2 = dataflow.sync %ctrl, %difference : (none, i32) -> (none, i32)
+      %next = arith.xori %difference, %b : i32 loc("motif.c":21:3)
+      %ret:2 = dataflow.sync %ctrl, %next : (none, i32) -> (none, i32)
       dataflow.graph.return %ret#0, %ret#1 : none, i32
     }
   }
@@ -602,6 +603,16 @@ module {
                       .frames.front()
                       .position.line == 10,
           "an actor from a pruned symbol received finalized provenance");
+  const loom::synthetic::InstanceSourceRange hidden{"motif.c", 20, 21};
+  const loom::synthetic::InstanceSource instance{hidden};
+  const auto &view = finalized.artifact.view();
+  auto actors = take(test, loom::synthetic::attributeWitnessActors(
+                               view, provenance, {instance}));
+  require(test, actors.front().empty() &&
+                    !take(test, loom::synthetic::findShapeWitness(
+                                    view, actors.front(),
+                                    loom::synthetic::SerialChainShape{2})),
+          "a pruned motif still has a shape witness");
 }
 
 } // namespace

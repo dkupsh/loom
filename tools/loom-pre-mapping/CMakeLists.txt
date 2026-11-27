@@ -7,6 +7,7 @@ set(LLVM_LINK_COMPONENTS
 )
 
 add_llvm_executable(loom-pre-mapping loom-pre-mapping.cpp)
+add_dependencies(loom-pre-mapping LoomFrontendContentRevision)
 llvm_update_compile_flags(loom-pre-mapping)
 
 # Keep the binary in <build>/bin next to loom-cc / loom-c++ / loom-raise so

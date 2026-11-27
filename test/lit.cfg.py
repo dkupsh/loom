@@ -172,6 +172,9 @@ config.substitutions.append(
 config.substitutions.append(
     ("%loom_external", config.loom_external_source_root))
 
+config.substitutions.append(
+    ("%loom-oracle-clang", os.path.join(config.llvm_tools_dir, "clang")))
+
 llvm_config.use_default_substitutions()
 
 config.excludes = ["lit.cfg.py", "lit.site.cfg.py", "CMakeLists.txt"]
@@ -306,6 +309,7 @@ tools = [
     "loom-frontend-dfg-integration-test",
     "loom-static-global-memory-test",
     "loom-synthetic-shape-witness-test",
+    "loom-synthetic-workloads",
     "loom-lower",
     "loom-raise",
     "loom-raise-opt",

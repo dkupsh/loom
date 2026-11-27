@@ -59,7 +59,28 @@ are the legal ranges; consumers choose values within them.
 | `Butterfly` | log-stage butterflies with a twiddle recurrence | points 4-64, a power of two | `log2(points)` butterfly stages |
 | `Systolic` | a 2D grid of multiply-accumulates, as in a matmul tile | rows and columns 2-16 | a grid of accumulators with row and column reuse |
 | `SortNetwork` | compare-exchange stages | width 4-32, a power of two; network `Bitonic, OddEven` | compare-select pairs per stage |
-| `RandomDag` | a random DAG with a controlled operation mix | nodes 4-128; edge density 1-1000 per mille of the possible forward edges | none beyond admission |
+| `RandomDag` | a random DAG with a controlled operation mix | logical nodes 4-128; edge density 1-1000 per mille of the possible forward edges | none beyond admission |
+
+Sort networks compare complete elements. Integer modular comparisons use
+unsigned order. Integer arithmetic and compare-and-select use signed order
+for integer elements, and fixed-point values use signed order. Floating-point
+networks compare numeric values. The finalized witness still requires
+compare-select pairs for each stage.
+
+For `RandomDag` with `V` logical nodes, there are `Emax = V * (V - 1) / 2`
+possible forward edges. At integer density `d` per mille, the generator
+selects the nearest whole number of edges, with half-edge ties rounded up.
+The count is `floor((Emax * d + 500) / 1000)`, evaluated with exact integer
+arithmetic. Each realized attempt records the achieved count as `dag_edges`
+in its per-instance emission metadata.
+
+Each logical node evaluates one family operation. Every selected forward
+edge supplies a predecessor value to its destination. A node with multiple
+predecessors uses additional primitive reductions in increasing predecessor
+order before evaluating its family operation. A node without a predecessor
+takes a seeded input. The logical node count permits all forward edges,
+including all 8128 at 128 nodes and density 1000. The reductions contribute
+to compiled size when they survive lowering.
 
 ### Control
 
@@ -75,7 +96,7 @@ are the legal ranges; consumers choose values within them.
 |---|---|---|---|
 | `Strided` | strided or array-of-structures access, including transpose | stride 2-8 | a non-unit-stride access stream |
 | `Gather` | indirect loads `a[idx[i]]` | index pattern `Permutation, Random, Csr` | a load whose address depends on a loaded value |
-| `ScatterUpdate` | read-modify-write through an index, as in histograms | bins 4-256; conflict rate 0-1000 per mille of updates hitting an already updated bin | a store whose address depends on a loaded value, after a load of the same address |
+| `ScatterUpdate` | read-modify-write through an index, as in histograms | bins 4-256; exact conflict rate 0-1000 per mille, subject to joint feasibility below | a store whose address depends on a loaded value, after a load of the same address |
 | `Compaction` | writes at a data-dependent output index | keep rate 1-999 per mille of elements kept | a store index carried by a predicated increment |
 | `TableLookup` | reads from a constant table | table size 16-256 | a load from a constant array indexed by a computed value |
 | `MemoryCarried` | in-place read-after-write across iterations, including backward sweeps and DP lookback | distance 1-8; direction `Forward, Backward` | a memory dependence between iterations |
@@ -91,6 +112,15 @@ initialization updates and measured sequence explicitly. Thus an empty
 initialization followed by distinct-bin updates realizes 0 per mille, while
 initializing a bin and then updating only that bin realizes 1000 per mille.
 
+For integer rate `r` per mille, the smallest exact measured sequence needs
+`(1000 - r) / gcd(1000, r)` fresh bins. Every exact positive-length sequence
+uses a multiple of that many fresh bins. Within the stated ranges, a
+request is feasible exactly when the required number is at most the
+requested bin count. Both endpoints are feasible throughout the bin range.
+An impossible pair returns the typed request rejection `InvalidDomain`
+before generation and file creation, including when the pair occurs inside a
+composition.
+
 ### Operations And Types
 
 Every archetype also takes two cross-cutting parameters:
@@ -103,7 +133,14 @@ Every archetype also takes two cross-cutting parameters:
 
 A **mixed-width** workload combines components of different element types.
 It is a composition, not a separate archetype. Only types and operations the
-frontend supports at the generator's version are admitted.
+frontend supports at the generator's version are admitted. A type/family
+request incompatible with the motif's required operation has an explicit
+unsupported request outcome. Legal requests go through the ordinary
+compilation and shape checks. Address and control integers can accompany
+floating-point and fixed-point payloads. Integer arithmetic uses wrapping bit
+representations. Fixed-point add and subtract saturate, and multiply
+requantizes with rounding to nearest and ties toward positive infinity,
+then saturates.
 
 ## Composition
 
@@ -117,11 +154,13 @@ combinators:
 | `ForkJoin` | parallel branches whose results combine | 2-8 branches |
 | `MultiPass` | dependent passes over the same data, such as max, then exp-sum, then normalize | 2-4 passes |
 
-A workload has at most one composition tree. Its **size** is the number of
-operations in its compiled Canonical Dataflow Program. A consumer requests a
-composition tree and a target size `T`. The generator derives the
-**realized parameters** that meet `T` as a deterministic function of the
-request and the seed.
+A workload has at most one composition tree. A consumer requests a
+composition tree and a target size `T`. The compiled **size** counts every
+operation in the finalized Canonical Dataflow Program, excluding its
+outer module container. The generator derives **realized parameters** as
+a deterministic function of the request and the seed.
+Failed size checks may rescale dimensions within their legal domains.
+The requested tree remains the identity source.
 
 ## Source Form
 
@@ -152,12 +191,40 @@ A workload's **identity** is the tuple:
 (generator version, requested composition tree, target size T, seed)
 ```
 
-The generator version is `loom.synthetic_workload.generator 1.0`. It fixes
+The release contract is `loom.synthetic_workload.generator 1.0`. During
+implementation, provisional generators use distinct `1.0-pre.N` versions;
+the current provisional version is `1.0-pre.4`. Their manifests retain
+those identities and are never relabeled as release manifests. Once frontend
+and corpus release validation is complete, the release identity must be
+assigned consistently and its deterministic generation and admission
+evidence regenerated. A provisional version does not waive any domain,
+witness, or real-workload coverage requirement.
+
+Each generator version fixes
 the oracle profile and the compiler and frontend revisions that admission
 and size retries compile with, so the same identity always produces
 byte-identical source and oracle. A host whose revisions differ refuses to
 generate, as for the oracle profile. A change that
 alters emitted source for some identity is a new generator version.
+
+The native profile records the LLVM source revision, the linked LLVM and
+Clang library hashes, and the built Clang executable SHA-256. Generation
+also checks the resolved C and math library bytes before producing files.
+Compiler arguments in the profile omit only invocation-specific file names.
+The target frontend uses ordinary optimized Clang source compilation, the
+standard raising and ownership boundaries, and mechanical canonical
+Dataflow lowering. Exact special-math accuracy, when required, is selected
+through the frontend's typed accuracy domain.
+
+The build embeds an observed frontend content revision in the in-process
+generator and the source compiler driver. Its preimage includes repository
+source owners, including the TableGen emitter and Fabric address choices,
+the generated dialect and registry files, the effective build and compiler
+options, and the toolchain headers and component archives. The generator
+version records the supported revision independently and checks the native
+and driver processes' loaded libraries and the driver's pass providers. The
+source compiler maps generated source locations to the same logical path in
+every output directory.
 
 A workload's **lineage** is `(generator version, requested composition
 tree)`, its identity without the target size and seed. It is known before
@@ -212,7 +279,9 @@ A generated workload is admitted only when every check passes, in order:
 4. **Size in range.** The compiled size lies within `[0.8 T, 1.2 T]`.
 5. **Unique.** No admitted workload of the same run shares its opcode-free
    topology signature. Workloads are checked in canonical identity order, so the
-   first identity with a signature is the one admitted.
+   first identity with a signature is the one admitted. For a single
+   generator version, the order compares canonical requested tree JSON
+   bytes, then the numeric target size, then the numeric seed.
 
 Admission uses no Fabric. Whether a workload is trivial on a Fabric, for
 example because no realization has more than one hardware value, depends on
@@ -246,7 +315,7 @@ SyntheticWorkloadManifest {
     name                        // derived from the identity
     identity                    // requested tree, target size, seed
     lineage
-    outcome: Admitted { realized_parameters, source_digest, oracle_digest,
+    outcome: Admitted { attempts, realized_parameters, source_digest, oracle_digest,
                         dataflow_signature, opcode_free_topology_signature,
                         graph_topology_signatures, size,
                         archetype witnesses }
@@ -260,8 +329,45 @@ SyntheticWorkloadManifest {
 Its digest is the SHA-256 of its canonical bytes: sorted keys, no
 insignificant whitespace, and integers as JSON numbers. Rejected workloads
 stay in the manifest with their reasons, so coverage gaps are visible.
-Consumers select workloads only through a manifest, never by scanning a
-directory.
+Every attempt records its realized tree, emitted files and their digests,
+and any failed check. The admitted outcome also records the successful
+source and oracle digests, the exclusive surviving witnesses, and the
+finalized graph signatures. Attempt file paths are relative to the manifest
+directory. Consumers select workloads only through this manifest. The native
+generation API decodes the exact canonical manifest and can recompile a
+selected admitted record. Recompilation verifies file digests, the exact
+Dataflow root, the recorded size and signatures, and the surviving exclusive
+witnesses.
+
+## Tooling
+
+`loom-synthetic-workloads generate REQUESTS OUT CLANG LOOM_CC WORKERS`
+takes a JSON array of requested identities. Each identity has `tree`,
+`target_size`, and `seed`. An archetype node names its `archetype`, `element`,
+`operations`, and `parameters` object. A composition node has a
+`combinator` and ordered `children`. A `Nest` additionally names its
+`depth`, `bounds`, and `perfect` policy. The tool prints the canonical
+manifest digest.
+
+`loom-synthetic-workloads inventory OUT --jobs N` derives the real workload
+inventory through the compiler corpus and application manifest owners. It
+uses their linked-source compilation and verifies emitted Canonical
+Dataflow through the artifact owner before computing signatures. Every
+real workload must have all three signatures. The tool preserves failed
+rows and returns a failure when coverage is incomplete. `--corpus-report`
+resumes from a complete ordinary `d0` gate report whose source selection,
+ordered effective operator protocol, input and compiler runtime provenance,
+and selected artifacts match the current authoritative inventory.
+
+The corpus owner uses the same explicit environment for compilation,
+provider builds, and provenance queries. It preserves tool discovery,
+temporary-storage paths, and the attested loader inputs; locale, timezone,
+and source-date settings are fixed. Ambient compiler overrides, implicit
+include paths, and build flags do not amend manifest-selected options.
+Clang's default configuration files are disabled. Manifest compiler and
+linker options must be explicit: config-file and response-file indirection
+is rejected until those inputs have a provenance owner. Resume checks the
+effective environment policy as well as the recorded flags and dependencies.
 
 ## Coverage
 

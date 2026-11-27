@@ -28,6 +28,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "Application/ProductBuild.h"
+#include "Common/LoadedLibraries.h"
+#include "Frontend/ContentRevision.h"
 
 #include "clang/Basic/Diagnostic.h"
 #include "clang/Basic/DiagnosticOptions.h"
@@ -45,6 +47,7 @@
 #include "clang/Options/Options.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/Option/ArgList.h"
+#include "llvm/Plugins/PassPlugin.h"
 #include "llvm/Support/BuryPointer.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/CrashRecoveryContext.h"
@@ -1131,6 +1134,25 @@ static int loom_main(int Argc, char **Argv,
 }
 
 int main(int Argc, char **Argv) {
+  if (Argc == 2 && llvm::StringRef(Argv[1]) == "--loom-frontend-libraries") {
+    for (const char *path : {LOOM_RELOCATABLE_PAYLOAD_PASS_PATH,
+                             LOOM_CANDIDATE_PROJECTION_PASS_PATH}) {
+      auto plugin = llvm::PassPlugin::Load(path);
+      if (!plugin) {
+        llvm::errs() << "loom-cc: cannot query frontend pass " << path << ": "
+                     << llvm::toString(plugin.takeError()) << '\n';
+        return 1;
+      }
+    }
+    llvm::outs() << llvm::json::Value(llvm::json::Object{
+        {"loaded", loom::loadedLibraryPaths()},
+        {"candidate_projection", LOOM_CANDIDATE_PROJECTION_PASS_PATH},
+        {"relocatable_payload", LOOM_RELOCATABLE_PAYLOAD_PASS_PATH}})
+                 << '\n';
+    return 0;
+  }
+  if (loom::reportFrontendRuntime(Argc, Argv, LOOM_ACTUAL_FRONTEND_REVISION))
+    return 0;
   llvm::ToolContext Ctx{Argv[0], /*PrependArg=*/nullptr,
                         /*NeedsPrependArg=*/false};
   return loom_main(Argc, Argv, Ctx);

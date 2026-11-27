@@ -28,6 +28,8 @@
 #include "ADG/Builtin.h"
 #include "Common/ArtifactStore.h"
 #include "Common/ArtifactText.h"
+#include "Common/LoadedLibraries.h"
+#include "Frontend/ContentRevision.h"
 #include "Common/BlobStore.h"
 #include "Config/ResolvedConfig.h"
 #include "DSE/PreMappingEvidence.h"
@@ -376,6 +378,8 @@ std::unique_ptr<::llvm::Module> readLLVMModule(::llvm::LLVMContext &llvmContext,
 } // namespace
 
 int main(int argc, char **argv) {
+  if (loom::reportFrontendRuntime(argc, argv, LOOM_ACTUAL_FRONTEND_REVISION))
+    return 0;
   ::llvm::InitLLVM y(argc, argv);
   ::mlir::registerAsmPrinterCLOptions();
   ::mlir::registerMLIRContextCLOptions();

@@ -54,6 +54,7 @@ target_link_libraries(loom-cc PRIVATE
 )
 
 add_dependencies(loom-cc
+  LoomFrontendContentRevision
   LoomCandidateProjectionPass
   LoomRelocatablePayloadPass
 )

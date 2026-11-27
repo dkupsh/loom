@@ -1,0 +1,1 @@
+# RUN: %python %S/catalog.py %t loom-synthetic-workloads %loom-oracle-clang %loom-cc

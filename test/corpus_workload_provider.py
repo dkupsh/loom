@@ -120,6 +120,13 @@ def supports_cmsis_nn_harness(
 ) -> bool:
     return corpus_nn_workload_provider.supports_cmsis_nn_harness(workload)
 
+def validate_cmsis_nn_harness_row(
+    workload: corpus_inventory.ProgramWorkload, external_root: Path
+) -> None:
+    corpus_nn_workload_provider.select_protocol(
+        workload, external_root, _CORPUS_OPERATOR_PROTOCOL_SYMBOL
+    )
+
 
 def _inline_definition_sources(
     workload: corpus_inventory.ProgramWorkload, protocol_owner: Path
@@ -353,6 +360,33 @@ def supports_cmsis_dsp_harness(
     return isinstance(producer, corpus_inventory.CmsisDspWorkloadProducer) and (
         producer.selector_kind == "official" or family is not None
     )
+
+
+def _cmsis_dsp_protocol_symbols(
+    workload: corpus_inventory.ProgramWorkload, direct_family: str | None
+) -> tuple[str, ...]:
+    if direct_family is not None:
+        return (_CORPUS_OPERATOR_PROTOCOL_SYMBOL,)
+    if len(workload.protocol) == 1:
+        return (workload.protocol[0].symbol,)
+    return ()
+
+
+def effective_protocol_symbols(
+    workload: corpus_inventory.ProgramWorkload, external_root: Path
+) -> tuple[str, ...]:
+    producer = workload.producer
+    if producer.kind == "direct-source":
+        return tuple(call.symbol for call in workload.protocol)
+    if supports_cmsis_nn_harness(workload):
+        return corpus_nn_workload_provider.select_protocol(
+            workload, external_root, _CORPUS_OPERATOR_PROTOCOL_SYMBOL
+        ).symbols
+    if supports_cmsis_dsp_harness(workload):
+        return _cmsis_dsp_protocol_symbols(
+            workload, _cmsis_dsp_direct_protocol_family(workload)
+        )
+    raise WorkloadProviderError(f"no protocol provider owns {workload.identity}")
 
 
 def _cmsis_dsp_first_parameter(suite: object) -> int:
@@ -595,7 +629,6 @@ def materialize_cmsis_dsp_harness(
             raise WorkloadProviderError(
                 f"CMSIS-DSP protocol owner is unavailable: {protocol_owner}"
             )
-        protocol_symbol_sets.append((_CORPUS_OPERATOR_PROTOCOL_SYMBOL,))
         expected_entry_results.append(expected_entry_result)
         protocol_sources.append(direct_source)
         inline_definition_sets.append(
@@ -656,6 +689,7 @@ def materialize_cmsis_dsp_harness(
                 f"CMSIS-DSP harness repeats a target: {workload.identity}"
             )
         direct_family = _cmsis_dsp_direct_protocol_family(workload)
+        protocol_symbol_sets.append(_cmsis_dsp_protocol_symbols(workload, direct_family))
         if direct_family == "stateless-fixed-point-divide":
             protocol = corpus_dsp_fast_math.fixed_point_divide_protocol(workload)
             if protocol is None:
@@ -1544,7 +1578,6 @@ def materialize_cmsis_dsp_harness(
                 raise WorkloadProviderError(
                     f"CMSIS-DSP protocol owner is unavailable: {protocol_source}"
                 )
-            protocol_symbol_sets.append(())
             expected_entry_results.append(None)
             protocol_sources.append(protocol_source)
             inline_definition_sets.append(())

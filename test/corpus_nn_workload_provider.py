@@ -236,6 +236,43 @@ def _operator_sources(
     return tuple(sources)
 
 
+@dataclass(frozen=True)
+class SelectedProtocol:
+    symbols: tuple[str, ...]
+    generated: corpus_nn_protocol.GeneratedCmsisNnProtocol | None = None
+    unity_wrapper: Path | None = None
+
+
+def select_protocol(
+    workload: corpus_inventory.ProgramWorkload,
+    external_root: Path,
+    wrapper_symbol: str,
+) -> SelectedProtocol:
+    producer = workload.producer
+    if isinstance(producer, corpus_inventory.CmsisNnGeneratedWorkloadProducer):
+        generated = corpus_nn_protocol.render_generated_cmsis_nn_protocol(
+            workload, external_root, wrapper_symbol
+        )
+        return SelectedProtocol((generated.protocol_symbol,), generated=generated)
+    if not isinstance(producer, corpus_inventory.CmsisNnWorkloadProducer):
+        raise WorkloadProviderError(f"CMSIS-NN does not own {workload.identity}")
+    case_source = _case_source(workload, external_root)
+    wrappers = tuple((case_source / "Unity").glob("unity_test_arm*.c"))
+    if len(wrappers) != 1 or not wrappers[0].is_file():
+        raise WorkloadProviderError(
+            f"CMSIS-NN case must own one Unity wrapper: {case_source}"
+        )
+    try:
+        test_functions = corpus_inventory.load_cmsis_nn_unity_test_functions(case_source)
+    except corpus_inventory.InventoryError as exc:
+        raise WorkloadProviderError(str(exc)) from exc
+    if producer.test_function not in test_functions:
+        raise WorkloadProviderError(
+            f"CMSIS-NN workload selects an unknown test function: {workload.identity}"
+        )
+    return SelectedProtocol((producer.test_function,), unity_wrapper=wrappers[0])
+
+
 def materialize_cmsis_nn_harness(
     workloads: Sequence[corpus_inventory.ProgramWorkload],
     external_root: Path,
@@ -312,19 +349,15 @@ def materialize_cmsis_nn_harness(
                 f"CMSIS-NN harness repeats a target: {workload.identity}"
             )
 
-        if isinstance(
-            workload.producer,
-            corpus_inventory.CmsisNnGeneratedWorkloadProducer,
-        ):
-            projection = corpus_nn_protocol.render_generated_cmsis_nn_protocol(
-                workload, external_root, protocol_symbol
-            )
+        selection = select_protocol(workload, external_root, protocol_symbol)
+        projection = selection.generated
+        if projection is not None:
             generated = source_dir / "generated" / "targets" / target
             generated.mkdir(parents=True)
             direct_source = generated / "OperatorProtocol.c"
             direct_source.write_text(projection.source, encoding="utf-8")
             targets.append(target)
-            protocol_symbol_sets.append((projection.protocol_symbol,))
+            protocol_symbol_sets.append(selection.symbols)
             protocol_sources.append(projection.compiled_owner or direct_source)
             expected_entry_results.append(0)
             inline_definition_sets.append(projection.inline_definition_sources)
@@ -342,8 +375,10 @@ def materialize_cmsis_nn_harness(
             )
             continue
 
+        assert isinstance(workload.producer, corpus_inventory.CmsisNnWorkloadProducer)
+        assert selection.unity_wrapper is not None
         owner_target = workload.producer.target
-        case_source = _case_source(workload, external_root)
+        case_source = selection.unity_wrapper.parent.parent
         case_destination = test_cases / target
         try:
             shutil.copytree(case_source, case_destination)
@@ -355,35 +390,14 @@ def materialize_cmsis_nn_harness(
         _rename_staged_cmake_target(
             case_destination / "CMakeLists.txt", owner_target, target
         )
-        wrappers = tuple((case_destination / "Unity").glob("unity_test_arm*.c"))
-        if len(wrappers) != 1:
-            raise WorkloadProviderError(
-                f"CMSIS-NN case must own one Unity wrapper: {case_source}"
-            )
-        wrapper = wrappers[0]
-        original_wrapper = case_source / "Unity" / wrapper.name
-        if not original_wrapper.is_file():
-            raise WorkloadProviderError(
-                f"CMSIS-NN protocol owner is unavailable: {original_wrapper}"
-            )
-        try:
-            test_functions = corpus_inventory.load_cmsis_nn_unity_test_functions(
-                case_destination
-            )
-        except corpus_inventory.InventoryError as exc:
-            raise WorkloadProviderError(str(exc)) from exc
-        if workload.producer.test_function not in test_functions:
-            raise WorkloadProviderError(
-                f"CMSIS-NN workload selects an unknown test function: "
-                f"{workload.identity}"
-            )
+        wrapper = case_destination / selection.unity_wrapper.relative_to(case_source)
         runner = wrapper.parent / "TestRunner" / f"{wrapper.stem}_runner.c"
         runner.parent.mkdir()
         runner.write_text(
-            _render_unity_runner(workload.producer.test_function), encoding="utf-8"
+            _render_unity_runner(selection.symbols[0]), encoding="utf-8"
         )
         targets.append(target)
-        protocol_symbol_sets.append((workload.producer.test_function,))
+        protocol_symbol_sets.append(selection.symbols)
         protocol_sources.append(wrapper)
         expected_entry_results.append(0)
         inline_definition_sets.append(())

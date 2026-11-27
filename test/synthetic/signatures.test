@@ -1,0 +1,1 @@
+# RUN: %python %S/signatures.py %t loom-synthetic-workloads

@@ -173,6 +173,7 @@ endif()
 
 set(LOOM_SOURCE_DIR ${PROJECT_SOURCE_DIR})
 set(LOOM_BINARY_DIR ${PROJECT_BINARY_DIR})
+include(config/cmake/FrontendRevision.cmake)
 set(LOOM_EXTERNAL_SOURCE_DIR "${PROJECT_SOURCE_DIR}/externals" CACHE PATH
   "Primary worktree root containing shared external source checkouts")
 
@@ -186,6 +187,8 @@ add_subdirectory(include/Fabric)
 add_subdirectory(include/Frontend)
 add_subdirectory(include/Mapping)
 add_subdirectory(lib)
+loom_add_frontend_revision()
+add_dependencies(LoomSynthetic LoomFrontendContentRevision)
 if(LOOM_BUILD_PYTHON)
   find_package(Python 3.12...<3.13 REQUIRED COMPONENTS Interpreter Development.Module)
 endif()

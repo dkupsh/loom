@@ -1,0 +1,224 @@
+"""Bind ordinary d0 results to the source and tool selection that produced them."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import subprocess
+from pathlib import Path
+from typing import Callable
+
+import corpus_inventory
+import corpus_compilation_environment
+
+
+class CompilerRuntimeError(ValueError):
+    """An effective d0 tool could not attest its runtime inputs."""
+
+
+def file_digest(path: Path) -> str:
+    with path.open("rb") as contents:
+        return hashlib.file_digest(contents, "sha256").hexdigest()
+
+
+def _digest(value: object) -> str:
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def _tree_digest(root: Path) -> str:
+    return _digest([
+        (str(path.relative_to(root)), file_digest(path))
+        for path in sorted(root.rglob("*"))
+        if not {".git", "__pycache__"}.intersection(path.relative_to(root).parts)
+        and path.is_file()
+    ])
+
+
+def _query(command: list[str]) -> str:
+    result = subprocess.run(
+        command, capture_output=True, text=True, timeout=60,
+        env=corpus_compilation_environment.environment(),
+    )
+    if result.returncode or result.stderr.strip():
+        raise ValueError(
+            f"{command[-1]} query exited {result.returncode}: "
+            f"{result.stderr.strip() or 'no diagnostic'}"
+        )
+    return result.stdout
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate runtime evidence field")
+    return result
+
+
+def _native_runtime(tool: str, driver: bool) -> dict:
+    revision = _query([tool, "--loom-frontend-revision"]).strip()
+    if not re.fullmatch(r"[0-9a-f]{64}", revision):
+        raise ValueError("invalid --loom-frontend-revision output")
+    evidence = json.loads(
+        _query([tool, "--loom-frontend-libraries"]), object_pairs_hook=_unique_object
+    )
+    providers = ("candidate_projection", "relocatable_payload") if driver else ()
+    if not isinstance(evidence, dict) or evidence.keys() != {"loaded", *providers}:
+        raise ValueError("unexpected --loom-frontend-libraries fields")
+    paths = evidence["loaded"]
+    if not isinstance(paths, list) or any(not isinstance(path, str) for path in paths):
+        raise ValueError("invalid --loom-frontend-libraries path list")
+    for provider in providers:
+        if evidence[provider] not in paths:
+            raise ValueError(f"{provider} was not loaded by the frontend query")
+    return {"frontend_revision": revision, **evidence}
+
+
+def _loader_dependencies(tool: str) -> list[str]:
+    # Frozen LLVM utilities have no Loom query. Their ELF loader reports its
+    # resolved objects, including preloads, with ldd in the gate environment.
+    paths = []
+    for line in _query(["/usr/bin/ldd", tool]).splitlines():
+        match = re.fullmatch(
+            r"(?:\S+ => )?(.+) \(0x[0-9a-fA-F]+\)", line.strip()
+        )
+        if not match:
+            raise ValueError(f"cannot resolve loader dependency: {line.strip()}")
+        path = match[1]
+        if path != "linux-vdso.so.1":
+            paths.append(path)
+    return paths
+
+
+def _compiler_runtime(tools: dict[str, str]) -> dict:
+    files = {}
+    resources = {}
+
+    def evidence(path: str) -> dict:
+        resolved = Path(path).resolve(strict=True)
+        if resolved not in files:
+            files[resolved] = file_digest(resolved)
+        return {"path": str(resolved), "sha256": files[resolved]}
+
+    runtime = {}
+    for role, tool in sorted(tools.items()):
+        try:
+            if role in {"cc", "cxx", "payload", "pre_mapping"}:
+                report = _native_runtime(tool, driver=role in {"cc", "cxx"})
+            else:
+                report = {"loaded": _loader_dependencies(tool)}
+            paths = report["loaded"]
+            if not paths or len(set(paths)) != len(paths) or any(
+                not Path(path).is_absolute() for path in paths
+            ):
+                raise ValueError("missing, duplicate or non-absolute loaded-library paths")
+            runtime[role] = {
+                "executable": evidence(tool),
+                **report,
+                # Loader order is significant for symbol resolution.
+                "loaded": [evidence(path) for path in paths],
+            }
+            if role in {"cc", "cxx"}:
+                resource = Path(_query([tool, "-print-resource-dir"]).strip())
+                if not resource.is_absolute() or not (resource / "include").is_dir():
+                    raise ValueError("invalid compiler resource directory")
+                resolved = resource.resolve(strict=True)
+                if resolved not in resources:
+                    resources[resolved] = _tree_digest(resolved)
+                runtime[role]["resources"] = {
+                    "path": str(resolved), "tree_sha256": resources[resolved],
+                }
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise CompilerRuntimeError(
+                f"d0 compiler runtime for {role} ({tool}): {exc}"
+            ) from exc
+    return runtime
+
+
+class D0Selection:
+    def __init__(
+        self, repo: Path, externals: Path, suites: set[str],
+        tools: dict[str, str], target: dict[str, str],
+        candidate_jobs: int, config: str | Path | None,
+    ):
+        owners = sorted((repo / "test").glob("corpus_*.py"))
+        owners.extend([
+            repo / "config" / "timeout-budgets.json",
+            repo / "test" / "app" / "manifest.json",
+        ])
+        # The harness can select generated sources, upstream build scripts,
+        # headers and vector data beyond a row's direct translation units.
+        providers = {
+            suite: {"path": str(externals / suite),
+                    "tree_sha256": _tree_digest(externals / suite)}
+            for suite in sorted(suites & {"cmsis-dsp", "cmsis-nn"})
+        }
+        if "cmsis-nn" in suites:
+            providers["unity"] = {
+                "path": str(externals / "unity"),
+                "tree_sha256": _tree_digest(externals / "unity"),
+            }
+        config_name = str(config) if config is not None else None
+        config_path = Path(config_name) if config_name is not None else None
+        self.compiler_runtime = _digest(_compiler_runtime(tools))
+        self.context = _digest({
+            "compilation_environment": corpus_compilation_environment.environment(),
+            "target": target,
+            "owners": {str(path.relative_to(repo)): file_digest(path) for path in owners},
+            "providers": providers,
+            "loombench_inputs": _tree_digest(repo / "test" / "app"),
+            "resources": {
+                "sysroot": _tree_digest(Path(target["sysroot"])),
+                "gcc_runtime": _tree_digest(
+                    Path(target["gcc_toolchain"]) / "lib" / "gcc" / target["triple"]
+                ),
+                "float16_runtime": _tree_digest(
+                    externals / "llvm" / "compiler-rt" / "lib" / "builtins"
+                ),
+            },
+            "candidate_jobs": candidate_jobs,
+            "profile": config_name,
+            "profile_sha256": (
+                file_digest(config_path) if config_path is not None and config_path.is_file() else None
+            ),
+        })
+
+    def describe(
+        self, case: corpus_inventory.ProgramWorkload, flags: list[str],
+        resolve_source: Callable[[str], Path],
+    ) -> dict:
+        try:
+            corpus_compilation_environment.validate_flags(flags)
+            corpus_compilation_environment.validate_flags(case.link_flags)
+        except ValueError as exc:
+            raise CompilerRuntimeError(f"{case.identity}: {exc}") from exc
+        sources = []
+        for selected in case.sources:
+            path = resolve_source(selected)
+            sources.append({
+                "source": selected,
+                "path": str(path.resolve()),
+                "sha256": file_digest(path),
+            })
+        return {
+            "schema": "loom.corpus.d0_provenance.2",
+            "context_sha256": self.context,
+            "compiler_runtime_sha256": self.compiler_runtime,
+            "selection": case.as_dict(),
+            "sources": sources,
+            "compile_flags": flags,
+        }
+
+
+def artifact_evidence(directory: Path, selected_root: str) -> dict:
+    return {
+        "selected_root": selected_root,
+        "files": {
+            filename: file_digest(directory / filename)
+            for filename in (
+                "program.bc", "program.ll", "program.dfg.mlir", "program.counts.json"
+            )
+        },
+    }

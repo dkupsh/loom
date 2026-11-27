@@ -616,6 +616,13 @@ CanonicalDataflowProgramView::pointerLayout(std::uint32_t addressSpace) const {
   return ::loom::resolvePointerLayout(module_, addressSpace);
 }
 
+std::uint64_t CanonicalDataflowProgramView::operationCount() const {
+  std::uint64_t count = 0;
+  mlir::ModuleOp module = module_;
+  module.walk([&](mlir::Operation *op) { count += op != module.getOperation(); });
+  return count;
+}
+
 llvm::Expected<std::uint32_t>
 CanonicalDataflowProgramView::transportPayloadBitWidth(mlir::Type type) const {
   mlir::ModuleOp module = module_;

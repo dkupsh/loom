@@ -209,6 +209,8 @@ public:
 
   const ::loom::ArtifactIdentity &identity() const { return identity_; }
   std::uint64_t entityCount() const { return kindOfId_.size(); }
+  /// Count operations in the finalized program, excluding its module envelope.
+  std::uint64_t operationCount() const;
 
   /// Derives one pointer format from the exact module-owned LLVM DataLayout.
   /// The result is a removable typed projection, not persistent view state.

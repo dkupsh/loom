@@ -4,6 +4,7 @@ set(LLVM_LINK_COMPONENTS
 )
 
 add_llvm_executable(loom-payload loom-payload.cpp)
+add_dependencies(loom-payload LoomFrontendContentRevision)
 llvm_update_compile_flags(loom-payload)
 
 set_target_properties(loom-payload PROPERTIES

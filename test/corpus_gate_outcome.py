@@ -29,6 +29,7 @@ class CaseResult:
     actors: int | None = None
     dfg_simulation: DfgSimulationMetrics | None = None
     selected_sources: tuple[str, ...] | None = None
+    d0_provenance: dict | None = None
 
     @property
     def passed(self) -> bool:
@@ -63,4 +64,6 @@ class CaseResult:
             payload["dfg_simulation"] = self.dfg_simulation.as_dict()
         if self.selected_sources is not None:
             payload["selected_sources"] = list(self.selected_sources)
+        if self.d0_provenance is not None:
+            payload["d0_provenance"] = self.d0_provenance
         return payload

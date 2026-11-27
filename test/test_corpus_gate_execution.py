@@ -25,6 +25,42 @@ import corpus_gate
 
 
 class CommandConstructionTest(CorpusGateTestBase):
+    def test_compilation_environment_excludes_implicit_options(self) -> None:
+        import corpus_compilation_environment
+
+        with mock.patch.dict(os.environ, {
+            "CCC_OVERRIDE_OPTIONS": "#O0",
+            "CPATH": str(self.work / "foreign-headers"),
+            "CPLUS_INCLUDE_PATH": str(self.work / "foreign-cxx-headers"),
+            "CLANG_CONFIG_PATH": str(self.work / "foreign-configs"),
+            "CFLAGS": "-ffast-math",
+            "SOURCE_DATE_EPOCH": "999",
+        }):
+            env = corpus_compilation_environment.environment()
+        for name in ("CCC_OVERRIDE_OPTIONS", "CPATH", "CPLUS_INCLUDE_PATH",
+                     "CLANG_CONFIG_PATH", "CFLAGS"):
+            self.assertNotIn(name, env)
+        self.assertEqual(env["CLANG_NO_DEFAULT_CONFIG"], "1")
+        self.assertEqual(env["SOURCE_DATE_EPOCH"], "0")
+        for flags in (("--config=foreign.cfg",), ("--config", "foreign.cfg"),
+                      ("@foreign.rsp",), ("-Wl,@foreign.rsp",),
+                      ("-Wl,--as-needed,@foreign.rsp,-O1",),
+                      ("-Wa,@foreign.rsp",), ("-Wp,@foreign.rsp",),
+                      ("-Xlinker", "@foreign.rsp"),
+                      ("-Xlinker=@foreign.rsp",),
+                      ("--for-linker=@foreign.rsp",),
+                      ("--for-linker", "@foreign.rsp"),
+                      ("-Xclang=@foreign.rsp",), ("-Xclangas=@foreign.rsp",),
+                      ("-mllvm=@foreign.rsp",),
+                      ("-Xthinlto-distributor=--verbose,@foreign.rsp",),
+                      ("-Wl,--config=foreign.cfg",)):
+            with self.assertRaisesRegex(ValueError, "explicit flags"):
+                corpus_compilation_environment.validate_flags(flags)
+        corpus_compilation_environment.validate_flags(
+            ("-Wl,--as-needed,-O1", "--for-linker=--gc-sections",
+             "-Xlinker", "--gc-sections", "-mllvm=-inline-threshold=100", "-lm")
+        )
+
     def toolchain(self) -> corpus_gate.Toolchain:
         return corpus_gate.Toolchain(
             cc=self.tool_paths["cc"],
@@ -491,6 +527,33 @@ class NoFailureAsPassTest(CorpusGateTestBase):
         parsed, defect = corpus_gate.parse_d0_counts(counts)
         self.assertIsNone(parsed)
         self.assertIn("unexpected fields", defect)
+
+    def test_d0_counts_require_completed_current_schema(self) -> None:
+        path = self.work / "counts.json"
+        counts = {
+            **dict.fromkeys(corpus_gate.PRE_MAPPING_COUNT_FIELDS, 0),
+            "actors": 1,
+            "graphs": 1,
+            "central_incomplete_generate_invocations": 0,
+            "schema": "loom.pre_mapping.cli_evidence.1",
+            "status": "completed_selection",
+            "search_complete": True,
+            "planning": None,
+        }
+        path.write_text(json.dumps(counts))
+        self.assertEqual(corpus_gate.parse_d0_counts(path)[0]["actors"], 1)
+        for change, defect in (
+            ({"schema": "NOT_A_SCHEMA"}, "unrecognized"),
+            ({"status": "incomplete"}, "completed selection"),
+            ({"actors": True}, "non-negative integer"),
+            ({"central_incomplete_generate_invocations": 1}, "completeness"),
+            ({"planning": {}}, "Generate provenance"),
+        ):
+            with self.subTest(change=change):
+                path.write_text(json.dumps({**counts, **change}))
+                parsed, error = corpus_gate.parse_d0_counts(path)
+                self.assertIsNone(parsed)
+                self.assertIn(defect, error)
 
 
 if __name__ == "__main__":

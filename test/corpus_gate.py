@@ -62,7 +62,10 @@ sys.path.insert(0, str(TEST_ROOT))
 from config.timeout_budgets import Tier, seconds as timeout_seconds  # noqa: E402
 
 import corpus_inventory  # noqa: E402
+import corpus_compilation_environment  # noqa: E402
 import corpus_target_profile  # noqa: E402
+from corpus_d0_evidence import PRE_MAPPING_COUNT_FIELDS, read_d0_evidence  # noqa: E402
+from corpus_d0_provenance import CompilerRuntimeError, D0Selection, artifact_evidence  # noqa: E402
 from corpus_gate_outcome import CaseOutcome, CaseResult  # noqa: E402
 from corpus_gate_report import (  # noqa: E402
     CorpusGateReportContext,
@@ -86,15 +89,16 @@ from corpus_gate_scheduler import (  # noqa: E402
 )
 from corpus_workload_provider import (  # noqa: E402
     CmakeToolchain,
-    CmsisDspHarness,
     ProducedWorkload,
     WorkloadProviderError,
     cmake_build_command,
     cmake_configure_command,
+    effective_protocol_symbols,
     materialize_cmsis_dsp_harness,
     materialize_cmsis_nn_harness,
     supports_cmsis_nn_harness,
     supports_cmsis_dsp_harness,
+    validate_cmsis_nn_harness_row,
 )
 
 
@@ -125,16 +129,6 @@ TARGET_CODE_MODEL = "medany"
 LLVM_TRIPLE_LINE = 'target triple = "riscv64-unknown-unknown-elf"'
 LLVM_DATALAYOUT_LINE = 'target datalayout = "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128"'
 MLIR_TRIPLE_ATTRIBUTE = 'llvm.target_triple = "riscv64-unknown-unknown-elf"'
-PRE_MAPPING_COUNT_FIELDS = (
-    "actors",
-    "central_generate_input_artifacts",
-    "central_generate_invocations",
-    "central_generate_lineage_edges",
-    "central_generate_output_artifacts",
-    "central_plan_executions",
-    "graphs",
-)
-
 STAGES = ("llvm", "s0", "d0", "dfg-sim")
 WORKLOAD_STAGES = frozenset({"s0", "d0", "dfg-sim"})
 TARGET_PROFILE = corpus_inventory.PORTABLE_SCALAR_TARGET_PROFILE
@@ -221,6 +215,14 @@ class Toolchain:
     sysroot: Path
     gcc_toolchain: Path
 
+    @property
+    def archiver(self) -> Path:
+        return Path(self.llvm_dis).with_name("llvm-ar")
+
+    @property
+    def ranlib(self) -> Path:
+        return Path(self.llvm_dis).with_name("llvm-ranlib")
+
 
 @dataclass(frozen=True)
 class DfgExecutionLimits:
@@ -268,7 +270,7 @@ def run_quiet(command: Sequence[str], input_text: str | None = None) -> str:
         completed = subprocess.run(
             list(command),
             check=False,
-            env={**os.environ, "LC_ALL": "C"},
+            env=corpus_compilation_environment.environment(),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -655,35 +657,11 @@ def d0_module_defect(path: Path) -> str | None:
 
 
 def parse_d0_counts(path: Path) -> tuple[dict[str, int] | None, str | None]:
-    """Parse the structured graph/actor counts emitted by loom-pre-mapping.
-
-    Returns (counts, None) for a well-formed object, or (None, defect) when
-    the file is missing, unreadable, or not exactly the structured counts
-    the production tool emits.
-    """
+    """Project the graph and actor counts from legacy or current evidence."""
     try:
-        payload = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-    except OSError as exc:
-        return None, f"cannot read pre-Mapping counts {path}: {exc}"
-    except json.JSONDecodeError as exc:
-        return None, f"malformed pre-Mapping counts {path}: {exc}"
-    if not isinstance(payload, dict):
-        return None, f"pre-Mapping counts are not a JSON object: {path}"
-    expected_fields = set(PRE_MAPPING_COUNT_FIELDS)
-    if set(payload) != expected_fields:
-        return None, (
-            "pre-Mapping counts contain missing or unexpected fields "
-            f"(expected {sorted(expected_fields)}): {path}"
-        )
-    counts: dict[str, int] = {}
-    for key in PRE_MAPPING_COUNT_FIELDS:
-        value = payload.get(key)
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            return None, (
-                f"pre-Mapping counts lack a non-negative integer {key!r}: {path}"
-            )
-        counts[key] = value
-    return counts, None
+        return read_d0_evidence(path).counts, None
+    except ValueError as exc:
+        return None, str(exc)
 
 
 def _process_group_exists(process_group: int) -> bool:
@@ -733,7 +711,7 @@ def run_step(
                     stdout=log,
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
-                    env={**os.environ, "LC_ALL": "C"},
+                    env=corpus_compilation_environment.environment(),
                     cwd=cwd,
                 )
             except OSError as exc:
@@ -997,8 +975,8 @@ def _cmsis_cmake_toolchain(
     toolchain: Toolchain,
     suite: str,
     target_profile: str,
+    runtime_objects: Sequence[Path] = (),
 ) -> CmakeToolchain:
-    llvm_bin = Path(toolchain.llvm_dis).parent
     compiler_flags = [
         *target_flags(toolchain),
         *target_profile_compile_flags(suite, target_profile),
@@ -1015,16 +993,37 @@ def _cmsis_cmake_toolchain(
         "-Wl,--lto-O1",
         "-Xlinker",
         f"--plugin-opt=-mattr={TARGET_LTO_MATTR}",
+        *(str(path) for path in runtime_objects),
     ]
     return CmakeToolchain(
         c_compiler=toolchain.cc,
         cxx_compiler=toolchain.cxx,
-        archiver=llvm_bin / "llvm-ar",
-        ranlib=llvm_bin / "llvm-ranlib",
+        archiver=toolchain.archiver,
+        ranlib=toolchain.ranlib,
         compiler_flags=tuple(compiler_flags),
         linker_flags=tuple(linker_flags),
         system_name="Generic",
     )
+
+def _cmsis_float16_runtime(
+    toolchain: Toolchain, external_root: Path, provider_root: Path, deadline: float,
+) -> list[Path] | StepFailure:
+    # This target has no half-precision instructions. Clang's backend lowers
+    # half conversions to compiler helpers that its GCC runtime lacks.
+    builtins = external_root / "llvm" / "compiler-rt" / "lib" / "builtins"
+    objects = []
+    for symbol in ("extendhfsf2", "truncsfhf2"):
+        name = f"{symbol}.o"
+        target = provider_root / name
+        failure = run_step(
+            [toolchain.cc, *target_flags(toolchain), "-O2", "-ffreestanding",
+             "-c", str(builtins / f"{symbol}.c"), "-o", str(target)],
+            provider_root / f"{symbol}.log", deadline, CATEGORY_FINAL_LINK,
+        )
+        if failure is not None:
+            return failure
+        objects.append(target)
+    return objects
 
 
 def prepare_workload_providers(
@@ -1108,6 +1107,18 @@ def prepare_workload_providers(
                 for case in all_provider_cases
                 if case.target_profile == target_profile
             ]
+            if provider_name == "cmsis-nn":
+                validated = []
+                for case in provider_cases:
+                    try:
+                        validate_cmsis_nn_harness_row(case, external_root)
+                    except (OSError, WorkloadProviderError) as exc:
+                        results[case.identity] = StepFailure(CATEGORY_FINAL_LINK, str(exc))
+                    else:
+                        validated.append(case)
+                provider_cases = validated
+                if not provider_cases:
+                    continue
             provider_root = out_root / "_providers" / provider_name
             if target_profile != TARGET_PROFILE:
                 provider_root /= target_profile
@@ -1132,6 +1143,14 @@ def prepare_workload_providers(
                 continue
 
             target_build = provider_root / "target"
+            runtime_objects = []
+            if target_profile == STANDARD_FLOAT16_TARGET_PROFILE:
+                runtime_objects = _cmsis_float16_runtime(
+                    toolchain, external_root, provider_root, time.monotonic() + timeout
+                )
+                if isinstance(runtime_objects, StepFailure):
+                    fail_provider(runtime_objects)
+                    continue
             failure = run_step(
                 cmake_configure_command(
                     harness,
@@ -1141,6 +1160,7 @@ def prepare_workload_providers(
                         toolchain,
                         provider_name,
                         target_profile,
+                        runtime_objects,
                     ),
                 ),
                 provider_root / "target-configure.log",
@@ -1162,16 +1182,10 @@ def prepare_workload_providers(
                     try:
                         protocol_symbols = harness.protocol_symbols(case.executable)
                         if not protocol_symbols:
-                            if not isinstance(harness, CmsisDspHarness):
-                                raise WorkloadProviderError(
-                                    "CMSIS-NN provider produced an empty protocol"
-                                )
-                            if len(case.protocol) != 1:
-                                raise WorkloadProviderError(
-                                    "multi-call CMSIS-DSP workload requires an "
-                                    "atomic protocol wrapper"
-                                )
-                            protocol_symbols = (case.protocol[0].symbol,)
+                            raise WorkloadProviderError(
+                                "multi-call CMSIS-DSP workload requires an "
+                                "atomic protocol wrapper"
+                            )
                     except (GateConfigError, WorkloadProviderError) as exc:
                         results[case.identity] = StepFailure(
                             CATEGORY_FINAL_LINK_ARTIFACT, str(exc)
@@ -1216,6 +1230,7 @@ def run_case(
     dfg_simulation_timeout: float,
     provider_results: dict[str, ProducedWorkload | StepFailure],
     allowed_sources: frozenset[str],
+    d0_selection: dict | None = None,
 ) -> CaseResult:
     started = time.monotonic()
     deadline = started + case_timeout
@@ -1247,6 +1262,7 @@ def run_case(
             selected_sources=(
                 selected_sources if passed and stage == "dfg-sim" else None
             ),
+            d0_provenance=d0_selection,
         )
 
     try:
@@ -1307,7 +1323,7 @@ def run_case(
             )
         expected_entry_result: int | None = None
         if case.producer.kind == "direct-source":
-            protocol_symbols = tuple(call.symbol for call in case.protocol)
+            protocol_symbols = effective_protocol_symbols(case, external_root)
             prepared = prepare_linked_workload(
                 case,
                 toolchain,
@@ -1409,17 +1425,23 @@ def run_case(
             defect = d0_module_defect(d0_module)
             if defect is not None:
                 return finish(CATEGORY_D0_ARTIFACT, defect)
-            counts, defect = parse_d0_counts(counts_path)
-            if defect is not None:
-                return finish(CATEGORY_D0_ARTIFACT, defect)
-            assert counts is not None
-            graphs = counts["graphs"]
-            actors = counts["actors"]
+            try:
+                evidence = read_d0_evidence(counts_path)
+            except ValueError as exc:
+                return finish(CATEGORY_D0_ARTIFACT, str(exc))
+            graphs = evidence.counts["graphs"]
+            actors = evidence.counts["actors"]
             if graphs == 0 or actors == 0:
                 return finish(
                     CATEGORY_PRE_MAPPING,
                     "pre-Mapping selected no nonempty Spatial graph",
                 )
+            if d0_selection is not None and evidence.selected_root is not None:
+                d0_selection = {
+                    **d0_selection,
+                    "operator_protocol_symbols": list(protocol_symbols),
+                    "artifact_evidence": artifact_evidence(case_dir, evidence.selected_root),
+                }
             return finish(None, None)
 
         s0_module = case_dir / "program.scf.mlir"
@@ -1452,6 +1474,42 @@ def run_case(
         return finish(CATEGORY_INTERNAL, traceback.format_exc().rstrip())
 
 
+def d0_selection_context(cases, toolchain, external_root, candidate_jobs, config_path):
+    suites = {case.suite for case in cases}
+    tools = {
+        key: getattr(toolchain, key)
+        for key in ("cc", "cxx", "lld", "payload", "llvm_dis", "pre_mapping")
+    }
+    if suites & {"cmsis-dsp", "cmsis-nn"}:
+        tools.update(archiver=str(toolchain.archiver), ranlib=str(toolchain.ranlib))
+    return D0Selection(
+        ROOT, external_root, suites, tools,
+        {
+            "triple": TARGET_TRIPLE,
+            "march": TARGET_MARCH,
+            "mabi": TARGET_MABI,
+            "code_model": TARGET_CODE_MODEL,
+            "datalayout": LLVM_DATALAYOUT_LINE,
+            "sysroot": str(toolchain.sysroot),
+            "gcc_toolchain": str(toolchain.gcc_toolchain),
+        }, candidate_jobs, config_path,
+    )
+
+
+def describe_d0_selection(context, case, toolchain, external_root):
+    resolved = corpus_target_profile.resolve_target_profile(
+        case.suite, case.target_profile, TARGET_TRIPLE
+    )
+    compile_flags = []
+    if resolved.disposition is corpus_target_profile.TargetProfileDisposition.RUNNABLE:
+        compile_flags = [
+            *target_flags(toolchain),
+            *suite_compile_flags(case.suite, external_root, target_profile=case.target_profile),
+            *case.compiler_flags,
+        ]
+    return context.describe(case, compile_flags, lambda path: resolve_source(path, external_root))
+
+
 def run_cases(
     cases: Sequence[
         corpus_inventory.SourceTranslationUnit | corpus_inventory.ProgramWorkload
@@ -1482,6 +1540,15 @@ def run_cases(
     workload_cases = [
         case for case in cases if isinstance(case, corpus_inventory.ProgramWorkload)
     ]
+    selections = {}
+    if stage == "d0":
+        context = d0_selection_context(
+            workload_cases, toolchain, external_root, candidate_jobs, config_path
+        )
+        selections = {
+            case.identity: describe_d0_selection(context, case, toolchain, external_root)
+            for case in workload_cases
+        }
     provider_results = prepare_workload_providers(
         workload_cases,
         toolchain,
@@ -1510,6 +1577,7 @@ def run_cases(
                 dfg_simulation_timeout,
                 provider_results,
                 allowed_sources_by_suite[case.suite],
+                selections.get(case.identity),
             )
         finally:
             limiter.release(slots)
@@ -1716,19 +1784,23 @@ def main(argv: Sequence[str]) -> int:
         return 2
 
     started = time.monotonic()
-    results = run_cases(
-        selected,
-        args.stage,
-        toolchain,
-        external_root,
-        out_root,
-        args.jobs,
-        args.case_timeout,
-        args.candidate_jobs,
-        config_path,
-        dfg_limits,
-        args.dfg_simulation_timeout,
-    )
+    try:
+        results = run_cases(
+            selected,
+            args.stage,
+            toolchain,
+            external_root,
+            out_root,
+            args.jobs,
+            args.case_timeout,
+            args.candidate_jobs,
+            config_path,
+            dfg_limits,
+            args.dfg_simulation_timeout,
+        )
+    except CompilerRuntimeError as exc:
+        print(f"[corpus-gate] configuration error: {exc}", file=sys.stderr)
+        return 2
     duration = time.monotonic() - started
     report_context = CorpusGateReportContext(
         stage=args.stage,

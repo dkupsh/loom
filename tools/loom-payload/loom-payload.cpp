@@ -1,3 +1,5 @@
+#include "Common/LoadedLibraries.h"
+#include "Frontend/ContentRevision.h"
 #include "Frontend/Payload/AcceleratorFinalLink.h"
 #include "Frontend/Payload/PayloadCarrier.h"
 #include "Frontend/Payload/RelocatableAcceleratorPayload.h"
@@ -149,6 +151,8 @@ llvm::Error run() {
 } // namespace
 
 int main(int argc, char **argv) {
+  if (loom::reportFrontendRuntime(argc, argv, LOOM_ACTUAL_FRONTEND_REVISION))
+    return 0;
   llvm::InitLLVM init(argc, argv);
   llvm::cl::ParseCommandLineOptions(argc, argv,
                                     "Loom relocatable payload and final-link "
