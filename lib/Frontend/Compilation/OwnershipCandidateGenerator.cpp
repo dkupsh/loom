@@ -1944,9 +1944,13 @@ prepareSpatialOwnershipSelection(
     memoryServiceBody = selectedOperation;
   }
   std::vector<mlir::Operation *> addressIndexDependencies;
-  if (!sourceInductions && !pointerAddressed)
-    addressIndexDependencies = detail::retainAddressIndexDependencies(
-        selection->clone.get(), memoryServiceBody, liveIns);
+  if (!sourceInductions && !pointerAddressed) {
+    if (auto rejection = detail::retainAddressIndexDependencies(
+            selection->clone.get(), memoryServiceBody, liveIns,
+            addressIndexDependencies))
+      return reject(SpatialOwnershipCandidateRejectionKind::NonFinalizable,
+                    *rejection);
+  }
   if (std::optional<std::string> rejection =
           detail::completeMemoryServiceBoundary(memoryServiceBody, liveIns))
     return reject(SpatialOwnershipCandidateRejectionKind::NonFinalizable,

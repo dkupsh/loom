@@ -3,6 +3,7 @@
 #include "StructuredAddressIndexNarrowing.h"
 #include "StructuredCallSpecialization.h"
 
+#include "Common/PointerLayout.h"
 #include "Frontend/Analysis/MemoryAddressProjection.h"
 #include "Frontend/IR/LoomDialect.h"
 #include "Frontend/IR/LoomOps.h"
@@ -19,6 +20,8 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/Twine.h"
+
+#include <algorithm>
 
 namespace loom::frontend::detail {
 namespace {
@@ -113,12 +116,51 @@ bool hasLiteralAlignmentScale(mlir::Operation *operation, unsigned shift) {
   return false;
 }
 
+bool fitsDifferentIndexWidths(
+    const analysis::ResolvedLinearMemoryAddress &address,
+    unsigned canonicalBits, unsigned pointerBits) {
+  if (canonicalBits == pointerBits)
+    return true;
+  if (pointerBits > 64 || canonicalBits > 64)
+    return false;
+
+  // Individual GEP operands can fit even when their sum and bias do not.
+  // Compare the complete signed input domains after exact element division.
+  const unsigned limit =
+      std::min(canonicalBits, pointerBits - address.byteToElementShift);
+  llvm::APInt minimum(128, address.elementBias, true);
+  llvm::APInt maximum = minimum;
+  for (const auto &term : address.elementTerms) {
+    auto type = llvm::dyn_cast<mlir::IntegerType>(term.index.getType());
+    if (!type || type.getWidth() > 64)
+      return false;
+    auto literal = getIntegerLiteral(term.index);
+    auto low = literal ? literal.getValue()
+                       : llvm::APInt::getSignedMinValue(type.getWidth());
+    auto high = literal ? literal.getValue()
+                        : llvm::APInt::getSignedMaxValue(type.getWidth());
+    if (!low.isSignedIntN(pointerBits) || !high.isSignedIntN(pointerBits))
+      return false;
+    const llvm::APInt scale(128, term.scale);
+    auto lowTerm = low.sext(128).ashr(term.exactSignedDivideShift) * scale;
+    auto highTerm = high.sext(128).ashr(term.exactSignedDivideShift) * scale;
+    if (!lowTerm.isSignedIntN(limit) || !highTerm.isSignedIntN(limit))
+      return false;
+    minimum += lowTerm;
+    maximum += highTerm;
+    if (!minimum.isSignedIntN(limit) || !maximum.isSignedIntN(limit))
+      return false;
+  }
+  return minimum.isSignedIntN(limit) && maximum.isSignedIntN(limit);
+}
+
 } // namespace
 
-std::vector<mlir::Operation *>
+std::optional<std::string>
 retainAddressIndexDependencies(mlir::ModuleOp module,
                                llvm::ArrayRef<mlir::Operation *> selectedBody,
-                               std::vector<mlir::Value> &liveIns) {
+                               std::vector<mlir::Value> &liveIns,
+                               std::vector<mlir::Operation *> &retained) {
   auto indexWidth = getExplicitFixedAddressIndexWidth(module);
   if (!indexWidth || liveIns.empty())
     return {};
@@ -128,17 +170,17 @@ retainAddressIndexDependencies(mlir::ModuleOp module,
     topLevel->walk([&](mlir::Operation *nested) { selected.insert(nested); });
   llvm::SmallDenseSet<mlir::Value, 8> inputs(liveIns.begin(), liveIns.end());
   llvm::SetVector<mlir::Operation *> dependencies;
-  for (mlir::Operation *topLevel : selectedBody)
-    topLevel->walk([&](mlir::Operation *operation) {
+  for (mlir::Operation *topLevel : selectedBody) {
+    auto result = topLevel->walk([&](mlir::Operation *operation) {
       auto [address, element] = getSelectedRootRelativeAccess(operation);
       if (!address)
-        return;
+        return mlir::WalkResult::advance();
       auto projected = analysis::resolveLinearMemoryAddress(
           address, element, *indexWidth, [&](mlir::Value value) {
             return !isDefinedInSelection(value, selected);
           });
       if (!projected)
-        return;
+        return mlir::WalkResult::advance();
       for (const auto &term : projected->elementTerms) {
         if (!term.exactSignedDivideShift || !inputs.contains(term.index))
           continue;
@@ -147,6 +189,17 @@ retainAddressIndexDependencies(mlir::ModuleOp module,
             !(getIntegerLiteral(term.index) ||
               hasLiteralAlignmentScale(producer, term.exactSignedDivideShift)))
           continue;
+        auto pointer =
+            llvm::cast<mlir::LLVM::LLVMPointerType>(address.getType());
+        auto layout =
+            ::loom::resolvePointerLayout(operation, pointer.getAddressSpace());
+        if (!layout) {
+          llvm::consumeError(layout.takeError());
+          return mlir::WalkResult::interrupt();
+        }
+        if (!fitsDifferentIndexWidths(*projected, *indexWidth,
+                                      layout->addressBits))
+          return mlir::WalkResult::interrupt();
         // Clone the source operation and its literal operands verbatim.
         // The remaining inputs retain their source integer widths and values.
         for (mlir::Value operand : producer->getOperands()) {
@@ -157,12 +210,18 @@ retainAddressIndexDependencies(mlir::ModuleOp module,
         }
         dependencies.insert(producer);
       }
+      return mlir::WalkResult::advance();
     });
+    if (result.wasInterrupted())
+      return "cannot prove the outlined root-relative offset fits both the "
+             "LLVM address and canonical index widths";
+  }
   llvm::erase_if(liveIns, [&](mlir::Value input) {
     return dependencies.contains(input.getDefiningOp());
   });
   auto ordered = mlir::topologicalSort(dependencies);
-  return {ordered.begin(), ordered.end()};
+  retained.assign(ordered.begin(), ordered.end());
+  return std::nullopt;
 }
 
 std::optional<std::string>

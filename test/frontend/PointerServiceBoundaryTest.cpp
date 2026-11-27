@@ -316,6 +316,26 @@ module attributes {
     %value = llvm.load %address : !llvm.ptr<3> -> i32
     llvm.return %value : i32
   }
+  llvm.func @out_of_index_range(%descriptor: !llvm.ptr, %element: i32) -> i32 {
+    %back = arith.constant -4 : i64
+    %base = llvm.load %descriptor : !llvm.ptr -> !llvm.ptr
+    %next = llvm.getelementptr inbounds %base[%element]
+        : (!llvm.ptr, i32) -> !llvm.ptr, i32
+    %prev = llvm.getelementptr inbounds %next[%back]
+        : (!llvm.ptr, i64) -> !llvm.ptr, i8
+    %value = llvm.load %prev : !llvm.ptr -> i32
+    llvm.return %value : i32
+  }
+  llvm.func @fits_narrower_index(%descriptor: !llvm.ptr, %element: i16) -> i32 {
+    %back = arith.constant -4 : i64
+    %base = llvm.load %descriptor : !llvm.ptr -> !llvm.ptr
+    %next = llvm.getelementptr inbounds %base[%element]
+        : (!llvm.ptr, i16) -> !llvm.ptr, i32
+    %prev = llvm.getelementptr inbounds %next[%back]
+        : (!llvm.ptr, i64) -> !llvm.ptr, i8
+    %value = llvm.load %prev : !llvm.ptr -> i32
+    llvm.return %value : i32
+  }
 }
 )mlir",
                                                         &context);
@@ -395,6 +415,12 @@ module attributes {
   };
   requireRefusal("unknown", "root-relative address projection");
   requireRefusal("unprojectable_capture", "selected Spatial boundary");
+  requireRefusal("out_of_index_range",
+                 "LLVM address and canonical index widths");
+  auto fits = take(project("fits_narrower_index", false));
+  (void)take(
+      loom::lowering::lowerStructuredProgramToCanonicalDataflowWithProjection(
+          fits.structuredProgram));
 
   auto pointer = take(project("unknown", true));
   auto preserved = take(
