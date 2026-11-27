@@ -136,6 +136,40 @@ module {
   requireInvalid(
       {take(loom::ArtifactIdentity::fromBytes(foreign)), actors.front().entity},
       "foreign-artifact reference");
+
+  std::string cyclicSource;
+  llvm::raw_string_ostream cyclicIr(cyclicSource);
+  cyclicIr << R"mlir(
+module {
+  dataflow.graph private @cycle(%ctrl: none, %a: i32, %b: i32) -> i32
+      attributes {input_segments = array<i32: 2, 0, 0>,
+                  result_segments = array<i32: 1, 0, 0>} {
+    %c0 = arith.xori %c1, %c1 : i32
+    %c1 = arith.xori %c0, %c0 : i32
+    %x0 = arith.xori %a, %a : i32
+)mlir";
+  for (unsigned i = 1; i < 33; ++i)
+    cyclicIr << "    %x" << i << " = arith.xori %x" << i - 1
+             << ", %x" << i - 1 << " : i32\n";
+  cyclicIr << R"mlir(
+    %join = arith.xori %c0, %x32 : i32
+    %ret:2 = dataflow.sync %ctrl, %b : (none, i32) -> (none, i32)
+    dataflow.graph.return %ret#0, %ret#1 : none, i32
+  }
+}
+)mlir";
+  auto cyclicModule =
+      mlir::parseSourceString<mlir::ModuleOp>(cyclicSource, &context);
+  if (!cyclicModule)
+    fail("could not parse cyclic reconvergence fixture");
+  auto cyclicArtifact =
+      take(dataflow::finalizeCanonicalDataflow(cyclicModule.get()));
+  std::vector<dataflow::ActorRef> cyclicActors;
+  for (const auto &actor : cyclicArtifact.view().actors())
+    cyclicActors.push_back(actor.ref);
+  if (take(findShapeWitness(cyclicArtifact.view(), cyclicActors,
+                            ReconvergentShape{1, 32})))
+    fail("disconnected cyclic branches cannot have a common split");
 }
 
 } // namespace

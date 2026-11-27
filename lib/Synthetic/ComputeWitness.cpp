@@ -481,8 +481,10 @@ private:
     if (!isCompute(op))
       return false;
     used.insert(op);
+    llvm::DenseSet<Value> operands;
     for (Value operand : op->getOperands())
-      if (matchCyclic({operand, depth - 1}, second, used, support)) {
+      if (operands.insert(operand).second &&
+          matchCyclic({operand, depth - 1}, second, used, support)) {
         support.push_back(op);
         return true;
       }
