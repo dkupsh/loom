@@ -2,6 +2,7 @@
 #include "Evaluation/ProductionRegistry.h"
 
 #include "CanonicalSupport.h"
+#include "Evaluation/ModelParameter.h"
 #include "Evaluation/Request.h"
 
 #include "Common/ArtifactLocalReference.h"
@@ -325,6 +326,14 @@ llvm::Error validateDescriptor(const EvaluationModelDescriptor &descriptor) {
           slot.semanticRole +
           "' must declare exactly one parameter contract iff it accepts "
           "ModelParameterBundle");
+    if (slot.modelParameterContract) {
+      const auto contract = resolveModelParameterContract(*slot.modelParameterContract);
+      if (contract &&
+          std::holds_alternative<const MappingProviderPolicyContractDescriptor *>(
+              *contract))
+        return evaluationError(
+            "Evaluation model input slot cannot consume a Mapping-provider-policy");
+    }
     for (std::size_t previous = 0; previous < index; ++previous)
       if (descriptor.inputSlots[previous].semanticRole == slot.semanticRole)
         return evaluationError("model '" + descriptor.spelling +

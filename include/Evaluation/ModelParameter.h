@@ -73,8 +73,28 @@ struct ModelParameterContractDescriptor final {
       const ArtifactStore &artifactStore, const BlobStore &blobStore);
 };
 
+struct MappingProviderPolicyContractDescriptor final {
+  ModelParameterContractRef reference;
+  llvm::StringRef semanticDefinition;
+  std::uint64_t maximumPayloadBytes;
+
+  llvm::Expected<OwnerValue> (*adopt)(
+      llvm::ArrayRef<std::uint8_t> canonicalPayloadBytes);
+  llvm::Expected<std::vector<std::uint8_t>> (*encode)(
+      const OwnerValue &parameters);
+};
+
+using ModelParameterContractForm =
+    std::variant<const ModelParameterContractDescriptor *,
+                 const MappingProviderPolicyContractDescriptor *>;
+
 llvm::Error registerModelParameterContract(
     const ModelParameterContractDescriptor &descriptor);
+llvm::Error registerModelParameterContract(
+    const MappingProviderPolicyContractDescriptor &descriptor);
+
+std::optional<ModelParameterContractForm>
+resolveModelParameterContract(const ModelParameterContractRef &reference);
 
 const ModelParameterContractDescriptor *
 findModelParameterContract(const ModelParameterContractRef &reference);

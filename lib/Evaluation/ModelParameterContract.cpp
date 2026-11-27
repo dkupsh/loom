@@ -5,6 +5,7 @@
 #include "llvm/ADT/STLExtras.h"
 
 #include <algorithm>
+#include <map>
 #include <mutex>
 #include <vector>
 
@@ -18,8 +19,8 @@ std::mutex &contractMutex() {
   return mutex;
 }
 
-std::vector<const ModelParameterContractDescriptor *> &contracts() {
-  static std::vector<const ModelParameterContractDescriptor *> values;
+std::map<ModelParameterContractRef, ModelParameterContractForm> &contracts() {
+  static std::map<ModelParameterContractRef, ModelParameterContractForm> values;
   return values;
 }
 
@@ -187,40 +188,54 @@ std::vector<std::uint8_t> canonicalModelParameterContractReferenceBytes(
   return bytes;
 }
 
+namespace {
+
+llvm::Error registerContractForm(const ModelParameterContractRef &reference,
+                                 ModelParameterContractForm form) {
+  std::lock_guard<std::mutex> lock(contractMutex());
+  const auto [existing, inserted] = contracts().try_emplace(reference, form);
+  if (inserted || existing->second == form)
+    return llvm::Error::success();
+  return evaluationError(
+      "conflicting registration for model parameter contract '" +
+      reference.ownerRegistryIdentity() + "'");
+}
+
+} // namespace
+
 llvm::Error registerModelParameterContract(
     const ModelParameterContractDescriptor &descriptor) {
   if (llvm::Error error = validateDescriptor(descriptor))
     return error;
+  return registerContractForm(descriptor.reference, &descriptor);
+}
+
+llvm::Error registerModelParameterContract(
+    const MappingProviderPolicyContractDescriptor &descriptor) {
+  if (descriptor.semanticDefinition.empty() ||
+      descriptor.maximumPayloadBytes == 0 || !descriptor.adopt ||
+      !descriptor.encode)
+    return evaluationError("incomplete Mapping-provider-policy contract");
+  return registerContractForm(descriptor.reference, &descriptor);
+}
+
+std::optional<ModelParameterContractForm>
+resolveModelParameterContract(const ModelParameterContractRef &reference) {
   std::lock_guard<std::mutex> lock(contractMutex());
-  for (const ModelParameterContractDescriptor *existing : contracts()) {
-    if (existing->reference != descriptor.reference)
-      continue;
-    if (existing == &descriptor)
-      return llvm::Error::success();
-    return evaluationError(
-        "conflicting registration for model parameter contract '" +
-        descriptor.reference.ownerRegistryIdentity() + "'");
-  }
-  contracts().push_back(&descriptor);
-  llvm::sort(contracts(), [](const ModelParameterContractDescriptor *lhs,
-                             const ModelParameterContractDescriptor *rhs) {
-    return lhs->reference < rhs->reference;
-  });
-  return llvm::Error::success();
+  const auto found = contracts().find(reference);
+  if (found == contracts().end())
+    return std::nullopt;
+  return found->second;
 }
 
 const ModelParameterContractDescriptor *
 findModelParameterContract(const ModelParameterContractRef &reference) {
-  std::lock_guard<std::mutex> lock(contractMutex());
-  auto found =
-      llvm::lower_bound(contracts(), reference,
-                        [](const ModelParameterContractDescriptor *descriptor,
-                           const ModelParameterContractRef &requested) {
-                          return descriptor->reference < requested;
-                        });
-  if (found == contracts().end() || (*found)->reference != reference)
+  const auto form = resolveModelParameterContract(reference);
+  if (!form)
     return nullptr;
-  return *found;
+  const auto *predictor =
+      std::get_if<const ModelParameterContractDescriptor *>(&*form);
+  return predictor ? *predictor : nullptr;
 }
 
 llvm::Expected<OwnerValue>

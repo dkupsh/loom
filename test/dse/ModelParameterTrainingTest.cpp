@@ -371,11 +371,66 @@ void systemRuntimeIndependentCore() {
           "System Runtime trainer descriptor lost its fixed contract shape");
 }
 
+enum class PlacementPreference : std::uint8_t { LowOrdinal = 1, HighOrdinal };
+
+void mappingPolicyUsesCommonBundleAdoption() {
+  using namespace loom;
+  using namespace loom::evaluation;
+  static const MappingProviderPolicyContractDescriptor policy{
+      take(ModelParameterContractRef::get("test.placement_preference", {1, 0}, 0)),
+      "Placement preference by canonical occurrence ordinal",
+      1,
+      [](llvm::ArrayRef<std::uint8_t> bytes) -> llvm::Expected<OwnerValue> {
+        if (bytes.size() != 1 ||
+            (bytes.front() != static_cast<std::uint8_t>(PlacementPreference::LowOrdinal) &&
+             bytes.front() != static_cast<std::uint8_t>(PlacementPreference::HighOrdinal)))
+          return llvm::createStringError(std::errc::invalid_argument,
+                                         "unknown placement preference");
+        return OwnerValue::get(static_cast<PlacementPreference>(bytes.front()));
+      },
+      [](const OwnerValue &owner) -> llvm::Expected<std::vector<std::uint8_t>> {
+        const auto *preference = owner.getIf<PlacementPreference>();
+        if (!preference)
+          return llvm::createStringError(std::errc::invalid_argument,
+                                         "expected a typed placement preference");
+        return std::vector<std::uint8_t>{static_cast<std::uint8_t>(*preference)};
+      }};
+  requireSuccess(registerModelParameterContract(policy));
+  const auto contract = resolveModelParameterContract(policy.reference);
+  require(contract &&
+              std::get<const MappingProviderPolicyContractDescriptor *>(*contract) ==
+                  &policy &&
+              !findModelParameterContract(policy.reference),
+          "common registry lost the Mapping-provider-policy form");
+
+  TemporaryDirectory directory;
+  ArtifactStore store(directory.path());
+  BlobStore blobs(directory.blobPath());
+  const auto authored = take(finalizeModelParameterBundle(
+      policy.reference, OwnerValue::get(PlacementPreference::HighOrdinal),
+      store, blobs));
+  const auto imported =
+      take(importModelParameterBundle(authored.reference(), store, blobs));
+  require(imported.parametersIf<PlacementPreference>() &&
+              *imported.parametersIf<PlacementPreference>() ==
+                  PlacementPreference::HighOrdinal &&
+              imported.bundle().parameterContract() == policy.reference,
+          "common bundle import lost the typed policy parameter");
+  requireError(inferModelParameters(imported, {}).takeError(),
+               "model parameter contract is unregistered");
+
+  requireError(finalizeModelParameterBundle(
+                   policy.reference, OwnerValue::get(static_cast<PlacementPreference>(99)),
+                   store, blobs).takeError(),
+               "unknown placement preference");
+}
+
 } // namespace
 
 int main() {
   exactContractAndTrainingKernel();
   strictBundleAndGeneratorContracts();
+  mappingPolicyUsesCommonBundleAdoption();
   systemRuntimeIndependentCore();
   return EXIT_SUCCESS;
 }

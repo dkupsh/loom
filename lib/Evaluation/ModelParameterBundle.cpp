@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -102,17 +103,23 @@ decodeCanonicalBundle(llvm::ArrayRef<std::uint8_t> bytes) {
       owner, SchemaVersion{*major, *minor}, *kind);
   if (!reference)
     return reference.takeError();
-  if (!findModelParameterContract(*reference))
+  if (!resolveModelParameterContract(*reference))
     return invalid("parameter contract is unregistered");
   return DecodedBundleFields{std::move(*reference), std::move(*digest)};
 }
 
+std::optional<std::uint64_t> payloadBound(ModelParameterContractForm form) {
+  return std::visit(
+      [](const auto *descriptor) -> std::optional<std::uint64_t> {
+        return descriptor->maximumPayloadBytes;
+      },
+      form);
+}
+
+template <typename Descriptor>
 llvm::Expected<OwnerValue>
-adoptCanonicalParameters(const ModelParameterContractDescriptor &contract,
+adoptCanonicalParameters(const Descriptor &contract,
                          llvm::ArrayRef<std::uint8_t> payload) {
-  if (contract.maximumPayloadBytes &&
-      payload.size() > *contract.maximumPayloadBytes)
-    return invalid("parameter payload exceeds its contract byte bound");
   auto parameters = contract.adopt(payload);
   if (!parameters)
     return parameters.takeError();
@@ -124,12 +131,26 @@ adoptCanonicalParameters(const ModelParameterContractDescriptor &contract,
   if (!std::equal(encoded->begin(), encoded->end(), payload.begin(),
                   payload.end()))
     return invalid("parameter payload is not canonical under its contract");
-  auto targetKey = contract.parameterGroundTruthTargetKey(*parameters);
-  if (!targetKey)
-    return targetKey.takeError();
-  if (targetKey->empty())
-    return invalid("parameter payload has an empty ground-truth target key");
+  if constexpr (std::is_same_v<Descriptor, ModelParameterContractDescriptor>) {
+    auto targetKey = contract.parameterGroundTruthTargetKey(*parameters);
+    if (!targetKey)
+      return targetKey.takeError();
+    if (targetKey->empty())
+      return invalid("parameter payload has an empty ground-truth target key");
+  }
   return parameters;
+}
+
+llvm::Expected<OwnerValue>
+adoptCanonicalParameters(ModelParameterContractForm form,
+                         llvm::ArrayRef<std::uint8_t> payload) {
+  if (const auto bound = payloadBound(form); bound && payload.size() > *bound)
+    return invalid("parameter payload exceeds its contract byte bound");
+  return std::visit(
+      [&](const auto *contract) {
+        return adoptCanonicalParameters(*contract, payload);
+      },
+      form);
 }
 
 } // namespace
@@ -207,7 +228,7 @@ parseModelParameterBundle(llvm::StringRef jsonText) {
       static_cast<std::uint32_t>(*kind));
   if (!reference)
     return reference.takeError();
-  if (!findModelParameterContract(*reference))
+  if (!resolveModelParameterContract(*reference))
     return invalid("parameter contract is unregistered");
   auto digest = parseBlobDigestHex(*digestText);
   if (!digest)
@@ -223,13 +244,15 @@ finalizeModelParameterBundle(const ModelParameterContractRef &parameterContract,
                              const OwnerValue &parameters,
                              const ArtifactStore &artifactStore,
                              const BlobStore &blobStore) {
-  const ModelParameterContractDescriptor *contract =
-      findModelParameterContract(parameterContract);
+  const auto contract =
+      resolveModelParameterContract(parameterContract);
   if (!contract)
     return invalid("parameter contract is unregistered");
   if (!parameters)
     return invalid("parameter owner value is empty");
-  auto payload = contract->encode(parameters);
+  auto payload = std::visit(
+      [&](const auto *descriptor) { return descriptor->encode(parameters); },
+      *contract);
   if (!payload)
     return payload.takeError();
   auto adopted = adoptCanonicalParameters(*contract, *payload);
@@ -274,12 +297,11 @@ importModelParameterBundle(const ArtifactRootReference &reference,
         if (!std::equal(reencoded.bytes().begin(), reencoded.bytes().end(),
                         canonical->bytes().begin(), canonical->bytes().end()))
           return invalid("stored bundle root is not canonical");
-        const ModelParameterContractDescriptor *contract =
-            findModelParameterContract(bundle.parameterContract());
-        auto payload = contract->maximumPayloadBytes
-                           ? blobStore.get(bundle.payloadDigest(),
-                                           *contract->maximumPayloadBytes)
-                           : blobStore.get(bundle.payloadDigest());
+        const auto contract =
+            resolveModelParameterContract(bundle.parameterContract());
+        const auto bound = payloadBound(*contract);
+        auto payload = bound ? blobStore.get(bundle.payloadDigest(), *bound)
+                             : blobStore.get(bundle.payloadDigest());
         if (!payload)
           return payload.takeError();
         auto parameters = adoptCanonicalParameters(*contract, *payload);
@@ -291,14 +313,13 @@ importModelParameterBundle(const ArtifactRootReference &reference,
       },
       [&](const FinalizedModelParameterBundle &cached)
           -> llvm::Expected<std::uint64_t> {
-        const ModelParameterContractDescriptor *contract =
-            findModelParameterContract(cached.bundle().parameterContract());
+        const auto contract =
+            resolveModelParameterContract(cached.bundle().parameterContract());
         if (!contract)
           return invalid("parameter contract is unregistered");
-        return contract->maximumPayloadBytes
-                   ? blobStore.verify(cached.bundle().payloadDigest(),
-                                      *contract->maximumPayloadBytes)
-                   : blobStore.verify(cached.bundle().payloadDigest());
+        const auto bound = payloadBound(*contract);
+        return bound ? blobStore.verify(cached.bundle().payloadDigest(), *bound)
+                     : blobStore.verify(cached.bundle().payloadDigest());
       });
   if (!imported)
     return imported.takeError();

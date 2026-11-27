@@ -1,5 +1,5 @@
 #include "Evaluation/Request.h"
-#include "Evaluation/ModelParameterBundle.h"
+#include "Evaluation/ModelParameter.h"
 
 #include "Evaluation/ArtifactImportCache.h"
 
@@ -427,6 +427,9 @@ llvm::Error RequestVerifier::verify(const EvaluationRequest &request,
     const ModelInputBinding *input =
         request.modelBinding().findInputBinding(slot.slot);
     if (slot.modelParameterContract) {
+      if (!findModelParameterContract(*slot.modelParameterContract))
+        return evaluationError(
+            "model input slot requires an Evaluation-predictor contract");
       for (const ArtifactRootReference &artifact : input->artifacts) {
         auto bundle =
             importModelParameterBundle(artifact, artifactStore_, blobStore_);
