@@ -608,13 +608,18 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
           "problem"};
   }
   std::uint64_t correctionScratchBytes = 0;
+  std::uint64_t sharedCorrectionObservationBytes = 0;
   if (policy) {
     auto bound = detail::boundSpatialCorrectionStorage(*problem);
     if (!bound)
       return invalidInput(llvm::toString(bound.takeError()));
     correctionScratchBytes = bound->workerBytes;
-    if (!llvm::checkedAddUnsigned(sharedPolicyBytes,
-                                  problem->statistics().context.retainedBytes))
+    sharedCorrectionObservationBytes = bound->sharedObservationBytes;
+    const auto sharedProblemBytes = llvm::checkedAddUnsigned(
+        problem->statistics().context.retainedBytes,
+        sharedCorrectionObservationBytes);
+    if (!sharedProblemBytes ||
+        !llvm::checkedAddUnsigned(sharedPolicyBytes, *sharedProblemBytes))
       return invalidInput("shared correction memory reservation overflows");
   }
   const FrozenSpatialPnrProblemHandle &frozenProblem = problem;
@@ -749,7 +754,7 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
       detail::resolveWorkerAllocation(
           inputs.candidateWorkerCount, restartCount, problem->statistics(),
           workerScratchReservationBytes, executionBudget, calibrateWorkerMemory,
-          sharedPolicyBytes);
+          sharedPolicyBytes, sharedCorrectionObservationBytes);
   if (calibrateWorkerMemory && !replay)
     workerAllocation.actualWorkerCount =
         std::max(1U, std::min(workerAllocation.actualWorkerCount,

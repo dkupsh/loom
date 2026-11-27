@@ -6,6 +6,7 @@
 namespace loom::pnr::detail {
 
 struct SpatialCorrectionStorageBounds final {
+  std::uint64_t sharedObservationBytes;
   std::uint64_t observationAndInferenceBytes;
   std::uint64_t decisionsBytes;
   std::uint64_t routedSnapshotBytes;

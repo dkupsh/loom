@@ -76,13 +76,18 @@ struct CorrectionNodeColumns final {
   std::vector<std::int32_t> unroutedSinks;
   std::vector<std::int8_t> tagState;
 
-  auto columns() {
-    return std::tie(kind, operation, coveredOperations, bitWidth,
-                    contextCapacity, contextOccupied, overuse, routePressure,
-                    routeHeadroom, domainSize, movable, hardwareClass,
-                    residentDemand, bound, fanIn, fanOut, sinks, unroutedSinks,
-                    tagState);
+private:
+  template <typename Columns> static auto columnsOf(Columns &c) {
+    return std::tie(c.kind, c.operation, c.coveredOperations, c.bitWidth,
+                    c.contextCapacity, c.contextOccupied, c.overuse,
+                    c.routePressure, c.routeHeadroom, c.domainSize, c.movable,
+                    c.hardwareClass, c.residentDemand, c.bound, c.fanIn,
+                    c.fanOut, c.sinks, c.unroutedSinks, c.tagState);
   }
+
+public:
+  auto columns() { return columnsOf(*this); }
+  auto columns() const { return columnsOf(*this); }
 };
 
 struct CorrectionArcColumns final {

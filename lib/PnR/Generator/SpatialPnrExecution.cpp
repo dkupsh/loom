@@ -13,18 +13,19 @@ SpatialPnrWorkerAllocation resolveWorkerAllocation(
     const SpatialActiveProblemStatistics &problemStatistics,
     std::uint64_t workerScratchReservationBytes,
     ExecutionResourceBudget executionBudget, bool memoryCalibrated,
-    std::uint64_t sharedPolicyParameterBytes) {
+    std::uint64_t sharedPolicyParameterBytes,
+    std::uint64_t sharedCorrectionObservationBytes) {
   SpatialPnrWorkerAllocation allocation;
   allocation.configuredWorkerCount = configuredWorkerCount;
   allocation.restartCount = restartCount;
-  allocation.sharedProblemRetainedBytes =
-      problemStatistics.context.retainedBytes;
   allocation.sharedPolicyParameterBytes = sharedPolicyParameterBytes;
   const auto saturatingAdd = [](std::uint64_t lhs, std::uint64_t rhs) {
     return rhs > std::numeric_limits<std::uint64_t>::max() - lhs
                ? std::numeric_limits<std::uint64_t>::max()
                : lhs + rhs;
   };
+  allocation.sharedProblemRetainedBytes = saturatingAdd(
+      problemStatistics.context.retainedBytes, sharedCorrectionObservationBytes);
   allocation.activeRouteGraphUnitCount =
       saturatingAdd(saturatingAdd(problemStatistics.activeEndpointCount,
                                   problemStatistics.activeTraversalCount),

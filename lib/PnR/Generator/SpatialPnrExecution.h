@@ -32,7 +32,8 @@ SpatialPnrWorkerAllocation resolveWorkerAllocation(
     const SpatialActiveProblemStatistics &problemStatistics,
     std::uint64_t workerScratchReservationBytes,
     ExecutionResourceBudget executionBudget, bool memoryCalibrated,
-    std::uint64_t sharedPolicyParameterBytes = 0);
+    std::uint64_t sharedPolicyParameterBytes = 0,
+    std::uint64_t sharedCorrectionObservationBytes = 0);
 
 void emitInvocationExecutionStatistics(
     const SpatialPnrWorkerAllocation &allocation,
