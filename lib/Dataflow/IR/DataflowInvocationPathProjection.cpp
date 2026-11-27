@@ -29,28 +29,25 @@ llvm::Error unsupportedInvocation(const llvm::Twine &message) {
       "dataflow_direct_invocation_invalid: " + message);
 }
 
-llvm::Expected<std::vector<CanonicalDirectInvocationPathView>>
-enumerateDirectInvocationPaths(mlir::ModuleOp module,
-                               llvm::StringRef entrySymbol,
-                               mlir::LLVM::LLVMFuncOp target) {
-  auto entry = mlir::dyn_cast_or_null<mlir::LLVM::LLVMFuncOp>(
-      mlir::SymbolTable::lookupSymbolIn(module, entrySymbol));
-  if (!entry || entry.isExternal() || !target || target.isExternal())
-    return invocationPathError("entry or target is not a defined LLVM "
-                               "callable");
-
-  std::vector<CanonicalDirectInvocationPathView> result;
-  if (entry == target)
-    result.push_back({});
-
-  std::vector<mlir::CallOpInterface> path;
+class DirectInvocationClosure {
+  struct Edge {
+    mlir::CallOpInterface call;
+    mlir::LLVM::LLVMFuncOp callee;
+  };
+  llvm::DenseMap<mlir::Operation *, llvm::SmallVector<Edge, 4>> edges;
   llvm::SmallPtrSet<mlir::Operation *, 16> active;
-  std::function<llvm::Error(mlir::LLVM::LLVMFuncOp)> visit =
-      [&](mlir::LLVM::LLVMFuncOp function) -> llvm::Error {
+
+public:
+  // A completed callable is validated once, even when many paths share it.
+  // The active set still detects cycles, including descendants of a root.
+  llvm::Error validate(mlir::LLVM::LLVMFuncOp function) {
+    if (edges.contains(function.getOperation()))
+      return llvm::Error::success();
     if (!active.insert(function.getOperation()).second)
       return unsupportedInvocation("application invocation closure is "
                                    "recursive at '" + function.getSymName() +
                                    "'");
+    llvm::SmallVector<Edge, 4> calls;
     llvm::Error error = llvm::Error::success();
     function.walk([&](mlir::Operation *operation) {
       if (error)
@@ -79,22 +76,59 @@ enumerateDirectInvocationPaths(mlir::ModuleOp module,
       }
       if (callee.isExternal())
         return mlir::WalkResult::advance();
-      path.push_back(call);
-      if (callee == target)
-        result.push_back({path});
-      if (llvm::Error nested = visit(callee))
+      calls.push_back({call, callee});
+      if (llvm::Error nested = validate(callee))
         error = std::move(nested);
-      path.pop_back();
       return error ? mlir::WalkResult::interrupt()
                    : mlir::WalkResult::advance();
     });
     active.erase(function.getOperation());
+    if (!error)
+      edges.try_emplace(function.getOperation(), std::move(calls));
     return error;
-  };
-  if (llvm::Error error = visit(entry))
-    return std::move(error);
-  return result;
-}
+  }
+
+  bool contains(mlir::LLVM::LLVMFuncOp function) const {
+    return edges.contains(function.getOperation());
+  }
+
+  std::vector<CanonicalDirectInvocationPathView>
+  paths(mlir::LLVM::LLVMFuncOp entry, mlir::LLVM::LLVMFuncOp target) const {
+    llvm::DenseMap<mlir::Operation *, bool> reachesTarget;
+    std::function<bool(mlir::LLVM::LLVMFuncOp)> reaches =
+        [&](mlir::LLVM::LLVMFuncOp function) {
+      auto known = reachesTarget.find(function.getOperation());
+      if (known != reachesTarget.end())
+        return known->second;
+      bool reachable = function == target;
+      for (const Edge &edge : edges.find(function.getOperation())->second)
+        reachable |= reaches(edge.callee);
+      reachesTarget.try_emplace(function.getOperation(), reachable);
+      return reachable;
+    };
+    if (!reaches(entry))
+      return {};
+
+    std::vector<CanonicalDirectInvocationPathView> result;
+    std::vector<mlir::CallOpInterface> path;
+    std::function<void(mlir::LLVM::LLVMFuncOp)> enumerate =
+        [&](mlir::LLVM::LLVMFuncOp function) {
+      if (function == target) {
+        result.push_back({path});
+        return;
+      }
+      for (Edge edge : edges.find(function.getOperation())->second) {
+        if (!reachesTarget.lookup(edge.callee.getOperation()))
+          continue;
+        path.push_back(edge.call);
+        enumerate(edge.callee);
+        path.pop_back();
+      }
+    };
+    enumerate(entry);
+    return result;
+  }
+};
 
 } // namespace
 
@@ -112,21 +146,17 @@ CanonicalDataflowProgramView::projectRootThreadLaunchesReachableFromAbiEntry(
         "application ABI entry is not a defined LLVM function");
 
   std::vector<RootThreadLaunchRef> roots;
-  llvm::DenseMap<mlir::Operation *, bool> reachableOwners;
+  DirectInvocationClosure closure;
+  // Preserve the empty-root case, which has no invocation to project.
+  if (!rootThreadLaunches_.empty())
+    if (llvm::Error error = closure.validate(entry))
+      return std::move(error);
   for (const CanonicalRootThreadLaunchView &root : rootThreadLaunches_) {
     auto owner = root.op->getParentOfType<mlir::LLVM::LLVMFuncOp>();
     if (!owner || owner.isExternal())
       return invocationPathError(
           "root launch is not owned by a defined LLVM callable");
-    auto [known, inserted] =
-        reachableOwners.try_emplace(owner.getOperation(), false);
-    if (inserted) {
-      auto paths = enumerateDirectInvocationPaths(module_, entrySymbol, owner);
-      if (!paths)
-        return paths.takeError();
-      known->second = !paths->empty();
-    }
-    if (known->second)
+    if (closure.contains(owner))
       roots.push_back(root.ref);
   }
   return roots;
@@ -144,10 +174,15 @@ CanonicalDataflowProgramView::projectRootThreadInvocationPathsFromAbiEntry(
   if (!owner || owner.isExternal())
     return invocationPathError(
         "root launch is not owned by a defined LLVM callable");
-  auto paths = enumerateDirectInvocationPaths(module_, entrySymbol, owner);
-  if (!paths)
-    return paths.takeError();
-  if (paths->empty())
+  auto entry = mlir::dyn_cast_or_null<mlir::LLVM::LLVMFuncOp>(
+      mlir::SymbolTable::lookupSymbolIn(module_, entrySymbol));
+  if (!entry || entry.isExternal())
+    return invocationPathError("entry or target is not a defined LLVM callable");
+  DirectInvocationClosure closure;
+  if (llvm::Error error = closure.validate(entry))
+    return std::move(error);
+  auto paths = closure.paths(entry, owner);
+  if (paths.empty())
     return invocationPathError(
         "root owner '" + owner.getSymName() +
         "' has no direct call path from application entry '" + entrySymbol +

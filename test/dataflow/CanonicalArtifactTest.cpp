@@ -1316,7 +1316,7 @@ module attributes {
 
 void exceptionalInvocationReachability() {
   const char *test = "exceptionalInvocationReachability";
-  auto artifact = finalize(test, R"mlir(
+  std::string source = R"mlir(
 module {
   dataflow.graph private @g(%start: none)
       attributes {input_segments = array<i32: 0, 0, 0>,
@@ -1360,7 +1360,8 @@ module {
     llvm.return
   }
 }
-)mlir");
+)mlir";
+  auto artifact = finalize(test, source);
   const auto &view = artifact.view();
   auto roots = take(test,
       view.projectRootThreadLaunchesReachableFromAbiEntry("direct_entry"));
@@ -1380,6 +1381,83 @@ module {
     require(test, llvm::errorToErrorCode(unproved.takeError()) ==
                       std::errc::not_supported,
             "an unproved closure lost its unsupported result");
+  }
+
+  // A shared acyclic closure below the root has one root path, regardless of
+  // the number of syntactic paths through its ordinary helper functions.
+  source.erase(source.find_last_of('}'));
+  const std::string rootReturn =
+      "%handle = dataflow.thread.launch @t() : () -> !dataflow.thread_token\n"
+      "    llvm.return";
+  source.replace(source.find(rootReturn), rootReturn.size(),
+                 "%handle = dataflow.thread.launch @t() : () -> "
+                 "!dataflow.thread_token\n"
+                 "    llvm.call @helper0() : () -> ()\n    llvm.return");
+  for (unsigned i = 0; i < 40; ++i) {
+    std::string next = "@helper" + std::to_string(i + 1) + "() : () -> ()\n";
+    source += "llvm.func @helper" + std::to_string(i) + "() {\n"
+              "  %c = llvm.mlir.constant(true) : i1\n"
+              "  llvm.cond_br %c, ^left, ^right\n"
+              "^left:\n  llvm.call " + next + "  llvm.return\n"
+              "^right:\n  llvm.call " + next + "  llvm.return\n}\n";
+  }
+  source += R"mlir(
+  llvm.func @helper40() { llvm.return }
+  llvm.func @shared() {
+    llvm.call @owner() : () -> ()
+    llvm.return
+  }
+  llvm.func @twice() {
+    llvm.call @shared() : () -> ()
+    llvm.call @shared() : () -> ()
+    llvm.return
+  }
+  llvm.func @diamond_entry() {
+    llvm.call @twice() : () -> ()
+    llvm.call @twice() : () -> ()
+    llvm.return
+  }
+}
+)mlir";
+  auto sharedArtifact = finalize(test, source);
+  const auto &sharedView = sharedArtifact.view();
+  auto sharedRoots = take(test,
+      sharedView.projectRootThreadLaunchesReachableFromAbiEntry("direct_entry"));
+  require(test, sharedRoots.size() == 1, "shared closure lost its root");
+  auto single = take(test, sharedView.projectRootThreadInvocationPathsFromAbiEntry(
+                              "direct_entry", sharedRoots.front()));
+  require(test, single.size() == 1 && single.front().calls.size() == 1,
+          "descendant paths changed root multiplicity");
+  auto diamond = take(test, sharedView.projectRootThreadInvocationPathsFromAbiEntry(
+                               "diamond_entry", sharedRoots.front()));
+  require(test, diamond.size() == 4, "shared callees collapsed distinct paths");
+  std::set<std::vector<mlir::Operation *>> distinct;
+  for (const auto &path : diamond) {
+    std::vector<mlir::Operation *> calls;
+    for (auto call : path.calls)
+      calls.push_back(call.getOperation());
+    require(test, calls.size() == 3, "shared path has the wrong depth");
+    distinct.insert(std::move(calls));
+  }
+  require(test, distinct.size() == 4, "invocation paths repeat call sites");
+  for (const char *body : {
+           "%callee = llvm.mlir.undef : !llvm.ptr\n"
+           "llvm.call %callee() : !llvm.ptr, () -> ()\n",
+           "llvm.call @helper0() : () -> ()\n"}) {
+    std::string unsafe = source;
+    const std::string leaf = "llvm.func @helper40() { llvm.return }";
+    unsafe.replace(unsafe.find(leaf), leaf.size(),
+                   std::string("llvm.func @helper40() {\n") + body +
+                       "llvm.return }\n");
+    auto unsafeArtifact = finalize(test, unsafe);
+    const auto &unsafeView = unsafeArtifact.view();
+    for (const char *entry : {"direct_entry", "owner"}) {
+      auto unproved = unsafeView.projectRootThreadLaunchesReachableFromAbiEntry(entry);
+      require(test, !unproved, "an unsafe descendant of the root was ignored");
+      require(test, llvm::errorToErrorCode(unproved.takeError()) ==
+                        std::errc::not_supported,
+              "an unsafe descendant lost its unsupported result");
+    }
   }
 }
 
