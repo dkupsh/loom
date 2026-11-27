@@ -8,18 +8,18 @@
 
 namespace loom::pnr::detail {
 
-SpatialPnrWorkerAllocation
-resolveWorkerAllocation(std::uint32_t configuredWorkerCount,
-                        std::uint32_t restartCount,
-                        const SpatialActiveProblemStatistics &problemStatistics,
-                        std::uint64_t workerScratchReservationBytes,
-                        ExecutionResourceBudget executionBudget,
-                        bool memoryCalibrated) {
+SpatialPnrWorkerAllocation resolveWorkerAllocation(
+    std::uint32_t configuredWorkerCount, std::uint32_t restartCount,
+    const SpatialActiveProblemStatistics &problemStatistics,
+    std::uint64_t workerScratchReservationBytes,
+    ExecutionResourceBudget executionBudget, bool memoryCalibrated,
+    std::uint64_t sharedPolicyParameterBytes) {
   SpatialPnrWorkerAllocation allocation;
   allocation.configuredWorkerCount = configuredWorkerCount;
   allocation.restartCount = restartCount;
   allocation.sharedProblemRetainedBytes =
       problemStatistics.context.retainedBytes;
+  allocation.sharedPolicyParameterBytes = sharedPolicyParameterBytes;
   const auto saturatingAdd = [](std::uint64_t lhs, std::uint64_t rhs) {
     return rhs > std::numeric_limits<std::uint64_t>::max() - lhs
                ? std::numeric_limits<std::uint64_t>::max()
@@ -46,10 +46,11 @@ resolveWorkerAllocation(std::uint32_t configuredWorkerCount,
                                             *allocation.cpuLimitedWorkerCount);
   }
   if (executionBudget.memoryBytes) {
+    const std::uint64_t sharedBytes = saturatingAdd(
+        allocation.sharedProblemRetainedBytes, sharedPolicyParameterBytes);
     const std::uint64_t workerBytes =
-        *executionBudget.memoryBytes > allocation.sharedProblemRetainedBytes
-            ? *executionBudget.memoryBytes -
-                  allocation.sharedProblemRetainedBytes
+        *executionBudget.memoryBytes > sharedBytes
+            ? *executionBudget.memoryBytes - sharedBytes
             : 0;
     const std::uint64_t memoryWorkers =
         allocation.workerScratchReservationBytes == 0
@@ -91,10 +92,14 @@ void emitInvocationExecutionStatistics(
             allocation.routeGraphLimitedWorkerCount;
         fields["worker_scratch_reservation_bytes"] =
             allocation.workerScratchReservationBytes;
+        fields["correction_scratch_reservation_bytes"] =
+            allocation.correctionScratchReservationBytes;
         fields["maximum_observed_worker_scratch_bytes"] =
             allocation.maximumObservedWorkerScratchBytes;
         fields["shared_problem_retained_bytes"] =
             allocation.sharedProblemRetainedBytes;
+        fields["shared_policy_parameter_bytes"] =
+            allocation.sharedPolicyParameterBytes;
         fields["memory_calibrated"] = allocation.memoryCalibrated;
         if (allocation.cpuLimitedWorkerCount)
           fields["cpu_limited_worker_count"] =

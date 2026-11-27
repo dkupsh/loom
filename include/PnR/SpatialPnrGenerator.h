@@ -188,6 +188,7 @@ enum class SpatialPnrInterruptionStage : std::uint8_t {
   FinalClosure,
   CandidateVerification,
   CandidateFinalization,
+  Correction,
 };
 
 llvm::StringRef
@@ -208,6 +209,7 @@ struct SpatialPnrSearchFrontier final {
   std::uint64_t finalClosureAttempts = 0;
   std::uint64_t finalizedRestarts = 0;
   std::uint64_t publicationSlots = 0;
+  std::uint64_t correctionSteps = 0;
 };
 
 struct SpatialPnrClosureResidual final {
@@ -246,6 +248,7 @@ struct UnsupportedSpatialPnrGeneration final {
 
 enum class InvalidSpatialPnrGenerationReason : std::uint8_t {
   FrozenInput,
+  CorrectionTraceMismatch,
 };
 
 struct InvalidSpatialPnrGeneration final {
@@ -263,6 +266,7 @@ enum class InternalSpatialPnrGenerationReason : std::uint8_t {
   CandidateVerification,
   CandidateFinalization,
   AccountingOverflow,
+  Correction,
 };
 
 struct InternalSpatialPnrGeneration final {
@@ -277,6 +281,8 @@ using SpatialPnrGenerationOutcome =
                  InterruptedSpatialPnrGeneration,
                  UnsupportedSpatialPnrGeneration, InvalidSpatialPnrGeneration,
                  InternalSpatialPnrGeneration>;
+
+struct SpatialPnrCorrectionInputs;
 
 struct SpatialPnrGenerationInputs final {
   const ::dataflow::CanonicalDataflowProgramView &dataflow;
@@ -303,6 +309,7 @@ struct SpatialPnrGenerationInputs final {
   /// Optional one-shot ordinal-zero seed prepared by a deterministic ranking
   /// pass. The formal owner consumes the handoff and accounts its seed work.
   SpatialPathFinderSeedHandoffHandle preparedCanonicalSeed = nullptr;
+  const SpatialPnrCorrectionInputs *correction = nullptr;
 };
 
 /// Runs the fixed canonical Spatial restart sequence for one exact D/T/F/C/K

@@ -1,6 +1,7 @@
 #ifndef LOOM_PNR_GENERATOR_SPATIALPNRRESTART_H
 #define LOOM_PNR_GENERATOR_SPATIALPNRRESTART_H
 
+#include "PnR/SpatialCorrection.h"
 #include "PnR/SpatialPnrGenerator.h"
 
 namespace loom::pnr::detail {
@@ -12,6 +13,9 @@ enum class SpatialRestartDisposition : std::uint8_t {
   Incomplete,
   Interrupted,
   Internal,
+  UnplacedRealizations,
+  CorrectionTraceMismatch,
+  Omitted,
 };
 
 struct SpatialRestartCandidateSummary final {
@@ -22,6 +26,12 @@ struct SpatialRestartCandidateSummary final {
 struct SpatialFinalizedRestart final {
   ArtifactRootReference reference;
   SpatialRestartCandidateSummary summary;
+};
+
+struct SpatialCorrectionRestartSummary final {
+  SpatialCorrectionStatistics run;
+  std::optional<SpatialCorrectionHandoffKind> handoff;
+  std::optional<dse::ObjectiveVector> handoffObjective;
 };
 
 struct SpatialRestartResult final {
@@ -38,12 +48,23 @@ struct SpatialRestartResult final {
       graphBoundaryEndpointHall = std::nullopt;
   std::uint64_t workerScratchRetainedBytes = 0;
   std::optional<SpatialFinalizedRestart> finalized = std::nullopt;
+  std::optional<SpatialCorrectionRestartSummary> correction = std::nullopt;
+  std::optional<std::uint64_t> unplacedRealizations = std::nullopt;
 };
 
 SpatialRestartResult
 runSpatialRestart(const FrozenSpatialPnrProblemHandle &problem,
                   std::uint32_t attempt, ExecutionControlView executionControl,
                   SpatialPathFinderSeedHandoffHandle preparedSeedHandoff);
+
+SpatialRestartResult runSpatialCorrectionRestart(
+    const FrozenSpatialPnrProblemHandle &problem, std::uint32_t attempt,
+    const SpatialPnrCorrectionInputs &inputs, ExecutionControlView control);
+
+void emitSpatialCorrectionRestart(std::uint32_t attempt,
+                                  const SpatialRestartResult &result,
+                                  llvm::StringRef slotResult,
+                                  llvm::StringRef slotOwner);
 
 } // namespace loom::pnr::detail
 

@@ -1,0 +1,237 @@
+#include "SpatialPnrRestart.h"
+
+#include "PnR/SpatialPnrStages.h"
+#include "SpatialPnrAccounting.h"
+
+#include "Common/MappingDebugLog.h"
+
+namespace loom::pnr::detail {
+namespace {
+
+llvm::StringRef spelling(SpatialCorrectionEnding ending) {
+  switch (ending) {
+  case SpatialCorrectionEnding::NoAnchors:
+    return "no_anchors";
+  case SpatialCorrectionEnding::StepLimitReached:
+    return "step_limit_reached";
+  case SpatialCorrectionEnding::NoProgressLimitReached:
+    return "no_progress_limit_reached";
+  case SpatialCorrectionEnding::FirstFeasible:
+    return "first_feasible";
+  }
+  llvm_unreachable("unknown correction ending");
+}
+
+llvm::StringRef spelling(SpatialCorrectionHandoffKind handoff) {
+  switch (handoff) {
+  case SpatialCorrectionHandoffKind::Feasible:
+    return "feasible";
+  case SpatialCorrectionHandoffKind::Routed:
+    return "routed";
+  case SpatialCorrectionHandoffKind::Complete:
+    return "complete";
+  }
+  llvm_unreachable("unknown correction handoff");
+}
+
+llvm::json::Value objectiveCodes(const dse::ObjectiveVector &objective) {
+  llvm::json::Array codes;
+  for (auto code : objective.codes())
+    codes.push_back(code);
+  return codes;
+}
+
+} // namespace
+
+SpatialRestartResult runSpatialCorrectionRestart(
+    const FrozenSpatialPnrProblemHandle &problem, std::uint32_t attempt,
+    const SpatialPnrCorrectionInputs &inputs, ExecutionControlView control) {
+  using Disposition = SpatialRestartDisposition;
+  using Owner = InternalSpatialPnrGenerationReason;
+  using Stage = SpatialPnrInterruptionStage;
+  using Start = SpatialCorrectionStartKind;
+  SpatialRestartResult result;
+  result.internalReason = Owner::Correction;
+  result.interruptionStage = Stage::SeedConstruction;
+
+  const auto *replay = std::get_if<SpatialCorrectionReplay>(&inputs.source);
+  const SpatialRecordedCorrectionSlot *recorded = nullptr;
+  if (replay) {
+    if (!replay->slots[attempt]) {
+      result.disposition = Disposition::Omitted;
+      return result;
+    }
+    recorded = &*replay->slots[attempt];
+  }
+
+  SpatialCorrectionRun correction(attempt);
+  const auto finish = [&]() -> SpatialRestartResult {
+    if (result.workerScratchRetainedBytes == 0)
+      result.workerScratchRetainedBytes = correction.retainedExecutorBytes();
+    if (correction.statistics().startObjective) {
+      if (!result.correction)
+        result.correction.emplace();
+      result.correction->run = correction.statistics();
+    }
+    if (inputs.record)
+      inputs.record(attempt, correction.decisions(),
+                    correction.statistics().ending);
+    return std::move(result);
+  };
+  const auto fail = [&](llvm::Error error, Owner owner = Owner::Correction) {
+    result.internalReason = owner;
+    if (recorded && error.isA<SpatialUnsupportedCorrectionAction>())
+      result.disposition = Disposition::CorrectionTraceMismatch;
+    result.diagnostic = llvm::toString(std::move(error));
+    return finish();
+  };
+  const auto mismatch = [&](llvm::StringRef diagnostic) {
+    result.disposition = Disposition::CorrectionTraceMismatch;
+    result.diagnostic = diagnostic.str();
+    return finish();
+  };
+  const auto unplaced = [&](bool limit) {
+    result.disposition = Disposition::UnplacedRealizations;
+    result.semanticLimitReached = limit;
+    result.unplacedRealizations = correction.statistics().unplaced;
+    result.diagnostic = "unplaced realizations: " +
+                        std::to_string(*result.unplacedRealizations);
+    return finish();
+  };
+  if (control.stopRequested()) {
+    result.disposition = Disposition::Interrupted;
+    return finish();
+  }
+  const auto work = canonicalSpatialWorkLedger(result.accounting);
+  if (llvm::Error error = work.plan(SpatialPnrWorkKind::SeedAttempt))
+    return fail(std::move(error), Owner::AccountingOverflow);
+  if (llvm::Error error = work.consume(SpatialPnrWorkKind::SeedAttempt))
+    return fail(std::move(error), Owner::AccountingOverflow);
+  auto start = correction.start(problem, work, control);
+  if (!start)
+    return fail(start.takeError());
+  switch (*start) {
+  case Start::Interrupted:
+    result.disposition = Disposition::Interrupted;
+    return finish();
+  case Start::UnplacedRealizations:
+    if (recorded && (!recorded->decisions.empty() || recorded->ending))
+      return mismatch("recorded slot entered correction after failed start");
+    return unplaced(correction.startSemanticLimitReached());
+  case Start::Ready:
+    break;
+  }
+
+  result.interruptionStage = Stage::Correction;
+  bool exhaustedRecording = false;
+  if (llvm::Error error =
+          correction.run([&](const SpatialCorrectionRun &run)
+                             -> llvm::Expected<SpatialCorrectionAction> {
+            if (!recorded)
+              return std::get<SpatialCorrectionInference>(inputs.source)
+                  .decode(attempt, run);
+            const auto ordinal = run.decisions().size();
+            if (ordinal < recorded->decisions.size())
+              return recorded->decisions[ordinal];
+            exhaustedRecording = true;
+            return llvm::createStringError(
+                std::errc::invalid_argument,
+                "recorded decisions ended before correction did");
+          })) {
+    if (exhaustedRecording)
+      result.disposition = Disposition::CorrectionTraceMismatch;
+    return fail(std::move(error));
+  }
+  if (correction.interrupted()) {
+    result.disposition = Disposition::Interrupted;
+    return finish();
+  }
+  if (recorded &&
+      (recorded->decisions.size() != correction.decisions().size() ||
+       recorded->ending != correction.statistics().ending))
+    return mismatch("recorded correction decisions or ending did not match");
+  if (correction.hasCompleteIncumbent() && control.stopRequested()) {
+    result.disposition = Disposition::Interrupted;
+    return finish();
+  }
+  auto handoff = correction.handoff();
+  if (!handoff)
+    return fail(handoff.takeError());
+  if (!*handoff)
+    return unplaced(true);
+
+  result.accounting.preparedSeeds = 1;
+  result.correction.emplace();
+  result.correction->handoff = (**handoff).kind;
+  result.correction->handoffObjective = std::move((**handoff).objective);
+  result.candidate = std::move((**handoff).candidate);
+  SpatialRestartTailScratch tail;
+  const auto completed =
+      tail.run(*result.candidate, attempt, SpatialSlotHandoff::Ordinary,
+               result.accounting, control);
+
+  result.workerScratchRetainedBytes = correction.retainedExecutorBytes();
+  const auto tailBytes = tail.retainedStorageBytes();
+  result.workerScratchRetainedBytes += std::min<std::uint64_t>(
+      tailBytes, std::numeric_limits<std::uint64_t>::max() -
+                     result.workerScratchRetainedBytes);
+  result.semanticLimitReached = completed.semanticLimitReached;
+  result.internalReason = completed.owner;
+  result.interruptionStage = completed.interruptionStage;
+  result.diagnostic = completed.diagnostic;
+  switch (completed.kind) {
+  case SpatialRestartTailResult::Kind::Candidate:
+    result.disposition = Disposition::Candidate;
+    break;
+  case SpatialRestartTailResult::Kind::Incomplete:
+    result.disposition = Disposition::Incomplete;
+    break;
+  case SpatialRestartTailResult::Kind::Interrupted:
+    result.disposition = Disposition::Interrupted;
+    break;
+  case SpatialRestartTailResult::Kind::Internal:
+    result.disposition = Disposition::Internal;
+    result.candidate.reset();
+    break;
+  }
+  return finish();
+}
+
+void emitSpatialCorrectionRestart(std::uint32_t attempt,
+                                  const SpatialRestartResult &result,
+                                  llvm::StringRef slotResult,
+                                  llvm::StringRef slotOwner) {
+  if (!result.correction)
+    return;
+  const auto &summary = *result.correction;
+  mapping_debug::emit(
+      mapping_debug::Level::Summary, mapping_debug::Stage::SpatialPnr,
+      mapping_debug::Event::Statistics, [&](llvm::json::Object &fields) {
+        const auto &run = summary.run;
+        fields["statistics_kind"] = "spatial_correction";
+        fields["restart_ordinal"] = attempt;
+        fields["correction_result"] =
+            run.ending ? spelling(*run.ending) : slotResult;
+        fields["slot_result"] = slotResult;
+        fields["slot_owner"] = slotOwner;
+        fields["committed_steps"] = run.committed;
+        fields["refused_steps"] = run.refused;
+        fields["moves"] = run.moves;
+        fields["exchanges"] = run.exchanges;
+        fields["displacements"] = run.displacements;
+        fields["unplaced_realizations"] = run.unplaced;
+        fields["start_objective"] = objectiveCodes(*run.startObjective);
+        fields["handoff"] = summary.handoff
+                                ? llvm::json::Value(spelling(*summary.handoff))
+                                : llvm::json::Value(nullptr);
+        fields["handoff_objective"] =
+            summary.handoffObjective ? objectiveCodes(*summary.handoffObjective)
+                                     : llvm::json::Value(nullptr);
+        fields["semantic_limit_reached"] = result.semanticLimitReached;
+        fields["planned_correction_steps"] =
+            result.accounting.plannedCorrectionSteps;
+        fields["correction_steps"] = result.accounting.correctionSteps;
+      });
+}
+
+} // namespace loom::pnr::detail

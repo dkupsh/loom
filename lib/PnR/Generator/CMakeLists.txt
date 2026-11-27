@@ -5,6 +5,8 @@ add_mlir_library(LoomPnRGenerator
   SpatialPnrExecution.cpp
   SpatialPnrPreRestart.cpp
   SpatialPnrRestart.cpp
+  SpatialPnrCorrectionRestart.cpp
+  SpatialCorrectionStorage.cpp
   SystemPnrGenerator.cpp
 
   LINK_LIBS PUBLIC

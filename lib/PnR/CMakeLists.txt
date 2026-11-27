@@ -41,6 +41,9 @@ add_mlir_library(LoomPnR
   SpatialCandidateCapture.cpp
   SpatialPartialCandidate.cpp
   SpatialCorrectionStart.cpp
+  SpatialCorrection.cpp
+  SpatialCorrectionChoices.cpp
+  SpatialCorrectionDiagnostics.cpp
   SpatialRuntimeCounterexample.cpp
   SpatialGlobalRoutingClosure.cpp
   SpatialLocalTransferAdoption.cpp
