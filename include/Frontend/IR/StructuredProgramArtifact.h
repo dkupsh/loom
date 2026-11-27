@@ -96,6 +96,11 @@ struct StructuredSourceCallLineage final {
   }
 };
 
+/// Returns the distinct file/line/column paths carried by a location,
+/// including alternatives in a fused location and enclosing inline sites.
+std::vector<StructuredSourceCallLineage>
+projectSourceCallLineages(mlir::Location location);
+
 /// Invocation-local source provenance projected from standard MLIR locations
 /// and imported LLVM debug scopes before canonical serialization erases them.
 /// `sourceFiles` retains the complete debug-file inventory; `callLineages`

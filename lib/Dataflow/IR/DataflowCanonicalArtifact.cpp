@@ -226,7 +226,8 @@ finalizeCanonicalDataflowWithTrackedStaticGraphLaunches(
 llvm::Expected<FinalizedCanonicalDataflowProjection>
 finalizeCanonicalDataflowWithTrackedEntities(
     ModuleOp source, ArrayRef<Operation *> trackedStaticGraphLaunches,
-    ArrayRef<Operation *> trackedActors, ArrayRef<Value> trackedValues) {
+    ArrayRef<Operation *> trackedActors, ArrayRef<Value> trackedValues,
+    FinalizedActorLocationVisitor visitActorLocation) {
   IRMapping mapping;
   OwningOpRef<ModuleOp> clone(
       cast<ModuleOp>(source.getOperation()->clone(mapping)));
@@ -288,10 +289,16 @@ finalizeCanonicalDataflowWithTrackedEntities(
     trackedLaunchOrdinals.push_back(found->second);
   }
   llvm::DenseMap<Operation *, unsigned> actorOrdinal;
+  SmallVector<std::pair<unsigned, Location>> liveActorLocations;
   unsigned nextActorOrdinal = 0;
   clone->walk([&](Operation *operation) {
-    if (isCanonicalDataflowActor(operation))
-      actorOrdinal[operation] = nextActorOrdinal++;
+    if (!isCanonicalDataflowActor(operation))
+      return;
+    unsigned ordinal = nextActorOrdinal++;
+    if (!trackedActorOperations.empty())
+      actorOrdinal[operation] = ordinal;
+    if (visitActorLocation && operation->getParentOfType<GraphOp>())
+      liveActorLocations.emplace_back(ordinal, operation->getLoc());
   });
   SmallVector<unsigned> trackedActorOrdinals;
   trackedActorOrdinals.reserve(trackedActorOperations.size());
@@ -418,15 +425,28 @@ finalizeCanonicalDataflowWithTrackedEntities(
   std::vector<ActorRef> trackedActorReferences;
   trackedActorReferences.reserve(trackedActorOperations.size());
   for (Operation *operation : trackedActorOperations) {
-    auto found =
-        llvm::find_if(view->actors(), [&](const CanonicalActorView &actor) {
-          return actor.op == operation;
-        });
-    if (found == view->actors().end())
+    auto found = view->actorIdByOp_.find(operation);
+    if (found == view->actorIdByOp_.end())
       return invalid(
           "canonical dataflow: tracked actor is absent after finalization");
-    trackedActorReferences.push_back(found->ref);
+    trackedActorReferences.push_back({identity, ActorId(found->second)});
   }
+
+  SmallVector<ActorRef> locatedActors;
+  locatedActors.reserve(liveActorLocations.size());
+  for (auto [ordinal, location] : liveActorLocations) {
+    if (ordinal >= normalizedActors.size())
+      return invalid(
+          "canonical dataflow: located actor was lost during normalization");
+    auto found = view->actorIdByOp_.find(normalizedActors[ordinal]);
+    if (found == view->actorIdByOp_.end())
+      return invalid(
+          "canonical dataflow: located actor is absent after finalization");
+    locatedActors.push_back({identity, ActorId(found->second)});
+  }
+  for (auto [actor, origin] :
+       llvm::zip_equal(locatedActors, liveActorLocations))
+    visitActorLocation(actor, origin.second);
 
   return FinalizedCanonicalDataflowProjection{
       CanonicalDataflowArtifact(identity, std::move(normalized->module),

@@ -949,13 +949,18 @@ void collectSourceCallLineages(
     collectSourceCallLineages(named.getChildLoc(), lineages);
 }
 
-std::vector<StructuredSourceCallLineage> sourceCallLineages(Location location) {
+} // namespace
+
+std::vector<StructuredSourceCallLineage>
+projectSourceCallLineages(Location location) {
   std::vector<StructuredSourceCallLineage> lineages;
   collectSourceCallLineages(location, lineages);
   llvm::sort(lineages, sourceCallLineageLess);
   lineages.erase(std::unique(lineages.begin(), lineages.end()), lineages.end());
   return lineages;
 }
+
+namespace {
 
 Location sourceLineageLocation(const StructuredSourceCallLineage &lineage,
                                MLIRContext *context) {
@@ -1188,7 +1193,7 @@ canonicalizeClone(ModuleOp source, ArrayRef<Block *> trackedBlocks,
             .operation;
     operationSourceFiles.push_back(sourceFiles(operation->getLoc()));
     operationSourceCallLineages.push_back(
-        sourceCallLineages(operation->getLoc()));
+        projectSourceCallLineages(operation->getLoc()));
   }
   DenseMap<Block *, std::uint64_t> lexicalOrdinals;
   for (auto item :

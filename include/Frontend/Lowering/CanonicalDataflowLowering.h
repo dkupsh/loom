@@ -33,12 +33,20 @@ struct StructuredSpatialGraphProjection final {
   dataflow::StaticGraphLaunchRef staticGraphLaunch;
 };
 
+/// Exact source alternatives for one surviving graph actor, captured before
+/// locations are erased. All paths belong to the same compilation invocation.
+struct DataflowActorSourceProvenance final {
+  dataflow::ActorRef actor;
+  std::vector<frontend::StructuredSourceCallLineage> callLineages;
+};
+
 struct ProjectedCanonicalDataflow final {
   dataflow::CanonicalDataflowArtifact artifact;
   std::vector<StructuredSpatialGraphProjection> spatialGraphs;
   /// Exact operation-result correspondence through mechanical lowering.
   /// These values belong to artifact and remain invocation-local.
   std::vector<mlir::Value> trackedValues = {};
+  std::vector<DataflowActorSourceProvenance> sourceProvenance = {};
 };
 
 /// Returns a lowering-owned reason when `scope` contains a structural
@@ -77,11 +85,15 @@ lowerStructuredProgramToCanonicalDataflow(
 
 /// Lowers an exact finalized Structured Program and returns the total ordered
 /// correspondence from each loom.spatial_region to its static graph launch.
+/// Supplying Structured provenance restores its locations on the private
+/// lowering clone and returns locations for surviving Dataflow actors.
 llvm::Expected<ProjectedCanonicalDataflow>
 lowerStructuredProgramToCanonicalDataflowWithProjection(
     const frontend::StructuredProgramCandidate &candidate,
     CanonicalDataflowLoweringOptions options = {},
-    llvm::ArrayRef<mlir::OpResult> trackedValues = {});
+    llvm::ArrayRef<mlir::OpResult> trackedValues = {},
+    std::optional<llvm::ArrayRef<frontend::StructuredOperationSourceProvenance>>
+        sourceProvenance = std::nullopt);
 
 } // namespace loom::lowering
 

@@ -1,10 +1,14 @@
 #include "Frontend/IR/StructuredProgramArtifact.h"
+#include "Dataflow/IR/DataflowDialect.h"
 #include "Frontend/IR/LoomDialect.h"
 #include "Frontend/Lowering/CanonicalDataflowLowering.h"
+#include "Synthetic/ShapeWitness.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/IRMapping.h"
@@ -48,7 +52,9 @@ mlir::MLIRContext &context() {
   static mlir::MLIRContext *result = [] {
     mlir::DialectRegistry registry;
     registry.insert<mlir::arith::ArithDialect, mlir::func::FuncDialect,
-                    mlir::LLVM::LLVMDialect>();
+                    mlir::DLTIDialect, mlir::LLVM::LLVMDialect,
+                    mlir::memref::MemRefDialect, dataflow::DataflowDialect,
+                    loom::LoomDialect>();
     auto *created =
         new mlir::MLIRContext(registry, mlir::MLIRContext::Threading::DISABLED);
     created->loadAllAvailableDialects();
@@ -469,6 +475,135 @@ module { func.func @new(%arg0: i32) -> i32 { return %arg0 : i32 } }
           "move assignment did not retain the replacement module");
 }
 
+void dataflowProvenancePreservesIdentityAndIsolatesInstances() {
+  const char *test = __func__;
+  auto module = parse(test, R"mlir(
+module attributes {llvm.data_layout = "e-p:64:64",
+    dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 32>>} {
+  dataflow.thread private @selected domain(#dataflow.thread_domain<dense>)(
+      %target: memref<1xi32>, %left: i32, %right: i32) ctrl (%ctrl: none) {
+    "loom.spatial_region"(%left, %right, %target)
+        <{operandSegmentSizes = array<i32: 2, 0, 1, 0>,
+          resultSegmentSizes = array<i32: 0, 0>}> ({
+    ^bb0(%a: i32, %b: i32, %memory: memref<1xi32>):
+      %one = arith.addi %a, %b : i32 loc("motif.c":10:3)
+      %two = arith.muli %one, %b : i32 loc(callsite("helper.h":3:1 at "motif.c":20:7))
+      %both = arith.xori %one, %two : i32 loc(fused["motif.c":11:5, "motif.c":21:5])
+      %zero = arith.constant 0 : index
+      memref.store %both, %memory[%zero] : memref<1xi32> loc("motif.c":30:5)
+      "loom.spatial_yield"()
+          <{operandSegmentSizes = array<i32: 0, 0>}> : () -> ()
+    }) {graph_name = "motif", source_maps = []} :
+        (i32, i32, memref<1xi32>) -> ()
+    dataflow.thread.yield
+  }
+  func.func @entry(%target: memref<1xi32>, %a: i32, %b: i32) {
+    %launch = dataflow.thread.launch @selected(%target, %a, %b)
+        : (memref<1xi32>, i32, i32) -> !dataflow.thread_token
+    dataflow.thread.wait %launch : !dataflow.thread_token
+    return
+  }
+}
+)mlir");
+  auto source =
+      take(test, loom::frontend::finalizeStructuredProgramWithTrackedEntities(
+                     module.get(), {}, {}));
+  auto unprojected =
+      take(test, loom::lowering::lowerStructuredProgramToCanonicalDataflow(
+                     source.artifact));
+  auto projected = take(
+      test,
+      loom::lowering::lowerStructuredProgramToCanonicalDataflowWithProjection(
+          source.artifact, {}, {}, source.sourceProvenance));
+  require(test,
+          projected.artifact.identity() == unprojected.identity() &&
+              projected.artifact.canonicalBytes().bytes() ==
+                  unprojected.canonicalBytes().bytes(),
+          "source provenance changed Canonical Dataflow identity");
+
+  const loom::synthetic::InstanceSourceRange first[] = {{"motif.c", 10, 11}};
+  const loom::synthetic::InstanceSourceRange second[] = {{"motif.c", 20, 21}};
+  const loom::synthetic::InstanceSource instances[] = {{first}, {second}};
+  const auto &view = projected.artifact.view();
+  auto actors = take(test, loom::synthetic::attributeWitnessActors(
+                               view, projected.sourceProvenance, instances));
+  require(test, actors[0].size() == 1 && actors[1].size() == 1,
+          "a fused or unlocated actor leaked into an instance");
+  auto firstActor = take(test, view.resolve(actors[0].front()));
+  auto secondActor = take(test, view.resolve(actors[1].front()));
+  require(test,
+          mlir::isa<mlir::arith::AddIOp>(firstActor.op) &&
+              mlir::isa<mlir::arith::MulIOp>(secondActor.op),
+          "location or inline call site was assigned to the wrong instance");
+  for (const auto &instanceActors : actors)
+    require(test,
+            !take(test, loom::synthetic::findShapeWitness(
+                            view, instanceActors,
+                            loom::synthetic::SerialChainShape{2})),
+            "a witness used an edge into another instance");
+  auto combined = actors[0];
+  llvm::append_range(combined, actors[1]);
+  require(test,
+          take(test, loom::synthetic::findShapeWitness(
+                         view, combined, loom::synthetic::SerialChainShape{2}))
+              .has_value(),
+          "the fixture omitted its cross-instance chain");
+  require(test,
+          llvm::any_of(projected.sourceProvenance,
+                       [&](const auto &entry) {
+                         auto actor = take(test, view.resolve(entry.actor));
+                         return mlir::isa<mlir::arith::XOrIOp>(actor.op) &&
+                                entry.callLineages.size() == 2;
+                       }),
+          "the ambiguous actor did not retain both alternatives");
+}
+
+void dataflowProvenanceOmitsPrunedActors() {
+  const char *test = __func__;
+  auto module = parse(test, R"mlir(
+module {
+  dataflow.graph private @root(%ctrl: none, %a: i32, %b: i32) -> i32
+      attributes {input_segments = array<i32: 2, 0, 0>,
+                  result_segments = array<i32: 1, 0, 0>} {
+    %sum = arith.addi %a, %b : i32 loc("motif.c":10:3)
+    %ret:2 = dataflow.sync %ctrl, %sum : (none, i32) -> (none, i32)
+    dataflow.graph.return %ret#0, %ret#1 : none, i32
+  }
+  module @unreachable attributes {sym_visibility = "private"} {
+    dataflow.graph private @hidden(%ctrl: none, %a: i32, %b: i32) -> i32
+        attributes {input_segments = array<i32: 2, 0, 0>,
+                    result_segments = array<i32: 1, 0, 0>} {
+      %difference = arith.subi %a, %b : i32 loc("motif.c":20:3)
+      %ret:2 = dataflow.sync %ctrl, %difference : (none, i32) -> (none, i32)
+      dataflow.graph.return %ret#0, %ret#1 : none, i32
+    }
+  }
+}
+)mlir");
+  std::vector<loom::lowering::DataflowActorSourceProvenance> provenance;
+  auto finalized =
+      take(test,
+           dataflow::finalizeCanonicalDataflowWithTrackedEntities(
+               module.get(), {}, {}, {},
+               [&](dataflow::ActorRef actor, mlir::Location location) {
+                 auto lineages =
+                     loom::frontend::projectSourceCallLineages(location);
+                 if (auto file = mlir::dyn_cast<mlir::FileLineColLoc>(location);
+                     file && file.getFilename().getValue() == "motif.c")
+                   provenance.push_back({actor, std::move(lineages)});
+               }));
+  require(test,
+          finalized.artifact.view().graphs().size() == 1 &&
+              finalized.artifact.view().actors().size() == 2 &&
+              provenance.size() == 1 &&
+              provenance.front().callLineages.size() == 1 &&
+              provenance.front()
+                      .callLineages.front()
+                      .frames.front()
+                      .position.line == 10,
+          "an actor from a pruned symbol received finalized provenance");
+}
+
 } // namespace
 
 int main() {
@@ -482,6 +617,8 @@ int main() {
   graphFreeInstructionCoreProgramPublishesDataflowArtifact();
   finalizedArtifactsDoNotOwnThreadPools();
   moveAssignmentKeepsContextAliveUntilModuleRelease();
+  dataflowProvenancePreservesIdentityAndIsolatesInstances();
+  dataflowProvenanceOmitsPrunedActors();
   llvm::outs() << "structured program artifact anchors passed\n";
   return EXIT_SUCCESS;
 }

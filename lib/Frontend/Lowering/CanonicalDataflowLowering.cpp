@@ -65,7 +65,9 @@ llvm::Expected<ProjectedCanonicalDataflow>
 lowerStructuredProgramToCanonicalDataflowWithProjection(
     const frontend::StructuredProgramCandidate &candidate,
     CanonicalDataflowLoweringOptions options,
-    llvm::ArrayRef<mlir::OpResult> values) {
+    llvm::ArrayRef<mlir::OpResult> values,
+    std::optional<llvm::ArrayRef<frontend::StructuredOperationSourceProvenance>>
+        sourceProvenance) {
   auto candidateView = candidate.view();
   if (!candidateView)
     return candidateView.takeError();
@@ -87,8 +89,17 @@ lowerStructuredProgramToCanonicalDataflowWithProjection(
     return invalid("Structured Program contains a preexisting graph launch");
 
   mlir::IRMapping cloneMapping;
-  mlir::OwningOpRef<mlir::ModuleOp> clone(
-      mlir::cast<mlir::ModuleOp>(candidate.module()->clone(cloneMapping)));
+  auto cloneWithLocations =
+      [&]() -> llvm::Expected<mlir::OwningOpRef<mlir::ModuleOp>> {
+    if (sourceProvenance)
+      return frontend::cloneStructuredProgramWithSourceLocations(
+          candidate, *sourceProvenance, cloneMapping);
+    return mlir::OwningOpRef<mlir::ModuleOp>(
+        mlir::cast<mlir::ModuleOp>(candidate.module()->clone(cloneMapping)));
+  }();
+  if (!cloneWithLocations)
+    return cloneWithLocations.takeError();
+  auto clone = std::move(*cloneWithLocations);
   // Lowering passes commit private module clones. A construction-local
   // marker carries operation-result correspondence across those transactions;
   // it is removed before canonical identity is computed.
@@ -191,9 +202,16 @@ lowerStructuredProgramToCanonicalDataflowWithProjection(
     graphLaunches.push_back(found->second);
   }
 
-  auto finalized =
-      dataflow::finalizeCanonicalDataflowWithTrackedEntities(
-          clone.get(), graphLaunches, {}, clonedValues);
+  std::vector<DataflowActorSourceProvenance> actorProvenance;
+  auto recordLocation = [&](dataflow::ActorRef actor, mlir::Location location) {
+    auto lineages = frontend::projectSourceCallLineages(location);
+    if (!lineages.empty())
+      actorProvenance.push_back({actor, std::move(lineages)});
+  };
+  auto finalized = dataflow::finalizeCanonicalDataflowWithTrackedEntities(
+      clone.get(), graphLaunches, {}, clonedValues,
+      sourceProvenance ? dataflow::FinalizedActorLocationVisitor(recordLocation)
+                       : nullptr);
   if (!finalized)
     return finalized.takeError();
   if (finalized->trackedStaticGraphLaunches.size() != spatialRegions.size())
@@ -210,7 +228,7 @@ lowerStructuredProgramToCanonicalDataflowWithProjection(
   }
   return ProjectedCanonicalDataflow{
       std::move(finalized->artifact), std::move(projections),
-      std::move(finalized->trackedValues)};
+      std::move(finalized->trackedValues), std::move(actorProvenance)};
 }
 
 llvm::Expected<dataflow::CanonicalDataflowArtifact>

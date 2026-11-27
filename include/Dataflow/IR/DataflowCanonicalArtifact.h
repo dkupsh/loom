@@ -40,6 +40,8 @@ namespace dataflow {
 
 class CanonicalDataflowArtifact;
 struct FinalizedCanonicalDataflowProjection;
+using FinalizedActorLocationVisitor =
+    llvm::function_ref<void(ActorRef, mlir::Location)>;
 namespace detail {
 struct CanonicalLabeling;
 } // namespace detail
@@ -510,7 +512,8 @@ private:
   friend llvm::Expected<FinalizedCanonicalDataflowProjection>
       finalizeCanonicalDataflowWithTrackedEntities(
           mlir::ModuleOp, llvm::ArrayRef<mlir::Operation *>,
-          llvm::ArrayRef<mlir::Operation *>, llvm::ArrayRef<mlir::Value>);
+          llvm::ArrayRef<mlir::Operation *>, llvm::ArrayRef<mlir::Value>,
+          FinalizedActorLocationVisitor);
 
   // Assemble the typed ID maps and every closed structural inventory from an
   // already-computed canonical labeling. The importer calls this after
@@ -654,7 +657,8 @@ private:
   friend llvm::Expected<FinalizedCanonicalDataflowProjection>
       finalizeCanonicalDataflowWithTrackedEntities(
           mlir::ModuleOp, llvm::ArrayRef<mlir::Operation *>,
-          llvm::ArrayRef<mlir::Operation *>, llvm::ArrayRef<mlir::Value>);
+          llvm::ArrayRef<mlir::Operation *>, llvm::ArrayRef<mlir::Value>,
+          FinalizedActorLocationVisitor);
   friend llvm::Expected<CanonicalDataflowArtifact>
   importCanonicalDataflow(const ::loom::ArtifactIdentity &,
                           const ::loom::CanonicalSemanticBytes &);
@@ -709,12 +713,16 @@ finalizeCanonicalDataflowWithTrackedStaticGraphLaunches(
 /// through the private clone and canonical labeling transaction. Each result
 /// vector preserves the order of its corresponding input vector. The
 /// correspondence is ephemeral and is never encoded in canonical bytes.
+/// An optional visitor receives the original location of each surviving graph
+/// actor. The location belongs to the source context, and the reference belongs
+/// to the returned artifact.
 llvm::Expected<FinalizedCanonicalDataflowProjection>
 finalizeCanonicalDataflowWithTrackedEntities(
     mlir::ModuleOp source,
     llvm::ArrayRef<mlir::Operation *> trackedStaticGraphLaunches,
     llvm::ArrayRef<mlir::Operation *> trackedActors,
-    llvm::ArrayRef<mlir::Value> trackedValues = {});
+    llvm::ArrayRef<mlir::Value> trackedValues = {},
+    FinalizedActorLocationVisitor visitActorLocation = {});
 
 /// Strictly imports one exact stored canonical Dataflow payload. The family
 /// importer independently rebuilds canonical labels and materialized entity

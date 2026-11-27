@@ -40,12 +40,15 @@ add_executable(loom-structured-program-artifact-test
 target_link_libraries(loom-structured-program-artifact-test PRIVATE
   LoomCommon
   LoomFrontendLowering
+  LoomSyntheticWitness
   MLIRLoom
   MLIRArithDialect
   MLIRDataflow
+  MLIRDLTIDialect
   MLIRFuncDialect
   MLIRIR
   MLIRLLVMDialect
+  MLIRMemRefDialect
   MLIRParser
   MLIRSupport
   LLVMSupport
