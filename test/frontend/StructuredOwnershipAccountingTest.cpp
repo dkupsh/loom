@@ -47,7 +47,7 @@ declare i32 @external(i32)
 
 define void @kernel(ptr %base, i64 %index) {
 entry:
-  %address = getelementptr float, ptr %base, i64 %index
+  %address = getelementptr inbounds float, ptr %base, i64 %index
   %value = load float, ptr %address, align 4
   %result = fadd float %value, 1.000000e+00
   store float %result, ptr %address, align 4
