@@ -1,0 +1,545 @@
+#include "CorrectionEnvironmentTestSupport.h"
+#include "SystemCandidateFixture.h"
+
+#include "Config/ResolvedConfig.h"
+#include "PnR/CorrectionEnvironment/CorrectionReward.h"
+#include "PnR/SpatialAnnealingSearch.h"
+#include "PnR/SpatialCanonicalSeed.h"
+#include "PnR/SpatialPnrStages.h"
+
+#include "llvm/Support/raw_ostream.h"
+
+#include <thread>
+
+namespace loom::pnr::test {
+namespace {
+
+using fixture::require;
+using fixture::take;
+using Failure = CorrectionEnvironmentFailure;
+
+ResolvedPnrConfigView counterpartFor(const ResolvedConfig &base,
+                                     ResolvedConfig config) {
+  config.dse.spatialPnr.search.searchMode =
+      base.dse.spatialPnr.search.searchMode;
+  return take(projectResolvedSpatialPnrConfigView(config));
+}
+
+ResolvedCorrectionEnvironmentView
+environmentView(const ResolvedConfig &config) {
+  const auto spatial = take(projectResolvedSpatialPnrConfigView(config));
+  return take(ResolvedCorrectionEnvironmentView::project(configBytes(spatial)));
+}
+
+void checkExactReward() {
+  using namespace correction_detail;
+  using Wide = dse::ObjectiveWideValue;
+  const std::array<Wide, 2> values{{{0, 1}, {0, 3}}};
+  const std::array<Wide, 2> anchors{{{0, 1}, {0, 1}}};
+  const auto saturation = take(nestedSaturation(values, anchors));
+  require(saturation.numerator.getZExtValue() == 34 &&
+              saturation.denominator.getZExtValue() == 60 &&
+              saturation.binary64() == 17.0 / 30.0,
+          "nested saturation differs from its exact rational");
+  const auto max = std::numeric_limits<std::uint64_t>::max();
+  const std::vector<Wide> extremes(64, Wide{max, max});
+  const std::vector<Wide> zeros(64);
+  const auto tiny = take(nestedSaturation(extremes, zeros));
+  require(tiny.denominator.getActiveBits() > 8000 &&
+              tiny.binary64() == 0x1p-128,
+          "deep exact nesting lost the decisive high-priority level");
+
+  using llvm::APInt;
+  const APInt one(1130, 1);
+  require(CorrectionRational{(one << 53) + 1, one << 53}.binary64() == 1.0 &&
+              CorrectionRational{(one << 53) + 3, one << 53}.binary64() ==
+                  0x1.0000000000002p0 &&
+              CorrectionRational{one, one << 1075}.binary64() == 0 &&
+              CorrectionRational{APInt(4, 3), one << 1075}.binary64() ==
+                  0x0.0000000000002p-1022,
+          "binary64 ties were not rounded toward even");
+  // (1/2 + 2^-22) and (1/2 + 3*2^-22) are adjacent potential ties.
+  require(potential(2097151, 2097153, {}) == -1048576 &&
+              potential(2097149, 2097155, {}) == -1048578,
+          "dyadic shaping ties were not rounded toward even");
+  CorrectionViolationCounts high;
+  high.fill(max);
+  require(potential(1, max, high) == -5767168,
+          "potential overflowed its other-violation sum");
+  llvm::outs() << "exact correction reward integer boundaries passed\n";
+}
+
+void checkView(const ResolvedConfig &base, const ResolvedConfig &learned,
+               const ResolvedCorrectionEnvironmentView &view) {
+  const auto wrong = [](ResolvedConfig config, Failure reason) {
+    const auto spatial = take(projectResolvedSpatialPnrConfigView(config));
+    require(hasFailure(ResolvedCorrectionEnvironmentView::project(
+                           configBytes(spatial)),
+                       reason),
+            "invalid environment config passed or returned another reason");
+  };
+  wrong(base, Failure::SlotSearch);
+  auto variant = learned;
+  variant.dse.spatialPnr.search.completionGoal =
+      ResolvedPnrCompletionGoal::FirstVerifiedCandidate;
+  wrong(variant, Failure::CompletionGoal);
+  require(!view.violationLevels().empty() && !view.measureLevels().empty(),
+          "fixture requires both objective level kinds");
+  auto ordered = learned;
+  auto &catalog = ordered.dse.objectiveCatalogs;
+  using Direction = ResolvedObjectiveDirection;
+  const auto zero = resolvedObjectiveInteger(0);
+  const auto one = resolvedObjectiveInteger(1);
+  catalog.dimensions = {{ResolvedMappingViolationObjectiveSource{
+                             ResolvedPnrViolationKind::UnroutedObligation},
+                         Direction::Minimize, zero, one, 0, 100},
+                        {ResolvedMappingViolationObjectiveSource{
+                             ResolvedPnrViolationKind::CapacityOveruse},
+                         Direction::Minimize, zero, one, 0, 100},
+                        {ResolvedMappingMeasureObjectiveSource{0},
+                         Direction::Minimize, zero, one, 0, 100}};
+  catalog.weightedLevels = {{{{2, 1}}}, {{{0, 1}, {1, 1}}}};
+  catalog.totalOrderings = {{{1, 0}}};
+  ordered.dse.spatialPnr.objectiveSelection = {0, 1};
+  variant = ordered;
+  variant.dse.objectiveCatalogs.weightedLevels[1].terms.push_back({2, 1});
+  wrong(variant, Failure::MixedLevel);
+  variant = ordered;
+  auto &levels = variant.dse.objectiveCatalogs.totalOrderings[0].weightedLevels;
+  std::swap(levels.front(), levels.back());
+  wrong(variant, Failure::InterleavedLevels);
+  variant = ordered;
+  variant.dse.objectiveCatalogs.totalOrderings[0].weightedLevels = {0};
+  wrong(variant, Failure::UnweightedTemporaryViolation);
+
+  for (unsigned mode = 0; mode != 4; ++mode) {
+    variant = ordered;
+    auto code = variant.dse.objectiveCatalogs.dimensions[0];
+    if (mode == 0)
+      code.direction = ResolvedObjectiveDirection::Maximize;
+    if (mode == 1)
+      code.origin = resolvedObjectiveInteger(1);
+    if (mode == 2)
+      code.quantum = resolvedObjectiveInteger(2);
+    if (mode == 3)
+      code.lowerIndex = 1;
+    auto &catalogs = variant.dse.objectiveCatalogs;
+    catalogs.dimensions.insert(catalogs.dimensions.begin() + 1, code);
+    for (auto &level : catalogs.weightedLevels)
+      for (auto &term : level.terms)
+        if (term.dimension >= 1)
+          ++term.dimension;
+    catalogs.weightedLevels.push_back({{{1, 1}, {2, 1}}});
+    catalogs.totalOrderings[0].weightedLevels = {2, 0};
+    wrong(variant, Failure::ViolationCode);
+  }
+  auto bytes = llvm::to_vector(view.canonicalViewBytes());
+  auto adopted = take(ResolvedCorrectionEnvironmentView::adopt(
+      correctionEnvironmentDescriptor, bytes, configBytes(view.config())));
+  require(adopted.identity() == view.identity(),
+          "canonical environment re-adoption changed fingerprint");
+  bytes.back() ^= 1;
+  require(hasFailure(ResolvedCorrectionEnvironmentView::adopt(
+                         correctionEnvironmentDescriptor, bytes,
+                         configBytes(view.config())),
+                     Failure::PolicyContract),
+          "foreign policy contract was admitted");
+  require(hasFailure(ResolvedCorrectionEnvironmentView::adopt(
+                         "loom.ml.correction_environment 2.0", bytes,
+                         configBytes(view.config())),
+                     Failure::MalformedView),
+          "foreign environment descriptor was admitted");
+}
+
+void checkReplay(const ResolvedCorrectionEnvironmentView &view,
+                 const PreparedCorrectionRootHandle &root,
+                 const ArtifactStore &store) {
+  auto record = root->record(CorrectionFeasibilityLabel::WitnessKnown);
+  require(take(CorrectionRootCache::validate(view, view.identity(), record,
+                                             store)) == root,
+          "validation reconstructed a cached root");
+  const auto rejected = [&](const CorrectionRoot &altered, Failure failure) {
+    require(hasFailure(CorrectionRootCache::validate(view, view.identity(),
+                                                     altered, store),
+                       failure),
+            "altered root did not fail with the expected typed reason");
+  };
+  auto altered = record;
+  altered.replay.freezeDescriptor += ".changed";
+  rejected(altered, Failure::ReplayDescriptor);
+  altered = record;
+  ++altered.objectiveCodes.front();
+  rejected(altered, Failure::Objective);
+  altered = record;
+  ++altered.qualityAnchor.front().low;
+  rejected(altered, Failure::QualityAnchor);
+  auto foreign = view.identity();
+  foreign.environmentDescriptor += ".changed";
+  require(
+      hasFailure(CorrectionRootCache::validate(view, foreign, record, store),
+                 Failure::FingerprintMismatch),
+      "foreign environment root record passed");
+}
+
+void checkReset(const ResolvedCorrectionEnvironmentView &view,
+                const ResolvedPnrConfigView &counterpart,
+                llvm::ArrayRef<CorrectionTestRootFile> files,
+                const ArtifactStore &store) {
+  const auto train = take(adoptTestCorpus(
+      view, counterpart, CorrectionSplit::Train, files.take_front(2), store));
+  const auto test = take(adoptTestCorpus(
+      view, counterpart, CorrectionSplit::Test, files.drop_front(2), store));
+  const auto local = files[0].input().fileSha256;
+  const auto foreign = files[2].input().fileSha256;
+  const auto another = files[1].input().fileSha256;
+  const CorrectionEpisodeId start{71, 2, 9, 14};
+  auto env = take(CorrectionEnvironment::create(
+      view, train, CorrectionSplit::Train, start, view.identity()));
+  auto clone = take(CorrectionEnvironment::create(
+      view, train, CorrectionSplit::Train, {71, 2, 9, 15}, view.identity()));
+  require(hasFailure(CorrectionEnvironment::create(view, test,
+                                                   CorrectionSplit::Train,
+                                                   start, view.identity()),
+                     Failure::SplitMismatch),
+          "foreign corpus split was admitted");
+
+  std::vector<std::uint64_t> draws;
+  CorrectionRootDistribution distribution{
+      view.identity(),
+      CorrectionSplit::Train,
+      {local, another},
+      [&](CorrectionRootRandomStream &random)
+          -> llvm::Expected<CorrectionFileSha256> {
+        const auto word = random.nextU64();
+        draws.push_back(word);
+        return word & 1 ? local : another;
+      }};
+  auto invalid = distribution;
+  invalid.identity.environmentDescriptor += ".changed";
+  bool mismatch = false;
+  llvm::handleAllErrors(env->installDistribution(invalid),
+                        [&](const CorrectionEnvironmentError &failure) {
+                          mismatch =
+                              failure.kind() == Failure::FingerprintMismatch;
+                        });
+  require(mismatch, "foreign distribution fingerprint was admitted");
+  llvm::cantFail(env->installDistribution(distribution));
+  llvm::cantFail(clone->installDistribution(distribution));
+  const auto counters = CorrectionRootCache::statistics();
+  require(hasFailure(env->reset(foreign), Failure::RootMembership) &&
+              hasFailure(env->reset(CorrectionFileSha256{}),
+                         Failure::RootMembership) &&
+              env->nextEpisode() == start &&
+              env->resetStatistics().restores == 0,
+          "foreign or absent override reached restoration");
+  const auto override = take(env->reset(local));
+  const auto first = *override.observation;
+  require(override.info.root.fileSha256 == local &&
+              override.info.root.problem == files[0].record.problem &&
+              override.info.root.recipe == files[0].record.recipe &&
+              env->nextEpisode().localEpisodeIndex == 15 &&
+              env->resetStatistics().draws == 0 && draws.empty(),
+          "explicit reset consumed randomness or lost root identity");
+  require(take(env->reset()).info.root == take(clone->reset()).info.root &&
+              draws.size() == 2 && draws[0] == draws[1] &&
+              draws[0] == UINT64_C(0xb1e059afb3516039) &&
+              env->resetStatistics().randomWords == 1,
+          "resumed slot did not reproduce the deterministic episode draw");
+  require(sameObservation(*take(env->reset(local)).observation, first) &&
+              env->resetStatistics().restores == 3 &&
+              CorrectionRootCache::statistics().rootConstructions ==
+                  counters.rootConstructions,
+          "reset did not restore the original observation from its cache");
+  llvm::outs() << "correction restores=" << env->resetStatistics().restores
+               << " draws=" << env->resetStatistics().draws
+               << " random_words=" << env->resetStatistics().randomWords
+               << '\n';
+}
+
+} // namespace
+
+void checkCorrectionEnvironmentRoots(
+    const ResolvedConfig &annealingBase, const ResolvedConfig &learned,
+    const FrozenSpatialPnrProblem &routed,
+    const FrozenSpatialPnrProblem &refused,
+    const FrozenSpatialPnrProblem &unconstrained,
+    const FrozenSpatialPnrProblem &noAnchors,
+    const ArtifactRootReference &timing, SpatialCorrectionAction action,
+    const ArtifactStore &store) {
+  checkExactReward();
+  const auto view = environmentView(learned);
+  const auto counterpart = counterpartFor(annealingBase, learned);
+  checkView(annealingBase, learned, view);
+  const auto problem = correctionProblemRef(routed, timing);
+  const auto refRefused = correctionProblemRef(refused, timing);
+  const auto statsBefore = CorrectionRootCache::statistics();
+  const auto prepare = [&](const CorrectionRootRecipe &recipe) {
+    return take(CorrectionRootCache::prepare(view, problem, recipe, store,
+                                             &counterpart));
+  };
+  const auto empty = prepare(CorrectionEmpty{0});
+  const auto restart = prepare(CorrectionRestartStart{0});
+  auto assignmentKeys = restart->facts().assignment;
+  const auto assignment = prepare(CorrectionAssignment{assignmentKeys, 0});
+  const auto after = CorrectionRootCache::statistics();
+  require(
+      after.problemFreezes == statsBefore.problemFreezes + 1 &&
+          after.rootConstructions == statsBefore.rootConstructions + 3 &&
+          after.restartStartConstructions ==
+              statsBefore.restartStartConstructions + 1,
+      "canonical problems, roots, or quality anchors were constructed twice");
+  const auto anchor =
+      restart->record(CorrectionFeasibilityLabel::Unknown).qualityAnchor;
+  for (const auto &root : {empty, restart, assignment}) {
+    checkReplay(view, root, store);
+    const auto record = root->record(CorrectionFeasibilityLabel::Unknown);
+    require(record.qualityAnchor == anchor,
+            "root rebuilt a different quality anchor");
+  }
+
+  auto bad = assignmentKeys;
+  bad.push_back(bad.front());
+  require(hasFailure(CorrectionRootCache::prepare(
+                         view, problem, CorrectionAssignment{bad, 0}, store),
+                     Failure::DuplicateAssignmentKey),
+          "assignment accepted a duplicate typed key");
+  bad = assignmentKeys;
+  std::get<mapping::TechComputeRealizationRef>(bad.front().realization).entity =
+      std::numeric_limits<std::uint64_t>::max();
+  require(hasFailure(CorrectionRootCache::prepare(
+                         view, problem, CorrectionAssignment{bad, 0}, store),
+                     Failure::AssignmentKey),
+          "assignment accepted a nonexistent typed key");
+  auto wrongTiming = problem;
+  wrongTiming.physicalTimingDigest = view.config().digest();
+  require(
+      hasFailure(CorrectionRootCache::prepareProblem(view, wrongTiming, store),
+                 Failure::ProblemImport),
+      "different exact timing digest reused a cached freeze");
+  const auto concurrentBefore = CorrectionRootCache::statistics();
+  PreparedCorrectionRootHandle left, right;
+  std::thread firstWorker([&] { left = prepare(CorrectionEmpty{3}); });
+  std::thread secondWorker([&] { right = prepare(CorrectionEmpty{3}); });
+  firstWorker.join();
+  secondWorker.join();
+  const auto concurrentAfter = CorrectionRootCache::statistics();
+  require(
+      left == right &&
+          concurrentAfter.rootConstructions ==
+              concurrentBefore.rootConstructions + 1 &&
+          concurrentAfter.restartStartConstructions ==
+              concurrentBefore.restartStartConstructions + 1,
+      "concurrent requests constructed the same root or quality anchor twice");
+  const auto noAnchorRef = correctionProblemRef(noAnchors, timing);
+  require(hasFailure(CorrectionRootCache::prepare(view, noAnchorRef,
+                                                  CorrectionEmpty{0}, store),
+                     Failure::RunStartEnding),
+          "root ending at run start was admitted");
+
+  require(hasFailure(CorrectionRootCache::prepare(view, refRefused,
+                                                  CorrectionEmpty{0}, store),
+                     Failure::OwnerInternal),
+          "quality anchor internal error was disguised as a fallback");
+  const auto alternate = prepare(CorrectionEmpty{1});
+  const std::array<CorrectionTestRootFile, 4> files{{
+      {{0}, empty->record(CorrectionFeasibilityLabel::Unknown)},
+      {{1}, restart->record(CorrectionFeasibilityLabel::WitnessKnown)},
+      {{2}, assignment->record(CorrectionFeasibilityLabel::WitnessKnown)},
+      {{3}, alternate->record(CorrectionFeasibilityLabel::Unknown)},
+  }};
+  checkReset(view, counterpart, files, store);
+  auto corpus = take(
+      adoptTestCorpus(view, counterpart, CorrectionSplit::Train, files, store));
+  auto env = take(CorrectionEnvironment::create(
+      view, corpus, CorrectionSplit::Train, {3, 0, 0, 0}, view.identity()));
+  const auto first = take(env->reset(files[0].input().fileSha256));
+  const auto before = *first.observation;
+  auto unsupported = env->step({getInvalidPnrIndex(), 0});
+  require(!unsupported, "unsupported correction action was accepted");
+  auto error = unsupported.takeError();
+  require(error.isA<SpatialUnsupportedCorrectionAction>(),
+          "unsupported correction action lost its native type");
+  llvm::consumeError(std::move(error));
+  require(sameObservation(*first.observation, before),
+          "unsupported action changed observation or charged a step");
+
+  const auto prepared =
+      take(CorrectionRootCache::prepareProblem(view, problem, store));
+  SpatialCorrectionRun provider(0);
+  require(take(provider.start(std::get<FrozenSpatialPnrProblemHandle>(prepared),
+                              {})) == SpatialCorrectionStartKind::Ready &&
+              sameObservation(before, buildCorrectionObservation(provider)),
+          "partial environment restore differs from provider construction");
+  const auto native = take(provider.step(action));
+  const auto envStep = take(env->step(action));
+  require(envStep.info.outcome == native.outcome &&
+              envStep.info.resolution == native.resolution &&
+              envStep.info.energyDifferenceSign ==
+                  native.energyDifference.sign &&
+              envStep.terminated && !envStep.truncated,
+          "environment step differs from provider transition or termination");
+  auto handoff = take(provider.handoff());
+  require(handoff && envStep.info.handoff == handoff->kind,
+          "environment did not use provider incumbent selection");
+  SpatialRestartTailScratch tail;
+  SpatialPnrGenerationAccounting work;
+  const auto tailResult =
+      tail.run(*handoff->candidate, 0, SpatialSlotHandoff::Ordinary, work);
+  require(
+      tailResult.kind == SpatialRestartTailResult::Kind::Candidate &&
+          sameObservation(
+              *envStep.observation,
+              buildCorrectionObservation(provider, *handoff->candidate)) &&
+          envStep.info.terminal->objective.codes() ==
+              take(handoff->candidate->problem().objectiveProgram().evaluate(
+                       *handoff->candidate))
+                  .codes(),
+      "terminal observation or objective did not describe the post-tail "
+      "candidate");
+
+  auto limited = learned;
+  limited.dse.spatialPnr.search.routing.endpointExpansionLimit = 1;
+  const auto limitedView = environmentView(limited);
+  const auto limitedCounterpart = counterpartFor(annealingBase, limited);
+  const auto limitedRef = correctionProblemRef(unconstrained, timing);
+  require(hasFailure(CorrectionRootCache::prepare(limitedView, limitedRef,
+                                                  CorrectionAnnealingFailure{2},
+                                                  store, &counterpart),
+                     Failure::CounterpartConfig),
+          "AnnealingFailure accepted a counterpart with altered routing");
+  require(
+      hasFailure(CorrectionCorpus::adopt(view, view.identity(),
+                                         configBytes(limitedView.config()),
+                                         configBytes(counterpart),
+                                         CorrectionSplit::Train, {}, {}, store),
+                 Failure::ConfigMismatch),
+      "corpus under another exact C was admitted");
+  const auto annealing = take(CorrectionRootCache::prepare(
+      limitedView, limitedRef, CorrectionAnnealingFailure{2}, store,
+      &limitedCounterpart));
+  const auto record = annealing->record(CorrectionFeasibilityLabel::Unknown);
+  require(
+      annealing->facts().unplaced == 0 &&
+          annealing->facts().violations[0] > 0 &&
+          take(CorrectionRootCache::validate(
+              limitedView, limitedView.identity(), record, store,
+              &limitedCounterpart)) == annealing,
+      "ordinary annealing failure did not replay to a complete invalid root");
+  const std::array<std::array<std::uint64_t, 18>, 4> objectiveRecords{{
+      {0, 0, 0, 0, 0, 0, 0, 0, 8589934592, 0, 2, 256, 7, 0, 0, 0, 0, 0},
+      {0, 0, 0, 0, 0, 0, 0, 0, 55834574848, 0, 2, 512, 7, 0, 0, 0, 0, 0},
+      {7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0},
+      {0, 0, 0, 0, 0, 0, 0, 0, 55834574848, 0, 2, 512, 7, 0, 0, 0, 0, 0},
+  }};
+  const std::array<dse::ObjectiveWideValue, 7> routedAnchor{{
+      {0, 0},
+      {0, 0},
+      {0, 514},
+      {0, 7},
+      {0, 0},
+      {0, 55834574848},
+      {0, 0},
+  }};
+  const std::array<dse::ObjectiveWideValue, 7> failedAnchor{{
+      {0, 0},
+      {0, 0},
+      {0, 1},
+      {0, 0},
+      {0, 0},
+      {0, 0},
+      {0, 0},
+  }};
+  for (const auto &root : {empty, restart, assignment, annealing}) {
+    const auto pinned = root->record(CorrectionFeasibilityLabel::Unknown);
+    require(llvm::ArrayRef(pinned.objectiveCodes) ==
+                    llvm::ArrayRef(objectiveRecords[pinned.recipe.index()]) &&
+                llvm::ArrayRef(pinned.qualityAnchor) ==
+                    llvm::ArrayRef(pinned.recipe.index() == 2 ? failedAnchor
+                                                              : routedAnchor),
+            "real correction recipe changed its recorded objective or anchor");
+    llvm::outs() << "correction recipe " << pinned.recipe.index()
+                 << " objective ";
+    llvm::interleaveComma(pinned.objectiveCodes, llvm::outs());
+    llvm::outs() << " anchor ";
+    llvm::interleaveComma(pinned.qualityAnchor, llvm::outs(), [](auto value) {
+      llvm::outs() << value.high << ':' << value.low;
+    });
+    llvm::outs() << '\n';
+  }
+}
+
+void checkCorrectionEnvironmentTail(const ResolvedConfig &annealingBase,
+                                    const ResolvedConfig &learned,
+                                    const CorrectionProblemRef &ref,
+                                    const ArtifactStore &store) {
+  using namespace correction_detail;
+  const auto view = environmentView(learned);
+  const auto counterpart = counterpartFor(annealingBase, learned);
+  const auto root = take(CorrectionRootCache::prepare(
+      view, ref, CorrectionRestartStart{0}, store));
+  const CorrectionTestRootFile file{
+      {29}, root->record(CorrectionFeasibilityLabel::Unknown)};
+  const auto corpus = take(
+      adoptTestCorpus(view, counterpart, CorrectionSplit::Train, file, store));
+  auto env = take(CorrectionEnvironment::create(
+      view, corpus, CorrectionSplit::Train, {23, 3, 5, 29}, view.identity()));
+  const auto initial = take(env->reset(file.input().fileSha256));
+
+  auto prepared = take(CorrectionRootCache::prepareProblem(view, ref, store));
+  const auto problem = std::get<FrozenSpatialPnrProblemHandle>(prepared);
+  SpatialPathFinderSeedWorkSummary seedWork;
+  auto seed = take(createPathFinderSpatialSeed(problem, 0, seedWork));
+  SpatialActionExecutorScratch executor;
+  llvm::cantFail(executor.prepare(*seed.candidate));
+  SpatialCorrectionRun provider(0);
+  llvm::cantFail(provider.start(take(executor.captureCandidate())));
+  require(sameObservation(*initial.observation,
+                          buildCorrectionObservation(provider)),
+          "RestartStart restore differs from the builtin seed");
+  require(provider.anchors().size() == 1 &&
+              provider.domainSize(provider.anchors().front()) == 2,
+          "lengthening root lacks its two-placement anchor");
+  const auto current = provider.currentValue(provider.anchors().front());
+  require(current.has_value(), "lengthening root anchor is unbound");
+  const SpatialCorrectionAction action{0, 1 - *current};
+  take(provider.step(action));
+  auto handoff = take(provider.handoff());
+  require(handoff && handoff->kind == SpatialCorrectionHandoffKind::Feasible,
+          "lengthening fixture did not reach feasible handoff");
+  const auto preTail =
+      buildCorrectionObservation(provider, *handoff->candidate);
+  const auto preMismatch = take(spatialMappingMeasureValue(
+      *handoff->candidate, MappingMeasureKind::OperandArrivalMismatchCycles));
+
+  const auto step = take(env->step(action));
+  SpatialPnrGenerationAccounting accounting;
+  SpatialRestartTailScratch tail;
+  const auto result = tail.run(*handoff->candidate, 0,
+                               SpatialSlotHandoff::Ordinary, accounting);
+  const auto &post = *handoff->candidate;
+  const auto postMismatch = take(spatialMappingMeasureValue(
+      post, MappingMeasureKind::OperandArrivalMismatchCycles));
+  llvm::outs() << "correction terminal mismatch " << preMismatch << " -> "
+               << postMismatch << " reward " << step.reward << " tail "
+               << static_cast<unsigned>(result.kind) << '\n';
+  require(result.kind == SpatialRestartTailResult::Kind::Candidate &&
+              postMismatch < preMismatch && step.terminated &&
+              !step.truncated && !sameObservation(*step.observation, preTail) &&
+              sameObservation(*step.observation,
+                              buildCorrectionObservation(provider, post)),
+          "environment scored pre-tail or unchanged routes in the lengthening "
+          "fixture");
+  const auto objective = take(problem->objectiveProgram().evaluate(post));
+  std::vector<dse::ObjectiveWideValue> values;
+  for (auto ordinal : view.measureLevels())
+    values.push_back(take(
+        problem->objectiveProgram().weightedLevelValue(objective, ordinal)));
+  const auto quality =
+      take(nestedSaturation(values, file.record.qualityAnchor));
+  require(step.info.terminal->objective.codes() == objective.codes() &&
+              step.info.terminal->qualityTarget == quality.binary64() &&
+              step.reward == endingReward(quality, true, 0),
+          "terminal quality or reward did not score lengthened routes");
+}
+
+} // namespace loom::pnr::test

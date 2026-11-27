@@ -11,6 +11,7 @@ add_executable(loom-system-pnr-service-domain-test
 )
 
 add_executable(loom-system-candidate-state-test
+  CorrectionEnvironmentTest.cpp
   CorrectionObservationTestSupport.cpp
   OperandArrivalMismatchTest.cpp
   ResourceTimeSpectrumTestSupport.cpp
@@ -56,6 +57,7 @@ target_link_libraries(loom-system-pnr-service-domain-test PRIVATE
 
 target_link_libraries(loom-system-candidate-state-test PRIVATE
   LoomADGBuilder
+  LoomCorrectionEnvironment
   LoomDSE
   LoomDSEHardwareGenerator
   LoomPnR

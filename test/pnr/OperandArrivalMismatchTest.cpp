@@ -1,4 +1,5 @@
 #include "SystemCandidateFixture.h"
+#include "CorrectionEnvironmentTestSupport.h"
 #include "CorrectionObservationTestSupport.h"
 
 #include "ADG/Builtin.h"
@@ -177,7 +178,8 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
   return take(::dataflow::finalizeCanonicalDataflow(*module));
 }
 
-loom::fabric::FinalizedFabricRoot buildLengtheningFabric(ArtifactStore &store) {
+loom::fabric::FinalizedFabricRoot buildLengtheningFabric(
+    ArtifactStore &store, bool twoPlacements = false) {
   const auto bits = take(adg::PortType::bits(128));
   const auto narrow = take(adg::PortType::bits(32));
   adg::DesignBuilder design(store);
@@ -200,35 +202,50 @@ loom::fabric::FinalizedFabricRoot buildLengtheningFabric(ArtifactStore &store) {
     late = buffered(late, 1);
   const auto splitA = addSwitch({take(core.input(1))}, 3, {{0}, {0}, {0}});
   const auto splitB = addSwitch({take(core.input(2))}, 2, {{0}, {0}});
+  const std::vector<std::vector<std::uint32_t>> alternatives(
+      twoPlacements ? 2 : 1, {0, 1});
   const auto first =
       addSwitch({buffered(splitA[0], 1), buffered(buffered(splitA[1], 1), 1)},
-                1, {{0, 1}});
+                alternatives.size(), alternatives);
   auto longDetour = splitB[1];
   for (unsigned stage = 0; stage != 12; ++stage)
     longDetour = addSwitch({longDetour}, 1, {{0}})[0];
   const auto second =
-      addSwitch({buffered(splitB[0], 1), buffered(longDetour, 6)}, 1, {{0, 1}});
-  auto pe = take(
-      core.addPe({late, first[0], second[0]},
-                 adg::PeSpec::spatial({bits, bits, bits}, {bits, bits, bits})));
-  auto fu =
-      take(pe.addFu({take(pe.input(0)), take(pe.input(1)), take(pe.input(2))},
-                    adg::FuSpec{{narrow, narrow, narrow}, {bits, bits, bits}}));
-  auto sync = take(fu.addOperation(
-      {take(fu.input(0)), take(fu.input(1)), take(fu.input(2))},
-      adg::OperationCapabilitySpec{
-          ::fabric::ImplementationFamilyId::TokenSync,
-          ::fabric::RoutedTokenParams{128, 3},
-          {::dataflow::OperationSchemaId::DataflowSync},
-          {narrow, narrow, narrow},
-          ::fabric::oneCycleElasticOperationResourceContract()}));
-  requireSuccess(fu.addCapabilityTemplate({{sync}, {}}));
-  requireSuccess(fu.close(
-      {take(sync.output(0)), take(sync.output(1)), take(sync.output(2))}));
-  requireSuccess(pe.close());
-  requireSuccess(
-      core.close({buffered(take(pe.output(0)), 1), take(pe.output(1)),
-                  take(pe.output(2)), splitA[2]}));
+      addSwitch({buffered(splitB[0], 1), buffered(longDetour, 6)},
+                alternatives.size(), alternatives);
+  const auto addSync = [&](llvm::ArrayRef<adg::SpatialValue> inputs) {
+    auto pe = take(
+        core.addPe(inputs,
+                   adg::PeSpec::spatial({bits, bits, bits}, {bits, bits, bits})));
+    auto fu =
+        take(pe.addFu({take(pe.input(0)), take(pe.input(1)), take(pe.input(2))},
+                      adg::FuSpec{{narrow, narrow, narrow}, {bits, bits, bits}}));
+    auto sync = take(fu.addOperation(
+        {take(fu.input(0)), take(fu.input(1)), take(fu.input(2))},
+        adg::OperationCapabilitySpec{
+            ::fabric::ImplementationFamilyId::TokenSync,
+            ::fabric::RoutedTokenParams{128, 3},
+            {::dataflow::OperationSchemaId::DataflowSync},
+            {narrow, narrow, narrow},
+            ::fabric::oneCycleElasticOperationResourceContract()}));
+    requireSuccess(fu.addCapabilityTemplate({{sync}, {}}));
+    requireSuccess(fu.close(
+        {take(sync.output(0)), take(sync.output(1)), take(sync.output(2))}));
+    requireSuccess(pe.close());
+    return std::array{take(pe.output(0)), take(pe.output(1)), take(pe.output(2))};
+  };
+  std::array<adg::SpatialValue, 3> output;
+  if (!twoPlacements) {
+    output = addSync({late, first[0], second[0]});
+  } else {
+    const auto branch0 = addSwitch({late}, 2, {{0}, {0}});
+    const auto a = addSync({branch0[0], first[0], second[0]});
+    const auto b = addSync({branch0[1], first[1], second[1]});
+    for (unsigned i = 0; i != output.size(); ++i)
+      output[i] = addSwitch({a[i], b[i]}, 1, {{0, 1}})[0];
+  }
+  requireSuccess(core.close({buffered(output[0], 1), output[1], output[2],
+                             splitA[2]}));
   return take(std::move(design).finalize()).roots().front();
 }
 
@@ -1203,7 +1220,50 @@ void partialCandidateWorkflow() {
     return generateSpatialMappings(inputs);
   };
 
+  const auto tailFabric = buildLengtheningFabric(store, true);
+  const auto tailMapping = take(loom::mapping::importSpatialMapping(
+      generateSpatialMapping(dataflow, tailFabric, resolved, store), store));
+  const auto tailTech = take(loom::mapping::importTechMapping(
+      {loom::mapping::mappingArtifactSchema.identity.str(),
+       loom::mapping::mappingArtifactSchema.version,
+       tailMapping.view().techMappingIdentity()}, store));
+  const auto tailConstraints =
+      take(loom::mapping::finalizeEmptySpatialMappingConstraintSet(
+          dataflow, tailTech.view(), tailFabric.view(), store));
+  const auto tailTiming = take(
+      loom::fabric::projectNormalizedFabricPhysicalTimingProfile(tailFabric.view()));
+  const auto tailTimingRef = take(
+      loom::fabric::publishFabricPhysicalTimingProfile(tailTiming, store));
+  auto tailConfig = learned;
+  {
+    auto &catalogs = tailConfig.dse.objectiveCatalogs;
+    auto &selection = tailConfig.dse.spatialPnr.objectiveSelection;
+    const auto mismatch = resolvedPnrViolationKindCount +
+        static_cast<std::uint32_t>(MappingMeasureKind::OperandArrivalMismatchCycles);
+    catalogs.weightedLevels = {{{{mismatch, 1}}}, {{{0, 1}, {1, 1}}}};
+    catalogs.totalOrderings = {{{1, 0}}};
+    selection = {0, 1};
+  }
+  const auto tailProblem = take(freezeSpatialPnrProblem(
+      dataflow, tailTech.view(), tailFabric.view(), tailTiming,
+      take(projectResolvedSpatialPnrConfigView(tailConfig)),
+      tailConstraints.view()));
+  loom::pnr::test::checkCorrectionEnvironmentTail(
+      resolved, tailConfig,
+      loom::pnr::test::correctionProblemRef(*tailProblem, tailTimingRef), store);
+
   const auto exhaustive = freeze(learned, portClauses);
+  const auto environmentTiming = take(
+      loom::fabric::projectNormalizedFabricPhysicalTimingProfile(fabric.view()));
+  const auto environmentTimingRef = take(
+      loom::fabric::publishFabricPhysicalTimingProfile(environmentTiming, store));
+  const auto environmentRefusal = freeze(learned, portClauses + tagEquality);
+  const auto environmentFixed = freeze(learned, portClauses + fixedPlacement);
+  const auto environmentUnconstrained = freeze(learned);
+  loom::pnr::test::checkCorrectionEnvironmentRoots(
+      resolved, learned, *exhaustive, *environmentRefusal,
+      *environmentUnconstrained, *environmentFixed, environmentTimingRef,
+      action, store);
   std::array<std::vector<SpatialCorrectionAction>, 4> recorded;
   std::array<std::optional<SpatialCorrectionEnding>, 4> endings;
   const auto decode = [&](std::uint32_t attempt, const SpatialCorrectionRun &) {

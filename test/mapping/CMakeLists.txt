@@ -320,6 +320,7 @@ target_link_libraries(loom-spatial-mapping-artifact-test PRIVATE
 target_link_libraries(loom-spatial-memory-service-handshake-test PRIVATE
   LoomADGBuilder
   LoomApplicationRuntimeManifest
+  LoomCorrectionEnvironment
   LoomDSEMappingGenerator
   LoomMappingArtifact
   LoomMappingInspection

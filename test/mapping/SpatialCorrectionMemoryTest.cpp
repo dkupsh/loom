@@ -1,3 +1,4 @@
+#include "../pnr/CorrectionEnvironmentTestSupport.h"
 #include "TechMappingCandidateTestSupport.h"
 
 #include "ADG/Builder.h"
@@ -6,6 +7,7 @@
 
 #include "Common/ArtifactStore.h"
 #include "Config/ResolvedConfig.h"
+#include "CorrectionEnvironment/CorrectionReward.h"
 #include "Dataflow/IR/DataflowCanonicalArtifact.h"
 #include "Dataflow/IR/DataflowDialect.h"
 #include "Dataflow/IR/DataflowReferenceCodec.h"
@@ -19,12 +21,13 @@
 #include "Mapping/IR/MappingDialect.h"
 #include "Mapping/Tech/TechMappingConfig.h"
 #include "Mapping/Tech/TechMappingGenerator.h"
-#include "PnR/MappingObjective.h"
 #include "PnR/CorrectionObservation.h"
+#include "PnR/MappingObjective.h"
 #include "PnR/PnrConfig.h"
 #include "PnR/SpatialCorrection.h"
 #include "PnR/SpatialPnrGenerator.h"
 #include "PnR/SpatialPnrProblem.h"
+#include "PnR/SpatialPnrStages.h"
 #include "SpatialBindingRelationModel.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -40,6 +43,7 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
@@ -194,7 +198,167 @@ loom::fabric::FinalizedFabricRoot buildMemoryFabric(ArtifactStore &store,
   return take(std::move(builder).finalize()).roots().front();
 }
 
-void checkResidentClaims(bool temporal, bool thirdOwner) {
+void checkEnvironmentEpisode(const pnr::ResolvedPnrConfigView &config,
+                             const pnr::ResolvedPnrConfigView &counterpart,
+                             const pnr::CorrectionProblemRef &ref,
+                             const ArtifactStore &store) {
+  using namespace pnr;
+  using namespace pnr::test;
+  using namespace pnr::correction_detail;
+  const auto view =
+      take(ResolvedCorrectionEnvironmentView::project(configBytes(config)));
+  const auto root =
+      take(CorrectionRootCache::prepare(view, ref, CorrectionEmpty{0}, store));
+  const CorrectionTestRootFile file{
+      {57}, root->record(CorrectionFeasibilityLabel::Unknown)};
+  const auto corpus = take(
+      adoptTestCorpus(view, counterpart, CorrectionSplit::Train, file, store));
+  auto env = take(CorrectionEnvironment::create(
+      view, corpus, CorrectionSplit::Train, {17, 0, 0, 0}, view.identity()));
+  const auto initial = take(env->reset(file.input().fileSha256));
+
+  const auto prepared =
+      take(CorrectionRootCache::prepareProblem(view, ref, store));
+  SpatialCorrectionRun provider(0);
+  if (take(provider.start(std::get<FrozenSpatialPnrProblemHandle>(prepared),
+                          {})) != SpatialCorrectionStartKind::Ready ||
+      !sameObservation(*initial.observation,
+                       buildCorrectionObservation(provider)))
+    fail("memory environment start differs from provider");
+  const auto phi =
+      potential(2, root->facts().unplaced, root->facts().violations);
+  double shaped = 0;
+  using Outcome = SpatialCorrectionProbeOutcome;
+  using Resolution = SpatialCorrectionResolution;
+  const std::array<SpatialCorrectionAction, 5> actions{{
+      {0, 0},
+      {1, 1},
+      {1, 0},
+      {0, 2},
+      {0, 2},
+  }};
+  for (std::size_t i = 0; i != actions.size(); ++i) {
+    const auto expected = take(provider.step(actions[i]));
+    const auto before = *initial.observation;
+    const auto *nodeStorage = initial.observation->nodes.kind.data();
+    const auto step = take(env->step(actions[i]));
+    if (step.info.outcome != expected.outcome ||
+        step.info.resolution != expected.resolution ||
+        step.info.energyDifferenceSign != expected.energyDifference.sign ||
+        step.truncated)
+      fail("memory environment step differs from provider");
+    if (i == 2 && (expected.resolution != Resolution::Exchange ||
+                   expected.outcome != Outcome::Committed))
+      fail("memory trajectory did not commit an Exchange");
+    if (i >= 3 && expected.outcome == Outcome::Committed)
+      fail("memory trajectory did not refuse the forbidden binding");
+    if (i + 1 != actions.size()) {
+      if (step.terminated ||
+          !sameObservation(*step.observation,
+                           buildCorrectionObservation(provider)))
+        fail("nonterminal memory observation differs from provider");
+      if (i == 3) {
+        auto countersOnly = before;
+        countersOnly.global[40] = step.observation->global[40];
+        countersOnly.global[41] = step.observation->global[41];
+        if (step.reward != 0 ||
+            nodeStorage != step.observation->nodes.kind.data() ||
+            !sameObservation(countersOnly, *step.observation))
+          fail("nonterminal refusal rewrote more than its counters");
+      }
+      shaped += step.reward;
+      continue;
+    }
+
+    auto handoff = take(provider.handoff());
+    SpatialRestartTailScratch tail;
+    SpatialPnrGenerationAccounting accounting;
+    if (!step.terminated || !handoff ||
+        step.info.ending != SpatialCorrectionEnding::StepLimitReached ||
+        step.info.handoff != handoff->kind)
+      fail("memory environment did not terminate with the provider handoff");
+    const auto result = tail.run(*handoff->candidate, 0,
+                                 SpatialSlotHandoff::Ordinary, accounting);
+    const auto &outcome = *handoff->candidate;
+    const auto &program = outcome.problem().objectiveProgram();
+    const auto objective = take(program.evaluate(outcome));
+    CorrectionViolationCounts projected{};
+    for (const auto &descriptor : mappingViolationDescriptors())
+      projected[static_cast<unsigned>(descriptor.kind)] =
+          take(spatialMappingViolationValue(outcome, descriptor.kind));
+    const bool feasible = take(spatialMappingViolationsAreZero(outcome));
+    if ((result.kind != SpatialRestartTailResult::Kind::Candidate &&
+         result.kind != SpatialRestartTailResult::Kind::Incomplete) ||
+        !sameObservation(*step.observation,
+                         buildCorrectionObservation(provider, outcome)) ||
+        step.info.terminal->objective.codes() != objective.codes() ||
+        step.info.terminal->violations != projected ||
+        step.info.terminal->qualityTarget.has_value() != feasible)
+      fail("memory terminal result differs from provider tail");
+    std::vector<dse::ObjectiveWideValue> values, anchors;
+    if (!feasible) {
+      values.push_back({0, outcome.unplacedCount()});
+      anchors.push_back({0, root->facts().unplaced});
+      auto startObjective = take(dse::ObjectiveProgram::get(
+                                     view.config().selectedObjectiveCatalogs()))
+                                .adoptVectorCodes(file.record.objectiveCodes);
+      const auto initial = take(std::move(startObjective));
+      for (auto ordinal : view.violationLevels()) {
+        values.push_back(take(program.weightedLevelValue(objective, ordinal)));
+        anchors.push_back(take(program.weightedLevelValue(initial, ordinal)));
+      }
+    }
+    for (auto ordinal : view.measureLevels())
+      values.push_back(take(program.weightedLevelValue(objective, ordinal)));
+    llvm::append_range(anchors, file.record.qualityAnchor);
+    const auto quality = take(nestedSaturation(values, anchors));
+    const auto total = endingReward(quality, feasible, phi);
+    if ((feasible &&
+         *step.info.terminal->qualityTarget != quality.binary64()) ||
+        std::abs(shaped + step.reward - total) >
+            std::nextafter(total, std::numeric_limits<double>::infinity()) -
+                total)
+      fail("commit, Exchange, and refusal episode did not telescope");
+    llvm::outs() << "correction episode reward telescope "
+                 << shaped + step.reward << " target " << total << '\n';
+  }
+}
+
+void checkPartialEnvironmentEnding(
+    const pnr::ResolvedPnrConfigView &config,
+    const pnr::ResolvedPnrConfigView &counterpart,
+    const pnr::CorrectionProblemRef &ref, const ArtifactStore &store,
+    pnr::SpatialCorrectionEnding ending) {
+  using namespace pnr;
+  using namespace pnr::test;
+  const auto view =
+      take(ResolvedCorrectionEnvironmentView::project(configBytes(config)));
+  const auto root =
+      take(CorrectionRootCache::prepare(view, ref, CorrectionEmpty{0}, store));
+  const CorrectionTestRootFile file{
+      {19}, root->record(CorrectionFeasibilityLabel::Unknown)};
+  const auto corpus = take(
+      adoptTestCorpus(view, counterpart, CorrectionSplit::Train, file, store));
+  auto env = take(CorrectionEnvironment::create(
+      view, corpus, CorrectionSplit::Train, {17, 0, 0, 0}, view.identity()));
+  auto initial = *take(env->reset(file.input().fileSha256)).observation;
+  const auto result = take(env->step({0, 0}));
+  initial.global[40] = result.observation->global[40];
+  initial.global[41] = result.observation->global[41];
+  if (root->facts().unplaced != 1 || !result.terminated || result.truncated ||
+      result.info.ending != ending || result.info.handoff ||
+      result.info.resolution != SpatialCorrectionResolution::Refusal ||
+      !result.info.terminal || result.info.terminal->qualityTarget ||
+      result.info.terminal->objective.codes() !=
+          llvm::ArrayRef(file.record.objectiveCodes) ||
+      result.info.terminal->violations != root->facts().violations ||
+      !sameObservation(initial, *result.observation))
+    fail("partial refusal did not terminate with the exact partial state");
+  llvm::outs() << "correction partial ending " << static_cast<unsigned>(ending)
+               << " reward " << result.reward << '\n';
+}
+
+void checkResidentClaims(bool temporal, bool thirdOwner, bool episode = false) {
   using namespace loom;
   using namespace loom::pnr;
   TemporaryDirectory directory;
@@ -202,12 +366,20 @@ void checkResidentClaims(bool temporal, bool thirdOwner) {
   auto context = makeContext();
   const auto dataflow = buildMemoryDataflow(context, thirdOwner);
   take(::dataflow::publishCanonicalDataflow(dataflow, store));
-  const auto fabric = buildMemoryFabric(store, temporal, thirdOwner ? 3 : 2,
-                                        thirdOwner ? 2 : 1);
-  auto resolved = loom::test::buildSpatialPnrTestResolvedConfig();
+  const auto fabric = buildMemoryFabric(
+      store, temporal, thirdOwner || episode ? 3 : 2, thirdOwner ? 2 : 1);
+  auto resolved = episode ? defaultResolvedConfig()
+                          : loom::test::buildSpatialPnrTestResolvedConfig();
+  resolved.dse.spatialPnr.temporaryViolations.admitted = {
+      ResolvedPnrViolationKind::UnroutedObligation,
+      ResolvedPnrViolationKind::CapacityOveruse};
+  const auto originalSearch = resolved.dse.spatialPnr.search.searchMode;
   auto &search = resolved.dse.spatialPnr.search;
   search.searchMode =
       ResolvedSpatialPnrSlotSearch{ResolvedPnrCorrectionPolicy{16, 0, 16}};
+  if (episode)
+    search.searchMode =
+        ResolvedSpatialPnrSlotSearch{ResolvedPnrCorrectionPolicy{5, 0, 16}};
   search.completionGoal = ResolvedPnrCompletionGoal::ExhaustConfiguredWork;
   search.exactRepair = {ResolvedPnrExactRepairKind::Disabled, 0, 0};
   resolved.dse.techMapping.candidatePublicationLimit = 1;
@@ -256,6 +428,68 @@ void checkResidentClaims(bool temporal, bool thirdOwner) {
   };
 
   const auto native = freeze("");
+  const auto occurrenceOf = [&](PnrIndex owner, PnrIndex value) {
+    const auto choice = native->bindingRelations().memoryChoices(owner)[value];
+    return native->realizations().memoryPlacements()[choice.placement].memory;
+  };
+  if (episode) {
+    std::string clauses;
+    for (const auto &use : native->memory().rootedUses()) {
+      if (native->realizations().memoryActorRealizations()[use.actor] != 0)
+        continue;
+      const auto &binding =
+          native->memory().logicalBindings()[*use.logicalBinding].logicalMemory;
+      const auto *root =
+          std::get_if<::dataflow::LogicalMemoryRootRef>(&binding);
+      const auto reference =
+          root ? *root
+               : std::get<::dataflow::LogicalMemoryViewRef>(binding).root;
+      const auto service = [&](PnrIndex choice) {
+        return "#mapping.fabric_memory_service_ref<" +
+               bytes(loom::fabric::canonicalFabricBytes(
+                   loom::fabric::FabricMemoryServiceRef::local(
+                       occurrenceOf(0, choice)))) +
+               ">";
+      };
+      clauses += "mapping.constraint.domain_restriction "
+                 "projection(memory_bound_services) "
+                 "subject(#mapping.logical_memory_root_ref<" +
+                 bytes(take(::dataflow::encodeDataflowReference(
+                     dataflow.view().identity(), reference))) +
+                 ">) admissible_domain([" + service(0) + ", " + service(1) +
+                 "]) ";
+    }
+    const auto frozen = freeze(clauses);
+    const auto timing =
+        take(loom::fabric::projectNormalizedFabricPhysicalTimingProfile(
+            fabric.view()));
+    const auto timingRef =
+        take(loom::fabric::publishFabricPhysicalTimingProfile(timing, store));
+    search.searchMode = originalSearch;
+    const auto counterpart =
+        take(projectResolvedSpatialPnrConfigView(resolved));
+    checkEnvironmentEpisode(frozen->config(), counterpart,
+                            pnr::test::correctionProblemRef(*frozen, timingRef),
+                            store);
+    const std::string fixedClause =
+        "mapping.constraint.domain_restriction projection(memory_placement) "
+        "subject(#mapping.memory_realization_ref<" +
+        std::to_string(
+            native->realizations().memoryRealizations()[0].reference.entity) +
+        ">) admissible_domain([#mapping.fabric_memory_occurrence_ref<" +
+        bytes(loom::fabric::canonicalFabricBytes(occurrenceOf(0, 0))) + ">])";
+    for (const auto floor : {1U, 4U}) {
+      search.searchMode = ResolvedSpatialPnrSlotSearch{
+          ResolvedPnrCorrectionPolicy{floor, 0, 1}};
+      const auto fixed = freeze(fixedClause);
+      checkPartialEnvironmentEnding(
+          fixed->config(), counterpart,
+          pnr::test::correctionProblemRef(*fixed, timingRef), store,
+          floor == 1 ? SpatialCorrectionEnding::StepLimitReached
+                     : SpatialCorrectionEnding::NoProgressLimitReached);
+    }
+    return;
+  }
   SpatialCorrectionRun run(0);
   SpatialPnrGenerationAccounting work;
   if (take(run.start(native, detail::canonicalSpatialWorkLedger(work))) !=
@@ -311,7 +545,8 @@ void checkResidentClaims(bool temporal, bool thirdOwner) {
       if (candidates.context[v] != -1 ||
           candidates.contextState[v] !=
               static_cast<std::int8_t>(CorrectionContextState::Memory) ||
-          candidates.supported[v] != run.supports({static_cast<PnrIndex>(a), v}) ||
+          candidates.supported[v] !=
+              run.supports({static_cast<PnrIndex>(a), v}) ||
           observation.nodes.contextOccupied[node] != 1)
         fail("occupied memory value differs from the profile support");
     }
@@ -331,10 +566,6 @@ void checkResidentClaims(bool temporal, bool thirdOwner) {
       displace.currentValue(displace.anchors()[1]) != 0)
     fail("displacement did not unbind the occupied claim");
 
-  const auto occurrenceOf = [&](PnrIndex owner, PnrIndex value) {
-    const auto choice = native->bindingRelations().memoryChoices(owner)[value];
-    return native->realizations().memoryPlacements()[choice.placement].memory;
-  };
   const auto frozenFixed = freeze(
       "mapping.constraint.domain_restriction projection(memory_placement) "
       "subject(#mapping.memory_realization_ref<" +
@@ -427,6 +658,7 @@ void checkResidentClaims(bool temporal, bool thirdOwner) {
 void checkSpatialCorrectionMemoryClaims() {
   checkResidentClaims(false, false);
   checkResidentClaims(true, true);
+  checkResidentClaims(false, false, true);
 }
 
 } // namespace loom::test
