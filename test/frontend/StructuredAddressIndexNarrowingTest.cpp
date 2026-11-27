@@ -12,6 +12,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <cstdlib>
+#include <string>
 
 namespace {
 
@@ -402,6 +403,68 @@ module attributes {
     fail("bounded unsigned while index was not narrowed");
 }
 
+void preservesReversedComparisonEndpoints() {
+  mlir::DialectRegistry registry;
+  registry.insert<mlir::arith::ArithDialect, mlir::DLTIDialect,
+                  mlir::LLVM::LLVMDialect, mlir::scf::SCFDialect>();
+  mlir::MLIRContext context(registry, mlir::MLIRContext::Threading::DISABLED);
+  context.loadAllAvailableDialects();
+  for (bool isUnsigned : {false, true}) {
+    for (bool reversed : {false, true}) {
+      for (bool inclusive : {false, true}) {
+        std::string predicate = isUnsigned ? "u" : "s";
+        predicate += reversed ? "g" : "l";
+        predicate += inclusive ? "e" : "t";
+        std::string source = R"mlir(
+module attributes {llvm.data_layout = "e-p:64:64"} {
+  llvm.func @endpoint(%base: !llvm.ptr) {
+    %start = arith.constant 2147483647 : i64
+    %bound = arith.constant 2147483648 : i64
+    %one = arith.constant 1 : i64
+    %result = scf.while (%index = %start) : (i64) -> i64 {
+      %address = llvm.getelementptr %base[%index]
+          : (!llvm.ptr, i64) -> !llvm.ptr, i8
+      %value = llvm.load %address : !llvm.ptr -> i8
+      %next = arith.addi %index, %one : i64
+      %more = arith.cmpi )mlir";
+        source +=
+            predicate + ", " + (reversed ? "%bound, %next" : "%next, %bound");
+        source += R"mlir( : i64
+      scf.condition(%more) %next : i64
+    } do {
+    ^bb0(%index: i64):
+      scf.yield %index : i64
+    }
+    llvm.return
+  }
+}
+)mlir";
+        auto module = mlir::parseSourceString<mlir::ModuleOp>(source, &context);
+        if (!module)
+          fail("cannot parse comparison endpoint fixture");
+        auto function =
+            module->lookupSymbol<mlir::LLVM::LLVMFuncOp>("endpoint");
+        auto rejection =
+            loom::frontend::detail::explainAddressIndexNarrowingRejection(
+                function, 32);
+        // Strict comparisons visit only INT32_MAX. Inclusive comparisons also
+        // visit INT32_MAX+1, which cannot be represented by the signed index.
+        if (rejection.has_value() != inclusive)
+          fail("comparison operand order changed the narrowing endpoint");
+        auto normalized =
+            loom::frontend::detail::materializeAddressIndexContract(
+                *module, function, 32, [](mlir::Block *, mlir::Block *) {
+                  return llvm::Error::success();
+                });
+        if (bool(normalized) == inclusive)
+          fail("materialization disagreed with the comparison endpoint proof");
+        if (!normalized)
+          llvm::consumeError(normalized.takeError());
+      }
+    }
+  }
+}
+
 } // namespace
 
 int main() {
@@ -411,6 +474,7 @@ int main() {
   normalizesWideCarrierWithNarrowTripCount();
   normalizesConditionallyExecutedPointerInduction();
   normalizesUnsignedBoundedWhileIndexWithoutOverflowFlags();
+  preservesReversedComparisonEndpoints();
   llvm::outs() << "structured address index narrowing anchor passed\n";
   return EXIT_SUCCESS;
 }

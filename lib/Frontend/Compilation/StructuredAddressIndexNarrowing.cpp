@@ -141,7 +141,14 @@ bool provesBoundedWhileInductionDomain(mlir::Value value,
     boundValue = compare.getRhs();
   else if (compare.getRhs() == update.getResult()) {
     boundValue = compare.getLhs();
-    predicate = mlir::arith::invertPredicate(predicate);
+    // Exchange operands without negating the condition. An inclusive bound
+    // visits the endpoint and cannot use this strict-bound domain proof.
+    if (predicate == mlir::arith::CmpIPredicate::sgt)
+      predicate = mlir::arith::CmpIPredicate::slt;
+    else if (predicate == mlir::arith::CmpIPredicate::ugt)
+      predicate = mlir::arith::CmpIPredicate::ult;
+    else
+      return false;
   } else {
     return false;
   }
