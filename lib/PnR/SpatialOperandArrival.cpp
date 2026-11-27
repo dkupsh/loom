@@ -203,9 +203,11 @@ using ProjectOperand =
     llvm::function_ref<llvm::Expected<std::optional<TimedOperand>>(
         const OperandArrivalEdge &)>;
 
-llvm::Expected<std::uint64_t> measure(const OperandArrivalGraph &graph,
-                                      OperandArrivalScratch &scratch,
-                                      ProjectOperand project) {
+llvm::Expected<std::uint64_t>
+measure(const OperandArrivalGraph &graph, OperandArrivalScratch &scratch,
+        ProjectOperand project,
+        llvm::function_ref<void(const OperandArrivalEdge &, std::uint64_t)>
+            onPositive = {}) {
   if (graph.edges.empty())
     return 0;
   scratch.prepare(graph);
@@ -230,14 +232,17 @@ llvm::Expected<std::uint64_t> measure(const OperandArrivalGraph &graph,
       if (llvm::Error error = add(arrival, (**operand).path.cycles))
         return std::move(error);
       start = std::max(start, arrival);
-      inputs.push_back({arrival, (**operand).path.buffer});
+      inputs.push_back({arrival, (**operand).path.buffer, &edge});
     } while (first != graph.edges.size() &&
              graph.edges[first].target == target);
-    for (const auto [arrival, buffer] : inputs) {
+    for (const auto [arrival, buffer, edge] : inputs) {
       const auto early = start - arrival;
-      if (early > buffer)
-        if (llvm::Error error = add(total, early - buffer))
-          return std::move(error);
+      if (early <= buffer)
+        continue;
+      if (llvm::Error error = add(total, early - buffer))
+        return std::move(error);
+      if (onPositive)
+        onPositive(*edge, early - buffer);
     }
   }
   return total;
@@ -401,9 +406,10 @@ llvm::Expected<OperandArrivalGraph> freezeOperandArrivalGraph(
   return builder.freeze();
 }
 
-llvm::Expected<std::uint64_t>
-projectSpatialOperandArrivalMismatch(const SpatialCandidateState &candidate,
-                                     OperandArrivalScratch &scratch) {
+llvm::Expected<std::uint64_t> projectSpatialOperandArrivalMismatch(
+    const SpatialCandidateState &candidate, OperandArrivalScratch &scratch,
+    llvm::function_ref<void(const OperandArrivalEdge &, std::uint64_t)>
+        onPositive) {
   const auto &index = candidate.problem().recurrenceTiming();
   return measure(
       index.operandArrivalGraph(), scratch,
@@ -437,7 +443,8 @@ projectSpatialOperandArrivalMismatch(const SpatialCandidateState &candidate,
           latency = **publication;
         }
         return TimedOperand{latency, **path};
-      });
+      },
+      onPositive);
 }
 
 llvm::Expected<std::uint64_t> projectSpatialMappingGraphOperandArrivalMismatch(

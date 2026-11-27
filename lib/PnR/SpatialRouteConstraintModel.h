@@ -22,6 +22,20 @@ class SpatialCandidateState;
 
 namespace detail {
 
+class SpatialRouteConstraintViolation final
+    : public llvm::ErrorInfo<SpatialRouteConstraintViolation> {
+public:
+  static char ID;
+  explicit SpatialRouteConstraintViolation(llvm::StringRef message)
+      : message_(message) {}
+
+  void log(llvm::raw_ostream &stream) const override;
+  std::error_code convertToErrorCode() const override;
+
+private:
+  std::string message_;
+};
+
 enum class SpatialRouteConstraintProjection : std::uint8_t {
   Traversal,
   ResourceState,

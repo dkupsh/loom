@@ -30,6 +30,7 @@
 #include "PnR/SpatialExactRepair.h"
 #include "PnR/SpatialMappingMaterializer.h"
 #include "PnR/SpatialPathFinderRouter.h"
+#include "PnR/SpatialPnrGenerator.h"
 #include "PnR/SpatialPnrProblem.h"
 #include "PnR/SpatialRouteCostState.h"
 
@@ -337,6 +338,33 @@ void completeMemorySpatialMappingRoundTrip(bool temporal, bool splitExposures) {
         !llvm::StringRef(*unsupported).contains("exposure-provider"))
       fail("CpSat exact-repair preflight admitted unsupported exposure "
            "capacity");
+    const auto timing =
+        take(loom::fabric::projectNormalizedFabricPhysicalTimingProfile(
+            fabric.view()));
+    const auto outcome = loom::pnr::generateSpatialMappings(
+        {dataflow, tech.view(), fabric.view(), timing, pnrConfig,
+         constraints.view(), store});
+    const auto *refusal =
+        std::get_if<loom::pnr::UnsupportedSpatialPnrGeneration>(&outcome);
+    if (!refusal ||
+        refusal->reason != loom::pnr::UnsupportedSpatialPnrGenerationReason::
+                               ExactRepairCapability ||
+        !(refusal->accounting == loom::pnr::SpatialPnrGenerationAccounting{}))
+      fail("unsupported repair reached a Spatial restart");
+    const auto otherFabric = buildMemoryFabric(store, !temporal);
+    const auto wrongTiming =
+        take(loom::fabric::projectNormalizedFabricPhysicalTimingProfile(
+            otherFabric.view()));
+    const auto wrongTuple = loom::pnr::generateSpatialMappings(
+        {dataflow, tech.view(), fabric.view(), wrongTiming, pnrConfig,
+         constraints.view(), store});
+    const auto *invalid =
+        std::get_if<loom::pnr::InvalidSpatialPnrGeneration>(&wrongTuple);
+    if (!invalid ||
+        invalid->reason !=
+            loom::pnr::InvalidSpatialPnrGenerationReason::FrozenInput ||
+        !(invalid->accounting == loom::pnr::SpatialPnrGenerationAccounting{}))
+      fail("exact-repair capability refusal displaced an invalid freeze");
     return;
   }
   auto candidate = take(loom::pnr::createCanonicalSpatialCandidate(problem));

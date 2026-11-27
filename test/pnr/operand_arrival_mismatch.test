@@ -1,1 +1,15 @@
-# RUN: %loom-system-candidate-state-test operand-arrival
+# RUN: env LOOM_VERBOSE_LEVEL=2 %loom-system-candidate-state-test operand-arrival > %t 2>&1
+# RUN: FileCheck %s < %t
+#
+# CHECK: "endpoint_expansions":0,"endpoint_queries":0,"logical_net":1,"omitted_traversals":0,"outcome":"no_resource_traversal"
+# CHECK: "endpoint_expansions":0,"endpoint_queries":1,"logical_net":1,"omitted_traversals":1,"outcome":"unreachable"
+# CHECK: "eligible_sinks":2,"initial_operand_arrival_mismatch_cycles":8,"operation":"route_lengthening","restart":0
+# CHECK-NEXT: "endpoint_expansions":9,"endpoint_queries":1,"logical_net":1,"omitted_traversals":3,"outcome":"committed","restart":0,"search_scope":"route_lengthening","sink_obligation":0
+# CHECK-NEXT: "endpoint_expansions":31,"endpoint_queries":1,"logical_net":2,"omitted_traversals":3,"outcome":"committed","restart":0,"search_scope":"route_lengthening","sink_obligation":0
+# CHECK-COUNT-2: "endpoint_expansions":9,"endpoint_queries":1,"logical_net":1,"omitted_traversals":3,"outcome":"committed"
+# CHECK-NEXT: "endpoint_expansions":18,"endpoint_queries":1,"logical_net":2,"omitted_traversals":3,"outcome":"endpoint_limit"
+# CHECK: "endpoint_expansions":9,"endpoint_queries":1,"logical_net":1,"omitted_traversals":3,"outcome":"invalid"
+# CHECK-NEXT: "endpoint_expansions":31,"endpoint_queries":1,"logical_net":2,"omitted_traversals":3,"outcome":"committed"
+# CHECK: route-lengthening before=8 after=2 expansions=40 first_net=1 second_net=2
+# CHECK-NEXT: route-lengthening endpoint_limit_retained_first 27 expansions
+# CHECK-NEXT: route-lengthening retained exact K under mismatch-only rank

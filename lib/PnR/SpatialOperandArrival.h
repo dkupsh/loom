@@ -4,6 +4,7 @@
 #include "Dataflow/IR/DataflowStructuralRefs.h"
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/Support/Error.h"
 
 #include <cstddef>
@@ -55,6 +56,7 @@ struct OperandArrivalScratch final {
   struct Incoming final {
     std::uint64_t arrival;
     std::uint64_t buffer;
+    const OperandArrivalEdge *edge;
   };
   std::vector<std::uint64_t> starts;
   std::vector<Incoming> inputs;
@@ -66,9 +68,10 @@ llvm::Expected<OperandArrivalGraph> freezeOperandArrivalGraph(
     llvm::ArrayRef<FrozenSpatialLogicalNet> nets,
     llvm::ArrayRef<::dataflow::CanonicalGraphConsumerEndpointRef> sinks);
 
-llvm::Expected<std::uint64_t>
-projectSpatialOperandArrivalMismatch(const SpatialCandidateState &candidate,
-                                     OperandArrivalScratch &scratch);
+llvm::Expected<std::uint64_t> projectSpatialOperandArrivalMismatch(
+    const SpatialCandidateState &candidate, OperandArrivalScratch &scratch,
+    llvm::function_ref<void(const OperandArrivalEdge &, std::uint64_t)>
+        onPositive = {});
 
 llvm::Expected<std::uint64_t> projectSpatialMappingGraphOperandArrivalMismatch(
     const FrozenSpatialRecurrenceTimingDemand &demand,

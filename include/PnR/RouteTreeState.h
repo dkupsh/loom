@@ -5,6 +5,7 @@
 #include "PnR/SpatialPnrProblem.h"
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/Error.h"
 
@@ -181,6 +182,10 @@ public:
   std::optional<PnrIndex> sourceEndpoint() const;
   std::optional<PnrIndex> sinkEndpoint(PnrIndex obligation) const;
   std::optional<PnrIndex> sinkNode(PnrIndex obligation) const;
+  /// The traversals that would be pruned by removing this sink alone.
+  void
+  visitPrivateSinkTraversals(PnrIndex obligation,
+                             llvm::function_ref<void(PnrIndex)> visit) const;
   std::optional<PnrIndex> parentNodeSlot(PnrIndex slot) const;
   llvm::ArrayRef<RouteTreeNode> nodeStorage() const { return nodes_; }
   const FrozenSpatialRoutingGraph &routingGraph() const { return *graph_; }
@@ -194,6 +199,9 @@ public:
   beginTransaction(RouteTreeTransactionScratch &scratch) && = delete;
 
 private:
+  void visitPrivateSinkNodes(PnrIndex sinkNode,
+                             llvm::function_ref<void(PnrIndex)> visit) const;
+
   struct SinkBinding {
     PnrIndex endpoint = getInvalidPnrIndex();
     PnrIndex nodeSlot = getInvalidPnrIndex();

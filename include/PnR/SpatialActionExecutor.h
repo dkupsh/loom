@@ -39,6 +39,7 @@ enum class SpatialActionExecutionContext : std::uint8_t {
   Search,
   ExactRepair,
   FinalClosure,
+  LocalTransferAdoption,
 };
 
 /// Exact-repair selection of one literal from the frozen canonical no-good.
@@ -197,6 +198,13 @@ public:
   }
   std::size_t retainedStorageBytes() const;
 
+  /// Uses the current PathFinder costs and work ledger to visit positive
+  /// external operand-arrival terms once. An exhausted endpoint search
+  /// ends the pass with already committed alternatives intact.
+  llvm::Error lengthenRoutes(SpatialCandidateState &candidate,
+                             std::uint64_t restartOrdinal,
+                             ExecutionControlView executionControl);
+
 private:
   enum class PendingRouteKind : std::uint8_t {
     WholeNet,
@@ -239,7 +247,15 @@ private:
   reconcileExplicitMemoryExposures(SpatialMoveTransaction &move,
                                    SpatialCandidateState &candidate);
   llvm::Error routeAffectedNets(SpatialMoveTransaction &move,
-                                SpatialCandidateState &candidate);
+                                SpatialCandidateState &candidate,
+                                SpatialActionExecutionContext context);
+  llvm::Expected<SpatialActionProbe>
+  finishProbe(SpatialCandidateState &candidate, SpatialMoveTransaction move,
+              bool negotiatedRouting);
+  llvm::Expected<SpatialActionProbe>
+  probeLengthenedSink(SpatialCandidateState &candidate, PnrIndex logicalNet,
+                      PnrIndex sink,
+                      llvm::ArrayRef<PnrIndex> omittedTraversals);
   llvm::Error realizeExplicitLocalDispositions(
       SpatialMoveTransaction &move, SpatialCandidateState &candidate,
       SpatialActionExecutionContext context);

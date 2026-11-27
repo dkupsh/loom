@@ -102,6 +102,14 @@ void candidateWorkerCountPreservesFormalResult() {
   const auto memoryConstrained = run(4, {4, 1});
   const auto parallel = run(4, {3, 0});
   const auto publicationBounded = run(4, {3, 0}, 1);
+  const auto zeroPublicationCap = run(4, {3, 0}, 0);
+  const auto *invalidCap =
+      std::get_if<loom::pnr::InvalidSpatialPnrGeneration>(&zeroPublicationCap);
+  if (!invalidCap ||
+      invalidCap->diagnostic !=
+          "maximum candidate publications must be positive" ||
+      !(invalidCap->accounting == loom::pnr::SpatialPnrGenerationAccounting{}))
+    fail("zero publication cap reached Spatial restart work");
   if (single.index() != memoryConstrained.index() ||
       single.index() != parallel.index() ||
       single.index() != publicationBounded.index())

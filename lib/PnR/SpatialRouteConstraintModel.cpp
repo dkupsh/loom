@@ -22,6 +22,18 @@ using namespace loom::mapping;
 using namespace loom::pnr;
 using namespace loom::pnr::detail;
 
+char loom::pnr::detail::SpatialRouteConstraintViolation::ID;
+
+void loom::pnr::detail::SpatialRouteConstraintViolation::log(
+    llvm::raw_ostream &stream) const {
+  stream << "spatial_route_constraint_invalid: " << message_;
+}
+
+std::error_code
+loom::pnr::detail::SpatialRouteConstraintViolation::convertToErrorCode() const {
+  return std::make_error_code(std::errc::invalid_argument);
+}
+
 namespace {
 
 using Projection = ::mapping::SpatialConstraintProjection;
@@ -599,7 +611,8 @@ llvm::Error SpatialRouteConstraintScratch::verifyNetDomains(
       setBit(referenceBits_, value);
     for (std::size_t word = 0; word < selected.size(); ++word)
       if ((selected[word] & ~referenceBits_[word]) != 0)
-        return runtimeInvalid("selected route set escapes its domain");
+        return llvm::make_error<SpatialRouteConstraintViolation>(
+            "selected route set escapes its domain");
     return llvm::Error::success();
   };
   if (llvm::Error error =
@@ -637,10 +650,12 @@ llvm::Error SpatialRouteConstraintScratch::verifyRelation(
         std::copy(selected.begin(), selected.end(), referenceBits_.begin());
       else if (!equalBits(selected,
                           llvm::ArrayRef(referenceBits_).take_front(words)))
-        return runtimeInvalid("selected route sets violate Equal");
+        return llvm::make_error<SpatialRouteConstraintViolation>(
+            "selected route sets violate Equal");
     } else {
       if (intersects(selected, llvm::ArrayRef(seenBits_).take_front(words)))
-        return runtimeInvalid("selected route sets violate Disjoint");
+        return llvm::make_error<SpatialRouteConstraintViolation>(
+            "selected route sets violate Disjoint");
       for (std::size_t word = 0; word < words; ++word)
         seenBits_[word] |= selected[word];
     }

@@ -10,6 +10,7 @@
 #include "PnR/MappingObjective.h"
 #include "PnR/SpatialMappingWarmSeed.h"
 #include "PnR/SpatialOperandArrival.h"
+#include "PnR/SpatialPnrStages.h"
 #include "PnR/SpatialRecurrenceTimingInternal.h"
 #include "PnR/System/SystemPnrGenerator.h"
 
@@ -150,6 +151,263 @@ loom::fabric::FinalizedFabricRoot buildJoinFabric(ArtifactStore &store,
   return take(std::move(design).finalize()).roots().front();
 }
 
+::dataflow::CanonicalDataflowArtifact
+buildLengtheningJoin(mlir::MLIRContext &context) {
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
+  dataflow.graph private @join(%start: none, %a: i32, %b: i32)
+      -> (i32, i32, i32)
+      attributes {input_segments = array<i32: 2, 0, 0>,
+                  result_segments = array<i32: 3, 0, 0>} {
+    %joined:3 = dataflow.sync %start, %a, %b : (none, i32, i32) -> (none, i32, i32)
+    dataflow.graph.return values(%joined#1, %joined#2, %a : i32, i32, i32)
+        streams() memories() complete(%joined#0 : none)
+  }
+}
+)mlir",
+                                                        &context);
+  require(static_cast<bool>(module), "cannot parse route lengthening Dataflow");
+  return take(::dataflow::finalizeCanonicalDataflow(*module));
+}
+
+loom::fabric::FinalizedFabricRoot buildLengtheningFabric(ArtifactStore &store) {
+  const auto bits = take(adg::PortType::bits(128));
+  const auto narrow = take(adg::PortType::bits(32));
+  adg::DesignBuilder design(store);
+  auto core = take(design.createSpatialCore(
+      "lengthening-diamond", {bits, bits, bits}, {bits, bits, bits, bits}));
+  const auto buffered = [&](adg::SpatialValue value, unsigned depth) {
+    return take(core.addFifo(value, {bits, depth, false, std::nullopt}))
+        .value();
+  };
+  const auto addSwitch = [&](std::vector<adg::SpatialValue> values,
+                             unsigned outputs,
+                             std::vector<std::vector<std::uint32_t>> inputs) {
+    return take(core.addSwitch(
+        values, adg::SwitchSpec::spatial(
+                    std::vector<adg::PortType>(values.size(), bits),
+                    std::vector<adg::PortType>(outputs, bits), inputs)));
+  };
+  auto late = take(core.input(0));
+  for (unsigned stage = 0; stage != 6; ++stage)
+    late = buffered(late, 1);
+  const auto splitA = addSwitch({take(core.input(1))}, 3, {{0}, {0}, {0}});
+  const auto splitB = addSwitch({take(core.input(2))}, 2, {{0}, {0}});
+  const auto first =
+      addSwitch({buffered(splitA[0], 1), buffered(buffered(splitA[1], 1), 1)},
+                1, {{0, 1}});
+  auto longDetour = splitB[1];
+  for (unsigned stage = 0; stage != 12; ++stage)
+    longDetour = addSwitch({longDetour}, 1, {{0}})[0];
+  const auto second =
+      addSwitch({buffered(splitB[0], 1), buffered(longDetour, 6)}, 1, {{0, 1}});
+  auto pe = take(
+      core.addPe({late, first[0], second[0]},
+                 adg::PeSpec::spatial({bits, bits, bits}, {bits, bits, bits})));
+  auto fu =
+      take(pe.addFu({take(pe.input(0)), take(pe.input(1)), take(pe.input(2))},
+                    adg::FuSpec{{narrow, narrow, narrow}, {bits, bits, bits}}));
+  auto sync = take(fu.addOperation(
+      {take(fu.input(0)), take(fu.input(1)), take(fu.input(2))},
+      adg::OperationCapabilitySpec{
+          ::fabric::ImplementationFamilyId::TokenSync,
+          ::fabric::RoutedTokenParams{128, 3},
+          {::dataflow::OperationSchemaId::DataflowSync},
+          {narrow, narrow, narrow},
+          ::fabric::oneCycleElasticOperationResourceContract()}));
+  requireSuccess(fu.addCapabilityTemplate({{sync}, {}}));
+  requireSuccess(fu.close(
+      {take(sync.output(0)), take(sync.output(1)), take(sync.output(2))}));
+  requireSuccess(pe.close());
+  requireSuccess(
+      core.close({buffered(take(pe.output(0)), 1), take(pe.output(1)),
+                  take(pe.output(2)), splitA[2]}));
+  return take(std::move(design).finalize()).roots().front();
+}
+
+void checkRouteLengthening(mlir::MLIRContext &context, ArtifactStore &store,
+                           const ResolvedConfig &base) {
+  const auto artifact = buildLengtheningJoin(context);
+  (void)take(::dataflow::publishCanonicalDataflow(artifact, store));
+  const auto &dataflow = artifact.view();
+  auto resolved = base;
+  resolved.dse.spatialPnr.search.completionGoal =
+      ResolvedPnrCompletionGoal::FirstVerifiedCandidate;
+  auto &catalogs = resolved.dse.objectiveCatalogs;
+  auto &selection = resolved.dse.spatialPnr.objectiveSelection;
+  const auto energy = catalogs.weightedLevels[selection.selectedSearchEnergy];
+  const auto mismatchDimension =
+      resolvedPnrViolationKindCount +
+      static_cast<std::uint32_t>(
+          MappingMeasureKind::OperandArrivalMismatchCycles);
+  catalogs.weightedLevels = {{{{mismatchDimension, 1}}}, energy};
+  catalogs.totalOrderings = {{{0}}};
+  selection = {0, 1};
+  const auto config = take(projectResolvedSpatialPnrConfigView(resolved));
+  const auto module = buildLengtheningFabric(store);
+  const auto spatialReference =
+      loom::pnr::test::fixture::generateSpatialMapping(dataflow, module,
+                                                       resolved, store);
+  const auto spatial =
+      take(loom::mapping::importSpatialMapping(spatialReference, store));
+  const auto tech = take(loom::mapping::importTechMapping(
+      {loom::mapping::mappingArtifactSchema.identity.str(),
+       loom::mapping::mappingArtifactSchema.version,
+       spatial.view().techMappingIdentity()},
+      store));
+  const auto constraints =
+      take(loom::mapping::finalizeEmptySpatialMappingConstraintSet(
+          dataflow, tech.view(), module.view(), store));
+  const auto problem = take(freezeSpatialPnrProblem(
+      dataflow, tech.view(), module.view(), config, constraints.view()));
+  SpatialPathFinderSeedWorkSummary work;
+  auto seed = take(createCanonicalPathFinderSpatialSeed(problem, work));
+  const auto mismatch = [](const SpatialCandidateState &state) {
+    return take(spatialMappingMeasureValue(
+        state, MappingMeasureKind::OperandArrivalMismatchCycles));
+  };
+  OperandArrivalScratch arrival;
+  std::vector<std::pair<PnrIndex, PnrIndex>> positive;
+  const auto initialMismatch = take(projectSpatialOperandArrivalMismatch(
+      *seed.candidate, arrival,
+      [&](const OperandArrivalEdge &edge, std::uint64_t) {
+        positive.emplace_back(edge.net, edge.sink);
+      }));
+  llvm::sort(positive);
+  require(
+      positive.size() == 2,
+      "lengthening fixture did not start with two early external operands: " +
+          llvm::Twine(initialMismatch));
+  const auto before = take(seed.candidate->snapshotFullyRouted());
+  auto rankBefore = take(problem->objectiveProgram().evaluate(*seed.candidate));
+
+  SpatialRestartTailScratch tail;
+  SpatialPnrGenerationAccounting accounting;
+  const auto result =
+      tail.run(*seed.candidate, 0, SpatialSlotHandoff::Ordinary, accounting);
+  require(result.kind == SpatialRestartTailResult::Kind::Candidate,
+          "lengthening tail failed: " + result.diagnostic);
+  const auto after = take(seed.candidate->snapshotFullyRouted());
+  auto rankAfter = take(problem->objectiveProgram().evaluate(*seed.candidate));
+  llvm::outs() << "route-lengthening before=" << initialMismatch
+               << " after=" << mismatch(*seed.candidate)
+               << " expansions=" << accounting.endpointExpansionSlots
+               << " first_net=" << positive[0].first
+               << " second_net=" << positive[1].first << '\n';
+  require(accounting.finalClosureAttempts == 1 &&
+              accounting.negotiationIterationSlots == 0 &&
+              accounting.endpointExpansionSlots != 0 &&
+              mismatch(*seed.candidate) < initialMismatch &&
+              take(problem->objectiveProgram().compareSelectedRank(
+                  rankAfter, {}, rankBefore, {})) < 0 &&
+              take(spatialMappingViolationsAreZero(*seed.candidate)),
+          "route lengthening did not strictly improve the closed candidate");
+  const auto published =
+      take(take(projectFinalizedSpatialMappingWarmSeed(spatial, problem))
+               .materializeCandidate());
+  require(take(published->snapshotFullyRouted()).arcPaths == after.arcPaths,
+          "ordinary generation did not publish the lengthened routes");
+
+  const auto sinkPath = [](const SpatialFullyRoutedSnapshot &snapshot,
+                           PnrIndex net, PnrIndex sink) {
+    const auto found = llvm::find_if(snapshot.sinkPaths, [&](const auto &path) {
+      return path.logicalNet == net && path.sink == sink;
+    });
+    require(found != snapshot.sinkPaths.end(), "missing RouteTree sink");
+    return llvm::ArrayRef<PnrIndex>(snapshot.arcPaths)
+        .slice(found->pathOffset, found->pathLength);
+  };
+  const PnrIndex sharedNet = positive[0].first;
+  const PnrIndex sharedSink = positive[0].second == 0 ? 1 : 0;
+  require(sinkPath(before, sharedNet, sharedSink) ==
+              sinkPath(after, sharedNet, sharedSink),
+          "lengthening changed the existing path of another sink");
+  for (const auto &key : positive)
+    require(sinkPath(before, key.first, key.second) !=
+                sinkPath(after, key.first, key.second),
+            "a positive operand did not take its physical alternative");
+
+  resolved.dse.spatialPnr.search.routing.endpointExpansionLimit = 18;
+  const auto boundedConfig =
+      take(projectResolvedSpatialPnrConfigView(resolved));
+  const auto boundedProblem = take(freezeSpatialPnrProblem(
+      dataflow, tech.view(), module.view(), boundedConfig, constraints.view()));
+  auto boundedSeed =
+      take(createCanonicalPathFinderSpatialSeed(boundedProblem, work));
+  require(take(boundedSeed.candidate->snapshotFullyRouted()).arcPaths ==
+              before.arcPaths,
+          "endpoint-limit fixture did not start from the same routes");
+  SpatialPnrGenerationAccounting boundedWork;
+  const auto boundedResult = tail.run(
+      *boundedSeed.candidate, 0, SpatialSlotHandoff::Ordinary, boundedWork);
+  require(boundedResult.kind == SpatialRestartTailResult::Kind::Candidate,
+          "endpoint work limit failed the slot: " + boundedResult.diagnostic);
+  const auto bounded = take(boundedSeed.candidate->snapshotFullyRouted());
+  require(sinkPath(bounded, positive[0].first, positive[0].second) ==
+                  sinkPath(after, positive[0].first, positive[0].second) &&
+              sinkPath(bounded, positive[1].first, positive[1].second) ==
+                  sinkPath(before, positive[1].first, positive[1].second) &&
+              sinkPath(bounded, sharedNet, sharedSink) ==
+                  sinkPath(before, sharedNet, sharedSink) &&
+              boundedWork.endpointExpansionSlots == 27 &&
+              take(spatialMappingViolationsAreZero(*boundedSeed.candidate)),
+          "endpoint limit did not retain the prior commit and roll back its "
+          "own branch");
+  llvm::outs() << "route-lengthening endpoint_limit_retained_first "
+               << boundedWork.endpointExpansionSlots << " expansions\n";
+
+  const auto oldPath = sinkPath(before, sharedNet, positive[0].second);
+  const auto longerPath = sinkPath(after, sharedNet, positive[0].second);
+  const auto replacementArc = llvm::find_if(longerPath, [&](PnrIndex arc) {
+    return !llvm::is_contained(oldPath, arc);
+  });
+  require(replacementArc != longerPath.end(),
+          "new route has no distinct traversal to forbid");
+  const auto &routing = problem->routing();
+  const auto &traversal =
+      routing.traversals()[routing.routingArcs()[*replacementArc].traversal];
+  const auto &net = problem->transfers().logicalNets()[sharedNet];
+  const auto consumer =
+      tech.view().residualLogicalNets()[sharedNet].sinks[positive[0].second];
+  const loom::mapping::SpatialNoGoodLiteral literal =
+      loom::mapping::SpatialNetUsesTraversalLiteral{net.producer, consumer,
+                                                    traversal.reference};
+  const auto constrained =
+      take(loom::mapping::finalizeSpatialRuntimeCounterexampleConstraintSet(
+          constraints.reference(), {literal}, store));
+  auto coldRefusal = loom::mapping::admitSpatialMappingConstraints(
+      dataflow, tech.view(), module.view(), constrained.view(), spatial.view());
+  require(static_cast<bool>(coldRefusal),
+          "independent K admission accepted the forbidden alternative");
+  llvm::consumeError(std::move(coldRefusal));
+
+  const auto constrainedProblem = take(freezeSpatialPnrProblem(
+      dataflow, tech.view(), module.view(), config, constrained.view()));
+  auto constrainedSeed =
+      take(createCanonicalPathFinderSpatialSeed(constrainedProblem, work));
+  require(take(constrainedSeed.candidate->snapshotFullyRouted()).arcPaths ==
+              before.arcPaths,
+          "the no-good changed the feasible start");
+  SpatialPnrGenerationAccounting constrainedWork;
+  const auto constrainedResult =
+      tail.run(*constrainedSeed.candidate, 0, SpatialSlotHandoff::Ordinary,
+               constrainedWork);
+  require(constrainedResult.kind == SpatialRestartTailResult::Kind::Candidate,
+          "a declined K alternative failed its slot");
+  const auto kept = take(constrainedSeed.candidate->snapshotFullyRouted());
+  require(sinkPath(kept, sharedNet, positive[0].second) == oldPath &&
+              sinkPath(kept, sharedNet, sharedSink) ==
+                  sinkPath(before, sharedNet, sharedSink) &&
+              sinkPath(kept, positive[1].first, positive[1].second) ==
+                  sinkPath(after, positive[1].first, positive[1].second) &&
+              constrainedWork.endpointExpansionSlots == 40 &&
+              take(spatialMappingViolationsAreZero(*constrainedSeed.candidate)),
+          "the mismatch-only ordering admitted a violated no-good or failed "
+          "to preserve the remaining lengthening work");
+  llvm::outs()
+      << "route-lengthening retained exact K under mismatch-only rank\n";
+}
+
 void checkRepeatedSystemSelection(
     const ::dataflow::CanonicalDataflowProgramView &dataflow,
     const loom::fabric::FinalizedFabricRoot &module,
@@ -236,4 +494,5 @@ void operandArrivalWorkflow() {
       checkRepeatedSystemSelection(dataflow, module, spatialReference, resolved,
                                    store, expected);
   }
+  checkRouteLengthening(context, store, resolved);
 }

@@ -91,3 +91,10 @@ SpatialGlobalRoutingClosureScratch::run(SpatialCandidateState &candidate,
 std::size_t SpatialGlobalRoutingClosureScratch::retainedStorageBytes() const {
   return actionExecutor_.retainedStorageBytes();
 }
+
+llvm::Error SpatialGlobalRoutingClosureScratch::lengthenRoutes(
+    SpatialCandidateState &candidate, std::uint64_t restartOrdinal,
+    ExecutionControlView executionControl) {
+  return actionExecutor_.lengthenRoutes(candidate, restartOrdinal,
+                                        executionControl);
+}

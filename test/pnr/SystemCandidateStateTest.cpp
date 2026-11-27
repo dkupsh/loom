@@ -599,6 +599,12 @@ void graphBindingWorkflow() {
       fullyRebasedMappings && fullyRebasedMappings->candidates.size() == 1 &&
           fullyRebasedMappings->accounting.plannedCorrectionSteps == 0 &&
           fullyRebasedMappings->accounting.correctionSteps == 0 &&
+          // The direct trial, the annealed migration slot and the one fresh
+          // slot all close and finalize before reference deduplication.
+          fullyRebasedMappings->accounting.finalClosureAttempts == 3 &&
+          fullyRebasedMappings->accounting.plannedFinalClosureAttempts == 3 &&
+          fullyRebasedMappings->accounting.finalVerificationAttempts == 3 &&
+          fullyRebasedMappings->accounting.finalizedRestarts == 3 &&
           fullyRebasedMappings->accounting.migrationSeedPrepared == 1 &&
           fullyRebasedMappings->accounting.migrationSeedFallbacks == 0 &&
           fullyRebasedMappings->accounting.migrationPreservedThreadBindings ==

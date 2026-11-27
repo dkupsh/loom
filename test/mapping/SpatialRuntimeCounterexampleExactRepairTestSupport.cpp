@@ -30,6 +30,7 @@
 #include "PnR/SpatialAnnealingSearch.h"
 #include "PnR/SpatialCanonicalSeed.h"
 #include "PnR/SpatialExactRepair.h"
+#include "PnR/SpatialLocalTransferAdoption.h"
 #include "PnR/SpatialMappingMaterializer.h"
 #include "PnR/SpatialMappingSelectionProjection.h"
 #include "PnR/SpatialMappingWarmSeed.h"
@@ -1031,12 +1032,11 @@ void exerciseAdmittedRegisterFifoAdoption(
         routeSeededRegisterFifoNetExternally(problem, candidate);
     const auto externalObjective =
         take(problem->objectiveProgram().evaluate(candidate));
-    pnr::SpatialAnnealingSearchScratch search;
-    pnr::SpatialAnnealingStatistics statistics;
-    requireSuccess(
-        search.adoptAdmittedLocalTransfers(candidate, 0, statistics));
-    if (statistics.localTransferAdoptionProbes != 1 ||
-        statistics.adoptedLocalTransfers != 0 ||
+    pnr::SpatialLocalTransferAdoptionScratch adoption;
+    pnr::SpatialLocalTransferAdoptionStatistics statistics;
+    pnr::SpatialActionExecutorScratch executor;
+    requireSuccess(adoption.run(candidate, 0, statistics, executor));
+    if (statistics.probes != 1 || statistics.adopted != 0 ||
         candidate.usesRegisterFifo(pairedNet) ||
         candidate.routeTree(pairedNet).isUnrouted())
       fail("adoption sweep adopted a pairing that worsens the selected "
@@ -1065,14 +1065,12 @@ void exerciseAdmittedRegisterFifoAdoption(
         routeSeededRegisterFifoNetExternally(problem, candidate);
     const auto externalObjective =
         take(problem->objectiveProgram().evaluate(candidate));
-    pnr::SpatialAnnealingSearchScratch search;
-    pnr::SpatialAnnealingStatistics statistics;
-    requireSuccess(
-        search.adoptAdmittedLocalTransfers(candidate, 0, statistics));
-    if (statistics.localTransferAdoptionProbes != 1 ||
-        statistics.adoptedLocalTransfers != 1 ||
-        statistics.relocatedLocalTransfers != 0 ||
-        !candidate.usesRegisterFifo(pairedNet) ||
+    pnr::SpatialLocalTransferAdoptionScratch adoption;
+    pnr::SpatialLocalTransferAdoptionStatistics statistics;
+    pnr::SpatialActionExecutorScratch executor;
+    requireSuccess(adoption.run(candidate, 0, statistics, executor));
+    if (statistics.probes != 1 || statistics.adopted != 1 ||
+        statistics.relocated != 0 || !candidate.usesRegisterFifo(pairedNet) ||
         candidate.registerFifoTransfer(pairedNet) != pairedOption ||
         !candidate.routeTree(pairedNet).isUnrouted())
       fail("adoption sweep did not restore the admitted resident pairing");

@@ -50,6 +50,12 @@ public:
                   SpatialPnrWorkLedgerView workLedger = {},
                   ExecutionControlView executionControl = {});
 
+  /// Runs once on the successful closure's candidate, using its settled
+  /// PathFinder costs and the same work ledger.
+  llvm::Error lengthenRoutes(SpatialCandidateState &candidate,
+                             std::uint64_t restartOrdinal,
+                             ExecutionControlView executionControl);
+
   std::uint64_t endpointExpansionCount() const {
     return actionExecutor_.endpointExpansionCount();
   }
@@ -63,6 +69,8 @@ public:
   std::size_t retainedStorageBytes() const;
 
 private:
+  friend class SpatialRestartTailScratch;
+
   SpatialActionExecutorScratch actionExecutor_;
 };
 

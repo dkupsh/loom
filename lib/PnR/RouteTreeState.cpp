@@ -962,6 +962,32 @@ RouteTreeTransaction::attachPath(PnrIndex attachmentEndpoint,
   return llvm::Error::success();
 }
 
+void RouteTreeState::visitPrivateSinkTraversals(
+    PnrIndex obligation, llvm::function_ref<void(PnrIndex)> visit) const {
+  if (const auto sink = sinkNode(obligation))
+    visitPrivateSinkNodes(*sink, [&](PnrIndex slot) {
+      visit(graph_->routingArcs()[nodes_[slot].parentArc].traversal);
+    });
+}
+
+void RouteTreeState::visitPrivateSinkNodes(
+    PnrIndex sinkNode, llvm::function_ref<void(PnrIndex)> visit) const {
+  if (nodes_[sinkNode].firstChild != getInvalidPnrIndex() ||
+      nodes_[sinkNode].sinkObligationCount != 1)
+    return;
+  for (PnrIndex slot = sinkNode;
+       nodes_[slot].parentSlot != getInvalidPnrIndex();) {
+    visit(slot);
+    const RouteTreeNode &child = nodes_[slot];
+    const RouteTreeNode &parent = nodes_[child.parentSlot];
+    if (parent.sinkObligationCount != 0 || parent.firstChild != slot ||
+        child.previousSibling != getInvalidPnrIndex() ||
+        child.nextSibling != getInvalidPnrIndex())
+      break;
+    slot = child.parentSlot;
+  }
+}
+
 llvm::Error RouteTreeTransaction::ripUpSink(PnrIndex sinkObligation) {
   if (!state_)
     return routeTreeError("transaction is no longer active");
@@ -985,27 +1011,12 @@ llvm::Error RouteTreeTransaction::ripUpSink(PnrIndex sinkObligation) {
       state_->nodes_[binding.nodeSlot].sinkObligationCount == 0)
     return routeTreeError("sink binding diverges from the route tree");
 
-  const std::optional<PnrIndex> root =
-      state_->lookupSlot(state_->sourceEndpoint_);
-  if (!root)
+  if (!state_->lookupSlot(state_->sourceEndpoint_))
     return routeTreeError("routed state is missing its source root");
   scratch_->worklist_.clear();
-  if (state_->nodes_[binding.nodeSlot].firstChild == getInvalidPnrIndex() &&
-      state_->nodes_[binding.nodeSlot].sinkObligationCount == 1) {
-    PnrIndex child = binding.nodeSlot;
-    while (child != *root) {
-      scratch_->worklist_.push_back(child);
-      const PnrIndex parent = parentSlot(child);
-      const RouteTreeNode &childNode = state_->nodes_[child];
-      const RouteTreeNode &parentNode = state_->nodes_[parent];
-      if (parentNode.sinkObligationCount != 0 ||
-          parentNode.firstChild != child ||
-          childNode.previousSibling != getInvalidPnrIndex() ||
-          childNode.nextSibling != getInvalidPnrIndex())
-        break;
-      child = parent;
-    }
-  }
+  state_->visitPrivateSinkNodes(binding.nodeSlot, [&](PnrIndex slot) {
+    scratch_->worklist_.push_back(slot);
+  });
 
   const std::size_t pruneCount = scratch_->worklist_.size();
   reserveMutationCapacity(

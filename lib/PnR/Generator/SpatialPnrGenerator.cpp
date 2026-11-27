@@ -2,20 +2,16 @@
 
 #include "Common/ArtifactLocalReference.h"
 #include "Common/MappingDebugLog.h"
-#include "InitializerRelationSolver.h"
 #include "Mapping/Artifact/MappingProgressAnalysis.h"
 #include "PnR/FabricTopologyQualityDiagnostic.h"
 #include "PnR/FrozenConstraintIndex.h"
 #include "PnR/MappingObjective.h"
-#include "PnR/SpatialAnnealingSearch.h"
 #include "PnR/SpatialCanonicalSeed.h"
-#include "PnR/SpatialExactRepair.h"
-#include "PnR/SpatialGlobalRoutingClosure.h"
 #include "PnR/SpatialMappingMaterializer.h"
-#include "PnR/SpatialPnrWorkLedger.h"
-#include "SpatialBindingRelationModel.h"
+#include "PnR/SpatialPnrStages.h"
+#include "SpatialPnrAccounting.h"
 #include "SpatialPnrExecution.h"
-#include "SpatialProgressIndex.h"
+#include "SpatialPnrRestart.h"
 
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -26,7 +22,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -39,58 +34,7 @@
 namespace loom::pnr {
 namespace {
 
-enum class AttemptFailureKind : std::uint8_t {
-  ProvenInfeasible,
-  SemanticLimit,
-  Rejected,
-  Internal,
-  Interrupted,
-};
-
-struct AttemptFailure final {
-  AttemptFailureKind kind = AttemptFailureKind::Internal;
-  std::string diagnostic;
-  std::optional<detail::InitializerRelationHallWitness> hallWitness;
-};
-
-void emitActiveHandshakeStatistics(
-    const HandshakeActiveDemandStatistics &statistics, std::uint32_t attempt) {
-  mapping_debug::emit(
-      mapping_debug::Level::Summary, mapping_debug::Stage::SpatialPnr,
-      mapping_debug::Event::DerivedContext, [&](llvm::json::Object &fields) {
-        fields["context_kind"] = "spatial_active_handshake";
-        fields["candidate_attempt"] = attempt;
-        fields["cache_hits"] = 0;
-        fields["cache_misses"] = statistics.constructionCount;
-        fields["construction_count"] = statistics.constructionCount;
-        fields["construction_time_ns"] = statistics.constructionNanoseconds;
-        fields["retained_bytes"] = statistics.retainedBytes;
-        fields["deterministic_work"] = statistics.deterministicWork;
-        fields["active_fragment_count"] = statistics.activeFragmentCount;
-        fields["materialized_node_count"] = statistics.materializedNodeCount;
-        fields["materialized_arc_count"] = statistics.materializedArcCount;
-        fields["fabric_unconditional_arc_count"] =
-            statistics.fabricUnconditionalArcCount;
-        fields["materialized_contribution_count"] =
-            statistics.materializedContributionCount;
-        fields["transaction_closure_count"] =
-            statistics.transactionClosureCount;
-        fields["transaction_inserted_arc_count"] =
-            statistics.transactionInsertedArcCount;
-        fields["transaction_removed_arc_count"] =
-            statistics.transactionRemovedArcCount;
-        fields["transaction_affected_node_count"] =
-            statistics.transactionAffectedNodeCount;
-        fields["transaction_affected_rank_span"] =
-            statistics.transactionAffectedRankSpan;
-        fields["cached_verification_count"] =
-            statistics.cachedVerificationCount;
-        fields["cold_verification_construction_count"] =
-            statistics.coldVerificationConstructionCount;
-        fields["cold_verification_construction_time_ns"] =
-            statistics.coldVerificationConstructionNanoseconds;
-      });
-}
+using namespace detail;
 
 void emitInvocationAccounting(const SpatialPnrGenerationAccounting &accounting,
                               mapping_debug::ClosureStatus closureStatus,
@@ -156,177 +100,6 @@ void emitInvocationAccounting(const SpatialPnrGenerationAccounting &accounting,
       });
 }
 
-enum class FreezeFailureKind : std::uint8_t {
-  Invalid,
-  ProvenInfeasible,
-  Internal,
-};
-
-struct FreezeFailure final {
-  FreezeFailureKind kind = FreezeFailureKind::Internal;
-  std::string diagnostic;
-};
-
-std::string errorMessage(const llvm::ErrorInfoBase &error) {
-  std::string message;
-  llvm::raw_string_ostream stream(message);
-  error.log(stream);
-  return stream.str();
-}
-
-FreezeFailure classifyFreezeFailure(llvm::Error error) {
-  FreezeFailure result;
-  llvm::handleAllErrors(
-      std::move(error),
-      [&](const SpatialPnrFreezeFailure &failure) {
-        result.kind = failure.kind() == SpatialPnrFreezeFailureKind::Invalid
-                          ? FreezeFailureKind::Invalid
-                          : FreezeFailureKind::ProvenInfeasible;
-        result.diagnostic = errorMessage(failure);
-      },
-      [&](const llvm::ErrorInfoBase &failure) {
-        result.kind = FreezeFailureKind::Internal;
-        result.diagnostic = errorMessage(failure);
-      });
-  return result;
-}
-
-AttemptFailure classifyAttemptFailure(llvm::Error error) {
-  AttemptFailure result;
-  llvm::handleAllErrors(
-      std::move(error),
-      [&](const detail::InitializerRelationSolveFailure &failure) {
-        switch (failure.kind()) {
-        case detail::InitializerRelationSolveFailureKind::ProvenInfeasible:
-          result.kind = AttemptFailureKind::ProvenInfeasible;
-          break;
-        case detail::InitializerRelationSolveFailureKind::FixedRootInfeasible:
-          result.kind = AttemptFailureKind::Rejected;
-          break;
-        case detail::InitializerRelationSolveFailureKind::WorkLimit:
-          result.kind = AttemptFailureKind::SemanticLimit;
-          break;
-        }
-        result.diagnostic = errorMessage(failure);
-        result.hallWitness = failure.hallWitness();
-      },
-      [&](const EndpointRouteSearchFailure &failure) {
-        switch (failure.kind()) {
-        case EndpointRouteSearchFailureKind::Unreachable:
-          result.kind = AttemptFailureKind::Rejected;
-          break;
-        case EndpointRouteSearchFailureKind::WorkLimit:
-          result.kind = AttemptFailureKind::SemanticLimit;
-          break;
-        case EndpointRouteSearchFailureKind::Invalid:
-          result.kind = AttemptFailureKind::Internal;
-          break;
-        case EndpointRouteSearchFailureKind::ArithmeticOverflow:
-          result.kind = AttemptFailureKind::Internal;
-          break;
-        }
-        result.diagnostic = errorMessage(failure);
-      },
-      [&](const RoutingNegotiationError &failure) {
-        result.kind = AttemptFailureKind::Internal;
-        result.diagnostic = errorMessage(failure);
-      },
-      [&](const SpatialPathFinderClosureFailure &failure) {
-        switch (failure.kind()) {
-        case SpatialPathFinderClosureFailure::Kind::NonClosure:
-        case SpatialPathFinderClosureFailure::Kind::NoProgress:
-          result.kind = AttemptFailureKind::SemanticLimit;
-          break;
-        case SpatialPathFinderClosureFailure::Kind::Interrupted:
-          result.kind = AttemptFailureKind::Interrupted;
-          break;
-        case SpatialPathFinderClosureFailure::Kind::RegionalLimit:
-        case SpatialPathFinderClosureFailure::Kind::FixedTerminalCapacityCut:
-        case SpatialPathFinderClosureFailure::Kind::
-            SelectedCombinationalHandshakeCycle:
-          result.kind = AttemptFailureKind::Rejected;
-          break;
-        }
-        result.diagnostic = errorMessage(failure);
-      },
-      [&](const SpatialActionTransitionFailure &failure) {
-        switch (failure.kind()) {
-        case SpatialActionTransitionFailureKind::WorkLimit:
-          result.kind = AttemptFailureKind::SemanticLimit;
-          break;
-        case SpatialActionTransitionFailureKind::Interrupted:
-          result.kind = AttemptFailureKind::Interrupted;
-          break;
-        case SpatialActionTransitionFailureKind::IntrinsicInvalid:
-          result.kind = AttemptFailureKind::Rejected;
-          break;
-        }
-        result.diagnostic = errorMessage(failure);
-      },
-      [&](const SpatialGlobalRoutingClosureFailure &failure) {
-        result.kind = AttemptFailureKind::Rejected;
-        result.diagnostic = errorMessage(failure);
-      },
-      [&](const llvm::ErrorInfoBase &failure) {
-        result.kind = AttemptFailureKind::Internal;
-        result.diagnostic = errorMessage(failure);
-      });
-  return result;
-}
-
-llvm::Error checkedAdd(std::uint64_t amount, std::uint64_t &target,
-                       llvm::StringRef subject) {
-  if (amount > std::numeric_limits<std::uint64_t>::max() - target)
-    return llvm::createStringError(
-        std::make_error_code(std::errc::value_too_large),
-        "Spatial PnR accounting overflow: " + subject);
-  target += amount;
-  return llvm::Error::success();
-}
-
-SpatialPnrWorkLedgerView
-canonicalWorkLedger(SpatialPnrGenerationAccounting &accounting) {
-  std::array<SpatialPnrWorkCounterRef, spatialPnrWorkKindCount> counters{};
-  const auto bind = [&](SpatialPnrWorkKind kind, std::uint64_t &planned,
-                        std::uint64_t &consumed) {
-    counters[static_cast<std::size_t>(kind)] = {&planned, &consumed};
-  };
-  bind(SpatialPnrWorkKind::SeedAttempt, accounting.plannedSeedAttemptSlots,
-       accounting.seedAttemptSlots);
-  bind(SpatialPnrWorkKind::InitializerAssignment,
-       accounting.plannedInitializerAssignmentAttempts,
-       accounting.initializerAssignmentAttempts);
-  bind(SpatialPnrWorkKind::EndpointExpansion,
-       accounting.plannedEndpointExpansionSlots,
-       accounting.endpointExpansionSlots);
-  bind(SpatialPnrWorkKind::NegotiationIteration,
-       accounting.plannedNegotiationIterationSlots,
-       accounting.negotiationIterationSlots);
-  bind(SpatialPnrWorkKind::CalibrationProposal,
-       accounting.plannedCalibrationProposalSlots,
-       accounting.calibrationProposalSlots);
-  bind(SpatialPnrWorkKind::AnnealingBaseProposal,
-       accounting.plannedAnnealingBaseProposalSlots,
-       accounting.annealingBaseProposalSlots);
-  bind(SpatialPnrWorkKind::AnnealingMovableProposal,
-       accounting.plannedAnnealingMovableProposalSlots,
-       accounting.annealingMovableProposalSlots);
-  bind(SpatialPnrWorkKind::ExactRepairRegionDecision,
-       accounting.plannedExactRepairRegionDecisions,
-       accounting.exactRepairRegionDecisions);
-  bind(SpatialPnrWorkKind::ExactRepairSolverCall,
-       accounting.plannedExactRepairSolverCalls,
-       accounting.exactRepairSolverCalls);
-  bind(SpatialPnrWorkKind::CorrectionStep, accounting.plannedCorrectionSteps,
-       accounting.correctionSteps);
-  bind(SpatialPnrWorkKind::LocalTransferAdoptionProbe,
-       accounting.plannedLocalTransferAdoptionProbes,
-       accounting.localTransferAdoptionProbes);
-  bind(SpatialPnrWorkKind::FinalClosureAttempt,
-       accounting.plannedFinalClosureAttempts, accounting.finalClosureAttempts);
-  return SpatialPnrWorkLedgerView(counters);
-}
-
 InternalSpatialPnrGeneration
 internal(InternalSpatialPnrGenerationReason reason,
          const SpatialPnrGenerationAccounting &accounting,
@@ -340,101 +113,12 @@ internal(InternalSpatialPnrGenerationReason reason,
   return internal(reason, accounting, llvm::toString(std::move(error)));
 }
 
-llvm::Error accumulateAnnealing(const SpatialAnnealingStatistics &source,
-                                SpatialPnrGenerationAccounting &target) {
-  if (llvm::Error error = checkedAdd(source.acceptedActionCount,
-                                     target.annealingAcceptedActions,
-                                     "annealing accepted Actions"))
-    return error;
-  return checkedAdd(source.adoptedLocalTransfers, target.adoptedLocalTransfers,
-                    "adopted local transfers");
-}
-
-llvm::Expected<std::optional<ResolvedPnrViolationKind>>
-firstFinalViolation(const SpatialCandidateState &candidate) {
-  for (std::uint32_t ordinal = 0; ordinal != resolvedPnrViolationKindCount;
-       ++ordinal) {
-    const auto kind = static_cast<ResolvedPnrViolationKind>(ordinal);
-    auto value = spatialMappingViolationValue(candidate, kind);
-    if (!value)
-      return value.takeError();
-    if (*value != 0)
-      return std::optional<ResolvedPnrViolationKind>(kind);
-  }
-  return std::optional<ResolvedPnrViolationKind>();
-}
-
-std::string violationDiagnostic(ResolvedPnrViolationKind kind) {
-  const auto violations = mappingViolationDescriptors();
-  return (llvm::Twine("candidate retained final Mapping violation ") +
-          violations[static_cast<std::uint32_t>(kind)].spelling)
-      .str();
-}
-
-enum class SpatialRestartDisposition : std::uint8_t {
-  Candidate,
-  ProvenInfeasible,
-  Incomplete,
-  Interrupted,
-  Internal,
-};
-
-struct SpatialRestartCandidateSummary final {
-  std::optional<dse::ObjectiveVector> objective;
-  SpatialPnrClosureResidual residual;
-};
-
-struct SpatialFinalizedRestart final {
-  ArtifactRootReference reference;
-  SpatialRestartCandidateSummary summary;
-};
-
-struct SpatialRestartResult final {
-  SpatialRestartDisposition disposition = SpatialRestartDisposition::Internal;
-  SpatialPnrGenerationAccounting accounting;
-  SpatialCandidateStateHandle candidate;
-  bool semanticLimitReached = false;
-  InternalSpatialPnrGenerationReason internalReason =
-      InternalSpatialPnrGenerationReason::SeedConstruction;
-  std::string diagnostic;
-  SpatialPnrInterruptionStage interruptionStage =
-      SpatialPnrInterruptionStage::SeedConstruction;
-  std::optional<SpatialGraphBoundaryEndpointHallDeficit>
-      graphBoundaryEndpointHall = std::nullopt;
-  std::uint64_t workerScratchRetainedBytes = 0;
-  std::optional<SpatialFinalizedRestart> finalized;
-};
-
-struct SpatialRestartScratch final {
-  SpatialAnnealingSearchScratch annealing;
-  SpatialExactRepairScratch repair;
-  SpatialGlobalRoutingClosureScratch finalClosure;
-
-  std::uint64_t retainedStorageBytes() const {
-    std::uint64_t total = 0;
-    const auto add = [&](std::size_t bytes) {
-      std::uint64_t amount = 0;
-      if constexpr (sizeof(std::size_t) > sizeof(std::uint64_t))
-        amount = bytes > std::numeric_limits<std::uint64_t>::max()
-                     ? std::numeric_limits<std::uint64_t>::max()
-                     : static_cast<std::uint64_t>(bytes);
-      else
-        amount = static_cast<std::uint64_t>(bytes);
-      total = amount > std::numeric_limits<std::uint64_t>::max() - total
-                  ? std::numeric_limits<std::uint64_t>::max()
-                  : total + amount;
-    };
-    add(annealing.retainedStorageBytes());
-    add(repair.retainedStorageBytes());
-    add(finalClosure.retainedStorageBytes());
-    return total;
-  }
-};
-
 llvm::StringRef spelling(SpatialRestartDisposition disposition) {
   switch (disposition) {
   case SpatialRestartDisposition::Candidate:
     return "candidate";
+  case SpatialRestartDisposition::ProgressRejected:
+    return "progress_rejected";
   case SpatialRestartDisposition::ProvenInfeasible:
     return "proven_infeasible";
   case SpatialRestartDisposition::Incomplete:
@@ -524,591 +208,12 @@ projectFifoCapacityShortfall(const SpatialRestartResult *restart) {
   return projectSpatialFifoCapacitySuggestion(*restart->candidate);
 }
 
-SpatialRestartResult restartInternal(InternalSpatialPnrGenerationReason reason,
-                                     SpatialPnrGenerationAccounting accounting,
-                                     const llvm::Twine &diagnostic) {
-  return {SpatialRestartDisposition::Internal,
-          std::move(accounting),
-          nullptr,
-          false,
-          reason,
-          diagnostic.str()};
-}
-
-SpatialRestartResult restartInternal(InternalSpatialPnrGenerationReason reason,
-                                     SpatialPnrGenerationAccounting accounting,
-                                     llvm::Error error) {
-  return restartInternal(reason, std::move(accounting),
-                         llvm::toString(std::move(error)));
-}
-
-SpatialRestartResult
-restartInterrupted(SpatialPnrInterruptionStage stage,
-                   SpatialPnrGenerationAccounting accounting,
-                   SpatialCandidateStateHandle candidate = nullptr) {
-  SpatialRestartResult result;
-  result.disposition = SpatialRestartDisposition::Interrupted;
-  result.accounting = std::move(accounting);
-  result.candidate = std::move(candidate);
-  result.diagnostic = "execution control requested stop";
-  result.interruptionStage = stage;
-  return result;
-}
-
-/// Emits one place-and-route report per restart on scope exit: per-phase
-/// elapsed time plus the final resource occupancy and congestion state of the
-/// observed candidate. Restart failure diagnostics carry the typed outcome
-/// separately; both join on the restart ordinal.
-class SpatialRestartReporter final {
-public:
-  explicit SpatialRestartReporter(std::uint32_t attempt) : attempt_(attempt) {}
-  SpatialRestartReporter(const SpatialRestartReporter &) = delete;
-  SpatialRestartReporter &operator=(const SpatialRestartReporter &) = delete;
-
-  ~SpatialRestartReporter() {
-    mapping_debug::emit(
-        mapping_debug::Level::Summary, mapping_debug::Stage::SpatialPnr,
-        mapping_debug::Event::Statistics, [&](llvm::json::Object &fields) {
-          fields["statistics_kind"] = "spatial_restart_report";
-          fields["restart"] = attempt_;
-          fields["seed_ns"] = seedNanoseconds;
-          fields["annealing_ns"] = annealingNanoseconds;
-          fields["exact_repair_ns"] = exactRepairNanoseconds;
-          fields["final_closure_ns"] = finalClosureNanoseconds;
-          fields["verification_ns"] = verificationNanoseconds;
-          if (!captured_)
-            return;
-          for (auto &entry : *captured_)
-            fields[entry.first] = std::move(entry.second);
-        });
-  }
-
-  /// The terminal restart disposition moves the candidate handle into its
-  /// result, so the reporter snapshots the candidate-derived fields while the
-  /// candidate is still owned instead of reading a handle the caller may have
-  /// already emptied.
-  void capture(const SpatialCandidateState &candidate,
-               const FrozenSpatialPnrProblem &problem) {
-    llvm::json::Object fields;
-    fields["unrouted_obligations"] = candidate.unroutedObligationCount();
-    fields["hard_progress_violation"] = candidate.hardProgressViolation();
-    fields["progress_proof_debt_witnesses"] =
-        candidate.progressProofDebtWitnessCount();
-    fields["progress_capacity_shortfall"] =
-        candidate.progressCapacityShortfall();
-    fields["progress_route_anchors"] = candidate.progressRouteAnchorCount();
-    fields["runtime_counterexample_violations"] =
-        candidate.runtimeCounterexampleViolation();
-    fields["selected_handshake_violations"] =
-        candidate.selectedHandshakeViolation();
-    std::uint64_t registerFifoTransfers = 0;
-    for (PnrIndex logicalNet = 0;
-         logicalNet < problem.transfers().logicalNets().size(); ++logicalNet)
-      registerFifoTransfers += candidate.usesRegisterFifo(logicalNet);
-    fields["register_fifo_transfers"] = registerFifoTransfers;
-    fields["shared_finite_buffer_conflicts"] =
-        candidate.progress().sharedFiniteBufferConflictCount();
-    fields["route_dependency_violations"] =
-        candidate.progress().routeDependencyViolationCount();
-    fields["transport_closure_violation"] =
-        candidate.hasTransportClosureViolation();
-    fields["atomic_capacity_overuse"] = candidate.atomicCapacityOveruse();
-    fields["static_schedule_pressure"] = candidate.staticSchedulePressure();
-    fields["route_capacity_overuse"] = candidate.routeCapacityOveruse();
-    fields["tag_unassigned"] = candidate.tagUnassignedCount();
-    fields["tag_conflicts"] = candidate.tagConflictCount();
-    fields["tag_resident_overuse"] = candidate.tagResidentCapacityOveruse();
-    fields["worst_route_arrival_delay_quanta"] =
-        candidate.worstRouteArrivalDelayQuanta();
-    fields["total_route_negative_slack_quanta"] =
-        candidate.totalRouteNegativeSlackQuanta();
-    const auto dimensions = problem.resources().capacityDimensions();
-    std::uint64_t usedUnits = 0;
-    std::uint64_t totalUnits = 0;
-    std::uint64_t overusedDimensions = 0;
-    std::uint64_t maximumOveruse = 0;
-    for (PnrIndex dimension = 0; dimension < dimensions.size(); ++dimension) {
-      usedUnits += candidate.routeCapacityUsageRaw(dimension);
-      totalUnits += dimensions[dimension].capacity;
-      const std::uint64_t overuse =
-          candidate.routeCapacityOveruseRaw(dimension);
-      overusedDimensions += overuse != 0;
-      maximumOveruse = std::max(maximumOveruse, overuse);
-    }
-    fields["route_capacity_dimensions"] =
-        static_cast<std::uint64_t>(dimensions.size());
-    fields["route_capacity_used_units"] = usedUnits;
-    fields["route_capacity_total_units"] = totalUnits;
-    fields["route_capacity_overused_dimensions"] = overusedDimensions;
-    fields["route_capacity_maximum_overuse"] = maximumOveruse;
-    const auto contexts = problem.capacity().computeInstructionContextOveruse();
-    llvm::DenseSet<PnrIndex> usedContexts;
-    const std::size_t realizationCount =
-        problem.realizations().computeRealizations().size();
-    for (PnrIndex realization = 0; realization < realizationCount;
-         ++realization)
-      usedContexts.insert(
-          candidate.computeBinding(realization).instructionContext);
-    fields["compute_realizations"] =
-        static_cast<std::uint64_t>(realizationCount);
-    fields["compute_contexts_used"] =
-        static_cast<std::uint64_t>(usedContexts.size());
-    fields["compute_contexts_total"] =
-        static_cast<std::uint64_t>(contexts.size());
-    fields["finite_buffer_owners"] = static_cast<std::uint64_t>(
-        problem.progressIndex().finiteBufferOwners().size());
-    if (auto witnesses =
-            candidate.progress().finiteBufferConflictWitnesses(candidate)) {
-      std::uint64_t routeArcAnchors = 0;
-      std::uint64_t attachmentAnchors = 0;
-      for (const SpatialFiniteBufferConflictWitness &witness : *witnesses)
-        for (const SpatialProgressRouteAnchor &anchor : witness.routeAnchors) {
-          if (anchor.kind == SpatialProgressRouteAnchorKind::RouteTreeArc)
-            ++routeArcAnchors;
-          else
-            ++attachmentAnchors;
-        }
-      fields["conflict_witnesses"] =
-          static_cast<std::uint64_t>(witnesses->size());
-      fields["conflict_route_arc_anchors"] = routeArcAnchors;
-      fields["conflict_attachment_anchors"] = attachmentAnchors;
-    } else {
-      llvm::consumeError(witnesses.takeError());
-    }
-    fields["logical_nets"] =
-        static_cast<std::uint64_t>(problem.transfers().logicalNets().size());
-    captured_ = std::move(fields);
-  }
-
-  std::uint64_t &phase(std::uint64_t &slot) {
-    const auto now = std::chrono::steady_clock::now();
-    slot += std::chrono::duration_cast<std::chrono::nanoseconds>(now - mark_)
-                .count();
-    mark_ = now;
-    return slot;
-  }
-
-  void restartClock() { mark_ = std::chrono::steady_clock::now(); }
-
-  std::uint64_t seedNanoseconds = 0;
-  std::uint64_t annealingNanoseconds = 0;
-  std::uint64_t exactRepairNanoseconds = 0;
-  std::uint64_t finalClosureNanoseconds = 0;
-  std::uint64_t verificationNanoseconds = 0;
-
-private:
-  std::uint32_t attempt_;
-  std::optional<llvm::json::Object> captured_;
-  std::chrono::steady_clock::time_point mark_ =
-      std::chrono::steady_clock::now();
-};
-
-SpatialRestartResult runSpatialRestartImpl(
-    const FrozenSpatialPnrProblemHandle &problem, std::uint32_t attempt,
-    ExecutionControlView executionControl, SpatialRestartScratch &scratch,
-    SpatialPathFinderSeedHandoffHandle preparedSeedHandoff = nullptr) {
-  SpatialPnrGenerationAccounting accounting;
-  if (!preparedSeedHandoff && executionControl.stopRequested())
-    return restartInterrupted(SpatialPnrInterruptionStage::SeedConstruction,
-                              std::move(accounting));
-  const SpatialPnrWorkLedgerView workLedger = canonicalWorkLedger(accounting);
-  const auto &search = problem->config().policy().search;
-  SpatialAnnealingSearchScratch &annealing = scratch.annealing;
-  SpatialExactRepairScratch &repair = scratch.repair;
-  SpatialGlobalRoutingClosureScratch &finalClosure = scratch.finalClosure;
-
-  SpatialPathFinderSeedWorkSummary seedWork;
-  const auto seedBegin = std::chrono::steady_clock::now();
-  llvm::Expected<SpatialPathFinderSeed> seed = [&]() {
-    if (!preparedSeedHandoff)
-      return createPathFinderSpatialSeed(problem, attempt, seedWork, {},
-                                         executionControl);
-    if (preparedSeedHandoff->consumed)
-      return llvm::Expected<SpatialPathFinderSeed>(llvm::createStringError(
-          std::make_error_code(std::errc::invalid_argument),
-          "Spatial seed handoff was consumed more than once"));
-    if (preparedSeedHandoff->attemptOrdinal != attempt)
-      return llvm::Expected<SpatialPathFinderSeed>(llvm::createStringError(
-          std::make_error_code(std::errc::invalid_argument),
-          "Spatial seed handoff ordinal does not match restart ordinal"));
-    preparedSeedHandoff->consumed = true;
-    seedWork = preparedSeedHandoff->workSummary;
-    if (preparedSeedHandoff->seed) {
-      auto prepared = llvm::Expected<SpatialPathFinderSeed>(
-          std::move(*preparedSeedHandoff->seed));
-      preparedSeedHandoff->seed.reset();
-      return prepared;
-    }
-    if (preparedSeedHandoff->failure) {
-      auto failure = llvm::Expected<SpatialPathFinderSeed>(
-          std::move(*preparedSeedHandoff->failure));
-      preparedSeedHandoff->failure.reset();
-      return failure;
-    }
-    return llvm::Expected<SpatialPathFinderSeed>(llvm::createStringError(
-        std::make_error_code(std::errc::invalid_argument),
-        "Spatial seed handoff contains neither a seed nor a failure"));
-  }();
-  SpatialRestartReporter reporter(attempt);
-  reporter.seedNanoseconds =
-      std::chrono::duration_cast<std::chrono::nanoseconds>(
-          std::chrono::steady_clock::now() - seedBegin)
-          .count();
-  std::optional<AttemptFailure> seedFailure;
-  if (!seed)
-    seedFailure.emplace(classifyAttemptFailure(seed.takeError()));
-  const bool seedAttemptCompleted =
-      !seedFailure || (seedFailure->kind != AttemptFailureKind::Internal &&
-                       seedFailure->kind != AttemptFailureKind::Interrupted);
-  if (llvm::Error error = checkedAdd(seedWork.plannedSeedAttempts,
-                                     accounting.plannedSeedAttemptSlots,
-                                     "planned seed attempt slots"))
-    return restartInternal(
-        InternalSpatialPnrGenerationReason::AccountingOverflow,
-        std::move(accounting), std::move(error));
-  if (llvm::Error error =
-          checkedAdd(seedWork.seedAttempts, accounting.seedAttemptSlots,
-                     "seed attempt slots"))
-    return restartInternal(
-        InternalSpatialPnrGenerationReason::AccountingOverflow,
-        std::move(accounting), std::move(error));
-  if (llvm::Error error =
-          checkedAdd(seedWork.plannedInitializerAssignmentAttempts,
-                     accounting.plannedInitializerAssignmentAttempts,
-                     "planned initializer assignment attempts"))
-    return restartInternal(
-        InternalSpatialPnrGenerationReason::AccountingOverflow,
-        std::move(accounting), std::move(error));
-  if (llvm::Error error = checkedAdd(seedWork.initializerAssignmentAttempts,
-                                     accounting.initializerAssignmentAttempts,
-                                     "initializer assignment attempts"))
-    return restartInternal(
-        InternalSpatialPnrGenerationReason::AccountingOverflow,
-        std::move(accounting), std::move(error));
-  if (llvm::Error error = checkedAdd(seedWork.plannedEndpointExpansions,
-                                     accounting.plannedEndpointExpansionSlots,
-                                     "planned seed endpoint expansions"))
-    return restartInternal(
-        InternalSpatialPnrGenerationReason::AccountingOverflow,
-        std::move(accounting), std::move(error));
-  if (llvm::Error error = checkedAdd(seedWork.endpointExpansions,
-                                     accounting.endpointExpansionSlots,
-                                     "seed endpoint expansions"))
-    return restartInternal(
-        InternalSpatialPnrGenerationReason::AccountingOverflow,
-        std::move(accounting), std::move(error));
-  if (llvm::Error error =
-          checkedAdd(seedWork.plannedNegotiationIterations,
-                     accounting.plannedNegotiationIterationSlots,
-                     "planned seed negotiation iterations"))
-    return restartInternal(
-        InternalSpatialPnrGenerationReason::AccountingOverflow,
-        std::move(accounting), std::move(error));
-  if (llvm::Error error = checkedAdd(seedWork.negotiationIterations,
-                                     accounting.negotiationIterationSlots,
-                                     "seed negotiation iterations"))
-    return restartInternal(
-        InternalSpatialPnrGenerationReason::AccountingOverflow,
-        std::move(accounting), std::move(error));
-  if (seedWork.plannedSeedAttempts != 1 || seedWork.seedAttempts > 1 ||
-      (seedWork.seedAttempts != 0) != seedAttemptCompleted)
-    return restartInternal(
-        InternalSpatialPnrGenerationReason::SeedConstruction,
-        std::move(accounting),
-        "canonical seed owner completion disagrees with its typed outcome");
-  if ((seedFailure && seedFailure->kind == AttemptFailureKind::Interrupted) ||
-      executionControl.stopRequested())
-    return restartInterrupted(SpatialPnrInterruptionStage::SeedConstruction,
-                              std::move(accounting));
-  if (seedFailure) {
-    AttemptFailure failure = std::move(*seedFailure);
-    if (failure.kind == AttemptFailureKind::ProvenInfeasible) {
-      std::optional<SpatialGraphBoundaryEndpointHallDeficit> feedback;
-      if (failure.hallWitness) {
-        auto projected = problem->bindingRelations().projectGraphBoundaryHall(
-            *failure.hallWitness);
-        if (!projected)
-          return restartInternal(
-              InternalSpatialPnrGenerationReason::SeedConstruction,
-              std::move(accounting), projected.takeError());
-        if (*projected)
-          feedback = SpatialGraphBoundaryEndpointHallDeficit{
-              (**projected).inputDemandCount, (**projected).inputEndpointCount,
-              (**projected).outputDemandCount,
-              (**projected).outputEndpointCount};
-      }
-      SpatialRestartResult result{
-          SpatialRestartDisposition::ProvenInfeasible,
-          std::move(accounting),
-          nullptr,
-          false,
-          InternalSpatialPnrGenerationReason::SeedConstruction,
-          std::move(failure.diagnostic)};
-      result.graphBoundaryEndpointHall = std::move(feedback);
-      return result;
-    }
-    if (failure.kind == AttemptFailureKind::Internal)
-      return restartInternal(
-          InternalSpatialPnrGenerationReason::SeedConstruction,
-          std::move(accounting), failure.diagnostic);
-    return {SpatialRestartDisposition::Incomplete,
-            std::move(accounting),
-            nullptr,
-            failure.kind == AttemptFailureKind::SemanticLimit,
-            InternalSpatialPnrGenerationReason::SeedConstruction,
-            std::move(failure.diagnostic)};
-  }
-
-  accounting.preparedSeeds = 1;
-  reporter.restartClock();
-  auto annealed = annealing.run(*seed, executionControl, workLedger);
-  reporter.phase(reporter.annealingNanoseconds);
-  if (!annealed)
-    return restartInternal(InternalSpatialPnrGenerationReason::Annealing,
-                           std::move(accounting), annealed.takeError());
-  if (llvm::Error error = accumulateAnnealing(*annealed, accounting))
-    return restartInternal(
-        InternalSpatialPnrGenerationReason::AccountingOverflow,
-        std::move(accounting), std::move(error));
-  if (annealed->interrupted)
-    return restartInterrupted(SpatialPnrInterruptionStage::Annealing,
-                              std::move(accounting),
-                              std::move(seed->candidate));
-
-  const bool exactRepairEnabled =
-      search.exactRepair.kind != ResolvedPnrExactRepairKind::Disabled;
-  DeterministicPnrRandomStream exactRepairStream =
-      DeterministicPnrRandomStream::create(
-          problem->config().policy().determinism.masterSeed, attempt,
-          PnrRandomStreamPurpose::ExactRepair);
-  bool transportRepairRequested = annealed->repairReadyHandoff;
-  bool finalClosureRequired = true;
-
-  while (true) {
-    const bool hasAtomicCapacityOveruse =
-        seed->candidate->atomicCapacityOveruse() != 0;
-    const bool hasTransportViolation =
-        seed->candidate->hasTransportClosureViolation();
-    if (executionControl.stopRequested())
-      return restartInterrupted(
-          hasAtomicCapacityOveruse || transportRepairRequested
-              ? SpatialPnrInterruptionStage::ExactRepair
-              : SpatialPnrInterruptionStage::FinalClosure,
-          std::move(accounting), std::move(seed->candidate));
-    if (!hasAtomicCapacityOveruse && !hasTransportViolation &&
-        !finalClosureRequired)
-      break;
-    if (hasAtomicCapacityOveruse && !exactRepairEnabled)
-      return {SpatialRestartDisposition::Incomplete,
-              std::move(accounting),
-              std::move(seed->candidate),
-              false,
-              InternalSpatialPnrGenerationReason::ExactRepair,
-              "candidate retained atomic CapacityOveruse while exact repair "
-              "is disabled"};
-
-    if (hasAtomicCapacityOveruse || transportRepairRequested) {
-      transportRepairRequested = false;
-      if (accounting.exactRepairSolverCalls >=
-          search.exactRepair.maxSolverCalls)
-        return {SpatialRestartDisposition::Incomplete,
-                std::move(accounting),
-                std::move(seed->candidate),
-                true,
-                InternalSpatialPnrGenerationReason::ExactRepair,
-                "restart exact repair exhausted its solver-call budget"};
-      if (llvm::Error error = checkedAdd(1, accounting.exactRepairInvocations,
-                                         "exact-repair invocations"))
-        return restartInternal(
-            InternalSpatialPnrGenerationReason::AccountingOverflow,
-            std::move(accounting), std::move(error));
-      const std::uint64_t priorSolverCalls = accounting.exactRepairSolverCalls;
-      const std::uint64_t remainingSolverCalls =
-          search.exactRepair.maxSolverCalls - priorSolverCalls;
-      reporter.restartClock();
-      auto repaired = repair.repair(*seed->candidate, attempt,
-                                    remainingSolverCalls, exactRepairStream,
-                                    workLedger, std::nullopt, executionControl);
-      reporter.phase(reporter.exactRepairNanoseconds);
-      if (!repaired)
-        return restartInternal(InternalSpatialPnrGenerationReason::ExactRepair,
-                               std::move(accounting), repaired.takeError());
-      if (repaired->kind != SpatialExactRepairResultKind::InternalError &&
-          (repaired->logicalSolverCalls !=
-               accounting.exactRepairSolverCalls - priorSolverCalls ||
-           repaired->logicalSolverCalls > remainingSolverCalls))
-        return restartInternal(InternalSpatialPnrGenerationReason::ExactRepair,
-                               std::move(accounting),
-                               "exact repair result disagrees with the restart "
-                               "solver-call ledger");
-      if (repaired->kind == SpatialExactRepairResultKind::TimedOut ||
-          executionControl.stopRequested())
-        return restartInterrupted(SpatialPnrInterruptionStage::ExactRepair,
-                                  std::move(accounting),
-                                  std::move(seed->candidate));
-      switch (repaired->kind) {
-      case SpatialExactRepairResultKind::Repaired:
-        if (repaired->logicalSolverCalls == 0)
-          return restartInternal(
-              InternalSpatialPnrGenerationReason::ExactRepair,
-              std::move(accounting),
-              "successful exact repair consumed no logical solver call");
-        mapping_debug::emit(
-            mapping_debug::Level::Decision, mapping_debug::Stage::SpatialPnr,
-            mapping_debug::Event::ActionOutcome,
-            [&](llvm::json::Object &fields) {
-              fields["search_scope"] = "restart_exact_repair";
-              fields["restart"] = attempt;
-              fields["solver_calls"] = repaired->solverCalls;
-              fields["logical_solver_calls"] = repaired->logicalSolverCalls;
-              fields["remaining_solver_calls"] =
-                  remainingSolverCalls - repaired->logicalSolverCalls;
-            });
-        finalClosureRequired = true;
-        continue;
-      case SpatialExactRepairResultKind::TimedOut:
-        llvm_unreachable("exact-repair timeout handled as interruption");
-      case SpatialExactRepairResultKind::UnknownBudgetExhausted:
-      case SpatialExactRepairResultKind::RoutingIncomplete:
-      case SpatialExactRepairResultKind::RegionTooLarge:
-        return {SpatialRestartDisposition::Incomplete,
-                std::move(accounting),
-                std::move(seed->candidate),
-                true,
-                InternalSpatialPnrGenerationReason::ExactRepair,
-                std::move(repaired->detail)};
-      case SpatialExactRepairResultKind::RegionInfeasibleUnderFixedBoundary:
-      case SpatialExactRepairResultKind::ProofNotEstablished:
-      case SpatialExactRepairResultKind::UnsupportedEncoding:
-        return {SpatialRestartDisposition::Incomplete,
-                std::move(accounting),
-                std::move(seed->candidate),
-                false,
-                InternalSpatialPnrGenerationReason::ExactRepair,
-                std::move(repaired->detail)};
-      case SpatialExactRepairResultKind::InternalError:
-        return restartInternal(InternalSpatialPnrGenerationReason::ExactRepair,
-                               std::move(accounting), repaired->detail);
-      }
-    }
-
-    if (llvm::Error error =
-            workLedger.plan(SpatialPnrWorkKind::FinalClosureAttempt))
-      return restartInternal(
-          InternalSpatialPnrGenerationReason::AccountingOverflow,
-          std::move(accounting), std::move(error));
-    reporter.restartClock();
-    llvm::Error closureError =
-        finalClosure.run(*seed->candidate, workLedger, executionControl);
-    reporter.phase(reporter.finalClosureNanoseconds);
-    emitFinalClosureHandshakeProjectionStatistics(
-        finalClosure.handshakeProjectionStatistics(), attempt,
-        accounting.finalClosureAttempts);
-    std::optional<AttemptFailure> closureFailure;
-    if (closureError)
-      closureFailure.emplace(classifyAttemptFailure(std::move(closureError)));
-    const bool closureAttemptCompleted =
-        !closureFailure ||
-        (closureFailure->kind != AttemptFailureKind::Internal &&
-         closureFailure->kind != AttemptFailureKind::Interrupted);
-    if (closureAttemptCompleted)
-      if (llvm::Error error =
-              workLedger.consume(SpatialPnrWorkKind::FinalClosureAttempt))
-        return restartInternal(
-            InternalSpatialPnrGenerationReason::AccountingOverflow,
-            std::move(accounting), std::move(error));
-    if (closureFailure && closureFailure->kind == AttemptFailureKind::Internal)
-      return restartInternal(InternalSpatialPnrGenerationReason::FinalClosure,
-                             std::move(accounting),
-                             std::move(closureFailure->diagnostic));
-    if ((closureFailure &&
-         closureFailure->kind == AttemptFailureKind::Interrupted) ||
-        executionControl.stopRequested()) {
-      return restartInterrupted(SpatialPnrInterruptionStage::FinalClosure,
-                                std::move(accounting),
-                                std::move(seed->candidate));
-    }
-    if (!closureFailure) {
-      finalClosureRequired = false;
-      if (seed->candidate->hasTransportClosureViolation()) {
-        if (!exactRepairEnabled)
-          return {SpatialRestartDisposition::Incomplete,
-                  std::move(accounting),
-                  std::move(seed->candidate),
-                  false,
-                  InternalSpatialPnrGenerationReason::FinalClosure,
-                  "final routing closure retained a transport violation while "
-                  "exact repair is disabled"};
-        transportRepairRequested = true;
-      }
-      continue;
-    }
-
-    AttemptFailure failure = std::move(*closureFailure);
-    if (!exactRepairEnabled || !seed->candidate->hasTransportClosureViolation())
-      return {SpatialRestartDisposition::Incomplete,
-              std::move(accounting),
-              std::move(seed->candidate),
-              failure.kind == AttemptFailureKind::SemanticLimit,
-              InternalSpatialPnrGenerationReason::FinalClosure,
-              std::move(failure.diagnostic)};
-    transportRepairRequested = true;
-  }
-
-  if (executionControl.stopRequested())
-    return restartInterrupted(
-        SpatialPnrInterruptionStage::CandidateVerification,
-        std::move(accounting), std::move(seed->candidate));
-  reporter.restartClock();
-  if (llvm::Error error = seed->candidate->verify())
-    return restartInternal(
-        InternalSpatialPnrGenerationReason::CandidateVerification,
-        std::move(accounting), std::move(error));
-  reporter.phase(reporter.verificationNanoseconds);
-  reporter.capture(*seed->candidate, *problem);
-  emitActiveHandshakeStatistics(
-      seed->candidate->handshake().materializationStatistics(), attempt);
-  auto violation = firstFinalViolation(*seed->candidate);
-  if (!violation)
-    return restartInternal(
-        InternalSpatialPnrGenerationReason::CandidateVerification,
-        std::move(accounting), violation.takeError());
-  if (*violation)
-    return {SpatialRestartDisposition::Incomplete,
-            std::move(accounting),
-            std::move(seed->candidate),
-            false,
-            InternalSpatialPnrGenerationReason::CandidateVerification,
-            violationDiagnostic(**violation)};
-  if (executionControl.stopRequested())
-    return restartInterrupted(
-        SpatialPnrInterruptionStage::CandidateVerification,
-        std::move(accounting), std::move(seed->candidate));
-  return {SpatialRestartDisposition::Candidate,
-          std::move(accounting),
-          std::move(seed->candidate),
-          annealed->completionGoalReached,
-          InternalSpatialPnrGenerationReason::CandidateVerification,
-          {}};
-}
-
-SpatialRestartResult runSpatialRestart(
-    const FrozenSpatialPnrProblemHandle &problem, std::uint32_t attempt,
-    ExecutionControlView executionControl,
-    SpatialPathFinderSeedHandoffHandle preparedSeedHandoff = nullptr) {
-  SpatialRestartScratch scratch;
-  SpatialRestartResult result =
-      runSpatialRestartImpl(problem, attempt, executionControl, scratch,
-                            std::move(preparedSeedHandoff));
-  result.workerScratchRetainedBytes = scratch.retainedStorageBytes();
-  return result;
-}
-
 llvm::Error
 accumulateRestartAccounting(const SpatialPnrGenerationAccounting &source,
                             SpatialPnrGenerationAccounting &target) {
 #define LOOM_ACCUMULATE_SPATIAL_FIELD(Field, Label)                            \
-  if (llvm::Error error = checkedAdd(source.Field, target.Field, Label))       \
+  if (llvm::Error error =                                                      \
+          checkedSpatialPnrAdd(source.Field, target.Field, Label))             \
   return error
   LOOM_ACCUMULATE_SPATIAL_FIELD(plannedInitializerAssignmentAttempts,
                                 "planned initializer assignment attempts");
@@ -1406,115 +511,17 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
         UnsupportedSpatialPnrGenerationReason::SlotSearchCapability, accounting,
         "Spatial PnR has no learned correction provider"};
 
-  std::optional<FabricDerivedContextBundle> ownedContexts;
-  const FabricDerivedContextBundle *derivedContexts = inputs.derivedContexts;
-  if (!derivedContexts) {
-    DerivedContextCacheAccess staticAccess;
-    DerivedContextCacheAccess timingAccess;
-    auto built = buildFabricDerivedContextBundle(
-        inputs.fabric, inputs.physicalTiming, &staticAccess, &timingAccess);
-    if (!built) {
-      FreezeFailure failure = classifyFreezeFailure(built.takeError());
-      switch (failure.kind) {
-      case FreezeFailureKind::Invalid:
-        return InvalidSpatialPnrGeneration{
-            InvalidSpatialPnrGenerationReason::FrozenInput, accounting,
-            std::move(failure.diagnostic)};
-      case FreezeFailureKind::ProvenInfeasible:
-        return ProvenInfeasibleSpatialMapping{
-            accounting, std::move(failure.diagnostic), std::nullopt,
-            SpatialPnrInfeasibilityProofKind::FrozenDerivedContext};
-      case FreezeFailureKind::Internal:
-        return internal(
-            InternalSpatialPnrGenerationReason::FrozenModelConstruction,
-            accounting, failure.diagnostic);
-      }
-    }
-    ownedContexts.emplace(std::move(*built));
-    derivedContexts = &*ownedContexts;
-    emitFabricDerivedContextStatistics(
-        *derivedContexts, mapping_debug::Stage::SpatialPnr, staticAccess.hits,
-        staticAccess.misses, timingAccess.hits, timingAccess.misses);
-  } else {
-    emitFabricDerivedContextStatistics(
-        *derivedContexts, mapping_debug::Stage::SpatialPnr, 1, 0, 1, 0);
-  }
-
-  if (inputs.emitTopologyQualityDiagnostic &&
-      inputs.topologyQualityDiagnostic) {
-    emitFabricTopologyQuality(*inputs.topologyQualityDiagnostic,
-                              mapping_debug::Stage::SpatialPnr);
-  } else if (inputs.emitTopologyQualityDiagnostic) {
-    if (const auto *topology = derivedContexts->topologyQualityDiagnostic())
-      emitFabricTopologyQuality(*topology, mapping_debug::Stage::SpatialPnr);
-  }
-  llvm::Expected<FrozenSpatialPnrProblemHandle> problem =
-      inputs.preparedActiveProblem
-          ? llvm::Expected<FrozenSpatialPnrProblemHandle>(
-                inputs.preparedActiveProblem)
-          : freezeSpatialPnrProblem(inputs.dataflow, inputs.techMapping,
-                                    inputs.fabric, inputs.physicalTiming,
-                                    inputs.config, inputs.constraints,
-                                    derivedContexts);
-  if (!problem) {
-    FreezeFailure failure = classifyFreezeFailure(problem.takeError());
-    switch (failure.kind) {
-    case FreezeFailureKind::Invalid:
-      return InvalidSpatialPnrGeneration{
-          InvalidSpatialPnrGenerationReason::FrozenInput, accounting,
-          std::move(failure.diagnostic)};
-    case FreezeFailureKind::ProvenInfeasible:
-      return ProvenInfeasibleSpatialMapping{
-          accounting, std::move(failure.diagnostic), std::nullopt,
-          SpatialPnrInfeasibilityProofKind::FrozenActiveProblem};
-    case FreezeFailureKind::Internal:
-      return internal(
-          InternalSpatialPnrGenerationReason::FrozenModelConstruction,
-          accounting, failure.diagnostic);
-    }
-  }
-  if (inputs.preparedActiveProblem) {
-    if (llvm::Error error = revalidateFrozenSpatialPnrCacheHit(
-            **problem, inputs.dataflow, inputs.techMapping, inputs.fabric,
-            inputs.physicalTiming, inputs.config, inputs.constraints))
-      return InvalidSpatialPnrGeneration{
-          InvalidSpatialPnrGenerationReason::FrozenInput, accounting,
-          llvm::toString(std::move(error))};
-  }
-  emitSpatialActiveProblemStatistics(**problem,
-                                     mapping_debug::Stage::SpatialPnr,
-                                     inputs.preparedActiveProblem ? 1 : 0,
-                                     inputs.preparedActiveProblem ? 0 : 1);
-  if (inputs.executionControl.stopRequested())
-    return interruptedOutcome(
-        SpatialPnrInterruptionStage::FrozenModelConstruction, std::nullopt,
-        accounting, {}, {}, resources);
-
-  if (!std::holds_alternative<ResolvedPathFinderPolicy>(
-          inputs.config.policy().search.routing.negotiation))
-    return UnsupportedSpatialPnrGeneration{
-        UnsupportedSpatialPnrGenerationReason::RoutingNegotiation, accounting,
-        "the selected routing negotiation kernel is not implemented"};
-
-  if (std::optional<std::string> unsupported =
-          unsupportedSpatialExactRepairDomain(**problem))
-    return UnsupportedSpatialPnrGeneration{
-        UnsupportedSpatialPnrGenerationReason::ExactRepairCapability,
-        accounting, std::move(*unsupported)};
-
-  switch ((*problem)->progressBasis().kind) {
-  case ::loom::mapping::MappingDataflowProgressBasisKind::Acyclic:
-  case ::loom::mapping::MappingDataflowProgressBasisKind::InitializedFeedback:
-    break;
-  case ::loom::mapping::MappingDataflowProgressBasisKind::Cyclic:
-    ::loom::mapping::emitMappingDataflowProgressBasisDiagnostic(
-        (*problem)->progressBasis(), inputs.dataflow,
-        mapping_debug::Stage::SpatialPnr);
-    return IncompleteSpatialPnrGeneration{
-        IncompleteSpatialPnrGenerationReason::ProofNotEstablished, accounting,
-        "proof_not_established: cyclic Dataflow basis requires a typed "
-        "progress breaker"};
-  }
+  auto preflight = prepareSpatialPnrRestarts(inputs);
+  if (auto *failure = std::get_if<SpatialPnrGenerationOutcome>(&preflight))
+    return std::move(*failure);
+  if (const auto *stage = std::get_if<SpatialPnrInterruptionStage>(&preflight))
+    return interruptedOutcome(*stage, std::nullopt, accounting, {}, {},
+                              resources);
+  const auto &prepared = std::get<SpatialPnrPreparedProblem>(preflight);
+  const auto &problem = prepared.problem;
+  const FabricDerivedContextBundle *derivedContexts =
+      prepared.ownedContexts ? &*prepared.ownedContexts
+                             : inputs.derivedContexts;
 
   const std::uint32_t restartCount =
       inputs.config.policy().search.initializer.seedAttemptCount;
@@ -1529,7 +536,7 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
     const SpatialPathFinderSeedHandoff &handoff = *inputs.preparedCanonicalSeed;
     if (firstVerifiedCandidate || handoff.attemptOrdinal != 0 ||
         !handoff.problemCacheKey ||
-        *handoff.problemCacheKey != (*problem)->cacheKey() ||
+        *handoff.problemCacheKey != problem->cacheKey() ||
         (handoff.seed.has_value() == handoff.failure.has_value()))
       return InvalidSpatialPnrGeneration{
           InvalidSpatialPnrGenerationReason::FrozenInput, accounting,
@@ -1538,16 +545,16 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
     if (handoff.seed &&
         (!handoff.seed->candidate ||
          handoff.seed->attemptOrdinal != handoff.attemptOrdinal ||
-         handoff.seed->candidate->problem().cacheKey() !=
-             (*problem)->cacheKey()))
+         handoff.seed->candidate->problem().cacheKey() != problem->cacheKey()))
       return InvalidSpatialPnrGeneration{
           InvalidSpatialPnrGenerationReason::FrozenInput, accounting,
           "prepared Spatial seed handoff does not bind the exact frozen "
           "problem"};
   }
-  const FrozenSpatialPnrProblemHandle frozenProblem = *problem;
+  const FrozenSpatialPnrProblemHandle &frozenProblem = problem;
   std::vector<SpatialRestartResult> restartResults(restartCount);
-  const auto finalizeRestart = [&](SpatialRestartResult &restart) {
+  const auto finalizeRestart = [&](SpatialRestartResult &restart,
+                                   std::uint64_t *admittedPublications) {
     if (restart.disposition != SpatialRestartDisposition::Candidate)
       return;
     if (inputs.executionControl.stopRequested()) {
@@ -1563,7 +570,11 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
           InternalSpatialPnrGenerationReason::CandidateFinalization;
       restart.diagnostic = llvm::toString(std::move(error));
     };
+    // Finalization owns the capped slot even if progress admission declines
+    // the finalized Artifact or publication later deduplicates it.
     ++restart.accounting.publicationSlots;
+    if (admittedPublications)
+      ++*admittedPublications;
     auto finalized = finalizeSpatialMappingCandidate(
         *restart.candidate, inputs.dataflow, inputs.techMapping, inputs.fabric,
         inputs.constraints, inputs.store, &derivedContexts->handshakeContext());
@@ -1579,6 +590,7 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
       return failFinalization(progress.takeError());
     if (progress->kind !=
         ::loom::mapping::MappingProgressClosureKind::ProvenNoClosedWaitSet) {
+      restart.disposition = SpatialRestartDisposition::ProgressRejected;
       restart.diagnostic =
           "proof_not_established: " +
           ::loom::mapping::mappingProgressClosureReasonSpelling(
@@ -1624,7 +636,7 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
     SpatialRestartResult result = runSpatialRestart(
         frozenProblem, attempt, control, std::move(handoff));
     if (!firstVerifiedCandidate && !inputs.maximumCandidatePublications) {
-      finalizeRestart(result);
+      finalizeRestart(result, nullptr);
       restartResults[attempt] = std::move(result);
       return;
     }
@@ -1637,10 +649,8 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
            completedRestarts[nextPublicationOrdinal]) {
       SpatialRestartResult &ready = restartResults[nextPublicationOrdinal++];
       if (!inputs.maximumCandidatePublications ||
-          admittedPublications < *inputs.maximumCandidatePublications) {
-        finalizeRestart(ready);
-        admittedPublications += ready.accounting.publicationSlots;
-      }
+          admittedPublications < *inputs.maximumCandidatePublications)
+        finalizeRestart(ready, &admittedPublications);
       if (firstVerifiedCandidate &&
           (ready.finalized || ready.disposition ==
                                   SpatialRestartDisposition::ProvenInfeasible))
@@ -1658,9 +668,10 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
     firstPendingRestart = 1;
   }
   detail::SpatialPnrWorkerAllocation workerAllocation =
-      detail::resolveWorkerAllocation(
-          inputs.candidateWorkerCount, restartCount, (*problem)->statistics(),
-          workerScratchReservationBytes, executionBudget, calibrateWorkerMemory);
+      detail::resolveWorkerAllocation(inputs.candidateWorkerCount, restartCount,
+                                      problem->statistics(),
+                                      workerScratchReservationBytes,
+                                      executionBudget, calibrateWorkerMemory);
   if (calibrateWorkerMemory)
     workerAllocation.actualWorkerCount =
         std::max(1U, std::min(workerAllocation.actualWorkerCount,
@@ -1669,7 +680,7 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
   workerAllocation.serialPrefix = firstVerifiedCandidate && workerCount == 1;
   auto emitExecutionStatisticsOnExit = llvm::scope_exit([&] {
     detail::emitInvocationExecutionStatistics(
-        workerAllocation, (*problem)->statistics(), executionBudget, resources,
+        workerAllocation, problem->statistics(), executionBudget, resources,
         inputs.preparedCanonicalSeed != nullptr, invocationWorkers != nullptr);
   });
 
@@ -1734,7 +745,7 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
         workerAllocation.maximumObservedWorkerScratchBytes;
 
   std::vector<ArtifactRootReference> candidates;
-  bool semanticLimitReached = resultRestartCount != restartCount;
+  bool semanticLimitReached = false;
   bool proofNotEstablished = false;
   std::string staticProgressDiagnostic;
   const SpatialRestartResult *incompleteRepresentative = nullptr;
@@ -1778,7 +789,9 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
 
   const bool hasCandidateRestart =
       llvm::any_of(restartResults, [](const SpatialRestartResult &restart) {
-        return restart.disposition == SpatialRestartDisposition::Candidate;
+        return restart.disposition == SpatialRestartDisposition::Candidate ||
+               restart.disposition ==
+                   SpatialRestartDisposition::ProgressRejected;
       });
   if (hasCandidateRestart &&
       llvm::any_of(restartResults, [](const SpatialRestartResult &restart) {
@@ -1791,14 +804,13 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
   for (SpatialRestartResult &restart : resultRestarts) {
     switch (restart.disposition) {
     case SpatialRestartDisposition::Candidate:
-      semanticLimitReached |= restart.semanticLimitReached;
       if (restart.finalized)
         candidates.push_back(restart.finalized->reference);
-      else if (restart.accounting.finalizedRestarts != 0) {
-        proofNotEstablished = true;
-        if (staticProgressDiagnostic.empty())
-          staticProgressDiagnostic = restart.diagnostic;
-      }
+      continue;
+    case SpatialRestartDisposition::ProgressRejected:
+      proofNotEstablished = true;
+      if (staticProgressDiagnostic.empty())
+        staticProgressDiagnostic = restart.diagnostic;
       continue;
     case SpatialRestartDisposition::ProvenInfeasible: {
       emitInvocationAccounting(
@@ -1859,7 +871,11 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
             : PnrGenerationTermination::FixedAttemptsCompleted,
         accounting};
   }
-  if (accounting.preparedSeeds == 0 && !semanticLimitReached) {
+  if (llvm::none_of(resultRestarts,
+                    [](const SpatialRestartResult &restart) {
+                      return restart.accounting.preparedSeeds != 0;
+                    }) &&
+      !semanticLimitReached) {
     emitInvocationAccounting(
         accounting, mapping_debug::ClosureStatus::ProofNotEstablished, 0);
     return IncompleteSpatialPnrGeneration{

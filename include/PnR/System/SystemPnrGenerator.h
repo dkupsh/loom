@@ -163,6 +163,7 @@ struct ProvenInfeasibleSystemMapping final {
 enum class IncompleteSystemPnrGenerationReason : std::uint8_t {
   ProofNotEstablished,
   SemanticLimitReached,
+  NoPreparedSeed,
 };
 
 struct IncompleteSystemPnrGeneration final {

@@ -713,11 +713,13 @@ is not lengthened. It is one pass over them, in canonical
 net order and then canonical sink order, computed once at pass start.
 
 A sink's **private branch** is the traversals of its RouteTree path that no
-other sink of the same net uses. For each visited sink with a nonempty
-private branch, the alternative is exactly one Endpoint A* search for that
-sink, under the ordinary PathFinder costs and tie order, with the private
-branch's traversals omitted for that search only, as in the witnessed
-omission trials above. The transaction removes the private branch, keeps
+other sink of the same net uses. For each visited sink with at least one
+non-PointConnection traversal in its private branch, the alternative is
+exactly one Endpoint A* search for that sink, under the ordinary PathFinder
+costs and tie order. That search omits the private branch's non-PointConnection
+traversals and keeps PointConnections eligible under the ordinary routing
+rules. A private branch with no such traversal needs no alternative search.
+The transaction removes the entire private branch, keeps
 every other sink's path, and runs the search from the
 [attachment frontier](#pathfinder-routing) of the retained tree, grafting
 the found path as that rule defines. No other alternative is generated.

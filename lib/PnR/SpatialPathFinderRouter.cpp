@@ -1647,14 +1647,16 @@ llvm::Expected<RouteCost> SpatialPathFinderRouterScratch::routeSingleSinkInMove(
     SpatialMoveTransaction &move, const SpatialCandidateState &candidate,
     SpatialRouteCostState &costs, PnrIndex logicalNet, PnrIndex sinkObligation,
     std::uint64_t endpointExpansionLimit,
-    std::optional<SpatialTraversalRouteCut> cut) {
+    std::optional<SpatialTraversalRouteCut> cut,
+    llvm::ArrayRef<PnrIndex> omittedTraversals) {
   if (!preparedProblem_ || preparedProblem_ != &candidate.problem())
     return pathFinderError("scratch is not prepared for the candidate freeze");
   if (!costs.isBoundTo(candidate))
     return pathFinderError("route costs are bound to another candidate");
-  return netRouter_.routeSingleSink(move, candidate, costs, logicalNet,
-                                    sinkObligation, endpointExpansionLimit,
-                                    cut);
+  const auto sink = llvm::ArrayRef<PnrIndex>(sinkObligation);
+  return netRouter_.routeSinkSet(move, candidate, costs, logicalNet, sink,
+                                 endpointExpansionLimit, cut,
+                                 omittedTraversals);
 }
 
 llvm::Expected<RouteCost>

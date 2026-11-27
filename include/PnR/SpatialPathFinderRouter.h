@@ -209,7 +209,8 @@ public:
       SpatialMoveTransaction &move, const SpatialCandidateState &candidate,
       SpatialRouteCostState &costs, PnrIndex logicalNet,
       PnrIndex sinkObligation, std::uint64_t endpointExpansionLimit,
-      std::optional<SpatialTraversalRouteCut> cut = std::nullopt);
+      std::optional<SpatialTraversalRouteCut> cut = std::nullopt,
+      llvm::ArrayRef<PnrIndex> omittedTraversals = {});
   llvm::Expected<RouteCost> routeRootedSubtreeInMove(
       SpatialMoveTransaction &move, const SpatialCandidateState &candidate,
       SpatialRouteCostState &costs, PnrIndex logicalNet, PnrIndex rootEndpoint,
@@ -221,6 +222,9 @@ public:
 
   std::uint64_t endpointExpansionCount() const {
     return netRouter_.endpointExpansionCount();
+  }
+  std::uint64_t endpointQueryCount() const {
+    return netRouter_.endpointQueryCount();
   }
   std::uint64_t heuristicCacheHitCount() const {
     return netRouter_.heuristicCacheHitCount();

@@ -697,7 +697,6 @@ struct SystemRestartResult final {
     Skipped,
   };
   Kind kind = Kind::Internal;
-  bool completionGoalReached = false;
   SystemPnrGenerationAccounting accounting;
   SystemCandidateStateHandle candidate;
   SystemInterruptionBestProjection best;
@@ -885,71 +884,11 @@ generateSystemMappingsImpl(const SystemPnrGenerationInputs &inputs) {
         accounting, {}, interruptionBest, resources);
 
   std::optional<SystemMappingMigrationProjection> migrationProjection;
-  std::optional<ArtifactRootReference> rebasedMapping;
   if (inputs.migrationSeed && inputs.checkpointMigrationSeed)
     return InvalidSystemPnrGeneration{
         InvalidSystemPnrGenerationReason::FrozenInput, accounting,
         "System PnR received two migration seed sources"};
-  if (inputs.migrationSeed && inputs.migrationSeed->reopenedRoots().empty()) {
-    const auto &parent = inputs.migrationSeed->parentMapping();
-    auto rebased = ::loom::mapping::rebaseSystemMapping(
-        parent, inputs.fabric,
-        parent.view().executionBindings().spatialMappingImports(),
-        inputs.migrationSeed->correspondence().entities(),
-        inputs.migrationSeed->correspondence().transferPatterns(),
-        inputs.constraints.view(), inputs.store,
-        &(*problem)->spatialMappingImports());
-    if (rebased) {
-      rebasedMapping = rebased->reference();
-      ++accounting.migrationSeedAttemptSlots;
-      ++accounting.migrationSeedPrepared;
-      accounting.migrationPreservedThreadBindings =
-          (*problem)->threadDecisions().size();
-      accounting.migrationPreservedGraphBindings =
-          (*problem)->graphDecisions().size();
-      accounting.migrationPreservedServiceLegs =
-          (*problem)->serviceLegs().size();
-      accounting.migrationPreservedResourceUses =
-          parent.view().resourceUses().size();
-      if (llvm::Error error = workLedger.plan(PnrWorkKind::FinalClosureAttempt))
-        return internal(InternalSystemPnrGenerationReason::AccountingOverflow,
-                        accounting, std::move(error));
-      if (llvm::Error error =
-              workLedger.consume(PnrWorkKind::FinalClosureAttempt))
-        return internal(InternalSystemPnrGenerationReason::AccountingOverflow,
-                        accounting, std::move(error));
-      ++accounting.finalVerificationAttempts;
-      ++accounting.publicationSlots;
-      mapping_debug::emit(
-          mapping_debug::Level::Summary, mapping_debug::Stage::SystemPnr,
-          mapping_debug::Event::Candidate, [&](llvm::json::Object &fields) {
-            fields["operation"] = "system_mapping_full_rebase";
-            fields["mapping"] =
-                formatArtifactIdentityHex(rebased->reference().artifact);
-            fields["preserved_thread_bindings"] =
-                accounting.migrationPreservedThreadBindings;
-            fields["preserved_graph_bindings"] =
-                accounting.migrationPreservedGraphBindings;
-            fields["preserved_service_legs"] =
-                accounting.migrationPreservedServiceLegs;
-            fields["preserved_resource_uses"] =
-                accounting.migrationPreservedResourceUses;
-          });
-    } else {
-      ++accounting.migrationSeedFallbacks;
-      const std::string diagnostic = llvm::toString(rebased.takeError());
-      mapping_debug::emit(
-          mapping_debug::Level::Summary, mapping_debug::Stage::SystemPnr,
-          mapping_debug::Event::Candidate, [&](llvm::json::Object &fields) {
-            fields["operation"] = "system_mapping_migration_fallback";
-            fields["reason"] = systemMappingMigrationFallbackReasonSpelling(
-                SystemMappingMigrationFallbackReason::ChildRebaseRejected);
-            fields["diagnostic"] = diagnostic;
-          });
-    }
-  }
-  if (!rebasedMapping &&
-      (inputs.migrationSeed || inputs.checkpointMigrationSeed)) {
+  if (inputs.migrationSeed || inputs.checkpointMigrationSeed) {
     SystemMappingMigrationProjectionOutcome projected =
         inputs.migrationSeed
             ? projectSystemMappingMigrationSeed(*inputs.migrationSeed,
@@ -1081,14 +1020,6 @@ generateSystemMappingsImpl(const SystemPnrGenerationInputs &inputs) {
     requireImportedCapacityClosure = true;
   }
   std::vector<ArtifactRootReference> candidates;
-  if (rebasedMapping)
-    candidates.push_back(*rebasedMapping);
-  if (rebasedMapping && inputs.config.policy().search.completionGoal ==
-                            ResolvedPnrCompletionGoal::FirstVerifiedCandidate) {
-    return GeneratedSystemMappings{
-        std::move(candidates), PnrGenerationTermination::SemanticLimitReached,
-        accounting};
-  }
   bool semanticLimitReached = false;
   bool proofNotEstablished = false;
   std::string firstIncompleteDiagnostic;
@@ -1125,36 +1056,10 @@ generateSystemMappingsImpl(const SystemPnrGenerationInputs &inputs) {
     return std::move(result);
   };
 
-  // Annealing, the strict final closure and candidate invariant verification
-  // for one initialized slot. Store publication stays outside so slots can run
-  // in parallel without reordering store effects.
-  const auto computeRestartTail = [&](SystemCandidateStateHandle candidate,
-                                      std::uint64_t annealingSeedOrdinal,
-                                      const PnrWorkLedgerView &slotLedger,
-                                      SystemRestartResult &result)
-      -> SystemRestartResult && {
-    if (inputs.executionControl.stopRequested())
-      return interruptedRestart(result, SystemPnrInterruptionStage::Annealing);
-    SystemAnnealingSearchScratch annealing;
-    auto annealed = annealing.run(candidate, annealingSeedOrdinal,
-                                  inputs.executionControl, slotLedger);
-    if (!annealed)
-      return internalRestart(result,
-                             InternalSystemPnrGenerationReason::Annealing,
-                             llvm::toString(annealed.takeError()));
-    if (llvm::Error error = accumulateAnnealing(*annealed, result.accounting))
-      return internalRestart(
-          result, InternalSystemPnrGenerationReason::AccountingOverflow,
-          llvm::toString(std::move(error)));
-    result.completionGoalReached |= annealed->completionGoalReached;
-    if (llvm::Error error =
-            considerInterruptionCandidate(*candidate, result.best))
-      return internalRestart(result,
-                             InternalSystemPnrGenerationReason::Annealing,
-                             llvm::toString(std::move(error)));
-    if (annealed->interrupted)
-      return interruptedRestart(result, SystemPnrInterruptionStage::Annealing);
-
+  const auto closeRestartCandidate =
+      [&](SystemCandidateStateHandle candidate,
+          const PnrWorkLedgerView &slotLedger,
+          SystemRestartResult &result) -> SystemRestartResult && {
     if (inputs.executionControl.stopRequested())
       return interruptedRestart(result,
                                 SystemPnrInterruptionStage::FinalClosure);
@@ -1174,45 +1079,31 @@ generateSystemMappingsImpl(const SystemPnrGenerationInputs &inputs) {
         SystemMappingAction{
             SystemTransportRoutingAction{SystemGlobalRoutingAction{}}},
         closureWork, SystemActionExecutionContext::FinalClosure, slotLedger);
-    bool transitionFailure = false;
-    bool workLimit = false;
-    bool upstreamReopen = false;
-    std::string closureDiagnostic;
     const bool closureSucceeded = static_cast<bool>(closed);
-    if (!closureSucceeded)
-      llvm::handleAllErrors(
-          closed.takeError(),
-          [&](const SystemActionTransitionFailure &failure) {
-            transitionFailure = true;
-            workLimit =
-                failure.kind() == SystemActionTransitionFailureKind::WorkLimit;
-            upstreamReopen = failure.reopenWitness().has_value();
-            closureDiagnostic = errorMessage(failure);
-          },
-          [&](const llvm::ErrorInfoBase &failure) {
-            closureDiagnostic = errorMessage(failure);
-          });
-    if (closureSucceeded || transitionFailure)
-      if (llvm::Error error =
-              slotLedger.consume(PnrWorkKind::FinalClosureAttempt))
-        return internalRestart(
-            result, InternalSystemPnrGenerationReason::AccountingOverflow,
-            llvm::toString(std::move(error)));
+    if (!closureSucceeded) {
+      if (llvm::Error error = llvm::handleErrors(
+              closed.takeError(),
+              [&](const SystemActionTransitionFailure &failure) {
+                result.semanticLimit =
+                    failure.kind() ==
+                    SystemActionTransitionFailureKind::WorkLimit;
+                result.diagnostic = errorMessage(failure);
+              }))
+        return internalRestart(result,
+                               InternalSystemPnrGenerationReason::FinalClosure,
+                               llvm::toString(std::move(error)));
+    }
+    if (llvm::Error error =
+            slotLedger.consume(PnrWorkKind::FinalClosureAttempt))
+      return internalRestart(
+          result, InternalSystemPnrGenerationReason::AccountingOverflow,
+          llvm::toString(std::move(error)));
     if (inputs.executionControl.stopRequested())
       return interruptedRestart(result,
                                 SystemPnrInterruptionStage::FinalClosure);
     if (!closureSucceeded) {
-      if (workLimit || upstreamReopen) {
-        result.kind = SystemRestartResult::Kind::Incomplete;
-        result.semanticLimit = workLimit;
-        result.diagnostic = std::move(closureDiagnostic);
-        return std::move(result);
-      }
-      return internalRestart(result,
-                             InternalSystemPnrGenerationReason::FinalClosure,
-                             closureDiagnostic.empty()
-                                 ? "final global Action lost its failure cause"
-                                 : closureDiagnostic);
+      result.kind = SystemRestartResult::Kind::Incomplete;
+      return std::move(result);
     }
     if (llvm::Error error = considerInterruptionCandidate(
             *closed->candidate, result.best, &closed->objective))
@@ -1228,6 +1119,18 @@ generateSystemMappingsImpl(const SystemPnrGenerationInputs &inputs) {
       return std::move(result);
     }
 
+    if (candidate->progressClosure().kind !=
+        ::loom::mapping::MappingProgressClosureKind::ProvenNoClosedWaitSet) {
+      result.kind = SystemRestartResult::Kind::Incomplete;
+      result.semanticLimit = false;
+      result.diagnostic =
+          "strict final global Action did not establish progress: " +
+          ::loom::mapping::mappingProgressClosureReasonSpelling(
+              candidate->progressClosure().reason)
+              .str();
+      return std::move(result);
+    }
+
     if (inputs.executionControl.stopRequested())
       return interruptedRestart(
           result, SystemPnrInterruptionStage::CandidateVerification);
@@ -1237,8 +1140,40 @@ generateSystemMappingsImpl(const SystemPnrGenerationInputs &inputs) {
           llvm::toString(std::move(error)));
     ++result.accounting.finalVerificationAttempts;
     result.kind = SystemRestartResult::Kind::Candidate;
+    result.semanticLimit = false;
+    result.diagnostic.clear();
     result.candidate = std::move(candidate);
     return std::move(result);
+  };
+
+  // An initialized slot retains its annealing incumbent through final closure.
+  const auto computeRestartTail =
+      [&](SystemCandidateStateHandle candidate,
+          std::uint64_t annealingSeedOrdinal,
+          const PnrWorkLedgerView &slotLedger,
+          SystemRestartResult &result) -> SystemRestartResult && {
+    if (inputs.executionControl.stopRequested())
+      return interruptedRestart(result, SystemPnrInterruptionStage::Annealing);
+    SystemAnnealingSearchScratch annealing;
+    auto annealed = annealing.run(candidate, annealingSeedOrdinal,
+                                  inputs.executionControl, slotLedger);
+    if (!annealed)
+      return internalRestart(result,
+                             InternalSystemPnrGenerationReason::Annealing,
+                             llvm::toString(annealed.takeError()));
+    if (llvm::Error error = accumulateAnnealing(*annealed, result.accounting))
+      return internalRestart(
+          result, InternalSystemPnrGenerationReason::AccountingOverflow,
+          llvm::toString(std::move(error)));
+    if (llvm::Error error =
+            considerInterruptionCandidate(*candidate, result.best))
+      return internalRestart(result,
+                             InternalSystemPnrGenerationReason::Annealing,
+                             llvm::toString(std::move(error)));
+    if (annealed->interrupted)
+      return interruptedRestart(result, SystemPnrInterruptionStage::Annealing);
+
+    return closeRestartCandidate(std::move(candidate), slotLedger, result);
   };
 
   const auto runFreshRestart =
@@ -1301,17 +1236,65 @@ generateSystemMappingsImpl(const SystemPnrGenerationInputs &inputs) {
                               result);
   };
 
+  const auto finalizeRestartCandidate = [&](SystemRestartResult &restart)
+      -> std::optional<ArtifactRootReference> {
+    constexpr auto stage = SystemPnrInterruptionStage::CandidateFinalization;
+    constexpr auto owner =
+        InternalSystemPnrGenerationReason::CandidateFinalization;
+    if (inputs.executionControl.stopRequested()) {
+      interruptedRestart(restart, stage);
+      return std::nullopt;
+    }
+    auto draft = materializeSystemCandidateDraft(*restart.candidate, context);
+    if (!draft) {
+      internalRestart(restart, owner, llvm::toString(draft.takeError()));
+      return std::nullopt;
+    }
+    ++restart.accounting.publicationSlots;
+    auto finalized = ::loom::mapping::finalizeSystemMapping(
+        mlir::cast<::mapping::SystemOp>(draft->get()), inputs.dataflow,
+        inputs.fabric, inputs.constraints.view(), inputs.store,
+        &restart.candidate->problem().spatialMappingImports(),
+        inputs.executionControl);
+    if (!finalized) {
+      bool interrupted = false;
+      llvm::Error remaining = llvm::handleErrors(
+          finalized.takeError(),
+          [&](std::unique_ptr<::loom::mapping::SystemMappingIncompleteError>
+                  error) -> llvm::Error {
+            if (error->reason() ==
+                ::loom::mapping::SystemMappingIncompleteReason::
+                    CancelledOrTimeout) {
+              interrupted = true;
+              return llvm::Error::success();
+            }
+            return llvm::Error(std::move(error));
+          });
+      if (remaining)
+        internalRestart(restart, owner, llvm::toString(std::move(remaining)));
+      else if (interrupted)
+        interruptedRestart(restart, stage);
+      return std::nullopt;
+    }
+    ++restart.accounting.finalizedRestarts;
+    if (inputs.executionControl.stopRequested())
+      interruptedRestart(restart, stage);
+    return finalized->reference();
+  };
+
   // Serial ordinal reduction: totals, best-projection merge, incompleteness
   // classification and publication all follow canonical attempt order.
   const auto reduceRestart = [&](SystemRestartResult restart,
                                  std::uint32_t globalAttempt)
       -> std::optional<SystemPnrGenerationOutcome> {
+    if (restart.kind == SystemRestartResult::Kind::Candidate)
+      if (auto published = finalizeRestartCandidate(restart))
+        candidates.push_back(std::move(*published));
     accumulateRestartAccounting(restart.accounting, accounting);
     if (llvm::Error error = mergeInterruptionBest(
             (*problem)->objectiveProgram(), restart.best, interruptionBest))
       return internal(InternalSystemPnrGenerationReason::CandidateVerification,
                       accounting, std::move(error));
-    semanticLimitReached |= restart.completionGoalReached;
     switch (restart.kind) {
     case SystemRestartResult::Kind::Internal:
       return internal(restart.internalReason, accounting, restart.diagnostic);
@@ -1335,67 +1318,9 @@ generateSystemMappingsImpl(const SystemPnrGenerationInputs &inputs) {
     case SystemRestartResult::Kind::Skipped:
       return std::nullopt;
     case SystemRestartResult::Kind::Candidate:
-      break;
+      return std::nullopt;
     }
-    if (inputs.executionControl.stopRequested())
-      return interruptedOutcome(
-          SystemPnrInterruptionStage::CandidateFinalization, globalAttempt,
-          accounting, std::move(candidates), interruptionBest, resources);
-    auto draft = materializeSystemCandidateDraft(*restart.candidate, context);
-    if (!draft)
-      return internal(InternalSystemPnrGenerationReason::CandidateFinalization,
-                      accounting, draft.takeError());
-    auto root = mlir::cast<::mapping::SystemOp>(draft->get());
-    ++accounting.publicationSlots;
-    auto finalized = ::loom::mapping::finalizeSystemMapping(
-        root, inputs.dataflow, inputs.fabric, inputs.constraints.view(),
-        inputs.store, &restart.candidate->problem().spatialMappingImports(),
-        inputs.executionControl);
-    if (!finalized) {
-      std::optional<std::string> incompleteDiagnostic;
-      bool interrupted = false;
-      llvm::Error remaining = llvm::handleErrors(
-          finalized.takeError(),
-          [&](const ::loom::mapping::SystemMappingIncompleteError &error) {
-            if (error.reason() ==
-                ::loom::mapping::SystemMappingIncompleteReason::
-                    CancelledOrTimeout)
-              interrupted = true;
-            else
-              incompleteDiagnostic = error.diagnostic().str();
-          },
-          [&](const ::loom::mapping::SystemMappingRejectedError &error) {
-            incompleteDiagnostic = error.diagnostic().str();
-          });
-      if (interrupted) {
-        if (remaining)
-          return internal(
-              InternalSystemPnrGenerationReason::CandidateFinalization,
-              accounting, std::move(remaining));
-        return interruptedOutcome(
-            SystemPnrInterruptionStage::CandidateFinalization, globalAttempt,
-            accounting, std::move(candidates), interruptionBest, resources);
-      }
-      if (incompleteDiagnostic) {
-        if (remaining)
-          return internal(
-              InternalSystemPnrGenerationReason::CandidateFinalization,
-              accounting, std::move(remaining));
-        rememberIncomplete(*incompleteDiagnostic, false);
-        return std::nullopt;
-      }
-      return internal(InternalSystemPnrGenerationReason::CandidateFinalization,
-                      accounting, std::move(remaining));
-    }
-    ++accounting.finalizedRestarts;
-    candidates.push_back(finalized->reference());
-    if (inputs.executionControl.stopRequested())
-      return interruptedOutcome(
-          SystemPnrInterruptionStage::CandidateFinalization, globalAttempt,
-          accounting, std::move(candidates), interruptionBest, resources);
-    if (firstVerifiedGoal)
-      semanticLimitReached = true;
-    return std::nullopt;
+    llvm_unreachable("unknown System restart result");
   };
 
   bool stopFresh = false;
@@ -1431,7 +1356,13 @@ generateSystemMappingsImpl(const SystemPnrGenerationInputs &inputs) {
       if (!initialized) {
         InitializationFailure failure =
             classifyInitializationFailure(initialized.takeError());
-        if (llvm::Error error = slotLedger.consume(PnrWorkKind::SeedAttempt)) {
+        if (failure.kind ==
+            SystemCandidateInitializationFailureKind::Internal) {
+          internalRestart(
+              slot, InternalSystemPnrGenerationReason::CandidateInitialization,
+              failure.diagnostic);
+        } else if (llvm::Error error =
+                       slotLedger.consume(PnrWorkKind::SeedAttempt)) {
           internalRestart(slot,
                           InternalSystemPnrGenerationReason::AccountingOverflow,
                           llvm::toString(std::move(error)));
@@ -1449,7 +1380,11 @@ generateSystemMappingsImpl(const SystemPnrGenerationInputs &inputs) {
                         ChildInitializerRejected);
                 fields["diagnostic"] = failure.diagnostic;
               });
-          slot.kind = SystemRestartResult::Kind::Skipped;
+          slot.kind = SystemRestartResult::Kind::Incomplete;
+          slot.semanticLimit =
+              failure.kind ==
+              SystemCandidateInitializationFailureKind::SemanticLimitReached;
+          slot.diagnostic = std::move(failure.diagnostic);
         }
       } else if (llvm::Error error =
                      slotLedger.consume(PnrWorkKind::SeedAttempt)) {
@@ -1466,50 +1401,32 @@ generateSystemMappingsImpl(const SystemPnrGenerationInputs &inputs) {
               slot, InternalSystemPnrGenerationReason::CandidateInitialization,
               llvm::toString(std::move(error)));
         } else {
-          llvm::Error directVerification = migrationCandidate->verify();
-          if (!directVerification) {
-            ++slot.accounting.finalVerificationAttempts;
-            auto directDraft =
-                materializeSystemCandidateDraft(*migrationCandidate, context);
-            if (directDraft) {
-              ++slot.accounting.publicationSlots;
-              auto directFinalized = ::loom::mapping::finalizeSystemMapping(
-                  mlir::cast<::mapping::SystemOp>(directDraft->get()),
-                  inputs.dataflow, inputs.fabric, inputs.constraints.view(),
-                  inputs.store,
-                  &migrationCandidate->problem().spatialMappingImports(),
-                  inputs.executionControl);
-              if (directFinalized) {
-                ++slot.accounting.finalizedRestarts;
-                candidates.push_back(directFinalized->reference());
-                mapping_debug::emit(
-                    mapping_debug::Level::Summary,
-                    mapping_debug::Stage::SystemPnr,
-                    mapping_debug::Event::Candidate,
-                    [&](llvm::json::Object &fields) {
-                      fields["operation"] =
-                          "system_mapping_migration_direct_publication";
-                      fields["mapping"] = formatArtifactIdentityHex(
-                          directFinalized->reference().artifact);
-                      fields["released_choice_count"] =
-                          migrationProjection->releasedChoices.size();
-                    });
-                if (firstVerifiedGoal) {
-                  slot.kind = SystemRestartResult::Kind::Skipped;
-                  slot.completionGoalReached = true;
-                  stopFresh = true;
-                }
-              } else {
-                llvm::consumeError(directFinalized.takeError());
+          closeRestartCandidate(migrationCandidate, slotLedger, slot);
+          if (slot.kind == SystemRestartResult::Kind::Candidate) {
+            if (auto direct = finalizeRestartCandidate(slot)) {
+              mapping_debug::emit(
+                  mapping_debug::Level::Summary,
+                  mapping_debug::Stage::SystemPnr,
+                  mapping_debug::Event::Candidate,
+                  [&](llvm::json::Object &fields) {
+                    fields["operation"] =
+                        "system_mapping_migration_direct_publication";
+                    fields["mapping"] =
+                        formatArtifactIdentityHex(direct->artifact);
+                    fields["released_choice_count"] =
+                        migrationProjection->releasedChoices.size();
+                  });
+              candidates.push_back(std::move(*direct));
+              if (slot.kind != SystemRestartResult::Kind::Interrupted) {
+                migrationCandidate = std::move(slot.candidate);
+                slot.kind = SystemRestartResult::Kind::Skipped;
+                stopFresh = firstVerifiedGoal;
               }
-            } else {
-              llvm::consumeError(directDraft.takeError());
             }
-          } else {
-            llvm::consumeError(std::move(directVerification));
           }
-          if (!stopFresh)
-            tailPending = true;
+          tailPending = !stopFresh &&
+                        (slot.kind == SystemRestartResult::Kind::Skipped ||
+                         slot.kind == SystemRestartResult::Kind::Incomplete);
         }
       }
     }
@@ -1571,14 +1488,19 @@ generateSystemMappingsImpl(const SystemPnrGenerationInputs &inputs) {
                      candidates.end());
     return GeneratedSystemMappings{
         std::move(candidates),
-        proofNotEstablished ? PnrGenerationTermination::ProofNotEstablished
+        firstVerifiedGoal     ? PnrGenerationTermination::SemanticLimitReached
+        : proofNotEstablished ? PnrGenerationTermination::ProofNotEstablished
         : semanticLimitReached
             ? PnrGenerationTermination::SemanticLimitReached
             : PnrGenerationTermination::FixedAttemptsCompleted,
         accounting};
   }
   return IncompleteSystemPnrGeneration{
-      semanticLimitReached
+      accounting.preparedSeeds == 0 && !semanticLimitReached
+          ? IncompleteSystemPnrGenerationReason::NoPreparedSeed
+      : proofNotEstablished
+          ? IncompleteSystemPnrGenerationReason::ProofNotEstablished
+      : semanticLimitReached
           ? IncompleteSystemPnrGenerationReason::SemanticLimitReached
           : IncompleteSystemPnrGenerationReason::ProofNotEstablished,
       accounting,
