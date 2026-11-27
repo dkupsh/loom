@@ -247,6 +247,10 @@ The global features have a fixed width of 43 values, in this order:
 5. The remaining fraction of the no-progress limit.
 6. Whether a feasible incumbent exists.
 
+For the count fractions `v / (v + N)` and `p / (p + N)`, a zero
+denominator gives `0`. Thus a `NoAnchors` observation has a fraction of
+`0` for a zero count and `1` for a positive count.
+
 The observation stores no domain lists and no action mask. Both are
 computed:
 

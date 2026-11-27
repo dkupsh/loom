@@ -1159,6 +1159,17 @@ void partialCandidateWorkflow() {
           unrouted.candidate().unroutedObligationCount() > 0,
       "retained incomplete routing did not reach a placement-complete state");
   loom::pnr::test::checkCorrectionObservation(fixed);
+  const auto fixedObservation = buildCorrectionObservation(fixed);
+  for (const auto &descriptor : mappingViolationDescriptors()) {
+    const auto ordinal = static_cast<unsigned>(descriptor.kind);
+    const auto value = take(
+        spatialMappingViolationValue(fixed.candidate(), descriptor.kind));
+    require(fixedObservation.global[2 * ordinal + 1] ==
+                (value ? 1.0f : 0.0f),
+            "NoAnchors violation fraction differs from its count");
+  }
+  require(fixedObservation.global[39] == 0.0f,
+          "NoAnchors zero unplaced count must have zero fraction");
   loom::pnr::test::checkCorrectionObservation(unrouted);
   auto completeHandoff = take(unrouted.handoff());
   require(
