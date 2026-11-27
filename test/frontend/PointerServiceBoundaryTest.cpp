@@ -288,6 +288,16 @@ module attributes {
     %value = llvm.load %prev : !llvm.ptr<3> -> i32
     llvm.return %value : i32
   }
+  llvm.func @fixed_bounded(%descriptor: !llvm.ptr, %element: i16) -> i32 {
+    %back = arith.constant -4 : i64
+    %base = llvm.load %descriptor : !llvm.ptr -> !llvm.ptr<3>
+    %next = llvm.getelementptr inbounds %base[%element]
+        : (!llvm.ptr<3>, i16) -> !llvm.ptr<3>, i32
+    %prev = llvm.getelementptr inbounds %next[%back]
+        : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i8
+    %value = llvm.load %prev : !llvm.ptr<3> -> i32
+    llvm.return %value : i32
+  }
   llvm.func @unknown(%descriptor: !llvm.ptr, %byte: i32) -> i32 {
     %base = llvm.load %descriptor : !llvm.ptr -> !llvm.ptr<3>
     %address = llvm.getelementptr %base[%byte]
@@ -356,7 +366,7 @@ module attributes {
         program, {function}, pointerAddressed ? domain.back() : domain.front());
   };
 
-  auto fixed = take(project("fixed", false));
+  auto fixed = take(project("fixed_bounded", false));
   auto lowered = take(
       loom::lowering::lowerStructuredProgramToCanonicalDataflowWithProjection(
           fixed.structuredProgram));
@@ -417,6 +427,7 @@ module attributes {
   requireRefusal("unprojectable_capture", "selected Spatial boundary");
   requireRefusal("out_of_index_range",
                  "LLVM address and canonical index widths");
+  requireRefusal("fixed", "LLVM address and canonical index widths");
   auto fits = take(project("fits_narrower_index", false));
   (void)take(
       loom::lowering::lowerStructuredProgramToCanonicalDataflowWithProjection(
@@ -434,6 +445,91 @@ module attributes {
         sawExactPointer |= type.getAddressSpace() == 3;
   if (!sawExactPointer)
     fail("the independent pointer-addressed projection lost address space 3");
+}
+
+void equalWidthWrappingProjectionRefused() {
+  mlir::DialectRegistry registry;
+  mlir::registerAllDialects(registry);
+  mlir::registerAllExtensions(registry);
+  registry.insert<dataflow::DataflowDialect, loom::LoomDialect>();
+  mlir::MLIRContext context(registry, mlir::MLIRContext::Threading::DISABLED);
+  for (unsigned width : {32u, 64u}) {
+    const std::string bits = std::to_string(width);
+    const std::string integer = "i" + bits;
+    std::string source =
+        "module attributes {llvm.data_layout = \"e-p:" + bits + ":" + bits +
+        "\", dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, " + bits +
+        ">>} {\n";
+    for (bool bounded : {false, true}) {
+      const std::string input = bounded ? "i16" : integer;
+      source += "llvm.func @" + std::string(bounded ? "fitting" : "wrapping") +
+                "(%descriptor: !llvm.ptr, %element: " + input + ") -> i32 {\n" +
+                "%back = arith.constant -4 : " + integer + "\n" +
+                "%base = llvm.load %descriptor : !llvm.ptr -> !llvm.ptr\n" +
+                "%next = llvm.getelementptr %base[%element] : (!llvm.ptr, " +
+                input + ") -> !llvm.ptr, i32\n" +
+                "%prev = llvm.getelementptr %next[%back] : (!llvm.ptr, " +
+                integer + ") -> !llvm.ptr, i8\n" +
+                "%value = llvm.load %prev : !llvm.ptr -> i32\n" +
+                "llvm.return %value : i32\n}\n";
+    }
+    source += "}\n";
+    auto module = mlir::parseSourceString<mlir::ModuleOp>(source, &context);
+    if (!module)
+      fail("cannot parse equal-width wrapping fixture");
+    auto program = take(loom::frontend::finalizeStructuredProgram(*module));
+    for (bool bounded : {false, true}) {
+      auto function = findCallable(program, bounded ? "fitting" : "wrapping");
+      auto domain =
+          take(loom::frontend::enumerateSpatialOwnershipDecisionDomain(
+              program, function));
+      if (domain.size() != 2 ||
+          domain.front().rootRelativeIndexWidth() != width)
+        fail("wrapping fixture lost its independent address projections");
+      auto relative =
+          loom::frontend::materializeStructuredSpatialOwnershipDecision(
+              program, {function}, domain.front());
+      if (bounded) {
+        auto candidate = take(std::move(relative));
+        (void)take(loom::lowering::
+                       lowerStructuredProgramToCanonicalDataflowWithProjection(
+                           candidate.structuredProgram));
+        continue;
+      }
+      // At element 2^(width-2)+1, the first GEP wraps to base+4, and
+      // the second returns to base. An unbounded element index is not equal.
+      if (relative)
+        fail("defined wrapping byte arithmetic became an unbounded index");
+      bool typedRefusal = false;
+      auto error = llvm::handleErrors(
+          relative.takeError(),
+          [&](const loom::frontend::SpatialOwnershipCandidateRejection
+                  &failure) {
+            typedRefusal =
+                failure.kind() ==
+                    loom::frontend::SpatialOwnershipCandidateRejectionKind::
+                        NonFinalizable &&
+                llvm::StringRef(failure.message())
+                    .contains("LLVM address and canonical index widths");
+          });
+      if (error)
+        fail(llvm::toString(std::move(error)));
+      if (!typedRefusal)
+        fail("wrapping offset did not receive a typed projection refusal");
+      auto pointer =
+          take(loom::frontend::materializeStructuredSpatialOwnershipDecision(
+              program, {function}, domain.back()));
+      auto lowered =
+          take(loom::lowering::
+                   lowerStructuredProgramToCanonicalDataflowWithProjection(
+                       pointer.structuredProgram));
+      unsigned geps = 0;
+      for (const auto &actor : lowered.artifact.view().actors())
+        geps += llvm::isa<mlir::LLVM::GEPOp>(actor.op);
+      if (geps != 2)
+        fail("pointer-addressed fallback lost the two wrapping GEPs");
+    }
+  }
 }
 
 void exactPointerAddressingFallback() {
@@ -536,6 +632,7 @@ int main() {
     fail("cannot initialize the native target");
   pointerServiceBoundary();
   addressConstantSurvivesServicePrelude();
+  equalWidthWrappingProjectionRefused();
   exactPointerAddressingFallback();
   llvm::outs() << "pointer service boundary anchor passed\n";
   return EXIT_SUCCESS;

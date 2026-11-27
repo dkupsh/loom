@@ -1718,10 +1718,11 @@ Outlining a selected scope preserves the scalar literals and source integer
 operations required to prove an exact element index. When an alignment proof
 depends on a literal displacement or scale outside the scope, materialization
 can clone the exact producer and its literals, preserving the operand widths
-and overflow flags. When the LLVM address width and canonical index width
-differ, the outlined offset must fit both representations. For a direct
-boundary capability, candidate preflight
-checks the projection again against the outlined body. An opaque live-in does
+and overflow flags. The complete outlined offset must fit both the LLVM
+address and canonical index representations, even when their widths agree;
+equal widths do not justify replacing wrapping byte arithmetic with an
+unbounded element coordinate. For a direct boundary capability, candidate
+preflight checks the projection again against the outlined body. An opaque live-in does
 not supply the alignment facts of its original producer. If exact call
 inlining exposes a pointer recurrence in the selected caller scope, that
 inline coordinate enumerates its address projections before materialization.

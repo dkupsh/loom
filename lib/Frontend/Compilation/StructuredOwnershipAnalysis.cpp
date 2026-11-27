@@ -116,15 +116,15 @@ bool hasLiteralAlignmentScale(mlir::Operation *operation, unsigned shift) {
   return false;
 }
 
-bool fitsDifferentIndexWidths(
+bool fitsAddressAndIndexWidths(
     const analysis::ResolvedLinearMemoryAddress &address,
     unsigned canonicalBits, unsigned pointerBits) {
-  if (canonicalBits == pointerBits)
-    return true;
-  if (pointerBits > 64 || canonicalBits > 64)
+  if (pointerBits > 64 || canonicalBits > 64 ||
+      pointerBits <= address.byteToElementShift)
     return false;
 
-  // Individual GEP operands can fit even when their sum and bias do not.
+  // Equal widths do not make wrapping byte offsets equal to mathematical
+  // element coordinates. Individual operands can fit while their sum cannot.
   // Compare the complete signed input domains after exact element division.
   const unsigned limit =
       std::min(canonicalBits, pointerBits - address.byteToElementShift);
@@ -197,8 +197,8 @@ retainAddressIndexDependencies(mlir::ModuleOp module,
           llvm::consumeError(layout.takeError());
           return mlir::WalkResult::interrupt();
         }
-        if (!fitsDifferentIndexWidths(*projected, *indexWidth,
-                                      layout->addressBits))
+        if (!fitsAddressAndIndexWidths(*projected, *indexWidth,
+                                       layout->addressBits))
           return mlir::WalkResult::interrupt();
         // Clone the source operation and its literal operands verbatim.
         // The remaining inputs retain their source integer widths and values.
