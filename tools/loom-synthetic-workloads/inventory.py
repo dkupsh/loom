@@ -155,7 +155,11 @@ def corpus_outcomes(args, cases, externals: Path) -> tuple[Path, dict]:
                 raise ValueError(f"{case.identity}: d0 source selection provenance differs")
             if supports_typed_cmsis_dsp_runner(case):
                 build = cmake_provider_directory(root, case.suite, case.target_profile) / "target"
-                if result["status"] == "pass" or (build / "workloads" / case.executable).is_file():
+                if (
+                    "typed_runner_evidence" in recorded
+                    or result["status"] == "pass"
+                    or (build / "workloads" / case.executable).is_file()
+                ):
                     try:
                         typed_evidence = {
                             **verify_typed_cmsis_dsp_build(build, case, externals),

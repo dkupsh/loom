@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import importlib.util
 import inspect
 import io
 import json
@@ -25,6 +26,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 
@@ -905,6 +907,41 @@ class InventoryAggregationTest(CorpusGateTestBase):
                 ):
                     corpus_gate.materialize_cmsis_dsp_harness((changed,), externals, rejected)
                 self.assertFalse(rejected.exists())
+
+    def test_cmsis_dsp_failed_receipt_requires_recorded_build(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "synthetic_inventory", ROOT / "tools/loom-synthetic-workloads/inventory.py"
+        )
+        inventory = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(inventory)
+        workload = next(row for row in _OPERATOR_WORKLOADS if row.case == "arm-abs-f64")
+        report = self.work / "summary.json"
+        provenance = {"compiler_runtime_sha256": "unchanged-runtime"}
+        row = {
+            "identity": workload.identity, "suite": workload.suite,
+            "case": workload.case, "sources": len(workload.sources),
+            "status": "fail", "category": "pre-mapping-failed",
+            "detail": "downstream failure", "d0_provenance": provenance,
+        }
+        args = SimpleNamespace(corpus_report=report)
+        externals = corpus_inventory.resolve_externals_root(ROOT)
+        # Isolate build attestation from compiler/source discovery. The build
+        # verifier itself remains real, with no provider directory available.
+        with (
+            mock.patch.object(corpus_gate, "resolve_toolchain"),
+            mock.patch.object(corpus_gate, "d0_selection_context"),
+            mock.patch.object(corpus_gate, "describe_d0_selection",
+                              return_value=dict(provenance)),
+        ):
+            report.write_text(json.dumps({"stage": "d0", "cases": [row]}))
+            _, outcomes = inventory.corpus_outcomes(args, [workload], externals)
+            self.assertEqual(outcomes[workload.identity]["status"], "fail")
+            for evidence in ({"recipe_sha256": "recorded-build"}, {}, None):
+                with self.subTest(evidence=evidence):
+                    provenance["typed_runner_evidence"] = evidence
+                    report.write_text(json.dumps({"stage": "d0", "cases": [row]}))
+                    with self.assertRaisesRegex(ValueError, "cannot attest CMSIS-DSP typed build"):
+                        inventory.corpus_outcomes(args, [workload], externals)
 
     def test_cmsis_dsp_source_options_do_not_depend_on_case_selection(self) -> None:
         inventory = corpus_inventory.load_workload_inventory(ROOT)
