@@ -104,6 +104,7 @@ add_mlir_dialect_library(MLIRFabric
   ${LOOM_SOURCE_DIR}/include/Fabric
 
   DEPENDS
+  LoomImplementationFamiliesIncGen
   MLIRDataflowEnumsIncGen
   MLIRFabricAttrsIncGen
   MLIRFabricDialectIncGen

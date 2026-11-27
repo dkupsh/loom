@@ -3,6 +3,7 @@ add_mlir_library(LoomFabricMemoryOperationPort
   MemoryOperationPortCodec.cpp
 
   DEPENDS
+  LoomImplementationFamiliesIncGen
   LoomOperationSchemasIncGen
   MLIRDataflowAttrsIncGen
   MLIRDataflowDialectIncGen

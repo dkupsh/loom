@@ -1,6 +1,7 @@
 add_library(LoomPnRDerivedContextSession
   ../PnrDerivedContextSession.cpp
 )
+add_dependencies(LoomPnRDerivedContextSession LoomImplementationFamiliesIncGen)
 
 target_include_directories(LoomPnRDerivedContextSession PUBLIC
   $<BUILD_INTERFACE:${LOOM_SOURCE_DIR}/include>

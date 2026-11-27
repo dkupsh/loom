@@ -374,7 +374,8 @@ struct CgraClosedWaitSetDiagnostic final {
     }
   };
   struct WaitOwnerKey final {
-    std::variant<WaitActorFiringKey, WaitStorageQueueKey> owner;
+    std::variant<WaitActorFiringKey, WaitStorageQueueKey> owner =
+        WaitActorFiringKey{};
 
     friend bool operator==(const WaitOwnerKey &lhs, const WaitOwnerKey &rhs) {
       return lhs.owner == rhs.owner;

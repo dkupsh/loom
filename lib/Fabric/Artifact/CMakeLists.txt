@@ -36,6 +36,7 @@ add_mlir_library(LoomFabricArtifact
   ${LOOM_SOURCE_DIR}/include/Fabric/Artifact
 
   DEPENDS
+  LoomImplementationFamiliesIncGen
   LoomOperationSchemasIncGen
 
 )

@@ -22,6 +22,7 @@ add_library(LoomEvaluation
   Scope.cpp
   StandardFindings.cpp
 )
+add_dependencies(LoomEvaluation LoomImplementationFamiliesIncGen)
 
 target_include_directories(LoomEvaluation PUBLIC
   $<BUILD_INTERFACE:${LOOM_SOURCE_DIR}/include>

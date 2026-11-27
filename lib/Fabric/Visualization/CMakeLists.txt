@@ -6,6 +6,9 @@ add_mlir_library(LoomFabricVisualization
   ADDITIONAL_HEADER_DIRS
   ${LOOM_SOURCE_DIR}/include/Fabric/Visualization
 
+  DEPENDS
+  LoomImplementationFamiliesIncGen
+
 )
 
 target_link_libraries(LoomFabricVisualization PUBLIC

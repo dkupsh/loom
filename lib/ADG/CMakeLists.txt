@@ -17,6 +17,7 @@ add_mlir_library(LoomADGBuilder
   ${LOOM_SOURCE_DIR}/include/ADG
 
   DEPENDS
+  LoomImplementationFamiliesIncGen
   MLIRDataflowEnumsIncGen
   MLIRFabricEnumsIncGen
 

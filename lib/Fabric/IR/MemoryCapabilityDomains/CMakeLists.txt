@@ -4,6 +4,7 @@ add_library(LoomFabricMemoryCapabilityDomains
   MemoryCapabilityDomains.cpp
   ReducedProductRelation.cpp
 )
+add_dependencies(LoomFabricMemoryCapabilityDomains LoomImplementationFamiliesIncGen)
 
 target_include_directories(LoomFabricMemoryCapabilityDomains PUBLIC
   $<BUILD_INTERFACE:${LOOM_SOURCE_DIR}/include>
