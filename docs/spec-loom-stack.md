@@ -972,7 +972,8 @@ pinned dependencies:
   * unpadded variable-length `Dict` observation columns, using stacked
     numeric Gymnasium `Sequence` spaces from CPU env runners through the
     default connectors;
-  * complete-episode collection and ragged lookback and minibatch carriers;
+  * complete-episode collection and ragged lookback and minibatch carriers,
+    including time-axis fill, replacement, and extension of finalized buffers;
   * preservation of distinct and wide integer types across NumPy and Torch
     conversion;
   * ragged anchor and value logits and candidate-set columns through the
@@ -993,6 +994,8 @@ pinned dependencies:
 The learned-correction provider runs policy inference through **libtorch**.
 Native tools use the CPU distribution of the PyTorch release in the lock,
 with the same C++11 ABI, only when `LOOM_ENABLE_LEARNED_CORRECTION` is enabled.
+The CPU build resolves Torch and its nested Caffe2 package from that
+distribution and verifies the imported Torch library and include paths.
 The optional `LOOM_BUILD_PYTHON` build links `loomml._core` against the harness
 wheel's own libraries and installs the package via the `loomml` component.
 This lets an installed Python process use one copy of libtorch. A build
