@@ -355,9 +355,13 @@ void completeMemorySpatialMappingRoundTrip(bool temporal, bool splitExposures) {
     const auto wrongTiming =
         take(loom::fabric::projectNormalizedFabricPhysicalTimingProfile(
             otherFabric.view()));
-    const auto wrongTuple = loom::pnr::generateSpatialMappings(
-        {dataflow, tech.view(), fabric.view(), wrongTiming, pnrConfig,
-         constraints.view(), store});
+    const auto derivedContexts =
+        take(loom::pnr::buildFabricDerivedContextBundle(fabric.view(), timing));
+    loom::pnr::SpatialPnrGenerationInputs wrongInputs{
+        dataflow, tech.view(), fabric.view(), wrongTiming, pnrConfig,
+        constraints.view(), store};
+    wrongInputs.derivedContexts = &derivedContexts;
+    const auto wrongTuple = loom::pnr::generateSpatialMappings(wrongInputs);
     const auto *invalid =
         std::get_if<loom::pnr::InvalidSpatialPnrGeneration>(&wrongTuple);
     if (!invalid ||
