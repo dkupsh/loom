@@ -20,19 +20,121 @@ FRAMEWORK_SOURCES = (
     "IORunner", "Pattern", "PatternMgr", "Test", "Timing",
 )
 RECIPE = "loom.cmsis-dsp.embedded-typed-runner.1"
+EXPANDED_RECIPE = "loom.cmsis-dsp.embedded-typed-runner.2"
 PINNED_SOURCE = "d1db7c1a5824727b42c299532ae77d2787c44d41a08e43fc99ebc9a4e87384fe"
 
 
 class SuiteBinding(Enum):
+    BASIC_F16 = "BasicTestsF16"
     BASIC_F64 = "BasicTestsF64"
+    BAYES_F16 = "BayesF16"
+    BAYES_F32 = "BayesF32"
+    BINARY_MATRIX_Q15 = "BinaryTestsQ15"
+    BINARY_MATRIX_Q31 = "BinaryTestsQ31"
+    COMPLEX_F16 = "ComplexTestsF16"
+    COMPLEX_F32 = "ComplexTestsF32"
+    COMPLEX_F64 = "ComplexTestsF64"
+    COMPLEX_Q15 = "ComplexTestsQ15"
+    COMPLEX_Q31 = "ComplexTestsQ31"
+    DISTANCE_F16 = "DistanceTestsF16"
+    DISTANCE_F32 = "DistanceTestsF32"
+    DISTANCE_F64 = "DistanceTestsF64"
+    DISTANCE_U32 = "DistanceTestsU32"
+    FAST_MATH_F16 = "FastMathF16"
+    FAST_MATH_F32 = "FastMathF32"
+    FAST_MATH_Q15 = "FastMathQ15"
+    FAST_MATH_Q31 = "FastMathQ31"
+    INTERPOLATION_F16 = "InterpolationTestsF16"
+    INTERPOLATION_F32 = "InterpolationTestsF32"
+    INTERPOLATION_Q15 = "InterpolationTestsQ15"
+    INTERPOLATION_Q31 = "InterpolationTestsQ31"
+    INTERPOLATION_Q7 = "InterpolationTestsQ7"
+    MISC_FILTERING_F16 = "MISCF16"
+    MISC_FILTERING_F32 = "MISCF32"
+    MISC_FILTERING_Q15 = "MISCQ15"
+    MISC_FILTERING_Q31 = "MISCQ31"
+    MISC_FILTERING_Q7 = "MISCQ7"
+    QUATERNION_F32 = "QuaternionTestsF32"
     STATISTICS_F16 = "StatsTestsF16"
+    STATISTICS_F32 = "StatsTestsF32"
+    STATISTICS_F64 = "StatsTestsF64"
+    STATISTICS_Q15 = "StatsTestsQ15"
+    STATISTICS_Q31 = "StatsTestsQ31"
+    STATISTICS_Q7 = "StatsTestsQ7"
+    SUPPORT_BARYCENTER_F16 = "SupportBarTestsF16"
+    SUPPORT_BARYCENTER_F32 = "SupportBarTestsF32"
+    SUPPORT_F16 = "SupportTestsF16"
+    SUPPORT_F32 = "SupportTestsF32"
+    SUPPORT_F64 = "SupportTestsF64"
+    SUPPORT_Q15 = "SupportTestsQ15"
+    SUPPORT_Q31 = "SupportTestsQ31"
+    SUPPORT_Q7 = "SupportTestsQ7"
+    UNARY_MATRIX_F16 = "UnaryTestsF16"
+    UNARY_MATRIX_F32 = "UnaryTestsF32"
+    UNARY_MATRIX_F64 = "UnaryTestsF64"
+    UNARY_MATRIX_Q15 = "UnaryTestsQ15"
+    UNARY_MATRIX_Q31 = "UnaryTestsQ31"
+    UNARY_MATRIX_Q7 = "UnaryTestsQ7"
+
+    @property
+    def recipe(self) -> str:
+        if self in (SuiteBinding.BASIC_F64, SuiteBinding.STATISTICS_F16):
+            return RECIPE
+        return EXPANDED_RECIPE
+
+
+_SUITE_CLASSES = frozenset(binding.value for binding in SuiteBinding)
+
+# The pinned test bodies call these public symbols under different test names.
+# The pair is local to the concrete suite and remains subject to manifest equality.
+_PROTOCOL_OVERRIDES = {
+    SuiteBinding.FAST_MATH_F16: {
+        "test_atan2_scalar_f16": "arm_atan2_f16",
+        "test_inverse_f16": "arm_vinverse_f16",
+    },
+    SuiteBinding.FAST_MATH_F32: {"test_atan2_scalar_f32": "arm_atan2_f32"},
+    SuiteBinding.FAST_MATH_Q15: {"test_atan2_scalar_q15": "arm_atan2_q15"},
+    SuiteBinding.FAST_MATH_Q31: {"test_atan2_scalar_q31": "arm_atan2_q31"},
+    SuiteBinding.QUATERNION_F32: {
+        "test_quaternion_prod_single_f32": "arm_quaternion_product_single_f32",
+    },
+    SuiteBinding.SUPPORT_F16: {
+        "test_f16_f64": "arm_f16_to_f64",
+        "test_f16_f32": "arm_f16_to_float",
+        "test_f16_q15": "arm_f16_to_q15",
+        "test_f64_f16": "arm_f64_to_f16",
+        "test_f32_f16": "arm_float_to_f16",
+        "test_q15_f16": "arm_q15_to_f16",
+    },
+    SuiteBinding.SUPPORT_Q15: {
+        "test_q15_f64": "arm_q15_to_f64",
+        "test_q15_float": "arm_q15_to_float",
+        "test_q15_q31": "arm_q15_to_q31",
+        "test_q15_q7": "arm_q15_to_q7",
+    },
+    SuiteBinding.SUPPORT_Q31: {
+        "test_q31_f64": "arm_q31_to_f64",
+        "test_q31_float": "arm_q31_to_float",
+        "test_q31_q15": "arm_q31_to_q15",
+        "test_q31_q7": "arm_q31_to_q7",
+    },
+    SuiteBinding.SUPPORT_Q7: {
+        "test_q7_f64": "arm_q7_to_f64",
+        "test_q7_float": "arm_q7_to_float",
+        "test_q7_q15": "arm_q7_to_q15",
+        "test_q7_q31": "arm_q7_to_q31",
+    },
+    SuiteBinding.UNARY_MATRIX_F16: {"test_mat_cholesky_dpo_f16": "arm_mat_cholesky_f16"},
+    SuiteBinding.UNARY_MATRIX_F32: {"test_mat_cholesky_dpo_f32": "arm_mat_cholesky_f32"},
+    SuiteBinding.UNARY_MATRIX_F64: {"test_mat_cholesky_dpo_f64": "arm_mat_cholesky_f64"},
+}
 
 
 def applies(workload: ProgramWorkload) -> bool:
     producer = workload.producer
     return (
         isinstance(producer, CmsisDspWorkloadProducer)
-        and producer.test_class in {binding.value for binding in SuiteBinding}
+        and producer.test_class in _SUITE_CLASSES
         and producer.selector_kind == "official"
         and len(workload.protocol) == 1
     )
@@ -50,10 +152,13 @@ def verify_selection(workload: ProgramWorkload, authority: ProgramWorkload | Non
         or not applies(workload)
         or not isinstance(producer, CmsisDspWorkloadProducer)
         or not producer.test_method.startswith("test_")
-        or workload.protocol[0].symbol != "arm_" + producer.test_method.removeprefix("test_")
         or workload.entry_symbol != "main"
     ):
         raise WorkloadProviderError("CMSIS-DSP typed runner manifest selection differs")
+    aliases = _PROTOCOL_OVERRIDES.get(SuiteBinding(producer.test_class), {})
+    method = producer.test_method
+    if workload.protocol[0].symbol != aliases.get(method, "arm_" + method.removeprefix("test_")):
+        raise WorkloadProviderError("CMSIS-DSP typed runner manifest protocol differs")
 
 
 @dataclass(frozen=True)
@@ -149,6 +254,27 @@ def _replace(source: str, old: str, new: str, count: int = 1) -> str:
 
 def _tokens(source: str) -> str:
     return "".join(source.split())
+
+
+def _verify_suite_header(path: Path, suite: str) -> None:
+    # The pinned declaration has one direct Suite base and uses its original
+    # setup and teardown overrides. Before/after-suite and accept are inherited.
+    header = path.read_text()
+    header = re.sub(r"/\*.*?\*/|//[^\n]*", "", header, flags=re.DOTALL)
+    if (
+        re.findall(r"\bclass\s+(\w+)\s*:\s*public\s+Client::Suite\s*\{", header) != [suite]
+        or len(re.findall(r"\bvirtual\b", header)) != 2
+        or re.findall(r"\bvirtual\s+void\s+(\w+)\s*\(", header) != ["setUp", "tearDown"]
+        or re.search(r"\b(beforeSuite|afterSuite|accept|override|final)\b|~\s*" + suite, header)
+        or re.findall(r'^\s*#\s*include\s+"(\w+_decl\.h)"', header, re.MULTILINE)
+        != [f"{suite}_decl.h"]
+    ):
+        raise WorkloadProviderError(f"CMSIS-DSP typed runner suite declaration differs: {suite}")
+
+
+def _suite_source_inputs(testing: Path, suite: str) -> dict[str, str]:
+    paths = (Path("Include/Tests") / f"{suite}.h", Path("Source/Tests") / f"{suite}.cpp")
+    return {path.as_posix(): file_digest(testing / path) for path in paths}
 
 
 def _binding(producer, tree, kinds, generated: Path) -> tuple[list[str], int]:
@@ -274,6 +400,8 @@ def materialize(workload: ProgramWorkload, testing: Path, selected, kinds,
     producer = workload.producer
     chain, test_id = _binding(producer, selected, kinds, generated)
     suite, method = producer.test_class, producer.test_method
+    binding = SuiteBinding(suite)
+    _verify_suite_header(testing / "Include" / "Tests" / f"{suite}.h", suite)
     staging = generated / "typed"
     source_dir, include_dir = staging / "source", staging / "include"
     source_dir.mkdir(parents=True)
@@ -311,8 +439,8 @@ def materialize(workload: ProgramWorkload, testing: Path, selected, kinds,
     bound_inputs["shared/Patterns.h"] = file_digest(shared_include / "Patterns.h")
     bound_inputs[f"shared/{declaration}"] = file_digest(shared_include / declaration)
     recipe = staging / "recipe.json"
-    recipe.write_text(json.dumps({
-        "recipe": RECIPE,
+    record = {
+        "recipe": binding.recipe,
         "selection": workload.as_dict(),
         "source_closure_sha256": PINNED_SOURCE,
         "test_id": test_id,
@@ -320,7 +448,10 @@ def materialize(workload: ProgramWorkload, testing: Path, selected, kinds,
         "suite": chain[-1],
         "include_order": ["selected", "typed", "shared", "upstream_suite", "cmsis_dsp"],
         "bound_inputs": bound_inputs,
-    }, sort_keys=True, indent=2) + "\n")
+    }
+    if binding.recipe == EXPANDED_RECIPE:
+        record["suite_source_inputs"] = _suite_source_inputs(testing, suite)
+    recipe.write_text(json.dumps(record, sort_keys=True, indent=2) + "\n")
     return TypedRunner(tuple(source_dir / name for name in sources), include_dir, file_digest(recipe))
 
 
@@ -332,8 +463,9 @@ def verify_build(
     expected_recipe: str | None,
 ) -> dict:
     producer = workload.producer
-    if not isinstance(producer, CmsisDspWorkloadProducer):
+    if not isinstance(producer, CmsisDspWorkloadProducer) or not applies(workload):
         raise WorkloadProviderError("CMSIS-DSP typed runner has no descriptor")
+    binding = SuiteBinding(producer.test_class)
     source_dir = build.parent / "harness" / "source"
     generated_root = source_dir / "generated"
     generated = generated_root / "targets" / workload.executable
@@ -345,11 +477,15 @@ def verify_build(
     record = json.loads(recipe.read_bytes())
     if (
         not isinstance(record, dict)
-        or record.get("recipe") != RECIPE
+        or record.get("recipe") != binding.recipe
         or record.get("selection") != workload.as_dict()
         or record.get("source_closure_sha256") != PINNED_SOURCE
     ):
         raise WorkloadProviderError("CMSIS-DSP typed runner recipe selection differs")
+    if binding.recipe == EXPANDED_RECIPE and record.get("suite_source_inputs") != _suite_source_inputs(
+        upstream / "Testing", producer.test_class
+    ):
+        raise WorkloadProviderError("CMSIS-DSP typed runner suite source inputs differ")
     files = [*sorted(generated.rglob("*.h")), *sorted(generated.rglob("*.cpp"))]
     actual = {path.relative_to(generated).as_posix(): file_digest(path) for path in files}
     for name in ("Patterns.h", f"{producer.test_class}_decl.h"):

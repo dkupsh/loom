@@ -371,8 +371,21 @@ leaf. A recipe binds the authoritative manifest row, descriptor selection and
 vector ordinal, runtime ID, complete group and suite registrations, suite
 declaration, driver and pattern data, and pinned source closure. Each
 supported suite has an audited receiver binding for its original lifecycle
-and test methods. The provider verifies the generated registrations against
-the selected tree and checks the effective include order at build admission.
+and test methods. The embedded runner requires one public protocol symbol and
+a pinned concrete suite with one direct `Client::Suite` base. The admitted
+suites inherit the before-suite, after-suite, and visitor methods and own the
+setup and teardown overrides. For a test whose method name differs from its
+public symbol, the recipe uses an explicit binding for the audited suite and
+method pair. Ordered multi-symbol protocols continue through their manifest
+providers.
+
+Recipe version 1 applies to `BasicTestsF64` and `StatsTestsF16`. Version 2
+applies to the additional audited basic, statistics, complex, distance,
+support, fast math, interpolation, filtering, quaternion, Bayes, and matrix
+layouts. It also records the concrete declaration and implementation digests
+within the pinned CMSIS-DSP source closure. The provider verifies the
+generated registrations against the selected tree and checks the effective
+include order at build admission.
 A per-target declaration overlay is shared by all participating translation
 units. The bridge introduces no state or virtual slots.
 
