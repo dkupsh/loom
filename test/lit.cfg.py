@@ -2,6 +2,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import subprocess
 import sys
 
@@ -140,6 +141,12 @@ config.substitutions.append(("%PATH%", config.environment["PATH"]))
 config.substitutions.append(("%shlibext", config.llvm_shlib_ext))
 # %python expands to the interpreter running lit.
 config.substitutions.append(("%python", sys.executable))
+loomml_site = lit_config.params.get("loomml_site")
+if loomml_site:
+    config.available_features.add("loomml-installed")
+    config.substitutions.append(
+        ("%loomml_site", shlex.quote(os.path.abspath(loomml_site)))
+    )
 product_acceleration_profile = lit_config.params.get(
     "loom_product_acceleration_profile", "")
 if product_acceleration_profile:

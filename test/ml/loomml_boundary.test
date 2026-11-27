@@ -1,0 +1,2 @@
+# REQUIRES: loomml-installed
+# RUN: %python -I %S/check_package_boundary.py %loomml_site

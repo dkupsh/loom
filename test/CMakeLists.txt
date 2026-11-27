@@ -64,6 +64,9 @@ add_subdirectory(simulator)
 add_subdirectory(hardware)
 add_subdirectory(runtime)
 add_subdirectory(system)
+if(LOOM_ENABLE_LEARNED_CORRECTION OR LOOM_BUILD_PYTHON)
+  add_subdirectory(ml)
+endif()
 
 configure_lit_site_cfg(
   ${CMAKE_CURRENT_SOURCE_DIR}/lit.site.cfg.py.in

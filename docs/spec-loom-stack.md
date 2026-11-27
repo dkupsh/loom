@@ -965,29 +965,39 @@ pinned dependencies:
 * **nanobind.** An unmodified upstream submodule at `externals/nanobind`,
   pinned to commit `e136c5acd22477cd5ec9843713897d0b52a4274a`. It builds
   only the `loomml._core` extension.
-* **Ray.** The fork `github.com/dkupsh/ray` at `externals/ray`, pinned to
-  commit `455077546c3e4050571f2b0d87af4a0cc6c0c026` over upstream tag
-  `ray-2.59.0`. Its patch stack is confined to `rllib/`:
-  * unpadded variable-length `Dict` observation members, through sampling
-    and connectors;
-  * complete-episode fragment and batch carriers;
-  * wide-integer batches; and
-  * learner connectors.
+* **Ray.** The fork `github.com/dkupsh/ray` at `externals/ray`, based on
+  upstream tag `ray-2.59.0` at
+  `dd83c3a703a5422d0b47f142cb380c6330817608`. Its patch stack is confined to
+  `rllib/` and supports these paths:
+  * unpadded variable-length `Dict` observation columns, using stacked
+    numeric Gymnasium `Sequence` spaces from CPU env runners through the
+    default connectors;
+  * complete-episode collection and ragged lookback and minibatch carriers;
+  * preservation of distinct and wide integer types across NumPy and Torch
+    conversion;
+  * ragged anchor and value logits and candidate-set columns through the
+    module-to-env and learner connectors; and
+  * multi-GPU learner batches and PPO loss over those columns.
 
-  A fork upgrade rebases that stack onto one exact upstream release tag and
-  re-pins both commits together.
-* **Python runtime packages.** PyTorch, PyTorch Geometric, Gymnasium, and
+  The fork gitlink is the sole version owner for Ray. Install the release
+  wheel for Ray core at the version declared in
+  `externals/ray/python/ray/_version.py` and use `rllib/` from that same
+  gitlink as the installed `ray.rllib` package. A fork upgrade rebases the
+  stack onto one exact upstream release tag and re-pins both commits together.
+* **Python runtime packages.** PyTorch, PyTorch Geometric, Gymnasium, W&B, and
   their transitive dependencies are pinned only by the harness lock file
-  `python/loomml/requirements.lock`, which is their sole version owner.
+  `python/loomml/requirements.lock`, which is their sole version owner. The
+  lock also pins the core wheel's transitive dependencies. It selects a
+  TorchScript-capable CUDA wheel for the harness.
 
-None of these is linked by a Loom tool, a deployed artifact, or a native
-semantic owner, with one exception: the learned-correction provider runs
-policy inference through **libtorch**, the C++ distribution of the PyTorch
-release the lock file pins, so training and deployment share one runtime
-version. Loom links libtorch only when a build enables learned correction.
-A build without it has full product functionality except learned-correction
-inference: Input Admission rejects a policy bundle as `Unsupported`, while
-replay of a decision trace still runs.
+The learned-correction provider runs policy inference through **libtorch**.
+Native tools use the CPU distribution of the PyTorch release in the lock,
+with the same C++11 ABI, only when `LOOM_ENABLE_LEARNED_CORRECTION` is enabled.
+The optional `LOOM_BUILD_PYTHON` build links `loomml._core` against the harness
+wheel's own libraries and installs the package via the `loomml` component.
+This lets an installed Python process use one copy of libtorch. A build
+without the provider runtime rejects a policy bundle as `Unsupported` at
+Input Admission and can still replay a decision trace.
 
 ## Verification Boundary
 

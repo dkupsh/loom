@@ -31,3 +31,9 @@
 [submodule "externals/llama2.c"]
 	path = externals/llama2.c
 	url = https://github.com/karpathy/llama2.c.git
+[submodule "ray"]
+	path = externals/ray
+	url = https://github.com/dkupsh/ray.git
+[submodule "nanobind"]
+	path = externals/nanobind
+	url = https://github.com/wjakob/nanobind.git

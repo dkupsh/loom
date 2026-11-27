@@ -1,0 +1,40 @@
+#include "LearnedPolicy/ScriptedPolicy.h"
+#include "PnR/PnrIndex.h"
+
+#include <nanobind/nanobind.h>
+#include <nanobind/stl/string_view.h>
+
+#include <string>
+
+namespace nb = nanobind;
+
+NB_MODULE(_core, module) {
+  using loom::learned::ScriptedPolicyError;
+  nb::enum_<ScriptedPolicyError>(module, "ScriptedPolicyError")
+      .value("NONE", ScriptedPolicyError::None)
+      .value("TORCH_FAILURE", ScriptedPolicyError::TorchFailure)
+      .value("CONTRACT_MISMATCH", ScriptedPolicyError::ContractMismatch)
+      .value("INTERFACE_MISMATCH", ScriptedPolicyError::InterfaceMismatch)
+      .value("INTERNAL_ERROR", ScriptedPolicyError::InternalError);
+  module.def("check_scripted_policy_interface",
+             [](nb::bytes archive, std::string_view contract) {
+               return loom::learned::checkScriptedPolicyInterface(
+                   {archive.c_str(), archive.size()}, contract);
+             });
+  auto capacityError = nb::steal<nb::object>(PyErr_NewException(
+      "loomml._core.PnrIndexCapacityError", nullptr, nullptr));
+  if (!capacityError.is_valid())
+    throw nb::python_error();
+  module.attr("PnrIndexCapacityError") = capacityError;
+  module.def("checked_pnr_index", [capacityError](std::uint64_t index) {
+    auto value = loom::pnr::checkedPnrIndex(
+        {"Python", "PnR", "index", loom::pnr::PnrCapacityMeasure::Index},
+        index);
+    if (!value) {
+      const std::string message = llvm::toString(value.takeError());
+      PyErr_SetString(capacityError.ptr(), message.c_str());
+      throw nb::python_error();
+    }
+    return *value;
+  });
+}
