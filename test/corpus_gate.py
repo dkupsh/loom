@@ -93,6 +93,7 @@ from corpus_workload_provider import (  # noqa: E402
     WorkloadProviderError,
     cmake_build_command,
     cmake_configure_command,
+    cmake_provider_directory,
     effective_protocol_symbols,
     materialize_cmsis_dsp_harness,
     materialize_cmsis_nn_harness,
@@ -1119,9 +1120,9 @@ def prepare_workload_providers(
                 provider_cases = validated
                 if not provider_cases:
                     continue
-            provider_root = out_root / "_providers" / provider_name
-            if target_profile != TARGET_PROFILE:
-                provider_root /= target_profile
+            provider_root = cmake_provider_directory(
+                out_root, provider_name, target_profile
+            )
 
             def fail_provider(failure: StepFailure) -> None:
                 results.update({case.identity: failure for case in provider_cases})
@@ -1231,6 +1232,7 @@ def run_case(
     provider_results: dict[str, ProducedWorkload | StepFailure],
     allowed_sources: frozenset[str],
     d0_selection: dict | None = None,
+    d0_context: D0Selection | None = None,
 ) -> CaseResult:
     started = time.monotonic()
     deadline = started + case_timeout
@@ -1437,8 +1439,24 @@ def run_case(
                     "pre-Mapping selected no nonempty Spatial graph",
                 )
             if d0_selection is not None and evidence.selected_root is not None:
+                unity_evidence = {}
+                if (
+                    d0_context is not None
+                    and isinstance(case.producer, corpus_inventory.CmsisNnWorkloadProducer)
+                ):
+                    try:
+                        build_evidence = d0_context.unity_build_evidence(
+                            produced.target_build_dir
+                        )
+                    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                        return finish(
+                            CATEGORY_FINAL_LINK_ARTIFACT,
+                            f"cannot attest CMSIS-NN Unity build: {exc}",
+                        )
+                    unity_evidence["unity_build_evidence"] = build_evidence
                 d0_selection = {
                     **d0_selection,
+                    **unity_evidence,
                     "operator_protocol_symbols": list(protocol_symbols),
                     "artifact_evidence": artifact_evidence(case_dir, evidence.selected_root),
                 }
@@ -1541,6 +1559,7 @@ def run_cases(
         case for case in cases if isinstance(case, corpus_inventory.ProgramWorkload)
     ]
     selections = {}
+    context = None
     if stage == "d0":
         context = d0_selection_context(
             workload_cases, toolchain, external_root, candidate_jobs, config_path
@@ -1578,6 +1597,7 @@ def run_cases(
                 provider_results,
                 allowed_sources_by_suite[case.suite],
                 selections.get(case.identity),
+                context,
             )
         finally:
             limiter.release(slots)

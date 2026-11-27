@@ -19,7 +19,9 @@ import corpus_inventory
 import corpus_compilation_environment
 from corpus_d0_evidence import read_d0_evidence
 from corpus_d0_provenance import artifact_evidence
-from corpus_workload_provider import WorkloadProviderError, effective_protocol_symbols
+from corpus_workload_provider import (
+    WorkloadProviderError, cmake_provider_directory, effective_protocol_symbols,
+)
 
 PORTFOLIO = ROOT / "test" / "applications" / "manifest.json"
 
@@ -151,6 +153,18 @@ def corpus_outcomes(args, cases, externals: Path) -> tuple[Path, dict]:
             if actual != described:
                 raise ValueError(f"{case.identity}: d0 source selection provenance differs")
         if result["status"] == "pass":
+            if args.corpus_report and isinstance(
+                case.producer, corpus_inventory.CmsisNnWorkloadProducer
+            ):
+                build = cmake_provider_directory(root, case.suite, case.target_profile) / "target"
+                try:
+                    unity_evidence = context.unity_build_evidence(build)
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    raise ValueError(
+                        f"{case.identity}: cannot attest CMSIS-NN Unity build: {exc}"
+                    ) from exc
+                if recorded.get("unity_build_evidence") != unity_evidence:
+                    raise ValueError(f"{case.identity}: d0 Unity build provenance differs")
             try:
                 expected_protocol = list(effective_protocol_symbols(case, externals))
             except (OSError, WorkloadProviderError) as exc:
@@ -169,7 +183,7 @@ def corpus_outcomes(args, cases, externals: Path) -> tuple[Path, dict]:
                     != (evidence.counts["graphs"], evidence.counts["actors"])
             ):
                 raise ValueError(f"{case.identity}: d0 selected artifact provenance differs")
-        elif "artifact_evidence" in recorded or "operator_protocol_symbols" in recorded:
+        elif {"artifact_evidence", "operator_protocol_symbols", "unity_build_evidence"} & recorded.keys():
             raise ValueError(f"{case.identity}: failed d0 outcome carries successful selection evidence")
     return root, by_identity
 
@@ -305,7 +319,8 @@ def main(argv: list[str]) -> int:
         )
     )
     args.output.mkdir()
-    os.environ["TMPDIR"] = str(args.output)
+    if not args.corpus_report:
+        os.environ["TMPDIR"] = str(args.output)
     root, outcomes = corpus_outcomes(args, cases, externals)
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         rows = list(

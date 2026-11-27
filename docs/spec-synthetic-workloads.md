@@ -368,6 +368,8 @@ Clang's default configuration files are disabled. Manifest compiler and
 linker options must be explicit: config-file and response-file indirection
 is rejected until those inputs have a provenance owner. Resume checks the
 effective environment policy as well as the recorded flags and dependencies.
+For staged CMSIS-NN Unity cases this check binds the generated harness,
+effective build recipes, and recorded compiler and linker input bytes.
 
 ## Coverage
 

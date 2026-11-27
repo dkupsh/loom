@@ -1627,6 +1627,13 @@ int main() { return testmain(patternData); }
     )
 
 
+def cmake_provider_directory(out_root: Path, suite: str, target_profile: str) -> Path:
+    directory = out_root / "_providers" / suite
+    if target_profile != corpus_inventory.PORTABLE_SCALAR_TARGET_PROFILE:
+        directory /= target_profile
+    return directory
+
+
 def cmake_configure_command(
     harness: CmsisNnHarness | CmsisDspHarness,
     external_source: Path,
@@ -1636,7 +1643,12 @@ def cmake_configure_command(
     if isinstance(harness, CmsisNnHarness):
         owner_definitions = [f"-DLOOM_CMSIS_NN_SOURCE={external_source}"]
         if harness.unity_source is not None:
-            owner_definitions.append(f"-DLOOM_UNITY_SOURCE={harness.unity_source}")
+            launcher = Path(__file__).with_name("corpus_nn_compile.py").resolve()
+            owner_definitions.extend([
+                f"-DLOOM_UNITY_SOURCE={harness.unity_source}",
+                f"-DLOOM_CORPUS_PYTHON={sys.executable}",
+                f"-DLOOM_CMSIS_NN_COMPILER_LAUNCHER={launcher}",
+            ])
     elif isinstance(harness, CmsisDspHarness):
         owner_definitions = [f"-DLOOM_CMSIS_DSP_SOURCE={external_source}"]
     else:

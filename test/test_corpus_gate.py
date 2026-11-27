@@ -14,8 +14,10 @@ import io
 import json
 import os
 import re
+import shlex
 import signal
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -699,6 +701,66 @@ class InventoryAggregationTest(CorpusGateTestBase):
                 "-fno-inline-functions)",
                 cmake,
             )
+
+    def test_cmsis_nn_unity_runner_has_a_logical_llvm_source_identity(self) -> None:
+        workload = next(
+            row for row in _OPERATOR_WORKLOADS
+            if row.identity in AVGPOOL_HARNESS_WORKLOAD_IDS
+        )
+        external = corpus_inventory.resolve_externals_root(ROOT)
+        llvm = external / "llvm" / "build" / "bin"
+        toolchain = corpus_gate.CmakeToolchain(
+            c_compiler=str(llvm / "clang"),
+            cxx_compiler=str(llvm / "clang++"),
+            archiver=llvm / "llvm-ar",
+            ranlib=llvm / "llvm-ranlib",
+            compiler_flags=("-flto=full",),
+            linker_flags=(f"-fuse-ld={llvm / 'ld.lld'}",),
+        )
+
+        def run(command, cwd=None):
+            return subprocess.check_output(
+                command, cwd=cwd, text=True, stderr=subprocess.STDOUT,
+                env=corpus_gate.corpus_compilation_environment.environment(),
+            )
+
+        def compile_runner(workspace):
+            harness = corpus_gate.materialize_cmsis_nn_harness(
+                (workload,), external, workspace / "harness"
+            )
+            build = workspace / "target"
+            run(corpus_gate.cmake_configure_command(
+                harness, external / "cmsis-nn", build, toolchain
+            ))
+            records = json.loads((build / "compile_commands.json").read_text())
+            runner, = (record for record in records if record["file"].endswith("_runner.c"))
+            runner_path = Path(runner["file"])
+            logical = runner_path.relative_to(harness.source_dir).as_posix()
+            output = build / runner["output"]
+
+            def disassemble():
+                return subprocess.check_output(
+                    [llvm / "llvm-dis", "-o", "-"], input=output.read_bytes(),
+                    env=corpus_gate.corpus_compilation_environment.environment(),
+                ).decode()
+
+            run(["ninja", "-C", str(build), str(output.relative_to(build))])
+            fixed = disassemble()
+            self.assertIn(f'source_filename = "{logical}"', fixed)
+            self.assertIn(f'c"{logical}\\00"', fixed)
+
+            # CMake's original absolute source argument reproduces both drifts
+            # when the same runner is compiled without the provider launcher.
+            run(shlex.split(runner["command"]), cwd=runner["directory"])
+            original = disassemble()
+            self.assertIn(f'source_filename = "{runner_path}"', original)
+            self.assertIn(f'c"{runner_path}\\00"', original)
+            return fixed, original
+
+        fixed_short, original_short = compile_runner(self.work / "short")
+        fixed_long, original_long = compile_runner(self.work / "short and longer's")
+        self.assertEqual(fixed_short, fixed_long)
+        self.assertNotEqual(original_short, original_long)
 
     def test_cmsis_nn_harness_isolates_profiles_of_the_same_test(self) -> None:
         workloads = tuple(

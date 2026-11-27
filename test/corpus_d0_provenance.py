@@ -5,7 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
 import subprocess
+import sys
+from functools import cache
 from pathlib import Path
 from typing import Callable
 
@@ -137,6 +140,38 @@ def _compiler_runtime(tools: dict[str, str]) -> dict:
     return runtime
 
 
+def _unity_build_evidence(build_dir: Path) -> dict:
+    source_dir = build_dir.parent / "harness" / "source"
+    if (build_dir / "TestCases").resolve(strict=True) != source_dir / "TestCases":
+        raise ValueError("CMSIS-NN Unity logical source path differs")
+
+    # The Ninja recipes include the launcher and dependency flags that the
+    # CMake compilation database omits. Ninja's dependency log also records
+    # actual preprocessor and linker inputs, including generated sources.
+    build_files = {
+        name: file_digest(build_dir / name)
+        for name in (
+            "CMakeCache.txt", "compile_commands.json",
+            "build.ninja", "CMakeFiles/rules.ninja", ".ninja_deps",
+        )
+    }
+    dependencies = _query(["ninja", "-C", str(build_dir), "-t", "deps"])
+    inputs = {
+        (build_dir / line[4:]).resolve(strict=True)
+        for line in dependencies.splitlines()
+        if line.startswith("    ")
+    }
+    if not inputs:
+        raise ValueError("CMSIS-NN Unity build lacks recorded dependencies")
+    return {
+        "harness_sha256": _tree_digest(source_dir),
+        "build_files": build_files,
+        "dependency_inputs_sha256": _digest([
+            (str(path), file_digest(path)) for path in sorted(inputs)
+        ]),
+    }
+
+
 class D0Selection:
     def __init__(
         self, repo: Path, externals: Path, suites: set[str],
@@ -160,6 +195,16 @@ class D0Selection:
                 "path": str(externals / "unity"),
                 "tree_sha256": _tree_digest(externals / "unity"),
             }
+        build_tools = {}
+        if "cmsis-nn" in suites:
+            for name, path in (
+                ("python", sys.executable),
+                ("cmake", shutil.which("cmake")),
+                ("ninja", shutil.which("ninja")),
+            ):
+                if path is not None:
+                    build_tools[name] = {"path": path, "sha256": file_digest(Path(path))}
+        self.unity_build_evidence = cache(_unity_build_evidence)
         config_name = str(config) if config is not None else None
         config_path = Path(config_name) if config_name is not None else None
         self.compiler_runtime = _digest(_compiler_runtime(tools))
@@ -168,6 +213,7 @@ class D0Selection:
             "target": target,
             "owners": {str(path.relative_to(repo)): file_digest(path) for path in owners},
             "providers": providers,
+            "build_tools": build_tools,
             "loombench_inputs": _tree_digest(repo / "test" / "app"),
             "resources": {
                 "sysroot": _tree_digest(Path(target["sysroot"])),

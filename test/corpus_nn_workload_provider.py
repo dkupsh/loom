@@ -123,7 +123,11 @@ def _render_harness_cmake(targets: Sequence[_CmakeTarget]) -> str:
     )
     unity_setup = ""
     if unity_targets:
-        unity_setup = f"""add_subdirectory("${{LOOM_CMSIS_NN_SOURCE}}" cmsis-nn)
+        unity_setup = f"""file(CREATE_LINK
+  "${{CMAKE_CURRENT_SOURCE_DIR}}/TestCases"
+  "${{CMAKE_CURRENT_BINARY_DIR}}/TestCases" SYMBOLIC)
+
+add_subdirectory("${{LOOM_CMSIS_NN_SOURCE}}" cmsis-nn)
 add_subdirectory("${{LOOM_UNITY_SOURCE}}" unity)
 
 function(add_cmsis_nn_unit_test_executable)
@@ -138,6 +142,9 @@ foreach(target IN ITEMS {unity_target_items})
   target_include_directories(${{target}} PRIVATE
     "${{CMAKE_CURRENT_SOURCE_DIR}}/TestCases/Utils")
   target_link_libraries(${{target}} PRIVATE unity cmsis-nn)
+  set_property(TARGET ${{target}} PROPERTY C_COMPILER_LAUNCHER
+    "${{LOOM_CORPUS_PYTHON}}" "${{LOOM_CMSIS_NN_COMPILER_LAUNCHER}}"
+    "${{CMAKE_CURRENT_SOURCE_DIR}}")
 endforeach()
 {unity_compile_options}
 """
@@ -162,12 +169,18 @@ target_compile_options({item.target} PRIVATE {compile_options})
 '''
         )
 
-    unity_requirement = " OR NOT DEFINED LOOM_UNITY_SOURCE" if unity_targets else ""
+    unity_requirement = ""
+    if unity_targets:
+        unity_requirement = (
+            " OR NOT DEFINED LOOM_UNITY_SOURCE"
+            " OR NOT DEFINED LOOM_CORPUS_PYTHON"
+            " OR NOT DEFINED LOOM_CMSIS_NN_COMPILER_LAUNCHER"
+        )
     return f"""cmake_minimum_required(VERSION 3.20)
 project(loom_cmsis_nn_workloads C CXX)
 
 if(NOT DEFINED LOOM_CMSIS_NN_SOURCE{unity_requirement})
-  message(FATAL_ERROR "CMSIS-NN workload source roots are required")
+  message(FATAL_ERROR "CMSIS-NN workload source roots and Unity build tools are required")
 endif()
 
 set(CMAKE_C_STANDARD 11)

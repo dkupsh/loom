@@ -351,6 +351,9 @@ share a case directory. Public protocols absent from upstream wrappers receive
 one deterministic Loom-owned invocation only when it calls the real public API
 and has an independent oracle. Generated runners and CMake build trees are
 ephemeral projections; they never become program, input, or oracle authority.
+Staged Unity translation units are compiled under case-qualified logical paths
+that stay stable across build directories and case selections. Unity
+diagnostics use those paths and preserve the source line numbers.
 
 The CMSIS-DSP provider applies the same model to its pinned test and benchmark
 descriptors. A descriptor method projects to an ordered typed call protocol;
