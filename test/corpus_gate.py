@@ -1011,6 +1011,8 @@ def _cmsis_float16_runtime(
 ) -> list[Path] | StepFailure:
     # This target has no half-precision instructions. Clang's backend lowers
     # half conversions to compiler helpers that its GCC runtime lacks.
+    # Use the real half type so helper arguments/results follow the same
+    # floating-register ABI as casts emitted by Clang under lp64d.
     builtins = external_root / "llvm" / "compiler-rt" / "lib" / "builtins"
     objects = []
     for symbol in ("extendhfsf2", "truncsfhf2", "truncdfhf2"):
@@ -1018,6 +1020,7 @@ def _cmsis_float16_runtime(
         target = provider_root / name
         failure = run_step(
             [toolchain.cc, *target_flags(toolchain), "-O2", "-ffreestanding",
+             "-DCOMPILER_RT_HAS_FLOAT16",
              "-c", str(builtins / f"{symbol}.c"), "-o", str(target)],
             provider_root / f"{symbol}.log", deadline, CATEGORY_FINAL_LINK,
         )

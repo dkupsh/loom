@@ -9,12 +9,14 @@ per-case deadline process-group cleanup, and no failure-as-pass.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import inspect
 import io
 import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import stat
 import subprocess
@@ -1358,6 +1360,38 @@ class InventoryAggregationTest(CorpusGateTestBase):
             any("-D__ARM_FP16_FORMAT_IEEE=1" in argument for argument in configure)
         )
         self.assertTrue(any("-D__fp16=_Float16" in argument for argument in configure))
+
+    @unittest.skipUnless(shutil.which("qemu-system-riscv64"), "requires RISC-V QEMU")
+    def test_float16_runtime_matches_riscv_callers(self) -> None:
+        external = corpus_inventory.resolve_externals_root(ROOT)
+        llvm = external / "llvm" / "build" / "bin"
+        toolchain = dataclasses.replace(self.toolchain(), cc=str(llvm / "clang"))
+        runtime = self.work / "runtime"
+        runtime.mkdir()
+        objects = corpus_gate._cmsis_float16_runtime(
+            toolchain, external, runtime,
+            time.monotonic() + timeout_seconds(Tier.ULTRAFAST),
+        )
+        self.assertIsInstance(objects, list, objects)
+        fixture = TEST_ROOT / "Inputs" / "corpus-float16"
+        executable = runtime / "conversions.elf"
+        subprocess.run(
+            [toolchain.cc, *corpus_gate.target_flags(toolchain),
+             "-O2", "-ffreestanding", "-nostdlib", f"-fuse-ld={llvm / 'ld.lld'}",
+             "-Wl,--no-relax", f"-Wl,-T,{fixture / 'target.ld'}",
+             str(fixture / "start.S"), str(fixture / "callers.c"),
+             str(fixture / "check.c"), *(str(obj) for obj in objects),
+             "-o", str(executable)],
+            check=True, capture_output=True,
+            env=corpus_gate.corpus_compilation_environment.environment(),
+            timeout=timeout_seconds(Tier.ULTRAFAST),
+        )
+        result = subprocess.run(
+            ["qemu-system-riscv64", "-machine", "virt", "-bios", "none",
+             "-nographic", "-kernel", str(executable)],
+            capture_output=True, timeout=timeout_seconds(Tier.ULTRAFAST),
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_standard_float16_harness_enables_float16_library_sources(self) -> None:
         workload = next(
