@@ -1260,13 +1260,13 @@ finalizeStructuredOwnershipCandidate(
   mlir::ModuleOp module = prepared.module.get();
   if (!prepared.materializedSpatialRegion)
     return invalid("ownership decision created no Spatial carrier");
-  if (auto rejection = detail::explainRootRelativeBoundaryRejection(
-          prepared.materializedSpatialRegion))
-    return reject(SpatialOwnershipCandidateRejectionKind::NonFinalizable,
-                  *rejection);
   if (std::optional<std::string> rejection =
           lowering::explainSpatialCarrierParallelRejection(
               prepared.materializedSpatialRegion))
+    return reject(SpatialOwnershipCandidateRejectionKind::NonFinalizable,
+                  *rejection);
+  if (auto rejection = detail::explainRootRelativeBoundaryRejection(
+          prepared.materializedSpatialRegion))
     return reject(SpatialOwnershipCandidateRejectionKind::NonFinalizable,
                   *rejection);
   if (mlir::failed(mlir::verify(module)))

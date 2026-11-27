@@ -3,7 +3,6 @@
 #include "StructuredAddressIndexNarrowing.h"
 #include "StructuredCallSpecialization.h"
 
-#include "Common/PointerLayout.h"
 #include "Frontend/Analysis/MemoryAddressProjection.h"
 #include "Frontend/IR/LoomDialect.h"
 #include "Frontend/IR/LoomOps.h"
@@ -14,6 +13,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Dominance.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -97,9 +97,9 @@ getSelectedRootRelativeAccess(mlir::Operation *operation) {
 }
 
 mlir::IntegerAttr getIntegerLiteral(mlir::Value value) {
-  auto constant = value.getDefiningOp<mlir::arith::ConstantOp>();
-  return constant ? llvm::dyn_cast<mlir::IntegerAttr>(constant.getValue())
-                  : mlir::IntegerAttr{};
+  mlir::IntegerAttr constant;
+  mlir::matchPattern(value, mlir::m_Constant(&constant));
+  return constant;
 }
 
 bool hasLiteralAlignmentScale(mlir::Operation *operation, unsigned shift) {
@@ -114,44 +114,6 @@ bool hasLiteralAlignmentScale(mlir::Operation *operation, unsigned shift) {
       return constant && constant.getValue().countTrailingZeros() >= shift;
     });
   return false;
-}
-
-bool fitsAddressAndIndexWidths(
-    const analysis::ResolvedLinearMemoryAddress &address,
-    unsigned canonicalBits, unsigned pointerBits) {
-  if (pointerBits > 64 || canonicalBits > 64 ||
-      pointerBits <= address.byteToElementShift)
-    return false;
-
-  // Equal widths do not make wrapping byte offsets equal to mathematical
-  // element coordinates. Individual operands can fit while their sum cannot.
-  // Compare the complete signed input domains after exact element division.
-  const unsigned limit =
-      std::min(canonicalBits, pointerBits - address.byteToElementShift);
-  llvm::APInt minimum(128, address.elementBias, true);
-  llvm::APInt maximum = minimum;
-  for (const auto &term : address.elementTerms) {
-    auto type = llvm::dyn_cast<mlir::IntegerType>(term.index.getType());
-    if (!type || type.getWidth() > 64)
-      return false;
-    auto literal = getIntegerLiteral(term.index);
-    auto low = literal ? literal.getValue()
-                       : llvm::APInt::getSignedMinValue(type.getWidth());
-    auto high = literal ? literal.getValue()
-                        : llvm::APInt::getSignedMaxValue(type.getWidth());
-    if (!low.isSignedIntN(pointerBits) || !high.isSignedIntN(pointerBits))
-      return false;
-    const llvm::APInt scale(128, term.scale);
-    auto lowTerm = low.sext(128).ashr(term.exactSignedDivideShift) * scale;
-    auto highTerm = high.sext(128).ashr(term.exactSignedDivideShift) * scale;
-    if (!lowTerm.isSignedIntN(limit) || !highTerm.isSignedIntN(limit))
-      return false;
-    minimum += lowTerm;
-    maximum += highTerm;
-    if (!minimum.isSignedIntN(limit) || !maximum.isSignedIntN(limit))
-      return false;
-  }
-  return minimum.isSignedIntN(limit) && maximum.isSignedIntN(limit);
 }
 
 } // namespace
@@ -189,16 +151,7 @@ retainAddressIndexDependencies(mlir::ModuleOp module,
             !(getIntegerLiteral(term.index) ||
               hasLiteralAlignmentScale(producer, term.exactSignedDivideShift)))
           continue;
-        auto pointer =
-            llvm::cast<mlir::LLVM::LLVMPointerType>(address.getType());
-        auto layout =
-            ::loom::resolvePointerLayout(operation, pointer.getAddressSpace());
-        if (!layout) {
-          llvm::consumeError(layout.takeError());
-          return mlir::WalkResult::interrupt();
-        }
-        if (!fitsAddressAndIndexWidths(*projected, *indexWidth,
-                                       layout->addressBits))
+        if (!analysis::provesExactRootRelativeOffset(*projected))
           return mlir::WalkResult::interrupt();
         // Clone the source operation and its literal operands verbatim.
         // The remaining inputs retain their source integer widths and values.
@@ -244,7 +197,11 @@ explainRootRelativeBoundaryRejection(mlir::Operation *operation) {
     // require the existing, separate memory-service and fixed-base proofs.
     if (!argument || argument.getOwner() != &entry)
       return mlir::WalkResult::advance();
-    return analysis::resolveLinearMemoryAddress(address, element, *width)
+    auto projected =
+        analysis::resolveLinearMemoryAddress(address, element, *width);
+    // Apply the byte/element equivalence proof to the completed boundary,
+    // including immediate indices that never require a retained producer.
+    return projected && analysis::provesExactRootRelativeOffset(*projected)
                ? mlir::WalkResult::advance()
                : mlir::WalkResult::interrupt();
   });

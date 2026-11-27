@@ -1,15 +1,21 @@
 #include "Frontend/Analysis/MemoryAddressProjection.h"
 #include "Common/PointerLayout.h"
+#include "Frontend/Analysis/CountedLoopProjection.h"
 
 #include "Dataflow/IR/DataflowOps.h"
+#include "Frontend/IR/LoomOps.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
+#include "mlir/Interfaces/InferIntRangeInterface.h"
+#include "mlir/Interfaces/Utils/InferIntRangeCommon.h"
 #include "mlir/Target/LLVMIR/TypeToLLVM.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/IR/DataLayout.h"
@@ -41,6 +47,182 @@ std::optional<llvm::APInt> integerConstantValue(mlir::Value value) {
       return integer.getValue();
   return std::nullopt;
 }
+
+class IntegerRangeProof final {
+public:
+  explicit IntegerRangeProof(unsigned indexWidth) : indexWidth(indexWidth) {}
+
+  mlir::ConstantIntRanges infer(mlir::Value value, unsigned depth = 0) {
+    const unsigned width = getWidth(value.getType());
+    if (auto constant = integerConstantValue(value))
+      return mlir::ConstantIntRanges::constant(constant->sextOrTrunc(width));
+    if (depth == 32)
+      return mlir::ConstantIntRanges::maxRange(width);
+    if (auto found = ranges.find(value); found != ranges.end())
+      return found->second;
+    auto range = inferImpl(value, width, depth + 1);
+    ranges.try_emplace(value, range);
+    return range;
+  }
+
+private:
+  unsigned getWidth(mlir::Type type) {
+    if (auto integer = llvm::dyn_cast<mlir::IntegerType>(type))
+      return integer.getWidth();
+    return llvm::isa<mlir::IndexType>(type) ? indexWidth : 0;
+  }
+
+  std::optional<mlir::ConstantIntRanges>
+  inferThreadArgument(mlir::BlockArgument argument, dataflow::ThreadOp thread,
+                      unsigned depth) {
+    if (!thread.isPrivate() || argument.getOwner() != &thread.getBody().front())
+      return std::nullopt;
+    auto module = thread->getParentOfType<mlir::ModuleOp>();
+    auto uses = mlir::SymbolTable::getSymbolUses(thread, module);
+    if (!uses || !llvm::hasSingleElement(*uses))
+      return std::nullopt;
+    auto launch =
+        llvm::dyn_cast<dataflow::ThreadLaunchOp>(uses->begin()->getUser());
+    if (!launch ||
+        mlir::SymbolTable::lookupNearestSymbolFrom<dataflow::ThreadOp>(
+            launch, launch.getCalleeAttr()) != thread)
+      return std::nullopt;
+    const unsigned ordinal = argument.getArgNumber();
+    const unsigned inputs = thread.getFunctionType().getNumInputs();
+    if (ordinal < inputs && ordinal < launch.getBodyOperands().size() &&
+        launch.getBodyOperands()[ordinal].getType() == argument.getType())
+      return infer(launch.getBodyOperands()[ordinal], depth);
+    if (ordinal <= inputs || !argument.getType().isIndex())
+      return std::nullopt;
+    const unsigned dimension = ordinal - inputs - 1;
+    if (dimension >= launch.getGridUpperBounds().size())
+      return std::nullopt;
+    auto bound = infer(launch.getGridUpperBounds()[dimension], depth);
+    if (!bound.smax().isStrictlyPositive())
+      return std::nullopt;
+    return mlir::ConstantIntRanges::fromSigned(llvm::APInt(indexWidth, 0),
+                                               bound.smax() - 1);
+  }
+
+  std::optional<mlir::ConstantIntRanges>
+  inferWhileArgument(mlir::BlockArgument argument, mlir::scf::WhileOp loop,
+                     unsigned width, unsigned depth) {
+    auto projection = projectExactPostTestedCountedLoop(loop);
+    if (!projection || !projection->upperBoundValue)
+      return std::nullopt;
+    const unsigned lane = argument.getArgNumber();
+    const llvm::APInt distance =
+        *projection->upperBoundValue - *projection->lowerBoundValue;
+    if (lane == projection->inductionLane)
+      return mlir::ConstantIntRanges::fromSigned(
+          projection->lowerBoundValue->trunc(width),
+          (*projection->upperBoundValue - *projection->stepValue).trunc(width));
+
+    // The normalizer uses a zero-based additive offset lane. Reprove its
+    // domain from the outlined loop, including the actual feedback edge.
+    auto initial = integerConstantValue(loop.getInits()[lane]);
+    auto update = loop.getConditionOp()
+                      .getArgs()[lane]
+                      .getDefiningOp<mlir::arith::AddIOp>();
+    if (!initial || !initial->isZero() || !update)
+      return std::nullopt;
+    mlir::Value step;
+    if (update.getLhs() == argument)
+      step = update.getRhs();
+    else if (update.getRhs() == argument)
+      step = update.getLhs();
+    if (!step)
+      return std::nullopt;
+    auto *stepOwner = step.getParentBlock()->getParentOp();
+    if ((stepOwner == loop || loop->isAncestor(stepOwner)) &&
+        !integerConstantValue(step))
+      return std::nullopt;
+
+    const auto stride = infer(step, depth);
+    const unsigned wide = width + distance.getBitWidth() + 1;
+    const auto iterations =
+        (distance.udiv(*projection->stepValue) - 1).zext(wide);
+    const auto low = stride.smin().isNegative()
+                         ? stride.smin().sext(wide) * iterations
+                         : llvm::APInt(wide, 0);
+    const auto high = stride.smax().isStrictlyPositive()
+                          ? stride.smax().sext(wide) * iterations
+                          : llvm::APInt(wide, 0);
+    if (!low.isSignedIntN(width) || !high.isSignedIntN(width))
+      return std::nullopt;
+    return mlir::ConstantIntRanges::fromSigned(low.trunc(width),
+                                               high.trunc(width));
+  }
+
+  mlir::ConstantIntRanges inferImpl(mlir::Value value, unsigned width,
+                                    unsigned depth) {
+    auto result = mlir::ConstantIntRanges::maxRange(width);
+    if (auto argument = llvm::dyn_cast<mlir::BlockArgument>(value)) {
+      auto *owner = argument.getOwner()->getParentOp();
+      if (auto spatial = llvm::dyn_cast<loom::SpatialRegionOp>(owner);
+          spatial && argument.getArgNumber() < spatial->getNumOperands())
+        return infer(spatial->getOperand(argument.getArgNumber()), depth);
+      if (auto thread = llvm::dyn_cast<dataflow::ThreadOp>(owner))
+        if (auto range = inferThreadArgument(argument, thread, depth))
+          return *range;
+      if (auto loop = llvm::dyn_cast<mlir::scf::ForOp>(owner);
+          loop && value == loop.getInductionVar()) {
+        auto lower = infer(loop.getLowerBound(), depth);
+        auto upper = infer(loop.getUpperBound(), depth);
+        if (loop.getUnsignedCmp() && lower.umin().ult(upper.umax()))
+          return mlir::ConstantIntRanges::fromUnsigned(lower.umin(),
+                                                       upper.umax() - 1);
+        if (!loop.getUnsignedCmp() && lower.smin().slt(upper.smax()))
+          return mlir::ConstantIntRanges::fromSigned(lower.smin(),
+                                                     upper.smax() - 1);
+      }
+      auto loop = llvm::dyn_cast<mlir::scf::WhileOp>(owner);
+      if (loop && argument.getOwner() == loop.getBeforeBody())
+        if (auto range = inferWhileArgument(argument, loop, width, depth))
+          return *range;
+      return result;
+    }
+
+    auto operation = value.getDefiningOp();
+    if (llvm::isa<mlir::arith::IndexCastOp, mlir::arith::IndexCastUIOp,
+                  mlir::arith::TruncIOp>(operation)) {
+      auto input = infer(operation->getOperand(0), depth);
+      if (input.smin().getBitWidth() == width)
+        return input;
+      if (input.smin().getBitWidth() > width) {
+        if (input.smin().isSignedIntN(width) &&
+            input.smax().isSignedIntN(width))
+          return mlir::ConstantIntRanges::fromSigned(input.smin().trunc(width),
+                                                     input.smax().trunc(width));
+        if (input.umax().isIntN(width))
+          return mlir::ConstantIntRanges::fromUnsigned(
+              input.umin().trunc(width), input.umax().trunc(width));
+        return result;
+      }
+      return llvm::isa<mlir::arith::IndexCastOp>(operation)
+                 ? mlir::intrange::extSIRange(input, width)
+                 : mlir::intrange::extUIRange(input, width);
+    }
+    auto interface = llvm::dyn_cast<mlir::InferIntRangeInterface>(operation);
+    if (!interface ||
+        !llvm::all_of(operation->getOperandTypes(),
+                      [&](auto type) { return getWidth(type) != 0; }))
+      return result;
+    llvm::SmallVector<mlir::ConstantIntRanges> operands;
+    for (mlir::Value operand : operation->getOperands())
+      operands.push_back(infer(operand, depth));
+    interface.inferResultRanges(
+        operands, [&](mlir::Value output, const auto &range) {
+          if (output == value && range.smin().getBitWidth() == width &&
+              range.smin().sle(range.smax()) && range.umin().ule(range.umax()))
+            result = range;
+        });
+    return result;
+  }
+
+  unsigned indexWidth;
+  llvm::DenseMap<mlir::Value, mlir::ConstantIntRanges> ranges;
+};
 
 class PowerOfTwoMultipleProof final {
 public:
@@ -343,11 +525,8 @@ resolveLinearMemoryAddressImpl(
   llvm::SmallVector<mlir::LLVM::GEPOp, 4> leafToRoot =
       std::move(pointerRoot->gepsLeafToRoot);
   mlir::Value root = pointerRoot->root;
-  // The chain is discharged only when all pointer uses lower to logical
-  // memory accesses. On an LLVM-defined execution every no-wrap condition
-  // already holds; violating one poisons the source address and its consuming
-  // load or store has undefined behavior. The linear address is therefore the
-  // exact defined-domain projection regardless of the chain's flag spelling.
+  // Record the address expression before proving it fits a mathematical
+  // element coordinate. LLVM computes its byte address modulo the index width.
 
   mlir::Operation *scope = pointerRoot->scope;
   mlir::DataLayout dataLayout = mlir::DataLayout::closest(scope);
@@ -426,6 +605,9 @@ resolveLinearMemoryAddressImpl(
 
       if (fixedByteOffset) {
         if (*fixedByteOffset > maxSigned ||
+            (canonicalIndexBits &&
+             !llvm::isIntN(pointerIndexBits,
+                           static_cast<std::int64_t>(*fixedByteOffset))) ||
             llvm::AddOverflow(constantByteOffset,
                               static_cast<std::int64_t>(*fixedByteOffset),
                               constantByteOffset))
@@ -475,6 +657,7 @@ resolveLinearMemoryAddressImpl(
       std::int64_t term = 0;
       if (llvm::MulOverflow(static_cast<std::int64_t>(rawIndex),
                             static_cast<std::int64_t>(*strideBytes), term) ||
+          (canonicalIndexBits && !llvm::isIntN(pointerIndexBits, term)) ||
           llvm::AddOverflow(constantByteOffset, term, constantByteOffset))
         return std::nullopt;
     }
@@ -497,9 +680,76 @@ resolveLinearMemoryAddressImpl(
     result.elementBias =
         constantByteOffset / static_cast<std::int64_t>(*elementBytes);
   result.addressBitWidth = arithmeticBits;
+  result.llvmIndexBitWidth = pointerIndexBits;
   for (mlir::LLVM::GEPOp gep : leafToRoot)
     result.gepsLeafToRoot.push_back(gep.getOperation());
   return result;
+}
+
+bool provesExactRootRelativeOffset(const ResolvedLinearMemoryAddress &address) {
+  const unsigned canonicalBits = address.addressBitWidth;
+  const unsigned llvmBits = address.llvmIndexBitWidth;
+  if (canonicalBits > 64 || llvmBits > 64 ||
+      llvmBits <= address.byteToElementShift ||
+      address.terms.size() != address.elementTerms.size())
+    return false;
+
+  using Flags = mlir::LLVM::GEPNoWrapFlags;
+  auto hasFlag = [](mlir::Operation *operation, Flags flag) {
+    return mlir::LLVM::bitEnumContainsAny(
+        llvm::cast<mlir::LLVM::GEPOp>(operation).getNoWrapFlags(), flag);
+  };
+  const auto &geps = address.gepsLeafToRoot;
+  // Inbounds entails nusw for each GEP. Its nonzero steps stay in one
+  // allocated object, whose extent cannot exceed the signed LLVM index
+  // maximum. This bounds the complete displacement, not just each GEP.
+  const bool withinObject = llvm::all_of(geps, [&](auto *operation) {
+    return hasFlag(operation, Flags::inboundsFlag);
+  });
+  const bool singleSignedOffset = geps.size() == 1 &&
+                                  llvm::cast<mlir::LLVM::GEPOp>(geps.front())
+                                          .getRawConstantIndices()
+                                          .size() == 1 &&
+                                  hasFlag(geps.front(), Flags::nusw);
+  const bool signedByteOffsets = withinObject || singleSignedOffset;
+  const unsigned byteLimit = llvmBits - address.byteToElementShift;
+  const auto byteMinimum = llvm::APInt::getSignedMinValue(byteLimit).sext(128);
+  const auto byteMaximum = llvm::APInt::getSignedMaxValue(byteLimit).sext(128);
+  llvm::APInt minimum(128, address.elementBias, true);
+  llvm::APInt maximum = minimum;
+  if (!minimum.isSignedIntN(canonicalBits))
+    return false;
+
+  IntegerRangeProof ranges(canonicalBits);
+  for (const auto &term : address.elementTerms) {
+    auto type = llvm::dyn_cast<mlir::IntegerType>(term.index.getType());
+    if (!type || type.getWidth() > 64)
+      return false;
+    auto range = ranges.infer(term.index);
+    if (!signedByteOffsets && (!range.smin().isSignedIntN(llvmBits) ||
+                               !range.smax().isSignedIntN(llvmBits)))
+      return false;
+    const llvm::APInt scale(128, term.scale);
+    auto low = range.smin().sext(128).ashr(term.exactSignedDivideShift) * scale;
+    auto high =
+        range.smax().sext(128).ashr(term.exactSignedDivideShift) * scale;
+    // nusw also constrains signed index truncation and byte scaling. Check
+    // each canonical intermediate in lowering's bias-first evaluation order.
+    if (signedByteOffsets) {
+      low = llvm::APIntOps::smax(low, byteMinimum);
+      high = llvm::APIntOps::smin(high, byteMaximum);
+    }
+    if (low.sgt(high) || !low.isSignedIntN(canonicalBits) ||
+        !high.isSignedIntN(canonicalBits))
+      return false;
+    minimum += low;
+    maximum += high;
+    if (!minimum.isSignedIntN(canonicalBits) ||
+        !maximum.isSignedIntN(canonicalBits))
+      return false;
+  }
+  return signedByteOffsets ||
+         (minimum.isSignedIntN(byteLimit) && maximum.isSignedIntN(byteLimit));
 }
 
 std::optional<ResolvedLinearMemoryAddress>
@@ -535,21 +785,23 @@ projectFixedAllocationByteCount(mlir::LLVM::AllocaOp allocation) {
   if (!count || count->isZero() || count->isNegative() ||
       count->getActiveBits() > 64)
     return std::nullopt;
-  std::optional<std::uint64_t> elementBytes;
-  if (auto layout = getModuleLLVMDataLayout(allocation)) {
-    llvm::LLVMContext context;
-    mlir::LLVM::TypeToLLVMIRTranslator translator(context);
-    elementBytes =
-        getLLVMAllocByteSize(*layout, translator, allocation.getElemType());
-  } else {
-    elementBytes = getMLIRAllocByteSize(mlir::DataLayout::closest(allocation),
-                                        allocation.getElemType());
-  }
+  auto elementBytes =
+      getFixedAllocationStride(allocation, allocation.getElemType());
   if (!elementBytes ||
       count->getZExtValue() >
           std::numeric_limits<std::uint64_t>::max() / *elementBytes)
     return std::nullopt;
   return count->getZExtValue() * *elementBytes;
+}
+
+std::optional<std::uint64_t> getFixedAllocationStride(mlir::Operation *scope,
+                                                      mlir::Type type) {
+  if (auto layout = getModuleLLVMDataLayout(scope)) {
+    llvm::LLVMContext context;
+    mlir::LLVM::TypeToLLVMIRTranslator translator(context);
+    return getLLVMAllocByteSize(*layout, translator, type);
+  }
+  return getMLIRAllocByteSize(mlir::DataLayout::closest(scope), type);
 }
 
 } // namespace loom::frontend::analysis

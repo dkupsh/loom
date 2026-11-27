@@ -586,7 +586,7 @@ entry:
 loop:
   %i = phi i32 [ 0, %entry ], [ %next, %loop ]
   %sum = phi i32 [ 0, %entry ], [ %newsum, %loop ]
-  %p = getelementptr i32, ptr %a, i32 %i
+  %p = getelementptr inbounds i32, ptr %a, i32 %i
   %v = load i32, ptr %p, align 4
   %newsum = add i32 %sum, %v
   %next = add nuw i32 %i, 1

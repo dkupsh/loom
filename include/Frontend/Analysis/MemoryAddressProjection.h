@@ -19,6 +19,10 @@ namespace loom::frontend::analysis {
 std::optional<std::uint64_t>
 projectFixedAllocationByteCount(mlir::LLVM::AllocaOp allocation);
 
+/// Returns the allocation stride in the same ABI as LLVM GEP projection.
+std::optional<std::uint64_t> getFixedAllocationStride(mlir::Operation *scope,
+                                                      mlir::Type type);
+
 struct ExactElementStrideScale {
   std::int64_t scale = 1;
   unsigned exactSignedDivideShift = 0;
@@ -50,8 +54,13 @@ struct ResolvedLinearMemoryAddress {
   std::uint64_t elementAllocByteCount = 0;
   std::uint64_t accessByteCount = 0;
   unsigned addressBitWidth = 0;
+  unsigned llvmIndexBitWidth = 0;
   llvm::SmallVector<mlir::Operation *, 4> gepsLeafToRoot;
 };
+
+/// Proves that the projected signed element computation has the same address
+/// as the LLVM GEP chain on its defined executions.
+bool provesExactRootRelativeOffset(const ResolvedLinearMemoryAddress &address);
 
 std::optional<ResolvedLinearMemoryAddress>
 resolveLinearMemoryAddress(mlir::Value pointer, mlir::Type accessType,
