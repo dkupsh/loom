@@ -1087,11 +1087,11 @@ bool scaledAccumulationFits(const SignedRange &range, uint64_t scale,
                             unsigned iterationWidth,
                             const std::optional<llvm::APInt> &maximumIterations,
                             unsigned width) {
-  if (scale == 0)
+  // The scale must be a positive signed value at the selected width before
+  // an APInt of that width can represent it.
+  if (scale == 0 || !llvm::isUIntN(width - 1, scale))
     return false;
   llvm::APInt scaleBits(width, scale);
-  if (scaleBits.isNegative())
-    return false;
   llvm::APInt maxIterations(width, 0);
   if (maximumIterations) {
     if (maximumIterations->isNegative() ||
