@@ -269,7 +269,7 @@ std::uint64_t SpatialRouteCostState::workingCapacityUsageRaw(
   return workingCapacityUsageRaw_[capacityDimension];
 }
 
-std::uint64_t
+PathFinderPressure
 SpatialRouteCostState::historyPressure(PnrIndex capacityDimension) const {
   assert(capacityDimension < historyPressure_.size());
   return historyPressure_[capacityDimension];
@@ -692,7 +692,8 @@ std::uint64_t SpatialRouteCostState::tagUsageForCost(PnrIndex domain,
 
 llvm::Expected<RouteCost> SpatialRouteCostState::computeTagDomainCost(
     PnrIndex domain, bool resident, bool dynamicCost, bool stagedTags,
-    std::uint64_t presentPressure, std::uint64_t historyPressure) const {
+    PathFinderPressure presentPressure, PathFinderPressure historyPressure,
+    RouteCost maxCost) const {
   const auto domains = problem_->routing().tagContinuity().matchDomains();
   if (domain >= domains.size())
     return routeCostStateError("tag-domain cost index is out of range");
@@ -713,17 +714,15 @@ llvm::Expected<RouteCost> SpatialRouteCostState::computeTagDomainCost(
   if (!pressure)
     return pressure.takeError();
   return pathFinderResourceCost(policy_.priceKernel, *qCost, *pressure,
-                                presentPressure, historyPressure);
+                                presentPressure, historyPressure, maxCost);
 }
 
 llvm::Expected<RouteCost> SpatialRouteCostState::computeArcCost(
     PnrIndex arc, bool dynamicCost, bool stagedClaims, bool stagedTags) const {
   const std::uint64_t present = presentPressure_;
-  const auto routeHistory = llvm::ArrayRef<std::uint64_t>(historyPressure_);
-  const auto residentHistory =
-      llvm::ArrayRef<std::uint64_t>(tagResidentHistoryPressure_);
-  const auto encodingHistory =
-      llvm::ArrayRef<std::uint64_t>(tagEncodingHistoryPressure_);
+  const auto routeHistory = llvm::ArrayRef(historyPressure_);
+  const auto residentHistory = llvm::ArrayRef(tagResidentHistoryPressure_);
+  const auto encodingHistory = llvm::ArrayRef(tagEncodingHistoryPressure_);
   if (dynamicCost && !stagedClaims && !stagedTags)
     return computeArcCost(arc, present, routeHistory, residentHistory,
                           encodingHistory);
@@ -761,10 +760,11 @@ llvm::Expected<RouteCost> SpatialRouteCostState::computeArcCost(
 }
 
 llvm::Expected<RouteCost> SpatialRouteCostState::computeArcCost(
-    PnrIndex arc, std::uint64_t presentPressure,
-    llvm::ArrayRef<std::uint64_t> routeHistoryPressure,
-    llvm::ArrayRef<std::uint64_t> residentHistoryPressure,
-    llvm::ArrayRef<std::uint64_t> encodingHistoryPressure) const {
+    PnrIndex arc, PathFinderPressure presentPressure,
+    llvm::ArrayRef<PathFinderPressure> routeHistoryPressure,
+    llvm::ArrayRef<PathFinderPressure> residentHistoryPressure,
+    llvm::ArrayRef<PathFinderPressure> encodingHistoryPressure,
+    RouteCost maxCost) const {
   if (arc >= problem_->routing().routingArcs().size())
     return routeCostStateError("routing arc cost index is out of range");
   const auto domains = problem_->routing().tagContinuity().matchDomains();
@@ -773,7 +773,7 @@ llvm::Expected<RouteCost> SpatialRouteCostState::computeArcCost(
     return routeCostStateError("tag history-pressure vector has wrong width");
   const EndpointRoutingArc &record = problem_->routing().routingArcs()[arc];
   auto traversal = computeTraversalCost(record.traversal, presentPressure,
-                                        routeHistoryPressure);
+                                        routeHistoryPressure, maxCost);
   if (!traversal)
     return traversal.takeError();
   RouteCost cost = *traversal;
@@ -784,19 +784,19 @@ llvm::Expected<RouteCost> SpatialRouteCostState::computeArcCost(
     return cost;
   if (domains[domain].residentEntryCapacity) {
     auto term = computeTagDomainCost(domain, true, true, false, presentPressure,
-                                     residentHistoryPressure[domain]);
+                                     residentHistoryPressure[domain], maxCost);
     if (!term)
       return term.takeError();
-    auto accumulated = accumulateRouteCost(cost, *term);
+    auto accumulated = accumulateRouteCost(cost, *term, maxCost);
     if (!accumulated)
       return accumulated.takeError();
     cost = *accumulated;
   }
   auto term = computeTagDomainCost(domain, false, true, false, presentPressure,
-                                   encodingHistoryPressure[domain]);
+                                   encodingHistoryPressure[domain], maxCost);
   if (!term)
     return term.takeError();
-  return accumulateRouteCost(cost, *term);
+  return accumulateRouteCost(cost, *term, maxCost);
 }
 
 llvm::Expected<RouteCost> SpatialRouteCostState::computeTraversalCost(
@@ -806,16 +806,18 @@ llvm::Expected<RouteCost> SpatialRouteCostState::computeTraversalCost(
 }
 
 llvm::Expected<RouteCost> SpatialRouteCostState::computeTraversalCost(
-    PnrIndex traversal, std::uint64_t presentPressure,
-    llvm::ArrayRef<std::uint64_t> historyPressure) const {
+    PnrIndex traversal, PathFinderPressure presentPressure,
+    llvm::ArrayRef<PathFinderPressure> historyPressure,
+    RouteCost maxCost) const {
   return computeTraversalCostImpl(traversal, true, false, presentPressure,
-                                  historyPressure);
+                                  historyPressure, maxCost);
 }
 
 llvm::Expected<RouteCost> SpatialRouteCostState::computeTraversalCostImpl(
     PnrIndex traversal, bool dynamicCost, bool stagedClaims,
-    std::uint64_t presentPressure,
-    llvm::ArrayRef<std::uint64_t> historyPressure) const {
+    PathFinderPressure presentPressure,
+    llvm::ArrayRef<PathFinderPressure> historyPressure,
+    RouteCost maxCost) const {
   if (traversal >= problem_->routing().traversals().size())
     return routeCostStateError("traversal cost index is out of range");
   if (historyPressure.size() != historyPressure_.size())
@@ -834,12 +836,12 @@ llvm::Expected<RouteCost> SpatialRouteCostState::computeTraversalCostImpl(
       auto current = pathFinderResourceCost(
           policy_.priceKernel, claimRecord.qCost,
           claimOveruseForCost(claim, stagedClaims), presentPressure,
-          historyPressure[claimRecord.capacityDimension]);
+          historyPressure[claimRecord.capacityDimension], maxCost);
       if (!current)
         return current.takeError();
       term = *current;
     }
-    auto accumulated = accumulateRouteCost(cost, term);
+    auto accumulated = accumulateRouteCost(cost, term, maxCost);
     if (!accumulated)
       return accumulated.takeError();
     cost = *accumulated;

@@ -1,5 +1,6 @@
 #include "SpatialCandidateSelectionTestSupport.h"
 
+#include "Fabric/Artifact/FabricArtifact.h"
 #include "PnR/SpatialCandidateState.h"
 #include "PnR/SpatialPnrProblem.h"
 
@@ -11,6 +12,33 @@
 #include <vector>
 
 namespace loom::test {
+
+llvm::Expected<pnr::PnrIndex>
+moduleBoundaryAttachmentOption(const fabric::FabricArtifactView &fabric,
+                               const pnr::FrozenSpatialPnrProblem &problem,
+                               const pnr::FrozenSpatialGraphBoundary &boundary,
+                               fabric::FabricPortDirection direction,
+                               std::uint64_t ordinal) {
+  const auto attachments = fabric.moduleBoundaryTransportAttachments();
+  const auto attachment = llvm::find_if(attachments, [&](const auto &item) {
+    return item.boundary.direction == direction &&
+           item.boundary.ordinal == ordinal;
+  });
+  if (attachment == attachments.end())
+    return llvm::createStringError(llvm::inconvertibleErrorCode(),
+                                   "routing fixture lost its module boundary");
+  const auto endpoints = problem.routing().routingEndpoints();
+  const auto choices = problem.ports().attachmentOptions().slice(
+      boundary.attachmentOptionOffset, boundary.attachmentOptionCount);
+  const auto choice = llvm::find_if(choices, [&](const auto &option) {
+    return endpoints[option.endpoint].reference == attachment->endpoint;
+  });
+  if (choice == choices.end())
+    return llvm::createStringError(
+        llvm::inconvertibleErrorCode(),
+        "routing fixture boundary is outside the attachment domain");
+  return boundary.attachmentOptionOffset + (choice - choices.begin());
+}
 
 llvm::Error selectReachableGraphBoundaries(
     pnr::SpatialCandidateState &candidate, pnr::SpatialMoveTransaction &move,

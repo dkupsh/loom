@@ -5,11 +5,22 @@
 #include "llvm/ADT/STLExtras.h"
 
 #include <algorithm>
-#include <utility>
+#include <limits>
 
 using namespace loom::pnr;
 
 using loom::pnr::detail::routeCostStateError;
+
+namespace {
+
+// Even a claim of one costs more than the cap above this pressure, if the
+// pressure contributes to its price. Keep enough of the widened update to
+// distinguish that case without risking overflow in the pressure itself.
+constexpr PathFinderPressure overCapPressure =
+    static_cast<PathFinderPressure>(maxNegotiatedRouteCost) * routeCostScale +
+    1;
+
+} // namespace
 
 llvm::Error SpatialRouteCostState::advancePathFinderIteration() {
   if (selectedLogicalNet_)
@@ -19,52 +30,38 @@ llvm::Error SpatialRouteCostState::advancePathFinderIteration() {
     ++pressureSaturations_;
     return llvm::Error::success();
   };
-  // The multiplicative schedule grows without bound. Once any staged price
-  // stops being representable, the prices are frozen at their current values:
-  // the negotiation then repeats its routes and terminates through the
-  // ordinary no-progress accounting instead of failing arithmetically.
-  const auto freezeOnPriceOverflow = [&](llvm::Error error) -> llvm::Error {
-    bool overflowed = false;
-    error = llvm::handleErrors(
-        std::move(error),
-        [&](std::unique_ptr<RoutingNegotiationError> failure) -> llvm::Error {
-          if (failure->kind() !=
-              RoutingNegotiationError::Kind::ArithmeticOverflow)
-            return llvm::Error(std::move(failure));
-          overflowed = true;
-          return llvm::Error::success();
-        });
-    if (!overflowed)
-      return error;
-    llvm::consumeError(std::move(error));
-    return freezePrices();
+  // Policy coefficients were validated at construction. Stage history in
+  // widened units because even a history exceeding uint64_t can price a
+  // small normalized claim below the cap.
+  const auto stageHistory = [&](PathFinderPressure history, RouteCost overuse) {
+    const auto increment =
+        static_cast<PathFinderPressure>(policy_.historyPressureIncrement) *
+        overuse;
+    return history + std::min(increment, overCapPressure - history);
   };
-  auto nextPressure =
-      ceilMulDiv(presentPressure_, policy_.presentPressureGrowth.numerator,
-                 policy_.presentPressureGrowth.denominator);
-  if (!nextPressure)
-    return nextPressure.takeError();
+  const auto growth = policy_.presentPressureGrowth;
+  const auto product =
+      static_cast<PathFinderPressure>(presentPressure_) * growth.numerator;
+  const auto nextPressure =
+      product / growth.denominator + (product % growth.denominator != 0);
 
   beginUpdate();
   const FrozenSpatialRoutingGraph &routing = problem_->routing();
   for (PnrIndex capacity = 0; capacity < historyPressure_.size(); ++capacity) {
-    auto nextHistory = pathFinderHistoryUpdate(historyPressure_[capacity],
-                                               policy_.historyPressureIncrement,
-                                               capacityOveruseCosts_[capacity]);
-    if (!nextHistory)
-      return nextHistory.takeError();
-    stagedHistoryPressure_[capacity] = *nextHistory;
+    const auto nextHistory = stageHistory(historyPressure_[capacity],
+                                          capacityOveruseCosts_[capacity]);
+    stagedHistoryPressure_[capacity] = nextHistory;
 
     const auto claims = routing.capacityRouteClaims().slice(
         routing.capacityRouteClaimOffsets()[capacity],
         routing.capacityRouteClaimOffsets()[capacity + 1] -
             routing.capacityRouteClaimOffsets()[capacity]);
     const bool presentCostChanged =
-        *nextPressure != presentPressure_ &&
+        nextPressure != presentPressure_ &&
         llvm::any_of(claims, [&](PnrIndex claim) {
           return currentClaimOveruseCosts_[claim] != 0;
         });
-    if (!presentCostChanged && *nextHistory == historyPressure_[capacity])
+    if (!presentCostChanged && nextHistory == historyPressure_[capacity])
       continue;
 
     for (PnrIndex claim : claims) {
@@ -83,11 +80,8 @@ llvm::Error SpatialRouteCostState::advancePathFinderIteration() {
   }
   const auto domains = problem_->routing().tagContinuity().matchDomains();
   for (PnrIndex domain = 0; domain < domains.size(); ++domain) {
-    auto nextResident = pathFinderHistoryUpdate(
-        tagResidentHistoryPressure_[domain], policy_.historyPressureIncrement,
-        tagResidentOveruseCosts_[domain]);
-    if (!nextResident)
-      return nextResident.takeError();
+    const auto nextResident = stageHistory(tagResidentHistoryPressure_[domain],
+                                           tagResidentOveruseCosts_[domain]);
     // Every history channel accumulates Q-scaled overuse so one tag conflict
     // prices a full normalized unit, exactly like one unit of route overuse.
     auto conflictOveruse =
@@ -96,11 +90,8 @@ llvm::Error SpatialRouteCostState::advancePathFinderIteration() {
       return conflictOveruse.takeError();
     const std::uint64_t encodingOveruse =
         std::max(tagEncodingPressureCosts_[domain], *conflictOveruse);
-    auto nextEncoding = pathFinderHistoryUpdate(
-        tagEncodingHistoryPressure_[domain], policy_.historyPressureIncrement,
-        encodingOveruse);
-    if (!nextEncoding)
-      return nextEncoding.takeError();
+    const auto nextEncoding =
+        stageHistory(tagEncodingHistoryPressure_[domain], encodingOveruse);
     // Arc prices include one prospective row. A full resident domain's
     // current overuse is zero, but its marginal price still depends on
     // pressure.
@@ -109,12 +100,12 @@ llvm::Error SpatialRouteCostState::advancePathFinderIteration() {
         workingTagDomainUsage_[domain] >=
             *domains[domain].residentEntryCapacity;
     const bool changed =
-        *nextResident != tagResidentHistoryPressure_[domain] ||
-        *nextEncoding != tagEncodingHistoryPressure_[domain] ||
-        (*nextPressure != presentPressure_ &&
+        nextResident != tagResidentHistoryPressure_[domain] ||
+        nextEncoding != tagEncodingHistoryPressure_[domain] ||
+        (nextPressure != presentPressure_ &&
          (residentMarginalOveruse || tagEncodingPressureCosts_[domain] != 0));
-    stagedTagResidentHistoryPressure_[domain] = *nextResident;
-    stagedTagEncodingHistoryPressure_[domain] = *nextEncoding;
+    stagedTagResidentHistoryPressure_[domain] = nextResident;
+    stagedTagEncodingHistoryPressure_[domain] = nextEncoding;
     if (!changed)
       continue;
     for (PnrIndex incidence = tagDomainArcOffsets_[domain];
@@ -144,25 +135,34 @@ llvm::Error SpatialRouteCostState::advancePathFinderIteration() {
   // prices, pressures, and revisions exactly as they were.
   for (PnrIndex traversal : affectedTraversals_) {
     auto cost =
-        computeTraversalCost(traversal, *nextPressure, stagedHistoryPressure_);
+        computeTraversalCost(traversal, nextPressure, stagedHistoryPressure_,
+                             maxNegotiatedRouteCost);
     if (!cost)
-      return freezeOnPriceOverflow(cost.takeError());
+      return cost.takeError();
     if (*cost > maxNegotiatedRouteCost)
       return freezePrices();
     stagedTraversalCosts_[traversal] = *cost;
   }
   for (PnrIndex arc : affectedTagArcs_) {
-    auto cost = computeArcCost(arc, *nextPressure, stagedHistoryPressure_,
+    auto cost = computeArcCost(arc, nextPressure, stagedHistoryPressure_,
                                stagedTagResidentHistoryPressure_,
-                               stagedTagEncodingHistoryPressure_);
+                               stagedTagEncodingHistoryPressure_,
+                               maxNegotiatedRouteCost);
     if (!cost)
-      return freezeOnPriceOverflow(cost.takeError());
+      return cost.takeError();
     if (*cost > maxNegotiatedRouteCost)
       return freezePrices();
     if (*cost < lowerBoundArcCosts_[arc])
       return routeCostStateError("staged route cost is below its lower bound");
     stagedArcCosts_[arc] = *cost;
   }
+
+  // A wide present update can still have no over-cap price, for example
+  // when every affected claim has zero projected overuse. Preserve its
+  // checked pressure-domain failure in that case.
+  if (nextPressure > std::numeric_limits<std::uint64_t>::max())
+    return ceilMulDiv(presentPressure_, growth.numerator, growth.denominator)
+        .takeError();
 
   const bool currentArcCostsChanged =
       llvm::any_of(affectedTagArcs_, [&](PnrIndex arc) {
@@ -172,7 +172,7 @@ llvm::Error SpatialRouteCostState::advancePathFinderIteration() {
     if (llvm::Error error = currentArcCostRevisionOwner_.advance())
       return error;
 
-  presentPressure_ = *nextPressure;
+  presentPressure_ = static_cast<std::uint64_t>(nextPressure);
   llvm::copy(stagedHistoryPressure_, historyPressure_.begin());
   llvm::copy(stagedTagResidentHistoryPressure_,
              tagResidentHistoryPressure_.begin());

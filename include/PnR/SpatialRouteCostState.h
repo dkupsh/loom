@@ -88,7 +88,13 @@ public:
   /// Negotiation advances whose staged prices were not representable and
   /// therefore left the pressure schedule frozen.
   std::uint64_t pressureSaturations() const { return pressureSaturations_; }
-  std::uint64_t historyPressure(PnrIndex capacityDimension) const;
+  PathFinderPressure historyPressure(PnrIndex capacityDimension) const;
+  PathFinderPressure tagResidentHistoryPressure(PnrIndex domain) const {
+    return tagResidentHistoryPressure_[domain];
+  }
+  PathFinderPressure tagEncodingHistoryPressure(PnrIndex domain) const {
+    return tagEncodingHistoryPressure_[domain];
+  }
   std::uint64_t workingCapacityUsageRaw(PnrIndex capacityDimension) const;
   RouteCost capacityOveruseCost(PnrIndex capacityDimension) const;
   bool hasCapacityOveruse() const;
@@ -134,12 +140,15 @@ private:
                                                  bool dynamicCost,
                                                  bool stagedClaims) const;
   llvm::Expected<RouteCost>
-  computeTraversalCost(PnrIndex traversal, std::uint64_t presentPressure,
-                       llvm::ArrayRef<std::uint64_t> historyPressure) const;
+  computeTraversalCost(PnrIndex traversal, PathFinderPressure presentPressure,
+                       llvm::ArrayRef<PathFinderPressure> historyPressure,
+                       RouteCost maxCost = maxFiniteRouteCost) const;
   llvm::Expected<RouteCost>
   computeTraversalCostImpl(PnrIndex traversal, bool dynamicCost,
-                           bool stagedClaims, std::uint64_t presentPressure,
-                           llvm::ArrayRef<std::uint64_t> historyPressure) const;
+                           bool stagedClaims,
+                           PathFinderPressure presentPressure,
+                           llvm::ArrayRef<PathFinderPressure> historyPressure,
+                           RouteCost maxCost = maxFiniteRouteCost) const;
   std::uint64_t capacityUsageForCost(PnrIndex capacityDimension,
                                      bool stagedUsage) const;
   RouteCost claimOveruseForCost(PnrIndex claim, bool stagedClaims) const;
@@ -147,14 +156,16 @@ private:
                                            bool stagedClaims,
                                            bool stagedTags) const;
   llvm::Expected<RouteCost>
-  computeArcCost(PnrIndex arc, std::uint64_t presentPressure,
-                 llvm::ArrayRef<std::uint64_t> routeHistoryPressure,
-                 llvm::ArrayRef<std::uint64_t> residentHistoryPressure,
-                 llvm::ArrayRef<std::uint64_t> encodingHistoryPressure) const;
+  computeArcCost(PnrIndex arc, PathFinderPressure presentPressure,
+                 llvm::ArrayRef<PathFinderPressure> routeHistoryPressure,
+                 llvm::ArrayRef<PathFinderPressure> residentHistoryPressure,
+                 llvm::ArrayRef<PathFinderPressure> encodingHistoryPressure,
+                 RouteCost maxCost = maxFiniteRouteCost) const;
   llvm::Expected<RouteCost>
   computeTagDomainCost(PnrIndex domain, bool resident, bool dynamicCost,
-                       bool stagedTags, std::uint64_t presentPressure,
-                       std::uint64_t historyPressure) const;
+                       bool stagedTags, PathFinderPressure presentPressure,
+                       PathFinderPressure historyPressure,
+                       RouteCost maxCost = maxFiniteRouteCost) const;
   llvm::Error
   replaceSelectedTagUses(llvm::ArrayRef<SpatialTagDomainUse> replacement);
   llvm::Error stageTagUses(llvm::ArrayRef<SpatialTagDomainUse> uses,
@@ -185,7 +196,7 @@ private:
   EndpointRouteInputRevisionOwner currentArcCostRevisionOwner_;
 
   std::vector<std::uint64_t> workingCapacityUsageRaw_;
-  std::vector<std::uint64_t> historyPressure_;
+  std::vector<PathFinderPressure> historyPressure_;
   std::vector<RouteCost> capacityOveruseCosts_;
   std::vector<RouteCost> currentClaimOveruseCosts_;
   std::vector<RouteCost> lowerBoundTraversalCosts_;
@@ -201,8 +212,8 @@ private:
   std::vector<SpatialTagDomainUse> selectedLogicalNetTagUses_;
   std::vector<std::uint64_t> workingTagDomainUsage_;
   std::vector<std::uint64_t> tagDomainConflictCounts_;
-  std::vector<std::uint64_t> tagResidentHistoryPressure_;
-  std::vector<std::uint64_t> tagEncodingHistoryPressure_;
+  std::vector<PathFinderPressure> tagResidentHistoryPressure_;
+  std::vector<PathFinderPressure> tagEncodingHistoryPressure_;
   std::vector<RouteCost> tagResidentOveruseCosts_;
   std::vector<RouteCost> tagEncodingPressureCosts_;
   std::vector<PnrIndex> tagDomainArcOffsets_;
@@ -213,9 +224,9 @@ private:
   std::vector<std::uint64_t> traversalUpdateEpochs_;
   std::vector<std::uint64_t> arcUpdateEpochs_;
   std::vector<std::uint64_t> stagedCapacityUsageRaw_;
-  std::vector<std::uint64_t> stagedHistoryPressure_;
-  std::vector<std::uint64_t> stagedTagResidentHistoryPressure_;
-  std::vector<std::uint64_t> stagedTagEncodingHistoryPressure_;
+  std::vector<PathFinderPressure> stagedHistoryPressure_;
+  std::vector<PathFinderPressure> stagedTagResidentHistoryPressure_;
+  std::vector<PathFinderPressure> stagedTagEncodingHistoryPressure_;
   std::vector<RouteCost> stagedCapacityOveruseCosts_;
   std::vector<RouteCost> stagedClaimOveruseCosts_;
   std::vector<RouteCost> stagedTraversalCosts_;

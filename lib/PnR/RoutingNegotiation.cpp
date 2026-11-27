@@ -89,13 +89,21 @@ llvm::Expected<RouteCost> narrowFiniteCost(unsigned __int128 cost,
   return static_cast<RouteCost>(cost);
 }
 
+llvm::Expected<RouteCost> narrowPriceCost(unsigned __int128 cost,
+                                          RouteCost maxCost,
+                                          llvm::StringRef operation) {
+  if (cost > maxCost && maxCost < maxFiniteRouteCost)
+    return maxCost + 1;
+  return narrowFiniteCost(cost, operation);
+}
+
 // Exact ceil(lhs * middle * rhs / Q^2) without staged rounding. Q^2 is 2^64,
 // so the quotient and remainder are recovered directly from fixed-width limbs;
 // no division, heap allocation, or widened persistent representation enters
 // the routing hot path.
 llvm::Expected<RouteCost>
 scaledRouteTripleProduct64(RouteCost lhs, RouteCost middle, RouteCost rhs,
-                           llvm::StringRef operation) {
+                           RouteCost maxCost, llvm::StringRef operation) {
   static_assert(routeCostScale == (std::uint64_t{1} << 32));
   if (lhs == 0 || middle == 0 || rhs == 0)
     return RouteCost{0};
@@ -108,7 +116,7 @@ scaledRouteTripleProduct64(RouteCost lhs, RouteCost middle, RouteCost rhs,
   const unsigned __int128 quotient =
       static_cast<unsigned __int128>(firstHigh) * rhs + (lowProduct >> 64) +
       (static_cast<std::uint64_t>(lowProduct) != 0 ? 1 : 0);
-  return narrowFiniteCost(quotient, operation);
+  return narrowPriceCost(quotient, maxCost, operation);
 }
 
 template <std::size_t LhsSize, std::size_t RhsSize>
@@ -141,12 +149,13 @@ multiplyLimbs(const std::array<std::uint64_t, LhsSize> &lhs,
 llvm::Expected<RouteCost> scaledRouteTripleProduct(RouteCost lhs,
                                                    unsigned __int128 middle,
                                                    unsigned __int128 rhs,
+                                                   RouteCost maxCost,
                                                    llvm::StringRef operation) {
   if (lhs == 0 || middle == 0 || rhs == 0)
     return RouteCost{0};
   if ((middle >> 64) == 0 && (rhs >> 64) == 0)
     return scaledRouteTripleProduct64(lhs, static_cast<std::uint64_t>(middle),
-                                      static_cast<std::uint64_t>(rhs),
+                                      static_cast<std::uint64_t>(rhs), maxCost,
                                       operation);
 
   const std::array<std::uint64_t, 1> lhsLimbs = {lhs};
@@ -163,14 +172,12 @@ llvm::Expected<RouteCost> scaledRouteTripleProduct(RouteCost lhs,
     while (index < product.size() && ++product[index] == 0)
       ++index;
     if (index == product.size())
-      return arithmeticOverflow(operation,
-                                ": rounded quotient exceeds fixed limbs");
+      return narrowPriceCost(routeCostInfinity, maxCost, operation);
   }
   for (std::size_t index = 2; index < product.size(); ++index)
     if (product[index] != 0)
-      return arithmeticOverflow(operation, ": exceeds the largest finite cost ",
-                                maxFiniteRouteCost);
-  return narrowFiniteCost(product[1], operation);
+      return narrowPriceCost(routeCostInfinity, maxCost, operation);
+  return narrowPriceCost(product[1], maxCost, operation);
 }
 
 llvm::Expected<std::int64_t> checkedAddSigned(std::int64_t lhs,
@@ -316,43 +323,56 @@ llvm::Expected<RouteCost> loom::pnr::scaledRouteProduct(RouteCost lhs,
 
 llvm::Expected<RouteCost> loom::pnr::pathFinderResourceCost(
     ResolvedPathFinderPriceKernel kernel, RouteCost qCost, RouteCost xCost,
-    std::uint64_t presentPressure, std::uint64_t historyPressure) {
+    PathFinderPressure presentPressure, PathFinderPressure historyPressure,
+    RouteCost maxCost) {
   if (llvm::Error error = requireAtLeast(qCost, 1, "normalized claim cost"))
     return std::move(error);
-  if (llvm::Error error =
-          requireAtLeast(presentPressure, 1, "present_pressure"))
-    return std::move(error);
+  if (presentPressure == 0)
+    return invalidPolicy("present_pressure must be at least 1, got 0");
+
+  const PathFinderPressure maxScaledCost =
+      static_cast<PathFinderPressure>(maxCost) * routeCostScale;
+  if (qCost > maxCost || historyPressure > maxScaledCost)
+    return narrowPriceCost(routeCostInfinity, maxCost,
+                           "PathFinder resource cost");
 
   switch (kernel) {
   case ResolvedPathFinderPriceKernel::Multiplicative: {
-    const unsigned __int128 pressureFactor =
-        static_cast<unsigned __int128>(presentPressure) * xCost +
-        routeCostScale;
-    const unsigned __int128 historyFactor =
-        static_cast<unsigned __int128>(historyPressure) + routeCostScale;
+    // If widened present pressure could overflow its factor, compare it
+    // first against the price of the smallest positive claim.
+    if (presentPressure > routeCostInfinity && xCost != 0 &&
+        presentPressure > (maxScaledCost - routeCostScale) / xCost)
+      return narrowPriceCost(routeCostInfinity, maxCost,
+                             "PathFinder multiplicative cost");
+    const PathFinderPressure pressureFactor =
+        presentPressure * xCost + routeCostScale;
+    const PathFinderPressure historyFactor = historyPressure + routeCostScale;
     return scaledRouteTripleProduct(qCost, pressureFactor, historyFactor,
-                                    "PathFinder multiplicative cost");
+                                    maxCost, "PathFinder multiplicative cost");
   }
   case ResolvedPathFinderPriceKernel::Additive: {
-    auto pressureProduct = checkedMultiply(
-        presentPressure, xCost, "PathFinder present-pressure product");
-    if (!pressureProduct)
-      return pressureProduct.takeError();
-    auto historyTerm = scaledRouteProduct(qCost, historyPressure);
-    if (!historyTerm)
-      return historyTerm.takeError();
-    return narrowFiniteCost(static_cast<unsigned __int128>(qCost) +
-                                *pressureProduct + *historyTerm,
-                            "PathFinder additive cost");
+    if (xCost != 0 && presentPressure > maxCost / xCost)
+      return narrowPriceCost(routeCostInfinity, maxCost,
+                             "PathFinder present-pressure product");
+    const PathFinderPressure wholeHistoryTerm =
+        (historyPressure / routeCostScale) * qCost;
+    const PathFinderPressure fractionalHistoryTerm =
+        (historyPressure % routeCostScale) * qCost;
+    const PathFinderPressure historyTerm =
+        wholeHistoryTerm + fractionalHistoryTerm / routeCostScale +
+        (fractionalHistoryTerm % routeCostScale != 0);
+    return narrowPriceCost(qCost + presentPressure * xCost + historyTerm,
+                           maxCost, "PathFinder additive cost");
   }
   }
   llvm_unreachable("invalid PathFinder price kernel");
 }
 
 llvm::Expected<RouteCost> loom::pnr::accumulateRouteCost(RouteCost accumulated,
-                                                         RouteCost term) {
-  return narrowFiniteCost(static_cast<unsigned __int128>(accumulated) + term,
-                          "route cost accumulation");
+                                                         RouteCost term,
+                                                         RouteCost maxCost) {
+  return narrowPriceCost(static_cast<unsigned __int128>(accumulated) + term,
+                         maxCost, "route cost accumulation");
 }
 
 llvm::Expected<std::uint64_t>

@@ -104,6 +104,7 @@ SpatialExactRepairScratch::repairTransportClosure(
         runtimeBreaker ? std::max<std::uint64_t>(1, remainingGlobalCalls /
                                                         remainingBranches)
                        : remainingGlobalCalls;
+    bool requiresRegionExpansion = false;
     while (totalLogicalSolverCalls - branchStartLogicalSolverCalls <
            branchSolverCallLimit) {
       if (executionControl_.stopRequested())
@@ -114,7 +115,6 @@ SpatialExactRepairScratch::repairTransportClosure(
             "between exact assignments",
             totalEndpointExpansions, totalNegotiationIterations,
             totalLogicalSolverCalls);
-      bool requiresRegionExpansion = false;
       const std::size_t certificateCountBefore = certificates.size();
       const std::size_t handshakeCycleNetCountBefore =
           handshakeCycleNets.size();
@@ -206,6 +206,7 @@ SpatialExactRepairScratch::repairTransportClosure(
       return std::move(*attempt);
     }
 
+    sawIncompleteExactProof |= requiresRegionExpansion;
     if (totalLogicalSolverCalls >= solverCallLimit && branch + 1 < branchCount)
       return repairResult(
           SpatialExactRepairResultKind::UnknownBudgetExhausted,

@@ -1,5 +1,7 @@
 #include "SpatialRuntimeCounterexampleExactRepairTestSupport.h"
 
+#include "SpatialCandidateSelectionTestSupport.h"
+#include "SpatialPathFinderClosureTestSupport.h"
 #include "TechMappingCandidateTestSupport.h"
 #include "TemporalMappingFabricTestSupport.h"
 
@@ -32,6 +34,7 @@
 #include "PnR/SpatialMappingSelectionProjection.h"
 #include "PnR/SpatialMappingWarmSeed.h"
 #include "PnR/SpatialNetRouter.h"
+#include "PnR/SpatialPathFinderRouter.h"
 #include "PnR/SpatialPnrProblem.h"
 #include "PnR/SpatialRouteCostState.h"
 
@@ -1154,13 +1157,14 @@ void exerciseSelectedRegisterFifoHandshakeCut(
   requireSuccess(candidate.verify());
 }
 
-mapping::FinalizedSpatialMappingConstraintSet
-pinHandshakeBindings(ArtifactStore &store, mlir::MLIRContext &context,
-                     const ChainedAddProblem &chain,
-                     const fabric::FabricArtifactView &fabric,
-                     const pnr::SpatialCandidateState &candidate) {
-  const auto &dataflow = chain.dataflow.view();
-  const auto &tech = chain.tech.view();
+mapping::FinalizedSpatialMappingConstraintSet pinRepairBindings(
+    ArtifactStore &store, mlir::MLIRContext &context,
+    const ::dataflow::CanonicalDataflowProgramView &dataflow,
+    const mapping::TechMappingView &tech,
+    const fabric::FabricArtifactView &fabric,
+    const pnr::SpatialCandidateState &candidate,
+    std::optional<std::pair<pnr::PnrIndex, pnr::PnrIndex>> alternateSource =
+        std::nullopt) {
   mlir::OpBuilder builder(&context);
   const auto loc = builder.getUnknownLoc();
   mlir::OwningOpRef<mlir::ModuleOp> module = mlir::ModuleOp::create(loc);
@@ -1179,12 +1183,12 @@ pinHandshakeBindings(ArtifactStore &store, mlir::MLIRContext &context,
   builder.setInsertionPointToStart(&root.getBody().front());
   using Projection = ::mapping::SpatialConstraintProjection;
   const auto restrict = [&](Projection projection, mlir::Attribute subject,
-                            mlir::Attribute value) {
+                            llvm::ArrayRef<mlir::Attribute> values) {
     ::mapping::ConstraintDomainRestrictionOp::create(
         builder, loc,
         ::mapping::SpatialConstraintProjectionKeyAttr::get(
             &context, static_cast<std::uint32_t>(projection)),
-        subject, builder.getArrayAttr({value}));
+        subject, builder.getArrayAttr(values));
   };
   const auto &problem = candidate.problem();
   const auto &realizations = problem.realizations();
@@ -1194,13 +1198,13 @@ pinHandshakeBindings(ArtifactStore &store, mlir::MLIRContext &context,
         &context, realizations.computeRealizations()[ordinal].reference.entity);
     const auto &placement = realizations.computePlacements()[binding.placement];
     restrict(Projection::ComputePlacement, subject,
-             ::mapping::FabricFuOccurrenceRefAttr::get(
-                 &context, bytes(fabric::canonicalFabricBytes(placement.fu))));
+             {::mapping::FabricFuOccurrenceRefAttr::get(
+                 &context, bytes(fabric::canonicalFabricBytes(placement.fu)))});
     restrict(Projection::ComputeInstructionContext, subject,
-             ::mapping::InstructionContextRefAttr::get(
+             {::mapping::InstructionContextRefAttr::get(
                  &context, bytes(fabric::canonicalFabricBytes(
                                realizations.computeInstructionContexts()
-                                   [binding.instructionContext]))));
+                                   [binding.instructionContext])))});
   }
   const auto &transfers = problem.transfers();
   const auto endpoints = problem.routing().routingEndpoints();
@@ -1212,12 +1216,18 @@ pinHandshakeBindings(ArtifactStore &store, mlir::MLIRContext &context,
                       dataflow.identity(), net.producer))));
     const auto pinEndpoint = [&](::mapping::GraphConsumerEndpointRefAttr sink,
                                  pnr::PnrIndex endpoint) {
+      const auto attr = [&](pnr::PnrIndex endpoint) {
+        return ::mapping::FabricTransportEndpointRefAttr::get(
+            &context,
+            bytes(fabric::canonicalFabricBytes(endpoints[endpoint].reference)));
+      };
+      llvm::SmallVector<mlir::Attribute, 2> values{attr(endpoint)};
+      if (!sink && alternateSource && alternateSource->first == logicalNet)
+        values.push_back(attr(alternateSource->second));
       restrict(
           Projection::SpatialTransferAttachment,
           ::mapping::SpatialTransferTerminalAttr::get(&context, producer, sink),
-          ::mapping::FabricTransportEndpointRefAttr::get(
-              &context, bytes(fabric::canonicalFabricBytes(
-                            endpoints[endpoint].reference))));
+          values);
     };
     pinEndpoint({}, candidate.logicalNetSourceEndpoint(logicalNet));
     for (pnr::PnrIndex sink = 0; sink < net.sinkCount; ++sink) {
@@ -1241,8 +1251,9 @@ void exerciseExhaustedHandshakeRepair(ArtifactStore &store,
   pnr::SpatialPathFinderSeedWorkSummary work;
   auto seed =
       take(pnr::createCanonicalPathFinderSpatialSeed(chain.problem, work));
-  const auto constraints = pinHandshakeBindings(store, context, chain,
-                                                fabric.view(), *seed.candidate);
+  const auto constraints =
+      pinRepairBindings(store, context, chain.dataflow.view(),
+                        chain.tech.view(), fabric.view(), *seed.candidate);
   const auto pinned = take(pnr::freezeSpatialPnrProblem(
       chain.dataflow.view(), chain.tech.view(), fabric.view(),
       chain.problem->config(), constraints.view()));
@@ -1268,10 +1279,281 @@ void exerciseExhaustedHandshakeRepair(ArtifactStore &store,
                << result.logicalSolverCalls << " logical solver calls\n";
 }
 
+void exerciseRuntimeCutExpansionAtBudget(ArtifactStore &store,
+                                         mlir::MLIRContext &context) {
+  constexpr llvm::StringLiteral source = R"mlir(
+module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
+  dataflow.graph private @sync(%start: none, %a: i32, %b: i32) -> (i32, i32)
+      attributes {input_segments = array<i32: 2, 0, 0>,
+                  result_segments = array<i32: 2, 0, 0>} {
+    %left:2 = dataflow.sync %start, %a : (none, i32) -> (none, i32)
+    %right:2 = dataflow.sync %start, %b : (none, i32) -> (none, i32)
+    dataflow.graph.return values(%left#1, %right#1 : i32, i32)
+        streams() memories() complete(%left#0, %right#0 : none, none)
+  }
+}
+)mlir";
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(source, &context);
+  if (!module)
+    fail("cannot parse the fixed-terminal cut Dataflow");
+  auto dataflowArtifact = take(dataflow::finalizeCanonicalDataflow(*module));
+  take(dataflow::publishCanonicalDataflow(dataflowArtifact, store));
+  const auto &dataflow = dataflowArtifact.view();
+
+  using namespace adg;
+  const auto bits = take(PortType::bits(128));
+  DesignBuilder builder(store);
+  auto spatial = take(builder.createSpatialCore(
+      "fixed-terminal-cut", std::vector<PortType>(6, bits),
+      std::vector<PortType>(8, bits)));
+  // Input 1 is the current ingress of the sync operand. Its alternate
+  // ingress 3 reaches the same operand only through the FIFO already used
+  // by the independent sync operand outside the initial repair region.
+  const auto shared = take(
+      spatial.addSwitch({take(spatial.input(2)), take(spatial.input(3))},
+                        SwitchSpec::spatial({bits, bits}, {bits}, {{0, 1}})));
+  const auto fifo =
+      take(spatial.addFifo(shared[0], FifoSpec{bits, 1, false, std::nullopt}));
+  const auto fork = take(spatial.addSwitch(
+      {fifo.value()}, SwitchSpec::spatial({bits}, {bits, bits}, {{0}, {0}})));
+  const auto operand = take(
+      spatial.addSwitch({take(spatial.input(1)), fork[0]},
+                        SwitchSpec::spatial({bits, bits}, {bits}, {{0, 1}})));
+  const auto start = take(
+      spatial.addSwitch({take(spatial.input(0))},
+                        SwitchSpec::spatial({bits}, {bits, bits}, {{0}, {0}})));
+  const auto unused0 = take(
+      spatial.addSwitch({take(spatial.input(4))},
+                        SwitchSpec::spatial({bits}, {bits, bits}, {{0}, {0}})));
+  const auto unused1 = take(
+      spatial.addSwitch({take(spatial.input(5))},
+                        SwitchSpec::spatial({bits}, {bits, bits}, {{0}, {0}})));
+  const std::vector<PortType> peTypes(4, bits);
+  std::vector<SpatialValue> outputs;
+  for (unsigned side = 0; side != 2; ++side) {
+    auto pe = take(spatial.addPe({start[side], side == 0 ? operand[0] : fork[1],
+                                  unused0[side], unused1[side]},
+                                 PeSpec::spatial(peTypes, peTypes)));
+    std::vector<PeValue> inputs;
+    for (unsigned index = 0; index != 4; ++index)
+      inputs.push_back(take(pe.input(index)));
+    addTokenSyncFu(pe, inputs, bits,
+                   ::fabric::oneCycleElasticOperationResourceContract());
+    requireSuccess(pe.close());
+    for (unsigned index = 0; index != 4; ++index)
+      outputs.push_back(take(pe.output(index)));
+  }
+  requireSuccess(spatial.close(outputs));
+  const auto design = take(std::move(builder).finalize());
+  const auto &fabric = design.roots().front().view();
+  const auto timing =
+      take(fabric::projectNormalizedFabricPhysicalTimingProfile(fabric));
+
+  ResolvedConfig resolved = buildSpatialPnrTestResolvedConfig();
+  resolved.dse.techMapping.candidatePublicationLimit = 1;
+  const auto techConfig =
+      take(mapping::projectResolvedTechMappingConfigView(resolved));
+  const std::array covers = {dataflow.graphs().front().ref};
+  const auto generated = mapping::generateTechMappings(
+      {dataflow, covers, fabric, techConfig, store});
+  const auto *techCandidates =
+      std::get_if<mapping::GeneratedTechMappings>(&generated);
+  if (!techCandidates || techCandidates->candidates.size() != 1)
+    fail("fixed-terminal cut fixture did not generate one TechMapping");
+  const auto tech = take(
+      mapping::importTechMapping(techCandidates->candidates.front(), store));
+  const auto emptyConstraints = buildSpatialMappingConstraints(
+      context, dataflow, tech.view(), fabric, store);
+  const auto config = take(pnr::projectResolvedSpatialPnrConfigView(resolved));
+  const auto freeze =
+      [&](const mapping::SpatialMappingConstraintSetView &constraints) {
+        return pnr::freezeSpatialPnrProblem(dataflow, tech.view(), fabric,
+                                            timing, config, constraints);
+      };
+  const auto problem = take(freeze(emptyConstraints.view()));
+  const auto candidate = take(pnr::createCanonicalSpatialCandidate(problem));
+  pnr::SpatialCandidateScratch scratch;
+  requireSuccess(scratch.prepare(*problem));
+  auto move = take(candidate->beginMove(scratch));
+  const auto endpoints = problem->routing().routingEndpoints();
+  const auto options = problem->ports().attachmentOptions();
+  const auto &transfers = problem->transfers();
+  std::array<pnr::PnrIndex, 2> operandOwners{};
+  for (auto [net, record] : llvm::enumerate(transfers.logicalNets())) {
+    const auto *ingress =
+        std::get_if<::dataflow::GraphIngressTokenRef>(&record.producer);
+    if (!ingress)
+      continue;
+    const auto *value =
+        std::get_if<::dataflow::GraphValueInputTokenRef>(ingress);
+    if (!value)
+      continue;
+    const auto sink = transfers.logicalNetSinkBindings()[record.sinkOffset];
+    operandOwners[value->ordinal] =
+        problem->ports().portDemands()[sink.index].realization;
+  }
+  const auto &realizations = problem->realizations();
+  const auto moduleAttachments = fabric.moduleBoundaryTransportAttachments();
+  for (std::size_t side = 0; side != operandOwners.size(); ++side) {
+    const pnr::PnrIndex owner = operandOwners[side];
+    const auto output = llvm::find_if(moduleAttachments, [&](const auto &item) {
+      return item.boundary.direction == fabric::FabricPortDirection::Output &&
+             item.boundary.ordinal == side * 4 + 1;
+    });
+    if (output == moduleAttachments.end())
+      fail("cut fixture lost a sync result port");
+    const auto &realization = realizations.computeRealizations()[owner];
+    const auto choices = realizations.computePlacements().slice(
+        realization.placementOffset, realization.placementCount);
+    const auto placement = llvm::find_if(choices, [&](const auto &choice) {
+      return fabric::FabricTransportEndpointOwnerRef::of(choice.parentPe) ==
+             output->endpoint.owner;
+    });
+    if (placement == choices.end())
+      fail("cut fixture lost a sync placement");
+    const auto relative = placement - choices.begin();
+    requireSuccess(
+        move.setComputeBinding(owner, realization.placementOffset + relative,
+                               placement->contextOffset));
+    for (auto [ordinal, demand] :
+         llvm::enumerate(problem->ports().portDemands())) {
+      if (demand.realization != owner)
+        continue;
+      const auto &domain =
+          problem->ports()
+              .placementDomains()[demand.placementDomainOffset + relative];
+      const auto port =
+          std::visit([](const auto &terminal) { return terminal.ordinal; },
+                     demand.terminal);
+      const auto desired =
+          port + (std::holds_alternative<::dataflow::ActorTokenResultRef>(
+                      demand.terminal)
+                      ? 4
+                      : 0);
+      const auto available = options.slice(domain.attachmentOptionOffset,
+                                           domain.attachmentOptionCount);
+      const auto attachment = llvm::find_if(available, [&](const auto &option) {
+        return endpoints[option.endpoint].reference.ordinal == desired;
+      });
+      if (attachment == available.end())
+        fail("cut fixture lost a sync terminal");
+      requireSuccess(move.setPortAttachment(
+          ordinal,
+          domain.attachmentOptionOffset + (attachment - available.begin())));
+    }
+  }
+  std::optional<std::pair<pnr::PnrIndex, pnr::PnrIndex>> alternate;
+  for (auto [ordinal, boundary] :
+       llvm::enumerate(problem->ports().graphBoundaries())) {
+    std::uint64_t physicalPort = 0;
+    auto direction = fabric::FabricPortDirection::Input;
+    if (const auto *ingress =
+            std::get_if<::dataflow::GraphIngressTokenRef>(&boundary.terminal)) {
+      if (const auto *value =
+              std::get_if<::dataflow::GraphValueInputTokenRef>(ingress)) {
+        physicalPort = value->ordinal + 1;
+        if (value->ordinal == 0) {
+          const auto option = take(moduleBoundaryAttachmentOption(
+              fabric, *problem, boundary, direction, 3));
+          alternate = {boundary.logicalNet,
+                       problem->ports().attachmentOptions()[option].endpoint};
+        }
+      }
+    } else {
+      direction = fabric::FabricPortDirection::Output;
+      const auto &egress =
+          std::get<::dataflow::GraphEgressTokenRef>(boundary.terminal);
+      if (const auto *value =
+              std::get_if<::dataflow::GraphValueOutputTokenRef>(&egress))
+        physicalPort = value->ordinal * 4 + 1;
+      else
+        physicalPort =
+            std::get<::dataflow::GraphCompletionFrontierTokenRef>(egress)
+                .ordinal *
+            4;
+    }
+    requireSuccess(move.setGraphBoundaryAttachment(
+        ordinal, take(moduleBoundaryAttachmentOption(
+                     fabric, *problem, boundary, direction, physicalPort))));
+  }
+  if (!alternate || !take(move.close()))
+    fail("fixed-terminal cut fixture has no alternate acyclic attachment");
+  requireSuccess(move.commit());
+  auto costs = take(pnr::SpatialRouteCostState::create(*candidate));
+  pnr::SpatialPathFinderRouterScratch router;
+  requireSuccess(router.prepare(*problem));
+  take(router.routeToClosure(*candidate, scratch, costs, {10000, 4, 4, 1}, {}));
+  const auto pinned = pinRepairBindings(store, context, dataflow, tech.view(),
+                                        fabric, *candidate, alternate);
+  const auto parent = take(pnr::finalizeSpatialMappingCandidate(
+      *candidate, dataflow, tech.view(), fabric, pinned.view(), store));
+  const RepairEnvironment environment{dataflow, tech.view(), fabric, pinned,
+                                      parent,   config,      store,  freeze};
+  const auto net = alternate->first;
+  const auto &producer = problem->transfers().logicalNets()[net].producer;
+  const mapping::SpatialNoGoodLiteral literal =
+      mapping::SpatialTransferAttachmentEqualsLiteral{
+          {producer, std::nullopt},
+          endpoints[candidate->logicalNetSourceEndpoint(net)].reference};
+  const auto constraints = finalizeNoGood(environment, {literal});
+  const auto repairProblem = take(freeze(constraints.view()));
+  auto warm =
+      take(pnr::projectFinalizedSpatialMappingWarmSeed(parent, repairProblem));
+  auto repairCandidate = take(warm.materializeCandidate());
+  const auto clause = repairCandidate->firstRuntimeCounterexampleViolation();
+  if (!clause)
+    fail("fixed-terminal cut fixture has no live runtime clause");
+
+  for (std::uint64_t limit : {3, 4}) {
+    std::uint64_t planned = 0;
+    std::uint64_t consumed = 0;
+    std::uint64_t plannedEndpoints = 0;
+    std::uint64_t consumedEndpoints = 0;
+    std::uint64_t plannedIterations = 0;
+    std::uint64_t consumedIterations = 0;
+    std::array<pnr::SpatialPnrWorkCounterRef, pnr::spatialPnrWorkKindCount>
+        counters{};
+    counters[static_cast<std::size_t>(
+        pnr::SpatialPnrWorkKind::ExactRepairSolverCall)] = {&planned,
+                                                            &consumed};
+    counters[static_cast<std::size_t>(
+        pnr::SpatialPnrWorkKind::EndpointExpansion)] = {&plannedEndpoints,
+                                                        &consumedEndpoints};
+    counters[static_cast<std::size_t>(
+        pnr::SpatialPnrWorkKind::NegotiationIteration)] = {&plannedIterations,
+                                                           &consumedIterations};
+    auto stream = pnr::DeterministicPnrRandomStream::create(
+        config.policy().determinism.masterSeed, 0,
+        pnr::PnrRandomStreamPurpose::ExactRepair);
+    pnr::SpatialExactRepairScratch repair;
+    const auto result =
+        take(repair.repair(*repairCandidate, 0, limit, stream,
+                           pnr::SpatialPnrWorkLedgerView(counters), clause));
+    const auto expected =
+        limit == 3 ? pnr::SpatialExactRepairResultKind::UnknownBudgetExhausted
+                   : pnr::SpatialExactRepairResultKind::
+                         RegionInfeasibleUnderFixedBoundary;
+    if (result.kind != expected || result.logicalSolverCalls != limit ||
+        result.logicalSolverCalls != planned || planned != consumed ||
+        result.endpointExpansions != consumedEndpoints ||
+        result.negotiationIterations != consumedIterations ||
+        plannedEndpoints != consumedEndpoints ||
+        plannedIterations != consumedIterations ||
+        !repairCandidate->runtimeCounterexampleClauseViolated(*clause) ||
+        !take(parentSelectionsHold(parent.view(), *repairCandidate)))
+      fail("fixed-terminal expansion at " + llvm::Twine(limit) +
+           " logical calls returned inconsistent result or work: " +
+           result.detail);
+    requireSuccess(repairCandidate->verify());
+  }
+}
+
 void exerciseSpatialRegisterFifoRuntimeCounterexampleExactRepair() {
   ExactRepairTemporaryDirectory directory;
   ArtifactStore store(directory.path());
   mlir::MLIRContext context = makeExactRepairContext();
+  exerciseRuntimeCutExpansionAtBudget(store, context);
+  exerciseSpatialPathFinderRouteAlternatives(store, context);
 
   auto dataflowArtifact = buildRegisterFifoDataflow(context);
   const auto dataflowReference =

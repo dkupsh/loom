@@ -32,6 +32,7 @@
 #include "Mapping/Inspection/SpatialMappingInspection.h"
 #include "Mapping/Tech/TechMappingConfig.h"
 #include "Mapping/Tech/TechMappingGenerator.h"
+#include "PnR/EndpointRouter.h"
 #include "PnR/MappingObjective.h"
 #include "PnR/PnrConfig.h"
 #include "PnR/SpatialCandidateInitializer.h"
@@ -700,7 +701,8 @@ void completeCandidateRoundTrip(
   if (forceTagConflict)
     std::get<loom::ResolvedPathFinderPolicy>(
         pnrResolved.dse.spatialPnr.search.routing.negotiation)
-        .historyPressureIncrement = 2048;
+        .historyPressureIncrement =
+        switchPackingFabric ? std::uint64_t{1} << 63 : 2048;
   const auto pnrConfig =
       take(loom::pnr::projectResolvedSpatialPnrConfigView(pnrResolved));
   auto problem = take(loom::pnr::freezeSpatialPnrProblem(
@@ -874,30 +876,76 @@ void completeCandidateRoundTrip(
       }
       const std::vector<loom::pnr::RouteCost> baselineTagCosts(
           costs.currentArcCosts().begin(), costs.currentArcCosts().end());
-      requireSuccess(costs.advancePathFinderIteration());
-      if (!llvm::any_of(
-              llvm::zip_equal(baselineTagCosts, costs.currentArcCosts()),
-              [](const auto &entry) {
-                return std::get<1>(entry) > std::get<0>(entry);
-              }))
-        fail("PathFinder did not raise cost around a conflicting tag domain");
-      for (unsigned advance = 0;
-           advance != 96 && costs.pressureSaturations() == 0; ++advance) {
+      if (switchPackingFabric) {
+        using namespace loom::pnr;
+        auto costs = take(SpatialRouteCostState::create(*candidate));
         const auto pressure = costs.presentPressure();
-        const std::vector<loom::pnr::RouteCost> arcCosts(
-            costs.currentArcCosts().begin(), costs.currentArcCosts().end());
+        const auto lowerRevision = costs.lowerBoundArcCostRevision();
+        const auto currentRevision = costs.currentArcCostRevision();
         requireSuccess(costs.advancePathFinderIteration());
-        if (costs.pressureSaturations() != 0 &&
-            (costs.presentPressure() != pressure ||
-             !llvm::equal(costs.currentArcCosts(), arcCosts)))
-          fail("PathFinder changed prices during a saturated advance");
-        if (llvm::any_of(costs.currentArcCosts(), [](auto cost) {
-              return cost > loom::pnr::maxNegotiatedRouteCost;
-            }))
-          fail("PathFinder published a price above the summation cap");
+        if (costs.pressureSaturations() != 1 ||
+            costs.presentPressure() != pressure ||
+            !llvm::equal(costs.currentArcCosts(), baselineTagCosts))
+          fail("first over-cap advance did not freeze the price schedule");
+        for (auto [ordinal, capacity] :
+             llvm::enumerate(problem->resources().capacityDimensions()))
+          if (costs.historyPressure(ordinal) != 0)
+            fail("over-cap advance changed route history");
+        for (auto [ordinal, domain] :
+             llvm::enumerate(problem->routing().tagContinuity().matchDomains()))
+          if (costs.tagResidentHistoryPressure(ordinal) != 0 ||
+              costs.tagEncodingHistoryPressure(ordinal) != 0)
+            fail("over-cap advance changed tag history");
+
+        const auto graph =
+            endpointRoutingGraphView(problem->routing().topology());
+        EndpointRouteSearchScratch endpoint;
+        requireSuccess(endpoint.prepare(graph));
+        const PnrIndex source = candidate->logicalNetSourceEndpoint(0);
+        const PnrIndex sink = candidate->logicalNetSinkEndpoint(0, 0);
+        const PnrIndex unrestricted = getInvalidPnrIndex();
+        const PnrIndex rank = 0;
+        const auto endpointLimit =
+            pnrConfig.policy().search.routing.endpointExpansionLimit;
+        EndpointRouteSearchRequest query;
+        query.sourceEndpoints = {&source, 1};
+        query.sourceReplicationGroups = {&unrestricted, 1};
+        query.targetEndpoints = {&sink, 1};
+        query.targetPreferenceRanks = {&rank, 1};
+        query.lowerBoundArcCosts = costs.lowerBoundArcCosts();
+        query.currentArcCosts = costs.currentArcCosts();
+        query.endpointExpansionLimit = endpointLimit;
+        query.lowerBoundArcCostRevision = lowerRevision;
+        query.currentArcCostRevision = currentRevision;
+        take(endpoint.search(query));
+        if (endpoint.arcCostValidationScanCount() != 0)
+          fail("over-cap advance invalidated a published cost revision");
+
+        SpatialPathFinderRouterScratch frozenRouter;
+        requireSuccess(frozenRouter.prepare(*problem));
+        auto result = frozenRouter.routeToClosure(
+            *candidate, candidateScratch, costs, {endpointLimit, 5, 2, 1}, {});
+        if (result)
+          fail("forced tag conflict closed with its prices frozen");
+        llvm::handleAllErrors(
+            result.takeError(),
+            [](const SpatialPathFinderClosureFailure &failure) {
+              if (failure.kind() !=
+                  SpatialPathFinderClosureFailure::Kind::NoProgress)
+                fail("frozen prices bypassed ordinary no-progress termination");
+            });
+        if (frozenRouter.negotiationIterationCount() != 3)
+          fail("frozen prices changed the no-progress iteration debit");
+        requireSuccess(candidate->verify());
+      } else {
+        requireSuccess(costs.advancePathFinderIteration());
+        if (!llvm::any_of(
+                llvm::zip_equal(baselineTagCosts, costs.currentArcCosts()),
+                [](const auto &entry) {
+                  return std::get<1>(entry) > std::get<0>(entry);
+                }))
+          fail("PathFinder did not raise cost around a conflicting tag domain");
       }
-      if (costs.pressureSaturations() == 0)
-        fail("PathFinder tag prices did not reach their summation cap");
       requireSuccess(costs.resetFromCandidate());
       if (!llvm::equal(baselineTagCosts, costs.currentArcCosts()))
         fail("PathFinder reset retained tag-domain history pressure");

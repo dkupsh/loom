@@ -1,1 +1,5 @@
-# RUN: %loom-tech-mapping-compute-boundary-test
+# RUN: env LOOM_VERBOSE_LEVEL=2 %loom-tech-mapping-compute-boundary-test > %t 2>&1
+# RUN: FileCheck %s < %t
+#
+# CHECK: "logical_solver_calls":2,"remaining_solver_calls":0,"restart":0,"search_scope":"restart_exact_repair","solver_calls":0
+# CHECK: tech mapping compute boundary tests passed

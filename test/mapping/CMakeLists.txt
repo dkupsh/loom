@@ -89,6 +89,7 @@ add_executable(loom-spatial-mapping-artifact-test
   SpatialMemoryActionTestSupport.cpp
   SpatialMappingArtifactTest.cpp
   SpatialMemoryMappingArtifactTestSupport.cpp
+  SpatialPathFinderClosureTestSupport.cpp
   SpatialRuntimeCounterexampleExactRepairTestSupport.cpp
   SpatialRuntimeCounterexampleTestSupport.cpp
   TemporalMappingFabricTestSupport.cpp
@@ -204,6 +205,7 @@ target_link_libraries(loom-tech-mapping-artifact-test PRIVATE
 
 target_link_libraries(loom-tech-mapping-compute-boundary-test PRIVATE
   loom-tech-mapping-artifact-test-support
+  LoomPnRGenerator
 )
 
 target_link_libraries(loom-mapping-progress-test PRIVATE

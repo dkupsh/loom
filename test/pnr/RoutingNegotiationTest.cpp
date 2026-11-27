@@ -302,6 +302,21 @@ void pathFinderPressureUpdates() {
                 pathFinderHistoryUpdate(u64Max, 1, 1),
                 Kind::ArithmeticOverflow);
 
+  for (const auto kernel : {ResolvedPathFinderPriceKernel::Multiplicative,
+                            ResolvedPathFinderPriceKernel::Additive}) {
+    const PathFinderPressure wideHistory = PathFinderPressure{1} << 64;
+    requireEqual(
+        __func__, "wide history can price a small claim below cap",
+        takeValue(__func__, pathFinderResourceCost(kernel, 1, 0, 1, wideHistory,
+                                                   maxNegotiatedRouteCost)),
+        routeCostScale + 1);
+    requireEqual(__func__, "wide history above the price cap",
+                 takeValue(__func__, pathFinderResourceCost(
+                                         kernel, 1, 0, 1, wideHistory << 31,
+                                         maxNegotiatedRouteCost)),
+                 maxNegotiatedRouteCost + 1);
+  }
+
   expectValid(__func__,
               validateResolvedPathFinderPolicy(pathFinderPolicy(
                   ResolvedPathFinderPriceKernel::Multiplicative, 1, 3, 2, 1)));

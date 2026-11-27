@@ -11,6 +11,7 @@
 #include "PnR/SpatialCandidateInitializer.h"
 #include "PnR/SpatialCandidateState.h"
 #include "PnR/SpatialExactRepair.h"
+#include "PnR/SpatialPnrGenerator.h"
 #include "PnR/SpatialPnrProblem.h"
 
 #include "HandshakeProjectionTestSupport.h"
@@ -271,8 +272,8 @@ void temporalIngressServiceAdmission() {
   requireSuccess(candidate->verify());
 }
 
-void repairAtFirstCompletedLevel(
-    const pnr::FrozenSpatialPnrProblemHandle &problem) {
+pnr::SpatialCandidateStateHandle
+makeAtomicRepairParent(const pnr::FrozenSpatialPnrProblemHandle &problem) {
   auto candidate = take(pnr::createCanonicalSpatialCandidate(problem));
   const auto &realizations = problem->realizations();
   const auto overuse = problem->capacity().computeInstructionContextOveruse();
@@ -299,18 +300,21 @@ void repairAtFirstCompletedLevel(
   const std::array bindings = {
       pnr::SpatialComputeBindingSelection{placementOrdinal, context}};
   const auto boundaries = candidate->graphBoundaryAttachmentSelections();
-  auto makeParent = [&] {
-    return take(pnr::SpatialCandidateState::create(
-        problem, {bindings, {}, attachments, boundaries, {}, {}, {}, {}, {}}));
-  };
+  auto parent = take(pnr::SpatialCandidateState::create(
+      problem, {bindings, {}, attachments, boundaries, {}, {}, {}, {}, {}}));
   const pnr::SpatialMappingAction route =
       pnr::SpatialTransportRoutingAction{pnr::SpatialGlobalRoutingAction{}};
+  pnr::SpatialActionExecutorScratch executor;
+  requireSuccess(executor.prepare(*parent));
+  auto probe = take(executor.probe(*parent, route));
+  requireSuccess(probe.commit());
+  return parent;
+}
+
+void repairAtFirstCompletedLevel(
+    const pnr::FrozenSpatialPnrProblemHandle &problem) {
   for (bool expectMemo : {false, true}) {
-    auto parent = makeParent();
-    pnr::SpatialActionExecutorScratch executor;
-    requireSuccess(executor.prepare(*parent));
-    auto probe = take(executor.probe(*parent, route));
-    requireSuccess(probe.commit());
+    auto parent = makeAtomicRepairParent(problem);
     pnr::SpatialAnnealingSearchScratch annealing;
     const auto searched = take(annealing.run(parent, 0));
     if (!searched.repairReadyHandoff || searched.temperatureLevelCount != 1 ||
@@ -368,6 +372,62 @@ void repairAtFirstCompletedLevel(
   }
 }
 
+void repairMemoInRestart(
+    const ::dataflow::CanonicalDataflowProgramView &dataflow,
+    const mapping::TechMappingView &tech,
+    const fabric::FabricArtifactView &fabric,
+    const mapping::SpatialMappingConstraintSetView &constraints,
+    ResolvedConfig resolved, const ArtifactStore &store) {
+  auto &search = resolved.dse.spatialPnr.search;
+  search.completionGoal = ResolvedPnrCompletionGoal::ExhaustConfiguredWork;
+  search.initializer.seedAttemptCount = 1;
+  const auto timing =
+      take(fabric::projectNormalizedFabricPhysicalTimingProfile(fabric));
+  for (const std::uint64_t limit : {2, 1}) {
+    search.exactRepair.maxSolverCalls = limit;
+    const auto config =
+        take(pnr::projectResolvedSpatialPnrConfigView(resolved));
+    const auto problem = take(pnr::freezeSpatialPnrProblem(
+        dataflow, tech, fabric, timing, config, constraints));
+    auto handoff = std::make_shared<pnr::SpatialPathFinderSeedHandoff>();
+    handoff->problemCacheKey = problem->cacheKey();
+    handoff->workSummary.plannedSeedAttempts = 1;
+    handoff->workSummary.seedAttempts = 1;
+    handoff->seed =
+        pnr::SpatialPathFinderSeed{makeAtomicRepairParent(problem), 0, {}};
+    pnr::SpatialPnrGenerationInputs inputs{
+        dataflow, tech, fabric, timing, config, constraints, store};
+    inputs.preparedCanonicalSeed = handoff;
+    const auto outcome = pnr::generateSpatialMappings(inputs);
+    if (limit == 2) {
+      const auto *generated =
+          std::get_if<pnr::GeneratedSpatialMappings>(&outcome);
+      if (!generated || generated->candidates.size() != 1 ||
+          generated->accounting.exactRepairInvocations != 1 ||
+          generated->accounting.plannedExactRepairSolverCalls != limit ||
+          generated->accounting.exactRepairSolverCalls != limit ||
+          generated->accounting.plannedFinalClosureAttempts != 1 ||
+          generated->accounting.finalClosureAttempts != 1 ||
+          generated->accounting.finalizedRestarts != 1 ||
+          generated->accounting.publicationSlots != 1)
+        fail("restart did not close and publish after its final logical call");
+      take(mapping::importSpatialMapping(generated->candidates.front(), store));
+    } else {
+      const auto *incomplete =
+          std::get_if<pnr::IncompleteSpatialPnrGeneration>(&outcome);
+      if (!incomplete ||
+          incomplete->reason !=
+              pnr::IncompleteSpatialPnrGenerationReason::SemanticLimitReached ||
+          incomplete->accounting.exactRepairInvocations != 1 ||
+          incomplete->accounting.plannedExactRepairSolverCalls != limit ||
+          incomplete->accounting.exactRepairSolverCalls != limit ||
+          incomplete->accounting.finalClosureAttempts != 0 ||
+          incomplete->accounting.publicationSlots != 0)
+        fail("restart used a memo whose debit exceeded its remaining budget");
+    }
+  }
+}
+
 void computeBoundaryClosure() {
   TemporaryDirectory directory;
   loom::ArtifactStore store(directory.path());
@@ -412,10 +472,23 @@ void computeBoundaryClosure() {
     fail("compute freeze omitted exact placement handshake fragments");
   loom::test::exerciseHandshakeCandidateRefcounts(frozen);
 
+  auto firstVerified = buildSpatialPnrTestResolvedConfig();
+  auto &search = firstVerified.dse.spatialPnr.search;
+  search.completionGoal = ResolvedPnrCompletionGoal::FirstVerifiedCandidate;
+  search.annealingSearch().actionProposal = {0, 1, 0};
+  auto &schedule = search.annealingSearch().annealing;
+  schedule.calibrationProposalCount = 1;
+  schedule.fallbackTemperature = 8;
+  schedule.minimumTemperature = 1;
+  schedule.coolingRatio = {1, 2};
+  schedule.proposalsPerLevelBase = 1;
+  schedule.proposalsPerMovableDecision = 0;
+
   const auto freezeAlternative =
       [&](const loom::fabric::FinalizedFabricRoot &root,
-          llvm::StringRef fixture, const pnr::ResolvedPnrConfigView &config)
-      -> loom::pnr::FrozenSpatialPnrProblemHandle {
+          llvm::StringRef fixture, const pnr::ResolvedPnrConfigView &config,
+          bool exerciseRepair =
+              false) -> loom::pnr::FrozenSpatialPnrProblemHandle {
     auto mappingModule = parseTechMapping(
         context, computeBoundaryMappingText(dataflowView, root.view(), true));
     if (!mappingModule)
@@ -434,26 +507,22 @@ void computeBoundaryClosure() {
         take(loom::mapping::finalizeSpatialMappingConstraintSet(
             *constraintRoots.begin(), dataflowView, tech.view(), root.view(),
             store));
-    return take(loom::pnr::freezeSpatialPnrProblem(
+    auto problem = take(loom::pnr::freezeSpatialPnrProblem(
         dataflowView, tech.view(), root.view(), config,
         alternativeConstraints.view()));
+    if (exerciseRepair) {
+      repairAtFirstCompletedLevel(problem);
+      repairMemoInRestart(dataflowView, tech.view(), root.view(),
+                          alternativeConstraints.view(), firstVerified, store);
+    }
+    return problem;
   };
 
-  auto firstVerified = buildSpatialPnrTestResolvedConfig();
-  auto &search = firstVerified.dse.spatialPnr.search;
-  search.completionGoal = ResolvedPnrCompletionGoal::FirstVerifiedCandidate;
-  search.annealingSearch().actionProposal = {0, 1, 0};
-  auto &schedule = search.annealingSearch().annealing;
-  schedule.calibrationProposalCount = 1;
-  schedule.fallbackTemperature = 8;
-  schedule.minimumTemperature = 1;
-  schedule.coolingRatio = {1, 2};
-  schedule.proposalsPerLevelBase = 1;
-  schedule.proposalsPerMovableDecision = 0;
   auto sharedBoundaryDesign = buildSharedBoundaryTemporalCapacityFabric(store);
-  repairAtFirstCompletedLevel(freezeAlternative(
+  freezeAlternative(
       sharedBoundaryDesign.roots().front(), "capacity-repair-handoff",
-      take(pnr::projectResolvedSpatialPnrConfigView(firstVerified))));
+      take(pnr::projectResolvedSpatialPnrConfigView(firstVerified)),
+      /*exerciseRepair=*/true);
 
   auto switchDesign = loom::test::buildTemporalSwitchPackingFabric(store);
   auto switchProblem = freezeAlternative(switchDesign.roots().front(),

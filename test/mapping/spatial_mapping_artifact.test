@@ -1,1 +1,8 @@
-# RUN: %loom-spatial-mapping-artifact-test
+# RUN: env LOOM_VERBOSE_LEVEL=2 %loom-spatial-mapping-artifact-test > %t 2>&1
+# RUN: FileCheck %s < %t
+#
+# CHECK: "consecutive_no_progress_iterations":2,{{.*}}"iteration":2,"logical_net_count":2,{{.*}}"no_progress_trend_window":2,{{.*}}"rank_trend_transition_count":2
+# CHECK: "iteration":3,"logical_net_count":3,"logical_net_limit":3,"previous_logical_net_count":2,"search_scope":"route_conflict_closure"
+# CHECK: "consecutive_no_progress_iterations":0,{{.*}}"iteration":4,"logical_net_count":3,{{.*}}"rank_trend_transition_count":0,{{.*}}"selected_rank_improved":true,{{.*}}"temporary_admitted":false
+# CHECK: "consecutive_no_progress_iterations":1,{{.*}}"iteration":5,"logical_net_count":3,{{.*}}"rank_trend_transition_count":1
+# CHECK: spatial mapping artifact tests passed

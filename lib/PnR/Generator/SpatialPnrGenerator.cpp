@@ -953,6 +953,17 @@ SpatialRestartResult runSpatialRestartImpl(
               InternalSpatialPnrGenerationReason::ExactRepair,
               std::move(accounting),
               "successful exact repair consumed no logical solver call");
+        mapping_debug::emit(
+            mapping_debug::Level::Decision, mapping_debug::Stage::SpatialPnr,
+            mapping_debug::Event::ActionOutcome,
+            [&](llvm::json::Object &fields) {
+              fields["search_scope"] = "restart_exact_repair";
+              fields["restart"] = attempt;
+              fields["solver_calls"] = repaired->solverCalls;
+              fields["logical_solver_calls"] = repaired->logicalSolverCalls;
+              fields["remaining_solver_calls"] =
+                  remainingSolverCalls - repaired->logicalSolverCalls;
+            });
         finalClosureRequired = true;
         continue;
       case SpatialExactRepairResultKind::TimedOut:

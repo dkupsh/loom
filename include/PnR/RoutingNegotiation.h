@@ -16,6 +16,7 @@ namespace loom::pnr {
 // costs use one unsigned Q-scaled representation; raw resource legality stays
 // in the owning capacity units and no floating-point variant exists.
 using RouteCost = std::uint64_t;
+using PathFinderPressure = unsigned __int128;
 using DualPrice = std::uint64_t;
 using DualDirection = std::int64_t;
 using DualStep = std::uint64_t;
@@ -88,17 +89,21 @@ llvm::Expected<RouteCost> scaledRouteProduct(RouteCost lhs, RouteCost rhs);
 // shared normalization functions above. The kernel must not reinterpret raw
 // capacity. qCost and present pressure are positive; xCost and history may be
 // zero.
+// During a pressure advance the caller may request the negotiation cap.
+// A mathematical price above that bound returns the bound plus one.
 llvm::Expected<RouteCost>
 pathFinderResourceCost(ResolvedPathFinderPriceKernel kernel, RouteCost qCost,
-                       RouteCost xCost, std::uint64_t presentPressure,
-                       std::uint64_t historyPressure);
+                       RouteCost xCost, PathFinderPressure presentPressure,
+                       PathFinderPressure historyPressure,
+                       RouteCost maxCost = maxFiniteRouteCost);
 
 // Checked arc-cost accumulation over the per-resource costs of one traversal.
 // Callers fold the complete arc locally and publish the result atomically; a
 // pure structural traversal claims no resource and is the empty fold, so it
 // costs zero without entering a resource kernel.
-llvm::Expected<RouteCost> accumulateRouteCost(RouteCost accumulated,
-                                              RouteCost term);
+llvm::Expected<RouteCost>
+accumulateRouteCost(RouteCost accumulated, RouteCost term,
+                    RouteCost maxCost = maxFiniteRouteCost);
 
 // Proportional history update: history + increment * overuse. The increment is
 // an active policy value and must be positive; zero overuse is the ordinary

@@ -774,7 +774,12 @@ llvm::Expected<PhysicalTagUseOrigin> materializePhysicalTagUseOrigin(
     endpoint = endpoints[segment.origin].reference;
     const FrozenSpatialTerminalBinding binding = sourceBindings[netOrdinal];
     if (binding.kind == FrozenSpatialTerminalBindingKind::GraphBoundary) {
-      owner = ::mapping::RouteTreeNodeRefAttr::get(context, *logicalNet, 0);
+      const auto root = candidate.routeTree(netOrdinal).findNode(*source);
+      if (!root || *root >= routeNodeOrdinals.size() ||
+          routeNodeOrdinals[*root] == getInvalidPnrIndex())
+        return invalid("Physical Tag ingress has no RouteTree root node");
+      owner = ::mapping::RouteTreeNodeRefAttr::get(context, *logicalNet,
+                                                   routeNodeOrdinals[*root]);
       expectedKind =
           ::loom::fabric::FabricPhysicalTagAssignmentPointKind::Ingress;
     } else {
