@@ -25,5 +25,9 @@ int main(int argc, char **argv) {
     return 1;
   }
   llvm::outs() << "CPU TorchScript, typed failure, CP-SAT and MLIR verified\n";
+  auto maps = llvm::MemoryBuffer::getFileAsStream("/proc/self/maps");
+  if (!maps)
+    return 2;
+  llvm::outs() << (*maps)->getBuffer();
   return 0;
 }

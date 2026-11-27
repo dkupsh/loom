@@ -29,6 +29,20 @@ def create_archive(path, contract):
     torch.jit.save(module, str(path), _extra_files={"loom_contract": contract})
 
 
+def check_torch_mappings(maps, library_dir, required):
+    mapped = set()
+    for line in maps.splitlines():
+        fields = line.split(maxsplit=5)
+        if len(fields) < 6:
+            continue
+        path = Path(fields[5])
+        if path.is_absolute() and path.name.startswith(("libc10", "libtorch")):
+            mapped.add(path.resolve())
+    assert {path.name for path in mapped}.issuperset(required), mapped
+    assert all(path.parent == library_dir for path in mapped), mapped
+    print("Mapped Torch libraries", *sorted(mapped), sep="\n")
+
+
 def check_python(archive, contract, native_joint, order):
     if order == "torch-first":
         import torch
@@ -56,16 +70,10 @@ def check_python(archive, contract, native_joint, order):
     native = ctypes.CDLL(str(native_joint))
     native.loom_policy_native_joint.restype = ctypes.c_bool
     assert native.loom_policy_native_joint()
-    mapped_files = {
-        Path(line.split(maxsplit=5)[-1]).resolve()
-        for line in Path("/proc/self/maps").read_text().splitlines()
-        if line.endswith(("/libc10.so", "/libtorch_cpu.so"))
-    }
     wheel_lib = Path(torch.__file__).resolve().parent / "lib"
-    assert mapped_files == {
-        wheel_lib / "libc10.so",
-        wheel_lib / "libtorch_cpu.so",
-    }, mapped_files
+    check_torch_mappings(
+        Path("/proc/self/maps").read_text(), wheel_lib, {"libc10.so", "libtorch_cpu.so"}
+    )
     print(
         f"{order}: TorchScript, typed failure, native joint and wheel libraries verified"
     )
@@ -77,6 +85,7 @@ def main():
     parser.add_argument("native_probe", type=Path)
     parser.add_argument("native_joint", type=Path)
     parser.add_argument("--site", required=True, type=Path)
+    parser.add_argument("--cpu-libtorch", required=True, type=Path)
     parser.add_argument("--order", choices=("torch-first", "core-first"))
     args = parser.parse_args()
     sys.path.insert(0, str(args.site.resolve(strict=True)))
@@ -90,7 +99,19 @@ def main():
             [sys.executable, "-I", __file__, *sys.argv[1:], "--order", order],
             check=True,
         )
-    subprocess.run([str(args.native_probe), str(args.archive), contract], check=True)
+    native = subprocess.run(
+        [str(args.native_probe), str(args.archive), contract],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    status, maps = native.stdout.split("\n", 1)
+    print(status)
+    check_torch_mappings(
+        maps,
+        args.cpu_libtorch.resolve(strict=True) / "lib",
+        {"libc10.so", "libtorch_cpu.so", "libtorch.so"},
+    )
 
 
 if __name__ == "__main__":
