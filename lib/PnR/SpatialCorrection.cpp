@@ -1,5 +1,7 @@
 #include "PnR/SpatialCorrection.h"
 
+#include "Observation/CorrectionObservationInternal.h"
+
 #include "SpatialBindingRelationModel.h"
 #include "SpatialCorrectionInternal.h"
 
@@ -86,6 +88,11 @@ llvm::Error SpatialCorrectionRun::start(const SpatialCandidateCapture &root,
                                         ExecutionControlView control) {
   if (started_ || candidate_)
     return correctionError("a correction run has already started");
+  const auto *problem = root.problem();
+  if (!problem || !problem->config().policy().search.correctionPolicy())
+    return correctionError("capture does not select learned correction");
+  if (const auto &failure = correctionObservationAdmission(*problem))
+    return correctionError(describeCorrectionObservationFailure(*failure));
   auto restored = executor_.restoreCandidate(root, work, control);
   if (!restored)
     return restored.takeError();
@@ -133,6 +140,10 @@ llvm::Error SpatialCorrectionRun::begin() {
       return correctionError(
           "correction root omits a fixed memory realization");
 
+  auto measures = detail::projectCorrectionMeasures(candidate());
+  if (!measures)
+    return measures.takeError();
+  startMeasures_ = *measures;
   statistics_.startObjective = objective();
   statistics_.unplaced = candidate().unplacedCount();
   fewestUnplaced_ = statistics_.unplaced;

@@ -132,6 +132,8 @@ public:
   std::optional<PnrIndex> currentValue(SpatialCorrectionAnchor anchor) const;
   SpatialRealizationBindingAction binding(SpatialCorrectionAction action) const;
   bool supports(SpatialCorrectionAction action) const;
+  const std::array<std::uint64_t, mappingMeasureKindCount> &
+  startMeasures() const { return startMeasures_; }
   std::uint64_t stepLimit() const { return stepLimit_; }
   std::uint64_t nonImprovingSteps() const { return nonImprovingSteps_; }
   bool hasFeasibleIncumbent() const { return feasible_.has_value(); }
@@ -177,6 +179,7 @@ private:
   std::optional<RoutedIncumbent> routed_;
   std::optional<CompleteIncumbent> complete_;
   std::optional<dse::ObjectiveVector> bestObjective_;
+  std::array<std::uint64_t, mappingMeasureKindCount> startMeasures_{};
   std::uint64_t fewestUnplaced_ = 0;
   std::uint64_t stepLimit_ = 0;
   std::uint64_t nonImprovingSteps_ = 0;

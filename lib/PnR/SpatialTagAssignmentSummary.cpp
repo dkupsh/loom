@@ -271,6 +271,27 @@ SpatialTagAssignmentState::domainConflictCount(PnrIndex domain) const {
   return conflicts;
 }
 
+bool SpatialTagAssignmentState::segmentConflicts(PnrIndex logicalNet,
+                                                  PnrIndex segment) const {
+  const auto &value = values(logicalNet)[segment];
+  if (!value)
+    return false;
+  const auto &origin = segments(logicalNet)[segment];
+  const detail::SpatialTagVertexRef vertex{logicalNet, origin.originKind,
+                                           origin.origin};
+  for (const auto domain : segmentDomains(logicalNet, segment)) {
+    const auto &occupancy = storage_->occupancy[domain];
+    const auto found = occupancy.find(*value);
+    if (found != occupancy.end() &&
+        llvm::any_of(found->second, [&](auto peer) {
+          return peer != vertex &&
+                 storage_->interference.interferes(vertex, peer);
+        }))
+      return true;
+  }
+  return false;
+}
+
 bool SpatialTagAssignmentState::domainValueConflicts(
     PnrIndex domain, const llvm::APInt &value) const {
   assert(domain < storage_->occupancy.size());

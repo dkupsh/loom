@@ -226,6 +226,10 @@ struct SpatialCandidateCapture::Storage final {
   std::uint64_t negotiationIterations = 0;
 };
 
+const FrozenSpatialPnrProblem *SpatialCandidateCapture::problem() const {
+  return storage_ ? &storage_->candidate->problem() : nullptr;
+}
+
 llvm::Expected<SpatialCandidateCapture>
 SpatialActionExecutorScratch::captureCandidate() const {
   if (!candidate_ || !routeCosts_ || activeProbe_ ||

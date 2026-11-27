@@ -20,6 +20,7 @@
 #include "Mapping/Tech/TechMappingConfig.h"
 #include "Mapping/Tech/TechMappingGenerator.h"
 #include "PnR/MappingObjective.h"
+#include "PnR/CorrectionObservation.h"
 #include "PnR/PnrConfig.h"
 #include "PnR/SpatialCorrection.h"
 #include "PnR/SpatialPnrGenerator.h"
@@ -300,6 +301,21 @@ void checkResidentClaims(bool temporal, bool thirdOwner) {
   }
 
   apply(run, {1, 1}, Resolution::Move, Outcome::Committed);
+  const auto observation = buildCorrectionObservation(run);
+  for (const auto &[a, anchor] : llvm::enumerate(run.anchors())) {
+    const auto candidates = buildCorrectionCandidateSet(observation, a);
+    if (candidates.context.size() != run.domainSize(anchor))
+      fail("observed memory domain size differs from frozen choices");
+    for (PnrIndex v = 0; v < candidates.context.size(); ++v) {
+      const auto node = candidates.occurrence[v];
+      if (candidates.context[v] != -1 ||
+          candidates.contextState[v] !=
+              static_cast<std::int8_t>(CorrectionContextState::Memory) ||
+          candidates.supported[v] != run.supports({static_cast<PnrIndex>(a), v}) ||
+          observation.nodes.contextOccupied[node] != 1)
+        fail("occupied memory value differs from the profile support");
+    }
+  }
   apply(run, {1, 0}, Resolution::Exchange, Outcome::Committed);
   if (run.currentValue(run.anchors()[0]) != 1 ||
       run.currentValue(run.anchors()[1]) != 0)

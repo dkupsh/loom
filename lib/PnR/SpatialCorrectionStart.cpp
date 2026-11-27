@@ -1,4 +1,5 @@
 #include "PnR/SpatialCorrectionStart.h"
+#include "PnR/CorrectionObservation.h"
 
 #include "SpatialBindingRelationModel.h"
 #include "SpatialMemoryConstraintModel.h"
@@ -13,6 +14,11 @@ loom::pnr::createSpatialCorrectionStart(FrozenSpatialPnrProblemHandle problem,
   using Kind = SpatialCorrectionStartKind;
   if (executionControl.stopRequested())
     return SpatialCorrectionStartResult{Kind::Interrupted, nullptr};
+  if (problem && problem->config().policy().search.correctionPolicy())
+    if (const auto &failure = correctionObservationAdmission(*problem))
+      return llvm::createStringError(
+          std::make_error_code(std::errc::operation_not_supported),
+          describeCorrectionObservationFailure(*failure));
   auto candidate = SpatialCandidateState::createUnbound(problem);
   if (!candidate) {
     std::optional<SpatialCorrectionStartResult> failure;

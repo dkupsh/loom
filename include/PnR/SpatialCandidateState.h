@@ -544,6 +544,9 @@ public:
   std::uint64_t tagDomainConflictCount(PnrIndex domain) const {
     return tagAssignments_.domainConflictCount(domain);
   }
+  bool tagSegmentConflicts(PnrIndex logicalNet, PnrIndex segment) const {
+    return tagAssignments_.segmentConflicts(logicalNet, segment);
+  }
   bool tagDomainValueConflicts(PnrIndex domain,
                                const llvm::APInt &value) const {
     return tagAssignments_.domainValueConflicts(domain, value);

@@ -33,6 +33,7 @@ namespace loom::pnr {
 
 namespace detail {
 class SpatialBindingRelationModel;
+struct FrozenCorrectionObservation;
 class SpatialMemoryConstraintModel;
 class SpatialPnrProblemIdentity;
 class FrozenSpatialProgressIndex;
@@ -1393,6 +1394,10 @@ public:
   const detail::SpatialTagConstraintModel &tagConstraints() const {
     return *tagConstraints_;
   }
+  const detail::FrozenCorrectionObservation &correctionObservation() const {
+    assert(correctionObservation_ && "problem must select learned correction");
+    return *correctionObservation_;
+  }
   const FrozenSpatialPnrCacheKey &cacheKey() const { return cacheKey_; }
   const SpatialActiveProblemStatistics &statistics() const {
     return statistics_;
@@ -1480,6 +1485,8 @@ private:
       memoryConstraints_;
   std::shared_ptr<const detail::SpatialTagConstraintModel> tagConstraints_;
   std::shared_ptr<const detail::SpatialRouteConstraintModel> routeConstraints_;
+  std::shared_ptr<const detail::FrozenCorrectionObservation>
+      correctionObservation_;
   FrozenSpatialPnrCacheKey cacheKey_;
   SpatialActiveProblemStatistics statistics_;
 

@@ -3,6 +3,7 @@
 #include "Common/MappingDebugLog.h"
 #include "Mapping/Artifact/MappingProgressAnalysis.h"
 #include "PnR/FabricTopologyQualityDiagnostic.h"
+#include "PnR/CorrectionObservation.h"
 
 namespace loom::pnr {
 namespace {
@@ -129,8 +130,13 @@ prepareSpatialPnrRestarts(const SpatialPnrGenerationInputs &inputs) {
   if (inputs.executionControl.stopRequested())
     return SpatialPnrInterruptionStage::FrozenModelConstruction;
 
-  // Provider-specific static search checks consume the successful freeze
-  // here, before the common repair and Dataflow admissions.
+  if (inputs.config.policy().search.correctionPolicy())
+    if (const auto &failure = correctionObservationAdmission(**problem))
+      return SpatialPnrGenerationOutcome{UnsupportedSpatialPnrGeneration{
+          std::holds_alternative<CorrectionOutOfCatalog>(*failure)
+              ? UnsupportedSpatialPnrGenerationReason::OutOfCatalog
+              : UnsupportedSpatialPnrGenerationReason::ObservationUnrepresentable,
+          accounting, describeCorrectionObservationFailure(*failure)}};
 
   if (std::optional<std::string> unsupported =
           unsupportedSpatialExactRepairDomain(**problem))

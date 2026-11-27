@@ -11,6 +11,10 @@ add_mlir_library(LoomPnR
   InitializerRelationSolver.cpp
   IncrementalTopologicalOrder.cpp
   MappingObjective.cpp
+  Observation/CorrectionCandidateSet.cpp
+  Observation/CorrectionObservation.cpp
+  Observation/CorrectionOperationTable.cpp
+  Observation/FrozenCorrectionObservation.cpp
   PnrIndex.cpp
   PnrConfig.cpp
   PnrDerivedContext.cpp
@@ -140,3 +144,5 @@ target_include_directories(LoomPnR PRIVATE
 
 add_subdirectory(CpSat)
 add_subdirectory(Generator)
+
+add_subdirectory(Observation)

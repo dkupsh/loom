@@ -238,6 +238,8 @@ enum class UnsupportedSpatialPnrGenerationReason : std::uint8_t {
   RoutingNegotiation,
   ExactRepairCapability,
   SlotSearchCapability,
+  OutOfCatalog,
+  ObservationUnrepresentable,
 };
 
 struct UnsupportedSpatialPnrGeneration final {

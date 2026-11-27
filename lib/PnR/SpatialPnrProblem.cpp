@@ -1,6 +1,7 @@
 #include "PnR/SpatialPnrProblem.h"
 #include "PnR/RoutingNegotiation.h"
 
+#include "Observation/CorrectionObservationInternal.h"
 #include "PnrDerivedContextInternal.h"
 #include "PnrDerivedContextSessionInternal.h"
 #include "SpatialActiveProblemStatistics.h"
@@ -378,7 +379,7 @@ public:
             *capacity, *activeRouting, *handshake,
             detail::elapsedNanoseconds(activeProblemBegin));
 
-    return FrozenSpatialPnrProblemHandle(new FrozenSpatialPnrProblem(
+    auto problem = std::unique_ptr<FrozenSpatialPnrProblem>(new FrozenSpatialPnrProblem(
         dataflow.identity(), techMapping.identity(), fabric.identity(),
         constraintSet.identity(), config, std::move(*objectiveProgram),
         std::move(workBudget), std::move(*constraints),
@@ -391,6 +392,14 @@ public:
         std::move(*bindingRelations), std::move(*memoryConstraints),
         std::move(*tagConstraints), std::move(*routeConstraints), cacheKey,
         std::move(statistics)));
+    if (config.policy().search.correctionPolicy()) {
+      auto observation = detail::freezeCorrectionObservation(
+          *problem, dataflow, techMapping, fabric);
+      if (!observation)
+        return observation.takeError();
+      problem->correctionObservation_ = std::move(*observation);
+    }
+    return FrozenSpatialPnrProblemHandle(std::move(problem));
   }
 
   static llvm::Error

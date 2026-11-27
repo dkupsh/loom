@@ -11,6 +11,7 @@ add_executable(loom-system-pnr-service-domain-test
 )
 
 add_executable(loom-system-candidate-state-test
+  CorrectionObservationTestSupport.cpp
   OperandArrivalMismatchTest.cpp
   ResourceTimeSpectrumTestSupport.cpp
   SystemCandidateStateTest.cpp

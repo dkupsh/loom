@@ -31,6 +31,10 @@ class SpatialActionExecutorScratch;
 
 /// Immutable in-process capture of a candidate and its prepared router.
 class SpatialCandidateCapture final {
+public:
+  const FrozenSpatialPnrProblem *problem() const;
+
+private:
   struct Storage;
   std::shared_ptr<const Storage> storage_;
   explicit SpatialCandidateCapture(std::shared_ptr<const Storage> storage)

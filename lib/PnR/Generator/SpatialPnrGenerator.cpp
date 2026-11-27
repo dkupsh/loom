@@ -609,7 +609,7 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
   }
   std::uint64_t correctionScratchBytes = 0;
   if (policy) {
-    auto bound = detail::boundSpatialCorrectionStorage(*problem, inputs.fabric);
+    auto bound = detail::boundSpatialCorrectionStorage(*problem);
     if (!bound)
       return invalidInput(llvm::toString(bound.takeError()));
     correctionScratchBytes = bound->workerBytes;

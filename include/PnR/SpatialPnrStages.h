@@ -18,8 +18,8 @@ using SpatialPnrPreRestartResult =
                  SpatialPnrInterruptionStage>;
 
 /// Freezes the exact problem and preserves an early proof or admission
-/// outcome. After the freeze, checks repair capability and the Dataflow
-/// progress basis in that order.
+/// outcome. After the freeze, checks the selected correction observation,
+/// repair capability, and the Dataflow progress basis in that order.
 SpatialPnrPreRestartResult
 prepareSpatialPnrRestarts(const SpatialPnrGenerationInputs &inputs);
 

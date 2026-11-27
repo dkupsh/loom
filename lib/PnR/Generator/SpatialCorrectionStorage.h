@@ -14,8 +14,7 @@ struct SpatialCorrectionStorageBounds final {
 };
 
 llvm::Expected<SpatialCorrectionStorageBounds>
-boundSpatialCorrectionStorage(const FrozenSpatialPnrProblem &problem,
-                              const fabric::FabricArtifactView &fabric);
+boundSpatialCorrectionStorage(const FrozenSpatialPnrProblem &problem);
 
 } // namespace loom::pnr::detail
 

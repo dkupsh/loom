@@ -165,6 +165,7 @@ public:
   std::uint64_t residentCapacityOveruse() const;
   std::uint64_t domainResidentCount(PnrIndex domain) const;
   std::uint64_t domainResidentCapacityOveruse(PnrIndex domain) const;
+  bool segmentConflicts(PnrIndex logicalNet, PnrIndex segment) const;
   bool domainValueConflicts(PnrIndex domain, const llvm::APInt &value) const;
 
 private:

@@ -1,4 +1,5 @@
 #include "SystemCandidateFixture.h"
+#include "CorrectionObservationTestSupport.h"
 
 #include "ADG/Builtin.h"
 #include "Config/ResolvedConfig.h"
@@ -1004,6 +1005,13 @@ void partialCandidateWorkflow() {
                   SpatialCorrectionStartKind::Ready &&
               run.anchors().size() == 1 && run.supports(action),
           "native correction did not enter the expected step support");
+  loom::pnr::test::checkCorrectionObservation(run);
+  const auto observedStart = buildCorrectionObservation(run);
+  const auto candidates = buildCorrectionCandidateSet(observedStart, 0);
+  require(llvm::all_of(candidates.features, [](const auto &features) {
+            return llvm::all_of(llvm::ArrayRef(features).take_front(8),
+                                [](float feature) { return feature == 0; });
+          }), "graph boundaries entered producer or consumer features");
   const auto learnedRoot = take(run.captureCandidate());
   SpatialPnrGenerationAccounting externalWork;
   SpatialCorrectionRun external(0);
@@ -1027,6 +1035,7 @@ void partialCandidateWorkflow() {
                   SpatialCorrectionEnding::FirstFeasible,
           "placing the final anchor did not take FirstFeasible over StepLimit");
   requireSuccess(run.run([&](const SpatialCorrectionRun &) { return action; }));
+  loom::pnr::test::checkCorrectionObservation(run);
   comparePartialState(run.candidate(), external.candidate());
   SpatialActionExecutorScratch coldExecutor;
   auto coldCandidate =
@@ -1149,6 +1158,8 @@ void partialCandidateWorkflow() {
               SpatialCorrectionProbeOutcome::Committed &&
           unrouted.candidate().unroutedObligationCount() > 0,
       "retained incomplete routing did not reach a placement-complete state");
+  loom::pnr::test::checkCorrectionObservation(fixed);
+  loom::pnr::test::checkCorrectionObservation(unrouted);
   auto completeHandoff = take(unrouted.handoff());
   require(
       completeHandoff &&

@@ -1,6 +1,6 @@
 #include "SpatialCorrectionStorage.h"
 
-#include "PnR/SpatialCorrection.h"
+#include "Observation/CorrectionObservationInternal.h"
 #include "SpatialBindingRelationModel.h"
 #include "SpatialProgressIndex.h"
 #include "SpatialRecurrenceTimingInternal.h"
@@ -43,7 +43,6 @@ struct Dimensions final {
   std::uint64_t compute;
   std::uint64_t memory;
   std::uint64_t anchors;
-  std::uint64_t maximumDomain;
   std::uint64_t nets;
   std::uint64_t sinks;
   std::uint64_t endpoints;
@@ -58,8 +57,7 @@ Dimensions dimensions(const FrozenSpatialPnrProblem &p) {
   const auto &routing = p.routing();
   Dimensions result{model.computeDecisionCount(),
                     model.memoryDecisionCount(),
-                    0,
-                    0,
+                    p.correctionObservation().anchors,
                     p.transfers().logicalNets().size(),
                     p.transfers().logicalNetSinks().size(),
                     routing.routingEndpoints().size(),
@@ -67,16 +65,6 @@ Dimensions dimensions(const FrozenSpatialPnrProblem &p) {
                     0,
                     routing.tagContinuity().matchDomains().size(),
                     0};
-  const auto addDomain = [&](std::uint64_t choices) {
-    if (choices > 1) {
-      ++result.anchors;
-      result.maximumDomain = std::max(result.maximumDomain, choices);
-    }
-  };
-  for (PnrIndex i = 0; i < result.compute; ++i)
-    addDomain(model.computeChoices(i).size());
-  for (PnrIndex i = 0; i < result.memory; ++i)
-    addDomain(model.memoryChoices(i).size());
   // One continuity segment can start at each tagged tree node.
   for (const auto &endpoint : routing.routingEndpoints()) {
     const std::uint64_t width = endpoint.dataPath.tagWidthBits;
@@ -86,81 +74,70 @@ Dimensions dimensions(const FrozenSpatialPnrProblem &p) {
   return result;
 }
 
+template <typename Column>
+constexpr std::size_t columnWidth() {
+  return sizeof(typename Column::value_type);
+}
+
 llvm::Expected<std::uint64_t>
-boundObservation(const FrozenSpatialPnrProblem &p,
-                 const fabric::FabricArtifactView &fabric,
-                 const Dimensions &d) {
-  ByteBound occurrenceCount;
-  occurrenceCount.add(fabric.moduleDomainMembers().size());
-  occurrenceCount.add(fabric.peOccurrences().size());
-  occurrenceCount.add(fabric.fuOccurrences().size());
-  occurrenceCount.add(fabric.memoryOccurrences().size());
-  occurrenceCount.add(fabric.switchOccurrences().size());
-  occurrenceCount.add(fabric.fifoOccurrences().size());
-  occurrenceCount.add(fabric.boundaryOccurrences().size());
-  auto occurrences = occurrenceCount.finish();
-  if (!occurrences)
-    return occurrences.takeError();
+boundObservation(const FrozenSpatialPnrProblem &problem, const Dimensions &d) {
+  const auto &layout = problem.correctionObservation();
+  const auto &base = layout.base;
+  const auto nodes = base.nodes.kind.size();
+  const auto arcs = layout.maximumArcs;
+  const auto exclusions = base.domainExclusions.anchor.size();
+  const auto domain = layout.maximumDomain;
 
-  const std::uint64_t realizations = d.compute + d.memory;
-  ByteBound nodeCount;
-  nodeCount.add(*occurrences);
-  nodeCount.add(d.traversals);
-  nodeCount.add(realizations);
-  nodeCount.add(d.nets);
-  auto nodes = nodeCount.finish();
-  if (!nodes)
-    return nodes.takeError();
-
-  // Native narrow columns plus one simultaneous module-input copy. The
-  // dense bound includes columns even on blocks where their value is absent.
-  constexpr std::uint64_t byteColumns = 4;
-  constexpr std::uint64_t shortColumns = 2;
-  constexpr std::uint64_t intColumns = 13;
-  constexpr std::uint64_t nodeBytes =
-      byteColumns + 2 * shortColumns + 4 * intColumns;
-  constexpr std::uint64_t arcBytes = 2 * 4 + 1 + 2;
   ByteBound bytes;
-  bytes.add(2 * nodeBytes, {*nodes});
-  bytes.add(2 * 43 * sizeof(float));
-  const auto bidirectionalArcs = [&](std::uint64_t count) {
-    bytes.add(2 * 2 * arcBytes, {count});
-  };
-  bidirectionalArcs(p.routing().traversalEndpoints().size());
-  bidirectionalArcs(fabric.fuOccurrences().size());
-  bidirectionalArcs(d.nets);
-  bidirectionalArcs(d.sinks);
-  bidirectionalArcs(realizations);
-  // RoutedOver and its inverse, with at most one edge per traversal and
-  // two traversals for a local transfer.
-  bytes.add(2 * 2 * arcBytes, {d.nets, std::max(d.traversals, UINT64_C(2))});
-  bytes.add(1, {*occurrences, (realizations + 7) / 8});
+  bytes.add(sizeof(CorrectionObservation) + sizeof(CorrectionCandidateSet));
+  // The worker copies static columns exactly. Include a simultaneous
+  // module-input copy, even for columns omitted from that interface.
+  CorrectionNodeColumns types;
+  std::apply([&](const auto &...cols) {
+    (bytes.add(2 * columnWidth<std::decay_t<decltype(cols)>>(), {nodes}), ...);
+  }, types.columns());
+  constexpr auto arcWidth = 2 * sizeof(CorrectionNodeIndex) +
+                            sizeof(std::int8_t) + sizeof(std::int16_t);
+  // A growing vector may have its old and doubled allocations live during
+  // append. Add one dense module-input copy independently.
+  bytes.add(4 * arcWidth, {arcs});
+  bytes.add(sizeof(base.global));
+  bytes.add(sizeof(std::uint8_t), {base.classSupport.size()});
+  bytes.add(2 * sizeof(CorrectionNodeIndex) + sizeof(CorrectionContextOrdinal),
+            {exclusions});
 
-  ByteBound computeValueUniverse;
-  for (const auto &fu : fabric.fuOccurrences()) {
-    const auto parent = fabric.parentPeOf(fu);
-    if (!parent)
-      return llvm::createStringError(std::errc::invalid_argument,
-                                     "frozen FU has no parent PE");
-    computeValueUniverse.add(
-        std::max<std::uint64_t>(1, fabric.peResidentContextCount(*parent)));
-  }
-  auto computeValues = computeValueUniverse.finish();
-  if (!computeValues)
-    return computeValues.takeError();
-  // Every exclusion comes from the cross product of one anchor with its
-  // occurrence/context universe. Include memory rows conservatively.
-  bytes.add(4 + 4 + 2, {d.compute, *computeValues});
-  bytes.add(4 + 4 + 2, {d.memory, fabric.memoryOccurrences().size()});
-
-  // One selected anchor's candidate set, one module-input copy, and both
-  // output logit vectors. Feature construction needs forward/reverse
-  // distances, their queues and a per-realization incidence mark.
-  constexpr std::uint64_t candidateBytes = 4 + 2 + 11 * 4 + 1 + 1;
-  bytes.add(2 * candidateBytes + sizeof(float), {d.maximumDomain});
+  // Candidate columns are reserved once at the anchor's exact domain size.
+  // Include their module-input copy plus the two float output buffers.
+  constexpr auto candidateWidth =
+      sizeof(CorrectionNodeIndex) + sizeof(CorrectionContextOrdinal) +
+      columnWidth<decltype(CorrectionCandidateSet::features)>() +
+      sizeof(std::int8_t) + sizeof(bool);
+  bytes.add(2 * candidateWidth + sizeof(float), {domain});
   bytes.add(sizeof(float), {d.anchors});
-  bytes.add(4 * sizeof(PnrIndex), {*nodes});
-  bytes.add(sizeof(std::uint8_t), {realizations});
+
+  // Both adjacency lists own one vector per node and at most one node
+  // index per directed arc in each list. Bound transient allocation growth
+  // separately from the exact-sized parent and binding columns.
+  using Index = CorrectionNodeIndex;
+  using Context = CorrectionContextOrdinal;
+  bytes.add(2 * sizeof(std::vector<Index>) +
+                sizeof(Index) + sizeof(std::pair<Index, Context>),
+            {nodes});
+  bytes.add(6 * sizeof(Index), {arcs});
+  bytes.add(3 * sizeof(std::pair<Index, Context>), {d.compute});
+  // Each endpoint list contains at most one item per sink incidence before
+  // deduplication. Distances, BFS queue and the reachable list are per node.
+  bytes.add(6 * sizeof(Index), {d.sinks});
+  bytes.add(7 * sizeof(Index), {nodes});
+  bytes.add(3 * sizeof(Index), {arcs}); // adjoining links of the scored site
+  bytes.add(3 * sizeof(PnrIndex), {std::max(d.endpoints, UINT64_C(2))});
+
+  // The raw measure view uses the same exact operand-arrival projection as
+  // the objective executor, with a separate short-lived scratch instance.
+  const auto &arrival = problem.recurrenceTiming().operandArrivalGraph();
+  bytes.add(sizeof(OperandArrivalScratch));
+  bytes.add(sizeof(std::uint64_t), {arrival.vertexCount});
+  bytes.add(sizeof(OperandArrivalScratch::Incoming), {arrival.maximumInputs});
   return bytes.finish();
 }
 
@@ -341,10 +318,9 @@ boundCandidateCapture(const FrozenSpatialPnrProblem &p, const Dimensions &d) {
 } // namespace
 
 llvm::Expected<SpatialCorrectionStorageBounds>
-boundSpatialCorrectionStorage(const FrozenSpatialPnrProblem &problem,
-                              const fabric::FabricArtifactView &fabric) {
+boundSpatialCorrectionStorage(const FrozenSpatialPnrProblem &problem) {
   const auto d = dimensions(problem);
-  auto observation = boundObservation(problem, fabric, d);
+  auto observation = boundObservation(problem, d);
   if (!observation)
     return observation.takeError();
   auto snapshot = boundRoutedSnapshot(problem, d);
