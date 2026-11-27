@@ -27,6 +27,9 @@ class SpatialCandidateState;
 struct SpatialCandidateRouteProjection;
 struct SpatialRecurrenceTimingProjection;
 class SystemCandidateState;
+namespace detail {
+struct OperandArrivalScratch;
+}
 
 struct SpatialMappingTraversalClaimContribution final {
   ::dataflow::CanonicalGraphProducerEndpointRef logicalNet;
@@ -100,7 +103,8 @@ spatialMappingViolationsAreZero(const SpatialCandidateState &candidate);
 /// occupancy; this query does not cache or reconstruct that state.
 llvm::Expected<std::uint64_t>
 spatialMappingMeasureValue(const SpatialCandidateState &candidate,
-                           MappingMeasureKind kind);
+                           MappingMeasureKind kind,
+                           detail::OperandArrivalScratch *scratch = nullptr);
 
 llvm::Expected<std::uint64_t>
 systemMappingViolationValue(const SystemCandidateState &candidate,
@@ -120,7 +124,8 @@ public:
       const ResolvedPnrObjectiveSelection &selection);
 
   llvm::Expected<dse::ObjectiveVector>
-  evaluate(const SpatialCandidateState &candidate) const;
+  evaluate(const SpatialCandidateState &candidate,
+           detail::OperandArrivalScratch *scratch = nullptr) const;
   llvm::Expected<dse::ObjectiveVector> evaluateSpatialProjection(
       const SpatialCandidateState &candidate,
       const SpatialCandidateRouteProjection &projection) const;

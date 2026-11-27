@@ -291,7 +291,8 @@ llvm::Expected<bool> loom::pnr::spatialMappingViolationsAreZero(
 
 llvm::Expected<std::uint64_t>
 loom::pnr::spatialMappingMeasureValue(const SpatialCandidateState &candidate,
-                                      MappingMeasureKind kind) {
+                                      MappingMeasureKind kind,
+                                      detail::OperandArrivalScratch *scratch) {
   switch (kind) {
   case MappingMeasureKind::TotalSelectedTraversalClaim:
     return candidate.totalSelectedTraversalClaim();
@@ -313,8 +314,11 @@ loom::pnr::spatialMappingMeasureValue(const SpatialCandidateState &candidate,
     return candidate.sharedOperandIngressPressure();
   case MappingMeasureKind::ProgressCapacityShortfall:
     return candidate.progressCapacityShortfall();
-  case MappingMeasureKind::OperandArrivalMismatchCycles:
-    return detail::projectSpatialOperandArrivalMismatch(candidate);
+  case MappingMeasureKind::OperandArrivalMismatchCycles: {
+    detail::OperandArrivalScratch local;
+    return detail::projectSpatialOperandArrivalMismatch(
+        candidate, scratch ? *scratch : local);
+  }
   case MappingMeasureKind::ProgressRouteAnchorCount:
     return candidate.progressRouteAnchorCount();
   }
@@ -440,7 +444,8 @@ MappingObjectiveProgram::get(const ResolvedObjectiveCatalogs &catalogs,
 }
 
 llvm::Expected<dse::ObjectiveVector> MappingObjectiveProgram::evaluate(
-    const SpatialCandidateState &candidate) const {
+    const SpatialCandidateState &candidate,
+    detail::OperandArrivalScratch *scratch) const {
   std::array<std::uint64_t, resolvedPnrViolationKindCount> violations{};
   for (std::uint32_t ordinal = 0; ordinal != violations.size(); ++ordinal) {
     if ((selectedViolations_ & (UINT64_C(1) << ordinal)) == 0)
@@ -455,7 +460,7 @@ llvm::Expected<dse::ObjectiveVector> MappingObjectiveProgram::evaluate(
   for (std::uint32_t ordinal = 0; ordinal != measures.size(); ++ordinal)
     if ((selectedMeasures_ & (UINT64_C(1) << ordinal)) != 0) {
       auto value = spatialMappingMeasureValue(
-          candidate, static_cast<MappingMeasureKind>(ordinal));
+          candidate, static_cast<MappingMeasureKind>(ordinal), scratch);
       if (value)
         measures[ordinal] = *value;
       else
@@ -520,14 +525,9 @@ MappingObjectiveProgram::evaluateSpatialProjection(
     case MappingMeasureKind::ProgressCapacityShortfall:
       measures[ordinal] = projection.progressCapacityShortfall;
       break;
-    case MappingMeasureKind::OperandArrivalMismatchCycles: {
-      // The enclosing move owns the provisional RouteTrees in candidate.
-      auto mismatch = detail::projectSpatialOperandArrivalMismatch(candidate);
-      if (!mismatch)
-        return mismatch.takeError();
-      measures[ordinal] = *mismatch;
+    case MappingMeasureKind::OperandArrivalMismatchCycles:
+      measures[ordinal] = projection.operandArrivalMismatchCycles;
       break;
-    }
     case MappingMeasureKind::ProgressRouteAnchorCount:
       measures[ordinal] = projection.progressRouteAnchorCount;
       break;

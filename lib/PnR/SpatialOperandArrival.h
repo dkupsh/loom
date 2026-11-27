@@ -43,8 +43,21 @@ struct OperandArrivalEdge final {
 
 struct OperandArrivalGraph final {
   std::size_t vertexCount = 0;
+  std::size_t maximumInputs = 0;
   // Groups of incoming edges follow the topological order of their targets.
   std::vector<OperandArrivalEdge> edges;
+};
+
+struct OperandArrivalScratch final {
+  void prepare(const OperandArrivalGraph &graph);
+  std::size_t retainedStorageBytes() const;
+
+  struct Incoming final {
+    std::uint64_t arrival;
+    std::uint64_t buffer;
+  };
+  std::vector<std::uint64_t> starts;
+  std::vector<Incoming> inputs;
 };
 
 llvm::Expected<OperandArrivalGraph> freezeOperandArrivalGraph(
@@ -54,7 +67,8 @@ llvm::Expected<OperandArrivalGraph> freezeOperandArrivalGraph(
     llvm::ArrayRef<::dataflow::CanonicalGraphConsumerEndpointRef> sinks);
 
 llvm::Expected<std::uint64_t>
-projectSpatialOperandArrivalMismatch(const SpatialCandidateState &candidate);
+projectSpatialOperandArrivalMismatch(const SpatialCandidateState &candidate,
+                                     OperandArrivalScratch &scratch);
 
 llvm::Expected<std::uint64_t> projectSpatialMappingGraphOperandArrivalMismatch(
     const FrozenSpatialRecurrenceTimingDemand &demand,

@@ -34,6 +34,7 @@ add_mlir_library(LoomPnR
   SpatialCandidateResourceTime.cpp
   SpatialCandidateRelations.cpp
   SpatialCandidateRouteResources.cpp
+  SpatialCandidateScratch.cpp
   SpatialCandidateState.cpp
   SpatialRuntimeCounterexample.cpp
   SpatialGlobalRoutingClosure.cpp

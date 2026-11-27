@@ -5,6 +5,7 @@
 #include "SpatialBindingRelationModel.h"
 #include "SpatialCandidateStateInternal.h"
 #include "SpatialMemoryConstraintModel.h"
+#include "SpatialOperandArrival.h"
 #include "SpatialOperandPairingPressure.h"
 #include "SpatialPhysicalTiming.h"
 #include "SpatialRecurrenceTimingInternal.h"
@@ -1228,9 +1229,19 @@ SpatialMoveTransaction::projectCurrentRoutesImpl(
     }
     routes.push_back(route);
   }
-  return state_->projectVerifiedRoutes(routes, tagSummary,
-                                       scratch_->handshakeProjectionScratch_,
-                                       frozenCycleWitness);
+  auto projection = state_->projectVerifiedRoutes(
+      routes, tagSummary, scratch_->handshakeProjectionScratch_,
+      frozenCycleWitness);
+  if (!projection)
+    return projection.takeError();
+  if (auto *arrivalScratch = scratch_->operandArrivalScratch()) {
+    auto mismatch =
+        detail::projectSpatialOperandArrivalMismatch(*state_, *arrivalScratch);
+    if (!mismatch)
+      return mismatch.takeError();
+    projection->operandArrivalMismatchCycles = *mismatch;
+  }
+  return projection;
 }
 
 llvm::Error SpatialMoveTransaction::validateAffectedState() const {

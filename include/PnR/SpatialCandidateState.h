@@ -27,6 +27,7 @@ namespace detail {
 class SpatialSwitchHandshakeProjectionScratch;
 class SpatialMemoryConstraintScratch;
 class SpatialRouteConstraintScratch;
+struct OperandArrivalScratch;
 } // namespace detail
 
 struct SpatialComputeBindingSelection final {
@@ -120,6 +121,7 @@ struct SpatialCandidateRouteProjection final {
   std::uint64_t totalRouteNegativeSlackQuanta = 0;
   bool routeTerminalsCompatible = false;
   bool selectedHandshakeAcyclic = false;
+  std::uint64_t operandArrivalMismatchCycles = 0;
 };
 
 class SpatialCandidateState;
@@ -140,6 +142,9 @@ public:
   ~SpatialCandidateScratch();
 
   llvm::Error prepare(const FrozenSpatialPnrProblem &problem);
+  detail::OperandArrivalScratch *operandArrivalScratch() {
+    return operandArrivalScratch_.get();
+  }
   std::size_t retainedStorageBytes() const;
   HandshakeProjectionStatistics handshakeProjectionStatistics() const {
     return handshakeProjectionScratch_.statistics();
@@ -286,6 +291,8 @@ private:
       routeConstraintScratch_;
   std::unique_ptr<detail::SpatialMemoryConstraintScratch>
       memoryConstraintScratch_;
+
+  std::unique_ptr<detail::OperandArrivalScratch> operandArrivalScratch_;
 
   const FrozenSpatialPnrProblem *preparedProblem_ = nullptr;
   SpatialMoveTransaction *activeTransaction_ = nullptr;

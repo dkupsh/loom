@@ -154,15 +154,18 @@ public:
     for (std::size_t vertex = 0; vertex != vertexCount_; ++vertex)
       if (indegrees[vertex] == 0)
         pending.push_back(vertex);
-    OperandArrivalGraph result{vertexCount_, {}};
+    OperandArrivalGraph result{vertexCount_, 0, {}};
     result.edges.reserve(edges_.size());
     for (std::size_t next = 0; next != pending.size(); ++next) {
       const std::size_t vertex = pending[next];
+      const std::size_t first = result.edges.size();
       for (auto ordinal : incoming[vertex]) {
         const auto &edge = edges_[ordinal];
         if (components[edge.source] != components[edge.target])
           result.edges.push_back(edge);
       }
+      result.maximumInputs =
+          std::max(result.maximumInputs, result.edges.size() - first);
       for (auto ordinal : outgoing[vertex]) {
         const auto &edge = edges_[ordinal];
         if (components[edge.source] != components[edge.target] &&
@@ -201,13 +204,14 @@ using ProjectOperand =
         const OperandArrivalEdge &)>;
 
 llvm::Expected<std::uint64_t> measure(const OperandArrivalGraph &graph,
+                                      OperandArrivalScratch &scratch,
                                       ProjectOperand project) {
-  std::vector<std::uint64_t> starts(graph.vertexCount, 0);
-  struct Incoming final {
-    std::uint64_t arrival;
-    std::uint64_t buffer;
-  };
-  std::vector<Incoming> inputs;
+  if (graph.edges.empty())
+    return 0;
+  scratch.prepare(graph);
+  auto &starts = scratch.starts;
+  auto &inputs = scratch.inputs;
+  starts.assign(graph.vertexCount, 0);
   std::uint64_t total = 0;
   for (std::size_t first = 0; first != graph.edges.size();) {
     const std::size_t target = graph.edges[first].target;
@@ -373,6 +377,16 @@ llvm::Expected<ArrivalPath> persistentPath(const FabricArtifactView &fabric,
 
 } // namespace
 
+void OperandArrivalScratch::prepare(const OperandArrivalGraph &graph) {
+  starts.reserve(graph.vertexCount);
+  inputs.reserve(graph.maximumInputs);
+}
+
+std::size_t OperandArrivalScratch::retainedStorageBytes() const {
+  return starts.capacity() * sizeof(std::uint64_t) +
+         inputs.capacity() * sizeof(Incoming);
+}
+
 llvm::Expected<OperandArrivalGraph> freezeOperandArrivalGraph(
     llvm::ArrayRef<FrozenRecurrenceActor> actors,
     llvm::ArrayRef<FrozenRecurrenceEdge> actorEdges,
@@ -388,10 +402,11 @@ llvm::Expected<OperandArrivalGraph> freezeOperandArrivalGraph(
 }
 
 llvm::Expected<std::uint64_t>
-projectSpatialOperandArrivalMismatch(const SpatialCandidateState &candidate) {
+projectSpatialOperandArrivalMismatch(const SpatialCandidateState &candidate,
+                                     OperandArrivalScratch &scratch) {
   const auto &index = candidate.problem().recurrenceTiming();
   return measure(
-      index.operandArrivalGraph(),
+      index.operandArrivalGraph(), scratch,
       [&](const OperandArrivalEdge &edge)
           -> llvm::Expected<std::optional<TimedOperand>> {
         auto path = candidatePath(candidate, edge);
@@ -448,8 +463,9 @@ llvm::Expected<std::uint64_t> projectSpatialMappingGraphOperandArrivalMismatch(
       return invalid("selected compute binding has no parent PE");
     operandDepths.emplace(binding.realization, fabric.peOperandBufferSize(*pe));
   }
+  OperandArrivalScratch scratch;
   return measure(
-      builder.freeze(),
+      builder.freeze(), scratch,
       [&](const OperandArrivalEdge &edge)
           -> llvm::Expected<std::optional<TimedOperand>> {
         std::uint64_t latency = 0;

@@ -328,7 +328,8 @@ SpatialActionExecutorScratch::prepare(SpatialCandidateState &candidate,
   if (llvm::Error error = router_.prepare(candidate.problem(), workLedger,
                                           executionControl))
     return error;
-  auto objective = candidate.problem().objectiveProgram().evaluate(candidate);
+  auto objective = candidate.problem().objectiveProgram().evaluate(
+      candidate, candidateScratch_.operandArrivalScratch());
   if (!objective)
     return objective.takeError();
 
@@ -1849,7 +1850,8 @@ llvm::Expected<SpatialActionProbe> SpatialActionExecutorScratch::probeBatch(
   dse::ObjectiveVector objective = *currentObjective_;
   dse::ObjectiveSignedDifference difference;
   if (semanticChange) {
-    auto evaluated = candidate.problem().objectiveProgram().evaluate(candidate);
+    auto evaluated = candidate.problem().objectiveProgram().evaluate(
+        candidate, candidateScratch_.operandArrivalScratch());
     if (!evaluated)
       return restoreAfterFailure(move, evaluated.takeError(),
                                  negotiatedRouting);
