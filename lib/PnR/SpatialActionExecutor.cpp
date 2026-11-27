@@ -351,6 +351,22 @@ llvm::Error SpatialActionExecutorScratch::verifyCandidateProjection() const {
   auto cold = SpatialRouteCostState::create(*candidate_);
   if (!cold)
     return cold.takeError();
+  // Compare independent candidate projections at the same negotiated prices.
+  if (cold->presentPressure_ != routeCosts_->presentPressure_ ||
+      cold->historyPressure_ != routeCosts_->historyPressure_ ||
+      cold->tagResidentHistoryPressure_ !=
+          routeCosts_->tagResidentHistoryPressure_ ||
+      cold->tagEncodingHistoryPressure_ !=
+          routeCosts_->tagEncodingHistoryPressure_) {
+    cold->presentPressure_ = routeCosts_->presentPressure_;
+    cold->historyPressure_ = routeCosts_->historyPressure_;
+    cold->tagResidentHistoryPressure_ =
+        routeCosts_->tagResidentHistoryPressure_;
+    cold->tagEncodingHistoryPressure_ =
+        routeCosts_->tagEncodingHistoryPressure_;
+    if (llvm::Error error = cold->recomputeCommittedCosts())
+      return error;
+  }
   const auto sameSwitchRows = [&] {
     if (static_cast<bool>(routeCosts_->switchRows_) !=
         static_cast<bool>(cold->switchRows_))
