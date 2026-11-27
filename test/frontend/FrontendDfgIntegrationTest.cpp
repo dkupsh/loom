@@ -224,7 +224,9 @@ std::unique_ptr<llvm::Module> parseScalarReduction(const char *test,
 target datalayout = "e-m:e-p:64:64-i64:64-n32:64-S128"
 target triple = "riscv64-unknown-unknown-elf"
 
-define i32 @accum() {
+@accum_alias = internal alias i32 (), ptr @accum
+
+define dso_local i32 @accum() {
 entry:
   br label %loop
 
@@ -242,7 +244,7 @@ exit:
 
 define i32 @main() {
 entry:
-  %result = call i32 @accum()
+  %result = call i32 @accum_alias()
   %wrong = icmp ne i32 %result, 28
   %status = zext i1 %wrong to i32
   ret i32 %status

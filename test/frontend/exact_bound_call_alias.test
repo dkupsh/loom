@@ -1,0 +1,41 @@
+# RUN: split-file %s %t
+# RUN: %loom-raise %t/aliases.ll -o %t/aliases.mlir
+# RUN: FileCheck %s --input-file=%t/aliases.mlir
+
+# CHECK-LABEL: llvm.func @caller
+# CHECK-DAG:   llvm.mlir.addressof @preemptible
+# CHECK-DAG:   llvm.mlir.addressof @mismatched
+# CHECK:       llvm.invoke @target(
+# CHECK-SAME:  to ^{{[a-zA-Z0-9]+}} unwind ^{{[a-zA-Z0-9]+}}
+# CHECK:       llvm.call @target(
+# CHECK:       llvm.landingpad cleanup
+# CHECK:       llvm.resume
+
+#--- aliases.ll
+target datalayout = "e-m:e-p:64:64-i64:64-n32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+
+@alias = internal alias i32 (i32), ptr @target
+@chain = internal alias i32 (i32), ptr @alias
+@preemptible = weak alias i32 (i32), ptr @target
+@mismatched = internal alias i32 (i64), ptr @target
+
+declare i32 @personality(...)
+
+define internal i32 @target(i32 %x) {
+  ret i32 %x
+}
+
+define i32 @caller(i32 %arg, i64 %wide) personality ptr @personality {
+entry:
+  %value = invoke i32 @chain(i32 %arg) to label %normal unwind label %cleanup
+normal:
+  %result = call i32 @alias(i32 %value)
+  %a = call i32 @preemptible(i32 %result)
+  %b = call i32 @mismatched(i64 %wide)
+  %sum = add i32 %a, %b
+  ret i32 %sum
+cleanup:
+  %exception = landingpad { ptr, i32 } cleanup
+  resume { ptr, i32 } %exception
+}

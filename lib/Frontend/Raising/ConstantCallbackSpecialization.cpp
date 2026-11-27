@@ -1,16 +1,20 @@
 #include "Frontend/Raising/StructuredRaising.h"
 
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/GlobalAlias.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
+#include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/MD5.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Transforms/IPO/SCCP.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 
 #include <cstddef>
@@ -23,48 +27,83 @@ namespace {
 
 llvm::Error invalid(const llvm::Twine &message) {
   return llvm::createStringError(llvm::inconvertibleErrorCode(),
-                                 "constant_callback_specialization_invalid: " +
+                                 "exact_call_canonicalization_invalid: " +
                                      message);
+}
+
+// Match LLVM GlobalOpt's linkage condition for replacing an alias by its
+// aliasee. In particular, a locally bound alias may bypass ELF preemption of
+// an aliasee whose own symbol is preemptible.
+bool bindsInLinkageUnit(const llvm::GlobalValue &value) {
+  return !value.isInterposable() &&
+         (value.isDSOLocal() || value.isImplicitDSOLocal());
+}
+
+bool matchesCall(const llvm::CallBase &call, const llvm::Function &target) {
+  return !target.isDeclaration() &&
+         call.getFunctionType() == target.getFunctionType() &&
+         call.getCallingConv() == target.getCallingConv() &&
+         call.getCalledOperand()->getType() == target.getType();
+}
+
+void normalizeDirectAliases(llvm::Module &module) {
+  for (llvm::Function &function : module) {
+    for (llvm::Instruction &instruction : llvm::instructions(function)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+      if (!call || !llvm::isa<llvm::CallInst, llvm::InvokeInst>(call))
+        continue;
+      llvm::Value *operand = call->getCalledOperand();
+      if (!llvm::isa<llvm::GlobalAlias>(operand))
+        continue;
+      llvm::SmallPtrSet<const llvm::GlobalAlias *, 4> visited;
+      while (auto *alias = llvm::dyn_cast<llvm::GlobalAlias>(operand)) {
+        if (!bindsInLinkageUnit(*alias) ||
+            alias->getValueType() != call->getFunctionType() ||
+            !visited.insert(alias).second)
+          break;
+        operand = alias->getAliasee();
+      }
+      auto *target = llvm::dyn_cast<llvm::Function>(operand);
+      if (target && bindsInLinkageUnit(*target) && matchesCall(*call, *target))
+        call->setCalledOperand(target);
+    }
+  }
 }
 
 struct CallbackBinding final {
   unsigned argumentOrdinal;
-  llvm::Constant *value;
   llvm::Function *target;
 };
 
 bool isExactCallbackFormal(const llvm::Argument &argument,
                            const llvm::Function &target) {
-  bool usedAsCallee = false;
-  for (const llvm::Instruction &instruction :
-       llvm::instructions(argument.getParent())) {
-    const auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
-    if (!call || call->getCalledOperand()->stripPointerCasts() != &argument)
-      continue;
-    usedAsCallee = true;
-    if (call->getFunctionType() != target.getFunctionType() ||
-        call->getCallingConv() != target.getCallingConv())
+  if (argument.use_empty())
+    return false;
+  for (const llvm::Use &use : argument.uses()) {
+    const auto *call = llvm::dyn_cast<llvm::CallBase>(use.getUser());
+    if (!call || !llvm::isa<llvm::CallInst, llvm::InvokeInst>(call) ||
+        !call->isCallee(&use) || !matchesCall(*call, target))
       return false;
   }
-  return usedAsCallee;
+  return true;
 }
 
 llvm::SmallVector<CallbackBinding, 2> deriveBindings(llvm::CallBase &call,
                                                      llvm::Function &callee) {
   llvm::SmallVector<CallbackBinding, 2> bindings;
   if (callee.isDeclaration() || callee.isVarArg() || callee.getName().empty() ||
+      !bindsInLinkageUnit(callee) || call.getCallingConv() != callee.getCallingConv() ||
       call.arg_size() != callee.arg_size())
     return bindings;
 
   for (llvm::Argument &argument : callee.args()) {
     llvm::Value *actual = call.getArgOperand(argument.getArgNo());
-    auto *constant = llvm::dyn_cast<llvm::Constant>(actual);
-    auto *target = llvm::dyn_cast<llvm::Function>(actual->stripPointerCasts());
-    if (!constant || !target || target->isDeclaration() ||
+    auto *target = llvm::dyn_cast<llvm::Function>(actual);
+    if (!target || target->isDeclaration() ||
         target->getName().empty() || actual->getType() != argument.getType() ||
         !isExactCallbackFormal(argument, *target))
       continue;
-    bindings.push_back(CallbackBinding{argument.getArgNo(), constant, target});
+    bindings.push_back(CallbackBinding{argument.getArgNo(), target});
   }
   return bindings;
 }
@@ -121,11 +160,11 @@ llvm::Expected<llvm::Function *> getOrCreateSpecialization(
   clone->setComdat(nullptr);
   for (const CallbackBinding &binding : bindings) {
     llvm::Argument *argument = clone->getArg(binding.argumentOrdinal);
-    if (!argument || argument->getType() != binding.value->getType()) {
+    if (!argument || argument->getType() != binding.target->getType()) {
       clone->eraseFromParent();
       return invalid("cloned callback formal changed type");
     }
-    argument->replaceAllUsesWith(binding.value);
+    argument->replaceAllUsesWith(binding.target);
   }
   if (llvm::verifyFunction(*clone)) {
     clone->eraseFromParent();
@@ -136,12 +175,7 @@ llvm::Expected<llvm::Function *> getOrCreateSpecialization(
   return clone;
 }
 
-} // namespace
-
 llvm::Error specializeExactConstantCallbackCallSites(llvm::Module &module) {
-  if (llvm::verifyModule(module))
-    return invalid("LLVM module failed verification");
-
   llvm::SmallVector<llvm::CallBase *, 32> worklist;
   for (llvm::Function &function : module)
     appendCalls(function, worklist);
@@ -163,8 +197,97 @@ llvm::Error specializeExactConstantCallbackCallSites(llvm::Module &module) {
     call->setCalledFunction(*specialization);
   }
 
+  return llvm::Error::success();
+}
+
+llvm::Error normalizeProvenConstantCallbacks(llvm::Module &module) {
+  llvm::SmallVector<llvm::CallBase *, 8> indirectCalls;
+  for (llvm::Function &function : module)
+    for (llvm::Instruction &instruction : llvm::instructions(function))
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+          call && llvm::isa<llvm::CallInst, llvm::InvokeInst>(call) &&
+          call->isIndirectCall())
+        indirectCalls.push_back(call);
+  if (indirectCalls.empty())
+    return llvm::Error::success();
+
+  llvm::ValueToValueMapTy mapping;
+  std::unique_ptr<llvm::Module> probe = llvm::CloneModule(module, mapping);
+  constexpr llvm::StringLiteral probeMetadata = "loom.constant_callback_probe";
+  for (llvm::Function &function : *probe)
+    for (llvm::Instruction &instruction : llvm::instructions(function))
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction))
+        call->setMetadata(probeMetadata, nullptr);
+  for (auto [ordinal, call] : llvm::enumerate(indirectCalls)) {
+    auto *cloned = llvm::dyn_cast_or_null<llvm::CallBase>(mapping.lookup(call));
+    if (!cloned)
+      return invalid("constant-callback probe lost an indirect call");
+    llvm::Constant *value = llvm::ConstantInt::get(
+        llvm::Type::getInt64Ty(module.getContext()), ordinal);
+    cloned->setMetadata(
+        probeMetadata, llvm::MDNode::get(module.getContext(),
+                                         llvm::ConstantAsMetadata::get(value)));
+  }
+
+  llvm::LoopAnalysisManager loopAnalyses;
+  llvm::FunctionAnalysisManager functionAnalyses;
+  llvm::CGSCCAnalysisManager cgsccAnalyses;
+  llvm::ModuleAnalysisManager moduleAnalyses;
+  llvm::PassBuilder builder;
+  builder.registerModuleAnalyses(moduleAnalyses);
+  builder.registerCGSCCAnalyses(cgsccAnalyses);
+  builder.registerFunctionAnalyses(functionAnalyses);
+  builder.registerLoopAnalyses(loopAnalyses);
+  builder.crossRegisterProxies(loopAnalyses, functionAnalyses, cgsccAnalyses,
+                               moduleAnalyses);
+
+  llvm::ModulePassManager pipeline;
+  pipeline.addPass(llvm::IPSCCPPass(llvm::IPSCCPOptions().setFuncSpec(false)));
+  pipeline.run(*probe, moduleAnalyses);
+
+  for (llvm::Function &function : *probe) {
+    for (llvm::Instruction &instruction : llvm::instructions(function)) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+      if (!call)
+        continue;
+      llvm::MDNode *tag = call->getMetadata(probeMetadata);
+      if (!tag || tag->getNumOperands() != 1)
+        continue;
+      auto *metadata =
+          llvm::dyn_cast<llvm::ConstantAsMetadata>(tag->getOperand(0));
+      auto *ordinal =
+          metadata ? llvm::dyn_cast<llvm::ConstantInt>(metadata->getValue())
+                   : nullptr;
+      llvm::Function *target = call->getCalledFunction();
+      if (!ordinal || !target ||
+          ordinal->getZExtValue() >= indirectCalls.size())
+        continue;
+      llvm::CallBase *original = indirectCalls[ordinal->getZExtValue()];
+      llvm::Function *originalTarget = module.getFunction(target->getName());
+      if (!originalTarget || !matchesCall(*original, *originalTarget))
+        continue;
+      if (const auto *formal =
+              llvm::dyn_cast<llvm::Argument>(original->getCalledOperand());
+          formal && !isExactCallbackFormal(*formal, *originalTarget))
+        continue;
+      original->setCalledOperand(originalTarget);
+    }
+  }
+  return llvm::Error::success();
+}
+
+} // namespace
+
+llvm::Error canonicalizeExactLlvmCalls(llvm::Module &module) {
   if (llvm::verifyModule(module))
-    return invalid("callback specialization produced invalid LLVM IR");
+    return invalid("LLVM module failed verification");
+  normalizeDirectAliases(module);
+  if (llvm::Error error = normalizeProvenConstantCallbacks(module))
+    return error;
+  if (llvm::Error error = specializeExactConstantCallbackCallSites(module))
+    return error;
+  if (llvm::verifyModule(module))
+    return invalid("exact call canonicalization produced invalid LLVM IR");
   return llvm::Error::success();
 }
 

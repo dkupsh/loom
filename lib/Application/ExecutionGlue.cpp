@@ -4,6 +4,7 @@
 
 #include "Dataflow/IR/DataflowCanonicalEntity.h"
 #include "Dataflow/IR/DataflowOps.h"
+#include "Frontend/Raising/StructuredRaising.h"
 #include "Runtime/Gem5DispatchABI.h"
 #include "Runtime/Gem5SpatialBridgeABI.h"
 #include "Simulator/SimulationArtifacts.h"
@@ -1388,6 +1389,8 @@ llvm::Expected<std::unique_ptr<llvm::Module>> materializeHostDispatchModule(
     const ApplicationSourceInvocation &sourceInvocation,
     const ApplicationSpatialInvocationPlan &plan) {
   auto module = llvm::CloneModule(finalLinkedModule);
+  if (llvm::Error error = raising::canonicalizeExactLlvmCalls(*module))
+    return std::move(error);
   llvm::Type *i64 = llvm::Type::getInt64Ty(module->getContext());
   if (module->getGlobalVariable("__loom_dispatch_base", true))
     return invalid("final-linked module defines the reserved dispatch base");

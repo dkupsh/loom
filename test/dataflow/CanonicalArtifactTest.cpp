@@ -1314,6 +1314,75 @@ module attributes {
           "an undef pointer acquired an object-scoped memory service");
 }
 
+void exceptionalInvocationReachability() {
+  const char *test = "exceptionalInvocationReachability";
+  auto artifact = finalize(test, R"mlir(
+module {
+  dataflow.graph private @g(%start: none)
+      attributes {input_segments = array<i32: 0, 0, 0>,
+                  result_segments = array<i32: 0, 0, 0>} {
+    dataflow.graph.return values() streams() memories() complete(%start : none)
+  }
+  dataflow.thread private @t domain(#dataflow.thread_domain<dense>)()
+      ctrl (%start: none) {
+    %done = dataflow.graph.launch @g deps(%start) values() stream_inputs()
+        memories() stream_outputs() : (none) -> none
+    dataflow.thread.yield %done : none
+  }
+  llvm.func @owner() {
+    %handle = dataflow.thread.launch @t() : () -> !dataflow.thread_token
+    llvm.return
+  }
+  llvm.func @personality(...) -> i32
+  llvm.func @direct_entry() attributes {personality = @personality} {
+    llvm.invoke @owner() to ^normal unwind ^exception : () -> ()
+  ^normal:
+    llvm.return
+  ^exception:
+    %error = llvm.landingpad cleanup : !llvm.struct<(ptr, i32)>
+    llvm.resume %error : !llvm.struct<(ptr, i32)>
+  }
+  llvm.func @unknown_entry(%callee: !llvm.ptr)
+      attributes {personality = @personality} {
+    llvm.invoke %callee() to ^normal unwind ^exception : !llvm.ptr, () -> ()
+  ^normal:
+    llvm.return
+  ^exception:
+    %error = llvm.landingpad cleanup : !llvm.struct<(ptr, i32)>
+    llvm.resume %error : !llvm.struct<(ptr, i32)>
+  }
+  llvm.func @recursive_entry() {
+    llvm.call @owner() : () -> ()
+    llvm.call @recursive_entry() : () -> ()
+    llvm.return
+  }
+  llvm.func @absent_entry() {
+    llvm.return
+  }
+}
+)mlir");
+  const auto &view = artifact.view();
+  auto roots = take(test,
+      view.projectRootThreadLaunchesReachableFromAbiEntry("direct_entry"));
+  require(test, roots.size() == 1, "direct invoke did not reach the root");
+  auto paths = take(test, view.projectRootThreadInvocationPathsFromAbiEntry(
+                              "direct_entry", roots.front()));
+  require(test, paths.size() == 1 && paths.front().calls.size() == 1 &&
+                    llvm::isa<mlir::LLVM::InvokeOp>(
+                        paths.front().calls.front().getOperation()),
+          "direct path lost its invoke edge");
+  auto absent = take(test,
+      view.projectRootThreadLaunchesReachableFromAbiEntry("absent_entry"));
+  require(test, absent.empty(), "an uncalled owner became reachable");
+  for (const char *entry : {"unknown_entry", "recursive_entry"}) {
+    auto unproved = view.projectRootThreadLaunchesReachableFromAbiEntry(entry);
+    require(test, !unproved, "an unproved closure was admitted");
+    require(test, llvm::errorToErrorCode(unproved.takeError()) ==
+                      std::errc::not_supported,
+            "an unproved closure lost its unsupported result");
+  }
+}
+
 void registeredIntrinsicCarrierFinalizes() {
   const char *test = "registeredIntrinsicCarrierFinalizes";
   CanonicalDataflowArtifact artifact = finalize(test, R"mlir(
@@ -1354,6 +1423,7 @@ int main() {
   pointerMemoryServiceIsOneLogicalRoot();
   exceptionalPointerCannotAcquireMemoryService();
   registeredIntrinsicCarrierFinalizes();
+  exceptionalInvocationReachability();
   llvm::outs() << "all canonical dataflow artifact tests passed\n";
   return EXIT_SUCCESS;
 }

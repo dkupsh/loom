@@ -10,6 +10,7 @@
 #include "llvm/Support/Error.h"
 
 #include <functional>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -19,6 +20,12 @@ namespace {
 llvm::Error invocationPathError(const llvm::Twine &message) {
   return llvm::createStringError(
       llvm::inconvertibleErrorCode(),
+      "dataflow_direct_invocation_invalid: " + message);
+}
+
+llvm::Error unsupportedInvocation(const llvm::Twine &message) {
+  return llvm::createStringError(
+      std::make_error_code(std::errc::not_supported),
       "dataflow_direct_invocation_invalid: " + message);
 }
 
@@ -33,36 +40,49 @@ enumerateDirectInvocationPaths(mlir::ModuleOp module,
                                "callable");
 
   std::vector<CanonicalDirectInvocationPathView> result;
-  if (entry == target) {
+  if (entry == target)
     result.push_back({});
-    return result;
-  }
 
-  std::vector<mlir::Operation *> path;
+  std::vector<mlir::CallOpInterface> path;
   llvm::SmallPtrSet<mlir::Operation *, 16> active;
   std::function<llvm::Error(mlir::LLVM::LLVMFuncOp)> visit =
       [&](mlir::LLVM::LLVMFuncOp function) -> llvm::Error {
     if (!active.insert(function.getOperation()).second)
-      return invocationPathError("application invocation closure is "
-                                 "recursive");
+      return unsupportedInvocation("application invocation closure is "
+                                   "recursive at '" + function.getSymName() +
+                                   "'");
     llvm::Error error = llvm::Error::success();
-    function.walk([&](mlir::LLVM::CallOp call) {
+    function.walk([&](mlir::Operation *operation) {
       if (error)
         return mlir::WalkResult::interrupt();
-      if (!call.getCalleeAttr()) {
-        error = invocationPathError(
-            "application invocation closure contains an indirect call");
+      if (!mlir::isa<mlir::LLVM::CallOp, mlir::LLVM::InvokeOp>(operation))
+        return mlir::WalkResult::advance();
+      auto call = mlir::cast<mlir::CallOpInterface>(operation);
+      auto symbol = call.getCallableForCallee().dyn_cast<mlir::SymbolRefAttr>();
+      if (!symbol) {
+        const llvm::StringRef kind =
+            mlir::isa<mlir::LLVM::InvokeOp>(operation) ? "invoke" : "call";
+        error = unsupportedInvocation("application invocation closure "
+                                      "contains an indirect " + kind + " in '" +
+                                      function.getSymName() + "'");
         return mlir::WalkResult::interrupt();
       }
       auto callee =
           mlir::SymbolTable::lookupNearestSymbolFrom<mlir::LLVM::LLVMFuncOp>(
-              call, call.getCalleeAttr());
-      if (!callee || callee.isExternal())
+              operation, symbol);
+      if (!callee) {
+        error = unsupportedInvocation("application invocation closure "
+                                      "contains an unresolved callee '" +
+                                      symbol.getRootReference().getValue() +
+                                      "' in '" + function.getSymName() + "'");
+        return mlir::WalkResult::interrupt();
+      }
+      if (callee.isExternal())
         return mlir::WalkResult::advance();
-      path.push_back(call.getOperation());
+      path.push_back(call);
       if (callee == target)
         result.push_back({path});
-      else if (llvm::Error nested = visit(callee))
+      if (llvm::Error nested = visit(callee))
         error = std::move(nested);
       path.pop_back();
       return error ? mlir::WalkResult::interrupt()

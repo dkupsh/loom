@@ -114,15 +114,12 @@ public:
 
   explicit ClosedIntegerExpressionEvaluator(
       const CanonicalDirectInvocationPathView &path) {
-    for (mlir::Operation *operation : path.calls) {
-      auto call = llvm::dyn_cast_or_null<mlir::LLVM::CallOp>(operation);
-      if (!call || !call.getCalleeAttr()) {
-        validPath = false;
-        return;
-      }
-      auto callee =
-          mlir::SymbolTable::lookupNearestSymbolFrom<mlir::LLVM::LLVMFuncOp>(
-              call, call.getCalleeAttr());
+    for (mlir::CallOpInterface call : path.calls) {
+      auto symbol = call.getCallableForCallee().dyn_cast<mlir::SymbolRefAttr>();
+      auto callee = symbol
+                        ? mlir::SymbolTable::lookupNearestSymbolFrom<
+                              mlir::LLVM::LLVMFuncOp>(call, symbol)
+                        : mlir::LLVM::LLVMFuncOp{};
       if (!callee ||
           !incomingCalls.try_emplace(callee.getOperation(), call).second) {
         validPath = false;
@@ -165,10 +162,10 @@ private:
       auto incoming = incomingCalls.find(function.getOperation());
       if (incoming == incomingCalls.end() ||
           argument.getArgNumber() >=
-              incoming->second.getCalleeOperands().size())
+              incoming->second.getArgOperands().size())
         return std::nullopt;
       return evaluate(
-          incoming->second.getCalleeOperands()[argument.getArgNumber()]);
+          incoming->second.getArgOperands()[argument.getArgNumber()]);
     }
 
     auto result = llvm::dyn_cast<mlir::OpResult>(value);
@@ -230,7 +227,7 @@ private:
   llvm::DenseMap<mlir::Value, mlir::Attribute> values;
   llvm::DenseSet<mlir::Value> unavailable;
   llvm::DenseSet<mlir::Value> active;
-  llvm::DenseMap<mlir::Operation *, mlir::LLVM::CallOp> incomingCalls;
+  llvm::DenseMap<mlir::Operation *, mlir::CallOpInterface> incomingCalls;
   bool validPath = true;
 };
 

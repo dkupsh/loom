@@ -107,6 +107,10 @@ paths, or candidate fields to either persistent Simulation family.
 
 For whole-callable Spatial ownership, the oracle resolves each exact finite,
 acyclic direct-call path from the execution entry to the selected callable.
+Static application reachability includes direct invokes. An invocation
+capture that requires a call-site continuation may use an invoke only when
+it can preserve the unwind edge and cleanup behavior. A capture owner without
+that support returns `Unsupported` for the affected path.
 For operation-owned Spatial ownership, it consumes the exact invocation-local
 ownership derivation, reimports that derivation's parent Structured Program,
 reapplies the selected typed decision without changing ownership, and observes

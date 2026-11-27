@@ -236,6 +236,13 @@ library spelling is not a semantic proof. The first version deliberately has
 no such opaque-library model; it is reopened only when a required library body
 cannot be exposed through the ordinary final LLVM link.
 
+A named LLVM function alias is a symbol-bound call operand. Raising may
+normalize that operand to its defined function when every alias and the
+function bind within the linkage unit and the chain consists of exact alias
+references. The function type, address space, and calling convention must
+match the call. The aliases and all uses other than the called operand remain
+intact. This preserves the normal and unwind destinations of an invoke.
+
 Mechanical raising may devirtualize an indirect call only when pinned LLVM
 interprocedural constant propagation proves one exact direct `Function`
 target in the complete linked module and the call and target function types

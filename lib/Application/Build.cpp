@@ -192,7 +192,13 @@ publishApplicationWorkloads(
     if (!invocationPaths)
       return invocationPaths.takeError();
     if (llvm::any_of(*invocationPaths,
-                     [](const auto &path) { return path.calls.empty(); }))
+                     [](const auto &path) {
+                       return path.calls.empty() ||
+                              llvm::any_of(path.calls, [](auto edge) {
+                                return llvm::isa<mlir::LLVM::InvokeOp>(
+                                    edge.getOperation());
+                              });
+                     }))
       return std::variant<std::vector<ArtifactRootReference>,
                           UnsupportedApplicationBuild>{
           UnsupportedApplicationBuild{

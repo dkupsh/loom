@@ -1,4 +1,5 @@
 #include "Simulator/NativeSimulationOracle.h"
+#include "Frontend/Raising/StructuredRaising.h"
 
 #include "NativeExecutionSupport.h"
 
@@ -1362,6 +1363,8 @@ executeNativeSimulationInputCapture(
           const llvm::orc::LLJIT &jit) -> llvm::Expected<CaptureCallbackNames> {
         if (llvm::Error error = detail::admitNativeHostModule(native, jit))
           return std::move(error);
+        if (llvm::Error error = raising::canonicalizeExactLlvmCalls(native))
+          return std::move(error);
         return instrumentCapture(native, plan, entrySymbol);
       });
 }
@@ -1383,6 +1386,8 @@ executeStructuredDirectCallSimulationInputCapture(
       [&](llvm::Module &target,
           const llvm::orc::LLJIT &jit) -> llvm::Expected<CaptureCallbackNames> {
         if (llvm::Error error = detail::admitNativeHostModule(target, jit))
+          return std::move(error);
+        if (llvm::Error error = raising::canonicalizeExactLlvmCalls(target))
           return std::move(error);
         if (llvm::Error error = replaceCallableBody(
                 target, *module, plan.invocationPath.back().hostCalleeSymbol))

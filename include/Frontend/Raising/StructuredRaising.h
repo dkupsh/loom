@@ -21,16 +21,10 @@ struct StructuredRaisingOptions {
   bool applyPassManagerCommandLineOptions = false;
 };
 
-/// Projects only exact, signature-preserving callback targets proven by the
-/// pinned LLVM interprocedural analysis. All other proof-clone rewrites are
-/// discarded, so this remains a mechanical LLVM normalization.
-llvm::Error normalizeProvenConstantCallbacks(llvm::Module &module);
-
-/// Clones a defined dispatcher for each distinct set of exact function
-/// constants passed to callback formals that are used directly as callees.
-/// Each clone replaces only those formal uses, and each original call site is
-/// redirected to the matching clone. Unknown callback values remain indirect.
-llvm::Error specializeExactConstantCallbackCallSites(llvm::Module &module);
+/// Canonicalizes exact call targets before LLVM import or native capture.
+/// Uses explicit locally bound symbol aliases, pinned LLVM constant proofs,
+/// and per-site exact callback bindings.
+llvm::Error canonicalizeExactLlvmCalls(llvm::Module &module);
 
 /// Imports one verified LLVM module, performs the exact mechanical raising
 /// pipeline, and publishes the resulting immutable Structured Program view.

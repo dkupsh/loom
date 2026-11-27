@@ -339,10 +339,14 @@ deriveApplicationSpatialInvocationPlanImpl(
       for (const auto pathIndexed : llvm::enumerate(*paths)) {
         llvm::SmallVector<mlir::LLVM::CallOp, 4> path;
         path.reserve(pathIndexed.value().calls.size());
-        for (mlir::Operation *operation : pathIndexed.value().calls) {
+        for (mlir::CallOpInterface edge : pathIndexed.value().calls) {
+          auto *operation = edge.getOperation();
           auto call = llvm::dyn_cast_or_null<mlir::LLVM::CallOp>(operation);
           if (!call)
-            return invalid("canonical invocation path contains a non-call");
+            return llvm::createStringError(
+                std::errc::not_supported,
+                "application_execution_glue_unsupported: invocation capture "
+                "requires a call without an unwind successor");
           path.push_back(call);
         }
         std::vector<sim::OperationMemorySourceBinding> memorySources;

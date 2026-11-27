@@ -13,6 +13,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/Value.h"
+#include "mlir/Interfaces/CallInterfaces.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
@@ -138,10 +139,10 @@ llvm::Expected<DynamicWorkStableItemKey>
 decodeDynamicWorkStableItemKey(llvm::ArrayRef<std::uint8_t> bytes);
 
 /// One root-to-leaf direct-call path from an application ABI entry to the
-/// LLVM callable that owns a root thread launch. Operations borrow the
-/// imported canonical program and remain invocation-local derived state.
+/// LLVM callable that owns a root thread launch. Edges are LLVM calls and
+/// invokes. They borrow the imported program and remain invocation-local.
 struct CanonicalDirectInvocationPathView {
-  std::vector<mlir::Operation *> calls;
+  std::vector<mlir::CallOpInterface> calls;
 };
 
 struct CanonicalStaticGraphLaunchView {
