@@ -81,6 +81,16 @@ are the legal ranges; consumers choose values within them.
 | `MemoryCarried` | in-place read-after-write across iterations, including backward sweeps and DP lookback | distance 1-8; direction `Forward, Backward` | a memory dependence between iterations |
 | `Worklist` | an explicit queue or stack | form `Queue, Stack`; capacity 4-64 | a data-dependent loop over a pointer-indexed buffer |
 
+For `ScatterUpdate`, initialization and the measured update sequence are
+distinct phases. Initialization writes are excluded from the conflict-rate
+denominator. Every update in the measured sequence is counted, and is a
+conflict exactly when its bin was written during initialization or by an
+earlier measured update. Merely allocating or zero-filling the output array
+does not count as a scatter update. The emitted workload identifies the
+initialization updates and measured sequence explicitly. Thus an empty
+initialization followed by distinct-bin updates realizes 0 per mille, while
+initializing a bin and then updating only that bin realizes 1000 per mille.
+
 ### Operations And Types
 
 Every archetype also takes two cross-cutting parameters:
