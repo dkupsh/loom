@@ -34,7 +34,7 @@ void upsample_linear_ref(const float *input, float *output,
 
 void initialize_input(std::array<float, kInputSize> &input) {
     for (uint32_t i = 0; i < kInputSize; ++i) {
-        input[i] = std::sinf(2.0f * 3.14159f * static_cast<float>(i) / 16.0f);
+        input[i] = std::sin(2.0f * 3.14159f * static_cast<float>(i) / 16.0f);
     }
 }
 
