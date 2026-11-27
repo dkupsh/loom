@@ -91,6 +91,7 @@
 #include "Frontend/Analysis/CallableRegions.h"
 #include "PreservedHints.h"
 
+#include "mlir/Analysis/TopologicalSortUtils.h"
 #include "mlir/Conversion/ControlFlowToSCF/ControlFlowToSCF.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlow.h"
@@ -106,6 +107,7 @@
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassRegistry.h"
 #include "mlir/Transforms/CFGToSCF.h"
@@ -113,6 +115,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Intrinsics.h"
 
@@ -685,10 +688,56 @@ bool useIsInsideLocalRegion(::mlir::OpOperand &use,
   return callableBlock && members.contains(callableBlock);
 }
 
+// Landing pads must retain the defining operations of their clauses. In
+// particular, the LLVM exporter only emits constant filters, even though the
+// MLIR verifier does not check them. Keep the dependency chain outside the
+// extracted region so that no link in it becomes a structured live-out.
+::std::optional<::llvm::SetVector<::mlir::Operation *>>
+collectLocalClauseDefinitions(
+    ::mlir::Region &callableRegion, const LocalRegionPlan &plan,
+    const ::llvm::DenseSet<::mlir::Block *> &members,
+    ::mlir::DominanceInfo &dominance) {
+  ::llvm::SmallVector<::mlir::Value, 8> pending;
+  callableRegion.walk([&](::mlir::LLVM::LandingpadOp pad) {
+    pending.append(pad.getOperands().begin(), pad.getOperands().end());
+  });
+
+  ::llvm::DenseSet<::mlir::Value> visited;
+  ::llvm::SetVector<::mlir::Operation *> definitions;
+  while (!pending.empty()) {
+    ::mlir::Value value = pending.pop_back_val();
+    if (!visited.insert(value).second)
+      continue;
+    ::mlir::Block *block =
+        callableRegion.findAncestorBlockInRegion(*value.getParentBlock());
+    if (!block)
+      continue;
+    ::mlir::Operation *def = value.getDefiningOp();
+    if (members.contains(block)) {
+      if (!def || def->getBlock() != block || def->getNumRegions() != 0 ||
+          !::mlir::isPure(def))
+        return ::std::nullopt;
+      definitions.insert(def);
+    }
+    // A filter assembled outside the candidate can still depend on a
+    // definition inside it, such as an address inserted into the array.
+    if (def)
+      pending.append(def->operand_begin(), def->operand_end());
+  }
+
+  for (::mlir::Operation *def : definitions)
+    for (::mlir::Value operand : def->getOperands())
+      if (!definitions.contains(operand.getDefiningOp()) &&
+          !dominance.dominates(operand, &plan.entry->front()))
+        return ::std::nullopt;
+  return ::mlir::topologicalSort(definitions);
+}
+
 ::std::optional<::llvm::SmallVector<::mlir::Value, 8>>
 collectLocalLiveOuts(::mlir::Region &callableRegion,
                      const LocalRegionPlan &plan,
                      const ::llvm::DenseSet<::mlir::Block *> &members,
+                     const ::llvm::SetVector<::mlir::Operation *> &outside,
                      ::mlir::DominanceInfo &dominance) {
   ::llvm::SmallVector<::mlir::Value, 8> liveOuts;
   auto consider = [&](::mlir::Value value) {
@@ -707,8 +756,9 @@ collectLocalLiveOuts(::mlir::Region &callableRegion,
       for (::mlir::BlockArgument argument : block->getArguments())
         consider(argument);
     for (::mlir::Operation &operation : *block)
-      for (::mlir::Value result : operation.getResults())
-        consider(result);
+      if (!outside.contains(&operation))
+        for (::mlir::Value result : operation.getResults())
+          consider(result);
   }
 
   for (::mlir::Value liveOut : liveOuts)
@@ -738,8 +788,13 @@ bool structureLocalRegion(::mlir::Operation *clonedCallable,
       if (!members.contains(predecessor) &&
           !originalDominance.isReachableFromEntry(predecessor))
         return false;
-  auto liveOuts =
-      collectLocalLiveOuts(callableRegion, plan, members, originalDominance);
+  auto clauseDefinitions =
+      collectLocalClauseDefinitions(callableRegion, plan, members,
+                                    originalDominance);
+  if (!clauseDefinitions)
+    return false;
+  auto liveOuts = collectLocalLiveOuts(callableRegion, plan, members,
+                                      *clauseDefinitions, originalDominance);
   if (!liveOuts)
     return false;
 
@@ -753,6 +808,8 @@ bool structureLocalRegion(::mlir::Operation *clonedCallable,
   rewriter.setInsertionPointToStart(plan.entry);
   auto execute = ::mlir::scf::ExecuteRegionOp::create(
       rewriter, location, resultTypes, /*no_inline=*/true);
+  for (::mlir::Operation *def : *clauseDefinitions)
+    rewriter.moveOpBefore(def, execute);
   ::mlir::Region &localRegion = execute.getRegion();
   ::mlir::Block *gateway = new ::mlir::Block;
   ::mlir::Block *innerEntry = new ::mlir::Block;

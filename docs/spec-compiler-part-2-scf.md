@@ -72,7 +72,12 @@ terminator, or an unproved loop-hint association prevents only a region whose
 boundary contains that obstacle. A block containing an LLVM landing pad stays
 in the callable CFG with the landing pad first at the invoke's unwind
 destination. This preserves its exceptional entry, personality, and clauses
-while allowing independent regions in that callable to structure. A
+while allowing independent regions in that callable to structure. Catch and
+filter clauses retain their original defining operations, including the
+dependencies of filter arrays. When a local region contains those definitions,
+raising keeps them outside the structured region if they can move to the
+region entry without changing their operands or effects. A candidate with an
+unproved clause dependency keeps its original control. A
 candidate with no common continuation or no exact live-out boundary remains
 in `cf` form without preventing independent regions in the same callable
 from being recovered.
@@ -1794,7 +1799,8 @@ Tests protect only stable contracts:
 
 * imported LLVM function ABI facts remain owned by the original `llvm.func`;
 * CFG recovery preserves the landing pad at an invoke's unwind destination
-  while recovering independent normal control in the same callable;
+  and the catch and filter constants while recovering independent normal
+  control in the same callable;
 * exact aliases normalize while non-equivalent LLVM operations remain
   preserved;
 * ordinary calls are not expanded from symbol names or arity;

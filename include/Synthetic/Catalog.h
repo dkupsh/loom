@@ -13,7 +13,7 @@
 namespace loom::synthetic {
 
 inline constexpr llvm::StringLiteral generatorVersion =
-    "loom.synthetic_workload.generator 1.0-pre.7";
+    "loom.synthetic_workload.generator 1.0-pre.8";
 
 enum class SyntheticArchetype : std::uint8_t {
   SerialChain,
