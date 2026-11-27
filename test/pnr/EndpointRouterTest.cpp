@@ -149,6 +149,12 @@ void arbitraryTopologyAndCanonicalTieBreak() {
       __func__, scratch.search(request(fixture, branchSource, requiredGroup,
                                        equalTargets, branchRanks, 1, 64)));
   requirePath(__func__, groupFiltered, 2, 5, 1, groupEightPath);
+  auto excluded =
+      request(fixture, sources, unrestricted, targetFour, rankZero, 1, 64);
+  excluded.excludedAttachmentEndpoints = branchSource;
+  const std::array<PnrIndex, 2> nonReentryPath{{0, 2}};
+  requirePath(__func__, take(__func__, scratch.search(excluded)), 0, 4, 11,
+              nonReentryPath);
   if (scratch.retainedStorageBytes() != retained)
     fail(__func__, "warm route search changed retained scratch storage");
 }
@@ -358,6 +364,27 @@ void timingAwareArrivalAndBoundary() {
       scratch.heuristicCacheHitCount() != 1)
     fail(__func__,
          "timing-aware search did not reuse its admissible route heuristic");
+
+  const std::array<PnrIndex, 2> multiSources{{0, 5}};
+  const std::array<PnrIndex, 2> multiSourceGroups{
+      {Fixture::noReplicationGroup, Fixture::noReplicationGroup}};
+  const std::array<std::uint64_t, 2> multiSourceArrivals{
+      {std::numeric_limits<std::uint64_t>::max(), 0}};
+  auto finiteAlternative = combinational;
+  finiteAlternative.sourceEndpoints = multiSources;
+  finiteAlternative.sourceReplicationGroups = multiSourceGroups;
+  finiteAlternative.sourceTimingArrivalQuanta = multiSourceArrivals;
+  const auto alternative = take(__func__, scratch.search(finiteAlternative));
+  if (alternative.source != 5 || alternative.target != 4)
+    fail(__func__, "unrepresentable source slack hid a finite route");
+  finiteAlternative.sourceEndpoints =
+      llvm::ArrayRef(multiSources).take_front(1);
+  finiteAlternative.sourceReplicationGroups =
+      llvm::ArrayRef(multiSourceGroups).take_front(1);
+  finiteAlternative.sourceTimingArrivalQuanta =
+      llvm::ArrayRef(multiSourceArrivals).take_front(1);
+  expectFailure(__func__, scratch.search(finiteAlternative),
+                EndpointRouteSearchFailureKind::Unreachable);
 }
 
 void failureKindSpellings() {

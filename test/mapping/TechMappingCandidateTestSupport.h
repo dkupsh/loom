@@ -20,6 +20,10 @@ void exerciseHandshakeCandidateRefcounts(
 
 adg::FinalizedFabricDesign
 buildTemporalCapacityFabric(const ArtifactStore &store);
+adg::FinalizedFabricDesign
+buildSharedBoundaryTemporalCapacityFabric(const ArtifactStore &store);
+void exerciseFrozenRouteReplication(
+    const pnr::FrozenSpatialPnrProblemHandle &problem);
 
 adg::FinalizedFabricDesign
 buildTemporalSwitchPackingFabric(const ArtifactStore &store,

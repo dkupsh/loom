@@ -6,8 +6,11 @@
 #include "Mapping/Artifact/MappingConstraintSet.h"
 #include "Mapping/Artifact/SpatialPhysicalDemandProjection.h"
 #include "PnR/PnrConfig.h"
+#include "PnR/SpatialActionExecutor.h"
+#include "PnR/SpatialAnnealingSearch.h"
 #include "PnR/SpatialCandidateInitializer.h"
 #include "PnR/SpatialCandidateState.h"
+#include "PnR/SpatialExactRepair.h"
 #include "PnR/SpatialPnrProblem.h"
 
 #include "HandshakeProjectionTestSupport.h"
@@ -268,6 +271,103 @@ void temporalIngressServiceAdmission() {
   requireSuccess(candidate->verify());
 }
 
+void repairAtFirstCompletedLevel(
+    const pnr::FrozenSpatialPnrProblemHandle &problem) {
+  auto candidate = take(pnr::createCanonicalSpatialCandidate(problem));
+  const auto &realizations = problem->realizations();
+  const auto overuse = problem->capacity().computeInstructionContextOveruse();
+  const auto occupied = llvm::find(overuse, 1);
+  if (occupied == overuse.end())
+    fail("repair handoff fixture has no overused compute context");
+  const auto context = static_cast<pnr::PnrIndex>(occupied - overuse.begin());
+  const auto placements = realizations.computePlacements();
+  const auto placement = llvm::find_if(placements, [&](const auto &choice) {
+    return context >= choice.contextOffset &&
+           context - choice.contextOffset < choice.contextCount;
+  });
+  if (placement == placements.end())
+    fail("overused context has no owner placement");
+  const auto placementOrdinal =
+      static_cast<pnr::PnrIndex>(placement - placements.begin());
+  const auto ports = problem->ports().portDemands();
+  std::vector<pnr::PnrIndex> attachments;
+  for (const auto &port : ports)
+    attachments.push_back(
+        problem->ports()
+            .placementDomains()[port.placementDomainOffset + placementOrdinal]
+            .attachmentOptionOffset);
+  const std::array bindings = {
+      pnr::SpatialComputeBindingSelection{placementOrdinal, context}};
+  const auto boundaries = candidate->graphBoundaryAttachmentSelections();
+  auto makeParent = [&] {
+    return take(pnr::SpatialCandidateState::create(
+        problem, {bindings, {}, attachments, boundaries, {}, {}, {}, {}, {}}));
+  };
+  const pnr::SpatialMappingAction route =
+      pnr::SpatialTransportRoutingAction{pnr::SpatialGlobalRoutingAction{}};
+  for (bool expectMemo : {false, true}) {
+    auto parent = makeParent();
+    pnr::SpatialActionExecutorScratch executor;
+    requireSuccess(executor.prepare(*parent));
+    auto probe = take(executor.probe(*parent, route));
+    requireSuccess(probe.commit());
+    pnr::SpatialAnnealingSearchScratch annealing;
+    const auto searched = take(annealing.run(parent, 0));
+    if (!searched.repairReadyHandoff || searched.temperatureLevelCount != 1 ||
+        searched.annealingBaseProposalSlots != 1 ||
+        parent->atomicCapacityOveruse() == 0)
+      fail("annealing missed the first completed capacity-only level");
+    for (std::uint32_t ordinal = 0; ordinal < resolvedPnrViolationKindCount;
+         ++ordinal) {
+      const auto kind = static_cast<ResolvedPnrViolationKind>(ordinal);
+      if (kind != ResolvedPnrViolationKind::CapacityOveruse &&
+          take(pnr::spatialMappingViolationValue(*parent, kind)) != 0)
+        fail("repair-ready handoff retained a non-capacity violation");
+    }
+    std::uint64_t planned = 0;
+    std::uint64_t consumed = 0;
+    std::array<pnr::SpatialPnrWorkCounterRef, pnr::spatialPnrWorkKindCount>
+        counters{};
+    counters[static_cast<std::size_t>(
+        pnr::SpatialPnrWorkKind::ExactRepairSolverCall)] = {&planned,
+                                                            &consumed};
+    auto stream = pnr::DeterministicPnrRandomStream::create(
+        problem->config().policy().determinism.masterSeed, 0,
+        pnr::PnrRandomStreamPurpose::ExactRepair);
+    pnr::SpatialExactRepairScratch repair;
+    const auto ledger = pnr::SpatialPnrWorkLedgerView(counters);
+    const auto solverLimit =
+        problem->config().policy().search.exactRepair.maxSolverCalls;
+    if (!expectMemo) {
+      auto interruptedStream = stream;
+      const ExecutionControlView stopAfterOneCall(
+          &consumed, [](const void *count) {
+            return *static_cast<const std::uint64_t *>(count) == 1;
+          });
+      const auto stopped =
+          take(repair.repair(*parent, 0, solverLimit, interruptedStream, ledger,
+                             std::nullopt, stopAfterOneCall));
+      if (stopped.kind != pnr::SpatialExactRepairResultKind::TimedOut ||
+          stopped.solverCalls != 1 || stopped.logicalSolverCalls != 1 ||
+          planned != 1 || consumed != 1 || parent->atomicCapacityOveruse() != 1)
+        fail("interrupted atomic repair lost its completed solve or mutated "
+             "the parent");
+      requireSuccess(parent->verify());
+      planned = consumed = 0;
+    }
+    const auto result =
+        take(repair.repair(*parent, 0, solverLimit, stream, ledger));
+    if (result.kind != pnr::SpatialExactRepairResultKind::Repaired ||
+        parent->atomicCapacityOveruse() != 0 || planned == 0 ||
+        planned != consumed || consumed != result.logicalSolverCalls ||
+        result.solverCalls != (expectMemo ? 0 : consumed))
+      fail("atomic repair lost the assignment or its logical solver debit");
+    requireSuccess(parent->verify());
+    llvm::outs() << "atomic repair consumed " << consumed << " logical and "
+                 << result.solverCalls << " physical solver calls\n";
+  }
+}
+
 void computeBoundaryClosure() {
   TemporaryDirectory directory;
   loom::ArtifactStore store(directory.path());
@@ -314,7 +414,8 @@ void computeBoundaryClosure() {
 
   const auto freezeAlternative =
       [&](const loom::fabric::FinalizedFabricRoot &root,
-          llvm::StringRef fixture) -> loom::pnr::FrozenSpatialPnrProblemHandle {
+          llvm::StringRef fixture, const pnr::ResolvedPnrConfigView &config)
+      -> loom::pnr::FrozenSpatialPnrProblemHandle {
     auto mappingModule = parseTechMapping(
         context, computeBoundaryMappingText(dataflowView, root.view(), true));
     if (!mappingModule)
@@ -334,18 +435,34 @@ void computeBoundaryClosure() {
             *constraintRoots.begin(), dataflowView, tech.view(), root.view(),
             store));
     return take(loom::pnr::freezeSpatialPnrProblem(
-        dataflowView, tech.view(), root.view(), spatialConfig,
+        dataflowView, tech.view(), root.view(), config,
         alternativeConstraints.view()));
   };
 
+  auto firstVerified = buildSpatialPnrTestResolvedConfig();
+  auto &search = firstVerified.dse.spatialPnr.search;
+  search.completionGoal = ResolvedPnrCompletionGoal::FirstVerifiedCandidate;
+  search.annealingSearch().actionProposal = {0, 1, 0};
+  auto &schedule = search.annealingSearch().annealing;
+  schedule.calibrationProposalCount = 1;
+  schedule.fallbackTemperature = 8;
+  schedule.minimumTemperature = 1;
+  schedule.coolingRatio = {1, 2};
+  schedule.proposalsPerLevelBase = 1;
+  schedule.proposalsPerMovableDecision = 0;
+  auto sharedBoundaryDesign = buildSharedBoundaryTemporalCapacityFabric(store);
+  repairAtFirstCompletedLevel(freezeAlternative(
+      sharedBoundaryDesign.roots().front(), "capacity-repair-handoff",
+      take(pnr::projectResolvedSpatialPnrConfigView(firstVerified))));
+
   auto switchDesign = loom::test::buildTemporalSwitchPackingFabric(store);
-  auto switchProblem =
-      freezeAlternative(switchDesign.roots().front(), "switch-packing");
+  auto switchProblem = freezeAlternative(switchDesign.roots().front(),
+                                         "switch-packing", spatialConfig);
   loom::test::exerciseDenseHandshakeFixedArcProjection(switchProblem);
 
   auto cycleDesign = loom::test::buildTemporalHandshakeCycleFabric(store);
-  auto cycleProblem =
-      freezeAlternative(cycleDesign.roots().front(), "handshake-cycle");
+  auto cycleProblem = freezeAlternative(cycleDesign.roots().front(),
+                                        "handshake-cycle", spatialConfig);
   loom::test::exerciseDenseHandshakeCycleProjection(cycleProblem);
 
   loom::test::exerciseCapacityOveruseCandidate(dataflowView, finalized.view(),

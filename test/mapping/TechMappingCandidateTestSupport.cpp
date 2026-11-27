@@ -612,7 +612,7 @@ void loom::test::exerciseCapacityOveruseCandidate(
       problem->config().policy().search.exactRepair.maxSolverCalls,
       exactRepairStream));
   if (repaired.kind != pnr::SpatialExactRepairResultKind::Repaired ||
-      repaired.regionDecisions == 0 || repaired.solverCalls == 0 ||
+      repaired.regionDecisions == 0 || repaired.logicalSolverCalls == 0 ||
       repaired.actionCount == 0 ||
       repairCandidate->atomicCapacityOveruse() != 0)
     fail("CP-SAT capacity repair did not commit one exact ActionBatch");

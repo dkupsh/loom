@@ -697,6 +697,10 @@ void completeCandidateRoundTrip(
       loom::test::buildSpatialPnrTestResolvedConfig();
   pnrResolved.dse.spatialPnr.search.exactRepair = {
       loom::ResolvedPnrExactRepairKind::CpSat, 256, 1024};
+  if (forceTagConflict)
+    std::get<loom::ResolvedPathFinderPolicy>(
+        pnrResolved.dse.spatialPnr.search.routing.negotiation)
+        .historyPressureIncrement = 2048;
   const auto pnrConfig =
       take(loom::pnr::projectResolvedSpatialPnrConfigView(pnrResolved));
   auto problem = take(loom::pnr::freezeSpatialPnrProblem(
@@ -756,6 +760,17 @@ void completeCandidateRoundTrip(
       if (exceedsSwitchResidentCapacity) {
         if (candidate->tagResidentCapacityOveruse() == 0)
           fail("Temporal switch fixture did not exceed resident capacity");
+        loom::pnr::SpatialPathFinderRouterScratch searchRouter;
+        requireSuccess(searchRouter.prepare(*problem));
+        auto retained = take(searchRouter.routeToClosure(
+            *candidate, candidateScratch, costs,
+            {pnrConfig.policy().search.routing.endpointExpansionLimit, 3, 2, 1},
+            {},
+            loom::pnr::SpatialRoutingClosureRequirement::
+                PolicyAdmittedTemporary));
+        if (retained.capacityClosed || retained.completedIterations != 3 ||
+            candidate->tagResidentCapacityOveruse() == 0)
+          fail("Search did not restore its admitted overcapacity projection");
         requireSuccess(candidate->verify());
         return;
       }
@@ -829,6 +844,33 @@ void completeCandidateRoundTrip(
         finalIterationMove.rollback();
         requireSuccess(costs.resetFromCandidate());
         requireSuccess(candidate->verify());
+
+        plannedIterations = consumedIterations = 0;
+        requireSuccess(regionalRouter.prepare(
+            *problem, loom::pnr::SpatialPnrWorkLedgerView(workCounters)));
+        auto retryMove = take(candidate->beginMove(candidateScratch));
+        auto retry = regionalRouter.routeToClosureInMove(
+            retryMove, *candidate, costs,
+            {pnrConfig.policy().search.routing.endpointExpansionLimit, 3, 1, 1},
+            {&*sharedConflictNet, 1}, {},
+            loom::pnr::SpatialRoutingClosureRequirement::ExactRegional,
+            logicalNets.size());
+        if (retry)
+          fail("forced tag-conflict closure unexpectedly succeeded");
+        bool exhaustedTrend = false;
+        llvm::handleAllErrors(
+            retry.takeError(),
+            [&](const loom::pnr::SpatialPathFinderClosureFailure &failure) {
+              exhaustedTrend =
+                  failure.kind() ==
+                  loom::pnr::SpatialPathFinderClosureFailure::Kind::NoProgress;
+            });
+        if (!exhaustedTrend || plannedIterations != 3 ||
+            consumedIterations != 3)
+          fail("regional closure expansion preserved the old trend or reset "
+               "the iteration budget");
+        retryMove.rollback();
+        requireSuccess(costs.resetFromCandidate());
       }
       const std::vector<loom::pnr::RouteCost> baselineTagCosts(
           costs.currentArcCosts().begin(), costs.currentArcCosts().end());
@@ -839,6 +881,23 @@ void completeCandidateRoundTrip(
                 return std::get<1>(entry) > std::get<0>(entry);
               }))
         fail("PathFinder did not raise cost around a conflicting tag domain");
+      for (unsigned advance = 0;
+           advance != 96 && costs.pressureSaturations() == 0; ++advance) {
+        const auto pressure = costs.presentPressure();
+        const std::vector<loom::pnr::RouteCost> arcCosts(
+            costs.currentArcCosts().begin(), costs.currentArcCosts().end());
+        requireSuccess(costs.advancePathFinderIteration());
+        if (costs.pressureSaturations() != 0 &&
+            (costs.presentPressure() != pressure ||
+             !llvm::equal(costs.currentArcCosts(), arcCosts)))
+          fail("PathFinder changed prices during a saturated advance");
+        if (llvm::any_of(costs.currentArcCosts(), [](auto cost) {
+              return cost > loom::pnr::maxNegotiatedRouteCost;
+            }))
+          fail("PathFinder published a price above the summation cap");
+      }
+      if (costs.pressureSaturations() == 0)
+        fail("PathFinder tag prices did not reach their summation cap");
       requireSuccess(costs.resetFromCandidate());
       if (!llvm::equal(baselineTagCosts, costs.currentArcCosts()))
         fail("PathFinder reset retained tag-domain history pressure");
