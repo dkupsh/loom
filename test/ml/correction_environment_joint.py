@@ -10,12 +10,14 @@ statically linked MLIR and OR-Tools load and parse beside both runtimes.
 """
 
 import argparse
+import gc
 import hashlib
 import json
 import os
 import subprocess
 import sys
 import threading
+import weakref
 from pathlib import Path
 
 ORDERS = ("torch-first", "core-first")
@@ -217,29 +219,149 @@ class Trajectory:
         raise AssertionError("episode did not terminate")
 
 
-def build(fixture, labels):
-    """Prepares Empty and RestartStart roots and adopts them as one corpus."""
-    view, problem, store = fixture.view, fixture.problem, fixture.store
-    empty = core.prepare_root(view, problem, core.RootRecipe.empty(0), store)
-    restart = core.prepare_root(view, problem, core.RootRecipe.restart_start(0), store)
-    assert isinstance(empty, core.PreparedRoot)
-    assert isinstance(restart, core.PreparedRoot)
-    files = {
-        b"empty root": empty.record(labels[0]),
-        b"restart root": restart.record(labels[1]),
+def encode_reference(reference):
+    return {
+        "schema_identity": reference.schema_identity,
+        "schema_version": list(reference.schema_version),
+        "artifact": reference.artifact.hex(),
     }
-    corpus = core.Corpus.adopt(
-        view,
-        view.identity,
+
+
+PROBLEM_FIELDS = ("dataflow", "tech_mapping", "fabric", "constraints",
+                  "physical_timing_profile")
+RECIPES = {
+    core.RecipeKind.EMPTY: core.RootRecipe.empty,
+    core.RecipeKind.RESTART_START: core.RootRecipe.restart_start,
+    core.RecipeKind.ANNEALING_FAILURE: core.RootRecipe.annealing_failure,
+}
+
+
+def encode_record(record):
+    """A test-local root file codec over the record's persisted fields."""
+    problem, replay = record.problem, record.replay
+    return json.dumps(
+        {
+            "problem": {
+                **{name: encode_reference(getattr(problem, name))
+                   for name in PROBLEM_FIELDS},
+                "physical_timing_digest": problem.physical_timing_digest.hex(),
+            },
+            "recipe": [record.recipe.kind.name, record.recipe.restart_ordinal],
+            "replay": {
+                "spatial_config_descriptor": replay.spatial_config_descriptor,
+                "spatial_config_digest": replay.spatial_config_digest.hex(),
+                "freeze_descriptor": replay.freeze_descriptor,
+                "objective_registry": replay.objective_registry,
+                "objective_registry_version": list(replay.objective_registry_version),
+                "physical_timing_profile": encode_reference(
+                    replay.physical_timing_profile),
+                "physical_timing_digest": replay.physical_timing_digest.hex(),
+                "correction_descriptor": replay.correction_descriptor,
+            },
+            "objective_codes": record.objective_codes,
+            "quality_anchor": record.quality_anchor,
+            "feasibility": record.feasibility.name,
+        },
+        sort_keys=True,
+    ).encode()
+
+
+def decode_record(data):
+    value = json.loads(data)
+    problem, replay = value["problem"], value["replay"]
+    kind, ordinal = value["recipe"]
+    return core.RootRecord(
+        core.ProblemRef(
+            *(reference(problem[name]) for name in PROBLEM_FIELDS),
+            bytes.fromhex(problem["physical_timing_digest"]),
+        ),
+        RECIPES[core.RecipeKind[kind]](ordinal),
+        core.RootReplay(
+            replay["spatial_config_descriptor"],
+            bytes.fromhex(replay["spatial_config_digest"]),
+            replay["freeze_descriptor"],
+            replay["objective_registry"],
+            tuple(replay["objective_registry_version"]),
+            reference(replay["physical_timing_profile"]),
+            bytes.fromhex(replay["physical_timing_digest"]),
+            replay["correction_descriptor"],
+        ),
+        value["objective_codes"],
+        [tuple(pair) for pair in value["quality_anchor"]],
+        core.FeasibilityLabel[value["feasibility"]],
+    )
+
+
+def adopt(fixture, files):
+    return core.Corpus.adopt(
+        fixture.view,
+        fixture.view.identity,
         fixture.config,
         fixture.counterpart,
         core.Split.TRAIN,
         [(hashlib.sha256(data).digest(), data) for data in files],
-        lambda data: files[data],
-        store,
+        decode_record,
+        fixture.store,
     )
-    roots = [hashlib.sha256(data).digest() for data in files]
-    return corpus, roots
+
+
+def prepare(fixture):
+    view, problem, store = fixture.view, fixture.problem, fixture.store
+    roots = [
+        core.prepare_root(view, problem, recipe, store)
+        for recipe in (core.RootRecipe.empty(0), core.RootRecipe.restart_start(0))
+    ]
+    assert all(isinstance(root, core.PreparedRoot) for root in roots)
+    return roots
+
+
+def build(fixture, labels):
+    """Adopts Empty and RestartStart roots from encoded root files."""
+    files = [
+        encode_record(root.record(label))
+        for root, label in zip(prepare(fixture), labels)
+    ]
+    return adopt(fixture, files), [hashlib.sha256(data).digest() for data in files]
+
+
+def check_persisted_records(fixture):
+    """Adoption validates decoded records, not regenerated ones."""
+    restart = prepare(fixture)[1].record(core.FeasibilityLabel.UNKNOWN)
+    record = json.loads(encode_record(restart))
+    assert decode_record(encode_record(restart)).recipe == restart.recipe
+    for field, alter, reason in (
+        ("objective_codes", lambda v: [v[0] + 1, *v[1:]], core.Failure.OBJECTIVE),
+        ("quality_anchor", lambda v: [[v[0][0], v[0][1] + 1], *v[1:]],
+         core.Failure.QUALITY_ANCHOR),
+        ("replay", lambda v: v | {"freeze_descriptor": v["freeze_descriptor"] + "."},
+         core.Failure.REPLAY_DESCRIPTOR),
+    ):
+        altered = json.dumps(record | {field: alter(record[field])}).encode()
+        raises(core.PreconditionError, reason, lambda: adopt(fixture, [altered]))
+
+    class Unreadable(Exception):
+        pass
+
+    def refuse(data):
+        raise Unreadable
+
+    try:
+        core.Corpus.adopt(
+            fixture.view, fixture.view.identity, fixture.config,
+            fixture.counterpart, core.Split.TRAIN,
+            [(hashlib.sha256(b"x").digest(), b"x")], refuse, fixture.store)
+    except Unreadable:
+        pass
+    else:
+        raise AssertionError("the decoder's exception was not rethrown")
+    raises(
+        core.PreconditionError,
+        core.Failure.ROOT_DIGEST,
+        lambda: core.Corpus.adopt(
+            fixture.view, fixture.view.identity, fixture.config,
+            fixture.counterpart, core.Split.TRAIN,
+            [(hashlib.sha256(b"y").digest(), b"x")], decode_record, fixture.store),
+    )
 
 
 def create(fixture, corpus, index=0):
@@ -277,14 +399,32 @@ def check_episodes(fixture, corpus, roots):
     domain, bound = anchor_state(observation)
     assert domain == 2 and bound
 
-    # An unsupported action is refused before any mutation or work charge.
-    for anchor, value in ((5, 0), (-1, 0), (0, 2), (0, 1 << 40)):
+    # An unsupported action is refused before any mutation or work charge,
+    # whatever the width of its integers.
+    for anchor, value, dtype in (
+        (5, 0, np.int32),
+        (-1, 0, np.int64),
+        (0, 2, np.int16),
+        (0, 1 << 40, np.int64),
+        (0, 1 << 63, np.uint64),
+    ):
         error = raises(
             core.UnsupportedActionError,
             None,
-            lambda: gym_env.step(np.array([anchor, value], np.int64)),
+            lambda: gym_env.step(np.array([anchor, value], dtype)),
         )
         assert (error.anchor, error.value) == (anchor, value)
+    error = raises(core.UnsupportedActionError, None, lambda: native.step(1 << 70, 0))
+    assert (error.anchor, error.value) == (1 << 70, 0)
+    for call in (
+        lambda: gym_env.step(np.array([0.0, 1.0])),
+        lambda: gym_env.reset(seed=42),
+        lambda: gym_env.reset(options={"seed": 1}),
+    ):
+        raises(core.PreconditionError, core.Failure.PRECONDITION, call)
+    # The wrapper holds nothing but its native instance.
+    assert vars(gym_env).keys() == {"_environment"}
+    assert same(initial, snapshot(observation))
     current = None
     for value in range(domain):
         try:
@@ -335,17 +475,21 @@ def check_episodes(fixture, corpus, roots):
     ]
 
 
-def check_hidden_labels(fixture, observed):
-    """Swapping every feasibility label changes nothing a consumer sees."""
+def check_hidden_labels(fixture, observed, roots):
+    """Swapping every feasibility label changes nothing a consumer sees.
+
+    The label is part of the root file, so the swapped files have other
+    SHA-256 identifiers; everything else must be identical."""
     labels = (core.FeasibilityLabel.WITNESS_KNOWN, core.FeasibilityLabel.UNKNOWN)
-    corpus, roots = build(fixture, labels)
+    corpus, swapped = build(fixture, labels)
+    assert set(swapped).isdisjoint(roots)
     trajectory = Trajectory(env.CorrectionEnv(create(fixture, corpus)))
     for root, actions, expected in observed:
-        assert root in roots
-        replayed = trajectory.episode(root, actions)
+        relabeled = swapped[roots.index(root)]
+        replayed = trajectory.episode(relabeled, actions)
         assert len(replayed) == len(expected)
         assert same(replayed[0][0], expected[0][0])
-        assert replayed[0][1] == expected[0][1]
+        assert replayed[0][1] == {env.ROOT_SHA256: relabeled}
         for left, right in zip(replayed[1:], expected[1:]):
             assert same(left[0], right[0])
             assert left[1:] == right[1:], (left[1:], right[1:])
@@ -453,11 +597,72 @@ def check_distribution(fixture, corpus, roots):
     )
     raises(core.PreconditionError, core.Failure.DISTRIBUTION, native.reset)
 
+    # The stream belongs to the owning thread even while its draw runs.
+    foreign = {}
+
+    def lend(stream):
+        def use():
+            try:
+                stream.next_u64()
+                foreign["result"] = "admitted"
+            except core.PreconditionError as error:
+                foreign["result"] = error.reason
+        worker = threading.Thread(target=use)
+        worker.start()
+        worker.join()
+        return roots[stream.next_bounded(len(roots))]
+
+    native.install_distribution(fixture.view.identity, core.Split.TRAIN, roots, lend)
+    words = native.reset_statistics.random_words
+    native.reset()
+    assert foreign["result"] == core.Failure.PRECONDITION
+    assert native.reset_statistics.random_words == words + 1
+
+
+def check_collectable(fixture, corpus, roots):
+    """A draw that refers back to its instance is reclaimed with it."""
+
+    class Holder:
+        pass
+
+    holder = Holder()
+    holder.native = create(fixture, corpus)
+    holder.native.install_distribution(
+        fixture.view.identity, core.Split.TRAIN, roots,
+        lambda stream, holder=holder: roots[0])
+    holder.native.reset()
+    alive = weakref.ref(holder)
+    del holder
+    gc.collect()
+    assert alive() is None
+
 
 def check_threads(fixture, corpus, roots):
     native = create(fixture, corpus)
     native.reset(roots[1])
     observed = {}
+
+    # Ownership never passes to a later thread, even one that reuses the
+    # creator's interpreter thread identifier.
+    created = {}
+    creator = threading.Thread(
+        target=lambda: created.update(native=create(fixture, corpus)))
+    creator.start()
+    creator.join()
+    for _ in range(8):
+        later = {}
+
+        def successor():
+            try:
+                created["native"].reset(roots[0])
+                later["result"] = "admitted"
+            except core.PreconditionError as error:
+                later["result"] = error.reason
+
+        worker = threading.Thread(target=successor)
+        worker.start()
+        worker.join()
+        assert later["result"] == core.Failure.PRECONDITION, later
 
     def foreign():
         try:
@@ -516,17 +721,48 @@ def check_fork(fixture, corpus, roots):
     assert code == 0 and status == b"refused;refused;fresh", status
     native.reset(roots[0])
 
+    # A fork inside a running reset leaves the child no observation.
+    read, write = os.pipe()
+    forked = []
+
+    def draw(stream):
+        child = os.fork()
+        if child == 0:
+            forked.append(write)
+        else:
+            forked.append(child)
+        return roots[0]
+
+    native.install_distribution(fixture.view.identity, core.Split.TRAIN, roots, draw)
+    try:
+        native.reset()
+        outcome = b"admitted"
+    except core.PreconditionError as error:
+        outcome = b"refused" if error.reason == core.Failure.PRECONDITION else b"other"
+    if forked == [write]:
+        os.close(read)
+        os.write(write, outcome)
+        os._exit(0)
+    os.close(write)
+    with os.fdopen(read, "rb") as pipe:
+        status = pipe.read()
+    _, code = os.waitpid(forked[0], 0)
+    assert code == 0 and status == b"refused" and outcome == b"admitted", (
+        status, outcome)
+
 
 def main():
     fixture = Fixture(ARGUMENTS.work.resolve() / ARGUMENTS.order)
     check_outcomes_as_data(fixture)
+    check_persisted_records(fixture)
     corpus, roots = build(
         fixture, (core.FeasibilityLabel.UNKNOWN, core.FeasibilityLabel.WITNESS_KNOWN)
     )
     observed = check_episodes(fixture, corpus, roots)
-    check_hidden_labels(fixture, observed)
+    check_hidden_labels(fixture, observed, roots)
     check_failures(fixture, corpus, roots)
     check_distribution(fixture, corpus, roots)
+    check_collectable(fixture, corpus, roots)
     check_threads(fixture, corpus, roots)
     check_fork(fixture, corpus, roots)
     print(f"{ARGUMENTS.order}: correction environment boundary verified")

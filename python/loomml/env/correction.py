@@ -3,6 +3,9 @@
 Observation members are zero-copy, read-only views over the native
 instance's buffers. They stay valid until the next ``step`` or ``reset``;
 a consumer that retains an observation copies every member first.
+
+The native instance owns all episode state, including the episode-keyed root
+draw stream, so ``reset`` accepts no seed.
 """
 
 import gymnasium as gym
@@ -51,6 +54,13 @@ OBSERVATION_SPACE = gym.spaces.Dict(
 )
 
 
+def _precondition(message):
+    error = core.PreconditionError(message)
+    error.reason = core.Failure.PRECONDITION
+    error.owner = None
+    return error
+
+
 def _step_info(native):
     info = {
         PROBE_OUTCOME: native.outcome,
@@ -77,23 +87,23 @@ class CorrectionEnv(gym.Env):
 
     def __init__(self, environment):
         if not isinstance(environment, core.Environment):
-            raise TypeError("CorrectionEnv wraps a native correction environment")
+            raise _precondition("CorrectionEnv wraps a native correction environment")
         self._environment = environment
 
     def reset(self, *, seed=None, options=None):
-        # Root draws use the episode-keyed native stream, never np_random.
-        super().reset(seed=seed)
+        if seed is not None:
+            raise _precondition("correction roots are drawn by episode, not seed")
         options = dict(options or {})
         root = options.pop(START_ROOT, None)
         if options:
-            raise TypeError(f"unknown correction reset options: {sorted(options)}")
+            raise _precondition(f"unknown correction reset options: {sorted(options)}")
         observation, root_sha256 = self._environment.reset(root)
         return observation, {ROOT_SHA256: root_sha256}
 
     def step(self, action):
         action = np.asarray(action)
         if action.shape != ACTION_SPACE.shape or action.dtype.kind not in "iu":
-            raise TypeError("a correction action is two integer ordinals")
+            raise _precondition("a correction action is two integer ordinals")
         anchor, value = (int(ordinal) for ordinal in action)
         observation, reward, terminated, truncated, native = self._environment.step(
             anchor, value

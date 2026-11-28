@@ -210,21 +210,6 @@ struct PendingException final {
   }
 };
 
-/// A Python callable that native code may copy and drop without the lock.
-class SharedCallable final {
-public:
-  explicit SharedCallable(nb::object callable)
-      : callable_(std::move(callable)) {}
-  ~SharedCallable() {
-    nb::gil_scoped_acquire acquire;
-    callable_.reset();
-  }
-  const nb::object &get() const { return callable_; }
-
-private:
-  nb::object callable_;
-};
-
 //===----------------------------------------------------------------------===//
 // Values
 //===----------------------------------------------------------------------===//
@@ -265,6 +250,19 @@ struct ConfigBytes final {
 struct RootRecipe final {
   CorrectionRootRecipe value;
 };
+
+/// The alternatives of CorrectionRootRecipe, in variant order.
+enum class RecipeKind : std::uint8_t {
+  Empty,
+  RestartStart,
+  AnnealingFailure,
+  Assignment,
+};
+static_assert(std::variant_size_v<CorrectionRootRecipe> == 4 &&
+              std::is_same_v<std::variant_alternative_t<
+                                 static_cast<std::size_t>(RecipeKind::Assignment),
+                                 CorrectionRootRecipe>,
+                             CorrectionAssignment>);
 
 struct RootRecord final {
   CorrectionRoot value;
@@ -405,11 +403,36 @@ nb::dict observationViews(const CorrectionObservation &observation,
 /// Advanced in every child process so no instance survives a fork.
 std::atomic<std::uint64_t> forkGeneration{0};
 
-/// Valid only while the training owner's draw runs.
+/// A process-unique identity of the calling thread. Unlike interpreter thread
+/// identifiers it is never reused by a later thread.
+std::uint64_t currentThread() {
+  static std::atomic<std::uint64_t> next{1};
+  thread_local const std::uint64_t token = next++;
+  return token;
+}
+
+/// The thread and process that own an instance and its draw streams.
+struct Ownership final {
+  std::uint64_t thread = currentThread();
+  std::uint64_t generation = forkGeneration.load();
+
+  void check(const char *subject) const {
+    if (generation != forkGeneration.load())
+      raisePrecondition(std::string(subject) + " is used across fork");
+    if (thread != currentThread())
+      raisePrecondition(std::string(subject) +
+                        " is used outside its owning thread");
+  }
+  bool forked() const { return generation != forkGeneration.load(); }
+};
+
+/// Valid only while the training owner's draw runs, on the owning thread.
 struct RootRandomStream final {
   CorrectionRootRandomStream *stream = nullptr;
+  Ownership owner;
 
   CorrectionRootRandomStream &get() const {
+    owner.check("a root random stream");
     if (!stream)
       raisePrecondition("a root random stream is used outside its draw");
     return *stream;
@@ -419,18 +442,15 @@ struct RootRandomStream final {
 class Environment final {
 public:
   explicit Environment(std::unique_ptr<CorrectionEnvironment> native)
-      : native_(std::move(native)), thread_(PyThread_get_thread_ident()),
-        generation_(forkGeneration.load()) {}
+      : native_(std::move(native)) {}
 
-  /// Admits one call from the owning thread of the creating process.
+  /// Admits one call from the owning thread of the creating process. The
+  /// process is checked again before results leave a call, since a
+  /// callback may fork while the call runs.
   class Use final {
   public:
     explicit Use(Environment &environment) : environment_(environment) {
-      if (environment.generation_ != forkGeneration.load())
-        raisePrecondition("a correction environment is used across fork");
-      if (environment.thread_ != PyThread_get_thread_ident())
-        raisePrecondition(
-            "a correction environment is used outside its owning thread");
+      environment.owner_.check("a correction environment");
       if (environment.busy_)
         raisePrecondition("a correction environment call is reentrant");
       environment.busy_ = true;
@@ -439,20 +459,83 @@ public:
     Use(const Use &) = delete;
     Use &operator=(const Use &) = delete;
 
+    template <typename T> T finish(llvm::Expected<T> result) {
+      if (!result)
+        environment_.pending_.rethrow(result.takeError());
+      environment_.owner_.check("a correction environment");
+      return std::move(*result);
+    }
+
   private:
     Environment &environment_;
   };
 
   CorrectionEnvironment &native() { return *native_; }
-  PendingException &pending() { return pending_; }
+
+  /// Binds the training owner's draw. The callable stays visible to the
+  /// garbage collector through this instance.
+  llvm::Error installDistribution(CorrectionRootDistribution distribution,
+                                  nb::object draw) {
+    distribution.draw = [this](CorrectionRootRandomStream &stream)
+        -> llvm::Expected<CorrectionFileSha256> { return this->draw(stream); };
+    if (auto error = native_->installDistribution(std::move(distribution)))
+      return error;
+    draw_ = std::move(draw);
+    return llvm::Error::success();
+  }
+
+  static int traverse(PyObject *self, visitproc visit, void *arg) {
+    Py_VISIT(Py_TYPE(self));
+    if (!nb::inst_ready(self))
+      return 0;
+    Py_VISIT(nb::inst_ptr<Environment>(self)->draw_.ptr());
+    return 0;
+  }
+  static int clear(PyObject *self) {
+    nb::inst_ptr<Environment>(self)->draw_.reset();
+    return 0;
+  }
 
 private:
+  llvm::Expected<CorrectionFileSha256>
+  draw(CorrectionRootRandomStream &stream) {
+    const auto refused = [](const char *message) {
+      return llvm::make_error<CorrectionEnvironmentError>(Failure::Distribution,
+                                                          message);
+    };
+    nb::gil_scoped_acquire acquire;
+    if (!draw_.is_valid())
+      return refused("the root draw was released");
+    try {
+      nb::object handle = nb::cast(RootRandomStream{&stream, owner_});
+      struct Expiry final {
+        RootRandomStream &random;
+        ~Expiry() { random.stream = nullptr; }
+      } expiry{nb::cast<RootRandomStream &>(handle)};
+      nb::object selected = draw_(handle);
+      if (owner_.forked())
+        return llvm::make_error<CorrectionEnvironmentError>(
+            Failure::Precondition, "the process forked during a root draw");
+      if (!nb::isinstance<nb::bytes>(selected) ||
+          nb::len(selected) != sizeof(CorrectionFileSha256))
+        return refused("a root draw returns a 32-byte SHA-256");
+      return sha256Of(nb::borrow<nb::bytes>(selected));
+    } catch (...) {
+      return pending_.hold();
+    }
+  }
+
   std::unique_ptr<CorrectionEnvironment> native_;
-  unsigned long thread_;
-  std::uint64_t generation_;
+  Ownership owner_;
   bool busy_ = false;
   PendingException pending_;
+  nb::object draw_;
 };
+
+PyType_Slot environmentSlots[] = {
+    {Py_tp_traverse, reinterpret_cast<void *>(&Environment::traverse)},
+    {Py_tp_clear, reinterpret_cast<void *>(&Environment::clear)},
+    {0, nullptr}};
 
 void installDistribution(Environment &environment,
                          const CorrectionEnvironmentIdentity &identity,
@@ -463,28 +546,8 @@ void installDistribution(Environment &environment,
   CorrectionRootDistribution distribution{identity, split, {}, {}};
   for (const auto &digest : support)
     distribution.support.push_back(sha256Of(digest));
-  auto callable = std::make_shared<SharedCallable>(std::move(draw));
-  auto *pending = &environment.pending();
-  distribution.draw = [callable, pending](CorrectionRootRandomStream &stream)
-      -> llvm::Expected<CorrectionFileSha256> {
-    nb::gil_scoped_acquire acquire;
-    try {
-      nb::object handle = nb::cast(RootRandomStream{&stream});
-      struct Expiry final {
-        RootRandomStream &random;
-        ~Expiry() { random.stream = nullptr; }
-      } expiry{nb::cast<RootRandomStream &>(handle)};
-      nb::object selected = callable->get()(handle);
-      if (!nb::isinstance<nb::bytes>(selected) ||
-          nb::len(selected) != sizeof(CorrectionFileSha256))
-        return llvm::make_error<CorrectionEnvironmentError>(
-            Failure::Distribution, "a root draw returns a 32-byte SHA-256");
-      return sha256Of(nb::borrow<nb::bytes>(selected));
-    } catch (...) {
-      return pending->hold();
-    }
-  };
-  check(environment.native().installDistribution(std::move(distribution)));
+  check(environment.installDistribution(std::move(distribution),
+                                        std::move(draw)));
 }
 
 nb::tuple reset(nb::handle self, std::optional<nb::bytes> root) {
@@ -493,21 +556,32 @@ nb::tuple reset(nb::handle self, std::optional<nb::bytes> root) {
   std::optional<CorrectionFileSha256> override;
   if (root)
     override = sha256Of(*root);
-  auto result = unlocked([&] { return environment.native().reset(override); });
-  if (!result)
-    environment.pending().rethrow(result.takeError());
-  return nb::make_tuple(observationViews(*result->observation, self),
-                        bytesOf(result->info.root.fileSha256));
+  auto result = use.finish(
+      unlocked([&] { return environment.native().reset(override); }));
+  return nb::make_tuple(observationViews(*result.observation, self),
+                        bytesOf(result.info.root.fileSha256));
 }
 
-nb::tuple step(nb::handle self, std::int64_t anchor, std::int64_t value) {
+/// An action ordinal is any Python integer; one outside the native index
+/// range is outside every support.
+std::optional<PnrIndex> actionOrdinal(const nb::int_ &ordinal) {
+  int overflow = 0;
+  const long long value = PyLong_AsLongLongAndOverflow(ordinal.ptr(), &overflow);
+  if (value == -1 && PyErr_Occurred())
+    throw nb::python_error();
+  if (overflow || value < 0 ||
+      static_cast<unsigned long long>(value) >
+          std::numeric_limits<PnrIndex>::max())
+    return std::nullopt;
+  return static_cast<PnrIndex>(value);
+}
+
+nb::tuple step(nb::handle self, const nb::int_ &anchor, const nb::int_ &value) {
   auto &environment = nb::cast<Environment &>(self);
   Environment::Use use(environment);
-  constexpr auto limit = std::numeric_limits<PnrIndex>::max();
-  const auto representable = [](std::int64_t ordinal) {
-    return ordinal >= 0 && static_cast<std::uint64_t>(ordinal) <= limit;
-  };
-  if (!representable(anchor) || !representable(value)) {
+  const auto anchorOrdinal = actionOrdinal(anchor);
+  const auto valueOrdinal = actionOrdinal(value);
+  if (!anchorOrdinal || !valueOrdinal) {
     nb::object type = nb::borrow(exceptions.unsupportedAction);
     nb::object error = type("an action ordinal is outside the index range");
     error.attr("reason") = nb::none();
@@ -517,14 +591,12 @@ nb::tuple step(nb::handle self, std::int64_t anchor, std::int64_t value) {
     PyErr_SetObject(type.ptr(), error.ptr());
     throw nb::python_error();
   }
-  const SpatialCorrectionAction action{static_cast<PnrIndex>(anchor),
-                                       static_cast<PnrIndex>(value)};
-  auto result = unlocked([&] { return environment.native().step(action); });
-  if (!result)
-    environment.pending().rethrow(result.takeError());
-  return nb::make_tuple(observationViews(*result->observation, self),
-                        result->reward, result->terminated, result->truncated,
-                        std::move(result->info));
+  const SpatialCorrectionAction action{*anchorOrdinal, *valueOrdinal};
+  auto result =
+      use.finish(unlocked([&] { return environment.native().step(action); }));
+  return nb::make_tuple(observationViews(*result.observation, self),
+                        result.reward, result.terminated, result.truncated,
+                        std::move(result.info));
 }
 
 //===----------------------------------------------------------------------===//
@@ -681,6 +753,11 @@ void bindEnums(nb::module_ &module) {
       .value("FEASIBLE", SpatialCorrectionHandoffKind::Feasible)
       .value("ROUTED", SpatialCorrectionHandoffKind::Routed)
       .value("COMPLETE", SpatialCorrectionHandoffKind::Complete);
+  nb::enum_<RecipeKind>(module, "RecipeKind")
+      .value("EMPTY", RecipeKind::Empty)
+      .value("RESTART_START", RecipeKind::RestartStart)
+      .value("ANNEALING_FAILURE", RecipeKind::AnnealingFailure)
+      .value("ASSIGNMENT", RecipeKind::Assignment);
   nb::enum_<CorrectionFeasibilityLabel>(module, "FeasibilityLabel")
       .value("WITNESS_KNOWN", CorrectionFeasibilityLabel::WitnessKnown)
       .value("UNKNOWN", CorrectionFeasibilityLabel::Unknown);
@@ -735,6 +812,16 @@ void bindValues(nb::module_ &module) {
           nb::arg("dataflow"), nb::arg("tech_mapping"), nb::arg("fabric"),
           nb::arg("constraints"), nb::arg("physical_timing_profile"),
           nb::arg("physical_timing_digest"))
+      .def_ro("dataflow", &CorrectionProblemRef::dataflow)
+      .def_ro("tech_mapping", &CorrectionProblemRef::techMapping)
+      .def_ro("fabric", &CorrectionProblemRef::fabric)
+      .def_ro("constraints", &CorrectionProblemRef::constraints)
+      .def_ro("physical_timing_profile",
+              &CorrectionProblemRef::physicalTimingProfile)
+      .def_prop_ro("physical_timing_digest",
+                   [](const CorrectionProblemRef &problem) {
+                     return bytesOf(problem.physicalTimingDigest.bytes());
+                   })
       .def(nb::self == nb::self);
 
   nb::class_<ConfigBytes>(module, "ConfigBytes")
@@ -804,13 +891,111 @@ void bindValues(nb::module_ &module) {
                   [](std::uint32_t ordinal) {
                     return RootRecipe{CorrectionAnnealingFailure{ordinal}};
                   })
-      .def_prop_ro("restart_ordinal", [](const RootRecipe &recipe) {
-        return std::visit(
-            [](const auto &value) { return value.restartOrdinal; },
-            recipe.value);
+      .def_prop_ro("restart_ordinal",
+                   [](const RootRecipe &recipe) {
+                     return std::visit(
+                         [](const auto &value) { return value.restartOrdinal; },
+                         recipe.value);
+                   })
+      .def_prop_ro("kind",
+                   [](const RootRecipe &recipe) {
+                     return static_cast<RecipeKind>(recipe.value.index());
+                   })
+      .def("__eq__", [](const RootRecipe &a, const RootRecipe &b) {
+        return a.value == b.value;
       });
 
-  nb::class_<RootRecord>(module, "RootRecord");
+  nb::class_<CorrectionRootReplay>(module, "RootReplay")
+      .def(
+          "__init__",
+          [](CorrectionRootReplay *self, std::string spatialConfigDescriptor,
+             const nb::bytes &spatialConfigDigest, std::string freezeDescriptor,
+             std::string objectiveRegistry,
+             std::pair<std::uint32_t, std::uint32_t> objectiveRegistryVersion,
+             ArtifactRootReference physicalTimingProfile,
+             const nb::bytes &physicalTimingDigest,
+             std::string correctionDescriptor) {
+            new (self) CorrectionRootReplay{
+                std::move(spatialConfigDescriptor),
+                viewDigestOf(spatialConfigDigest),
+                std::move(freezeDescriptor),
+                std::move(objectiveRegistry),
+                {objectiveRegistryVersion.first,
+                 objectiveRegistryVersion.second},
+                std::move(physicalTimingProfile),
+                viewDigestOf(physicalTimingDigest),
+                std::move(correctionDescriptor)};
+          },
+          nb::arg("spatial_config_descriptor"),
+          nb::arg("spatial_config_digest"), nb::arg("freeze_descriptor"),
+          nb::arg("objective_registry"), nb::arg("objective_registry_version"),
+          nb::arg("physical_timing_profile"), nb::arg("physical_timing_digest"),
+          nb::arg("correction_descriptor"))
+      .def_ro("spatial_config_descriptor",
+              &CorrectionRootReplay::spatialConfigDescriptor)
+      .def_prop_ro("spatial_config_digest",
+                   [](const CorrectionRootReplay &replay) {
+                     return bytesOf(replay.spatialConfigDigest.bytes());
+                   })
+      .def_ro("freeze_descriptor", &CorrectionRootReplay::freezeDescriptor)
+      .def_ro("objective_registry", &CorrectionRootReplay::objectiveRegistry)
+      .def_prop_ro("objective_registry_version",
+                   [](const CorrectionRootReplay &replay) {
+                     return std::pair(replay.objectiveRegistryVersion.major,
+                                      replay.objectiveRegistryVersion.minor);
+                   })
+      .def_ro("physical_timing_profile",
+              &CorrectionRootReplay::physicalTimingProfile)
+      .def_prop_ro("physical_timing_digest",
+                   [](const CorrectionRootReplay &replay) {
+                     return bytesOf(replay.physicalTimingDigest.bytes());
+                   })
+      .def_ro("correction_descriptor",
+              &CorrectionRootReplay::correctionDescriptor);
+
+  // The corpus owner's codec reads and writes these fields; adoption
+  // validates every decoded record against a fresh construction.
+  nb::class_<RootRecord>(module, "RootRecord")
+      .def(
+          "__init__",
+          [](RootRecord *self, CorrectionProblemRef problem,
+             const RootRecipe &recipe, CorrectionRootReplay replay,
+             std::vector<std::uint64_t> objectiveCodes,
+             const std::vector<std::pair<std::uint64_t, std::uint64_t>>
+                 &qualityAnchor,
+             CorrectionFeasibilityLabel feasibility) {
+            std::vector<dse::ObjectiveWideValue> anchor;
+            for (const auto &[high, low] : qualityAnchor)
+              anchor.push_back({high, low});
+            new (self) RootRecord{{std::move(problem), recipe.value,
+                                   std::move(replay), std::move(objectiveCodes),
+                                   std::move(anchor), feasibility}};
+          },
+          nb::arg("problem"), nb::arg("recipe"), nb::arg("replay"),
+          nb::arg("objective_codes"), nb::arg("quality_anchor"),
+          nb::arg("feasibility"))
+      .def_prop_ro("problem",
+                   [](const RootRecord &record) { return record.value.problem; })
+      .def_prop_ro("recipe",
+                   [](const RootRecord &record) {
+                     return RootRecipe{record.value.recipe};
+                   })
+      .def_prop_ro("replay",
+                   [](const RootRecord &record) { return record.value.replay; })
+      .def_prop_ro("objective_codes",
+                   [](const RootRecord &record) {
+                     return record.value.objectiveCodes;
+                   })
+      .def_prop_ro("quality_anchor",
+                   [](const RootRecord &record) {
+                     std::vector<std::pair<std::uint64_t, std::uint64_t>> anchor;
+                     for (const auto &value : record.value.qualityAnchor)
+                       anchor.emplace_back(value.high, value.low);
+                     return anchor;
+                   })
+      .def_prop_ro("feasibility", [](const RootRecord &record) {
+        return record.value.feasibility;
+      });
   nb::class_<RootRejection>(module, "RootRejection")
       .def_ro("reason", &RootRejection::reason);
   nb::class_<PreparedRoot>(module, "PreparedRoot")
@@ -887,7 +1072,8 @@ void bindEnvironment(nb::module_ &module) {
              return take(random.get().nextBounded(upperBound));
            });
 
-  nb::class_<Environment>(module, "Environment")
+  nb::class_<Environment>(module, "Environment",
+                          nb::type_slots(environmentSlots))
       .def(
           "__init__",
           [](Environment *self, ResolvedCorrectionEnvironmentView view,
