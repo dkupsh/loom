@@ -518,7 +518,7 @@ struct PreparedRepairRegion final {
   std::vector<MutableNode> nodes;
   std::vector<MutableSink> retainedSinks;
   std::vector<ActiveServiceSink> reroutedSinks;
-  std::optional<PnrIndex> rootedSubtreeNode;
+  std::optional<PnrIndex> attachmentRoot;
   std::size_t retainedNodeCount = 0;
 };
 
@@ -617,6 +617,7 @@ activeServiceSinks(const FrozenSystemPnrProblem &problem, PnrIndex legOrdinal,
 
 llvm::Expected<PreparedRepairRegion>
 prepareRepairRegion(const FrozenEndpointRoutingTopology &topology,
+                    const AtomicPatternCatalog &atomicPatterns,
                     const BuiltLegRoute &prior,
                     llvm::ArrayRef<ActiveServiceSink> activeSinks,
                     detail::SystemServiceRouteRepairRegion region) {
@@ -624,36 +625,50 @@ prepareRepairRegion(const FrozenEndpointRoutingTopology &topology,
     return invalid("repair region has no prior route tree");
   std::vector<std::uint8_t> keep(prior.nodes.size(), 0);
   std::vector<std::uint8_t> rerouteSink(prior.sinks.size(), 0);
-  std::optional<PnrIndex> oldRootedNode;
+  std::optional<PnrIndex> oldAttachmentRoot;
   if (region.kind == detail::SystemServiceRouteRepairRegionKind::SingleSink) {
     if (region.anchor >= prior.sinks.size())
       return invalid("SingleSink repair anchor is out of range");
     rerouteSink[region.anchor] = 1;
     for (PnrIndex sink = 0; sink < prior.sinks.size(); ++sink) {
-      if (rerouteSink[sink])
-        continue;
       PnrIndex node = prior.sinks[sink].node;
       if (node >= prior.nodes.size())
         return invalid("prior repair sink node is out of range");
+      if (rerouteSink[sink])
+        continue;
       while (node != getInvalidPnrIndex() && !keep[node]) {
         keep[node] = 1;
         node = prior.nodes[node].parent;
       }
     }
     keep[0] = 1;
+    PnrIndex branch = prior.sinks[region.anchor].node;
+    if (!keep[branch]) {
+      while (!keep[prior.nodes[branch].parent])
+        branch = prior.nodes[branch].parent;
+      const PnrIndex incoming = prior.nodes[branch].incomingTraversal;
+      const PnrIndex group = topology.traversalReplicationGroups()[incoming];
+      if (group != getInvalidPnrIndex() &&
+          atomicPatterns.traversalsByGroup[group].size() > 1) {
+        // Every other output reaches a retained sink. Keep this output too,
+        // and route from it so the atomic fork still serves the selected sink.
+        keep[branch] = 1;
+        oldAttachmentRoot = branch;
+      }
+    }
   } else {
     const auto root = llvm::find_if(prior.nodes, [&](const MutableNode &node) {
       return node.endpoint == region.anchor;
     });
     if (root == prior.nodes.end())
       return invalid("RootedSubtree repair anchor is outside the route tree");
-    oldRootedNode = static_cast<PnrIndex>(root - prior.nodes.begin());
+    oldAttachmentRoot = static_cast<PnrIndex>(root - prior.nodes.begin());
     for (PnrIndex node = 0; node < prior.nodes.size(); ++node) {
       bool strictDescendant = false;
       PnrIndex ancestor = node;
       while (ancestor != getInvalidPnrIndex()) {
-        if (ancestor == *oldRootedNode) {
-          strictDescendant = node != *oldRootedNode;
+        if (ancestor == *oldAttachmentRoot) {
+          strictDescendant = node != *oldAttachmentRoot;
           break;
         }
         ancestor = prior.nodes[ancestor].parent;
@@ -664,9 +679,9 @@ prepareRepairRegion(const FrozenEndpointRoutingTopology &topology,
       PnrIndex node = prior.sinks[sink].node;
       if (node >= prior.nodes.size())
         return invalid("prior repair sink node is out of range");
-      while (node != getInvalidPnrIndex() && node != *oldRootedNode)
+      while (node != getInvalidPnrIndex() && node != *oldAttachmentRoot)
         node = prior.nodes[node].parent;
-      rerouteSink[sink] = node == *oldRootedNode;
+      rerouteSink[sink] = node == *oldAttachmentRoot;
     }
   }
 
@@ -720,8 +735,8 @@ prepareRepairRegion(const FrozenEndpointRoutingTopology &topology,
     return std::tie(lhs.terminalKey, lhs.endpoints) <
            std::tie(rhs.terminalKey, rhs.endpoints);
   });
-  if (oldRootedNode)
-    result.rootedSubtreeNode = remap[*oldRootedNode];
+  if (oldAttachmentRoot)
+    result.attachmentRoot = remap[*oldAttachmentRoot];
   result.retainedNodeCount = result.nodes.size();
   return result;
 }
@@ -829,7 +844,7 @@ loom::pnr::detail::buildSystemServiceRoutes(
     std::vector<MutableNode> nodes;
     std::vector<MutableSink> sinks;
     std::vector<ActiveServiceSink> sinksToRoute = *activeSinks;
-    std::optional<PnrIndex> rootedSubtreeNode;
+    std::optional<PnrIndex> attachmentRoot;
     std::size_t retainedNodeCount = 0;
     if (request.repairRegion && request.repairRegion->leg == legOrdinal) {
       if (!builtLegs[legOrdinal])
@@ -841,14 +856,15 @@ loom::pnr::detail::buildSystemServiceRoutes(
              (llvm::is_contained(request.reroutedLegs, legOrdinal) ? "yes"
                                                                    : "no"))
                 .str());
-      auto prepared = prepareRepairRegion(topology, *builtLegs[legOrdinal],
-                                          *activeSinks, *request.repairRegion);
+      auto prepared =
+          prepareRepairRegion(topology, atomicPatterns, *builtLegs[legOrdinal],
+                              *activeSinks, *request.repairRegion);
       if (!prepared)
         return prepared.takeError();
       nodes = std::move(prepared->nodes);
       sinks = std::move(prepared->retainedSinks);
       sinksToRoute = std::move(prepared->reroutedSinks);
-      rootedSubtreeNode = prepared->rootedSubtreeNode;
+      attachmentRoot = prepared->attachmentRoot;
       retainedNodeCount = prepared->retainedNodeCount;
     }
     llvm::DenseMap<PnrIndex, PnrIndex> nodeByEndpoint;
@@ -856,9 +872,9 @@ loom::pnr::detail::buildSystemServiceRoutes(
       if (!nodeByEndpoint.try_emplace(nodes[node].endpoint, node).second)
         return invalid("repair region retained a duplicate endpoint");
     std::vector<PnrIndex> excludedAttachmentEndpoints;
-    if (rootedSubtreeNode) {
+    if (attachmentRoot) {
       for (PnrIndex node = 0; node < retainedNodeCount; ++node)
-        if (node != *rootedSubtreeNode)
+        if (node != *attachmentRoot)
           excludedAttachmentEndpoints.push_back(nodes[node].endpoint);
       llvm::sort(excludedAttachmentEndpoints);
     }
@@ -873,7 +889,7 @@ loom::pnr::detail::buildSystemServiceRoutes(
         std::vector<std::pair<PnrIndex, PnrIndex>> frontier;
         frontier.reserve(nodes.size());
         for (const auto &[nodeOrdinal, node] : llvm::enumerate(nodes))
-          if ((!rootedSubtreeNode || nodeOrdinal == *rootedSubtreeNode ||
+          if ((!attachmentRoot || nodeOrdinal == *attachmentRoot ||
                nodeOrdinal >= retainedNodeCount) &&
               (!node.hasOutgoing ||
                node.outgoingReplicationGroup != getInvalidPnrIndex()))
@@ -911,7 +927,7 @@ loom::pnr::detail::buildSystemServiceRoutes(
         routeRequest.targetEndpoints = activeSink.endpoints;
         routeRequest.targetPreferenceRanks = targetRanks;
         routeRequest.excludedAttachmentEndpoints = excludedAttachmentEndpoints;
-        routeRequest.forbidSourceReentry = rootedSubtreeNode.has_value();
+        routeRequest.forbidSourceReentry = attachmentRoot.has_value();
         routeRequest.lowerBoundArcCosts = scratch.lowerBoundArcCosts_;
         routeRequest.currentArcCosts = *currentArcCosts;
         routeRequest.requiredPayloadWidthBits = leg.requiredPayloadWidthBits;
@@ -994,7 +1010,7 @@ loom::pnr::detail::buildSystemServiceRoutes(
                 return child.second == request.exclusion->traversal;
               }))
             continue;
-          if (rootedSubtreeNode && upgrade.node != *rootedSubtreeNode &&
+          if (attachmentRoot && upgrade.node != *attachmentRoot &&
               upgrade.node < retainedNodeCount)
             continue;
           auto upgradedEligibility = eligibility;

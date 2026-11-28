@@ -806,6 +806,7 @@ void verifyMulticastFirstBranchNonClosure(
     pattern(subtreeSwitch, 0, {port});
     pattern(subtreeMerge, port, {0});
   }
+  pattern(siblingSwitch, 0, {0, 1});
   const auto connect = [&](const SystemTransportResource &from, unsigned output,
                            const SystemTransportResource &to, unsigned input) {
     check(builder.connect(take(from.output(output)), take(to.input(input))));
@@ -927,7 +928,9 @@ void verifyMulticastFirstBranchNonClosure(
   std::vector<RouteCost> costs(router.lowerBoundArcCosts().begin(),
                                router.lowerBoundArcCosts().end());
   const auto &topology = problem->routingTopology();
+  std::optional<PnrIndex> forkInput;
   std::optional<PnrIndex> subtreeEndpoint;
+  std::optional<PnrIndex> subtreeForkArc;
   const auto outgoing = [&](PnrIndex endpoint) {
     const PnrIndex begin = topology.adjacencyOffsets()[endpoint];
     return topology.arcs().slice(
@@ -938,17 +941,34 @@ void verifyMulticastFirstBranchNonClosure(
             std::get_if<loom::fabric::FabricTransferPatternLegPayload>(
                 &topology.traversals()[arc.traversal].reference.payload)) {
       const auto egresses = system.transferPattern(pattern->owner)->egresses();
-      if (pattern->owner.resource == *selector &&
-          egresses.front().ordinal < 3)
-        costs[ordinal] += 100 * routeCostScale;
+      if (pattern->owner.resource == *selector) {
+        if (egresses.front().ordinal < 3)
+          costs[ordinal] += 100 * routeCostScale;
+        else
+          forkInput = outgoing(arc.target).front().target;
+      }
+    }
+  }
+  require(forkInput.has_value(), "shortcut selector lost its fork");
+  for (const auto &[ordinal, arc] : llvm::enumerate(topology.arcs())) {
+    const auto &traversal = topology.traversals()[arc.traversal];
+    if (const auto *pattern =
+            std::get_if<loom::fabric::FabricTransferPatternLegPayload>(
+                &traversal.reference.payload)) {
+      const auto egresses = system.transferPattern(pattern->owner)->egresses();
       if (egresses.size() == 2 &&
           system.artifact().transportEndpointCount(
               loom::fabric::FabricTransportEndpointOwnerRef::of(
-                  pattern->owner.resource)) == 3 &&
-          topology.endpoints()[arc.target].reference == egresses.back()) {
-        require(outgoing(arc.target).size() == 1,
-                "multicast fork lost its subtree attachment");
-        subtreeEndpoint = outgoing(arc.target).front().target;
+                  pattern->owner.resource)) == 3) {
+        if (topology.traversalEndpoints()[traversal.sourceOffset] != *forkInput)
+          costs[ordinal] += 100 * routeCostScale;
+        else if (topology.endpoints()[arc.target].reference ==
+                 egresses.back()) {
+          require(outgoing(arc.target).size() == 1,
+                  "multicast fork lost its subtree attachment");
+          subtreeEndpoint = outgoing(arc.target).front().target;
+          subtreeForkArc = ordinal;
+        }
       }
     }
   }
@@ -1002,6 +1022,46 @@ void verifyMulticastFirstBranchNonClosure(
                 before.parentNode == after.parentNode &&
                 before.incomingTraversal == after.incomingTraversal,
             "subtree repair spliced into its retained sibling");
+
+  const auto &channelRoute = prior.routes[channelLeg];
+  const auto channelNodes =
+      prior.nodes.slice(channelRoute.nodeOffset, channelRoute.nodeCount);
+  const auto channelSinks =
+      prior.sinks.slice(channelRoute.sinkOffset, channelRoute.sinkCount);
+  const auto subtreeSink = llvm::find_if(channelSinks, [&](const auto &sink) {
+    for (PnrIndex node = sink.node; node != getInvalidPnrIndex();
+         node = channelNodes[node].parentNode)
+      if (channelNodes[node].endpoint == *subtreeEndpoint)
+        return true;
+    return false;
+  });
+  require(subtreeSink != channelSinks.end(),
+          "multicast fork lost its subtree sink");
+  // The sibling switch can replicate to this sink at lower cost than
+  // rebuilding the pruned fork branch. The outer fork must remain whole.
+  costs[*subtreeForkArc] += 100 * routeCostScale;
+  const auto singleSink = take(loom::pnr::detail::buildSystemServiceRoutes(
+      *problem, threadChoices, graphChoices, router,
+      {{channelLeg},
+       currentCosts,
+       prior,
+       std::nullopt,
+       loom::pnr::detail::SystemServiceRouteRepairRegion{
+           loom::pnr::detail::SystemServiceRouteRepairRegionKind::SingleSink,
+           channelLeg,
+           static_cast<PnrIndex>(subtreeSink - channelSinks.begin())},
+       {channelLeg},
+       true},
+      endpointExpansions));
+  const auto &singleSinkRoute = singleSink.selections.routes[channelLeg];
+  require(llvm::any_of(
+              llvm::ArrayRef(singleSink.selections.nodes)
+                  .slice(singleSinkRoute.nodeOffset, singleSinkRoute.nodeCount),
+              [&](const auto &node) {
+                return node.incomingTraversal ==
+                       topology.arcs()[*subtreeForkArc].traversal;
+              }),
+          "single-sink repair changed the retained fork");
 
   std::vector<PnrIndex> fixed = threadChoices;
   fixed.insert(fixed.end(), graphChoices.begin(), graphChoices.end());

@@ -946,8 +946,10 @@ non-closure and System routing Actions report a work limit. The replay and
 provider behavior is covered by System config `loom.system_pnr.config.8.7`.
 
 A rooted subtree repair excludes retained endpoints outside its repair
-frontier from branch attachment. A replication conflict introduced by
-splicing a provisional path into a selected tree is `NonClosure`.
+frontier from branch attachment. A single-sink repair that reaches an atomic
+fork preserves all its outputs and rebuilds the sink branch from its retained
+output. A replication conflict introduced by splicing a provisional path into
+a selected tree is `NonClosure`.
 
 Each restart slot executes:
 
