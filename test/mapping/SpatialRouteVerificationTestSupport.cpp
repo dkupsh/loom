@@ -558,13 +558,13 @@ void exerciseSplitBoundarySearch(
                          SharedStreamFixture::SplitBoundary);
 }
 
-/// A route that no path reaches stays an intrinsic rejection even while a
-/// fixed peer outside the probe holds one split output.
+/// A route that no path reaches from its empty tree under fixed constraints
+/// stays an intrinsic rejection on a split Fabric.
 ///
-/// The first operand net enters PE input 0 through split output 0. The second
-/// takes a tagged graph input but attaches to PE input 2, which only an
-/// untagged graph input reaches, so it has no route with or without split
-/// output 1, which the stream rule excludes for it.
+/// The second operand net takes a tagged graph input but attaches to PE input
+/// 2, which only an untagged graph input reaches, so it has no route. The
+/// first operand net stays unrouted, so no other route excludes a split
+/// output for it and the failure holds on the Fabric alone.
 void exerciseSplitBoundaryIntrinsicProbe(
     mlir::MLIRContext &context,
     const ::dataflow::CanonicalDataflowProgramView &dataflow,
@@ -579,38 +579,28 @@ void exerciseSplitBoundaryIntrinsicProbe(
   loom::pnr::SpatialCandidateScratch scratch;
   requireSuccess(scratch.prepare(problem));
   attachOperands(*candidate, scratch, {0, 2}, {0, 1});
-  const auto demands = operandDemands(problem);
-  const auto route = [&](unsigned operand) -> loom::pnr::SpatialMappingAction {
-    return loom::pnr::SpatialTransportRoutingAction{
-        loom::pnr::SpatialWholeNetRoutingAction{
-            problem.ports().portDemands()[demands[operand]].logicalNet,
-            loom::pnr::SpatialWholeNetDispositionKind::External}};
-  };
+  const auto stranded =
+      problem.ports().portDemands()[operandDemands(problem)[1]].logicalNet;
+  const loom::pnr::SpatialMappingAction route =
+      loom::pnr::SpatialTransportRoutingAction{
+          loom::pnr::SpatialWholeNetRoutingAction{
+              stranded, loom::pnr::SpatialWholeNetDispositionKind::External}};
   loom::pnr::SpatialActionExecutorScratch executor;
   requireSuccess(executor.prepare(*candidate));
-  requireSuccess(take(executor.probe(*candidate, route(0))).commit());
-  const auto stranded = route(1);
   auto probe = executor.probeBatch(
-      *candidate, stranded,
-      loom::pnr::SpatialActionExecutionContext::ExactRepair, 1);
+      *candidate, route, loom::pnr::SpatialActionExecutionContext::ExactRepair,
+      1);
   requireTransitionFailure(
       probe ? llvm::Error::success() : probe.takeError(),
       loom::pnr::SpatialActionTransitionFailureKind::IntrinsicInvalid,
-      "an unrelated split output made an unreachable route incomplete");
+      "a route without a path on the Fabric was not intrinsically invalid");
 }
 
-/// A multicast net whose second sink sits behind the peer output of a split
-/// held by another net must still close under capacity pressure.
-///
-/// The single-sink `start` net enters PE input 0 and routes first through
-/// split output 0. The multicast `value` net enters PE inputs 2 and 1. It
-/// attaches PE input 2 over the FIFO that `start` holds and finds no route to
-/// PE input 1 behind split output 1, so it defers `start` and reroutes while
-/// that FIFO is overused. A RouteTree cannot branch at a split, so a legal
-/// route reaches PE input 1 through the split and PE input 2 and, for
-/// `start`, PE input 0 through their own bypasses.
-void exerciseMulticastSplitDeferral(mlir::MLIRContext &context,
-                                    const loom::ArtifactStore &store) {
+/// A single-sink `start` net and a two-sink `value` net, which take operands
+/// 0 and 1, 2 of one token sync.
+::dataflow::CanonicalDataflowArtifact
+publishMulticastSync(mlir::MLIRContext &context,
+                     const loom::ArtifactStore &store) {
   auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
 module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
   dataflow.graph private @sync(%start: none, %value: i32) -> (i32, i32)
@@ -626,30 +616,96 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
                                                         &context);
   if (!module)
     fail("cannot parse the multicast stream Dataflow");
-  const auto artifact = take(::dataflow::finalizeCanonicalDataflow(*module));
+  auto artifact = take(::dataflow::finalizeCanonicalDataflow(*module));
   take(::dataflow::publishCanonicalDataflow(artifact, store));
+  return artifact;
+}
+
+/// The multicast `value` net of a multicast sync fixture whose operands
+/// attach to PE inputs `ports`.
+loom::pnr::PnrIndex
+attachMulticastSync(loom::pnr::SpatialCandidateState &candidate,
+                    loom::pnr::SpatialCandidateScratch &scratch,
+                    llvm::ArrayRef<loom::fabric::FabricOrdinal> ports) {
+  const auto &problem = candidate.problem();
+  attachOperands(candidate, scratch, ports, ports);
+  const auto demands = operandDemands(problem);
+  const auto value = problem.ports().portDemands()[demands[1]].logicalNet;
+  if (problem.ports().portDemands()[demands[2]].logicalNet != value ||
+      problem.transfers().logicalNets()[value].sinkCount != 2)
+    fail("multicast stream fixture lost its two-sink net");
+  return value;
+}
+
+/// A multicast net whose second sink sits behind the peer output of a split
+/// held by another net must still close under capacity pressure.
+///
+/// The single-sink `start` net enters PE input 0 and routes first through
+/// split output 0. The multicast `value` net enters PE inputs 2 and 1. It
+/// attaches PE input 2 over the FIFO that `start` holds and finds no route to
+/// PE input 1 behind split output 1, so it defers `start` and reroutes while
+/// that FIFO is overused. A RouteTree cannot branch at a split, so a legal
+/// route reaches PE input 1 through the split and PE input 2 and, for
+/// `start`, PE input 0 through their own bypasses.
+void exerciseMulticastSplitDeferral(mlir::MLIRContext &context,
+                                    const loom::ArtifactStore &store) {
+  const auto artifact = publishMulticastSync(context, store);
   const auto fixture = freezeSharedStream(
       context, artifact.view(), store,
       buildSharedStreamFabric(store, SharedStreamFixture::SplitBoundary,
                               {0, 2}));
-  const auto &problem = *fixture->problem;
   auto candidate =
       take(loom::pnr::createCanonicalSpatialCandidate(fixture->problem));
   loom::pnr::SpatialCandidateScratch scratch;
-  requireSuccess(scratch.prepare(problem));
-  const std::array<loom::fabric::FabricOrdinal, 3> ports{0, 2, 1};
-  attachOperands(*candidate, scratch, ports, ports);
-  const auto demands = operandDemands(problem);
-  const auto &transfers = problem.transfers();
-  const auto value = problem.ports().portDemands()[demands[1]].logicalNet;
-  if (problem.ports().portDemands()[demands[2]].logicalNet != value ||
-      transfers.logicalNets()[value].sinkCount != 2)
-    fail("multicast stream fixture lost its two-sink net");
+  requireSuccess(scratch.prepare(*fixture->problem));
+  attachMulticastSync(*candidate, scratch, {0, 2, 1});
   loom::pnr::SpatialGlobalRoutingClosureScratch routing;
   requireSuccess(routing.run(*candidate));
   if (candidate->unroutedObligationCount() != 0)
     fail("multicast stream fixture did not route every net");
   requireSuccess(candidate->verify());
+}
+
+/// A route that strands a later sink behind its own first branch proves
+/// nothing, even when no other net takes part.
+///
+/// The multicast `value` net enters PE inputs 0 and 1; `start` stays unrouted.
+/// A legal RouteTree forks the merged stream in the Temporal switch ahead of
+/// the split: PE input 1 through split output 1, and PE input 0 through the
+/// bypass. The greedy search instead reaches PE input 0 first through split
+/// output 0, and a RouteTree cannot branch at the split, so PE input 1 has no
+/// path from that partial tree. An exact-repair probe of the net must report
+/// that as a non-closure rather than exclude the assignment as intrinsically
+/// invalid.
+void exerciseMulticastPartialTreeProbe(mlir::MLIRContext &context,
+                                       const loom::ArtifactStore &store) {
+  const auto artifact = publishMulticastSync(context, store);
+  const auto fixture = freezeSharedStream(
+      context, artifact.view(), store,
+      buildSharedStreamFabric(store, SharedStreamFixture::SplitBoundary, {0}));
+  auto candidate =
+      take(loom::pnr::createCanonicalSpatialCandidate(fixture->problem));
+  loom::pnr::SpatialCandidateScratch scratch;
+  requireSuccess(scratch.prepare(*fixture->problem));
+  const auto value = attachMulticastSync(*candidate, scratch, {3, 0, 1});
+  loom::pnr::SpatialActionExecutorScratch executor;
+  requireSuccess(executor.prepare(*candidate));
+  const loom::pnr::SpatialMappingAction route =
+      loom::pnr::SpatialTransportRoutingAction{
+          loom::pnr::SpatialWholeNetRoutingAction{
+              value, loom::pnr::SpatialWholeNetDispositionKind::External}};
+  auto probe = executor.probeBatch(
+      *candidate, route, loom::pnr::SpatialActionExecutionContext::ExactRepair,
+      1);
+  if (probe)
+    fail("greedy multicast search reached both sinks past the split");
+  requireSuccess(llvm::handleErrors(
+      probe.takeError(),
+      [](const loom::pnr::SpatialPathFinderClosureFailure &failure) {
+        if (failure.kind() !=
+            loom::pnr::SpatialPathFinderClosureFailure::Kind::NonClosure)
+          fail("a stranded multicast sink did not stay a non-closure");
+      }));
 }
 
 } // namespace
@@ -665,6 +721,7 @@ void loom::test::exerciseSpatialRouteStreamVerification(
   exerciseSplitBoundarySearch(context, dataflow, store, 1);
   exerciseSplitBoundaryIntrinsicProbe(context, dataflow, store);
   exerciseMulticastSplitDeferral(context, store);
+  exerciseMulticastPartialTreeProbe(context, store);
 
   const auto fixture = freezeSharedStream(
       context, dataflow, store,

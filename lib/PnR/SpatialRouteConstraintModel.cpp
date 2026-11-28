@@ -449,8 +449,6 @@ SpatialRouteConstraintScratch::prepare(const FrozenSpatialPnrProblem &problem) {
   if (activeTraversalBits_.size() != traversalWords)
     return runtimeInvalid("active traversal domain has the wrong width");
   eligibleTraversalBits_.assign(traversalWords, 0);
-  streamExcludedTraversalBits_.assign(traversalWords, 0);
-  streamExcluded_ = false;
   selectedTraversalBits_.assign(traversalWords, 0);
   referenceBits_.assign(std::max(traversalWords, resourceWords), 0);
   seenBits_.assign(std::max(traversalWords, resourceWords), 0);
@@ -644,7 +642,7 @@ bool SpatialRouteConstraintScratch::traversalAllowedByResourceBits(
   return requireSubset || !intersectsSelected;
 }
 
-llvm::Expected<llvm::ArrayRef<std::uint64_t>>
+llvm::Expected<SpatialRouteEligibility>
 SpatialRouteConstraintScratch::eligibleTraversals(
     const SpatialCandidateState &candidate, PnrIndex logicalNet) {
   if (!problem_ || !model_)
@@ -656,12 +654,12 @@ SpatialRouteConstraintScratch::eligibleTraversals(
   if (logicalNet >= pendingNets_.size() || !pendingNets_[logicalNet])
     return runtimeInvalid("logical net is not pending in the route sweep");
   eligibleTraversalBits_ = activeTraversalBits_;
-  if (model_->netHasConstraints(logicalNet))
-    if (llvm::Error error = narrowByNetConstraints(candidate, logicalNet))
-      return std::move(error);
-  if (streamExcluded_) {
-    clearBits(streamExcludedTraversalBits_);
-    streamExcluded_ = false;
+  SpatialRouteEligibility eligibility;
+  if (model_->netHasConstraints(logicalNet)) {
+    auto narrowed = narrowByNetConstraints(candidate, logicalNet);
+    if (!narrowed)
+      return narrowed.takeError();
+    eligibility.narrowedByOtherRoutes = *narrowed;
   }
   if (llvm::Error error = visitExcludedBoundaryStreams(
           candidate, logicalNet, [&](PnrIndex traversal) {
@@ -669,14 +667,14 @@ SpatialRouteConstraintScratch::eligibleTraversals(
               return;
             eligibleTraversalBits_[traversal / 64] &=
                 ~(std::uint64_t{1} << (traversal % 64));
-            setBit(streamExcludedTraversalBits_, traversal);
-            streamExcluded_ = true;
+            eligibility.narrowedByOtherRoutes = true;
           }))
     return std::move(error);
-  return llvm::ArrayRef(eligibleTraversalBits_);
+  eligibility.traversalBits = eligibleTraversalBits_;
+  return eligibility;
 }
 
-llvm::Error SpatialRouteConstraintScratch::narrowByNetConstraints(
+llvm::Expected<bool> SpatialRouteConstraintScratch::narrowByNetConstraints(
     const SpatialCandidateState &candidate, PnrIndex logicalNet) {
   const SpatialRouteConstraintDomain &traversalDomain =
       model_->traversalDomains_[logicalNet];
@@ -706,6 +704,7 @@ llvm::Error SpatialRouteConstraintScratch::narrowByNetConstraints(
             ~(std::uint64_t{1} << (traversal % 64));
   }
 
+  bool narrowedByOtherRoutes = false;
   for (PnrIndex relationOrdinal : model_->netRelations(logicalNet)) {
     const SpatialRouteConstraintRelation &relation =
         model_->relations()[relationOrdinal];
@@ -723,13 +722,18 @@ llvm::Error SpatialRouteConstraintScratch::narrowByNetConstraints(
               : selectedResourceStateBits_;
       if (llvm::Error error =
               collectSelected(candidate, peer, relation.projection, selected))
-        return error;
+        return std::move(error);
       if (relation.projection == SpatialRouteConstraintProjection::Traversal) {
-        for (std::size_t word = 0; word < eligibleTraversalBits_.size(); ++word)
-          if (relation.kind == SpatialRouteConstraintRelationKind::Equal)
-            eligibleTraversalBits_[word] &= selected[word];
-          else
-            eligibleTraversalBits_[word] &= ~selected[word];
+        for (std::size_t word = 0; word < eligibleTraversalBits_.size();
+             ++word) {
+          const std::uint64_t admitted =
+              relation.kind == SpatialRouteConstraintRelationKind::Equal
+                  ? selected[word]
+                  : ~selected[word];
+          narrowedByOtherRoutes |=
+              (eligibleTraversalBits_[word] & ~admitted) != 0;
+          eligibleTraversalBits_[word] &= admitted;
+        }
         continue;
       }
       const bool requireSubset =
@@ -737,12 +741,15 @@ llvm::Error SpatialRouteConstraintScratch::narrowByNetConstraints(
       for (PnrIndex traversal = 0;
            traversal < problem_->routing().traversals().size(); ++traversal)
         if (bitIsSet(eligibleTraversalBits_, traversal) &&
-            !traversalAllowedByResourceBits(traversal, selected, requireSubset))
+            !traversalAllowedByResourceBits(traversal, selected,
+                                            requireSubset)) {
           eligibleTraversalBits_[traversal / 64] &=
               ~(std::uint64_t{1} << (traversal % 64));
+          narrowedByOtherRoutes = true;
+        }
     }
   }
-  return llvm::Error::success();
+  return narrowedByOtherRoutes;
 }
 
 llvm::Error SpatialRouteConstraintScratch::finishNet(PnrIndex logicalNet) {
@@ -882,7 +889,6 @@ std::size_t SpatialRouteConstraintScratch::retainedStorageBytes() const {
          pendingNets_.capacity() * sizeof(std::uint8_t) +
          sweepNets_.capacity() * sizeof(std::uint8_t) +
          streamDeferrals_.capacity() * sizeof(std::uint8_t) +
-         streamExcludedTraversalBits_.capacity() * sizeof(std::uint64_t) +
          relationMarks_.capacity() * sizeof(std::uint64_t) +
          affectedRelations_.capacity() * sizeof(PnrIndex);
 }

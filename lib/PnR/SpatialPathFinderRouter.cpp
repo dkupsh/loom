@@ -697,13 +697,15 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
             netRouter_.beginConstraintSweep(constraintSweepNets_))
       return completeIterationFailure(std::move(error));
 
-    // A net that finds no route while other sweep members' split boundary
-    // selections exclude an output for it may defer those members once: it
-    // routes first and they reroute around it. The excluded output need not
-    // be what blocked the route, so this is a bounded heuristic: each net
-    // retries and is deferred at most once per iteration. A Fabric without a
-    // split boundary never defers, so it sweeps the canonical order directly
-    // and its marks never carry a deferral.
+    // A net whose route does not close while other sweep members' split
+    // boundary selections exclude an output for it may defer those members
+    // once: it routes first and they reroute around it. The excluded output
+    // need not be what blocked the route, so this is a bounded heuristic:
+    // each net retries and is deferred at most once per iteration. An
+    // Unreachable route holds under fixed constraints, so a deferral could
+    // not change it and is never tried. A Fabric without a split boundary
+    // never defers, so it sweeps the canonical order directly and its marks
+    // never carry a deferral.
     std::vector<PnrIndex> &sweepOrder =
         splitStreams ? sweepOrder_ : constraintSweepNets_;
     if (splitStreams) {
@@ -787,26 +789,19 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
                                          entryCut, handshakeRouteOmissions);
       if (!route) {
         llvm::Error routeFailure = route.takeError();
-        // The net router reports no route as Unreachable, or as NonClosure
-        // when it depends on other routes.
-        bool unreachable = false;
+        // The net router reports no route as Unreachable only when the
+        // failure holds under fixed constraints, which no deferral changes,
+        // and as NonClosure otherwise.
         bool nonClosure = false;
         routeFailure = llvm::handleErrors(
             std::move(routeFailure),
-            [&](std::unique_ptr<EndpointRouteSearchFailure> failure)
-                -> llvm::Error {
-              unreachable = failure->kind() ==
-                            EndpointRouteSearchFailureKind::Unreachable;
-              return llvm::Error(std::move(failure));
-            },
             [&](std::unique_ptr<SpatialPathFinderClosureFailure> failure)
                 -> llvm::Error {
               nonClosure = failure->kind() ==
                            SpatialPathFinderClosureFailure::Kind::NonClosure;
               return llvm::Error(std::move(failure));
             });
-        if (splitStreams && (unreachable || nonClosure) &&
-            !(streamMarks & StreamRetried)) {
+        if (splitStreams && nonClosure && !(streamMarks & StreamRetried)) {
           streamBlockers_.clear();
           if (llvm::Error error = netRouter_.boundaryStreamBlockers(
                   candidate, routedNet, streamBlockers_))
@@ -897,21 +892,6 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
                 fields["operation"] =
                     selectedSinks ? "route_sink_set" : "route_whole_net";
               });
-        // No route under a temporary handshake omission depends on that
-        // omission, so it is a non-closure rather than an unreachable
-        // endpoint.
-        if (unreachable && !handshakeRouteOmissions.empty()) {
-          routeFailure = llvm::handleErrors(
-              std::move(routeFailure),
-              [&](const EndpointRouteSearchFailure &failure) -> llvm::Error {
-                return llvm::make_error<SpatialPathFinderClosureFailure>(
-                    SpatialPathFinderClosureFailure::Kind::NonClosure,
-                    "Spatial PathFinder found no route under its temporary "
-                    "handshake traversal omissions: " +
-                        errorMessage(failure));
-              });
-          nonClosure = true;
-        }
         return completeIterationFailure(
             std::move(routeFailure),
             nonClosure ? loom::mapping_debug::ClosureStatus::MappingNonclosure

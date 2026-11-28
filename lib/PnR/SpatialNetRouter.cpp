@@ -113,7 +113,6 @@ SpatialNetRouterScratch::prepare(const FrozenSpatialPnrProblem &problem,
   bufferedTraversalBits_.assign(
       (problem.routing().traversals().size() + 63) / 64, 0);
   effectiveTraversalBits_.assign(bufferedTraversalBits_.size(), 0);
-  streamReadmittedTraversalBits_.assign(bufferedTraversalBits_.size(), 0);
   for (auto [traversal, record] :
        llvm::enumerate(problem.routing().traversals())) {
     const auto *fifo = std::get_if<::loom::fabric::FabricFifoTraversalPayload>(
@@ -681,13 +680,20 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::routeSelectedSinks(
                                    omittedTraversals, evidence);
   if (route)
     return route;
-  // A deferral reroute follows a bounded heuristic: a multicast retry may
-  // strand a later sink behind its own first branch, so only a query from the
-  // unrouted source proves its failure.
-  const bool streamDependent = evidence.streamDependent;
-  if (!streamDependent &&
-      (evidence.fromUnroutedSource ||
-       !private_->routeConstraints.boundaryStreamRerouted(logicalNet)))
+  // Only a query from the empty tree under fixed constraints proves that the
+  // net has no route. A partial tree reflects the route's own greedy branch
+  // choices, other nets' routes and temporary omissions can change, and a
+  // stream deferral reroute follows a bounded heuristic.
+  const char *dependence = nullptr;
+  if (evidence.partialTree)
+    dependence = "from a partial RouteTree";
+  else if (evidence.narrowedByOtherRoutes)
+    dependence = "while other routes excluded a traversal";
+  else if (!omittedTraversals.empty())
+    dependence = "under temporary traversal omissions";
+  else if (private_->routeConstraints.boundaryStreamRerouted(logicalNet))
+    dependence = "while a boundary stream deferral rerouted the net";
+  if (!dependence)
     return route.takeError();
   return llvm::handleErrors(
       route.takeError(),
@@ -699,60 +705,10 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::routeSelectedSinks(
         failure->log(stream);
         return llvm::make_error<SpatialPathFinderClosureFailure>(
             SpatialPathFinderClosureFailure::Kind::NonClosure,
-            (streamDependent ? "Spatial route found no path because the "
-                               "boundary stream selections of other routes "
-                               "excluded a reachable traversal: "
-                             : "Spatial route found no path while a boundary "
-                               "stream deferral rerouted the net: ") +
-                stream.str());
+            (llvm::Twine("Spatial route found no path ") + dependence + ": " +
+             stream.str())
+                .str());
       });
-}
-
-llvm::Expected<bool> SpatialNetRouterScratch::queryDependsOnBoundaryStreams(
-    EndpointRouteSearchRequest request,
-    std::optional<SpatialTraversalRouteCut> cut,
-    llvm::ArrayRef<PnrIndex> omittedTraversals) {
-  const auto excluded = private_->routeConstraints.streamExcludedTraversals();
-  if (excluded.empty())
-    return false;
-  const auto eligible = request.eligibleTraversalBits;
-  streamReadmittedTraversalBits_.assign(eligible.begin(), eligible.end());
-  for (auto [word, bits] : llvm::enumerate(excluded))
-    streamReadmittedTraversalBits_[word] |= bits;
-  const auto forbid = [&](PnrIndex traversal) {
-    streamReadmittedTraversalBits_[traversal / 64] &=
-        ~(std::uint64_t{1} << (traversal % 64));
-  };
-  if (cut)
-    forbid(cut->traversal);
-  for (PnrIndex traversal : omittedTraversals)
-    forbid(traversal);
-  if (llvm::equal(streamReadmittedTraversalBits_, eligible))
-    return false;
-  request.eligibleTraversalBits = streamReadmittedTraversalBits_;
-  ++private_->endpointQueryCount;
-  auto readmitted = endpointSearch_.search(request);
-  if (readmitted)
-    return true;
-  bool dependent = false;
-  if (llvm::Error error = llvm::handleErrors(
-          readmitted.takeError(),
-          [&](std::unique_ptr<EndpointRouteSearchFailure> failure)
-              -> llvm::Error {
-            switch (failure->kind()) {
-            case EndpointRouteSearchFailureKind::Unreachable:
-              return llvm::Error::success();
-            case EndpointRouteSearchFailureKind::WorkLimit:
-              dependent = true;
-              return llvm::Error::success();
-            case EndpointRouteSearchFailureKind::Invalid:
-            case EndpointRouteSearchFailureKind::ArithmeticOverflow:
-              return llvm::Error(std::move(failure));
-            }
-            llvm_unreachable("unknown endpoint route failure kind");
-          }))
-    return std::move(error);
-  return dependent;
 }
 
 llvm::Expected<RouteCost> SpatialNetRouterScratch::searchSelectedSinks(
@@ -775,10 +731,13 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::searchSelectedSinks(
       return netRouterError("omitted traversal is out of range");
   if (cut && cut->sinkObligation && *cut->sinkObligation >= net.sinkCount)
     return netRouterError("route cut sink is out of range");
-  auto eligibleTraversals =
+  auto eligibility =
       private_->routeConstraints.eligibleTraversals(candidate, logicalNet);
-  if (!eligibleTraversals)
-    return eligibleTraversals.takeError();
+  if (!eligibility)
+    return eligibility.takeError();
+  evidence.narrowedByOtherRoutes = eligibility->narrowedByOtherRoutes;
+  const llvm::ArrayRef<std::uint64_t> eligibleTraversals =
+      eligibility->traversalBits;
   if (llvm::Error error = collectCurrentClaims(candidate.routeTree(logicalNet)))
     return std::move(error);
   if (llvm::Error error =
@@ -865,6 +824,7 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::searchSelectedSinks(
     }
     if (unresolvedCount == 0)
       break;
+    evidence.partialTree = tree.isRouted();
 
     std::optional<SpatialTraversalRouteCut> activeCut;
     if (cut && !cut->sinkObligation) {
@@ -937,8 +897,8 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::searchSelectedSinks(
         candidate.logicalNetPayloadWidth(logicalNet);
     routeRequest.endpointExpansionLimit = endpointExpansionLimit;
     if (activeCut || !omittedTraversals.empty()) {
-      effectiveTraversalBits_.assign(eligibleTraversals->begin(),
-                                     eligibleTraversals->end());
+      effectiveTraversalBits_.assign(eligibleTraversals.begin(),
+                                     eligibleTraversals.end());
       if (activeCut)
         effectiveTraversalBits_[activeCut->traversal / 64] &=
             ~(std::uint64_t{1} << (activeCut->traversal % 64));
@@ -947,7 +907,7 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::searchSelectedSinks(
             ~(std::uint64_t{1} << (traversal % 64));
       routeRequest.eligibleTraversalBits = effectiveTraversalBits_;
     } else {
-      routeRequest.eligibleTraversalBits = *eligibleTraversals;
+      routeRequest.eligibleTraversalBits = eligibleTraversals;
     }
     routeRequest.lowerBoundArcCostRevision = costs.lowerBoundArcCostRevision();
     routeRequest.currentArcCostRevision = costs.currentArcCostRevision();
@@ -967,29 +927,8 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::searchSelectedSinks(
     routeRequest.timingCriticality = timing->structuralCriticality;
     ++private_->endpointQueryCount;
     auto result = endpointSearch_.search(routeRequest);
-    if (!result) {
-      llvm::Error failure = result.takeError();
-      bool unreachableQuery = false;
-      failure = llvm::handleErrors(
-          std::move(failure),
-          [&](std::unique_ptr<EndpointRouteSearchFailure> typed)
-              -> llvm::Error {
-            unreachableQuery =
-                typed->kind() == EndpointRouteSearchFailureKind::Unreachable;
-            return llvm::Error(std::move(typed));
-          });
-      if (unreachableQuery) {
-        auto dependent = queryDependsOnBoundaryStreams(routeRequest, activeCut,
-                                                       omittedTraversals);
-        if (!dependent) {
-          llvm::consumeError(std::move(failure));
-          return dependent.takeError();
-        }
-        evidence.streamDependent = *dependent;
-        evidence.fromUnroutedSource = tree.isUnrouted();
-      }
-      return std::move(failure);
-    }
+    if (!result)
+      return result.takeError();
 
     PnrIndex attachment = result->source;
     std::size_t pathBegin = 0;
@@ -1168,7 +1107,6 @@ std::size_t SpatialNetRouterScratch::retainedStorageBytes() const {
          retainedBytes(prospectiveClaimBits_) +
          retainedBytes(bufferedTraversalBits_) +
          retainedBytes(effectiveTraversalBits_) +
-         retainedBytes(streamReadmittedTraversalBits_) +
          retainedBytes(arcTimingDelayQuanta_) +
          retainedBytes(arcTimingRegisteredDestination_) +
          retainedBytes(routeNodeTimingArrivals_) +

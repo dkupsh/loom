@@ -108,6 +108,16 @@ private:
   friend class SpatialRouteConstraintScratch;
 };
 
+/// The traversals one route search of a logical net may use.
+struct SpatialRouteEligibility final {
+  llvm::ArrayRef<std::uint64_t> traversalBits;
+  /// A route relation or the boundary stream rule, evaluated against another
+  /// net's current RouteTree, removed a traversal that the Fabric and the
+  /// net's own domains admit. Such a selection can change, so a search that
+  /// finds no path under it proves nothing about the net alone.
+  bool narrowedByOtherRoutes = false;
+};
+
 /// Allocation-free worker-local route constraint projection and verifier.
 ///
 /// Boundary stream eligibility compares a routed net with every other net's
@@ -120,16 +130,9 @@ class SpatialRouteConstraintScratch final {
 public:
   llvm::Error prepare(const FrozenSpatialPnrProblem &problem);
   llvm::Error beginSweep(llvm::ArrayRef<PnrIndex> logicalNets);
-  llvm::Expected<llvm::ArrayRef<std::uint64_t>>
+  llvm::Expected<SpatialRouteEligibility>
   eligibleTraversals(const SpatialCandidateState &candidate,
                      PnrIndex logicalNet);
-  /// Traversals that the boundary stream rule removed from the most recent
-  /// eligibleTraversals result, which the other route constraints admitted.
-  /// Empty when the rule removed none.
-  llvm::ArrayRef<std::uint64_t> streamExcludedTraversals() const {
-    return streamExcluded_ ? llvm::ArrayRef(streamExcludedTraversalBits_)
-                           : llvm::ArrayRef<std::uint64_t>();
-  }
   llvm::Error finishNet(PnrIndex logicalNet);
   /// Appends the sweep members, not yet deferred, whose current boundary
   /// stream selections exclude an active traversal for `logicalNet`. These
@@ -144,9 +147,9 @@ public:
   /// sweep.
   llvm::Error deferBoundaryStreamPeers(PnrIndex retriedNet,
                                        llvm::ArrayRef<PnrIndex> peers);
-  /// Whether the current route attempt of `logicalNet` is a reroute that a
-  /// boundary stream deferral selected. Such an attempt follows a bounded
-  /// heuristic, so its failure proves nothing about the net.
+  /// Whether `logicalNet` retried, or was deferred by, a boundary stream
+  /// deferral of the active sweep and has not finished since. Such an attempt
+  /// follows a bounded heuristic, so its failure proves nothing about the net.
   bool boundaryStreamRerouted(PnrIndex logicalNet) const {
     return logicalNet < streamDeferrals_.size() &&
            (streamDeferrals_[logicalNet] & StreamRerouted) != 0;
@@ -169,8 +172,12 @@ private:
                                PnrIndex logicalNet);
   llvm::Error verifyRelation(const SpatialCandidateState &candidate,
                              PnrIndex relation);
-  llvm::Error narrowByNetConstraints(const SpatialCandidateState &candidate,
-                                     PnrIndex logicalNet);
+  /// Narrows the eligible traversals by the net's own domains and by its
+  /// relations to other nets' current routes. Returns whether a relation
+  /// removed a traversal.
+  llvm::Expected<bool>
+  narrowByNetConstraints(const SpatialCandidateState &candidate,
+                         PnrIndex logicalNet);
   bool netSelectsTraversal(const SpatialCandidateState &candidate,
                            PnrIndex logicalNet, PnrIndex traversal) const;
   /// Visits every boundary stream traversal that the selections of the
@@ -190,8 +197,6 @@ private:
   std::vector<std::uint64_t> referenceBits_;
   std::vector<std::uint64_t> seenBits_;
   std::vector<std::uint8_t> pendingNets_;
-  std::vector<std::uint64_t> streamExcludedTraversalBits_;
-  bool streamExcluded_ = false;
   std::vector<std::uint8_t> sweepNets_;
   /// Per-net boundary stream deferral state of the active sweep.
   enum StreamDeferral : std::uint8_t {

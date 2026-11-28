@@ -83,13 +83,14 @@ public:
   /// Temporary traversal omissions constrain only this route search and
   /// compose with the caller's cut. They do not become frozen constraints.
   ///
-  /// Every route below reports no route as the endpoint `Unreachable` failure
-  /// only when its own failed query proves that independently of other
-  /// routes. It returns SpatialPathFinderClosureFailure NonClosure instead
-  /// when the boundary stream rule pruned that query, which reaches a target
-  /// or its work limit with the pruned traversals admitted again, or when a
-  /// boundary stream deferral reroutes the net and the failure is not an
-  /// unreachable query from its unrouted source.
+  /// Every route below reports no route as the endpoint `Unreachable` failure,
+  /// which proves that the net has no route under its fixed constraints, only
+  /// when the failed query started from an empty RouteTree, no route relation
+  /// or boundary stream selection of another net's current route excluded a
+  /// traversal for it, the route has no temporary omission, and no boundary
+  /// stream deferral of the sweep retried or deferred the net. Every other
+  /// route that finds no path returns SpatialPathFinderClosureFailure
+  /// NonClosure.
   llvm::Expected<RouteCost>
   routeWholeNet(SpatialMoveTransaction &move,
                 const SpatialCandidateState &candidate,
@@ -165,13 +166,14 @@ private:
     bool requiresTraversal = false;
   };
 
-  /// What the failed endpoint query of one route established.
+  /// What shaped the failed endpoint query of one route besides its fixed
+  /// constraints.
   struct NoRouteEvidence final {
-    /// The boundary stream rule pruned a traversal that the query reaches.
-    bool streamDependent = false;
-    /// The query searched from the unrouted source alone, so no earlier
-    /// choice of the same route shaped it.
-    bool fromUnroutedSource = false;
+    /// The query searched from a RouteTree that already held a branch, so
+    /// earlier greedy choices of the same route shaped it.
+    bool partialTree = false;
+    /// Another net's current route excluded an eligible traversal.
+    bool narrowedByOtherRoutes = false;
   };
 
   llvm::Error collectSourceFrontier(
@@ -207,14 +209,6 @@ private:
       std::optional<SpatialTraversalRouteCut> cut,
       llvm::ArrayRef<PnrIndex> omittedTraversals,
       NoRouteEvidence &evidence);
-  /// Whether an unreachable endpoint query depends on the boundary stream
-  /// rule: the same query, with the traversals that the rule removed and that
-  /// neither its cut nor its omissions forbid admitted again, reaches a target
-  /// or exhausts its expansion limit.
-  llvm::Expected<bool>
-  queryDependsOnBoundaryStreams(EndpointRouteSearchRequest request,
-                                std::optional<SpatialTraversalRouteCut> cut,
-                                llvm::ArrayRef<PnrIndex> omittedTraversals);
   void beginEndpointMarks();
 
   EndpointRouteSearchScratch endpointSearch_;
@@ -233,7 +227,6 @@ private:
   std::vector<std::uint64_t> prospectiveClaimBits_;
   std::vector<std::uint64_t> bufferedTraversalBits_;
   std::vector<std::uint64_t> effectiveTraversalBits_;
-  std::vector<std::uint64_t> streamReadmittedTraversalBits_;
   std::vector<std::uint64_t> arcTimingDelayQuanta_;
   std::vector<std::uint8_t> arcTimingRegisteredDestination_;
   EndpointRouteInputRevisionOwner physicalTimingRevisionOwner_;

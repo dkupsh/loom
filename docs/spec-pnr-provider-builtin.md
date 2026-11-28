@@ -444,45 +444,59 @@ rule rejects against another net's current RouteTree, and every move close
 applies the same rule.
 
 The net router is the one owner that classifies a route that finds no path,
-from evidence its own failed query gathered. The query records which
-traversals the stream rule removed from an eligible set that every other
-route constraint admits. When the query is unreachable, the router runs the
-same query once more with those traversals admitted again, except any that
-its route cut or temporary omissions forbid. If that query reaches a target
-or exhausts its expansion limit, the stream rule pruned a reachable traversal
-and the route returns typed `NonClosure`; if it is still unreachable, or the
-rule removed nothing, the route keeps the ordinary `Unreachable` failure. A
-split output on a disconnected part of the Fabric or behind the route cut
-therefore never makes an intrinsic failure a work limit. Because the evidence
-belongs to the route itself, PathFinder, exact-repair probes, Action routing,
-ready-sink routing, and correction start all see the same classification.
+so PathFinder and its handshake trials, exact-repair probes, Action routing,
+ready-sink routing, lengthening, and correction start all see the same
+classification. It does not try to tell which part of a search caused the
+failure. Instead, each route records cheap evidence about its failed endpoint
+query. The route keeps the ordinary `Unreachable` failure, which exact repair
+and Action probes treat as proof that the binding assignment is intrinsically
+invalid, only when all of the following hold:
 
-When a PathFinder net finds no route while the current selections of other
-sweep members exclude an active split output for it, it defers those members
-once in that iteration: it routes first and they reroute around it. The
-trigger is a potential blocker, not a proof that the excluded output lies in
-the net's reachable topology or outside its route cut, so the deferral is a
-bounded heuristic: one that does not help costs only the retry and a
-whole-net reroute of each deferred member. The retry and each deferred member
-reroute as whole nets, because a multicast retry may hold a RouteTree that
-reaches only part of its sinks. Each net retries and is deferred at most once
-per iteration. A reroute that the deferral selected follows the heuristic,
-not a complete search: a multicast retry may again take a cheap first-sink
-path that strands a later sink although another tree exists. Until the
-retried net or a deferred member finishes, its failed route therefore also
-returns `NonClosure`, unless the failure is an unreachable query from its
-unrouted source that the stream rule did not prune, which no earlier choice
-of the route shaped and so proves the failure on its own.
+* the query started from the net's empty RouteTree, not from a partial
+  multicast tree whose earlier branches the same route chose greedily;
+* no route relation, such as `Equal` or `Disjoint`, and no boundary stream
+  selection that is evaluated against another net's current RouteTree
+  removed a traversal that the Fabric and the net's own domains admit;
+* the route carries no temporary traversal omission; and
+* no boundary stream deferral of the current sweep retried or deferred the
+  net.
 
-`NonClosure` here means exactly what it means for an unreachable route under
-retained handshake omissions: the failure follows routes that bounded
-negotiation chose, so it does not prove the binding assignment infeasible.
-Search, correction, and final closure report a work limit, a profile that
-admits unrouted obligations retains the obligation, and transport exact repair
-records the assignment as unknown before it excludes the assignment, so
-enumeration never ends in `RegionInfeasibleUnderFixedBoundary` on that failure
-alone. A peer outside the repair region stays a fixed route, and a failure the
-stream rule causes through it is still a non-closure.
+Every other route that finds no path returns typed `NonClosure`. The
+constraints that remain under a proof are fixed for the assignment: the
+frozen payload-compatible Fabric topology and active routing domain, the
+net's own traversal and resource-state domains, the selected terminal
+attachments, the progress and buffered-ingress rules, and the caller's route
+cut. Another net's route is never fixed under this rule, even when that net
+lies outside the exact-repair region and its route belongs to the region's
+fixed boundary. Treating it as changeable is only conservative: the route
+reports `NonClosure` and exact repair records the assignment as unknown, so
+the rule never turns a feasible assignment into an infeasibility proof. The
+price is that a failure caused only by a fixed peer, by a partial tree whose
+sinks have no other tree, or by retained omissions leaves the assignment
+unknown rather than excluded.
+
+When a PathFinder net's route returns `NonClosure` while the current
+selections of other sweep members exclude an active split output for it, it
+defers those members once in that iteration: it routes first and they
+reroute around it. An `Unreachable` route holds under fixed constraints,
+which no deferral changes, so it never triggers one. The trigger is a
+potential blocker, not a proof that the excluded output lies in the net's
+reachable topology or outside its route cut, so the deferral is a bounded
+heuristic: one that does not help costs only the retry and a whole-net
+reroute of each deferred member. The retry and each deferred member reroute
+as whole nets, because a multicast retry may hold a RouteTree that reaches
+only part of its sinks. Each net retries and is deferred at most once per
+iteration. Until the retried net or a deferred member finishes, its failed
+route returns `NonClosure` by the rule above.
+
+`NonClosure` here means exactly what it means for any other bounded route
+search: the failure follows choices that bounded negotiation or a greedy
+multicast search made, so it does not prove the binding assignment
+infeasible. Search, correction, and final closure report a work limit, a
+profile that admits unrouted obligations retains the obligation, and
+transport exact repair records the assignment as unknown before it excludes
+the assignment, so enumeration never ends in
+`RegionInfeasibleUnderFixedBoundary` on that failure alone.
 
 Every present, resident, and tag-encoding history channel accumulates the same
 Q-scaled normalized overuse, so one tag conflict prices one full normalized
@@ -587,9 +601,10 @@ Each witnessed traversal group is tried at most once per iteration;
 selection introduces no additional search budget or recursive trial domain. Retained cyclic
 trials still consume the ordinary iteration and no-progress budgets. All
 trials consume the existing endpoint-work bounds and observe execution stops
-between net routes. An unreachable ordinary route under retained omissions
-returns typed `NonClosure`, since these temporary search restrictions do not
-prove the binding assignment infeasible.
+between net routes. An ordinary route that finds no path under retained
+omissions returns typed `NonClosure` by the net router's classification
+above, since these temporary search restrictions do not prove the binding
+assignment infeasible.
 
 A traversal's **replication group** is the frozen fan-out domain of its
 Fabric owner: all switch traversals from one input of one switch occurrence
@@ -733,7 +748,13 @@ deterministic-time bound and the restart's logical-call budget.
 
 Transport repair first tests the current exact assignment. Failed route probes
 add an invocation-local search no-good over the complete observed placement,
-attachment, and local versus external disposition tuple. This temporary
+attachment, and local versus external disposition tuple. Only an intrinsic
+rejection, such as an `Unreachable` route as
+[PathFinder Routing](#pathfinder-routing) classifies it, makes that no-good
+a proof; a probe whose route returns `NonClosure` or exhausts its work first
+records the assignment as unknown, and an enumeration that excluded an
+unknown assignment ends in `UnknownBudgetExhausted` rather than
+`RegionInfeasibleUnderFixedBoundary`. This temporary
 exclusion is not a promoted runtime-counterexample clause. A fixed-terminal
 certificate excludes only assignments for which its separating capacity proof
 remains valid. Certificate growth is monotonic inside one invocation and

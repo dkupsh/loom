@@ -10,7 +10,8 @@ llvm::Error executorError(const llvm::Twine &message);
 llvm::Error intrinsicTransitionFailure(const llvm::Twine &message);
 /// Consumes a no-route failure that a profile admitting unrouted obligations
 /// may retain: an endpoint search that is unreachable or reaches its work
-/// limit, or a route that does not close because it depends on other routes.
+/// limit, or a route that the net router reports as a non-closure because its
+/// failure does not hold under fixed constraints alone.
 /// Every other failure is returned.
 llvm::Error consumeRetainableRouteFailure(llvm::Error failure);
 
