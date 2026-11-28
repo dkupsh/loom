@@ -1,4 +1,5 @@
 #include "Mapping/Artifact/MappingArtifact.h"
+
 #include "Mapping/Artifact/MappingConstraintSet.h"
 
 #include "Common/ArtifactFinalizer.h"
@@ -22,6 +23,7 @@
 #include "Mapping/Artifact/SpatialPhysicalDemandProjection.h"
 #include "Mapping/IR/MappingActivationKey.h"
 #include "Mapping/IR/MappingDialect.h"
+#include "Mapping/IR/RouteTreeVerification.h"
 #include "MappingAssemblyInternal.h"
 #include "MappingResourceUseImport.h"
 #include "SpatialMappingCapacityVerification.h"
@@ -560,6 +562,17 @@ importRouteTree(::mapping::RouteTreeOp record,
   }
   if (!requiredSinks.empty())
     return invalid("RouteTree omits a residual sink obligation");
+
+  std::vector<bool> hasChild(result.nodes.size(), false);
+  std::vector<bool> hasSink(result.nodes.size(), false);
+  for (const SpatialRouteNodeView &node : result.nodes)
+    if (node.parentOrdinal)
+      hasChild[*node.parentOrdinal] = true;
+  for (const SpatialRouteSinkView &sink : result.sinks)
+    hasSink[sink.nodeOrdinal] = true;
+  for (std::size_t node = 0; node < result.nodes.size(); ++node)
+    if (llvm::Error error = verifyRouteTreeLeaf(hasChild[node], hasSink[node]))
+      return error;
   return result;
 }
 

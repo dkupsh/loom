@@ -90,6 +90,7 @@ add_executable(loom-spatial-mapping-artifact-test
   SpatialMappingArtifactTest.cpp
   SpatialMemoryMappingArtifactTestSupport.cpp
   SpatialPathFinderClosureTestSupport.cpp
+  SpatialRouteVerificationTestSupport.cpp
   SpatialRuntimeCounterexampleExactRepairTestSupport.cpp
   SpatialRuntimeCounterexampleTestSupport.cpp
   TemporalMappingFabricTestSupport.cpp

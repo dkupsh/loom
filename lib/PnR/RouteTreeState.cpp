@@ -1,5 +1,7 @@
 #include "PnR/RouteTreeState.h"
 
+#include "Mapping/IR/RouteTreeVerification.h"
+
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Support/Error.h"
@@ -511,10 +513,14 @@ RouteTreeState::verifyState(bool allowRetainedInactiveStorage) const {
       return routeTreeError("sink obligation is absent from node metadata");
   }
 
-  for (const RouteTreeNode &node : nodes_)
-    if (node.isActive() && node.firstChild == getInvalidPnrIndex() &&
-        node.sinkObligationCount == 0)
-      return routeTreeError("route tree retains a sink-free leaf");
+  for (const RouteTreeNode &node : nodes_) {
+    if (!node.isActive())
+      continue;
+    if (llvm::Error error = ::loom::mapping::verifyRouteTreeLeaf(
+            node.firstChild != getInvalidPnrIndex(),
+            node.sinkObligationCount != 0))
+      return error;
+  }
 
   std::vector<std::uint8_t> childReferences(nodes_.size(), 0);
   for (std::size_t parentSlot = 0; parentSlot < nodes_.size(); ++parentSlot) {

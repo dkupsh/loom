@@ -3,6 +3,7 @@
 #include "CgraAdmissionTestSupport.h"
 #include "SpatialCandidateSelectionTestSupport.h"
 #include "SpatialMemoryMappingArtifactTestSupport.h"
+#include "SpatialRouteVerificationTestSupport.h"
 #include "SpatialRuntimeCounterexampleExactRepairTestSupport.h"
 #include "SpatialRuntimeCounterexampleTestSupport.h"
 #include "TechMappingCandidateTestSupport.h"
@@ -1566,6 +1567,14 @@ void completeCandidateRoundTrip(
       imported.view().routeTrees().empty() ||
       imported.view().resourceUses().empty())
     fail("strict SpatialMapping round trip lost selected closure");
+  if (switchFixture == TemporalSwitchRouteFixture::PackedRows) {
+    auto branchFixture = parseSpatial(context, finalized.canonicalBytes());
+    if (!branchFixture)
+      fail("cannot parse switch route fixture");
+    loom::test::rejectUnattachedSwitchBranch(
+        *branchFixture->getOps<::mapping::SpatialOp>().begin(), store, imported,
+        fabric.view());
+  }
   if (!temporal &&
       contractKind == ComputeContractKind::OneCycleElastic) {
     const auto physicalTiming =
