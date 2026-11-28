@@ -173,6 +173,7 @@ llvm::Error SpatialActionExecutorScratch::lengthenRoutes(
                   -> llvm::Error {
                 switch (failure->kind()) {
                 case EndpointRouteSearchFailureKind::Unreachable:
+                case EndpointRouteSearchFailureKind::CostRangeExhausted:
                   outcome = LengtheningOutcome::Unreachable;
                   return llvm::Error::success();
                 case EndpointRouteSearchFailureKind::WorkLimit:

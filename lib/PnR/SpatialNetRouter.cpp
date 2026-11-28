@@ -680,10 +680,11 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::routeSelectedSinks(
                                    omittedTraversals, evidence);
   if (route)
     return route;
-  // Only a query from the empty tree under fixed constraints proves that the
-  // net has no route. A partial tree reflects the route's own greedy branch
-  // choices, other nets' routes and temporary omissions can change, and a
-  // stream deferral reroute follows a bounded heuristic.
+  // Only an unreachable query from the empty tree under fixed constraints
+  // proves that the net has no route. A partial tree reflects the route's own
+  // greedy branch choices, other nets' routes and temporary omissions can
+  // change, a stream deferral reroute follows a bounded heuristic, and a
+  // search that dropped a path by cost range followed the current prices.
   const char *dependence = nullptr;
   if (evidence.partialTree)
     dependence = "from a partial RouteTree";
@@ -693,19 +694,30 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::routeSelectedSinks(
     dependence = "under temporary traversal omissions";
   else if (private_->routeConstraints.boundaryStreamRerouted(logicalNet))
     dependence = "while a boundary stream deferral rerouted the net";
-  if (!dependence)
-    return route.takeError();
   return llvm::handleErrors(
       route.takeError(),
       [&](std::unique_ptr<EndpointRouteSearchFailure> failure) -> llvm::Error {
-        if (failure->kind() != EndpointRouteSearchFailureKind::Unreachable)
+        const char *reason = nullptr;
+        switch (failure->kind()) {
+        case EndpointRouteSearchFailureKind::CostRangeExhausted:
+          reason = "within the finite route-cost range";
+          break;
+        case EndpointRouteSearchFailureKind::Unreachable:
+          reason = dependence;
+          break;
+        case EndpointRouteSearchFailureKind::Invalid:
+        case EndpointRouteSearchFailureKind::ArithmeticOverflow:
+        case EndpointRouteSearchFailureKind::WorkLimit:
+          break;
+        }
+        if (!reason)
           return llvm::Error(std::move(failure));
         std::string message;
         llvm::raw_string_ostream stream(message);
         failure->log(stream);
         return llvm::make_error<SpatialPathFinderClosureFailure>(
             SpatialPathFinderClosureFailure::Kind::NonClosure,
-            (llvm::Twine("Spatial route found no path ") + dependence + ": " +
+            (llvm::Twine("Spatial route found no path ") + reason + ": " +
              stream.str())
                 .str());
       });

@@ -85,12 +85,12 @@ public:
   ///
   /// Every route below reports no route as the endpoint `Unreachable` failure,
   /// which proves that the net has no route under its fixed constraints, only
-  /// when the failed query started from an empty RouteTree, no route relation
-  /// or boundary stream selection of another net's current route excluded a
-  /// traversal for it, the route has no temporary omission, and no boundary
-  /// stream deferral of the sweep retried or deferred the net. Every other
-  /// route that finds no path returns SpatialPathFinderClosureFailure
-  /// NonClosure.
+  /// when the failed query found no eligible path without dropping one by cost
+  /// range, started from an empty RouteTree, no route relation or boundary
+  /// stream selection of another net's current route excluded a traversal for
+  /// it, the route has no temporary omission, and no boundary stream deferral
+  /// of the sweep retried or deferred the net. Every other route that finds no
+  /// path returns SpatialPathFinderClosureFailure NonClosure.
   llvm::Expected<RouteCost>
   routeWholeNet(SpatialMoveTransaction &move,
                 const SpatialCandidateState &candidate,

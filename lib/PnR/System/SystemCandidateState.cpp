@@ -81,7 +81,9 @@ llvm::Error initializationFailure(llvm::Error error,
       },
       [&](const EndpointRouteSearchFailure &failure) {
         kind =
-            failure.kind() == EndpointRouteSearchFailureKind::WorkLimit
+            failure.kind() == EndpointRouteSearchFailureKind::WorkLimit ||
+                    failure.kind() ==
+                        EndpointRouteSearchFailureKind::CostRangeExhausted
                 ? SystemCandidateInitializationFailureKind::SemanticLimitReached
                 : SystemCandidateInitializationFailureKind::Internal;
         diagnostic = errorMessage(failure);

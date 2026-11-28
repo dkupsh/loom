@@ -385,6 +385,7 @@ llvm::Error translateMutationFailure(llvm::Error error,
               SystemActionTransitionFailureKind::IntrinsicInvalid,
               errorMessage(failure));
         case EndpointRouteSearchFailureKind::WorkLimit:
+        case EndpointRouteSearchFailureKind::CostRangeExhausted:
           return llvm::make_error<SystemActionTransitionFailure>(
               SystemActionTransitionFailureKind::WorkLimit,
               errorMessage(failure));

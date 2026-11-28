@@ -69,6 +69,7 @@ llvm::Error consumeRetainableRouteFailure(llvm::Error failure) {
         switch (routeFailure->kind()) {
         case EndpointRouteSearchFailureKind::Unreachable:
         case EndpointRouteSearchFailureKind::WorkLimit:
+        case EndpointRouteSearchFailureKind::CostRangeExhausted:
           return llvm::Error::success();
         case EndpointRouteSearchFailureKind::Invalid:
         case EndpointRouteSearchFailureKind::ArithmeticOverflow:
@@ -103,18 +104,26 @@ llvm::Error classifyTransitionFailure(llvm::Error failure,
       std::move(failure),
       [&](std::unique_ptr<EndpointRouteSearchFailure> routeFailure)
           -> llvm::Error {
-        if (routeFailure->kind() == EndpointRouteSearchFailureKind::Invalid ||
-            routeFailure->kind() ==
-                EndpointRouteSearchFailureKind::ArithmeticOverflow)
+        // Only an unreachable route proves the transition invalid; a search
+        // that ran out of work or of cost range leaves it unknown.
+        SpatialActionTransitionFailureKind kind;
+        switch (routeFailure->kind()) {
+        case EndpointRouteSearchFailureKind::Unreachable:
+          kind = SpatialActionTransitionFailureKind::IntrinsicInvalid;
+          break;
+        case EndpointRouteSearchFailureKind::WorkLimit:
+        case EndpointRouteSearchFailureKind::CostRangeExhausted:
+          kind = SpatialActionTransitionFailureKind::WorkLimit;
+          break;
+        case EndpointRouteSearchFailureKind::Invalid:
+        case EndpointRouteSearchFailureKind::ArithmeticOverflow:
           return llvm::Error(std::move(routeFailure));
+        }
         std::string message;
         llvm::raw_string_ostream stream(message);
         routeFailure->log(stream);
-        return llvm::make_error<SpatialActionTransitionFailure>(
-            routeFailure->kind() == EndpointRouteSearchFailureKind::WorkLimit
-                ? SpatialActionTransitionFailureKind::WorkLimit
-                : SpatialActionTransitionFailureKind::IntrinsicInvalid,
-            stream.str());
+        return llvm::make_error<SpatialActionTransitionFailure>(kind,
+                                                                stream.str());
       },
       [&](std::unique_ptr<SpatialPathFinderClosureFailure> closureFailure)
           -> llvm::Error {

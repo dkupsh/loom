@@ -102,8 +102,14 @@ endpointRoutingGraphView(const FrozenEndpointRoutingTopology &topology);
 enum class EndpointRouteSearchFailureKind {
   Invalid,
   ArithmeticOverflow,
+  /// No eligible path connects the endpoint sets.
   Unreachable,
   WorkLimit,
+  /// No path reached a target, but the forward search or its reverse
+  /// lower-bound heuristic dropped a path whose accumulated cost or priority
+  /// left the finite route-cost range. The prices, not the eligible topology,
+  /// excluded that path, so the failure does not prove that none exists.
+  CostRangeExhausted,
 };
 
 llvm::StringRef
@@ -259,6 +265,14 @@ private:
   void beginTargetGeneration();
   void beginSourceGeneration();
   RouteCost heuristic(PnrIndex endpoint) const;
+  /// Whether the active heuristic dropped a candidate distance outside the
+  /// finite route-cost range, so an infinite value may hide a path.
+  bool heuristicCostRangePruned() const;
+  /// The failure of a search that reached no target: CostRangeExhausted when
+  /// the forward search or the heuristic dropped a path by cost range,
+  /// Unreachable otherwise.
+  llvm::Error noTargetFailure(bool forwardCostRangePruned,
+                              llvm::StringRef detail) const;
   RouteCost queryForwardHeuristic(PnrIndex endpoint);
   RouteCost distance(PnrIndex searchState) const;
   PnrIndex searchState(PnrIndex endpoint, bool requirementMet) const;
@@ -310,6 +324,9 @@ private:
     std::vector<HeuristicCacheWideDistance> wideDistances;
     std::uint64_t lastUse = 0;
     std::uint8_t scaleShift = 0;
+    /// The reverse search that produced the row dropped a candidate distance
+    /// outside the finite route-cost range.
+    bool costRangePruned = false;
     bool populated = false;
   };
 
@@ -389,6 +406,8 @@ private:
                      HeuristicCacheDigestHash>
       heuristicCacheIndex_;
   const HeuristicCacheEntry *activeCachedHeuristic_ = nullptr;
+  /// Cost-range pruning of the heuristic built or composed in heuristics_.
+  bool builtHeuristicCostRangePruned_ = false;
   std::size_t heuristicCacheDistanceByteBudget_ = 0;
   std::size_t heuristicCacheDistanceBytes_ = 0;
   std::uint64_t heuristicCacheUseEpoch_ = 0;

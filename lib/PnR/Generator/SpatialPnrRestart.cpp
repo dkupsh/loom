@@ -62,6 +62,7 @@ AttemptFailure classifyAttemptFailure(llvm::Error error) {
           result.kind = AttemptFailureKind::Rejected;
           break;
         case EndpointRouteSearchFailureKind::WorkLimit:
+        case EndpointRouteSearchFailureKind::CostRangeExhausted:
           result.kind = AttemptFailureKind::SemanticLimit;
           break;
         case EndpointRouteSearchFailureKind::Invalid:

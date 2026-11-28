@@ -91,6 +91,7 @@ llvm::Expected<bool> retainRolledBackInitializer(llvm::Error error) {
         switch (failure->kind()) {
         case EndpointRouteSearchFailureKind::Unreachable:
         case EndpointRouteSearchFailureKind::WorkLimit:
+        case EndpointRouteSearchFailureKind::CostRangeExhausted:
           recoverable = true;
           return llvm::Error::success();
         case EndpointRouteSearchFailureKind::Invalid:

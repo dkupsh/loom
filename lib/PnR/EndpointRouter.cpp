@@ -93,6 +93,8 @@ llvm::StringRef loom::pnr::stringifyEndpointRouteSearchFailureKind(
     return "unreachable";
   case EndpointRouteSearchFailureKind::WorkLimit:
     return "work_limit";
+  case EndpointRouteSearchFailureKind::CostRangeExhausted:
+    return "cost_range_exhausted";
   }
   llvm_unreachable("invalid endpoint route search failure kind");
 }
@@ -115,6 +117,8 @@ std::error_code EndpointRouteSearchFailure::convertToErrorCode() const {
     return std::make_error_code(std::errc::host_unreachable);
   case EndpointRouteSearchFailureKind::WorkLimit:
     return std::make_error_code(std::errc::operation_canceled);
+  case EndpointRouteSearchFailureKind::CostRangeExhausted:
+    return std::make_error_code(std::errc::value_too_large);
   }
   llvm_unreachable("invalid endpoint route search failure kind");
 }
@@ -196,8 +200,10 @@ completeEndpointExpansionFailure(SpatialPnrWorkLedgerView workLedger,
 }
 
 /// A label whose accumulated cost is not representable is strictly worse than
-/// every finite alternative, so the search drops it instead of failing: the
-/// negotiation prices, not the topology, made that path unreachable.
+/// every finite alternative, so the search drops it instead of failing. The
+/// negotiation prices, not the topology, excluded that path, so a search that
+/// dropped one and reaches no target reports CostRangeExhausted, not
+/// Unreachable.
 std::optional<RouteCost> representableSum(RouteCost lhs, RouteCost rhs) {
   if (lhs == routeCostInfinity || rhs == routeCostInfinity ||
       lhs > maxFiniteRouteCost - rhs)
@@ -567,6 +573,23 @@ RouteCost EndpointRouteSearchScratch::heuristic(PnrIndex endpoint) const {
   return heuristics_[endpoint];
 }
 
+bool EndpointRouteSearchScratch::heuristicCostRangePruned() const {
+  return activeCachedHeuristic_ ? activeCachedHeuristic_->costRangePruned
+                                : builtHeuristicCostRangePruned_;
+}
+
+llvm::Error
+EndpointRouteSearchScratch::noTargetFailure(bool forwardCostRangePruned,
+                                            llvm::StringRef detail) const {
+  if (forwardCostRangePruned || heuristicCostRangePruned())
+    return failure(EndpointRouteSearchFailureKind::CostRangeExhausted,
+                   "no route within the finite route-cost range connects the "
+                   "endpoint sets; a path outside that range was dropped ",
+                   detail);
+  return failure(EndpointRouteSearchFailureKind::Unreachable,
+                 "no eligible route connects the endpoint sets ", detail);
+}
+
 RouteCost EndpointRouteSearchScratch::queryForwardHeuristic(PnrIndex endpoint) {
   saturatingIncrement(forwardHeuristicQueryCount_);
   const RouteCost value = heuristic(endpoint);
@@ -684,6 +707,7 @@ llvm::Error EndpointRouteSearchScratch::buildHeuristic(
   resetRouteQueue();
   heapMode_ = HeapMode::ReverseDistance;
   beginHeuristicGeneration();
+  builtHeuristicCostRangePruned_ = false;
   for (PnrIndex target : request.targetEndpoints) {
     heuristics_[target] = 0;
     heuristicEpochs_[target] = heuristicGeneration_;
@@ -704,7 +728,11 @@ llvm::Error EndpointRouteSearchScratch::buildHeuristic(
       if (!arcCost)
         return arcCost.takeError();
       const auto candidate = representableSum(endpointCost, *arcCost);
-      if (!candidate || *candidate >= heuristic(predecessor))
+      if (!candidate) {
+        builtHeuristicCostRangePruned_ = true;
+        continue;
+      }
+      if (*candidate >= heuristic(predecessor))
         continue;
       heuristics_[predecessor] = *candidate;
       heuristicEpochs_[predecessor] = heuristicGeneration_;
@@ -754,12 +782,14 @@ llvm::Expected<bool> EndpointRouteSearchScratch::composeHeuristicFromSingletons(
 
   activeCachedHeuristic_ = nullptr;
   beginHeuristicGeneration();
+  builtHeuristicCostRangePruned_ = false;
   std::fill(heuristics_.begin(), heuristics_.end(), routeCostInfinity);
   std::fill(heuristicEpochs_.begin(), heuristicEpochs_.end(),
             heuristicGeneration_);
   // Stream each compact row once. Wide exceptions are already indexed by
   // endpoint, so composing them needs no per-endpoint binary search.
   for (const HeuristicCacheEntry *entry : singletonEntries) {
+    builtHeuristicCostRangePruned_ |= entry->costRangePruned;
     for (PnrIndex endpoint = 0; endpoint != graph_.endpointCount; ++endpoint) {
       const std::uint32_t scaled = entry->scaledDistances[endpoint];
       if (scaled != compactHeuristicInfinity)
@@ -967,6 +997,7 @@ void EndpointRouteSearchScratch::storeCachedHeuristic(
   evictHeuristicCacheEntry(selected);
   HeuristicCacheEntry &entry = heuristicCache_[selected];
   entry.keyDigest = digest;
+  entry.costRangePruned = builtHeuristicCostRangePruned_;
   unsigned commonShift = std::numeric_limits<RouteCost>::digits;
   for (PnrIndex endpoint = 0; endpoint != graph_.endpointCount; ++endpoint) {
     const RouteCost value = heuristic(endpoint);
@@ -1030,6 +1061,7 @@ EndpointRouteSearchScratch::searchTimingAware(
   advanceGeneration(timingStateLabelEpochs_, timingLabelGeneration_);
   timingLabels_.clear();
   timingHeap_.clear();
+  bool costRangePruned = false;
 
   const auto key = [&](PnrIndex label) {
     const TimingSearchLabel &value = timingLabels_[label];
@@ -1086,8 +1118,10 @@ EndpointRouteSearchScratch::searchTimingAware(
     if (lowerBound == routeCostInfinity)
       return std::optional<PnrIndex>();
     const auto priority = representableSum(distance, lowerBound);
-    if (!priority)
+    if (!priority) {
+      costRangePruned = true;
       return std::optional<PnrIndex>();
+    }
     const PnrIndex ordinal = static_cast<PnrIndex>(timingLabels_.size());
     const PnrIndex oldHead =
         timingStateLabelEpochs_[state] == timingLabelGeneration_
@@ -1116,8 +1150,10 @@ EndpointRouteSearchScratch::searchTimingAware(
         sourceExcess, request.requiredTimingQuanta, request.timingCriticality);
     if (!initialCost)
       return initialCost.takeError();
-    if (*initialCost == routeCostInfinity)
+    if (*initialCost == routeCostInfinity) {
+      costRangePruned = true;
       continue;
+    }
     auto inserted = addLabel(source, false, sourceArrival, *initialCost,
                              invalidLabel, invalidLabel);
     if (!inserted)
@@ -1192,6 +1228,7 @@ EndpointRouteSearchScratch::searchTimingAware(
                                                 terminalPenalty.takeError());
       const auto targetCost =
           representableSum(label.distance, *terminalPenalty);
+      costRangePruned |= !targetCost;
       if (targetCost &&
           (*targetCost < bestCost ||
            (*targetCost == bestCost &&
@@ -1249,8 +1286,10 @@ EndpointRouteSearchScratch::searchTimingAware(
       auto distance = representableSum(label.distance, *arcCost);
       if (distance)
         distance = representableSum(*distance, *penalty);
-      if (!distance)
+      if (!distance) {
+        costRangePruned = true;
         continue;
+      }
       const PnrIndex traversal = graph_.arcs[arc].traversal;
       const bool selectsRequired =
           !request.requiredTraversalBits.empty() &&
@@ -1272,9 +1311,7 @@ EndpointRouteSearchScratch::searchTimingAware(
   }
 
   if (bestTargetLabel == invalidLabel)
-    return failure(EndpointRouteSearchFailureKind::Unreachable,
-                   "no eligible timing-aware route connects the endpoint "
-                   "sets");
+    return noTargetFailure(costRangePruned, "(timing-aware)");
 
   path_.clear();
   PnrIndex label = bestTargetLabel;
@@ -1466,6 +1503,7 @@ EndpointRouteSearchScratch::search(const EndpointRouteSearchRequest &request) {
   PnrIndex bestTargetState = invalidIndex;
   RouteCost bestCost = routeCostInfinity;
   std::uint64_t expansions = 0;
+  bool costRangePruned = false;
   while (!routeQueueEmpty()) {
     const PnrIndex next = peekMinimum();
     if (bestTargetState != invalidIndex) {
@@ -1526,8 +1564,10 @@ EndpointRouteSearchScratch::search(const EndpointRouteSearchRequest &request) {
                                                 arcCost.takeError());
       const auto candidateDistance =
           representableSum(endpointDistance, *arcCost);
-      if (!candidateDistance)
+      if (!candidateDistance) {
+        costRangePruned = true;
         continue;
+      }
       const PnrIndex traversal = graph_.arcs[arc].traversal;
       const bool selectsRequired =
           !request.requiredTraversalBits.empty() &&
@@ -1540,8 +1580,10 @@ EndpointRouteSearchScratch::search(const EndpointRouteSearchRequest &request) {
         continue;
       const auto candidatePriority =
           representableSum(*candidateDistance, successorHeuristic);
-      if (!candidatePriority)
+      if (!candidatePriority) {
+        costRangePruned = true;
         continue;
+      }
       distances_[successorState] = *candidateDistance;
       priorities_[successorState] = *candidatePriority;
       predecessorArcs_[successorState] = arc;
@@ -1580,23 +1622,25 @@ EndpointRouteSearchScratch::search(const EndpointRouteSearchRequest &request) {
         llvm::count_if(request.sourceEndpoints, [&](PnrIndex source) {
           return heuristic(source) != routeCostInfinity;
         });
-    return failure(
-        EndpointRouteSearchFailureKind::Unreachable,
-        "no eligible route connects the endpoint sets (source_count=",
-        request.sourceEndpoints.size(),
-        ", target_count=", request.targetEndpoints.size(),
-        ", source_target_overlap_count=", sourceTargetOverlapCount,
-        ", target_requiring_traversal_count=", targetRequiringTraversalCount,
-        ", heuristic_reachable_source_count=", heuristicReachableSourceCount,
-        ", eligible_traversal_count=", eligibleTraversalCount,
-        ", eligible_required_traversal_count=", eligibleRequiredTraversalCount,
-        ", first_source=", request.sourceEndpoints.front(),
-        ", first_target=", request.targetEndpoints.front(),
-        ", first_target_requires_traversal=",
-        request.targetRequiresTraversal.empty()
-            ? 0
-            : request.targetRequiresTraversal.front(),
-        ")");
+    return noTargetFailure(
+        costRangePruned,
+        renderMessage(
+            "(source_count=", request.sourceEndpoints.size(),
+            ", target_count=", request.targetEndpoints.size(),
+            ", source_target_overlap_count=", sourceTargetOverlapCount,
+            ", target_requiring_traversal_count=",
+            targetRequiringTraversalCount,
+            ", heuristic_reachable_source_count=",
+            heuristicReachableSourceCount, ", eligible_traversal_count=",
+            eligibleTraversalCount, ", eligible_required_traversal_count=",
+            eligibleRequiredTraversalCount,
+            ", first_source=", request.sourceEndpoints.front(),
+            ", first_target=", request.targetEndpoints.front(),
+            ", first_target_requires_traversal=",
+            request.targetRequiresTraversal.empty()
+                ? 0
+                : request.targetRequiresTraversal.front(),
+            ")"));
   }
 
   path_.clear();

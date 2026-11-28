@@ -253,17 +253,59 @@ void checkedCostAndAdmissibility() {
       take(__func__, scratch.search(request(fixture, sources, sourceGroups,
                                             targets, targetRanks, 1, 64)));
   requirePath(__func__, rerouted, 0, 4, 3, representable);
+}
 
-  // Without any representable path the target is unreachable, which is the
-  // typed negotiation outcome rather than an arithmetic failure.
-  for (PnrIndex arc : {2, 5, 6}) {
-    fixture.lowerCosts[arc] = maxFiniteRouteCost;
-    fixture.currentCosts[arc] = maxFiniteRouteCost;
+/// A search that reaches no target after dropping a path by cost range proved
+/// only that no representable path exists, never that the target is
+/// unreachable, whether the forward search, the reverse heuristic, a cached
+/// heuristic row, or a row composed from cached singletons dropped it.
+void costRangePruningIsNotUnreachable() {
+  const std::array<PnrIndex, 1> sources{{0}};
+  const std::array<PnrIndex, 1> sourceGroups{{Fixture::noReplicationGroup}};
+  const std::array<PnrIndex, 1> targets{{4}};
+  const std::array<PnrIndex, 1> targetRanks{{0}};
+  constexpr auto exhausted = EndpointRouteSearchFailureKind::CostRangeExhausted;
+
+  // Admissible lower bounds keep the heuristic finite; only the current
+  // prices of the last arcs push every path past the finite range.
+  {
+    Fixture fixture;
+    EndpointRouteSearchScratch scratch;
+    requireSuccess(__func__, scratch.prepare(fixture.graph()));
+    for (PnrIndex arc : {2, 5, 6})
+      fixture.currentCosts[arc] = maxFiniteRouteCost;
+    expectFailure(__func__,
+                  scratch.search(request(fixture, sources, sourceGroups,
+                                         targets, targetRanks, 1, 64)),
+                  exhausted);
   }
+
+  // Lower bounds at the largest finite value make the reverse heuristic drop
+  // the source, so the forward search never expands. The cached row and a
+  // row composed from cached singletons keep that evidence.
+  Fixture fixture;
+  fixture.lowerCosts.fill(maxFiniteRouteCost);
+  fixture.currentCosts.fill(maxFiniteRouteCost);
+  EndpointRouteSearchScratch scratch;
+  EndpointRouteInputRevisionOwner lowerBoundRevisionOwner;
+  EndpointRouteInputRevisionOwner currentRevisionOwner;
+  requireSuccess(__func__, scratch.prepare(fixture.graph()));
+  const auto cached =
+      request(fixture, sources, sourceGroups, targets, targetRanks, 1, 64,
+              &lowerBoundRevisionOwner, &currentRevisionOwner);
+  expectFailure(__func__, scratch.search(cached), exhausted);
+  expectFailure(__func__, scratch.search(cached), exhausted);
+  if (scratch.heuristicCacheHitCount() != 1)
+    fail(__func__, "cost-range evidence was not checked on a cached row");
+  const std::array<PnrIndex, 2> bothTargets{{3, 4}};
+  const std::array<PnrIndex, 2> bothRanks{{0, 1}};
   expectFailure(__func__,
-                scratch.search(request(fixture, sources, sourceGroups, targets,
-                                       targetRanks, 1, 64)),
-                EndpointRouteSearchFailureKind::Unreachable);
+                scratch.search(request(
+                    fixture, sources, sourceGroups, bothTargets, bothRanks, 1,
+                    64, &lowerBoundRevisionOwner, &currentRevisionOwner)),
+                exhausted);
+  if (scratch.heuristicComposeCount() != 1)
+    fail(__func__, "cost-range evidence was not checked on a composed row");
 }
 
 void timingAwareArrivalAndBoundary() {
@@ -383,19 +425,23 @@ void timingAwareArrivalAndBoundary() {
       llvm::ArrayRef(multiSourceGroups).take_front(1);
   finiteAlternative.sourceTimingArrivalQuanta =
       llvm::ArrayRef(multiSourceArrivals).take_front(1);
+  // The only source's slack cost leaves the finite range, which drops a path
+  // the prices exclude rather than proving the target unreachable.
   expectFailure(__func__, scratch.search(finiteAlternative),
-                EndpointRouteSearchFailureKind::Unreachable);
+                EndpointRouteSearchFailureKind::CostRangeExhausted);
 }
 
 void failureKindSpellings() {
   const std::array<std::pair<EndpointRouteSearchFailureKind, llvm::StringRef>,
-                   4>
+                   5>
       expected{{
           {EndpointRouteSearchFailureKind::Invalid, "invalid"},
           {EndpointRouteSearchFailureKind::ArithmeticOverflow,
            "arithmetic_overflow"},
           {EndpointRouteSearchFailureKind::Unreachable, "unreachable"},
           {EndpointRouteSearchFailureKind::WorkLimit, "work_limit"},
+          {EndpointRouteSearchFailureKind::CostRangeExhausted,
+           "cost_range_exhausted"},
       }};
   for (auto [kind, spelling] : expected)
     if (stringifyEndpointRouteSearchFailureKind(kind) != spelling)
@@ -696,6 +742,7 @@ int main() {
   widthFilteringAndWorkLimit();
   requiredTraversalProductState();
   checkedCostAndAdmissibility();
+  costRangePruningIsNotUnreachable();
   timingAwareArrivalAndBoundary();
   failureKindSpellings();
   exactHeuristicCacheInvalidation();

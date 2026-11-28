@@ -452,6 +452,8 @@ query. The route keeps the ordinary `Unreachable` failure, which exact repair
 and Action probes treat as proof that the binding assignment is intrinsically
 invalid, only when all of the following hold:
 
+* the endpoint search found no eligible path without dropping one whose
+  cost left the finite route-cost range, as described below;
 * the query started from the net's empty RouteTree, not from a partial
   multicast tree whose earlier branches the same route chose greedily;
 * no route relation, such as `Equal` or `Disjoint`, and no boundary stream
@@ -492,9 +494,10 @@ route returns `NonClosure` by the rule above.
 `NonClosure` here means exactly what it means for any other bounded route
 search: the failure follows choices that bounded negotiation or a greedy
 multicast search made, so it does not prove the binding assignment
-infeasible. Search, correction, and final closure report a work limit, a
-profile that admits unrouted obligations retains the obligation, and
-transport exact repair records the assignment as unknown before it excludes
+infeasible. Search, correction, and final closure report it as a work
+limit, and a profile that admits unrouted obligations retains the
+obligation. Transport exact repair receives the typed `NonClosure` directly,
+not a work limit, and records the assignment as unknown before it excludes
 the assignment, so enumeration never ends in
 `RegionInfeasibleUnderFixedBoundary` on that failure alone.
 
@@ -539,10 +542,17 @@ returns success without closure; without a capture, the typed failure
 applies. Nothing is
 committed until every staged price is admitted, so a frozen advance leaves the
 current prices, pressures, and cost revisions unchanged. Endpoint A* drops a label whose accumulated
-distance, priority, or timing penalty would exceed the largest finite value:
-such a path is strictly worse than every representable route, so dropping it
-changes no selected route and leaves unreachability as the typed outcome when
-no representable route exists.
+distance, priority, or timing penalty would exceed the largest finite value,
+and the reverse lower-bound search that builds its heuristic drops such a
+candidate distance in the same way. Such a path is strictly worse than every
+representable route, so dropping it changes no selected route while a
+representable route exists. It is still a path: the prices, not the eligible
+topology, excluded it. A search that reaches no target after dropping one,
+in the forward search or in its heuristic, including a cached or composed
+heuristic row that dropped one when it was built, therefore returns the
+typed `CostRangeExhausted` failure rather than `Unreachable`, and the net
+router reports that route as `NonClosure`. Only a search that dropped
+nothing and reaches no target is `Unreachable`.
 
 The route cost owner validates the arc cost arrays it publishes at every
 write, finite lower-bound and current costs with no current cost below its
