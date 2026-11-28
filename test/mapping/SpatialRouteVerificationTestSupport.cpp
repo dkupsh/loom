@@ -10,16 +10,20 @@
 #include "PnR/SpatialActionExecutor.h"
 #include "PnR/SpatialCandidateInitializer.h"
 #include "PnR/SpatialGlobalRoutingClosure.h"
+#include "PnR/SpatialMappingMaterializer.h"
 #include "PnR/SpatialPnrGenerator.h"
 #include "SpatialCandidateSelectionTestSupport.h"
 #include "TechMappingCandidateTestSupport.h"
 #include "TemporalMappingFabricTestSupport.h"
 
 #include "mlir/IR/Builders.h"
+#include "mlir/Parser/Parser.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <memory>
@@ -73,17 +77,19 @@ void requireRejectedTransition(llvm::Error error, llvm::StringRef context) {
       }));
 }
 
-/// Two tagged graph inputs merge in one Temporal switch ahead of a t2s.
+/// Two tagged graph inputs merge in one Temporal switch output, so the two
+/// nets always carry distinct Physical Tags, ahead of a t2s.
 ///
 /// With a split t2s, each output feeds a FIFO and then a Spatial switch that
 /// reaches PE inputs `j` and `j + 2`. A strict FIFO cannot carry two nets, so
 /// without `bypass` every mapping either shares a FIFO or delivers distinct
-/// nets on opposite split outputs. `bypass` adds a second switch output with
-/// a longer drop-tag path into the Spatial switch of that split output, so
+/// nets on opposite split outputs. `bypass` forks the merged stream into a
+/// longer drop-tag path to the Spatial switch of that split output, so
 /// whichever net attaches there can leave the split to the other net.
 ///
-/// The drop-tag form instead feeds PE input 0 only; the other PE inputs take
-/// untagged graph inputs.
+/// The drop-tag form instead forks the merged stream into two drop-tag t2s,
+/// one each for PE inputs 0 and 1; the other PE inputs take untagged graph
+/// inputs.
 loom::fabric::FinalizedFabricRoot
 buildSharedStreamFabric(const loom::ArtifactStore &store,
                         SharedStreamFixture fixture,
@@ -95,17 +101,18 @@ buildSharedStreamFabric(const loom::ArtifactStore &store,
   const bool split = fixture == SharedStreamFixture::SplitBoundary;
   std::vector<PortType> moduleInputs(2, tagged);
   if (!split)
-    moduleInputs.insert(moduleInputs.end(), peTypes.size() - 1, bits);
+    moduleInputs.insert(moduleInputs.end(), peTypes.size() - 2, bits);
   DesignBuilder design(store);
   auto core =
       take(design.createSpatialCore("shared-stream", moduleInputs, peTypes));
-  const std::vector<PortType> mergedOutputs(bypass ? 2 : 1, tagged);
   auto merged = take(core.addSwitch(
       {take(core.input(0)), take(core.input(1))},
-      SwitchSpec::temporal(
-          {tagged, tagged}, mergedOutputs,
-          std::vector<std::vector<std::uint32_t>>(mergedOutputs.size(), {0, 1}),
-          2, ::fabric::TemporalSwitchFixedPriority{{0, 1}})));
+      SwitchSpec::temporal({tagged, tagged}, {tagged}, {{0, 1}}, 2,
+                           ::fabric::TemporalSwitchFixedPriority{{0, 1}})));
+  if (bypass || !split)
+    merged = take(core.addSwitch(
+        {merged[0]}, SwitchSpec::temporal({tagged}, {tagged, tagged},
+                                          {{0}, {0}}, 2, std::nullopt)));
   std::optional<SpatialValue> bypassed;
   if (bypass) {
     bypassed =
@@ -116,11 +123,10 @@ buildSharedStreamFabric(const loom::ArtifactStore &store,
           take(core.addFifo(*bypassed, FifoSpec{bits, 2, false, std::nullopt}))
               .value();
   }
-  const std::vector<PortType> boundaryOutputs(split ? 2 : 1, bits);
-  auto untagged = take(core.addBoundary(
-      {merged[0]}, BoundarySpec::t2s(tagged, boundaryOutputs)));
   std::vector<SpatialValue> peInputs(peTypes.size());
   if (split) {
+    auto untagged = take(
+        core.addBoundary({merged[0]}, BoundarySpec::t2s(tagged, {bits, bits})));
     for (unsigned leg = 0; leg != 2; ++leg) {
       std::vector<SpatialValue> switchInputs{
           take(core.addFifo(untagged[leg],
@@ -138,9 +144,13 @@ buildSharedStreamFabric(const loom::ArtifactStore &store,
       peInputs[leg + 2] = fanout[1];
     }
   } else {
-    peInputs.front() = untagged[0];
-    for (std::size_t input = 1; input < peTypes.size(); ++input)
-      peInputs[input] = take(core.input(input + 1));
+    for (unsigned output = 0; output != 2; ++output) {
+      peInputs[output] =
+          take(core.addBoundary({merged[output]},
+                                BoundarySpec::t2s(tagged, {bits})))
+              .front();
+      peInputs[output + 2] = take(core.input(output + 2));
+    }
   }
   auto pe = take(core.addPe(peInputs, PeSpec::spatial(peTypes, peTypes)));
   std::vector<PeValue> fuInputs;
@@ -255,6 +265,112 @@ void attachOperands(loom::pnr::SpatialCandidateState &candidate,
   requireSuccess(move.commit());
 }
 
+/// Shortest frozen traversal path from endpoint `from` to endpoint `to`.
+std::vector<loom::pnr::PnrIndex>
+traversalPath(const loom::pnr::FrozenSpatialRoutingGraph &routing,
+              loom::pnr::PnrIndex from, loom::pnr::PnrIndex to) {
+  const auto invalid = loom::pnr::getInvalidPnrIndex();
+  std::vector<loom::pnr::PnrIndex> reachedBy(routing.routingEndpoints().size(),
+                                             invalid);
+  std::vector<std::uint8_t> visited(reachedBy.size(), 0);
+  std::vector<loom::pnr::PnrIndex> worklist{from};
+  visited[from] = 1;
+  for (std::size_t cursor = 0; cursor < worklist.size() && !visited[to];
+       ++cursor) {
+    const auto offsets = routing.adjacencyOffsets();
+    for (auto arc = offsets[worklist[cursor]];
+         arc != offsets[worklist[cursor] + 1]; ++arc) {
+      const auto next = routing.routingArcs()[arc].target;
+      if (visited[next])
+        continue;
+      visited[next] = 1;
+      reachedBy[next] = arc;
+      worklist.push_back(next);
+    }
+  }
+  if (!visited[to])
+    fail("stream fixture has no Fabric path for a rerouted net");
+  std::vector<loom::pnr::PnrIndex> path;
+  for (auto endpoint = to; endpoint != from;
+       endpoint = routing.arcSources()[reachedBy[endpoint]])
+    path.push_back(routing.routingArcs()[reachedBy[endpoint]].traversal);
+  std::reverse(path.begin(), path.end());
+  return path;
+}
+
+/// The traversal of the split t2s that publishes `output`.
+loom::pnr::PnrIndex
+splitOutputTraversal(const loom::pnr::FrozenSpatialRoutingGraph &routing,
+                     loom::fabric::FabricOrdinal output) {
+  const auto boundary = [&](loom::pnr::PnrIndex traversal) {
+    return std::get_if<loom::fabric::FabricBoundaryTraversalPayload>(
+        &routing.traversals()[traversal].reference.payload);
+  };
+  const auto traversals = llvm::seq<loom::pnr::PnrIndex>(
+      0, static_cast<loom::pnr::PnrIndex>(routing.traversals().size()));
+  // Only the split form publishes a second output.
+  const auto peer = llvm::find_if(traversals, [&](auto traversal) {
+    return boundary(traversal) && boundary(traversal)->output == 1;
+  });
+  const auto found = llvm::find_if(traversals, [&](auto traversal) {
+    return peer != traversals.end() && boundary(traversal) &&
+           boundary(traversal)->owner == boundary(*peer)->owner &&
+           boundary(traversal)->output == output;
+  });
+  if (found == traversals.end())
+    fail("stream fixture lost its split t2s output");
+  return *found;
+}
+
+/// Rewrites the RouteTree of `logicalNet` in a finalized SpatialMapping to
+/// follow `path` from its root to its only sink, and imports it strictly.
+/// Everything else, including every ResourceUse, is the finalized content.
+llvm::Expected<loom::mapping::FinalizedSpatialMapping>
+importRerouted(mlir::MLIRContext &context, const loom::ArtifactStore &store,
+               const loom::mapping::FinalizedSpatialMapping &mapping,
+               const loom::pnr::FrozenSpatialRoutingGraph &routing,
+               loom::pnr::PnrIndex logicalNet,
+               llvm::ArrayRef<loom::pnr::PnrIndex> path) {
+  const auto &bytes = mapping.canonicalBytes().bytes();
+  std::string text = "module {\n";
+  text.append(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+  text += "}\n";
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(text, &context);
+  if (!module)
+    fail("cannot parse the finalized stream fixture");
+  auto root = *module->getOps<::mapping::SpatialOp>().begin();
+  auto route = *std::next(
+      root.getBody().front().getOps<::mapping::RouteTreeOp>().begin(),
+      logicalNet);
+  auto &body = route.getBody().front();
+  auto sinks = llvm::to_vector(body.getOps<::mapping::RouteSinkOp>());
+  if (sinks.size() != 1)
+    fail("rerouted stream fixture net does not have one sink");
+  for (auto node :
+       llvm::make_early_inc_range(body.getOps<::mapping::RouteNodeOp>()))
+    if (node.getNodeOrdinal() != 0)
+      node.erase();
+  mlir::OpBuilder builder(sinks.front());
+  for (auto [ordinal, traversal] : llvm::enumerate(path)) {
+    const auto reference = loom::fabric::canonicalFabricBytes(
+        routing.traversals()[traversal].reference);
+    ::mapping::RouteNodeOp::create(
+        builder, route.getLoc(), ordinal + 1,
+        builder.getI64IntegerAttr(ordinal),
+        ::mapping::FabricPhysicalTraversalRefAttr::get(
+            &context, mlir::DenseI8ArrayAttr::get(
+                          &context, std::vector<std::int8_t>(reference.begin(),
+                                                             reference.end()))),
+        builder.getArrayAttr({}));
+  }
+  sinks.front().setNodeOrdinal(path.size());
+  const auto &schema = loom::mapping::mappingArtifactSchema;
+  const auto identity = take(store.put(
+      schema, take(loom::mapping::writeCanonicalSpatialMappingAssembly(root))));
+  return loom::mapping::importSpatialMapping(
+      {schema.identity.str(), schema.version, identity}, store);
+}
+
 loom::pnr::SpatialPnrGenerationOutcome generateSharedStreamMappings(
     const ::dataflow::CanonicalDataflowProgramView &dataflow,
     const SharedStreamProblem &fixture, const loom::ArtifactStore &store) {
@@ -319,6 +435,32 @@ void exerciseSplitBoundarySearch(
     fail("Spatial PnR did not find the legal split stream bypass");
   for (const auto &reference : generated->candidates)
     take(loom::mapping::importSpatialMapping(reference, store));
+
+  // Strict import alone must reject the selection search avoided: send the
+  // bypassed net back through the split output that it left to the other net.
+  const auto &problem = *fixture->problem;
+  const auto finalized = take(loom::pnr::finalizeSpatialMappingCandidate(
+      *candidate, dataflow, fixture->tech->view(), fixture->fabric.view(),
+      fixture->constraints->view(), store));
+  const auto bypassed = problem.ports()
+                            .portDemands()[operandDemands(problem)[*bypass]]
+                            .logicalNet;
+  const auto &graph = problem.routing();
+  const auto leg = splitOutputTraversal(graph, *bypass);
+  const auto legArc = graph.traversalArcs()[graph.traversalArcOffsets()[leg]];
+  auto path =
+      traversalPath(graph, candidate->logicalNetSourceEndpoint(bypassed),
+                    graph.arcSources()[legArc]);
+  path.push_back(leg);
+  llvm::append_range(
+      path, traversalPath(graph, graph.routingArcs()[legArc].target,
+                          candidate->logicalNetSinkEndpoint(bypassed, 0)));
+  auto imported = importRerouted(context, store, finalized, problem.routing(),
+                                 bypassed, path);
+  if (imported)
+    fail("strict import admitted distinct nets on opposite split outputs");
+  requireStreamRejection(imported.takeError(),
+                         SharedStreamFixture::SplitBoundary);
 }
 
 } // namespace
@@ -355,6 +497,23 @@ void loom::test::exerciseSpatialRouteStreamVerification(
       "explicit attachment probe admitted a shared Spatial PE input");
   if (candidate->portAttachment(demands[1]) == sharedIngress)
     fail("rejected attachment probe changed the candidate");
+
+  // Strict import alone must reject a second net entering PE input 0.
+  pnr::SpatialGlobalRoutingClosureScratch routing;
+  requireSuccess(routing.run(*candidate));
+  const auto finalized = take(pnr::finalizeSpatialMappingCandidate(
+      *candidate, dataflow, fixture->tech->view(), fixture->fabric.view(),
+      fixture->constraints->view(), store));
+  const auto net = problem.ports().portDemands()[demands[1]].logicalNet;
+  auto imported = importRerouted(
+      context, store, finalized, problem.routing(), net,
+      traversalPath(
+          problem.routing(), candidate->logicalNetSourceEndpoint(net),
+          problem.ports().attachmentOptions()[sharedIngress].endpoint));
+  if (imported)
+    fail("strict import admitted distinct nets at one Spatial PE input");
+  requireStreamRejection(imported.takeError(),
+                         SharedStreamFixture::SpatialPeIngress);
 
   auto move = take(candidate->beginMove(scratch));
   requireSuccess(move.setPortAttachment(demands[1], sharedIngress));
