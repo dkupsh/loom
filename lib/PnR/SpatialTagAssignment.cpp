@@ -31,6 +31,7 @@ using namespace loom::pnr;
 namespace {
 
 using TagDomainOccupancy = ::loom::pnr::detail::SpatialTagDomainOccupancy;
+using TagBatchChanges = ::loom::pnr::detail::SpatialTagBatchChanges;
 using TagRelationViolation = ::loom::pnr::detail::SpatialTagRelationViolation;
 
 constexpr llvm::StringLiteral tagAssignment = "SpatialTagAssignmentProjection";
@@ -1016,8 +1017,8 @@ llvm::Error buildAssignments(
 }
 
 llvm::Error verifyRelations(const TagStateStorage &storage,
-                            std::optional<TagRelationViolation::BatchChanges>
-                                batchChanges = std::nullopt) {
+                            std::optional<TagBatchChanges> batchChanges =
+                                std::nullopt) {
   if (!storage.constraints->hasRelations())
     return llvm::Error::success();
   const auto violation = [&](llvm::StringRef message) {
@@ -1345,7 +1346,7 @@ SpatialTagAssignmentState::projectVerifiedRoutes(
   return SpatialTagAssignmentState(std::move(*projected));
 }
 
-llvm::Error SpatialTagAssignmentState::stageRouteUpdates(
+llvm::Expected<TagBatchChanges> SpatialTagAssignmentState::stageRouteUpdates(
     llvm::ArrayRef<RouteTreeStateHandle> routes,
     llvm::ArrayRef<std::optional<RouteTreeTransaction>> routeTransactions,
     llvm::ArrayRef<PnrIndex> touchedRoutes,
@@ -1368,6 +1369,7 @@ llvm::Error SpatialTagAssignmentState::stageRouteUpdates(
   transaction.routedNets.erase(
       std::unique(transaction.routedNets.begin(), transaction.routedNets.end()),
       transaction.routedNets.end());
+  TagBatchChanges batchChanges{!transaction.routedNets.empty(), false};
   PnrIndex firstChangedClass = storage_->constraints->classCount();
   if (storage_->hasTaggedTransport && storage_->constraints->hasRelations())
     for (auto [net, ready] : llvm::enumerate(netReadiness))
@@ -1377,7 +1379,7 @@ llvm::Error SpatialTagAssignmentState::stageRouteUpdates(
             std::min(firstChangedClass, storage_->constraints->classOfNet(net));
   if (transaction.routedNets.empty() && valueUpdates.empty() &&
       firstChangedClass == storage_->constraints->classCount())
-    return llvm::Error::success();
+    return batchChanges;
   for (PnrIndex logicalNet : transaction.routedNets)
     if (logicalNet >= routes.size() || !routes[logicalNet] ||
         &routes[logicalNet]->routingGraph() != &storage_->problem->routing() ||
@@ -1422,7 +1424,7 @@ llvm::Error SpatialTagAssignmentState::stageRouteUpdates(
       }
       storage_->nets[logicalNet].values.clear();
     }
-    return llvm::Error::success();
+    return batchChanges;
   }
 
   transaction.active = true;
@@ -1611,11 +1613,10 @@ llvm::Error SpatialTagAssignmentState::stageRouteUpdates(
   }
 
   // Record the automatic rebuild before explicit selections join the journal.
-  const TagRelationViolation::BatchChanges batchChanges{
-      !transaction.routedNets.empty(),
+  batchChanges.rebuiltTagValues =
       llvm::any_of(transaction.rebuiltNets, [&](PnrIndex net) {
         return !storage_->nets[net].values.empty();
-      })};
+      });
   llvm::sort(transaction.valueOnlyNets);
   const auto logicalNets = storage_->problem->transfers().logicalNets();
   const FrozenConstraintShard &tagConstraints =
@@ -1720,7 +1721,7 @@ llvm::Error SpatialTagAssignmentState::stageRouteUpdates(
       std::unique(transaction.synchronizedNets.begin(),
                   transaction.synchronizedNets.end()),
       transaction.synchronizedNets.end());
-  return llvm::Error::success();
+  return batchChanges;
 }
 
 void SpatialTagAssignmentState::commit(

@@ -23,6 +23,16 @@ class SpatialMoveTransaction;
 namespace detail {
 struct SpatialTagAssignmentScratchStorage;
 struct SpatialTagAssignmentStateStorage;
+
+/// Provenance of the route and tag selections staged by one move.
+struct SpatialTagBatchChanges {
+  bool touchedRoutes;
+  bool rebuiltTagValues;
+
+  bool hasAutomaticSelections() const {
+    return touchedRoutes || rebuiltTagValues;
+  }
+};
 } // namespace detail
 
 /// Canonical, removable Physical Tag assignment for exact selected routes.
@@ -193,7 +203,7 @@ private:
   llvm::ArrayRef<PnrIndex>
   changedNets(const SpatialTagAssignmentScratch &scratch) const;
   llvm::Error verify(llvm::ArrayRef<RouteTreeStateHandle> routes) const;
-  llvm::Error stageRouteUpdates(
+  llvm::Expected<detail::SpatialTagBatchChanges> stageRouteUpdates(
       llvm::ArrayRef<RouteTreeStateHandle> routes,
       llvm::ArrayRef<std::optional<RouteTreeTransaction>> routeTransactions,
       llvm::ArrayRef<PnrIndex> touchedRoutes,

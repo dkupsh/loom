@@ -179,15 +179,15 @@ llvm::Error classifyTransitionFailure(llvm::Error failure,
       });
 }
 
-llvm::Error classifyMoveCloseFailure(llvm::Expected<bool> closed,
-                                     SpatialActionExecutionContext context,
-                                     bool touchedRoutes) {
+llvm::Error classifyMoveCloseFailure(SpatialMoveTransaction &move,
+                                     SpatialActionExecutionContext context) {
+  auto closed = move.close();
   if (closed) {
     if (*closed)
       return llvm::Error::success();
     constexpr llvm::StringLiteral message =
         "Spatial Action selected a combinational handshake cycle";
-    if (!touchedRoutes)
+    if (!move.hasAutomaticRouteOrTagSelections())
       return intrinsicTransitionFailure(message);
     return classifyTransitionFailure(
         llvm::make_error<SpatialPathFinderClosureFailure>(
@@ -201,7 +201,7 @@ llvm::Error classifyMoveCloseFailure(llvm::Expected<bool> closed,
         const auto changes = violation->batchChanges();
         // With no route or automatic tag work, all values were either
         // explicitly selected or retained from the verified candidate.
-        if (changes && !changes->touchedRoutes && !changes->rebuiltTagValues)
+        if (changes && !changes->hasAutomaticSelections())
           return intrinsicTransitionFailure(violation->description());
         return llvm::Error(std::move(violation));
       });
@@ -1750,8 +1750,7 @@ llvm::Expected<SpatialActionProbe> SpatialActionExecutorScratch::probeBatch(
     if (llvm::Error error = apply(move, candidate, *action))
       return restoreAfterFailure(move, std::move(error), negotiatedRouting);
 
-  if (llvm::Error failure = classifyMoveCloseFailure(
-          move.close(), context, !move.touchedRouteLogicalNets().empty()))
+  if (llvm::Error failure = classifyMoveCloseFailure(move, context))
     return restoreAfterFailure(move, std::move(failure), negotiatedRouting);
   if (*routeCut) {
     auto holds = router_.internalRouteCutHolds(candidate, **routeCut);

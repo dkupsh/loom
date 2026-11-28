@@ -533,10 +533,10 @@ values. The Action boundary exposes `NonClosure` as `WorkLimit` outside
 transport exact repair, which receives the typed `NonClosure` and records the
 assignment as unknown.
 
-A selected combinational handshake cycle detected at Action move close is
-`NonClosure` when the batch touched any RouteTree. Another route selection
-may avoid the cycle. With every RouteTree untouched, a cycle in the
-explicit selection is `IntrinsicInvalid`.
+A selected combinational handshake cycle detected at Action move close uses
+the same batch-level rule. Touching any RouteTree or automatically rebuilding
+any tag segment makes the cycle `NonClosure`. With every RouteTree untouched
+and no automatic tag rebuild, the cycle is `IntrinsicInvalid`.
 
 A cycle selected during an Action's PathFinder negotiation is a `WorkLimit`
 in Search and FinalClosure. Exact repair receives the typed cycle failure and

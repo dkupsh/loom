@@ -4,6 +4,7 @@
 #include "Common/Artifact.h"
 #include "PnR/FrozenConstraintIndex.h"
 #include "PnR/PnrIndex.h"
+#include "PnR/SpatialTagAssignment.h"
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/Support/Error.h"
@@ -22,27 +23,24 @@ namespace detail {
 class SpatialTagRelationViolation final
     : public llvm::ErrorInfo<SpatialTagRelationViolation> {
 public:
-  struct BatchChanges {
-    bool touchedRoutes;
-    bool rebuiltTagValues;
-  };
-
   static char ID;
   SpatialTagRelationViolation(
       llvm::StringRef message, std::errc code,
-      std::optional<BatchChanges> batchChanges = std::nullopt)
+      std::optional<SpatialTagBatchChanges> batchChanges = std::nullopt)
       : message_(message), code_(code), batchChanges_(batchChanges) {}
   void log(llvm::raw_ostream &stream) const override { stream << message_; }
   std::error_code convertToErrorCode() const override {
     return std::make_error_code(code_);
   }
-  std::optional<BatchChanges> batchChanges() const { return batchChanges_; }
+  std::optional<SpatialTagBatchChanges> batchChanges() const {
+    return batchChanges_;
+  }
   llvm::StringRef description() const { return message_; }
 
 private:
   std::string message_;
   std::errc code_;
-  std::optional<BatchChanges> batchChanges_;
+  std::optional<SpatialTagBatchChanges> batchChanges_;
 };
 
 /// Dense removable relation index for the net-assigned Physical Tag set.

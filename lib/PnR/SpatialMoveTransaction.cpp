@@ -102,7 +102,7 @@ SpatialMoveTransaction::SpatialMoveTransaction(
     : state_(std::move(other.state_)), scratch_(other.scratch_),
       closed_(other.closed_), cycle_(other.cycle_),
       routeDeltasCollected_(other.routeDeltasCollected_),
-      tagDeltasCollected_(other.tagDeltasCollected_),
+      tagBatchChanges_(other.tagBatchChanges_),
       routeViolationApplied_(other.routeViolationApplied_),
       runtimeCounterexampleStateStaged_(
           other.runtimeCounterexampleStateStaged_),
@@ -1404,12 +1404,12 @@ llvm::Expected<bool> SpatialMoveTransaction::close() {
   if (!tagReadiness.empty())
     if (llvm::Error error = captureSwitchHandshakeBaseline())
       return error;
-  if (llvm::Error error = state_->tagAssignments_.stageRouteUpdates(
-          state_->routeTrees_, scratch_->routeTransactions_,
-          scratch_->touchedRoutes_, physicalTagValueUpdates_,
-          scratch_->tagScratch_, tagReadiness))
-    return std::move(error);
-  tagDeltasCollected_ = true;
+  auto tagBatchChanges = state_->tagAssignments_.stageRouteUpdates(
+      state_->routeTrees_, scratch_->routeTransactions_, scratch_->touchedRoutes_,
+      physicalTagValueUpdates_, scratch_->tagScratch_, tagReadiness);
+  if (!tagBatchChanges)
+    return tagBatchChanges.takeError();
+  tagBatchChanges_ = *tagBatchChanges;
   for (PnrIndex logicalNet :
        state_->tagAssignments_.changedNets(scratch_->tagScratch_))
     markNet(logicalNet);
@@ -1544,6 +1544,11 @@ llvm::Expected<bool> SpatialMoveTransaction::close() {
   return !cycle_;
 }
 
+bool SpatialMoveTransaction::hasAutomaticRouteOrTagSelections() const {
+  assert(scratch_ && closed_ && "selection provenance requires a closed move");
+  return tagBatchChanges_ && tagBatchChanges_->hasAutomaticSelections();
+}
+
 llvm::Expected<bool> SpatialMoveTransaction::refreshHandshakeCycle() {
   if (!scratch_)
     return candidateError("move is no longer active");
@@ -1598,7 +1603,7 @@ llvm::Expected<SpatialTagAssignmentDelta>
 SpatialMoveTransaction::summarizeCurrentTagAssignmentDelta() const {
   if (!scratch_ || !closed_)
     return candidateError("Physical Tag delta requires a closed active move");
-  if (tagDeltasCollected_)
+  if (tagBatchChanges_)
     return state_->tagAssignments_.summarizeCurrentDelta(scratch_->tagScratch_);
 
   scratch_->tagProjectionLogicalNets_.assign(scratch_->touchedRoutes_.begin(),
@@ -1702,7 +1707,7 @@ bool SpatialMoveTransaction::hasPhysicalTagValueChange() const {
   assert(scratch_ && closed_ &&
          "Physical Tag comparison requires a closed move");
   return explicitTagValueChange_ ||
-         (state_->supportsUnbinding_ && tagDeltasCollected_ &&
+         (state_->supportsUnbinding_ && tagBatchChanges_ &&
           !state_->tagAssignments_.changedNets(scratch_->tagScratch_).empty());
 }
 
@@ -1714,7 +1719,7 @@ llvm::Error SpatialMoveTransaction::commit() {
     return closure.takeError();
   if (!*closure)
     return candidateError("cannot commit a selected handshake cycle");
-  if (!tagDeltasCollected_) {
+  if (!tagBatchChanges_) {
     // The move closed early as a semantic no-op, so nothing was staged and
     // the prepared RouteTrees may only differ from the committed state in
     // slot layout. Committing them would detach slot- and order-derived
@@ -1750,7 +1755,7 @@ void SpatialMoveTransaction::rollback() noexcept {
         *scratch_, initialRuntimeCounterexampleViolation_);
     runtimeCounterexampleStateStaged_ = false;
   }
-  if (tagDeltasCollected_)
+  if (tagBatchChanges_)
     state_->tagAssignments_.rollback(scratch_->tagScratch_);
   rollbackAppliedRouteResources();
   for (PnrIndex logicalNet : llvm::reverse(scratch_->touchedRoutes_))

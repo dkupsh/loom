@@ -821,6 +821,9 @@ public:
   llvm::Error restoreRoutes(SpatialMoveRouteSavepoint &&savepoint);
 
   llvm::Expected<bool> close();
+  /// Whether a closed move touched a RouteTree or rebuilt any tag segment
+  /// automatically.
+  bool hasAutomaticRouteOrTagSelections() const;
   /// Re-materializes the pending handshake graph of a still-open move whose
   /// committed candidate is cyclic, so a witness cut can observe the next
   /// witness before closing. Returns whether the pending selection is acyclic.
@@ -911,7 +914,7 @@ private:
   bool closed_ = false;
   bool cycle_ = false;
   bool routeDeltasCollected_ = false;
-  bool tagDeltasCollected_ = false;
+  std::optional<detail::SpatialTagBatchChanges> tagBatchChanges_;
   bool routeViolationApplied_ = false;
   bool runtimeCounterexampleStateStaged_ = false;
   bool explicitTagValueChange_ = false;

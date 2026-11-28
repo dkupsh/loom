@@ -40,7 +40,7 @@ void loom::test::addTokenSyncFu(adg::PeBuilder &pe,
   using adg::FuSpec;
   using adg::OperationCapabilitySpec;
 
-  const std::vector<adg::PortType> types(4, type);
+  const std::vector<adg::PortType> types(inputs.size(), type);
   auto fu = take(pe.addFu(inputs, FuSpec{types, types}));
   std::vector<adg::FuValue> fuInputs;
   for (std::size_t ordinal = 0; ordinal < types.size(); ++ordinal)
@@ -48,7 +48,8 @@ void loom::test::addTokenSyncFu(adg::PeBuilder &pe,
   auto operation = take(fu.addOperation(
       fuInputs,
       OperationCapabilitySpec{::fabric::ImplementationFamilyId::TokenSync,
-                              ::fabric::RoutedTokenParams{128, 4},
+                              ::fabric::RoutedTokenParams{
+                                  128, static_cast<std::uint32_t>(types.size())},
                               {::dataflow::OperationSchemaId::DataflowSync},
                               types,
                               contract}));

@@ -59,14 +59,16 @@ void requireSuccess(llvm::Error error) {
     fail(llvm::toString(std::move(error)));
 }
 
+template <typename RelationOp>
 mapping::FinalizedSpatialMappingConstraintSet
-equalNetConstraints(mlir::MLIRContext &context,
-                    const dataflow::CanonicalDataflowProgramView &dataflow,
-                    const mapping::TechMappingView &tech,
-                    const fabric::FabricArtifactView &fabric,
-                    ArtifactStore &store,
-                    ::mapping::SpatialConstraintProjection projection,
-                    std::array<pnr::PnrIndex, 2> nets) {
+netRelationConstraints(mlir::MLIRContext &context,
+                       const dataflow::CanonicalDataflowProgramView &dataflow,
+                       const mapping::TechMappingView &tech,
+                       const fabric::FabricArtifactView &fabric,
+                       ArtifactStore &store,
+                       ::mapping::SpatialConstraintProjection projection,
+                       std::array<pnr::PnrIndex, 2> nets,
+                       llvm::ArrayRef<mlir::Attribute> firstNetDomain = {}) {
   const auto empty =
       buildSpatialMappingConstraints(context, dataflow, tech, fabric, store);
   const auto &canonical = empty.canonicalBytes().bytes();
@@ -87,11 +89,15 @@ equalNetConstraints(mlir::MLIRContext &context,
         &context, builder.getDenseI8ArrayAttr(
                       std::vector<std::int8_t>(bytes.begin(), bytes.end())));
   };
-  ::mapping::ConstraintEqualOp::create(
-      builder, root.getLoc(),
-      ::mapping::SpatialConstraintProjectionKeyAttr::get(
-          &context, static_cast<std::uint32_t>(projection)),
+  const auto projectionKey = ::mapping::SpatialConstraintProjectionKeyAttr::get(
+      &context, static_cast<std::uint32_t>(projection));
+  RelationOp::create(
+      builder, root.getLoc(), projectionKey,
       builder.getArrayAttr({producer(nets[0]), producer(nets[1])}));
+  if (!firstNetDomain.empty())
+    ::mapping::ConstraintDomainRestrictionOp::create(
+        builder, root.getLoc(), projectionKey, producer(nets[0]),
+        builder.getArrayAttr(firstNetDomain));
   return take(mapping::finalizeSpatialMappingConstraintSet(root, dataflow, tech,
                                                            fabric, store));
 }
@@ -110,14 +116,15 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
 )mlir";
 
 struct SyncAttachmentNets final {
-  std::array<pnr::PnrIndex, 3> ingress;
+  std::array<pnr::PnrIndex, 4> ingress;
   pnr::PnrIndex valueOutput;
 };
 
 SyncAttachmentNets
 selectSyncAttachments(const fabric::FabricArtifactView &fabric,
                       const pnr::FrozenSpatialPnrProblem &problem,
-                      pnr::SpatialMoveTransaction &move) {
+                      pnr::SpatialMoveTransaction &move,
+                      std::optional<pnr::PnrIndex> unboundRealization = {}) {
   const auto endpoints = problem.routing().routingEndpoints();
   const auto options = problem.ports().attachmentOptions();
   const auto choose = [&](pnr::PnrIndex start, pnr::PnrIndex count,
@@ -130,12 +137,17 @@ selectSyncAttachments(const fabric::FabricArtifactView &fabric,
   };
   for (auto [ordinal, demand] :
        llvm::enumerate(problem.ports().portDemands())) {
+    if (unboundRealization == demand.realization) {
+      requireSuccess(
+          move.setPortAttachment(ordinal, pnr::getInvalidPnrIndex()));
+      continue;
+    }
     const auto port = std::visit(
         [](const auto &terminal) { return terminal.ordinal; }, demand.terminal);
     const auto desired =
         port + (std::holds_alternative<::dataflow::ActorTokenResultRef>(
                     demand.terminal)
-                    ? 4
+                    ? (unboundRealization ? 5 : 4)
                     : 0);
     const auto &domain =
         problem.ports().placementDomains()[demand.placementDomainOffset];
@@ -143,7 +155,7 @@ selectSyncAttachments(const fabric::FabricArtifactView &fabric,
         ordinal, choose(domain.attachmentOptionOffset,
                         domain.attachmentOptionCount, desired)));
   }
-  std::array<pnr::PnrIndex, 3> ingressNets{};
+  std::array<pnr::PnrIndex, 4> ingressNets{};
   pnr::PnrIndex directOutputNet = pnr::getInvalidPnrIndex();
   for (auto [ordinal, boundary] :
        llvm::enumerate(problem.ports().graphBoundaries())) {
@@ -170,29 +182,44 @@ selectSyncAttachments(const fabric::FabricArtifactView &fabric,
   return {ingressNets, directOutputNet};
 }
 
-void exerciseReroutedHandshakeCycle(
-    ArtifactStore &store, mlir::MLIRContext &context,
-    const dataflow::CanonicalDataflowProgramView &dataflow) {
+fabric::FinalizedFabricRoot buildFeedbackRing(ArtifactStore &store,
+                                              bool withLateAdd = false) {
   using namespace adg;
   const auto plain = take(PortType::bits(128));
   const auto tagged = take(PortType::taggedBits(128, 4));
   const std::vector<PortType> types(4, tagged);
   DesignBuilder design(store);
-  auto core = take(design.createSpatialCore("feedback-ring", types, types));
-  const auto merge = [&](llvm::ArrayRef<SpatialValue> inputs) {
+  auto core = take(design.createSpatialCore(
+      "feedback-ring", types,
+      std::vector<PortType>(withLateAdd ? 5 : 4, tagged)));
+  const auto merge = [&](llvm::ArrayRef<SpatialValue> inputs,
+                         std::uint32_t capacity = 4) {
     std::vector<std::uint32_t> priority(inputs.size());
     std::iota(priority.begin(), priority.end(), 0);
     return take(core.addSwitch(
         inputs,
         SwitchSpec::temporal(
             std::vector<PortType>(inputs.size(), tagged), {tagged}, {priority},
-            4, ::fabric::TemporalSwitchFixedPriority{priority})))[0];
+            capacity, ::fabric::TemporalSwitchFixedPriority{priority})))[0];
+  };
+  const auto split = [&](SpatialValue input, unsigned outputCount) {
+    return take(core.addSwitch(
+        {input}, SwitchSpec::temporal(
+                     {tagged}, std::vector<PortType>(outputCount, tagged),
+                     std::vector<std::vector<std::uint32_t>>(outputCount, {0}),
+                     4, std::nullopt)));
   };
   auto feedback = take(core.createBackedge(tagged));
-  const auto left = merge({take(core.input(0)), feedback.value()});
-  const auto branches = take(core.addSwitch(
-      {left}, SwitchSpec::temporal({tagged}, {tagged, tagged, tagged},
-                                   {{0}, {0}, {0}}, 4, std::nullopt)));
+  std::vector<SpatialValue> leftInputs{take(core.input(withLateAdd ? 2 : 0)),
+                                       feedback.value()};
+  std::optional<SpatialValue> lateAddBranch;
+  if (withLateAdd) {
+    const auto branches = split(take(core.input(1)), 2);
+    leftInputs.push_back(branches[0]);
+    lateAddBranch = branches[1];
+  }
+  const auto left = merge(leftInputs, withLateAdd ? 2 : 4);
+  const auto branches = split(left, withLateAdd ? 4 : 3);
   // A buffered substitute for the direct ring leg keeps the same terminals.
   auto buffered =
       take(core.addFifo(branches[1], FifoSpec{tagged, 2, false, std::nullopt}))
@@ -201,30 +228,65 @@ void exerciseReroutedHandshakeCycle(
     buffered = take(core.addSwitch(
         {buffered},
         SwitchSpec::temporal({tagged}, {tagged}, {{0}}, 4, std::nullopt)))[0];
-  const auto right = merge({take(core.input(1)), branches[0], buffered});
-  const auto exits = take(core.addSwitch(
-      {right}, SwitchSpec::temporal({tagged}, {tagged, tagged}, {{0}, {0}}, 4,
-                                    std::nullopt)));
+  const auto right =
+      merge({take(core.input(withLateAdd ? 3 : 1)), branches[0], buffered});
+  const auto exits = split(right, 2);
   requireSuccess(core.resolveBackedge(std::move(feedback), exits[0]));
+  std::vector<SpatialValue> ringPeInputs =
+      withLateAdd
+          ? std::vector<SpatialValue>{take(core.input(0)), branches[3],
+                                      exits[1], branches[2]}
+          : std::vector<SpatialValue>{exits[1], branches[2],
+                                      take(core.input(2)), take(core.input(3))};
+  const TemporalPeParameters temporal{
+      2, FuConfigurationMode::PerInstruction,
+      ::fabric::OperandBufferMode::PerInstruction, 2, std::nullopt};
+  if (lateAddBranch) {
+    const auto delayed = split(*lateAddBranch, 1);
+    const auto addInputs = split(delayed[0], 2);
+    auto addPe =
+        take(core.addPe(addInputs.values(),
+                        PeSpec::temporal({plain, plain}, {tagged}, temporal)));
+    auto fu = take(addPe.addFu({take(addPe.input(0)), take(addPe.input(1))},
+                               FuSpec{{plain, plain}, {plain}}));
+    auto add = take(fu.addOperation(
+        {take(fu.input(0)), take(fu.input(1))},
+        OperationCapabilitySpec{
+            ::fabric::ImplementationFamilyId::ScalarIntegerAddSub,
+            ::fabric::ScalarIntegerParams{
+                ::fabric::IntegerWidthSet::get({::fabric::IntegerWidth::I32})},
+            {::dataflow::OperationSchemaId::ArithAddI},
+            {plain},
+            ::fabric::oneCycleElasticOperationResourceContract()}));
+    requireSuccess(fu.addCapabilityTemplate({{add}, {}}));
+    requireSuccess(fu.close({take(add.output(0))}));
+    requireSuccess(addPe.close());
+    ringPeInputs.push_back(split(take(addPe.output(0)), 1)[0]);
+  }
+  const auto portCount = ringPeInputs.size();
   auto pe = take(core.addPe(
-      {exits[1], branches[2], take(core.input(2)), take(core.input(3))},
-      PeSpec::temporal(
-          std::vector<PortType>(4, plain), types,
-          TemporalPeParameters{2, FuConfigurationMode::PerInstruction,
-                               ::fabric::OperandBufferMode::PerInstruction, 2,
-                               std::nullopt})));
+      ringPeInputs,
+      PeSpec::temporal(std::vector<PortType>(portCount, plain),
+                       std::vector<PortType>(portCount, tagged), temporal)));
   std::vector<PeValue> inputs;
-  for (unsigned port = 0; port < types.size(); ++port)
+  for (unsigned port = 0; port < portCount; ++port)
     inputs.push_back(take(pe.input(port)));
   addTokenSyncFu(pe, inputs, plain,
                  ::fabric::oneCycleElasticOperationResourceContract());
   requireSuccess(pe.close());
   std::vector<SpatialValue> outputs;
-  for (unsigned port = 0; port < types.size(); ++port)
+  for (unsigned port = 0; port < portCount; ++port)
     outputs.push_back(take(pe.output(port)));
   requireSuccess(core.close(outputs));
   const auto fabricDesign = take(std::move(design).finalize());
-  const auto &fabric = fabricDesign.roots().front().view();
+  return fabricDesign.roots().front();
+}
+
+void exerciseReroutedHandshakeCycle(
+    ArtifactStore &store, mlir::MLIRContext &context,
+    const dataflow::CanonicalDataflowProgramView &dataflow) {
+  const auto fabricRoot = buildFeedbackRing(store);
+  const auto &fabric = fabricRoot.view();
 
   auto resolved = buildSpatialPnrTestResolvedConfig();
   resolved.dse.techMapping.candidatePublicationLimit = 1;
@@ -331,6 +393,163 @@ void exerciseReroutedHandshakeCycle(
   requireSuccess(candidate->verify());
 }
 
+void exerciseRecoloredHandshakeCycle(ArtifactStore &store,
+                                     mlir::MLIRContext &context) {
+  constexpr llvm::StringLiteral source = R"mlir(
+module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
+  dataflow.graph private @sync(%start: none, %a: i32, %b: i32, %c: i32)
+      -> (i32, i32, i32, i32)
+      attributes {input_segments = array<i32: 3, 0, 0>,
+                  result_segments = array<i32: 4, 0, 0>} {
+    %add = arith.addi %a, %a : i32
+    %sync:5 = dataflow.sync %start, %a, %b, %c, %add
+        : (none, i32, i32, i32, i32) -> (none, i32, i32, i32, i32)
+    dataflow.graph.return values(%sync#1, %sync#2, %sync#3, %sync#4 :
+                                 i32, i32, i32, i32)
+        streams() memories() complete(%sync#0 : none)
+  }
+}
+)mlir";
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(source, &context);
+  if (!module)
+    fail("cannot parse feedback ring with a late binding");
+  auto artifact = take(dataflow::finalizeCanonicalDataflow(*module));
+  take(dataflow::publishCanonicalDataflow(artifact, store));
+  const auto &dataflow = artifact.view();
+  const auto fabricRoot = buildFeedbackRing(store, /*withLateAdd=*/true);
+  const auto &fabric = fabricRoot.view();
+  auto resolved = buildSpatialPnrTestResolvedConfig();
+  resolved.dse.techMapping.candidatePublicationLimit = 1;
+  resolved.dse.spatialPnr.search.routing.endpointExpansionLimit = 1;
+  const auto techConfig =
+      take(mapping::projectResolvedTechMappingConfigView(resolved));
+  const std::array covers{dataflow.graphs().front().ref};
+  const auto generated = mapping::generateTechMappings(
+      {dataflow, covers, fabric, techConfig, store});
+  const auto *candidates =
+      std::get_if<mapping::GeneratedTechMappings>(&generated);
+  if (!candidates || candidates->candidates.size() != 1)
+    fail("feedback ring with a late binding did not generate one TechMapping");
+  const auto tech =
+      take(mapping::importTechMapping(candidates->candidates.front(), store));
+  const auto nets = tech.view().residualLogicalNets();
+  const auto ingressNet = [&](const auto &terminal) {
+    const auto found = llvm::find_if(nets, [&](const auto &net) {
+      const auto *ingress =
+          std::get_if<::dataflow::GraphIngressTokenRef>(&net.producer);
+      return ingress && *ingress == ::dataflow::GraphIngressTokenRef{terminal};
+    });
+    if (found == nets.end())
+      fail("feedback ring lost an ingress net");
+    return static_cast<pnr::PnrIndex>(found - nets.begin());
+  };
+  const auto graph = dataflow.graphs().front().ref;
+  const auto peer = ingressNet(::dataflow::GraphStartTokenRef{graph});
+  const auto blocker =
+      ingressNet(::dataflow::GraphValueInputTokenRef{graph, 0});
+  const auto uint4 =
+      mlir::IntegerType::get(&context, 4, mlir::IntegerType::Unsigned);
+  const auto exactTag = [&](unsigned tag) {
+    return ::mapping::ConstraintUnsignedIntervalAttr::get(
+        &context, mlir::IntegerAttr::get(uint4, tag),
+        mlir::IntegerAttr::get(uint4, tag + 1));
+  };
+  // At tag zero, the blocker occupies one of two rows at the left merge.
+  // Once disjoint from the start net, it takes tag three and the two ring
+  // legs become resident together.
+  const auto constraints =
+      netRelationConstraints<::mapping::ConstraintDisjointOp>(
+          context, dataflow, tech.view(), fabric, store,
+          ::mapping::SpatialConstraintProjection::NetAssignedTagValues,
+          {blocker, peer}, {exactTag(0), exactTag(3)});
+  const auto config = take(pnr::projectResolvedSpatialPnrConfigView(resolved));
+  const auto problem = take(pnr::freezeSpatialPnrProblem(
+      dataflow, tech.view(), fabric, config, constraints.view()));
+  auto candidate = take(pnr::createCanonicalSpatialCandidate(problem));
+  requireSuccess(candidate->enableUnbinding());
+  const auto demands = problem->ports().portDemands();
+  const auto addInput = llvm::find_if(demands, [&](const auto &demand) {
+    const auto *operand =
+        std::get_if<::dataflow::ActorTokenOperandRef>(&demand.terminal);
+    return demand.logicalNet == blocker && operand && operand->ordinal == 0;
+  });
+  if (addInput == demands.end())
+    fail("feedback ring lost the late add realization");
+  const auto late = addInput->realization;
+  const auto placement = candidate->computeBinding(late);
+  pnr::SpatialCandidateScratch scratch;
+  requireSuccess(scratch.prepare(*problem));
+  auto bindings = take(candidate->beginMove(scratch));
+  requireSuccess(bindings.setComputeBinding(late, pnr::getInvalidPnrIndex(),
+                                            pnr::getInvalidPnrIndex()));
+  selectSyncAttachments(fabric, *problem, bindings, late);
+  requireSuccess(bindings.commit());
+
+  auto costs = take(pnr::SpatialRouteCostState::create(*candidate));
+  pnr::SpatialPathFinderRouterScratch router;
+  requireSuccess(router.prepare(*problem));
+  auto routes = take(candidate->beginMove(scratch));
+  const auto logicalNets = problem->transfers().logicalNets();
+  std::vector<pnr::PnrIndex> routingNets(logicalNets.size());
+  std::iota(routingNets.begin(), routingNets.end(), 0);
+  requireSuccess(router.beginConstraintSweep(routingNets));
+  for (const auto net : routingNets) {
+    requireSuccess(costs.selectLogicalNet(net));
+    for (pnr::PnrIndex sink = 0; sink < logicalNets[net].sinkCount; ++sink)
+      if (candidate->sinkReady(net, sink))
+        take(router.routeSingleSinkInMove(routes, *candidate, costs, net, sink,
+                                          10000));
+    requireSuccess(costs.acceptSelectedLogicalNet());
+    requireSuccess(router.finishConstraintNet(net));
+  }
+  requireSuccess(routes.commit());
+  const auto blockerRetained = [&] {
+    const auto tags = candidate->tagValues(blocker);
+    return !candidate->netFullyReady(blocker) && tags.size() == 1 &&
+           tags.front() && tags.front()->isZero();
+  };
+  if (!blockerRetained())
+    fail("feedback ring did not retain the blocker at tag zero");
+  requireSuccess(candidate->verify());
+
+  pnr::SpatialActionExecutorScratch executor;
+  requireSuccess(executor.prepare(*candidate));
+  const pnr::SpatialMappingAction fixedTag = pnr::SpatialTransportRoutingAction{
+      pnr::SpatialPhysicalTagAction{blocker, 0, llvm::APInt(4, 3)}};
+  auto fixed = executor.probe(*candidate, fixedTag);
+  if (fixed)
+    fail("explicit blocker tag did not select the handshake cycle");
+  requireSuccess(llvm::handleErrors(
+      fixed.takeError(),
+      [](const pnr::SpatialActionTransitionFailure &failure) {
+        if (failure.kind() !=
+                pnr::SpatialActionTransitionFailureKind::IntrinsicInvalid ||
+            !llvm::StringRef(failure.message()).contains("handshake cycle"))
+          fail("fixed handshake cycle did not report intrinsic invalidity");
+      }));
+
+  const pnr::SpatialMappingAction bind =
+      pnr::SpatialRealizationBindingAction{pnr::SpatialComputeBindingAction{
+          late, placement.placement, placement.instructionContext}};
+  // The newly ready sinks exceed the endpoint budget. Their searches roll
+  // back, while the now-active tag relation recolors the retained blocker.
+  auto probe = executor.probe(*candidate, bind);
+  if (probe)
+    fail("binding did not select the recolored handshake cycle");
+  requireSuccess(llvm::handleErrors(
+      probe.takeError(),
+      [](const pnr::SpatialActionTransitionFailure &failure) {
+        if (failure.kind() !=
+                pnr::SpatialActionTransitionFailureKind::WorkLimit ||
+            !llvm::StringRef(failure.message()).contains("handshake cycle"))
+          fail("recolored handshake cycle did not report a work limit: " +
+               failure.message());
+      }));
+  if (!blockerRetained() || candidate->selectedHandshakeViolation() != 0)
+    fail("rejected binding did not restore the retained blocker");
+  requireSuccess(candidate->verify());
+}
+
 void exerciseSpatialSeedTagEquality(
     ArtifactStore &store, mlir::MLIRContext &context,
     const dataflow::CanonicalDataflowProgramView &dataflow) {
@@ -401,7 +620,7 @@ void exerciseSpatialSeedTagEquality(
         std::get_if<::dataflow::GraphValueInputTokenRef>(&ingress);
     return value && value->ordinal == 0;
   });
-  const auto equality = equalNetConstraints(
+  const auto equality = netRelationConstraints<::mapping::ConstraintEqualOp>(
       context, dataflow, tech.view(), fabric, store,
       ::mapping::SpatialConstraintProjection::NetAssignedTagValues,
       {startNet, valueNet});
@@ -545,6 +764,7 @@ void exerciseSpatialPathFinderRouteAlternatives(ArtifactStore &store,
   const auto &dataflow = dataflowArtifact.view();
   exerciseSpatialSeedTagEquality(store, context, dataflow);
   exerciseReroutedHandshakeCycle(store, context, dataflow);
+  exerciseRecoloredHandshakeCycle(store, context);
 
   using namespace adg;
   const auto plain = take(PortType::bits(128));
@@ -667,10 +887,11 @@ void exerciseSpatialPathFinderRouteAlternatives(ArtifactStore &store,
   {
     if (directOutputNet == pnr::getInvalidPnrIndex())
       fail("route-relation fixture lost its direct output");
-    const auto equalConstraints = equalNetConstraints(
-        context, dataflow, tech.view(), fabric, store,
-        ::mapping::SpatialConstraintProjection::NetTraversalResourceStates,
-        {ingressNets[0], directOutputNet});
+    const auto equalConstraints =
+        netRelationConstraints<::mapping::ConstraintEqualOp>(
+            context, dataflow, tech.view(), fabric, store,
+            ::mapping::SpatialConstraintProjection::NetTraversalResourceStates,
+            {ingressNets[0], directOutputNet});
     auto equalProblem = take(pnr::freezeSpatialPnrProblem(
         dataflow, tech.view(), fabric, config, equalConstraints.view()));
     auto start =
