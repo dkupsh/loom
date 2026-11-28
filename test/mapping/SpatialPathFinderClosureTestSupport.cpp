@@ -35,6 +35,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -107,6 +108,203 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
   }
 }
 )mlir";
+
+struct SyncAttachmentNets final {
+  std::array<pnr::PnrIndex, 3> ingress;
+  pnr::PnrIndex valueOutput;
+};
+
+SyncAttachmentNets
+selectSyncAttachments(const fabric::FabricArtifactView &fabric,
+                      const pnr::FrozenSpatialPnrProblem &problem,
+                      pnr::SpatialMoveTransaction &move) {
+  const auto endpoints = problem.routing().routingEndpoints();
+  const auto options = problem.ports().attachmentOptions();
+  const auto choose = [&](pnr::PnrIndex start, pnr::PnrIndex count,
+                          std::uint64_t ordinal) {
+    for (pnr::PnrIndex option = start; option != start + count; ++option)
+      if (endpoints[options[option].endpoint].reference.ordinal == ordinal)
+        return option;
+    fail("negotiated-route fixture has no exact attachment " +
+         llvm::Twine(ordinal));
+  };
+  for (auto [ordinal, demand] :
+       llvm::enumerate(problem.ports().portDemands())) {
+    const auto port = std::visit(
+        [](const auto &terminal) { return terminal.ordinal; }, demand.terminal);
+    const auto desired =
+        port + (std::holds_alternative<::dataflow::ActorTokenResultRef>(
+                    demand.terminal)
+                    ? 4
+                    : 0);
+    const auto &domain =
+        problem.ports().placementDomains()[demand.placementDomainOffset];
+    requireSuccess(move.setPortAttachment(
+        ordinal, choose(domain.attachmentOptionOffset,
+                        domain.attachmentOptionCount, desired)));
+  }
+  std::array<pnr::PnrIndex, 3> ingressNets{};
+  pnr::PnrIndex directOutputNet = pnr::getInvalidPnrIndex();
+  for (auto [ordinal, boundary] :
+       llvm::enumerate(problem.ports().graphBoundaries())) {
+    std::uint64_t desired = 0;
+    auto direction = fabric::FabricPortDirection::Input;
+    if (const auto *ingress =
+            std::get_if<::dataflow::GraphIngressTokenRef>(&boundary.terminal)) {
+      if (const auto *value =
+              std::get_if<::dataflow::GraphValueInputTokenRef>(ingress))
+        desired = value->ordinal + 1;
+      ingressNets[desired] = boundary.logicalNet;
+    } else {
+      direction = fabric::FabricPortDirection::Output;
+      if (const auto *value = std::get_if<::dataflow::GraphValueOutputTokenRef>(
+              &std::get<::dataflow::GraphEgressTokenRef>(boundary.terminal)))
+        desired = value->ordinal + 1;
+      if (desired == 1)
+        directOutputNet = boundary.logicalNet;
+    }
+    requireSuccess(move.setGraphBoundaryAttachment(
+        ordinal, take(moduleBoundaryAttachmentOption(fabric, problem, boundary,
+                                                     direction, desired))));
+  }
+  return {ingressNets, directOutputNet};
+}
+
+void exerciseReroutedHandshakeCycle(
+    ArtifactStore &store, mlir::MLIRContext &context,
+    const dataflow::CanonicalDataflowProgramView &dataflow) {
+  using namespace adg;
+  const auto plain = take(PortType::bits(128));
+  const auto tagged = take(PortType::taggedBits(128, 4));
+  const std::vector<PortType> types(4, tagged);
+  DesignBuilder design(store);
+  auto core = take(design.createSpatialCore("feedback-ring", types, types));
+  const auto merge = [&](llvm::ArrayRef<SpatialValue> inputs) {
+    std::vector<std::uint32_t> priority(inputs.size());
+    std::iota(priority.begin(), priority.end(), 0);
+    return take(core.addSwitch(
+        inputs,
+        SwitchSpec::temporal(
+            std::vector<PortType>(inputs.size(), tagged), {tagged}, {priority},
+            4, ::fabric::TemporalSwitchFixedPriority{priority})))[0];
+  };
+  auto feedback = take(core.createBackedge(tagged));
+  const auto left = merge({take(core.input(0)), feedback.value()});
+  const auto branches = take(core.addSwitch(
+      {left}, SwitchSpec::temporal({tagged}, {tagged, tagged, tagged},
+                                   {{0}, {0}, {0}}, 4, std::nullopt)));
+  // A buffered substitute for the direct ring leg keeps the same terminals.
+  auto buffered =
+      take(core.addFifo(branches[1], FifoSpec{tagged, 2, false, std::nullopt}))
+          .value();
+  for (unsigned hop = 0; hop < 2; ++hop)
+    buffered = take(core.addSwitch(
+        {buffered},
+        SwitchSpec::temporal({tagged}, {tagged}, {{0}}, 4, std::nullopt)))[0];
+  const auto right = merge({take(core.input(1)), branches[0], buffered});
+  const auto exits = take(core.addSwitch(
+      {right}, SwitchSpec::temporal({tagged}, {tagged, tagged}, {{0}, {0}}, 4,
+                                    std::nullopt)));
+  requireSuccess(core.resolveBackedge(std::move(feedback), exits[0]));
+  auto pe = take(core.addPe(
+      {exits[1], branches[2], take(core.input(2)), take(core.input(3))},
+      PeSpec::temporal(
+          std::vector<PortType>(4, plain), types,
+          TemporalPeParameters{2, FuConfigurationMode::PerInstruction,
+                               ::fabric::OperandBufferMode::PerInstruction, 2,
+                               std::nullopt})));
+  std::vector<PeValue> inputs;
+  for (unsigned port = 0; port < types.size(); ++port)
+    inputs.push_back(take(pe.input(port)));
+  addTokenSyncFu(pe, inputs, plain,
+                 ::fabric::oneCycleElasticOperationResourceContract());
+  requireSuccess(pe.close());
+  std::vector<SpatialValue> outputs;
+  for (unsigned port = 0; port < types.size(); ++port)
+    outputs.push_back(take(pe.output(port)));
+  requireSuccess(core.close(outputs));
+  const auto fabricDesign = take(std::move(design).finalize());
+  const auto &fabric = fabricDesign.roots().front().view();
+
+  auto resolved = buildSpatialPnrTestResolvedConfig();
+  resolved.dse.techMapping.candidatePublicationLimit = 1;
+  const auto techConfig =
+      take(mapping::projectResolvedTechMappingConfigView(resolved));
+  const std::array covers{dataflow.graphs().front().ref};
+  const auto generated = mapping::generateTechMappings(
+      {dataflow, covers, fabric, techConfig, store});
+  const auto *candidates =
+      std::get_if<mapping::GeneratedTechMappings>(&generated);
+  if (!candidates || candidates->candidates.size() != 1)
+    fail("feedback ring did not generate one TechMapping");
+  const auto tech =
+      take(mapping::importTechMapping(candidates->candidates.front(), store));
+  const auto constraints = buildSpatialMappingConstraints(
+      context, dataflow, tech.view(), fabric, store);
+  const auto config = take(pnr::projectResolvedSpatialPnrConfigView(resolved));
+  const auto problem = take(pnr::freezeSpatialPnrProblem(
+      dataflow, tech.view(), fabric, config, constraints.view()));
+  auto candidate = take(pnr::createCanonicalSpatialCandidate(problem));
+  pnr::SpatialCandidateScratch scratch;
+  requireSuccess(scratch.prepare(*problem));
+  auto bindings = take(candidate->beginMove(scratch));
+  const auto ingressNets = selectSyncAttachments(fabric, *problem, bindings);
+  if (!take(bindings.close()))
+    fail("feedback ring bindings already selected a handshake cycle");
+  requireSuccess(bindings.commit());
+
+  const auto traversals = problem->routing().traversals();
+  const auto leg = [](const auto &traversal) {
+    return std::get_if<fabric::FabricSwitchTraversalPayload>(
+        &traversal.reference.payload);
+  };
+  const auto third = llvm::find_if(traversals, [&](const auto &traversal) {
+    return leg(traversal) && leg(traversal)->output == 2;
+  });
+  if (third == traversals.end())
+    fail("feedback ring lost its detour split");
+  const auto direct = llvm::find_if(traversals, [&](const auto &traversal) {
+    const auto *crosspoint = leg(traversal);
+    return crosspoint && crosspoint->owner == leg(*third)->owner &&
+           crosspoint->output == 0;
+  });
+  if (direct == traversals.end())
+    fail("feedback ring lost its direct leg");
+  const auto net = ingressNets.ingress[0];
+  auto costs = take(pnr::SpatialRouteCostState::create(*candidate));
+  pnr::SpatialPathFinderRouterScratch router;
+  requireSuccess(router.prepare(*problem));
+  auto bufferedMove = take(candidate->beginMove(scratch));
+  take(router.routeToClosureInMove(
+      bufferedMove, *candidate, costs, {10000, 1, 1, 1}, {}, {},
+      pnr::SpatialRoutingClosureRequirement::Final, 0,
+      pnr::SpatialTraversalRouteCut{
+          net, std::nullopt,
+          static_cast<pnr::PnrIndex>(direct - traversals.begin())}));
+  requireSuccess(bufferedMove.commit());
+  const auto before = take(candidate->snapshotFullyRouted());
+
+  pnr::SpatialActionExecutorScratch executor;
+  requireSuccess(executor.prepare(*candidate));
+  auto probe =
+      executor.probe(*candidate, pnr::SpatialTransportRoutingAction{
+                                     pnr::SpatialWholeNetRoutingAction{net}});
+  if (probe)
+    fail("whole-net Search did not select the direct leg of the feedback ring");
+  requireSuccess(llvm::handleErrors(
+      probe.takeError(),
+      [](const pnr::SpatialActionTransitionFailure &failure) {
+        if (failure.kind() !=
+                pnr::SpatialActionTransitionFailureKind::WorkLimit ||
+            !llvm::StringRef(failure.message()).contains("handshake cycle"))
+          fail("heuristic handshake cycle did not report a work limit: " +
+               failure.message());
+      }));
+  if (candidate->selectedHandshakeViolation() != 0 ||
+      take(candidate->snapshotFullyRouted()).arcPaths != before.arcPaths)
+    fail("rejected Search did not restore the buffered route");
+  requireSuccess(candidate->verify());
+}
 
 void exerciseSpatialSeedTagEquality(
     ArtifactStore &store, mlir::MLIRContext &context,
@@ -321,6 +519,7 @@ void exerciseSpatialPathFinderRouteAlternatives(ArtifactStore &store,
   take(dataflow::publishCanonicalDataflow(dataflowArtifact, store));
   const auto &dataflow = dataflowArtifact.view();
   exerciseSpatialSeedTagEquality(store, context, dataflow);
+  exerciseReroutedHandshakeCycle(store, context, dataflow);
 
   using namespace adg;
   const auto plain = take(PortType::bits(128));
@@ -408,55 +607,8 @@ void exerciseSpatialPathFinderRouteAlternatives(ArtifactStore &store,
   pnr::SpatialCandidateScratch scratch;
   requireSuccess(scratch.prepare(*problem));
   auto move = take(candidate->beginMove(scratch));
-  const auto endpoints = problem->routing().routingEndpoints();
-  const auto options = problem->ports().attachmentOptions();
-  const auto choose = [&](pnr::PnrIndex start, pnr::PnrIndex count,
-                          std::uint64_t ordinal) {
-    for (pnr::PnrIndex option = start; option != start + count; ++option)
-      if (endpoints[options[option].endpoint].reference.ordinal == ordinal)
-        return option;
-    fail("negotiated-route fixture has no exact attachment " +
-         llvm::Twine(ordinal));
-  };
-  for (auto [ordinal, demand] :
-       llvm::enumerate(problem->ports().portDemands())) {
-    const auto port = std::visit(
-        [](const auto &terminal) { return terminal.ordinal; }, demand.terminal);
-    const auto desired =
-        port + (std::holds_alternative<::dataflow::ActorTokenResultRef>(
-                    demand.terminal)
-                    ? 4
-                    : 0);
-    const auto &domain =
-        problem->ports().placementDomains()[demand.placementDomainOffset];
-    requireSuccess(move.setPortAttachment(
-        ordinal, choose(domain.attachmentOptionOffset,
-                        domain.attachmentOptionCount, desired)));
-  }
-  std::array<pnr::PnrIndex, 3> ingressNets{};
-  pnr::PnrIndex directOutputNet = pnr::getInvalidPnrIndex();
-  for (auto [ordinal, boundary] :
-       llvm::enumerate(problem->ports().graphBoundaries())) {
-    std::uint64_t desired = 0;
-    auto direction = fabric::FabricPortDirection::Input;
-    if (const auto *ingress =
-            std::get_if<::dataflow::GraphIngressTokenRef>(&boundary.terminal)) {
-      if (const auto *value =
-              std::get_if<::dataflow::GraphValueInputTokenRef>(ingress))
-        desired = value->ordinal + 1;
-      ingressNets[desired] = boundary.logicalNet;
-    } else {
-      direction = fabric::FabricPortDirection::Output;
-      if (const auto *value = std::get_if<::dataflow::GraphValueOutputTokenRef>(
-              &std::get<::dataflow::GraphEgressTokenRef>(boundary.terminal)))
-        desired = value->ordinal + 1;
-      if (desired == 1)
-        directOutputNet = boundary.logicalNet;
-    }
-    requireSuccess(move.setGraphBoundaryAttachment(
-        ordinal, take(moduleBoundaryAttachmentOption(fabric, *problem, boundary,
-                                                     direction, desired))));
-  }
+  const auto [ingressNets, directOutputNet] =
+      selectSyncAttachments(fabric, *problem, move);
   if (!take(move.close()))
     fail("negotiated-route fixture selected cyclic bindings");
   requireSuccess(move.commit());

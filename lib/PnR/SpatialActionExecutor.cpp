@@ -177,10 +177,23 @@ llvm::Error classifyTransitionFailure(llvm::Error failure,
       });
 }
 
-llvm::Error classifyMoveCloseFailure(llvm::Error failure,
-                                     SpatialActionExecutionContext context) {
-  failure = llvm::handleErrors(
-      std::move(failure),
+llvm::Error classifyMoveCloseFailure(llvm::Expected<bool> closed,
+                                     SpatialActionExecutionContext context,
+                                     bool touchedRoutes) {
+  if (closed) {
+    if (*closed)
+      return llvm::Error::success();
+    constexpr llvm::StringLiteral message =
+        "Spatial Action selected a combinational handshake cycle";
+    if (!touchedRoutes)
+      return intrinsicTransitionFailure(message);
+    return classifyTransitionFailure(
+        llvm::make_error<SpatialPathFinderClosureFailure>(
+            SpatialPathFinderClosureFailure::Kind::NonClosure, message.str()),
+        context);
+  }
+  auto failure = llvm::handleErrors(
+      closed.takeError(),
       [](std::unique_ptr<detail::SpatialTagRelationViolation> violation)
           -> llvm::Error {
         const auto changes = violation->batchChanges();
@@ -1735,24 +1748,9 @@ llvm::Expected<SpatialActionProbe> SpatialActionExecutorScratch::probeBatch(
     if (llvm::Error error = apply(move, candidate, *action))
       return restoreAfterFailure(move, std::move(error), negotiatedRouting);
 
-  auto closed = move.close();
-  if (!closed)
-    return restoreAfterFailure(
-        move, classifyMoveCloseFailure(closed.takeError(), context),
-        negotiatedRouting);
-  if (!*closed && context == SpatialActionExecutionContext::ExactRepair)
-    return restoreAfterFailure(
-        move,
-        llvm::make_error<SpatialPathFinderClosureFailure>(
-            std::vector<PnrIndex>{}),
-        negotiatedRouting);
-  if (!*closed)
-    return restoreAfterFailure(
-        move,
-        llvm::make_error<SpatialActionTransitionFailure>(
-            SpatialActionTransitionFailureKind::IntrinsicInvalid,
-            "Spatial Action selected a combinational handshake cycle"),
-        negotiatedRouting);
+  if (llvm::Error failure = classifyMoveCloseFailure(
+          move.close(), context, !move.touchedRouteLogicalNets().empty()))
+    return restoreAfterFailure(move, std::move(failure), negotiatedRouting);
   if (*routeCut) {
     auto holds = router_.internalRouteCutHolds(candidate, **routeCut);
     if (!holds)

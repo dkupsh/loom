@@ -533,6 +533,11 @@ values. The Action boundary exposes `NonClosure` as `WorkLimit` outside
 transport exact repair, which receives the typed `NonClosure` and records the
 assignment as unknown.
 
+A selected combinational handshake cycle detected at Action move close is
+`NonClosure` when the batch touched any RouteTree. Another route selection
+may avoid the cycle. With every RouteTree untouched, a cycle in the
+explicit selection is `IntrinsicInvalid`.
+
 Every present, resident, and tag-encoding history channel accumulates the same
 Q-scaled normalized overuse, so one tag conflict prices one full normalized
 unit exactly like one unit of route overuse. Route costs are finite Q-scaled
