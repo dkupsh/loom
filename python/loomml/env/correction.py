@@ -90,6 +90,18 @@ class CorrectionEnv(gym.Env):
             raise _precondition("CorrectionEnv wraps a native correction environment")
         self._environment = environment
 
+    @property
+    def np_random(self):
+        raise _precondition("a correction environment has no Python generator")
+
+    @np_random.setter
+    def np_random(self, value):
+        raise _precondition("a correction environment has no Python generator")
+
+    @property
+    def np_random_seed(self):
+        raise _precondition("a correction environment has no Python generator")
+
     def reset(self, *, seed=None, options=None):
         if seed is not None:
             raise _precondition("correction roots are drawn by episode, not seed")

@@ -133,6 +133,8 @@ def raises(error_type, reason, call):
     except core.CorrectionError as error:
         assert type(error) is error_type, (type(error), error_type)
         assert error.reason == reason, (error.reason, reason)
+        # The published table is the classification the binding raises.
+        assert reason is None or core.FAILURE_EXCEPTIONS[reason] is error_type
         return error
     raise AssertionError(f"expected {error_type.__name__}")
 
@@ -354,6 +356,14 @@ def check_persisted_records(fixture):
         pass
     else:
         raise AssertionError("the decoder's exception was not rethrown")
+    files = [encode_record(restart)]
+    for decoder, reason in ((42, core.Failure.PRECONDITION),
+                            (lambda data: data, core.Failure.MALFORMED_ROOT)):
+        raises(core.PreconditionError, reason, lambda: core.Corpus.adopt(
+            fixture.view, fixture.view.identity, fixture.config,
+            fixture.counterpart, core.Split.TRAIN,
+            [(hashlib.sha256(data).digest(), data) for data in files], decoder,
+            fixture.store))
     raises(
         core.PreconditionError,
         core.Failure.ROOT_DIGEST,
@@ -422,6 +432,8 @@ def check_episodes(fixture, corpus, roots):
         lambda: gym_env.reset(options={"seed": 1}),
     ):
         raises(core.PreconditionError, core.Failure.PRECONDITION, call)
+    raises(core.PreconditionError, core.Failure.PRECONDITION,
+           lambda: gym_env.np_random)
     # The wrapper holds nothing but its native instance.
     assert vars(gym_env).keys() == {"_environment"}
     assert same(initial, snapshot(observation))
@@ -493,6 +505,24 @@ def check_hidden_labels(fixture, observed, roots):
         for left, right in zip(replayed[1:], expected[1:]):
             assert same(left[0], right[0])
             assert left[1:] == right[1:], (left[1:], right[1:])
+
+
+def check_failure_table():
+    """Every native reason maps to exactly one typed exception family."""
+    table = core.FAILURE_EXCEPTIONS
+    assert set(table) == set(core.Failure)
+    families = {
+        core.PreconditionError, core.MalformedViewError,
+        core.FingerprintMismatchError, core.OwnerInternalError,
+    }
+    assert set(table.values()) == families
+    assert all(issubclass(family, core.CorrectionError) for family in families)
+    assert {reason for reason, family in table.items()
+            if family is core.OwnerInternalError} == {
+        core.Failure.OWNER_INTERNAL, core.Failure.REWARD_CAPACITY}
+    assert core.Failure.ANNEALING_FEASIBLE in core.ROOT_REJECTION_REASONS
+    assert all(table[reason] is core.PreconditionError
+               for reason in core.ROOT_REJECTION_REASONS)
 
 
 def check_failures(fixture, corpus, roots):
@@ -596,6 +626,14 @@ def check_distribution(fixture, corpus, roots):
         fixture.view.identity, core.Split.TRAIN, roots, lambda stream: b"short"
     )
     raises(core.PreconditionError, core.Failure.DISTRIBUTION, native.reset)
+
+    # A missing callable is refused and keeps the installed draw.
+    native.install_distribution(
+        fixture.view.identity, core.Split.TRAIN, roots, lambda stream: roots[1])
+    raises(core.PreconditionError, core.Failure.PRECONDITION,
+           lambda: native.install_distribution(
+               fixture.view.identity, core.Split.TRAIN, roots, 42))
+    assert native.reset()[1] == roots[1]
 
     # The stream belongs to the owning thread even while its draw runs.
     foreign = {}
@@ -721,38 +759,79 @@ def check_fork(fixture, corpus, roots):
     assert code == 0 and status == b"refused;refused;fresh", status
     native.reset(roots[0])
 
-    # A fork inside a running reset leaves the child no observation.
+    # A callback that forks inside a running call leaves the child nothing,
+    # however the callback then returns.
+    class Refusal(Exception):
+        pass
+
+    def returning(fork):
+        def draw(stream):
+            fork()
+            return roots[0]
+        native.install_distribution(fixture.view.identity, core.Split.TRAIN,
+                                    roots, draw)
+        native.reset()
+
+    def raising(fork):
+        def draw(stream):
+            fork()
+            raise Refusal
+        native.install_distribution(fixture.view.identity, core.Split.TRAIN,
+                                    roots, draw)
+        native.reset()
+
+    def finalizing(fork):
+        class Draw:
+            def __call__(self, stream):
+                return roots[0]
+
+            def __del__(self):
+                fork()
+        native.install_distribution(fixture.view.identity, core.Split.TRAIN,
+                                    roots, Draw())
+        native.install_distribution(fixture.view.identity, core.Split.TRAIN,
+                                    roots, lambda stream: roots[1])
+
+    for call, parent in ((returning, b"admitted"), (raising, b"Refusal"),
+                         (finalizing, b"admitted")):
+        assert run_forking(call) == (parent, b"refused"), call.__name__
+    assert native.reset()[1] == roots[1]
+
+
+def outcome(call):
+    try:
+        call()
+        return b"admitted"
+    except core.PreconditionError as error:
+        return b"refused" if error.reason == core.Failure.PRECONDITION else b"other"
+    except Exception as error:  # noqa: BLE001 - reported by name
+        return type(error).__name__.encode()
+
+
+def run_forking(call):
+    """Runs call, whose callback forks once; returns parent and child outcomes."""
     read, write = os.pipe()
     forked = []
 
-    def draw(stream):
-        child = os.fork()
-        if child == 0:
-            forked.append(write)
-        else:
-            forked.append(child)
-        return roots[0]
+    def fork():
+        forked.append(os.fork())
 
-    native.install_distribution(fixture.view.identity, core.Split.TRAIN, roots, draw)
-    try:
-        native.reset()
-        outcome = b"admitted"
-    except core.PreconditionError as error:
-        outcome = b"refused" if error.reason == core.Failure.PRECONDITION else b"other"
-    if forked == [write]:
+    result = outcome(lambda: call(fork))
+    if forked == [0]:
         os.close(read)
-        os.write(write, outcome)
+        os.write(write, result)
         os._exit(0)
     os.close(write)
     with os.fdopen(read, "rb") as pipe:
         status = pipe.read()
     _, code = os.waitpid(forked[0], 0)
-    assert code == 0 and status == b"refused" and outcome == b"admitted", (
-        status, outcome)
+    assert code == 0
+    return result, status
 
 
 def main():
     fixture = Fixture(ARGUMENTS.work.resolve() / ARGUMENTS.order)
+    check_failure_table()
     check_outcomes_as_data(fixture)
     check_persisted_records(fixture)
     corpus, roots = build(
