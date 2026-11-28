@@ -914,6 +914,7 @@ private:
   bool tagDeltasCollected_ = false;
   bool routeViolationApplied_ = false;
   bool runtimeCounterexampleStateStaged_ = false;
+  bool explicitTagValueChange_ = false;
   std::vector<SpatialTagValueUpdate> physicalTagValueUpdates_;
   std::uint64_t initialUnroutedObligationCount_ = 0;
   std::uint64_t initialAtomicCapacityOveruse_ = 0;

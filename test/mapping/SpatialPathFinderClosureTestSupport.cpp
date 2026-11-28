@@ -14,6 +14,7 @@
 #include "PnR/MappingObjective.h"
 #include "PnR/SpatialActionExecutor.h"
 #include "PnR/SpatialCandidateInitializer.h"
+#include "PnR/SpatialNetRouter.h"
 #include "PnR/SpatialPathFinderRouter.h"
 #include "PnR/SpatialPnrProblem.h"
 #include "PnR/SpatialRouteCostState.h"
@@ -534,6 +535,49 @@ void exerciseSpatialPathFinderRouteAlternatives(ArtifactStore &store,
       fail("negotiated-route start lost its shared short-path row");
     return start;
   };
+  {
+    auto start = makeStart();
+    const auto reroutedNet = ingressNets[0];
+    const auto pinnedNet = ingressNets[1];
+    const llvm::APInt pin(4, 15);
+    auto select = take(start->beginMove(scratch));
+    requireSuccess(select.setPhysicalTagValue(pinnedNet, 0, pin));
+    requireSuccess(select.commit());
+
+    pnr::SpatialActionExecutorScratch executor;
+    requireSuccess(executor.prepare(*start));
+    auto explicitOnly = take(executor.probe(
+        *start, pnr::SpatialTransportRoutingAction{
+                    pnr::SpatialPhysicalTagAction{pinnedNet, 0, pin}}));
+    if (!explicitOnly.isSemanticNoop())
+      fail("selecting the current tag alone changed the candidate");
+    requireSuccess(explicitOnly.discard());
+
+    std::vector<pnr::PnrIndex> omitted;
+    start->routeTree(reroutedNet)
+        .visitPrivateSinkTraversals(0, [&](pnr::PnrIndex traversal) {
+          if (problem->routing().traversals()[traversal].reference.kind() !=
+              fabric::FabricPhysicalTraversalKind::PointConnection)
+            omitted.push_back(traversal);
+        });
+    auto costs = take(pnr::SpatialRouteCostState::create(*start));
+    pnr::SpatialNetRouterScratch router;
+    requireSuccess(router.prepare(*problem));
+    requireSuccess(router.beginConstraintSweep(reroutedNet));
+    auto move = take(start->beginMove(scratch));
+    requireSuccess(move.setPhysicalTagValue(pinnedNet, 0, pin));
+    requireSuccess(costs.selectLogicalNet(reroutedNet));
+    take(router.routeWholeNet(move, *start, costs, reroutedNet, endpointLimit,
+                              std::nullopt, omitted));
+    requireSuccess(costs.acceptSelectedLogicalNet());
+    requireSuccess(router.finishConstraintNet(reroutedNet));
+    requireSuccess(move.commit());
+    const auto tags = start->tagValues(pinnedNet);
+    if (tags.size() != 1 || !tags.front() ||
+        ::fabric::comparePhysicalTagValues(*tags.front(), pin) != 0)
+      fail("rerouting a peer overwrote an explicit tag pin");
+    requireSuccess(start->verify());
+  }
   struct Projection final {
     dse::ObjectiveVector objective;
     std::vector<std::vector<std::pair<pnr::PnrIndex, pnr::PnrIndex>>> routes;

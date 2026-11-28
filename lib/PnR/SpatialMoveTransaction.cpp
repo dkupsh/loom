@@ -106,6 +106,7 @@ SpatialMoveTransaction::SpatialMoveTransaction(
       routeViolationApplied_(other.routeViolationApplied_),
       runtimeCounterexampleStateStaged_(
           other.runtimeCounterexampleStateStaged_),
+      explicitTagValueChange_(other.explicitTagValueChange_),
       physicalTagValueUpdates_(std::move(other.physicalTagValueUpdates_)),
       initialUnroutedObligationCount_(other.initialUnroutedObligationCount_),
       initialAtomicCapacityOveruse_(other.initialAtomicCapacityOveruse_),
@@ -1120,14 +1121,15 @@ llvm::Error SpatialMoveTransaction::setPhysicalTagValue(
       std::tie(update->logicalNet, update->segmentOrdinal) == key)
     return candidateError(
         "one move selects one Physical Tag segment more than once");
-  if (!scratch_->routeTransactions_[logicalNet] && values[segmentOrdinal] &&
+  if (scratch_->routeTransactions_[logicalNet] || !values[segmentOrdinal] ||
       ::fabric::comparePhysicalTagValues(*values[segmentOrdinal],
-                                         canonicalValue) == 0)
-    return llvm::Error::success();
-
-  if (llvm::Error error = captureSwitchHandshakeBaseline())
-    return error;
-  markNet(logicalNet);
+                                         canonicalValue) != 0) {
+    if (llvm::Error error = captureSwitchHandshakeBaseline())
+      return error;
+    markNet(logicalNet);
+    explicitTagValueChange_ = true;
+  }
+  // An equal selection is still a pin if another route triggers recoloring.
   physicalTagValueUpdates_.insert(
       update,
       SpatialTagValueUpdate{logicalNet, segmentOrdinal, canonicalValue});
@@ -1639,7 +1641,7 @@ bool SpatialMoveTransaction::hasPreparedRouteTreeChange() const {
 }
 
 bool SpatialMoveTransaction::hasPreparedSemanticChange() const {
-  if (!physicalTagValueUpdates_.empty())
+  if (explicitTagValueChange_)
     return true;
   for (const SpatialCandidateScratch::DecisionDelta &delta :
        scratch_->decisionDeltas_) {
@@ -1699,7 +1701,7 @@ bool SpatialMoveTransaction::hasSemanticChange() const {
 bool SpatialMoveTransaction::hasPhysicalTagValueChange() const {
   assert(scratch_ && closed_ &&
          "Physical Tag comparison requires a closed move");
-  return !physicalTagValueUpdates_.empty() ||
+  return explicitTagValueChange_ ||
          (state_->supportsUnbinding_ && tagDeltasCollected_ &&
           !state_->tagAssignments_.changedNets(scratch_->tagScratch_).empty());
 }
