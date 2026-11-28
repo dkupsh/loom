@@ -478,8 +478,12 @@ llvm::Error SpatialRouteConstraintScratch::beginSweep(
       return runtimeInvalid("constraint sweep repeats a logical net");
     pendingNets_[net] = 1;
   }
-  sweepNets_ = pendingNets_;
-  std::fill(streamDeferrals_.begin(), streamDeferrals_.end(), 0);
+  // Only a split boundary can defer a peer, so only then does the sweep keep
+  // its membership and deferral state.
+  if (!model_->boundaryStreamTraversals().empty()) {
+    sweepNets_ = pendingNets_;
+    std::fill(streamDeferrals_.begin(), streamDeferrals_.end(), 0);
+  }
   sweepActive_ = true;
   return llvm::Error::success();
 }

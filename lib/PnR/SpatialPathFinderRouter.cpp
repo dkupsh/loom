@@ -760,7 +760,8 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
             });
         if (llvm::Error error = netRouter_.finishConstraintNet(routedNet))
           return completeIterationFailure(std::move(error));
-        streamMarks |= StreamFinished;
+        if (splitStreams)
+          streamMarks |= StreamFinished;
         continue;
       }
       auto projection = projectLogicalNet(candidate, costs, routedNet);
@@ -942,7 +943,8 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
           });
       if (llvm::Error error = netRouter_.finishConstraintNet(routedNet))
         return completeIterationFailure(std::move(error));
-      streamMarks |= StreamFinished;
+      if (splitStreams)
+        streamMarks |= StreamFinished;
     }
 
     const std::uint64_t completedIterations = iteration + 1;
