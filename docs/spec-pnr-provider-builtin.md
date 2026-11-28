@@ -17,7 +17,7 @@ Spatial:
   selected FabricPhysicalTimingProfile descriptor and digest
 
 System:
-  loom.system_pnr.config.8.6
+  loom.system_pnr.config.8.7
   loom.system_pnr_search_domain.4.0
   loom.mapping.pnr.objective 3.5
   exact selected SpatialMapping references
@@ -72,7 +72,7 @@ start and corrects it, as
 owns. Every other Spatial stage in this document, from incumbent handoff
 through verification, applies to both arms unchanged.
 
-The System search policy of `loom.system_pnr.config.8.6` keeps its own
+The System search policy of `loom.system_pnr.config.8.7` keeps its own
 action-proposal and annealing records and has no slot-search union.
 
 ## Capability Matrix
@@ -569,7 +569,10 @@ in the forward search or in its heuristic, including a cached or composed
 heuristic row that dropped one when it was built, therefore returns the
 typed `CostRangeExhausted` failure rather than `Unreachable`, and the net
 router reports that route as `NonClosure`. Only a search that dropped
-nothing and reaches no target is `Unreachable`.
+nothing and reaches no target is `Unreachable`. System routing, which
+shares the endpoint search, treats `CostRangeExhausted` as a semantic work
+limit in Actions and initialization, never as proof that no route exists;
+System config descriptor `loom.system_pnr.config.8.7` covers that outcome.
 
 The route cost owner validates the arc cost arrays it publishes at every
 write, finite lower-bound and current costs with no current cost below its

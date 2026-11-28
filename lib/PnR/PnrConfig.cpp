@@ -34,7 +34,7 @@ namespace {
 
 constexpr llvm::StringLiteral spatialDescriptor =
     "loom.spatial_pnr.config.16.0";
-constexpr llvm::StringLiteral systemDescriptor = "loom.system_pnr.config.8.6";
+constexpr llvm::StringLiteral systemDescriptor = "loom.system_pnr.config.8.7";
 
 llvm::Error invalid(const llvm::Twine &detail) {
   return llvm::createStringError(llvm::inconvertibleErrorCode(),

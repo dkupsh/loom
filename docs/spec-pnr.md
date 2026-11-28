@@ -349,7 +349,7 @@ The current descriptors are:
 
 ```text
 loom.system_pnr_search_domain.4.0
-loom.system_pnr.config.8.6
+loom.system_pnr.config.8.7
 ```
 
 The System config may carry a canonical root-keyed binding-partition intent.

@@ -454,7 +454,7 @@ void verifyRootCompleteSystemAdapter(
           descriptor.inputSlots.size() == 6 &&
           descriptor.outputSlots.size() == 1 &&
           descriptor.implementationSemanticIdentity ==
-              "loom.mapping.root_complete_system_pnr.generator.v13" &&
+              "loom.mapping.root_complete_system_pnr.generator.v14" &&
           descriptor.workUnits.size() ==
               loom::dse::pnrCandidateGeneratorWorkUnits.size() &&
           descriptor.inputSlots[0].semanticRole == "dataflow" &&
