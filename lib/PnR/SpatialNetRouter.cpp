@@ -181,6 +181,12 @@ SpatialNetRouterScratch::deferBoundaryStreamPeer(PnrIndex logicalNet) {
   return private_->routeConstraints.deferBoundaryStreamPeer(logicalNet);
 }
 
+llvm::Expected<bool> SpatialNetRouterScratch::excludesBoundaryStream(
+    const SpatialCandidateState &candidate, PnrIndex logicalNet) {
+  return private_->routeConstraints.excludesBoundaryStream(candidate,
+                                                           logicalNet);
+}
+
 llvm::Expected<detail::SpatialNegotiatedRoutePlan>
 SpatialNetRouterScratch::planNegotiatedRoute(
     const SpatialCandidateState &candidate, const SpatialRouteCostState &costs,

@@ -6,6 +6,7 @@
 #include "PnR/PnrIndex.h"
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/Support/Error.h"
 
 #include <cstddef>
@@ -129,6 +130,13 @@ public:
   /// Stops `logicalNet` from blocking boundary streams until it finishes
   /// again. The sweep owner must reroute it before closing the sweep.
   llvm::Error deferBoundaryStreamPeer(PnrIndex logicalNet);
+  /// Whether the boundary stream rule excludes an active traversal for
+  /// `logicalNet` against the current RouteTrees of the nets that are not
+  /// deferred. A route that fails under such an exclusion depends on other
+  /// routes and therefore proves nothing about `logicalNet` alone.
+  llvm::Expected<bool>
+  excludesBoundaryStream(const SpatialCandidateState &candidate,
+                         PnrIndex logicalNet);
   llvm::Error verifyAll(const SpatialCandidateState &candidate);
   llvm::Error verifyAffected(const SpatialCandidateState &candidate,
                              llvm::ArrayRef<PnrIndex> logicalNets);
@@ -149,12 +157,12 @@ private:
                              PnrIndex relation);
   bool netSelectsTraversal(const SpatialCandidateState &candidate,
                            PnrIndex logicalNet, PnrIndex traversal) const;
-  /// Records every selected boundary stream traversal except those of
-  /// `excludedNet` and of deferred peers.
-  llvm::Error recordBoundaryStreams(
-      const SpatialCandidateState &candidate,
-      ::loom::mapping::SpatialRouteStreamVerification &streams,
-      PnrIndex excludedNet) const;
+  /// Visits every boundary stream traversal that the selections of the
+  /// other nets, except deferred peers, exclude for `logicalNet`.
+  llvm::Error
+  visitExcludedBoundaryStreams(const SpatialCandidateState &candidate,
+                               PnrIndex logicalNet,
+                               llvm::function_ref<void(PnrIndex)> visit) const;
   llvm::Error verifyBoundaryStreams(const SpatialCandidateState &candidate);
 
   const FrozenSpatialPnrProblem *problem_ = nullptr;

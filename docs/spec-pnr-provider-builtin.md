@@ -446,9 +446,15 @@ other sweep members hold the peer output, it defers those members once in
 that iteration: it routes first and they reroute around it. The retry and each
 deferred member reroute as whole nets, because a multicast retry may hold a
 RouteTree that reaches only part of its sinks. Each net retries and is
-deferred at most once per iteration. A net still unreachable keeps the
-ordinary typed `Unreachable` route failure, which the restart reports as an
-incomplete rejection, never as an infeasibility proof.
+deferred at most once per iteration. A net that still finds no route while
+the stream rule excludes a boundary output for it returns typed `NonClosure`,
+exactly like an unreachable route under retained handshake omissions: the
+exclusion follows routes that bounded negotiation chose, so it does not prove
+the binding assignment infeasible. Search and final closure therefore report a
+work limit, and transport exact repair records the assignment as unknown
+before it excludes the assignment, so enumeration never ends in
+`RegionInfeasibleUnderFixedBoundary` on that failure alone. A peer outside the
+repair region stays a fixed route, and the failure is still a non-closure.
 
 Every present, resident, and tag-encoding history channel accumulates the same
 Q-scaled normalized overuse, so one tag conflict prices one full normalized

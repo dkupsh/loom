@@ -65,6 +65,11 @@ public:
                                      PnrIndex logicalNet,
                                      std::vector<PnrIndex> &blockers);
   llvm::Error deferBoundaryStreamPeer(PnrIndex logicalNet);
+  /// Whether the boundary stream rule excludes an active traversal for
+  /// `logicalNet`; see SpatialRouteConstraintScratch.
+  llvm::Expected<bool>
+  excludesBoundaryStream(const SpatialCandidateState &candidate,
+                         PnrIndex logicalNet);
 
   llvm::Expected<detail::SpatialNegotiatedRoutePlan>
   planNegotiatedRoute(const SpatialCandidateState &candidate,

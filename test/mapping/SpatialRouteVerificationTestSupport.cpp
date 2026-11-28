@@ -64,14 +64,15 @@ void requireStreamRejection(llvm::Error error, SharedStreamFixture fixture) {
   }
 }
 
-void requireRejectedTransition(llvm::Error error, llvm::StringRef context) {
+void requireTransitionFailure(
+    llvm::Error error, loom::pnr::SpatialActionTransitionFailureKind kind,
+    llvm::StringRef context) {
   if (!error)
     fail(context);
   requireSuccess(llvm::handleErrors(
       std::move(error),
       [&](const loom::pnr::SpatialActionTransitionFailure &failure) {
-        if (failure.kind() !=
-            loom::pnr::SpatialActionTransitionFailureKind::IntrinsicInvalid)
+        if (failure.kind() != kind)
           fail(context);
       }));
 }
@@ -409,7 +410,7 @@ loom::pnr::SpatialPnrGenerationOutcome generateSharedStreamMappings(
 
 /// Search on a split t2s must treat opposite outputs for distinct nets like
 /// any other routing conflict: take a legal bypass when one exists, and end
-/// with a typed rejection or incomplete outcome when none does.
+/// with a typed non-closure and an incomplete outcome when none does.
 void exerciseSplitBoundarySearch(
     mlir::MLIRContext &context,
     const ::dataflow::CanonicalDataflowProgramView &dataflow,
@@ -428,15 +429,40 @@ void exerciseSplitBoundarySearch(
   auto closure = routing.run(*candidate);
   const auto outcome = generateSharedStreamMappings(dataflow, *fixture, store);
   if (!bypass) {
-    requireRejectedTransition(
+    // Bounded negotiation cannot prove a stream conflict intrinsic.
+    requireTransitionFailure(
         std::move(closure),
-        "global closure did not reject the only split stream selection");
+        loom::pnr::SpatialActionTransitionFailureKind::WorkLimit,
+        "global closure did not stop at the only split stream selection");
     if (candidate->unroutedObligationCount() == 0)
-      fail("rejected global closure retained its routes");
+      fail("stopped global closure retained its routes");
     requireSuccess(candidate->verify());
     if (!std::holds_alternative<loom::pnr::IncompleteSpatialPnrGeneration>(
             outcome))
       fail("Spatial PnR did not end incomplete without a legal split stream");
+    // Exact repair probes the same selection as one assignment. It must see
+    // a typed non-closure and record the assignment as unknown rather than
+    // exclude it as intrinsically invalid.
+    std::vector<loom::pnr::SpatialMappingAction> routes;
+    for (loom::pnr::PnrIndex net = 0;
+         net != fixture->problem->transfers().logicalNets().size(); ++net)
+      routes.push_back(loom::pnr::SpatialTransportRoutingAction{
+          loom::pnr::SpatialWholeNetRoutingAction{
+              net, loom::pnr::SpatialWholeNetDispositionKind::External}});
+    loom::pnr::SpatialActionExecutorScratch executor;
+    requireSuccess(executor.prepare(*candidate));
+    auto probe = executor.probeBatch(
+        *candidate, routes,
+        loom::pnr::SpatialActionExecutionContext::ExactRepair, routes.size());
+    if (probe)
+      fail("exact repair routed the only split stream selection");
+    requireSuccess(llvm::handleErrors(
+        probe.takeError(),
+        [](const loom::pnr::SpatialPathFinderClosureFailure &failure) {
+          if (failure.kind() !=
+              loom::pnr::SpatialPathFinderClosureFailure::Kind::NonClosure)
+            fail("exact repair did not keep the split stream non-closure");
+        }));
     return;
   }
   requireSuccess(std::move(closure));
@@ -560,8 +586,9 @@ void loom::test::exerciseSpatialRouteStreamVerification(
   const pnr::SpatialMappingAction attach = pnr::SpatialResourceAllocationAction{
       pnr::SpatialPortAttachmentAction{demands[1], sharedIngress}};
   auto probe = executor.probe(*candidate, attach);
-  requireRejectedTransition(
+  requireTransitionFailure(
       probe ? llvm::Error::success() : probe.takeError(),
+      pnr::SpatialActionTransitionFailureKind::IntrinsicInvalid,
       "explicit attachment probe admitted a shared Spatial PE input");
   if (candidate->portAttachment(demands[1]) == sharedIngress)
     fail("rejected attachment probe changed the candidate");
