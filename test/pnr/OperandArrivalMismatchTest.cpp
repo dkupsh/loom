@@ -10,6 +10,7 @@
 #include "Mapping/Artifact/MappingConstraintSet.h"
 #include "Mapping/Artifact/SystemMappingConstraintSet.h"
 #include "Mapping/IR/MappingDialect.h"
+#include "Mapping/IR/MappingOps.h"
 #include "Mapping/Tech/TechMappingConfig.h"
 #include "Mapping/Tech/TechMappingGenerator.h"
 #include "PnR/Generator/SpatialPnrAccounting.h"
@@ -24,6 +25,7 @@
 #include "PnR/SpatialRecurrenceTimingInternal.h"
 #include "PnR/System/SystemPnrGenerator.h"
 
+#include "mlir/IR/Builders.h"
 #include "mlir/Parser/Parser.h"
 #include "llvm/ADT/STLExtras.h"
 
@@ -180,8 +182,9 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
   return take(::dataflow::finalizeCanonicalDataflow(*module));
 }
 
-loom::fabric::FinalizedFabricRoot buildLengtheningFabric(
-    ArtifactStore &store, bool twoPlacements = false) {
+loom::fabric::FinalizedFabricRoot
+buildLengtheningFabric(ArtifactStore &store, bool twoPlacements = false,
+                       bool tagFirstDetour = false) {
   const auto bits = take(adg::PortType::bits(128));
   const auto narrow = take(adg::PortType::bits(32));
   adg::DesignBuilder design(store);
@@ -206,9 +209,17 @@ loom::fabric::FinalizedFabricRoot buildLengtheningFabric(
   const auto splitB = addSwitch({take(core.input(2))}, 2, {{0}, {0}});
   const std::vector<std::vector<std::uint32_t>> alternatives(
       twoPlacements ? 2 : 1, {0, 1});
+  const auto firstShort = buffered(splitA[0], 1);
+  auto firstDetour = buffered(buffered(splitA[1], 1), 1);
+  if (tagFirstDetour) {
+    const auto tagged = take(adg::PortType::taggedBits(128, 4));
+    const auto packed = take(core.addBoundary(
+        {firstDetour}, adg::BoundarySpec::s2tWithConfiguredTag(bits, tagged)));
+    firstDetour = take(core.addBoundary(
+        {packed[0]}, adg::BoundarySpec::t2s(tagged, {bits})))[0];
+  }
   const auto first =
-      addSwitch({buffered(splitA[0], 1), buffered(buffered(splitA[1], 1), 1)},
-                alternatives.size(), alternatives);
+      addSwitch({firstShort, firstDetour}, alternatives.size(), alternatives);
   auto longDetour = splitB[1];
   for (unsigned stage = 0; stage != 12; ++stage)
     longDetour = addSwitch({longDetour}, 1, {{0}})[0];
@@ -249,6 +260,120 @@ loom::fabric::FinalizedFabricRoot buildLengtheningFabric(
   requireSuccess(core.close({buffered(output[0], 1), output[1], output[2],
                              splitA[2]}));
   return take(std::move(design).finalize()).roots().front();
+}
+
+llvm::ArrayRef<PnrIndex> sinkPath(const SpatialFullyRoutedSnapshot &snapshot,
+                                  PnrIndex net, PnrIndex sink) {
+  const auto found = llvm::find_if(snapshot.sinkPaths, [&](const auto &path) {
+    return path.logicalNet == net && path.sink == sink;
+  });
+  require(found != snapshot.sinkPaths.end(), "missing RouteTree sink");
+  return llvm::ArrayRef<PnrIndex>(snapshot.arcPaths)
+      .slice(found->pathOffset, found->pathLength);
+}
+
+void checkTaggedLengtheningDetour(
+    mlir::MLIRContext &context, ArtifactStore &store,
+    const ::dataflow::CanonicalDataflowProgramView &dataflow,
+    const ResolvedConfig &resolved, const ResolvedPnrConfigView &config) {
+  using loom::pnr::test::fixture::bytesAttr;
+  using loom::pnr::test::fixture::constraintDataflowAttr;
+  const auto module = buildLengtheningFabric(store, /*twoPlacements=*/false,
+                                             /*tagFirstDetour=*/true);
+  const auto spatial = take(loom::mapping::importSpatialMapping(
+      loom::pnr::test::fixture::generateSpatialMapping(dataflow, module,
+                                                       resolved, store),
+      store));
+  const auto tech = take(loom::mapping::importTechMapping(
+      {loom::mapping::mappingArtifactSchema.identity.str(),
+       loom::mapping::mappingArtifactSchema.version,
+       spatial.view().techMappingIdentity()},
+      store));
+  const auto nets = tech.view().residualLogicalNets();
+  const auto ingressNet = [&](auto matches) {
+    const auto net = llvm::find_if(nets, [&](const auto &net) {
+      const auto *ingress =
+          std::get_if<::dataflow::GraphIngressTokenRef>(&net.producer);
+      return ingress && matches(*ingress);
+    });
+    require(net != nets.end(), "tagged lengthening fixture lost an ingress");
+    return static_cast<PnrIndex>(net - nets.begin());
+  };
+  const auto first = ingressNet([](const auto &ingress) {
+    const auto *port =
+        std::get_if<::dataflow::GraphValueInputTokenRef>(&ingress);
+    return port && port->ordinal == 0;
+  });
+  const auto late = ingressNet([](const auto &ingress) {
+    return std::holds_alternative<::dataflow::GraphStartTokenRef>(ingress);
+  });
+  const auto unconstrained =
+      take(loom::mapping::finalizeEmptySpatialMappingConstraintSet(
+          dataflow, tech.view(), module.view(), store));
+  const auto unconstrainedProblem = take(freezeSpatialPnrProblem(
+      dataflow, tech.view(), module.view(), config, unconstrained.view()));
+  const auto lengthened = take(take(projectFinalizedSpatialMappingWarmSeed(
+                                        spatial, unconstrainedProblem))
+                                   .materializeCandidate());
+  require(!lengthened->tagValues(first).empty(),
+          "unconstrained first operand did not take the tagged detour");
+
+  context.loadDialect<::mapping::MappingDialect>();
+  mlir::OpBuilder builder(&context);
+  const auto loc = builder.getUnknownLoc();
+  const auto identity = [&](const ArtifactIdentity &value) {
+    return ::mapping::ArtifactIdentityAttr::get(
+        &context, bytesAttr(&context, value.bytes()));
+  };
+  mlir::OwningOpRef<mlir::ModuleOp> assembly = mlir::ModuleOp::create(loc);
+  builder.setInsertionPointToStart(assembly->getBody());
+  auto root = ::mapping::ConstraintsSpatialOp::create(
+      builder, loc, identity(dataflow.identity()),
+      identity(tech.view().identity()), identity(module.view().identity()));
+  builder.setInsertionPointToStart(&root.getBody().emplaceBlock());
+  const auto producer = [&](PnrIndex net) {
+    return constraintDataflowAttr<::mapping::GraphProducerEndpointRefAttr>(
+        &context, dataflow.identity(), nets[net].producer);
+  };
+  ::mapping::ConstraintEqualOp::create(
+      builder, loc,
+      ::mapping::SpatialConstraintProjectionKeyAttr::get(
+          &context,
+          static_cast<std::uint32_t>(
+              ::mapping::SpatialConstraintProjection::NetAssignedTagValues)),
+      builder.getArrayAttr({producer(first), producer(late)}));
+  const auto constrained =
+      take(loom::mapping::finalizeSpatialMappingConstraintSet(
+          root, dataflow, tech.view(), module.view(), store));
+  const auto problem = take(freezeSpatialPnrProblem(
+      dataflow, tech.view(), module.view(), config, constrained.view()));
+  SpatialPathFinderSeedWorkSummary work;
+  auto seed = take(createCanonicalPathFinderSpatialSeed(problem, work));
+  auto &candidate = *seed.candidate;
+  const auto mismatch = [&] {
+    return take(spatialMappingMeasureValue(
+        candidate, MappingMeasureKind::OperandArrivalMismatchCycles));
+  };
+  const auto initialMismatch = mismatch();
+  const auto before = take(candidate.snapshotFullyRouted());
+  require(candidate.tagValues(first).empty(),
+          "seed already selected the tagged detour");
+  SpatialRestartTailScratch tail;
+  SpatialPnrGenerationAccounting accounting;
+  const auto result =
+      tail.run(candidate, 0, SpatialSlotHandoff::Ordinary, accounting);
+  require(result.kind == SpatialRestartTailResult::Kind::Candidate,
+          "tag relation violation on an optional detour failed the slot: " +
+              result.diagnostic);
+  const auto after = take(candidate.snapshotFullyRouted());
+  for (PnrIndex sink = 0; sink < nets[first].sinks.size(); ++sink)
+    require(sinkPath(after, first, sink) == sinkPath(before, first, sink),
+            "declining a tagged detour changed the original tree");
+  require(candidate.tagValues(first).empty() && mismatch() < initialMismatch &&
+              take(spatialMappingViolationsAreZero(candidate)),
+          "lengthening did not retain the constrained route and improve the "
+          "other operand");
+  requireSuccess(candidate.verify());
 }
 
 void checkRouteLengthening(mlir::MLIRContext &context, ArtifactStore &store,
@@ -334,15 +459,6 @@ void checkRouteLengthening(mlir::MLIRContext &context, ArtifactStore &store,
   require(take(published->snapshotFullyRouted()).arcPaths == after.arcPaths,
           "ordinary generation did not publish the lengthened routes");
 
-  const auto sinkPath = [](const SpatialFullyRoutedSnapshot &snapshot,
-                           PnrIndex net, PnrIndex sink) {
-    const auto found = llvm::find_if(snapshot.sinkPaths, [&](const auto &path) {
-      return path.logicalNet == net && path.sink == sink;
-    });
-    require(found != snapshot.sinkPaths.end(), "missing RouteTree sink");
-    return llvm::ArrayRef<PnrIndex>(snapshot.arcPaths)
-        .slice(found->pathOffset, found->pathLength);
-  };
   const PnrIndex sharedNet = positive[0].first;
   const PnrIndex sharedSink = positive[0].second == 0 ? 1 : 0;
   require(sinkPath(before, sharedNet, sharedSink) ==
@@ -353,9 +469,10 @@ void checkRouteLengthening(mlir::MLIRContext &context, ArtifactStore &store,
                 sinkPath(after, key.first, key.second),
             "a positive operand did not take its physical alternative");
 
-  resolved.dse.spatialPnr.search.routing.endpointExpansionLimit = 18;
+  auto boundedResolved = resolved;
+  boundedResolved.dse.spatialPnr.search.routing.endpointExpansionLimit = 18;
   const auto boundedConfig =
-      take(projectResolvedSpatialPnrConfigView(resolved));
+      take(projectResolvedSpatialPnrConfigView(boundedResolved));
   const auto boundedProblem = take(freezeSpatialPnrProblem(
       dataflow, tech.view(), module.view(), boundedConfig, constraints.view()));
   auto boundedSeed =
@@ -432,6 +549,7 @@ void checkRouteLengthening(mlir::MLIRContext &context, ArtifactStore &store,
           "to preserve the remaining lengthening work");
   llvm::outs()
       << "route-lengthening retained exact K under mismatch-only rank\n";
+  checkTaggedLengtheningDetour(context, store, dataflow, resolved, config);
 }
 
 void checkRepeatedSystemSelection(

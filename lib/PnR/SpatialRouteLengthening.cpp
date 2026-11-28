@@ -4,6 +4,7 @@
 #include "SpatialActionExecutorInternal.h"
 #include "SpatialOperandArrival.h"
 #include "SpatialRouteConstraintModel.h"
+#include "SpatialTagConstraintModel.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -186,6 +187,9 @@ llvm::Error SpatialActionExecutorScratch::lengthenRoutes(
                 llvm_unreachable("unknown endpoint route failure");
               },
               [&](const detail::SpatialRouteConstraintViolation &) {
+                outcome = LengtheningOutcome::RouteConstraint;
+              },
+              [&](const detail::SpatialTagRelationViolation &) {
                 outcome = LengtheningOutcome::RouteConstraint;
               },
               [&](std::unique_ptr<SpatialPathFinderClosureFailure> failure)

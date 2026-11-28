@@ -846,7 +846,8 @@ weighted-level values of its selected total ordering strictly improve; the
 semantic key does not take part. The violation check is explicit,
 because a custom ordering need not rank every violation first, so
 lengthening can change only efficiency and timing measures, never validity.
-An unreachable sink keeps its route.
+A sink keeps its route when the search is unreachable or the alternative
+violates a route or assigned tag-set relation.
 
 Each search charges `EndpointExpansion` at its existing site, against the
 existing limit. When that limit is reached, the pass stops and keeps the
