@@ -268,10 +268,11 @@ clauses, are checked on each binding's complete transaction overlay:
   clause on selected traversals, is checked by its ordinary owner inside the
   probe's transaction before commit. A failure rolls the transaction back,
   with the probe's ordinary charges. A route relation failure rolls it back
-  as `WorkLimit`: correction never selects a route directly, so the router
-  chose every route the relation compares, a retained `UnroutedObligation`
-  included, and other routes may satisfy the relation. Any other such
-  failure rolls it back as `IntrinsicInvalid`.
+  as `WorkLimit`, by the move close rule of
+  [PathFinder Routing](spec-pnr-provider-builtin.md#pathfinder-routing):
+  correction never selects a route directly, so the router chose every route
+  the relation compares, a retained `UnroutedObligation` included. Any other
+  such failure rolls it back as `IntrinsicInvalid`.
 * One that reads a projection not yet complete is deferred until every
   projection it reads is complete, and is then checked in the transaction
   that completes the last of them. A realization projection is complete

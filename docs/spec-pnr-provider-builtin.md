@@ -506,6 +506,18 @@ not a work limit, and records the assignment as unknown before it excludes
 the assignment, so enumeration never ends in
 `RegionInfeasibleUnderFixedBoundary` on that failure alone.
 
+A route relation compares whole selected sets, so every move close checks it
+again after the transaction's routes are selected. Narrowing a route by an
+`Equal` peer admits a subset of the peer's selection, so both searches can
+succeed while the close rejects the unequal sets, and a retained
+`UnroutedObligation` compares as an empty selection. The router chose every
+route that such a relation compares, and other routes may satisfy it, so the
+violation is never a proof: transport exact repair receives it as typed
+`NonClosure`, and search, correction, and final closure report it as a work
+limit. A local-transfer adoption probe reroutes only the nets its adoption
+touches and asks whether the explicit register-FIFO selection fits the routes
+it keeps, so there the violation rejects the adoption.
+
 Every present, resident, and tag-encoding history channel accumulates the same
 Q-scaled normalized overuse, so one tag conflict prices one full normalized
 unit exactly like one unit of route overuse. Route costs are finite Q-scaled

@@ -622,4 +622,49 @@ void loom::test::exerciseSpatialRouteConstraintRelations(
           "projection(net_traversal_resource_states) subjects([" +
           producerAttr(routedNet) + ", " + producerAttr(peerNet) + "])\n",
       "resource-state");
+
+  // Equal compares whole selected sets only when the move closes. Routing both
+  // members in one Search Action routes the first freely, and the second, whose
+  // eligible traversals the first route narrows, retains its admitted unrouted
+  // obligation. The close then rejects the unequal sets. The router chose both
+  // selections and other routes may be equal, so the complete candidate's
+  // Action boundary reports a work limit rather than an untyped relation error.
+  {
+    const auto constraints = makeConstraints(
+        "    mapping.constraint.equal "
+        "projection(net_selected_physical_traversals) subjects([" +
+        producerAttr(routedNet) + ", " + producerAttr(peerNet) + "])\n");
+    auto problem = take(pnr::freezeSpatialPnrProblem(
+        dataflow, techMapping, fabric, config, constraints.view()));
+    auto candidate = take(pnr::createCanonicalSpatialCandidate(problem));
+    if (!candidate->isComplete() || candidate->supportsUnbinding())
+      fail("Equal close fixture is not an ordinary complete candidate");
+    pnr::SpatialActionExecutorScratch executor;
+    requireSuccess(executor.prepare(*candidate));
+    const std::vector<pnr::SpatialMappingAction> routePair = {
+        pnr::SpatialTransportRoutingAction{pnr::SpatialWholeNetRoutingAction{
+            routedNet, pnr::SpatialWholeNetDispositionKind::External}},
+        pnr::SpatialTransportRoutingAction{pnr::SpatialWholeNetRoutingAction{
+            peerNet, pnr::SpatialWholeNetDispositionKind::External}}};
+    auto probe = executor.probeBatch(*candidate, routePair);
+    if (probe)
+      fail("Equal admitted unequal selected traversal sets");
+    bool workLimit = false;
+    llvm::Error remaining = llvm::handleErrors(
+        probe.takeError(), [&](const pnr::SpatialActionTransitionFailure &f) {
+          workLimit =
+              f.kind() == pnr::SpatialActionTransitionFailureKind::WorkLimit &&
+              llvm::StringRef(f.message()).contains("Equal");
+        });
+    if (remaining)
+      fail("Equal close mismatch escaped the Action boundary untyped: " +
+           llvm::toString(std::move(remaining)));
+    if (!workLimit)
+      fail("Equal close mismatch of router-selected routes was not a work "
+           "limit");
+    if (!candidate->routeTree(routedNet).isUnrouted() ||
+        !candidate->routeTree(peerNet).isUnrouted())
+      fail("rejected Equal pair retained a route");
+    requireSuccess(candidate->verify());
+  }
 }

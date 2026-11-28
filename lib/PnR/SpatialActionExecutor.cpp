@@ -176,6 +176,59 @@ llvm::Error classifyTransitionFailure(llvm::Error failure,
       });
 }
 
+// A move close checks the transaction's selections against the Mapping's
+// route and tag relations and its shared stream rules. Every route that a
+// route relation compares was chosen by the router, in this transaction or an
+// earlier one, and another route may satisfy the relation, so a route
+// relation violation never proves the transition invalid: exact repair
+// receives it as a typed non-closure and every other boundary as a work
+// limit. A local-transfer adoption probe keeps every route it does not
+// reroute and asks only whether its explicit register-FIFO selection fits
+// them, so there the violation rejects the adoption.
+llvm::Error classifyMoveCloseFailure(llvm::Error failure,
+                                     SpatialActionExecutionContext context,
+                                     bool supportsUnbinding) {
+  return llvm::handleErrors(
+      std::move(failure),
+      [&](const detail::SpatialRouteConstraintViolation &violation)
+          -> llvm::Error {
+        const std::string message =
+            "selected routes violate a route relation: " + violation.message();
+        switch (context) {
+        case SpatialActionExecutionContext::LocalTransferAdoption:
+          return intrinsicTransitionFailure(violation.message());
+        case SpatialActionExecutionContext::ExactRepair:
+          return llvm::make_error<SpatialPathFinderClosureFailure>(
+              SpatialPathFinderClosureFailure::Kind::NonClosure, message);
+        case SpatialActionExecutionContext::Search:
+        case SpatialActionExecutionContext::FinalClosure:
+          return llvm::make_error<SpatialActionTransitionFailure>(
+              SpatialActionTransitionFailureKind::WorkLimit, message);
+        }
+        llvm_unreachable("unknown Spatial Action execution context");
+      },
+      [&](std::unique_ptr<detail::SpatialTagRelationViolation> violation)
+          -> llvm::Error {
+        if (context == SpatialActionExecutionContext::LocalTransferAdoption ||
+            supportsUnbinding)
+          return intrinsicTransitionFailure(violation->description());
+        return llvm::Error(std::move(violation));
+      },
+      // A well-formed Action may select a shared physical stream, for example
+      // an explicit attachment onto another net's Spatial PE input. That is
+      // an ordinary rejected transition, not a candidate invariant failure.
+      [](std::unique_ptr<::loom::mapping::SpatialPeIngressStreamConflict>
+             conflict) {
+        return intrinsicTransitionFailure(
+            llvm::toString(llvm::Error(std::move(conflict))));
+      },
+      [](std::unique_ptr<::loom::mapping::SplitBoundaryStreamConflict>
+             conflict) {
+        return intrinsicTransitionFailure(
+            llvm::toString(llvm::Error(std::move(conflict))));
+      });
+}
+
 llvm::Error classifyRelationFailure(llvm::Error failure) {
   return llvm::handleErrors(
       std::move(failure),
@@ -1696,44 +1749,12 @@ llvm::Expected<SpatialActionProbe> SpatialActionExecutorScratch::probeBatch(
       return restoreAfterFailure(move, std::move(error), negotiatedRouting);
 
   auto closed = move.close();
-  if (!closed) {
-    auto error = closed.takeError();
-    if (context == SpatialActionExecutionContext::LocalTransferAdoption ||
-        candidate.supportsUnbinding())
-      error = llvm::handleErrors(
-          std::move(error),
-          [&](const detail::SpatialRouteConstraintViolation &failure) {
-            // Correction never selects a route directly, so the router chose
-            // every route that the relation compares, including a retained
-            // unrouted obligation, and other routes may satisfy it.
-            if (candidate.supportsUnbinding())
-              return llvm::Error(
-                  llvm::make_error<SpatialActionTransitionFailure>(
-                      SpatialActionTransitionFailureKind::WorkLimit,
-                      "selected routes violate a route relation: " +
-                          failure.message()));
-            return detail::intrinsicTransitionFailure(failure.message());
-          },
-          [](const detail::SpatialTagRelationViolation &failure) {
-            return detail::intrinsicTransitionFailure(failure.description());
-          });
-    // A well-formed Action may select a shared physical stream, for example
-    // an explicit attachment onto another net's Spatial PE input. That is an
-    // ordinary rejected transition, not a candidate invariant failure.
-    error = llvm::handleErrors(
-        std::move(error),
-        [](std::unique_ptr<::loom::mapping::SpatialPeIngressStreamConflict>
-               conflict) {
-          return detail::intrinsicTransitionFailure(
-              llvm::toString(llvm::Error(std::move(conflict))));
-        },
-        [](std::unique_ptr<::loom::mapping::SplitBoundaryStreamConflict>
-               conflict) {
-          return detail::intrinsicTransitionFailure(
-              llvm::toString(llvm::Error(std::move(conflict))));
-        });
-    return restoreAfterFailure(move, std::move(error), negotiatedRouting);
-  }
+  if (!closed)
+    return restoreAfterFailure(
+        move,
+        classifyMoveCloseFailure(closed.takeError(), context,
+                                 candidate.supportsUnbinding()),
+        negotiatedRouting);
   if (!*closed && context == SpatialActionExecutionContext::ExactRepair)
     return restoreAfterFailure(
         move,
