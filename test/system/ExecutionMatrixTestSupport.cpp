@@ -32,6 +32,7 @@
 #include "Hardware/Implementation/HardwareImplementation.h"
 #include "Mapping/Artifact/MappingArtifact.h"
 #include "Mapping/Artifact/MappingProgressAnalysis.h"
+#include "Mapping/Artifact/SpatialPhysicalDemandProjection.h"
 #include "Mapping/Artifact/SystemMappingExecutionProjection.h"
 #include "Mapping/Artifact/SystemMappingIdentity.h"
 #include "Mapping/IR/MappingDialect.h"
@@ -1904,24 +1905,13 @@ void verifyHeterogeneousSystemAnchor() {
                       ->memoryInterfaceBindings.size() == 1,
           "System anchor has no terminal memory observable");
 
-  const auto tech =
-      take(test,
-           mapping::importTechMapping(fixture.hardware.techMapping, artifacts));
-    auto progress = take(
-      test, mapping::deriveSpatialMappingProgressClosure(
-                dataflow, tech.view(), module,
-                fixture.hardware.spatialMapping.view().computeBindings(),
-                fixture.hardware.spatialMapping.view().registerFifoTransfers(),
-                fixture.hardware.spatialMapping.view().routeTrees(),
-                fixture.hardware.spatialMapping.view().resourceUses(),
-                fixture.hardware.spatialMapping.view().physicalTagSegments()));
+  const auto &spatial = fixture.hardware.spatialMapping.view();
   require(test,
-          progress.kind ==
+          spatial.progressClosure().kind ==
               mapping::MappingProgressClosureKind::ProvenNoClosedWaitSet,
           "selected routes do not close the canonical progress proof");
   std::vector<mapping::SpatialRouteTreeView> unbufferedRoutes(
-      fixture.hardware.spatialMapping.view().routeTrees().begin(),
-      fixture.hardware.spatialMapping.view().routeTrees().end());
+      spatial.routeTrees().begin(), spatial.routeTrees().end());
   bool removedProgressBoundary = false;
   auto bypassBuffered = [&](auto &traversal) {
     if (!traversal)
@@ -1943,14 +1933,19 @@ void verifyHeterogeneousSystemAnchor() {
   }
   require(test, removedProgressBoundary,
           "canonical anchor has no Buffered FIFO progress boundary");
-  auto closedWait = take(
+  const auto tech =
+      take(test,
+           mapping::importTechMapping(fixture.hardware.techMapping, artifacts));
+  const auto operandQueueGroups = take(
+      test, mapping::deriveSpatialPeOperandQueueMatchGroups(
+                tech.view(), module, spatial.computeBindings(), unbufferedRoutes,
+                spatial.resourceUses(), spatial.physicalTagSegments()));
+  const auto closedWait = take(
       test, mapping::deriveSpatialMappingProgressClosure(
-                dataflow, tech.view(), module,
-                fixture.hardware.spatialMapping.view().computeBindings(),
-                fixture.hardware.spatialMapping.view().registerFifoTransfers(),
-                unbufferedRoutes,
-                fixture.hardware.spatialMapping.view().resourceUses(),
-                fixture.hardware.spatialMapping.view().physicalTagSegments()));
+                dataflow, tech.view(), module, spatial.computeBindings(),
+                spatial.registerFifoTransfers(), unbufferedRoutes,
+                spatial.resourceUses(), spatial.physicalTagSegments(),
+                operandQueueGroups));
   require(test,
           closedWait.kind ==
               mapping::MappingProgressClosureKind::ProvenClosedWaitSet,

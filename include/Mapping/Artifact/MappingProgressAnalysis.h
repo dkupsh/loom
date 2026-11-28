@@ -284,8 +284,7 @@ llvm::Expected<MappingProgressClosure> deriveSpatialMappingProgressClosure(
     llvm::ArrayRef<SpatialRouteTreeView> routes,
     llvm::ArrayRef<SpatialResourceUseView> resourceUses,
     llvm::ArrayRef<SpatialPhysicalTagSegmentView> physicalTagSegments,
-    llvm::ArrayRef<SpatialPeOperandQueueMatchGroupView> operandQueueGroups =
-        {});
+    llvm::ArrayRef<SpatialPeOperandQueueMatchGroupView> operandQueueGroups);
 
 } // namespace loom::mapping
 

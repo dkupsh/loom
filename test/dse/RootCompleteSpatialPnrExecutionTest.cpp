@@ -2,7 +2,7 @@
 #include "Common/ArtifactStore.h"
 #include "Common/BlobStore.h"
 #include "DSE/RootCompleteSpatialPnrCandidateGenerator.h"
-#include "Mapping/Artifact/MappingProgressAnalysis.h"
+#include "Mapping/Artifact/MappingArtifact.h"
 #include "PnR/SpatialPnrGenerator.h"
 #include "RootCompleteSpatialFeedbackTestSupport.h"
 #include "RootCompleteSpatialPnrTestSupport.h"
@@ -361,13 +361,7 @@ void finalizedRestartSurvivesUnfinishedPeer() {
   for (const auto &reference : interrupted->candidates) {
     const auto finalized =
         take(loom::mapping::importSpatialMapping(reference, reopened));
-    const auto &view = finalized.view();
-    const auto progress =
-        take(loom::mapping::deriveSpatialMappingProgressClosure(
-            dataflow, tech.view(), fixture.fabric.view(),
-            view.computeBindings(), view.registerFifoTransfers(),
-            view.routeTrees(), view.resourceUses(),
-            view.physicalTagSegments()));
+    const auto &progress = finalized.view().progressClosure();
     if (progress.kind !=
         loom::mapping::MappingProgressClosureKind::ProvenNoClosedWaitSet)
       fail("retention guard exposed an unproven route as a finalized Mapping");
