@@ -715,17 +715,27 @@ Corpus adoptCorpus(const ResolvedCorrectionEnvironmentView &view,
   if (!files.empty() && !PyCallable_Check(decode.ptr()))
     raisePrecondition("a root decoder is callable");
   PendingException pending;
+  // A decoder that forks leaves the child inside this in-flight adoption, so
+  // the child stops before any native work that may wait on inherited locks.
+  const auto forkedDuringDecode = [] {
+    return llvm::make_error<CorrectionEnvironmentError>(
+        Failure::Precondition, "the process forked during root decoding");
+  };
   const auto decoder = [&](llvm::ArrayRef<std::uint8_t> bytes)
       -> llvm::Expected<CorrectionRoot> {
     nb::gil_scoped_acquire acquire;
     try {
       nb::object decoded = decode(bytesOf(bytes));
+      if (forkedDuringNativeWork.load())
+        return forkedDuringDecode();
       const RootRecord *record = nullptr;
       if (!nb::try_cast(decoded, record) || !record)
         return llvm::make_error<CorrectionEnvironmentError>(
             Failure::MalformedRoot, "a root decoder returns a RootRecord");
       return record->value;
     } catch (...) {
+      if (forkedDuringNativeWork.load())
+        return forkedDuringDecode();
       return pending.hold();
     }
   };
@@ -734,6 +744,12 @@ Corpus adoptCorpus(const ResolvedCorrectionEnvironmentView &view,
                                    counterpart.view(), split, admitted, decoder,
                                    store);
   });
+  if (forkedDuringNativeWork.load()) {
+    if (!corpus)
+      llvm::consumeError(corpus.takeError());
+    pending.discard();
+    raisePrecondition("the process forked during corpus adoption");
+  }
   if (!corpus)
     pending.rethrow(corpus.takeError());
   return Corpus{std::move(*corpus)};
@@ -1231,7 +1247,14 @@ void bindFailureTable(nb::module_ &module) {
 
 void bindCorrection(nb::module_ &core) {
   auto module = core.def_submodule(
-      "correction", "Native correction environment, roots and corpus.");
+      "correction",
+      "Native correction environment, roots and corpus.\n\n"
+      "One environment instance belongs to the thread and process that "
+      "created it. A process forked while any thread had a native call of "
+      "this module in flight may hold native locks no thread will release, "
+      "so every later native operation in it, including on fresh "
+      "instances, raises PreconditionError; fork workers while no such "
+      "call runs, or start them fresh.");
   exceptions.base = newException(module, "CorrectionError", PyExc_Exception);
   exceptions.precondition =
       newException(module, "PreconditionError", exceptions.base);

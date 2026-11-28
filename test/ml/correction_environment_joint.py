@@ -904,7 +904,29 @@ def check_fork(fixture, corpus, roots):
         EXPORT_HOOK.action = fork_and_raise
         native.reset(roots[1])
 
-    for call, parent in ((returning, b"admitted"), (raising, b"Refusal"),
+    record = encode_record(prepare(fixture)[1].record(core.FeasibilityLabel.UNKNOWN))
+
+    def decoding(fork):
+        def decode(data):
+            fork()
+            return decode_record(data)
+        core.Corpus.adopt(
+            fixture.view, fixture.view.identity, fixture.config,
+            fixture.counterpart, core.Split.TRAIN,
+            [(hashlib.sha256(record).digest(), record)], decode, fixture.store)
+
+    def decoding_then_raising(fork):
+        def decode(data):
+            fork()
+            raise Refusal
+        core.Corpus.adopt(
+            fixture.view, fixture.view.identity, fixture.config,
+            fixture.counterpart, core.Split.TRAIN,
+            [(hashlib.sha256(record).digest(), record)], decode, fixture.store)
+
+    for call, parent in ((decoding, b"admitted"),
+                         (decoding_then_raising, b"Refusal"),
+                         (returning, b"admitted"), (raising, b"Refusal"),
                          (finalizing, b"admitted"), (exporting, b"admitted"),
                          (failing_export, b"ExportFailure")):
         result = run_forking(call)
