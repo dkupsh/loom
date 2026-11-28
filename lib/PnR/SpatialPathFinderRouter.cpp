@@ -786,7 +786,10 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
                                          entryCut, handshakeRouteOmissions);
       if (!route) {
         llvm::Error routeFailure = route.takeError();
+        // The net router reports no route as Unreachable, or as NonClosure
+        // when it depends on other routes.
         bool unreachable = false;
+        bool nonClosure = false;
         routeFailure = llvm::handleErrors(
             std::move(routeFailure),
             [&](std::unique_ptr<EndpointRouteSearchFailure> failure)
@@ -794,8 +797,15 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
               unreachable = failure->kind() ==
                             EndpointRouteSearchFailureKind::Unreachable;
               return llvm::Error(std::move(failure));
+            },
+            [&](std::unique_ptr<SpatialPathFinderClosureFailure> failure)
+                -> llvm::Error {
+              nonClosure = failure->kind() ==
+                           SpatialPathFinderClosureFailure::Kind::NonClosure;
+              return llvm::Error(std::move(failure));
             });
-        if (splitStreams && unreachable && !(streamMarks & StreamRetried)) {
+        if (splitStreams && (unreachable || nonClosure) &&
+            !(streamMarks & StreamRetried)) {
           streamBlockers_.clear();
           if (llvm::Error error = netRouter_.boundaryStreamBlockers(
                   candidate, routedNet, streamBlockers_))
@@ -808,10 +818,10 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
             llvm::consumeError(std::move(routeFailure));
             if (llvm::Error error = costs.acceptSelectedLogicalNet())
               return completeIterationFailure(std::move(error));
+            if (llvm::Error error = netRouter_.deferBoundaryStreamPeers(
+                    routedNet, streamBlockers_))
+              return completeIterationFailure(std::move(error));
             for (PnrIndex blocker : streamBlockers_) {
-              if (llvm::Error error =
-                      netRouter_.deferBoundaryStreamPeer(blocker))
-                return completeIterationFailure(std::move(error));
               std::uint8_t &marks = streamSweepMarks_[blocker];
               // A member already routed in this sweep is visited again.
               if (marks & StreamFinished)
@@ -886,35 +896,25 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
                 fields["operation"] =
                     selectedSinks ? "route_sink_set" : "route_whole_net";
               });
-        // No route under a temporary handshake omission or a boundary stream
-        // exclusion held by another net's route depends on other routes, so
-        // it is a non-closure rather than an unreachable endpoint.
-        bool restrictedRouteIncomplete = false;
-        if (unreachable) {
-          auto streamExcluded =
-              netRouter_.excludesBoundaryStream(candidate, routedNet);
-          if (!streamExcluded)
-            return completeIterationFailure(llvm::joinErrors(
-                std::move(routeFailure), streamExcluded.takeError()));
-          restrictedRouteIncomplete =
-              !handshakeRouteOmissions.empty() || *streamExcluded;
-        }
-        if (restrictedRouteIncomplete)
+        // No route under a temporary handshake omission depends on that
+        // omission, so it is a non-closure rather than an unreachable
+        // endpoint.
+        if (unreachable && !handshakeRouteOmissions.empty()) {
           routeFailure = llvm::handleErrors(
               std::move(routeFailure),
               [&](const EndpointRouteSearchFailure &failure) -> llvm::Error {
                 return llvm::make_error<SpatialPathFinderClosureFailure>(
                     SpatialPathFinderClosureFailure::Kind::NonClosure,
                     "Spatial PathFinder found no route under its temporary "
-                    "handshake traversal omissions or the boundary stream "
-                    "selections of other routes: " +
+                    "handshake traversal omissions: " +
                         errorMessage(failure));
               });
+          nonClosure = true;
+        }
         return completeIterationFailure(
             std::move(routeFailure),
-            restrictedRouteIncomplete
-                ? loom::mapping_debug::ClosureStatus::MappingNonclosure
-                : loom::mapping_debug::ClosureStatus::RouteFailure);
+            nonClosure ? loom::mapping_debug::ClosureStatus::MappingNonclosure
+                       : loom::mapping_debug::ClosureStatus::RouteFailure);
       }
       if (llvm::Error error = costs.acceptSelectedLogicalNet())
         return completeIterationFailure(std::move(error));
@@ -1209,6 +1209,13 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
                     -> llvm::Error {
                   if (failure->kind() ==
                       EndpointRouteSearchFailureKind::Unreachable)
+                    return llvm::Error::success();
+                  return llvm::Error(std::move(failure));
+                },
+                [](std::unique_ptr<SpatialPathFinderClosureFailure> failure)
+                    -> llvm::Error {
+                  if (failure->kind() ==
+                      SpatialPathFinderClosureFailure::Kind::NonClosure)
                     return llvm::Error::success();
                   return llvm::Error(std::move(failure));
                 });

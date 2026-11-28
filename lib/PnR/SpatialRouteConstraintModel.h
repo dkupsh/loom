@@ -112,8 +112,9 @@ private:
 ///
 /// Boundary stream eligibility compares a routed net with every other net's
 /// current RouteTree, including nets still pending in the sweep, so a
-/// preserved route can never be overtaken. A sweep may instead defer a peer:
-/// the peer stops blocking until it finishes, and its owner must reroute it.
+/// preserved route can never be overtaken. A sweep may instead defer peers of
+/// a net that found no route: the peers stop blocking until they finish, and
+/// the sweep owner must reroute the net and each peer.
 class SpatialRouteConstraintScratch final {
 public:
   llvm::Error prepare(const FrozenSpatialPnrProblem &problem);
@@ -121,6 +122,13 @@ public:
   llvm::Expected<llvm::ArrayRef<std::uint64_t>>
   eligibleTraversals(const SpatialCandidateState &candidate,
                      PnrIndex logicalNet);
+  /// Traversals that the boundary stream rule removed from the most recent
+  /// eligibleTraversals result, which the other route constraints admitted.
+  /// Empty when the rule removed none.
+  llvm::ArrayRef<std::uint64_t> streamExcludedTraversals() const {
+    return streamExcluded_ ? llvm::ArrayRef(streamExcludedTraversalBits_)
+                           : llvm::ArrayRef<std::uint64_t>();
+  }
   llvm::Error finishNet(PnrIndex logicalNet);
   /// Appends the sweep members, not yet deferred, whose current boundary
   /// stream selections exclude an active traversal for `logicalNet`. These
@@ -129,16 +137,19 @@ public:
   llvm::Error boundaryStreamBlockers(const SpatialCandidateState &candidate,
                                      PnrIndex logicalNet,
                                      std::vector<PnrIndex> &blockers);
-  /// Stops `logicalNet` from blocking boundary streams until it finishes
-  /// again. The sweep owner must reroute it before closing the sweep.
-  llvm::Error deferBoundaryStreamPeer(PnrIndex logicalNet);
-  /// Whether the boundary stream rule excludes an active traversal for
-  /// `logicalNet` against the current RouteTrees of the nets that are not
-  /// deferred. A route that fails under such an exclusion depends on other
-  /// routes and therefore proves nothing about `logicalNet` alone.
-  llvm::Expected<bool>
-  excludesBoundaryStream(const SpatialCandidateState &candidate,
-                         PnrIndex logicalNet);
+  /// Stops each of `peers` from blocking boundary streams until it finishes
+  /// again, and marks `retriedNet` and the peers as stream reroutes until
+  /// they finish. The sweep owner must reroute all of them before closing the
+  /// sweep.
+  llvm::Error deferBoundaryStreamPeers(PnrIndex retriedNet,
+                                       llvm::ArrayRef<PnrIndex> peers);
+  /// Whether the current route attempt of `logicalNet` is a reroute that a
+  /// boundary stream deferral selected. Such an attempt follows a bounded
+  /// heuristic, so its failure proves nothing about the net.
+  bool boundaryStreamRerouted(PnrIndex logicalNet) const {
+    return logicalNet < streamDeferrals_.size() &&
+           (streamDeferrals_[logicalNet] & StreamRerouted) != 0;
+  }
   llvm::Error verifyAll(const SpatialCandidateState &candidate);
   llvm::Error verifyAffected(const SpatialCandidateState &candidate,
                              llvm::ArrayRef<PnrIndex> logicalNets);
@@ -157,6 +168,8 @@ private:
                                PnrIndex logicalNet);
   llvm::Error verifyRelation(const SpatialCandidateState &candidate,
                              PnrIndex relation);
+  llvm::Error narrowByNetConstraints(const SpatialCandidateState &candidate,
+                                     PnrIndex logicalNet);
   bool netSelectsTraversal(const SpatialCandidateState &candidate,
                            PnrIndex logicalNet, PnrIndex traversal) const;
   /// Visits every boundary stream traversal that the selections of the
@@ -176,8 +189,15 @@ private:
   std::vector<std::uint64_t> referenceBits_;
   std::vector<std::uint64_t> seenBits_;
   std::vector<std::uint8_t> pendingNets_;
+  std::vector<std::uint64_t> streamExcludedTraversalBits_;
+  bool streamExcluded_ = false;
   std::vector<std::uint8_t> sweepNets_;
-  std::vector<std::uint8_t> deferredStreamPeers_;
+  /// Per-net boundary stream deferral state of the active sweep.
+  enum StreamDeferral : std::uint8_t {
+    StreamPeerDeferred = 1,
+    StreamRerouted = 2,
+  };
+  std::vector<std::uint8_t> streamDeferrals_;
   std::vector<std::uint64_t> relationMarks_;
   std::vector<PnrIndex> affectedRelations_;
   std::uint64_t relationEpoch_ = 0;

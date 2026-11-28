@@ -187,6 +187,16 @@ llvm::Error SpatialActionExecutorScratch::lengthenRoutes(
               [&](const detail::SpatialRouteConstraintViolation &) {
                 outcome = LengtheningOutcome::RouteConstraint;
               },
+              [&](std::unique_ptr<SpatialPathFinderClosureFailure> failure)
+                  -> llvm::Error {
+                // The net router's non-closure: a lengthened path that the
+                // boundary stream selections of other routes exclude.
+                if (failure->kind() !=
+                    SpatialPathFinderClosureFailure::Kind::NonClosure)
+                  return llvm::Error(std::move(failure));
+                outcome = LengtheningOutcome::RouteConstraint;
+                return llvm::Error::success();
+              },
               [&](const SpatialActionTransitionFailure &) {
                 outcome = LengtheningOutcome::Invalid;
               }))

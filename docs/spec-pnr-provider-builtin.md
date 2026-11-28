@@ -441,24 +441,48 @@ Split `t2s` outputs are routing conflicts rather than prices. Every route
 search, in PathFinder, exact repair, local transfer, lengthening, and learned
 correction alike, excludes a boundary output that the shared Mapping stream
 rule rejects against another net's current RouteTree, and every move close
-applies the same rule. When a PathFinder net finds no route while the current
-selections of other sweep members exclude an active split output for it, it
-defers those members once in that iteration: it routes first and they reroute
-around it. The trigger is a potential blocker, not a proof that the excluded
-output lies in the net's reachable topology or outside its route cut, so the
-deferral is a bounded heuristic: one that does not help costs only the retry
-and a whole-net reroute of each deferred member, and changes no outcome rule. The retry and each
-deferred member reroute as whole nets, because a multicast retry may hold a
-RouteTree that reaches only part of its sinks. Each net retries and is
-deferred at most once per iteration. A net that still finds no route while
-the stream rule excludes a boundary output for it returns typed `NonClosure`,
-exactly like an unreachable route under retained handshake omissions: the
-exclusion follows routes that bounded negotiation chose, so it does not prove
-the binding assignment infeasible. Search and final closure therefore report a
-work limit, and transport exact repair records the assignment as unknown
-before it excludes the assignment, so enumeration never ends in
-`RegionInfeasibleUnderFixedBoundary` on that failure alone. A peer outside the
-repair region stays a fixed route, and the failure is still a non-closure.
+applies the same rule.
+
+The net router is the one owner that classifies a route that finds no path,
+from evidence its own failed query gathered. The query records which
+traversals the stream rule removed from an eligible set that every other
+route constraint admits. When the query is unreachable, the router runs the
+same query once more with those traversals admitted again, except any that
+its route cut or temporary omissions forbid. If that query reaches a target
+or exhausts its expansion limit, the stream rule pruned a reachable traversal
+and the route returns typed `NonClosure`; if it is still unreachable, or the
+rule removed nothing, the route keeps the ordinary `Unreachable` failure. A
+split output on a disconnected part of the Fabric or behind the route cut
+therefore never makes an intrinsic failure a work limit. Because the evidence
+belongs to the route itself, PathFinder, exact-repair probes, Action routing,
+ready-sink routing, and correction start all see the same classification.
+
+When a PathFinder net finds no route while the current selections of other
+sweep members exclude an active split output for it, it defers those members
+once in that iteration: it routes first and they reroute around it. The
+trigger is a potential blocker, not a proof that the excluded output lies in
+the net's reachable topology or outside its route cut, so the deferral is a
+bounded heuristic: one that does not help costs only the retry and a
+whole-net reroute of each deferred member. The retry and each deferred member
+reroute as whole nets, because a multicast retry may hold a RouteTree that
+reaches only part of its sinks. Each net retries and is deferred at most once
+per iteration. A reroute that the deferral selected follows the heuristic,
+not a complete search: a multicast retry may again take a cheap first-sink
+path that strands a later sink although another tree exists. Until the
+retried net or a deferred member finishes, its failed route therefore also
+returns `NonClosure`, unless the failure is an unreachable query from its
+unrouted source that the stream rule did not prune, which no earlier choice
+of the route shaped and so proves the failure on its own.
+
+`NonClosure` here means exactly what it means for an unreachable route under
+retained handshake omissions: the failure follows routes that bounded
+negotiation chose, so it does not prove the binding assignment infeasible.
+Search, correction, and final closure report a work limit, a profile that
+admits unrouted obligations retains the obligation, and transport exact repair
+records the assignment as unknown before it excludes the assignment, so
+enumeration never ends in `RegionInfeasibleUnderFixedBoundary` on that failure
+alone. A peer outside the repair region stays a fixed route, and a failure the
+stream rule causes through it is still a non-closure.
 
 Every present, resident, and tag-encoding history channel accumulates the same
 Q-scaled normalized overuse, so one tag conflict prices one full normalized

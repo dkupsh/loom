@@ -283,23 +283,10 @@ llvm::Error SpatialActionExecutorScratch::routeReadyNet(
                                                net, sink, endpointLimit);
     if (route)
       continue;
-    llvm::Error failure = route.takeError();
     if (!admitsUnrouted)
-      return failure;
-    failure = llvm::handleErrors(
-        std::move(failure),
-        [](std::unique_ptr<EndpointRouteSearchFailure> error) -> llvm::Error {
-          switch (error->kind()) {
-          case EndpointRouteSearchFailureKind::Unreachable:
-          case EndpointRouteSearchFailureKind::WorkLimit:
-            return llvm::Error::success();
-          case EndpointRouteSearchFailureKind::Invalid:
-          case EndpointRouteSearchFailureKind::ArithmeticOverflow:
-            return llvm::Error(std::move(error));
-          }
-          llvm_unreachable("unknown endpoint search failure");
-        });
-    if (failure)
+      return route.takeError();
+    if (llvm::Error failure =
+            detail::consumeRetainableRouteFailure(route.takeError()))
       return failure;
     if (llvm::Error error = move.restoreRoutes(std::move(*savepoint)))
       return error;

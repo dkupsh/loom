@@ -86,7 +86,9 @@ void requireTransitionFailure(
 /// nets on opposite split outputs. Each entry of `bypassedInputs` forks the
 /// merged stream into its own longer drop-tag path to the Spatial switch that
 /// reaches that PE input, and to that PE input only, so whichever net attaches
-/// there can leave the split to another net.
+/// there can leave the split to another net. With `directUpperInputs`, each
+/// split FIFO instead feeds PE input `j` alone, and PE inputs 2 and 3 take
+/// untagged graph inputs that no tagged net reaches.
 ///
 /// The drop-tag form instead forks the merged stream into two drop-tag t2s,
 /// one each for PE inputs 0 and 1; the other PE inputs take untagged graph
@@ -94,14 +96,17 @@ void requireTransitionFailure(
 loom::fabric::FinalizedFabricRoot
 buildSharedStreamFabric(const loom::ArtifactStore &store,
                         SharedStreamFixture fixture,
-                        llvm::ArrayRef<unsigned> bypassedInputs = {}) {
+                        llvm::ArrayRef<unsigned> bypassedInputs = {},
+                        bool directUpperInputs = false) {
   using namespace loom::adg;
   const auto bits = take(PortType::bits(128));
   const auto tagged = take(PortType::taggedBits(128, 128));
   const std::vector<PortType> peTypes(4, bits);
   const bool split = fixture == SharedStreamFixture::SplitBoundary;
+  if (directUpperInputs && (!split || !bypassedInputs.empty()))
+    fail("direct upper PE inputs need a split t2s without a bypass");
   std::vector<PortType> moduleInputs(2, tagged);
-  if (!split)
+  if (!split || directUpperInputs)
     moduleInputs.insert(moduleInputs.end(), peTypes.size() - 2, bits);
   DesignBuilder design(store);
   auto core =
@@ -139,6 +144,11 @@ buildSharedStreamFabric(const loom::ArtifactStore &store,
           take(core.addFifo(untagged[leg],
                             FifoSpec{bits, 2, false, std::nullopt}))
               .value()};
+      if (directUpperInputs) {
+        peInputs[leg] = switchInputs.front();
+        peInputs[leg + 2] = take(core.input(leg + 2));
+        continue;
+      }
       std::vector<std::vector<std::uint32_t>> switchSources(2, {0});
       for (auto [path, input] : llvm::enumerate(bypassedInputs)) {
         if (input % 2 != leg)
@@ -503,6 +513,47 @@ void exerciseSplitBoundarySearch(
                          SharedStreamFixture::SplitBoundary);
 }
 
+/// A route that no path reaches stays an intrinsic rejection even while a
+/// fixed peer outside the probe holds one split output.
+///
+/// The first operand net enters PE input 0 through split output 0. The second
+/// takes a tagged graph input but attaches to PE input 2, which only an
+/// untagged graph input reaches, so it has no route with or without split
+/// output 1, which the stream rule excludes for it.
+void exerciseSplitBoundaryIntrinsicProbe(
+    mlir::MLIRContext &context,
+    const ::dataflow::CanonicalDataflowProgramView &dataflow,
+    const loom::ArtifactStore &store) {
+  const auto fixture = freezeSharedStream(
+      context, dataflow, store,
+      buildSharedStreamFabric(store, SharedStreamFixture::SplitBoundary, {},
+                              true));
+  const auto &problem = *fixture->problem;
+  auto candidate =
+      take(loom::pnr::createCanonicalSpatialCandidate(fixture->problem));
+  loom::pnr::SpatialCandidateScratch scratch;
+  requireSuccess(scratch.prepare(problem));
+  attachOperands(*candidate, scratch, {0, 2}, {0, 1});
+  const auto demands = operandDemands(problem);
+  const auto route = [&](unsigned operand) -> loom::pnr::SpatialMappingAction {
+    return loom::pnr::SpatialTransportRoutingAction{
+        loom::pnr::SpatialWholeNetRoutingAction{
+            problem.ports().portDemands()[demands[operand]].logicalNet,
+            loom::pnr::SpatialWholeNetDispositionKind::External}};
+  };
+  loom::pnr::SpatialActionExecutorScratch executor;
+  requireSuccess(executor.prepare(*candidate));
+  requireSuccess(take(executor.probe(*candidate, route(0))).commit());
+  const auto stranded = route(1);
+  auto probe = executor.probeBatch(
+      *candidate, stranded,
+      loom::pnr::SpatialActionExecutionContext::ExactRepair, 1);
+  requireTransitionFailure(
+      probe ? llvm::Error::success() : probe.takeError(),
+      loom::pnr::SpatialActionTransitionFailureKind::IntrinsicInvalid,
+      "an unrelated split output made an unreachable route incomplete");
+}
+
 /// A multicast net whose second sink sits behind the peer output of a split
 /// held by another net must still close under capacity pressure.
 ///
@@ -567,6 +618,7 @@ void loom::test::exerciseSpatialRouteStreamVerification(
   exerciseSplitBoundarySearch(context, dataflow, store, std::nullopt);
   exerciseSplitBoundarySearch(context, dataflow, store, 0);
   exerciseSplitBoundarySearch(context, dataflow, store, 1);
+  exerciseSplitBoundaryIntrinsicProbe(context, dataflow, store);
   exerciseMulticastSplitDeferral(context, store);
 
   const auto fixture = freezeSharedStream(

@@ -61,6 +61,30 @@ llvm::Error intrinsicTransitionFailure(const llvm::Twine &message) {
       SpatialActionTransitionFailureKind::IntrinsicInvalid, message.str());
 }
 
+llvm::Error consumeRetainableRouteFailure(llvm::Error failure) {
+  return llvm::handleErrors(
+      std::move(failure),
+      [](std::unique_ptr<EndpointRouteSearchFailure> routeFailure)
+          -> llvm::Error {
+        switch (routeFailure->kind()) {
+        case EndpointRouteSearchFailureKind::Unreachable:
+        case EndpointRouteSearchFailureKind::WorkLimit:
+          return llvm::Error::success();
+        case EndpointRouteSearchFailureKind::Invalid:
+        case EndpointRouteSearchFailureKind::ArithmeticOverflow:
+          return llvm::Error(std::move(routeFailure));
+        }
+        llvm_unreachable("unknown endpoint route failure kind");
+      },
+      [](std::unique_ptr<SpatialPathFinderClosureFailure> closureFailure)
+          -> llvm::Error {
+        if (closureFailure->kind() ==
+            SpatialPathFinderClosureFailure::Kind::NonClosure)
+          return llvm::Error::success();
+        return llvm::Error(std::move(closureFailure));
+      });
+}
+
 } // namespace loom::pnr::detail
 
 using detail::executorError;
@@ -71,28 +95,6 @@ namespace {
 
 template <typename T> std::size_t retainedBytes(const std::vector<T> &values) {
   return values.capacity() * sizeof(T);
-}
-
-llvm::Expected<bool> classifyRetainableRouteFailure(llvm::Error failure) {
-  bool retainable = false;
-  llvm::Error unhandled = llvm::handleErrors(
-      std::move(failure),
-      [&](const EndpointRouteSearchFailure &routeFailure) -> llvm::Error {
-        retainable =
-            routeFailure.kind() ==
-                EndpointRouteSearchFailureKind::Unreachable ||
-            routeFailure.kind() == EndpointRouteSearchFailureKind::WorkLimit;
-        if (retainable)
-          return llvm::Error::success();
-        std::string message;
-        llvm::raw_string_ostream stream(message);
-        routeFailure.log(stream);
-        return llvm::make_error<EndpointRouteSearchFailure>(routeFailure.kind(),
-                                                            stream.str());
-      });
-  if (unhandled)
-    return std::move(unhandled);
-  return retainable;
 }
 
 llvm::Error classifyTransitionFailure(llvm::Error failure,
@@ -1316,11 +1318,9 @@ llvm::Error SpatialActionExecutorScratch::routeAffectedNets(
       if (!admitsUnrouted ||
           pendingRouteKinds_[logicalNet] != PendingRouteKind::WholeNet)
         return route.takeError();
-      auto retainable = classifyRetainableRouteFailure(route.takeError());
-      if (!retainable)
-        return retainable.takeError();
-      if (!*retainable)
-        return executorError("route failure was not retainable");
+      if (llvm::Error error = detail::consumeRetainableRouteFailure(
+              route.takeError()))
+        return error;
       if (llvm::Error error = move.ripUpWholeRoute(logicalNet))
         return error;
       if (llvm::Error error = routeCosts_->updateSelectedLogicalNetClaims({}))

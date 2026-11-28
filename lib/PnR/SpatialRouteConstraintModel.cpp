@@ -449,13 +449,15 @@ SpatialRouteConstraintScratch::prepare(const FrozenSpatialPnrProblem &problem) {
   if (activeTraversalBits_.size() != traversalWords)
     return runtimeInvalid("active traversal domain has the wrong width");
   eligibleTraversalBits_.assign(traversalWords, 0);
+  streamExcludedTraversalBits_.assign(traversalWords, 0);
+  streamExcluded_ = false;
   selectedTraversalBits_.assign(traversalWords, 0);
   referenceBits_.assign(std::max(traversalWords, resourceWords), 0);
   seenBits_.assign(std::max(traversalWords, resourceWords), 0);
   selectedResourceStateBits_.assign(resourceWords, 0);
   pendingNets_.assign(problem.transfers().logicalNets().size(), 0);
   sweepNets_.assign(pendingNets_.size(), 0);
-  deferredStreamPeers_.assign(pendingNets_.size(), 0);
+  streamDeferrals_.assign(pendingNets_.size(), 0);
   relationMarks_.assign(model_->relations().size(), 0);
   affectedRelations_.clear();
   affectedRelations_.reserve(model_->relations().size());
@@ -477,7 +479,7 @@ llvm::Error SpatialRouteConstraintScratch::beginSweep(
     pendingNets_[net] = 1;
   }
   sweepNets_ = pendingNets_;
-  std::fill(deferredStreamPeers_.begin(), deferredStreamPeers_.end(), 0);
+  std::fill(streamDeferrals_.begin(), streamDeferrals_.end(), 0);
   sweepActive_ = true;
   return llvm::Error::success();
 }
@@ -508,7 +510,7 @@ llvm::Error SpatialRouteConstraintScratch::visitExcludedBoundaryStreams(
   const auto &traversals = problem_->routing().traversals();
   ::loom::mapping::SpatialRouteStreamVerification streams;
   for (PnrIndex net = 0; net < pendingNets_.size(); ++net) {
-    if (net == logicalNet || deferredStreamPeers_[net] ||
+    if (net == logicalNet || (streamDeferrals_[net] & StreamPeerDeferred) ||
         candidate.usesRegisterFifo(net))
       continue;
     for (PnrIndex traversal : streamTraversals)
@@ -534,7 +536,8 @@ llvm::Error SpatialRouteConstraintScratch::boundaryStreamBlockers(
     return llvm::Error::success();
   const auto &traversals = problem_->routing().traversals();
   for (PnrIndex net = 0; net < pendingNets_.size(); ++net) {
-    if (net == logicalNet || !sweepNets_[net] || deferredStreamPeers_[net] ||
+    if (net == logicalNet || !sweepNets_[net] ||
+        (streamDeferrals_[net] & StreamPeerDeferred) ||
         candidate.usesRegisterFifo(net))
       continue;
     // A peer blocks when its own selection rejects a traversal of this net.
@@ -554,27 +557,20 @@ llvm::Error SpatialRouteConstraintScratch::boundaryStreamBlockers(
   return llvm::Error::success();
 }
 
-llvm::Error
-SpatialRouteConstraintScratch::deferBoundaryStreamPeer(PnrIndex logicalNet) {
-  if (!sweepActive_ || logicalNet >= pendingNets_.size() ||
-      !sweepNets_[logicalNet])
-    return runtimeInvalid("deferred stream peer is outside the route sweep");
-  deferredStreamPeers_[logicalNet] = 1;
-  pendingNets_[logicalNet] = 1;
+llvm::Error SpatialRouteConstraintScratch::deferBoundaryStreamPeers(
+    PnrIndex retriedNet, llvm::ArrayRef<PnrIndex> peers) {
+  if (!sweepActive_ || model_->boundaryStreamTraversals().empty() ||
+      retriedNet >= pendingNets_.size() || !pendingNets_[retriedNet])
+    return runtimeInvalid("stream retry is outside the route sweep");
+  for (PnrIndex peer : peers)
+    if (peer >= pendingNets_.size() || peer == retriedNet || !sweepNets_[peer])
+      return runtimeInvalid("deferred stream peer is outside the route sweep");
+  streamDeferrals_[retriedNet] |= StreamRerouted;
+  for (PnrIndex peer : peers) {
+    streamDeferrals_[peer] |= StreamPeerDeferred | StreamRerouted;
+    pendingNets_[peer] = 1;
+  }
   return llvm::Error::success();
-}
-
-llvm::Expected<bool> SpatialRouteConstraintScratch::excludesBoundaryStream(
-    const SpatialCandidateState &candidate, PnrIndex logicalNet) {
-  if (!sweepActive_ || logicalNet >= pendingNets_.size())
-    return runtimeInvalid("boundary stream exclusion needs an active sweep");
-  bool excluded = false;
-  if (llvm::Error error = visitExcludedBoundaryStreams(
-          candidate, logicalNet, [&](PnrIndex traversal) {
-            excluded |= bitIsSet(activeTraversalBits_, traversal);
-          }))
-    return std::move(error);
-  return excluded;
 }
 
 llvm::Error SpatialRouteConstraintScratch::verifyBoundaryStreams(
@@ -655,15 +651,28 @@ SpatialRouteConstraintScratch::eligibleTraversals(
   if (logicalNet >= pendingNets_.size() || !pendingNets_[logicalNet])
     return runtimeInvalid("logical net is not pending in the route sweep");
   eligibleTraversalBits_ = activeTraversalBits_;
+  if (model_->netHasConstraints(logicalNet))
+    if (llvm::Error error = narrowByNetConstraints(candidate, logicalNet))
+      return std::move(error);
+  if (streamExcluded_) {
+    clearBits(streamExcludedTraversalBits_);
+    streamExcluded_ = false;
+  }
   if (llvm::Error error = visitExcludedBoundaryStreams(
           candidate, logicalNet, [&](PnrIndex traversal) {
+            if (!bitIsSet(eligibleTraversalBits_, traversal))
+              return;
             eligibleTraversalBits_[traversal / 64] &=
                 ~(std::uint64_t{1} << (traversal % 64));
+            setBit(streamExcludedTraversalBits_, traversal);
+            streamExcluded_ = true;
           }))
     return std::move(error);
-  if (!model_->netHasConstraints(logicalNet))
-    return llvm::ArrayRef(eligibleTraversalBits_);
+  return llvm::ArrayRef(eligibleTraversalBits_);
+}
 
+llvm::Error SpatialRouteConstraintScratch::narrowByNetConstraints(
+    const SpatialCandidateState &candidate, PnrIndex logicalNet) {
   const SpatialRouteConstraintDomain &traversalDomain =
       model_->traversalDomains_[logicalNet];
   if (traversalDomain.restricted) {
@@ -709,7 +718,7 @@ SpatialRouteConstraintScratch::eligibleTraversals(
               : selectedResourceStateBits_;
       if (llvm::Error error =
               collectSelected(candidate, peer, relation.projection, selected))
-        return std::move(error);
+        return error;
       if (relation.projection == SpatialRouteConstraintProjection::Traversal) {
         for (std::size_t word = 0; word < eligibleTraversalBits_.size(); ++word)
           if (relation.kind == SpatialRouteConstraintRelationKind::Equal)
@@ -728,7 +737,7 @@ SpatialRouteConstraintScratch::eligibleTraversals(
               ~(std::uint64_t{1} << (traversal % 64));
     }
   }
-  return llvm::ArrayRef(eligibleTraversalBits_);
+  return llvm::Error::success();
 }
 
 llvm::Error SpatialRouteConstraintScratch::finishNet(PnrIndex logicalNet) {
@@ -736,7 +745,7 @@ llvm::Error SpatialRouteConstraintScratch::finishNet(PnrIndex logicalNet) {
       !pendingNets_[logicalNet])
     return runtimeInvalid("finished net is not pending in the route sweep");
   pendingNets_[logicalNet] = 0;
-  deferredStreamPeers_[logicalNet] = 0;
+  streamDeferrals_[logicalNet] = 0;
   return llvm::Error::success();
 }
 
@@ -866,7 +875,8 @@ std::size_t SpatialRouteConstraintScratch::retainedStorageBytes() const {
          seenBits_.capacity() * sizeof(std::uint64_t) +
          pendingNets_.capacity() * sizeof(std::uint8_t) +
          sweepNets_.capacity() * sizeof(std::uint8_t) +
-         deferredStreamPeers_.capacity() * sizeof(std::uint8_t) +
+         streamDeferrals_.capacity() * sizeof(std::uint8_t) +
+         streamExcludedTraversalBits_.capacity() * sizeof(std::uint64_t) +
          relationMarks_.capacity() * sizeof(std::uint64_t) +
          affectedRelations_.capacity() * sizeof(PnrIndex);
 }
