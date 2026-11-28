@@ -19,6 +19,7 @@ import signal
 import subprocess
 import sys
 import threading
+import types
 import weakref
 from pathlib import Path
 
@@ -687,6 +688,13 @@ def check_distribution(fixture, corpus, roots):
         fixture.view.identity, core.Split.TRAIN, roots, lambda stream: b"short"
     )
     raises(core.PreconditionError, core.Failure.DISTRIBUTION, native.reset)
+    # A bytes subclass is not a digest, and its own code never runs.
+    for digest in (LoudDigest(b"short"), LoudDigest(roots[0])):
+        native.install_distribution(
+            fixture.view.identity, core.Split.TRAIN, roots,
+            lambda stream, digest=digest: digest)
+        raises(core.PreconditionError, core.Failure.DISTRIBUTION, native.reset)
+    assert LoudDigest.calls == 0
 
     # A missing callable is refused and keeps the installed draw.
     native.install_distribution(
@@ -719,6 +727,25 @@ def check_distribution(fixture, corpus, roots):
     assert native.reset_statistics.random_words == words + 1
 
 
+class LoudKey(str):
+    """A str key that raises from every method a formatter could call."""
+
+    def __repr__(self):
+        raise RuntimeError("caller code ran")
+
+    __str__ = __repr__
+
+
+class LoudDigest(bytes):
+    """A digest that reports another length than it stores."""
+
+    calls = 0
+
+    def __len__(self):
+        LoudDigest.calls += 1
+        return 32
+
+
 def check_seed_inert(fixture, corpus, roots):
     """A framework seed changes no draw and creates no Python state, so the
     native episode-keyed stream alone selects roots."""
@@ -745,7 +772,8 @@ def check_seed_inert(fixture, corpus, roots):
         fixture.view.identity, core.Split.TRAIN, roots, lambda stream: roots[0])
     gym_env = env.CorrectionEnv(native)
     for options in ({env.START_ROOT: None}, False, [(env.START_ROOT, roots[0])],
-                    {1: 0, "unknown": 0}):
+                    {1: 0, "unknown": 0}, {LoudKey("unknown"): 0},
+                    types.MappingProxyType({env.START_ROOT: roots[0]})):
         raises(core.PreconditionError, core.Failure.PRECONDITION,
                lambda: gym_env.reset(options=options))
     statistics = native.reset_statistics

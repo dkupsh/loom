@@ -580,8 +580,9 @@ private:
         ~Expiry() { random.stream = nullptr; }
       } expiry{nb::cast<RootRandomStream &>(handle)};
       nb::object result = draw_(handle);
-      if (nb::isinstance<nb::bytes>(result) &&
-          nb::len(result) == sizeof(CorrectionFileSha256))
+      // Exact bytes only: a subclass could run its own code here.
+      if (PyBytes_CheckExact(result.ptr()) &&
+          PyBytes_GET_SIZE(result.ptr()) == sizeof(CorrectionFileSha256))
         selected = sha256Of(nb::borrow<nb::bytes>(result));
     } catch (...) {
       if (owner_.forked())
