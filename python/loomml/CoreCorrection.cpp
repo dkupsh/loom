@@ -358,10 +358,15 @@ template <typename T> std::optional<std::vector<T>> arrayCopy(PyObject *item) {
   nb::ndarray<const T, nb::ndim<1>, nb::device::cpu> array;
   if (!nb::try_cast(nb::handle(item), array, false))
     return std::nullopt;
-  const auto view = array.view();
+  // Elements are read from their byte addresses, so an unaligned or
+  // strided column is copied without dereferencing a misaligned pointer.
+  const auto *bytes = reinterpret_cast<const unsigned char *>(array.data());
+  const auto stride = static_cast<std::ptrdiff_t>(array.stride(0)) *
+                      static_cast<std::ptrdiff_t>(sizeof(T));
   std::vector<T> values(array.shape(0));
   for (std::size_t i = 0; i != values.size(); ++i)
-    values[i] = view(i);
+    std::memcpy(&values[i], bytes + static_cast<std::ptrdiff_t>(i) * stride,
+                sizeof(T));
   return values;
 }
 
@@ -835,6 +840,13 @@ void checkCandidateInput(const CorrectionObservation &observation,
     const auto kind = nodes.kind[node];
     if (kind < 0 || kind > lastNode || nodes.hardwareClass[node] < -1)
       refuse("observation node kind or hardware class out of range");
+    // Capacity and occupancy are both absent or both counts, as the owner
+    // writes them, so the builder's free-context difference stays in range.
+    const auto capacity = nodes.contextCapacity[node];
+    const auto occupied = nodes.contextOccupied[node];
+    if (!((capacity == -1 && occupied == -1) ||
+          (capacity >= 0 && occupied >= 0)))
+      refuse("observation context capacity or occupancy out of range");
     rows += kind <= lastOccurrence;
     maxClass = std::max(maxClass, nodes.hardwareClass[node]);
     if (nodes.movable[node] == 1)
@@ -852,6 +864,12 @@ void checkCandidateInput(const CorrectionObservation &observation,
         static_cast<std::int8_t>(CorrectionArcKind::ContainedIn))
       parent[source] = target;
   }
+  // The owner's width rule: every context of a PE fits its ordinal column.
+  constexpr auto contextLimit =
+      std::int64_t(std::numeric_limits<CorrectionContextOrdinal>::max()) + 1;
+  for (const auto pe : parent)
+    if (pe >= 0 && nodes.contextCapacity[pe] > contextLimit)
+      refuse("a PE's contexts exceed the context ordinal width");
   if (anchor >= anchors.size())
     refuse("a candidate set names an anchor of the observation");
   const auto node = anchors[anchor];

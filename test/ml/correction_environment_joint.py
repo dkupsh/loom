@@ -860,6 +860,28 @@ def check_candidate_sets(fixture, corpus, roots):
     def altered(**members):
         return {**copy, **members}
 
+    def unaligned(array):
+        raw = np.frombuffer(array.tobytes(), np.uint8)
+        buffer = np.zeros(raw.size + 1, np.uint8)
+        buffer[1:] = raw
+        return buffer[1:].view(array.dtype)
+
+    # Unaligned and strided columns are read by value and give the same set.
+    shifted = {name: unaligned(array) for name, array in copy.items()}
+    strided = {name: np.repeat(array, 2)[::2] for name, array in copy.items()}
+    assert not shifted["node_fan_in"].flags.aligned
+    assert not strided["node_fan_in"].flags.c_contiguous
+    for layout in (shifted, strided):
+        moved = core.candidate_set(layout, 0)
+        assert all(np.array_equal(moved[name], expected[name]) for name in moved)
+
+    contained_in = np.int8(3)  # CorrectionArcKind::ContainedIn
+    pe = int(copy["arc_target"][copy["arc_kind"] == contained_in][0])
+    wide = copy["node_context_capacity"].copy()
+    wide[pe] = 40000
+    unpaired = copy["node_context_occupied"].copy()
+    unpaired[pe] = -1
+
     kind = copy["node_kind"]
     arc_target = copy["arc_target"].copy()
     arc_target[0] = len(kind)
@@ -881,6 +903,8 @@ def check_candidate_sets(fixture, corpus, roots):
         altered(**{"global": copy["global"][:-1]}),
         altered(class_support=copy["class_support"][:-1]),
         altered(node_domain_size=domain),
+        altered(node_context_capacity=wide),
+        altered(node_context_occupied=unpaired),
         altered(**exclusions),
         {LoudKey(name): value for name, value in copy.items()},
     ):
