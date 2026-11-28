@@ -400,7 +400,9 @@ llvm::Error noteOutgoing(const FrozenEndpointRoutingTopology &topology,
   if (group == getInvalidPnrIndex() ||
       node.outgoingReplicationGroup == getInvalidPnrIndex() ||
       group != node.outgoingReplicationGroup)
-    return invalid("route branches without one Fabric replication group");
+    return llvm::make_error<detail::SystemRoutingClosureFailure>(
+        detail::SystemRoutingClosureFailureKind::NonClosure,
+        "route branches without one Fabric replication group");
   return llvm::Error::success();
 }
 
@@ -853,6 +855,13 @@ loom::pnr::detail::buildSystemServiceRoutes(
     for (PnrIndex node = 0; node < nodes.size(); ++node)
       if (!nodeByEndpoint.try_emplace(nodes[node].endpoint, node).second)
         return invalid("repair region retained a duplicate endpoint");
+    std::vector<PnrIndex> excludedAttachmentEndpoints;
+    if (rootedSubtreeNode) {
+      for (PnrIndex node = 0; node < retainedNodeCount; ++node)
+        if (node != *rootedSubtreeNode)
+          excludedAttachmentEndpoints.push_back(nodes[node].endpoint);
+      llvm::sort(excludedAttachmentEndpoints);
+    }
     for (const ActiveServiceSink &activeSink : sinksToRoute) {
       std::vector<PnrIndex> sourceEndpoints;
       std::vector<PnrIndex> sourceReplicationGroups;
@@ -901,6 +910,8 @@ loom::pnr::detail::buildSystemServiceRoutes(
         routeRequest.sourceReplicationGroups = sourceGroups;
         routeRequest.targetEndpoints = activeSink.endpoints;
         routeRequest.targetPreferenceRanks = targetRanks;
+        routeRequest.excludedAttachmentEndpoints = excludedAttachmentEndpoints;
+        routeRequest.forbidSourceReentry = rootedSubtreeNode.has_value();
         routeRequest.lowerBoundArcCosts = scratch.lowerBoundArcCosts_;
         routeRequest.currentArcCosts = *currentArcCosts;
         routeRequest.requiredPayloadWidthBits = leg.requiredPayloadWidthBits;

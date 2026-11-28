@@ -796,6 +796,35 @@ void verifyMulticastFirstBranchNonClosure(
   pattern(select, 0, {2});
   check(builder.connect(take(select.output(2)), take(fork.input(0))));
   pattern(fork, 0, {0, 1});
+  const auto siblingMerge = addResource(2, 1);
+  const auto siblingSwitch = addResource(1, 2);
+  const auto subtreeSwitch = addResource(1, 2);
+  const auto subtreeMerge = addResource(2, 1);
+  for (unsigned port = 0; port < 2; ++port) {
+    pattern(siblingMerge, port, {0});
+    pattern(siblingSwitch, 0, {port});
+    pattern(subtreeSwitch, 0, {port});
+    pattern(subtreeMerge, port, {0});
+  }
+  const auto connect = [&](const SystemTransportResource &from, unsigned output,
+                           const SystemTransportResource &to, unsigned input) {
+    check(builder.connect(take(from.output(output)), take(to.input(input))));
+  };
+  connect(fork, 0, siblingMerge, 0);
+  connect(siblingMerge, 0, siblingSwitch, 0);
+  connect(fork, 1, subtreeSwitch, 0);
+  connect(subtreeSwitch, 1, siblingMerge, 1);
+  connect(siblingSwitch, 1, subtreeMerge, 1);
+  // The shortcut from the subtree through its sibling is cheaper than the
+  // direct path, but splicing it would change the sibling's transfer pattern.
+  auto direct = take(subtreeSwitch.output(0));
+  for (unsigned n = 0; n < 3; ++n) {
+    const auto hop = addResource(1, 1);
+    pattern(hop, 0, {0});
+    check(builder.connect(direct, take(hop.input(0))));
+    direct = take(hop.output(0));
+  }
+  check(builder.connect(direct, take(subtreeMerge.input(0))));
   for (unsigned sink = 0; sink < consumers.size(); ++sink) {
     const auto target =
         take(builder.addServiceEndpoint(consumers[sink], serve, bits));
@@ -806,7 +835,7 @@ void verifyMulticastFirstBranchNonClosure(
     pattern(merge, 0, {0});
     pattern(merge, 1, {0});
     check(builder.connect(take(select.output(sink)), take(merge.input(0))));
-    check(builder.connect(take(fork.output(sink)), take(merge.input(1))));
+    connect(sink == 0 ? siblingSwitch : subtreeMerge, 0, merge, 1);
     check(builder.connect(take(merge.output(0)), take(target.transport())));
   }
   check(clock.close(
@@ -898,13 +927,37 @@ void verifyMulticastFirstBranchNonClosure(
   std::vector<RouteCost> costs(router.lowerBoundArcCosts().begin(),
                                router.lowerBoundArcCosts().end());
   const auto &topology = problem->routingTopology();
-  for (const auto &[ordinal, arc] : llvm::enumerate(topology.arcs()))
+  std::optional<PnrIndex> subtreeEndpoint;
+  const auto outgoing = [&](PnrIndex endpoint) {
+    const PnrIndex begin = topology.adjacencyOffsets()[endpoint];
+    return topology.arcs().slice(
+        begin, topology.adjacencyOffsets()[endpoint + 1] - begin);
+  };
+  for (const auto &[ordinal, arc] : llvm::enumerate(topology.arcs())) {
     if (const auto *pattern =
             std::get_if<loom::fabric::FabricTransferPatternLegPayload>(
-                &topology.traversals()[arc.traversal].reference.payload);
-        pattern && pattern->owner.resource == *selector &&
-        system.transferPattern(pattern->owner)->egresses().front().ordinal < 3)
-      costs[ordinal] += 100 * routeCostScale;
+                &topology.traversals()[arc.traversal].reference.payload)) {
+      const auto egresses = system.transferPattern(pattern->owner)->egresses();
+      if (pattern->owner.resource == *selector &&
+          egresses.front().ordinal < 3)
+        costs[ordinal] += 100 * routeCostScale;
+      if (egresses.size() == 2 &&
+          system.artifact().transportEndpointCount(
+              loom::fabric::FabricTransportEndpointOwnerRef::of(
+                  pattern->owner.resource)) == 3 &&
+          topology.endpoints()[arc.target].reference == egresses.back()) {
+        require(outgoing(arc.target).size() == 1,
+                "multicast fork lost its subtree attachment");
+        subtreeEndpoint = outgoing(arc.target).front().target;
+      }
+    }
+  }
+  require(subtreeEndpoint.has_value(),
+          "multicast fork lost its subtree root");
+  for (auto [index, arc] : llvm::enumerate(outgoing(*subtreeEndpoint)))
+    if (topology.endpoints()[arc.target].reference.ordinal == 2)
+      costs[topology.adjacencyOffsets()[*subtreeEndpoint] + index] +=
+          100 * routeCostScale;
   const auto currentCosts = [&](llvm::ArrayRef<std::uint64_t>)
       -> llvm::Expected<llvm::ArrayRef<RouteCost>> { return costs; };
   std::vector<PnrIndex> order(problem->serviceLegs().size());
@@ -916,6 +969,39 @@ void verifyMulticastFirstBranchNonClosure(
       endpointExpansions));
   require(alternate.selections.routes[channelLeg].sinkCount == 2,
           "alternate first branch did not verify with both sinks");
+  check(loom::pnr::detail::verifySystemServiceRoutes(
+      *problem, threadChoices, graphChoices, alternate.selections.routes,
+      alternate.selections.nodes, alternate.selections.sinks));
+
+  const loom::pnr::detail::SystemServiceRoutesView prior{
+      alternate.selections.routes, alternate.selections.nodes,
+      alternate.selections.sinks};
+  costs.assign(router.lowerBoundArcCosts().begin(),
+               router.lowerBoundArcCosts().end());
+  const auto repaired = take(loom::pnr::detail::buildSystemServiceRoutes(
+      *problem, threadChoices, graphChoices, router,
+      {{channelLeg},
+       currentCosts,
+       prior,
+       std::nullopt,
+       loom::pnr::detail::SystemServiceRouteRepairRegion{
+           loom::pnr::detail::SystemServiceRouteRepairRegionKind::RootedSubtree,
+           channelLeg,
+           *subtreeEndpoint},
+       {channelLeg},
+       true},
+      endpointExpansions));
+  check(loom::pnr::detail::verifySystemServiceRoutes(
+      *problem, threadChoices, graphChoices, repaired.selections.routes,
+      repaired.selections.nodes, repaired.selections.sinks));
+  require(repaired.selections.nodes.size() == prior.nodes.size(),
+          "subtree repair changed the only admissible tree");
+  for (const auto &[before, after] :
+       llvm::zip_equal(prior.nodes, repaired.selections.nodes))
+    require(before.endpoint == after.endpoint &&
+                before.parentNode == after.parentNode &&
+                before.incomingTraversal == after.incomingTraversal,
+            "subtree repair spliced into its retained sibling");
 
   std::vector<PnrIndex> fixed = threadChoices;
   fixed.insert(fixed.end(), graphChoices.begin(), graphChoices.end());
