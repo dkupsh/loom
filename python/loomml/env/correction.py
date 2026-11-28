@@ -113,10 +113,18 @@ class CorrectionEnv(gym.Env):
         return observation, {ROOT_SHA256: root_sha256}
 
     def step(self, action):
-        action = np.asarray(action)
-        if action.shape != ACTION_SPACE.shape or action.dtype.kind not in "iu":
+        # Any pair of integers, of any width, keeps its exact values; the
+        # native step refuses ordinals outside the current support.
+        try:
+            ordinals = tuple(action)
+        except TypeError:
+            ordinals = ()
+        if len(ordinals) != 2 or not all(
+            isinstance(ordinal, (int, np.integer)) and not isinstance(ordinal, bool)
+            for ordinal in ordinals
+        ):
             raise _precondition("a correction action is two integer ordinals")
-        anchor, value = (int(ordinal) for ordinal in action)
+        anchor, value = (int(ordinal) for ordinal in ordinals)
         observation, reward, terminated, truncated, native = self._environment.step(
             anchor, value
         )

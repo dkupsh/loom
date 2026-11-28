@@ -476,6 +476,13 @@ public:
       environment_.pending_.rethrow(std::move(error));
     }
 
+    /// Hands a converted result back. Conversion may run Python, so the
+    /// process is checked once more.
+    nb::object deliver(nb::object result) {
+      refuseForked();
+      return result;
+    }
+
   private:
     /// A call that forked returns nothing to the child, whatever its result.
     void refuseForked() {
@@ -576,7 +583,7 @@ void installDistribution(Environment &environment,
                                              std::move(draw)));
 }
 
-nb::tuple reset(nb::handle self, std::optional<nb::bytes> root) {
+nb::object reset(nb::handle self, std::optional<nb::bytes> root) {
   auto &environment = nb::cast<Environment &>(self);
   Environment::Use use(environment);
   std::optional<CorrectionFileSha256> override;
@@ -584,8 +591,8 @@ nb::tuple reset(nb::handle self, std::optional<nb::bytes> root) {
     override = sha256Of(*root);
   auto result = use.finish(
       unlocked([&] { return environment.native().reset(override); }));
-  return nb::make_tuple(observationViews(*result.observation, self),
-                        bytesOf(result.info.root.fileSha256));
+  return use.deliver(nb::make_tuple(observationViews(*result.observation, self),
+                                    bytesOf(result.info.root.fileSha256)));
 }
 
 /// An action ordinal is any Python integer; one outside the native index
@@ -603,7 +610,8 @@ std::optional<PnrIndex> actionOrdinal(const nb::int_ &ordinal) {
   return static_cast<PnrIndex>(value);
 }
 
-nb::tuple step(nb::handle self, const nb::int_ &anchor, const nb::int_ &value) {
+nb::object step(nb::handle self, const nb::int_ &anchor,
+                const nb::int_ &value) {
   auto &environment = nb::cast<Environment &>(self);
   Environment::Use use(environment);
   const auto anchorOrdinal = actionOrdinal(anchor);
@@ -621,9 +629,9 @@ nb::tuple step(nb::handle self, const nb::int_ &anchor, const nb::int_ &value) {
   const SpatialCorrectionAction action{*anchorOrdinal, *valueOrdinal};
   auto result =
       use.finish(unlocked([&] { return environment.native().step(action); }));
-  return nb::make_tuple(observationViews(*result.observation, self),
-                        result.reward, result.terminated, result.truncated,
-                        std::move(result.info));
+  return use.deliver(nb::make_tuple(observationViews(*result.observation, self),
+                                    result.reward, result.terminated,
+                                    result.truncated, std::move(result.info)));
 }
 
 //===----------------------------------------------------------------------===//
@@ -1040,7 +1048,7 @@ void bindValues(nb::module_ &module) {
   nb::class_<Corpus>(module, "Corpus")
       .def_static("adopt", &adoptCorpus, nb::arg("view"), nb::arg("identity"),
                   nb::arg("config"), nb::arg("counterpart"), nb::arg("split"),
-                  nb::arg("files"), nb::arg("decode"), nb::arg("store"))
+                  nb::arg("files"), nb::arg("decode").none(), nb::arg("store"))
       .def_prop_ro(
           "identity",
           [](const Corpus &corpus) { return corpus.handle->identity(); })
@@ -1122,17 +1130,18 @@ void bindEnvironment(nb::module_ &module) {
           nb::arg("view"), nb::arg("corpus"), nb::arg("split"),
           nb::arg("next_episode"), nb::arg("checkpoint_identity"))
       .def("install_distribution", &installDistribution, nb::arg("identity"),
-           nb::arg("split"), nb::arg("support"), nb::arg("draw"))
+           nb::arg("split"), nb::arg("support"), nb::arg("draw").none())
       .def("reset", &reset, nb::arg("root") = nb::none())
       .def("step", &step, nb::arg("anchor"), nb::arg("value"))
       .def_prop_ro("next_episode",
                    [](Environment &environment) {
                      Environment::Use use(environment);
-                     return environment.native().nextEpisode();
+                     return use.deliver(
+                         nb::cast(environment.native().nextEpisode()));
                    })
       .def_prop_ro("reset_statistics", [](Environment &environment) {
         Environment::Use use(environment);
-        return environment.native().resetStatistics();
+        return use.deliver(nb::cast(environment.native().resetStatistics()));
       });
 
   nb::list members;

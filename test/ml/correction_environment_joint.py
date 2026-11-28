@@ -358,6 +358,7 @@ def check_persisted_records(fixture):
         raise AssertionError("the decoder's exception was not rethrown")
     files = [encode_record(restart)]
     for decoder, reason in ((42, core.Failure.PRECONDITION),
+                            (None, core.Failure.PRECONDITION),
                             (lambda data: data, core.Failure.MALFORMED_ROOT)):
         raises(core.PreconditionError, reason, lambda: core.Corpus.adopt(
             fixture.view, fixture.view.identity, fixture.config,
@@ -475,6 +476,16 @@ def check_episodes(fixture, corpus, roots):
     statistics = native.reset_statistics
     assert (statistics.restores, statistics.draws) == (4, 0)
     assert native.next_episode == core.EpisodeId(7, 1, 0, 4)
+
+    # Any pair of integer ordinals is an action, whatever their types.
+    gym_env.reset(options={env.START_ROOT: empty})
+    for action in ([np.uint64(0), 0], (np.int8(0), np.uint16(1))):
+        assert env.ACTION_SPACE.contains(np.asarray(action, np.int32))
+        info = gym_env.step(action)[4]
+        assert info[env.PROBE_OUTCOME] == core.ProbeOutcome.COMMITTED, action
+    for action in ([0.0, 1.0], [True, 0], [0], np.zeros((1, 2), np.int32), 7):
+        raises(core.PreconditionError, core.Failure.PRECONDITION,
+               lambda: gym_env.step(action))
 
     # Observation views keep their native owner alive.
     observation, _ = gym_env.reset(options={env.START_ROOT: empty})
@@ -630,9 +641,10 @@ def check_distribution(fixture, corpus, roots):
     # A missing callable is refused and keeps the installed draw.
     native.install_distribution(
         fixture.view.identity, core.Split.TRAIN, roots, lambda stream: roots[1])
-    raises(core.PreconditionError, core.Failure.PRECONDITION,
-           lambda: native.install_distribution(
-               fixture.view.identity, core.Split.TRAIN, roots, 42))
+    for draw in (42, None):
+        raises(core.PreconditionError, core.Failure.PRECONDITION,
+               lambda: native.install_distribution(
+                   fixture.view.identity, core.Split.TRAIN, roots, draw))
     assert native.reset()[1] == roots[1]
 
     # The stream belongs to the owning thread even while its draw runs.
@@ -792,9 +804,16 @@ def check_fork(fixture, corpus, roots):
         native.install_distribution(fixture.view.identity, core.Split.TRAIN,
                                     roots, lambda stream: roots[1])
 
+    def exporting(fork):
+        # Converting the observation runs Python through numpy.asarray.
+        EXPORT_HOOK.action = fork
+        native.reset(roots[1])
+        assert EXPORT_HOOK.action is None
+
     for call, parent in ((returning, b"admitted"), (raising, b"Refusal"),
-                         (finalizing, b"admitted")):
-        assert run_forking(call) == (parent, b"refused"), call.__name__
+                         (finalizing, b"admitted"), (exporting, b"admitted")):
+        result = run_forking(call)
+        assert result == (parent, b"refused"), (call.__name__, result)
     assert native.reset()[1] == roots[1]
 
 
@@ -829,7 +848,27 @@ def run_forking(call):
     return result, status
 
 
+class ExportHook:
+    """Wraps numpy.asarray, which nanobind resolves once and then calls for
+    every native array export; an armed action runs inside the next one."""
+
+    def __init__(self):
+        self.real = np.asarray
+        self.action = None
+
+    def __call__(self, *args, **kwargs):
+        action, self.action = self.action, None
+        if action is not None:
+            action()
+        return self.real(*args, **kwargs)
+
+
+EXPORT_HOOK = ExportHook()
+
+
 def main():
+    # Install before the first observation export so nanobind resolves it.
+    np.asarray = EXPORT_HOOK
     fixture = Fixture(ARGUMENTS.work.resolve() / ARGUMENTS.order)
     check_failure_table()
     check_outcomes_as_data(fixture)
