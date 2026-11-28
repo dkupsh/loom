@@ -314,12 +314,18 @@ llvm::Error SpatialNetRouterScratch::collectTargetFrontier(
       hasLocalBoundary = *localBoundary;
     }
     bool ready = true;
+    // The progress verifier checks an external prerequisite only once its
+    // sink is routed, so a requirement from no other prerequisite runs ahead
+    // of the current state.
+    bool verifiedPrerequisite = false;
     for (const FrozenSpatialProgressPrerequisite &prerequisite :
          *prerequisites) {
       const auto *external =
           std::get_if<FrozenSpatialExternalSinkPrerequisite>(&prerequisite);
-      if (!external)
+      if (!external) {
+        verifiedPrerequisite = true;
         continue;
+      }
       if (external->sink >= sinkCount)
         return netRouterError(
             "external sink progress prerequisite is out of range");
@@ -327,6 +333,9 @@ llvm::Error SpatialNetRouterScratch::collectTargetFrontier(
         ready = false;
         break;
       }
+      verifiedPrerequisite |= candidate.routeTree(logicalNet)
+                                  .sinkEndpoint(external->sink)
+                                  .has_value();
     }
     if (!ready)
       continue;
@@ -334,7 +343,8 @@ llvm::Error SpatialNetRouterScratch::collectTargetFrontier(
         !prerequisites->empty() && !hasLocalBoundary;
     targetCandidates_.push_back(
         {candidate.logicalNetSinkEndpoint(logicalNet, sink), sink,
-         requiresBufferedTraversal});
+         requiresBufferedTraversal,
+         requiresBufferedTraversal && !verifiedPrerequisite});
   }
   if (targetCandidates_.empty()) {
     if (allowEmpty)
@@ -683,13 +693,18 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::routeSelectedSinks(
   // Only an unreachable query from the empty tree under fixed constraints
   // proves that the net has no route. A partial tree reflects the route's own
   // greedy branch choices, other nets' routes and temporary omissions can
-  // change, a stream deferral reroute follows a bounded heuristic, and a
-  // search that dropped a path by cost range followed the current prices.
+  // change, a buffered requirement for an unrouted prerequisite sink runs
+  // ahead of the progress verifier, a stream deferral reroute follows a
+  // bounded heuristic, and a search that dropped a path by cost range
+  // followed the current prices.
   const char *dependence = nullptr;
   if (evidence.partialTree)
     dependence = "from a partial RouteTree";
   else if (evidence.narrowedByOtherRoutes)
     dependence = "while other routes excluded a traversal";
+  else if (evidence.requiresTraversalAhead)
+    dependence = "under a buffered-traversal requirement for a progress "
+                 "prerequisite that has no route yet";
   else if (!omittedTraversals.empty())
     dependence = "under temporary traversal omissions";
   else if (private_->routeConstraints.boundaryStreamRerouted(logicalNet))
@@ -857,6 +872,10 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::searchSelectedSinks(
                    collectTargetFrontier(candidate, logicalNet, net.sinkCount))
       return std::move(error);
 
+    evidence.requiresTraversalAhead =
+        llvm::any_of(targetCandidates_, [](const TargetCandidate &target) {
+          return target.requiresTraversalAhead;
+        });
     if (llvm::Error error = collectSourceFrontier(tree, source, activeCut))
       return std::move(error);
     auto timing = detail::projectSpatialLogicalNetPhysicalTiming(

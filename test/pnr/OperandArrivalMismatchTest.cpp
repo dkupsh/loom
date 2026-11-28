@@ -10,6 +10,8 @@
 #include "Mapping/Artifact/MappingConstraintSet.h"
 #include "Mapping/Artifact/SystemMappingConstraintSet.h"
 #include "Mapping/IR/MappingDialect.h"
+#include "Mapping/Tech/TechMappingConfig.h"
+#include "Mapping/Tech/TechMappingGenerator.h"
 #include "PnR/Generator/SpatialPnrAccounting.h"
 #include "PnR/MappingObjective.h"
 #include "PnR/SpatialBindingRelationModel.h"
@@ -637,6 +639,96 @@ void requireColdObjective(SpatialCandidateState &candidate,
   move.rollback();
 }
 
+/// The dependent sync consumes `a` beside the first sync's output, so its `a`
+/// sink has the first sync's `a` sink as an external progress prerequisite
+/// and needs a FIFO on its `a` path in every complete state. With the
+/// dependent sync pinned and the first sync unbound, the start state routes
+/// that sink while the prerequisite is pending, which the progress verifier
+/// does not check yet. The Fabric has no FIFO on any `a` path, so the start
+/// must end as a work limit rather than an intrinsic rejection.
+void partialPrerequisiteAheadOfVerifier(mlir::MLIRContext &context,
+                                        ArtifactStore &store,
+                                        ResolvedConfig resolved) {
+  using namespace loom::pnr::test::fixture;
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
+  dataflow.graph private @chain(%start: none, %a: i32, %b: i32)
+      -> (i32, i32, i32)
+      attributes {input_segments = array<i32: 2, 0, 0>,
+                  result_segments = array<i32: 3, 0, 0>} {
+    %first:3 = dataflow.sync %start, %a, %b : (none, i32, i32) -> (none, i32, i32)
+    %second:3 = dataflow.sync %first#0, %a, %first#2 : (none, i32, i32) -> (none, i32, i32)
+    dataflow.graph.return values(%first#1, %second#1, %second#2 : i32, i32, i32)
+        streams() memories() complete(%second#0 : none)
+  }
+}
+)mlir",
+                                                        &context);
+  require(static_cast<bool>(module), "cannot parse the chained sync Dataflow");
+  const auto artifact = take(::dataflow::finalizeCanonicalDataflow(*module));
+  (void)take(::dataflow::publishCanonicalDataflow(artifact, store));
+  const auto &dataflow = artifact.view();
+  const auto fabric = buildPartialJoinFabric(store);
+  const std::array<::dataflow::GraphRef, 1> covers = {
+      dataflow.graphs().front().ref};
+  auto techOutcome = loom::mapping::generateTechMappings(
+      {dataflow, covers, fabric.view(),
+       take(loom::mapping::projectResolvedTechMappingConfigView(resolved)),
+       store});
+  const auto *techCandidates =
+      std::get_if<loom::mapping::GeneratedTechMappings>(&techOutcome);
+  require(techCandidates && techCandidates->candidates.size() == 1,
+          "chained sync Fabric did not produce one TechMapping");
+  const auto tech = take(loom::mapping::importTechMapping(
+      techCandidates->candidates.front(), store));
+  auto &admitted = resolved.dse.spatialPnr.temporaryViolations.admitted;
+  admitted.erase(std::remove(admitted.begin(), admitted.end(),
+                             ResolvedPnrViolationKind::UnroutedObligation),
+                 admitted.end());
+  const auto config = take(projectResolvedSpatialPnrConfigView(resolved));
+  const auto empty =
+      take(loom::mapping::finalizeEmptySpatialMappingConstraintSet(
+          dataflow, tech.view(), fabric.view(), store));
+  const auto unpinned = take(freezeSpatialPnrProblem(
+      dataflow, tech.view(), fabric.view(), config, empty.view()));
+  constexpr PnrIndex dependent = 1;
+  const auto choices = unpinned->bindingRelations().computeChoices(dependent);
+  require(choices.size() == 2, "chained sync must have two placements");
+  const auto identity = [](const ArtifactIdentity &value) {
+    return "#mapping.artifact_identity<" + byteList(value.bytes()) + ">";
+  };
+  const std::string text =
+      "module { mapping.constraints.spatial dataflow(" +
+      identity(dataflow.identity()) + ") tech_mapping(" +
+      identity(tech.view().identity()) + ") fabric(" +
+      identity(fabric.view().identity()) +
+      ") {\nmapping.constraint.domain_restriction "
+      "projection(compute_placement) "
+      "subject(#mapping.compute_realization_ref<" +
+      std::to_string(tech.view().computeRealizations()[dependent].entityId) +
+      ">) admissible_domain([#mapping.fabric_fu_occurrence_ref<" +
+      byteList(loom::fabric::canonicalFabricBytes(
+          unpinned->realizations()
+              .computePlacements()[choices.back().placement]
+              .fu)) +
+      ">])\n} }";
+  auto constraintModule =
+      mlir::parseSourceString<mlir::ModuleOp>(text, &context);
+  require(static_cast<bool>(constraintModule),
+          "cannot parse the pinned sync constraints");
+  const auto pinned = take(loom::mapping::finalizeSpatialMappingConstraintSet(
+      *constraintModule->getOps<::mapping::ConstraintsSpatialOp>().begin(),
+      dataflow, tech.view(), fabric.view(), store));
+  const auto problem = take(freezeSpatialPnrProblem(
+      dataflow, tech.view(), fabric.view(), config, pinned.view()));
+  SpatialActionExecutorScratch executor;
+  auto start = take(createSpatialCorrectionStart(problem, executor));
+  require(start.kind == SpatialCorrectionStartKind::UnplacedRealizations &&
+              start.semanticLimitReached,
+          "a buffered requirement for a pending progress prerequisite ended "
+          "the start as an intrinsic rejection");
+}
+
 } // namespace
 
 void partialCandidateWorkflow() {
@@ -649,6 +741,7 @@ void partialCandidateWorkflow() {
   const auto &dataflow = artifact.view();
   const auto fabric = buildPartialJoinFabric(store);
   auto resolved = loom::pnr::test::buildSystemCandidateResolvedConfig();
+  partialPrerequisiteAheadOfVerifier(context, store, resolved);
   const auto spatialReference =
       generateSpatialMapping(dataflow, fabric, resolved, store);
   const auto spatial =

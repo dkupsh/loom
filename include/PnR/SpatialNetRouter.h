@@ -88,9 +88,11 @@ public:
   /// when the failed query found no eligible path without dropping one by cost
   /// range, started from an empty RouteTree, no route relation or boundary
   /// stream selection of another net's current route excluded a traversal for
-  /// it, the route has no temporary omission, and no boundary stream deferral
-  /// of the sweep retried or deferred the net. Every other route that finds no
-  /// path returns SpatialPathFinderClosureFailure NonClosure.
+  /// it, no target required a buffered traversal only for prerequisite sinks
+  /// without a route, the route has no temporary omission, and no boundary
+  /// stream deferral of the sweep retried or deferred the net. Every other
+  /// route that finds no path returns SpatialPathFinderClosureFailure
+  /// NonClosure.
   llvm::Expected<RouteCost>
   routeWholeNet(SpatialMoveTransaction &move,
                 const SpatialCandidateState &candidate,
@@ -164,6 +166,10 @@ private:
     PnrIndex endpoint = 0;
     PnrIndex sinkObligation = 0;
     bool requiresTraversal = false;
+    /// The buffered-traversal requirement comes only from external sink
+    /// prerequisites that have no route yet, which the progress verifier
+    /// does not check in the current state.
+    bool requiresTraversalAhead = false;
   };
 
   /// What shaped the failed endpoint query of one route besides its fixed
@@ -174,6 +180,9 @@ private:
     bool partialTree = false;
     /// Another net's current route excluded an eligible traversal.
     bool narrowedByOtherRoutes = false;
+    /// A target required a buffered traversal ahead of the progress
+    /// verifier, for a prerequisite sink that has no route yet.
+    bool requiresTraversalAhead = false;
   };
 
   llvm::Error collectSourceFrontier(

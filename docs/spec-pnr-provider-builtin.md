@@ -459,6 +459,10 @@ invalid, only when all of the following hold:
 * no route relation, such as `Equal` or `Disjoint`, and no boundary stream
   selection that is evaluated against another net's current RouteTree
   removed a traversal that the Fabric and the net's own domains admit;
+* no target required a buffered traversal only for external-sink progress
+  prerequisites whose sinks have no route yet, which the progress verifier
+  does not check in the current state, for example while a prerequisite
+  sink's consumer is unbound in a partial correction state;
 * the route carries no temporary traversal omission; and
 * no boundary stream deferral of the current sweep retried or deferred the
   net.
@@ -467,15 +471,16 @@ Every other route that finds no path returns typed `NonClosure`. The
 constraints that remain under a proof are fixed for the assignment: the
 frozen payload-compatible Fabric topology and active routing domain, the
 net's own traversal and resource-state domains, the selected terminal
-attachments, the progress and buffered-ingress rules, and the caller's route
-cut. Another net's route is never fixed under this rule, even when that net
+attachments, the progress rules that the verifier applies in the current
+state, the buffered-ingress rules, and the caller's route cut. Another net's route is never fixed under this rule, even when that net
 lies outside the exact-repair region and its route belongs to the region's
 fixed boundary. Treating it as changeable is only conservative: the route
 reports `NonClosure` and exact repair records the assignment as unknown, so
 the rule never turns a feasible assignment into an infeasibility proof. The
 price is that a failure caused only by a fixed peer, by a partial tree whose
-sinks have no other tree, or by retained omissions leaves the assignment
-unknown rather than excluded.
+sinks have no other tree, by a buffered requirement that every completion
+shares, or by retained omissions leaves the assignment unknown rather than
+excluded.
 
 When a PathFinder net's route returns `NonClosure` while the current
 selections of other sweep members exclude an active split output for it, it
