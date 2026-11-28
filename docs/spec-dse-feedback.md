@@ -2148,7 +2148,7 @@ spelling `mapping.root_complete_system_pnr`, implementation semantic identity
 `dataflow: ExactlyOne`, `spatial_mapping: FiniteSet`, and
 `fabric: ExactlyOne`, `physical_timing_profile: FiniteSet`, and
 `migration_seed: ZeroOrOne`. Its sole output slot is
-`system_mapping: CandidateSet<loom.mapping 6.0>, FiniteSet`; its resolved view
+`system_mapping: CandidateSet<loom.mapping 7.0>, FiniteSet`; its resolved view
 is the exact System PnR component view. The explicit Dataflow input remains
 necessary because an InstructionCore-only closure has no SpatialMapping from
 which to recover `D`, and because `D` uniquely owns the complete root-launch

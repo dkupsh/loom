@@ -20,9 +20,9 @@ All persistent Mapping objects belong to the single schema family
 
 | Semantic root | Schema version | Required root bindings | Top-level record families |
 |---------------|----------------|------------------------|---------------------------|
-| `mapping.tech` | `6.0` | Canonical Dataflow Program `D`, Fabric Hardware Description `F` | `ComputeRealization`, `MemoryRealization` |
-| `mapping.spatial` | `6.0` | TechMapping `T`, Canonical Dataflow Program `D`, Fabric Hardware Description `F` | `ComputeBinding`, `MemoryEngineBinding`, `MemoryBinding`, `RegisterFifoTransfer`, `RouteTree`, `ResourceUse` |
-| `mapping.system` | `6.0` | Canonical Dataflow Program `D`, architecture-only Fabric Hardware Description `F`, canonical SpatialMapping import table | `ExecutionBinding`, `ServiceRealization`, `ResourceUse` |
+| `mapping.tech` | `7.0` | Canonical Dataflow Program `D`, Fabric Hardware Description `F` | `ComputeRealization`, `MemoryRealization` |
+| `mapping.spatial` | `7.0` | TechMapping `T`, Canonical Dataflow Program `D`, Fabric Hardware Description `F` | `ComputeBinding`, `MemoryEngineBinding`, `MemoryBinding`, `RegisterFifoTransfer`, `RouteTree`, `ResourceUse` |
+| `mapping.system` | `7.0` | Canonical Dataflow Program `D`, architecture-only Fabric Hardware Description `F`, canonical SpatialMapping import table | `ExecutionBinding`, `ServiceRealization`, `ResourceUse` |
 
 The root operation is the profile discriminator. A Mapping object does not
 also carry a profile enum, a generic artifact root, or inactive optional
@@ -37,8 +37,15 @@ version framing and Common `ArtifactSchemaDescriptor` are mechanically
 derived from that declaration. Callers must not construct schema strings or
 maintain parallel version facts.
 
-The current schema is the complete `loom.mapping 6.0` contract with all three
-roots. Version 6.0 adds `RegisterFifoTransfer` as the selected, non-derived
+The current schema is the complete `loom.mapping 7.0` contract with all three
+roots. Version 7.0 makes strict SpatialMapping import enforce two RouteTree
+rules that a 6.0 importer admitted: every leaf carries a sink attachment, and
+distinct RouteTrees never select different outputs of one split `t2s` or the
+same Spatial PE input, since either selection delivers one net's tokens to
+another. The accepted content changes although no wire variant does, so a
+7.0 parser rejects every 6.0 root rather than reinterpreting it.
+
+Version 6.0 adds `RegisterFifoTransfer` as the selected, non-derived
 Spatial disposition of one eligible logical net. A 5.0 artifact cannot encode
 that choice and would reinterpret an absent RouteTree as an incomplete root,
 so a 6.0 parser rejects every 5.0 root rather than guessing a disposition.
@@ -62,7 +69,7 @@ rather than requiring one attachment for every static sink terminal, and a
 message plan may be empty only when that applicable set is proven empty. These
 changes altered the accepted canonical content, so a 3.0 parser rejected every
 2.0 root rather than reinterpreting it. TechMapping retains its 3.0 payload
-shape but uses 6.0 because `loom.mapping` has one family version, not
+shape but uses 7.0 because `loom.mapping` has one family version, not
 independent profile versions. `loom.mapping 1.0`'s
 load/store-only `AccessEntry` and logical-memory-only operation-service owner
 are superseded by the closed `MemoryOperationEntry` and fence-aware
@@ -509,7 +516,7 @@ therefore not a cache of the traversals or configured tag. The Physical Tag,
 FIFO mode, traversal endpoints, and capacity claims are derived from the
 selected pair and Fabric. Exact traversal and FIFO occupancy remain
 `ResourceUse` facts. Multicast and mixed local/external fanout have no local
-disposition in 6.0 and continue to require one external `RouteTree`.
+disposition in 7.0 and continue to require one external `RouteTree`.
 
 `RegisterFifoTransfer` and `RouteTree` form one closed disposition union keyed
 by logical net. Exactly one is present for every residual logical net, and the
@@ -893,7 +900,7 @@ target SpatialCore parent must belong to the AccCore selected by `B_thread`.
 ExecutionBinding owns only where computation executes; it owns no service
 route, capacity, or relative-time facts.
 
-Mapping 6.0 consumes the Fabric-owned rule that each AccCore has exactly one
+Mapping 7.0 consumes the Fabric-owned rule that each AccCore has exactly one
 InstructionCore context. Its `InstructionCoreContextRef` is mechanically
 derived through the framing owned by `docs/spec-fabric-identity.md`.
 

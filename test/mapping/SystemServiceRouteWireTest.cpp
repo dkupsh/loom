@@ -662,17 +662,17 @@ int main() {
   require(first.bytes() == second.bytes(),
           "System service route canonicalization is nondeterministic");
   std::string currentText(first.bytes().begin(), first.bytes().end());
-  const std::string currentVersion = "version<6, 0>";
+  const std::string currentVersion = "version<7, 0>";
   const std::size_t versionPosition = currentText.find(currentVersion);
   require(versionPosition != std::string::npos,
-          "canonical SystemMapping does not use version 6.0");
-  currentText.replace(versionPosition, currentVersion.size(), "version<5, 0>");
+          "canonical SystemMapping does not use version 7.0");
+  currentText.replace(versionPosition, currentVersion.size(), "version<6, 0>");
   {
     mlir::ScopedDiagnosticHandler capture(
         &context, [](mlir::Diagnostic &) { return mlir::success(); });
     auto legacy = mlir::parseSourceString<mlir::ModuleOp>(
         "module {\n" + currentText + "}\n", &context);
-    require(!legacy, "mapping.system 5.0 was accepted by the 6.0 parser");
+    require(!legacy, "mapping.system 6.0 was accepted by the 7.0 parser");
   }
   auto duplicatePlanSystem = buildSystem(context, fixture);
   auto duplicatePlanRoot =

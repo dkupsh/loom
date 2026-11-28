@@ -542,7 +542,7 @@ different artifact context.
 ## Classification Boundary
 
 The table in this document closes identity classification for every Mapping
-record family in the complete `loom.mapping 6.0` schema. This document does
+record family in the complete `loom.mapping 7.0` schema. This document does
 not make additional classifications for upstream Dataflow channels,
 unqualified Fabric resources, deployment objects, or other objects whose
 independent reference requirements are owned elsewhere.
