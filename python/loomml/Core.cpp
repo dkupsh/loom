@@ -8,6 +8,10 @@
 
 namespace nb = nanobind;
 
+namespace loomml {
+void bindCorrection(nb::module_ &core);
+} // namespace loomml
+
 NB_MODULE(_core, module) {
   using loom::learned::ScriptedPolicyError;
   nb::enum_<ScriptedPolicyError>(module, "ScriptedPolicyError")
@@ -37,4 +41,5 @@ NB_MODULE(_core, module) {
     }
     return *value;
   });
+  loomml::bindCorrection(module);
 }

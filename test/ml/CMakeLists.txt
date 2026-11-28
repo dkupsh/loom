@@ -8,10 +8,11 @@ if(LOOM_ENABLE_LEARNED_CORRECTION)
 endif()
 
 if(LOOM_BUILD_PYTHON)
-  add_library(loom-policy-native-joint MODULE NativeCoexistence.cpp)
-  llvm_update_compile_flags(loom-policy-native-joint)
-  target_include_directories(loom-policy-native-joint PRIVATE "${LOOM_SOURCE_DIR}/lib/PnR/CpSat")
-  target_link_libraries(loom-policy-native-joint PRIVATE
-    LoomPnRCpSat MLIRArithDialect MLIRFuncDialect MLIRParser MLIRTransforms)
-  target_link_options(loom-policy-native-joint PRIVATE "LINKER:--exclude-libs,ALL")
+  add_executable(loom-correction-environment-fixture
+    CorrectionEnvironmentFixture.cpp)
+  llvm_update_compile_flags(loom-correction-environment-fixture)
+  target_link_libraries(loom-correction-environment-fixture PRIVATE
+    LoomADGBuilder LoomCorrectionEnvironment LoomPnR LoomPnRGenerator
+    LoomTechMapping MLIRArithDialect MLIRDataflow MLIRDLTIDialect
+    MLIRFuncDialect MLIRIR MLIRLLVMDialect MLIRMapping MLIRParser LLVMSupport)
 endif()

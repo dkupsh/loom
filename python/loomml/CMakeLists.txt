@@ -4,12 +4,13 @@ if(NOT EXISTS "${_nanobind}/ext/robin_map/include")
 endif()
 add_subdirectory("${_nanobind}" nanobind EXCLUDE_FROM_ALL)
 
-nanobind_add_module(_core NB_STATIC Core.cpp)
+nanobind_add_module(_core NB_STATIC Core.cpp CoreCorrection.cpp)
 target_compile_options(_core PRIVATE -fexceptions -frtti)
-target_link_libraries(_core PRIVATE LoomPnR LoomScriptedPolicyWheel)
-target_link_options(_core PRIVATE "LINKER:--exclude-libs,ALL")
+target_link_libraries(_core PRIVATE LoomCorrectionEnvironment LoomPnR
+  LoomScriptedPolicyWheel)
 set_target_properties(_core PROPERTIES
-  INSTALL_RPATH "\$ORIGIN/../torch/lib;${LLVM_LIBRARY_DIR}")
+  INSTALL_RPATH
+    "\$ORIGIN/../torch/lib;${LLVM_LIBRARY_DIR};${_loom_ortools_prefix}/lib")
 
 install(TARGETS _core LIBRARY DESTINATION loomml COMPONENT loomml)
 install(DIRECTORY env rllib train DESTINATION loomml COMPONENT loomml
