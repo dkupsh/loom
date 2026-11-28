@@ -9,10 +9,13 @@
 #include "Mapping/Tech/TechMappingGenerator.h"
 #include "PnR/SpatialActionExecutor.h"
 #include "PnR/SpatialCandidateInitializer.h"
+#include "PnR/SpatialCorrectionStart.h"
+#include "PnR/SpatialExactRepair.h"
 #include "PnR/SpatialGlobalRoutingClosure.h"
 #include "PnR/SpatialMappingMaterializer.h"
 #include "PnR/SpatialPnrGenerator.h"
 #include "SpatialCandidateSelectionTestSupport.h"
+#include "SpatialRuntimeCounterexampleExactRepairTestSupport.h"
 #include "TechMappingCandidateTestSupport.h"
 #include "TemporalMappingFabricTestSupport.h"
 
@@ -473,6 +476,48 @@ void exerciseSplitBoundarySearch(
               loom::pnr::SpatialPathFinderClosureFailure::Kind::NonClosure)
             fail("exact repair did not keep the split stream non-closure");
         }));
+    // Transport exact repair over the same selection, with every binding
+    // pinned, has one route assignment. Its probe is split-blocked, so the
+    // enumeration exhausts with an unknown assignment rather than a
+    // fixed-boundary infeasibility proof.
+    const auto pinned = loom::test::pinRepairBindings(
+        store, context, dataflow, fixture->tech->view(),
+        fixture->fabric.view(), *candidate);
+    const auto pinnedProblem = take(loom::pnr::freezeSpatialPnrProblem(
+        dataflow, fixture->tech->view(), fixture->fabric.view(),
+        fixture->problem->config(), pinned.view()));
+    auto repairCandidate =
+        take(loom::pnr::createCanonicalSpatialCandidate(pinnedProblem));
+    const auto &policy = pinnedProblem->config().policy();
+    auto stream = loom::pnr::DeterministicPnrRandomStream::create(
+        policy.determinism.masterSeed, 0,
+        loom::pnr::PnrRandomStreamPurpose::ExactRepair);
+    loom::pnr::SpatialExactRepairScratch exactRepair;
+    const auto repaired = take(exactRepair.repair(
+        *repairCandidate, 0, policy.search.exactRepair.maxSolverCalls, stream));
+    if (repaired.kind !=
+            loom::pnr::SpatialExactRepairResultKind::UnknownBudgetExhausted ||
+        repaired.logicalSolverCalls == policy.search.exactRepair.maxSolverCalls)
+      fail("transport exact repair did not keep a split stream conflict "
+           "unknown: " +
+           repaired.detail);
+    // Learned correction routes each ready sink at its start. A profile that
+    // admits no unrouted obligation ends the start there, and the split
+    // stream conflict reaches it as a semantic limit, not a rejection.
+    auto strict = loom::test::buildSpatialPnrTestResolvedConfig();
+    llvm::erase(strict.dse.spatialPnr.temporaryViolations.admitted,
+                loom::ResolvedPnrViolationKind::UnroutedObligation);
+    const auto strictProblem = take(loom::pnr::freezeSpatialPnrProblem(
+        dataflow, fixture->tech->view(), fixture->fabric.view(),
+        take(loom::pnr::projectResolvedSpatialPnrConfigView(strict)),
+        pinned.view()));
+    loom::pnr::SpatialActionExecutorScratch startExecutor;
+    const auto start = take(
+        loom::pnr::createSpatialCorrectionStart(strictProblem, startExecutor));
+    if (start.kind !=
+            loom::pnr::SpatialCorrectionStartKind::UnplacedRealizations ||
+        !start.semanticLimitReached)
+      fail("correction start rejected a split stream conflict as invalid");
     return;
   }
   requireSuccess(std::move(closure));

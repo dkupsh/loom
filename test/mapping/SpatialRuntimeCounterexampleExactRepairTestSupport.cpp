@@ -1156,13 +1156,12 @@ void exerciseSelectedRegisterFifoHandshakeCut(
 }
 
 mapping::FinalizedSpatialMappingConstraintSet pinRepairBindings(
-    ArtifactStore &store, mlir::MLIRContext &context,
+    const ArtifactStore &store, mlir::MLIRContext &context,
     const ::dataflow::CanonicalDataflowProgramView &dataflow,
     const mapping::TechMappingView &tech,
     const fabric::FabricArtifactView &fabric,
     const pnr::SpatialCandidateState &candidate,
-    std::optional<std::pair<pnr::PnrIndex, pnr::PnrIndex>> alternateSource =
-        std::nullopt) {
+    std::optional<std::pair<pnr::PnrIndex, pnr::PnrIndex>> alternateSource) {
   mlir::OpBuilder builder(&context);
   const auto loc = builder.getUnknownLoc();
   mlir::OwningOpRef<mlir::ModuleOp> module = mlir::ModuleOp::create(loc);
