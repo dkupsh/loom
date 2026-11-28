@@ -183,8 +183,10 @@ llvm::Error classifyMoveCloseFailure(llvm::Error failure,
       std::move(failure),
       [](std::unique_ptr<detail::SpatialTagRelationViolation> violation)
           -> llvm::Error {
-        if (violation->kind() ==
-            detail::SpatialTagRelationViolation::Kind::FixedSelectedValues)
+        const auto changes = violation->batchChanges();
+        // With no route or automatic tag work, all values were either
+        // explicitly selected or retained from the verified candidate.
+        if (changes && !changes->touchedRoutes && !changes->rebuiltTagValues)
           return intrinsicTransitionFailure(violation->description());
         return llvm::Error(std::move(violation));
       });

@@ -10,6 +10,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace loom::pnr {
@@ -21,23 +22,27 @@ namespace detail {
 class SpatialTagRelationViolation final
     : public llvm::ErrorInfo<SpatialTagRelationViolation> {
 public:
-  enum class Kind { Assignment, SelectedValues, FixedSelectedValues };
+  struct BatchChanges {
+    bool touchedRoutes;
+    bool rebuiltTagValues;
+  };
 
   static char ID;
-  SpatialTagRelationViolation(llvm::StringRef message, Kind kind)
-      : message_(message), kind_(kind) {}
+  SpatialTagRelationViolation(
+      llvm::StringRef message, std::errc code,
+      std::optional<BatchChanges> batchChanges = std::nullopt)
+      : message_(message), code_(code), batchChanges_(batchChanges) {}
   void log(llvm::raw_ostream &stream) const override { stream << message_; }
   std::error_code convertToErrorCode() const override {
-    return std::make_error_code(kind_ == Kind::Assignment
-                                    ? std::errc::not_supported
-                                    : std::errc::invalid_argument);
+    return std::make_error_code(code_);
   }
-  Kind kind() const { return kind_; }
+  std::optional<BatchChanges> batchChanges() const { return batchChanges_; }
   llvm::StringRef description() const { return message_; }
 
 private:
   std::string message_;
-  Kind kind_;
+  std::errc code_;
+  std::optional<BatchChanges> batchChanges_;
 };
 
 /// Dense removable relation index for the net-assigned Physical Tag set.

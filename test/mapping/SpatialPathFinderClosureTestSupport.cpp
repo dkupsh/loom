@@ -249,9 +249,10 @@ void exerciseSpatialSeedTagEquality(
   // Explicitly changing just one value contradicts the matched tag sets.
   pnr::SpatialActionExecutorScratch executor;
   requireSuccess(executor.prepare(*start));
+  const llvm::APInt differentTag(4, tags.front()->isZero() ? 1 : 0);
   const pnr::SpatialMappingAction explicitTag =
-      pnr::SpatialTransportRoutingAction{pnr::SpatialPhysicalTagAction{
-          valueNet, 0, llvm::APInt(4, tags.front()->isZero() ? 1 : 0)}};
+      pnr::SpatialTransportRoutingAction{
+          pnr::SpatialPhysicalTagAction{valueNet, 0, differentTag}};
   auto rejected = executor.probe(*start, explicitTag);
   if (rejected)
     fail("explicit tag Action admitted unequal tag sets");
@@ -264,12 +265,12 @@ void exerciseSpatialSeedTagEquality(
       }));
   requireSuccess(start->verify());
 
+  const pnr::SpatialMappingAction rerouteStart =
+      pnr::SpatialTransportRoutingAction{
+          pnr::SpatialWholeNetRoutingAction{startNet}};
   // Rerouting the peer leaves its tag to the automatic assignment. It can
   // match the explicit value, so the observed mismatch is incomplete.
-  const std::array mixedActions{
-      pnr::SpatialMappingAction{pnr::SpatialTransportRoutingAction{
-          pnr::SpatialWholeNetRoutingAction{startNet}}},
-      explicitTag};
+  const std::array mixedActions{rerouteStart, explicitTag};
   auto mixed = executor.probeBatch(*start, mixedActions);
   if (mixed)
     fail("mixed tag and reroute batch admitted unequal tag sets");
@@ -282,6 +283,28 @@ void exerciseSpatialSeedTagEquality(
         if (failure.kind() !=
             pnr::SpatialActionTransitionFailureKind::WorkLimit)
           fail("mixed tag relation returned the wrong typed outcome");
+      }));
+  requireSuccess(start->verify());
+
+  // The whole-net reroute rebuilds the route. Its tag-set violation remains
+  // incomplete even though the batch pins its only segment.
+  const std::array pinnedRerouteActions{
+      rerouteStart,
+      pnr::SpatialMappingAction{pnr::SpatialTransportRoutingAction{
+          pnr::SpatialPhysicalTagAction{startNet, 0, differentTag}}}};
+  auto pinnedReroute = executor.probeBatch(*start, pinnedRerouteActions);
+  if (pinnedReroute)
+    fail("pinned reroute admitted unequal tag sets");
+  requireSuccess(llvm::handleErrors(
+      pinnedReroute.takeError(),
+      [](const pnr::SpatialActionTransitionFailure &failure) {
+        if (failure.kind() ==
+            pnr::SpatialActionTransitionFailureKind::IntrinsicInvalid)
+          fail("pinned reroute tag relation was classified as intrinsically "
+               "invalid");
+        if (failure.kind() !=
+            pnr::SpatialActionTransitionFailureKind::WorkLimit)
+          fail("pinned reroute tag relation did not report a work limit");
       }));
   requireSuccess(start->verify());
 }

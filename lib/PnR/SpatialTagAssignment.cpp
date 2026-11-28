@@ -10,7 +10,6 @@
 #include "Fabric/Identity/FabricTemporalSwitchRoute.h"
 
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/Support/Errc.h"
 
@@ -86,10 +85,13 @@ bool equalUnsignedValues(llvm::ArrayRef<llvm::APInt> lhs,
                      });
 }
 
-bool equalOptionalUnsignedValue(const std::optional<llvm::APInt> &lhs,
-                                const std::optional<llvm::APInt> &rhs) {
-  return lhs.has_value() == rhs.has_value() &&
-         (!lhs || compareUnsigned(*lhs, *rhs) == 0);
+bool equalOptionalUnsignedValues(
+    llvm::ArrayRef<std::optional<llvm::APInt>> lhs,
+    llvm::ArrayRef<std::optional<llvm::APInt>> rhs) {
+  return llvm::equal(lhs, rhs, [](const auto &left, const auto &right) {
+    return left.has_value() == right.has_value() &&
+           (!left || compareUnsigned(*left, *right) == 0);
+  });
 }
 
 bool containsValue(llvm::ArrayRef<llvm::APInt> values,
@@ -624,12 +626,12 @@ llvm::Error buildNet(TagStateStorage &storage, PnrIndex logicalNet,
     if (requiredValues->size() > result.values.size())
       return llvm::make_error<TagRelationViolation>(
           "tag equality requires more values than one member has segments",
-          TagRelationViolation::Kind::Assignment);
+          std::errc::not_supported);
     if (requiredValues->empty()) {
       if (!result.values.empty())
         return llvm::make_error<TagRelationViolation>(
             "nonempty tagged route cannot realize an empty equality set",
-            TagRelationViolation::Kind::Assignment);
+            std::errc::not_supported);
       committed = true;
       return llvm::Error::success();
     }
@@ -665,7 +667,7 @@ llvm::Error buildNet(TagStateStorage &storage, PnrIndex logicalNet,
       if (!matchValue(value, visited))
         return llvm::make_error<TagRelationViolation>(
             "tag equality set has no representative segment matching",
-            TagRelationViolation::Kind::Assignment);
+            std::errc::not_supported);
     }
     for (PnrIndex segment = 0; segment < valueForSegment.size(); ++segment) {
       const PnrIndex value = valueForSegment[segment];
@@ -708,7 +710,7 @@ llvm::Error buildNet(TagStateStorage &storage, PnrIndex logicalNet,
       if (!result.values[segment])
         return llvm::make_error<TagRelationViolation>(
             "tag equality set cannot color one continuity segment",
-            TagRelationViolation::Kind::Assignment);
+            std::errc::not_supported);
       if (llvm::Error error = addSegmentState(storage, logicalNet, segment,
                                               domains, result.values[segment]))
         return error;
@@ -1013,20 +1015,14 @@ llvm::Error buildAssignments(
   return llvm::Error::success();
 }
 
-llvm::Error
-verifyRelations(const TagStateStorage &storage,
-                llvm::function_ref<bool(PnrIndex)> operandFixed = {}) {
+llvm::Error verifyRelations(const TagStateStorage &storage,
+                            std::optional<TagRelationViolation::BatchChanges>
+                                batchChanges = std::nullopt) {
   if (!storage.constraints->hasRelations())
     return llvm::Error::success();
-  const auto classFixed = [&](PnrIndex equalityClass) {
-    return operandFixed &&
-           llvm::all_of(storage.constraints->classMembers(equalityClass),
-                        operandFixed);
-  };
-  const auto violation = [](llvm::StringRef message, bool fixed) {
+  const auto violation = [&](llvm::StringRef message) {
     return llvm::make_error<TagRelationViolation>(
-        message, fixed ? TagRelationViolation::Kind::FixedSelectedValues
-                       : TagRelationViolation::Kind::SelectedValues);
+        message, std::errc::invalid_argument, batchChanges);
   };
   std::vector<std::vector<llvm::APInt>> classValues(
       storage.constraints->classCount());
@@ -1041,8 +1037,7 @@ verifyRelations(const TagStateStorage &storage,
     for (PnrIndex net : members.drop_front())
       if (!equalUnsignedValues(projectedValues(storage.nets[net]),
                                classValues[equalityClass]))
-        return violation("Physical Tag value-set equality is violated",
-                         classFixed(equalityClass));
+        return violation("Physical Tag value-set equality is violated");
   }
   for (PnrIndex equalityClass = 0;
        equalityClass < storage.constraints->classCount(); ++equalityClass)
@@ -1056,8 +1051,7 @@ verifyRelations(const TagStateStorage &storage,
       for (PnrIndex member : members) {
         for (const llvm::APInt &value : classValues[member])
           if (containsValue(observed, value))
-            return violation("Physical Tag value-set disjointness is violated",
-                             llvm::all_of(members, classFixed));
+            return violation("Physical Tag value-set disjointness is violated");
         observed.insert(observed.end(), classValues[member].begin(),
                         classValues[member].end());
         normalizeValues(observed);
@@ -1549,8 +1543,8 @@ llvm::Error SpatialTagAssignmentState::stageRouteUpdates(
       const bool routed =
           std::binary_search(transaction.routedNets.begin(),
                              transaction.routedNets.end(), logicalNet);
-      if (!routed && !llvm::equal(storage_->nets[logicalNet].values, values,
-                                  equalOptionalUnsignedValue))
+      if (!routed && !equalOptionalUnsignedValues(
+                         storage_->nets[logicalNet].values, values))
         journalValueOnly(logicalNet);
       if (routed ||
           std::binary_search(transaction.valueOnlyNets.begin(),
@@ -1616,6 +1610,12 @@ llvm::Error SpatialTagAssignmentState::stageRouteUpdates(
       }
   }
 
+  // Record the automatic rebuild before explicit selections join the journal.
+  const TagRelationViolation::BatchChanges batchChanges{
+      !transaction.routedNets.empty(),
+      llvm::any_of(transaction.rebuiltNets, [&](PnrIndex net) {
+        return !storage_->nets[net].values.empty();
+      })};
   llvm::sort(transaction.valueOnlyNets);
   const auto logicalNets = storage_->problem->transfers().logicalNets();
   const FrozenConstraintShard &tagConstraints =
@@ -1694,31 +1694,7 @@ llvm::Error SpatialTagAssignmentState::stageRouteUpdates(
     rollback(scratch);
     return error;
   }
-  const auto operandFixed = [&](PnrIndex net) {
-    const bool routed = llvm::binary_search(transaction.routedNets, net);
-    if (!routed && !llvm::binary_search(transaction.valueOnlyNets, net))
-      return true;
-    const auto &values = storage_->nets[net].values;
-    // An empty set on a router-selected route still depends on the route.
-    if (routed && values.empty())
-      return false;
-    auto update =
-        llvm::lower_bound(valueUpdates, net, [](const auto &a, auto b) {
-          return a.logicalNet < b;
-        });
-    for (auto [segment, value] : llvm::enumerate(values)) {
-      if (update != valueUpdates.end() && update->logicalNet == net &&
-          update->segmentOrdinal == segment) {
-        ++update;
-        continue;
-      }
-      if (routed || !equalOptionalUnsignedValue(
-                        value, transaction.stagedValues[net][segment]))
-        return false;
-    }
-    return true;
-  };
-  if (llvm::Error error = verifyRelations(*storage_, operandFixed)) {
+  if (llvm::Error error = verifyRelations(*storage_, batchChanges)) {
     rollback(scratch);
     return error;
   }

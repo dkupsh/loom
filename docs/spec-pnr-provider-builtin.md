@@ -147,8 +147,8 @@ fragments, tags, compiled handshake owner models and fragments, potential
 Fabric-owned Temporal-switch contention relation incidence, progress
 dependencies, objective inputs, and reverse indexes.
 Freeze descriptor `loom.spatial_pnr.freeze.2.27` covers those observable
-domains and the typed seed closure outcomes below. Internal storage layout is
-not replay state.
+domains and the typed seed closure and Action outcomes below. Internal storage
+layout is not replay state.
 The frozen-model cache key is a SHA-256 over the domain
 `loom.spatial_pnr.frozen_model.key.v2.27`, whose minor follows the freeze
 descriptor, plus the exact `D/T/F/C/K` identities, the ResolvedConfig view
@@ -519,11 +519,19 @@ final closure report them as a work limit. Seed closure rolls back the routing
 move. A policy that admits unrouted obligations may retain the verified
 initializer candidate after the rollback. A local-transfer adoption probe
 reroutes only the nets its adoption touches and rejects an explicit
-register-FIFO selection that violates a route relation. A selected tag-set
-relation rejects an Action as intrinsically invalid when all its operands
-consist of explicit tag values or tags retained on unchanged routes. A
-violation involving an automatically assigned tag on a rerouted net or an
-automatically changed tag on a retained route remains incomplete.
+register-FIFO selection that violates a route relation.
+
+The Action classifier reports a violated tag-set relation as
+`IntrinsicInvalid` only when the batch leaves every RouteTree untouched and
+performs no automatic tag assignment or recoloring on any segment. Under
+those conditions, every operand value is either explicitly selected by the
+batch or retained unchanged. Any reroute, route rebuild, or binding change
+that changes a RouteTree makes the violation `NonClosure`, even if the
+batch pins every tag segment on the selected route. Automatic tag assignment
+also makes it `NonClosure`, even if the rebuilt values match their prior
+values. The Action boundary exposes `NonClosure` as `WorkLimit` outside
+transport exact repair, which receives the typed `NonClosure` and records the
+assignment as unknown.
 
 Every present, resident, and tag-encoding history channel accumulates the same
 Q-scaled normalized overuse, so one tag conflict prices one full normalized
@@ -788,13 +796,13 @@ add an invocation-local search no-good over the complete observed placement,
 attachment, and local versus external disposition tuple. Only an intrinsic
 rejection, such as an `Unreachable` route as
 [PathFinder Routing](#pathfinder-routing) classifies it, makes that no-good
-a proof; a probe whose route returns `NonClosure` or exhausts its work first
-records the assignment as unknown, and an enumeration that excluded an
-unknown assignment ends in `UnknownBudgetExhausted` rather than
-`RegionInfeasibleUnderFixedBoundary`. This temporary
-exclusion is not a promoted runtime-counterexample clause. A fixed-terminal
-certificate excludes only assignments for which its separating capacity proof
-remains valid. Certificate growth is monotonic inside one invocation and
+a proof. A probe whose route or tag relation returns `NonClosure`, or whose
+routing exhausts its work, first records the assignment as unknown. Excluding
+an unknown assignment makes an exhausted enumeration return
+`UnknownBudgetExhausted`. This temporary exclusion is not a promoted
+runtime-counterexample clause. A fixed-terminal certificate excludes only
+assignments for which its separating capacity proof remains valid.
+Certificate growth is monotonic inside one invocation and
 cannot become persistent Mapping state. A successful probe that realizes its
 assignment, removes the primary witness, and preserves atomic capacity is legal
 when its affected region closes. If unrelated transport witnesses remain, the
