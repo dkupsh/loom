@@ -9,6 +9,7 @@
 #include "Fabric/Identity/FabricHandshake.h"
 #include "Fabric/Identity/FabricRefImport.h"
 #include "Mapping/Artifact/ConfiguredHardwareProjection.h"
+#include "Mapping/Artifact/MappingProgressProjection.h"
 #include "Fabric/Identity/FabricMemoryServiceHandshake.h"
 #include "Mapping/IR/MappingOps.h"
 #include "Mapping/IR/MappingSchema.h"
@@ -574,6 +575,9 @@ public:
   const ConfiguredHardwareProjectionView &configuredHardware() const {
     return configuredHardware_;
   }
+  const MappingProgressClosure &progressClosure() const {
+    return progressClosure_;
+  }
   const ::loom::fabric::FabricHandshakeSelection &handshakeSelection() const {
     return handshakeSelection_;
   }
@@ -594,6 +598,7 @@ private:
       std::vector<SpatialResourceUseView> resourceUses,
       std::vector<SpatialPhysicalTagSegmentView> physicalTagSegments,
       ConfiguredHardwareProjectionView configuredHardware,
+      MappingProgressClosure progressClosure,
       ::loom::fabric::FabricHandshakeSelection handshakeSelection,
       ::loom::fabric::FabricMemoryServiceHandshakeSelection
           memoryServiceHandshakeSelection)
@@ -609,6 +614,7 @@ private:
         resourceUses_(std::move(resourceUses)),
         physicalTagSegments_(std::move(physicalTagSegments)),
         configuredHardware_(std::move(configuredHardware)),
+        progressClosure_(std::move(progressClosure)),
         handshakeSelection_(std::move(handshakeSelection)),
         memoryServiceHandshakeSelection_(
             std::move(memoryServiceHandshakeSelection)) {}
@@ -625,6 +631,7 @@ private:
   std::vector<SpatialResourceUseView> resourceUses_;
   std::vector<SpatialPhysicalTagSegmentView> physicalTagSegments_;
   ConfiguredHardwareProjectionView configuredHardware_;
+  MappingProgressClosure progressClosure_;
   ::loom::fabric::FabricHandshakeSelection handshakeSelection_;
   ::loom::fabric::FabricMemoryServiceHandshakeSelection
       memoryServiceHandshakeSelection_;

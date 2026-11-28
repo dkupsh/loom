@@ -647,20 +647,14 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
     if (!finalized)
       return failFinalization(finalized.takeError());
     ++restart.accounting.finalizedRestarts;
-    const auto &view = finalized->view();
-    auto progress = ::loom::mapping::deriveSpatialMappingProgressClosure(
-        inputs.dataflow, inputs.techMapping, inputs.fabric,
-        view.computeBindings(), view.registerFifoTransfers(), view.routeTrees(),
-        view.resourceUses(), view.physicalTagSegments());
-    if (!progress)
-      return failFinalization(progress.takeError());
-    if (progress->kind !=
+    const auto &progress = finalized->view().progressClosure();
+    if (progress.kind !=
         ::loom::mapping::MappingProgressClosureKind::ProvenNoClosedWaitSet) {
       restart.disposition = SpatialRestartDisposition::ProgressRejected;
       restart.diagnostic =
           "proof_not_established: " +
           ::loom::mapping::mappingProgressClosureReasonSpelling(
-              progress->reason)
+              progress.reason)
               .str();
       return;
     }

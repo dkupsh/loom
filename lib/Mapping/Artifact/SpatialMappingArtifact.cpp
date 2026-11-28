@@ -1123,6 +1123,7 @@ struct ImportedSpatialView final {
   std::vector<SpatialResourceUseView> resourceUses;
   std::vector<SpatialPhysicalTagSegmentView> physicalTagSegments;
   ConfiguredHardwareProjectionView configuredHardware;
+  MappingProgressClosure progressClosure;
   ::loom::fabric::FabricHandshakeSelection handshakeSelection;
   ::loom::fabric::FabricMemoryServiceHandshakeSelection
       memoryServiceHandshakeSelection;
@@ -1358,10 +1359,8 @@ importView(const ArtifactIdentity &mappingIdentity, ::mapping::SpatialOp root,
   case MappingProgressClosureKind::ProvenClosedWaitSet:
     return invalid("HardProgressViolation");
   case MappingProgressClosureKind::ProofNotEstablished:
-    // Proof debt is not structural invalidity. The ordinary Mapping remains
-    // importable, while production publication independently requires this
-    // exact closure to be ProvenNoClosedWaitSet or matching retirement
-    // evidence.
+    // Ordinary Mapping import permits proof debt. Publication admission uses
+    // the full closure retained on the view.
     break;
   }
 
@@ -1376,6 +1375,7 @@ importView(const ArtifactIdentity &mappingIdentity, ::mapping::SpatialOp root,
                              std::move(uses),
                              std::move(physicalTagSegments),
                              std::move(*configuredHardware),
+                             std::move(*progress),
                              std::move(handshake->selection),
                              std::move(handshake->memoryServices)};
 }
@@ -1728,6 +1728,7 @@ llvm::Expected<SpatialMappingView> SpatialMappingView::import(
       std::move(imported->routeTrees), std::move(imported->resourceUses),
       std::move(imported->physicalTagSegments),
       std::move(imported->configuredHardware),
+      std::move(imported->progressClosure),
       std::move(imported->handshakeSelection),
       std::move(imported->memoryServiceHandshakeSelection));
 }
