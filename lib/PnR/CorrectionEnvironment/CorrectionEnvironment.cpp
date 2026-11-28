@@ -78,7 +78,7 @@ llvm::Expected<std::shared_ptr<const CorrectionCorpus>> CorrectionCorpus::adopt(
       config.bytes != view.config().canonicalViewBytes())
     return fail(Failure::ConfigMismatch, "corpus does not carry exact C");
   // The view has already strictly adopted these exact config bytes.
-  auto annealing = adoptCounterpart(view, counterpart);
+  auto annealing = view.adoptCounterpart(counterpart);
   if (!annealing)
     return annealing.takeError();
   if (!decode && !files.empty())
@@ -245,7 +245,9 @@ CorrectionEnvironment::reset(std::optional<CorrectionFileSha256> overrideRoot) {
   if (run.statistics().ending ||
       run.objective().codes() !=
           llvm::ArrayRef(root.prepared->record_.objectiveCodes))
-    return fail(Failure::Objective, "restored correction root is inconsistent");
+    return llvm::make_error<CorrectionEnvironmentError>(
+        Failure::OwnerInternal, "restored correction root is inconsistent",
+        Owner::Correction);
 
   const auto &facts = root.prepared->facts();
   episode->phi =

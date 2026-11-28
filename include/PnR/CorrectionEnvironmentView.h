@@ -120,6 +120,11 @@ public:
   llvm::Error
   validateIdentity(const CorrectionEnvironmentIdentity &other) const;
 
+  /// Adopts the one counterpart config, which differs from C only in its
+  /// Spatial slot search.
+  llvm::Expected<ResolvedPnrConfigView>
+  adoptCounterpart(CorrectionConfigBytes counterpart) const;
+
 private:
   ResolvedCorrectionEnvironmentView(
       std::vector<std::uint8_t> bytes,

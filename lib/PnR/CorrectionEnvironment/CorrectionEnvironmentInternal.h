@@ -17,9 +17,6 @@ inline llvm::Error ownerError(InternalSpatialPnrGenerationReason owner,
       llvm::toString(std::move(error)), owner);
 }
 
-llvm::Expected<ResolvedPnrConfigView>
-adoptCounterpart(const ResolvedCorrectionEnvironmentView &view,
-                 CorrectionConfigBytes counterpart);
 bool validCounterpart(const ResolvedCorrectionEnvironmentView &view,
                       const ResolvedPnrConfigView &counterpart);
 

@@ -107,7 +107,7 @@ ResolvedCorrectionEnvironmentView::adopt(llvm::StringRef descriptor,
   auto config = adoptResolvedSpatialPnrConfigView(
       supplied.descriptor, supplied.bytes, supplied.digest);
   if (!config)
-    return fail(Failure::ConfigMismatch, llvm::toString(config.takeError()));
+    return fail(Failure::MalformedView, llvm::toString(config.takeError()));
   const auto &search = config->policy().search;
   if (!search.correctionPolicy())
     return fail(Failure::SlotSearch, "environment requires learned correction");
@@ -155,14 +155,14 @@ bool correction_detail::validCounterpart(
          sameSpatialPnrConfigOutsideSlotSearch(view.config(), counterpart);
 }
 
-llvm::Expected<ResolvedPnrConfigView> correction_detail::adoptCounterpart(
-    const ResolvedCorrectionEnvironmentView &view,
-    CorrectionConfigBytes counterpart) {
+llvm::Expected<ResolvedPnrConfigView>
+ResolvedCorrectionEnvironmentView::adoptCounterpart(
+    CorrectionConfigBytes counterpart) const {
   auto config = adoptResolvedSpatialPnrConfigView(
       counterpart.descriptor, counterpart.bytes, counterpart.digest);
   if (!config)
     return fail(Failure::CounterpartConfig, llvm::toString(config.takeError()));
-  if (!validCounterpart(view, *config))
+  if (!correction_detail::validCounterpart(*this, *config))
     return fail(Failure::CounterpartConfig,
                 "counterpart must differ only in its Spatial slot search");
   return config;
