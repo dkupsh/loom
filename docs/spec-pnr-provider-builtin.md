@@ -441,9 +441,13 @@ Split `t2s` outputs are routing conflicts rather than prices. Every route
 search, in PathFinder, exact repair, local transfer, lengthening, and learned
 correction alike, excludes a boundary output that the shared Mapping stream
 rule rejects against another net's current RouteTree, and every move close
-applies the same rule. When a PathFinder net finds no route only because
-other sweep members hold the peer output, it defers those members once in
-that iteration: it routes first and they reroute around it. The retry and each
+applies the same rule. When a PathFinder net finds no route while the current
+selections of other sweep members exclude an active split output for it, it
+defers those members once in that iteration: it routes first and they reroute
+around it. The trigger is a potential blocker, not a proof that the excluded
+output lies in the net's reachable topology or outside its route cut, so the
+deferral is a bounded heuristic: one that does not help costs only the retry
+and a whole-net reroute of each deferred member, and changes no outcome rule. The retry and each
 deferred member reroute as whole nets, because a multicast retry may hold a
 RouteTree that reaches only part of its sinks. Each net retries and is
 deferred at most once per iteration. A net that still finds no route while

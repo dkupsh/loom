@@ -691,10 +691,11 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
             netRouter_.beginConstraintSweep(constraintSweepNets_))
       return completeIterationFailure(std::move(error));
 
-    // A net that finds no route only because another sweep member holds the
-    // peer output of a split boundary may defer those members once: it routes
-    // first and they reroute around it. Each net retries and is deferred at
-    // most once per iteration, so the sweep stays bounded.
+    // A net that finds no route while other sweep members' split boundary
+    // selections exclude an output for it may defer those members once: it
+    // routes first and they reroute around it. The excluded output need not
+    // be what blocked the route, so this is a bounded heuristic: each net
+    // retries and is deferred at most once per iteration.
     sweepOrder_.assign(constraintSweepNets_.begin(),
                        constraintSweepNets_.end());
     streamSweepMarks_.assign(

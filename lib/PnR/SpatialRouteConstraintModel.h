@@ -123,7 +123,9 @@ public:
                      PnrIndex logicalNet);
   llvm::Error finishNet(PnrIndex logicalNet);
   /// Appends the sweep members, not yet deferred, whose current boundary
-  /// stream selections exclude a traversal for `logicalNet`.
+  /// stream selections exclude an active traversal for `logicalNet`. These
+  /// are potential blockers: the traversal need not be reachable by the route
+  /// that failed.
   llvm::Error boundaryStreamBlockers(const SpatialCandidateState &candidate,
                                      PnrIndex logicalNet,
                                      std::vector<PnrIndex> &blockers);
