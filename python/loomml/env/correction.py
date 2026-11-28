@@ -61,6 +61,23 @@ def _precondition(message):
     return error
 
 
+def _is_ordinal(value):
+    return isinstance(value, (int, np.integer)) and not isinstance(value, bool)
+
+
+def _action_ordinals(action):
+    """An action is an integer array of shape (2,) or a list or tuple of two
+    integers, of any width; their exact values reach the native step, which
+    refuses ordinals outside the current support."""
+    if isinstance(action, np.ndarray):
+        if action.shape == ACTION_SPACE.shape and action.dtype.kind in "iu":
+            return tuple(action.tolist())
+    elif isinstance(action, (list, tuple)) and len(action) == 2:
+        if all(_is_ordinal(ordinal) for ordinal in action):
+            return tuple(int(ordinal) for ordinal in action)
+    raise _precondition("a correction action is two integer ordinals")
+
+
 def _step_info(native):
     info = {
         PROBE_OUTCOME: native.outcome,
@@ -113,18 +130,7 @@ class CorrectionEnv(gym.Env):
         return observation, {ROOT_SHA256: root_sha256}
 
     def step(self, action):
-        # Any pair of integers, of any width, keeps its exact values; the
-        # native step refuses ordinals outside the current support.
-        try:
-            ordinals = tuple(action)
-        except TypeError:
-            ordinals = ()
-        if len(ordinals) != 2 or not all(
-            isinstance(ordinal, (int, np.integer)) and not isinstance(ordinal, bool)
-            for ordinal in ordinals
-        ):
-            raise _precondition("a correction action is two integer ordinals")
-        anchor, value = (int(ordinal) for ordinal in ordinals)
+        anchor, value = _action_ordinals(action)
         observation, reward, terminated, truncated, native = self._environment.step(
             anchor, value
         )

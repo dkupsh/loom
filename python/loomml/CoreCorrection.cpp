@@ -476,9 +476,17 @@ public:
       environment_.pending_.rethrow(std::move(error));
     }
 
-    /// Hands a converted result back. Conversion may run Python, so the
-    /// process is checked once more.
-    nb::object deliver(nb::object result) {
+    /// Converts a result for Python and hands it back. Conversion may run
+    /// Python that forks, then returns or raises, so the process is checked
+    /// once more either way.
+    template <typename Convert> nb::object deliver(Convert &&convert) {
+      nb::object result;
+      try {
+        result = convert();
+      } catch (...) {
+        refuseForked();
+        throw;
+      }
       refuseForked();
       return result;
     }
@@ -591,8 +599,10 @@ nb::object reset(nb::handle self, std::optional<nb::bytes> root) {
     override = sha256Of(*root);
   auto result = use.finish(
       unlocked([&] { return environment.native().reset(override); }));
-  return use.deliver(nb::make_tuple(observationViews(*result.observation, self),
-                                    bytesOf(result.info.root.fileSha256)));
+  return use.deliver([&] {
+    return nb::make_tuple(observationViews(*result.observation, self),
+                          bytesOf(result.info.root.fileSha256));
+  });
 }
 
 /// An action ordinal is any Python integer; one outside the native index
@@ -629,9 +639,11 @@ nb::object step(nb::handle self, const nb::int_ &anchor,
   const SpatialCorrectionAction action{*anchorOrdinal, *valueOrdinal};
   auto result =
       use.finish(unlocked([&] { return environment.native().step(action); }));
-  return use.deliver(nb::make_tuple(observationViews(*result.observation, self),
-                                    result.reward, result.terminated,
-                                    result.truncated, std::move(result.info)));
+  return use.deliver([&] {
+    return nb::make_tuple(observationViews(*result.observation, self),
+                          result.reward, result.terminated, result.truncated,
+                          std::move(result.info));
+  });
 }
 
 //===----------------------------------------------------------------------===//
@@ -1136,12 +1148,14 @@ void bindEnvironment(nb::module_ &module) {
       .def_prop_ro("next_episode",
                    [](Environment &environment) {
                      Environment::Use use(environment);
-                     return use.deliver(
-                         nb::cast(environment.native().nextEpisode()));
+                     return use.deliver([&] {
+                       return nb::cast(environment.native().nextEpisode());
+                     });
                    })
       .def_prop_ro("reset_statistics", [](Environment &environment) {
         Environment::Use use(environment);
-        return use.deliver(nb::cast(environment.native().resetStatistics()));
+        return use.deliver(
+            [&] { return nb::cast(environment.native().resetStatistics()); });
       });
 
   nb::list members;

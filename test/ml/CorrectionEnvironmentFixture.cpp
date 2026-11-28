@@ -29,6 +29,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <cstdlib>
+#include <limits>
 
 namespace {
 
@@ -178,10 +179,11 @@ ResolvedConfig annealingConfig() {
   return resolved;
 }
 
-ResolvedConfig learnedConfig(const ResolvedConfig &annealing) {
+ResolvedConfig learnedConfig(const ResolvedConfig &annealing,
+                             std::uint64_t stepLimitFloor) {
   auto learned = annealing;
   learned.dse.spatialPnr.search.searchMode = loom::ResolvedSpatialPnrSlotSearch{
-      loom::ResolvedPnrCorrectionPolicy{4, 0, 3}};
+      loom::ResolvedPnrCorrectionPolicy{stepLimitFloor, 0, 3}};
   return learned;
 }
 
@@ -226,7 +228,10 @@ int main(int argc, char **argv) {
   const auto &dataflow = dataflowArtifact.view();
   const auto fabric = buildTwoPlacementFabric(store);
   const auto annealing = annealingConfig();
-  const auto learned = learnedConfig(annealing);
+  const auto learned = learnedConfig(annealing, 4);
+  // A step limit beyond the correction run's native decision capacity.
+  const auto unbounded =
+      learnedConfig(annealing, std::numeric_limits<std::uint64_t>::max());
 
   const auto techConfig =
       take(lmapping::projectResolvedTechMappingConfigView(learned));
@@ -258,6 +263,8 @@ int main(int argc, char **argv) {
   llvm::json::Object output{
       {"config", configJson(learnedView)},
       {"counterpart", configJson(annealingView)},
+      {"unbounded_config",
+       configJson(take(pnr::projectResolvedSpatialPnrConfigView(unbounded)))},
       {"problem",
        llvm::json::Object{
            {"dataflow", referenceJson(::dataflow::canonicalDataflowSchema,

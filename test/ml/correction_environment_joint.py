@@ -92,6 +92,7 @@ class Fixture:
         fixture = json.loads(output)
         self.config = config_bytes(fixture["config"])
         self.counterpart = config_bytes(fixture["counterpart"])
+        self.unbounded = config_bytes(fixture["unbounded_config"])
         problem = fixture["problem"]
         self.problem = core.ProblemRef(
             *(
@@ -483,7 +484,9 @@ def check_episodes(fixture, corpus, roots):
         assert env.ACTION_SPACE.contains(np.asarray(action, np.int32))
         info = gym_env.step(action)[4]
         assert info[env.PROBE_OUTCOME] == core.ProbeOutcome.COMMITTED, action
-    for action in ([0.0, 1.0], [True, 0], [0], np.zeros((1, 2), np.int32), 7):
+    for action in ([0.0, 1.0], [True, 0], [0], np.zeros((1, 2), np.int32), 7,
+                   {0: 8, 1: 9}, {0, 1}, iter([0, 1]), (o for o in (0, 1)),
+                   np.array([0.0, 1.0]), [np.bool_(False), 0], "01"):
         raises(core.PreconditionError, core.Failure.PRECONDITION,
                lambda: gym_env.step(action))
 
@@ -534,6 +537,18 @@ def check_failure_table():
     assert core.Failure.ANNEALING_FEASIBLE in core.ROOT_REJECTION_REASONS
     assert all(table[reason] is core.PreconditionError
                for reason in core.ROOT_REJECTION_REASONS)
+
+
+def check_owner_internal(fixture):
+    """A step limit beyond the native decision capacity is an owner failure."""
+    view = core.EnvironmentView.project(fixture.unbounded)
+    error = raises(
+        core.OwnerInternalError,
+        core.Failure.OWNER_INTERNAL,
+        lambda: core.prepare_root(
+            view, fixture.problem, core.RootRecipe.empty(0), fixture.store),
+    )
+    assert error.owner == core.OwnerReason.CORRECTION
 
 
 def check_failures(fixture, corpus, roots):
@@ -810,8 +825,19 @@ def check_fork(fixture, corpus, roots):
         native.reset(roots[1])
         assert EXPORT_HOOK.action is None
 
+    class ExportFailure(Exception):
+        pass
+
+    def failing_export(fork):
+        def fork_and_raise():
+            fork()
+            raise ExportFailure
+        EXPORT_HOOK.action = fork_and_raise
+        native.reset(roots[1])
+
     for call, parent in ((returning, b"admitted"), (raising, b"Refusal"),
-                         (finalizing, b"admitted"), (exporting, b"admitted")):
+                         (finalizing, b"admitted"), (exporting, b"admitted"),
+                         (failing_export, b"ExportFailure")):
         result = run_forking(call)
         assert result == (parent, b"refused"), (call.__name__, result)
     assert native.reset()[1] == roots[1]
@@ -871,6 +897,7 @@ def main():
     np.asarray = EXPORT_HOOK
     fixture = Fixture(ARGUMENTS.work.resolve() / ARGUMENTS.order)
     check_failure_table()
+    check_owner_internal(fixture)
     check_outcomes_as_data(fixture)
     check_persisted_records(fixture)
     corpus, roots = build(
