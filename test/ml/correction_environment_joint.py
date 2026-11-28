@@ -735,10 +735,31 @@ def check_distribution(fixture, corpus, roots):
         return roots[stream.next_bounded(len(roots))]
 
     native.install_distribution(fixture.view.identity, core.Split.TRAIN, roots, lend)
+    foreign_bound = {}
+
+    def lend_bound(stream):
+        def use():
+            try:
+                stream.next_bounded(LoudIndex(2))
+                foreign_bound["result"] = "admitted"
+            except core.PreconditionError as error:
+                foreign_bound["result"] = error.reason
+        worker = threading.Thread(target=use)
+        worker.start()
+        worker.join()
+        for bound in (LoudIndex(2), 2.0, -1, 1 << 64):
+            raises(core.PreconditionError, core.Failure.PRECONDITION,
+                   lambda: stream.next_bounded(bound))
+        return roots[stream.next_bounded(len(roots))]
     words = native.reset_statistics.random_words
     native.reset()
     assert foreign["result"] == core.Failure.PRECONDITION
     assert native.reset_statistics.random_words == words + 1
+    native.install_distribution(
+        fixture.view.identity, core.Split.TRAIN, roots, lend_bound)
+    native.reset()
+    assert foreign_bound["result"] == core.Failure.PRECONDITION
+    assert LoudIndex.calls == 0
 
 
 class LoudMeta(type):
@@ -761,6 +782,18 @@ class LoudInt(int, metaclass=LoudMeta):
 
 class LoudList(list, metaclass=LoudMeta):
     pass
+
+
+class LoudIndex(int):
+    """An int whose index conversion is caller code."""
+
+    calls = 0
+
+    def __index__(self):
+        LoudIndex.calls += 1
+        raise RuntimeError("caller code ran")
+
+    __int__ = __index__
 
 
 class LoudKey(str):
@@ -791,18 +824,17 @@ CANDIDATE_COLUMNS = {
 
 
 def check_candidate_sets(fixture, corpus, roots):
-    """Candidate sets come from the native owner for the current observation
-    and stay intact after the state changes."""
+    """Candidate sets come from the native owner for the observation copy a
+    policy scored, and a copy is checked before the native builder reads it."""
     native = create(fixture, corpus)
     gym_env = env.CorrectionEnv(native)
-    raises(core.PreconditionError, core.Failure.PRECONDITION,
-           lambda: native.candidate_set(0))
     empty, restart = roots
     observed = {}
     for root in roots:
         observation, _ = gym_env.reset(options={env.START_ROOT: root})
         domain, bound = anchor_state(observation)
-        candidates = gym_env.candidate_set(0)
+        copy = snapshot(observation)
+        candidates = core.candidate_set(copy, 0)
         assert candidates.keys() == CANDIDATE_COLUMNS.keys() | {"features"}
         for name, dtype in CANDIDATE_COLUMNS.items():
             assert candidates[name].dtype == dtype and candidates[name].shape == (domain,)
@@ -810,20 +842,50 @@ def check_candidate_sets(fixture, corpus, roots):
         assert features.dtype == np.float32 and features.shape == (domain, 11)
         # Every value but the current binding is supported.
         assert int(candidates["supported"].sum()) == domain - int(bound)
-        observed[root] = {name: array.copy() for name, array in candidates.items()}
+        live = core.candidate_set(observation, 0)
+        assert all(np.array_equal(live[name], candidates[name]) for name in live)
+        observed[root] = (copy, {name: array.copy() for name, array in candidates.items()})
         for anchor in (1, -1, True, 1.0):
             raises(core.PreconditionError, core.Failure.PRECONDITION,
-                   lambda: native.candidate_set(anchor))
-    retained = gym_env.candidate_set(0)
-    before = {name: array.copy() for name, array in retained.items()}
-    supported = int(np.flatnonzero(retained["supported"])[0])
-    gym_env.step([0, supported])
-    assert all(np.array_equal(retained[name], before[name]) for name in before)
-    assert not np.array_equal(gym_env.candidate_set(0)["supported"],
-                              before["supported"])
+                   lambda: core.candidate_set(copy, anchor))
+
+    # The scored copy keeps its candidates after the environment moves on.
+    copy, expected = observed[restart]
+    supported = int(np.flatnonzero(expected["supported"])[0])
     gym_env.reset(options={env.START_ROOT: restart})
-    again = gym_env.candidate_set(0)
-    assert all(np.array_equal(again[name], observed[restart][name]) for name in again)
+    gym_env.step([0, supported])
+    again = core.candidate_set(copy, 0)
+    assert all(np.array_equal(again[name], expected[name]) for name in again)
+
+    def altered(**members):
+        return {**copy, **members}
+
+    kind = copy["node_kind"]
+    arc_target = copy["arc_target"].copy()
+    arc_target[0] = len(kind)
+    domain = copy["node_domain_size"].copy()
+    domain[domain > 0] += 1
+    exclusions = {
+        "domain_exclusion_anchor": np.array([0], np.int32),
+        "domain_exclusion_occurrence": np.array([0], np.int32),
+        "domain_exclusion_context": np.array([999], np.int16),
+    }
+    for malformed in (
+        [copy], dict(list(copy.items())[:-1]), {**copy, "extra": copy["global"]},
+        altered(node_kind=copy["node_kind"].astype(np.int16)),
+        altered(node_kind=copy["node_kind"][:-1]),
+        altered(node_kind=copy["node_kind"].tolist()),
+        altered(node_kind=np.ma.masked_array(copy["node_kind"])),
+        altered(node_kind=np.full_like(copy["node_kind"], 42)),
+        altered(arc_target=arc_target),
+        altered(**{"global": copy["global"][:-1]}),
+        altered(class_support=copy["class_support"][:-1]),
+        altered(node_domain_size=domain),
+        altered(**exclusions),
+        {LoudKey(name): value for name, value in copy.items()},
+    ):
+        raises(core.PreconditionError, core.Failure.PRECONDITION,
+               lambda: core.candidate_set(malformed, 0))
 
     # Support is validated inside the ownership guard, without caller code.
     for support in (LoudList(roots), iter(roots), [roots[0], LoudDigest(roots[1])],

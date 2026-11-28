@@ -331,12 +331,48 @@ const CorrectionDomainExclusions &part(const CorrectionObservation &observation,
   return observation.domainExclusions;
 }
 
+CorrectionNodeColumns &part(CorrectionObservation &observation,
+                            const CorrectionNodeColumns *) {
+  return observation.nodes;
+}
+CorrectionArcColumns &part(CorrectionObservation &observation,
+                           const CorrectionArcColumns *) {
+  return observation.arcs;
+}
+CorrectionDomainExclusions &part(CorrectionObservation &observation,
+                                 const CorrectionDomainExclusions *) {
+  return observation.domainExclusions;
+}
+
+/// numpy.ndarray itself; only exact arrays are read, so no caller code runs.
+PyObject *numpyArrayType() {
+  static PyObject *type =
+      nb::object(nb::module_::import_("numpy").attr("ndarray")).release().ptr();
+  return type;
+}
+
+/// Copies one exact one-dimensional numpy array of element type T.
+template <typename T> std::optional<std::vector<T>> arrayCopy(PyObject *item) {
+  if (reinterpret_cast<PyObject *>(Py_TYPE(item)) != numpyArrayType())
+    return std::nullopt;
+  nb::ndarray<const T, nb::ndim<1>, nb::device::cpu> array;
+  if (!nb::try_cast(nb::handle(item), array, false))
+    return std::nullopt;
+  const auto view = array.view();
+  std::vector<T> values(array.shape(0));
+  for (std::size_t i = 0; i != values.size(); ++i)
+    values[i] = view(i);
+  return values;
+}
+
 struct ObservationMember final {
   const char *name;
   const char *dtype;
   /// Zero for a variable-length member.
   std::size_t length;
   nb::object (*view)(const CorrectionObservation &, nb::handle);
+  /// Copies the member from a caller's array; false when it does not match.
+  bool (*adopt)(PyObject *, CorrectionObservation &);
 };
 
 template <typename> struct ColumnTraits;
@@ -354,6 +390,14 @@ template <auto Column> ObservationMember column(const char *name) {
             const auto &values =
                 part(observation, static_cast<const Part *>(nullptr)).*Column;
             return arrayView(values.data(), values.size(), owner);
+          },
+          [](PyObject *item, CorrectionObservation &observation) {
+            auto values = arrayCopy<typename Traits::Value>(item);
+            if (!values)
+              return false;
+            part(observation, static_cast<const Part *>(nullptr)).*Column =
+                std::move(*values);
+            return true;
           }};
 }
 
@@ -396,11 +440,25 @@ const std::array<ObservationMember, 28> observationMembers = {{
      [](const CorrectionObservation &observation, nb::handle owner) {
        return arrayView(observation.global.data(), observation.global.size(),
                         owner);
+     },
+     [](PyObject *item, CorrectionObservation &observation) {
+       auto values = arrayCopy<GlobalFeatures::value_type>(item);
+       if (!values || values->size() != observation.global.size())
+         return false;
+       llvm::copy(*values, observation.global.begin());
+       return true;
      }},
     {"class_support", dtypeName<std::uint8_t>(), 0,
      [](const CorrectionObservation &observation, nb::handle owner) {
        return arrayView(observation.classSupport.data(),
                         observation.classSupport.size(), owner);
+     },
+     [](PyObject *item, CorrectionObservation &observation) {
+       auto values = arrayCopy<std::uint8_t>(item);
+       if (!values)
+         return false;
+       observation.classSupport = std::move(*values);
+       return true;
      }},
     column<&Exclusions::anchor>("domain_exclusion_anchor"),
     column<&Exclusions::occurrence>("domain_exclusion_occurrence"),
@@ -537,13 +595,6 @@ public:
 
   CorrectionEnvironment &native() { return *native_; }
 
-  /// The native observation of the latest reset or step, owned by the
-  /// native instance; null before the first reset.
-  const CorrectionObservation *observation() const { return observation_; }
-  void observe(const CorrectionObservation *observation) {
-    observation_ = observation;
-  }
-
   /// Binds the training owner's draw. The callable stays visible to the
   /// garbage collector through this instance.
   llvm::Error installDistribution(CorrectionRootDistribution distribution,
@@ -615,7 +666,6 @@ private:
   bool busy_ = false;
   PendingException pending_;
   nb::object draw_;
-  const CorrectionObservation *observation_ = nullptr;
 };
 
 PyType_Slot environmentSlots[] = {
@@ -667,7 +717,6 @@ nb::object reset(nb::handle self, nb::handle root) {
   }
   auto result = use.finish(
       unlocked([&] { return environment.native().reset(override); }));
-  environment.observe(result.observation);
   return use.deliver([&] {
     return nb::make_tuple(observationViews(*result.observation, self,
                                            [&] { use.checkProcess(); }),
@@ -711,7 +760,6 @@ nb::object step(nb::handle self, nb::handle anchor, nb::handle value) {
   const SpatialCorrectionAction action{*anchorOrdinal, *valueOrdinal};
   auto result =
       use.finish(unlocked([&] { return environment.native().step(action); }));
-  environment.observe(result.observation);
   return use.deliver([&] {
     return nb::make_tuple(observationViews(*result.observation, self,
                                            [&] { use.checkProcess(); }),
@@ -720,21 +768,145 @@ nb::object step(nb::handle self, nb::handle anchor, nb::handle value) {
   });
 }
 
-/// The native candidate set of one anchor in the instance's current
-/// observation, as arrays the caller owns: each stays valid after later
-/// steps and resets.
-nb::object candidateSet(nb::handle self, nb::handle anchor) {
-  auto &environment = nb::cast<Environment &>(self);
-  Environment::Use use(environment);
-  const auto *observation = environment.observation();
-  if (!observation)
-    raisePrecondition("a candidate set requires an observation");
+//===----------------------------------------------------------------------===//
+// Candidate sets
+//===----------------------------------------------------------------------===//
+
+/// Copies a caller's observation, such as the copy a policy scored, through
+/// the member table. Only an exact dict of exact str keys and exact numpy
+/// arrays of the member widths is read, so no caller code runs.
+CorrectionObservation observationCopy(nb::handle observation) {
+  PyObject *members = observation.ptr();
+  if (!PyDict_CheckExact(members) ||
+      PyDict_Size(members) !=
+          static_cast<Py_ssize_t>(observationMembers.size()))
+    raisePrecondition("an observation is a dict of its members");
+  Py_ssize_t position = 0;
+  PyObject *key, *value;
+  while (PyDict_Next(members, &position, &key, &value))
+    if (!PyUnicode_CheckExact(key))
+      raisePrecondition("an observation is a dict of its members");
+  CorrectionObservation copy;
+  for (const auto &member : observationMembers) {
+    PyObject *item = PyDict_GetItemString(members, member.name);
+    if (!item || !member.adopt(item, copy))
+      raisePrecondition(std::string("observation member ") + member.name +
+                        " is not a one-dimensional array of its width");
+  }
+  return copy;
+}
+
+/// Checks the structure buildCorrectionCandidateSet reads from an
+/// observation that did not come from the native owner, so the builder only
+/// indexes within it: consistent column lengths, enum ranges, arc endpoints,
+/// class-support rows, the anchor, and exclusions that are exactly the
+/// ordered subsequence of the anchor's values the builder skips, leaving as
+/// many values as the anchor's domain size.
+void checkCandidateInput(const CorrectionObservation &observation,
+                         PnrIndex anchor) {
+  const auto refuse = [](const char *message) { raisePrecondition(message); };
+  const auto &nodes = observation.nodes;
+  const auto count = nodes.kind.size();
+  bool sameLength = count <= std::numeric_limits<std::int32_t>::max();
+  std::apply(
+      [&](const auto &...columns) {
+        ((sameLength &= columns.size() == count), ...);
+      },
+      nodes.columns());
+  const auto &arcs = observation.arcs;
+  const auto &exclusions = observation.domainExclusions;
+  if (!sameLength || arcs.source.size() != arcs.kind.size() ||
+      arcs.target.size() != arcs.kind.size() ||
+      arcs.attribute.size() != arcs.kind.size() ||
+      exclusions.occurrence.size() != exclusions.anchor.size() ||
+      exclusions.context.size() != exclusions.anchor.size())
+    refuse("observation columns differ in length");
+
+  constexpr auto lastNode =
+      static_cast<std::int8_t>(CorrectionNodeKind::LogicalNet);
+  constexpr auto lastOccurrence =
+      static_cast<std::int8_t>(CorrectionNodeKind::OtherOccurrence);
+  constexpr auto lastArc =
+      static_cast<std::int8_t>(CorrectionArcKind::RoutedOver);
+  std::size_t rows = 0;
+  std::int32_t maxClass = -1;
+  std::vector<std::int32_t> anchors;
+  for (std::size_t node = 0; node != count; ++node) {
+    const auto kind = nodes.kind[node];
+    if (kind < 0 || kind > lastNode || nodes.hardwareClass[node] < -1)
+      refuse("observation node kind or hardware class out of range");
+    rows += kind <= lastOccurrence;
+    maxClass = std::max(maxClass, nodes.hardwareClass[node]);
+    if (nodes.movable[node] == 1)
+      anchors.push_back(static_cast<std::int32_t>(node));
+  }
+  std::vector<std::int32_t> parent(count, -1);
+  for (std::size_t arc = 0; arc != arcs.kind.size(); ++arc) {
+    const auto source = arcs.source[arc];
+    const auto target = arcs.target[arc];
+    if (arcs.kind[arc] < 0 || arcs.kind[arc] > lastArc || source < 0 ||
+        target < 0 || static_cast<std::size_t>(source) >= count ||
+        static_cast<std::size_t>(target) >= count)
+      refuse("observation arc kind or endpoint out of range");
+    if (arcs.kind[arc] ==
+        static_cast<std::int8_t>(CorrectionArcKind::ContainedIn))
+      parent[source] = target;
+  }
+  if (anchor >= anchors.size())
+    refuse("a candidate set names an anchor of the observation");
+  const auto node = anchors[anchor];
+  const auto hardwareClass = nodes.hardwareClass[node];
+  if (hardwareClass < 0 || nodes.domainSize[node] < 0)
+    refuse("the anchor has no hardware class or domain size");
+  const std::size_t stride = (static_cast<std::size_t>(maxClass) + 8) / 8;
+  if (observation.classSupport.size() != rows * stride)
+    refuse("class support rows do not match the observation's occurrences");
+  if (!std::is_sorted(exclusions.anchor.begin(), exclusions.anchor.end()))
+    refuse("domain exclusions are not ordered by anchor");
+
+  const auto [first, last] =
+      std::equal_range(exclusions.anchor.begin(), exclusions.anchor.end(),
+                       static_cast<std::int32_t>(anchor));
+  auto skip = static_cast<std::size_t>(first - exclusions.anchor.begin());
+  const auto skipEnd =
+      static_cast<std::size_t>(last - exclusions.anchor.begin());
+  std::int64_t values = 0;
+  std::size_t row = 0;
+  for (std::size_t occurrence = 0; occurrence != count; ++occurrence) {
+    if (nodes.kind[occurrence] > lastOccurrence)
+      continue;
+    const auto byte =
+        observation.classSupport[row++ * stride + hardwareClass / 8];
+    if ((byte & (1U << (hardwareClass % 8))) == 0)
+      continue;
+    const auto pe = parent[occurrence];
+    const std::int64_t begin = pe < 0 ? -1 : 0;
+    const std::int64_t end = pe < 0 ? 0 : nodes.contextCapacity[pe];
+    values += std::max<std::int64_t>(end - begin, 0);
+    // The builder skips each exclusion as its value comes up, in context
+    // order, so only an ascending run inside this occurrence matches.
+    for (std::int64_t previous = begin - 1;
+         skip != skipEnd &&
+         exclusions.occurrence[skip] == static_cast<std::int32_t>(occurrence) &&
+         exclusions.context[skip] > previous &&
+         exclusions.context[skip] >= begin && exclusions.context[skip] < end;
+         ++skip, --values)
+      previous = exclusions.context[skip];
+  }
+  if (skip != skipEnd || values != nodes.domainSize[node])
+    refuse("domain exclusions and domain size disagree with class support");
+}
+
+/// The native candidate set of one anchor of an observation copy, as arrays
+/// the caller owns.
+nb::object candidateSet(nb::handle observation, nb::handle anchor) {
+  auto copy = observationCopy(observation);
   const auto ordinal = actionOrdinal(anchor);
-  const auto anchors = llvm::count(observation->nodes.movable, 1);
-  if (!ordinal || *ordinal >= static_cast<std::uint64_t>(anchors))
+  if (!ordinal)
     raisePrecondition("a candidate set names an anchor of the observation");
+  checkCandidateInput(copy, *ordinal);
   auto *set = new CorrectionCandidateSet(unlocked([&] {
-    return buildCorrectionCandidateSet(*observation,
+    return buildCorrectionCandidateSet(copy,
                                        static_cast<std::int32_t>(*ordinal));
   }));
   nb::capsule owner(set, [](void *pointer) noexcept {
@@ -744,25 +916,17 @@ nb::object candidateSet(nb::handle self, nb::handle anchor) {
   constexpr auto width = std::tuple_size_v<
       std::decay_t<decltype(CorrectionCandidateSet::features)>::value_type>;
   static const float noFeatures = 0;
-  return use.deliver([&] {
-    nb::dict candidates;
-    const auto check = [&] { use.checkProcess(); };
-    candidates["occurrence"] = arrayView(set->occurrence.data(), rows, owner);
-    check();
-    candidates["context"] = arrayView(set->context.data(), rows, owner);
-    check();
-    candidates["context_state"] =
-        arrayView(set->contextState.data(), rows, owner);
-    check();
-    candidates["supported"] = arrayView(set->supported.get(), rows, owner);
-    check();
-    candidates["features"] =
-        nb::cast(nb::ndarray<nb::numpy, const float, nb::ndim<2>>(
-            rows ? set->features.front().data() : &noFeatures, {rows, width},
-            owner));
-    check();
-    return candidates;
-  });
+  nb::dict candidates;
+  candidates["occurrence"] = arrayView(set->occurrence.data(), rows, owner);
+  candidates["context"] = arrayView(set->context.data(), rows, owner);
+  candidates["context_state"] =
+      arrayView(set->contextState.data(), rows, owner);
+  candidates["supported"] = arrayView(set->supported.get(), rows, owner);
+  candidates["features"] =
+      nb::cast(nb::ndarray<nb::numpy, const float, nb::ndim<2>>(
+          rows ? set->features.front().data() : &noFeatures, {rows, width},
+          owner));
+  return candidates;
 }
 
 //===----------------------------------------------------------------------===//
@@ -1214,6 +1378,11 @@ void bindValues(nb::module_ &module) {
           [](const Corpus &corpus) { return corpus.handle->identity(); })
       .def_prop_ro("split",
                    [](const Corpus &corpus) { return corpus.handle->split(); });
+  module.def("candidate_set", &candidateSet, nb::arg("observation").none(),
+             nb::arg("anchor").none(),
+             "The native candidate set of one anchor of an observation, such "
+             "as a policy's copy, after checking the structure the native "
+             "builder reads.");
   module.def("prepare_root", &prepareRoot, nb::arg("view"), nb::arg("problem"),
              nb::arg("recipe"), nb::arg("store"),
              nb::arg("counterpart") = nb::none());
@@ -1269,10 +1438,21 @@ void bindEnvironment(nb::module_ &module) {
       .def(
           "next_u64",
           [](const RootRandomStream &random) { return random.get().nextU64(); })
-      .def("next_bounded",
-           [](const RootRandomStream &random, std::uint64_t upperBound) {
-             return take(random.get().nextBounded(upperBound));
-           });
+      .def(
+          "next_bounded",
+          [](const RootRandomStream &random, nb::handle upperBound) {
+            auto &stream = random.get();
+            if (!PyLong_CheckExact(upperBound.ptr()))
+              raisePrecondition("a draw bound is an exact Python integer");
+            const auto bound = PyLong_AsUnsignedLongLong(upperBound.ptr());
+            if (bound == static_cast<unsigned long long>(-1) &&
+                PyErr_Occurred()) {
+              PyErr_Clear();
+              raisePrecondition("a draw bound is an unsigned 64-bit integer");
+            }
+            return take(stream.nextBounded(bound));
+          },
+          nb::arg("upper_bound").none());
 
   nb::class_<Environment>(module, "Environment",
                           nb::type_slots(environmentSlots))
@@ -1299,7 +1479,7 @@ void bindEnvironment(nb::module_ &module) {
            "outside the collector, so a draw holds no observation view.")
       .def("reset", &reset, nb::arg("root").none() = nb::none())
       .def("step", &step, nb::arg("anchor").none(), nb::arg("value").none())
-      .def("candidate_set", &candidateSet, nb::arg("anchor").none())
+
       .def_prop_ro("next_episode",
                    [](Environment &environment) {
                      Environment::Use use(environment);

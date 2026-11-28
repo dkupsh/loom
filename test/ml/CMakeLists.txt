@@ -25,4 +25,11 @@ if(LOOM_BUILD_PYTHON)
     LoomADGBuilder LoomCorrectionEnvironment LoomPnR LoomPnRGenerator
     LoomTechMapping MLIRArithDialect MLIRDataflow MLIRDLTIDialect
     MLIRFuncDialect MLIRIR MLIRLLVMDialect MLIRMapping MLIRParser LLVMSupport)
+  # The lit targets are defined after this directory; build the fixture for
+  # them once they exist. Deferred arguments expand when the call runs.
+  cmake_path(GET CMAKE_CURRENT_SOURCE_DIR PARENT_PATH _loom_test_dir)
+  cmake_language(DEFER DIRECTORY "${_loom_test_dir}" CALL
+    add_dependencies check-loom loom-correction-environment-fixture)
+  cmake_language(DEFER DIRECTORY "${_loom_test_dir}" CALL
+    add_dependencies check-loom-ml loom-correction-environment-fixture)
 endif()
