@@ -867,17 +867,35 @@ def check_candidate_sets(fixture, corpus, roots):
         return buffer[1:].view(array.dtype)
 
     # Unaligned and strided columns are read by value and give the same set.
+    def packed(array):
+        # A field of a packed record: a byte stride that is not a multiple of
+        # the element size.
+        record = np.zeros(array.size, np.dtype([("pad", np.uint8), ("value", array.dtype)]))
+        record["value"] = array
+        return record["value"]
+
     shifted = {name: unaligned(array) for name, array in copy.items()}
     strided = {name: np.repeat(array, 2)[::2] for name, array in copy.items()}
+    fields = {name: packed(array) for name, array in copy.items()}
     assert not shifted["node_fan_in"].flags.aligned
     assert not strided["node_fan_in"].flags.c_contiguous
-    for layout in (shifted, strided):
+    assert fields["node_domain_size"].strides == (5,)
+    for layout in (shifted, strided, fields):
         moved = core.candidate_set(layout, 0)
         assert all(np.array_equal(moved[name], expected[name]) for name in moved)
 
     contained_in = np.int8(3)  # CorrectionArcKind::ContainedIn
-    pe = int(copy["arc_target"][copy["arc_kind"] == contained_in][0])
+    parent_of = dict(zip(copy["arc_source"][copy["arc_kind"] == contained_in].tolist(),
+                         copy["arc_target"][copy["arc_kind"] == contained_in].tolist()))
+    # A PE in the anchor's domain whose contexts exceed the ordinal width,
+    # with the anchor's domain size grown to match so only the width differs.
+    candidate_occurrences = set(expected["occurrence"].tolist())
+    pe = parent_of[min(candidate_occurrences)]
+    on_pe = sum(parent_of.get(occurrence) == pe for occurrence in candidate_occurrences)
     wide = copy["node_context_capacity"].copy()
+    grown = copy["node_domain_size"].copy()
+    anchor_node = int(np.flatnonzero(copy["node_movable"] == 1)[0])
+    grown[anchor_node] += on_pe * (40000 - int(wide[pe]))
     wide[pe] = 40000
     unpaired = copy["node_context_occupied"].copy()
     unpaired[pe] = -1
@@ -903,7 +921,7 @@ def check_candidate_sets(fixture, corpus, roots):
         altered(**{"global": copy["global"][:-1]}),
         altered(class_support=copy["class_support"][:-1]),
         altered(node_domain_size=domain),
-        altered(node_context_capacity=wide),
+        altered(node_context_capacity=wide, node_domain_size=grown),
         altered(node_context_occupied=unpaired),
         altered(**exclusions),
         {LoudKey(name): value for name, value in copy.items()},

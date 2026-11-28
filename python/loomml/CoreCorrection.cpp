@@ -351,21 +351,41 @@ PyObject *numpyArrayType() {
   return type;
 }
 
-/// Copies one exact one-dimensional numpy array of element type T.
+/// The native-order buffer format character of each member element type.
+template <typename T> constexpr char bufferFormat();
+template <> constexpr char bufferFormat<std::int8_t>() { return 'b'; }
+template <> constexpr char bufferFormat<std::uint8_t>() { return 'B'; }
+template <> constexpr char bufferFormat<std::int16_t>() { return 'h'; }
+template <> constexpr char bufferFormat<std::int32_t>() { return 'i'; }
+template <> constexpr char bufferFormat<float>() { return 'f'; }
+
+/// Copies one exact one-dimensional numpy array of element type T through
+/// its buffer, element by element from each byte address, so any byte
+/// stride and alignment is read without dereferencing a misaligned pointer.
 template <typename T> std::optional<std::vector<T>> arrayCopy(PyObject *item) {
   if (reinterpret_cast<PyObject *>(Py_TYPE(item)) != numpyArrayType())
     return std::nullopt;
-  nb::ndarray<const T, nb::ndim<1>, nb::device::cpu> array;
-  if (!nb::try_cast(nb::handle(item), array, false))
+  Py_buffer buffer;
+  if (PyObject_GetBuffer(item, &buffer, PyBUF_RECORDS_RO) != 0) {
+    PyErr_Clear();
     return std::nullopt;
-  // Elements are read from their byte addresses, so an unaligned or
-  // strided column is copied without dereferencing a misaligned pointer.
-  const auto *bytes = reinterpret_cast<const unsigned char *>(array.data());
-  const auto stride = static_cast<std::ptrdiff_t>(array.stride(0)) *
-                      static_cast<std::ptrdiff_t>(sizeof(T));
-  std::vector<T> values(array.shape(0));
+  }
+  struct Release final {
+    Py_buffer &buffer;
+    ~Release() { PyBuffer_Release(&buffer); }
+  } release{buffer};
+  const char *format = buffer.format ? buffer.format : "B";
+  // Native order and size: "@", "=" or "<" on this little-endian host.
+  if (*format == '@' || *format == '=' || *format == '<')
+    ++format;
+  if (buffer.ndim != 1 || buffer.itemsize != sizeof(T) ||
+      format[0] != bufferFormat<T>() || format[1] != '\0')
+    return std::nullopt;
+  const auto *bytes = static_cast<const unsigned char *>(buffer.buf);
+  std::vector<T> values(static_cast<std::size_t>(buffer.shape[0]));
   for (std::size_t i = 0; i != values.size(); ++i)
-    std::memcpy(&values[i], bytes + static_cast<std::ptrdiff_t>(i) * stride,
+    std::memcpy(&values[i],
+                bytes + static_cast<std::ptrdiff_t>(i) * buffer.strides[0],
                 sizeof(T));
   return values;
 }
@@ -864,12 +884,6 @@ void checkCandidateInput(const CorrectionObservation &observation,
         static_cast<std::int8_t>(CorrectionArcKind::ContainedIn))
       parent[source] = target;
   }
-  // The owner's width rule: every context of a PE fits its ordinal column.
-  constexpr auto contextLimit =
-      std::int64_t(std::numeric_limits<CorrectionContextOrdinal>::max()) + 1;
-  for (const auto pe : parent)
-    if (pe >= 0 && nodes.contextCapacity[pe] > contextLimit)
-      refuse("a PE's contexts exceed the context ordinal width");
   if (anchor >= anchors.size())
     refuse("a candidate set names an anchor of the observation");
   const auto node = anchors[anchor];
@@ -900,6 +914,11 @@ void checkCandidateInput(const CorrectionObservation &observation,
     const auto pe = parent[occurrence];
     const std::int64_t begin = pe < 0 ? -1 : 0;
     const std::int64_t end = pe < 0 ? 0 : nodes.contextCapacity[pe];
+    // The owner's width rule, for each occurrence in the anchor's domain:
+    // every generated context fits the context ordinal column.
+    if (end >
+        std::int64_t(std::numeric_limits<CorrectionContextOrdinal>::max()) + 1)
+      refuse("a PE's contexts exceed the context ordinal width");
     values += std::max<std::int64_t>(end - begin, 0);
     // The builder skips each exclusion as its value comes up, in context
     // order, so only an ascending run inside this occurrence matches.
