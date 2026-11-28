@@ -340,9 +340,22 @@ void loom::test::exerciseSpatialRouteStreamVerification(
   auto candidate = take(pnr::createCanonicalSpatialCandidate(fixture->problem));
   pnr::SpatialCandidateScratch scratch;
   requireSuccess(scratch.prepare(problem));
+  // Both graph inputs reach PE input 0, and the second operand starts on PE
+  // input 1, so the explicit Action below leaves both nets routable.
   attachOperands(*candidate, scratch, {0, 1}, {0, 0});
   const auto demands = operandDemands(problem);
   const pnr::PnrIndex sharedIngress = peIngressOption(problem, demands[1], 0);
+  pnr::SpatialActionExecutorScratch executor;
+  requireSuccess(executor.prepare(*candidate));
+  const pnr::SpatialMappingAction attach = pnr::SpatialResourceAllocationAction{
+      pnr::SpatialPortAttachmentAction{demands[1], sharedIngress}};
+  auto probe = executor.probe(*candidate, attach);
+  requireRejectedTransition(
+      probe ? llvm::Error::success() : probe.takeError(),
+      "explicit attachment probe admitted a shared Spatial PE input");
+  if (candidate->portAttachment(demands[1]) == sharedIngress)
+    fail("rejected attachment probe changed the candidate");
+
   auto move = take(candidate->beginMove(scratch));
   requireSuccess(move.setPortAttachment(demands[1], sharedIngress));
   auto closed = move.close();

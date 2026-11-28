@@ -1,6 +1,7 @@
 #include "PnR/SpatialActionExecutor.h"
 
 #include "Common/MappingDebugLog.h"
+#include "Mapping/Artifact/SpatialRouteStreamVerification.h"
 
 #include "InitializerRelationSolver.h"
 #include "SpatialActionExecutorInternal.h"
@@ -1698,6 +1699,21 @@ llvm::Expected<SpatialActionProbe> SpatialActionExecutorScratch::probeBatch(
           [](const detail::SpatialTagRelationViolation &failure) {
             return detail::intrinsicTransitionFailure(failure.description());
           });
+    // A well-formed Action may select a shared physical stream, for example
+    // an explicit attachment onto another net's Spatial PE input. That is an
+    // ordinary rejected transition, not a candidate invariant failure.
+    error = llvm::handleErrors(
+        std::move(error),
+        [](std::unique_ptr<::loom::mapping::SpatialPeIngressStreamConflict>
+               conflict) {
+          return detail::intrinsicTransitionFailure(
+              llvm::toString(llvm::Error(std::move(conflict))));
+        },
+        [](std::unique_ptr<::loom::mapping::SplitBoundaryStreamConflict>
+               conflict) {
+          return detail::intrinsicTransitionFailure(
+              llvm::toString(llvm::Error(std::move(conflict))));
+        });
     return restoreAfterFailure(move, std::move(error), negotiatedRouting);
   }
   if (!*closed && context == SpatialActionExecutionContext::ExactRepair)
