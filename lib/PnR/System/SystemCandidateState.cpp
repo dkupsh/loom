@@ -22,6 +22,7 @@
 #include <limits>
 #include <map>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -1263,17 +1264,34 @@ loom::pnr::detail::rebuildSystemCandidateWithServiceTarget(
   std::vector<SystemServiceTargetSelection> targets(
       candidate.serviceTargets().begin(), candidate.serviceTargets().end());
   targets[context] = (*choices)[choice];
-  auto serviceUses =
-      selectCanonicalServiceUses(candidate.problem(), candidate.threadChoices(),
-                                 candidate.graphChoices(), targets);
-  if (!serviceUses)
-    return serviceUses.takeError();
+  auto required =
+      requiredServiceUses(candidate.problem(), candidate.threadChoices(),
+                          candidate.graphChoices(), targets);
+  if (!required)
+    return required.takeError();
+  const auto changedSubject = std::tie(context, subject);
+  const auto previous = candidate.serviceResourceUses();
+  const auto before = llvm::partition_point(previous, [&](const auto &use) {
+    return std::tie(use.context, use.subject) < changedSubject;
+  });
+  const auto after =
+      std::partition_point(before, previous.end(), [&](const auto &use) {
+        return std::tie(use.context, use.subject) == changedSubject;
+      });
+  std::vector<SystemServiceResourceUseSelection> serviceUses(previous.begin(),
+                                                             before);
+  serviceUses.reserve(required->size());
+  for (const auto &use : *required)
+    if (std::tie(use.context, use.subject) == changedSubject)
+      serviceUses.push_back(
+          {use.context, use.subject, use.branch, use.patterns.front()});
+  serviceUses.insert(serviceUses.end(), after, previous.end());
   return SystemCandidateState::createMutation(
       candidate,
       {candidate.threadChoices(), candidate.graphChoices(),
        candidate.serviceRoutes(), candidate.serviceRouteNodes(),
        candidate.serviceRouteSinks(), targets,
-       candidate.instructionResourceUses(), *serviceUses},
+       candidate.instructionResourceUses(), serviceUses},
       SystemCandidateMutationDomain::ResourceSelection);
 }
 

@@ -1009,6 +1009,12 @@ from immutable selections before it replaces the working state. Final closure
 and independent Mapping verification repeat the cold path; a cache or delta
 record is never a legality owner.
 
+A service-target Action preserves ResourceUse selections for every other
+subject. Capacity overuse from automatically selecting the affected
+subject's ResourceUse patterns reports `WorkLimit`. Capacity overuse from an
+explicitly selected ResourceUse pattern reports `IntrinsicInvalid` for that
+concrete choice.
+
 System exact repair is disabled. A final global Action that reaches a semantic
 work limit yields an incomplete restart that **reaches a semantic limit**,
 for the reducer of

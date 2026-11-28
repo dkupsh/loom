@@ -20,6 +20,7 @@
 #include "PnR/System/SystemActionDomain.h"
 #include "PnR/System/SystemActionExecutor.h"
 #include "PnR/System/SystemAnnealingSearch.h"
+#include "PnR/System/SystemCandidateMutation.h"
 #include "PnR/System/SystemMappingMaterializer.h"
 
 #include "mlir/IR/BuiltinAttributes.h"
@@ -520,7 +521,8 @@ static loom::adg::FinalizedFabricDesign buildHeterogeneousSystemImpl(
     const loom::fabric::FinalizedFabricRoot &primaryModule,
     const loom::fabric::FinalizedFabricRoot &alternateModule,
     mlir::MLIRContext &context, bool extraSupportsRead,
-    bool routeExtraMemoryThroughTransform, bool negotiatedRoutingMesh) {
+    bool routeExtraMemoryThroughTransform, bool negotiatedRoutingMesh,
+    bool alternateMemoryTargets = false) {
   auto baseline = take(loom::fabric::requireSystemRoot(baselineSystem.view()));
   require(!baseline.artifact().systemMemoryServices().empty() &&
               !baseline.artifact().systemServiceEndpoints().empty(),
@@ -703,11 +705,53 @@ static loom::adg::FinalizedFabricDesign buildHeterogeneousSystemImpl(
     }
   }
   if (routeExtraMemoryThroughTransform) {
-    if (llvm::Error error = memoryTransform->close(
-            {take(transformServe->memory())},
-            {take(transformInitiate->memory())},
-            loom::fabric::AddressMaskXorTransform{64, 4095, 1}))
+    const auto transformInput = take(transformServe->memory());
+    const auto transformOutput = take(transformInitiate->memory());
+    if (alternateMemoryTargets) {
+      const auto alternate =
+          take(system.addMemoryService(selectableMemoryContract));
+      const auto alternateEndpoint =
+          take(system.addServiceEndpoint(alternate, memoryCapabilitySet));
+      const auto alternateInitiate = take(
+          system.addServiceEndpoint(*memoryTransform, *initiateCapabilitySet));
+      const auto alternateMemory = take(alternateEndpoint.memory());
+      const auto alternateOutput = take(alternateInitiate.memory());
+      const auto check = [](llvm::Error error) {
+        if (error)
+          fail(llvm::toString(std::move(error)));
+      };
+      check(system.connect(alternateOutput, alternateMemory));
+      check(attachEndpointCarriers(alternateMemory, memoryCapabilitySet));
+      check(attachEndpointCarriers(alternateOutput, *initiateCapabilitySet));
+
+      const std::array providers{
+          loom::fabric::FabricMemoryServiceRef::system(
+              memoryService.reference()),
+          loom::fabric::FabricMemoryServiceRef::system(alternate.reference())};
+      auto consistency = take(system.createHardwareDomain());
+      using Participant = ::fabric::MemoryConsistencyParticipant;
+      check(consistency.close(
+          {memoryService.domainMember(), alternate.domainMember()},
+          take(::fabric::MemoryConsistencyContract::create(
+              {{Participant::service(providers[0]),
+                Participant::service(providers[1])},
+               ::fabric::ReleaseVisibilityPoint::AtLinearization,
+               ::fabric::FairEventual{},
+               take(::fabric::ResourceContract::create({}))}))));
+      check(memoryTransform->close(
+          {transformInput}, {transformOutput, alternateOutput},
+          loom::fabric::CoherentMemoryTransform{
+              loom::fabric::MemoryConsistencyDomainRef(consistency.reference()),
+              {{{providers[0], 0}, {providers[1], 0}},
+               {{providers[1], 0}, {providers[0], 0}}}}));
+      domainMembers.push_back(alternate.domainMember());
+      domainMembers.push_back(alternateEndpoint.domainMember());
+      domainMembers.push_back(alternateInitiate.domainMember());
+    } else if (llvm::Error error = memoryTransform->close(
+                   {transformInput}, {transformOutput},
+                   loom::fabric::AddressMaskXorTransform{64, 4095, 1})) {
       fail(llvm::toString(std::move(error)));
+    }
     domainMembers.push_back(memoryTransform->domainMember());
     domainMembers.push_back(transformInitiate->domainMember());
     domainMembers.push_back(transformServe->domainMember());
@@ -1533,19 +1577,52 @@ void loom::pnr::test::verifySystemFixedTerminalCutAndAnnealing(
     fail(llvm::toString(std::move(error)));
 }
 
-void loom::pnr::test::verifySystemResourceActionWorkflow(
+namespace loom::pnr::test {
+
+static void
+verifyServiceTargetAction(const SystemCandidateStateHandle &canonical,
+                          const SystemServiceTargetAction &move) {
+  const auto probe = [](const SystemCandidateStateHandle &candidate,
+                        const SystemResourceAllocationAction &action) {
+    auto objective =
+        take(candidate->problem().objectiveProgram().evaluate(*candidate));
+    SystemActionProbeAccounting accounting;
+    return take(probeSystemAction(candidate, objective,
+                                  SystemMappingAction{action}, accounting));
+  };
+  const auto uses = canonical->serviceResourceUses();
+  const auto retained = llvm::find_if(uses, [&](const auto &use) {
+    return use.context == move.context && use.subject != move.subject;
+  });
+  require(retained != uses.end(), "target fixture has no other service use");
+  const PnrIndex use = retained - uses.begin();
+  const auto patterns =
+      take(detail::systemServiceUsePatternChoices(*canonical, use));
+  require(patterns.size() == 2 && retained->pattern == patterns.front(),
+          "target fixture lost its two resource use patterns");
+  const auto customized =
+      probe(canonical, SystemServiceUsePatternAction{use, 1}).candidate;
+  const auto changed = probe(customized, move).candidate;
+  require(!(changed->serviceTarget(move.context) ==
+            customized->serviceTarget(move.context)),
+          "target Action did not change the selected plan");
+  require(changed->serviceResourceUses()[use].pattern == patterns[1],
+          "target Action reselected an unaffected subject's resource use");
+  requireSuccess(changed->verify());
+}
+
+static void verifyResourceActionFixture(
     ArtifactStore &store, const fabric::FinalizedFabricRoot &baselineSystem,
     const fabric::FinalizedFabricRoot &primaryModule,
     const ::dataflow::CanonicalDataflowProgramView &dataflow,
     const ArtifactRootReference &spatialMapping, const ResolvedConfig &resolved,
-    const ResolvedPnrConfigView &config, mlir::MLIRContext &context) {
-  verifySystemNegotiatedRoutingWorkflow(store, baselineSystem, primaryModule,
-                                        dataflow, spatialMapping, resolved,
-                                        context);
-  auto design = buildHeterogeneousSystem(
+    const ResolvedPnrConfigView &config, mlir::MLIRContext &context,
+    bool alternateMemoryTargets) {
+  auto design = buildHeterogeneousSystemImpl(
       store, baselineSystem, primaryModule, primaryModule, context,
       /*extraSupportsRead=*/true,
-      /*routeExtraMemoryThroughTransform=*/true);
+      /*routeExtraMemoryThroughTransform=*/true,
+      /*negotiatedRoutingMesh=*/false, alternateMemoryTargets);
   auto system = take(fabric::requireSystemRoot(design.roots().front().view()));
   std::vector<dataflow::RootThreadLaunchRef> roots{
       dataflow.rootThreadLaunches().front().ref};
@@ -1616,6 +1693,17 @@ void loom::pnr::test::verifySystemResourceActionWorkflow(
       fail(llvm::toString(std::move(error)));
     if (domain.view().resourceAnchors.empty())
       continue;
+    if (alternateMemoryTargets) {
+      const auto targets =
+          llvm::find_if(domain.view().resourceChoices, [](const auto &action) {
+            return std::holds_alternative<SystemServiceTargetAction>(action);
+          });
+      if (targets == domain.view().resourceChoices.end())
+        continue;
+      verifyServiceTargetAction(*candidate,
+                                std::get<SystemServiceTargetAction>(*targets));
+      return;
+    }
     verifySystemResourceAction(*candidate);
     ResolvedConfig dualResolved = resolved;
     dualResolved.dse.systemPnr.search.routing.negotiation =
@@ -1638,6 +1726,23 @@ void loom::pnr::test::verifySystemResourceActionWorkflow(
   fail("no finite-degree resource Action candidate is routable: " +
        lastDiagnostic);
 }
+
+void verifySystemResourceActionWorkflow(
+    ArtifactStore &store, const fabric::FinalizedFabricRoot &baselineSystem,
+    const fabric::FinalizedFabricRoot &primaryModule,
+    const ::dataflow::CanonicalDataflowProgramView &dataflow,
+    const ArtifactRootReference &spatialMapping, const ResolvedConfig &resolved,
+    const ResolvedPnrConfigView &config, mlir::MLIRContext &context) {
+  verifySystemNegotiatedRoutingWorkflow(store, baselineSystem, primaryModule,
+                                        dataflow, spatialMapping, resolved,
+                                        context);
+  for (bool alternateMemoryTargets : {false, true})
+    verifyResourceActionFixture(store, baselineSystem, primaryModule, dataflow,
+                                spatialMapping, resolved, config, context,
+                                alternateMemoryTargets);
+}
+
+} // namespace loom::pnr::test
 
 loom::mapping::SystemAccCoreCapacityPressure
 loom::pnr::test::verifySystemCapacityPressureRoundTrip(

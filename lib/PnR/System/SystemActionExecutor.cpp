@@ -369,13 +369,21 @@ projectUpstreamReopenWitness(
   return std::optional<SystemUpstreamReopenWitness>(std::move(result));
 }
 
-llvm::Error translateMutationFailure(llvm::Error error,
-                                     const SystemCandidateState &candidate) {
+llvm::Error
+translateMutationFailure(llvm::Error error,
+                         const SystemCandidateState &candidate,
+                         bool automaticallySelectsResourceUses = false) {
   return llvm::handleErrors(
       std::move(error),
       [&](const detail::SystemCandidateInfeasible &failure) -> llvm::Error {
+        const bool automaticCapacityFailure =
+            automaticallySelectsResourceUses &&
+            failure.kind() ==
+                detail::SystemCandidateInfeasible::Kind::SelectedCapacity;
         return llvm::make_error<SystemActionTransitionFailure>(
-            SystemActionTransitionFailureKind::IntrinsicInvalid,
+            automaticCapacityFailure
+                ? SystemActionTransitionFailureKind::WorkLimit
+                : SystemActionTransitionFailureKind::IntrinsicInvalid,
             errorMessage(failure));
       },
       [&](const EndpointRouteSearchFailure &failure) -> llvm::Error {
@@ -456,7 +464,9 @@ executeResource(const SystemCandidateStateHandle &current,
       },
       action);
   if (!candidate)
-    return translateMutationFailure(candidate.takeError(), *current);
+    return translateMutationFailure(
+        candidate.takeError(), *current,
+        std::holds_alternative<SystemServiceTargetAction>(action));
   return candidate;
 }
 
