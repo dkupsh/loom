@@ -513,7 +513,9 @@ public:
                                   nb::object draw) {
     distribution.draw = [this](CorrectionRootRandomStream &stream)
         -> llvm::Expected<CorrectionFileSha256> { return this->draw(stream); };
-    if (auto error = native_->installDistribution(std::move(distribution)))
+    if (auto error = unlocked([&] {
+          return native_->installDistribution(std::move(distribution));
+        }))
       return error;
     draw_ = std::move(draw);
     return llvm::Error::success();
@@ -1142,7 +1144,11 @@ void bindEnvironment(nb::module_ &module) {
           nb::arg("view"), nb::arg("corpus"), nb::arg("split"),
           nb::arg("next_episode"), nb::arg("checkpoint_identity"))
       .def("install_distribution", &installDistribution, nb::arg("identity"),
-           nb::arg("split"), nb::arg("support"), nb::arg("draw").none())
+           nb::arg("split"), nb::arg("support"), nb::arg("draw").none(),
+           "Installs the training owner's root draw. The draw is visible to "
+           "the garbage collector through this instance; an observation view "
+           "it retains is not, because views keep the instance alive from "
+           "outside the collector, so a draw holds no observation view.")
       .def("reset", &reset, nb::arg("root") = nb::none())
       .def("step", &step, nb::arg("anchor"), nb::arg("value"))
       .def_prop_ro("next_episode",

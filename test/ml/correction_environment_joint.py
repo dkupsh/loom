@@ -486,7 +486,10 @@ def check_episodes(fixture, corpus, roots):
         assert info[env.PROBE_OUTCOME] == core.ProbeOutcome.COMMITTED, action
     for action in ([0.0, 1.0], [True, 0], [0], np.zeros((1, 2), np.int32), 7,
                    {0: 8, 1: 9}, {0, 1}, iter([0, 1]), (o for o in (0, 1)),
-                   np.array([0.0, 1.0]), [np.bool_(False), 0], "01"):
+                   np.array([0.0, 1.0]), [np.bool_(False), 0], "01",
+                   [0, np.timedelta64(1, "ns")], [0, np.timedelta64(1, "D")],
+                   np.array([0, 1], "m8[ns]"),
+                   np.ma.masked_array([0, 1], [False, True], np.int32)):
         raises(core.PreconditionError, core.Failure.PRECONDITION,
                lambda: gym_env.step(action))
 

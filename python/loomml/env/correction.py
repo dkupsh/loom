@@ -61,16 +61,23 @@ def _precondition(message):
     return error
 
 
+#: NumPy dtype kinds that hold integers; durations ("m") and booleans ("b")
+#: are not ordinals.
+_INTEGER_KINDS = "iu"
+
+
 def _is_ordinal(value):
-    return isinstance(value, (int, np.integer)) and not isinstance(value, bool)
+    if isinstance(value, np.generic):
+        return value.dtype.kind in _INTEGER_KINDS
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _action_ordinals(action):
-    """An action is an integer array of shape (2,) or a list or tuple of two
-    integers, of any width; their exact values reach the native step, which
-    refuses ordinals outside the current support."""
-    if isinstance(action, np.ndarray):
-        if action.shape == ACTION_SPACE.shape and action.dtype.kind in "iu":
+    """An action is a plain integer ndarray of shape (2,) or a list or tuple
+    of two integers, of any width; their exact values reach the native step,
+    which refuses ordinals outside the current support."""
+    if type(action) is np.ndarray:
+        if action.shape == ACTION_SPACE.shape and action.dtype.kind in _INTEGER_KINDS:
             return tuple(action.tolist())
     elif isinstance(action, (list, tuple)) and len(action) == 2:
         if all(_is_ordinal(ordinal) for ordinal in action):
