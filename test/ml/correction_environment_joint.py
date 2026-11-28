@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 import types
+import warnings
 import weakref
 from pathlib import Path
 
@@ -467,6 +468,19 @@ def check_episodes(fixture, corpus, roots):
         raises(core.PreconditionError, core.Failure.PRECONDITION, call)
     raises(core.PreconditionError, core.Failure.PRECONDITION,
            lambda: gym_env.np_random)
+    # Type checks run no caller code, even through a metaclass, and refuse
+    # before the native call.
+    episode = native.next_episode
+    for call in (
+        lambda: gym_env.step([0, LoudInt(1)]),
+        lambda: gym_env.step(LoudList([0, 1])),
+        lambda: gym_env.reset(seed=LoudInt(1)),
+        lambda: native.reset("not a digest"),
+        lambda: native.reset(bytearray(32)),
+        lambda: native.reset(LoudDigest(restart)),
+    ):
+        raises(core.PreconditionError, core.Failure.PRECONDITION, call)
+    assert native.next_episode == episode and LoudMeta.calls == 0
     # The wrapper holds nothing but its native instance.
     assert vars(gym_env).keys() == {"_environment"}
     assert same(initial, snapshot(observation))
@@ -725,6 +739,28 @@ def check_distribution(fixture, corpus, roots):
     native.reset()
     assert foreign["result"] == core.Failure.PRECONDITION
     assert native.reset_statistics.random_words == words + 1
+
+
+class LoudMeta(type):
+    """A metaclass whose hash and equality are caller code."""
+
+    calls = 0
+
+    def __hash__(cls):
+        LoudMeta.calls += 1
+        raise RuntimeError("caller code ran")
+
+    def __eq__(cls, other):
+        LoudMeta.calls += 1
+        raise RuntimeError("caller code ran")
+
+
+class LoudInt(int, metaclass=LoudMeta):
+    pass
+
+
+class LoudList(list, metaclass=LoudMeta):
+    pass
 
 
 class LoudKey(str):
@@ -1012,6 +1048,67 @@ def check_fork_during_native_work(fixture, corpus, roots):
     assert code == 0 and status == b"refused;refused;refused", status
 
 
+def report_from_child(run):
+    """Runs run(); a callback in it forks once. Returns the child's report."""
+    read, write = os.pipe()
+    state = {"child": False}
+
+    def fork():
+        state["child"] = os.fork() == 0
+
+    report = run(fork)
+    if state["child"]:
+        os.close(read)
+        os.write(write, report)
+        os._exit(0)
+    os.close(write)
+    with os.fdopen(read, "rb") as pipe:
+        status = pipe.read()
+    _, code = os.waitpid(-1, 0)
+    assert code == 0
+    return report, status
+
+
+def check_fork_between_exports(fixture, corpus, roots):
+    """A fork inside one observation export leaves the child no later one."""
+    native = create(fixture, corpus)
+
+    def run(fork):
+        EXPORT_HOOK.action = fork
+        before = EXPORT_HOOK.calls
+        result = outcome(lambda: native.reset(roots[1]))
+        return result + b";exports=%d" % (EXPORT_HOOK.calls - before)
+
+    parent, child = report_from_child(run)
+    exports = len(core.OBSERVATION_MEMBERS)
+    assert parent == b"admitted;exports=%d" % exports, parent
+    assert child == b"refused;exports=1", child
+
+
+def check_fork_before_record_conversion(fixture):
+    """A decoder that forks and returns an unconverted record leaves the
+    child refused before conversion can run Python, such as a warning."""
+    record = encode_record(prepare(fixture)[1].record(core.FeasibilityLabel.UNKNOWN))
+
+    def run(fork):
+        def decode(data):
+            fork()
+            return core.RootRecord.__new__(core.RootRecord)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = outcome(lambda: core.Corpus.adopt(
+                fixture.view, fixture.view.identity, fixture.config,
+                fixture.counterpart, core.Split.TRAIN,
+                [(hashlib.sha256(record).digest(), record)], decode,
+                fixture.store))
+        return result + b";warnings=%d" % len(caught)
+
+    parent, child = report_from_child(run)
+    assert parent.startswith(b"other;"), parent
+    assert child == b"refused;warnings=0", child
+
+
 def check_fork_in_decoded_finalizer(fixture):
     """A decoded record whose finalizer forks leaves the child no further
     native adoption work: it never reaches the next decoder call."""
@@ -1086,8 +1183,10 @@ class ExportHook:
     def __init__(self):
         self.real = np.asarray
         self.action = None
+        self.calls = 0
 
     def __call__(self, *args, **kwargs):
+        self.calls += 1
         action, self.action = self.action, None
         if action is not None:
             action()
@@ -1118,6 +1217,8 @@ def main():
     check_fork(fixture, corpus, roots)
     check_fork_during_native_work(fixture, corpus, roots)
     check_fork_in_decoded_finalizer(fixture)
+    check_fork_between_exports(fixture, corpus, roots)
+    check_fork_before_record_conversion(fixture)
     print(f"{ARGUMENTS.order}: correction environment boundary verified")
 
 

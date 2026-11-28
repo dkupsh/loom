@@ -64,14 +64,20 @@ def _precondition(message):
 
 #: NumPy's own integer scalar types; durations, booleans and subclasses,
 #: which may present another value than they hold, are not ordinals.
-_NUMPY_INTEGERS = frozenset(np.dtype(code).type for code in np.typecodes["AllInteger"])
+_NUMPY_INTEGERS = tuple(np.dtype(code).type for code in np.typecodes["AllInteger"])
+
+
+def _is_type(value, types):
+    """Exact type identity; a metaclass cannot intercept an identity test."""
+    actual = type(value)
+    return any(actual is candidate for candidate in types)
 
 
 def _ordinal(value):
     """The exact value of an integer ordinal, or None for anything else."""
     if type(value) is int:
         return value
-    if type(value) in _NUMPY_INTEGERS:
+    if _is_type(value, _NUMPY_INTEGERS):
         return value.item()
     return None
 
@@ -81,9 +87,12 @@ def _action_ordinals(action):
     or a plain list or tuple of two integers; their exact values reach the
     native step, which refuses ordinals outside the current support."""
     if type(action) is np.ndarray:
-        if action.shape == ACTION_SPACE.shape and action.dtype.type in _NUMPY_INTEGERS:
+        dtype = action.dtype.type
+        if action.shape == ACTION_SPACE.shape and any(
+            dtype is candidate for candidate in _NUMPY_INTEGERS
+        ):
             return tuple(action.tolist())
-    elif type(action) in (list, tuple) and len(action) == 2:
+    elif _is_type(action, (list, tuple)) and len(action) == 2:
         # Exact built-in sequences: their length and items are the stored
         # pair, never an overridden view of it.
         ordinals = (_ordinal(action[0]), _ordinal(action[1]))

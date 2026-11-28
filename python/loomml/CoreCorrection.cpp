@@ -407,11 +407,16 @@ const std::array<ObservationMember, 28> observationMembers = {{
     column<&Exclusions::context>("domain_exclusion_context"),
 }};
 
+/// Each export runs Python through numpy.asarray, so checkProcess runs
+/// after every member before the next export starts.
+template <typename CheckProcess>
 nb::dict observationViews(const CorrectionObservation &observation,
-                          nb::handle owner) {
+                          nb::handle owner, CheckProcess checkProcess) {
   nb::dict views;
-  for (const auto &member : observationMembers)
+  for (const auto &member : observationMembers) {
     views[member.name] = member.view(observation, owner);
+    checkProcess();
+  }
   return views;
 }
 
@@ -513,6 +518,8 @@ public:
       refuseForked();
       return result;
     }
+
+    void checkProcess() { refuseForked(); }
 
   private:
     /// A call that forked returns nothing to the child, whatever its result.
@@ -624,16 +631,20 @@ void installDistribution(Environment &environment,
                                              std::move(draw)));
 }
 
-nb::object reset(nb::handle self, std::optional<nb::bytes> root) {
+nb::object reset(nb::handle self, nb::handle root) {
   auto &environment = nb::cast<Environment &>(self);
   Environment::Use use(environment);
   std::optional<CorrectionFileSha256> override;
-  if (root)
-    override = sha256Of(*root);
+  if (!root.is_none()) {
+    if (!PyBytes_CheckExact(root.ptr()))
+      raisePrecondition("a start override is a root file SHA-256");
+    override = sha256Of(nb::borrow<nb::bytes>(root));
+  }
   auto result = use.finish(
       unlocked([&] { return environment.native().reset(override); }));
   return use.deliver([&] {
-    return nb::make_tuple(observationViews(*result.observation, self),
+    return nb::make_tuple(observationViews(*result.observation, self,
+                                           [&] { use.checkProcess(); }),
                           bytesOf(result.info.root.fileSha256));
   });
 }
@@ -675,7 +686,8 @@ nb::object step(nb::handle self, nb::handle anchor, nb::handle value) {
   auto result =
       use.finish(unlocked([&] { return environment.native().step(action); }));
   return use.deliver([&] {
-    return nb::make_tuple(observationViews(*result.observation, self),
+    return nb::make_tuple(observationViews(*result.observation, self,
+                                           [&] { use.checkProcess(); }),
                           result.reward, result.terminated, result.truncated,
                           std::move(result.info));
   });
@@ -737,6 +749,9 @@ Corpus adoptCorpus(const ResolvedCorrectionEnvironmentView &view,
       // Every Python object of the call, and so every finalizer it may run,
       // is released before the process is checked.
       nb::object decoded = decode(bytesOf(bytes));
+      // Checked before conversion, which can itself run Python.
+      if (forkedDuringNativeWork.load())
+        return forkedDuringDecode();
       const RootRecord *record = nullptr;
       if (nb::try_cast(decoded, record) && record)
         root = record->value;
@@ -1210,7 +1225,7 @@ void bindEnvironment(nb::module_ &module) {
            "the garbage collector through this instance; an observation view "
            "it retains is not, because views keep the instance alive from "
            "outside the collector, so a draw holds no observation view.")
-      .def("reset", &reset, nb::arg("root") = nb::none())
+      .def("reset", &reset, nb::arg("root").none() = nb::none())
       .def("step", &step, nb::arg("anchor").none(), nb::arg("value").none())
       .def_prop_ro("next_episode",
                    [](Environment &environment) {
