@@ -114,7 +114,8 @@ private:
 /// current RouteTree, including nets still pending in the sweep, so a
 /// preserved route can never be overtaken. A sweep may instead defer peers of
 /// a net that found no route: the peers stop blocking until they finish, and
-/// the sweep owner must reroute the net and each peer.
+/// the sweep owner must reroute the net and each peer. Sweep membership and
+/// deferral state exist only on a Fabric with split boundary traversals.
 class SpatialRouteConstraintScratch final {
 public:
   llvm::Error prepare(const FrozenSpatialPnrProblem &problem);

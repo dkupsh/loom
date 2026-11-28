@@ -456,8 +456,11 @@ SpatialRouteConstraintScratch::prepare(const FrozenSpatialPnrProblem &problem) {
   seenBits_.assign(std::max(traversalWords, resourceWords), 0);
   selectedResourceStateBits_.assign(resourceWords, 0);
   pendingNets_.assign(problem.transfers().logicalNets().size(), 0);
-  sweepNets_.assign(pendingNets_.size(), 0);
-  streamDeferrals_.assign(pendingNets_.size(), 0);
+  // Only a split boundary can defer a peer.
+  const std::size_t streamNets =
+      model_->boundaryStreamTraversals().empty() ? 0 : pendingNets_.size();
+  sweepNets_.assign(streamNets, 0);
+  streamDeferrals_.assign(streamNets, 0);
   relationMarks_.assign(model_->relations().size(), 0);
   affectedRelations_.clear();
   affectedRelations_.reserve(model_->relations().size());
@@ -478,9 +481,7 @@ llvm::Error SpatialRouteConstraintScratch::beginSweep(
       return runtimeInvalid("constraint sweep repeats a logical net");
     pendingNets_[net] = 1;
   }
-  // Only a split boundary can defer a peer, so only then does the sweep keep
-  // its membership and deferral state.
-  if (!model_->boundaryStreamTraversals().empty()) {
+  if (!streamDeferrals_.empty()) {
     sweepNets_ = pendingNets_;
     std::fill(streamDeferrals_.begin(), streamDeferrals_.end(), 0);
   }
@@ -749,7 +750,8 @@ llvm::Error SpatialRouteConstraintScratch::finishNet(PnrIndex logicalNet) {
       !pendingNets_[logicalNet])
     return runtimeInvalid("finished net is not pending in the route sweep");
   pendingNets_[logicalNet] = 0;
-  streamDeferrals_[logicalNet] = 0;
+  if (!streamDeferrals_.empty())
+    streamDeferrals_[logicalNet] = 0;
   return llvm::Error::success();
 }
 
