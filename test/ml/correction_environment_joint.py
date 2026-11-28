@@ -407,6 +407,18 @@ class Disguised(int):
     __index__ = __int__
 
 
+class DisguisedPair(list):
+    """A list that always reports two items: a stored pair iterates as (0, 1),
+    and a stored triple iterates as all three."""
+
+    def __len__(self):
+        return 2
+
+    def __iter__(self):
+        stored = list.__len__(self)
+        return iter([0, 1]) if stored == 2 else list.__iter__(self)
+
+
 def check_episodes(fixture, corpus, roots):
     native = create(fixture, corpus)
     gym_env = env.CorrectionEnv(native)
@@ -502,7 +514,8 @@ def check_episodes(fixture, corpus, roots):
                    [0, np.timedelta64(1, "ns")], [0, np.timedelta64(1, "D")],
                    np.array([0, 1], "m8[ns]"),
                    np.ma.masked_array([0, 1], [False, True], np.int32),
-                   [0, Disguised(999)]):
+                   [0, Disguised(999)], DisguisedPair([0, 999]),
+                   DisguisedPair([0, 1, 2])):
         raises(core.PreconditionError, core.Failure.PRECONDITION,
                lambda: gym_env.step(action))
 

@@ -77,13 +77,15 @@ def _ordinal(value):
 
 def _action_ordinals(action):
     """An action is a plain ndarray of a NumPy integer type with shape (2,),
-    or a list or tuple of two integers; their exact values reach the native
-    step, which refuses ordinals outside the current support."""
+    or a plain list or tuple of two integers; their exact values reach the
+    native step, which refuses ordinals outside the current support."""
     if type(action) is np.ndarray:
         if action.shape == ACTION_SPACE.shape and action.dtype.type in _NUMPY_INTEGERS:
             return tuple(action.tolist())
-    elif isinstance(action, (list, tuple)) and len(action) == 2:
-        ordinals = tuple(_ordinal(value) for value in action)
+    elif type(action) in (list, tuple) and len(action) == 2:
+        # Exact built-in sequences: their length and items are the stored
+        # pair, never an overridden view of it.
+        ordinals = (_ordinal(action[0]), _ordinal(action[1]))
         if None not in ordinals:
             return ordinals
     raise _precondition("a correction action is two integer ordinals")
