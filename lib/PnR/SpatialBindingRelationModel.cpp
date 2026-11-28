@@ -74,11 +74,12 @@ llvm::Error appendSpatialPeIngressRelations(
     llvm::ArrayRef<PnrIndex> attachmentChoices, PnrIndex portDecisionOffset,
     std::vector<InitializerRelationInput> &relations,
     std::vector<SpatialBindingRelationRole> &roles) {
+  using ::loom::mapping::SpatialPeIngress;
   struct IngressDemand {
     PnrIndex demand;
     PnrIndex logicalNet;
-    std::vector<PnrIndex> choiceEndpoints;
-    std::vector<PnrIndex> endpoints;
+    std::vector<std::optional<SpatialPeIngress>> choiceIngress;
+    std::vector<SpatialPeIngress> ingress;
   };
   const auto offsets = ports.computeRealizationDemandOffsets();
   // A Spatial PE has one resident Compute Realization. Its selected ingress
@@ -98,21 +99,20 @@ llvm::Error appendSpatialPeIngressRelations(
           choiceOffsets[demand], choiceOffsets[demand + 1] - choiceOffsets[demand]);
       for (PnrIndex option : choices) {
         const auto &choice = ports.attachmentOptions()[option];
-        const bool isIngress =
-            choice.localTraversal &&
-            spatialPeIngress(
-                routing.traversals()[*choice.localTraversal].reference,
-                routing.routingEndpoints()[choice.endpoint].dataPath.kind);
-        member.choiceEndpoints.push_back(isIngress ? choice.endpoint
-                                                  : getInvalidPnrIndex());
-        if (isIngress)
-          member.endpoints.push_back(choice.endpoint);
+        std::optional<SpatialPeIngress> selected;
+        if (choice.localTraversal)
+          selected = ::loom::mapping::spatialPeIngress(
+              routing.traversals()[*choice.localTraversal].reference,
+              routing.routingEndpoints()[choice.endpoint].dataPath.kind);
+        member.choiceIngress.push_back(selected);
+        if (selected)
+          member.ingress.push_back(*selected);
       }
-      if (!member.endpoints.empty()) {
-        llvm::sort(member.endpoints);
-        member.endpoints.erase(
-            std::unique(member.endpoints.begin(), member.endpoints.end()),
-            member.endpoints.end());
+      if (!member.ingress.empty()) {
+        llvm::sort(member.ingress);
+        member.ingress.erase(
+            std::unique(member.ingress.begin(), member.ingress.end()),
+            member.ingress.end());
         ingress.push_back(std::move(member));
       }
     }
@@ -120,9 +120,9 @@ llvm::Error appendSpatialPeIngressRelations(
       for (const auto &rhs : llvm::ArrayRef(ingress).drop_front(index + 1)) {
         if (lhs.logicalNet == rhs.logicalNet)
           continue;
-        std::vector<PnrIndex> shared;
-        std::set_intersection(lhs.endpoints.begin(), lhs.endpoints.end(),
-                              rhs.endpoints.begin(), rhs.endpoints.end(),
+        std::vector<SpatialPeIngress> shared;
+        std::set_intersection(lhs.ingress.begin(), lhs.ingress.end(),
+                              rhs.ingress.begin(), rhs.ingress.end(),
                               std::back_inserter(shared));
         if (shared.empty())
           continue;
@@ -135,17 +135,18 @@ llvm::Error appendSpatialPeIngressRelations(
                                       PnrIndex unshared) {
           InitializerRelationMemberInput member{
               portDecisionOffset + demand.demand, {}};
-          member.projectedValues.reserve(demand.choiceEndpoints.size());
-          for (PnrIndex endpoint : demand.choiceEndpoints) {
-            const auto found = llvm::lower_bound(shared, endpoint);
+          member.projectedValues.reserve(demand.choiceIngress.size());
+          for (const auto &selected : demand.choiceIngress) {
+            const auto found =
+                selected ? llvm::lower_bound(shared, *selected) : shared.end();
             member.projectedValues.push_back(
-                found != shared.end() && *found == endpoint
+                found != shared.end() && *found == *selected
                     ? static_cast<PnrIndex>(found - shared.begin()) + 2
                     : unshared);
           }
           relation.members.push_back(std::move(member));
         };
-        // Only shared Spatial PE ingress endpoints can collide in this pair.
+        // Only shared Spatial PE ingress selectors can collide in this pair.
         appendMember(lhs, 0);
         appendMember(rhs, 1);
         relations.push_back(std::move(relation));

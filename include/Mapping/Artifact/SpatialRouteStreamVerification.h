@@ -8,6 +8,7 @@
 #include "llvm/Support/Error.h"
 
 #include <cstdint>
+#include <optional>
 #include <utility>
 
 namespace loom::mapping {
@@ -15,19 +16,14 @@ namespace loom::mapping {
 class SplitBoundaryStreamConflict final
     : public llvm::ErrorInfo<SplitBoundaryStreamConflict> {
 public:
-  inline static char ID = 0;
+  static char ID;
 
   explicit SplitBoundaryStreamConflict(
       fabric::FabricBoundaryOccurrenceRef owner)
       : owner(owner) {}
 
-  void log(llvm::raw_ostream &stream) const override {
-    stream << "split t2s boundary " << owner.id()
-           << " carries distinct logical nets on opposite outputs";
-  }
-  std::error_code convertToErrorCode() const override {
-    return llvm::inconvertibleErrorCode();
-  }
+  void log(llvm::raw_ostream &stream) const override;
+  std::error_code convertToErrorCode() const override;
 
   const fabric::FabricBoundaryOccurrenceRef owner;
 };
@@ -35,37 +31,56 @@ public:
 class SpatialPeIngressStreamConflict final
     : public llvm::ErrorInfo<SpatialPeIngressStreamConflict> {
 public:
-  inline static char ID = 0;
+  static char ID;
 
   explicit SpatialPeIngressStreamConflict(fabric::FabricPeOccurrenceRef pe,
                                           fabric::FabricOrdinal input)
       : pe(pe), input(input) {}
 
-  void log(llvm::raw_ostream &stream) const override {
-    stream << "Spatial PE " << pe.id() << " input " << input
-           << " carries distinct logical nets to FU inputs";
-  }
-  std::error_code convertToErrorCode() const override {
-    return llvm::inconvertibleErrorCode();
-  }
+  void log(llvm::raw_ostream &stream) const override;
+  std::error_code convertToErrorCode() const override;
 
   const fabric::FabricPeOccurrenceRef pe;
   const fabric::FabricOrdinal input;
 };
 
-/// The input-mux selector of a Spatial PE, identified by its untagged PE input
-/// endpoint. Temporal PE ingress is tag-selective and is owned by the operand
-/// queue relations instead.
-inline const fabric::FabricPeSelectorPayload *
+/// The input-mux selector of a Spatial PE, identified by its PE occurrence and
+/// untagged input ordinal. Temporal PE ingress is tag-selective and is owned
+/// by the operand queue relations instead.
+struct SpatialPeIngress final {
+  fabric::FabricPeOccurrenceRef pe;
+  fabric::FabricOrdinal input = 0;
+
+  std::pair<fabric::FabricEntityId, fabric::FabricOrdinal> key() const {
+    return {pe.id(), input};
+  }
+  friend bool operator<(const SpatialPeIngress &lhs,
+                        const SpatialPeIngress &rhs) {
+    return lhs.key() < rhs.key();
+  }
+  friend bool operator==(const SpatialPeIngress &lhs,
+                         const SpatialPeIngress &rhs) {
+    return lhs.key() == rhs.key();
+  }
+};
+
+inline std::optional<SpatialPeIngress>
 spatialPeIngress(const fabric::FabricPhysicalTraversalRef &traversal,
                  ::fabric::DataPathKind endpointKind) {
   const auto *selector =
       std::get_if<fabric::FabricPeSelectorPayload>(&traversal.payload);
-  if (endpointKind == ::fabric::DataPathKind::Bits && selector &&
-      selector->source.owner ==
+  if (endpointKind != ::fabric::DataPathKind::Bits || !selector ||
+      selector->source.owner !=
           fabric::FabricTransportEndpointOwnerRef::of(selector->owner))
-    return selector;
-  return nullptr;
+    return std::nullopt;
+  return SpatialPeIngress{selector->owner, selector->source.ordinal};
+}
+
+/// The boundary output a selected traversal forks a physical stream onto.
+inline const fabric::FabricBoundaryTraversalPayload *
+boundaryStreamOutput(const fabric::FabricPhysicalTraversalRef &traversal) {
+  return std::get_if<fabric::FabricBoundaryTraversalPayload>(
+      &traversal.payload);
 }
 
 /// Shared Mapping rule for physical streams that Fabric forks without tag
@@ -80,39 +95,11 @@ class SpatialRouteStreamVerification final {
 public:
   llvm::Error
   recordBoundaryTraversal(const fabric::FabricPhysicalTraversalRef &traversal,
-                          std::uint64_t logicalNet) {
-    const auto *boundary =
-        std::get_if<fabric::FabricBoundaryTraversalPayload>(&traversal.payload);
-    if (!boundary)
-      return llvm::Error::success();
-
-    auto &selection =
-        boundaries_
-            .try_emplace(boundary->owner.id(),
-                         BoundarySelection{logicalNet, boundary->output})
-            .first->second;
-    selection.hasDistinctNet |= logicalNet != selection.firstNet;
-    selection.hasOppositeOutput |= boundary->output != selection.firstOutput;
-    if (selection.hasDistinctNet && selection.hasOppositeOutput)
-      return llvm::make_error<SplitBoundaryStreamConflict>(boundary->owner);
-    return llvm::Error::success();
-  }
-
+                          std::uint64_t logicalNet);
   llvm::Error
   recordSpatialPeIngress(const fabric::FabricPhysicalTraversalRef &traversal,
                          ::fabric::DataPathKind endpointKind,
-                         std::uint64_t logicalNet) {
-    const auto *selector = spatialPeIngress(traversal, endpointKind);
-    if (!selector)
-      return llvm::Error::success();
-
-    const auto key =
-        std::make_pair(selector->owner.id(), selector->source.ordinal);
-    if (peInputs_.try_emplace(key, logicalNet).first->second != logicalNet)
-      return llvm::make_error<SpatialPeIngressStreamConflict>(
-          selector->owner, selector->source.ordinal);
-    return llvm::Error::success();
-  }
+                         std::uint64_t logicalNet);
 
 private:
   struct BoundarySelection {

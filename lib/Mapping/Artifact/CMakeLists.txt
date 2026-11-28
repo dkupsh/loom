@@ -22,6 +22,7 @@ add_library(LoomMappingArtifact
   SpatialMappingTagAssignments.cpp
   SpatialMappingMemoryImport.cpp
   SpatialPhysicalDemandProjection.cpp
+  SpatialRouteStreamVerification.cpp
   SystemMappingConstraintSet.cpp
   SystemEventProgress.cpp
   SystemMappingConstraintSetBuilder.cpp

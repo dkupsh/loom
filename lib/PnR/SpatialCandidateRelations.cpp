@@ -43,12 +43,13 @@ SpatialCandidateState::verifyBindingRelation(PnrIndex relation) const {
                             model.portDecisionOffset();
     const auto &choice =
         problem_->ports().attachmentOptions()[portAttachments_[demand]];
-    const auto &traversal =
-        problem_->routing().traversals()[*choice.localTraversal];
-    const auto &selector = std::get<::loom::fabric::FabricPeSelectorPayload>(
-        traversal.reference.payload);
+    const auto ingress = ::loom::mapping::spatialPeIngress(
+        problem_->routing().traversals()[*choice.localTraversal].reference,
+        problem_->routing().routingEndpoints()[choice.endpoint].dataPath.kind);
+    if (!ingress)
+      return candidateError("Spatial PE ingress relation lost its selector");
     return llvm::make_error<::loom::mapping::SpatialPeIngressStreamConflict>(
-        selector.owner, selector.source.ordinal);
+        ingress->pe, ingress->input);
   }
   return candidateError("hard equality or disjoint relation is violated");
 }
