@@ -530,6 +530,8 @@ llvm::Error SpatialRouteConstraintScratch::boundaryStreamBlockers(
   if (!sweepActive_ || logicalNet >= pendingNets_.size())
     return runtimeInvalid("boundary stream blockers need an active sweep");
   const auto streamTraversals = model_->boundaryStreamTraversals();
+  if (streamTraversals.empty())
+    return llvm::Error::success();
   const auto &traversals = problem_->routing().traversals();
   for (PnrIndex net = 0; net < pendingNets_.size(); ++net) {
     if (net == logicalNet || !sweepNets_[net] || deferredStreamPeers_[net] ||

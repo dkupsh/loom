@@ -3,6 +3,7 @@
 #include "Common/MappingDebugLog.h"
 #include "PnR/MappingObjective.h"
 #include "SpatialPathFinderRouterInternal.h"
+#include "SpatialRouteConstraintModel.h"
 #include "SpatialTagPressureDiagnostic.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -131,6 +132,7 @@ SpatialPathFinderRouterScratch::prepare(const FrozenSpatialPnrProblem &problem,
   routingRegionNets_.reserve(logicalNetCount);
   constraintSweepNets_.clear();
   constraintSweepNets_.reserve(logicalNetCount);
+  streamSweepMarks_.assign(logicalNetCount, 0);
   capturedSinkPathOffsets_.clear();
   capturedSinkPathOffsets_.reserve(
       problem.transfers().logicalNetSinks().size() + 1);
@@ -622,6 +624,10 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
         SpatialPathFinderClosureFailure::Kind::Interrupted,
         ("Spatial PathFinder observed an execution stop " + boundary).str());
   };
+  const bool splitStreams = !candidate.problem()
+                                  .routeConstraints()
+                                  .boundaryStreamTraversals()
+                                  .empty();
   for (std::uint64_t iteration = 0; iteration < limits.iterationLimit;
        ++iteration) {
     if (executionControl_.stopRequested())
@@ -695,13 +701,18 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
     // selections exclude an output for it may defer those members once: it
     // routes first and they reroute around it. The excluded output need not
     // be what blocked the route, so this is a bounded heuristic: each net
-    // retries and is deferred at most once per iteration.
-    sweepOrder_.assign(constraintSweepNets_.begin(),
-                       constraintSweepNets_.end());
-    streamSweepMarks_.assign(
-        candidate.problem().transfers().logicalNets().size(), 0);
-    for (std::size_t cursor = 0; cursor < sweepOrder_.size(); ++cursor) {
-      const PnrIndex routedNet = sweepOrder_[cursor];
+    // retries and is deferred at most once per iteration. A Fabric without a
+    // split boundary never defers, so it sweeps the canonical order directly
+    // and its marks never carry a deferral.
+    std::vector<PnrIndex> &sweepOrder =
+        splitStreams ? sweepOrder_ : constraintSweepNets_;
+    if (splitStreams) {
+      sweepOrder_.assign(constraintSweepNets_.begin(),
+                         constraintSweepNets_.end());
+      std::fill(streamSweepMarks_.begin(), streamSweepMarks_.end(), 0);
+    }
+    for (std::size_t cursor = 0; cursor < sweepOrder.size(); ++cursor) {
+      const PnrIndex routedNet = sweepOrder[cursor];
       if (executionControl_.stopRequested())
         return completeIterationFailure(
             interrupted("between the net routes of an iteration"));
@@ -784,7 +795,7 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
                             EndpointRouteSearchFailureKind::Unreachable;
               return llvm::Error(std::move(failure));
             });
-        if (unreachable && !(streamMarks & StreamRetried)) {
+        if (splitStreams && unreachable && !(streamMarks & StreamRetried)) {
           streamBlockers_.clear();
           if (llvm::Error error = netRouter_.boundaryStreamBlockers(
                   candidate, routedNet, streamBlockers_))
@@ -804,7 +815,7 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
               std::uint8_t &marks = streamSweepMarks_[blocker];
               // A member already routed in this sweep is visited again.
               if (marks & StreamFinished)
-                sweepOrder_.push_back(blocker);
+                sweepOrder.push_back(blocker);
               marks |= StreamDeferred | StreamRerouteRequired;
             }
             streamMarks |= StreamRetried | StreamRerouteRequired;
