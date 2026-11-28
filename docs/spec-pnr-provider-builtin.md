@@ -931,6 +931,17 @@ serial bounded-prefix execution. Worker allocation is bounded by the
 configured candidate-worker request and the fresh restart count and is
 diagnostic only.
 
+A System service leg can prove an assignment contradictory only when the
+failed search depends on fixed constraints. A failure from a retained or
+partially built tree is `NonClosure`. So is a failure under a temporary
+traversal exclusion or working capacity filter, or a multicast first-sink
+failure when the initial query omits atomic replication patterns. A capacity
+rejection of a concrete candidate covers its current route and resource-use
+selections, so the initializer leaves the binding assignment unknown. The
+initializer reports a semantic limit for routing
+non-closure and System routing Actions report a work limit. The replay and
+provider behavior is covered by System config `loom.system_pnr.config.8.7`.
+
 Each restart slot executes:
 
 ```text
@@ -952,7 +963,10 @@ progress and the cold verifier therefore evaluate the same wait-for graph.
 
 A fixed-terminal System capacity certificate remains attached to its route
 probe even when temporary-violation policy admits the probe's best route set.
-The certificate names its capacity cell and canonical service legs. The Action
+Its reachability check starts from the complete frozen source endpoint domain.
+A leg's minimum claim contributes to the proof only if removing traversals
+that claim the cell makes an entire sink endpoint domain unreachable. The
+certificate names its capacity cell and canonical service legs. The Action
 executor mechanically projects those legs through their service contexts to
 the affected graph decisions. If at least one affected decision has an
 alternative, one coupled execution-binding reopen Action releases the complete

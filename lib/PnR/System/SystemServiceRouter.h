@@ -12,9 +12,50 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 namespace loom::pnr::detail {
+
+enum class SystemRoutingClosureFailureKind : std::uint8_t {
+  FixedTerminalCapacityCut,
+  NonClosure,
+  NoProgress,
+};
+
+/// Exact fixed-terminal routing evidence that can reopen occurrence-level
+/// graph binding choices. Service legs remain the router-owned subject; a
+/// caller maps them to its own mutable decision domain.
+struct SystemRoutingReopenWitness final {
+  PnrIndex capacityCell = getInvalidPnrIndex();
+  std::vector<PnrIndex> serviceLegs;
+};
+
+class SystemRoutingClosureFailure final
+    : public llvm::ErrorInfo<SystemRoutingClosureFailure> {
+public:
+  static char ID;
+
+  SystemRoutingClosureFailure(
+      SystemRoutingClosureFailureKind kind, std::string message,
+      std::optional<SystemRoutingReopenWitness> reopenWitness = std::nullopt)
+      : kind_(kind), message_(std::move(message)),
+        reopenWitness_(std::move(reopenWitness)) {}
+
+  SystemRoutingClosureFailureKind kind() const { return kind_; }
+  const std::optional<SystemRoutingReopenWitness> &reopenWitness() const {
+    return reopenWitness_;
+  }
+  void log(llvm::raw_ostream &stream) const override;
+  std::error_code convertToErrorCode() const override;
+
+private:
+  SystemRoutingClosureFailureKind kind_;
+  std::string message_;
+  std::optional<SystemRoutingReopenWitness> reopenWitness_;
+};
 
 struct CanonicalSystemServiceRoutes final {
   std::vector<SystemServiceRouteSelection> routes;
@@ -121,6 +162,7 @@ private:
 
 struct SystemFixedTerminalCapacityLegEvidence final {
   PnrIndex leg = getInvalidPnrIndex();
+  // Endpoints selected by the probed route, for diagnostics.
   PnrIndex sourceEndpoint = getInvalidPnrIndex();
   std::vector<PnrIndex> sinkEndpoints;
   std::vector<PnrIndex> claimingTraversals;
@@ -157,7 +199,9 @@ llvm::Expected<std::uint64_t> measureSystemServiceRouteTraversalClaim(
 
 llvm::Expected<std::vector<SystemFixedTerminalCapacityConflict>>
 analyzeSystemFixedTerminalCapacityConflicts(
-    const FrozenSystemPnrProblem &problem, SystemServiceRoutesView routes,
+    const FrozenSystemPnrProblem &problem,
+    llvm::ArrayRef<PnrIndex> threadChoices,
+    llvm::ArrayRef<PnrIndex> graphChoices, SystemServiceRoutesView routes,
     llvm::ArrayRef<std::uint64_t> capacityUsage);
 
 llvm::Expected<BuiltSystemServiceRoutes>

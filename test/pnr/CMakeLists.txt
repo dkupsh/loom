@@ -30,6 +30,10 @@ add_executable(loom-system-channel-applicability-test
   SystemChannelApplicabilityTest.cpp
 )
 
+target_include_directories(loom-system-channel-applicability-test PRIVATE
+  ${LOOM_SOURCE_DIR}/lib
+)
+
 target_link_libraries(loom-system-pnr-search-domain-test PRIVATE
   LoomADGBuilder
   LoomPnR

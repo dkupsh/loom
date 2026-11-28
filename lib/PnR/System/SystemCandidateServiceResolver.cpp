@@ -32,7 +32,8 @@ llvm::Error invalid(const llvm::Twine &message) {
 }
 
 llvm::Error infeasible(const llvm::Twine &message) {
-  return llvm::make_error<detail::SystemCandidateInfeasible>(message.str());
+  return llvm::make_error<detail::SystemCandidateInfeasible>(
+      detail::SystemCandidateInfeasible::Kind::FixedConstraint, message.str());
 }
 
 bool sameSubject(const SystemServiceTargetSubject &left,

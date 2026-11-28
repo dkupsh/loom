@@ -549,9 +549,16 @@ llvm::Expected<SystemCandidateStateHandle> SystemCandidateState::createImpl(
       initialization.serviceRouteSinks);
   if (!recurrence)
     return recurrence.takeError();
-  if (capacity->demand.capacity.total != 0 && !admitsCapacityOveruse(*problem))
+  if (capacity->demand.capacity.total != 0 &&
+      !admitsCapacityOveruse(*problem)) {
+    if (domain == SystemCandidateMutationDomain::TransportRoutes)
+      return llvm::make_error<detail::SystemRoutingClosureFailure>(
+          detail::SystemRoutingClosureFailureKind::NonClosure,
+          "CapacityOveruse is not policy-admitted");
     return llvm::make_error<detail::SystemCandidateInfeasible>(
+        detail::SystemCandidateInfeasible::Kind::SelectedCapacity,
         "CapacityOveruse is not policy-admitted");
+  }
   auto state = SystemCandidateStateHandle(new SystemCandidateState(
       std::move(problem),
       std::vector<PnrIndex>(initialization.threadChoices.begin(),
@@ -786,19 +793,30 @@ solveSystemCandidate(FrozenSystemPnrProblemHandle problem,
     std::string diagnostic;
     llvm::Error remaining = llvm::handleErrors(
         candidate.takeError(),
-        [&](const detail::SystemCandidateInfeasible &failure) {
-          infeasible = true;
+        [&](const detail::SystemCandidateInfeasible &failure) -> llvm::Error {
           diagnostic = errorMessage(failure);
-        },
-        [&](const detail::SystemRoutingClosureFailure &failure) -> llvm::Error {
-          if (failure.kind() == detail::SystemRoutingClosureFailureKind::
-                                    FixedTerminalCapacityCut) {
-            infeasible = true;
-            diagnostic = errorMessage(failure);
-            return llvm::Error::success();
+          // The concrete route and ResourceUse selections can change while
+          // keeping the same binding assignment.
+          if (failure.kind() ==
+              detail::SystemCandidateInfeasible::Kind::SelectedCapacity) {
+            emitChoice("unknown", diagnostic);
+            return llvm::make_error<detail::SystemRoutingClosureFailure>(
+                detail::SystemRoutingClosureFailureKind::NonClosure,
+                std::move(diagnostic));
           }
-          return llvm::make_error<detail::SystemRoutingClosureFailure>(
-              failure.kind(), errorMessage(failure));
+          infeasible = true;
+          return llvm::Error::success();
+        },
+        [&](std::unique_ptr<detail::SystemRoutingClosureFailure> failure)
+            -> llvm::Error {
+          if (failure->kind() != detail::SystemRoutingClosureFailureKind::
+                                     FixedTerminalCapacityCut) {
+            emitChoice("unknown", errorMessage(*failure));
+            return llvm::Error(std::move(failure));
+          }
+          infeasible = true;
+          diagnostic = errorMessage(*failure);
+          return llvm::Error::success();
         });
     if (remaining)
       return std::move(remaining);

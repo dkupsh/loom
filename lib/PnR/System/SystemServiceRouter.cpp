@@ -22,6 +22,17 @@
 using namespace loom;
 using namespace loom::pnr;
 
+char detail::SystemRoutingClosureFailure::ID;
+
+void detail::SystemRoutingClosureFailure::log(llvm::raw_ostream &stream) const {
+  stream << message_;
+}
+
+std::error_code
+detail::SystemRoutingClosureFailure::convertToErrorCode() const {
+  return std::make_error_code(std::errc::resource_unavailable_try_again);
+}
+
 namespace {
 
 constexpr llvm::StringLiteral nativeOwner = "SystemCandidateState";
@@ -140,7 +151,8 @@ commitRouteCapacityTraversals(const FrozenEndpointRoutingTopology &topology,
     const auto &cell = topology.capacityCells()[cellOrdinal];
     if (enforceCapacity && (usage[cellOrdinal] > cell.capacity ||
                             amount > cell.capacity - usage[cellOrdinal]))
-      return llvm::make_error<detail::SystemCandidateInfeasible>(
+      return llvm::make_error<detail::SystemRoutingClosureFailure>(
+          detail::SystemRoutingClosureFailureKind::NonClosure,
           "selected service routes exceed Fabric capacity");
     if (amount > std::numeric_limits<std::uint64_t>::max() - usage[cellOrdinal])
       return arithmeticOverflow("route capacity usage exceeds uint64_t");
@@ -954,9 +966,12 @@ loom::pnr::detail::buildSystemServiceRoutes(
           bestProbe = std::move(probe);
         return llvm::Error::success();
       };
-      if (llvm::Error error = tryProbe(sourceEndpoints, sourceReplicationGroups,
-                                       eligibility, std::nullopt))
-        return std::move(error);
+      // A retained repair region need not have an eligible frontier node.
+      if (!sourceEndpoints.empty())
+        if (llvm::Error error =
+                tryProbe(sourceEndpoints, sourceReplicationGroups, eligibility,
+                         std::nullopt))
+          return std::move(error);
       if (!nodes.empty()) {
         auto upgrades = findAtomicPatternUpgrades(topology, atomicPatterns,
                                                   nodes, nodeByEndpoint);
@@ -1005,11 +1020,29 @@ loom::pnr::detail::buildSystemServiceRoutes(
                                 sinks.push_back(endpoint);
                               fields["sink_endpoints"] = std::move(sinks);
                             });
-        return llvm::make_error<detail::SystemCandidateInfeasible>(
+        const bool excluded =
+            request.exclusion && request.exclusion->leg == legOrdinal;
+        // A first sink is searched through unicast patterns. For a multicast
+        // leg, a legal tree may require an atomic replication pattern even
+        // when there is no unicast path. A retained tree, an excluded edge
+        // and working capacity usage can also hide legal alternatives.
+        const bool unicastOnly =
+            activeSinks->size() > 1 &&
+            llvm::any_of(atomicPatterns.traversalsByGroup,
+                         [](const auto &group) { return group.size() > 1; });
+        std::string message =
             ("cannot route frozen service leg " + llvm::Twine(legOrdinal) +
              " in context " + llvm::Twine(leg.serviceContext) + ": " +
-             lastRouteDiagnostic)
-                .str());
+             (lastRouteDiagnostic.empty() ? "no eligible frontier endpoint"
+                                          : lastRouteDiagnostic))
+                .str();
+        if (!nodes.empty() || excluded || request.enforceCapacity ||
+            unicastOnly)
+          return llvm::make_error<SystemRoutingClosureFailure>(
+              SystemRoutingClosureFailureKind::NonClosure, std::move(message));
+        return llvm::make_error<SystemCandidateInfeasible>(
+            SystemCandidateInfeasible::Kind::FixedConstraint,
+            std::move(message));
       }
 
       PnrIndex sourceNode = 0;
@@ -1176,7 +1209,9 @@ loom::pnr::detail::measureSystemServiceRouteTraversalClaim(
 
 llvm::Expected<std::vector<detail::SystemFixedTerminalCapacityConflict>>
 loom::pnr::detail::analyzeSystemFixedTerminalCapacityConflicts(
-    const FrozenSystemPnrProblem &problem, SystemServiceRoutesView routes,
+    const FrozenSystemPnrProblem &problem,
+    llvm::ArrayRef<PnrIndex> threadChoices,
+    llvm::ArrayRef<PnrIndex> graphChoices, SystemServiceRoutesView routes,
     llvm::ArrayRef<std::uint64_t> capacityUsage) {
   const FrozenEndpointRoutingTopology &topology = problem.routingTopology();
   if (capacityUsage.size() != topology.capacityCells().size())
@@ -1269,8 +1304,8 @@ loom::pnr::detail::analyzeSystemFixedTerminalCapacityConflicts(
                       evidence.claimingTraversals.end()),
           evidence.claimingTraversals.end());
 
-      const std::uint32_t requiredPayloadWidth =
-          problem.serviceLegs()[route.leg].requiredPayloadWidthBits;
+      const FrozenSystemServiceLeg &leg = problem.serviceLegs()[route.leg];
+      const std::uint32_t requiredPayloadWidth = leg.requiredPayloadWidthBits;
       std::uint64_t minimumClaim = std::numeric_limits<std::uint64_t>::max();
       for (PnrIndex traversal = 0; traversal < blockedTraversal.size();
            ++traversal)
@@ -1282,10 +1317,16 @@ loom::pnr::detail::analyzeSystemFixedTerminalCapacityConflicts(
         return invalid("capacity-cut contributing leg has no compatible claim");
       evidence.minimumClaim = minimumClaim;
 
+      auto sourceDomain = resolveSystemServiceTerminalDomain(
+          problem, route.leg, leg.sourceTerminal, threadChoices, graphChoices);
+      if (!sourceDomain)
+        return sourceDomain.takeError();
+      // Reachability in the relaxed graph starts at every admitted source.
+      // The selected tree's root and sink endpoints are only diagnostics.
       std::fill(reachable.begin(), reachable.end(), 0);
-      worklist.clear();
-      reachable[route.rootEndpoint] = 1;
-      worklist.push_back(route.rootEndpoint);
+      worklist.assign(sourceDomain->begin(), sourceDomain->end());
+      for (PnrIndex endpoint : worklist)
+        reachable[endpoint] = 1;
       for (std::size_t cursor = 0; cursor < worklist.size(); ++cursor) {
         const PnrIndex endpoint = worklist[cursor];
         if (endpoint + 1 >= topology.adjacencyOffsets().size())
@@ -1316,7 +1357,12 @@ loom::pnr::detail::analyzeSystemFixedTerminalCapacityConflicts(
           return invalid("capacity-cut sink is outside its route tree");
         const PnrIndex endpoint = routeNodes[sink.node].endpoint;
         evidence.sinkEndpoints.push_back(endpoint);
-        if (!reachable[endpoint])
+        auto sinkDomain = resolveSystemServiceTerminalDomain(
+            problem, route.leg, sink.terminal, threadChoices, graphChoices);
+        if (!sinkDomain)
+          return sinkDomain.takeError();
+        if (llvm::none_of(*sinkDomain,
+                          [&](PnrIndex target) { return reachable[target]; }))
           evidence.unreachableSinkEndpoints.push_back(endpoint);
       }
       if (!evidence.isForced()) {

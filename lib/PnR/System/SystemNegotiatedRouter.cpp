@@ -21,17 +21,6 @@
 using namespace loom;
 using namespace loom::pnr;
 
-char detail::SystemRoutingClosureFailure::ID;
-
-void detail::SystemRoutingClosureFailure::log(llvm::raw_ostream &stream) const {
-  stream << message_;
-}
-
-std::error_code
-detail::SystemRoutingClosureFailure::convertToErrorCode() const {
-  return std::make_error_code(std::errc::resource_unavailable_try_again);
-}
-
 namespace {
 
 enum class RankTrendTransition : std::uint8_t {
@@ -536,12 +525,16 @@ detail::negotiateSystemServiceRoutes(
       return observeArithmeticFailure(std::move(error), iteration,
                                       "endpoint_expansion_accounting",
                                       debugStatistics, closureStatus);
-    if (!built)
+    if (!built) {
+      auto failure = built.takeError();
+      if (failure.isA<SystemRoutingClosureFailure>())
+        closureStatus = mapping_debug::ClosureStatus::MappingNonclosure;
       return llvm::joinErrors(
-          observeArithmeticFailure(built.takeError(), iteration,
+          observeArithmeticFailure(std::move(failure), iteration,
                                    "service_route_search", debugStatistics,
                                    closureStatus),
           consumeIteration());
+    }
     if (isCapacityClosed(topology, built->capacityUsage)) {
       if (llvm::Error error = verifySystemServiceRoutes(
               problem, threadChoices, graphChoices, built->selections.routes,
@@ -660,7 +653,7 @@ detail::negotiateSystemServiceRoutes(
     }
 
     auto conflicts = analyzeSystemFixedTerminalCapacityConflicts(
-        problem,
+        problem, threadChoices, graphChoices,
         {built->selections.routes, built->selections.nodes,
          built->selections.sinks},
         built->capacityUsage);

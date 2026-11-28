@@ -616,7 +616,8 @@ void loom::pnr::test::verifySystemNegotiatedRoutingWorkflow(
   const auto firstUsage = selectedUsage(*first.state);
   const auto firstConflicts =
       take(detail::analyzeSystemFixedTerminalCapacityConflicts(
-          first.state->problem(),
+          first.state->problem(), first.state->threadChoices(),
+          first.state->graphChoices(),
           {first.state->serviceRoutes(), first.state->serviceRouteNodes(),
            first.state->serviceRouteSinks()},
           firstUsage));

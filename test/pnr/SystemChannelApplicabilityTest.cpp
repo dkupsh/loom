@@ -1,3 +1,4 @@
+#include "ADG/Builder.h"
 #include "ADG/Builtin.h"
 #include "Common/ArtifactStore.h"
 #include "Common/BlobStore.h"
@@ -30,6 +31,7 @@
 #include "PnR/System/SystemMappingMigration.h"
 #include "PnR/System/SystemPnrProblem.h"
 #include "PnR/System/SystemPnrSearchDomain.h"
+#include "PnR/System/SystemServiceRouter.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/DLTI/DLTI.h"
@@ -39,6 +41,7 @@
 #include "mlir/Parser/Parser.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
@@ -49,6 +52,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <string>
@@ -616,6 +620,327 @@ void verifyRootFreeSystemAdapter(
   requireFailureContains(std::move(foreign), "foreign Dataflow owner");
 }
 
+void verifyMulticastFirstBranchNonClosure(
+    loom::ArtifactStore &store, mlir::MLIRContext &context,
+    const loom::fabric::FabricSystemRootView &baseline,
+    const loom::fabric::FinalizedFabricRoot &module,
+    const dataflow::CanonicalDataflowProgramView &dataflow,
+    llvm::ArrayRef<dataflow::RootThreadLaunchRef> roots,
+    dataflow::RootThreadLaunchRef consumerRoot,
+    const loom::pnr::SystemBindingPartitionPlan &partition,
+    const loom::pnr::ResolvedPnrConfigView &config,
+    const loom::ArtifactRootReference &spatialMapping) {
+  using namespace loom;
+  using namespace loom::pnr;
+  using namespace loom::adg;
+  DesignBuilder design(store);
+  auto builder = take(design.createSystem("multicast_alternate_branch"));
+  const auto imported = take(builder.importSpatialCore(module));
+  const auto caches = builtinDefaultPrivateCacheScale();
+  const auto architecture = take(getBuiltinInstructionCoreArchitecture());
+  const auto microarchitecture =
+      take(getBuiltinInOrderInstructionCoreMicroarchitecture(caches));
+  const auto &scale =
+      take(getBuiltinTargetDescriptor(BuiltinTargetPreset::Small))->scale;
+  const auto memory = take(getBuiltinSpatialMemoryAccessRealization(
+      caches, scale.temporalResidentContexts));
+  const auto host = take(builder.addHostCore(architecture, microarchitecture));
+  const auto producer = take(
+      builder.addAccCore(architecture, microarchitecture, imported, memory));
+  const std::array consumers = {
+      take(builder.addAccCore(architecture, microarchitecture, imported,
+                              memory)),
+      take(builder.addAccCore(architecture, microarchitecture, imported,
+                              memory))};
+  auto clock = take(builder.createHardwareDomain());
+  auto reset = take(builder.createHardwareDomain());
+  std::vector<HardwareDomainMember> clockMembers = {host.domainMember()};
+  std::vector<HardwareDomainMember> resetMembers = clockMembers;
+  for (const auto &core : {producer, consumers[0], consumers[1]}) {
+    clockMembers.push_back(core.instructionCoreDomainMember());
+    clockMembers.push_back(core.spatialCoreDomainMember());
+    resetMembers.push_back(core.instructionCoreDomainMember());
+    resetMembers.push_back(core.spatialCoreResetDomainMember());
+  }
+  const auto addMember = [&](const auto &item) {
+    clockMembers.push_back(item.domainMember());
+    resetMembers.push_back(item.domainMember());
+  };
+  const auto check = [&](llvm::Error error) {
+    if (error)
+      fail(llvm::toString(std::move(error)));
+  };
+  const auto bits = take(PortType::bits(128));
+  const auto rate = take(builder.createServiceRate(
+      clock, 1, 1, 4,
+      loom::fabric::ServiceProgress(
+          std::in_place_type<::fabric::FairEventual>)));
+  using Role = loom::fabric::CanonicalServiceEndpointRole;
+  const auto capabilities = [&](Role role, llvm::ArrayRef<mlir::Type> types) {
+    return take(loom::fabric::CanonicalServiceCapabilitySet::create(
+        {take(loom::fabric::CanonicalServiceCapabilityRecord::create(
+            dataflow::semantics::ServiceKind::MessageTransfer, role,
+            take(loom::fabric::MessageTransferCapabilityDomain::create(types)),
+            rate))}));
+  };
+  const auto payload = mlir::IntegerType::get(&context, 32);
+  const auto source = take(builder.addServiceEndpoint(
+      producer, capabilities(Role::Initiate, {payload}), bits));
+  addMember(source);
+  const auto serve = capabilities(Role::Serve, {payload});
+  const auto *contract = baseline.artifact().resourceContract(
+      loom::fabric::FabricInventoryOwnerRef::of(
+          baseline.transportResources().front()));
+  require(contract, "baseline has no transport resource contract");
+  const auto addResource = [&](std::size_t inputs, std::size_t outputs) {
+    auto resource = take(builder.addTransportResource(
+        {std::vector<PortType>(inputs, bits),
+         std::vector<PortType>(outputs, bits), *contract}));
+    addMember(resource);
+    return resource;
+  };
+  const auto pattern = [&](const SystemTransportResource &resource,
+                           unsigned input,
+                           llvm::ArrayRef<std::uint32_t> outputs) {
+    addMember(take(builder.addTransferPattern(resource, input, outputs, 0)));
+  };
+  // Preserve the built-in module's complete memory and transport attachments.
+  const auto memoryService =
+      take(builder.addMemoryService(*baseline.memoryService(
+          baseline.artifact().systemMemoryServices().front())));
+  const auto *memoryPrototype = baseline.serviceEndpointCapabilities(
+      baseline.artifact().systemServiceEndpoints().front());
+  std::vector<loom::fabric::CanonicalServiceCapabilityRecord>
+      memoryCapabilities;
+  for (const auto &capability : memoryPrototype->capabilities())
+    memoryCapabilities.push_back(
+        take(loom::fabric::CanonicalServiceCapabilityRecord::create(
+            capability.kind(), capability.role(), capability.domain(), rate)));
+  const auto memoryTarget = take(builder.addServiceEndpoint(
+      memoryService, take(loom::fabric::CanonicalServiceCapabilitySet::create(
+                         std::move(memoryCapabilities)))));
+  addMember(memoryService);
+  addMember(memoryTarget);
+  const std::array cores{producer, consumers[0], consumers[1]};
+  std::vector<SystemTransportEndpoint> serviceRequests;
+  std::vector<SystemTransportEndpoint> serviceResponses;
+  using dataflow::semantics::ServiceKind;
+  const auto attachMemoryLegs =
+      [&](SystemMemoryEndpoint endpoint,
+          llvm::ArrayRef<SystemTransportEndpoint> requests,
+          llvm::ArrayRef<SystemTransportEndpoint> responses) {
+        for (ServiceKind kind :
+             {ServiceKind::MemoryRead, ServiceKind::MemoryWrite}) {
+          check(builder.attachServiceLegCarriers(endpoint, kind, 0, requests));
+          check(builder.attachServiceLegCarriers(endpoint, kind, 1, responses));
+        }
+      };
+  for (unsigned core = 0; core < cores.size(); ++core) {
+    std::vector<SystemTransportEndpoint> requests;
+    std::vector<SystemTransportEndpoint> responses;
+    for (unsigned gateway = 0; gateway < scale.gatewayCount; ++gateway) {
+      const auto destination = (core + gateway + 1) % cores.size();
+      const auto tx = take(cores[core].spatialTransportOutput(gateway));
+      const auto rx = take(cores[destination].spatialTransportInput(gateway));
+      const auto link = addResource(1, 1);
+      pattern(link, 0, {0});
+      serviceRequests.push_back(take(link.input(0)));
+      serviceResponses.push_back(take(link.output(0)));
+      check(builder.connect(tx, serviceRequests.back()));
+      check(builder.connect(serviceResponses.back(), rx));
+      requests.push_back(tx);
+      responses.push_back(take(cores[core].spatialTransportInput(gateway)));
+    }
+    const auto port = take(cores[core].spatialMemoryManager(0));
+    check(builder.attachSpatialMemory(port, memoryTarget));
+    attachMemoryLegs(port, requests, responses);
+  }
+  attachMemoryLegs(take(memoryTarget.memory()), serviceRequests,
+                   serviceResponses);
+
+  // Keep launch and completion tokens off the multicast data network.
+  const std::array<mlir::Type, 2> controlTypes{mlir::NoneType::get(&context),
+                                               mlir::IndexType::get(&context)};
+  const auto sendControl = capabilities(Role::Initiate, controlTypes);
+  const auto receiveControl = capabilities(Role::Serve, controlTypes);
+  const unsigned controlPorts = cores.size() + 1;
+  const auto control = addResource(controlPorts, controlPorts);
+  const auto connectControl = [&](const auto &owner, unsigned port) {
+    const auto send =
+        take(builder.addServiceEndpoint(owner, sendControl, bits));
+    const auto receive =
+        take(builder.addServiceEndpoint(owner, receiveControl, bits));
+    addMember(send);
+    addMember(receive);
+    check(builder.connect(take(send.transport()), take(control.input(port))));
+    check(
+        builder.connect(take(control.output(port)), take(receive.transport())));
+    for (unsigned mask = 1; mask < (1u << controlPorts); ++mask) {
+      llvm::SmallVector<std::uint32_t, 4> outputs;
+      for (unsigned output = 0; output < controlPorts; ++output)
+        if (mask & (1u << output))
+          outputs.push_back(output);
+      pattern(control, port, outputs);
+    }
+  };
+  connectControl(host, 0);
+  for (const auto &[core, owner] : llvm::enumerate(cores))
+    connectControl(owner, core + 1);
+
+  // The first switch can take a shortcut to either sink or enter the fork.
+  // Only the fork can replicate. The merge before each sink gives the first
+  // sink a shorter shortcut and a legal route through the fork.
+  const auto select = addResource(1, 3);
+  const auto fork = addResource(1, 2);
+  check(builder.connect(take(source.transport()), take(select.input(0))));
+  pattern(select, 0, {2});
+  check(builder.connect(take(select.output(2)), take(fork.input(0))));
+  pattern(fork, 0, {0, 1});
+  for (unsigned sink = 0; sink < consumers.size(); ++sink) {
+    const auto target =
+        take(builder.addServiceEndpoint(consumers[sink], serve, bits));
+    addMember(target);
+    const auto merge = addResource(2, 1);
+    pattern(select, 0, {sink});
+    pattern(fork, 0, {sink});
+    pattern(merge, 0, {0});
+    pattern(merge, 1, {0});
+    check(builder.connect(take(select.output(sink)), take(merge.input(0))));
+    check(builder.connect(take(fork.output(sink)), take(merge.input(1))));
+    check(builder.connect(take(merge.output(0)), take(target.transport())));
+  }
+  check(clock.close(
+      clockMembers,
+      take(loom::fabric::ClockDomainContractRecord::create(1000, 0))));
+  check(reset.close(resetMembers,
+                    take(loom::fabric::ResetDomainContractRecord::create(
+                        loom::fabric::ResetPolarity::ActiveHigh,
+                        loom::fabric::ResetTiming::Synchronous,
+                        loom::fabric::ResetTiming::Synchronous,
+                        loom::fabric::ResetInitialState::Asserted,
+                        loom::fabric::ClockDomainRef(clock.reference()), 0))));
+  check(builder.close());
+  const auto fabricDesign = take(std::move(design).finalize());
+  const auto system = take(
+      loom::fabric::requireSystemRoot(fabricDesign.roots().front().view()));
+  auto constraints =
+      take(loom::mapping::finalizeEmptySystemMappingConstraintSet(
+          dataflow, system, roots, store));
+  auto domain = take(projectSystemPnrSearchDomain(
+      dataflow, system, config, constraints, partition,
+      SystemHierarchicalGraphSearchInput{{spatialMapping}}, store));
+  auto problem = take(freezeSystemPnrProblemWithNormalizedTiming(
+      dataflow, system, domain, config, constraints, store));
+  const auto multicast =
+      llvm::find_if(problem->serviceLegs(), [](const auto &leg) {
+        const auto *transfer =
+            std::get_if<loom::mapping::TransferObligationFamilyKey>(
+                &leg.key.obligation);
+        return transfer &&
+               std::holds_alternative<dataflow::ChannelProducerTerminalRef>(
+                   *transfer);
+      });
+  require(multicast != problem->serviceLegs().end() &&
+              problem->threadDecisions().size() == 3,
+          "alternate branch fixture did not freeze one shared service leg");
+  const auto channelLeg =
+      static_cast<PnrIndex>(multicast - problem->serviceLegs().begin());
+  std::optional<PnrIndex> producerCore;
+  llvm::SmallVector<PnrIndex, 2> consumerCores;
+  for (auto endpoint : system.artifact().systemServiceEndpoints()) {
+    const auto *owner = std::get_if<loom::fabric::AccCoreOccurrenceRef>(
+        &system.serviceEndpointOwner(endpoint)->owner().payload);
+    if (!owner)
+      continue;
+    const auto core = llvm::find(problem->accCores(), *owner);
+    require(core != problem->accCores().end(),
+            "fixture service owner is not a core");
+    const auto ordinal =
+        static_cast<PnrIndex>(core - problem->accCores().begin());
+    const auto &capability =
+        system.serviceEndpointCapabilities(endpoint)->capabilities().front();
+    const auto *message =
+        std::get_if<loom::fabric::MessageTransferCapabilityDomain>(
+            &capability.domain());
+    if (!message || message->payloadTypes().size() != 1)
+      continue;
+    if (capability.role() == Role::Initiate)
+      producerCore = ordinal;
+    else
+      consumerCores.push_back(ordinal);
+  }
+  require(producerCore.has_value() && consumerCores.size() == 2,
+          "fixture lost a producer or consumer endpoint");
+  std::vector<PnrIndex> threadChoices;
+  for (const auto &[ordinal, decision] :
+       llvm::enumerate(problem->threadDecisions())) {
+    const PnrIndex core = decision.root == consumerRoot
+                              ? consumerCores.pop_back_val()
+                              : *producerCore;
+    const auto choices = problem->threadChoiceCatalogOrdinals(ordinal);
+    const auto choice = llvm::find(choices, core);
+    require(choice != choices.end(), "multicast fixture lost its pinned core");
+    threadChoices.push_back(choice - choices.begin());
+  }
+  const std::vector<PnrIndex> graphChoices(problem->graphDecisions().size(), 0);
+
+  // Prove the same binding admits a complete tree. Penalize the two shortcut
+  // pattern legs so the first sink takes the path through the fork.
+  const auto resources = system.transportResources();
+  const auto selector = llvm::find_if(resources, [&](auto resource) {
+    return system.artifact().transportEndpointCount(
+               loom::fabric::FabricTransportEndpointOwnerRef::of(resource)) ==
+           4;
+  });
+  require(selector != resources.end(), "fixture lost the shortcut selector");
+  loom::pnr::detail::SystemServiceRouterScratch router;
+  check(router.prepare(*problem));
+  std::vector<RouteCost> costs(router.lowerBoundArcCosts().begin(),
+                               router.lowerBoundArcCosts().end());
+  const auto &topology = problem->routingTopology();
+  for (const auto &[ordinal, arc] : llvm::enumerate(topology.arcs()))
+    if (const auto *pattern =
+            std::get_if<loom::fabric::FabricTransferPatternLegPayload>(
+                &topology.traversals()[arc.traversal].reference.payload);
+        pattern && pattern->owner.resource == *selector &&
+        system.transferPattern(pattern->owner)->egresses().front().ordinal < 3)
+      costs[ordinal] += 100 * routeCostScale;
+  const auto currentCosts = [&](llvm::ArrayRef<std::uint64_t>)
+      -> llvm::Expected<llvm::ArrayRef<RouteCost>> { return costs; };
+  std::vector<PnrIndex> order(problem->serviceLegs().size());
+  std::iota(order.begin(), order.end(), PnrIndex{0});
+  std::uint64_t endpointExpansions = 0;
+  const auto alternate = take(loom::pnr::detail::buildSystemServiceRoutes(
+      *problem, threadChoices, graphChoices, router,
+      {order, currentCosts, std::nullopt, std::nullopt, std::nullopt, {}, true},
+      endpointExpansions));
+  require(alternate.selections.routes[channelLeg].sinkCount == 2,
+          "alternate first branch did not verify with both sinks");
+
+  std::vector<PnrIndex> fixed = threadChoices;
+  fixed.insert(fixed.end(), graphChoices.begin(), graphChoices.end());
+  auto initialized = initializeSystemCandidateWithFixedChoices(problem, fixed);
+  if (initialized) {
+    require(initialized->state->serviceRoutes()[channelLeg].sinkCount == 2,
+            "initialized multicast did not reach both sinks");
+    check(initialized->state->verify());
+    return;
+  }
+  const auto failureLeg =
+      ("cannot route frozen service leg " + llvm::Twine(channelLeg) + " ")
+          .str();
+  check(llvm::handleErrors(
+      initialized.takeError(),
+      [&](const SystemCandidateInitializationFailure &failure) {
+        require(failure.kind() == SystemCandidateInitializationFailureKind::
+                                      SemanticLimitReached &&
+                    llvm::StringRef(failure.message()).contains(failureLeg),
+                "greedy multicast rejected a binding with a verified alternate "
+                "tree: " +
+                    failure.message());
+      }));
+}
+
 } // namespace
 
 int main() {
@@ -731,6 +1056,9 @@ int main() {
 
   const auto config =
       take(loom::pnr::projectResolvedSystemPnrConfigView(resolved));
+  verifyMulticastFirstBranchNonClosure(store, context, system, module, dataflow,
+                                       roots, *consumerRoot, partition, config,
+                                       spatialMapping);
   auto searchDomain = take(loom::pnr::projectSystemPnrSearchDomain(
       dataflow, system, config, constraints, partition,
       loom::pnr::SystemHierarchicalGraphSearchInput{{spatialMapping}}, store));
@@ -1000,19 +1328,17 @@ int main() {
                           }),
             "whole-leg reroute retained the excluded pattern traversal");
   } else {
-    bool intrinsicallyInvalid = false;
+    bool workLimit = false;
     if (llvm::Error error = llvm::handleErrors(
             rerouted.takeError(),
             [&](const loom::pnr::SystemActionTransitionFailure &failure) {
-              intrinsicallyInvalid =
+              workLimit =
                   failure.kind() ==
-                  loom::pnr::SystemActionTransitionFailureKind::
-                      IntrinsicInvalid;
+                  loom::pnr::SystemActionTransitionFailureKind::WorkLimit;
             }))
       fail(llvm::toString(std::move(error)));
-    require(intrinsicallyInvalid,
-            "an exhausted mandatory ring branch lost its typed routing "
-            "refusal");
+    require(workLimit, "a failed route under a traversal exclusion must stay "
+                       "a typed non-closure");
   }
   require(rerouteWork.assignmentAttempts == 0,
           "a routing Action escaped its domain into thread assignment");

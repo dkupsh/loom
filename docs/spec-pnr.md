@@ -674,6 +674,11 @@ SystemPnrInfeasibilityProofKind =
   | InitializerRelation        // tag 3
 ```
 
+A System initializer may reject a binding as contradictory only when its
+failure follows from fixed constraints. A service route search constrained by
+its selected tree, a temporary exclusion, or selected capacity usage leaves
+the binding unknown. Such a restart reports an incomplete outcome.
+
 The kind preserves which internal relation reported the contradiction, but a
 kind and diagnostic do not constitute a durable proof. A DSE adapter may admit
 an internal kind as `ProvenInfeasible` only when its reason-specific witness is
@@ -1629,8 +1634,11 @@ valid for every assignment it excludes. Retained verified candidates and
 search completeness are independent outputs throughout the pipeline.
 
 A System fixed-terminal capacity witness identifies the exact capacity cell
-and contributing service legs. Its graph-binding feedback is derived through
-the selected service contexts; it is not an independently authored conflict.
+and contributing service legs. A leg contributes to the mandatory lower bound
+only if one sink's entire admitted endpoint domain is unreachable from every
+admitted source endpoint without using the cell. Its graph-binding feedback
+is derived through the selected service contexts; it is not an independently
+authored conflict.
 When the proof depends on several graph decisions, those decisions and their
 hard relation closure must be reopened jointly. Such feedback consumes the
 provider's ordinary bounded work and is discarded when its candidate basis is

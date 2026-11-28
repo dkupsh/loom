@@ -6,6 +6,7 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/Support/Error.h"
 
+#include <cstdint>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -18,13 +19,17 @@ class SystemCandidateInfeasible final
 public:
   static char ID;
 
-  explicit SystemCandidateInfeasible(std::string message)
-      : message_(std::move(message)) {}
+  enum class Kind : std::uint8_t { FixedConstraint, SelectedCapacity };
 
+  SystemCandidateInfeasible(Kind kind, std::string message)
+      : kind_(kind), message_(std::move(message)) {}
+
+  Kind kind() const { return kind_; }
   void log(llvm::raw_ostream &stream) const override;
   std::error_code convertToErrorCode() const override;
 
 private:
+  Kind kind_;
   std::string message_;
 };
 
