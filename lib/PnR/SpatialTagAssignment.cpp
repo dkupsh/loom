@@ -626,13 +626,13 @@ llvm::Error buildNet(TagStateStorage &storage, PnrIndex logicalNet,
     if (requiredValues->size() > result.values.size())
       return llvm::make_error<::loom::pnr::detail::SpatialTagRelationViolation>(
           "tag equality requires more values than one member has segments",
-          std::errc::not_supported);
+          ::loom::pnr::detail::SpatialTagRelationViolation::Kind::Assignment);
     if (requiredValues->empty()) {
       if (!result.values.empty())
         return llvm::make_error<
             ::loom::pnr::detail::SpatialTagRelationViolation>(
             "nonempty tagged route cannot realize an empty equality set",
-            std::errc::not_supported);
+            ::loom::pnr::detail::SpatialTagRelationViolation::Kind::Assignment);
       committed = true;
       return llvm::Error::success();
     }
@@ -669,7 +669,7 @@ llvm::Error buildNet(TagStateStorage &storage, PnrIndex logicalNet,
         return llvm::make_error<
             ::loom::pnr::detail::SpatialTagRelationViolation>(
             "tag equality set has no representative segment matching",
-            std::errc::not_supported);
+            ::loom::pnr::detail::SpatialTagRelationViolation::Kind::Assignment);
     }
     for (PnrIndex segment = 0; segment < valueForSegment.size(); ++segment) {
       const PnrIndex value = valueForSegment[segment];
@@ -713,7 +713,7 @@ llvm::Error buildNet(TagStateStorage &storage, PnrIndex logicalNet,
         return llvm::make_error<
             ::loom::pnr::detail::SpatialTagRelationViolation>(
             "tag equality set cannot color one continuity segment",
-            std::errc::not_supported);
+            ::loom::pnr::detail::SpatialTagRelationViolation::Kind::Assignment);
       if (llvm::Error error = addSegmentState(storage, logicalNet, segment,
                                               domains, result.values[segment]))
         return error;

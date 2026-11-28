@@ -17,7 +17,7 @@ std::string errorMessage(const llvm::ErrorInfoBase &error);
 llvm::Error classifyIterationFailure(llvm::Error failure, bool &completed);
 
 /// A relation can reject the router's selections while other routes still fit.
-llvm::Error classifyRoutedMoveCloseFailure(llvm::Error failure);
+llvm::Error classifyRoutedRelationFailure(llvm::Error failure);
 
 std::optional<PnrIndex>
 resourceStateForCapacity(const FrozenSpatialResourceIndex &resources,

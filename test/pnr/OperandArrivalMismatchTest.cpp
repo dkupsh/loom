@@ -1049,16 +1049,18 @@ void partialCandidateWorkflow() {
   auto tagRefusal = tagEqualExecutor.probe(*tagEqual.candidate, first);
   require(!tagRefusal,
           "complete unequal Physical Tag projections passed Equal");
+  // Completing the binding lets the router and tag assigner pick a tentative
+  // projection. The relation can still hold for another route selection.
   bool tagChecked = false;
   requireSuccess(llvm::handleErrors(
       tagRefusal.takeError(),
       [&](const SpatialActionTransitionFailure &failure) {
-        tagChecked = failure.kind() ==
-                         SpatialActionTransitionFailureKind::IntrinsicInvalid &&
-                     llvm::StringRef(failure.message()).contains("equality");
+        tagChecked =
+            failure.kind() == SpatialActionTransitionFailureKind::WorkLimit &&
+            llvm::StringRef(failure.message()).contains("equality");
       }));
   require(tagChecked && !tagEqual.candidate->isComplete(),
-          "Physical Tag Equal did not reject and roll back completing member");
+          "Physical Tag Equal did not roll back the incomplete routing move");
   requireColdObjective(*tagEqual.candidate, tagEqualExecutor);
   auto learned = resolved;
   auto &search = learned.dse.spatialPnr.search;
@@ -1179,7 +1181,7 @@ void partialCandidateWorkflow() {
           "step limit did not use anchor count");
   const auto beforeRefusal = take(refused.captureCandidate());
   require(take(refused.step(action)).outcome ==
-                  SpatialCorrectionProbeOutcome::IntrinsicInvalid &&
+                  SpatialCorrectionProbeOutcome::WorkLimit &&
               refused.statistics().ending ==
                   SpatialCorrectionEnding::NoProgressLimitReached &&
               refusedWork.correctionSteps == 1 &&
@@ -1195,7 +1197,7 @@ void partialCandidateWorkflow() {
   require(take(stepLimited.start(freeze(learned, portClauses + tagEquality),
                                  {})) == SpatialCorrectionStartKind::Ready &&
               take(stepLimited.step(action)).outcome ==
-                  SpatialCorrectionProbeOutcome::IntrinsicInvalid &&
+                  SpatialCorrectionProbeOutcome::WorkLimit &&
               stepLimited.statistics().ending ==
                   SpatialCorrectionEnding::StepLimitReached,
           "NoProgress overlapped and displaced the StepLimit ending");

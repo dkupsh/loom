@@ -336,10 +336,18 @@ void checkCorrectionEnvironmentRoots(
                      Failure::RunStartEnding),
           "root ending at run start was admitted");
 
-  require(hasFailure(CorrectionRootCache::prepare(view, refRefused,
-                                                  CorrectionEmpty{0}, store),
-                     Failure::OwnerInternal),
-          "quality anchor internal error was disguised as a fallback");
+  const auto retainedSeed = take(CorrectionRootCache::prepare(
+      view, refRefused, CorrectionRestartStart{0}, store));
+  const auto refusalRoot = take(CorrectionRootCache::prepare(
+      view, refRefused, CorrectionEmpty{0}, store));
+  require(retainedSeed->facts().unplaced == 0 &&
+              retainedSeed->facts().violations[0] > 0 &&
+              refusalRoot->facts().unplaced > 0 &&
+              refusalRoot->record(CorrectionFeasibilityLabel::Unknown)
+                      .qualityAnchor ==
+                  retainedSeed->record(CorrectionFeasibilityLabel::Unknown)
+                      .qualityAnchor,
+          "tag non-closure lost the verified seed and its quality anchor");
   const auto alternate = prepare(CorrectionEmpty{1});
   const std::array<CorrectionTestRootFile, 4> files{{
       {{0}, empty->record(CorrectionFeasibilityLabel::Unknown)},

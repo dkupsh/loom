@@ -511,15 +511,17 @@ A route relation compares whole selected sets, so every move close checks it
 again after the transaction's routes are selected. Narrowing a route by an
 `Equal` peer admits a subset of the peer's selection, so both searches can
 succeed while the close rejects the unequal sets, and a retained
-`UnroutedObligation` compares as an empty selection. The router chose every
-route that such a relation compares, and other routes may satisfy it, so the
-violation is never a proof. Seed closure and transport exact repair receive it
-as typed `NonClosure`, and search, correction, and final closure report it as a
-work limit. Seed closure rolls back the routing move. A policy that admits
-unrouted obligations may retain the verified initializer candidate after the
-rollback. A local-transfer adoption probe reroutes only the nets its adoption
-touches and asks whether the explicit register-FIFO selection fits the routes
-it keeps, so there the violation rejects the adoption.
+`UnroutedObligation` compares as an empty selection. An assigned tag-set
+relation can also reject provisional routes during tag projection. Other
+routes may satisfy either relation, so seed closure and transport exact repair
+receive these violations as typed `NonClosure`, and search, correction, and
+final closure report them as a work limit. Seed closure rolls back the routing
+move. A policy that admits unrouted obligations may retain the verified
+initializer candidate after the rollback. A local-transfer adoption probe
+reroutes only the nets its adoption touches and asks whether the explicit
+register-FIFO selection fits the routes it keeps. A relation that rejects
+that selection or explicit tag values rejects the Action as intrinsically
+invalid.
 
 Every present, resident, and tag-encoding history channel accumulates the same
 Q-scaled normalized overuse, so one tag conflict prices one full normalized

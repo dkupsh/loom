@@ -4,6 +4,7 @@
 #include "PnR/MappingObjective.h"
 #include "SpatialPathFinderRouterInternal.h"
 #include "SpatialRouteConstraintModel.h"
+#include "SpatialTagConstraintModel.h"
 #include "SpatialTagPressureDiagnostic.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -398,12 +399,19 @@ llvm::Error SpatialPathFinderRouterScratch::restoreTrialBaseline(
 }
 
 llvm::Error
-loom::pnr::detail::classifyRoutedMoveCloseFailure(llvm::Error failure) {
+loom::pnr::detail::classifyRoutedRelationFailure(llvm::Error failure) {
   return llvm::handleErrors(
-      std::move(failure), [](const SpatialRouteConstraintViolation &violation) {
+      std::move(failure),
+      [](const SpatialRouteConstraintViolation &violation) {
         return llvm::make_error<SpatialPathFinderClosureFailure>(
             SpatialPathFinderClosureFailure::Kind::NonClosure,
             "selected routes violate a route relation: " + violation.message());
+      },
+      [](const SpatialTagRelationViolation &violation) {
+        return llvm::make_error<SpatialPathFinderClosureFailure>(
+            SpatialPathFinderClosureFailure::Kind::NonClosure,
+            "selected routes violate a tag relation: " +
+                violation.description().str());
       });
 }
 
@@ -427,8 +435,7 @@ SpatialPathFinderRouterScratch::routeToClosure(
   auto closed = move.close();
   if (!closed)
     return rollbackIteration(
-        move, costs,
-        detail::classifyRoutedMoveCloseFailure(closed.takeError()));
+        move, costs, detail::classifyRoutedRelationFailure(closed.takeError()));
   if (!*closed)
     return rollbackIteration(
         move, costs,
@@ -538,7 +545,7 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
   SpatialTagAssignmentSummary initialTagSummary;
   auto initialProjection = move.projectCurrentRoutes(initialTagSummary);
   if (!initialProjection)
-    return initialProjection.takeError();
+    return detail::classifyRoutedRelationFailure(initialProjection.takeError());
   if (llvm::Error error = costs.synchronizeTagProjection(
           initialTagSummary, move.touchedRouteLogicalNets()))
     return std::move(error);
@@ -694,8 +701,8 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
             std::optional<loom::mapping_debug::ClosureStatus> status =
                 std::nullopt) {
       bool completed = false;
-      llvm::Error classified =
-          classifyIterationFailure(std::move(failure), completed);
+      llvm::Error classified = classifyIterationFailure(
+          detail::classifyRoutedRelationFailure(std::move(failure)), completed);
       if (completed)
         if (llvm::Error error = consumeIteration())
           return llvm::joinErrors(std::move(classified), std::move(error));

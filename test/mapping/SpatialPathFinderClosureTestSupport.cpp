@@ -12,6 +12,7 @@
 #include "Mapping/Tech/TechMappingConfig.h"
 #include "Mapping/Tech/TechMappingGenerator.h"
 #include "PnR/MappingObjective.h"
+#include "PnR/SpatialActionExecutor.h"
 #include "PnR/SpatialCandidateInitializer.h"
 #include "PnR/SpatialPathFinderRouter.h"
 #include "PnR/SpatialPnrProblem.h"
@@ -56,11 +57,44 @@ void requireSuccess(llvm::Error error) {
     fail(llvm::toString(std::move(error)));
 }
 
-} // namespace
+mapping::FinalizedSpatialMappingConstraintSet
+equalNetConstraints(mlir::MLIRContext &context,
+                    const dataflow::CanonicalDataflowProgramView &dataflow,
+                    const mapping::TechMappingView &tech,
+                    const fabric::FabricArtifactView &fabric,
+                    ArtifactStore &store,
+                    ::mapping::SpatialConstraintProjection projection,
+                    std::array<pnr::PnrIndex, 2> nets) {
+  const auto empty =
+      buildSpatialMappingConstraints(context, dataflow, tech, fabric, store);
+  const auto &canonical = empty.canonicalBytes().bytes();
+  std::string text = "module {\n";
+  text.append(reinterpret_cast<const char *>(canonical.data()),
+              canonical.size());
+  text += "}\n";
+  auto assembly = mlir::parseSourceString<mlir::ModuleOp>(text, &context);
+  if (!assembly)
+    fail("cannot parse the routing fixture's constraints");
+  auto root = *assembly->getOps<::mapping::ConstraintsSpatialOp>().begin();
+  mlir::OpBuilder builder(&context);
+  builder.setInsertionPointToEnd(&root.getBody().front());
+  const auto producer = [&](pnr::PnrIndex net) {
+    const auto bytes = take(dataflow::encodeDataflowReference(
+        dataflow.identity(), tech.residualLogicalNets()[net].producer));
+    return ::mapping::GraphProducerEndpointRefAttr::get(
+        &context, builder.getDenseI8ArrayAttr(
+                      std::vector<std::int8_t>(bytes.begin(), bytes.end())));
+  };
+  ::mapping::ConstraintEqualOp::create(
+      builder, root.getLoc(),
+      ::mapping::SpatialConstraintProjectionKeyAttr::get(
+          &context, static_cast<std::uint32_t>(projection)),
+      builder.getArrayAttr({producer(nets[0]), producer(nets[1])}));
+  return take(mapping::finalizeSpatialMappingConstraintSet(root, dataflow, tech,
+                                                           fabric, store));
+}
 
-void exerciseSpatialPathFinderRouteAlternatives(ArtifactStore &store,
-                                                mlir::MLIRContext &context) {
-  constexpr llvm::StringLiteral source = R"mlir(
+constexpr llvm::StringLiteral syncGraph = R"mlir(
 module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
   dataflow.graph private @sync(%start: none, %a: i32, %b: i32) -> (i32, i32)
       attributes {input_segments = array<i32: 2, 0, 0>,
@@ -72,12 +106,176 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
   }
 }
 )mlir";
-  auto module = mlir::parseSourceString<mlir::ModuleOp>(source, &context);
+
+void exerciseSpatialSeedTagEquality(
+    ArtifactStore &store, mlir::MLIRContext &context,
+    const dataflow::CanonicalDataflowProgramView &dataflow) {
+  using namespace adg;
+  const auto plain = take(PortType::bits(128));
+  const auto tagged = take(PortType::taggedBits(128, 4));
+  const std::vector<PortType> types(4, plain);
+  DesignBuilder design(store);
+  auto core = take(design.createSpatialCore("seed-tag-equality", types, types));
+  const auto throughTag = [&](SpatialValue input) {
+    const auto packed = take(core.addBoundary(
+        {input}, BoundarySpec::s2tWithConfiguredTag(plain, tagged)));
+    return take(
+        core.addBoundary({packed[0]}, BoundarySpec::t2s(tagged, {plain})))[0];
+  };
+  const auto startInput = throughTag(take(core.input(0)));
+  const auto split = take(
+      core.addSwitch({take(core.input(1))},
+                     SwitchSpec::spatial({plain}, {plain, plain}, {{0}, {0}})));
+  const auto value = take(
+      core.addSwitch({split[0], throughTag(split[1])},
+                     SwitchSpec::spatial({plain, plain}, {plain}, {{0, 1}})));
+  auto pe = take(core.addPe(
+      {startInput, value[0], take(core.input(2)), take(core.input(3))},
+      PeSpec::spatial(types, types)));
+  std::vector<PeValue> inputs;
+  for (unsigned index = 0; index < types.size(); ++index)
+    inputs.push_back(take(pe.input(index)));
+  addTokenSyncFu(pe, inputs, plain,
+                 ::fabric::oneCycleElasticOperationResourceContract());
+  requireSuccess(pe.close());
+  std::vector<SpatialValue> outputs;
+  for (unsigned index = 0; index < types.size(); ++index)
+    outputs.push_back(take(pe.output(index)));
+  requireSuccess(core.close(outputs));
+  const auto fabricDesign = take(std::move(design).finalize());
+  const auto &fabric = fabricDesign.roots().front().view();
+
+  auto resolved = buildSpatialPnrTestResolvedConfig();
+  resolved.dse.techMapping.candidatePublicationLimit = 1;
+  const auto techConfig =
+      take(mapping::projectResolvedTechMappingConfigView(resolved));
+  const std::array covers = {dataflow.graphs().front().ref};
+  const auto generated = mapping::generateTechMappings(
+      {dataflow, covers, fabric, techConfig, store});
+  const auto *candidates =
+      std::get_if<mapping::GeneratedTechMappings>(&generated);
+  if (!candidates || candidates->candidates.size() != 1)
+    fail("seed tag equality fixture did not generate one TechMapping");
+  const auto tech =
+      take(mapping::importTechMapping(candidates->candidates.front(), store));
+  const auto nets = tech.view().residualLogicalNets();
+  const auto ingressNet = [&](auto matches) {
+    const auto net = llvm::find_if(nets, [&](const auto &net) {
+      const auto *ingress =
+          std::get_if<::dataflow::GraphIngressTokenRef>(&net.producer);
+      return ingress && matches(*ingress);
+    });
+    if (net == nets.end())
+      fail("seed tag equality fixture lost an ingress net");
+    return static_cast<pnr::PnrIndex>(net - nets.begin());
+  };
+  const auto startNet = ingressNet([](const auto &ingress) {
+    return std::holds_alternative<::dataflow::GraphStartTokenRef>(ingress);
+  });
+  const auto valueNet = ingressNet([](const auto &ingress) {
+    const auto *value =
+        std::get_if<::dataflow::GraphValueInputTokenRef>(&ingress);
+    return value && value->ordinal == 0;
+  });
+  const auto equality = equalNetConstraints(
+      context, dataflow, tech.view(), fabric, store,
+      ::mapping::SpatialConstraintProjection::NetAssignedTagValues,
+      {startNet, valueNet});
+  const auto config = take(pnr::projectResolvedSpatialPnrConfigView(resolved));
+  const auto problem = take(pnr::freezeSpatialPnrProblem(
+      dataflow, tech.view(), fabric, config, equality.view()));
+  auto start = take(pnr::createCanonicalSpatialCandidate(problem));
+  pnr::SpatialCandidateScratch scratch;
+  requireSuccess(scratch.prepare(*problem));
+  auto bindings = take(start->beginMove(scratch));
+  requireSuccess(selectReachableGraphBoundaries(*start, bindings, {}, true));
+  if (!take(bindings.close()))
+    fail("seed tag equality fixture selected cyclic bindings");
+  requireSuccess(bindings.commit());
+  auto costs = take(pnr::SpatialRouteCostState::create(*start));
+  pnr::SpatialPathFinderRouterScratch router;
+  requireSuccess(router.prepare(*problem));
+  const pnr::SpatialPathFinderRoutingLimits limits{10000, 1, 1, 1};
+  auto result = router.routeToClosure(*start, scratch, costs, limits, {});
+  if (result)
+    fail("seed routing admitted unequal tag sets");
+  requireSuccess(llvm::handleErrors(
+      result.takeError(),
+      [](const pnr::SpatialPathFinderClosureFailure &failure) {
+        if (failure.kind() !=
+            pnr::SpatialPathFinderClosureFailure::Kind::NonClosure)
+          fail("seed tag relation returned the wrong typed outcome");
+      }));
+  if (!start->routeTree(startNet).isUnrouted() ||
+      !start->routeTree(valueNet).isUnrouted())
+    fail("seed tag non-closure retained provisional routes");
+  requireSuccess(start->verify());
+
+  // The same attachments and equality are feasible through the tagged detour.
+  const auto traversals = problem->routing().traversals();
+  const auto switchLeg = [](const auto &traversal) {
+    return std::get_if<fabric::FabricSwitchTraversalPayload>(
+        &traversal.reference.payload);
+  };
+  const auto taggedBranch =
+      llvm::find_if(traversals, [&](const auto &traversal) {
+        const auto *leg = switchLeg(traversal);
+        return leg && leg->output == 1;
+      });
+  if (taggedBranch == traversals.end())
+    fail("seed tag equality fixture lost its tagged branch");
+  const auto bypass = llvm::find_if(traversals, [&](const auto &traversal) {
+    const auto *leg = switchLeg(traversal);
+    return leg && leg->owner == switchLeg(*taggedBranch)->owner &&
+           leg->output == 0;
+  });
+  if (bypass == traversals.end())
+    fail("seed tag equality fixture lost its untagged bypass");
+  auto detour = take(start->beginMove(scratch));
+  using Requirement = pnr::SpatialRoutingClosureRequirement;
+  take(router.routeToClosureInMove(
+      detour, *start, costs, limits, {}, {}, Requirement::Final, 0,
+      pnr::SpatialTraversalRouteCut{
+          valueNet, std::nullopt,
+          static_cast<pnr::PnrIndex>(bypass - traversals.begin())}));
+  if (!take(detour.close()))
+    fail("tagged detour selected a handshake cycle");
+  requireSuccess(detour.commit());
+  requireSuccess(start->verify());
+  const auto tags = start->tagValues(valueNet);
+  if (tags.size() != 1 || !tags.front() || start->tagValues(startNet) != tags)
+    fail("tagged detour did not realize equal nonempty tag sets");
+
+  // Explicitly changing just one value contradicts the matched tag sets.
+  pnr::SpatialActionExecutorScratch executor;
+  requireSuccess(executor.prepare(*start));
+  const pnr::SpatialMappingAction explicitTag =
+      pnr::SpatialTransportRoutingAction{pnr::SpatialPhysicalTagAction{
+          valueNet, 0, llvm::APInt(4, tags.front()->isZero() ? 1 : 0)}};
+  auto rejected = executor.probe(*start, explicitTag);
+  if (rejected)
+    fail("explicit tag Action admitted unequal tag sets");
+  requireSuccess(llvm::handleErrors(
+      rejected.takeError(),
+      [](const pnr::SpatialActionTransitionFailure &failure) {
+        if (failure.kind() !=
+            pnr::SpatialActionTransitionFailureKind::IntrinsicInvalid)
+          fail("explicit tag relation returned the wrong typed outcome");
+      }));
+  requireSuccess(start->verify());
+}
+
+} // namespace
+
+void exerciseSpatialPathFinderRouteAlternatives(ArtifactStore &store,
+                                                mlir::MLIRContext &context) {
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(syncGraph, &context);
   if (!module)
     fail("cannot parse the negotiated-route Dataflow");
   auto dataflowArtifact = take(dataflow::finalizeCanonicalDataflow(*module));
   take(dataflow::publishCanonicalDataflow(dataflowArtifact, store));
   const auto &dataflow = dataflowArtifact.view();
+  exerciseSpatialSeedTagEquality(store, context, dataflow);
 
   using namespace adg;
   const auto plain = take(PortType::bits(128));
@@ -245,36 +443,12 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
   // searches can succeed under Equal's subset filter. The whole routing move
   // must still report the unequal selections as a non-closure and roll back.
   {
-    const auto &canonical = constraints.canonicalBytes().bytes();
-    std::string text = "module {\n";
-    text.append(reinterpret_cast<const char *>(canonical.data()),
-                canonical.size());
-    text += "}\n";
-    auto assembly = mlir::parseSourceString<mlir::ModuleOp>(text, &context);
-    if (!assembly || directOutputNet == pnr::getInvalidPnrIndex())
-      fail("route-relation fixture lost its constraints or direct output");
-    auto root = *assembly->getOps<::mapping::ConstraintsSpatialOp>().begin();
-    mlir::OpBuilder builder(&context);
-    builder.setInsertionPointToEnd(&root.getBody().front());
-    const auto producer = [&](pnr::PnrIndex net) {
-      const auto bytes = take(dataflow::encodeDataflowReference(
-          dataflow.identity(),
-          tech.view().residualLogicalNets()[net].producer));
-      return ::mapping::GraphProducerEndpointRefAttr::get(
-          &context, builder.getDenseI8ArrayAttr(
-                        std::vector<std::int8_t>(bytes.begin(), bytes.end())));
-    };
-    ::mapping::ConstraintEqualOp::create(
-        builder, root.getLoc(),
-        ::mapping::SpatialConstraintProjectionKeyAttr::get(
-            &context,
-            static_cast<std::uint32_t>(::mapping::SpatialConstraintProjection::
-                                           NetTraversalResourceStates)),
-        builder.getArrayAttr(
-            {producer(ingressNets[0]), producer(directOutputNet)}));
-    const auto equalConstraints =
-        take(mapping::finalizeSpatialMappingConstraintSet(
-            root, dataflow, tech.view(), fabric, store));
+    if (directOutputNet == pnr::getInvalidPnrIndex())
+      fail("route-relation fixture lost its direct output");
+    const auto equalConstraints = equalNetConstraints(
+        context, dataflow, tech.view(), fabric, store,
+        ::mapping::SpatialConstraintProjection::NetTraversalResourceStates,
+        {ingressNets[0], directOutputNet});
     auto equalProblem = take(pnr::freezeSpatialPnrProblem(
         dataflow, tech.view(), fabric, config, equalConstraints.view()));
     auto start =
