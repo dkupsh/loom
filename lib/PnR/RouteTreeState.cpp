@@ -1,6 +1,6 @@
 #include "PnR/RouteTreeState.h"
 
-#include "Mapping/IR/RouteTreeVerification.h"
+#include "Mapping/Artifact/RouteTreeVerification.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Twine.h"
