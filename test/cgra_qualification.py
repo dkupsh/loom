@@ -16,6 +16,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from config.timeout_budgets import Tier, seconds as timeout_seconds  # noqa: E402
+from artifact_root_reference import (  # noqa: E402
+    owned_schema,
+    validate_artifact_root_reference,
+)
 
 
 REFERENCE_RATE_TARGET_CYCLES_PER_SECOND = 100_000
@@ -180,24 +184,6 @@ def _nonnegative_integer(value: object, what: str, *, positive: bool = False) ->
     return value
 
 
-def _owned_schema(relative_path: str, name: str) -> tuple[str, str]:
-    """Derive an artifact schema version from its C++ semantic owner.
-
-    The named descriptor constant is the only version authority; this
-    parser is a mechanical derivation and fails loudly when the owner
-    moves or the descriptor shape changes, instead of drifting on a
-    hand-copied constant.
-    """
-    source = (ROOT / relative_path).read_text(encoding="utf-8")
-    anchor = source.find(f'"{name}"')
-    if anchor < 0:
-        raise RuntimeError(f"schema owner {relative_path} does not define {name}")
-    version = re.search(r"\{\s*(\d+)\s*,\s*(\d+)\s*\}", source[anchor:])
-    if version is None:
-        raise RuntimeError(f"schema owner {relative_path} has no version for {name}")
-    return (name, f"{version.group(1)}.{version.group(2)}")
-
-
 def _profile_schema(name: str) -> str:
     source = (ROOT / "test/system/CgraBudgetProfile.cpp").read_text(encoding="ascii")
     literal = re.search(
@@ -213,26 +199,26 @@ CGRA_PROFILE_OUTCOME_SCHEMA = _profile_schema("kProfileOutcomeSchema")
 CGRA_HARDWARE_SEARCH_SCHEMA = _profile_schema("kHardwareSearchSchema")
 
 
-_CANONICAL_DATAFLOW_SCHEMA = _owned_schema(
+_CANONICAL_DATAFLOW_SCHEMA = owned_schema(
     "include/Dataflow/IR/DataflowCanonicalEntity.h", "loom.canonical_dataflow"
 )
-_SIMULATION_WORKLOAD_SCHEMA = _owned_schema(
+_SIMULATION_WORKLOAD_SCHEMA = owned_schema(
     "include/Simulator/SimulationArtifacts.h", "loom.simulation_workload"
 )
-_SIMULATION_RUNTIME_INPUT_SCHEMA = _owned_schema(
+_SIMULATION_RUNTIME_INPUT_SCHEMA = owned_schema(
     "include/Simulator/SimulationArtifacts.h", "loom.simulation_runtime_input"
 )
-_RESOLVED_CONFIG_SCHEMA = _owned_schema(
+_RESOLVED_CONFIG_SCHEMA = owned_schema(
     "include/Config/ResolvedConfig.h", "loom.config.resolved"
 )
-_FABRIC_SCHEMA = _owned_schema(
+_FABRIC_SCHEMA = owned_schema(
     "include/Fabric/Artifact/FabricArtifactCodec.h", "loom.fabric"
 )
-_MAPPING_SCHEMA = _owned_schema("include/Mapping/IR/MappingSchema.h", "loom.mapping")
-_MAPPING_CONSTRAINT_SET_SCHEMA = _owned_schema(
+_MAPPING_SCHEMA = owned_schema("include/Mapping/IR/MappingSchema.h", "loom.mapping")
+_MAPPING_CONSTRAINT_SET_SCHEMA = owned_schema(
     "include/Mapping/Artifact/MappingConstraintSet.h", "loom.mapping_constraints"
 )
-_EVALUATION_EVIDENCE_SCHEMA = _owned_schema(
+_EVALUATION_EVIDENCE_SCHEMA = owned_schema(
     "lib/Evaluation/Evidence.cpp", "evaluation.evidence"
 )
 
@@ -250,41 +236,6 @@ OWNED_SCHEMA_VERSIONS: dict[str, str] = dict(
         _EVALUATION_EVIDENCE_SCHEMA,
     )
 )
-
-
-def _validate_artifact_reference(
-    value: object,
-    what: str,
-    expected_schema: tuple[str, str] | None = None,
-) -> Mapping[str, object]:
-    if not isinstance(value, Mapping) or set(value) != {
-        "schema",
-        "schema_version",
-        "artifact",
-    }:
-        raise ValueError(f"{what} is not an exact artifact reference")
-    schema = value["schema"]
-    version = value["schema_version"]
-    artifact = value["artifact"]
-    if not isinstance(schema, str) or not schema or not schema.isascii():
-        raise ValueError(f"{what} has an invalid schema identity")
-    if not isinstance(version, str):
-        raise ValueError(f"{what} has an invalid schema version")
-    version_parts = version.split(".")
-    if len(version_parts) != 2 or any(
-        not part or not part.isdecimal() for part in version_parts
-    ):
-        raise ValueError(f"{what} has an invalid schema version")
-    if (
-        not isinstance(artifact, str)
-        or len(artifact) != 64
-        or artifact != artifact.lower()
-        or any(character not in "0123456789abcdef" for character in artifact)
-    ):
-        raise ValueError(f"{what} has a noncanonical artifact identity")
-    if expected_schema is not None and (schema, version) != expected_schema:
-        raise ValueError(f"{what} has a foreign artifact schema")
-    return value
 
 
 _CANDIDATE_INCOMPLETE_REASONS = frozenset(
@@ -363,7 +314,7 @@ def _validate_candidate_generator_result(
         raise ValueError(f"{what} candidates are not a list")
     candidate_keys: list[tuple[str, str, str]] = []
     for candidate in candidates:
-        reference = _validate_artifact_reference(
+        reference = validate_artifact_root_reference(
             candidate, f"{what} candidate", candidate_schema
         )
         candidate_keys.append(
@@ -536,12 +487,12 @@ def _validate_transport_repair(
         "attempts",
     }:
         raise ValueError("CGRA transport repair has the wrong shape")
-    _validate_artifact_reference(
+    validate_artifact_root_reference(
         value["parent_system_mapping"],
         "CGRA repair parent SystemMapping",
         _MAPPING_SCHEMA,
     )
-    evidence = _validate_artifact_reference(
+    evidence = validate_artifact_root_reference(
         value["pre_repair_evidence"],
         "CGRA pre-repair Evidence",
         _EVALUATION_EVIDENCE_SCHEMA,
@@ -570,7 +521,7 @@ def _validate_transport_repair(
             raise ValueError("CGRA repair Mapping lineage is discontinuous")
         if attempt["runtime_evidence"] != evidence:
             raise ValueError("CGRA repair runtime Evidence lineage is discontinuous")
-        _validate_artifact_reference(
+        validate_artifact_root_reference(
             attempt["constraint_set"],
             "CGRA repair constraint",
             _MAPPING_CONSTRAINT_SET_SCHEMA,
@@ -596,10 +547,10 @@ def _validate_transport_repair(
             if child_evidence is not None or retired or ordinal + 1 != len(attempts):
                 raise ValueError("CGRA repair continued without a child Mapping")
         else:
-            child = _validate_artifact_reference(
+            child = validate_artifact_root_reference(
                 child, "CGRA repair child Mapping", _MAPPING_SCHEMA
             )
-            evidence = _validate_artifact_reference(
+            evidence = validate_artifact_root_reference(
                 child_evidence,
                 "CGRA repair child Evidence",
                 _EVALUATION_EVIDENCE_SCHEMA,
@@ -630,13 +581,15 @@ def validate_cgra_hardware_search(value: object) -> bool:
         raise ValueError("CGRA hardware search has the wrong shape")
     if value["schema"] != CGRA_HARDWARE_SEARCH_SCHEMA:
         raise ValueError("CGRA hardware search has the wrong schema")
-    _validate_artifact_reference(
+    validate_artifact_root_reference(
         value["resolved_config"], "hardware resolved config", _RESOLVED_CONFIG_SCHEMA
     )
-    expected_fabric = _validate_artifact_reference(
+    expected_fabric = validate_artifact_root_reference(
         value["initial_fabric"], "initial hardware Fabric", _FABRIC_SCHEMA
     )
-    _validate_artifact_reference(value["fabric"], "selected Fabric", _FABRIC_SCHEMA)
+    validate_artifact_root_reference(
+        value["fabric"], "selected Fabric", _FABRIC_SCHEMA
+    )
     deadline = _nonnegative_integer(value["deadline_ns"], "hardware deadline", positive=True)
     if deadline != timeout_seconds(Tier.FAST) * 1_000_000_000:
         raise ValueError("CGRA hardware search has a foreign deadline")
@@ -679,7 +632,7 @@ def validate_cgra_hardware_search(value: object) -> bool:
                 ("simulation_workload", _SIMULATION_WORKLOAD_SCHEMA),
                 ("simulation_runtime_input", _SIMULATION_RUNTIME_INPUT_SCHEMA),
             ):
-                _validate_artifact_reference(evaluation[field], field, schema)
+                validate_artifact_root_reference(evaluation[field], field, schema)
             identity = {key: item for key, item in evaluation.items()
                         if key not in {"tech_mapping_search", "owner_feedback"}}
             identities.append(identity)
@@ -779,10 +732,10 @@ def validate_cgra_profile_outcome(value: object) -> tuple[str, str | None]:
         or not value["protocol_symbol"].isascii()
     ):
         raise ValueError("CGRA profile outcome has no workload identity")
-    _validate_artifact_reference(
+    validate_artifact_root_reference(
         value["resolved_config"], "resolved config", _RESOLVED_CONFIG_SCHEMA
     )
-    _validate_artifact_reference(value["fabric"], "Fabric", _FABRIC_SCHEMA)
+    validate_artifact_root_reference(value["fabric"], "Fabric", _FABRIC_SCHEMA)
     tech_outcome = validate_cgra_tech_mapping_result(
         value["tech_mapping_search"], require_completed=False
     )
@@ -816,7 +769,7 @@ def validate_cgra_profile_outcome(value: object) -> tuple[str, str | None]:
         pnr_result = value["spatial_pnr"]
         assert isinstance(pnr_result, Mapping)
         if stage == "transport_repair":
-            initial = _validate_artifact_reference(
+            initial = validate_artifact_root_reference(
                 value["initial_spatial_mapping"],
                 "CGRA initial Mapping",
                 _MAPPING_SCHEMA,
@@ -952,7 +905,7 @@ def _validate_cgra_profiles(
             "warmup_evidence": _EVALUATION_EVIDENCE_SCHEMA,
         }
         for field, schema in reference_schemas.items():
-            _validate_artifact_reference(
+            validate_artifact_root_reference(
                 profile[field], f"CGRA profile {field}", schema
             )
         resolved_config = profile["resolved_config"]
@@ -1021,7 +974,7 @@ def _validate_cgra_profiles(
                 expected_measurement_fields
             ):
                 raise ValueError("CGRA measurement has the wrong shape")
-            _validate_artifact_reference(
+            validate_artifact_root_reference(
                 measurement["evaluation_evidence"],
                 "CGRA measurement evaluation evidence",
                 _EVALUATION_EVIDENCE_SCHEMA,
