@@ -482,7 +482,13 @@ following:
 
 A root that fails any check is rejected with a typed reason and is never
 repaired. A provider change that alters construction must change a replay
-descriptor, so stale roots are rejected rather than reinterpreted.
+descriptor, so stale roots are rejected rather than reinterpreted: the
+freeze descriptor versions the frozen domains and hard relations that a
+root's bindings are checked against, and the correction descriptor versions
+the start state, transition outcomes, and work charges. Because the
+fingerprint includes the correction descriptor, a new correction version also
+refuses every capture, curriculum, and checkpoint made under the earlier one,
+even for the same `C`.
 
 `WitnessKnown` means a verified Mapping for the same problem exists in the
 corpus, for example the Mapping a witness-derived assignment came from.

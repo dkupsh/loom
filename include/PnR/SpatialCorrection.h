@@ -8,7 +8,7 @@
 namespace loom::pnr {
 
 inline constexpr llvm::StringLiteral spatialCorrectionDescriptor =
-    "loom.spatial_pnr.correction 1.0";
+    "loom.spatial_pnr.correction 2.0";
 
 struct SpatialCorrectionAnchor final {
   SpatialRealizationKind kind;

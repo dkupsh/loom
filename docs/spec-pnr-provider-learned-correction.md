@@ -36,10 +36,10 @@ descriptor and the exact policy bundle:
 
 ```text
 loom.spatial_pnr.config.16.0
-loom.spatial_pnr.freeze.2.26
+loom.spatial_pnr.freeze.2.27
 loom.mapping.pnr.objective 3.5
 selected FabricPhysicalTimingProfile descriptor and digest
-loom.spatial_pnr.correction 1.0
+loom.spatial_pnr.correction 2.0
 ModelParameterBundle root of the selected policy, or under replay the
   SpatialCorrectionTrace that names it
 ```

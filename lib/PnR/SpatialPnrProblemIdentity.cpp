@@ -14,14 +14,14 @@ using namespace loom::pnr;
 
 namespace {
 
-constexpr char cacheKeyDomain[] = "loom.spatial_pnr.frozen_model.key.v2.26\0";
+constexpr char cacheKeyDomain[] = "loom.spatial_pnr.frozen_model.key.v2.27\0";
 constexpr std::size_t cacheKeyDomainSize = sizeof(cacheKeyDomain) - 1;
 constexpr std::uint32_t cacheSchemaMajor = 2;
-// Configured switch contention now freezes exact policy-directed relation
-// kinds, so an older frozen model cannot be interpreted by this projection.
-constexpr std::uint32_t cacheSchemaMinor = 26;
+// Spatial PE ingress now freezes hard binding relations, so an older frozen
+// model lacks relations that this projection enforces.
+constexpr std::uint32_t cacheSchemaMinor = 27;
 constexpr llvm::StringLiteral freezeSemanticIdentity =
-    "loom.spatial_pnr.freeze.2.26";
+    "loom.spatial_pnr.freeze.2.27";
 constexpr llvm::StringLiteral importerSemanticIdentity =
     "loom.spatial_pnr.importers.2.1";
 constexpr llvm::StringLiteral nativeLayoutAbi =
