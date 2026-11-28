@@ -263,6 +263,27 @@ void exerciseSpatialSeedTagEquality(
           fail("explicit tag relation returned the wrong typed outcome");
       }));
   requireSuccess(start->verify());
+
+  // Rerouting the peer leaves its tag to the automatic assignment. It can
+  // match the explicit value, so the observed mismatch is incomplete.
+  const std::array mixedActions{
+      pnr::SpatialMappingAction{pnr::SpatialTransportRoutingAction{
+          pnr::SpatialWholeNetRoutingAction{startNet}}},
+      explicitTag};
+  auto mixed = executor.probeBatch(*start, mixedActions);
+  if (mixed)
+    fail("mixed tag and reroute batch admitted unequal tag sets");
+  requireSuccess(llvm::handleErrors(
+      mixed.takeError(),
+      [](const pnr::SpatialActionTransitionFailure &failure) {
+        if (failure.kind() ==
+            pnr::SpatialActionTransitionFailureKind::IntrinsicInvalid)
+          fail("mixed tag relation was classified as intrinsically invalid");
+        if (failure.kind() !=
+            pnr::SpatialActionTransitionFailureKind::WorkLimit)
+          fail("mixed tag relation returned the wrong typed outcome");
+      }));
+  requireSuccess(start->verify());
 }
 
 } // namespace

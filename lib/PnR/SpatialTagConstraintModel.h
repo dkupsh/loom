@@ -21,11 +21,10 @@ namespace detail {
 class SpatialTagRelationViolation final
     : public llvm::ErrorInfo<SpatialTagRelationViolation> {
 public:
-  enum class Kind { Assignment, SelectedValues };
+  enum class Kind { Assignment, SelectedValues, FixedSelectedValues };
 
   static char ID;
-  explicit SpatialTagRelationViolation(llvm::StringRef message,
-                                       Kind kind = Kind::SelectedValues)
+  SpatialTagRelationViolation(llvm::StringRef message, Kind kind)
       : message_(message), kind_(kind) {}
   void log(llvm::raw_ostream &stream) const override { stream << message_; }
   std::error_code convertToErrorCode() const override {

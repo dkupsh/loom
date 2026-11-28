@@ -178,37 +178,27 @@ llvm::Error classifyTransitionFailure(llvm::Error failure,
 }
 
 llvm::Error classifyMoveCloseFailure(llvm::Error failure,
-                                     SpatialActionExecutionContext context,
-                                     bool explicitTagSelection) {
+                                     SpatialActionExecutionContext context) {
+  failure = llvm::handleErrors(
+      std::move(failure),
+      [](std::unique_ptr<detail::SpatialTagRelationViolation> violation)
+          -> llvm::Error {
+        if (violation->kind() ==
+            detail::SpatialTagRelationViolation::Kind::FixedSelectedValues)
+          return intrinsicTransitionFailure(violation->description());
+        return llvm::Error(std::move(violation));
+      });
   // An adoption asks whether an explicit register-FIFO choice fits the
   // routes it keeps. Other routing Actions use the shared non-closure rule.
-  const bool adoption =
-      context == SpatialActionExecutionContext::LocalTransferAdoption;
-  if (adoption || explicitTagSelection)
-    failure = llvm::handleErrors(
-        std::move(failure),
-        [&](std::unique_ptr<detail::SpatialTagRelationViolation> violation)
-            -> llvm::Error {
-          // Automatic assignment can still fail in a mixed Action batch
-          // before its explicit values are checked.
-          if (adoption ||
-              violation->kind() ==
-                  detail::SpatialTagRelationViolation::Kind::SelectedValues)
-            return intrinsicTransitionFailure(violation->description());
-          return llvm::Error(std::move(violation));
-        });
-  if (adoption) {
+  if (context == SpatialActionExecutionContext::LocalTransferAdoption)
     failure = llvm::handleErrors(
         std::move(failure),
         [](const detail::SpatialRouteConstraintViolation &violation) {
           return intrinsicTransitionFailure(violation.message());
         });
-  } else {
-    failure = classifyTransitionFailure(
-        detail::classifyRoutedRelationFailure(std::move(failure)), context);
-  }
   return llvm::handleErrors(
-      std::move(failure),
+      classifyTransitionFailure(
+          detail::classifyRoutedRelationFailure(std::move(failure)), context),
       // A well-formed Action may select a shared physical stream, for example
       // an explicit attachment onto another net's Spatial PE input. That is
       // an ordinary rejected transition, not a candidate invariant failure.
@@ -1746,9 +1736,7 @@ llvm::Expected<SpatialActionProbe> SpatialActionExecutorScratch::probeBatch(
   auto closed = move.close();
   if (!closed)
     return restoreAfterFailure(
-        move,
-        classifyMoveCloseFailure(closed.takeError(), context,
-                                 !deferredTagActions.empty()),
+        move, classifyMoveCloseFailure(closed.takeError(), context),
         negotiatedRouting);
   if (!*closed && context == SpatialActionExecutionContext::ExactRepair)
     return restoreAfterFailure(

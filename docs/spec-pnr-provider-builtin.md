@@ -518,10 +518,12 @@ receive these violations as typed `NonClosure`, and search, correction, and
 final closure report them as a work limit. Seed closure rolls back the routing
 move. A policy that admits unrouted obligations may retain the verified
 initializer candidate after the rollback. A local-transfer adoption probe
-reroutes only the nets its adoption touches and asks whether the explicit
-register-FIFO selection fits the routes it keeps. A relation that rejects
-that selection or explicit tag values rejects the Action as intrinsically
-invalid.
+reroutes only the nets its adoption touches and rejects an explicit
+register-FIFO selection that violates a route relation. A selected tag-set
+relation rejects an Action as intrinsically invalid when all its operands
+consist of explicit tag values or tags retained on unchanged routes. A
+violation involving an automatically assigned tag on a rerouted net or an
+automatically changed tag on a retained route remains incomplete.
 
 Every present, resident, and tag-encoding history channel accumulates the same
 Q-scaled normalized overuse, so one tag conflict prices one full normalized
