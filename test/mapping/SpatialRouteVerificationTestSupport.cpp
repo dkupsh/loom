@@ -674,9 +674,9 @@ void exerciseMulticastSplitDeferral(mlir::MLIRContext &context,
 /// the split: PE input 1 through split output 1, and PE input 0 through the
 /// bypass. The greedy search instead reaches PE input 0 first through split
 /// output 0, and a RouteTree cannot branch at the split, so PE input 1 has no
-/// path from that partial tree. An exact-repair probe of the net must report
-/// that as a non-closure rather than exclude the assignment as intrinsically
-/// invalid.
+/// path from that partial tree. An exact-repair probe of the net must either
+/// find a legal forked tree or report a non-closure, never exclude the
+/// assignment as intrinsically invalid.
 void exerciseMulticastPartialTreeProbe(mlir::MLIRContext &context,
                                        const loom::ArtifactStore &store) {
   const auto artifact = publishMulticastSync(context, store);
@@ -697,8 +697,14 @@ void exerciseMulticastPartialTreeProbe(mlir::MLIRContext &context,
   auto probe = executor.probeBatch(
       *candidate, route, loom::pnr::SpatialActionExecutionContext::ExactRepair,
       1);
-  if (probe)
-    fail("greedy multicast search reached both sinks past the split");
+  if (probe) {
+    requireSuccess(probe->commit());
+    const auto &tree = candidate->routeTree(value);
+    if (!tree.sinkEndpoint(0) || !tree.sinkEndpoint(1))
+      fail("multicast probe succeeded without reaching both sinks");
+    requireSuccess(candidate->verify());
+    return;
+  }
   requireSuccess(llvm::handleErrors(
       probe.takeError(),
       [](const loom::pnr::SpatialPathFinderClosureFailure &failure) {
