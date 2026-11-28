@@ -454,8 +454,10 @@ def check_episodes(fixture, corpus, roots):
                lambda: native.step(anchor, value))
     for call in (
         lambda: gym_env.step(np.array([0.0, 1.0])),
-        lambda: gym_env.reset(seed=42),
+        lambda: gym_env.reset(seed=4.2),
         lambda: gym_env.reset(options={"seed": 1}),
+        lambda: gym_env.reset(options={env.START_ROOT: None}),
+        lambda: gym_env.reset(options={env.START_ROOT: restart.hex()}),
     ):
         raises(core.PreconditionError, core.Failure.PRECONDITION, call)
     raises(core.PreconditionError, core.Failure.PRECONDITION,
@@ -713,6 +715,39 @@ def check_distribution(fixture, corpus, roots):
     assert native.reset_statistics.random_words == words + 1
 
 
+def check_seed_inert(fixture, corpus, roots):
+    """A framework seed changes no draw and creates no Python state, so the
+    native episode-keyed stream alone selects roots."""
+    outcomes = []
+    for seed in (None, 42, np.int64(7)):
+        native = create(fixture, corpus)
+        native.install_distribution(
+            fixture.view.identity, core.Split.TRAIN, roots,
+            lambda stream: roots[stream.next_bounded(len(roots))])
+        gym_env = env.CorrectionEnv(native)
+        observation, info = gym_env.reset(seed=seed)
+        assert vars(gym_env).keys() == {"_environment"}
+        statistics = native.reset_statistics
+        outcomes.append((info[env.ROOT_SHA256], snapshot(observation),
+                         statistics.draws, statistics.random_words,
+                         native.next_episode))
+    for root, observation, draws, words, episode in outcomes[1:]:
+        assert (root, draws, words, episode) == (
+            outcomes[0][0], outcomes[0][2], outcomes[0][3], outcomes[0][4])
+        assert same(observation, outcomes[0][1])
+    # A refused override consumes nothing.
+    native = create(fixture, corpus)
+    native.install_distribution(
+        fixture.view.identity, core.Split.TRAIN, roots, lambda stream: roots[0])
+    raises(core.PreconditionError, core.Failure.PRECONDITION,
+           lambda: env.CorrectionEnv(native).reset(
+               options={env.START_ROOT: None}))
+    statistics = native.reset_statistics
+    assert (statistics.restores, statistics.draws, statistics.random_words) == (
+        0, 0, 0)
+    assert native.next_episode == core.EpisodeId(7, 1, 0, 0)
+
+
 def check_collectable(fixture, corpus, roots):
     """A draw that refers back to its instance is reclaimed with it."""
 
@@ -936,6 +971,7 @@ def main():
     check_hidden_labels(fixture, observed, roots)
     check_failures(fixture, corpus, roots)
     check_distribution(fixture, corpus, roots)
+    check_seed_inert(fixture, corpus, roots)
     check_collectable(fixture, corpus, roots)
     check_threads(fixture, corpus, roots)
     check_fork(fixture, corpus, roots)

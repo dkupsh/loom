@@ -5,7 +5,8 @@ instance's buffers. They stay valid until the next ``step`` or ``reset``;
 a consumer that retains an observation copies every member first.
 
 The native instance owns all episode state, including the episode-keyed root
-draw stream, so ``reset`` accepts no seed.
+draw stream. ``reset`` accepts a framework seed for compatibility; it neither
+draws nor creates state, since roots are drawn by episode identifier.
 """
 
 import gymnasium as gym
@@ -133,10 +134,14 @@ class CorrectionEnv(gym.Env):
         raise _precondition("a correction environment has no Python generator")
 
     def reset(self, *, seed=None, options=None):
-        if seed is not None:
-            raise _precondition("correction roots are drawn by episode, not seed")
+        if seed is not None and _ordinal(seed) is None:
+            raise _precondition("a reset seed is an integer")
         options = dict(options or {})
-        root = options.pop(START_ROOT, None)
+        root = None
+        if START_ROOT in options:
+            root = options.pop(START_ROOT)
+            if type(root) is not bytes:
+                raise _precondition("a start override is a root file SHA-256")
         if options:
             raise _precondition(f"unknown correction reset options: {sorted(options)}")
         observation, root_sha256 = self._environment.reset(root)
