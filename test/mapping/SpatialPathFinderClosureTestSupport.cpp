@@ -5,8 +5,10 @@
 #include "Common/ExecutionControl.h"
 #include "Config/ResolvedConfig.h"
 #include "Dataflow/IR/DataflowCanonicalArtifact.h"
+#include "Dataflow/IR/DataflowReferenceCodec.h"
 #include "Fabric/IR/OperationResourceContract.h"
 #include "Mapping/Artifact/MappingArtifact.h"
+#include "Mapping/IR/MappingOps.h"
 #include "Mapping/Tech/TechMappingConfig.h"
 #include "Mapping/Tech/TechMappingGenerator.h"
 #include "PnR/MappingObjective.h"
@@ -23,6 +25,7 @@
 #include "llvm/Support/Error.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Parser/Parser.h"
 
@@ -188,6 +191,7 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
                         domain.attachmentOptionCount, desired)));
   }
   std::array<pnr::PnrIndex, 3> ingressNets{};
+  pnr::PnrIndex directOutputNet = pnr::getInvalidPnrIndex();
   for (auto [ordinal, boundary] :
        llvm::enumerate(problem->ports().graphBoundaries())) {
     std::uint64_t desired = 0;
@@ -203,6 +207,8 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
       if (const auto *value = std::get_if<::dataflow::GraphValueOutputTokenRef>(
               &std::get<::dataflow::GraphEgressTokenRef>(boundary.terminal)))
         desired = value->ordinal + 1;
+      if (desired == 1)
+        directOutputNet = boundary.logicalNet;
     }
     requireSuccess(move.setGraphBoundaryAttachment(
         ordinal, take(moduleBoundaryAttachmentOption(fabric, *problem, boundary,
@@ -224,17 +230,82 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
             fail("negotiated routing returned the wrong typed outcome");
         });
       };
+  const pnr::SpatialCandidateInitialization unrouted{
+      candidate->computeBindingSelections(),
+      {},
+      candidate->portAttachmentSelections(),
+      candidate->graphBoundaryAttachmentSelections(),
+      {},
+      {},
+      {},
+      {},
+      {}};
+  // The ingress uses switch resource states, while the graph result reaches
+  // its boundary by a direct connection with no route resource states. Both
+  // searches can succeed under Equal's subset filter. The whole routing move
+  // must still report the unequal selections as a non-closure and roll back.
+  {
+    const auto &canonical = constraints.canonicalBytes().bytes();
+    std::string text = "module {\n";
+    text.append(reinterpret_cast<const char *>(canonical.data()),
+                canonical.size());
+    text += "}\n";
+    auto assembly = mlir::parseSourceString<mlir::ModuleOp>(text, &context);
+    if (!assembly || directOutputNet == pnr::getInvalidPnrIndex())
+      fail("route-relation fixture lost its constraints or direct output");
+    auto root = *assembly->getOps<::mapping::ConstraintsSpatialOp>().begin();
+    mlir::OpBuilder builder(&context);
+    builder.setInsertionPointToEnd(&root.getBody().front());
+    const auto producer = [&](pnr::PnrIndex net) {
+      const auto bytes = take(dataflow::encodeDataflowReference(
+          dataflow.identity(),
+          tech.view().residualLogicalNets()[net].producer));
+      return ::mapping::GraphProducerEndpointRefAttr::get(
+          &context, builder.getDenseI8ArrayAttr(
+                        std::vector<std::int8_t>(bytes.begin(), bytes.end())));
+    };
+    ::mapping::ConstraintEqualOp::create(
+        builder, root.getLoc(),
+        ::mapping::SpatialConstraintProjectionKeyAttr::get(
+            &context,
+            static_cast<std::uint32_t>(::mapping::SpatialConstraintProjection::
+                                           NetTraversalResourceStates)),
+        builder.getArrayAttr(
+            {producer(ingressNets[0]), producer(directOutputNet)}));
+    const auto equalConstraints =
+        take(mapping::finalizeSpatialMappingConstraintSet(
+            root, dataflow, tech.view(), fabric, store));
+    auto equalProblem = take(pnr::freezeSpatialPnrProblem(
+        dataflow, tech.view(), fabric, config, equalConstraints.view()));
+    auto start =
+        take(pnr::SpatialCandidateState::create(equalProblem, unrouted));
+    pnr::SpatialCandidateScratch equalScratch;
+    requireSuccess(equalScratch.prepare(*equalProblem));
+    auto costs = take(pnr::SpatialRouteCostState::create(*start));
+    pnr::SpatialPathFinderRouterScratch router;
+    requireSuccess(router.prepare(*equalProblem));
+    std::vector<pnr::RouteCost> priorities(
+        equalProblem->transfers().logicalNets().size(), 0);
+    priorities[ingressNets[0]] = 1;
+    auto result = router.routeToClosure(*start, equalScratch, costs,
+                                        {endpointLimit, 1, 1, 1}, priorities,
+                                        Requirement::PolicyAdmittedTemporary);
+    if (result)
+      fail("route close admitted unequal selected resource states");
+    requireSuccess(llvm::handleErrors(result.takeError(), [](const Failure
+                                                                 &failure) {
+      if (failure.kind() != Failure::Kind::NonClosure ||
+          !llvm::StringRef(failure.message()).contains("Equal"))
+        fail("route relation mismatch did not produce a typed non-closure: " +
+             failure.message());
+    }));
+    if (!start->routeTree(ingressNets[0]).isUnrouted() ||
+        !start->routeTree(directOutputNet).isUnrouted())
+      fail("route relation mismatch retained provisional routes");
+    requireSuccess(start->verify());
+  }
   const auto makeStart = [&] {
-    auto start = take(pnr::SpatialCandidateState::create(
-        problem, {candidate->computeBindingSelections(),
-                  {},
-                  candidate->portAttachmentSelections(),
-                  candidate->graphBoundaryAttachmentSelections(),
-                  {},
-                  {},
-                  {},
-                  {},
-                  {}}));
+    auto start = take(pnr::SpatialCandidateState::create(problem, unrouted));
     auto costs = take(pnr::SpatialRouteCostState::create(*start));
     pnr::SpatialPathFinderRouterScratch router;
     requireSuccess(router.prepare(*problem));

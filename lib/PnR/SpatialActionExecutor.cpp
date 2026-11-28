@@ -10,6 +10,7 @@
 #include "SpatialCandidateTopologyPreference.h"
 #include "SpatialLocalTransferIndex.h"
 #include "SpatialMemoryConstraintModel.h"
+#include "SpatialPathFinderRouterInternal.h"
 #include "SpatialProgressIndex.h"
 #include "SpatialRouteConstraintModel.h"
 #include "SpatialRouteCostStateInternal.h"
@@ -176,37 +177,23 @@ llvm::Error classifyTransitionFailure(llvm::Error failure,
       });
 }
 
-// A move close checks the transaction's selections against the Mapping's
-// route and tag relations and its shared stream rules. Every route that a
-// route relation compares was chosen by the router, in this transaction or an
-// earlier one, and another route may satisfy the relation, so a route
-// relation violation never proves the transition invalid: exact repair
-// receives it as a typed non-closure and every other boundary as a work
-// limit. A local-transfer adoption probe keeps every route it does not
-// reroute and asks only whether its explicit register-FIFO selection fits
-// them, so there the violation rejects the adoption.
 llvm::Error classifyMoveCloseFailure(llvm::Error failure,
                                      SpatialActionExecutionContext context,
                                      bool supportsUnbinding) {
+  // An adoption asks whether an explicit register-FIFO choice fits the
+  // routes it keeps. Other routing Actions use the shared non-closure rule.
+  if (context == SpatialActionExecutionContext::LocalTransferAdoption) {
+    failure = llvm::handleErrors(
+        std::move(failure),
+        [](const detail::SpatialRouteConstraintViolation &violation) {
+          return intrinsicTransitionFailure(violation.message());
+        });
+  } else {
+    failure = classifyTransitionFailure(
+        detail::classifyRoutedMoveCloseFailure(std::move(failure)), context);
+  }
   return llvm::handleErrors(
       std::move(failure),
-      [&](const detail::SpatialRouteConstraintViolation &violation)
-          -> llvm::Error {
-        const std::string message =
-            "selected routes violate a route relation: " + violation.message();
-        switch (context) {
-        case SpatialActionExecutionContext::LocalTransferAdoption:
-          return intrinsicTransitionFailure(violation.message());
-        case SpatialActionExecutionContext::ExactRepair:
-          return llvm::make_error<SpatialPathFinderClosureFailure>(
-              SpatialPathFinderClosureFailure::Kind::NonClosure, message);
-        case SpatialActionExecutionContext::Search:
-        case SpatialActionExecutionContext::FinalClosure:
-          return llvm::make_error<SpatialActionTransitionFailure>(
-              SpatialActionTransitionFailureKind::WorkLimit, message);
-        }
-        llvm_unreachable("unknown Spatial Action execution context");
-      },
       [&](std::unique_ptr<detail::SpatialTagRelationViolation> violation)
           -> llvm::Error {
         if (context == SpatialActionExecutionContext::LocalTransferAdoption ||

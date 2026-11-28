@@ -397,6 +397,16 @@ llvm::Error SpatialPathFinderRouterScratch::restoreTrialBaseline(
   return costs.synchronizeTagProjection(baselineTagSummary, logicalNets);
 }
 
+llvm::Error
+loom::pnr::detail::classifyRoutedMoveCloseFailure(llvm::Error failure) {
+  return llvm::handleErrors(
+      std::move(failure), [](const SpatialRouteConstraintViolation &violation) {
+        return llvm::make_error<SpatialPathFinderClosureFailure>(
+            SpatialPathFinderClosureFailure::Kind::NonClosure,
+            "selected routes violate a route relation: " + violation.message());
+      });
+}
+
 llvm::Expected<SpatialPathFinderClosureResult>
 SpatialPathFinderRouterScratch::routeToClosure(
     SpatialCandidateState &candidate, SpatialCandidateScratch &candidateScratch,
@@ -416,7 +426,9 @@ SpatialPathFinderRouterScratch::routeToClosure(
     return rollbackIteration(move, costs, result.takeError());
   auto closed = move.close();
   if (!closed)
-    return rollbackIteration(move, costs, closed.takeError());
+    return rollbackIteration(
+        move, costs,
+        detail::classifyRoutedMoveCloseFailure(closed.takeError()));
   if (!*closed)
     return rollbackIteration(
         move, costs,

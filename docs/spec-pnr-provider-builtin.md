@@ -147,7 +147,8 @@ fragments, tags, compiled handshake owner models and fragments, potential
 Fabric-owned Temporal-switch contention relation incidence, progress
 dependencies, objective inputs, and reverse indexes.
 Freeze descriptor `loom.spatial_pnr.freeze.2.27` covers those observable
-domains. Internal storage layout is not replay state.
+domains and the typed seed closure outcomes below. Internal storage layout is
+not replay state.
 The frozen-model cache key is a SHA-256 over the domain
 `loom.spatial_pnr.frozen_model.key.v2.27`, whose minor follows the freeze
 descriptor, plus the exact `D/T/F/C/K` identities, the ResolvedConfig view
@@ -512,9 +513,11 @@ again after the transaction's routes are selected. Narrowing a route by an
 succeed while the close rejects the unequal sets, and a retained
 `UnroutedObligation` compares as an empty selection. The router chose every
 route that such a relation compares, and other routes may satisfy it, so the
-violation is never a proof: transport exact repair receives it as typed
-`NonClosure`, and search, correction, and final closure report it as a work
-limit. A local-transfer adoption probe reroutes only the nets its adoption
+violation is never a proof. Seed closure and transport exact repair receive it
+as typed `NonClosure`, and search, correction, and final closure report it as a
+work limit. Seed closure rolls back the routing move. A policy that admits
+unrouted obligations may retain the verified initializer candidate after the
+rollback. A local-transfer adoption probe reroutes only the nets its adoption
 touches and asks whether the explicit register-FIFO selection fits the routes
 it keeps, so there the violation rejects the adoption.
 
