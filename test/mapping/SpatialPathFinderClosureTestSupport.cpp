@@ -253,6 +253,32 @@ void exerciseReroutedHandshakeCycle(
     fail("feedback ring bindings already selected a handshake cycle");
   requireSuccess(bindings.commit());
 
+  pnr::SpatialActionExecutorScratch executor;
+  requireSuccess(executor.prepare(*candidate));
+  const pnr::SpatialMappingAction global =
+      pnr::SpatialTransportRoutingAction{pnr::SpatialGlobalRoutingAction{}};
+  const auto unrouted = candidate->unroutedObligationCount();
+  using ExecutionContext = pnr::SpatialActionExecutionContext;
+  for (const auto executionContext :
+       {ExecutionContext::Search, ExecutionContext::FinalClosure}) {
+    auto probe = executor.probe(*candidate, global, executionContext);
+    if (probe)
+      fail("Global routing unexpectedly closed the unrouted feedback ring");
+    requireSuccess(llvm::handleErrors(
+        probe.takeError(),
+        [](const pnr::SpatialActionTransitionFailure &failure) {
+          if (failure.kind() !=
+                  pnr::SpatialActionTransitionFailureKind::WorkLimit ||
+              !llvm::StringRef(failure.message()).contains("handshake cycle"))
+            fail("negotiated handshake cycle did not report a work limit: " +
+                 failure.message());
+        }));
+    if (candidate->unroutedObligationCount() != unrouted ||
+        candidate->selectedHandshakeViolation() != 0)
+      fail("rejected Global routing did not restore the unrouted candidate");
+    requireSuccess(candidate->verify());
+  }
+
   const auto traversals = problem->routing().traversals();
   const auto leg = [](const auto &traversal) {
     return std::get_if<fabric::FabricSwitchTraversalPayload>(
@@ -284,7 +310,6 @@ void exerciseReroutedHandshakeCycle(
   requireSuccess(bufferedMove.commit());
   const auto before = take(candidate->snapshotFullyRouted());
 
-  pnr::SpatialActionExecutorScratch executor;
   requireSuccess(executor.prepare(*candidate));
   auto probe =
       executor.probe(*candidate, pnr::SpatialTransportRoutingAction{

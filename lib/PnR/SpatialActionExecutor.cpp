@@ -147,7 +147,9 @@ llvm::Error classifyTransitionFailure(llvm::Error failure,
               SpatialActionTransitionFailureKind::Interrupted, stream.str());
         return llvm::make_error<SpatialActionTransitionFailure>(
             kind == SpatialPathFinderClosureFailure::Kind::NonClosure ||
-                    kind == SpatialPathFinderClosureFailure::Kind::NoProgress
+                    kind == SpatialPathFinderClosureFailure::Kind::NoProgress ||
+                    kind == SpatialPathFinderClosureFailure::Kind::
+                                SelectedCombinationalHandshakeCycle
                 ? SpatialActionTransitionFailureKind::WorkLimit
                 : SpatialActionTransitionFailureKind::IntrinsicInvalid,
             stream.str());

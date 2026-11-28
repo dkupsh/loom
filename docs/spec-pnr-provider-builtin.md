@@ -538,6 +538,10 @@ A selected combinational handshake cycle detected at Action move close is
 may avoid the cycle. With every RouteTree untouched, a cycle in the
 explicit selection is `IntrinsicInvalid`.
 
+A cycle selected during an Action's PathFinder negotiation is a `WorkLimit`
+in Search and FinalClosure. Exact repair receives the typed cycle failure and
+its witness for route and tag repair.
+
 Every present, resident, and tag-encoding history channel accumulates the same
 Q-scaled normalized overuse, so one tag conflict prices one full normalized
 unit exactly like one unit of route overuse. Route costs are finite Q-scaled
