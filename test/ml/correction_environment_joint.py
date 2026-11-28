@@ -398,6 +398,15 @@ def check_outcomes_as_data(fixture):
     assert rejected.reason == core.Failure.ANNEALING_FEASIBLE
 
 
+class Disguised(int):
+    """An int that converts to another value than it holds."""
+
+    def __int__(self):
+        return 1
+
+    __index__ = __int__
+
+
 def check_episodes(fixture, corpus, roots):
     native = create(fixture, corpus)
     gym_env = env.CorrectionEnv(native)
@@ -428,6 +437,9 @@ def check_episodes(fixture, corpus, roots):
         assert (error.anchor, error.value) == (anchor, value)
     error = raises(core.UnsupportedActionError, None, lambda: native.step(1 << 70, 0))
     assert (error.anchor, error.value) == (1 << 70, 0)
+    for anchor, value in ((0, True), (0, Disguised(999)), (False, 1)):
+        raises(core.PreconditionError, core.Failure.PRECONDITION,
+               lambda: native.step(anchor, value))
     for call in (
         lambda: gym_env.step(np.array([0.0, 1.0])),
         lambda: gym_env.reset(seed=42),
@@ -489,7 +501,8 @@ def check_episodes(fixture, corpus, roots):
                    np.array([0.0, 1.0]), [np.bool_(False), 0], "01",
                    [0, np.timedelta64(1, "ns")], [0, np.timedelta64(1, "D")],
                    np.array([0, 1], "m8[ns]"),
-                   np.ma.masked_array([0, 1], [False, True], np.int32)):
+                   np.ma.masked_array([0, 1], [False, True], np.int32),
+                   [0, Disguised(999)]):
         raises(core.PreconditionError, core.Failure.PRECONDITION,
                lambda: gym_env.step(action))
 

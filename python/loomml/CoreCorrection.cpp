@@ -607,9 +607,12 @@ nb::object reset(nb::handle self, std::optional<nb::bytes> root) {
   });
 }
 
-/// An action ordinal is any Python integer; one outside the native index
-/// range is outside every support.
+/// An action ordinal is an exact Python integer; one outside the native
+/// index range is outside every support.
 std::optional<PnrIndex> actionOrdinal(const nb::int_ &ordinal) {
+  // A subclass, bool included, could present another value than it holds.
+  if (!PyLong_CheckExact(ordinal.ptr()))
+    raisePrecondition("an action ordinal is an exact Python integer");
   int overflow = 0;
   const long long value =
       PyLong_AsLongLongAndOverflow(ordinal.ptr(), &overflow);
@@ -658,7 +661,8 @@ nb::object prepareRoot(const ResolvedCorrectionEnvironmentView &view,
                        const std::optional<ConfigBytes> &counterpart) {
   std::optional<ResolvedPnrConfigView> annealing;
   if (counterpart)
-    annealing = take(view.adoptCounterpart(counterpart->view()));
+    annealing = take(
+        unlocked([&] { return view.adoptCounterpart(counterpart->view()); }));
   auto prepared = unlocked([&] {
     return CorrectionRootCache::prepare(view, problem, recipe.value, store,
                                         annealing ? &*annealing : nullptr);
@@ -916,16 +920,20 @@ void bindValues(nb::module_ &module) {
   nb::class_<ResolvedCorrectionEnvironmentView>(module, "EnvironmentView")
       .def_static("project",
                   [](const ConfigBytes &config) {
-                    return take(ResolvedCorrectionEnvironmentView::project(
-                        config.view()));
+                    return take(unlocked([&] {
+                      return ResolvedCorrectionEnvironmentView::project(
+                          config.view());
+                    }));
                   })
       .def_static(
           "adopt",
           [](const std::string &descriptor, const nb::bytes &bytes,
              const ConfigBytes &config) {
             const auto view = bytesOf(bytes);
-            return take(ResolvedCorrectionEnvironmentView::adopt(
-                descriptor, view, config.view()));
+            return take(unlocked([&] {
+              return ResolvedCorrectionEnvironmentView::adopt(descriptor, view,
+                                                              config.view());
+            }));
           },
           nb::arg("descriptor"), nb::arg("bytes"), nb::arg("config"))
       .def_prop_ro("canonical_bytes",
@@ -1136,9 +1144,11 @@ void bindEnvironment(nb::module_ &module) {
              const Corpus &corpus, CorrectionSplit split,
              CorrectionEpisodeId nextEpisode,
              const CorrectionEnvironmentIdentity &checkpointIdentity) {
-            auto native = take(CorrectionEnvironment::create(
-                std::move(view), corpus.handle, split, nextEpisode,
-                checkpointIdentity));
+            auto native = take(unlocked([&] {
+              return CorrectionEnvironment::create(
+                  std::move(view), corpus.handle, split, nextEpisode,
+                  checkpointIdentity);
+            }));
             new (self) Environment(std::move(native));
           },
           nb::arg("view"), nb::arg("corpus"), nb::arg("split"),

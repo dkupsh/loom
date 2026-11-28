@@ -61,27 +61,31 @@ def _precondition(message):
     return error
 
 
-#: NumPy dtype kinds that hold integers; durations ("m") and booleans ("b")
-#: are not ordinals.
-_INTEGER_KINDS = "iu"
+#: NumPy's own integer scalar types; durations, booleans and subclasses,
+#: which may present another value than they hold, are not ordinals.
+_NUMPY_INTEGERS = frozenset(np.dtype(code).type for code in np.typecodes["AllInteger"])
 
 
-def _is_ordinal(value):
-    if isinstance(value, np.generic):
-        return value.dtype.kind in _INTEGER_KINDS
-    return isinstance(value, int) and not isinstance(value, bool)
+def _ordinal(value):
+    """The exact value of an integer ordinal, or None for anything else."""
+    if type(value) is int:
+        return value
+    if type(value) in _NUMPY_INTEGERS:
+        return value.item()
+    return None
 
 
 def _action_ordinals(action):
-    """An action is a plain integer ndarray of shape (2,) or a list or tuple
-    of two integers, of any width; their exact values reach the native step,
-    which refuses ordinals outside the current support."""
+    """An action is a plain ndarray of a NumPy integer type with shape (2,),
+    or a list or tuple of two integers; their exact values reach the native
+    step, which refuses ordinals outside the current support."""
     if type(action) is np.ndarray:
-        if action.shape == ACTION_SPACE.shape and action.dtype.kind in _INTEGER_KINDS:
+        if action.shape == ACTION_SPACE.shape and action.dtype.type in _NUMPY_INTEGERS:
             return tuple(action.tolist())
     elif isinstance(action, (list, tuple)) and len(action) == 2:
-        if all(_is_ordinal(ordinal) for ordinal in action):
-            return tuple(int(ordinal) for ordinal in action)
+        ordinals = tuple(_ordinal(value) for value in action)
+        if None not in ordinals:
+            return ordinals
     raise _precondition("a correction action is two integer ordinals")
 
 
