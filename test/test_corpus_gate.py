@@ -40,6 +40,10 @@ from config.timeout_budgets import Tier, seconds as timeout_seconds
 import corpus_gate  # noqa: E402
 import corpus_inventory  # noqa: E402
 import corpus_workload_provider  # noqa: E402
+from corpus_simulation_report import (  # noqa: E402
+    SIMULATION_RUNTIME_INPUT_SCHEMA,
+    SIMULATION_WORKLOAD_SCHEMA,
+)
 
 
 _OPERATOR_WORKLOADS = corpus_inventory.load_workload_inventory(ROOT)
@@ -251,6 +255,21 @@ VALID_DFG_REPORT = (
             "kind": "source_backed_dfg_comparison",
             "memory_bytes_compared": 64,
             "operation_firings": {"arith.addi": 4},
+            "replay_case_occurrences": 1,
+            "replay_cases": [
+                {
+                    "runtime_input": {
+                        "artifact": "0b" * 32,
+                        "schema": SIMULATION_RUNTIME_INPUT_SCHEMA[0],
+                        "schema_version": SIMULATION_RUNTIME_INPUT_SCHEMA[1],
+                    },
+                    "workload": {
+                        "artifact": "0a" * 32,
+                        "schema": SIMULATION_WORKLOAD_SCHEMA[0],
+                        "schema_version": SIMULATION_WORKLOAD_SCHEMA[1],
+                    },
+                }
+            ],
             "selected_source_files": [
                 str(ROOT / "test" / "app" / "axpy" / "main_func.cpp")
             ],

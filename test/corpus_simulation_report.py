@@ -9,6 +9,19 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from artifact_root_reference import (
+    artifact_root_reference_order,
+    owned_schema,
+    validate_artifact_root_reference,
+)
+
+SIMULATION_WORKLOAD_SCHEMA = owned_schema(
+    "include/Simulator/SimulationArtifacts.h", "loom.simulation_workload"
+)
+SIMULATION_RUNTIME_INPUT_SCHEMA = owned_schema(
+    "include/Simulator/SimulationArtifacts.h", "loom.simulation_runtime_input"
+)
+
 
 @dataclass(frozen=True)
 class DseExecutionMetrics:
@@ -209,6 +222,8 @@ def parse_dfg_simulation_report(
         "kind",
         "memory_bytes_compared",
         "operation_firings",
+        "replay_case_occurrences",
+        "replay_cases",
         "selected_source_files",
         "simulation_seconds",
         "source_oracle",
@@ -362,6 +377,66 @@ def parse_dfg_simulation_report(
         return (
             None,
             f"DFG simulation report has an incomplete ActorRef inventory: {path}",
+        )
+
+    # Every replayed activation of a passing report publishes one replay case;
+    # the published list is the sorted, deduplicated set of those occurrences.
+    occurrences = payload["replay_case_occurrences"]
+    if (
+        isinstance(occurrences, bool)
+        or not isinstance(occurrences, int)
+        or occurrences != integers["dynamic_calls"]
+    ):
+        return None, (
+            "DFG simulation report replay case occurrences do not match its "
+            f"dynamic calls: {path}"
+        )
+    replay_cases = payload["replay_cases"]
+    if (
+        not isinstance(replay_cases, list)
+        or not replay_cases
+        or len(replay_cases) > occurrences
+    ):
+        return None, (
+            "DFG simulation report replay case set is inconsistent with its "
+            f"occurrences: {path}"
+        )
+    ReferenceOrder = tuple[str, int, int, str]
+    replay_case_keys: list[tuple[ReferenceOrder, ReferenceOrder]] = []
+    for replay_case in replay_cases:
+        if not isinstance(replay_case, dict) or set(replay_case) != {
+            "workload",
+            "runtime_input",
+        }:
+            return None, f"DFG simulation report has an invalid replay case: {path}"
+        try:
+            workload = validate_artifact_root_reference(
+                replay_case["workload"],
+                "replay case workload",
+                SIMULATION_WORKLOAD_SCHEMA,
+            )
+            runtime_input = validate_artifact_root_reference(
+                replay_case["runtime_input"],
+                "replay case runtime input",
+                SIMULATION_RUNTIME_INPUT_SCHEMA,
+            )
+        except ValueError as exc:
+            return None, (
+                f"DFG simulation report has an invalid replay case: {exc}: {path}"
+            )
+        replay_case_keys.append(
+            (
+                artifact_root_reference_order(workload),
+                artifact_root_reference_order(runtime_input),
+            )
+        )
+    if any(
+        previous >= current
+        for previous, current in zip(replay_case_keys, replay_case_keys[1:])
+    ):
+        return None, (
+            "DFG simulation report replay cases are not canonically ordered "
+            f"and unique: {path}"
         )
 
     for field in ("value_lanes_compared", "memory_bytes_compared"):
