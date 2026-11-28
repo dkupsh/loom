@@ -271,11 +271,12 @@ def encode_record(record):
     ).encode()
 
 
-def decode_record(data):
+def decode_record(data, record_type=None):
+    record_type = record_type or core.RootRecord
     value = json.loads(data)
     problem, replay = value["problem"], value["replay"]
     kind, ordinal = value["recipe"]
-    return core.RootRecord(
+    return record_type(
         core.ProblemRef(
             *(reference(problem[name]) for name in PROBLEM_FIELDS),
             bytes.fromhex(problem["physical_timing_digest"]),
@@ -983,6 +984,42 @@ def check_fork_during_native_work(fixture, corpus, roots):
     assert code == 0 and status == b"refused;refused;refused", status
 
 
+def check_fork_in_decoded_finalizer(fixture):
+    """A decoded record whose finalizer forks leaves the child no further
+    native adoption work: it never reaches the next decoder call."""
+    files = [encode_record(root.record(core.FeasibilityLabel.UNKNOWN))
+             for root in prepare(fixture)]
+    read, write = os.pipe()
+    state = {"armed": True, "child": False, "calls": 0}
+
+    class ForkingRecord(core.RootRecord):
+        def __del__(self):
+            if state["armed"]:
+                state["armed"] = False
+                state["child"] = os.fork() == 0
+
+    def decode(data):
+        state["calls"] += 1
+        record_type = ForkingRecord if state["calls"] == 1 else None
+        return decode_record(data, record_type)
+
+    result = outcome(lambda: core.Corpus.adopt(
+        fixture.view, fixture.view.identity, fixture.config,
+        fixture.counterpart, core.Split.TRAIN,
+        [(hashlib.sha256(data).digest(), data) for data in files], decode,
+        fixture.store))
+    if state["child"]:
+        os.close(read)
+        os.write(write, result + b";calls=%d" % state["calls"])
+        os._exit(0)
+    os.close(write)
+    with os.fdopen(read, "rb") as pipe:
+        status = pipe.read()
+    assert result == b"admitted" and state["calls"] == 2, (result, state)
+    assert status == b"refused;calls=1", status
+    os.wait()
+
+
 def outcome(call):
     try:
         call()
@@ -1052,6 +1089,7 @@ def main():
     check_threads(fixture, corpus, roots)
     check_fork(fixture, corpus, roots)
     check_fork_during_native_work(fixture, corpus, roots)
+    check_fork_in_decoded_finalizer(fixture)
     print(f"{ARGUMENTS.order}: correction environment boundary verified")
 
 

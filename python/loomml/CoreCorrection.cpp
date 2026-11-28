@@ -566,26 +566,33 @@ private:
     nb::gil_scoped_acquire acquire;
     if (!draw_.is_valid())
       return refused("the root draw was released");
+    const auto forked = [] {
+      return llvm::make_error<CorrectionEnvironmentError>(
+          Failure::Precondition, "the process forked during a root draw");
+    };
+    std::optional<CorrectionFileSha256> selected;
     try {
+      // Every Python object of the call, and so every finalizer it may run,
+      // is released before the process is checked.
       nb::object handle = nb::cast(RootRandomStream{&stream, owner_});
       struct Expiry final {
         RootRandomStream &random;
         ~Expiry() { random.stream = nullptr; }
       } expiry{nb::cast<RootRandomStream &>(handle)};
-      nb::object selected = draw_(handle);
-      if (owner_.forked())
-        return llvm::make_error<CorrectionEnvironmentError>(
-            Failure::Precondition, "the process forked during a root draw");
-      if (!nb::isinstance<nb::bytes>(selected) ||
-          nb::len(selected) != sizeof(CorrectionFileSha256))
-        return refused("a root draw returns a 32-byte SHA-256");
-      return sha256Of(nb::borrow<nb::bytes>(selected));
+      nb::object result = draw_(handle);
+      if (nb::isinstance<nb::bytes>(result) &&
+          nb::len(result) == sizeof(CorrectionFileSha256))
+        selected = sha256Of(nb::borrow<nb::bytes>(result));
     } catch (...) {
       if (owner_.forked())
-        return llvm::make_error<CorrectionEnvironmentError>(
-            Failure::Precondition, "the process forked during a root draw");
+        return forked();
       return pending_.hold();
     }
+    if (owner_.forked())
+      return forked();
+    if (!selected)
+      return refused("a root draw returns a 32-byte SHA-256");
+    return *selected;
   }
 
   std::unique_ptr<CorrectionEnvironment> native_;
@@ -724,20 +731,25 @@ Corpus adoptCorpus(const ResolvedCorrectionEnvironmentView &view,
   const auto decoder = [&](llvm::ArrayRef<std::uint8_t> bytes)
       -> llvm::Expected<CorrectionRoot> {
     nb::gil_scoped_acquire acquire;
+    std::optional<CorrectionRoot> root;
     try {
+      // Every Python object of the call, and so every finalizer it may run,
+      // is released before the process is checked.
       nb::object decoded = decode(bytesOf(bytes));
-      if (forkedDuringNativeWork.load())
-        return forkedDuringDecode();
       const RootRecord *record = nullptr;
-      if (!nb::try_cast(decoded, record) || !record)
-        return llvm::make_error<CorrectionEnvironmentError>(
-            Failure::MalformedRoot, "a root decoder returns a RootRecord");
-      return record->value;
+      if (nb::try_cast(decoded, record) && record)
+        root = record->value;
     } catch (...) {
       if (forkedDuringNativeWork.load())
         return forkedDuringDecode();
       return pending.hold();
     }
+    if (forkedDuringNativeWork.load())
+      return forkedDuringDecode();
+    if (!root)
+      return llvm::make_error<CorrectionEnvironmentError>(
+          Failure::MalformedRoot, "a root decoder returns a RootRecord");
+    return std::move(*root);
   };
   auto corpus = unlocked([&] {
     return CorrectionCorpus::adopt(view, identity, config.view(),
