@@ -82,6 +82,8 @@ AttemptFailure classifyAttemptFailure(llvm::Error error) {
         switch (failure.kind()) {
         case SpatialPathFinderClosureFailure::Kind::NonClosure:
         case SpatialPathFinderClosureFailure::Kind::NoProgress:
+        case SpatialPathFinderClosureFailure::Kind::
+            SelectedCombinationalHandshakeCycle:
           result.kind = AttemptFailureKind::SemanticLimit;
           break;
         case SpatialPathFinderClosureFailure::Kind::Interrupted:
@@ -89,8 +91,6 @@ AttemptFailure classifyAttemptFailure(llvm::Error error) {
           break;
         case SpatialPathFinderClosureFailure::Kind::RegionalLimit:
         case SpatialPathFinderClosureFailure::Kind::FixedTerminalCapacityCut:
-        case SpatialPathFinderClosureFailure::Kind::
-            SelectedCombinationalHandshakeCycle:
           result.kind = AttemptFailureKind::Rejected;
           break;
         }

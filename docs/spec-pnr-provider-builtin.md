@@ -542,6 +542,11 @@ A cycle selected during an Action's PathFinder negotiation is a `WorkLimit`
 in Search and FinalClosure. Exact repair receives the typed cycle failure and
 its witness for route and tag repair.
 
+A combinational handshake cycle selected during standalone seed routing is
+typed `NonClosure`. Seed closure rolls back the selected routes and retains
+the verified initializer when policy admits unrouted obligations. Otherwise,
+the restart reports a semantic limit.
+
 Every present, resident, and tag-encoding history channel accumulates the same
 Q-scaled normalized overuse, so one tag conflict prices one full normalized
 unit exactly like one unit of route overuse. Route costs are finite Q-scaled

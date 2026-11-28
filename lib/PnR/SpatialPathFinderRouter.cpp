@@ -2,6 +2,7 @@
 
 #include "Common/MappingDebugLog.h"
 #include "PnR/MappingObjective.h"
+#include "SpatialActionExecutorInternal.h"
 #include "SpatialPathFinderRouterInternal.h"
 #include "SpatialRouteConstraintModel.h"
 #include "SpatialTagConstraintModel.h"
@@ -430,17 +431,10 @@ SpatialPathFinderRouterScratch::routeToClosure(
 
   auto result = routeToClosureInMove(move, candidate, costs, limits, {},
                                      evaluationPriorities, closureRequirement);
-  if (!result)
-    return rollbackIteration(move, costs, result.takeError());
-  auto closed = move.close();
-  if (!closed)
-    return rollbackIteration(
-        move, costs, detail::classifyRoutedRelationFailure(closed.takeError()));
-  if (!*closed)
-    return rollbackIteration(
-        move, costs,
-        llvm::make_error<SpatialPathFinderClosureFailure>(
-            std::vector<PnrIndex>{}));
+  auto closed = result ? move.close() : llvm::Expected<bool>(result.takeError());
+  if (llvm::Error failure =
+          detail::classifyMoveCloseFailure(move, std::move(closed)))
+    return rollbackIteration(move, costs, std::move(failure));
   if (llvm::Error error = move.commit())
     return error;
   return result;

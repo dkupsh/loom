@@ -14,12 +14,15 @@
 #include "PnR/MappingObjective.h"
 #include "PnR/SpatialActionExecutor.h"
 #include "PnR/SpatialCandidateInitializer.h"
+#include "PnR/SpatialCanonicalSeed.h"
 #include "PnR/SpatialNetRouter.h"
 #include "PnR/SpatialPathFinderRouter.h"
+#include "PnR/SpatialPnrGenerator.h"
 #include "PnR/SpatialPnrProblem.h"
 #include "PnR/SpatialRouteCostState.h"
 #include "PnR/SpatialTagAssignment.h"
 #include "SpatialCandidateSelectionTestSupport.h"
+#include "SpatialRuntimeCounterexampleExactRepairTestSupport.h"
 #include "TechMappingCandidateTestSupport.h"
 #include "TemporalMappingFabricTestSupport.h"
 
@@ -290,6 +293,7 @@ void exerciseReroutedHandshakeCycle(
 
   auto resolved = buildSpatialPnrTestResolvedConfig();
   resolved.dse.techMapping.candidatePublicationLimit = 1;
+  resolved.dse.spatialPnr.search.initializer.seedAttemptCount = 1;
   const auto techConfig =
       take(mapping::projectResolvedTechMappingConfigView(resolved));
   const std::array covers{dataflow.graphs().front().ref};
@@ -315,11 +319,56 @@ void exerciseReroutedHandshakeCycle(
     fail("feedback ring bindings already selected a handshake cycle");
   requireSuccess(bindings.commit());
 
+  const auto unrouted = candidate->unroutedObligationCount();
+
+  const auto pinned = pinRepairBindings(store, context, dataflow, tech.view(),
+                                        fabric, *candidate);
+  resolved.dse.spatialPnr.temporaryViolations.admitted.clear();
+  const auto strict = take(pnr::projectResolvedSpatialPnrConfigView(resolved));
+  const auto strictProblem = take(pnr::freezeSpatialPnrProblem(
+      dataflow, tech.view(), fabric, strict, pinned.view()));
+  pnr::SpatialPathFinderSeedWorkSummary seedWork;
+  auto strictSeed =
+      pnr::createCanonicalPathFinderSpatialSeed(strictProblem, seedWork);
+  if (strictSeed)
+    fail("standalone routing unexpectedly closed the pinned feedback ring");
+  requireSuccess(llvm::handleErrors(
+      strictSeed.takeError(),
+      [](std::unique_ptr<pnr::SpatialPathFinderClosureFailure> failure) {
+        const auto kind = failure->kind();
+        const auto diagnostic = llvm::toString(llvm::Error(std::move(failure)));
+        if (kind != pnr::SpatialPathFinderClosureFailure::Kind::NonClosure ||
+            !llvm::StringRef(diagnostic).contains("handshake cycle"))
+          fail("standalone handshake cycle did not report non-closure: " +
+               diagnostic);
+      }));
+  const auto timing =
+      take(fabric::projectNormalizedFabricPhysicalTimingProfile(fabric));
+  const auto generatedSpatial = pnr::generateSpatialMappings(
+      {dataflow, tech.view(), fabric, timing, strict, pinned.view(), store});
+  const auto *incomplete =
+      std::get_if<pnr::IncompleteSpatialPnrGeneration>(&generatedSpatial);
+  if (!incomplete ||
+      incomplete->reason !=
+          pnr::IncompleteSpatialPnrGenerationReason::SemanticLimitReached ||
+      incomplete->accounting.seedAttemptSlots != 1 ||
+      incomplete->accounting.preparedSeeds != 0)
+    fail("standalone handshake cycle did not reach a restart semantic limit");
+
+  const auto permissiveProblem = take(pnr::freezeSpatialPnrProblem(
+      dataflow, tech.view(), fabric, config, pinned.view()));
+  auto retained = take(
+      pnr::createCanonicalPathFinderSpatialSeed(permissiveProblem, seedWork));
+  if (retained.candidate->unroutedObligationCount() != unrouted ||
+      retained.candidate->selectedHandshakeViolation() != 0 ||
+      seedWork.seedAttempts != 1 || seedWork.negotiationIterations != 1)
+    fail("standalone non-closure did not retain the unrouted initializer");
+  requireSuccess(retained.candidate->verify());
+
   pnr::SpatialActionExecutorScratch executor;
   requireSuccess(executor.prepare(*candidate));
   const pnr::SpatialMappingAction global =
       pnr::SpatialTransportRoutingAction{pnr::SpatialGlobalRoutingAction{}};
-  const auto unrouted = candidate->unroutedObligationCount();
   using ExecutionContext = pnr::SpatialActionExecutionContext;
   for (const auto executionContext :
        {ExecutionContext::Search, ExecutionContext::FinalClosure}) {

@@ -62,6 +62,46 @@ llvm::Error intrinsicTransitionFailure(const llvm::Twine &message) {
       SpatialActionTransitionFailureKind::IntrinsicInvalid, message.str());
 }
 
+llvm::Error classifyMoveCloseFailure(const SpatialMoveTransaction &move,
+                                     llvm::Expected<bool> closed,
+                                     bool routeRelationsAreFixed) {
+  using ClosureFailure = SpatialPathFinderClosureFailure;
+  if (closed) {
+    if (*closed)
+      return llvm::Error::success();
+    constexpr llvm::StringLiteral message =
+        "Spatial Action selected a combinational handshake cycle";
+    if (!move.hasAutomaticRouteOrTagSelections())
+      return intrinsicTransitionFailure(message);
+    return llvm::make_error<ClosureFailure>(ClosureFailure::Kind::NonClosure,
+                                            message.str());
+  }
+  auto failure = llvm::handleErrors(
+      closed.takeError(),
+      [](std::unique_ptr<ClosureFailure> failure) -> llvm::Error {
+        if (failure->kind() !=
+            ClosureFailure::Kind::SelectedCombinationalHandshakeCycle)
+          return llvm::Error(std::move(failure));
+        return llvm::make_error<ClosureFailure>(
+            ClosureFailure::Kind::NonClosure,
+            llvm::toString(llvm::Error(std::move(failure))));
+      },
+      [](std::unique_ptr<SpatialTagRelationViolation> violation) -> llvm::Error {
+        const auto changes = violation->batchChanges();
+        // With no route or automatic tag work, all values were either
+        // explicitly selected or retained from the verified candidate.
+        if (changes && !changes->hasAutomaticSelections())
+          return intrinsicTransitionFailure(violation->description());
+        return llvm::Error(std::move(violation));
+      });
+  if (routeRelationsAreFixed)
+    failure = llvm::handleErrors(
+        std::move(failure), [](const SpatialRouteConstraintViolation &violation) {
+          return intrinsicTransitionFailure(violation.message());
+        });
+  return classifyRoutedRelationFailure(std::move(failure));
+}
+
 llvm::Error consumeRetainableRouteFailure(llvm::Error failure) {
   return llvm::handleErrors(
       std::move(failure),
@@ -179,43 +219,15 @@ llvm::Error classifyTransitionFailure(llvm::Error failure,
       });
 }
 
-llvm::Error classifyMoveCloseFailure(SpatialMoveTransaction &move,
-                                     SpatialActionExecutionContext context) {
-  auto closed = move.close();
-  if (closed) {
-    if (*closed)
-      return llvm::Error::success();
-    constexpr llvm::StringLiteral message =
-        "Spatial Action selected a combinational handshake cycle";
-    if (!move.hasAutomaticRouteOrTagSelections())
-      return intrinsicTransitionFailure(message);
-    return classifyTransitionFailure(
-        llvm::make_error<SpatialPathFinderClosureFailure>(
-            SpatialPathFinderClosureFailure::Kind::NonClosure, message.str()),
-        context);
-  }
-  auto failure = llvm::handleErrors(
-      closed.takeError(),
-      [](std::unique_ptr<detail::SpatialTagRelationViolation> violation)
-          -> llvm::Error {
-        const auto changes = violation->batchChanges();
-        // With no route or automatic tag work, all values were either
-        // explicitly selected or retained from the verified candidate.
-        if (changes && !changes->hasAutomaticSelections())
-          return intrinsicTransitionFailure(violation->description());
-        return llvm::Error(std::move(violation));
-      });
+llvm::Error closeActionMove(SpatialMoveTransaction &move,
+                            SpatialActionExecutionContext context) {
   // An adoption asks whether an explicit register-FIFO choice fits the
   // routes it keeps. Other routing Actions use the shared non-closure rule.
-  if (context == SpatialActionExecutionContext::LocalTransferAdoption)
-    failure = llvm::handleErrors(
-        std::move(failure),
-        [](const detail::SpatialRouteConstraintViolation &violation) {
-          return intrinsicTransitionFailure(violation.message());
-        });
+  auto failure = detail::classifyMoveCloseFailure(
+      move, move.close(),
+      context == SpatialActionExecutionContext::LocalTransferAdoption);
   return llvm::handleErrors(
-      classifyTransitionFailure(
-          detail::classifyRoutedRelationFailure(std::move(failure)), context),
+      classifyTransitionFailure(std::move(failure), context),
       // A well-formed Action may select a shared physical stream, for example
       // an explicit attachment onto another net's Spatial PE input. That is
       // an ordinary rejected transition, not a candidate invariant failure.
@@ -1750,7 +1762,7 @@ llvm::Expected<SpatialActionProbe> SpatialActionExecutorScratch::probeBatch(
     if (llvm::Error error = apply(move, candidate, *action))
       return restoreAfterFailure(move, std::move(error), negotiatedRouting);
 
-  if (llvm::Error failure = classifyMoveCloseFailure(move, context))
+  if (llvm::Error failure = closeActionMove(move, context))
     return restoreAfterFailure(move, std::move(failure), negotiatedRouting);
   if (*routeCut) {
     auto holds = router_.internalRouteCutHolds(candidate, **routeCut);
