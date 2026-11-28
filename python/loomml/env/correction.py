@@ -9,6 +9,8 @@ draw stream. ``reset`` accepts a framework seed for compatibility; it neither
 draws nor creates state, since roots are drawn by episode identifier.
 """
 
+from collections.abc import Mapping
+
 import gymnasium as gym
 import numpy as np
 
@@ -136,14 +138,18 @@ class CorrectionEnv(gym.Env):
     def reset(self, *, seed=None, options=None):
         if seed is not None and _ordinal(seed) is None:
             raise _precondition("a reset seed is an integer")
-        options = dict(options or {})
+        if options is None:
+            options = {}
+        elif not isinstance(options, Mapping):
+            raise _precondition("correction reset options are a mapping")
+        options = dict(options)
         root = None
         if START_ROOT in options:
             root = options.pop(START_ROOT)
             if type(root) is not bytes:
                 raise _precondition("a start override is a root file SHA-256")
         if options:
-            raise _precondition(f"unknown correction reset options: {sorted(options)}")
+            raise _precondition(f"unknown correction reset options: {list(options)!r}")
         observation, root_sha256 = self._environment.reset(root)
         return observation, {ROOT_SHA256: root_sha256}
 

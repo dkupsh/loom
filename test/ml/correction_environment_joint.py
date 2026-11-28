@@ -14,6 +14,8 @@ import gc
 import hashlib
 import json
 import os
+import select
+import signal
 import subprocess
 import sys
 import threading
@@ -449,7 +451,8 @@ def check_episodes(fixture, corpus, roots):
         assert (error.anchor, error.value) == (anchor, value)
     error = raises(core.UnsupportedActionError, None, lambda: native.step(1 << 70, 0))
     assert (error.anchor, error.value) == (1 << 70, 0)
-    for anchor, value in ((0, True), (0, Disguised(999)), (False, 1)):
+    for anchor, value in ((0, True), (0, Disguised(999)), (False, 1), (0, 1.0),
+                          ("0", 1), (None, 0)):
         raises(core.PreconditionError, core.Failure.PRECONDITION,
                lambda: native.step(anchor, value))
     for call in (
@@ -735,13 +738,15 @@ def check_seed_inert(fixture, corpus, roots):
         assert (root, draws, words, episode) == (
             outcomes[0][0], outcomes[0][2], outcomes[0][3], outcomes[0][4])
         assert same(observation, outcomes[0][1])
-    # A refused override consumes nothing.
+    # A refused override or malformed options consume nothing.
     native = create(fixture, corpus)
     native.install_distribution(
         fixture.view.identity, core.Split.TRAIN, roots, lambda stream: roots[0])
-    raises(core.PreconditionError, core.Failure.PRECONDITION,
-           lambda: env.CorrectionEnv(native).reset(
-               options={env.START_ROOT: None}))
+    gym_env = env.CorrectionEnv(native)
+    for options in ({env.START_ROOT: None}, False, [(env.START_ROOT, roots[0])],
+                    {1: 0, "unknown": 0}):
+        raises(core.PreconditionError, core.Failure.PRECONDITION,
+               lambda: gym_env.reset(options=options))
     statistics = native.reset_statistics
     assert (statistics.restores, statistics.draws, statistics.random_words) == (
         0, 0, 0)
@@ -907,6 +912,55 @@ def check_fork(fixture, corpus, roots):
     assert native.reset()[1] == roots[1]
 
 
+def check_fork_during_native_work(fixture, corpus, roots):
+    """A child forked while another thread runs native work may inherit held
+    native locks, so it is refused every native operation instead of
+    blocking on them; the parent's work completes."""
+    record = encode_record(prepare(fixture)[1].record(core.FeasibilityLabel.UNKNOWN))
+    started, forked = threading.Event(), threading.Event()
+
+    def decode(data):
+        # Corpus adoption is in flight without the lock while this waits.
+        started.set()
+        forked.wait()
+        return decode_record(data)
+
+    adopted = {}
+    worker = threading.Thread(target=lambda: adopted.update(corpus=core.Corpus.adopt(
+        fixture.view, fixture.view.identity, fixture.config, fixture.counterpart,
+        core.Split.TRAIN, [(hashlib.sha256(record).digest(), record)], decode,
+        fixture.store)))
+    worker.start()
+    assert started.wait(60)
+    read, write = os.pipe()
+    child = os.fork()
+    if child == 0:
+        os.close(read)
+        results = []
+        for call in (
+            lambda: core.prepare_root(fixture.view, fixture.problem,
+                                      core.RootRecipe.empty(5), fixture.store),
+            lambda: create(fixture, corpus),
+            lambda: core.EnvironmentView.project(fixture.config),
+        ):
+            results.append(outcome(call))
+        os.write(write, b";".join(results))
+        os._exit(0)
+    os.close(write)
+    forked.set()
+    worker.join()
+    assert isinstance(adopted["corpus"], core.Corpus)
+    ready, _, _ = select.select([read], [], [], 120)
+    if not ready:
+        os.kill(child, signal.SIGKILL)
+        os.waitpid(child, 0)
+        raise AssertionError("a child forked during native work blocked")
+    with os.fdopen(read, "rb") as pipe:
+        status = pipe.read()
+    _, code = os.waitpid(child, 0)
+    assert code == 0 and status == b"refused;refused;refused", status
+
+
 def outcome(call):
     try:
         call()
@@ -975,6 +1029,7 @@ def main():
     check_collectable(fixture, corpus, roots)
     check_threads(fixture, corpus, roots)
     check_fork(fixture, corpus, roots)
+    check_fork_during_native_work(fixture, corpus, roots)
     print(f"{ARGUMENTS.order}: correction environment boundary verified")
 
 

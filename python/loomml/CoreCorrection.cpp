@@ -186,8 +186,25 @@ template <typename T> T take(llvm::Expected<T> value) {
   return std::move(*value);
 }
 
+/// Native calls running without the interpreter lock. Only these can hold
+/// native locks while another thread forks.
+std::atomic<std::uint64_t> nativeCallsInFlight{0};
+
+/// Set in a child forked while native work was in flight: native locks and
+/// caches it inherited may be held by threads that do not exist in it.
+std::atomic<bool> forkedDuringNativeWork{false};
+
+void afterForkInChild();
+
 /// Runs native work without the interpreter lock. Callbacks reacquire it.
 template <typename Work> auto unlocked(Work &&work) {
+  if (forkedDuringNativeWork.load())
+    raisePrecondition("this process forked while native correction work was "
+                      "in flight, so its native state is unusable");
+  struct InFlight final {
+    InFlight() { ++nativeCallsInFlight; }
+    ~InFlight() { --nativeCallsInFlight; }
+  } inFlight;
   nb::gil_scoped_release release;
   return work();
 }
@@ -405,6 +422,12 @@ nb::dict observationViews(const CorrectionObservation &observation,
 /// Advanced in every child process so no instance survives a fork.
 std::atomic<std::uint64_t> forkGeneration{0};
 
+void afterForkInChild() {
+  ++forkGeneration;
+  if (nativeCallsInFlight.load())
+    forkedDuringNativeWork = true;
+}
+
 /// A process-unique identity of the calling thread. Unlike interpreter thread
 /// identifiers it is never reused by a later thread.
 std::uint64_t currentThread() {
@@ -609,7 +632,7 @@ nb::object reset(nb::handle self, std::optional<nb::bytes> root) {
 
 /// An action ordinal is an exact Python integer; one outside the native
 /// index range is outside every support.
-std::optional<PnrIndex> actionOrdinal(const nb::int_ &ordinal) {
+std::optional<PnrIndex> actionOrdinal(nb::handle ordinal) {
   // A subclass, bool included, could present another value than it holds.
   if (!PyLong_CheckExact(ordinal.ptr()))
     raisePrecondition("an action ordinal is an exact Python integer");
@@ -625,8 +648,7 @@ std::optional<PnrIndex> actionOrdinal(const nb::int_ &ordinal) {
   return static_cast<PnrIndex>(value);
 }
 
-nb::object step(nb::handle self, const nb::int_ &anchor,
-                const nb::int_ &value) {
+nb::object step(nb::handle self, nb::handle anchor, nb::handle value) {
   auto &environment = nb::cast<Environment &>(self);
   Environment::Use use(environment);
   const auto anchorOrdinal = actionOrdinal(anchor);
@@ -1160,7 +1182,7 @@ void bindEnvironment(nb::module_ &module) {
            "it retains is not, because views keep the instance alive from "
            "outside the collector, so a draw holds no observation view.")
       .def("reset", &reset, nb::arg("root") = nb::none())
-      .def("step", &step, nb::arg("anchor"), nb::arg("value"))
+      .def("step", &step, nb::arg("anchor").none(), nb::arg("value").none())
       .def_prop_ro("next_episode",
                    [](Environment &environment) {
                      Environment::Use use(environment);
@@ -1221,7 +1243,7 @@ void bindCorrection(nb::module_ &core) {
       newException(module, "FingerprintMismatchError", exceptions.base);
   exceptions.ownerInternal =
       newException(module, "OwnerInternalError", exceptions.base);
-  if (pthread_atfork(nullptr, nullptr, [] { ++forkGeneration; }))
+  if (pthread_atfork(nullptr, nullptr, afterForkInChild))
     throw std::runtime_error("cannot register the fork handler");
   bindEnums(module);
   bindValues(module);
