@@ -8,6 +8,7 @@
 #include "PnR/SpatialActionDomain.h"
 #include "PnR/SpatialActionExecutor.h"
 #include "PnR/SpatialCandidateInitializer.h"
+#include "PnR/SpatialPathFinderRouter.h"
 #include "PnR/SpatialRouteCostState.h"
 
 #include "mlir/IR/BuiltinOps.h"
@@ -574,4 +575,51 @@ void loom::test::exerciseSpatialRouteConstraintRelations(
       fail("rejected Disjoint Action changed an existing route");
   }
   requireSuccess(disjointCandidate->verify());
+
+  // An Equal relation narrows a route by its peer's current RouteTree, which
+  // can change. From an unrouted pair, whichever net routes second has no path
+  // inside its domains that matches the other's selection, under either
+  // projection, so an exact-repair probe must report a non-closure rather than
+  // an intrinsic rejection.
+  const pnr::SpatialMappingAction routeExternal =
+      pnr::SpatialTransportRoutingAction{pnr::SpatialWholeNetRoutingAction{
+          routedNet, pnr::SpatialWholeNetDispositionKind::External}};
+  const auto requirePeerNarrowingNonClosure = [&](const std::string &clauses,
+                                                  llvm::StringRef projection) {
+    const auto constraints = makeConstraints(clauses);
+    auto problem = take(pnr::freezeSpatialPnrProblem(
+        dataflow, techMapping, fabric, config, constraints.view()));
+    auto candidate = take(pnr::createCanonicalSpatialCandidate(problem));
+    pnr::SpatialActionExecutorScratch executor;
+    requireSuccess(executor.prepare(*candidate));
+    auto probe =
+        executor.probeBatch(*candidate, routeExternal,
+                            pnr::SpatialActionExecutionContext::ExactRepair, 2);
+    if (probe)
+      fail(projection.str() +
+           " Equal admitted a route against an unrouted peer");
+    bool nonClosure = false;
+    requireSuccess(llvm::handleErrors(
+        probe.takeError(), [&](const pnr::SpatialPathFinderClosureFailure &f) {
+          nonClosure = f.kind() ==
+                       pnr::SpatialPathFinderClosureFailure::Kind::NonClosure;
+        }));
+    if (!nonClosure)
+      fail(projection.str() +
+           " Equal narrowing by another route did not stay a non-closure");
+  };
+  requirePeerNarrowingNonClosure(
+      "    mapping.constraint.equal "
+      "projection(net_selected_physical_traversals) subjects([" +
+          producerAttr(routedNet) + ", " + producerAttr(peerNet) + "])\n",
+      "traversal");
+  requirePeerNarrowingNonClosure(
+      "    mapping.constraint.domain_restriction "
+      "projection(net_selected_physical_traversals) subject(" +
+          producerAttr(routedNet) + ") admissible_domain(" +
+          traversalDomain(statefulRoute.traversals, *unconstrainedProblem) +
+          ")\n    mapping.constraint.equal "
+          "projection(net_traversal_resource_states) subjects([" +
+          producerAttr(routedNet) + ", " + producerAttr(peerNet) + "])\n",
+      "resource-state");
 }
