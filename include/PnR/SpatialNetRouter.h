@@ -59,6 +59,12 @@ public:
                       SpatialPnrWorkLedgerView workLedger = {});
   llvm::Error beginConstraintSweep(llvm::ArrayRef<PnrIndex> logicalNets);
   llvm::Error finishConstraintNet(PnrIndex logicalNet);
+  /// Sweep members whose boundary stream selections exclude a traversal for
+  /// `logicalNet`; see SpatialRouteConstraintScratch.
+  llvm::Error boundaryStreamBlockers(const SpatialCandidateState &candidate,
+                                     PnrIndex logicalNet,
+                                     std::vector<PnrIndex> &blockers);
+  llvm::Error deferBoundaryStreamPeer(PnrIndex logicalNet);
 
   llvm::Expected<detail::SpatialNegotiatedRoutePlan>
   planNegotiatedRoute(const SpatialCandidateState &candidate,

@@ -691,17 +691,26 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
             netRouter_.beginConstraintSweep(constraintSweepNets_))
       return completeIterationFailure(std::move(error));
 
-    for (const NetOrderEntry &entry : netOrder_) {
+    // A net that finds no route only because another sweep member holds the
+    // peer output of a split boundary may defer those members once: it routes
+    // first and they reroute around it. Each net retries and is deferred at
+    // most once per iteration, so the sweep stays bounded.
+    sweepOrder_.assign(constraintSweepNets_.begin(),
+                       constraintSweepNets_.end());
+    streamSweepMarks_.assign(
+        candidate.problem().transfers().logicalNets().size(), 0);
+    for (std::size_t cursor = 0; cursor < sweepOrder_.size(); ++cursor) {
+      const PnrIndex routedNet = sweepOrder_[cursor];
       if (executionControl_.stopRequested())
         return completeIterationFailure(
             interrupted("between the net routes of an iteration"));
       auto routePlan =
-          netRouter_.planNegotiatedRoute(candidate, costs, entry.logicalNet);
+          netRouter_.planNegotiatedRoute(candidate, costs, routedNet);
       if (!routePlan)
         return completeIterationFailure(routePlan.takeError());
       const std::optional<SpatialTraversalRouteCut> entryCut =
-          routeCut && routeCut->logicalNet == entry.logicalNet ? routeCut
-                                                               : std::nullopt;
+          routeCut && routeCut->logicalNet == routedNet ? routeCut
+                                                        : std::nullopt;
       if (entryCut) {
         auto holds = netRouter_.internalRouteCutHolds(candidate, *entryCut);
         if (!holds)
@@ -710,8 +719,14 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
           *routePlan = detail::SpatialNegotiatedRoutePlan{
               detail::SpatialNegotiatedRouteScope::WholeNet, {}};
       }
+      std::uint8_t &streamMarks = streamSweepMarks_[routedNet];
+      if (streamMarks & StreamRerouteRequired) {
+        streamMarks &= ~StreamRerouteRequired;
+        *routePlan = detail::SpatialNegotiatedRoutePlan{
+            detail::SpatialNegotiatedRouteScope::WholeNet, {}};
+      }
       const FrozenSpatialLogicalNet &logicalNet =
-          candidate.problem().transfers().logicalNets()[entry.logicalNet];
+          candidate.problem().transfers().logicalNets()[routedNet];
       if (routePlan->scope == detail::SpatialNegotiatedRouteScope::Preserve) {
         ++preservedNetRoutes;
         loom::mapping_debug::emit(
@@ -721,25 +736,25 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
             [&](llvm::json::Object &fields) {
               fields["iteration"] = iteration;
               fields["session_iteration"] = sessionIteration;
-              fields["logical_net"] = entry.logicalNet;
+              fields["logical_net"] = routedNet;
               fields["route_cost"] = 0;
               fields["route_scope"] = "preserved";
               fields["source_endpoint"] =
-                  candidate.logicalNetSourceEndpoint(entry.logicalNet);
+                  candidate.logicalNetSourceEndpoint(routedNet);
               fields["sink_count"] = logicalNet.sinkCount;
               fields["rerouted_sink_count"] = 0;
               fields["preserved_sink_count"] = logicalNet.sinkCount;
             });
-        if (llvm::Error error =
-                netRouter_.finishConstraintNet(entry.logicalNet))
+        if (llvm::Error error = netRouter_.finishConstraintNet(routedNet))
           return completeIterationFailure(std::move(error));
+        streamMarks |= StreamFinished;
         continue;
       }
-      auto projection = projectLogicalNet(candidate, costs, entry.logicalNet);
+      auto projection = projectLogicalNet(candidate, costs, routedNet);
       if (!projection)
         return completeIterationFailure(projection.takeError());
       if (llvm::Error error =
-              costs.selectLogicalNet(entry.logicalNet, activeClaimBits_))
+              costs.selectLogicalNet(routedNet, activeClaimBits_))
         return completeIterationFailure(std::move(error));
       const bool selectedSinks =
           routePlan->scope ==
@@ -748,17 +763,69 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
         ++selectedSinkRoutes;
       else
         ++wholeNetRoutes;
-      auto route = selectedSinks ? netRouter_.routeSinkSet(
-                                       move, candidate, costs, entry.logicalNet,
-                                       routePlan->sinkObligations,
-                                       limits.endpointExpansionLimit, entryCut,
-                                       handshakeRouteOmissions)
-                                 : netRouter_.routeWholeNet(
-                                       move, candidate, costs, entry.logicalNet,
-                                       limits.endpointExpansionLimit, entryCut,
-                                       handshakeRouteOmissions);
+      auto route =
+          selectedSinks
+              ? netRouter_.routeSinkSet(move, candidate, costs, routedNet,
+                                        routePlan->sinkObligations,
+                                        limits.endpointExpansionLimit, entryCut,
+                                        handshakeRouteOmissions)
+              : netRouter_.routeWholeNet(move, candidate, costs, routedNet,
+                                         limits.endpointExpansionLimit,
+                                         entryCut, handshakeRouteOmissions);
       if (!route) {
         llvm::Error routeFailure = route.takeError();
+        if (!(streamMarks & StreamRetried)) {
+          bool unreachable = false;
+          routeFailure = llvm::handleErrors(
+              std::move(routeFailure),
+              [&](std::unique_ptr<EndpointRouteSearchFailure> failure)
+                  -> llvm::Error {
+                unreachable = failure->kind() ==
+                              EndpointRouteSearchFailureKind::Unreachable;
+                return llvm::Error(std::move(failure));
+              });
+          streamBlockers_.clear();
+          if (unreachable)
+            if (llvm::Error error = netRouter_.boundaryStreamBlockers(
+                    candidate, routedNet, streamBlockers_))
+              return completeIterationFailure(
+                  llvm::joinErrors(std::move(routeFailure), std::move(error)));
+          llvm::erase_if(streamBlockers_, [&](PnrIndex blocker) {
+            return (streamSweepMarks_[blocker] & StreamDeferred) != 0;
+          });
+          if (!streamBlockers_.empty()) {
+            llvm::consumeError(std::move(routeFailure));
+            if (llvm::Error error = costs.acceptSelectedLogicalNet())
+              return completeIterationFailure(std::move(error));
+            for (PnrIndex blocker : streamBlockers_) {
+              if (llvm::Error error =
+                      netRouter_.deferBoundaryStreamPeer(blocker))
+                return completeIterationFailure(std::move(error));
+              std::uint8_t &marks = streamSweepMarks_[blocker];
+              // A member already routed in this sweep is visited again.
+              if (marks & StreamFinished)
+                sweepOrder_.push_back(blocker);
+              marks |= StreamDeferred | StreamRerouteRequired;
+            }
+            streamMarks |= StreamRetried;
+            loom::mapping_debug::emit(
+                loom::mapping_debug::Level::Decision,
+                loom::mapping_debug::Stage::SpatialPnr,
+                loom::mapping_debug::Event::ActionOutcome,
+                [&](llvm::json::Object &fields) {
+                  fields["operation"] = "boundary_stream_peer_deferral";
+                  fields["iteration"] = iteration;
+                  fields["session_iteration"] = sessionIteration;
+                  fields["logical_net"] = routedNet;
+                  llvm::json::Array deferred;
+                  for (PnrIndex blocker : streamBlockers_)
+                    deferred.push_back(blocker);
+                  fields["deferred_logical_nets"] = std::move(deferred);
+                });
+            --cursor;
+            continue;
+          }
+        }
         bool emittedTypedFailure = false;
         if (loom::mapping_debug::enabled(
                 loom::mapping_debug::Level::Decision)) {
@@ -774,12 +841,12 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
                     [&](llvm::json::Object &fields) {
                       fields["iteration"] = iteration;
                       fields["session_iteration"] = sessionIteration;
-                      fields["logical_net"] = entry.logicalNet;
+                      fields["logical_net"] = routedNet;
                       fields["source_endpoint"] =
-                          candidate.logicalNetSourceEndpoint(entry.logicalNet);
+                          candidate.logicalNetSourceEndpoint(routedNet);
                       fields["sink_count"] = logicalNet.sinkCount;
                       fields["logical_net_detail"] =
-                          encodeLogicalNetDetail(candidate, entry.logicalNet);
+                          encodeLogicalNetDetail(candidate, routedNet);
                       fields["operation"] =
                           selectedSinks ? "route_sink_set" : "route_whole_net";
                       fields["failure_kind"] =
@@ -799,12 +866,12 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
               [&](llvm::json::Object &fields) {
                 fields["iteration"] = iteration;
                 fields["session_iteration"] = sessionIteration;
-                fields["logical_net"] = entry.logicalNet;
+                fields["logical_net"] = routedNet;
                 fields["source_endpoint"] =
-                    candidate.logicalNetSourceEndpoint(entry.logicalNet);
+                    candidate.logicalNetSourceEndpoint(routedNet);
                 fields["sink_count"] = logicalNet.sinkCount;
                 fields["logical_net_detail"] =
-                    encodeLogicalNetDetail(candidate, entry.logicalNet);
+                    encodeLogicalNetDetail(candidate, routedNet);
                 fields["operation"] =
                     selectedSinks ? "route_sink_set" : "route_whole_net";
               });
@@ -838,12 +905,12 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
           [&](llvm::json::Object &fields) {
             fields["iteration"] = iteration;
             fields["session_iteration"] = sessionIteration;
-            fields["logical_net"] = entry.logicalNet;
+            fields["logical_net"] = routedNet;
             fields["route_cost"] = *route;
             fields["route_scope"] =
                 selectedSinks ? "selected_sinks" : "whole_net";
             fields["source_endpoint"] =
-                candidate.logicalNetSourceEndpoint(entry.logicalNet);
+                candidate.logicalNetSourceEndpoint(routedNet);
             fields["sink_count"] = logicalNet.sinkCount;
             fields["rerouted_sink_count"] =
                 selectedSinks ? routePlan->sinkObligations.size()
@@ -853,8 +920,9 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
                     ? logicalNet.sinkCount - routePlan->sinkObligations.size()
                     : 0;
           });
-      if (llvm::Error error = netRouter_.finishConstraintNet(entry.logicalNet))
+      if (llvm::Error error = netRouter_.finishConstraintNet(routedNet))
         return completeIterationFailure(std::move(error));
+      streamMarks |= StreamFinished;
     }
 
     const std::uint64_t completedIterations = iteration + 1;
@@ -1686,9 +1754,10 @@ SpatialPathFinderRouterScratch::finishConstraintNet(PnrIndex logicalNet) {
 
 std::size_t SpatialPathFinderRouterScratch::retainedStorageBytes() const {
   return netRouter_.retainedStorageBytes() + retainedBytes(netOrder_) +
-         retainedBytes(activeClaimBits_) + retainedBytes(claimEpochs_) +
-         retainedBytes(capacityEpochs_) + retainedBytes(capacityNetQCosts_) +
-         retainedBytes(touchedCapacities_) +
+         retainedBytes(sweepOrder_) + retainedBytes(streamSweepMarks_) +
+         retainedBytes(streamBlockers_) + retainedBytes(activeClaimBits_) +
+         retainedBytes(claimEpochs_) + retainedBytes(capacityEpochs_) +
+         retainedBytes(capacityNetQCosts_) + retainedBytes(touchedCapacities_) +
          retainedBytes(conflictCapacities_) +
          retainedBytes(regionalCapacityMarks_) +
          retainedBytes(regionalTagDomainMarks_) +

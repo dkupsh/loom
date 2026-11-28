@@ -1,6 +1,7 @@
 #ifndef LOOM_LIB_PNR_SPATIALROUTECONSTRAINTMODEL_H
 #define LOOM_LIB_PNR_SPATIALROUTECONSTRAINTMODEL_H
 
+#include "Mapping/Artifact/SpatialRouteStreamVerification.h"
 #include "PnR/FrozenConstraintIndex.h"
 #include "PnR/PnrIndex.h"
 
@@ -63,7 +64,8 @@ struct SpatialRouteConstraintRelation final {
 
 /// Removable dense projection of route-set constraints. RouteTree remains the
 /// only selected traversal authority; this model contains only exact K-to-F
-/// domains and relation incidence needed by hot search.
+/// domains and relation incidence needed by hot search, plus the boundary
+/// traversals on which the shared Mapping stream rule can reject a selection.
 class SpatialRouteConstraintModel final {
 public:
   static llvm::Expected<std::shared_ptr<const SpatialRouteConstraintModel>>
@@ -81,8 +83,14 @@ public:
   llvm::ArrayRef<PnrIndex>
   relationMembers(const SpatialRouteConstraintRelation &relation) const;
   bool netHasConstraints(PnrIndex logicalNet) const;
+  /// Ascending traversals of boundaries with more than one output. Only these
+  /// can fork one physical stream onto distinct logical nets.
+  llvm::ArrayRef<PnrIndex> boundaryStreamTraversals() const {
+    return boundaryStreamTraversals_;
+  }
 
 private:
+  std::vector<PnrIndex> boundaryStreamTraversals_;
   std::vector<SpatialRouteConstraintDomain> traversalDomains_;
   std::vector<PnrIndex> traversalDomainValues_;
   std::vector<SpatialRouteConstraintDomain> resourceStateDomains_;
@@ -100,6 +108,11 @@ private:
 };
 
 /// Allocation-free worker-local route constraint projection and verifier.
+///
+/// Boundary stream eligibility compares a routed net with every other net's
+/// current RouteTree, including nets still pending in the sweep, so a
+/// preserved route can never be overtaken. A sweep may instead defer a peer:
+/// the peer stops blocking until it finishes, and its owner must reroute it.
 class SpatialRouteConstraintScratch final {
 public:
   llvm::Error prepare(const FrozenSpatialPnrProblem &problem);
@@ -108,6 +121,14 @@ public:
   eligibleTraversals(const SpatialCandidateState &candidate,
                      PnrIndex logicalNet);
   llvm::Error finishNet(PnrIndex logicalNet);
+  /// Appends the sweep members, not yet deferred, whose current boundary
+  /// stream selections exclude a traversal for `logicalNet`.
+  llvm::Error boundaryStreamBlockers(const SpatialCandidateState &candidate,
+                                     PnrIndex logicalNet,
+                                     std::vector<PnrIndex> &blockers);
+  /// Stops `logicalNet` from blocking boundary streams until it finishes
+  /// again. The sweep owner must reroute it before closing the sweep.
+  llvm::Error deferBoundaryStreamPeer(PnrIndex logicalNet);
   llvm::Error verifyAll(const SpatialCandidateState &candidate);
   llvm::Error verifyAffected(const SpatialCandidateState &candidate,
                              llvm::ArrayRef<PnrIndex> logicalNets);
@@ -126,6 +147,15 @@ private:
                                PnrIndex logicalNet);
   llvm::Error verifyRelation(const SpatialCandidateState &candidate,
                              PnrIndex relation);
+  bool netSelectsTraversal(const SpatialCandidateState &candidate,
+                           PnrIndex logicalNet, PnrIndex traversal) const;
+  /// Records every selected boundary stream traversal except those of
+  /// `excludedNet` and of deferred peers.
+  llvm::Error recordBoundaryStreams(
+      const SpatialCandidateState &candidate,
+      ::loom::mapping::SpatialRouteStreamVerification &streams,
+      PnrIndex excludedNet) const;
+  llvm::Error verifyBoundaryStreams(const SpatialCandidateState &candidate);
 
   const FrozenSpatialPnrProblem *problem_ = nullptr;
   const SpatialRouteConstraintModel *model_ = nullptr;
@@ -136,6 +166,8 @@ private:
   std::vector<std::uint64_t> referenceBits_;
   std::vector<std::uint64_t> seenBits_;
   std::vector<std::uint8_t> pendingNets_;
+  std::vector<std::uint8_t> sweepNets_;
+  std::vector<std::uint8_t> deferredStreamPeers_;
   std::vector<std::uint64_t> relationMarks_;
   std::vector<PnrIndex> affectedRelations_;
   std::uint64_t relationEpoch_ = 0;

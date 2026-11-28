@@ -91,11 +91,18 @@ boundaryStreamOutput(const fabric::FabricPhysicalTraversalRef &traversal) {
 ///   Fabric-owned consequence rather than a second logical net;
 /// * one Spatial PE input may not reach FU inputs for distinct logical nets,
 ///   because its input mux is a selector rather than a flow separator.
+/// Route search asks `admitsBoundaryTraversal` before it selects a boundary
+/// output, so search and verification apply one rule.
 class SpatialRouteStreamVerification final {
 public:
   llvm::Error
   recordBoundaryTraversal(const fabric::FabricPhysicalTraversalRef &traversal,
                           std::uint64_t logicalNet);
+  /// Whether recording `traversal` for `logicalNet` would keep every recorded
+  /// boundary free of a split stream conflict.
+  bool
+  admitsBoundaryTraversal(const fabric::FabricPhysicalTraversalRef &traversal,
+                          std::uint64_t logicalNet) const;
   llvm::Error
   recordSpatialPeIngress(const fabric::FabricPhysicalTraversalRef &traversal,
                          ::fabric::DataPathKind endpointKind,
@@ -107,6 +114,15 @@ private:
     fabric::FabricOrdinal firstOutput;
     bool hasDistinctNet = false;
     bool hasOppositeOutput = false;
+
+    BoundarySelection with(std::uint64_t logicalNet,
+                           fabric::FabricOrdinal output) const {
+      BoundarySelection next = *this;
+      next.hasDistinctNet |= logicalNet != firstNet;
+      next.hasOppositeOutput |= output != firstOutput;
+      return next;
+    }
+    bool conflicts() const { return hasDistinctNet && hasOppositeOutput; }
   };
 
   llvm::DenseMap<fabric::FabricEntityId, BoundarySelection> boundaries_;

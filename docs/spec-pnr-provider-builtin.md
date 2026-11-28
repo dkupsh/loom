@@ -437,6 +437,17 @@ Equal-cost ties use canonical endpoint and traversal keys. A route failure
 rolls back every route-derived cut and cache whose proof is not valid outside
 that transaction.
 
+Split `t2s` outputs are routing conflicts rather than prices. Every route
+search, in PathFinder, exact repair, local transfer, lengthening, and learned
+correction alike, excludes a boundary output that the shared Mapping stream
+rule rejects against another net's current RouteTree, and every move close
+applies the same rule. When a PathFinder net finds no route only because
+other sweep members hold the peer output, it defers those members once in
+that iteration: it routes first and they reroute around it. Each net retries
+and is deferred at most once per iteration. A net still unreachable keeps the
+ordinary typed `Unreachable` route failure, which the restart reports as an
+incomplete rejection, never as an infeasibility proof.
+
 Every present, resident, and tag-encoding history channel accumulates the same
 Q-scaled normalized overuse, so one tag conflict prices one full normalized
 unit exactly like one unit of route overuse. Route costs are finite Q-scaled

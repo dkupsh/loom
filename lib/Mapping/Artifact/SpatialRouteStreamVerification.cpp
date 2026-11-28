@@ -37,11 +37,21 @@ llvm::Error SpatialRouteStreamVerification::recordBoundaryTraversal(
           .try_emplace(boundary->owner.id(),
                        BoundarySelection{logicalNet, boundary->output})
           .first->second;
-  selection.hasDistinctNet |= logicalNet != selection.firstNet;
-  selection.hasOppositeOutput |= boundary->output != selection.firstOutput;
-  if (selection.hasDistinctNet && selection.hasOppositeOutput)
+  selection = selection.with(logicalNet, boundary->output);
+  if (selection.conflicts())
     return llvm::make_error<SplitBoundaryStreamConflict>(boundary->owner);
   return llvm::Error::success();
+}
+
+bool SpatialRouteStreamVerification::admitsBoundaryTraversal(
+    const fabric::FabricPhysicalTraversalRef &traversal,
+    std::uint64_t logicalNet) const {
+  const auto *boundary = boundaryStreamOutput(traversal);
+  if (!boundary)
+    return true;
+  const auto found = boundaries_.find(boundary->owner.id());
+  return found == boundaries_.end() ||
+         !found->second.with(logicalNet, boundary->output).conflicts();
 }
 
 llvm::Error SpatialRouteStreamVerification::recordSpatialPeIngress(

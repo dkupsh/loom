@@ -169,6 +169,18 @@ llvm::Error SpatialNetRouterScratch::finishConstraintNet(PnrIndex logicalNet) {
   return private_->routeConstraints.finishNet(logicalNet);
 }
 
+llvm::Error SpatialNetRouterScratch::boundaryStreamBlockers(
+    const SpatialCandidateState &candidate, PnrIndex logicalNet,
+    std::vector<PnrIndex> &blockers) {
+  return private_->routeConstraints.boundaryStreamBlockers(
+      candidate, logicalNet, blockers);
+}
+
+llvm::Error
+SpatialNetRouterScratch::deferBoundaryStreamPeer(PnrIndex logicalNet) {
+  return private_->routeConstraints.deferBoundaryStreamPeer(logicalNet);
+}
+
 llvm::Expected<detail::SpatialNegotiatedRoutePlan>
 SpatialNetRouterScratch::planNegotiatedRoute(
     const SpatialCandidateState &candidate, const SpatialRouteCostState &costs,
