@@ -193,10 +193,6 @@ The verifier checks in dependency order:
   partition, replication, and coherence legality;
 * every RouteTree's root, parent traversal continuity, arborescence, explicit
   fanout, no reconvergence, and complete sink coverage;
-* distinct RouteTrees never select different outputs of one split `t2s`,
-  whose peer output is a Fabric-owned consequence rather than a second
-  logical net, and never select the same Spatial PE input, whose input mux
-  cannot separate merged software flows;
 * every selected route segment's data field can carry the complete software
   payload, tag bits are not counted as payload capacity, and every assigned
   tag is independently losslessly representable wherever it remains live;
@@ -225,6 +221,8 @@ upstream Fabric and the exact Mapping under verification:
 verifySelectedHandshakeClosure(FabricArtifactView F,
                                SpatialMapping | SystemMapping M)
   -> success
+   | Spatial Invalid(SplitBoundaryStreamConflict)
+   | Spatial Invalid(SpatialPeIngressStreamConflict)
    | Spatial Invalid(SelectedCombinationalHandshakeCycle)
    | System Rejected(SelectedCombinationalHandshakeCycle)
 ```
@@ -238,10 +236,17 @@ The verifier first derives the complete configured selection from existing
 Mapping facts: selected FU capability templates and correspondences, memory
 operation/use patterns, RouteTree traversals, service-plan transfer patterns,
 resident switch rows and tags, ResourceUse selections, and physical refinement
-assignments. It then asks the owning Fabric resource contracts for the exact
-ready/valid dependency arcs of those selected fragments and composes them with
-the root-complete point connections. The signal and arc types are owned by
-`docs/spec-fabric-module.md`. This configured graph is derived state and is
+assignments. In the Spatial form it records every collected RouteTree
+traversal with that RouteTree's logical net before identical traversals merge
+into one selected fragment. Distinct RouteTrees must never select different
+outputs of one split `t2s`, whose peer output is a Fabric-owned consequence
+rather than a second logical net, and must never select the same Spatial PE
+input, whose input mux cannot separate merged software flows. Such a selection
+is `SplitBoundaryStreamConflict` or `SpatialPeIngressStreamConflict` before
+any cycle is examined. It then asks the owning Fabric resource contracts for
+the exact ready/valid dependency arcs of those selected fragments and composes
+them with the root-complete point connections. The signal and arc types are
+owned by `docs/spec-fabric-module.md`. This configured graph is derived state and is
 never persisted in Mapping, Fabric, ConfigurationABI, or Deployment.
 
 Only selected active alternatives contribute arcs. Disabled switch outputs,
