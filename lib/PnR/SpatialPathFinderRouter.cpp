@@ -132,7 +132,12 @@ SpatialPathFinderRouterScratch::prepare(const FrozenSpatialPnrProblem &problem,
   routingRegionNets_.reserve(logicalNetCount);
   constraintSweepNets_.clear();
   constraintSweepNets_.reserve(logicalNetCount);
-  streamSweepMarks_.assign(logicalNetCount, 0);
+  // Only a split boundary defers a net, so only it keeps sweep marks.
+  streamSweepMarks_.assign(
+      problem.routeConstraints().boundaryStreamTraversals().empty()
+          ? 0
+          : logicalNetCount,
+      0);
   capturedSinkPathOffsets_.clear();
   capturedSinkPathOffsets_.reserve(
       problem.transfers().logicalNetSinks().size() + 1);
@@ -723,10 +728,11 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
                                                         : std::nullopt;
       // A deferred peer and a retried net, whose RouteTree may hold only part
       // of its sinks, reroute as a whole net without a pruning plan.
-      std::uint8_t &streamMarks = streamSweepMarks_[routedNet];
+      std::uint8_t *streamMarks =
+          splitStreams ? &streamSweepMarks_[routedNet] : nullptr;
       detail::SpatialNegotiatedRoutePlan routePlan;
-      if (streamMarks & StreamRerouteRequired) {
-        streamMarks &= ~StreamRerouteRequired;
+      if (streamMarks && (*streamMarks & StreamRerouteRequired)) {
+        *streamMarks &= ~StreamRerouteRequired;
       } else {
         auto plan = netRouter_.planNegotiatedRoute(candidate, costs, routedNet);
         if (!plan)
@@ -762,8 +768,8 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
             });
         if (llvm::Error error = netRouter_.finishConstraintNet(routedNet))
           return completeIterationFailure(std::move(error));
-        if (splitStreams)
-          streamMarks |= StreamFinished;
+        if (streamMarks)
+          *streamMarks |= StreamFinished;
         continue;
       }
       auto projection = projectLogicalNet(candidate, costs, routedNet);
@@ -801,7 +807,7 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
                            SpatialPathFinderClosureFailure::Kind::NonClosure;
               return llvm::Error(std::move(failure));
             });
-        if (splitStreams && nonClosure && !(streamMarks & StreamRetried)) {
+        if (streamMarks && nonClosure && !(*streamMarks & StreamRetried)) {
           streamBlockers_.clear();
           if (llvm::Error error = netRouter_.boundaryStreamBlockers(
                   candidate, routedNet, streamBlockers_))
@@ -824,7 +830,7 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
                 sweepOrder.push_back(blocker);
               marks |= StreamDeferred | StreamRerouteRequired;
             }
-            streamMarks |= StreamRetried | StreamRerouteRequired;
+            *streamMarks |= StreamRetried | StreamRerouteRequired;
             loom::mapping_debug::emit(
                 loom::mapping_debug::Level::Decision,
                 loom::mapping_debug::Stage::SpatialPnr,
@@ -923,8 +929,8 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
           });
       if (llvm::Error error = netRouter_.finishConstraintNet(routedNet))
         return completeIterationFailure(std::move(error));
-      if (splitStreams)
-        streamMarks |= StreamFinished;
+      if (streamMarks)
+        *streamMarks |= StreamFinished;
     }
 
     const std::uint64_t completedIterations = iteration + 1;

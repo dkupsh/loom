@@ -358,6 +358,8 @@ private:
   SpatialNetRouterScratch netRouter_;
   std::vector<NetOrderEntry> netOrder_;
   std::vector<PnrIndex> sweepOrder_;
+  /// StreamSweepMark bits per logical net, sized only for a Fabric with a
+  /// split boundary and empty otherwise.
   std::vector<std::uint8_t> streamSweepMarks_;
   std::vector<PnrIndex> streamBlockers_;
   std::vector<std::uint64_t> activeClaimBits_;
