@@ -162,6 +162,14 @@ class CorrectionEnv(gym.Env):
         observation, root_sha256 = self._environment.reset(root)
         return observation, {ROOT_SHA256: root_sha256}
 
+    def candidate_set(self, anchor):
+        """The native candidate rows, features, context states and support
+        mask of one anchor in the current observation, as owned arrays."""
+        ordinal = _ordinal(anchor)
+        if ordinal is None:
+            raise _precondition("a candidate set names an integer anchor")
+        return self._environment.candidate_set(ordinal)
+
     def step(self, action):
         anchor, value = _action_ordinals(action)
         observation, reward, terminated, truncated, native = self._environment.step(

@@ -537,6 +537,13 @@ public:
 
   CorrectionEnvironment &native() { return *native_; }
 
+  /// The native observation of the latest reset or step, owned by the
+  /// native instance; null before the first reset.
+  const CorrectionObservation *observation() const { return observation_; }
+  void observe(const CorrectionObservation *observation) {
+    observation_ = observation;
+  }
+
   /// Binds the training owner's draw. The callable stays visible to the
   /// garbage collector through this instance.
   llvm::Error installDistribution(CorrectionRootDistribution distribution,
@@ -608,6 +615,7 @@ private:
   bool busy_ = false;
   PendingException pending_;
   nb::object draw_;
+  const CorrectionObservation *observation_ = nullptr;
 };
 
 PyType_Slot environmentSlots[] = {
@@ -615,17 +623,34 @@ PyType_Slot environmentSlots[] = {
     {Py_tp_clear, reinterpret_cast<void *>(&Environment::clear)},
     {0, nullptr}};
 
+/// A digest of a plain list or tuple, read without running caller code.
+std::vector<CorrectionFileSha256> digestsOf(nb::handle sequence) {
+  const bool list = PyList_CheckExact(sequence.ptr());
+  if (!list && !PyTuple_CheckExact(sequence.ptr()))
+    raisePrecondition("root support is a list or tuple of SHA-256 digests");
+  const auto size =
+      list ? PyList_GET_SIZE(sequence.ptr()) : PyTuple_GET_SIZE(sequence.ptr());
+  std::vector<CorrectionFileSha256> digests;
+  for (Py_ssize_t i = 0; i != size; ++i) {
+    PyObject *item = list ? PyList_GET_ITEM(sequence.ptr(), i)
+                          : PyTuple_GET_ITEM(sequence.ptr(), i);
+    if (!PyBytes_CheckExact(item) ||
+        PyBytes_GET_SIZE(item) != sizeof(CorrectionFileSha256))
+      raisePrecondition("root support is a list or tuple of SHA-256 digests");
+    digests.push_back(sha256Of(nb::borrow<nb::bytes>(item)));
+  }
+  return digests;
+}
+
 void installDistribution(Environment &environment,
                          const CorrectionEnvironmentIdentity &identity,
-                         CorrectionSplit split,
-                         const std::vector<nb::bytes> &support,
+                         CorrectionSplit split, nb::handle support,
                          nb::object draw) {
   Environment::Use use(environment);
   if (!PyCallable_Check(draw.ptr()))
     raisePrecondition("a root draw is callable");
-  CorrectionRootDistribution distribution{identity, split, {}, {}};
-  for (const auto &digest : support)
-    distribution.support.push_back(sha256Of(digest));
+  CorrectionRootDistribution distribution{
+      identity, split, digestsOf(support), {}};
   // Replacing a draw finalizes the previous callable, which may run Python.
   use.finish(environment.installDistribution(std::move(distribution),
                                              std::move(draw)));
@@ -642,6 +667,7 @@ nb::object reset(nb::handle self, nb::handle root) {
   }
   auto result = use.finish(
       unlocked([&] { return environment.native().reset(override); }));
+  environment.observe(result.observation);
   return use.deliver([&] {
     return nb::make_tuple(observationViews(*result.observation, self,
                                            [&] { use.checkProcess(); }),
@@ -685,11 +711,57 @@ nb::object step(nb::handle self, nb::handle anchor, nb::handle value) {
   const SpatialCorrectionAction action{*anchorOrdinal, *valueOrdinal};
   auto result =
       use.finish(unlocked([&] { return environment.native().step(action); }));
+  environment.observe(result.observation);
   return use.deliver([&] {
     return nb::make_tuple(observationViews(*result.observation, self,
                                            [&] { use.checkProcess(); }),
                           result.reward, result.terminated, result.truncated,
                           std::move(result.info));
+  });
+}
+
+/// The native candidate set of one anchor in the instance's current
+/// observation, as arrays the caller owns: each stays valid after later
+/// steps and resets.
+nb::object candidateSet(nb::handle self, nb::handle anchor) {
+  auto &environment = nb::cast<Environment &>(self);
+  Environment::Use use(environment);
+  const auto *observation = environment.observation();
+  if (!observation)
+    raisePrecondition("a candidate set requires an observation");
+  const auto ordinal = actionOrdinal(anchor);
+  const auto anchors = llvm::count(observation->nodes.movable, 1);
+  if (!ordinal || *ordinal >= static_cast<std::uint64_t>(anchors))
+    raisePrecondition("a candidate set names an anchor of the observation");
+  auto *set = new CorrectionCandidateSet(unlocked([&] {
+    return buildCorrectionCandidateSet(*observation,
+                                       static_cast<std::int32_t>(*ordinal));
+  }));
+  nb::capsule owner(set, [](void *pointer) noexcept {
+    delete static_cast<CorrectionCandidateSet *>(pointer);
+  });
+  const auto rows = set->occurrence.size();
+  constexpr auto width = std::tuple_size_v<
+      std::decay_t<decltype(CorrectionCandidateSet::features)>::value_type>;
+  static const float noFeatures = 0;
+  return use.deliver([&] {
+    nb::dict candidates;
+    const auto check = [&] { use.checkProcess(); };
+    candidates["occurrence"] = arrayView(set->occurrence.data(), rows, owner);
+    check();
+    candidates["context"] = arrayView(set->context.data(), rows, owner);
+    check();
+    candidates["context_state"] =
+        arrayView(set->contextState.data(), rows, owner);
+    check();
+    candidates["supported"] = arrayView(set->supported.get(), rows, owner);
+    check();
+    candidates["features"] =
+        nb::cast(nb::ndarray<nb::numpy, const float, nb::ndim<2>>(
+            rows ? set->features.front().data() : &noFeatures, {rows, width},
+            owner));
+    check();
+    return candidates;
   });
 }
 
@@ -1220,13 +1292,14 @@ void bindEnvironment(nb::module_ &module) {
           nb::arg("view"), nb::arg("corpus"), nb::arg("split"),
           nb::arg("next_episode"), nb::arg("checkpoint_identity"))
       .def("install_distribution", &installDistribution, nb::arg("identity"),
-           nb::arg("split"), nb::arg("support"), nb::arg("draw").none(),
+           nb::arg("split"), nb::arg("support").none(), nb::arg("draw").none(),
            "Installs the training owner's root draw. The draw is visible to "
            "the garbage collector through this instance; an observation view "
            "it retains is not, because views keep the instance alive from "
            "outside the collector, so a draw holds no observation view.")
       .def("reset", &reset, nb::arg("root").none() = nb::none())
       .def("step", &step, nb::arg("anchor").none(), nb::arg("value").none())
+      .def("candidate_set", &candidateSet, nb::arg("anchor").none())
       .def_prop_ro("next_episode",
                    [](Environment &environment) {
                      Environment::Use use(environment);

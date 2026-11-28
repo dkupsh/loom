@@ -782,6 +782,61 @@ class LoudDigest(bytes):
         return 32
 
 
+CANDIDATE_COLUMNS = {
+    "occurrence": np.int32,
+    "context": np.int16,
+    "context_state": np.int8,
+    "supported": np.bool_,
+}
+
+
+def check_candidate_sets(fixture, corpus, roots):
+    """Candidate sets come from the native owner for the current observation
+    and stay intact after the state changes."""
+    native = create(fixture, corpus)
+    gym_env = env.CorrectionEnv(native)
+    raises(core.PreconditionError, core.Failure.PRECONDITION,
+           lambda: native.candidate_set(0))
+    empty, restart = roots
+    observed = {}
+    for root in roots:
+        observation, _ = gym_env.reset(options={env.START_ROOT: root})
+        domain, bound = anchor_state(observation)
+        candidates = gym_env.candidate_set(0)
+        assert candidates.keys() == CANDIDATE_COLUMNS.keys() | {"features"}
+        for name, dtype in CANDIDATE_COLUMNS.items():
+            assert candidates[name].dtype == dtype and candidates[name].shape == (domain,)
+        features = candidates["features"]
+        assert features.dtype == np.float32 and features.shape == (domain, 11)
+        # Every value but the current binding is supported.
+        assert int(candidates["supported"].sum()) == domain - int(bound)
+        observed[root] = {name: array.copy() for name, array in candidates.items()}
+        for anchor in (1, -1, True, 1.0):
+            raises(core.PreconditionError, core.Failure.PRECONDITION,
+                   lambda: native.candidate_set(anchor))
+    retained = gym_env.candidate_set(0)
+    before = {name: array.copy() for name, array in retained.items()}
+    supported = int(np.flatnonzero(retained["supported"])[0])
+    gym_env.step([0, supported])
+    assert all(np.array_equal(retained[name], before[name]) for name in before)
+    assert not np.array_equal(gym_env.candidate_set(0)["supported"],
+                              before["supported"])
+    gym_env.reset(options={env.START_ROOT: restart})
+    again = gym_env.candidate_set(0)
+    assert all(np.array_equal(again[name], observed[restart][name]) for name in again)
+
+    # Support is validated inside the ownership guard, without caller code.
+    for support in (LoudList(roots), iter(roots), [roots[0], LoudDigest(roots[1])],
+                    [roots[0], bytearray(roots[1])], roots[0]):
+        raises(core.PreconditionError, core.Failure.PRECONDITION,
+               lambda: native.install_distribution(
+                   fixture.view.identity, core.Split.TRAIN, support,
+                   lambda stream: roots[0]))
+    native.install_distribution(fixture.view.identity, core.Split.TRAIN,
+                                tuple(roots), lambda stream: roots[0])
+    assert LoudMeta.calls == 0 and LoudDigest.calls == 0
+
+
 def check_seed_inert(fixture, corpus, roots):
     """A framework seed changes no draw and creates no Python state, so the
     native episode-keyed stream alone selects roots."""
@@ -1212,6 +1267,7 @@ def main():
     check_failures(fixture, corpus, roots)
     check_distribution(fixture, corpus, roots)
     check_seed_inert(fixture, corpus, roots)
+    check_candidate_sets(fixture, corpus, roots)
     check_collectable(fixture, corpus, roots)
     check_threads(fixture, corpus, roots)
     check_fork(fixture, corpus, roots)
