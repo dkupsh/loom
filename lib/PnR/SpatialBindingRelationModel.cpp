@@ -2,6 +2,7 @@
 
 #include "Dataflow/IR/DataflowReferenceCodec.h"
 #include "Fabric/Identity/FabricRefBytes.h"
+#include "Mapping/Artifact/SpatialRouteStreamVerification.h"
 #include "SpatialProgressAnalysis.h"
 
 #include "llvm/ADT/DenseMap.h"
@@ -10,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <set>
@@ -63,6 +65,95 @@ llvm::Error infeasible(Projection projection, const llvm::Twine &message) {
       SpatialPnrFreezeFailureKind::ProvenInfeasible,
       ("infeasible Spatial binding relation projection: " + message).str(),
       projection);
+}
+
+llvm::Error appendSpatialPeIngressRelations(
+    const FrozenSpatialPortIndex &ports,
+    const FrozenSpatialRoutingGraph &routing,
+    llvm::ArrayRef<PnrIndex> choiceOffsets,
+    llvm::ArrayRef<PnrIndex> attachmentChoices, PnrIndex portDecisionOffset,
+    std::vector<InitializerRelationInput> &relations,
+    std::vector<SpatialBindingRelationRole> &roles) {
+  struct IngressDemand {
+    PnrIndex demand;
+    PnrIndex logicalNet;
+    std::vector<PnrIndex> choiceEndpoints;
+    std::vector<PnrIndex> endpoints;
+  };
+  const auto offsets = ports.computeRealizationDemandOffsets();
+  // A Spatial PE has one resident Compute Realization. Its selected ingress
+  // choices only need to be compared within that realization.
+  for (std::size_t realization = 0; realization + 1 < offsets.size();
+       ++realization) {
+    std::vector<IngressDemand> ingress;
+    const auto demands = ports.computeRealizationDemands().slice(
+        offsets[realization], offsets[realization + 1] - offsets[realization]);
+    for (PnrIndex demand : demands) {
+      const auto &record = ports.portDemands()[demand];
+      if (!std::holds_alternative<::dataflow::ActorTokenOperandRef>(
+              record.terminal))
+        continue;
+      IngressDemand member{demand, record.logicalNet, {}, {}};
+      const auto choices = attachmentChoices.slice(
+          choiceOffsets[demand], choiceOffsets[demand + 1] - choiceOffsets[demand]);
+      for (PnrIndex option : choices) {
+        const auto &choice = ports.attachmentOptions()[option];
+        const bool isIngress =
+            choice.localTraversal &&
+            spatialPeIngress(
+                routing.traversals()[*choice.localTraversal].reference,
+                routing.routingEndpoints()[choice.endpoint].dataPath.kind);
+        member.choiceEndpoints.push_back(isIngress ? choice.endpoint
+                                                  : getInvalidPnrIndex());
+        if (isIngress)
+          member.endpoints.push_back(choice.endpoint);
+      }
+      if (!member.endpoints.empty()) {
+        llvm::sort(member.endpoints);
+        member.endpoints.erase(
+            std::unique(member.endpoints.begin(), member.endpoints.end()),
+            member.endpoints.end());
+        ingress.push_back(std::move(member));
+      }
+    }
+    for (auto [index, lhs] : llvm::enumerate(ingress)) {
+      for (const auto &rhs : llvm::ArrayRef(ingress).drop_front(index + 1)) {
+        if (lhs.logicalNet == rhs.logicalNet)
+          continue;
+        std::vector<PnrIndex> shared;
+        std::set_intersection(lhs.endpoints.begin(), lhs.endpoints.end(),
+                              rhs.endpoints.begin(), rhs.endpoints.end(),
+                              std::back_inserter(shared));
+        if (shared.empty())
+          continue;
+        if (shared.size() > getPnrIndexMax() - 2)
+          return invalid(Projection::SpatialTransferAttachment,
+                         "Spatial PE ingress relation overflows PnrIndex");
+        InitializerRelationInput relation;
+        relation.kind = InitializerRelationKind::Disjoint;
+        const auto appendMember = [&](const IngressDemand &demand,
+                                      PnrIndex unshared) {
+          InitializerRelationMemberInput member{
+              portDecisionOffset + demand.demand, {}};
+          member.projectedValues.reserve(demand.choiceEndpoints.size());
+          for (PnrIndex endpoint : demand.choiceEndpoints) {
+            const auto found = llvm::lower_bound(shared, endpoint);
+            member.projectedValues.push_back(
+                found != shared.end() && *found == endpoint
+                    ? static_cast<PnrIndex>(found - shared.begin()) + 2
+                    : unshared);
+          }
+          relation.members.push_back(std::move(member));
+        };
+        // Only shared Spatial PE ingress endpoints can collide in this pair.
+        appendMember(lhs, 0);
+        appendMember(rhs, 1);
+        relations.push_back(std::move(relation));
+        roles.push_back(SpatialBindingRelationRole::SpatialPeIngress);
+      }
+    }
+  }
+  return llvm::Error::success();
 }
 
 void appendU32Be(ProjectionKey &bytes, std::uint32_t value) {
@@ -608,6 +699,11 @@ SpatialBindingRelationModel::create(
             boundary.terminal)
             ? ::loom::fabric::FabricPortDirection::Input
             : ::loom::fabric::FabricPortDirection::Output);
+
+  if (llvm::Error error = appendSpatialPeIngressRelations(
+          ports, routing, portAttachmentChoiceOffsets, attachmentChoices,
+          portDecisionOffset, relationInputs, relationRoles))
+    return error;
 
   // Graph-boundary attachment domains retain their ordinary typed endpoint
   // choices. A global all-different relation would reject legal temporal or

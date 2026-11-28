@@ -374,6 +374,7 @@ without-replacement permutation from the restart's initializer stream.
 The hard root model contains:
 
 * compute resident-context disjointness;
+* Spatial PE input disjointness across distinct logical nets;
 * Spatial Memory operation-port disjointness;
 * Temporal Memory occurrence-global weighted row capacity;
 * Temporal Memory external-ingress uniqueness;

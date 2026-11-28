@@ -193,6 +193,10 @@ The verifier checks in dependency order:
   partition, replication, and coherence legality;
 * every RouteTree's root, parent traversal continuity, arborescence, explicit
   fanout, no reconvergence, and complete sink coverage;
+* distinct RouteTrees never select different outputs of one split `t2s`,
+  whose peer output is a Fabric-owned consequence rather than a second
+  logical net, and never select the same Spatial PE input, whose input mux
+  cannot separate merged software flows;
 * every selected route segment's data field can carry the complete software
   payload, tag bits are not counted as payload capacity, and every assigned
   tag is independently losslessly representable wherever it remains live;

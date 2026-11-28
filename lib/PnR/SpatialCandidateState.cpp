@@ -1,5 +1,7 @@
 #include "PnR/SpatialCandidateState.h"
 
+#include "Mapping/Artifact/SpatialRouteStreamVerification.h"
+
 #include "SpatialBindingRelationModel.h"
 #include "SpatialCandidateStateInternal.h"
 #include "SpatialMemoryConstraintModel.h"
@@ -1103,16 +1105,22 @@ llvm::Error SpatialCandidateState::verifyHandshakeProjection() const {
                       "handshake traversal"))
       return error;
   }
-  for (const RouteTreeStateHandle &route : routeTrees_)
+  ::loom::mapping::SpatialRouteStreamVerification streamVerification;
+  const auto &routing = problem_->routing();
+  for (auto [logicalNet, route] : llvm::enumerate(routeTrees_)) {
     for (const RouteTreeNode &node : route->nodeStorage()) {
       if (!node.isActive() || node.parentArc == getInvalidPnrIndex())
         continue;
       const PnrIndex traversal =
-          problem_->routing().routingArcs()[node.parentArc].traversal;
+          routing.routingArcs()[node.parentArc].traversal;
+      if (llvm::Error error = streamVerification.recordBoundaryTraversal(
+              routing.traversals()[traversal].reference, logicalNet))
+        return error;
       if (llvm::Error error = increment(expectedTraversals[traversal], 1,
                                         "handshake traversal"))
         return error;
     }
+  }
 
   const auto traversalOffsets = index.traversalFragmentOffsets();
   for (PnrIndex traversal = 0; traversal < expectedTraversals.size();

@@ -1,5 +1,6 @@
 #include "PnR/SpatialCandidateState.h"
 
+#include "Mapping/Artifact/SpatialRouteStreamVerification.h"
 #include "SpatialBindingRelationModel.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -34,10 +35,22 @@ SpatialCandidateState::verifyBindingRelation(PnrIndex relation) const {
         return bindingRelationChoices_[member.decision] == getInvalidPnrIndex();
       }))
     return llvm::Error::success();
-  if (!model.relations().relationSatisfied(relation, bindingRelationChoices_,
-                                           supportsUnbinding_))
-    return candidateError("hard equality or disjoint relation is violated");
-  return llvm::Error::success();
+  if (model.relations().relationSatisfied(relation, bindingRelationChoices_,
+                                          supportsUnbinding_))
+    return llvm::Error::success();
+  if (model.relationIsSpatialPeIngress(relation)) {
+    const PnrIndex demand = model.relations().members(record).front().decision -
+                            model.portDecisionOffset();
+    const auto &choice =
+        problem_->ports().attachmentOptions()[portAttachments_[demand]];
+    const auto &traversal =
+        problem_->routing().traversals()[*choice.localTraversal];
+    const auto &selector = std::get<::loom::fabric::FabricPeSelectorPayload>(
+        traversal.reference.payload);
+    return llvm::make_error<::loom::mapping::SpatialPeIngressStreamConflict>(
+        selector.owner, selector.source.ordinal);
+  }
+  return candidateError("hard equality or disjoint relation is violated");
 }
 
 llvm::Error SpatialCandidateState::verifyBindingRelations() const {

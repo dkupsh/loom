@@ -26,6 +26,7 @@ struct SpatialMemoryBindingChoice final {
 
 enum class SpatialBindingRelationRole : std::uint8_t {
   Structural,
+  SpatialPeIngress,
   Constraint,
   Progress,
 };
@@ -93,7 +94,12 @@ public:
     return relationRoles_[relation] == SpatialBindingRelationRole::Constraint;
   }
   bool relationIsStructural(PnrIndex relation) const {
-    return relationRoles_[relation] == SpatialBindingRelationRole::Structural;
+    return relationRoles_[relation] == SpatialBindingRelationRole::Structural ||
+           relationIsSpatialPeIngress(relation);
+  }
+  bool relationIsSpatialPeIngress(PnrIndex relation) const {
+    return relationRoles_[relation] ==
+           SpatialBindingRelationRole::SpatialPeIngress;
   }
   bool relationSatisfied(PnrIndex relation,
                          llvm::ArrayRef<PnrIndex> choices) const {

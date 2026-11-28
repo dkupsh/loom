@@ -1917,6 +1917,12 @@ void completeCandidateRoundTrip(
 } // namespace
 
 int main() {
+  {
+    auto context = makeContext();
+    TemporaryDirectory directory;
+    loom::test::exerciseSpatialRouteStreamVerification(
+        context, buildDataflow(context), loom::ArtifactStore(directory.path()));
+  }
   temporalPeTagMatchDomainsAreIngressLocal();
   completeCandidateRoundTrip(false);
   completeCandidateRoundTrip(false, false, false,

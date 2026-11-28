@@ -21,6 +21,7 @@
 #include "Fabric/Identity/FabricRefText.h"
 #include "Mapping/Artifact/MappingProgressAnalysis.h"
 #include "Mapping/Artifact/SpatialPhysicalDemandProjection.h"
+#include "Mapping/Artifact/SpatialRouteStreamVerification.h"
 #include "Mapping/IR/MappingActivationKey.h"
 #include "Mapping/IR/MappingDialect.h"
 #include "Mapping/IR/RouteTreeVerification.h"
@@ -1060,20 +1061,33 @@ llvm::Expected<SelectedHandshakeProjection> deriveSelectedHandshakeSelection(
     appendTraversal(transfer.readTraversal, result.routeTraversals.back());
   }
 
-  for (const SpatialRouteTreeView &route : routes) {
+  SpatialRouteStreamVerification streamVerification;
+  for (auto [logicalNet, route] : llvm::enumerate(routes)) {
     result.routeTraversals.emplace_back();
     auto &routeTraversal = result.routeTraversals.back();
     if (route.localTraversal)
       appendTraversal(*route.localTraversal, routeTraversal);
     for (const SpatialRouteNodeView &node : route.nodes) {
-      if (node.incomingTraversal)
-        appendTraversal(*node.incomingTraversal, routeTraversal);
+      if (!node.incomingTraversal)
+        continue;
+      if (llvm::Error error = streamVerification.recordBoundaryTraversal(
+              *node.incomingTraversal, logicalNet))
+        return error;
+      appendTraversal(*node.incomingTraversal, routeTraversal);
     }
     for (const SpatialRouteSinkView &sink : route.sinks) {
       if (sink.nodeOrdinal >= route.nodes.size())
         return invalid("selected handshake sink names an absent route node");
-      if (sink.localTraversal)
-        appendTraversal(*sink.localTraversal, routeTraversal);
+      if (!sink.localTraversal)
+        continue;
+      const auto path = context.fabric.transportEndpointDataPath(
+          route.nodes[sink.nodeOrdinal].endpoint);
+      if (!path)
+        return invalid("selected handshake sink has no Fabric data path");
+      if (llvm::Error error = streamVerification.recordSpatialPeIngress(
+              *sink.localTraversal, path->kind, logicalNet))
+        return error;
+      appendTraversal(*sink.localTraversal, routeTraversal);
     }
     llvm::sort(routeTraversal, [](const auto &lhs, const auto &rhs) {
       return ::loom::fabric::canonicalFabricBytes(lhs) <
