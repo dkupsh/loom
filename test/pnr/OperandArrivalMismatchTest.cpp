@@ -927,17 +927,19 @@ void partialCandidateWorkflow() {
   const auto equalRoot = take(equalExecutor.captureCandidate());
   auto equalResult = equalExecutor.probe(*equal.candidate, first);
   require(!equalResult, "completed unequal route sets passed Equal");
+  // The router chose both routes, and other routes may satisfy Equal, so the
+  // violation leaves the binding unknown rather than intrinsically invalid.
   bool checked = false;
   auto remaining = llvm::handleErrors(
       equalResult.takeError(),
       [&](const SpatialActionTransitionFailure &failure) {
-        checked = failure.kind() ==
-                      SpatialActionTransitionFailureKind::IntrinsicInvalid &&
-                  llvm::StringRef(failure.message()).contains("Equal");
+        checked =
+            failure.kind() == SpatialActionTransitionFailureKind::WorkLimit &&
+            llvm::StringRef(failure.message()).contains("Equal");
       });
   requireSuccess(std::move(remaining));
-  require(checked,
-          "last ready member did not trigger the whole-net Equal verifier");
+  require(checked, "last ready member did not trigger the whole-net Equal "
+                   "verifier as an incomplete route outcome");
   auto equalBaseline = take(replayExecutor.restoreCandidate(equalRoot));
   comparePartialState(*equal.candidate, *equalBaseline);
   requireColdObjective(*equal.candidate, equalExecutor);

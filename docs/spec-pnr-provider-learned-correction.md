@@ -266,8 +266,12 @@ clauses, are checked on each binding's complete transaction overlay:
   before the probe. A mutation that fails one is refused without a probe.
 * One that reads facts the probe selects, such as routes for a `Disjoint`
   clause on selected traversals, is checked by its ordinary owner inside the
-  probe's transaction before commit. A failure rolls the transaction back as
-  `IntrinsicInvalid`, with the probe's ordinary charges.
+  probe's transaction before commit. A failure rolls the transaction back,
+  with the probe's ordinary charges. A route relation failure rolls it back
+  as `WorkLimit`: correction never selects a route directly, so the router
+  chose every route the relation compares, a retained `UnroutedObligation`
+  included, and other routes may satisfy the relation. Any other such
+  failure rolls it back as `IntrinsicInvalid`.
 * One that reads a projection not yet complete is deferred until every
   projection it reads is complete, and is then checked in the transaction
   that completes the last of them. A realization projection is complete
@@ -281,8 +285,9 @@ clauses, are checked on each binding's complete transaction overlay:
 These checks apply to every binding, including the start state's bindings
 and the environment's root construction, not only to correction steps. The
 start state's routing pass checks clauses like a binding probe; a clause
-rollback there ends the slot before correction as `UnplacedRealizations`
-without reaching a semantic limit, as a start-state `IntrinsicInvalid` does. A
+rollback there ends the slot before correction as `UnplacedRealizations`,
+reaching a semantic limit exactly for a route relation's `WorkLimit`, as for
+a start-state binding. A
 binding outside a correction step has no Exchange or displacement: when its
 value lacks room, it is refused before the probe.
 Exact `K` admission of the finalized Mapping is unchanged.

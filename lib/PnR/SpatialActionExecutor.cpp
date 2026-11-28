@@ -1702,7 +1702,16 @@ llvm::Expected<SpatialActionProbe> SpatialActionExecutorScratch::probeBatch(
         candidate.supportsUnbinding())
       error = llvm::handleErrors(
           std::move(error),
-          [](const detail::SpatialRouteConstraintViolation &failure) {
+          [&](const detail::SpatialRouteConstraintViolation &failure) {
+            // Correction never selects a route directly, so the router chose
+            // every route that the relation compares, including a retained
+            // unrouted obligation, and other routes may satisfy it.
+            if (candidate.supportsUnbinding())
+              return llvm::Error(
+                  llvm::make_error<SpatialActionTransitionFailure>(
+                      SpatialActionTransitionFailureKind::WorkLimit,
+                      "selected routes violate a route relation: " +
+                          failure.message()));
             return detail::intrinsicTransitionFailure(failure.message());
           },
           [](const detail::SpatialTagRelationViolation &failure) {
