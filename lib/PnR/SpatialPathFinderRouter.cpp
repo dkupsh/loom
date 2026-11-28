@@ -704,30 +704,31 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
       if (executionControl_.stopRequested())
         return completeIterationFailure(
             interrupted("between the net routes of an iteration"));
-      auto routePlan =
-          netRouter_.planNegotiatedRoute(candidate, costs, routedNet);
-      if (!routePlan)
-        return completeIterationFailure(routePlan.takeError());
       const std::optional<SpatialTraversalRouteCut> entryCut =
           routeCut && routeCut->logicalNet == routedNet ? routeCut
                                                         : std::nullopt;
-      if (entryCut) {
-        auto holds = netRouter_.internalRouteCutHolds(candidate, *entryCut);
-        if (!holds)
-          return completeIterationFailure(holds.takeError());
-        if (*holds)
-          *routePlan = detail::SpatialNegotiatedRoutePlan{
-              detail::SpatialNegotiatedRouteScope::WholeNet, {}};
-      }
+      // A deferred peer and a retried net, whose RouteTree may hold only part
+      // of its sinks, reroute as a whole net without a pruning plan.
       std::uint8_t &streamMarks = streamSweepMarks_[routedNet];
+      detail::SpatialNegotiatedRoutePlan routePlan;
       if (streamMarks & StreamRerouteRequired) {
         streamMarks &= ~StreamRerouteRequired;
-        *routePlan = detail::SpatialNegotiatedRoutePlan{
-            detail::SpatialNegotiatedRouteScope::WholeNet, {}};
+      } else {
+        auto plan = netRouter_.planNegotiatedRoute(candidate, costs, routedNet);
+        if (!plan)
+          return completeIterationFailure(plan.takeError());
+        routePlan = *plan;
+        if (entryCut) {
+          auto holds = netRouter_.internalRouteCutHolds(candidate, *entryCut);
+          if (!holds)
+            return completeIterationFailure(holds.takeError());
+          if (*holds)
+            routePlan = {};
+        }
       }
       const FrozenSpatialLogicalNet &logicalNet =
           candidate.problem().transfers().logicalNets()[routedNet];
-      if (routePlan->scope == detail::SpatialNegotiatedRouteScope::Preserve) {
+      if (routePlan.scope == detail::SpatialNegotiatedRouteScope::Preserve) {
         ++preservedNetRoutes;
         loom::mapping_debug::emit(
             loom::mapping_debug::Level::Detail,
@@ -757,8 +758,7 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
               costs.selectLogicalNet(routedNet, activeClaimBits_))
         return completeIterationFailure(std::move(error));
       const bool selectedSinks =
-          routePlan->scope ==
-          detail::SpatialNegotiatedRouteScope::SelectedSinks;
+          routePlan.scope == detail::SpatialNegotiatedRouteScope::SelectedSinks;
       if (selectedSinks)
         ++selectedSinkRoutes;
       else
@@ -766,7 +766,7 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
       auto route =
           selectedSinks
               ? netRouter_.routeSinkSet(move, candidate, costs, routedNet,
-                                        routePlan->sinkObligations,
+                                        routePlan.sinkObligations,
                                         limits.endpointExpansionLimit, entryCut,
                                         handshakeRouteOmissions)
               : netRouter_.routeWholeNet(move, candidate, costs, routedNet,
@@ -807,7 +807,7 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
                 sweepOrder_.push_back(blocker);
               marks |= StreamDeferred | StreamRerouteRequired;
             }
-            streamMarks |= StreamRetried;
+            streamMarks |= StreamRetried | StreamRerouteRequired;
             loom::mapping_debug::emit(
                 loom::mapping_debug::Level::Decision,
                 loom::mapping_debug::Stage::SpatialPnr,
@@ -913,11 +913,11 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
                 candidate.logicalNetSourceEndpoint(routedNet);
             fields["sink_count"] = logicalNet.sinkCount;
             fields["rerouted_sink_count"] =
-                selectedSinks ? routePlan->sinkObligations.size()
+                selectedSinks ? routePlan.sinkObligations.size()
                               : logicalNet.sinkCount;
             fields["preserved_sink_count"] =
                 selectedSinks
-                    ? logicalNet.sinkCount - routePlan->sinkObligations.size()
+                    ? logicalNet.sinkCount - routePlan.sinkObligations.size()
                     : 0;
           });
       if (llvm::Error error = netRouter_.finishConstraintNet(routedNet))

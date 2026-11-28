@@ -27,7 +27,6 @@
 #include <array>
 #include <cstdlib>
 #include <memory>
-#include <numeric>
 #include <optional>
 #include <utility>
 
@@ -82,10 +81,11 @@ void requireRejectedTransition(llvm::Error error, llvm::StringRef context) {
 ///
 /// With a split t2s, each output feeds a FIFO and then a Spatial switch that
 /// reaches PE inputs `j` and `j + 2`. A strict FIFO cannot carry two nets, so
-/// without `bypass` every mapping either shares a FIFO or delivers distinct
-/// nets on opposite split outputs. `bypass` forks the merged stream into a
-/// longer drop-tag path to the Spatial switch of that split output, so
-/// whichever net attaches there can leave the split to the other net.
+/// without a bypass every mapping either shares a FIFO or delivers distinct
+/// nets on opposite split outputs. Each entry of `bypassedInputs` forks the
+/// merged stream into its own longer drop-tag path to the Spatial switch that
+/// reaches that PE input, and to that PE input only, so whichever net attaches
+/// there can leave the split to another net.
 ///
 /// The drop-tag form instead forks the merged stream into two drop-tag t2s,
 /// one each for PE inputs 0 and 1; the other PE inputs take untagged graph
@@ -93,7 +93,7 @@ void requireRejectedTransition(llvm::Error error, llvm::StringRef context) {
 loom::fabric::FinalizedFabricRoot
 buildSharedStreamFabric(const loom::ArtifactStore &store,
                         SharedStreamFixture fixture,
-                        std::optional<unsigned> bypass = std::nullopt) {
+                        llvm::ArrayRef<unsigned> bypassedInputs = {}) {
   using namespace loom::adg;
   const auto bits = take(PortType::bits(128));
   const auto tagged = take(PortType::taggedBits(128, 128));
@@ -109,19 +109,25 @@ buildSharedStreamFabric(const loom::ArtifactStore &store,
       {take(core.input(0)), take(core.input(1))},
       SwitchSpec::temporal({tagged, tagged}, {tagged}, {{0, 1}}, 2,
                            ::fabric::TemporalSwitchFixedPriority{{0, 1}})));
-  if (bypass || !split)
+  const std::size_t forkWidth = split ? 1 + bypassedInputs.size() : 2;
+  if (forkWidth != 1)
     merged = take(core.addSwitch(
-        {merged[0]}, SwitchSpec::temporal({tagged}, {tagged, tagged},
-                                          {{0}, {0}}, 2, std::nullopt)));
-  std::optional<SpatialValue> bypassed;
-  if (bypass) {
-    bypassed =
-        take(core.addBoundary({merged[1]}, BoundarySpec::t2s(tagged, {bits})))
-            .front();
-    for (unsigned stage = 0; stage != 3; ++stage)
+        {merged[0]},
+        SwitchSpec::temporal({tagged}, std::vector<PortType>(forkWidth, tagged),
+                             std::vector<std::vector<std::uint32_t>>(
+                                 forkWidth, std::vector<std::uint32_t>{0}),
+                             2, std::nullopt)));
+  std::vector<SpatialValue> bypasses;
+  for (std::size_t path = 0; path != bypassedInputs.size(); ++path) {
+    auto bypassed = take(core.addBoundary({merged[1 + path]},
+                                          BoundarySpec::t2s(tagged, {bits})))
+                        .front();
+    // Long enough that a net prefers a shared split FIFO in its first sweep.
+    for (unsigned stage = 0; stage != 8; ++stage)
       bypassed =
-          take(core.addFifo(*bypassed, FifoSpec{bits, 2, false, std::nullopt}))
+          take(core.addFifo(bypassed, FifoSpec{bits, 2, false, std::nullopt}))
               .value();
+    bypasses.push_back(bypassed);
   }
   std::vector<SpatialValue> peInputs(peTypes.size());
   if (split) {
@@ -132,14 +138,17 @@ buildSharedStreamFabric(const loom::ArtifactStore &store,
           take(core.addFifo(untagged[leg],
                             FifoSpec{bits, 2, false, std::nullopt}))
               .value()};
-      if (bypass == leg)
-        switchInputs.push_back(*bypassed);
-      std::vector<std::uint32_t> switchSources(switchInputs.size());
-      std::iota(switchSources.begin(), switchSources.end(), 0);
+      std::vector<std::vector<std::uint32_t>> switchSources(2, {0});
+      for (auto [path, input] : llvm::enumerate(bypassedInputs)) {
+        if (input % 2 != leg)
+          continue;
+        switchSources[input / 2].push_back(switchInputs.size());
+        switchInputs.push_back(bypasses[path]);
+      }
       auto fanout = take(core.addSwitch(
           switchInputs,
           SwitchSpec::spatial(std::vector<PortType>(switchInputs.size(), bits),
-                              {bits, bits}, {switchSources, switchSources})));
+                              {bits, bits}, switchSources)));
       peInputs[leg] = fanout[0];
       peInputs[leg + 2] = fanout[1];
     }
@@ -236,22 +245,26 @@ operandDemands(const loom::pnr::FrozenSpatialPnrProblem &problem) {
       operands.emplace_back(operand->ordinal,
                             static_cast<loom::pnr::PnrIndex>(ordinal));
   llvm::sort(operands);
-  if (operands.size() != 2)
-    fail("stream fixture lost one of its two operand demands");
-  return {operands[0].second, operands[1].second};
+  std::vector<loom::pnr::PnrIndex> demands;
+  for (const auto &operand : operands)
+    demands.push_back(operand.second);
+  return demands;
 }
 
 /// Attaches operand `i` to PE input `ports[i]` with distinct graph inputs
 /// that reach PE inputs `reachablePorts`, then closes and commits the move.
-void attachOperands(loom::pnr::SpatialCandidateState &candidate,
-                    loom::pnr::SpatialCandidateScratch &scratch,
-                    std::array<loom::fabric::FabricOrdinal, 2> ports,
-                    std::array<loom::fabric::FabricOrdinal, 2> reachablePorts) {
+void attachOperands(
+    loom::pnr::SpatialCandidateState &candidate,
+    loom::pnr::SpatialCandidateScratch &scratch,
+    llvm::ArrayRef<loom::fabric::FabricOrdinal> ports,
+    llvm::ArrayRef<loom::fabric::FabricOrdinal> reachablePorts) {
   const auto &problem = candidate.problem();
   const auto demands = operandDemands(problem);
+  if (demands.size() != ports.size() || demands.size() != reachablePorts.size())
+    fail("stream fixture lost one of its operand demands");
   auto reachable = llvm::to_vector(candidate.portAttachmentSelections());
   auto move = take(candidate.beginMove(scratch));
-  for (unsigned operand = 0; operand != 2; ++operand) {
+  for (unsigned operand = 0; operand != demands.size(); ++operand) {
     reachable[demands[operand]] =
         peIngressOption(problem, demands[operand], reachablePorts[operand]);
     requireSuccess(move.setPortAttachment(
@@ -404,7 +417,8 @@ void exerciseSplitBoundarySearch(
   const auto fixture = freezeSharedStream(
       context, dataflow, store,
       buildSharedStreamFabric(store, SharedStreamFixture::SplitBoundary,
-                              bypass));
+                              bypass ? std::vector<unsigned>{*bypass}
+                                     : std::vector<unsigned>{}));
   auto candidate =
       take(loom::pnr::createCanonicalSpatialCandidate(fixture->problem));
   loom::pnr::SpatialCandidateScratch scratch;
@@ -463,6 +477,59 @@ void exerciseSplitBoundarySearch(
                          SharedStreamFixture::SplitBoundary);
 }
 
+/// A multicast net whose second sink sits behind the peer output of a split
+/// held by another net must still close under capacity pressure.
+///
+/// The single-sink `start` net enters PE input 0 and routes first through
+/// split output 0. The multicast `value` net enters PE inputs 2 and 1. It
+/// attaches PE input 2 over the FIFO that `start` holds and finds no route to
+/// PE input 1 behind split output 1, so it defers `start` and reroutes while
+/// that FIFO is overused. A RouteTree cannot branch at a split, so a legal
+/// route reaches PE input 1 through the split and PE input 2 and, for
+/// `start`, PE input 0 through their own bypasses.
+void exerciseMulticastSplitDeferral(mlir::MLIRContext &context,
+                                    const loom::ArtifactStore &store) {
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
+  dataflow.graph private @sync(%start: none, %value: i32) -> (i32, i32)
+      attributes {input_segments = array<i32: 1, 0, 0>,
+                  result_segments = array<i32: 2, 0, 0>} {
+    %result:3 = dataflow.sync %start, %value, %value
+        : (none, i32, i32) -> (none, i32, i32)
+    dataflow.graph.return values(%result#1, %result#2 : i32, i32)
+        streams() memories() complete(%result#0 : none)
+  }
+}
+)mlir",
+                                                        &context);
+  if (!module)
+    fail("cannot parse the multicast stream Dataflow");
+  const auto artifact = take(::dataflow::finalizeCanonicalDataflow(*module));
+  take(::dataflow::publishCanonicalDataflow(artifact, store));
+  const auto fixture = freezeSharedStream(
+      context, artifact.view(), store,
+      buildSharedStreamFabric(store, SharedStreamFixture::SplitBoundary,
+                              {0, 2}));
+  const auto &problem = *fixture->problem;
+  auto candidate =
+      take(loom::pnr::createCanonicalSpatialCandidate(fixture->problem));
+  loom::pnr::SpatialCandidateScratch scratch;
+  requireSuccess(scratch.prepare(problem));
+  const std::array<loom::fabric::FabricOrdinal, 3> ports{0, 2, 1};
+  attachOperands(*candidate, scratch, ports, ports);
+  const auto demands = operandDemands(problem);
+  const auto &transfers = problem.transfers();
+  const auto value = problem.ports().portDemands()[demands[1]].logicalNet;
+  if (problem.ports().portDemands()[demands[2]].logicalNet != value ||
+      transfers.logicalNets()[value].sinkCount != 2)
+    fail("multicast stream fixture lost its two-sink net");
+  loom::pnr::SpatialGlobalRoutingClosureScratch routing;
+  requireSuccess(routing.run(*candidate));
+  if (candidate->unroutedObligationCount() != 0)
+    fail("multicast stream fixture did not route every net");
+  requireSuccess(candidate->verify());
+}
+
 } // namespace
 
 void loom::test::exerciseSpatialRouteStreamVerification(
@@ -474,6 +541,7 @@ void loom::test::exerciseSpatialRouteStreamVerification(
   exerciseSplitBoundarySearch(context, dataflow, store, std::nullopt);
   exerciseSplitBoundarySearch(context, dataflow, store, 0);
   exerciseSplitBoundarySearch(context, dataflow, store, 1);
+  exerciseMulticastSplitDeferral(context, store);
 
   const auto fixture = freezeSharedStream(
       context, dataflow, store,

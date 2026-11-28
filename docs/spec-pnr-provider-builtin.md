@@ -443,8 +443,10 @@ correction alike, excludes a boundary output that the shared Mapping stream
 rule rejects against another net's current RouteTree, and every move close
 applies the same rule. When a PathFinder net finds no route only because
 other sweep members hold the peer output, it defers those members once in
-that iteration: it routes first and they reroute around it. Each net retries
-and is deferred at most once per iteration. A net still unreachable keeps the
+that iteration: it routes first and they reroute around it. The retry and each
+deferred member reroute as whole nets, because a multicast retry may hold a
+RouteTree that reaches only part of its sinks. Each net retries and is
+deferred at most once per iteration. A net still unreachable keeps the
 ordinary typed `Unreachable` route failure, which the restart reports as an
 incomplete rejection, never as an infeasibility proof.
 
