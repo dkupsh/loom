@@ -13,6 +13,7 @@
 #include "PnR/System/SystemCandidateServiceResolver.h"
 #include "PnR/System/SystemCapacityProjection.h"
 #include "PnR/System/SystemMappingMaterializer.h"
+#include "PnR/System/SystemNegotiatedRouter.h"
 #include "PnR/System/SystemPnrProblem.h"
 #include "PnR/System/SystemPnrSearchDomain.h"
 #include "PnR/System/SystemServiceRouter.h"
@@ -199,7 +200,7 @@ selectedUsage(const SystemCandidateState &candidate) {
   return usage;
 }
 
-bool findCapacityFeasibleAlternatePath(const SystemCandidateState &candidate,
+bool findCapacityFeasibleAlternateSink(const SystemCandidateState &candidate,
                                        PnrIndex leg,
                                        PnrIndex forbiddenCapacityCell) {
   const auto &topology = candidate.problem().routingTopology();
@@ -215,7 +216,10 @@ bool findCapacityFeasibleAlternatePath(const SystemCandidateState &candidate,
   require(routeSinks.front().node < routeNodes.size(),
           "bottleneck fixture has a foreign sink node");
   const PnrIndex source = route->rootEndpoint;
-  const PnrIndex target = routeNodes[routeSinks.front().node].endpoint;
+  const PnrIndex selectedSink = routeNodes[routeSinks.front().node].endpoint;
+  const auto sinkDomain = take(detail::resolveSystemServiceTerminalDomain(
+      candidate.problem(), leg, routeSinks.front().terminal,
+      candidate.threadChoices(), candidate.graphChoices()));
   std::vector<std::uint64_t> baseUsage = selectedUsage(candidate);
   for (const auto &[key, amount] : routeClaims(topology, routeNodes)) {
     require(key.second < baseUsage.size() && amount <= baseUsage[key.second],
@@ -226,7 +230,8 @@ bool findCapacityFeasibleAlternatePath(const SystemCandidateState &candidate,
   std::vector<std::uint8_t> visited(topology.endpoints().size(), 0);
   std::vector<PnrIndex> path;
   std::function<bool(PnrIndex)> search = [&](PnrIndex endpoint) {
-    if (endpoint == target && path.size() >= 2) {
+    if (endpoint != selectedSink && llvm::is_contained(sinkDomain, endpoint) &&
+        path.size() >= 2) {
       std::map<ClaimKey, std::uint64_t> claims;
       for (PnrIndex traversalOrdinal : path) {
         const auto &traversal = topology.traversals()[traversalOrdinal];
@@ -621,9 +626,8 @@ void loom::pnr::test::verifySystemNegotiatedRoutingWorkflow(
           {first.state->serviceRoutes(), first.state->serviceRouteNodes(),
            first.state->serviceRouteSinks()},
           firstUsage));
-  require(firstConflicts.size() == 1 &&
-              !firstConflicts.front().hasCertificate(),
-          "reroutable bottleneck was misclassified as a fixed-terminal cut");
+  require(firstConflicts.size() == 1,
+          "alternate sink fixture did not expose one capacity conflict");
 
   const auto instructionOveruse = repeatedOveruseSelections(
       system.artifact(), first.state->instructionResourceUses(),
@@ -701,11 +705,11 @@ void loom::pnr::test::verifySystemNegotiatedRoutingWorkflow(
     fail("shared bottleneck witness covers " + llvm::Twine(affected.size()) +
          " selected service legs instead of two; " + stream.str());
   }
-  require(findCapacityFeasibleAlternatePath(*first.state, affected.front(),
+  require(findCapacityFeasibleAlternateSink(*first.state, affected.front(),
                                             witnessCell) ||
-              findCapacityFeasibleAlternatePath(*first.state, affected.back(),
+              findCapacityFeasibleAlternateSink(*first.state, affected.back(),
                                                 witnessCell),
-          "fixture has no structural capacity-feasible multi-hop repair path");
+          "fixture has no capacity-feasible path to an alternate sink");
   auto temporaryDraft =
       take(materializeSystemCandidateDraft(*first.state, context));
   auto temporaryVerification = mapping::verifySystemMappingBase(
@@ -735,11 +739,27 @@ void loom::pnr::test::verifySystemNegotiatedRoutingWorkflow(
 
   auto limitedObjective =
       take(limited.problem->objectiveProgram().evaluate(*first.state));
+  const SystemMappingAction global{
+      SystemTransportRoutingAction{SystemGlobalRoutingAction{}}};
+  std::uint64_t endpointExpansions = 0;
+  std::uint64_t negotiationIterations = 0;
+  std::optional<detail::SystemRoutingReopenWitness> reopenWitness;
+  take(detail::negotiateSystemServiceRoutes(
+      first.state->problem(), first.state->threadChoices(),
+      first.state->graphChoices(), first.state->instructionResourceUses(),
+      first.state->serviceResourceUses(), endpointExpansions,
+      negotiationIterations, {}, std::nullopt, std::nullopt, std::nullopt,
+      detail::SystemRoutingClosureRequirement::PolicyAdmittedTemporary,
+      &reopenWitness));
+  const bool hasCertificate = firstConflicts.front().hasCertificate();
+  require(!hasCertificate && !reopenWitness,
+          "alternate sink domain produced fixed-terminal certificate=" +
+              llvm::Twine(hasCertificate) + ", reopen witness=" +
+              llvm::Twine(reopenWitness.has_value()));
+
   SystemActionProbeAccounting strictFailureWork;
   auto strictFailure = probeSystemAction(
-      first.state, limitedObjective,
-      SystemMappingAction{
-          SystemTransportRoutingAction{SystemGlobalRoutingAction{}}},
+      first.state, limitedObjective, global,
       strictFailureWork, SystemActionExecutionContext::FinalClosure);
   require(!strictFailure,
           "strict final closure retained a temporary overcapacity iterate");
@@ -748,7 +768,8 @@ void loom::pnr::test::verifySystemNegotiatedRoutingWorkflow(
       strictFailure.takeError(),
       [&](const SystemActionTransitionFailure &failure) {
         typedWorkLimit =
-            failure.kind() == SystemActionTransitionFailureKind::WorkLimit;
+            failure.kind() == SystemActionTransitionFailureKind::WorkLimit &&
+            !failure.reopenWitness();
       });
   if (remaining)
     fail(llvm::toString(std::move(remaining)));

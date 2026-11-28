@@ -787,20 +787,23 @@ static loom::adg::FinalizedFabricDesign buildHeterogeneousSystemImpl(
       continue;
     }
 
+    const auto bypassSink =
+        ordinal == 0
+            ? take(system.addServiceEndpoint(extraCore, serveSet, bits128))
+            : take(system.addServiceEndpoint(host, serveSet, bits128));
+    domainMembers.push_back(bypassSink.domainMember());
     auto split = take(system.addTransportResource(
         {{bits128}, {bits128, bits128}, messageTransportContract}));
     auto directBranch = take(system.addTransferPattern(split, 0, {0}, 0));
     auto bypassBranch = take(system.addTransferPattern(split, 0, {1}, 0));
     auto merge = take(system.addTransportResource(
-        {{bits128, bits128}, {bits128}, messageTransportContract}));
+        {{bits128}, {bits128}, messageTransportContract}));
     auto directMerge = take(system.addTransferPattern(merge, 0, {0}, 0));
-    auto bypassMerge = take(system.addTransferPattern(merge, 1, {0}, 0));
     domainMembers.push_back(split.domainMember());
     domainMembers.push_back(directBranch.domainMember());
     domainMembers.push_back(bypassBranch.domainMember());
     domainMembers.push_back(merge.domainMember());
     domainMembers.push_back(directMerge.domainMember());
-    domainMembers.push_back(bypassMerge.domainMember());
 
     auto trunk = take(
         system.addTransportResource({{bits128}, {bits128}, transportContract}));
@@ -831,7 +834,7 @@ static loom::adg::FinalizedFabricDesign buildHeterogeneousSystemImpl(
             std::pair{take(split.output(1)), take(bypass[0].input(0))},
             std::pair{take(bypass[0].output(0)), take(bypass[1].input(0))},
             std::pair{take(bypass[1].output(0)), take(bypass[2].input(0))},
-            std::pair{take(bypass[2].output(0)), take(merge.input(1))},
+            std::pair{take(bypass[2].output(0)), take(bypassSink.transport())},
             std::pair{take(merge.output(0)), sink}};
     for (const auto &[connectionSource, connectionSink] : connections)
       if (llvm::Error error = system.connect(connectionSource, connectionSink))
