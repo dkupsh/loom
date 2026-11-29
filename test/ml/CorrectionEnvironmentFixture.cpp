@@ -355,9 +355,18 @@ int main(int argc, char **argv) {
                               buildTwoPlacementFabric(store), learned, store)}};
   if (corpus) {
     constexpr unsigned chainLength = 9;
-    output["crossbar"] =
-        problemJson(buildSyncChain(context, chainLength),
-                    buildSyncCrossbar(store, chainLength + 1), learned, store);
+    const auto crossbar = buildSyncCrossbar(store, chainLength + 1);
+    output["crossbar"] = problemJson(buildSyncChain(context, chainLength),
+                                     crossbar, learned, store);
+    output["small_crossbar"] =
+        problemJson(buildSyncChain(context, 2), crossbar, learned, store);
+    auto debt = learned;
+    constexpr auto proofDebt = ResolvedPnrViolationKind::ProgressProofDebt;
+    debt.dse.objectiveCatalogs.weightedLevels[1].terms.push_back(
+        {static_cast<std::uint32_t>(proofDebt), 1});
+    output["strict_debt_config"] = encode(debt);
+    debt.dse.spatialPnr.temporaryViolations.admitted.push_back(proofDebt);
+    output["admitted_debt_config"] = encode(debt);
     auto limited = annealing;
     limited.dse.spatialPnr.search.routing.endpointExpansionLimit = 1;
     limited.dse.spatialPnr.search.annealingSearch().actionProposal = {1, 0, 0};

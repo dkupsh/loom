@@ -46,7 +46,7 @@ def stage(args, work):
 
 def write_populations(work, fixture, config_name, counterpart_name):
     names = {corpus.Split.TRAIN: ("crossbar",), corpus.Split.VALIDATION: ("problem",),
-             corpus.Split.TEST: ()}
+             corpus.Split.TEST: ("small_crossbar",)}
     config = fixture[config_name]
     view = core.EnvironmentView.project(codec.decode_config(config))
     for split, problems in names.items():
@@ -101,7 +101,7 @@ def verify_roots(work, serial_workers, fixture, store):
     conflict = conflicting_assignment(crossbar, witnesses[0])
 
     result = corpus.construct_roots(work, assignments=(conflict,), workers=serial_workers)
-    train, validation, _ = result.manifests
+    train, validation, test = result.manifests
     for manifest, name in ((train, "crossbar"), (validation, "problem")):
         for kind in ("Empty", "RestartStart"):
             accepted, rejected = candidates(work, manifest, kind)
@@ -155,6 +155,14 @@ def verify_roots(work, serial_workers, fixture, store):
                                            if i not in removed])] += 1
     assert Counter(codec.canonical_json(row["assignment"]) for row in derived) == expected
 
+    small = codec.decode_problem(fixture["small_crossbar"])
+    small_witnesses = core.counterpart_witnesses(view, small, store, counterpart)
+    assert small_witnesses and all(len(row.anchor_bindings) == 2 for row in small_witnesses)
+    accepted, rejected = candidates(work, test, "Assignment")
+    small_candidates = accepted + [row for row, _ in rejected]
+    assert len(small_candidates) == 2 * len(small_witnesses)
+    assert all(len(row["assignment"]) == 1 for row in small_candidates)
+
     for manifest in result.manifests:
         payload = json.loads(manifest.canonical_bytes)
         recipes = [json.loads((work / "roots" / row["root_file_sha256"]).read_bytes())["recipe"]
@@ -167,6 +175,20 @@ def verify_roots(work, serial_workers, fixture, store):
     raw = b"".join(hashlib.sha256((work / f"{s}.manifest.json").read_bytes()).digest()
                    for s in ("train", "validation", "test"))
     assert result.digest == hashlib.sha256(raw).hexdigest()
+
+
+def verify_temporary_violation_policy(fixture, store):
+    strict = core.EnvironmentView.project(codec.decode_config(fixture["strict_debt_config"]))
+    admitted = core.EnvironmentView.project(codec.decode_config(fixture["admitted_debt_config"]))
+    crossbar = codec.decode_problem(fixture["crossbar"])
+    start = core.prepare_root(strict, crossbar, core.RootRecipe.restart_start(0), store)
+    recipe = core.RootRecipe.assignment(start.facts.assignment, 0)
+    permitted = core.prepare_root(admitted, crossbar, recipe, store)
+    assert permitted.facts.unplaced == 0
+    assert permitted.facts.violations["ProgressProofDebt"] > 0
+    refused = core.prepare_root(strict, crossbar, recipe, store)
+    assert isinstance(refused, core.RootRejection)
+    assert refused.reason is core.Failure.ASSIGNMENT_INTRINSIC_INVALID
 
 
 def verify_rejections(work, fixture):
@@ -331,6 +353,7 @@ def main():
     verify_roots(work, 1 if args.order == "torch-first" else 4, fixture, store)
     if args.order == "core-first":
         verify_rejections(work, fixture)
+        verify_temporary_violation_policy(fixture, store)
     print(args.order, "verified correction corpus manifest and native construction")
 
 
