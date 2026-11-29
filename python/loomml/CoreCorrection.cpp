@@ -1,5 +1,6 @@
 // loomml._core.correction: the correction environment's native boundary.
 
+#include "Config/ResolvedConfig.h"
 #include "PnR/CorrectionEnvironment.h"
 
 #include <nanobind/nanobind.h>
@@ -1231,7 +1232,30 @@ void bindValues(nb::module_ &module) {
             new (self) ConfigBytes{bytesOf(descriptor), bytesOf(bytes),
                                    viewDigestOf(digest)};
           },
-          nb::arg("descriptor"), nb::arg("bytes"), nb::arg("digest"));
+          nb::arg("descriptor"), nb::arg("bytes"), nb::arg("digest"))
+      .def_static("from_profile",
+                  [](const std::string &profile) {
+                    return take(unlocked([&]() -> llvm::Expected<ConfigBytes> {
+                      auto config = resolveConfigProfile(profile);
+                      if (!config)
+                        return config.takeError();
+                      auto view = projectResolvedSpatialPnrConfigView(*config);
+                      if (!view)
+                        return view.takeError();
+                      return ConfigBytes{view->schemaDescriptorBytes().vec(),
+                                         view->canonicalViewBytes().vec(),
+                                         view->digest()};
+                    }));
+                  })
+      .def_prop_ro("descriptor", [](const ConfigBytes &config) {
+        return bytesOf(config.descriptor);
+      })
+      .def_prop_ro("canonical_bytes", [](const ConfigBytes &config) {
+        return bytesOf(config.bytes);
+      })
+      .def_prop_ro("digest", [](const ConfigBytes &config) {
+        return bytesOf(config.digest.bytes());
+      });
 
   nb::class_<CorrectionEnvironmentIdentity>(module, "EnvironmentIdentity")
       .def(
@@ -1279,7 +1303,12 @@ void bindValues(nb::module_ &module) {
                    [](const ResolvedCorrectionEnvironmentView &view) {
                      return bytesOf(view.canonicalViewBytes());
                    })
-      .def_prop_ro("identity", &ResolvedCorrectionEnvironmentView::identity);
+      .def_prop_ro("identity", &ResolvedCorrectionEnvironmentView::identity)
+      .def("validate_counterpart",
+           [](const ResolvedCorrectionEnvironmentView &view,
+              const ConfigBytes &config) {
+             (void)take(unlocked([&] { return view.adoptCounterpart(config.view()); }));
+           });
 
   nb::class_<RootRecipe>(module, "RootRecipe")
       .def_static("empty",

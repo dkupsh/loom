@@ -10,6 +10,7 @@ namespace nb = nanobind;
 
 namespace loomml {
 void bindCorrection(nb::module_ &core);
+void bindCorpus(nb::module_ &core);
 } // namespace loomml
 
 NB_MODULE(_core, module) {
@@ -42,4 +43,5 @@ NB_MODULE(_core, module) {
     return *value;
   });
   loomml::bindCorrection(module);
+  loomml::bindCorpus(module);
 }
