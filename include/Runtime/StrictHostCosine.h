@@ -1,5 +1,5 @@
-#ifndef LOOM_COMMON_STRICTHOSTCOSINE_H
-#define LOOM_COMMON_STRICTHOSTCOSINE_H
+#ifndef LOOM_RUNTIME_STRICTHOSTCOSINE_H
+#define LOOM_RUNTIME_STRICTHOSTCOSINE_H
 
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"

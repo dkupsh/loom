@@ -5,7 +5,7 @@
 #include "LoomFreestandingMemoryBitcode.h"
 
 #include "Dataflow/IR/DataflowCanonicalEntity.h"
-#include "Common/StrictHostCosine.h"
+#include "Runtime/StrictHostCosine.h"
 #include "Dataflow/IR/DataflowOps.h"
 #include "Frontend/Raising/StructuredRaising.h"
 #include "Runtime/Gem5DispatchABI.h"

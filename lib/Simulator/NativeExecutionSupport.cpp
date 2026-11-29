@@ -1,7 +1,7 @@
 #include "NativeExecutionSupport.h"
 
 #include "DeterministicTranscendental.h"
-#include "Common/StrictHostCosine.h"
+#include "Runtime/StrictHostCosine.h"
 #include "Dataflow/IR/DataflowOps.h"
 #include "Frontend/IR/LoomOps.h"
 
