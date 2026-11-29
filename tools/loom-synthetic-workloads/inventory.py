@@ -27,6 +27,7 @@ from corpus_workload_provider import (
 from loomml.real_inventory import RealFailure
 
 PORTFOLIO = ROOT / "test" / "applications" / "manifest.json"
+INVOCATION_TIMEOUT_SECONDS = 600
 
 
 class InvocationError(RuntimeError):
@@ -40,7 +41,8 @@ class InvocationError(RuntimeError):
 def invoke(reason: RealFailure, command: list[str], log: Path | None = None) -> str:
     try:
         run = subprocess.run(
-            command, capture_output=True, text=True, errors="replace", timeout=600,
+            command, capture_output=True, text=True, errors="replace",
+            timeout=INVOCATION_TIMEOUT_SECONDS,
             env=corpus_compilation_environment.environment(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -327,7 +329,9 @@ def portfolio_row(args, binary: Path, externals: Path, selection: dict) -> dict:
             selected = invoke(
                 RealFailure.PORTFOLIO_PRE_MAPPING,
                 [product_builder, "pre-mapping", str(directory),
-                 f"--final-link-output={final_link}", *portfolio_arguments],
+                 f"--final-link-output={final_link}",
+                 f"--mapping-wall-time-limit-ms={INVOCATION_TIMEOUT_SECONDS * 1000}",
+                 *portfolio_arguments],
                 directory / "pre-mapping.log",
             ).strip()
             signed = json.loads(invoke(

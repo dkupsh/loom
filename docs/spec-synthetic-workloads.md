@@ -366,7 +366,8 @@ ordered effective operator protocol, input and compiler runtime provenance,
 and selected artifacts match the current authoritative inventory.
 
 Portfolio selections with a product execution ABI use the product source
-invocation, exact oracle, and selected pre-Mapping root export. The
+invocation, exact oracle, and selected pre-Mapping root export under the
+inventory's per-invocation deadline. The
 signature owner re-imports that root from its ArtifactStore. Portfolio
 selections with a nullary entry use the ordinary pre-Mapping invocation.
 
