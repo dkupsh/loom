@@ -467,8 +467,9 @@ the scheduled rate.
   output layer start at zero.
 * Exchange gates start at one, so each branch starts silent but receives
   gradient.
-* The actor's scale parameter starts at zero, for an effective
-  `logit_scale` of 4.5.
+* The actor's raw scale parameter starts at zero, which the
+  [policy's sigmoid parameterization](spec-ml-correction-policy.md#recipe)
+  maps to the midpoint of `[1, 8]`.
 * Outcome readouts start at their priors, as above.
 * All other tensors use the framework's default initialization under the run
   seed.
@@ -537,8 +538,9 @@ A checkpoint is not a bundle and is never imported into the semantic stack.
 
 Export turns a checkpoint's actor into a bundle:
 
-1. Script the actor module with `torch.jit.script` and save it with
-   `torch.jit.save`, adding the `loom_contract` extra file.
+1. Script a copy of the actor in evaluation mode using `script_actor` and
+   save it with `torch.jit.save`, adding the `loom_contract` extra file.
+   The architecture digest generator uses the same scripting entry point.
 2. Run the contract's `adopt` through libtorch, exposed by `loomml._core`.
 3. Check the loaded module against the training module on a panel of at
    least 64 correction states drawn from Validation problems, including

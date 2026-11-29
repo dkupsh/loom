@@ -1,5 +1,7 @@
 """RLlib ownership and ragged batch adaptation for the correction actor."""
 
+from pathlib import Path
+
 import torch
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.rl_module.torch import TorchRLModule
@@ -7,7 +9,7 @@ from ray.rllib.utils.spaces.ragged import RaggedBatch
 
 from loomml._core import correction as native
 
-from .actor import CorrectionActor, _row_owners, disjoint_union
+from .actor import OPERATION_TABLE_FILENAME, CorrectionActor, _row_owners, disjoint_union
 from .distribution import CANDIDATE_SET, CorrectionActionDistribution, action_inputs
 
 
@@ -95,7 +97,8 @@ class CorrectionRLModule(TorchRLModule):
     """Own the actor and score the native domains on the two RLlib paths."""
 
     def setup(self):
-        self.actor = CorrectionActor()
+        table = Path(__file__).with_name(OPERATION_TABLE_FILENAME)
+        self.actor = CorrectionActor(table)
 
     def get_inference_action_dist_cls(self):
         return CorrectionActionDistribution

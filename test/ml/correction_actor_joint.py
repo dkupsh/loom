@@ -1,6 +1,7 @@
 """Check mixed-size actor scoring and taken-prefix PPO statistics on CPU."""
 
 import io
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -14,6 +15,7 @@ from ray.rllib.utils.spaces.ragged import RaggedBatch
 
 from loomml._core import correction as native
 from loomml.env.correction import ACTION_SPACE, OBSERVATION_SPACE
+from loomml.rllib.correction.actor import script_actor
 from loomml.rllib.correction.distribution import (
     CANDIDATE_SET,
     CorrectionActionDistribution,
@@ -101,17 +103,23 @@ def check_actor():
     assert not pair_output.bias.count_nonzero()
     with torch.no_grad():
         pair_output.weight.normal_(std=0.01)
-        for raw_scale, expected in ((-1000, 1), (0, 4.5), (1000, 8)):
+        assert actor.core.logit_scale_unconstrained.item() == 0
+        midpoint = actor.core.score_scale().item()
+        for raw_scale, expected in ((-1000, 1), (1000, 8)):
             actor.core.logit_scale_unconstrained.fill_(raw_scale)
             assert actor.core.score_scale().item() == expected
+        assert midpoint == (1 + 8) / 2
         actor.core.logit_scale_unconstrained.zero_()
     archive = io.BytesIO()
-    torch.jit.save(torch.jit.script(actor), archive)
+    torch.jit.save(script_actor(actor), archive)
     archive.seek(0)
     scripted = torch.jit.load(archive)
+    assert actor.training
+    assert all(not module.training for module in scripted.modules())
     assert set(scripted._c._method_names()) == {"anchor_logits", "value_logits"}
 
-    raw = actor_cases()
+    # The batch crosses projection panel boundaries with both graph sizes.
+    raw = actor_cases() * 4
     observations = [
         {key: torch.from_numpy(col) for key, col in row.items()} for row in raw
     ]
@@ -127,6 +135,9 @@ def check_actor():
     behavior = acting[Columns.ACTION_DIST_INPUTS]
     actions = acting[Columns.ACTIONS]
     assert actions.dtype == torch.int32
+    with patch.object(native, "candidate_set") as builder:
+        learner = module.forward_train({**batch, **acting})[Columns.ACTION_DIST_INPUTS]
+    builder.assert_not_called()
     for index, obs in enumerate(observations):
         anchor, value = actions[index].tolist()
         candidates = {key: rows[index] for key, rows in behavior[CANDIDATE_SET].items()}
@@ -138,27 +149,63 @@ def check_actor():
         exported_obs = actor_input(obs)
         anchor_logits = scripted.anchor_logits(exported_obs)
         value_logits = scripted.value_logits(exported_obs, anchor, candidates)
-        torch.testing.assert_close(anchor_logits, behavior["anchor"][index])
-        torch.testing.assert_close(value_logits, behavior["value"][index])
+        for logits in (behavior, learner):
+            assert torch.equal(
+                anchor_logits.view(torch.int32), logits["anchor"][index].view(torch.int32)
+            )
+            assert torch.equal(
+                value_logits.view(torch.int32), logits["value"][index].view(torch.int32)
+            )
         assert torch.equal(value_logits.isneginf(), ~candidates["supported"])
     assert behavior[CANDIDATE_SET]["supported"][0].tolist() == [True, True]
     assert (~behavior[CANDIDATE_SET]["supported"][1]).sum() == 1
 
     # The offset metadata also exposes each graph's rows to training-only heads.
     graphs, encoding = encode_batch(actor, batch[Columns.OBS])
-    assert graphs.node_offsets.tolist() == [0, 3, 11]
-    assert graphs.anchor_offsets.tolist() == [0, 1, 3]
-    assert encoding.nodes.shape == (11, 64)
-    with patch.object(native, "candidate_set") as builder:
-        learner = module.forward_train({**batch, **acting})
-    builder.assert_not_called()
-    new = CorrectionActionDistribution.from_logits(learner[Columns.ACTION_DIST_INPUTS])
+    assert graphs.node_offsets[:3].tolist() == [0, 3, 11]
+    assert graphs.anchor_offsets[:3].tolist() == [0, 1, 3]
+    assert encoding.nodes.shape == (sum(len(row["node_kind"]) for row in raw), 64)
+    new = CorrectionActionDistribution.from_logits(learner)
     old = CorrectionActionDistribution.from_logits(behavior)
     torch.testing.assert_close(new.logp(actions), acting[Columns.ACTION_LOGP])
-    torch.testing.assert_close(old.kl(new), torch.zeros(2, dtype=torch.double))
+    torch.testing.assert_close(old.kl(new), torch.zeros(len(raw), dtype=torch.double))
     loss = -(new.logp(actions) + new.entropy()).mean()
     loss.backward()
     assert all(p.grad is not None and p.grad.isfinite().all() for p in actor.parameters())
+
+
+def check_source_actor():
+    repo = Path(__file__).resolve().parents[2]
+    subprocess.run(
+        [
+            sys.executable,
+            "-IB",
+            "-c",
+            """
+import inspect
+import json
+import sys
+from pathlib import Path
+
+repo = Path(sys.argv[1])
+sys.path.insert(0, str(repo / "python"))
+from loomml.rllib.correction.actor import (
+    OPERATION_TABLE_FILENAME, CorrectionActor, script_actor,
+)
+
+source = repo / "python/loomml/rllib/correction/actor.py"
+assert Path(inspect.getfile(CorrectionActor)) == source
+assert not source.with_name(OPERATION_TABLE_FILENAME).exists()
+table = repo / "config/ml" / OPERATION_TABLE_FILENAME
+actor = script_actor(CorrectionActor(table))
+assert actor.core.encoder.embedding.operation.weight.size(0) == len(
+    json.loads(table.read_text(encoding="utf-8"))
+) + 1
+""",
+            str(repo),
+        ],
+        check=True,
+    )
 
 
 def check_distribution():
@@ -203,5 +250,6 @@ def check_distribution():
 
 
 if __name__ == "__main__":
+    check_source_actor()
     check_actor()
     check_distribution()

@@ -2,16 +2,19 @@
 
 import json
 import math
+from copy import deepcopy
 from pathlib import Path
 from typing import Dict, List, NamedTuple, Tuple
 
 import torch
 from torch import Tensor, nn
+from torch.nn import functional as F
 
 
-_OPERATION_TABLE = "correction-policy-operations.1.0.json"
+OPERATION_TABLE_FILENAME = "correction-policy-operations.1.0.json"
 _WIDTH = 64
 _HEADS = 4
+_CPU_PROJECTION_ROWS = 32
 
 # Node Kind's four contiguous blocks, in contract order.
 _NODE_BLOCK_SIZES = (7, 1, 2, 1)
@@ -81,6 +84,36 @@ def _numeric(values: Tensor) -> Tensor:
     return torch.cat([magnitude.masked_fill(absent, 0.0), absent.float()], dim=-1)
 
 
+class _RowLinear(nn.Linear):
+    """Project CPU rows with a batch-size-independent reduction."""
+
+    panel_rows: int
+
+    def __init__(self, in_features: int, out_features: int, bias: bool = True):
+        super().__init__(in_features, out_features, bias=bias)
+        self.panel_rows = _CPU_PROJECTION_ROWS
+
+    def forward(self, input: Tensor) -> Tensor:
+        if input.device.type != "cpu":
+            return F.linear(input, self.weight, self.bias)
+        if self.out_features == 1:
+            output = (input * self.weight).sum(dim=-1, keepdim=True)
+            bias = self.bias
+            return output if bias is None else output + bias
+
+        # Uniform GEMM shapes keep CPU kernel selection consistent across
+        # panels. The added rows exist only in the projection.
+        rows = input.size(0)
+        extra = (-rows) % self.panel_rows
+        panels = F.pad(input, [0, 0, 0, extra]).reshape(
+            -1, self.panel_rows, self.in_features
+        )
+        weight = self.weight.t().expand(panels.size(0), -1, -1)
+        output = torch.bmm(panels, weight).reshape(-1, self.out_features)[:rows]
+        bias = self.bias
+        return output if bias is None else output + bias
+
+
 class _NodeEmbedding(nn.Module):
     def __init__(self, operations: int):
         super().__init__()
@@ -105,7 +138,7 @@ class _NodeEmbedding(nn.Module):
             "node.Sinks",
             "node.UnroutedSinks",
         )
-        self.numeric = nn.Linear(2 * len(self.numeric_columns), _WIDTH)
+        self.numeric = _RowLinear(2 * len(self.numeric_columns), _WIDTH)
 
     def forward(self, observation: Dict[str, Tensor]) -> Tensor:
         counts = torch.stack([observation[key] for key in self.numeric_columns], dim=1)
@@ -127,13 +160,13 @@ class _GraphAttention(nn.Module):
         self.width = _WIDTH
         self.attention_scale = 1.0 / math.sqrt(self.head_width)
         self.attention_norm = nn.LayerNorm(_WIDTH)
-        self.qkv = nn.Linear(_WIDTH, 3 * _WIDTH)
+        self.qkv = _RowLinear(_WIDTH, 3 * _WIDTH)
         self.arc_kind = nn.Embedding(9, 2 * _WIDTH)
-        self.arc_attribute = nn.Linear(2, 2 * _WIDTH, bias=False)
-        self.update = nn.Linear(_WIDTH, _WIDTH)
+        self.arc_attribute = _RowLinear(2, 2 * _WIDTH, bias=False)
+        self.update = _RowLinear(_WIDTH, _WIDTH)
         self.ffn_norm = nn.LayerNorm(_WIDTH)
         self.ffn = nn.Sequential(
-            nn.Linear(_WIDTH, 256), nn.GELU(), nn.Linear(256, _WIDTH)
+            _RowLinear(_WIDTH, 256), nn.GELU(), _RowLinear(256, _WIDTH)
         )
 
     def forward(
@@ -155,7 +188,7 @@ class _GraphAttention(nn.Module):
             0, destinations, scores.detach(), "amax", include_self=True
         )
         weights = (scores - maxima[target]).exp()
-        totals = torch.zeros_like(maxima).scatter_add_(0, destinations, weights)
+        totals = torch.zeros_like(maxima).index_add_(0, target, weights)
         weights = weights / totals[target]
 
         messages = (values * weights.unsqueeze(-1)).reshape(-1, self.width)
@@ -185,7 +218,7 @@ class _TypedExchange(nn.Module):
     def __init__(self, block_count: int, pool_width: int):
         super().__init__()
         self.width = _WIDTH
-        self.projection = nn.Linear(pool_width, block_count * _WIDTH)
+        self.projection = _RowLinear(pool_width, block_count * _WIDTH)
         self.gate = nn.Parameter(torch.ones(block_count, _WIDTH))
         nn.init.zeros_(self.projection.weight)
         nn.init.zeros_(self.projection.bias)
@@ -210,7 +243,7 @@ class _GraphEncoder(nn.Module):
         self.pool_width = self.block_count * (2 * _WIDTH + 2)
         self.exchange_after_two = _TypedExchange(self.block_count, self.pool_width)
         self.exchange_after_four = _TypedExchange(self.block_count, self.pool_width)
-        self.global_projection = nn.Linear(43, _WIDTH)
+        self.global_projection = _RowLinear(43, _WIDTH)
         self.context_width = self.pool_width + _WIDTH
 
     def forward(self, graphs: GraphUnion) -> GraphEncoding:
@@ -245,14 +278,14 @@ class _GraphEncoder(nn.Module):
 
 
 def _readout(inputs: int, hidden: int) -> nn.Sequential:
-    return nn.Sequential(nn.Linear(inputs, hidden), nn.GELU(), nn.Linear(hidden, 1))
+    return nn.Sequential(_RowLinear(inputs, hidden), nn.GELU(), _RowLinear(hidden, 1))
 
 
 class _HardwareCompatibility(nn.Module):
     def __init__(self):
         super().__init__()
-        self.query = nn.Linear(_WIDTH, _WIDTH)
-        self.key = nn.Linear(_WIDTH, _WIDTH)
+        self.query = _RowLinear(_WIDTH, _WIDTH)
+        self.key = _RowLinear(_WIDTH, _WIDTH)
         self.bilinear_scale = 1.0 / math.sqrt(_WIDTH)
         self.pair_residual = _readout(4 * _WIDTH + 11, 128)
         nn.init.zeros_(self.pair_residual[-1].weight)
@@ -272,10 +305,9 @@ class _HardwareCompatibility(nn.Module):
 class CorrectionActorCore(nn.Module):
     """Encode a disjoint union and score its anchors and selected domains."""
 
-    def __init__(self):
+    def __init__(self, operations: int):
         super().__init__()
-        table = Path(__file__).with_name(_OPERATION_TABLE)
-        self.encoder = _GraphEncoder(len(json.loads(table.read_text(encoding="utf-8"))))
+        self.encoder = _GraphEncoder(operations)
         self.anchor_head = _readout(_WIDTH + self.encoder.context_width, _WIDTH)
         self.context_state = nn.Embedding(3, _WIDTH)
         self.hardware_head = _readout(_WIDTH, _WIDTH)
@@ -332,9 +364,10 @@ class CorrectionActorCore(nn.Module):
 class CorrectionActor(nn.Module):
     """The exported single-graph interface over the learner's actor core."""
 
-    def __init__(self):
+    def __init__(self, operation_table: Path):
         super().__init__()
-        self.core = CorrectionActorCore()
+        operations = json.loads(operation_table.read_text(encoding="utf-8"))
+        self.core = CorrectionActorCore(len(operations))
 
     @torch.jit.export
     def anchor_logits(self, input: Dict[str, Tensor]) -> Tensor:
@@ -352,3 +385,8 @@ class CorrectionActor(nn.Module):
         return self.core.score_values(
             graphs, self.core.encode(graphs), anchors, candidates, candidate_graph
         )
+
+
+def script_actor(actor: CorrectionActor) -> torch.jit.ScriptModule:
+    """Script an evaluation-mode actor while preserving the live module."""
+    return torch.jit.script(deepcopy(actor).eval())

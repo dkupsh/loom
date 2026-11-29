@@ -86,8 +86,11 @@ architecture.
 
 The native implementation takes the registered 1.0 digest from the reference
 export of the recipe's pinned module source at
-`python/loomml/rllib/correction/actor.py`. The generator scripts that module
-at this path. The module path is part of the architecture pin because moving
+`python/loomml/rllib/correction/actor.py`. The generator constructs the actor
+from that source and passes the canonical operation table from `config/ml`.
+It scripts a copy in evaluation mode, the same mode used by bundle export.
+The architecture digest includes the scripted `training` attributes.
+The module path is part of the architecture pin because moving
 or renaming the source changes the digest. Version 1.0 may regenerate its
 digest only before the full training run starts. Smoke bundles are discarded.
 The digest is frozen from the start of the full training run. Any change to
@@ -377,14 +380,22 @@ exchange reduces only within a graph and node block. Absent blocks have
 zero mean, maximum, log-count, and presence. Both exported methods are
 single-graph calls into this same actor core.
 
+On CPU, dense projections use fixed-size matrix panels and scalar readouts
+use row reductions, so their accumulation order is independent of the
+number of batched rows. The added panel rows are internal to the projection.
+The scripted single-graph and batched learner paths yield identical CPU
+logit bits for the same inputs and weights.
+
 The operation embedding's size comes from the canonical operation table
-installed with the actor. The native candidate builder uses the hardware
+passed to the actor constructor. The installed RLModule passes the packaged
+copy of that table. The native candidate builder uses the hardware
 class ordinals. Value rows use the native candidate occurrence, context
 state, features, and support. The instruction context ordinal identifies
 the candidate in the native domain.
 
 The effective `logit_scale` is `1 + 7 * sigmoid(raw)`, where the actor
-stores the learned scalar `core.logit_scale_unconstrained`.
+stores the learned scalar `core.logit_scale_unconstrained`. A raw value of
+zero maps to the midpoint of `[1, 8]`.
 `core.score_scale()` computes the effective scale inside the scripted
 archive.
 
@@ -429,8 +440,8 @@ The profile's decoding samples each factor in turn.
 ## Module Interface
 
 The policy is one TorchScript module, exported from the training module's
-actor with `torch.jit.script`. Its two methods are pure functions with
-exactly these signatures:
+actor with `torch.jit.script` in evaluation mode. Its two methods are pure
+functions with exactly these signatures:
 
 ```text
 anchor_logits(input: Dict[str, Tensor]) -> Tensor
