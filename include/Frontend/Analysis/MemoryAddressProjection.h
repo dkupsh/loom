@@ -19,6 +19,10 @@ namespace loom::frontend::analysis {
 std::optional<std::uint64_t>
 projectFixedAllocationByteCount(mlir::LLVM::AllocaOp allocation);
 
+/// Returns the explicit alloca alignment or the allocated type's ABI alignment.
+std::optional<std::uint64_t>
+projectAllocationAlignment(mlir::LLVM::AllocaOp allocation);
+
 /// Returns the allocation stride in the same ABI as LLVM GEP projection.
 std::optional<std::uint64_t> getFixedAllocationStride(mlir::Operation *scope,
                                                       mlir::Type type);

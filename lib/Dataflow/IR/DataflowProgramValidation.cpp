@@ -11,6 +11,13 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Errc.h"
 
+bool dataflow::isStaticallyExceptionalPointer(mlir::Value value) {
+  return llvm::isa<mlir::LLVM::LLVMPointerType>(value.getType()) &&
+         (value.getDefiningOp<mlir::LLVM::UndefOp>() ||
+          value.getDefiningOp<mlir::LLVM::PoisonOp>() ||
+          value.getDefiningOp<mlir::ub::PoisonOp>());
+}
+
 namespace {
 
 llvm::Error programError(const llvm::Twine &message) {
@@ -325,12 +332,6 @@ llvm::Error verifyChannelTopology(mlir::ModuleOp module) {
       });
 }
 
-bool isStaticallyExceptionalPointer(mlir::Value value) {
-  return value.getDefiningOp<mlir::LLVM::UndefOp>() ||
-         value.getDefiningOp<mlir::LLVM::PoisonOp>() ||
-         value.getDefiningOp<mlir::ub::PoisonOp>();
-}
-
 llvm::Error verifyMemoryServiceBindings(mlir::ModuleOp module) {
   llvm::DenseMap<mlir::Operation *, llvm::SmallSet<unsigned, 2>>
       serviceArgumentOrdinals;
@@ -338,7 +339,7 @@ llvm::Error verifyMemoryServiceBindings(mlir::ModuleOp module) {
   module.walk([&](dataflow::MemoryServiceOp service) {
     if (error)
       return mlir::WalkResult::interrupt();
-    if (isStaticallyExceptionalPointer(service.getPointer())) {
+    if (dataflow::isStaticallyExceptionalPointer(service.getPointer())) {
       error = programError(
           "dataflow.memory.service cannot acquire an object-scoped service "
           "from a statically exceptional pointer");
@@ -372,7 +373,8 @@ llvm::Error verifyMemoryServiceBindings(mlir::ModuleOp module) {
       return mlir::WalkResult::advance();
     for (unsigned ordinal : serviceArguments->second) {
       if (ordinal >= launch.getBodyOperands().size() ||
-          !isStaticallyExceptionalPointer(launch.getBodyOperands()[ordinal]))
+          !dataflow::isStaticallyExceptionalPointer(
+              launch.getBodyOperands()[ordinal]))
         continue;
       error = programError(
           llvm::Twine("dataflow.thread.launch @") + thread.getSymName() +

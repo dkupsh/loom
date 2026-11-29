@@ -1,4 +1,6 @@
-// RUN: loom-raise-opt --loom-lower-scf-to-dfg %s | FileCheck %s
+// RUN: split-file %s %t
+// RUN: loom-raise-opt --loom-lower-scf-to-dfg %t/load.mlir | FileCheck %s
+// RUN: loom-raise-opt --loom-lower-scf-to-dfg %t/store.mlir | FileCheck %s --check-prefix=STORE
 
 // A branch-selected pointer becomes two launch-owned typed memory views. The
 // graph selects execution around the loads, not a dynamic memory capability.
@@ -15,6 +17,7 @@
 // CHECK-NOT: builtin.unrealized_conversion_cast
 // CHECK-NOT: llvm.load
 
+//--- load.mlir
 module attributes {
   llvm.data_layout = "e-p:64:64",
   dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>
@@ -42,6 +45,45 @@ module attributes {
             <{operandSegmentSizes = array<i32: 1, 0>}> : (f32) -> ()
     }) {graph_name = "branch_selected_load_graph", source_maps = []} :
         (i1, i64, !llvm.ptr, !llvm.ptr) -> f32
+    dataflow.thread.yield
+  }
+}
+
+// A plain store stays under the same guard as its selected address. Each path
+// issues exactly one effect to its own object service.
+// STORE-LABEL: dataflow.thread private @branch_selected_store
+// STORE-COUNT-2: dataflow.memory.service
+// STORE-LABEL: dataflow.graph private @branch_selected_store_graph
+// STORE-COUNT-2: dataflow.store
+// STORE-NOT: llvm.store
+// STORE: dataflow.graph.return
+
+//--- store.mlir
+module attributes {
+  llvm.data_layout = "e-p:64:64",
+  dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>
+} {
+  dataflow.thread private @branch_selected_store
+      domain(#dataflow.thread_domain<dense>)(
+          %a: !llvm.ptr, %b: !llvm.ptr, %choose_a: i1, %value: i32)
+      ctrl (%ctrl: none) {
+    "loom.spatial_region"(%a, %b, %choose_a, %value)
+        <{operandSegmentSizes = array<i32: 4, 0, 0, 0>,
+          resultSegmentSizes = array<i32: 0, 0>}> ({
+      ^bb0(%a_base: !llvm.ptr, %b_base: !llvm.ptr, %choose: i1, %stored: i32):
+        %selected = scf.if %choose -> (!llvm.ptr) {
+          %a_ptr = llvm.getelementptr inbounds %a_base[1]
+              : (!llvm.ptr) -> !llvm.ptr, i32
+          scf.yield %a_ptr : !llvm.ptr
+        } else {
+          %b_ptr = llvm.getelementptr inbounds %b_base[1]
+              : (!llvm.ptr) -> !llvm.ptr, i32
+          scf.yield %b_ptr : !llvm.ptr
+        }
+        llvm.store %stored, %selected : i32, !llvm.ptr
+        "loom.spatial_yield"() <{operandSegmentSizes = array<i32: 0, 0>}> : () -> ()
+    }) {graph_name = "branch_selected_store_graph", source_maps = []} :
+        (!llvm.ptr, !llvm.ptr, i1, i32) -> ()
     dataflow.thread.yield
   }
 }

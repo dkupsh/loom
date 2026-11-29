@@ -3,8 +3,11 @@
 
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/IRMapping.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/Error.h"
 
 #include <optional>
 #include <string>
@@ -20,6 +23,12 @@ explainGraphStructuralOwnershipRejection(mlir::ModuleOp module,
                                          mlir::Operation *selection);
 
 bool containsGeneralCall(mlir::Operation *selection);
+
+/// Specialize an effectful continuation through the original branch arms
+/// when a selected pointer is drawn from different service objects.
+llvm::Expected<bool> specializePointerServiceContinuations(
+    mlir::Operation *selection,
+    llvm::function_ref<llvm::Error(const mlir::IRMapping &)> observeClones);
 
 struct CallableOwnershipBoundary final {
   llvm::SmallVector<mlir::LLVM::AddressOfOp, 4> addresses;
@@ -53,6 +62,10 @@ explainRootRelativeBoundaryRejection(mlir::Operation *spatial);
 std::optional<std::string>
 completeMemoryServiceBoundary(llvm::ArrayRef<mlir::Operation *> selectedBody,
                               std::vector<mlir::Value> &liveIns);
+
+std::optional<std::string> explainPointerAddressedMemoryRejection(
+    llvm::ArrayRef<mlir::Operation *> selectedBody,
+    llvm::ArrayRef<mlir::Value> liveIns);
 
 } // namespace loom::frontend::detail
 

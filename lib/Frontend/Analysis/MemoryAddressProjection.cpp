@@ -794,6 +794,22 @@ projectFixedAllocationByteCount(mlir::LLVM::AllocaOp allocation) {
   return count->getZExtValue() * *elementBytes;
 }
 
+std::optional<std::uint64_t>
+projectAllocationAlignment(mlir::LLVM::AllocaOp allocation) {
+  if (auto alignment = allocation.getAlignment(); alignment && *alignment)
+    return alignment;
+  mlir::Type type = allocation.getElemType();
+  if (auto layout = getModuleLLVMDataLayout(allocation)) {
+    llvm::LLVMContext context;
+    mlir::LLVM::TypeToLLVMIRTranslator translator(context);
+    if (auto *translated = translator.translateType(type);
+        translated && translated->isSized())
+      return layout->getABITypeAlign(translated).value();
+    return std::nullopt;
+  }
+  return mlir::DataLayout::closest(allocation).getTypeABIAlignment(type);
+}
+
 std::optional<std::uint64_t> getFixedAllocationStride(mlir::Operation *scope,
                                                       mlir::Type type) {
   if (auto layout = getModuleLLVMDataLayout(scope)) {

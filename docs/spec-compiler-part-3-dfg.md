@@ -924,11 +924,11 @@ An object-scoped memory service cannot be acquired from a statically
 exceptional pointer. Finalized-program validation resolves each service sourced
 from a thread formal through every exact root `dataflow.thread.launch` binding
 and rejects an `undef` or `poison` binding. Exceptional pointers remain legal
-value-plane data when no memory service is acquired from them. A structured
-candidate that hoists an unobserved exceptional branch placeholder into an
-unconditional service binding is non-finalizable; ownership selection must keep
-the controlling code outside that Spatial slice or choose a smaller
-dependency-closed region.
+value-plane data when no memory service is acquired from them. Ownership
+outlining retains captured exceptional pointer producers inside the selected
+region, where ordinary canonicalization can erase unused placeholders. If a
+remaining memory access requires the exceptional pointer as its service base,
+publication refuses the candidate.
 
 SCF-to-SCF optimization may choose rooted capability-plus-index addressing,
 first-class pointer execution in a SpatialCore, or InstructionCore ownership.

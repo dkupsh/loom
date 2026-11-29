@@ -96,8 +96,9 @@ loop:
   %destination.current = phi ptr [ %destination, %entry ], [ %destination.next, %loop ]
   %value = load double, ptr %source.current, align 8
   store double %value, ptr %destination.current, align 8
-  %source.next = getelementptr inbounds i8, ptr %source.current, i64 8
-  %destination.next = getelementptr inbounds i8, ptr %destination.current, i64 8
+  ; The updates may wrap, so the native-width inbounds proof does not apply.
+  %source.next = getelementptr i8, ptr %source.current, i64 8
+  %destination.next = getelementptr i8, ptr %destination.current, i64 8
   %remaining.next = add i64 %remaining, -1
   %more = icmp ne i64 %remaining.next, 0
   br i1 %more, label %loop, label %exit

@@ -296,9 +296,9 @@ struct PreparedSpatialOwnershipSelection final {
   /// InstructionCore service-acquisition prelude. Empty for non-callable
   /// scopes, whose selected operation remains the complete Spatial body.
   std::vector<mlir::Operation *> callableSpatialBody;
-  /// Exact scalar producers whose integer semantics prove alignment at the
-  /// selected address projection.
-  std::vector<mlir::Operation *> addressIndexDependencies;
+  /// Exact producers retained for address proofs and exceptional placeholders
+  /// whose values must stay inside the selected control region.
+  std::vector<mlir::Operation *> retainedBoundaryProducers;
   std::vector<mlir::Value> liveIns;
   std::vector<mlir::Value> liveOuts;
   /// Present exactly when the selected decision promotes an scf.forall to a

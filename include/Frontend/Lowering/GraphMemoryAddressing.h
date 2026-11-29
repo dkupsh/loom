@@ -86,6 +86,11 @@ mlir::Value resolveMemoryServiceBoundaryRoot(
     mlir::Value pointer, llvm::function_ref<bool(mlir::Value)> isBoundaryRoot,
     const PointerServiceBindings &bindings = PointerServiceBindings());
 
+/// Resolves a boundary pointer with the same exact address, including
+/// structured forwarding with zero displacement.
+mlir::Value resolveFixedMemoryServiceBase(
+    mlir::Value pointer, llvm::function_ref<bool(mlir::Value)> isBoundaryRoot);
+
 /// Returns whether a pointer lineage contains an LLVM pointer value loaded
 /// from memory. Source-origin completion is required only for this case;
 /// graph-memory lowering owns direct branch selections among boundary roots.
