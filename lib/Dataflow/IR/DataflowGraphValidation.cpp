@@ -544,6 +544,7 @@ struct CardinalityGraphIndex {
       activationInputsByPhase;
   void collectSelectedDemuxes(
       mlir::Value value, mlir::Value selector, unsigned lane,
+      llvm::function_ref<bool(mlir::Value)> isAlignmentBoundary,
       llvm::SmallVectorImpl<dataflow::DemuxOp> &demuxes) const {
     // A selector can be reused after an earlier merge. Looking at unrelated
     // later projections can recursively ask for the merge being proved.
@@ -552,7 +553,7 @@ struct CardinalityGraphIndex {
     llvm::SmallVector<mlir::Value, 16> pending{value};
     while (!pending.empty()) {
       mlir::Value current = pending.pop_back_val();
-      if (!visited.insert(current).second)
+      if (isAlignmentBoundary(current) || !visited.insert(current).second)
         continue;
       auto result = llvm::dyn_cast<mlir::OpResult>(current);
       if (!result)
@@ -875,7 +876,8 @@ private:
     GraphCardinalityAnalysis branch(graph, sharedState, causalDependencies);
     branch.inheritAssumptions(*this);
     llvm::SmallVector<dataflow::DemuxOp, 4> demuxes;
-    graphIndex->collectSelectedDemuxes(value, selector, lane, demuxes);
+    graphIndex->collectSelectedDemuxes(
+        value, selector, lane, [](mlir::Value) { return false; }, demuxes);
     for (dataflow::DemuxOp demux : demuxes) {
       if (!isExactOne(demux.getInput()))
         continue;
@@ -891,7 +893,14 @@ private:
     GraphCardinalityAnalysis branch(graph, sharedState, causalDependencies);
     branch.inheritAssumptions(*this);
     llvm::SmallVector<dataflow::DemuxOp, 4> demuxes;
-    graphIndex->collectSelectedDemuxes(value, selector, lane, demuxes);
+    // An assumed carry output is available on the current parent firing.
+    // Traversing its feedback would collect projections from a later firing.
+    graphIndex->collectSelectedDemuxes(
+        value, selector, lane,
+        [&](mlir::Value input) {
+          return input == assumption || alignedCarryAssumptions.contains(input);
+        },
+        demuxes);
     for (dataflow::DemuxOp demux : demuxes) {
       llvm::DenseSet<mlir::Value> visited;
       if (!isAligned(demux.getInput(), phase, assumption, truePhaseOnly,

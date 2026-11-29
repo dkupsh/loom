@@ -1653,7 +1653,8 @@ loop body, or a selected parent-branch control stream for a nested if.
 When multiple selections reuse the same selector, the selected lane proof
 follows the operands of the value or event being proved, including recurrence
 state required for loop exits. A projection downstream of an earlier merge
-does not supply an assumption for that merge.
+does not supply an assumption for that merge. An aligned carry output anchors
+the current firing. Its feedback belongs to a later firing.
 
 * Each side's loads / stores fork from the side's local ctrl token
   and join back through a branch-local tail token.
