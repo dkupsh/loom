@@ -13,6 +13,7 @@
 #include "Frontend/IR/LoomOps.h"
 #include "Runtime/GuestStackABI.h"
 
+#include "mlir/Analysis/CallGraph.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/Math/IR/Math.h"
@@ -23,6 +24,7 @@
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SCCIterator.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/Support/CheckedArithmetic.h"
 
@@ -55,6 +57,91 @@ bool addStagingBytes(std::uint64_t &used, std::uint64_t bytes) {
 llvm::Error exceedsStagingCapacity() {
   return refuse(llvm::Twine("cosine staging exceeds the HostCore module capacity of ") +
                 llvm::Twine(runtime::hostPrepassStagingBytes) + " bytes");
+}
+
+// The module total bounds live staging storage only when each staging frame
+// can appear once on a call stack. Prove the same property for its callers.
+bool hasClosedAcyclicCallers(mlir::ModuleOp module,
+                            llvm::ArrayRef<mlir::LLVM::LLVMFuncOp> hosts) {
+  if (auto assembly = module->getAttrOfType<mlir::ArrayAttr>("llvm.module_asm");
+      assembly && !assembly.empty())
+    return false;
+  const mlir::CallGraph graph(module);
+  using Node = mlir::CallGraphNode;
+  llvm::DenseMap<Node *, llvm::SmallVector<Node *, 2>> callers;
+  for (Node *node : graph)
+    for (const auto &edge : *node)
+      if (edge.isCall() && !edge.getTarget()->isExternal())
+        callers[edge.getTarget()].push_back(node);
+
+  llvm::SmallSetVector<Node *, 8> ancestors;
+  for (auto host : hosts) {
+    auto *node = graph.lookupNode(&host.getBody());
+    if (!node)
+      return false;
+    ancestors.insert(node);
+  }
+  for (unsigned index = 0; index < ancestors.size(); ++index) {
+    Node *node = ancestors[index];
+    auto function = llvm::dyn_cast<mlir::LLVM::LLVMFuncOp>(
+        node->getCallableRegion()->getParentOp());
+    if (!function)
+      return false;
+    // The source main is a process entry. Other externally visible callers
+    // can be entered through links outside the proved closure.
+    using Linkage = mlir::LLVM::linkage::Linkage;
+    if (function.getLinkage() != Linkage::Internal &&
+        function.getLinkage() != Linkage::Private &&
+        function.getSymName() != "main")
+      return false;
+    auto uses = mlir::SymbolTable::getSymbolUses(function, module);
+    if (!uses || !llvm::all_of(*uses, [&](const auto &use) {
+          auto call = llvm::dyn_cast<mlir::CallOpInterface>(use.getUser());
+          return call && call.getCallableForCallee().template dyn_cast<
+                             mlir::SymbolRefAttr>() == use.getSymbolRef();
+        }))
+      return false;
+    ancestors.insert(callers[node].begin(), callers[node].end());
+  }
+  for (auto scc = llvm::scc_begin(&graph); !scc.isAtEnd(); ++scc)
+    if (scc.hasCycle() && llvm::any_of(*scc, [&](Node *node) {
+          return ancestors.contains(node);
+        }))
+      return false;
+
+  // A descendant with an opaque call could re-enter an ancestor. Verify its
+  // outbound calls as well, while allowing declarations that forbid callbacks.
+  mlir::SymbolTableCollection symbols;
+  auto reachable = ancestors;
+  for (unsigned index = 0; index < reachable.size(); ++index) {
+    Node *node = reachable[index];
+    auto result = node->getCallableRegion()->walk([&](mlir::Operation *op) {
+      if (llvm::isa<mlir::LLVM::InlineAsmOp>(op))
+        return mlir::WalkResult::interrupt();
+      auto call = llvm::dyn_cast<mlir::CallOpInterface>(op);
+      if (!call)
+        return mlir::WalkResult::advance();
+      if (!call.getCallableForCallee().dyn_cast<mlir::SymbolRefAttr>())
+        return mlir::WalkResult::interrupt();
+      if (auto *callee = graph.resolveCallable(call, symbols);
+          !callee->isExternal()) {
+        reachable.insert(callee);
+        return mlir::WalkResult::advance();
+      }
+      auto declaration = llvm::dyn_cast_or_null<mlir::LLVM::LLVMFuncOp>(
+          call.resolveCallableInTable(&symbols));
+      auto attributes = declaration ? declaration.getPassthroughAttr()
+                                    : mlir::ArrayAttr{};
+      if (attributes && llvm::is_contained(
+                            attributes, mlir::StringAttr::get(op->getContext(),
+                                                              "nocallback")))
+        return mlir::WalkResult::advance();
+      return mlir::WalkResult::interrupt();
+    });
+    if (result.wasInterrupted())
+      return false;
+  }
+  return true;
 }
 
 struct StagingDomain final {
@@ -191,9 +278,14 @@ llvm::Error stageHostCosines(PreparedSpatialOwnershipSelection &prepared,
   if (admissionError)
     return admissionError;
   std::uint64_t stagingBytes = 0;
+  llvm::SmallSetVector<mlir::Operation *, 4> stagingCallables;
   auto existingStaging = prepared.module->walk([&](mlir::LLVM::AllocaOp buffer) {
     if (!buffer->hasAttr(hostCosineStagingAttrName))
       return mlir::WalkResult::advance();
+    auto host = buffer->getParentOfType<mlir::LLVM::LLVMFuncOp>();
+    if (!host || buffer->getBlock() != &host.getBody().front())
+      return mlir::WalkResult::interrupt();
+    stagingCallables.insert(host);
     auto bytes = analysis::projectFixedAllocationByteCount(buffer);
     return bytes && addStagingBytes(stagingBytes, *bytes)
                ? mlir::WalkResult::advance()
@@ -201,8 +293,18 @@ llvm::Error stageHostCosines(PreparedSpatialOwnershipSelection &prepared,
   });
   if (existingStaging.wasInterrupted())
     return exceedsStagingCapacity();
-  if (cosines.empty())
+  auto requireClosedCallers = [&]() -> llvm::Error {
+    if (stagingCallables.empty())
+      return llvm::Error::success();
+    auto hosts = llvm::map_to_vector(stagingCallables, [](auto *op) {
+      return llvm::cast<mlir::LLVM::LLVMFuncOp>(op);
+    });
+    if (!hasClosedAcyclicCallers(prepared.module.get(), hosts))
+      return refuse("cosine staging requires closed, acyclic HostCore callers");
     return llvm::Error::success();
+  };
+  if (cosines.empty())
+    return requireClosedCallers();
 
   auto thread = spatial->getParentOfType<dataflow::ThreadOp>();
   auto uses = mlir::SymbolTable::getSymbolUses(thread, prepared.module.get());
@@ -218,6 +320,9 @@ llvm::Error stageHostCosines(PreparedSpatialOwnershipSelection &prepared,
   if (raising::enclosingFloatingPolicyBlocksRewrite(launch))
     return refuse(
         "the caller observes a nondefault floating-point environment");
+  stagingCallables.insert(host);
+  if (llvm::Error error = requireClosedCallers())
+    return error;
 
   mlir::Block *body = cosines.front()->getBlock();
   auto domain = projectStagingDomain(body);
@@ -273,13 +378,15 @@ llvm::Error stageHostCosines(PreparedSpatialOwnershipSelection &prepared,
 
   mlir::OpBuilder hostBuilder(launch);
   auto loc = launch.getLoc();
+  mlir::OpBuilder allocations =
+      mlir::OpBuilder::atBlockBegin(&host.getBody().front());
   mlir::Value count =
-      mlir::arith::ConstantIntOp::create(hostBuilder, loc, domain->extent, 64);
+      mlir::arith::ConstantIntOp::create(allocations, loc, domain->extent, 64);
   auto addressType = mlir::LLVM::LLVMPointerType::get(host.getContext());
   llvm::DenseMap<mlir::Operation *, mlir::Value> buffers;
   for (auto cosine : cosines) {
     auto buffer = mlir::LLVM::AllocaOp::create(
-        hostBuilder, loc, addressType, cosine.getType(), count,
+        allocations, loc, addressType, cosine.getType(), count,
         cosine.getType().getIntOrFloatBitWidth() / 8);
     buffer->setDiscardableAttr(hostCosineStagingAttrName, builder.getUnitAttr());
     buffers.try_emplace(cosine, buffer);
@@ -289,7 +396,6 @@ llvm::Error stageHostCosines(PreparedSpatialOwnershipSelection &prepared,
       mlir::arith::ConstantIndexOp::create(hostBuilder, loc, domain->extent);
   mlir::Value one = mlir::arith::ConstantIndexOp::create(hostBuilder, loc, 1);
   auto stage = mlir::scf::ForOp::create(hostBuilder, loc, zero, end, one);
-  stage->setDiscardableAttr(hostCosineStagingAttrName, builder.getUnitAttr());
   mlir::OpBuilder stageBuilder(stage.getBody()->getTerminator());
   mlir::Value induction = stage.getInductionVar();
   if (!domain->induction.getType().isIndex())

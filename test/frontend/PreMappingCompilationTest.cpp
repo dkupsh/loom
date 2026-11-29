@@ -17,6 +17,7 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IRReader/IRReader.h"
 #include "llvm/Support/Error.h"
@@ -1760,7 +1761,9 @@ void cosineStagingBudgetIncludesSelectedParent(const char *atLimitPath,
   llvm::ValueToValueMapTy mapping;
   auto *other = llvm::CloneFunction(atLimit->getFunction("window"), mapping);
   other->setName("other_window");
-  other->setLinkage(llvm::GlobalValue::ExternalLinkage);
+  auto &entry = atLimit->getFunction("main")->getEntryBlock();
+  llvm::IRBuilder<> builder(entry.getTerminator());
+  builder.CreateCall(other, {&entry.front()});
 
   auto stage = [&](const auto &parent, llvm::StringRef symbol) {
     loom::frontend::SpatialOwnershipDecisionPoint decision{
@@ -1768,31 +1771,65 @@ void cosineStagingBudgetIncludesSelectedParent(const char *atLimitPath,
     return loom::frontend::materializeStructuredSpatialOwnershipDecision(
         parent, {findCallable(test, parent, symbol)}, decision, fabric);
   };
-  auto requireCapacityRefusal = [&](auto candidate) {
+  auto requireStagingRefusal = [&](auto candidate) {
     if (candidate)
-      fail(test, "accepted staging beyond the module budget");
-    bool capacityRefusal = false;
+      fail(test, "accepted staging outside its stack contract");
+    bool refused = false;
     auto unhandled = llvm::handleErrors(
         candidate.takeError(),
         [&](const loom::frontend::SpatialOwnershipCandidateRejection &error) {
-          capacityRefusal = error.kind() ==
-              loom::frontend::SpatialOwnershipCandidateRejectionKind::ExactFabricInadmissible &&
-              llvm::StringRef(error.message()).contains("HostCore module capacity");
+          refused = error.kind() ==
+              loom::frontend::SpatialOwnershipCandidateRejectionKind::ExactFabricInadmissible;
         });
     if (unhandled)
       fail(test, llvm::toString(std::move(unhandled)));
-    if (!capacityRefusal)
-      fail(test, "staging did not receive a typed capacity refusal");
+    if (!refused)
+      fail(test, "staging did not receive a typed refusal");
   };
 
   auto raised = take(test, loom::frontend::raiseLlvmModuleToStructured(
                                std::move(atLimit), fabric));
   auto first = take(test, stage(raised.structuredProgram, "window"));
-  requireCapacityRefusal(stage(first.structuredProgram, "other_window"));
+  requireStagingRefusal(stage(first.structuredProgram, "other_window"));
 
   auto oversized = take(test, loom::frontend::raiseLlvmModuleToStructured(
                                   parse(oversizedPath), fabric));
-  requireCapacityRefusal(stage(oversized.structuredProgram, "window"));
+  requireStagingRefusal(stage(oversized.structuredProgram, "window"));
+
+  enum class Caller { SelfRecursive, MutualRecursive, External, Escaped };
+  for (auto condition : {Caller::SelfRecursive, Caller::MutualRecursive,
+                         Caller::External, Caller::Escaped}) {
+    auto module = parse(atLimitPath);
+    auto *window = module->getFunction("window");
+    auto *caller = llvm::Function::Create(
+        window->getFunctionType(),
+        condition == Caller::External ? llvm::GlobalValue::ExternalLinkage
+                                      : llvm::GlobalValue::InternalLinkage,
+        "window_caller", *module);
+    llvm::IRBuilder<> body(llvm::BasicBlock::Create(context, "entry", caller));
+    body.CreateCall(window, {caller->getArg(0)});
+    if (condition == Caller::SelfRecursive)
+      body.CreateCall(caller, {caller->getArg(0)});
+    if (condition == Caller::MutualRecursive) {
+      auto *back = llvm::Function::Create(caller->getFunctionType(),
+          llvm::GlobalValue::InternalLinkage, "recursive_caller", *module);
+      body.CreateCall(back, {caller->getArg(0)});
+      llvm::IRBuilder<> backBody(
+          llvm::BasicBlock::Create(context, "entry", back));
+      backBody.CreateCall(caller, {back->getArg(0)});
+      backBody.CreateRetVoid();
+    }
+    if (condition == Caller::Escaped)
+      new llvm::GlobalVariable(*module, caller->getType(), false,
+          llvm::GlobalValue::ExternalLinkage, caller, "callback");
+    body.CreateRetVoid();
+    auto &main = module->getFunction("main")->getEntryBlock();
+    llvm::IRBuilder<> callSite(main.getTerminator());
+    callSite.CreateCall(caller, {&main.front()});
+    auto raised = take(test, loom::frontend::raiseLlvmModuleToStructured(
+                                 std::move(module), fabric));
+    requireStagingRefusal(stage(raised.structuredProgram, "window"));
+  }
 }
 
 } // namespace

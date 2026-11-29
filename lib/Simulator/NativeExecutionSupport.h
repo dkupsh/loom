@@ -21,6 +21,9 @@ namespace loom::sim::detail {
 
 llvm::Error initializeNativeTarget();
 
+/// Carry Fabric cosine ownership through the oracle's ephemeral inlining.
+void preserveFabricCosineOwnership(mlir::ModuleOp module);
+
 llvm::Error lowerStructuredModuleToLlvmDialect(mlir::ModuleOp module);
 
 llvm::Expected<llvm::orc::ThreadSafeModule>

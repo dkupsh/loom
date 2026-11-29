@@ -5,6 +5,7 @@
 #include "LoomFreestandingMemoryBitcode.h"
 
 #include "Dataflow/IR/DataflowCanonicalEntity.h"
+#include "Common/StrictHostCosine.h"
 #include "Dataflow/IR/DataflowOps.h"
 #include "Frontend/Raising/StructuredRaising.h"
 #include "Runtime/Gem5DispatchABI.h"
@@ -1296,11 +1297,7 @@ llvm::Error linkFreestandingRuntime(llvm::Module &module) {
         // The selected callable and its host comparison use the same strict
         // scalar intrinsic. Approximate and constrained calls keep their
         // existing lowering.
-        if (callee->getIntrinsicID() == llvm::Intrinsic::cos &&
-            !call->hasFnAttr(llvm::Attribute::StrictFP) &&
-            !function.hasFnAttribute(llvm::Attribute::StrictFP) &&
-            !call->getFastMathFlags().approxFunc() &&
-            (call->getType()->isFloatTy() || call->getType()->isDoubleTy())) {
+        if (isStrictHostCosine(*call)) {
           llvm::StringRef name = call->getType()->isFloatTy()
                                      ? freestandingCosineF32
                                      : freestandingCosine;

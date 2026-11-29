@@ -1503,13 +1503,19 @@ on Spatial computation, or an observable floating-point environment refuses
 the cut. An admitted Fabric cosine remains eligible for the ordinary ownership
 decision.
 
-The caller allocates one typed staging object per cosine from the exact
-iteration extent and passes its pointer across the ordinary thread boundary.
+The caller allocates one static entry-block staging object per cosine from
+the exact iteration extent and passes its pointer across the ordinary thread
+boundary. Staging requires a closed, acyclic HostCore caller closure. A
+recursive caller, an indirect call in the closure, or a callable exposed to
+external re-entry refuses staging. The source process entry may enter the
+closure directly.
 The exact Fabric participates in every ownership materialization. The HostCore
 ABI budgets at most 16 KiB of the 64 KiB guest invocation stack for all staging
-objects in the module, including objects retained from earlier ownership cuts
-and objects in nested call frames. The checked sum accounts for buffer sizes
-and alignment padding. Ordinary stack use retains the remaining budget.
+objects in the module, including objects retained from earlier ownership cuts.
+The acyclic-caller proof limits each staging frame to one live instance per
+call stack, so this sum also bounds live staging across distinct nested
+frames. The checked sum accounts for buffer sizes and alignment padding.
+Ordinary stack use retains the remaining budget.
 Oversized staging receives a typed exact-Fabric admission refusal before
 allocation or replay.
 

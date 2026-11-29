@@ -5,7 +5,7 @@
 
 namespace loom::frontend {
 
-/// Marks a loop or allocation owned by the HostCore cosine pre-pass.
+/// Identifies an allocation charged to the HostCore cosine staging budget.
 inline constexpr llvm::StringLiteral hostCosineStagingAttrName =
     "loom.host_cosine_staging";
 

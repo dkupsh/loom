@@ -23,7 +23,7 @@ done:
 
 define i32 @main() {
 entry:
-  %output = alloca [16 x double], align 8
+  %output = alloca [2049 x double], align 8
   call void @window(ptr %output)
   %first = load double, ptr %output, align 8
   %equal = fcmp oeq double %first, 0.5

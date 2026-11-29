@@ -382,10 +382,11 @@ operation in a host-only comparison image. Approximate intrinsics, constrained
 intrinsics, and ordinary source-library calls retain their existing lowering.
 The runtime evaluates in round-to-nearest ties-to-even, restores the caller's
 floating-point control and exception flags, and has no `errno` effects. The
-native functional oracle uses MPFR for finite operands. When replaying a
-HostCore-staged cosine, the oracle uses the runtime's positive canonical quiet
-NaN for NaN and infinity inputs. Fabric operations retain the NaN behavior
-declared by their Fabric capability.
+native functional oracle uses MPFR for finite operands. Both Structured and
+LLVM replay use the same strict HostCore cosine binding rule as executable
+linking. For qualifying HostCore calls, including the host-only comparison,
+NaN and infinity inputs produce the runtime's positive canonical quiet NaN.
+Fabric operations retain the NaN behavior declared by their Fabric capability.
 
 The CORE-MATH revision, source and vendored hashes, and adaptation patch are
 recorded in `lib/Application/FreestandingMath/core-math-cosine.json`. The

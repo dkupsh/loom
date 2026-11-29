@@ -1,7 +1,9 @@
 #include "NativeExecutionSupport.h"
 
 #include "DeterministicTranscendental.h"
-#include "Frontend/IR/HostCosineStaging.h"
+#include "Common/StrictHostCosine.h"
+#include "Dataflow/IR/DataflowOps.h"
+#include "Frontend/IR/LoomOps.h"
 
 #include "mlir/Conversion/ArithCommon/AttrToLLVMConverter.h"
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
@@ -14,10 +16,8 @@
 #include "mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h"
 #include "mlir/Conversion/UBToLLVM/UBToLLVM.h"
 #include "mlir/Conversion/VectorToLLVM/ConvertVectorToLLVM.h"
-#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/Math/IR/Math.h"
-#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Pass/PassManager.h"
@@ -50,6 +50,8 @@
 
 namespace loom::sim::detail {
 namespace {
+
+constexpr llvm::StringLiteral fabricCosineBundle = "loom.native_fabric_cosine";
 
 llvm::Error invalid(const llvm::Twine &message);
 llvm::Error executionFailed(const llvm::Twine &message);
@@ -250,22 +252,7 @@ llvm::Error materializeDeterministicUnaryMath(mlir::ModuleOp module) {
         builder, operation.getLoc(), type, operation.getOperand(),
         mlir::arith::convertArithFastMathAttrToLLVM(
             operation.getFastMathFlagsAttr()));
-    mlir::Value result = replacement.getResult();
-    auto loop = operation->template getParentOfType<mlir::scf::ForOp>();
-    if (loop && loop->hasAttr(frontend::hostCosineStagingAttrName)) {
-      if (!llvm::isa<mlir::math::CosOp>(operation.getOperation()) ||
-          (!type.isF32() && !type.isF64()))
-        return invalid("unsupported HostCore cosine staging marker");
-      auto floatingType = llvm::cast<mlir::FloatType>(type);
-      auto loc = operation.getLoc();
-      auto nanValue = llvm::APFloat::getQNaN(floatingType.getFloatSemantics());
-      auto nan = mlir::arith::ConstantOp::create(
-          builder, loc, type, builder.getFloatAttr(floatingType, nanValue));
-      auto isNan = mlir::arith::CmpFOp::create(
-          builder, loc, mlir::arith::CmpFPredicate::UNO, result, result);
-      result = mlir::arith::SelectOp::create(builder, loc, isNan, nan, result);
-    }
-    operation.replaceAllUsesWith(result);
+    operation.replaceAllUsesWith(replacement.getResult());
     operation.erase();
   }
   return llvm::Error::success();
@@ -447,7 +434,50 @@ llvm::Error initializeNativeTarget() {
   return llvm::Error::success();
 }
 
+void preserveFabricCosineOwnership(mlir::ModuleOp module) {
+  const auto intrinsicName = llvm::Intrinsic::getBaseName(llvm::Intrinsic::cos);
+  llvm::SmallVector<mlir::Operation *> cosines;
+  module.walk([&](mlir::Operation *op) {
+    if (!op->getParentOfType<dataflow::ThreadOp>() &&
+        !op->getParentOfType<loom::SpatialRegionOp>())
+      return;
+    if (llvm::isa<mlir::math::CosOp, mlir::LLVM::CosOp>(op))
+      cosines.push_back(op);
+    else if (auto call = llvm::dyn_cast<mlir::LLVM::CallIntrinsicOp>(op);
+             call && llvm::Intrinsic::lookupIntrinsicID(call.getIntrin()) ==
+                         llvm::Intrinsic::cos)
+      cosines.push_back(op);
+  });
+  for (auto *op : cosines) {
+    mlir::OpBuilder builder(op);
+    auto call = llvm::dyn_cast<mlir::LLVM::CallIntrinsicOp>(op);
+    if (!call) {
+      auto math = llvm::dyn_cast<mlir::math::CosOp>(op);
+      auto flags = math ? mlir::arith::convertArithFastMathAttrToLLVM(
+                              math.getFastMathFlagsAttr())
+                        : llvm::cast<mlir::LLVM::CosOp>(op).getFastmathFlagsAttr();
+      call = mlir::LLVM::CallIntrinsicOp::create(
+          builder, op->getLoc(), op->getResultTypes(),
+          builder.getStringAttr(intrinsicName), op->getOperands(), flags);
+      op->replaceAllUsesWith(call->getResults());
+      op->erase();
+    }
+    auto tag = builder.getStringAttr(fabricCosineBundle);
+    llvm::SmallVector<mlir::Attribute> tags;
+    if (auto existing = call.getOpBundleTagsAttr())
+      tags.append(existing.begin(), existing.end());
+    if (llvm::is_contained(tags, tag))
+      continue;
+    tags.push_back(tag);
+    llvm::SmallVector<int32_t> sizes(call.getOpBundleSizes());
+    sizes.push_back(0);
+    call.setOpBundleTagsAttr(builder.getArrayAttr(tags));
+    call.setOpBundleSizesAttr(builder.getDenseI32ArrayAttr(sizes));
+  }
+}
+
 llvm::Error lowerStructuredModuleToLlvmDialect(mlir::ModuleOp module) {
+  preserveFabricCosineOwnership(module);
   if (llvm::Error error = materializeDeterministicMathMlir(module))
     return error;
   mlir::DialectRegistry registry;
@@ -612,6 +642,12 @@ llvm::Error prepareDeterministicMathOracle(llvm::Module &module,
       for (unsigned operand = 0; operand < operandCount; ++operand)
         operands.push_back(intrinsic->getArgOperand(operand));
       replacement = evaluateScalar(operands);
+    }
+    if (isStrictHostCosine(*intrinsic) &&
+        !intrinsic->getOperandBundle(fabricCosineBundle)) {
+      auto *nan = llvm::ConstantFP::getNaN(type);
+      auto *isNan = builder.CreateFCmpUNO(replacement, replacement);
+      replacement = builder.CreateSelect(isNan, nan, replacement);
     }
     intrinsic->replaceAllUsesWith(replacement);
     intrinsic->eraseFromParent();
