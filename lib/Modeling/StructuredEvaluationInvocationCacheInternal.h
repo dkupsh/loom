@@ -92,6 +92,10 @@ struct StructuredCachedReplayResult final {
                          const StructuredCachedReplayResult &rhs);
 };
 
+llvm::Expected<StructuredCachedReplayResult> classifySourceBackedReplay(
+    llvm::Expected<sim::SourceBackedDfgValidationResult> replay,
+    llvm::StringRef failureScope);
+
 class StructuredEvaluationCacheAccess final {
 public:
   static StructuredEvaluationInvocationCache::Impl &

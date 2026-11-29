@@ -152,7 +152,7 @@ const ResolvedModelConfigViewContract kConfigView{
 const EvaluationModelDescriptor kModelDescriptor{
     builtinEvaluationModelKind(kModel),
     "canonical_dataflow_source_functional",
-    "loom.canonical_dataflow.source_functional.v1",
+    "loom.canonical_dataflow.source_functional.v2",
     caseSignatureRef(),
     {},
     {},
@@ -187,42 +187,6 @@ bool cachedReplayMeetsLimits(
   return cached.replay->wavefrontSteps <= limits.maxWavefrontSteps &&
          cached.replay->eventCount <= limits.maxEventCount &&
          cached.replay->memoryBytesCompared <= limits.maxRetainedCaptureBytes;
-}
-
-llvm::Expected<CachedReplayResult> classifyReplayResult(
-    llvm::Expected<sim::SourceBackedDfgValidationResult> replay) {
-  if (replay) {
-    ReplayResultKind kind = ReplayResultKind::Unsupported;
-    switch (replay->status) {
-    case sim::SourceBackedDfgValidationStatus::Equivalent:
-      kind = ReplayResultKind::Equivalent;
-      break;
-    case sim::SourceBackedDfgValidationStatus::Mismatch:
-      kind = ReplayResultKind::Mismatch;
-      break;
-    case sim::SourceBackedDfgValidationStatus::Inapplicable:
-      kind = ReplayResultKind::Inapplicable;
-      break;
-    }
-    return CachedReplayResult{kind, std::move(*replay)};
-  }
-
-  std::error_code code;
-  std::string message;
-  llvm::raw_string_ostream stream(message);
-  llvm::handleAllErrors(std::move(replay).takeError(),
-                        [&](const llvm::ErrorInfoBase &failure) {
-                          code = failure.convertToErrorCode();
-                          failure.log(stream);
-                        });
-  stream.flush();
-  if (code == std::make_error_code(std::errc::not_supported))
-    return CachedReplayResult{ReplayResultKind::Unsupported, std::nullopt};
-  if (code == std::make_error_code(std::errc::timed_out))
-    return CachedReplayResult{ReplayResultKind::CancelledOrTimeout,
-                              std::nullopt};
-  return llvm::createStringError(code ? code : llvm::inconvertibleErrorCode(),
-                                 "%s", message.c_str());
 }
 
 llvm::Expected<std::shared_ptr<const CachedReplayResult>>
@@ -498,10 +462,12 @@ llvm::Error primeCanonicalDataflowFunctionalReplay(
   const auto publishReplayCase =
       detail::createSourceBackedReplayCasePublisher(
           artifactStore, invocation.candidate.canonicalDataflow);
-  auto classified = classifyReplayResult(sim::validateSourceBackedDfgReplay(
-      invocation.sourceProgram, invocation.candidate,
-      invocation.simulationWorkload, invocation.simulationRuntimeInput,
-      invocation.limits, &invocation.sourceObservations, publishReplayCase));
+  auto classified = detail::classifySourceBackedReplay(
+      sim::validateSourceBackedDfgReplay(
+          invocation.sourceProgram, invocation.candidate,
+          invocation.simulationWorkload, invocation.simulationRuntimeInput,
+          invocation.limits, &invocation.sourceObservations, publishReplayCase),
+      "canonical_dataflow_functional_replay");
   if (!classified)
     return classified.takeError();
 

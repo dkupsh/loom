@@ -1,12 +1,15 @@
 #include "StructuredEvaluationInvocationCacheInternal.h"
 
 #include "Common/ArtifactLocalReference.h"
+#include "Common/MappingDebugLog.h"
 #include "Dataflow/IR/DataflowCanonicalArtifact.h"
 #include "Simulator/SimulationArtifacts.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/raw_ostream.h"
 
+#include <system_error>
 #include <utility>
 
 using namespace loom;
@@ -246,6 +249,61 @@ loom::evaluation::models::detail::importCachedFabricRoot(
   }
   auto [found, inserted] = impl.fabricRoots.try_emplace(reference, sealed);
   return inserted ? sealed : found->second;
+}
+
+llvm::Expected<loom::evaluation::models::detail::StructuredCachedReplayResult>
+loom::evaluation::models::detail::classifySourceBackedReplay(
+    llvm::Expected<sim::SourceBackedDfgValidationResult> replay,
+    llvm::StringRef failureScope) {
+  if (replay) {
+    StructuredReplayResultKind kind = StructuredReplayResultKind::Unsupported;
+    switch (replay->status) {
+    case sim::SourceBackedDfgValidationStatus::Equivalent:
+      kind = StructuredReplayResultKind::Equivalent;
+      break;
+    case sim::SourceBackedDfgValidationStatus::Mismatch:
+      kind = StructuredReplayResultKind::Mismatch;
+      break;
+    case sim::SourceBackedDfgValidationStatus::Inapplicable:
+      kind = StructuredReplayResultKind::Inapplicable;
+      break;
+    }
+    return StructuredCachedReplayResult{kind, std::move(*replay)};
+  }
+
+  std::error_code code;
+  std::string message;
+  llvm::raw_string_ostream stream(message);
+  llvm::handleAllErrors(std::move(replay).takeError(),
+                        [&](const llvm::ErrorInfoBase &failure) {
+                          code = failure.convertToErrorCode();
+                          failure.log(stream);
+                        });
+  stream.flush();
+  if (code == std::make_error_code(std::errc::not_supported)) {
+    mapping_debug::emit(
+        mapping_debug::Level::Detail, mapping_debug::Stage::DataflowLowering,
+        mapping_debug::Event::MappingFailure, [&](llvm::json::Object &fields) {
+          fields["failure_scope"] = failureScope;
+          fields["closure_status"] = "proven_infeasible";
+          fields["diagnostic"] = message;
+        });
+    return StructuredCachedReplayResult{StructuredReplayResultKind::Unsupported,
+                                        std::nullopt};
+  }
+  if (code == std::make_error_code(std::errc::timed_out)) {
+    mapping_debug::emit(
+        mapping_debug::Level::Summary, mapping_debug::Stage::DataflowLowering,
+        mapping_debug::Event::MappingFailure, [&](llvm::json::Object &fields) {
+          fields["failure_scope"] = failureScope;
+          fields["closure_status"] = "cancelled_or_timeout";
+          fields["diagnostic"] = message;
+        });
+    return StructuredCachedReplayResult{
+        StructuredReplayResultKind::CancelledOrTimeout, std::nullopt};
+  }
+  return llvm::createStringError(code ? code : llvm::inconvertibleErrorCode(),
+                                 "%s", message.c_str());
 }
 
 sim::SourceBackedDfgReplayCasePublisher

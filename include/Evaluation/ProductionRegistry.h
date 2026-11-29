@@ -27,14 +27,14 @@ enum class BuiltinEvaluationCase : std::uint32_t {
 enum class BuiltinEvaluationModel : std::uint32_t {
   StructuredFabricLowConfidence = 2,
   CanonicalDataflowFabricLowConfidence = 3,
-  StructuredProgramFunctional = 4,
+  LegacyStructuredProgramFunctional = 4,
   DfgSimulator = 5,
   FpaModelParameterCalibration = 6,
   StructuredFabricCalibratedFpa = 7,
   CanonicalDataflowFabricCalibratedFpa = 8,
   CgraSimulator = 9,
   SimulationExecutionComparison = 10,
-  CanonicalDataflowSourceFunctional = 11,
+  LegacyCanonicalDataflowSourceFunctional = 11,
   CadenceVoltusStaticRail = 12,
   FabricLowConfidence = 13,
   FabricCalibratedFpa = 14,
@@ -46,6 +46,8 @@ enum class BuiltinEvaluationModel : std::uint32_t {
   OpenRoadRoutedStaticFpa = 20,
   MappedRtlSimulator = 21,
   ApplicationProductOracle = 22,
+  StructuredProgramFunctional = 23,
+  CanonicalDataflowSourceFunctional = 24,
 };
 
 constexpr EvaluationCaseKind

@@ -217,58 +217,6 @@ bool cachedReplayMeetsLimits(
          cached.replay->memoryBytesCompared <= limits.maxRetainedCaptureBytes;
 }
 
-llvm::Expected<CachedReplayResult> classifyReplayResult(
-    llvm::Expected<sim::SourceBackedDfgValidationResult> replay) {
-  if (replay) {
-    ReplayResultKind kind = ReplayResultKind::Unsupported;
-    switch (replay->status) {
-    case sim::SourceBackedDfgValidationStatus::Equivalent:
-      kind = ReplayResultKind::Equivalent;
-      break;
-    case sim::SourceBackedDfgValidationStatus::Mismatch:
-      kind = ReplayResultKind::Mismatch;
-      break;
-    case sim::SourceBackedDfgValidationStatus::Inapplicable:
-      kind = ReplayResultKind::Inapplicable;
-      break;
-    }
-    return CachedReplayResult{kind, std::move(*replay)};
-  }
-
-  std::error_code code;
-  std::string message;
-  llvm::raw_string_ostream stream(message);
-  llvm::handleAllErrors(std::move(replay).takeError(),
-                        [&](const llvm::ErrorInfoBase &failure) {
-                          code = failure.convertToErrorCode();
-                          failure.log(stream);
-                        });
-  stream.flush();
-  if (code == std::make_error_code(std::errc::not_supported)) {
-    mapping_debug::emit(
-        mapping_debug::Level::Detail, mapping_debug::Stage::DataflowLowering,
-        mapping_debug::Event::MappingFailure, [&](llvm::json::Object &fields) {
-          fields["failure_scope"] = "structured_functional_replay";
-          fields["closure_status"] = "proven_infeasible";
-          fields["diagnostic"] = message;
-        });
-    return CachedReplayResult{ReplayResultKind::Unsupported, std::nullopt};
-  }
-  if (code == std::make_error_code(std::errc::timed_out)) {
-    mapping_debug::emit(
-        mapping_debug::Level::Summary, mapping_debug::Stage::DataflowLowering,
-        mapping_debug::Event::MappingFailure, [&](llvm::json::Object &fields) {
-          fields["failure_scope"] = "structured_functional_replay";
-          fields["closure_status"] = "cancelled_or_timeout";
-          fields["diagnostic"] = message;
-        });
-    return CachedReplayResult{ReplayResultKind::CancelledOrTimeout,
-                              std::nullopt};
-  }
-  return llvm::createStringError(code ? code : llvm::inconvertibleErrorCode(),
-                                 "%s", message.c_str());
-}
-
 llvm::ArrayRef<std::uint8_t> configSchemaBytes() {
   static constexpr llvm::StringLiteral descriptor =
       "loom.structured_functional.config.1.0";
@@ -304,7 +252,7 @@ const ResolvedModelConfigViewContract kConfigView{
 const EvaluationModelDescriptor kModelDescriptor{
     builtinEvaluationModelKind(kModel),
     "structured_program_functional",
-    "loom.structured_program.functional.v1",
+    "loom.structured_program.functional.v2",
     caseSignatureRef(),
     {},
     {},
@@ -710,10 +658,12 @@ llvm::Error primeStructuredProgramFunctionalReplay(
   const auto publishReplayCase =
       detail::createSourceBackedReplayCasePublisher(
           artifactStore, invocation.candidate.canonicalDataflow);
-  auto classified = classifyReplayResult(sim::validateSourceBackedDfgReplay(
-      invocation.sourceProgram, invocation.candidate,
-      invocation.simulationWorkload, invocation.simulationRuntimeInput,
-      invocation.limits, &invocation.sourceObservations, publishReplayCase));
+  auto classified = detail::classifySourceBackedReplay(
+      sim::validateSourceBackedDfgReplay(
+          invocation.sourceProgram, invocation.candidate,
+          invocation.simulationWorkload, invocation.simulationRuntimeInput,
+          invocation.limits, &invocation.sourceObservations, publishReplayCase),
+      "structured_functional_replay");
   if (!classified)
     return classified.takeError();
   mapping_debug::emit(
