@@ -757,18 +757,15 @@ bool collectPointerAccessElementType(mlir::Value pointer,
   return true;
 }
 
-std::optional<mlir::Type>
-pointerLaneAccessElementType(mlir::BlockArgument pointer,
-                             mlir::LLVM::GEPOp update,
-                             mlir::scf::ConditionOp condition,
-                             mlir::Operation *comparison = nullptr) {
+std::optional<mlir::Type> pointerLaneAccessElementType(
+    mlir::BlockArgument pointer, mlir::LLVM::GEPOp update,
+    mlir::Operation *feedback, mlir::Operation *comparison = nullptr) {
   mlir::Type accessType;
   bool foundAccess = false;
   mlir::Region *region = pointer.getOwner()->getParent();
   if (!collectPointerAccessElementType(pointer, update.getOperation(), region,
                                        accessType, foundAccess, comparison) ||
-      !collectPointerAccessElementType(update.getResult(),
-                                       condition.getOperation(), region,
+      !collectPointerAccessElementType(update.getResult(), feedback, region,
                                        accessType, foundAccess, comparison) ||
       !foundAccess)
     return std::nullopt;
@@ -1253,6 +1250,68 @@ mlir::Value buildDerivedPointer(mlir::OpBuilder &builder,
       lane.base, mlir::ValueRange{offset}, lane.derivedNoWrapFlags);
   derived->setDiscardableAttrs(update->getDiscardableAttrDictionary());
   return derived.getResult();
+}
+
+void normalizeInferredCountedPointerAddresses(mlir::Operation *selection,
+                                              unsigned width) {
+  selection->walk([&](mlir::scf::ForOp loop) {
+    auto iv =
+        llvm::dyn_cast<mlir::IntegerType>(loop.getInductionVar().getType());
+    auto lower = integerConstant(loop.getLowerBound());
+    auto step = integerConstant(loop.getStep());
+    if (!iv || iv.getWidth() > width || loop.getUnsignedCmp() || !lower ||
+        !lower.getValue().isZero() || !step || !step.getValue().isOne())
+      return;
+
+    auto *yield = loop.getBody()->getTerminator();
+    for (auto [ordinal, lane] : llvm::enumerate(loop.getRegionIterArgs())) {
+      if (!loop.getResult(ordinal).use_empty() ||
+          !llvm::isa<mlir::LLVM::LLVMPointerType>(lane.getType()))
+        continue;
+      auto update =
+          yield->getOperand(ordinal).getDefiningOp<mlir::LLVM::GEPOp>();
+      using Flags = mlir::LLVM::GEPNoWrapFlags;
+      if (!update || update.getBase() != lane || !update->hasOneUse() ||
+          !mlir::LLVM::bitEnumContainsAny(update.getNoWrapFlags(),
+                                          Flags::inboundsFlag))
+        continue;
+      auto index = constantGepIndex(update);
+      auto element = pointerLaneAccessElementType(lane, update, yield);
+      if (!index || !element)
+        continue;
+      auto stride = constantElementStride(update, *index, *element);
+      auto advance =
+          analysis::resolveLinearMemoryAddress(update, *element, width);
+      if (!stride || !stride->isSignedIntN(width) || !advance ||
+          width != advance->llvmIndexBitWidth ||
+          !analysis::provesExactRootRelativeOffset(*advance))
+        continue;
+
+      mlir::OpBuilder builder = mlir::OpBuilder::atBlockBegin(loop.getBody());
+      auto loc = update.getLoc();
+      auto type = builder.getIntegerType(width);
+      mlir::Value iteration = loop.getInductionVar();
+      if (iv != type)
+        iteration = mlir::arith::ExtSIOp::create(builder, loc, type, iteration);
+      auto scale = mlir::arith::ConstantOp::create(
+          builder, loc, type,
+          builder.getIntegerAttr(type, stride->sextOrTrunc(width)));
+      mlir::Value offset =
+          mlir::arith::MulIOp::create(builder, loc, iteration, scale);
+      PointerInductionLane projection{static_cast<unsigned>(ordinal),
+                                      loop.getInitArgs()[ordinal],
+                                      update,
+                                      *element,
+                                      {},
+                                      Flags::inbounds};
+      lane.replaceAllUsesExcept(
+          buildDerivedPointer(builder, projection, offset, loc), update);
+      // No use observes the exit pointer. Keeping this lane invariant makes
+      // its dead feedback removable without changing the loop's block lineage.
+      yield->setOperand(ordinal, lane);
+      update.erase();
+    }
+  });
 }
 
 mlir::Value materializeElementStride(mlir::OpBuilder &builder,
@@ -2001,6 +2060,9 @@ materializeAddressIndexContract(mlir::ModuleOp module,
   if (llvm::Error error =
           rewritePointerSelections(selectedOperation, *effectiveWidth))
     return reject(llvm::toString(std::move(error)));
+  if (!canonicalIndexWidth)
+    normalizeInferredCountedPointerAddresses(selectedOperation,
+                                             *effectiveWidth);
 
   llvm::SmallVector<mlir::Operation *, 8> rootRelativeAccesses;
   std::string addressFailure;
@@ -2038,6 +2100,15 @@ materializeAddressIndexContract(mlir::ModuleOp module,
       }
       return mlir::WalkResult::advance();
     }
+    // An inferred address contract can retain the actual pointer on an
+    // object service. A carried pointer may identify that object while
+    // pointing past the service base on subsequent iterations.
+    if (!canonicalIndexWidth &&
+        lowering::resolveMemoryServiceBoundaryRoot(resolved->root,
+                                                   isSelectionBoundaryRoot) &&
+        !lowering::resolveFixedMemoryServiceBase(resolved->root,
+                                                 isSelectionBoundaryRoot))
+      return mlir::WalkResult::advance();
     rootRelativeAccesses.push_back(operation);
     return mlir::WalkResult::advance();
   });

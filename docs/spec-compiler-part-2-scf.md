@@ -1791,13 +1791,19 @@ may remain a first-class Spatial value if OperationSchema,
 Fabric capability, provider, and simulator contracts admit it. A candidate is
 non-finalizable only when neither exact representation is supported; no pass
 invents a dynamic memory capability or silently casts a pointer to one.
+An inferred zero-based, unit-step counted loop with an unobserved exit
+pointer can derive each iteration's pointer directly from the initial object
+and the exact inbounds constant stride.
 
 Every selected LLVM load or store must resolve one memory-service root at the
 exact Spatial boundary. Candidate preflight and graph-memory lowering consume
-the same pointer-lineage resolver. A pointer-addressed candidate with an
-unbound access that cannot use a stored origin or guarded branch service is
-non-finalizable. A global address defined inside an outlined
-scope, including an inlined call, is captured from the invoking host scope.
+the same pointer-lineage resolver. An inferred address contract can retain a
+carried pointer as the address operand when its object service is known and
+its displacement from the service base varies across iterations. A
+pointer-addressed candidate with an unbound access that cannot use a stored
+origin or guarded branch service is non-finalizable. A global address defined
+inside an outlined scope is captured from the invoking host scope, including
+when the definition came from an inlined call.
 Accesses to that global execute under their original guards. A pointer loaded
 from a descriptor may be an ordinary Spatial value. Using it for a second
 memory access also requires an independently bound service capability. A
