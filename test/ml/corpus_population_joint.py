@@ -88,7 +88,7 @@ def corpus_config(args, work):
     fabrics = (
         fabric("train", train, 13, 1, 56, 125),
         fabric("other-train", train, 4, 2, 4, 0),
-        fabric("validation", validation, 11, 3, 20, 250),
+        fabric("validation", validation, 11, 3, 24, 250),
         fabric("test", test, 11, 4, 20, 125),
         fabric("small-test", test, 4, 4, 4, 0),
     )
@@ -113,7 +113,8 @@ def corpus_config(args, work):
         lineage(train, "train", dict(combinator="ForkJoin", children=[chain, band]), 221),
         lineage(validation, "validation", leaf("SerialChain", {"depth": 4}, "I64"), 91),
         lineage(validation, "validation", leaf("SimdBand", {"lanes": 4}, "I64"), 121),
-        lineage(validation, "validation", leaf("Strided", {"stride": 7}), 123),
+        lineage(validation, "validation",
+                leaf("Reconvergent", {"short_depth": 2, "long_depth": 6}), 130),
         lineage(test, "test", leaf("SimdBand", {"lanes": 4}, "F32", "FloatArithmetic"), 121),
         lineage(test, "test", leaf("SerialChain", {"depth": 4}, "I32", "BitwiseAndShift"), 91),
     )
