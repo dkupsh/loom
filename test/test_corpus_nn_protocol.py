@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import sys
 import tempfile
 import unittest
@@ -16,6 +17,7 @@ sys.path.insert(0, str(TEST_ROOT))
 
 import corpus_inventory  # noqa: E402
 import corpus_workload_provider  # noqa: E402
+from corpus_d0_provenance import cmsis_nn_adapter_build_evidence  # noqa: E402
 from corpus_workload_errors import (  # noqa: E402
     CmsisNnProtocolSourceUnavailable,
     WorkloadProviderError,
@@ -878,31 +880,63 @@ class GeneratedCmsisNnProtocolTest(unittest.TestCase):
                         (workload.protocol[0].symbol,),
                     )
 
-    def test_private_buffer_size_query_compiles_at_its_attested_source(self) -> None:
+    def test_private_adapter_rejects_a_different_prevailing_object(self) -> None:
         workload = _workload("arm-convolve-s8-get-buffer-size-mve")
         external_root = corpus_inventory.resolve_externals_root(ROOT)
-        (definition,) = workload.producer.definitions
-        owner = external_root / definition.removeprefix("externals/")
         with tempfile.TemporaryDirectory(dir=ROOT / "temp") as directory:
+            root = Path(directory)
             harness = corpus_workload_provider.materialize_cmsis_nn_harness(
-                (workload,), external_root, Path(directory) / "harness"
+                (workload,), external_root, root / "harness"
             )
             (symbol,) = harness.protocol_symbols(workload.executable)
             adapter = harness.protocol_source(workload.executable)
-            self.assertEqual(harness.inline_definitions(workload.executable), (owner,))
-            self.assertIn(f'#include "{owner}"', adapter.read_text())
-            self.assertIn(
-                f"return {workload.protocol[0].symbol}(input, filter);",
-                adapter.read_text(),
+            build = root / "target"
+            (build / "workloads").mkdir(parents=True)
+            (build / "compile_commands.json").write_text(json.dumps([
+                {
+                    "directory": str(build),
+                    "file": str(adapter),
+                    "output": "PrivateAdapter.o",
+                },
+                {
+                    "directory": str(build),
+                    "file": str(adapter.with_name("OperatorProtocol.c")),
+                    "output": "OperatorProtocol.o",
+                },
+            ]))
+            resolution = build / "workloads" / f"{workload.executable}.resolution.txt"
+            resolution.write_text(
+                f"-r=PrivateAdapter.o,{symbol},l\n"
+                f"-r=OperatorProtocol.o,{symbol},pl\n"
             )
-            runner = adapter.with_name("OperatorProtocol.c").read_text()
-            self.assertIn(f"{symbol}(&kInputDimensions, &kFilterDimensions)", runner)
-            self.assertIn("const int32_t expected = 704;", runner)
-            cmake = (harness.source_dir / "CMakeLists.txt").read_text()
-            self.assertIn(str(adapter), cmake)
-            self.assertNotIn(definition.removeprefix("externals/cmsis-nn/"), cmake)
+            with self.assertRaisesRegex(ValueError, "not the prevailing protocol definition"):
+                cmsis_nn_adapter_build_evidence(build, workload, external_root, symbol)
 
-    def test_unavailable_protocols_keep_their_original_selection(self) -> None:
+    def test_private_adapter_source_and_digest_mismatches_fail_link_preparation(self) -> None:
+        workload = _workload("arm-convolve-s8-get-buffer-size-mve")
+        external_root = corpus_inventory.resolve_externals_root(ROOT)
+        (source,) = workload.sources
+        relative = source.removeprefix("externals/")
+        original = (external_root / relative).read_bytes()
+        with tempfile.TemporaryDirectory(dir=ROOT / "temp") as directory:
+            root = Path(directory)
+            owner = root / relative
+            owner.parent.mkdir(parents=True)
+            owner.write_bytes(original)
+            owner.with_name("other.c").write_text("int unrelated(void) { return 0; }\n")
+            changed = dataclasses.replace(
+                workload, sources=(source, str(Path(source).with_name("other.c")))
+            )
+            with self.assertRaisesRegex(WorkloadProviderError, "requires its pinned") as failure:
+                corpus_workload_provider.validate_cmsis_nn_harness_row(changed, root)
+            self.assertIs(type(failure.exception), WorkloadProviderError)
+
+            owner.write_bytes(original + b"\n")
+            with self.assertRaisesRegex(WorkloadProviderError, "requires its pinned") as failure:
+                corpus_workload_provider.validate_cmsis_nn_harness_row(workload, root)
+            self.assertIs(type(failure.exception), WorkloadProviderError)
+
+    def test_pinned_closure_refuses_unavailable_protocol_definitions(self) -> None:
         cases = (
             "arm-nn-is-convolve-1-x-n",
             "arm-nn-is-convolve-1x1-fast",
@@ -919,6 +953,30 @@ class GeneratedCmsisNnProtocolTest(unittest.TestCase):
                     corpus_workload_provider.validate_cmsis_nn_harness_row(
                         workload, external_root
                     )
+
+    def test_definition_in_an_unselected_source_or_header_fails_link_preparation(self) -> None:
+        workload = _workload("arm-nn-is-convolve-1x1")
+        symbol = workload.protocol[0].symbol
+        with tempfile.TemporaryDirectory(dir=ROOT / "temp") as directory:
+            root = Path(directory)
+            for folder in ("Source", "Include"):
+                (root / "cmsis-nn" / folder).mkdir(parents=True)
+            producer = dataclasses.replace(
+                workload.producer, definitions=("externals/cmsis-nn/Include/selected.h",)
+            )
+            workload = dataclasses.replace(workload, producer=producer)
+            (root / "cmsis-nn/Include/selected.h").write_text(f"int {symbol}(void);\n")
+            for relative in ("Include/unselected.h", "Source/nested/unselected.c"):
+                with self.subTest(relative=relative):
+                    other = root / "cmsis-nn" / relative
+                    other.parent.mkdir(parents=True, exist_ok=True)
+                    other.write_text(f"int {symbol}(void) {{ return 0; }}\n")
+                    try:
+                        with self.assertRaisesRegex(WorkloadProviderError, relative) as failure:
+                            corpus_workload_provider.validate_cmsis_nn_harness_row(workload, root)
+                        self.assertIs(type(failure.exception), WorkloadProviderError)
+                    finally:
+                        other.unlink()
 
     def test_generated_elementwise_mul_protocols_use_independent_oracles(self) -> None:
         expectations = {

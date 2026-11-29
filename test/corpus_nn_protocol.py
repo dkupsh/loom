@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +36,10 @@ _PRIVATE_CONVOLUTION_SOURCE = (
 )
 _PRIVATE_CONVOLUTION_SOURCE_SHA256 = (
     "b5c374866e86bf6a20bebc27bb4694acda13e9df1e830e2844e43ab662479ecb"
+)
+_C_COMMENTS_AND_LITERALS = re.compile(
+    r"""/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'""",
+    re.DOTALL,
 )
 
 
@@ -1638,60 +1643,72 @@ def _validate_protocol_declarations(
         )
 
 
-def _compiled_definition_owner(
-    symbol: str,
-    source_owners: tuple[Path, ...],
-) -> Path:
-    definition = re.compile(
-        rf"\b{re.escape(symbol)}\s*\([^;{{}}]*\)\s*{{",
-        re.DOTALL,
+def _c_source(path: Path) -> str:
+    try:
+        source = path.read_text(encoding="utf-8").replace("\\\n", "")
+    except UnicodeError as error:
+        raise WorkloadProviderError(f"cannot inspect CMSIS-NN source: {path}") from error
+    return _C_COMMENTS_AND_LITERALS.sub(
+        lambda match: " " + "\n" * match[0].count("\n")
+        if match[0].startswith("/") else match[0],
+        source,
     )
-    owners = [
-        owner
-        for owner in source_owners
-        if definition.search(owner.read_text(encoding="utf-8"))
-    ]
-    if not owners:
-        raise CmsisNnProtocolSourceUnavailable(
-            f"pinned CMSIS-NN translation units do not define {symbol}"
-        )
-    if len(owners) != 1:
-        raise WorkloadProviderError(
-            "generated CMSIS-NN protocol must resolve one compiled definition: "
-            f"{symbol}"
-        )
-    return owners[0]
 
 
-def _header_definition_owner(
+def _refuse_missing_definition(symbol: str, external_root: Path) -> None:
+    root = external_root / "cmsis-nn"
+    spelling = re.compile(rf"\b{re.escape(symbol)}\b")
+    # Prototypes can name an unavailable function. Any other occurrence may
+    # introduce a definition, including through a macro or an attribute.
+    prototype = re.compile(
+        rf"^[ \t]*(?:[A-Za-z_]\w*[ \t*]+)+{re.escape(symbol)}"
+        r"""\s*\([^;{}#"'()]*\)\s*;""",
+        re.MULTILINE,
+    )
+
+    def scan_error(error: OSError) -> None:
+        raise error
+
+    for folder in ("Source", "Include"):
+        for directory, subdirs, files in os.walk(root / folder, onerror=scan_error):
+            if any((Path(directory) / name).is_symlink() for name in subdirs):
+                raise WorkloadProviderError(
+                    f"cannot verify CMSIS-NN definition absence through a directory link: {directory}"
+                )
+            for name in files:
+                path = Path(directory) / name
+                if folder == "Source" and path.suffix != ".c":
+                    continue
+                if spelling.search(prototype.sub("", _c_source(path))):
+                    raise WorkloadProviderError(
+                        f"CMSIS-NN protocol {symbol} has a possible unresolved definition in "
+                        f"{path.relative_to(root)}"
+                    )
+    raise CmsisNnProtocolSourceUnavailable(
+        f"pinned CMSIS-NN Source and Include trees have no definition of {symbol}"
+    )
+
+
+def _protocol_definition_owner(
     symbol: str,
-    workload: corpus_inventory.ProgramWorkload,
+    owner_paths: tuple[str, ...],
     external_root: Path,
 ) -> Path:
-    producer = workload.producer
-    if not isinstance(producer, corpus_inventory.CmsisNnGeneratedWorkloadProducer):
-        raise WorkloadProviderError(
-            f"workload is not a generated CMSIS-NN protocol: {workload.identity}"
-        )
     definition = re.compile(
         rf"\b{re.escape(symbol)}\s*\([^;{{}}]*\)\s*{{",
         re.DOTALL,
     )
     owners = [
         owner
-        for owner in (
-            _owned_path(raw_owner, external_root) for raw_owner in producer.definitions
-        )
-        if definition.search(owner.read_text(encoding="utf-8"))
+        for owner in (_owned_path(path, external_root) for path in owner_paths)
+        if definition.search(_c_source(owner))
     ]
     if not owners:
-        raise CmsisNnProtocolSourceUnavailable(
-            f"pinned CMSIS-NN headers do not define {symbol}: {workload.identity}"
-        )
+        _refuse_missing_definition(symbol, external_root)
     if len(owners) != 1:
         raise WorkloadProviderError(
-            "generated CMSIS-NN inline protocol must resolve one definition "
-            f"owner: {workload.identity}"
+            "generated CMSIS-NN protocol must resolve one definition owner: "
+            f"{symbol}"
         )
     return owners[0]
 
@@ -1705,7 +1722,7 @@ def _private_convolution_adapter(
         hashlib.sha256(compiled_owner.read_bytes()).hexdigest()
         != _PRIVATE_CONVOLUTION_SOURCE_SHA256
     ):
-        raise CmsisNnProtocolSourceUnavailable(
+        raise WorkloadProviderError(
             f"private CMSIS-NN query requires its pinned translation unit: {workload.identity}"
         )
     return f"""#include "{compiled_owner.as_posix()}"
@@ -1770,19 +1787,13 @@ def render_generated_cmsis_nn_protocol(
             "generated CMSIS-NN protocol has an empty implementation closure: "
             f"{workload.identity}"
         )
-    source_owners = tuple(
-        _owned_path(source, external_root) for source in workload.sources
+    definition_owner = _protocol_definition_owner(
+        public_symbol,
+        producer.definitions if header_only else workload.sources,
+        external_root,
     )
-    compiled_owner = (
-        None
-        if header_only
-        else _compiled_definition_owner(public_symbol, source_owners)
-    )
-    inline_owners = (
-        (_header_definition_owner(public_symbol, workload, external_root),)
-        if header_only
-        else ()
-    )
+    compiled_owner = None if header_only else definition_owner
+    inline_owners = (definition_owner,) if header_only else ()
     _validate_protocol_declarations(workload, external_root)
     private_adapter = None
     if uses_private_cmsis_nn_adapter(workload):

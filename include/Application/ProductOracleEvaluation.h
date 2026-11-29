@@ -18,6 +18,12 @@ struct PreparedProductOracleEvaluation final {
   evaluation::FindingRequestOrdinal functionalMismatchFinding;
 };
 
+llvm::Expected<bool>
+matchesProductOracle(const ProductOracleContract &contract,
+                     const sim::CanonicalValueSequence *returnValue,
+                     llvm::ArrayRef<sim::MemoryObservationPayload> memories,
+                     const BlobStore &blobs);
+
 llvm::Error registerProductOracleEvaluationModel();
 
 llvm::Expected<PreparedProductOracleEvaluation>

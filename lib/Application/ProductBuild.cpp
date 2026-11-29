@@ -1435,7 +1435,8 @@ public:
         *finalLink->linkedModule, invocation->sourceInvocation,
         options_.operatorProtocolSymbols, target_.system, target_.config,
         compilationOptions,
-        makeProductPreMappingOptions(compilationOptions, options_, 1,
+        makeProductPreMappingOptions(compilationOptions, options_,
+                                     dse::singlePreMappingSelectionLimit,
                                      executionControl),
         target_.workspace->artifacts(), target_.workspace->blobs(),
         &*invocation->oracle);
@@ -1449,7 +1450,8 @@ public:
     }
     const auto *completed =
         std::get_if<dse::CompletedPreMappingSelection>(&*preMapping);
-    if (!completed || completed->selected.size() != 1)
+    if (!completed ||
+        completed->selected.size() != dse::singlePreMappingSelectionLimit)
       return productError("loom_pre_mapping_no_feasible_candidate",
                           "no verified software candidate was selected");
     const auto &selected = completed->selected.front();

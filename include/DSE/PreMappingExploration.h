@@ -20,6 +20,8 @@
 
 namespace loom::dse {
 
+inline constexpr std::uint64_t singlePreMappingSelectionLimit = 1;
+
 struct PreMappingExplorationOptions final {
   StructuredOwnershipExplorationOptions ownership;
   PreMappingFrontierPolicy frontier;

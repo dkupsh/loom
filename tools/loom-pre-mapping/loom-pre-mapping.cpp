@@ -488,7 +488,8 @@ int main(int argc, char **argv) {
     loom::dse::PreMappingExplorationOptions exploration{
         {compilationOptions.lowering,
          {loom::evaluation::MetricRequestOrdinal(0),
-          loom::ResolvedObjectiveDirection::Minimize, 1},
+          loom::ResolvedObjectiveDirection::Minimize,
+          loom::dse::singlePreMappingSelectionLimit},
          candidateJobs}};
     exploration.ownership.selectionMode = ownershipSelectionMode;
     exploration.frontier.spectrumEndpoint = spectrumEndpoint;
@@ -553,10 +554,11 @@ int main(int argc, char **argv) {
     }
     auto &completion =
         std::get<loom::dse::CompletedPreMappingSelection>(*outcome);
-    if (completion.selected.size() != 1)
+    if (completion.selected.size() != loom::dse::singlePreMappingSelectionLimit)
       return reportError(::llvm::createStringError(
           ::llvm::inconvertibleErrorCode(),
-          "TopK(1) returned %zu pre-Mapping candidates",
+          "TopK(%" PRIu64 ") returned %zu pre-Mapping candidates",
+          loom::dse::singlePreMappingSelectionLimit,
           completion.selected.size()));
     planSearchComplete = completion.searchComplete();
     if (planSearchComplete && generateSummary->incompleteInvocations != 0)

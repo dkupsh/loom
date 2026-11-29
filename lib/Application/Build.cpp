@@ -1,5 +1,6 @@
 #include "Application/Build.h"
 #include "Application/BuildDiagnostics.h"
+#include "Application/ProductOracleEvaluation.h"
 #include "BuildInternal.h"
 #include "ExecutionGlue.h"
 
@@ -185,26 +186,11 @@ verifyProductSourceOracle(const frontend::StructuredProgramCandidate &program,
   if (!observed)
     return observed.takeError();
   const auto &result = observed->returnValue;
-  if (!result || result->tokenCount != 1 || result->lanes.size() != 1)
-    return invalid("product source oracle requires one return value");
-  const auto &lane = result->lanes.front();
-  if (lane.state != sim::SemanticState::Defined || lane.pointerTarget ||
-      lane.bits.getBitWidth() != 32 || !lane.bits.isZero())
-    return invalid("product source entry did not return zero");
-  if (observed->memories.size() != 1)
-    return invalid("product source oracle requires one output observation");
-  const auto *memory =
-      std::get_if<sim::FullMemoryObservation>(&observed->memories.front());
-  auto expected = blobs.get(oracle.expectedOutput);
-  if (!expected)
-    return expected.takeError();
-  if (!memory || memory->bytes.size() != expected->size() ||
-      !llvm::equal(
-          memory->bytes, *expected,
-          [](const sim::SemanticMemoryByte &actual, std::uint8_t byte) {
-            return actual.state == sim::SemanticState::Defined &&
-                   actual.value == byte;
-          }))
+  auto matched = matchesProductOracle(oracle, result ? &*result : nullptr,
+                                      observed->memories, blobs);
+  if (!matched)
+    return matched.takeError();
+  if (!*matched)
     return invalid("product source output differs from the manifest oracle");
   return llvm::Error::success();
 }

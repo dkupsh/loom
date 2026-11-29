@@ -28,6 +28,7 @@ from loomml.real_inventory import RealFailure
 
 PORTFOLIO = ROOT / "test" / "applications" / "manifest.json"
 INVOCATION_TIMEOUT_SECONDS = 600
+COOPERATIVE_SHUTDOWN_GRACE_SECONDS = 10
 
 
 class InvocationError(RuntimeError):
@@ -326,11 +327,14 @@ def portfolio_row(args, binary: Path, externals: Path, selection: dict) -> dict:
         store = directory / "artifact-store"
         reference = directory / "dataflow.json"
         if selection["build"]["product_execution"] is not None:
+            planning_limit_ms = (
+                INVOCATION_TIMEOUT_SECONDS - COOPERATIVE_SHUTDOWN_GRACE_SECONDS
+            ) * 1000
             selected = invoke(
                 RealFailure.PORTFOLIO_PRE_MAPPING,
                 [product_builder, "pre-mapping", str(directory),
                  f"--final-link-output={final_link}",
-                 f"--mapping-wall-time-limit-ms={INVOCATION_TIMEOUT_SECONDS * 1000}",
+                 f"--mapping-wall-time-limit-ms={planning_limit_ms}",
                  *portfolio_arguments],
                 directory / "pre-mapping.log",
             ).strip()
