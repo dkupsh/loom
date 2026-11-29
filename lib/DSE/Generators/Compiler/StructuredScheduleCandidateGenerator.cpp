@@ -294,6 +294,12 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
   outputs.assign(deferredUnchanged.begin(),
                  deferredUnchanged.begin() + unchangedCount);
   deferredUnchanged = deferredUnchanged.drop_front(unchangedCount);
+  // Modifying an InstructionCore loop alone cannot justify displacing an
+  // unchanged candidate from the Spatial search.
+  const bool restrictToOwnedRegion =
+      config->generationIntent() ==
+          StructuredScheduleGenerationIntent::RequireLogicalThreadDomain ||
+      (invocation && !deferredUnchanged.empty());
   const auto generationOutputLimit =
       boundedLanes
           ? std::optional<std::uint64_t>(unchangedCount + scheduleSlots)
@@ -528,15 +534,10 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
         return provenance.takeError();
       sourceProvenance.assign(provenance->begin(), provenance->end());
     }
-    if (config->generationIntent() ==
-            StructuredScheduleGenerationIntent::RequireLogicalThreadDomain &&
-        !trackedSpatialRegion)
+    if (restrictToOwnedRegion && !trackedSpatialRegion)
       continue;
     const std::optional<frontend::StructuredEntityRef> schedulingScope =
-        config->generationIntent() ==
-                StructuredScheduleGenerationIntent::RequireLogicalThreadDomain
-            ? trackedSpatialRegion
-            : std::nullopt;
+        restrictToOwnedRegion ? trackedSpatialRegion : std::nullopt;
     auto decisions = frontend::enumerateStructuredScheduleDecisions(
         *parent, *exactFabric, config->scopeExpansionLimit(), schedulingScope);
     if (!decisions)

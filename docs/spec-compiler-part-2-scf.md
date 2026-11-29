@@ -722,9 +722,11 @@ passes the cheap exact analysis gates. With a finite output demand, the
 provider reserves up to two slots for distinct materialized schedules while
 keeping room for at least one unchanged parent when the intent permits
 pass-through. These slots bound transformed publications when pass-through is
-allowed, even if some unchanged slots are vacant. It fills unused slots with
-deferred unchanged parents in canonical input order. Filling the transformed
-lane ends exploration before another parent's SCoP analysis. A
+allowed, even if some unchanged slots are vacant. When the bounded pre-Mapping
+invocation defers unchanged parents, it uses the transformed slots for
+schedules within an owned Spatial region. It fills unused slots with deferred
+unchanged parents in canonical input order. Filling the transformed lane
+ends exploration before another parent's SCoP analysis. A
 proposal is not an Artifact or another Schedule representation: it binds the
 typed decision and any frozen exact-SCoP view already produced for that loop to
 the exact enumerating Fabric reference. Provider materialization and exact
