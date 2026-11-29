@@ -1498,7 +1498,8 @@ launch with no Spatial stream ports. The launch must be the thread's sole
 use. The loop that writes the caller's staging allocation stays outside
 the Structured schedule domain. Operations marked `afn` or carrying a
 non-exact accuracy tier are ineligible. An operation the Fabric admits
-remains eligible for ordinary ownership.
+remains eligible for ordinary ownership. Log and exp without an eligible loop
+domain retain ordinary ownership and proceed through Fabric admission.
 
 All staged operations evaluate in one exact ordered loop domain. An ascending
 loop starts at zero and advances by one. A post-tested countdown decrements

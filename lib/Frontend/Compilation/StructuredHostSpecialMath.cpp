@@ -616,6 +616,11 @@ llvm::Error stageHostSpecialMath(PreparedSpatialOwnershipSelection &prepared,
     if (!llvm::isa<mlir::math::CosOp, mlir::math::LogOp, mlir::math::ExpOp>(
             actor))
       return mlir::WalkResult::advance();
+    // Straight-line log and exp remain available to ordinary Fabric
+    // ownership. Their HostCore pre-pass needs an exact loop ordinal.
+    if (!llvm::isa<mlir::math::CosOp>(actor) &&
+        !projectStagingDomain(actor->getBlock(), &spatial.getBody().front()))
+      return mlir::WalkResult::advance();
     auto type = actor->getResult(0).getType();
     auto flags = llvm::cast<mlir::arith::ArithFastMathInterface>(actor)
                      .getFastMathFlagsAttr();
