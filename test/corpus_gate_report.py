@@ -49,7 +49,8 @@ def render_human(
                 f"{result.dfg_simulation.wavefront_steps_per_second:.0f}"
             )
         if not result.passed:
-            line += f"  [{result.category}] {result.detail}"
+            category = result.category.value if result.category is not None else None
+            line += f"  [{category}] {result.detail}"
         lines.append(line)
 
     passed = sum(1 for result in results if result.passed)
@@ -129,7 +130,8 @@ def _category_counts(results: Sequence[CaseResult], *, failed: bool) -> dict[str
     for result in results:
         selected = result.failed if failed else result.unsupported
         if selected and result.category is not None:
-            counts[result.category] = counts.get(result.category, 0) + 1
+            category = result.category.value
+            counts[category] = counts.get(category, 0) + 1
     return counts
 
 

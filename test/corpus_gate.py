@@ -144,32 +144,6 @@ WORKLOAD_STAGES = frozenset({"s0", "d0", "dfg-sim"})
 TARGET_PROFILE = corpus_inventory.PORTABLE_SCALAR_TARGET_PROFILE
 STANDARD_FLOAT16_TARGET_PROFILE = corpus_inventory.STANDARD_FLOAT16_TARGET_PROFILE
 
-# Honest failure categories. "compile"/"raise"/"verify"/"pre-mapping" are
-# nonzero exits from the production tools; "*-artifact" categories mean the
-# tool exited zero but the emitted module is missing, empty, or does not
-# carry the exact target facts (a fabricated or truncated artifact), or its
-# structured counts are missing or malformed; "timeout" means the per-case
-# deadline killed the process group; "internal" means the gate itself hit an
-# unexpected error and never counts as a case pass.
-CATEGORY_COMPILE = RealFailure.COMPILE.value
-CATEGORY_LLVM_ARTIFACT = RealFailure.LLVM_ARTIFACT.value
-CATEGORY_RAISE = RealFailure.RAISE.value
-CATEGORY_S0_ARTIFACT = RealFailure.S0_ARTIFACT.value
-CATEGORY_VERIFY = RealFailure.VERIFY.value
-CATEGORY_PRE_MAPPING = RealFailure.PRE_MAPPING.value
-CATEGORY_D0_ARTIFACT = RealFailure.D0_ARTIFACT.value
-CATEGORY_FINAL_LINK = RealFailure.FINAL_LINK.value
-CATEGORY_FINAL_LINK_ARTIFACT = RealFailure.FINAL_LINK_ARTIFACT.value
-CATEGORY_PAYLOAD_IMPORT = RealFailure.PAYLOAD_IMPORT.value
-CATEGORY_LINKED_LLVM_ARTIFACT = RealFailure.LINKED_LLVM_ARTIFACT.value
-CATEGORY_DFG_SIM = RealFailure.DFG_SIM.value
-CATEGORY_DFG_SIM_ARTIFACT = RealFailure.DFG_SIM_ARTIFACT.value
-CATEGORY_SOURCE_COVERAGE = RealFailure.SOURCE_COVERAGE.value
-CATEGORY_TARGET_PROFILE_UNSUPPORTED = RealFailure.TARGET_PROFILE_UNSUPPORTED.value
-CATEGORY_WORKLOAD_PROVIDER_UNAVAILABLE = RealFailure.WORKLOAD_PROVIDER_UNAVAILABLE.value
-CATEGORY_TIMEOUT = RealFailure.TIMEOUT.value
-CATEGORY_INTERNAL = RealFailure.INTERNAL.value
-
 CXX_SUFFIXES = {".cc", ".cpp", ".cxx"}
 RISCV_GCC_NAME = "riscv64-unknown-elf-gcc"
 
@@ -250,7 +224,7 @@ class DfgExecutionLimits:
 
 @dataclass(frozen=True)
 class StepFailure:
-    category: str
+    category: RealFailure
     detail: str
 
 
@@ -701,7 +675,7 @@ def run_step(
     command: Sequence[str],
     log_path: Path,
     deadline: float,
-    category: str,
+    category: RealFailure,
     *,
     cwd: Path | None = None,
     resource_usage: CaseResourceUsage | None = None,
@@ -710,7 +684,7 @@ def run_step(
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return StepFailure(
-            CATEGORY_TIMEOUT,
+            RealFailure.TIMEOUT,
             f"case deadline exceeded before running: {shlex.join(command)}",
         )
     try:
@@ -756,13 +730,13 @@ def run_step(
                 if resource_usage is not None:
                     resource_usage.account(usage)
                 return StepFailure(
-                    CATEGORY_TIMEOUT,
+                    RealFailure.TIMEOUT,
                     f"deadline exceeded; killed process group {process.pid}: "
                     f"{shlex.join(command)}",
                 )
             if _terminate_process_group(process.pid):
                 return StepFailure(
-                    CATEGORY_INTERNAL,
+                    RealFailure.INTERNAL,
                     "process tree outlived its process-group leader: "
                     f"{shlex.join(command)}",
                 )
@@ -812,7 +786,7 @@ def prepare_linked_workload(
 ) -> LinkedWorkloadModules | StepFailure:
     if not case.sources:
         return StepFailure(
-            CATEGORY_FINAL_LINK,
+            RealFailure.FINAL_LINK,
             "direct-source workload has no source inputs",
         )
 
@@ -833,14 +807,14 @@ def prepare_linked_workload(
             target_object_command(toolchain, suite_flags, source, target_object),
             case_dir / f"source-{ordinal:03d}.compile.log",
             deadline,
-            CATEGORY_COMPILE,
+            RealFailure.COMPILE,
             resource_usage=resource_usage,
         )
         if failure is not None:
             return StepFailure(failure.category, f"{repo_relative}: {failure.detail}")
         defect = binary_artifact_defect(target_object, "target object")
         if defect is not None:
-            return StepFailure(CATEGORY_LLVM_ARTIFACT, f"{repo_relative}: {defect}")
+            return StepFailure(RealFailure.LLVM_ARTIFACT, f"{repo_relative}: {defect}")
         target_objects.append(target_object)
 
     executable = case_dir / "program.elf"
@@ -853,7 +827,7 @@ def prepare_linked_workload(
         ),
         case_dir / "final-link.log",
         deadline,
-        CATEGORY_FINAL_LINK,
+        RealFailure.FINAL_LINK,
         resource_usage=resource_usage,
     )
     if failure is not None:
@@ -865,7 +839,7 @@ def prepare_linked_workload(
     ):
         defect = binary_artifact_defect(path, role)
         if defect is not None:
-            return StepFailure(CATEGORY_FINAL_LINK_ARTIFACT, defect)
+            return StepFailure(RealFailure.FINAL_LINK_ARTIFACT, defect)
 
     linked_bitcode = case_dir / "program.bc"
     clear_artifacts(linked_bitcode)
@@ -873,14 +847,14 @@ def prepare_linked_workload(
         payload_import_command(toolchain, executable, linked_bitcode),
         case_dir / "payload-import.log",
         deadline,
-        CATEGORY_PAYLOAD_IMPORT,
+        RealFailure.PAYLOAD_IMPORT,
         resource_usage=resource_usage,
     )
     if failure is not None:
         return failure
     defect = binary_artifact_defect(linked_bitcode, "validated linked bitcode")
     if defect is not None:
-        return StepFailure(CATEGORY_LINKED_LLVM_ARTIFACT, defect)
+        return StepFailure(RealFailure.LINKED_LLVM_ARTIFACT, defect)
 
     linked_llvm_ir = case_dir / "program.ll"
     clear_artifacts(linked_llvm_ir)
@@ -888,14 +862,14 @@ def prepare_linked_workload(
         disassemble_command(toolchain, linked_bitcode, linked_llvm_ir),
         case_dir / "llvm-dis.log",
         deadline,
-        CATEGORY_LINKED_LLVM_ARTIFACT,
+        RealFailure.LINKED_LLVM_ARTIFACT,
         resource_usage=resource_usage,
     )
     if failure is not None:
         return failure
     defect = llvm_ir_defect(linked_llvm_ir)
     if defect is not None:
-        return StepFailure(CATEGORY_LINKED_LLVM_ARTIFACT, defect)
+        return StepFailure(RealFailure.LINKED_LLVM_ARTIFACT, defect)
 
     return LinkedWorkloadModules(
         target=linked_llvm_ir,
@@ -921,7 +895,7 @@ def import_produced_workload(
         )
     except ValueError:
         return StepFailure(
-            CATEGORY_FINAL_LINK_ARTIFACT,
+            RealFailure.FINAL_LINK_ARTIFACT,
             "produced executable is outside its owning build directory",
         )
     resolution = Path(f"{produced.target_executable}.resolution.txt")
@@ -935,7 +909,7 @@ def import_produced_workload(
     ):
         defect = binary_artifact_defect(path, role)
         if defect is not None:
-            return StepFailure(CATEGORY_FINAL_LINK_ARTIFACT, defect)
+            return StepFailure(RealFailure.FINAL_LINK_ARTIFACT, defect)
 
     linked_bitcode = case_dir / "program.bc"
     clear_artifacts(linked_bitcode)
@@ -943,7 +917,7 @@ def import_produced_workload(
         payload_import_command(toolchain, relative_executable, linked_bitcode),
         case_dir / "payload-import.log",
         deadline,
-        CATEGORY_PAYLOAD_IMPORT,
+        RealFailure.PAYLOAD_IMPORT,
         cwd=produced.target_build_dir,
         resource_usage=resource_usage,
     )
@@ -951,7 +925,7 @@ def import_produced_workload(
         return failure
     defect = binary_artifact_defect(linked_bitcode, "validated linked bitcode")
     if defect is not None:
-        return StepFailure(CATEGORY_LINKED_LLVM_ARTIFACT, defect)
+        return StepFailure(RealFailure.LINKED_LLVM_ARTIFACT, defect)
 
     linked_llvm_ir = case_dir / "program.ll"
     clear_artifacts(linked_llvm_ir)
@@ -959,18 +933,18 @@ def import_produced_workload(
         disassemble_command(toolchain, linked_bitcode, linked_llvm_ir),
         case_dir / "llvm-dis.log",
         deadline,
-        CATEGORY_LINKED_LLVM_ARTIFACT,
+        RealFailure.LINKED_LLVM_ARTIFACT,
         resource_usage=resource_usage,
     )
     if failure is not None:
         return failure
     defect = llvm_ir_defect(linked_llvm_ir)
     if defect is not None:
-        return StepFailure(CATEGORY_LINKED_LLVM_ARTIFACT, defect)
+        return StepFailure(RealFailure.LINKED_LLVM_ARTIFACT, defect)
 
     object_sources, defect = load_compilation_owners(compilation_database)
     if defect is not None:
-        return StepFailure(CATEGORY_FINAL_LINK_ARTIFACT, defect)
+        return StepFailure(RealFailure.FINAL_LINK_ARTIFACT, defect)
     assert object_sources is not None
     return LinkedWorkloadModules(
         target=linked_llvm_ir,
@@ -1031,7 +1005,7 @@ def _cmsis_float16_runtime(
             [toolchain.cc, *target_flags(toolchain), "-O2", "-ffreestanding",
              "-DCOMPILER_RT_HAS_FLOAT16",
              "-c", str(builtins / f"{symbol}.c"), "-o", str(target)],
-            provider_root / f"{symbol}.log", deadline, CATEGORY_FINAL_LINK,
+            provider_root / f"{symbol}.log", deadline, RealFailure.FINAL_LINK,
         )
         if failure is not None:
             return failure
@@ -1099,12 +1073,12 @@ def prepare_workload_providers(
             is corpus_target_profile.TargetProfileDisposition.PROVIDER_UNAVAILABLE
         ):
             results[case.identity] = StepFailure(
-                CATEGORY_WORKLOAD_PROVIDER_UNAVAILABLE,
+                RealFailure.WORKLOAD_PROVIDER_UNAVAILABLE,
                 resolved.detail,
             )
         elif case.producer.kind != "direct-source" and case.identity not in implemented:
             results[case.identity] = StepFailure(
-                CATEGORY_WORKLOAD_PROVIDER_UNAVAILABLE,
+                RealFailure.WORKLOAD_PROVIDER_UNAVAILABLE,
                 "no linked-workload builder is available for producer kind "
                 f"{case.producer.kind}",
             )
@@ -1126,7 +1100,7 @@ def prepare_workload_providers(
                     try:
                         validate_cmsis_nn_harness_row(case, external_root)
                     except (OSError, WorkloadProviderError) as exc:
-                        results[case.identity] = StepFailure(CATEGORY_FINAL_LINK, str(exc))
+                        results[case.identity] = StepFailure(RealFailure.FINAL_LINK, str(exc))
                     else:
                         validated.append(case)
                 provider_cases = validated
@@ -1152,7 +1126,7 @@ def prepare_workload_providers(
                         provider_cases, external_root, provider_root / "harness"
                     )
             except (OSError, WorkloadProviderError) as exc:
-                fail_provider(StepFailure(CATEGORY_FINAL_LINK, str(exc)))
+                fail_provider(StepFailure(RealFailure.FINAL_LINK, str(exc)))
                 continue
 
             target_build = provider_root / "target"
@@ -1178,7 +1152,7 @@ def prepare_workload_providers(
                 ),
                 provider_root / "target-configure.log",
                 time.monotonic() + timeout,
-                CATEGORY_FINAL_LINK,
+                RealFailure.FINAL_LINK,
             )
             if failure is not None:
                 fail_provider(failure)
@@ -1187,7 +1161,7 @@ def prepare_workload_providers(
                 cmake_build_command(target_build, harness.targets, jobs),
                 provider_root / "target-build.log",
                 time.monotonic() + timeout,
-                CATEGORY_FINAL_LINK,
+                RealFailure.FINAL_LINK,
             )
             typed_recipes = (
                 harness.typed_recipe_digests if isinstance(harness, CmsisDspHarness) else None
@@ -1198,7 +1172,7 @@ def prepare_workload_providers(
                     typed_build = dsp_build_evidence(target_build)
                 except (OSError, ValueError, subprocess.SubprocessError) as exc:
                     typed_build = StepFailure(
-                        CATEGORY_FINAL_LINK_ARTIFACT, f"cannot attest CMSIS-DSP typed build: {exc}"
+                        RealFailure.FINAL_LINK_ARTIFACT, f"cannot attest CMSIS-DSP typed build: {exc}"
                     )
             for case in provider_cases:
                 target_executable = harness.executable(target_build, case.executable)
@@ -1224,7 +1198,7 @@ def prepare_workload_providers(
                             )
                     except (GateConfigError, OSError, ValueError) as exc:
                         results[case.identity] = StepFailure(
-                            CATEGORY_FINAL_LINK_ARTIFACT, str(exc)
+                            RealFailure.FINAL_LINK_ARTIFACT, str(exc)
                         )
                         continue
                     results[case.identity] = ProducedWorkload(
@@ -1242,7 +1216,7 @@ def prepare_workload_providers(
                     continue
                 if failure is None:
                     results[case.identity] = StepFailure(
-                        CATEGORY_FINAL_LINK,
+                        RealFailure.FINAL_LINK,
                         f"provider did not produce target {case.executable}",
                     )
                     continue
@@ -1279,7 +1253,7 @@ def run_case(
     resource_usage = CaseResourceUsage()
 
     def finish(
-        category: str | None,
+        category: RealFailure | None,
         detail: str | None,
         outcome: CaseOutcome | None = None,
     ) -> CaseResult:
@@ -1307,7 +1281,7 @@ def run_case(
         if stage in WORKLOAD_STAGES:
             if not isinstance(case, corpus_inventory.ProgramWorkload):
                 return finish(
-                    CATEGORY_INTERNAL,
+                    RealFailure.INTERNAL,
                     "whole-program stage received a source translation-unit row",
                 )
         case_dir = case_out_dir(out_root, case)
@@ -1326,7 +1300,7 @@ def run_case(
                     compile_command(toolchain, suite_flags, source, llvm_ir),
                     case_dir / f"source-{ordinal:03d}.compile.log",
                     deadline,
-                    CATEGORY_COMPILE,
+                    RealFailure.COMPILE,
                     resource_usage=resource_usage,
                 )
                 if failure is not None:
@@ -1335,7 +1309,7 @@ def run_case(
                     )
                 defect = llvm_ir_defect(llvm_ir)
                 if defect is not None:
-                    return finish(CATEGORY_LLVM_ARTIFACT, f"{repo_relative}: {defect}")
+                    return finish(RealFailure.LLVM_ARTIFACT, f"{repo_relative}: {defect}")
             return finish(None, None)
 
         assert isinstance(case, corpus_inventory.ProgramWorkload)
@@ -1347,7 +1321,7 @@ def run_case(
             is corpus_target_profile.TargetProfileDisposition.INCOMPATIBLE_ISA
         ):
             return finish(
-                CATEGORY_TARGET_PROFILE_UNSUPPORTED,
+                RealFailure.TARGET_PROFILE_UNSUPPORTED,
                 resolved_profile.detail,
                 CaseOutcome.UNSUPPORTED,
             )
@@ -1356,7 +1330,7 @@ def run_case(
             is corpus_target_profile.TargetProfileDisposition.PROVIDER_UNAVAILABLE
         ):
             return finish(
-                CATEGORY_WORKLOAD_PROVIDER_UNAVAILABLE,
+                RealFailure.WORKLOAD_PROVIDER_UNAVAILABLE,
                 resolved_profile.detail,
             )
         expected_entry_result: int | None = None
@@ -1374,7 +1348,7 @@ def run_case(
             produced = provider_results.get(case.identity)
             if produced is None:
                 return finish(
-                    CATEGORY_WORKLOAD_PROVIDER_UNAVAILABLE,
+                    RealFailure.WORKLOAD_PROVIDER_UNAVAILABLE,
                     "no linked-workload builder is available for producer kind "
                     f"{case.producer.kind}",
                 )
@@ -1414,17 +1388,17 @@ def run_case(
                 ),
                 case_dir / "dfg-sim.log",
                 deadline,
-                CATEGORY_DFG_SIM,
+                RealFailure.DFG_SIM,
                 resource_usage=resource_usage,
             )
             if failure is not None:
                 return finish(failure.category, failure.detail)
             defect = d0_module_defect(d0_module)
             if defect is not None:
-                return finish(CATEGORY_D0_ARTIFACT, defect)
+                return finish(RealFailure.D0_ARTIFACT, defect)
             report, defect = parse_dfg_simulation_report(report_path)
             if defect is not None:
-                return finish(CATEGORY_DFG_SIM_ARTIFACT, defect)
+                return finish(RealFailure.DFG_SIM_ARTIFACT, defect)
             assert report is not None
             selected_sources, defect = resolve_selected_corpus_sources(
                 prepared,
@@ -1434,7 +1408,7 @@ def run_case(
                 allowed_sources,
             )
             if defect is not None:
-                return finish(CATEGORY_SOURCE_COVERAGE, defect)
+                return finish(RealFailure.SOURCE_COVERAGE, defect)
             graphs = report.graphs
             actors = report.actors
             dfg_totals = report
@@ -1457,23 +1431,23 @@ def run_case(
                 ),
                 case_dir / "pre-mapping.log",
                 deadline,
-                CATEGORY_PRE_MAPPING,
+                RealFailure.PRE_MAPPING,
                 resource_usage=resource_usage,
             )
             if failure is not None:
                 return finish(failure.category, failure.detail)
             defect = d0_module_defect(d0_module)
             if defect is not None:
-                return finish(CATEGORY_D0_ARTIFACT, defect)
+                return finish(RealFailure.D0_ARTIFACT, defect)
             try:
                 evidence = read_d0_evidence(counts_path)
             except ValueError as exc:
-                return finish(CATEGORY_D0_ARTIFACT, str(exc))
+                return finish(RealFailure.D0_ARTIFACT, str(exc))
             graphs = evidence.counts["graphs"]
             actors = evidence.counts["actors"]
             if graphs == 0 or actors == 0:
                 return finish(
-                    CATEGORY_PRE_MAPPING,
+                    RealFailure.PRE_MAPPING,
                     "pre-Mapping selected no nonempty Spatial graph",
                 )
             if d0_selection is not None and evidence.selected_root is not None:
@@ -1488,7 +1462,7 @@ def run_case(
                         )
                     except (OSError, ValueError, subprocess.SubprocessError) as exc:
                         return finish(
-                            CATEGORY_FINAL_LINK_ARTIFACT,
+                            RealFailure.FINAL_LINK_ARTIFACT,
                             f"cannot attest CMSIS-NN Unity build: {exc}",
                         )
                     unity_evidence["unity_build_evidence"] = build_evidence
@@ -1506,28 +1480,28 @@ def run_case(
             raise_command(toolchain, prepared.target, s0_module),
             case_dir / "raise.log",
             deadline,
-            CATEGORY_RAISE,
+            RealFailure.RAISE,
             resource_usage=resource_usage,
         )
         if failure is not None:
             return finish(failure.category, failure.detail)
         defect = s0_module_defect(s0_module)
         if defect is not None:
-            return finish(CATEGORY_S0_ARTIFACT, defect)
+            return finish(RealFailure.S0_ARTIFACT, defect)
         failure = run_step(
             verify_command(toolchain, s0_module),
             case_dir / "verify.log",
             deadline,
-            CATEGORY_VERIFY,
+            RealFailure.VERIFY,
             resource_usage=resource_usage,
         )
         if failure is not None:
             return finish(failure.category, failure.detail)
         return finish(None, None)
     except (GateConfigError, OSError) as exc:
-        return finish(CATEGORY_INTERNAL, f"gate error: {exc}")
+        return finish(RealFailure.INTERNAL, f"gate error: {exc}")
     except Exception:  # noqa: BLE001 - a runner bug must not pass or hang the gate
-        return finish(CATEGORY_INTERNAL, traceback.format_exc().rstrip())
+        return finish(RealFailure.INTERNAL, traceback.format_exc().rstrip())
 
 
 def d0_selection_context(cases, toolchain, external_root, candidate_jobs, config_path):

@@ -15,6 +15,7 @@ TEST_ROOT = ROOT / "test"
 sys.path.insert(0, str(TEST_ROOT))
 
 import corpus_gate  # noqa: E402
+from loomml.real_inventory import RealFailure  # noqa: E402
 import corpus_inventory  # noqa: E402
 import corpus_target_profile  # noqa: E402
 import semantic_baseline  # noqa: E402
@@ -93,7 +94,7 @@ def _valid_summary() -> tuple[dict[str, object], tuple[object, ...]]:
         else:
             common.update(
                 {
-                    "category": corpus_gate.CATEGORY_TARGET_PROFILE_UNSUPPORTED,
+                    "category": RealFailure.TARGET_PROFILE_UNSUPPORTED.value,
                     "detail": profile.detail,
                     "status": "unsupported",
                 }
@@ -125,7 +126,7 @@ def _valid_summary() -> tuple[dict[str, object], tuple[object, ...]]:
             "target": {"triple": corpus_gate.TARGET_TRIPLE},
             "unsupported": unsupported,
             "unsupported_categories": {
-                corpus_gate.CATEGORY_TARGET_PROFILE_UNSUPPORTED: unsupported
+                RealFailure.TARGET_PROFILE_UNSUPPORTED.value: unsupported
             },
         },
         workloads,

@@ -60,15 +60,15 @@ def compile_inventory(args, work):
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     import corpus_target_profile
-    from corpus_gate import CATEGORY_TARGET_PROFILE_UNSUPPORTED
     from corpus_inventory import SourceTranslationUnit
+    from loomml.real_inventory import RealFailure
 
     arm = corpus_target_profile.resolve_target_profile("cmsis-nn", "mve", "riscv64-unknown-elf")
     assert arm.disposition is corpus_target_profile.TargetProfileDisposition.INCOMPATIBLE_ISA
     rows["arm"] = {
         "identity": "cmsis-nn:mve:fixture",
         "manifest_row": {"target_profile": "mve"},
-        "failure": {"category": CATEGORY_TARGET_PROFILE_UNSUPPORTED,
+        "failure": {"category": RealFailure.TARGET_PROFILE_UNSUPPORTED.value,
                     "status": "unsupported", "detail": arm.detail},
     }
     rows["unsigned"] = {"identity": "portfolio:corpus-fixture:unsigned",

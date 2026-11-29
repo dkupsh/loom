@@ -6,6 +6,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
+from loomml.real_inventory import RealFailure
+
 import corpus_inventory
 from corpus_simulation_report import DfgSimulationMetrics
 
@@ -20,7 +22,7 @@ class CaseOutcome(Enum):
 class CaseResult:
     case: corpus_inventory.SourceTranslationUnit | corpus_inventory.ProgramWorkload
     outcome: CaseOutcome
-    category: str | None
+    category: RealFailure | None
     detail: str | None
     duration_seconds: float
     cpu_seconds: float = 0.0
@@ -46,7 +48,7 @@ class CaseResult:
     def as_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
             "case": self.case.case,
-            "category": self.category,
+            "category": self.category.value if self.category is not None else None,
             "cpu_seconds": round(self.cpu_seconds, 6),
             "detail": self.detail,
             "duration_seconds": round(self.duration_seconds, 3),

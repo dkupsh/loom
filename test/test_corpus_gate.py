@@ -38,6 +38,7 @@ sys.path.insert(0, str(TEST_ROOT))
 from config.timeout_budgets import Tier, seconds as timeout_seconds
 
 import corpus_gate  # noqa: E402
+from loomml.real_inventory import RealFailure  # noqa: E402
 import corpus_inventory  # noqa: E402
 import corpus_workload_provider  # noqa: E402
 from corpus_simulation_report import (  # noqa: E402
@@ -308,12 +309,12 @@ class CorpusGateExecutionPolicyTest(unittest.TestCase):
                 [sys.executable, "-c", script],
                 root_path / "step.log",
                 time.monotonic() + timeout_seconds(Tier.ULTRAFAST),
-                corpus_gate.CATEGORY_COMPILE,
+                RealFailure.COMPILE,
             )
             pgid = int(pgid_path.read_text())
             try:
                 self.assertIsNotNone(failure)
-                self.assertEqual(failure.category, corpus_gate.CATEGORY_INTERNAL)
+                self.assertIs(failure.category, RealFailure.INTERNAL)
                 self.assertIn("outlived its process-group leader", failure.detail)
             finally:
                 try:
@@ -939,7 +940,7 @@ class InventoryAggregationTest(CorpusGateTestBase):
         row = {
             "identity": workload.identity, "suite": workload.suite,
             "case": workload.case, "sources": len(workload.sources),
-            "status": "fail", "category": corpus_gate.CATEGORY_PRE_MAPPING,
+            "status": "fail", "category": RealFailure.PRE_MAPPING.value,
             "detail": "downstream failure", "d0_provenance": provenance,
         }
         args = SimpleNamespace(corpus_report=report)
@@ -1310,7 +1311,7 @@ class InventoryAggregationTest(CorpusGateTestBase):
             executable.parent.mkdir(parents=True)
             executable.write_bytes(b"elf")
             return corpus_gate.StepFailure(
-                corpus_gate.CATEGORY_FINAL_LINK,
+                RealFailure.FINAL_LINK,
                 "one provider target failed",
             )
 
@@ -1383,7 +1384,7 @@ class InventoryAggregationTest(CorpusGateTestBase):
             )[workload.identity]
 
         self.assertIsInstance(result, corpus_gate.StepFailure)
-        self.assertEqual(result.category, corpus_gate.CATEGORY_FINAL_LINK_ARTIFACT)
+        self.assertIs(result.category, RealFailure.FINAL_LINK_ARTIFACT)
         self.assertIn("atomic protocol wrapper", result.detail)
 
     def test_standard_float16_provider_uses_an_isolated_profile_build(self) -> None:
@@ -1516,7 +1517,7 @@ class InventoryAggregationTest(CorpusGateTestBase):
         self.assertEqual(summary["cases"][0]["status"], "unsupported")
         self.assertEqual(
             summary["cases"][0]["category"],
-            corpus_gate.CATEGORY_TARGET_PROFILE_UNSUPPORTED,
+            RealFailure.TARGET_PROFILE_UNSUPPORTED.value,
         )
         self.assertIn("requires arm", summary["cases"][0]["detail"])
         self.assertIn("1 unsupported", human)
@@ -1813,7 +1814,7 @@ class InventoryAggregationTest(CorpusGateTestBase):
         self.assertEqual(exit_code, 1)
         result = summary["cases"][0]
         self.assertEqual(result["status"], "fail")
-        self.assertEqual(result["category"], corpus_gate.CATEGORY_PRE_MAPPING)
+        self.assertEqual(result["category"], RealFailure.PRE_MAPPING.value)
         self.assertIn("no nonempty Spatial graph", result["detail"])
 
     def test_dfg_sim_stage_runs_source_backed_comparison_per_workload(self) -> None:

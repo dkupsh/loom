@@ -23,6 +23,7 @@ if str(TEST_ROOT) not in sys.path:
     sys.path.insert(0, str(TEST_ROOT))
 
 import corpus_gate  # noqa: E402
+from loomml.real_inventory import RealFailure  # noqa: E402
 import corpus_inventory  # noqa: E402
 import corpus_target_profile  # noqa: E402
 from corpus_simulation_report import parse_dse_execution_projection  # noqa: E402
@@ -210,7 +211,7 @@ def validate_corpus_summary(
             if (
                 status != "unsupported"
                 or case.get("category")
-                != corpus_gate.CATEGORY_TARGET_PROFILE_UNSUPPORTED
+                != RealFailure.TARGET_PROFILE_UNSUPPORTED.value
                 or case.get("detail") != profile.detail
             ):
                 raise BaselineError(
@@ -241,7 +242,7 @@ def validate_corpus_summary(
     if summary.get("failure_categories") != {}:
         raise BaselineError("corpus contains failure categories")
     expected_unsupported_categories = {
-        corpus_gate.CATEGORY_TARGET_PROFILE_UNSUPPORTED: unsupported
+        RealFailure.TARGET_PROFILE_UNSUPPORTED.value: unsupported
     }
     if summary.get("unsupported_categories") != expected_unsupported_categories:
         raise BaselineError("corpus unsupported categories changed")

@@ -122,7 +122,18 @@ def corpus_outcomes(args, cases, externals: Path) -> tuple[Path, dict]:
             corpus_gate.DEFAULT_DFG_MAX_CAPTURE_BYTES,
         )
         results = [
-            result.as_dict()
+            {
+                "identity": result.case.identity,
+                "suite": result.case.suite,
+                "case": result.case.case,
+                "sources": len(result.case.sources),
+                "status": result.outcome.value,
+                "category": result.category,
+                "detail": result.detail,
+                "d0_provenance": result.d0_provenance,
+                "graphs": result.graphs,
+                "actors": result.actors,
+            }
             for result in corpus_gate.run_cases(
                 cases,
                 "d0",
@@ -215,7 +226,8 @@ def corpus_outcomes(args, cases, externals: Path) -> tuple[Path, dict]:
         else:
             if {"artifact_evidence", "operator_protocol_symbols", "unity_build_evidence"} & recorded.keys():
                 raise ValueError(f"{case.identity}: failed d0 outcome carries successful selection evidence")
-            result["category"] = RealFailure(result["category"])
+            if args.corpus_report:
+                result["category"] = RealFailure(result["category"])
     return root, by_identity
 
 
