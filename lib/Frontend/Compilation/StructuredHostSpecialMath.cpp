@@ -2,6 +2,7 @@
 #include "../Raising/ExactStandardSpelling.h"
 #include "StructuredAddressIndexNarrowing.h"
 
+#include "Common/LLVMCallBoundary.h"
 #include "Common/SpecialMathAccuracy.h"
 #include "Dataflow/IR/DataflowOps.h"
 #include "Dataflow/IR/OperationSchema.h"
@@ -128,9 +129,7 @@ bool hasClosedAcyclicCallers(mlir::ModuleOp module,
         reachable.insert(callee);
         return mlir::WalkResult::advance();
       }
-      auto declaration = llvm::dyn_cast_or_null<mlir::LLVM::LLVMFuncOp>(
-          call.resolveCallableInTable(&symbols));
-      return declaration && declaration.getNocallbackAttr()
+      return hasNoCallbackGuarantee(call.resolveCallableInTable(&symbols))
                  ? mlir::WalkResult::advance()
                  : mlir::WalkResult::interrupt();
     });

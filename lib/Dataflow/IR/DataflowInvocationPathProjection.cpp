@@ -1,5 +1,7 @@
 #include "Dataflow/IR/DataflowCanonicalArtifact.h"
 
+#include "Common/LLVMCallBoundary.h"
+
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/SymbolTable.h"
@@ -40,6 +42,7 @@ class DirectInvocationClosure {
       callers;
   llvm::SmallPtrSet<mlir::Operation *, 16> active;
   llvm::SmallVector<mlir::LLVM::LLVMFuncOp> recursive;
+  bool hasOpaqueDeclaration = false;
 
   llvm::SmallPtrSet<mlir::Operation *, 16>
   ancestors(llvm::ArrayRef<mlir::Operation *> owners) const {
@@ -53,6 +56,73 @@ class DirectInvocationClosure {
         llvm::append_range(pending, found->second);
     }
     return reached;
+  }
+
+  static bool canEscapeToCallback(mlir::Value address,
+                                  mlir::SymbolTableCollection &symbols) {
+    llvm::SmallPtrSet<mlir::Value, 16> visited;
+    llvm::SmallVector<mlir::Value> pending{address};
+    while (!pending.empty()) {
+      mlir::Value value = pending.pop_back_val();
+      if (!visited.insert(value).second)
+        continue;
+      for (mlir::OpOperand &use : value.getUses()) {
+        mlir::Operation *user = use.getOwner();
+        if (llvm::isa<mlir::LLVM::ICmpOp>(user))
+          continue;
+        if (llvm::isa<mlir::LLVM::BitcastOp, mlir::LLVM::AddrSpaceCastOp,
+                      mlir::LLVM::SelectOp>(user)) {
+          pending.push_back(user->getResult(0));
+          continue;
+        }
+        auto call = llvm::dyn_cast<mlir::CallOpInterface>(user);
+        if (!call)
+          return true;
+        auto callee = llvm::dyn_cast_or_null<mlir::LLVM::LLVMFuncOp>(
+            call.resolveCallableInTable(&symbols));
+        if (!callee)
+          return true;
+        if (callee.isExternal()) {
+          if (!loom::hasNoCallbackGuarantee(callee))
+            return true;
+          continue;
+        }
+        auto arguments = call.getArgOperands();
+        if (arguments.empty() ||
+            use.getOperandNumber() < arguments.getBeginOperandIndex())
+          return true;
+        const unsigned ordinal =
+            use.getOperandNumber() - arguments.getBeginOperandIndex();
+        auto &entry = callee.getBody().front();
+        if (ordinal >= arguments.size() || ordinal >= entry.getNumArguments())
+          return true;
+        pending.push_back(entry.getArgument(ordinal));
+      }
+    }
+    return false;
+  }
+
+  bool callbackCanReachOwners(
+      mlir::LLVM::LLVMFuncOp target,
+      const llvm::SmallPtrSetImpl<mlir::Operation *> &reachingOwners,
+      mlir::SymbolTableCollection &symbols) const {
+    llvm::SmallPtrSet<mlir::Operation *, 16> visited;
+    llvm::SmallVector<mlir::LLVM::LLVMFuncOp> pending{target};
+    while (!pending.empty()) {
+      mlir::LLVM::LLVMFuncOp function = pending.pop_back_val();
+      if (reachingOwners.contains(function))
+        return true;
+      if (function.isExternal() || contains(function) ||
+          !visited.insert(function).second)
+        continue;
+      // Address-taken callbacks need not have a direct edge from the entry.
+      function.walk([&](mlir::CallOpInterface call) {
+        if (auto callee = llvm::dyn_cast_or_null<mlir::LLVM::LLVMFuncOp>(
+                call.resolveCallableInTable(&symbols)))
+          pending.push_back(callee);
+      });
+    }
+    return false;
   }
 
 public:
@@ -92,8 +162,10 @@ public:
                                       "' in '" + function.getSymName() + "'");
         return mlir::WalkResult::interrupt();
       }
-      if (callee.isExternal())
+      if (callee.isExternal()) {
+        hasOpaqueDeclaration |= !loom::hasNoCallbackGuarantee(callee);
         return mlir::WalkResult::advance();
+      }
       calls.push_back({call, callee});
       callers[callee.getOperation()].push_back(function.getOperation());
       if (llvm::Error nested = collect(callee))
@@ -112,18 +184,41 @@ public:
   }
 
   llvm::Error
-  requireAcyclicFor(llvm::ArrayRef<mlir::Operation *> owners) const {
-    if (recursive.empty())
+  requireProvablePathsFor(mlir::ModuleOp module,
+                          llvm::ArrayRef<mlir::Operation *> owners) const {
+    if (owners.empty() || (recursive.empty() && !hasOpaqueDeclaration))
       return llvm::Error::success();
     const auto reachingOwners = ancestors(owners);
+    if (hasOpaqueDeclaration) {
+      mlir::SymbolTableCollection symbols;
+      auto checked = module.walk([&](mlir::LLVM::AddressOfOp address) {
+        auto caller = address->getParentOfType<mlir::LLVM::LLVMFuncOp>();
+        if (caller && !contains(caller))
+          return mlir::WalkResult::advance();
+        auto target = symbols.lookupNearestSymbolFrom<mlir::LLVM::LLVMFuncOp>(
+            address, address.getGlobalNameAttr());
+        return target &&
+                       callbackCanReachOwners(target, reachingOwners,
+                                              symbols) &&
+                       canEscapeToCallback(address.getResult(), symbols)
+                   ? mlir::WalkResult::interrupt()
+                   : mlir::WalkResult::advance();
+      });
+      if (checked.wasInterrupted())
+        return unsupportedInvocation("application invocation closure has an "
+                                     "unproved callback to a root owner");
+    }
+    if (recursive.empty())
+      return llvm::Error::success();
     llvm::SmallPtrSet<mlir::Operation *, 16> reachedFromOwners;
     llvm::SmallVector<mlir::Operation *> pending(owners);
     while (!pending.empty()) {
       mlir::Operation *function = pending.pop_back_val();
       if (!reachedFromOwners.insert(function).second)
         continue;
-      for (Edge edge : edges.find(function)->second)
-        pending.push_back(edge.callee.getOperation());
+      if (auto found = edges.find(function); found != edges.end())
+        for (Edge edge : found->second)
+          pending.push_back(edge.callee.getOperation());
     }
     // Each reachable directed cycle contributes a DFS back edge in its
     // strongly connected component. Every member has the same reachability
@@ -191,12 +286,11 @@ CanonicalDataflowProgramView::projectRootThreadLaunchesReachableFromAbiEntry(
     if (!owner || owner.isExternal())
       return invocationPathError(
           "root launch is not owned by a defined LLVM callable");
-    if (closure.contains(owner)) {
+    owners.push_back(owner.getOperation());
+    if (closure.contains(owner))
       roots.push_back(root.ref);
-      owners.push_back(owner.getOperation());
-    }
   }
-  if (llvm::Error error = closure.requireAcyclicFor(owners))
+  if (llvm::Error error = closure.requireProvablePathsFor(module_, owners))
     return error;
   return roots;
 }
@@ -220,13 +314,14 @@ CanonicalDataflowProgramView::projectRootThreadInvocationPathsFromAbiEntry(
   DirectInvocationClosure closure;
   if (llvm::Error error = closure.collect(entry))
     return error;
+  if (llvm::Error error =
+          closure.requireProvablePathsFor(module_, {owner.getOperation()}))
+    return error;
   if (!closure.contains(owner))
     return invocationPathError(
         "root owner '" + owner.getSymName() +
         "' has no direct call path from application entry '" + entrySymbol +
         "'");
-  if (llvm::Error error = closure.requireAcyclicFor({owner.getOperation()}))
-    return error;
   return closure.paths(entry, owner);
 }
 

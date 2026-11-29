@@ -1368,6 +1368,47 @@ module {
     llvm.call @owner() : () -> ()
     llvm.return
   }
+  llvm.func @mutual_a() {
+    llvm.call @mutual_b() : () -> ()
+    llvm.return
+  }
+  llvm.func @mutual_b() {
+    llvm.call @mutual_a() : () -> ()
+    llvm.return
+  }
+  llvm.func @owner_with_recursive_descendant() {
+    %handle = dataflow.thread.launch @t() : () -> !dataflow.thread_token
+    llvm.call @mutual_a() : () -> ()
+    llvm.return
+  }
+  llvm.func @dispatch(!llvm.ptr)
+  llvm.func @inspect(!llvm.ptr) attributes {nocallback}
+  llvm.func @escaping_helper() {
+    %callback = llvm.mlir.addressof @owner : !llvm.ptr
+    llvm.call @dispatch(%callback) : (!llvm.ptr) -> ()
+    llvm.call @escaping_helper() : () -> ()
+    llvm.return
+  }
+  llvm.func @escaped_callback_entry() {
+    llvm.call @escaping_helper() : () -> ()
+    llvm.call @owner() : () -> ()
+    llvm.return
+  }
+  llvm.func @nocallback_entry() {
+    %callback = llvm.mlir.addressof @owner : !llvm.ptr
+    llvm.call @inspect(%callback) : (!llvm.ptr) -> ()
+    llvm.call @owner() : () -> ()
+    llvm.return
+  }
+  llvm.func @callback_bridge() {
+    llvm.call @owner() : () -> ()
+    llvm.return
+  }
+  llvm.func @callback_only_entry() {
+    %callback = llvm.mlir.addressof @callback_bridge : !llvm.ptr
+    llvm.call @dispatch(%callback) : (!llvm.ptr) -> ()
+    llvm.return
+  }
 }
 )mlir";
   auto artifact = finalize(test, source);
@@ -1394,7 +1435,20 @@ module {
   require(test, siblingPaths.size() == 1 &&
                     siblingPaths.front().calls.size() == 1,
           "unrelated recursion changed the exact root invocation path");
-  for (const char *entry : {"unknown_entry", "recursive_entry"}) {
+  auto nocallbackRoots = take(
+      test,
+      view.projectRootThreadLaunchesReachableFromAbiEntry("nocallback_entry"));
+  require(test, nocallbackRoots == roots,
+          "a nocallback declaration obscured the reachable root");
+  auto callbackPaths = view.projectRootThreadInvocationPathsFromAbiEntry(
+      "escaped_callback_entry", roots.front());
+  require(test,
+          !callbackPaths && llvm::errorToErrorCode(callbackPaths.takeError()) ==
+                                std::errc::not_supported,
+          "an escaping callback acquired a finite invocation path");
+  for (const char *entry :
+       {"unknown_entry", "recursive_entry", "owner_with_recursive_descendant",
+        "escaped_callback_entry", "callback_only_entry"}) {
     auto unproved = view.projectRootThreadLaunchesReachableFromAbiEntry(entry);
     require(test, !unproved, "an unproved closure was admitted");
     require(test, llvm::errorToErrorCode(unproved.takeError()) ==

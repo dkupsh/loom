@@ -81,10 +81,14 @@ semantics. Residual `builtin.unrealized_conversion_cast` is invalid Canonical
 Dataflow input. Registered first-class pointer operations execute through the
 same OperationSchema transition authority as every other actor.
 An invocation-local `memref.view` resolves its byte shift and dynamic extents
-from defined exact-one launch values or proven integer constant payloads.
-A triggered constant actor still observes its ordinary emission protocol.
-The view requires nonnegative indices in the signed runtime domain and a
-complete byte extent contained in the source storage.
+from defined exact-one launch values, unconditional integer constants, or
+emitted integer constant tokens. A view with a triggered operand becomes
+available after that token reaches the view. Its resolved byte range is
+contained in the source range, survives casts, and constrains nested views and
+addressed accesses. Index scaling and offset addition are checked against the
+backing range before conversion to host offsets. Imported one-past roots can
+address preceding bytes within their backing object. CGRA execution requires
+its memory aliases to be established at launch.
 
 DFG-sim represents a defined pointer value by the exact runtime object ordinal,
 signed byte offset within that object, address space, and exact DataLayout-owned
@@ -118,7 +122,9 @@ it can preserve the unwind edge and cleanup behavior. A capture owner without
 that support returns `Unsupported` for the affected path.
 Within the resolved application closure, recursion that can reach a root
 owner or execute beneath one is `Unsupported`. An unrelated recursive
-helper leaves the root's direct invocation paths unchanged.
+helper leaves the root's direct invocation paths unchanged. An escape of a
+relevant function address to an external call without a `nocallback`
+guarantee makes the invocation paths `Unsupported`.
 For operation-owned Spatial ownership, it consumes the exact invocation-local
 ownership derivation, reimports that derivation's parent Structured Program,
 reapplies the selected typed decision without changing ownership, and observes
@@ -195,7 +201,9 @@ persistent Simulation schema.
 At a one-past boundary the native provider requires the allocation base
 proved by the SSA origin and its closed direct callers. That base selects
 the live object even when the one-past address equals a different object's
-base. The recorded offset remains one past the end.
+base. The recorded offset remains one past the end. At a shared address
+boundary, the provider rejects the capture when the live backing object
+cannot be proved.
 
 Source-backed capture uses one invocation-local object registry for globals,
 stack allocations, runtime allocations, descriptor-reached objects, aliases,
