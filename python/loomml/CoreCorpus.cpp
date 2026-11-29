@@ -100,7 +100,8 @@ FabricSpec fabricSpec(unsigned dimension, unsigned variant,
   scale.meshDimension = dimension;
   scale.spatialMeshLanesPerDirection = variant;
   scale.temporalMeshLanesPerDirection = variant;
-  scale.spatialPeCount = dimension * dimension - temporalSites;
+  const auto siteCount = dimension * dimension;
+  scale.spatialPeCount = siteCount - temporalSites;
   scale.temporalPeCount = temporalSites;
   scale.spatialMemoryCount *=
       adg::builtinCeilDiv(scale.spatialPeCount, base.spatialPeCount);
@@ -110,10 +111,12 @@ FabricSpec fabricSpec(unsigned dimension, unsigned variant,
       adg::builtinBalancedFuOccurrences(scale.spatialPeCount);
   scale.temporalFuOccurrences =
       adg::builtinBalancedFuOccurrences(temporalSites);
+  const auto expensiveSites = siteCount * expensivePermille / 1000;
+  // Apportion the total by schedule, giving a tied remainder to Spatial.
   scale.spatialFuOccurrences.specialMath =
-      scale.spatialPeCount * expensivePermille / 1000;
+      (expensiveSites * scale.spatialPeCount + siteCount / 2) / siteCount;
   scale.temporalFuOccurrences.specialMath =
-      temporalSites * expensivePermille / 1000;
+      expensiveSites - scale.spatialFuOccurrences.specialMath;
   return {scale};
 }
 
