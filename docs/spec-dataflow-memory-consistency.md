@@ -205,6 +205,9 @@ domain. Implementations may use compact version and frontier caches. The
 normative relations remain modification order, reads-from,
 synchronizes-with, happens-before, and sequentially-consistent order; cache
 layout and traversal order are not semantic.
+An append-only effect order permits frontier reduction to skip predecessors
+older than every queried effect. A relation update that places a newer
+effect before an older one uses the full predecessor domain.
 
 DFG-sim, CGRA-sim, and sys-sim supply different execution providers to these
 same semantics. A provider owns admission, timing, physical contention, and

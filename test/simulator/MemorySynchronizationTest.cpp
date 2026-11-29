@@ -757,6 +757,20 @@ void incomingFrontierPreservesReleaseFencePublication() {
     require(next.value() == first.value() + 1,
             "a rejected frontier consumed an effect id");
   }
+
+  {
+    MemorySynchronization sync(order);
+    const SyncEffectId bridge = sync.declareEffect();
+    const SyncEffectId successor = sync.declareEffect();
+    const SyncEffectId predecessor = sync.declareEffect();
+    const SyncEffectId independent = sync.declareEffect();
+    accept(sync.sequencedBefore(predecessor, bridge), "reverse effect edge");
+    accept(sync.sequencedBefore(bridge, successor), "forward effect edge");
+    expectEffects(takeExpected(sync.maximalHappensBeforeFrontier(
+                      {predecessor, successor, independent})),
+                  {successor, independent},
+                  "frontier reduction lost a path through an older bridge");
+  }
 }
 
 // Sequential consistency is an independent provider-selected total order per

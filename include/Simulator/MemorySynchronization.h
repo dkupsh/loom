@@ -297,6 +297,7 @@ private:
   Graph sequencedPredecessors_;
   Graph relation_;
   Graph predecessors_;
+  bool predecessorsFollowEffectOrder_ = true;
   // Traversals reuse one generation-marked workspace. This stores no relation
   // result and therefore needs no semantic invalidation when accepted facts
   // change; MemorySynchronization remains execution-local and single-threaded.
