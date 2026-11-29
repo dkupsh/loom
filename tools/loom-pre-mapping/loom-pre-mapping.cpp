@@ -477,7 +477,8 @@ int main(int argc, char **argv) {
         compilationOptions.raising);
     if (!source)
       return reportError(source.takeError());
-    auto inputs = makeNullaryProgramInputs(source->structuredProgram, "main");
+    auto inputs =
+        makeNullaryProgramInputs(source->structuredProgram, applicationEntry);
     if (!inputs)
       return reportError(inputs.takeError());
     auto protocolRoots =
