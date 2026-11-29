@@ -276,10 +276,16 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
     deferredUnchanged = inputBindings[StructuredProgramsInput].artifacts;
   const std::optional<std::uint64_t> maximumOutputs =
       invocationView.maximumOutputArtifacts(CandidateGeneratorOutputSlotRef(0));
-  std::uint64_t unchangedLimit =
-      maximumOutputs.value_or(deferredUnchanged.size());
-  if (maximumOutputs && unchangedLimit > 1)
-    unchangedLimit -= std::min(reservedScheduleOutputs, unchangedLimit - 1);
+  const bool boundedLanes =
+      maximumOutputs &&
+      config->generationIntent() !=
+          StructuredScheduleGenerationIntent::RequireLogicalThreadDomain;
+  const std::uint64_t scheduleSlots =
+      boundedLanes && *maximumOutputs > 1
+          ? std::min(reservedScheduleOutputs, *maximumOutputs - 1)
+          : 0;
+  const std::uint64_t unchangedLimit =
+      maximumOutputs.value_or(deferredUnchanged.size()) - scheduleSlots;
   std::set<ArtifactRootReference, decltype(&artifactRootReferenceLess)>
       seenOutputs(deferredUnchanged.begin(), deferredUnchanged.end(),
                   &artifactRootReferenceLess);
@@ -288,6 +294,10 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
   outputs.assign(deferredUnchanged.begin(),
                  deferredUnchanged.begin() + unchangedCount);
   deferredUnchanged = deferredUnchanged.drop_front(unchangedCount);
+  const auto generationOutputLimit =
+      boundedLanes
+          ? std::optional<std::uint64_t>(unchangedCount + scheduleSlots)
+          : maximumOutputs;
   bool truncated = false;
   bool cancelled = false;
   std::vector<CandidateGeneratorLineageEdge> lineageEdges;
@@ -305,7 +315,7 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
   std::uint64_t exactFabricRejectedLogicalDomainCount = 0;
   bool stopGeneration = false;
   const auto outputAvailable = [&] {
-    if (!maximumOutputs || outputs.size() < *maximumOutputs)
+    if (!generationOutputLimit || outputs.size() < *generationOutputLimit)
       return true;
     truncated = true;
     stopGeneration = true;
@@ -703,8 +713,10 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
     }
   }
   for (const ArtifactRootReference &reference : deferredUnchanged) {
-    if (!outputAvailable())
+    if (maximumOutputs && outputs.size() == *maximumOutputs) {
+      truncated = true;
       break;
+    }
     outputs.push_back(reference);
   }
   if (config->generationIntent() ==
