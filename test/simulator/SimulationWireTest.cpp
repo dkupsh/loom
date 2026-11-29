@@ -1056,7 +1056,7 @@ void memoryObjectOrdinals() {
   require(test,
           isRejected(finalizeDraft(
               {byteObject(16, 0), byteObject(16, 0), byteObject(16, 0)},
-              {RuntimeMemoryBindingDraft{rootA, 0, 16},
+              {RuntimeMemoryBindingDraft{rootA, 0, 17},
                RuntimeMemoryBindingDraft{rootB, 1, 0},
                RuntimeMemoryBindingDraft{rootC, 2, 0}})),
           "an out-of-range byte offset is rejected");

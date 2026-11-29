@@ -17,9 +17,9 @@
 // RUN: loom-dfg-sim %s --graph invocation_reentry --invocations 3 --arg 0=0 --arg 0=1 --arg 0=2 --memref 1=0,0,0 --output %t.reentry.json
 // RUN: loom-dfg-sim %s --graph shifted_byte_view --arg 0=1 --arg 1=2 --memref 2=9,17,31 --output %t.shifted.json
 // RUN: FileCheck %s --check-prefix=SHIFTED < %t.shifted.json
-// RUN: not loom-dfg-sim %s --graph shifted_byte_view --arg 0=-1 --arg 1=2 --memref 2=9,17,31 2>&1 | FileCheck %s --check-prefix=NEGATIVE
-// RUN: env LOOM_INDEX_WIDTH=128 not loom-dfg-sim %s --graph shifted_byte_view --arg 0=18446744073709551616 --arg 1=2 --memref 2=9,17,31 2>&1 | FileCheck %s --check-prefix=OVERFLOW
-// RUN: not loom-dfg-sim %s --graph shifted_byte_view --arg 0=2 --arg 1=2 --memref 2=9,17,31 2>&1 | FileCheck %s --check-prefix=EXTENT
+// RUN: not loom-dfg-sim %s --graph shifted_byte_view --arg 0=-1 --arg 1=2 --memref 2=9,17,31 --output %t.negative.json 2>&1 | FileCheck %s --check-prefix=NEGATIVE
+// RUN: env LOOM_INDEX_WIDTH=128 not loom-dfg-sim %s --graph shifted_byte_view --arg 0=18446744073709551616 --arg 1=2 --memref 2=9,17,31 --output %t.overflow.json 2>&1 | FileCheck %s --check-prefix=OVERFLOW
+// RUN: not loom-dfg-sim %s --graph shifted_byte_view --arg 0=2 --arg 1=2 --memref 2=9,17,31 --output %t.extent.json 2>&1 | FileCheck %s --check-prefix=EXTENT
 
 // SHIFTED-DAG: "status": "pass"
 // SHIFTED-DAG: "i8:17"
