@@ -76,6 +76,11 @@ public:
 
   std::vector<std::string> compilerArguments() const;
   llvm::Error buildFromFinalLink(llvm::StringRef finalLinkOutput);
+  /// Publish the selected Canonical Dataflow root for a portfolio product ABI.
+  /// This endpoint verifies the manifest oracle and stops before Mapping.
+  llvm::Expected<ArtifactRootReference>
+  exportPreMappingFromFinalLink(llvm::StringRef finalLinkOutput,
+                                llvm::StringRef outputDirectory);
 
 private:
   class Impl;

@@ -290,18 +290,22 @@ def portfolio_row(args, binary: Path, externals: Path, selection: dict) -> dict:
     directory.mkdir(parents=True)
     tools = binary.parent
     arguments = directory / "driver-arguments"
+    product_builder = str(tools / "loom-application-build")
+    portfolio_arguments = [
+        f"--portfolio-manifest={PORTFOLIO}",
+        f"--portfolio-repository-root={ROOT}",
+        f"--portfolio-cache-root={args.cache_root or externals.parent}",
+        f"--portfolio-application={application}",
+        f"--portfolio-input={input_name}",
+    ]
     try:
         invoke(
             RealFailure.PORTFOLIO_ADMISSION,
             [
-                str(tools / "loom-application-build"),
+                product_builder,
                 f"--driver-arguments-output={arguments}",
                 f"--deployment-output={directory / 'deployment'}",
-                f"--portfolio-manifest={PORTFOLIO}",
-                f"--portfolio-repository-root={ROOT}",
-                f"--portfolio-cache-root={args.cache_root or externals.parent}",
-                f"--portfolio-application={application}",
-                f"--portfolio-input={input_name}",
+                *portfolio_arguments,
             ],
             directory / "admission.log",
         )
@@ -317,6 +321,24 @@ def portfolio_row(args, binary: Path, externals: Path, selection: dict) -> dict:
             [str(driver), *driver_args, "-save-temps=obj"],
             directory / "final-link.log",
         )
+        store = directory / "artifact-store"
+        reference = directory / "dataflow.json"
+        if selection["build"]["product_execution"] is not None:
+            selected = invoke(
+                RealFailure.PORTFOLIO_PRE_MAPPING,
+                [product_builder, "pre-mapping", str(directory),
+                 f"--final-link-output={final_link}", *portfolio_arguments],
+                directory / "pre-mapping.log",
+            ).strip()
+            signed = json.loads(invoke(
+                RealFailure.SIGNATURE,
+                [str(binary), "signatures-reference", str(store), str(reference)],
+                directory / "signatures.log",
+            ))
+            signed.pop("actor_count")
+            row["signatures"] = signed
+            row["dataflow"] = dataflow_selection(directory, args.output, selected)
+            return row
         bitcode = directory / "program.bc"
         invoke(
             RealFailure.PORTFOLIO_PAYLOAD,
@@ -325,11 +347,9 @@ def portfolio_row(args, binary: Path, externals: Path, selection: dict) -> dict:
             ),
             directory / "payload-import.log",
         )
-        store = directory / "artifact-store"
         store.mkdir()
         module = directory / "program.dfg.mlir"
         counts = directory / "program.counts.json"
-        reference = directory / "dataflow.json"
         command = corpus_gate.pre_mapping_command(
             SimpleNamespace(pre_mapping=str(tools / "loom-pre-mapping")),
             bitcode,

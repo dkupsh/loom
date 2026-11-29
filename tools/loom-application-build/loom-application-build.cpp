@@ -1,4 +1,6 @@
 #include "Application/ProductBuild.h"
+#include "Common/ArtifactLocalReference.h"
+#include "Common/ArtifactText.h"
 
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Error.h"
@@ -15,6 +17,15 @@
 
 namespace {
 
+llvm::cl::SubCommand
+    preMapping("pre-mapping",
+               "Export selected Dataflow for a portfolio product entry");
+llvm::cl::SubCommandGroup portfolioActions{&llvm::cl::SubCommand::getTopLevel(),
+                                           &preMapping};
+llvm::cl::opt<std::string> preMappingOutput(llvm::cl::Positional,
+                                            llvm::cl::desc("output directory"),
+                                            llvm::cl::Required,
+                                            llvm::cl::sub(preMapping));
 llvm::cl::opt<std::string> driverArgumentsOutput(
     "driver-arguments-output",
     llvm::cl::desc("Write the System-derived compiler arguments"),
@@ -22,7 +33,7 @@ llvm::cl::opt<std::string> driverArgumentsOutput(
 llvm::cl::opt<std::string> finalLinkOutput(
     "final-link-output",
     llvm::cl::desc("Consume one completed compiler final-link output"),
-    llvm::cl::value_desc("path"));
+    llvm::cl::value_desc("path"), llvm::cl::sub(portfolioActions));
 llvm::cl::opt<std::string>
     deploymentOutput("deployment-output",
                      llvm::cl::desc("Publish the Deployment package"),
@@ -55,7 +66,8 @@ llvm::cl::opt<std::uint64_t> mappingWallTimeLimitMilliseconds(
     "mapping-wall-time-limit-ms",
     llvm::cl::desc("cooperative pre-Mapping and Mapping wall-time limit"),
     llvm::cl::init(
-        loom::application::defaultProductMappingWallTimeLimitMilliseconds));
+        loom::application::defaultProductMappingWallTimeLimitMilliseconds),
+    llvm::cl::sub(portfolioActions));
 llvm::cl::opt<std::uint64_t> mappingReplayWavefrontLimit(
     "mapping-replay-wavefront-limit",
     llvm::cl::desc("positive aggregate DFG wavefront allowance for each "
@@ -73,23 +85,24 @@ llvm::cl::opt<std::string> mappingSpectrumEndpoint(
 llvm::cl::opt<std::string> portfolioManifest(
     "portfolio-manifest",
     llvm::cl::desc("Select the repository application portfolio manifest"),
-    llvm::cl::value_desc("path"));
+    llvm::cl::value_desc("path"), llvm::cl::sub(portfolioActions));
 llvm::cl::opt<std::string> portfolioRepositoryRoot(
     "portfolio-repository-root",
     llvm::cl::desc("Resolve portfolio sources from this repository root"),
-    llvm::cl::value_desc("path"));
+    llvm::cl::value_desc("path"), llvm::cl::sub(portfolioActions));
 llvm::cl::opt<std::string> portfolioCacheRoot(
     "portfolio-cache-root",
     llvm::cl::desc("Resolve declared cached inputs from this cache root"),
-    llvm::cl::value_desc("path"));
+    llvm::cl::value_desc("path"), llvm::cl::sub(portfolioActions));
 llvm::cl::opt<std::string> portfolioApplication(
     "portfolio-application",
     llvm::cl::desc("Select one application identity from the portfolio"),
-    llvm::cl::value_desc("identity"));
+    llvm::cl::value_desc("identity"), llvm::cl::sub(portfolioActions));
 llvm::cl::opt<std::string>
     portfolioInput("portfolio-input",
                    llvm::cl::desc("Select one named application input profile"),
-                   llvm::cl::value_desc("name"));
+                   llvm::cl::value_desc("name"),
+                   llvm::cl::sub(portfolioActions));
 llvm::cl::opt<std::string>
     fpaWeightRoot("fpa-weight-root",
                   llvm::cl::desc("Frozen FPA ModelParameterBundle root"),
@@ -117,7 +130,8 @@ llvm::Expected<loom::application::ProductBuildOptions> productOptions() {
   if (!spectrumEndpoint)
     return spectrumEndpoint.takeError();
   return loom::application::ProductBuildOptions{
-      deploymentOutput,
+      preMapping ? preMappingOutput.getValue() + "/deployment"
+                 : deploymentOutput.getValue(),
       accelerationProfile,
       hardwarePath,
       visualizationPath,
@@ -180,13 +194,13 @@ int main(int argc, char **argv) {
   llvm::cl::ParseCommandLineOptions(argc, argv,
                                     "Loom application build helper\n");
   const bool projectsArguments = !driverArgumentsOutput.empty();
-  const bool buildsDeployment = !finalLinkOutput.empty();
-  if (projectsArguments == buildsDeployment) {
+  const bool consumesFinalLink = !finalLinkOutput.empty();
+  if (projectsArguments == consumesFinalLink) {
     llvm::errs() << "loom-application-build: error: select exactly one "
                     "product action\n";
     return 1;
   }
-  if (buildsDeployment && !portfolioManifest.empty()) {
+  if (!preMapping && consumesFinalLink && !portfolioManifest.empty()) {
     llvm::errs() << "loom-application-build: error: portfolio selections "
                     "must retain compile-to-Deployment continuity through "
                     "loom-cc\n";
@@ -200,6 +214,17 @@ int main(int argc, char **argv) {
       loom::application::ProductBuildInvocation::create(std::move(*options));
   if (!invocation)
     return reportError(invocation.takeError());
+  if (preMapping) {
+    auto reference =
+        (*invocation)
+            ->exportPreMappingFromFinalLink(finalLinkOutput, preMappingOutput);
+    if (!reference)
+      return reportError(reference.takeError());
+    llvm::outs() << loom::formatArtifactLocalPayloadHex(
+                        loom::encodeArtifactRootReference(*reference))
+                 << '\n';
+    return 0;
+  }
   if (projectsArguments) {
     if (llvm::Error error =
             writeDriverArguments((*invocation)->compilerArguments()))
