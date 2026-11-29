@@ -1383,9 +1383,22 @@ module {
   }
   llvm.func @dispatch(!llvm.ptr)
   llvm.func @inspect(!llvm.ptr) attributes {nocallback}
+  llvm.func @register_internal(%packed: !llvm.array<2 x i64>, %owner: !llvm.ptr) {
+    llvm.return
+  }
+  llvm.func @opaque_observer()
+  llvm.func @unpack_callback(%packed: !llvm.array<2 x i64>) -> !llvm.ptr {
+    %unpacked = llvm.extractvalue %packed[0] : !llvm.array<2 x i64>
+    %callee = llvm.inttoptr %unpacked : i64 to !llvm.ptr
+    llvm.return %callee : !llvm.ptr
+  }
   llvm.func @escaping_helper() {
     %callback = llvm.mlir.addressof @owner : !llvm.ptr
-    llvm.call @dispatch(%callback) : (!llvm.ptr) -> ()
+    %bits = llvm.ptrtoint %callback : !llvm.ptr to i64
+    %empty = llvm.mlir.undef : !llvm.array<2 x i64>
+    %packed = llvm.insertvalue %bits, %empty[0] : !llvm.array<2 x i64>
+    %callee = llvm.call @unpack_callback(%packed) : (!llvm.array<2 x i64>) -> !llvm.ptr
+    llvm.call @dispatch(%callee) : (!llvm.ptr) -> ()
     llvm.call @escaping_helper() : () -> ()
     llvm.return
   }
@@ -1396,6 +1409,11 @@ module {
   }
   llvm.func @nocallback_entry() {
     %callback = llvm.mlir.addressof @owner : !llvm.ptr
+    %bits = llvm.ptrtoint %callback : !llvm.ptr to i64
+    %empty = llvm.mlir.undef : !llvm.array<2 x i64>
+    %packed = llvm.insertvalue %bits, %empty[0] : !llvm.array<2 x i64>
+    llvm.call @register_internal(%packed, %callback) : (!llvm.array<2 x i64>, !llvm.ptr) -> ()
+    llvm.call @opaque_observer() : () -> ()
     llvm.call @inspect(%callback) : (!llvm.ptr) -> ()
     llvm.call @owner() : () -> ()
     llvm.return

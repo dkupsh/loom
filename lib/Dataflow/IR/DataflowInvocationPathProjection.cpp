@@ -5,6 +5,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/SymbolTable.h"
+#include "mlir/Interfaces/ControlFlowInterfaces.h"
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
@@ -58,8 +59,8 @@ class DirectInvocationClosure {
     return reached;
   }
 
-  static bool canEscapeToCallback(mlir::Value address,
-                                  mlir::SymbolTableCollection &symbols) {
+  bool canEscapeToCallback(mlir::Value address,
+                           mlir::SymbolTableCollection &symbols) const {
     llvm::SmallPtrSet<mlir::Value, 16> visited;
     llvm::SmallVector<mlir::Value> pending{address};
     while (!pending.empty()) {
@@ -71,13 +72,38 @@ class DirectInvocationClosure {
         if (llvm::isa<mlir::LLVM::ICmpOp>(user))
           continue;
         if (llvm::isa<mlir::LLVM::BitcastOp, mlir::LLVM::AddrSpaceCastOp,
-                      mlir::LLVM::SelectOp>(user)) {
+                      mlir::LLVM::PtrToIntOp, mlir::LLVM::IntToPtrOp,
+                      mlir::LLVM::SelectOp, mlir::LLVM::InsertValueOp,
+                      mlir::LLVM::ExtractValueOp>(user)) {
           pending.push_back(user->getResult(0));
+          continue;
+        }
+        if (auto branch = llvm::dyn_cast<mlir::BranchOpInterface>(user))
+          if (auto argument =
+                  branch.getSuccessorBlockArgument(use.getOperandNumber())) {
+            pending.push_back(*argument);
+            continue;
+          }
+        if (llvm::isa<mlir::LLVM::ReturnOp>(user)) {
+          auto callee = user->getParentOfType<mlir::LLVM::LLVMFuncOp>();
+          if (auto incoming = callers.find(callee); incoming != callers.end())
+            for (mlir::Operation *caller : incoming->second)
+              for (const Edge &edge : edges.find(caller)->second)
+                if (edge.callee == callee)
+                  llvm::append_range(pending, edge.call->getResults());
           continue;
         }
         auto call = llvm::dyn_cast<mlir::CallOpInterface>(user);
         if (!call)
-          return true;
+          continue;
+        auto arguments = call.getArgOperands();
+        if (arguments.empty() ||
+            use.getOperandNumber() < arguments.getBeginOperandIndex())
+          continue;
+        const unsigned ordinal =
+            use.getOperandNumber() - arguments.getBeginOperandIndex();
+        if (ordinal >= arguments.size())
+          continue;
         auto callee = llvm::dyn_cast_or_null<mlir::LLVM::LLVMFuncOp>(
             call.resolveCallableInTable(&symbols));
         if (!callee)
@@ -87,14 +113,8 @@ class DirectInvocationClosure {
             return true;
           continue;
         }
-        auto arguments = call.getArgOperands();
-        if (arguments.empty() ||
-            use.getOperandNumber() < arguments.getBeginOperandIndex())
-          return true;
-        const unsigned ordinal =
-            use.getOperandNumber() - arguments.getBeginOperandIndex();
         auto &entry = callee.getBody().front();
-        if (ordinal >= arguments.size() || ordinal >= entry.getNumArguments())
+        if (ordinal >= entry.getNumArguments())
           return true;
         pending.push_back(entry.getArgument(ordinal));
       }
@@ -191,22 +211,24 @@ public:
     const auto reachingOwners = ancestors(owners);
     if (hasOpaqueDeclaration) {
       mlir::SymbolTableCollection symbols;
+      llvm::StringRef escaped;
       auto checked = module.walk([&](mlir::LLVM::AddressOfOp address) {
         auto caller = address->getParentOfType<mlir::LLVM::LLVMFuncOp>();
         if (caller && !contains(caller))
           return mlir::WalkResult::advance();
         auto target = symbols.lookupNearestSymbolFrom<mlir::LLVM::LLVMFuncOp>(
             address, address.getGlobalNameAttr());
-        return target &&
-                       callbackCanReachOwners(target, reachingOwners,
-                                              symbols) &&
-                       canEscapeToCallback(address.getResult(), symbols)
-                   ? mlir::WalkResult::interrupt()
-                   : mlir::WalkResult::advance();
+        if (!target ||
+            !callbackCanReachOwners(target, reachingOwners, symbols) ||
+            !canEscapeToCallback(address.getResult(), symbols))
+          return mlir::WalkResult::advance();
+        escaped = target.getSymName();
+        return mlir::WalkResult::interrupt();
       });
       if (checked.wasInterrupted())
         return unsupportedInvocation("application invocation closure has an "
-                                     "unproved callback to a root owner");
+                                     "unproved callback through '" +
+                                     escaped + "'");
     }
     if (recursive.empty())
       return llvm::Error::success();
