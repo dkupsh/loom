@@ -5,6 +5,10 @@
 
 namespace loom::frontend::detail {
 
+/// Whether the scope contains writes into storage reserved for a HostCore
+/// pre-pass. Those writes and their loop remain owned by the caller.
+bool containsHostSpecialMathStagingWrites(mlir::Operation *scope);
+
 llvm::Error stageHostSpecialMath(PreparedSpatialOwnershipSelection &prepared,
                                  const fabric::FinalizedFabricRoot &fabric,
                                  llvm::StringRef entrySymbol);

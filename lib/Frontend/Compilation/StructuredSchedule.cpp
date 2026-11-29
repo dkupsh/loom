@@ -1,6 +1,7 @@
 #include "Frontend/Lowering/LoopIndependence.h"
 #include "Frontend/Compilation/StructuredSchedule.h"
 
+#include "StructuredHostSpecialMath.h"
 #include "StructuredPolyhedralMaterializer.h"
 #include "StructuredScheduleInternal.h"
 
@@ -1300,6 +1301,8 @@ enumerateStructuredScheduleDecisions(
     if (scopeOperation && scopeOperation != entity.operation &&
         !scopeOperation->isAncestor(entity.operation))
       continue;
+    if (detail::containsHostSpecialMathStagingWrites(entity.operation))
+      continue;
     if (expanded == scopeExpansionLimit)
       break;
     ++expanded;
@@ -1626,6 +1629,8 @@ materializeStructuredScheduleImpl(
                                    clonedSpatialRegion);
   if (!clone)
     return clone.takeError();
+  if (detail::containsHostSpecialMathStagingWrites(selectedLoop))
+    return invalid("schedule decision selects a HostCore pre-pass");
   auto scfLoop = llvm::dyn_cast_or_null<mlir::scf::ForOp>(selectedLoop);
   const bool insideSpatialRegion =
       static_cast<bool>(selectedLoop->getParentOfType<loom::SpatialRegionOp>());

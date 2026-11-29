@@ -589,6 +589,18 @@ void appendStageBuffer(dataflow::ThreadLaunchOp launch,
 
 } // namespace
 
+bool containsHostSpecialMathStagingWrites(mlir::Operation *scope) {
+  return scope
+      ->walk([](mlir::LLVM::StoreOp store) {
+        auto root = analysis::projectMemoryDerivationRoot(store.getAddr());
+        auto allocation = root.getDefiningOp<mlir::LLVM::AllocaOp>();
+        return allocation && allocation->hasAttr(hostSpecialMathStagingAttrName)
+                   ? mlir::WalkResult::interrupt()
+                   : mlir::WalkResult::advance();
+      })
+      .wasInterrupted();
+}
+
 llvm::Error stageHostSpecialMath(PreparedSpatialOwnershipSelection &prepared,
                                  const fabric::FinalizedFabricRoot &fabric,
                                  llvm::StringRef entrySymbol) {

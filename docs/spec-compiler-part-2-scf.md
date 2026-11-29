@@ -1495,9 +1495,10 @@ Ownership can retain a correctly rounded HostCore pre-pass for scalar F32 and
 F64 cosine, natural logarithm, and exponential when the exact Fabric cannot
 admit the operation. The pre-pass runs before a synchronous rank-zero thread
 launch with no Spatial stream ports. The launch must be the thread's sole
-use. Operations marked `afn` or carrying a non-exact accuracy tier are
-ineligible. An operation the Fabric admits remains eligible for ordinary
-ownership.
+use. The loop that writes the caller's staging allocation stays outside
+the Structured schedule domain. Operations marked `afn` or carrying a
+non-exact accuracy tier are ineligible. An operation the Fabric admits
+remains eligible for ordinary ownership.
 
 All staged operations evaluate in one exact ordered loop domain. An ascending
 loop starts at zero and advances by one. A post-tested countdown decrements

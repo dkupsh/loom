@@ -1,5 +1,4 @@
 #include "Frontend/Compilation/PreMappingCompilation.h"
-#include "OwnershipTestFabric.h"
 #include "ADG/Builtin.h"
 #include "Common/ArtifactStore.h"
 #include "Common/IndexWidth.h"
@@ -7,6 +6,8 @@
 #include "Frontend/Compilation/OwnershipCandidateGenerator.h"
 #include "Frontend/Compilation/StaticMemoryBinding.h"
 #include "Frontend/Compilation/StructuredExecutionShape.h"
+#include "Frontend/Compilation/StructuredSchedule.h"
+#include "OwnershipTestFabric.h"
 
 #include "Dataflow/IR/DataflowOps.h"
 #include "Dataflow/IR/OperationSchema.h"
@@ -1883,7 +1884,26 @@ void runtimeSpecialMathStaging(const char *path) {
         {findCallable(test, raised.structuredProgram, "transform")}, decision,
         fabric, "main");
   };
-  (void)take(test, materialize(Fixture::Disjoint));
+  auto staged = take(test, materialize(Fixture::Disjoint));
+  auto view = take(test, staged.structuredProgram.view());
+  bool foundStaging = false;
+  for (const auto &entity :
+       view.entities(loom::frontend::StructuredEntityKind::Operation)) {
+    auto loop = llvm::dyn_cast_or_null<mlir::scf::ForOp>(entity.operation);
+    if (!loop)
+      continue;
+    auto owner = loop->getParentOfType<mlir::LLVM::LLVMFuncOp>();
+    if (!owner || owner.getSymName() != "transform")
+      continue;
+    foundStaging = true;
+    auto schedules =
+        take(test, loom::frontend::enumerateStructuredScheduleDecisions(
+                       staged.structuredProgram, fabric, 1, entity.reference));
+    if (schedules.inspectedLoopScopes != 0)
+      fail(test, "schedule discovery inspected the retained HostCore pre-pass");
+  }
+  if (!foundStaging)
+    fail(test, "materialization did not retain a HostCore pre-pass");
   for (const auto &expectation :
        {std::pair{Fixture::Overlapping,
                   llvm::StringRef("may overlap graph writes")},
