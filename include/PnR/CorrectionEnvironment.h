@@ -49,13 +49,22 @@ struct CorrectionAdmittedRootFile final {
   llvm::ArrayRef<std::uint8_t> bytes;
 };
 
+struct CorrectionCorpusReplay final {
+  llvm::StringRef correction;
+  llvm::StringRef annealing;
+
+  static CorrectionCorpusReplay current();
+  llvm::Error validate() const;
+};
+
 class CorrectionCorpus final {
 public:
   static llvm::Expected<std::shared_ptr<const CorrectionCorpus>>
   adopt(const ResolvedCorrectionEnvironmentView &view,
         const CorrectionEnvironmentIdentity &identity,
         CorrectionConfigBytes config, CorrectionConfigBytes counterpart,
-        CorrectionSplit split, llvm::ArrayRef<CorrectionAdmittedRootFile> files,
+        CorrectionSplit split, CorrectionCorpusReplay replay,
+        llvm::ArrayRef<CorrectionAdmittedRootFile> files,
         CorrectionRootDecoder decode, const ArtifactStore &store);
 
   const CorrectionEnvironmentIdentity &identity() const { return identity_; }

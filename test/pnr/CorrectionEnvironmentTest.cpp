@@ -422,7 +422,9 @@ void checkCorrectionEnvironmentRoots(
       hasFailure(CorrectionCorpus::adopt(view, view.identity(),
                                          configBytes(limitedView.config()),
                                          configBytes(counterpart),
-                                         CorrectionSplit::Train, {}, {}, store),
+                                         CorrectionSplit::Train,
+                                         CorrectionCorpusReplay::current(),
+                                         {}, {}, store),
                  Failure::ConfigMismatch),
       "corpus under another exact C was admitted");
   const auto annealing = take(CorrectionRootCache::process().prepare(

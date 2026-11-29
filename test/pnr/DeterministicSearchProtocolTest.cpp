@@ -1,4 +1,5 @@
 #include "PnR/DeterministicSearchProtocol.h"
+#include "PnR/SpatialAnnealingSearch.h"
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/Support/Error.h"
@@ -252,6 +253,17 @@ void proposalCountAndCoolingAreChecked() {
           "wide cooling multiplication did not preserve exact arithmetic");
 }
 
+void calibrationReservationHasAnInclusiveCeiling() {
+  auto annealing = policy();
+  annealing.calibrationProposalCount = 1'048'576;
+  using Scratch = loom::pnr::SpatialAnnealingSearchScratch;
+  require(Scratch::calibrationReservationBytes(annealing) == (16u << 20),
+          "calibration rejected its exact reservation ceiling");
+  ++annealing.calibrationProposalCount;
+  require(!Scratch::calibrationReservationBytes(annealing),
+          "calibration accepted a proposal count above its ceiling");
+}
+
 } // namespace
 
 int main() {
@@ -260,6 +272,7 @@ int main() {
   exponentialThresholdTableIsCanonical();
   acceptanceConsumesOnlyItsSpecifiedWords();
   calibrationUsesExactQuantileAndTarget();
+  calibrationReservationHasAnInclusiveCeiling();
   proposalCountAndCoolingAreChecked();
   llvm::outs() << "deterministic search protocol tests passed\n";
   return 0;

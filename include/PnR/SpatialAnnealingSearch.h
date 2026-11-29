@@ -17,6 +17,9 @@
 
 namespace loom::pnr {
 
+inline constexpr llvm::StringLiteral spatialAnnealingDescriptor =
+    "loom.spatial_pnr.annealing 2.0";
+
 struct SpatialPathFinderSeed;
 
 class SpatialAnnealingScratchExhausted final
@@ -124,7 +127,7 @@ public:
   run(SpatialCandidateStateHandle &candidate, std::uint64_t seedAttemptOrdinal,
       const ResolvedPnrAnnealingSearch &annealingSearch,
       ExecutionControlView executionControl = {},
-      SpatialPnrWorkLedgerView workLedger = {});
+      SpatialPnrWorkLedgerView workLedger = {}) noexcept;
 
   std::size_t retainedStorageBytes() const;
   std::size_t

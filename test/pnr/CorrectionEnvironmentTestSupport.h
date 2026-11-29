@@ -79,7 +79,8 @@ adoptTestCorpus(const ResolvedCorrectionEnvironmentView &view,
     inputs.push_back(file.input());
   return CorrectionCorpus::adopt(
       view, view.identity(), configBytes(view.config()),
-      configBytes(counterpart), split, inputs,
+      configBytes(counterpart), split, CorrectionCorpusReplay::current(),
+      inputs,
       [&](llvm::ArrayRef<std::uint8_t> bytes)
           -> llvm::Expected<CorrectionRoot> {
         for (const auto &file : files)

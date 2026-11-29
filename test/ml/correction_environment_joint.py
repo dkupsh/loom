@@ -310,6 +310,7 @@ def adopt(fixture, files):
         [(hashlib.sha256(data).digest(), data) for data in files],
         decode_record,
         fixture.store,
+        core.Corpus.current_replay(),
     )
 
 
@@ -334,6 +335,14 @@ def build(fixture, labels):
 
 def check_persisted_records(fixture):
     """Adoption validates decoded records, not regenerated ones."""
+    correction, annealing = core.Corpus.current_replay()
+    for replay in ((correction, ""), ("loom.spatial_pnr.correction 2.2", annealing)):
+        raises(core.PreconditionError, core.Failure.REPLAY_DESCRIPTOR,
+               lambda: core.Corpus.adopt(
+                   fixture.view, fixture.view.identity, fixture.config,
+                   fixture.counterpart, core.Split.TRAIN, [], None, fixture.store, replay,
+               ))
+
     restart = prepare(fixture)[1].record(core.FeasibilityLabel.UNKNOWN)
     record = json.loads(encode_record(restart))
     assert decode_record(encode_record(restart)).recipe == restart.recipe
@@ -357,7 +366,9 @@ def check_persisted_records(fixture):
         core.Corpus.adopt(
             fixture.view, fixture.view.identity, fixture.config,
             fixture.counterpart, core.Split.TRAIN,
-            [(hashlib.sha256(b"x").digest(), b"x")], refuse, fixture.store)
+            [(hashlib.sha256(b"x").digest(), b"x")], refuse, fixture.store,
+            core.Corpus.current_replay(),
+        )
     except Unreadable:
         pass
     else:
@@ -370,14 +381,16 @@ def check_persisted_records(fixture):
             fixture.view, fixture.view.identity, fixture.config,
             fixture.counterpart, core.Split.TRAIN,
             [(hashlib.sha256(data).digest(), data) for data in files], decoder,
-            fixture.store))
+            fixture.store, core.Corpus.current_replay()))
     raises(
         core.PreconditionError,
         core.Failure.ROOT_DIGEST,
         lambda: core.Corpus.adopt(
             fixture.view, fixture.view.identity, fixture.config,
             fixture.counterpart, core.Split.TRAIN,
-            [(hashlib.sha256(b"y").digest(), b"x")], decode_record, fixture.store),
+            [(hashlib.sha256(b"y").digest(), b"x")], decode_record, fixture.store,
+            core.Corpus.current_replay(),
+        ),
     )
 
 
@@ -1139,7 +1152,9 @@ def check_fork(fixture, corpus, roots):
         core.Corpus.adopt(
             fixture.view, fixture.view.identity, fixture.config,
             fixture.counterpart, core.Split.TRAIN,
-            [(hashlib.sha256(record).digest(), record)], decode, fixture.store)
+            [(hashlib.sha256(record).digest(), record)], decode, fixture.store,
+            core.Corpus.current_replay(),
+        )
 
     def decoding_then_raising(fork):
         def decode(data):
@@ -1148,7 +1163,9 @@ def check_fork(fixture, corpus, roots):
         core.Corpus.adopt(
             fixture.view, fixture.view.identity, fixture.config,
             fixture.counterpart, core.Split.TRAIN,
-            [(hashlib.sha256(record).digest(), record)], decode, fixture.store)
+            [(hashlib.sha256(record).digest(), record)], decode, fixture.store,
+            core.Corpus.current_replay(),
+        )
 
     for call, parent in ((decoding, b"admitted"),
                          (decoding_then_raising, b"Refusal"),
@@ -1177,7 +1194,7 @@ def check_fork_during_native_work(fixture, corpus, roots):
     worker = threading.Thread(target=lambda: adopted.update(corpus=core.Corpus.adopt(
         fixture.view, fixture.view.identity, fixture.config, fixture.counterpart,
         core.Split.TRAIN, [(hashlib.sha256(record).digest(), record)], decode,
-        fixture.store)))
+        fixture.store, core.Corpus.current_replay())))
     worker.start()
     assert started.wait(60)
     read, write = os.pipe()
@@ -1262,7 +1279,7 @@ def check_fork_before_record_conversion(fixture):
                 fixture.view, fixture.view.identity, fixture.config,
                 fixture.counterpart, core.Split.TRAIN,
                 [(hashlib.sha256(record).digest(), record)], decode,
-                fixture.store))
+                fixture.store, core.Corpus.current_replay()))
         return result + b";warnings=%d" % len(caught)
 
     parent, child = report_from_child(run)
@@ -1293,7 +1310,7 @@ def check_fork_in_decoded_finalizer(fixture):
         fixture.view, fixture.view.identity, fixture.config,
         fixture.counterpart, core.Split.TRAIN,
         [(hashlib.sha256(data).digest(), data) for data in files], decode,
-        fixture.store))
+        fixture.store, core.Corpus.current_replay()))
     if state["child"]:
         os.close(read)
         os.write(write, result + b";calls=%d" % state["calls"])

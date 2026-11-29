@@ -33,14 +33,27 @@ struct OpenedArtifactObject {
   std::vector<std::uint8_t> preimage;
 };
 
+class ArtifactStoreIOError final
+    : public llvm::ErrorInfo<ArtifactStoreIOError, llvm::StringError> {
+public:
+  using ErrorInfo::ErrorInfo;
+  static char ID;
+};
+
+char ArtifactStoreIOError::ID;
+
 llvm::Error storeError(llvm::StringRef code, const llvm::Twine &detail) {
   return llvm::createStringError(llvm::inconvertibleErrorCode(),
                                  code + ": " + detail);
 }
 
-llvm::Error storeErrno(llvm::StringRef code, const llvm::Twine &detail) {
-  const std::error_code error = llvm::errnoAsErrorCode();
-  return storeError(code, detail + ": " + error.message());
+llvm::Error storeIOError(std::error_code error, const llvm::Twine &detail) {
+  return llvm::make_error<ArtifactStoreIOError>(
+      "artifact_store_io: " + detail + ": " + error.message(), error);
+}
+
+llvm::Error storeErrno(const llvm::Twine &detail) {
+  return storeIOError(llvm::errnoAsErrorCode(), detail);
 }
 
 llvm::Expected<llvm::sys::fs::file_status>
@@ -48,9 +61,7 @@ regularFileStatus(int file, llvm::StringRef nonRegularErrorCode,
                   llvm::StringRef description) {
   llvm::sys::fs::file_status status;
   if (std::error_code error = llvm::sys::fs::status(file, status))
-    return storeError("artifact_store_io", llvm::Twine("unable to inspect ") +
-                                               description + ": " +
-                                               error.message());
+    return storeIOError(error, "unable to inspect " + description);
   if (!llvm::sys::fs::is_regular_file(status))
     return storeError(nonRegularErrorCode,
                       llvm::Twine(description) + " is not a regular file");
@@ -67,9 +78,7 @@ readOpenedObject(int file, llvm::StringRef description,
   auto buffer = llvm::MemoryBuffer::getOpenFile(file, description,
                                                 status->getSize(), false, true);
   if (std::error_code error = buffer.getError())
-    return storeError("artifact_store_io", llvm::Twine("unable to read ") +
-                                               description + ": " +
-                                               error.message());
+    return storeIOError(error, "unable to read " + description);
   const llvm::StringRef contents = (*buffer)->getBuffer();
   return OpenedArtifactObject{
       *status,
@@ -113,9 +122,7 @@ llvm::Error validateStoredObjectAgainstPreimage(
 
 llvm::Error closeFile(int &file, llvm::StringRef description) {
   if (std::error_code error = llvm::sys::fs::closeFile(file))
-    return storeError("artifact_store_io", llvm::Twine("unable to close ") +
-                                               description + ": " +
-                                               error.message());
+    return storeIOError(error, "unable to close " + description);
   return llvm::Error::success();
 }
 
@@ -130,8 +137,7 @@ llvm::Expected<int> openStoredObject(int directory,
     if (errno == ENOENT)
       return storeError("artifact_store_missing",
                         "stored object is missing: '" + objectName + "'");
-    return storeErrno("artifact_store_io",
-                      "unable to open stored object handle");
+    return storeErrno("unable to open stored object handle");
   }
   llvm::scope_exit closeHandle([&] {
     if (handle != -1)
@@ -149,8 +155,7 @@ llvm::Expected<int> openStoredObject(int directory,
     file = ::open(handlePath.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
   } while (file == -1 && errno == EINTR);
   if (file == -1)
-    return storeErrno("artifact_store_io",
-                      "unable to open stored object for reading");
+    return storeErrno("unable to open stored object for reading");
   llvm::scope_exit closeFileOnFailure([&] {
     if (file != -1)
       llvm::consumeError(closeFile(file, "stored object"));
@@ -171,8 +176,7 @@ llvm::Expected<int> openStoreDirectory(llvm::StringRef root) {
         ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
   } while (directory == -1 && errno == EINTR);
   if (directory == -1)
-    return storeErrno("artifact_store_io",
-                      "unable to open required store root directory");
+    return storeErrno("unable to open required store root directory");
   return directory;
 }
 
@@ -185,8 +189,7 @@ llvm::Error syncFile(int file, llvm::StringRef description,
     result = ::fsync(file);
   } while (result == -1 && errno == EINTR);
   if (result == -1)
-    return storeErrno("artifact_store_io",
-                      llvm::Twine("unable to sync ") + description);
+    return storeErrno("unable to sync " + description);
   return llvm::Error::success();
 }
 
@@ -207,9 +210,8 @@ std::error_code publishNoReplace(int source, int directory,
 
 llvm::Error discardTemporary(llvm::sys::fs::TempFile &temporary) {
   if (llvm::Error error = temporary.discard())
-    return storeError("artifact_store_io",
-                      llvm::Twine("unable to close and remove temporary ") +
-                          "object: " + llvm::toString(std::move(error)));
+    return storeIOError(llvm::errorToErrorCode(std::move(error)),
+                        "unable to close and remove temporary object");
   return llvm::Error::success();
 }
 
@@ -228,7 +230,7 @@ validateExistingObject(int directory, llvm::StringRef objectName,
   if (inspected == -1) {
     if (errno == ENOENT)
       return false;
-    return storeErrno("artifact_store_io", "unable to inspect stored object");
+    return storeErrno("unable to inspect stored object");
   }
   auto existing = openStoredObject(directory, objectName);
   if (!existing)
@@ -255,6 +257,24 @@ validateExistingObject(int directory, llvm::StringRef objectName,
 }
 
 } // namespace
+
+bool artifactStoreResourceExhausted(const llvm::Error &error) {
+  bool exhausted = false;
+  llvm::visitErrors(error, [&](const llvm::ErrorInfoBase &failure) {
+    if (!failure.isA<ArtifactStoreIOError>())
+      return;
+    const std::error_code code = failure.convertToErrorCode();
+    exhausted |= code == std::errc::not_enough_memory ||
+                 code == std::errc::too_many_files_open ||
+                 code == std::errc::too_many_files_open_in_system ||
+                 code == std::errc::no_space_on_device ||
+                 code == std::errc::file_too_large ||
+                 code == std::errc::no_buffer_space ||
+                 code == std::errc::resource_unavailable_try_again ||
+                 code == std::error_condition(EDQUOT, std::generic_category());
+  });
+  return exhausted;
+}
 
 llvm::Expected<ArtifactIdentity>
 ArtifactStore::put(const ArtifactSchemaDescriptor &schema,
@@ -284,9 +304,8 @@ ArtifactStore::put(const ArtifactSchemaDescriptor &schema,
     auto temporaryOrError = llvm::sys::fs::TempFile::create(
         temporaryModel, llvm::sys::fs::owner_read | llvm::sys::fs::owner_write);
     if (!temporaryOrError)
-      return storeError("artifact_store_io",
-                        llvm::Twine("unable to create temporary object: ") +
-                            llvm::toString(temporaryOrError.takeError()));
+      return storeIOError(llvm::errorToErrorCode(temporaryOrError.takeError()),
+                          "unable to create temporary object");
     llvm::sys::fs::TempFile temporary = std::move(*temporaryOrError);
     llvm::scope_exit discardTemporaryOnFailure(
         [&] { llvm::consumeError(temporary.discard()); });
@@ -298,9 +317,7 @@ ArtifactStore::put(const ArtifactSchemaDescriptor &schema,
       output.flush();
       if (std::error_code error = output.error()) {
         output.clear_error();
-        return storeError("artifact_store_io",
-                          llvm::Twine("unable to write temporary object: ") +
-                              error.message());
+        return storeIOError(error, "unable to write temporary object");
       }
     }
 
@@ -348,9 +365,7 @@ ArtifactStore::put(const ArtifactSchemaDescriptor &schema,
         return storeError("artifact_store_missing",
                           "stored object is missing: '" + objectName + "'");
     } else {
-      return storeError("artifact_store_io",
-                        llvm::Twine("unable to publish object: ") +
-                            publishError.message());
+      return storeIOError(publishError, "unable to publish object");
     }
 
     if (llvm::Error error = discardTemporary(temporary)) {

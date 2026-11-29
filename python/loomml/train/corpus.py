@@ -161,6 +161,11 @@ def _manifest_path(directory, split):
     return directory / f"{split.value.lower()}.manifest.json"
 
 
+def _manifest_replay(payload):
+    return (payload.get("correction_replay_descriptor", ""),
+            payload.get("annealing_replay_descriptor", ""))
+
+
 @dataclass(frozen=True)
 class CorrectionCorpusManifest:
     split: Split
@@ -171,6 +176,7 @@ class CorrectionCorpusManifest:
         if (payload["schema"] != _CORPUS_SCHEMA or not isinstance(self.split, Split)
                 or payload["split"] != self.split.value):
             raise ValueError("corpus manifest schema or split mismatch")
+        core.Corpus.validate_replay(_manifest_replay(payload))
 
     @property
     def digest(self) -> str:
@@ -209,6 +215,7 @@ class CorrectionCorpusManifest:
         return core.Corpus.adopt(
             view, view.identity, config, counterpart, core.Split[self.split.name],
             files, decode, ArtifactStore(str(directory / "artifact-store")),
+            _manifest_replay(payload),
         )
 
 
@@ -851,6 +858,7 @@ def construct_roots(
                                   limits, store, roots)
 
     manifests = []
+    correction_replay, annealing_replay = core.Corpus.current_replay()
     with ThreadPoolExecutor(max_workers=workers) as pool:
         results = pool.map(construct, problems)
         for split, payload in zip(Split, populations, strict=True):
@@ -869,6 +877,8 @@ def construct_roots(
             for name in ("tech_mapping_config", "synthetic_pairings", "fabrics"):
                 del payload[name]
             payload.update(schema=_CORPUS_SCHEMA,
+                           correction_replay_descriptor=correction_replay,
+                           annealing_replay_descriptor=annealing_replay,
                            admitted=[row for _, row in sorted(admitted, key=lambda entry: entry[0])],
                            rejected=[row for _, row in sorted(rejected, key=lambda entry: entry[0])])
             manifests.append(CorrectionCorpusManifest(split, codec.canonical_bytes(payload)))

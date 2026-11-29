@@ -211,6 +211,8 @@ CorrectionCorpusManifest            // loom.ml.correction_corpus 1.0
   config: { descriptor, digest, canonical bytes }   // C
   environment_descriptor_version
   counterpart_config: { descriptor, digest, canonical bytes }
+  correction_replay_descriptor
+  annealing_replay_descriptor
   synthetic_manifests: [ SyntheticWorkloadManifest digest ]
   lineages: [ lineage ]                  // the split's assigned lineages
   cell_coverage: [ { cell, target, admitted } ]
@@ -239,6 +241,11 @@ that order.
 Every split manifest is independent of worker count and host memory limits.
 Only a complete construction publishes a canonical corpus. Files staged
 during incomplete construction confer no admission.
+The manifest carries the correction root construction descriptor and the builtin
+Spatial annealing descriptor for its counterpart. The native corpus owner checks
+both descriptors before adopting any root, including when the admitted list is
+empty. A manifest with missing or stale replay descriptors is refused before it
+can contribute to a corpus digest.
 
 Data is selected only through a manifest. Recursive discovery of root files
 is forbidden, because it would also find holdouts and rejected candidates. A

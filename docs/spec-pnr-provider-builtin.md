@@ -6,13 +6,13 @@ provider-independent contract in [Place And Route](spec-pnr.md). It does not
 redefine Mapping legality, Fabric semantics, constraint admission, or final
 verification.
 
-The replay identity is the exact tuple of existing component descriptors and
-digests; this document introduces no new persistent schema:
+The replay identity is the exact tuple of component descriptors and digests:
 
 ```text
 Spatial:
   loom.spatial_pnr.config.16.0
   loom.spatial_pnr.freeze.2.28
+  loom.spatial_pnr.annealing 2.0
   loom.mapping.pnr.objective 3.5
   selected FabricPhysicalTimingProfile descriptor and digest
 
@@ -26,6 +26,8 @@ System:
 Any incompatible change to finite domain construction, formal candidate order,
 work consumption, PRNG use, routing cost, repair extraction, or publication
 requires changing the descriptor that owns that behavior.
+The Spatial annealing descriptor versions slot search behavior for the builtin
+arm. Version 2.0 introduces the fixed calibration reservation ceiling.
 
 ## Spatial Slot Search
 
@@ -309,12 +311,14 @@ the active problem; that already-required result is retained and is not
 generated again. The shared frozen-problem projection is charged once.
 Spatial annealing reserves one calibration delta per configured proposal.
 Each delta is 16 bytes. The annealing scratch owner caps this reservation
-at 16 MiB per worker and returns a typed `Annealing` owner failure above
-that ceiling. It selects the calibration quantile in the reserved sample
+at 16 MiB per worker, allowing up to 1,048,576 proposals inclusive. It returns
+a typed `Annealing` owner failure above that ceiling when entering calibration.
+It selects the calibration quantile in the reserved sample
 storage. Worker admission includes the configured reservation for any
 admissible calibration count, even if restart zero did not reach calibration.
-An allocation failure during annealing reports resource exhaustion with
-the `Annealing` owner.
+Failure to reserve the calibration sample storage reports resource exhaustion
+with the `Annealing` owner. Other allocation failures in annealing terminate
+the process.
 Root-complete exhaustive ranking may transfer its already constructed
 ordinal-zero seed to this same owner; the handoff is consumed once and its
 initializer and routing work is charged once. The formal owner still performs

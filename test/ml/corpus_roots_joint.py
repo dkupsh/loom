@@ -1,6 +1,7 @@
 """Build, relocate, and adopt a small corpus of actual Spatial problems."""
 
 import argparse
+import ctypes
 import hashlib
 import json
 import os
@@ -250,6 +251,15 @@ def verify_rejections(work, fixture):
         "problem": payload["problems"][0]["problem"],
         "reason": {"kind": "InvalidProblem", "code": "FrozenInput"},
     }]
+    overflow.adopt(rejected)
+    payload["correction_replay_descriptor"] = "loom.spatial_pnr.correction 2.2"
+    stale = codec.canonical_bytes(payload)
+    try:
+        corpus.CorrectionCorpusManifest(corpus.Split.TRAIN, stale)
+    except core.PreconditionError as error:
+        assert error.reason is core.Failure.REPLAY_DESCRIPTOR
+    else:
+        raise AssertionError("an empty split accepted stale rejection rows")
 
 
 def verify_witness_failure(work, fixture, ordinary, listed):
@@ -296,8 +306,8 @@ def verify_resource_cases(args, work, fixture):
             source = Path(__file__).with_name("CalibrationAllocationFault.c")
             library = target / "fail-allocation.so"
             subprocess.run([args.clang, "-shared", "-fPIC", source, "-o", library], check=True)
-            env.update(LD_PRELOAD=str(library.resolve()),
-                       LOOM_TEST_CALIBRATION_ALLOC_BYTES=str(fixture["calibration_fault_bytes"]))
+            env["LD_PRELOAD"] = str(library.resolve())
+            env["LOOM_TEST_CALIBRATION_ALLOC_BYTES"] = str(fixture["calibration_fault_bytes"])
         subprocess.run([*command, case], env=env, check=True)
 
 
@@ -306,10 +316,12 @@ def assert_deterministic_reservation(work):
     view = core.EnvironmentView.project(codec.decode_config(settings["config"]))
     counterpart = codec.decode_config(settings["counterpart_config"])
     limits = resource.getrlimit(resource.RLIMIT_AS)
+    high = 8 << 30 if limits[1] == resource.RLIM_INFINITY else min(8 << 30, limits[1])
+    low = min(4 << 30, high * 3 // 4)
     results = []
     try:
         # At 8 GiB process mappings leave no room for an 8 GiB allocation.
-        for address_space, workers in ((4 << 30, 1), (8 << 30, 4)):
+        for address_space, workers in ((low, 1), (high, 4)):
             resource.setrlimit(resource.RLIMIT_AS, (address_space, limits[1]))
             view.validate_counterpart(counterpart)
             result = corpus.construct_roots(work, workers=workers)
@@ -331,15 +343,65 @@ def assert_deterministic_reservation(work):
     } in json.loads(train.canonical_bytes)["rejected"]
 
 
-def assert_incomplete_construction(work):
+def assert_resource_exhausted(invoke, owner):
     try:
-        corpus.construct_roots(work, workers=2)
+        invoke()
     except core.ResourceExhaustedError as error:
         assert error.reason is core.Failure.RESOURCE_EXHAUSTED
-        assert error.owner is core.OwnerReason.ANNEALING
+        assert error.owner is owner
     else:
-        raise AssertionError("allocation failure published a canonical corpus")
+        raise AssertionError("the selected resource fault did not stop native work")
+
+
+def assert_incomplete_construction(work):
+    fault = ctypes.CDLL(os.environ["LD_PRELOAD"])
+    fault.loom_test_refuse_allocation.argtypes = [ctypes.c_size_t]
+    fault.loom_test_refuse_allocation.restype = None
+    fault.loom_test_refuse_artifact_read.argtypes = [ctypes.c_char_p]
+    allocation = int(os.environ["LOOM_TEST_CALIBRATION_ALLOC_BYTES"])
+
+    clean = work.with_name(work.name + "-clean")
+    shutil.copytree(work, clean)
+    reference = corpus.construct_roots(clean, workers=1)
+    train = reference.manifest(corpus.Split.TRAIN)
+    assert candidates(clean, train, "AnnealingFailure")[0]
+
+    settings = json.loads((work / "train.population.json").read_bytes())
+    view = core.EnvironmentView.project(codec.decode_config(settings["config"]))
+    counterpart = codec.decode_config(settings["counterpart_config"])
+    problem = codec.decode_problem(settings["problems"][0]["problem"])
+    store = core.ArtifactStore(str(work / "artifact-store"))
+    construction = core.RootConstruction()
+    annealing = core.OwnerReason.ANNEALING
+    fault.loom_test_refuse_allocation(allocation)
+    assert_resource_exhausted(
+        lambda: construction.counterpart_witnesses(view, problem, store, counterpart), annealing,
+    )
+
+    fault.loom_test_refuse_allocation(allocation)
+    assert_resource_exhausted(lambda: corpus.construct_roots(work, workers=1), annealing)
     assert not list(work.glob("*.manifest.json"))
+
+    validation = json.loads((work / "validation.population.json").read_bytes())
+    artifact = validation["problems"][0]["problem"]["dataflow"]["artifact"]
+    path = work / "artifact-store" / artifact
+    assert fault.loom_test_refuse_artifact_read(os.fsencode(path)) == 0
+    assert_resource_exhausted(lambda: corpus.construct_roots(work, workers=1),
+                              core.OwnerReason.FROZEN_MODEL_CONSTRUCTION)
+    assert not list(work.glob("*.manifest.json"))
+    staged = {path.name: path.read_bytes() for path in (work / "roots").iterdir()}
+    assert staged, "the earlier Train problem left no files to check on retry"
+    retry = corpus.construct_roots(work, workers=1)
+    assert retry.digest == reference.digest
+    for digest, data in staged.items():
+        assert (clean / "roots" / digest).read_bytes() == data
+        assert (work / "roots" / digest).read_bytes() == data
+
+    # Construction uses per-problem caches. The first adoption enters the
+    # process cache cold and fails during AnnealingFailure replay alone.
+    fault.loom_test_refuse_allocation(allocation)
+    assert_resource_exhausted(lambda: train.adopt(clean), annealing)
+    assert train.adopt(clean).split is core.Split.TRAIN
 
 
 def verify_relocated(work):

@@ -16,6 +16,10 @@
 
 namespace loom {
 
+/// Whether an Artifact I/O error (possibly with additional context) exhausted
+/// a host resource, such as memory, file descriptors, or filesystem space.
+bool artifactStoreResourceExhausted(const llvm::Error &error);
+
 class ArtifactStore {
 public:
   enum class Durability { Durable, Transient };

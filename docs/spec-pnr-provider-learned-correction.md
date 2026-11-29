@@ -31,8 +31,8 @@ The words **must**, **must not**, **required**, **shall**, **shall not**,
 
 ## Replay Identity
 
-The replay identity is the builtin Spatial tuple plus the correction profile
-descriptor and the exact policy bundle:
+The replay identity combines the shared Spatial descriptors, the correction
+profile descriptor, and the exact policy bundle:
 
 ```text
 loom.spatial_pnr.config.16.0
@@ -43,6 +43,9 @@ loom.spatial_pnr.correction 2.3
 ModelParameterBundle root of the selected policy, or under replay the
   SpatialCorrectionTrace that names it
 ```
+
+The builtin Spatial annealing descriptor applies when replaying the
+annealing counterpart.
 
 The correction descriptor owns the following behaviors:
 

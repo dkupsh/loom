@@ -1040,7 +1040,8 @@ Corpus adoptCorpus(const ResolvedCorrectionEnvironmentView &view,
                    const ConfigBytes &config, const ConfigBytes &counterpart,
                    CorrectionSplit split,
                    const std::vector<std::pair<nb::bytes, nb::bytes>> &files,
-                   nb::object decode, const ArtifactStore &store) {
+                   nb::object decode, const ArtifactStore &store,
+                   const std::pair<std::string, std::string> &replay) {
   std::vector<std::vector<std::uint8_t>> contents;
   std::vector<CorrectionAdmittedRootFile> admitted;
   contents.reserve(files.size());
@@ -1085,8 +1086,9 @@ Corpus adoptCorpus(const ResolvedCorrectionEnvironmentView &view,
   };
   auto corpus = unlocked([&] {
     return CorrectionCorpus::adopt(view, identity, config.view(),
-                                   counterpart.view(), split, admitted, decoder,
-                                   store);
+                                   counterpart.view(), split,
+                                   {replay.first, replay.second}, admitted,
+                                   decoder, store);
   });
   if (forkedDuringNativeWork.load()) {
     if (!corpus)
@@ -1629,7 +1631,17 @@ void bindValues(nb::module_ &module) {
   nb::class_<Corpus>(module, "Corpus")
       .def_static("adopt", &adoptCorpus, nb::arg("view"), nb::arg("identity"),
                   nb::arg("config"), nb::arg("counterpart"), nb::arg("split"),
-                  nb::arg("files"), nb::arg("decode").none(), nb::arg("store"))
+                  nb::arg("files"), nb::arg("decode").none(), nb::arg("store"),
+                  nb::arg("replay"))
+      .def_static("current_replay", [] {
+        const auto replay = CorrectionCorpusReplay::current();
+        return std::pair(replay.correction.str(), replay.annealing.str());
+      })
+      .def_static("validate_replay",
+                  [](const std::pair<std::string, std::string> &replay) {
+                    check(CorrectionCorpusReplay{replay.first,
+                                                 replay.second}.validate());
+                  })
       .def_prop_ro(
           "identity",
           [](const Corpus &corpus) { return corpus.handle->identity(); })

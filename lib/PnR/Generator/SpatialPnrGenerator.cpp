@@ -634,6 +634,7 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
       restart.disposition = SpatialRestartDisposition::Internal;
       restart.internalReason =
           InternalSpatialPnrGenerationReason::CandidateFinalization;
+      restart.resourceExhausted = artifactStoreResourceExhausted(error);
       restart.diagnostic = llvm::toString(std::move(error));
     };
     // Finalization owns the capped slot even if progress admission declines

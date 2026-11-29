@@ -2,6 +2,7 @@
 #include "CorrectionReward.h"
 
 #include "Generator/SpatialPnrAccounting.h"
+#include "PnR/SpatialAnnealingSearch.h"
 #include "PnR/SpatialPnrStages.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -63,10 +64,23 @@ correction_detail::weightedLevels(const MappingObjectiveProgram &program,
   return values;
 }
 
+CorrectionCorpusReplay CorrectionCorpusReplay::current() {
+  return {spatialCorrectionDescriptor, spatialAnnealingDescriptor};
+}
+
+llvm::Error CorrectionCorpusReplay::validate() const {
+  const auto expected = current();
+  if (correction != expected.correction || annealing != expected.annealing)
+    return fail(Failure::ReplayDescriptor,
+                "recorded corpus replay does not match");
+  return llvm::Error::success();
+}
+
 llvm::Expected<std::shared_ptr<const CorrectionCorpus>> CorrectionCorpus::adopt(
     const ResolvedCorrectionEnvironmentView &view,
     const CorrectionEnvironmentIdentity &identity, CorrectionConfigBytes config,
     CorrectionConfigBytes counterpart, CorrectionSplit split,
+    CorrectionCorpusReplay replay,
     llvm::ArrayRef<CorrectionAdmittedRootFile> files,
     CorrectionRootDecoder decode, const ArtifactStore &store) {
   if (auto error = view.validateIdentity(identity))
@@ -81,6 +95,8 @@ llvm::Expected<std::shared_ptr<const CorrectionCorpus>> CorrectionCorpus::adopt(
   auto annealing = view.adoptCounterpart(counterpart);
   if (!annealing)
     return annealing.takeError();
+  if (auto error = replay.validate())
+    return std::move(error);
   if (!decode && !files.empty())
     return fail(Failure::Precondition, "no correction root decoder supplied");
 

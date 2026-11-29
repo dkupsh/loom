@@ -12,9 +12,11 @@ inline llvm::Error fail(CorrectionEnvironmentFailure kind,
 
 inline llvm::Error ownerError(InternalSpatialPnrGenerationReason owner,
                               llvm::Error error) {
+  const auto kind = artifactStoreResourceExhausted(error)
+                        ? CorrectionEnvironmentFailure::ResourceExhausted
+                        : CorrectionEnvironmentFailure::OwnerInternal;
   return llvm::make_error<CorrectionEnvironmentError>(
-      CorrectionEnvironmentFailure::OwnerInternal,
-      llvm::toString(std::move(error)), owner);
+      kind, llvm::toString(std::move(error)), owner);
 }
 
 inline std::uint32_t restartOrdinal(const CorrectionRootRecipe &recipe) {

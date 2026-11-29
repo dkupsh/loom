@@ -123,6 +123,12 @@ CorrectionRootReplay replayFor(const ResolvedCorrectionEnvironmentView &view,
           spatialCorrectionDescriptor.str()};
 }
 
+llvm::Error problemImportError(llvm::Error error) {
+  if (artifactStoreResourceExhausted(error))
+    return ownerError(Owner::FrozenModelConstruction, std::move(error));
+  return fail(Failure::ProblemImport, llvm::toString(std::move(error)));
+}
+
 template <typename Run>
 auto withProblemInputs(const CorrectionProblemRef &problem,
                        const ArtifactStore &store,
@@ -130,23 +136,21 @@ auto withProblemInputs(const CorrectionProblemRef &problem,
     -> decltype(run(std::declval<SpatialPnrGenerationInputs>())) {
   auto dataflow = ::dataflow::importCanonicalDataflow(problem.dataflow, store);
   if (!dataflow)
-    return fail(Failure::ProblemImport, llvm::toString(dataflow.takeError()));
+    return problemImportError(dataflow.takeError());
   auto techMapping = mapping::importTechMapping(problem.techMapping, store);
   if (!techMapping)
-    return fail(Failure::ProblemImport,
-                llvm::toString(techMapping.takeError()));
+    return problemImportError(techMapping.takeError());
   auto fabric = fabric::importEntireFabricRoot(problem.fabric, store);
   if (!fabric)
-    return fail(Failure::ProblemImport, llvm::toString(fabric.takeError()));
+    return problemImportError(fabric.takeError());
   auto constraints =
       mapping::importSpatialMappingConstraintSet(problem.constraints, store);
   if (!constraints)
-    return fail(Failure::ProblemImport,
-                llvm::toString(constraints.takeError()));
+    return problemImportError(constraints.takeError());
   auto timing = fabric::importFabricPhysicalTimingProfile(
       problem.physicalTimingProfile, fabric->view(), store);
   if (!timing)
-    return fail(Failure::ProblemImport, llvm::toString(timing.takeError()));
+    return problemImportError(timing.takeError());
   if (timing->digest() != problem.physicalTimingDigest)
     return fail(Failure::ProblemImport,
                 "physical timing profile digest mismatch");
@@ -173,8 +177,13 @@ freezeProblem(SpatialPnrGenerationInputs inputs,
   auto checked = prepareSpatialPnrRestarts(inputs);
   if (auto *ready = std::get_if<SpatialPnrPreparedProblem>(&checked))
     return std::move(ready->problem);
-  if (auto *rejected = std::get_if<SpatialPnrGenerationOutcome>(&checked))
+  if (auto *rejected = std::get_if<SpatialPnrGenerationOutcome>(&checked)) {
+    if (const auto *error =
+            std::get_if<InternalSpatialPnrGeneration>(rejected);
+        error && error->resourceExhausted)
+      return generationError(*error);
     return std::move(*rejected);
+  }
   return llvm::make_error<CorrectionEnvironmentError>(
       Failure::OwnerInternal,
       "uncontrolled pre-restart checks were interrupted",
@@ -482,8 +491,12 @@ llvm::Expected<PreparedCorrectionRootHandle> CorrectionRootCache::prepare(
         storage_->seeds.get(seedKey, [&]() -> llvm::Expected<SeedResult> {
           ++storage_->restartStartConstructions;
           auto start = constructRestartStart(view, *problem, ordinal);
-          if (!start)
-            return CachedError::take(start.takeError());
+          if (!start) {
+            auto saved = CachedError::take(start.takeError());
+            if (saved.kind == Failure::ResourceExhausted)
+              return saved.error();
+            return saved;
+          }
           return std::move(*start);
         });
     if (!seed)
