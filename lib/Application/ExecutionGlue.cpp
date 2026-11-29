@@ -826,6 +826,7 @@ llvm::Expected<TranslatedSelectedCallable> translateSelectedCallable(
       continue;
     function.getBody().dropAllReferences();
     function.getBody().getBlocks().clear();
+    function.removeComdatAttr();
     function.setLinkage(mlir::LLVM::Linkage::External);
   }
 
