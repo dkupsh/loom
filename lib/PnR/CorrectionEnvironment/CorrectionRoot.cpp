@@ -85,19 +85,8 @@ struct RestartStart final {
   RootWork work;
 };
 
-struct ProcessCache final {
-  Memo<ProblemKey, CorrectionProblemAdmission> problems;
-  Memo<SeedKey, std::variant<RestartStart, CachedError>> seeds;
-  Memo<RootKey, std::variant<PreparedCorrectionRootHandle, CachedError>> roots;
-  std::atomic<std::uint64_t> problemFreezes{0};
-  std::atomic<std::uint64_t> rootConstructions{0};
-  std::atomic<std::uint64_t> restartStartConstructions{0};
-};
-
-ProcessCache &cache() {
-  static ProcessCache instance;
-  return instance;
-}
+using SeedResult = std::variant<RestartStart, CachedError>;
+using RootResult = std::variant<PreparedCorrectionRootHandle, CachedError>;
 
 ProblemKey keyFor(const ResolvedCorrectionEnvironmentView &view,
                   const CorrectionProblemRef &problem) {
@@ -162,7 +151,8 @@ auto withProblemInputs(const CorrectionProblemRef &problem,
 }
 
 llvm::Expected<CorrectionProblemAdmission>
-freezeProblem(SpatialPnrGenerationInputs inputs) {
+freezeProblem(SpatialPnrGenerationInputs inputs,
+              std::atomic<std::uint64_t> &problemFreezes) {
   const auto &policy = *inputs.config.policy().search.correctionPolicy();
   if (auto limit = spatialCorrectionInputStepLimit(policy, inputs.techMapping);
       !limit)
@@ -171,7 +161,7 @@ freezeProblem(SpatialPnrGenerationInputs inputs) {
         {},
         llvm::toString(limit.takeError())}};
 
-  ++cache().problemFreezes;
+  ++problemFreezes;
   auto checked = prepareSpatialPnrRestarts(inputs);
   if (auto *ready = std::get_if<SpatialPnrPreparedProblem>(&checked))
     return std::move(ready->problem);
@@ -194,7 +184,6 @@ llvm::Expected<RestartStart>
 constructRestartStart(const ResolvedCorrectionEnvironmentView &view,
                       const FrozenSpatialPnrProblemHandle &problem,
                       std::uint32_t ordinal) {
-  ++cache().restartStartConstructions;
   SpatialPathFinderSeedWorkSummary summary;
   auto seed = createPathFinderSpatialSeed(problem, ordinal, summary);
   if (!seed) {
@@ -246,19 +235,6 @@ constructRestartStart(const ResolvedCorrectionEnvironmentView &view,
   save(SpatialPnrWorkKind::NegotiationIteration,
        summary.plannedNegotiationIterations, summary.negotiationIterations);
   return RestartStart{std::move(*capture), std::move(*measures), work};
-}
-
-using SeedResult = std::variant<RestartStart, CachedError>;
-
-llvm::Expected<SeedResult>
-restartStart(const ResolvedCorrectionEnvironmentView &view,
-             const FrozenSpatialPnrProblemHandle &problem, const SeedKey &key) {
-  return cache().seeds.get(key, [&]() -> llvm::Expected<SeedResult> {
-    auto seed = constructRestartStart(view, problem, key.second);
-    if (!seed)
-      return CachedError::take(seed.takeError());
-    return std::move(*seed);
-  });
 }
 
 llvm::Expected<SpatialCandidateStateHandle>
@@ -320,6 +296,30 @@ constructCandidate(const FrozenSpatialPnrProblemHandle &problem,
 
 } // namespace
 
+struct CorrectionRootCache::Storage final {
+  Memo<ProblemKey, CorrectionProblemAdmission> problems;
+  Memo<SeedKey, SeedResult> seeds;
+  std::optional<Memo<RootKey, RootResult>> roots;
+  std::atomic<std::uint64_t> problemFreezes{0};
+  std::atomic<std::uint64_t> rootConstructions{0};
+  std::atomic<std::uint64_t> restartStartConstructions{0};
+};
+
+CorrectionRootCache::CorrectionRootCache() : CorrectionRootCache(false) {}
+
+CorrectionRootCache::CorrectionRootCache(bool retainRoots)
+    : storage_(std::make_unique<Storage>()) {
+  if (retainRoots)
+    storage_->roots.emplace();
+}
+
+CorrectionRootCache::~CorrectionRootCache() = default;
+
+CorrectionRootCache &CorrectionRootCache::process() {
+  static CorrectionRootCache instance(true);
+  return instance;
+}
+
 CorrectionRoot
 PreparedCorrectionRoot::record(CorrectionFeasibilityLabel label) const {
   auto result = record_;
@@ -330,8 +330,10 @@ PreparedCorrectionRoot::record(CorrectionFeasibilityLabel label) const {
 llvm::Expected<CorrectionProblemAdmission> CorrectionRootCache::prepareProblem(
     const ResolvedCorrectionEnvironmentView &view,
     const CorrectionProblemRef &problem, const ArtifactStore &store) {
-  return cache().problems.get(keyFor(view, problem), [&] {
-    return withProblemInputs(problem, store, view.config(), freezeProblem);
+  return storage_->problems.get(keyFor(view, problem), [&] {
+    return withProblemInputs(problem, store, view.config(), [&](auto inputs) {
+      return freezeProblem(inputs, storage_->problemFreezes);
+    });
   });
 }
 
@@ -440,18 +442,16 @@ llvm::Expected<PreparedCorrectionRootHandle> CorrectionRootCache::prepare(
       keys.push_back(binding.key);
   }
   SeedKey seedKey{keyFor(view, ref), ordinal};
-  RootKey key{seedKey,
-              recipe.index(),
-              {},
-              isAnnealing ? std::optional(counterpart->digest().bytes())
-                          : std::nullopt};
-  for (const auto &binding : assignment)
-    std::get<2>(key).emplace_back(binding.realization, binding.value);
-
-  using RootResult = std::variant<PreparedCorrectionRootHandle, CachedError>;
   const auto build = [&]() -> llvm::Expected<PreparedCorrectionRootHandle> {
-    ++cache().rootConstructions;
-    auto seed = restartStart(view, *problem, seedKey);
+    ++storage_->rootConstructions;
+    auto seed =
+        storage_->seeds.get(seedKey, [&]() -> llvm::Expected<SeedResult> {
+          ++storage_->restartStartConstructions;
+          auto start = constructRestartStart(view, *problem, ordinal);
+          if (!start)
+            return CachedError::take(start.takeError());
+          return std::move(*start);
+        });
     if (!seed)
       return seed.takeError();
     if (const auto *error = std::get_if<CachedError>(&*seed))
@@ -480,7 +480,11 @@ llvm::Expected<PreparedCorrectionRootHandle> CorrectionRootCache::prepare(
     if (!anchor)
       return ownerError(Owner::Correction, anchor.takeError());
 
-    auto capture = executor.captureCandidate();
+    auto capture =
+        std::holds_alternative<CorrectionRestartStart>(canonicalRecipe)
+            ? llvm::Expected<SpatialCandidateCapture>(
+                  std::get<RestartStart>(*seed).capture)
+            : executor.captureCandidate();
     if (!capture)
       return ownerError(Owner::Correction, capture.takeError());
     SpatialCorrectionRun run(ordinal);
@@ -510,7 +514,17 @@ llvm::Expected<PreparedCorrectionRootHandle> CorrectionRootCache::prepare(
          std::move(*anchor), CorrectionFeasibilityLabel::Unknown},
         std::move(*facts), view.identity(), std::move(*capture)));
   };
-  auto result = cache().roots.get(key, [&]() -> llvm::Expected<RootResult> {
+  if (!storage_->roots)
+    return build();
+
+  RootKey key{seedKey,
+              recipe.index(),
+              {},
+              isAnnealing ? std::optional(counterpart->digest().bytes())
+                          : std::nullopt};
+  for (const auto &binding : assignment)
+    std::get<2>(key).emplace_back(binding.realization, binding.value);
+  auto result = storage_->roots->get(key, [&]() -> llvm::Expected<RootResult> {
     auto prepared = build();
     if (!prepared)
       return CachedError::take(prepared.takeError());
@@ -532,8 +546,8 @@ llvm::Expected<PreparedCorrectionRootHandle> CorrectionRootCache::validate(
   if (!(record.replay == replayFor(view, record.problem)))
     return fail(Failure::ReplayDescriptor,
                 "recorded root replay does not match");
-  auto prepared =
-      prepare(view, record.problem, record.recipe, store, counterpart);
+  auto prepared = process().prepare(view, record.problem, record.recipe, store,
+                                    counterpart);
   if (!prepared)
     return prepared.takeError();
   if ((*prepared)->record_.objectiveCodes != record.objectiveCodes)
@@ -544,9 +558,9 @@ llvm::Expected<PreparedCorrectionRootHandle> CorrectionRootCache::validate(
   return std::move(*prepared);
 }
 
-CorrectionCacheStatistics CorrectionRootCache::statistics() {
-  return {cache().problemFreezes.load(), cache().rootConstructions.load(),
-          cache().restartStartConstructions.load()};
+CorrectionCacheStatistics CorrectionRootCache::statistics() const {
+  return {storage_->problemFreezes.load(), storage_->rootConstructions.load(),
+          storage_->restartStartConstructions.load()};
 }
 
 } // namespace loom::pnr

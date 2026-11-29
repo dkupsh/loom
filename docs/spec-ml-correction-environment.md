@@ -396,9 +396,9 @@ A correction problem is the exact tuple
 `CorrectionProblemRef { dataflow, tech_mapping, fabric, constraints,
 physical_timing_profile }`, with `C` taken from the view. The timing profile
 is the exact profile view the Spatial invocation takes, recorded by its
-owning Artifact reference and digest. Each problem is
-frozen once per process through the ordinary Spatial owner and cached by that
-complete identity.
+owning Artifact reference and digest. Environment adoption freezes each
+problem once per process through the ordinary Spatial owner and caches it
+by that complete identity.
 
 A root is an exact correction start that ordinary owners can replay:
 
@@ -499,9 +499,12 @@ corpus, for example the Mapping a witness-derived assignment came from.
 After construction, the environment captures the constructed state through
 the profile's lossless
 [candidate capture](spec-pnr-provider-learned-correction.md#partial-candidate-states),
-the same mechanism that retains the provider's best complete state. Each
-root is constructed at most once per process, and every reset restores from
-its capture.
+the same mechanism that retains the provider's best complete state. During
+corpus construction, a problem job reuses its freeze and restart seeds and
+releases each prepared root after its admission decision. A
+`RestartStart` shares its unchanged seed capture. During environment
+adoption, each root is constructed at most once per process and every
+reset restores from its capture.
 
 ## Python Exposure
 

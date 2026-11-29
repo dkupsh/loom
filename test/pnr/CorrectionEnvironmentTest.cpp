@@ -225,7 +225,7 @@ void checkReset(const ResolvedCorrectionEnvironmentView &view,
   require(mismatch, "foreign distribution fingerprint was admitted");
   llvm::cantFail(env->installDistribution(distribution));
   llvm::cantFail(clone->installDistribution(distribution));
-  const auto counters = CorrectionRootCache::statistics();
+  const auto counters = CorrectionRootCache::process().statistics();
   require(hasFailure(env->reset(foreign), Failure::RootMembership) &&
               hasFailure(env->reset(CorrectionFileSha256{}),
                          Failure::RootMembership) &&
@@ -247,7 +247,7 @@ void checkReset(const ResolvedCorrectionEnvironmentView &view,
           "resumed slot did not reproduce the deterministic episode draw");
   require(sameObservation(*take(env->reset(local)).observation, first) &&
               env->resetStatistics().restores == 3 &&
-              CorrectionRootCache::statistics().rootConstructions ==
+              CorrectionRootCache::process().statistics().rootConstructions ==
                   counters.rootConstructions,
           "reset did not restore the original observation from its cache");
   llvm::outs() << "correction restores=" << env->resetStatistics().restores
@@ -272,16 +272,16 @@ void checkCorrectionEnvironmentRoots(
   checkView(annealingBase, learned, view);
   const auto problem = correctionProblemRef(routed, timing);
   const auto refRefused = correctionProblemRef(refused, timing);
-  const auto statsBefore = CorrectionRootCache::statistics();
+  const auto statsBefore = CorrectionRootCache::process().statistics();
   const auto prepare = [&](const CorrectionRootRecipe &recipe) {
-    return take(CorrectionRootCache::prepare(view, problem, recipe, store,
-                                             &counterpart));
+    return take(CorrectionRootCache::process().prepare(view, problem, recipe,
+                                                       store, &counterpart));
   };
   const auto empty = prepare(CorrectionEmpty{0});
   const auto restart = prepare(CorrectionRestartStart{0});
   auto assignmentKeys = restart->facts().assignment;
   const auto assignment = prepare(CorrectionAssignment{assignmentKeys, 0});
-  const auto after = CorrectionRootCache::statistics();
+  const auto after = CorrectionRootCache::process().statistics();
   require(
       after.problemFreezes == statsBefore.problemFreezes + 1 &&
           after.rootConstructions == statsBefore.rootConstructions + 3 &&
@@ -299,30 +299,30 @@ void checkCorrectionEnvironmentRoots(
 
   auto bad = assignmentKeys;
   bad.push_back(bad.front());
-  require(hasFailure(CorrectionRootCache::prepare(
+  require(hasFailure(CorrectionRootCache::process().prepare(
                          view, problem, CorrectionAssignment{bad, 0}, store),
                      Failure::DuplicateAssignmentKey),
           "assignment accepted a duplicate typed key");
   bad = assignmentKeys;
   std::get<mapping::TechComputeRealizationRef>(bad.front().realization).entity =
       std::numeric_limits<std::uint64_t>::max();
-  require(hasFailure(CorrectionRootCache::prepare(
+  require(hasFailure(CorrectionRootCache::process().prepare(
                          view, problem, CorrectionAssignment{bad, 0}, store),
                      Failure::AssignmentKey),
           "assignment accepted a nonexistent typed key");
   auto wrongTiming = problem;
   wrongTiming.physicalTimingDigest = view.config().digest();
-  require(
-      hasFailure(CorrectionRootCache::prepareProblem(view, wrongTiming, store),
-                 Failure::ProblemImport),
-      "different exact timing digest reused a cached freeze");
-  const auto concurrentBefore = CorrectionRootCache::statistics();
+  require(hasFailure(CorrectionRootCache::process().prepareProblem(
+                         view, wrongTiming, store),
+                     Failure::ProblemImport),
+          "different exact timing digest reused a cached freeze");
+  const auto concurrentBefore = CorrectionRootCache::process().statistics();
   PreparedCorrectionRootHandle left, right;
   std::thread firstWorker([&] { left = prepare(CorrectionEmpty{3}); });
   std::thread secondWorker([&] { right = prepare(CorrectionEmpty{3}); });
   firstWorker.join();
   secondWorker.join();
-  const auto concurrentAfter = CorrectionRootCache::statistics();
+  const auto concurrentAfter = CorrectionRootCache::process().statistics();
   require(
       left == right &&
           concurrentAfter.rootConstructions ==
@@ -331,14 +331,14 @@ void checkCorrectionEnvironmentRoots(
               concurrentBefore.restartStartConstructions + 1,
       "concurrent requests constructed the same root or quality anchor twice");
   const auto noAnchorRef = correctionProblemRef(noAnchors, timing);
-  require(hasFailure(CorrectionRootCache::prepare(view, noAnchorRef,
-                                                  CorrectionEmpty{0}, store),
+  require(hasFailure(CorrectionRootCache::process().prepare(
+                         view, noAnchorRef, CorrectionEmpty{0}, store),
                      Failure::RunStartEnding),
           "root ending at run start was admitted");
 
-  const auto retainedSeed = take(CorrectionRootCache::prepare(
+  const auto retainedSeed = take(CorrectionRootCache::process().prepare(
       view, refRefused, CorrectionRestartStart{0}, store));
-  const auto refusalRoot = take(CorrectionRootCache::prepare(
+  const auto refusalRoot = take(CorrectionRootCache::process().prepare(
       view, refRefused, CorrectionEmpty{0}, store));
   require(retainedSeed->facts().unplaced == 0 &&
               retainedSeed->facts().violations[0] > 0 &&
@@ -372,7 +372,7 @@ void checkCorrectionEnvironmentRoots(
           "unsupported action changed observation or charged a step");
 
   const auto prepared =
-      take(CorrectionRootCache::prepareProblem(view, problem, store));
+      take(CorrectionRootCache::process().prepareProblem(view, problem, store));
   SpatialCorrectionRun provider(0);
   require(take(provider.start(std::get<FrozenSpatialPnrProblemHandle>(prepared),
                               {})) == SpatialCorrectionStartKind::Ready &&
@@ -410,9 +410,9 @@ void checkCorrectionEnvironmentRoots(
   const auto limitedView = environmentView(limited);
   const auto limitedCounterpart = counterpartFor(annealingBase, limited);
   const auto limitedRef = correctionProblemRef(unconstrained, timing);
-  require(hasFailure(CorrectionRootCache::prepare(limitedView, limitedRef,
-                                                  CorrectionAnnealingFailure{2},
-                                                  store, &counterpart),
+  require(hasFailure(CorrectionRootCache::process().prepare(
+                         limitedView, limitedRef, CorrectionAnnealingFailure{2},
+                         store, &counterpart),
                      Failure::CounterpartConfig),
           "AnnealingFailure accepted a counterpart with altered routing");
   require(
@@ -422,7 +422,7 @@ void checkCorrectionEnvironmentRoots(
                                          CorrectionSplit::Train, {}, {}, store),
                  Failure::ConfigMismatch),
       "corpus under another exact C was admitted");
-  const auto annealing = take(CorrectionRootCache::prepare(
+  const auto annealing = take(CorrectionRootCache::process().prepare(
       limitedView, limitedRef, CorrectionAnnealingFailure{2}, store,
       &limitedCounterpart));
   const auto record = annealing->record(CorrectionFeasibilityLabel::Unknown);
@@ -483,7 +483,7 @@ void checkCorrectionEnvironmentTail(const ResolvedConfig &annealingBase,
   using namespace correction_detail;
   const auto view = environmentView(learned);
   const auto counterpart = counterpartFor(annealingBase, learned);
-  const auto root = take(CorrectionRootCache::prepare(
+  const auto root = take(CorrectionRootCache::process().prepare(
       view, ref, CorrectionRestartStart{0}, store));
   const CorrectionTestRootFile file{
       {29}, root->record(CorrectionFeasibilityLabel::Unknown)};
@@ -493,7 +493,8 @@ void checkCorrectionEnvironmentTail(const ResolvedConfig &annealingBase,
       view, corpus, CorrectionSplit::Train, {23, 3, 5, 29}, view.identity()));
   const auto initial = take(env->reset(file.input().fileSha256));
 
-  auto prepared = take(CorrectionRootCache::prepareProblem(view, ref, store));
+  auto prepared =
+      take(CorrectionRootCache::process().prepareProblem(view, ref, store));
   const auto problem = std::get<FrozenSpatialPnrProblemHandle>(prepared);
   SpatialPathFinderSeedWorkSummary seedWork;
   auto seed = take(createPathFinderSpatialSeed(problem, 0, seedWork));

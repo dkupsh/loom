@@ -973,7 +973,8 @@ nb::object candidateSet(nb::handle observation, nb::handle anchor) {
 // Root construction and corpus adoption
 //===----------------------------------------------------------------------===//
 
-nb::object prepareRoot(const ResolvedCorrectionEnvironmentView &view,
+nb::object prepareRoot(CorrectionRootCache &cache,
+                       const ResolvedCorrectionEnvironmentView &view,
                        const CorrectionProblemRef &problem,
                        const RootRecipe &recipe, const ArtifactStore &store,
                        const std::optional<ConfigBytes> &counterpart) {
@@ -982,8 +983,8 @@ nb::object prepareRoot(const ResolvedCorrectionEnvironmentView &view,
     annealing = take(
         unlocked([&] { return view.adoptCounterpart(counterpart->view()); }));
   auto prepared = unlocked([&] {
-    return CorrectionRootCache::prepare(view, problem, recipe.value, store,
-                                        annealing ? &*annealing : nullptr);
+    return cache.prepare(view, problem, recipe.value, store,
+                         annealing ? &*annealing : nullptr);
   });
   if (!prepared) {
     auto failure = capture(prepared.takeError());
@@ -995,12 +996,12 @@ nb::object prepareRoot(const ResolvedCorrectionEnvironmentView &view,
   return nb::cast(PreparedRoot{std::move(*prepared)});
 }
 
-nb::object checkProblem(const ResolvedCorrectionEnvironmentView &view,
+nb::object checkProblem(CorrectionRootCache &cache,
+                        const ResolvedCorrectionEnvironmentView &view,
                         const CorrectionProblemRef &problem,
                         const ArtifactStore &store) {
-  auto admission = take(unlocked([&] {
-    return CorrectionRootCache::prepareProblem(view, problem, store);
-  }));
+  auto admission = take(
+      unlocked([&] { return cache.prepareProblem(view, problem, store); }));
   const auto *rejected = std::get_if<SpatialPnrGenerationOutcome>(&admission);
   if (!rejected)
     return nb::none();
@@ -1643,27 +1644,35 @@ void bindValues(nb::module_ &module) {
              "The native candidate set of one anchor of an observation, such "
              "as a policy's copy, after checking the structure the native "
              "builder reads.");
-  module.def("prepare_root", &prepareRoot, nb::arg("view"), nb::arg("problem"),
-             nb::arg("recipe"), nb::arg("store"),
-             nb::arg("counterpart") = nb::none());
-  module.def("check_problem", &checkProblem, nb::arg("view"),
-             nb::arg("problem"), nb::arg("store"));
-  module.def(
-      "counterpart_witnesses",
-      [](const ResolvedCorrectionEnvironmentView &view,
-         const CorrectionProblemRef &problem, const ArtifactStore &store,
-         const ConfigBytes &counterpart) {
-        return take(
-            unlocked([&]() -> llvm::Expected<std::vector<CorrectionWitness>> {
-              auto config = view.adoptCounterpart(counterpart.view());
-              if (!config)
-                return config.takeError();
-              return CorrectionRootCache::counterpartWitnesses(view, problem,
-                                                               store, *config);
-            }));
-      },
-      nb::arg("view"), nb::arg("problem"), nb::arg("store"),
-      nb::arg("counterpart"));
+  nb::class_<CorrectionRootCache>(module, "RootConstruction")
+      .def(nb::init<>())
+      .def("prepare_root", &prepareRoot, nb::arg("view"), nb::arg("problem"),
+           nb::arg("recipe"), nb::arg("store"),
+           nb::arg("counterpart") = nb::none())
+      .def("check_problem", &checkProblem, nb::arg("view"), nb::arg("problem"),
+           nb::arg("store"))
+      .def(
+          "counterpart_witnesses",
+          [](CorrectionRootCache &cache,
+             const ResolvedCorrectionEnvironmentView &view,
+             const CorrectionProblemRef &problem, const ArtifactStore &store,
+             const ConfigBytes &counterpart) {
+            return take(unlocked(
+                [&]() -> llvm::Expected<std::vector<CorrectionWitness>> {
+                  auto config = view.adoptCounterpart(counterpart.view());
+                  if (!config)
+                    return config.takeError();
+                  return cache.counterpartWitnesses(view, problem, store,
+                                                    *config);
+                }));
+          },
+          nb::arg("view"), nb::arg("problem"), nb::arg("store"),
+          nb::arg("counterpart"));
+  auto process =
+      nb::cast(&CorrectionRootCache::process(), nb::rv_policy::reference);
+  for (const char *method :
+       {"prepare_root", "check_problem", "counterpart_witnesses"})
+    module.attr(method) = process.attr(method);
 }
 
 void bindEnvironment(nb::module_ &module) {

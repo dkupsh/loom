@@ -207,8 +207,8 @@ void checkEnvironmentEpisode(const pnr::ResolvedPnrConfigView &config,
   using namespace pnr::correction_detail;
   const auto view =
       take(ResolvedCorrectionEnvironmentView::project(configBytes(config)));
-  const auto root =
-      take(CorrectionRootCache::prepare(view, ref, CorrectionEmpty{0}, store));
+  const auto root = take(CorrectionRootCache::process().prepare(
+      view, ref, CorrectionEmpty{0}, store));
   const CorrectionTestRootFile file{
       {57}, root->record(CorrectionFeasibilityLabel::Unknown)};
   const auto corpus = take(
@@ -218,7 +218,7 @@ void checkEnvironmentEpisode(const pnr::ResolvedPnrConfigView &config,
   const auto initial = take(env->reset(file.input().fileSha256));
 
   const auto prepared =
-      take(CorrectionRootCache::prepareProblem(view, ref, store));
+      take(CorrectionRootCache::process().prepareProblem(view, ref, store));
   SpatialCorrectionRun provider(0);
   if (take(provider.start(std::get<FrozenSpatialPnrProblemHandle>(prepared),
                           {})) != SpatialCorrectionStartKind::Ready ||
@@ -333,8 +333,8 @@ void checkPartialEnvironmentEnding(
   using namespace pnr::test;
   const auto view =
       take(ResolvedCorrectionEnvironmentView::project(configBytes(config)));
-  const auto root =
-      take(CorrectionRootCache::prepare(view, ref, CorrectionEmpty{0}, store));
+  const auto root = take(CorrectionRootCache::process().prepare(
+      view, ref, CorrectionEmpty{0}, store));
   const CorrectionTestRootFile file{
       {19}, root->record(CorrectionFeasibilityLabel::Unknown)};
   const auto corpus = take(

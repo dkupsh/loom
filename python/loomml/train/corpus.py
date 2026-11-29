@@ -692,8 +692,9 @@ def _publish(path, data):
 
 def _construct_problem(problem_row, view, counterpart, seed, listed, limits, store, roots):
     problem = codec.decode_problem(problem_row)
+    construction = core.RootConstruction()
     try:
-        reason = core.check_problem(view, problem, store)
+        reason = construction.check_problem(view, problem, store)
     except core.PreconditionError as error:
         if error.reason is not core.Failure.PROBLEM_IMPORT:
             raise
@@ -701,29 +702,24 @@ def _construct_problem(problem_row, view, counterpart, seed, listed, limits, sto
     if reason is not None:
         return [], [((-1, 0), {"problem": problem_row, "reason": _native_reason(reason)})]
 
-    constructed = []
-    for make in (core.RootRecipe.empty, core.RootRecipe.restart_start,
-                 core.RootRecipe.annealing_failure):
-        for ordinal in range(view.restart_count):
-            recipe = make(ordinal)
-            result = _prepare_candidate(view, problem, recipe, store, counterpart)
-            if (recipe.kind is core.RecipeKind.ANNEALING_FAILURE
-                    and isinstance(result, core.RootRejection)
-                    and result.reason is core.Failure.ANNEALING_FEASIBLE):
-                continue
-            constructed.append((recipe, result))
-
-    witnesses = core.counterpart_witnesses(view, problem, store, counterpart)
+    witnesses = construction.counterpart_witnesses(view, problem, store, counterpart)
     label = (core.FeasibilityLabel.WITNESS_KNOWN if witnesses
              else core.FeasibilityLabel.UNKNOWN)
     witness_recipes = (recipe for witness in witnesses
                        for recipe in _witness_assignments(seed, witness))
-    for recipe in itertools.chain(witness_recipes, listed):
-        constructed.append((recipe, _prepare_candidate(view, problem, recipe, store)))
-
     admitted, rejected = [], []
     seen = {}
-    for recipe, root in constructed:
+
+    def admit(recipe):
+        annealing = recipe.kind is core.RecipeKind.ANNEALING_FAILURE
+        try:
+            root = construction.prepare_root(view, problem, recipe, store,
+                                             counterpart if annealing else None)
+        except core.OwnerInternalError as error:
+            root = error
+        if (annealing and isinstance(root, core.RootRejection)
+                and root.reason is core.Failure.ANNEALING_FEASIBLE):
+            return
         order = (recipe.kind.value, recipe.restart_ordinal)
         reason = _candidate_rejection(root, limits)
         if reason is None:
@@ -737,7 +733,7 @@ def _construct_problem(problem_row, view, counterpart, seed, listed, limits, sto
             rejected.append((order, {"candidate_root": {"problem": problem_row,
                                                         "recipe": codec.recipe(recipe)},
                                      "reason": reason}))
-            continue
+            return
         data = codec.encode_root(root.record(label))
         digest = hashlib.sha256(data).hexdigest()
         _publish(roots / digest, data)
@@ -754,14 +750,13 @@ def _construct_problem(problem_row, view, counterpart, seed, listed, limits, sto
             "start_unplaced_count": facts.unplaced,
             "start_violation_counts": facts.violations,
         }))
+    for make in (core.RootRecipe.empty, core.RootRecipe.restart_start,
+                 core.RootRecipe.annealing_failure):
+        for ordinal in range(view.restart_count):
+            admit(make(ordinal))
+    for recipe in itertools.chain(witness_recipes, listed):
+        admit(recipe)
     return admitted, rejected
-
-
-def _prepare_candidate(view, problem, recipe, store, counterpart=None):
-    try:
-        return core.prepare_root(view, problem, recipe, store, counterpart)
-    except core.OwnerInternalError as error:
-        return error
 
 
 def _candidate_rejection(root, limits):

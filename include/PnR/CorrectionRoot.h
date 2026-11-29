@@ -178,24 +178,28 @@ struct CorrectionWitness final {
   std::vector<std::size_t> anchorBindings;
 };
 
-/// The process retains immutable freezes, constructed roots and deterministic
-/// rejections. No training store or mutable episode is retained in the cache.
+/// A construction job retains freezes and reusable seeds for its lifetime.
+/// The process cache additionally retains prepared roots for replay.
 class CorrectionRootCache final {
 public:
-  static llvm::Expected<CorrectionProblemAdmission>
+  CorrectionRootCache();
+  ~CorrectionRootCache();
+  static CorrectionRootCache &process();
+
+  llvm::Expected<CorrectionProblemAdmission>
   prepareProblem(const ResolvedCorrectionEnvironmentView &view,
                  const CorrectionProblemRef &problem,
                  const ArtifactStore &store);
 
   /// Run the ordinary counterpart once and project only its published
   /// mappings. Anchor positions are in canonical frozen realization order.
-  static llvm::Expected<std::vector<CorrectionWitness>>
+  llvm::Expected<std::vector<CorrectionWitness>>
   counterpartWitnesses(const ResolvedCorrectionEnvironmentView &view,
                        const CorrectionProblemRef &problem,
                        const ArtifactStore &store,
                        const ResolvedPnrConfigView &counterpart);
 
-  static llvm::Expected<PreparedCorrectionRootHandle>
+  llvm::Expected<PreparedCorrectionRootHandle>
   prepare(const ResolvedCorrectionEnvironmentView &view,
           const CorrectionProblemRef &problem,
           const CorrectionRootRecipe &recipe, const ArtifactStore &store,
@@ -207,7 +211,12 @@ public:
            const CorrectionRoot &record, const ArtifactStore &store,
            const ResolvedPnrConfigView *counterpart = nullptr);
 
-  static CorrectionCacheStatistics statistics();
+  CorrectionCacheStatistics statistics() const;
+
+private:
+  explicit CorrectionRootCache(bool retainRoots);
+  struct Storage;
+  std::unique_ptr<Storage> storage_;
 };
 
 } // namespace loom::pnr
