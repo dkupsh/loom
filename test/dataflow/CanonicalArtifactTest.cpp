@@ -1359,6 +1359,15 @@ module {
   llvm.func @absent_entry() {
     llvm.return
   }
+  llvm.func @recursive_helper() {
+    llvm.call @recursive_helper() : () -> ()
+    llvm.return
+  }
+  llvm.func @sibling_entry() {
+    llvm.call @recursive_helper() : () -> ()
+    llvm.call @owner() : () -> ()
+    llvm.return
+  }
 }
 )mlir";
   auto artifact = finalize(test, source);
@@ -1375,6 +1384,16 @@ module {
   auto absent = take(test,
       view.projectRootThreadLaunchesReachableFromAbiEntry("absent_entry"));
   require(test, absent.empty(), "an uncalled owner became reachable");
+  auto siblingRoots = take(test,
+      view.projectRootThreadLaunchesReachableFromAbiEntry("sibling_entry"));
+  require(test, siblingRoots == roots,
+          "unrelated recursion changed the reachable root");
+  auto siblingPaths = take(test,
+      view.projectRootThreadInvocationPathsFromAbiEntry("sibling_entry",
+                                                       roots.front()));
+  require(test, siblingPaths.size() == 1 &&
+                    siblingPaths.front().calls.size() == 1,
+          "unrelated recursion changed the exact root invocation path");
   for (const char *entry : {"unknown_entry", "recursive_entry"}) {
     auto unproved = view.projectRootThreadLaunchesReachableFromAbiEntry(entry);
     require(test, !unproved, "an unproved closure was admitted");

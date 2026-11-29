@@ -111,6 +111,9 @@ Static application reachability includes direct invokes. An invocation
 capture that requires a call-site continuation may use an invoke only when
 it can preserve the unwind edge and cleanup behavior. A capture owner without
 that support returns `Unsupported` for the affected path.
+Within the resolved application closure, recursion that can reach a root
+owner or execute beneath one is `Unsupported`. An unrelated recursive
+helper leaves the root's direct invocation paths unchanged.
 For operation-owned Spatial ownership, it consumes the exact invocation-local
 ownership derivation, reimports that derivation's parent Structured Program,
 reapplies the selected typed decision without changing ownership, and observes

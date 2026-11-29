@@ -5,6 +5,7 @@
 #include "mlir/IR/SymbolTable.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Error.h"
@@ -35,18 +36,35 @@ class DirectInvocationClosure {
     mlir::LLVM::LLVMFuncOp callee;
   };
   llvm::DenseMap<mlir::Operation *, llvm::SmallVector<Edge, 4>> edges;
+  llvm::DenseMap<mlir::Operation *, llvm::SmallVector<mlir::Operation *, 4>>
+      callers;
   llvm::SmallPtrSet<mlir::Operation *, 16> active;
+  llvm::SmallVector<mlir::LLVM::LLVMFuncOp> recursive;
+
+  llvm::SmallPtrSet<mlir::Operation *, 16>
+  ancestors(llvm::ArrayRef<mlir::Operation *> owners) const {
+    llvm::SmallPtrSet<mlir::Operation *, 16> reached;
+    llvm::SmallVector<mlir::Operation *> pending(owners);
+    while (!pending.empty()) {
+      mlir::Operation *function = pending.pop_back_val();
+      if (!reached.insert(function).second)
+        continue;
+      if (auto found = callers.find(function); found != callers.end())
+        llvm::append_range(pending, found->second);
+    }
+    return reached;
+  }
 
 public:
-  // A completed callable is validated once, even when many paths share it.
-  // The active set still detects cycles, including descendants of a root.
-  llvm::Error validate(mlir::LLVM::LLVMFuncOp function) {
+  // Discover every resolved edge once. An unrelated recursive helper cannot
+  // obscure an invocation, but an indirect or unresolved edge still can.
+  llvm::Error collect(mlir::LLVM::LLVMFuncOp function) {
     if (edges.contains(function.getOperation()))
       return llvm::Error::success();
-    if (!active.insert(function.getOperation()).second)
-      return unsupportedInvocation("application invocation closure is "
-                                   "recursive at '" + function.getSymName() +
-                                   "'");
+    if (!active.insert(function.getOperation()).second) {
+      recursive.push_back(function);
+      return llvm::Error::success();
+    }
     llvm::SmallVector<Edge, 4> calls;
     llvm::Error error = llvm::Error::success();
     function.walk([&](mlir::Operation *operation) {
@@ -77,7 +95,8 @@ public:
       if (callee.isExternal())
         return mlir::WalkResult::advance();
       calls.push_back({call, callee});
-      if (llvm::Error nested = validate(callee))
+      callers[callee.getOperation()].push_back(function.getOperation());
+      if (llvm::Error nested = collect(callee))
         error = std::move(nested);
       return error ? mlir::WalkResult::interrupt()
                    : mlir::WalkResult::advance();
@@ -92,21 +111,36 @@ public:
     return edges.contains(function.getOperation());
   }
 
+  llvm::Error
+  requireAcyclicFor(llvm::ArrayRef<mlir::Operation *> owners) const {
+    if (recursive.empty())
+      return llvm::Error::success();
+    const auto reachingOwners = ancestors(owners);
+    llvm::SmallPtrSet<mlir::Operation *, 16> reachedFromOwners;
+    llvm::SmallVector<mlir::Operation *> pending(owners);
+    while (!pending.empty()) {
+      mlir::Operation *function = pending.pop_back_val();
+      if (!reachedFromOwners.insert(function).second)
+        continue;
+      for (Edge edge : edges.find(function)->second)
+        pending.push_back(edge.callee.getOperation());
+    }
+    // Each reachable directed cycle contributes a DFS back edge in its
+    // strongly connected component. Every member has the same reachability
+    // to and from a root owner.
+    for (mlir::LLVM::LLVMFuncOp function : recursive)
+      if (reachingOwners.contains(function.getOperation()) ||
+          reachedFromOwners.contains(function.getOperation()))
+        return unsupportedInvocation("application invocation closure is "
+                                     "recursive at '" + function.getSymName() +
+                                     "'");
+    return llvm::Error::success();
+  }
+
   std::vector<CanonicalDirectInvocationPathView>
   paths(mlir::LLVM::LLVMFuncOp entry, mlir::LLVM::LLVMFuncOp target) const {
-    llvm::DenseMap<mlir::Operation *, bool> reachesTarget;
-    std::function<bool(mlir::LLVM::LLVMFuncOp)> reaches =
-        [&](mlir::LLVM::LLVMFuncOp function) {
-      auto known = reachesTarget.find(function.getOperation());
-      if (known != reachesTarget.end())
-        return known->second;
-      bool reachable = function == target;
-      for (const Edge &edge : edges.find(function.getOperation())->second)
-        reachable |= reaches(edge.callee);
-      reachesTarget.try_emplace(function.getOperation(), reachable);
-      return reachable;
-    };
-    if (!reaches(entry))
+    const auto reachesTarget = ancestors({target.getOperation()});
+    if (!reachesTarget.contains(entry.getOperation()))
       return {};
 
     std::vector<CanonicalDirectInvocationPathView> result;
@@ -118,7 +152,7 @@ public:
         return;
       }
       for (Edge edge : edges.find(function.getOperation())->second) {
-        if (!reachesTarget.lookup(edge.callee.getOperation()))
+        if (!reachesTarget.contains(edge.callee.getOperation()))
           continue;
         path.push_back(edge.call);
         enumerate(edge.callee);
@@ -146,19 +180,24 @@ CanonicalDataflowProgramView::projectRootThreadLaunchesReachableFromAbiEntry(
         "application ABI entry is not a defined LLVM function");
 
   std::vector<RootThreadLaunchRef> roots;
+  llvm::SmallVector<mlir::Operation *> owners;
   DirectInvocationClosure closure;
   // Preserve the empty-root case, which has no invocation to project.
   if (!rootThreadLaunches_.empty())
-    if (llvm::Error error = closure.validate(entry))
-      return std::move(error);
+    if (llvm::Error error = closure.collect(entry))
+      return error;
   for (const CanonicalRootThreadLaunchView &root : rootThreadLaunches_) {
     auto owner = root.op->getParentOfType<mlir::LLVM::LLVMFuncOp>();
     if (!owner || owner.isExternal())
       return invocationPathError(
           "root launch is not owned by a defined LLVM callable");
-    if (closure.contains(owner))
+    if (closure.contains(owner)) {
       roots.push_back(root.ref);
+      owners.push_back(owner.getOperation());
+    }
   }
+  if (llvm::Error error = closure.requireAcyclicFor(owners))
+    return error;
   return roots;
 }
 
@@ -179,15 +218,16 @@ CanonicalDataflowProgramView::projectRootThreadInvocationPathsFromAbiEntry(
   if (!entry || entry.isExternal())
     return invocationPathError("entry or target is not a defined LLVM callable");
   DirectInvocationClosure closure;
-  if (llvm::Error error = closure.validate(entry))
-    return std::move(error);
-  auto paths = closure.paths(entry, owner);
-  if (paths.empty())
+  if (llvm::Error error = closure.collect(entry))
+    return error;
+  if (!closure.contains(owner))
     return invocationPathError(
         "root owner '" + owner.getSymName() +
         "' has no direct call path from application entry '" + entrySymbol +
         "'");
-  return paths;
+  if (llvm::Error error = closure.requireAcyclicFor({owner.getOperation()}))
+    return error;
+  return closure.paths(entry, owner);
 }
 
 } // namespace dataflow
