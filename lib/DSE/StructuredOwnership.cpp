@@ -158,12 +158,13 @@ struct OwnershipGenerationState final {
 
 llvm::Expected<OwnershipAttemptResult> materializeOwnershipWorkItem(
     const frontend::StructuredProgramCandidate &parent,
+    const fabric::FinalizedFabricRoot &fabric,
     const StructuredOwnershipGenerationOptions &options,
     const ArtifactStore &artifactStore, const OwnershipWorkItem &workItem,
     llvm::ArrayRef<frontend::StructuredOperationSourceProvenance>
         sourceProvenance) {
   auto candidate = frontend::materializeStructuredSpatialOwnershipDecision(
-      parent, workItem.scope, workItem.decision, sourceProvenance);
+      parent, workItem.scope, workItem.decision, sourceProvenance, &fabric);
   if (!candidate) {
     std::optional<StructuredOwnershipCandidateRejectionRecord> rejection;
     llvm::Error unhandled = llvm::handleErrors(
@@ -498,7 +499,7 @@ generateStructuredOwnershipCandidatesImpl(
   auto execute = [&](const frontend::StructuredProgramCandidate &workerParent,
                      std::size_t index) {
     auto result =
-        materializeOwnershipWorkItem(workerParent, options, artifactStore,
+        materializeOwnershipWorkItem(workerParent, fabric, options, artifactStore,
                                      workItems[index], sourceProvenance);
     if (!result) {
       results[index].error.emplace(result.takeError());

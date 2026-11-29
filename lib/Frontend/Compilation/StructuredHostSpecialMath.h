@@ -1,0 +1,13 @@
+#ifndef LOOM_FRONTEND_COMPILATION_STRUCTUREDHOSTSPECIALMATH_H
+#define LOOM_FRONTEND_COMPILATION_STRUCTUREDHOSTSPECIALMATH_H
+
+#include "Frontend/Compilation/OwnershipCandidateGenerator.h"
+
+namespace loom::frontend::detail {
+
+llvm::Error stageHostCosines(PreparedSpatialOwnershipSelection &prepared,
+                             const fabric::FinalizedFabricRoot &fabric);
+
+} // namespace loom::frontend::detail
+
+#endif

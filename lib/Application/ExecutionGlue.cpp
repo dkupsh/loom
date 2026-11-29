@@ -1,8 +1,11 @@
 #include "ExecutionGlue.h"
+#include "FreestandingMath/Cosine.h"
+#include "LoomFreestandingCosineBitcode.h"
 #include "LoomFreestandingMathBitcode.h"
 #include "LoomFreestandingMemoryBitcode.h"
 
 #include "Dataflow/IR/DataflowCanonicalEntity.h"
+#include "Common/SpecialMathAccuracy.h"
 #include "Dataflow/IR/DataflowOps.h"
 #include "Frontend/Raising/StructuredRaising.h"
 #include "Runtime/Gem5DispatchABI.h"
@@ -20,6 +23,7 @@
 #include "mlir/Conversion/UBToLLVM/UBToLLVM.h"
 #include "mlir/Conversion/VectorToLLVM/ConvertVectorToLLVM.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/IR/Block.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/DialectRegistry.h"
@@ -67,6 +71,15 @@
 
 namespace loom::application::detail {
 namespace {
+
+#define LOOM_STRING_LITERAL(token) #token
+#define LOOM_EXPAND_STRING_LITERAL(token) LOOM_STRING_LITERAL(token)
+constexpr llvm::StringLiteral freestandingCosine =
+    LOOM_EXPAND_STRING_LITERAL(LOOM_FREESTANDING_COS);
+constexpr llvm::StringLiteral freestandingCosineF32 =
+    LOOM_EXPAND_STRING_LITERAL(LOOM_FREESTANDING_COSF);
+#undef LOOM_EXPAND_STRING_LITERAL
+#undef LOOM_STRING_LITERAL
 
 llvm::Error invalid(const llvm::Twine &message) {
   return llvm::createStringError(
@@ -656,6 +669,43 @@ struct TranslatedSelectedCallable final {
   std::vector<llvm::Function *> rootWaits;
 };
 
+llvm::Error lowerCorrectlyRoundedHostCosines(mlir::ModuleOp module,
+                                             mlir::LLVM::LLVMFuncOp callable) {
+  llvm::SmallVector<mlir::math::CosOp> cosines;
+  callable.walk([&](mlir::math::CosOp cosine) {
+    auto accuracy = cosine->getDiscardableAttrOfType<mlir::StringAttr>(
+        kSpecialMathAccuracyAttrName);
+    if (accuracy && symbolizeSpecialMathAccuracyTier(accuracy.getValue()) ==
+                        SpecialMathAccuracyTier::CorrectlyRounded)
+      cosines.push_back(cosine);
+  });
+  mlir::SymbolTable symbols(module);
+  llvm::DenseSet<llvm::StringRef> declared;
+  for (auto cosine : cosines) {
+    mlir::Type type = cosine.getType();
+    if (!type.isF32() && !type.isF64())
+      return invalid("correctly rounded host cosine has an unsupported type");
+    llvm::StringRef name = type.isF32() ? freestandingCosineF32
+                                      : freestandingCosine;
+    if (declared.insert(name).second) {
+      if (symbols.lookup(name))
+        return invalid("selected Dataflow defines a reserved math runtime entry");
+      mlir::OpBuilder declarations(module.getContext());
+      declarations.setInsertionPointToStart(module.getBody());
+      auto functionType = mlir::LLVM::LLVMFunctionType::get(type, {type});
+      mlir::LLVM::LLVMFuncOp::create(declarations, cosine.getLoc(), name,
+                                    functionType);
+    }
+    mlir::OpBuilder builder(cosine);
+    auto call = mlir::LLVM::CallOp::create(builder, cosine.getLoc(),
+                                           mlir::TypeRange{type}, name,
+                                           mlir::ValueRange{cosine.getOperand()});
+    cosine.replaceAllUsesWith(call.getResult());
+    cosine.erase();
+  }
+  return llvm::Error::success();
+}
+
 llvm::Expected<TranslatedSelectedCallable> translateSelectedCallable(
     const dataflow::CanonicalDataflowArtifact &dataflow,
     const ApplicationSpatialInvocationPlan &plan,
@@ -836,6 +886,9 @@ llvm::Expected<TranslatedSelectedCallable> translateSelectedCallable(
   });
   if (residualDataflow)
     return invalid("selected host control retains a Dataflow operation");
+  if (llvm::Error error = lowerCorrectlyRoundedHostCosines(*selected,
+                                                          selectedCallable))
+    return std::move(error);
   if (mlir::failed(mlir::verify(*selected)))
     return invalid("selected host control does not verify");
   if (llvm::Error error = lowerSelectedHostControlModule(*selected))
@@ -1278,17 +1331,38 @@ llvm::Error linkFreestandingRuntime(llvm::Module &module) {
           return invalid("freestanding runtime does not provide double exp");
         requiresExp = true;
       }
-  if (!requiresExp)
+  auto requiresEntry = [&](llvm::StringRef name) {
+    llvm::Function *function = module.getFunction(name);
+    return function && function->isDeclaration() && !function->use_empty();
+  };
+  bool requiresCos = requiresEntry(freestandingCosine);
+  bool requiresCosf = requiresEntry(freestandingCosineF32);
+  if (requiresExp) {
+    const llvm::StringRef bytes(
+        reinterpret_cast<const char *>(freestandingMathBitcode),
+        sizeof(freestandingMathBitcode));
+    if (llvm::Error error = linkFreestandingRuntimeModule(
+            module, bytes, "loom-freestanding-math.bc"))
+      return error;
+    llvm::Function *linkedExp = module.getFunction("expf");
+    if (!linkedExp || linkedExp->isDeclaration())
+      return invalid("freestanding math runtime did not define required expf");
+  }
+  if (!requiresCos && !requiresCosf)
     return llvm::Error::success();
   const llvm::StringRef bytes(
-      reinterpret_cast<const char *>(freestandingMathBitcode),
-      sizeof(freestandingMathBitcode));
+      reinterpret_cast<const char *>(freestandingCosineBitcode),
+      sizeof(freestandingCosineBitcode));
   if (llvm::Error error = linkFreestandingRuntimeModule(
-          module, bytes, "loom-freestanding-math.bc"))
+          module, bytes, "loom-freestanding-cosine.bc"))
     return error;
-  llvm::Function *linkedExp = module.getFunction("expf");
-  if (!linkedExp || linkedExp->isDeclaration())
-    return invalid("freestanding math runtime did not define required expf");
+  for (auto [name, required] :
+       {std::pair<llvm::StringRef, bool>{freestandingCosine, requiresCos},
+        {freestandingCosineF32, requiresCosf}}) {
+    llvm::Function *linked = module.getFunction(name);
+    if (required && (!linked || linked->isDeclaration()))
+      return invalid("freestanding math runtime did not define " + name);
+  }
   return llvm::Error::success();
 }
 
@@ -1391,6 +1465,9 @@ llvm::Expected<std::unique_ptr<llvm::Module>> materializeHostDispatchModule(
   auto module = llvm::CloneModule(finalLinkedModule);
   if (llvm::Error error = raising::canonicalizeExactLlvmCalls(*module))
     return std::move(error);
+  if (module->getNamedValue(freestandingCosine) ||
+      module->getNamedValue(freestandingCosineF32))
+    return invalid("final-linked module defines a reserved math runtime entry");
   llvm::Type *i64 = llvm::Type::getInt64Ty(module->getContext());
   if (module->getGlobalVariable("__loom_dispatch_base", true))
     return invalid("final-linked module defines the reserved dispatch base");

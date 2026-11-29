@@ -10,6 +10,7 @@ add_library(LoomFrontendCompilation
   StructuredCallSpecialization.cpp
   StructuredOwnershipAnalysis.cpp
   StructuredExecutionShape.cpp
+  StructuredHostSpecialMath.cpp
   StructuredSpecialMathAccuracy.cpp
   StructuredMemoryChannelPromotion.cpp
   StructuredMemoryCommunication.cpp

@@ -1,0 +1,24 @@
+# RUN: mkdir -p %t.store
+# RUN: loom-pre-mapping --operator-protocol-symbol=window --candidate-jobs=1 \
+# RUN:   --artifact-store=%t.store --counts=%t.json -o %t.mlir \
+# RUN:   %S/Inputs/host-cosine-staging.ll
+# RUN: FileCheck %s --input-file=%t.mlir
+# RUN: FileCheck %s --check-prefix=REPLAY --input-file=%t.json
+
+# CHECK-LABEL: dataflow.graph private
+# CHECK-NOT: math.cos
+# CHECK: dataflow.load
+# CHECK: dataflow.store
+# CHECK-NOT: math.cos
+# CHECK: dataflow.graph.return
+# CHECK: dataflow.graph.launch
+# CHECK-LABEL: llvm.func internal @window
+# CHECK: llvm.alloca
+# CHECK: scf.for
+# CHECK: math.cos {{.*}} {loom.special_math_accuracy = "CorrectlyRounded"} : f64
+# CHECK: llvm.store
+# CHECK: dataflow.thread.launch
+# CHECK-NEXT: dataflow.thread.wait
+
+# REPLAY: "selected_candidates_with_functional_replay": 1
+# REPLAY: "status": "completed_selection"

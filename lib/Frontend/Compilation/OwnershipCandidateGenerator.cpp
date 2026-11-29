@@ -3,6 +3,7 @@
 
 #include "StructuredAddressIndexNarrowing.h"
 #include "StructuredCallSpecialization.h"
+#include "StructuredHostSpecialMath.h"
 #include "StructuredOwnershipAnalysis.h"
 
 #include "Common/IndexWidth.h"
@@ -1646,7 +1647,8 @@ materializeStructuredSpatialOwnershipDecision(
     const StructuredProgramCandidate &parent,
     const SpatialOwnershipScope &scope,
     const SpatialOwnershipDecisionPoint &decision,
-    llvm::ArrayRef<StructuredOperationSourceProvenance> sourceProvenance) {
+    llvm::ArrayRef<StructuredOperationSourceProvenance> sourceProvenance,
+    const fabric::FinalizedFabricRoot *exactFabric) {
   auto prepared = prepareSpatialOwnershipSelection(parent, scope, decision,
                                                    sourceProvenance);
   if (!prepared)
@@ -1668,6 +1670,9 @@ materializeStructuredSpatialOwnershipDecision(
             materializePreparedOperation(*prepared, prepared->operation))
       return std::move(error);
   }
+  if (exactFabric)
+    if (llvm::Error error = detail::stageHostCosines(*prepared, *exactFabric))
+      return std::move(error);
   return finalizeStructuredOwnershipCandidate(*prepared);
 }
 

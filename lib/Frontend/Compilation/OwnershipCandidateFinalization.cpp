@@ -91,7 +91,7 @@ materializeSpatialOwnershipDecision(
     const lowering::CanonicalDataflowLoweringOptions &lowering,
     llvm::ArrayRef<StructuredOperationSourceProvenance> sourceProvenance) {
   auto structured = materializeStructuredSpatialOwnershipDecision(
-      parent, scope, decision, sourceProvenance);
+      parent, scope, decision, sourceProvenance, &fabric);
   if (!structured)
     return structured.takeError();
   return finalizeSpatialOwnershipCandidate(std::move(*structured), fabric,

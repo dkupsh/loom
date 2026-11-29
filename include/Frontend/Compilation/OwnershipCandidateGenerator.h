@@ -392,7 +392,8 @@ materializeStructuredSpatialOwnershipDecision(
     const StructuredProgramCandidate &parent,
     const SpatialOwnershipScope &scope,
     const SpatialOwnershipDecisionPoint &decision,
-    llvm::ArrayRef<StructuredOperationSourceProvenance> sourceProvenance = {});
+    llvm::ArrayRef<StructuredOperationSourceProvenance> sourceProvenance = {},
+    const ::loom::fabric::FinalizedFabricRoot *exactFabric = nullptr);
 
 /// Promotes one effect-form forall inside an already materialized rank-zero
 /// Spatial ownership carrier into that carrier's dense logical thread domain.

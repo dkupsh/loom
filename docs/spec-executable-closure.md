@@ -375,6 +375,22 @@ semantics; this step introduces no input-specific rewriting or target fallback.
 The code-generation diagnostic reports total, IR optimization, and object
 emission durations from this one invocation.
 
+HostCore staging of a selected correctly rounded cosine links the
+freestanding cosine runtime. The runtime accepts binary32 and binary64,
+evaluates in round-to-nearest ties-to-even, and restores the caller's
+floating-point control and exception flags. It neither reads nor writes
+`errno`. The native functional oracle evaluates the same operation with MPFR.
+
+The runtime adapts the MIT-licensed CORE-MATH cosine sources from revision
+`ab06d0343b076ad2f076c3d5968f84c3d6f4e4c2`. The upstream SHA-256 values are
+`acf28c798f4994c050ab51ba2994596f35b33e718d39fb83da2a208b05bdd8cf` for
+`src/binary32/cos/cosf.c` and
+`cb3c1c305f8f49bb49ae1903554ce4c0466461fe48e2e3f96b66da5ae20c601d` for
+`src/binary64/cos/cos.c`. The vendored files retain their license notices.
+The freestanding adaptation uses canonical quiet NaNs, bounded integer
+rounding for the exact reduction helpers, and a trap for the upstream
+internal rounding-test failure.
+
 Generated runtime glue is derived only after the exact SystemMapping has
 selected executable contexts. A host callable may be replaced by Thread
 Dispatch glue only when Canonical Dataflow proves a total value-only boundary:

@@ -1491,6 +1491,24 @@ is derived. A direct call may be specialized or inlined before closure, or
 remain in InstructionCore while independent regions on either side are
 considered. A canonical graph never contains a general call.
 
+For scalar F32 and F64 cosine, ownership can retain an exact pre-pass in the
+HostCore callable when the Fabric refuses correctly rounded cosine. The
+pre-pass runs before the selected thread launch and keeps one Spatial region
+in the thread. Its ordered argument slice may use kernel inputs, the proved
+loop induction, constants, and effect-free arithmetic that the Spatial
+region does not consume. Each source cosine still evaluates once per source
+iteration. An unproved domain, a dependence on Spatial computation, or an
+observable floating-point environment refuses the cut. An admitted Fabric
+cosine remains eligible for the ordinary ownership decision.
+
+The caller allocates one typed staging object per cosine from the exact
+iteration extent and passes its pointer across the ordinary thread boundary.
+The selected graph imports the object through the existing memory-service
+relation and loads at the matching induction value. The staged value retains
+its source format. Source-backed replay executes the pre-pass and captures the
+actual staged bytes as graph inputs. This allocation belongs to the caller and
+uses the same lifetime as the launch and its retirement wait.
+
 The current `SpatialOwnershipDecisionPoint` contract represents candidate-local direct
 call inlining with an optional exact parent-local operation reference. The
 reference identifies the call site; a callee symbol is only an input to typed

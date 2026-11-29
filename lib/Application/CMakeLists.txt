@@ -65,22 +65,25 @@ file(GLOB_RECURSE LOOM_LLVM_LIBC_RUNTIME_HEADERS CONFIGURE_DEPENDS
   "${LOOM_EXTERNAL_SOURCE_DIR}/llvm/libc/src/__support/*.h"
   "${LOOM_EXTERNAL_SOURCE_DIR}/llvm/libc/src/string/*.h"
 )
-set(LOOM_FREESTANDING_RUNTIME_COMPILE_OPTIONS
+set(LOOM_FREESTANDING_TARGET_OPTIONS
     --target=riscv64-unknown-elf
     -march=rv64imafdc_zicsr_zifencei
     -mabi=lp64d
     -mcmodel=medany
     -mcpu=generic-rv64
-    -std=c++17
     -O2
     -ffreestanding
+    -emit-llvm
+)
+set(LOOM_FREESTANDING_RUNTIME_COMPILE_OPTIONS
+    ${LOOM_FREESTANDING_TARGET_OPTIONS}
+    -std=c++17
     -fno-exceptions
     -fno-rtti
     -DLIBC_NAMESPACE=loom_libc
     -DLIBC_FULL_BUILD
     -DLIBC_COPT_PUBLIC_PACKAGING
     -I${LOOM_EXTERNAL_SOURCE_DIR}/llvm/libc
-    -emit-llvm
 )
 set(LOOM_FREESTANDING_MATH_BITCODE
   "${CMAKE_CURRENT_BINARY_DIR}/LoomFreestandingMath.bc")
@@ -99,6 +102,44 @@ add_custom_command(
   DEPENDS
     "${LOOM_EXTERNAL_SOURCE_DIR}/llvm/libc/src/math/generic/expf.cpp"
     ${LOOM_LLVM_LIBC_RUNTIME_HEADERS}
+  VERBATIM
+)
+set(cosine_sources "${CMAKE_CURRENT_SOURCE_DIR}/FreestandingMath")
+foreach(operation IN ITEMS Cos Cosf)
+  set(part "${CMAKE_CURRENT_BINARY_DIR}/LoomFreestanding_${operation}.bc")
+  set(format_option)
+  if(operation STREQUAL "Cosf")
+    set(format_option -DLOOM_FREESTANDING_BINARY32)
+  endif()
+  add_custom_command(
+    OUTPUT "${part}"
+    COMMAND "${LLVM_TOOLS_BINARY_DIR}/clang"
+      ${LOOM_FREESTANDING_TARGET_OPTIONS} -std=c17 -ffp-contract=off -fno-math-errno
+      ${format_option} -c "${cosine_sources}/Cosine.c" -o "${part}"
+    DEPENDS "${cosine_sources}/Cosine.c" "${cosine_sources}/Cosine.h"
+      "${cosine_sources}/CoreMath${operation}.inc"
+    VERBATIM
+  )
+  list(APPEND cosine_bitcode "${part}")
+endforeach()
+set(cosine_runtime "${CMAKE_CURRENT_BINARY_DIR}/LoomFreestandingCosine.bc")
+set(LOOM_FREESTANDING_COSINE_HEADER
+  "${CMAKE_CURRENT_BINARY_DIR}/LoomFreestandingCosineBitcode.h")
+add_custom_command(
+  OUTPUT "${cosine_runtime}"
+  COMMAND "${LLVM_TOOLS_BINARY_DIR}/llvm-link"
+    ${cosine_bitcode} -o "${cosine_runtime}"
+  DEPENDS ${cosine_bitcode}
+  VERBATIM
+)
+add_custom_command(
+  OUTPUT "${LOOM_FREESTANDING_COSINE_HEADER}"
+  COMMAND "${Python3_EXECUTABLE}"
+    "${LOOM_SOURCE_DIR}/scripts/embed_binary.py"
+    --input "${cosine_runtime}"
+    --output "${LOOM_FREESTANDING_COSINE_HEADER}"
+    --symbol freestandingCosineBitcode
+  DEPENDS "${cosine_runtime}" "${LOOM_SOURCE_DIR}/scripts/embed_binary.py"
   VERBATIM
 )
 add_custom_command(
@@ -169,6 +210,7 @@ add_library(LoomApplicationBuild
   ProductVisualization.cpp
   Quality.cpp
   "${LOOM_FREESTANDING_MATH_HEADER}"
+  "${LOOM_FREESTANDING_COSINE_HEADER}"
   "${LOOM_FREESTANDING_MEMORY_HEADER}"
 )
 
