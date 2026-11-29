@@ -340,11 +340,24 @@ bool establishSignedUnitStepDomain(
     return false;
 
   mlir::AffineMap upperMap = loop.getUpperBoundMap();
-  if (upperMap.getNumInputs() != 1 || upperMap.getNumResults() != 1 ||
-      !llvm::isa<mlir::AffineDimExpr, mlir::AffineSymbolExpr>(
-          upperMap.getResult(0)))
+  mlir::MLIRContext *context = loop.getContext();
+  mlir::AffineExpr step = mlir::getAffineSymbolExpr(0, context);
+  mlir::AffineExpr lower = mlir::getAffineSymbolExpr(1, context);
+  mlir::AffineExpr bound = mlir::getAffineSymbolExpr(2, context);
+  if (upperMap !=
+      mlir::AffineMap::get(0, 3, (step - lower + bound - 1).floorDiv(step)))
     return false;
-  mlir::Value upper = loop.getUpperBoundOperands().front();
+
+  // Scoped conversion can leave the exact zero and one as index-cast symbols
+  // in the normalized bound. Substituting them reduces the map to the bound.
+  auto operands = loop.getUpperBoundOperands();
+  auto stepCast = operands[0].getDefiningOp<mlir::arith::IndexCastOp>();
+  auto lowerCast = operands[1].getDefiningOp<mlir::arith::IndexCastOp>();
+  if (!stepCast || !lowerCast ||
+      mlir::getConstantIntValue(stepCast.getIn()) != 1 ||
+      mlir::getConstantIntValue(lowerCast.getIn()) != 0)
+    return false;
+  mlir::Value upper = operands[2];
   auto cast = upper.getDefiningOp<mlir::arith::IndexCastOp>();
   const auto argument = cast ? llvm::dyn_cast<mlir::BlockArgument>(cast.getIn())
                              : mlir::BlockArgument{};
@@ -358,7 +371,7 @@ bool establishSignedUnitStepDomain(
     llvm::consumeError(indexWidth.takeError());
     return false;
   }
-  if (*indexWidth < 32)
+  if (*indexWidth <= 32)
     return false;
 
   // The signed cast preserves the parameter and the unit-step IV cannot wrap

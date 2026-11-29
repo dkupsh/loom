@@ -746,9 +746,11 @@ prime, and unit trip counts have no such SCF factor decision in the current
 contract; other generator families or later invocations may still transform
 their enclosing structure.
 
-For exact vector SCoP analysis, a signed zero-based unit-step i32 loop whose
-projected upper bound directly casts an i32 LLVM callable entry argument to
-a lossless signed index uses that invariant as an exact parameter. The
+For exact vector SCoP analysis, scoped Affine conversion can retain the
+constant zero and one as index-cast symbols in the normalized upper bound of
+a signed i32 loop. With a wider signed index and an invariant upper bound
+cast from an i32 LLVM callable entry argument, substituting the established
+zero and one reduces the normalized bound to that argument. The exact
 relation bounds the parameter to the i32 range and constrains the iteration
 to `0 <= iv < upper`. Access, alias, dependence and materialization checks
 still apply independently.
