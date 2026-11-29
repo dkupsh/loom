@@ -559,6 +559,9 @@ each rule lands in IR.
    `done_out = all_of(graph.return.complete)`. It never appears among the
    return operands, and no effect scan or graph-quiescence rule can replace
    the explicit frontier.
+   Each value result and each completion witness must have exactly one token
+   per invocation. The verifier also checks that the completion frontier
+   covers actor retirement under the selectors along each dependency path.
 4. The HostCore-to-AccCore data plane is the explicit ordinary-operand segment
    of `dataflow.thread.launch`. Values, memrefs, dynamic source lower bounds,
    source steps, and other launch parameters cross directly as typed SSA
@@ -1601,6 +1604,11 @@ streams. The loop-level phase decides whether the source loop continues
 or exits; a gated body phase controls state local to the body region
 whose value stream has already been normalized.
 
+Equal counted stream recurrences can establish ordered token alignment.
+Each stream still owns its recurrence proof. In particular, a later stream
+with the same bounds can depend on the earlier stream's exit for its initial
+memory frontier.
+
 ### 6.1 `scf.if`
 
 Source shape:
@@ -1839,6 +1847,14 @@ Before therefore executes `K + 1` times when after executes `K`. The final
 false before effects are included in the outgoing pair. A final-false read
 updates `R_P` at loop exit and a following write must wait for it. False does
 not consume dummy feedback.
+
+A counted loop in the before region can have one activation per before
+firing, including the final false firing. To prove its guarded completion,
+the verifier requires the counted loop's inputs to align with those firings
+and the guard to compare the exact stream bounds with the stream predicate.
+The empty lane forwards the loop exit. The nonempty lane joins that exit
+with the capture gates' close events. The resulting event can participate
+in the enclosing while's completion or the publication of its final value.
 
 ### 6.3 `scf.for` with `scf.yield`
 

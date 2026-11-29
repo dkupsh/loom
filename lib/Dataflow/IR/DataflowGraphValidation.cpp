@@ -372,6 +372,7 @@ enum class AlignmentQueryKind : uint8_t {
   Close,
   TruePhaseClose,
   GateClose,
+  TruePhaseGateClose,
   SiblingGateClose,
   SelectedClose,
   SelectedTruePhaseClose,
@@ -476,10 +477,13 @@ struct CardinalityGraphIndex {
     }
   }
 
+  // Equal stream schedules can align tokens across actors. A recurrence proof
+  // only collects state driven by its own selector and equivalent compute
+  // copies of that selector.
   void collectCarries(mlir::Value phase,
                       llvm::SmallVectorImpl<dataflow::CarryOp> &result) const {
     for (const auto &entry : carriesByPhase)
-      if (haveEquivalentPhaseCardinality(entry.first, phase))
+      if (haveEquivalentCorrespondence(entry.first, phase))
         result.append(entry.second);
   }
 
@@ -487,7 +491,7 @@ struct CardinalityGraphIndex {
   collectActivationInputs(mlir::Value phase,
                           llvm::SmallVectorImpl<mlir::Value> &result) const {
     for (const auto &entry : activationInputsByPhase)
-      if (haveEquivalentPhaseCardinality(entry.first, phase))
+      if (haveEquivalentCorrespondence(entry.first, phase))
         result.append(entry.second);
   }
 
@@ -942,9 +946,10 @@ private:
     mlir::Operation *def = result ? result.getOwner() : nullptr;
     if (!def)
       return false;
-    if (truePhaseOnly &&
-        (isSiblingGateCloseAligned(value, selector, lane, phase, assumption) ||
-         isNestedGateCloseAligned(value, selector, lane, phase, assumption)))
+    if ((truePhaseOnly &&
+         isSiblingGateCloseAligned(value, selector, lane, phase, assumption)) ||
+        isNestedGateCloseAligned(value, selector, lane, phase, assumption,
+                                 truePhaseOnly))
       return true;
     if (auto demux = llvm::dyn_cast<dataflow::DemuxOp>(def)) {
       if (haveEquivalentSelectorCorrespondence(demux.getSel(), selector) &&
@@ -1177,7 +1182,8 @@ private:
 
   bool isNestedGateCloseAligned(mlir::Value value, mlir::Value selector,
                                 unsigned lane, mlir::Value parentPhase,
-                                mlir::Value parentAssumption) {
+                                mlir::Value parentAssumption,
+                                bool truePhaseOnly) {
     auto gate = dataflow::semantics::getGateCloseProjection(value);
     if (!gate)
       return false;
@@ -1196,13 +1202,16 @@ private:
                          parentAssumption,
                          selector,
                          lane,
-                         AlignmentQueryKind::GateClose};
+                         truePhaseOnly ? AlignmentQueryKind::TruePhaseGateClose
+                                       : AlignmentQueryKind::GateClose};
     return evaluateAlignment(query, [&] {
       GraphCardinalityAnalysis activation(graph, sharedState,
                                           causalDependencies);
+      // A child in a while's before region can run even on the parent's
+      // closing firing. Its nonempty guard still selects one child close.
       return initializeNestedActivation(stream.getPhase(), parentPhase,
-                                        parentAssumption,
-                                        /*truePhaseOnly=*/true, activation) &&
+                                        parentAssumption, truePhaseOnly,
+                                        activation) &&
              activation.isOneClosePhase(stream.getPhase()) &&
              activation.isPhaseAligned(gate->getBeforeValue(),
                                        stream.getPhase());
