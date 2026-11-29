@@ -356,7 +356,7 @@ module {
 // exporter of the same imported root.
 const char *exposureProgram() {
   return R"mlir(
-module {
+module attributes {dlti.dl_spec = #dlti.dl_spec<"dlti.endianness" = "little">} {
   dataflow.graph private @gf(%ctrl: none, %mem: memref<10xi32>) -> memref<10xi32> attributes {input_segments = array<i32: 0, 0, 1>, result_segments = array<i32: 0, 0, 1>} {
     %a = memref.alloc() : memref<10xi32>
     %idx = arith.constant 0 : index
