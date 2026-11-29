@@ -84,7 +84,8 @@ derivePostIncrementReadSlice(mlir::LLVM::LoadOp cursor,
     return std::nullopt;
 
   mlir::LLVM::StoreOp writeback;
-  for (mlir::Operation *op = cursor->getNextNode(); op && !op->isTerminator();
+  mlir::Operation *terminator = cursor->getBlock()->getTerminator();
+  for (mlir::Operation *op = cursor->getNextNode(); op != terminator;
        op = op->getNextNode()) {
     if (op == read.getOperation() || op == extension ||
         op->hasTrait<mlir::OpTrait::ConstantLike>() ||
