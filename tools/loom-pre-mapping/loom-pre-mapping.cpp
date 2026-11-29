@@ -533,15 +533,17 @@ int main(int argc, char **argv) {
           generateSummary->completedInvocations,
           generateSummary->incompleteInvocations));
     }
-    if (std::holds_alternative<
-            loom::dse::CompletedPreMappingNoFeasibleCandidate>(*outcome)) {
+    if (const auto *noFeasible =
+            std::get_if<loom::dse::CompletedPreMappingNoFeasibleCandidate>(
+                &*outcome)) {
       ::llvm::json::Object evidence;
       evidence["schema"] = "loom.pre_mapping.cli_evidence.1";
       evidence["status"] = "completed_no_feasible_candidate";
       evidence["actors"] = nullptr;
       evidence["graphs"] = nullptr;
       addGenerateSummary(evidence, *generateSummary);
-      evidence["planning"] = nullptr;
+      evidence["planning"] =
+          loom::dse::serializePreMappingNoFeasibleEvidence(*noFeasible);
       if (::llvm::Error error =
               writeJsonEvidenceFile(countsFilename, std::move(evidence)))
         return reportError(std::move(error));

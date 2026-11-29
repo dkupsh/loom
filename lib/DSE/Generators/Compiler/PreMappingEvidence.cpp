@@ -37,6 +37,52 @@ void addOptionalRoot(llvm::json::Object &object, llvm::StringRef key,
     object[key] = nullptr;
 }
 
+llvm::json::Object serializeOwnershipCoordinate(
+    const StructuredOwnershipCandidateCoordinate &coordinate) {
+  llvm::json::Object object{
+      {"scope", encodeStructuredRoot(coordinate.scope.selection)},
+      {"scope_ordinal", coordinate.scope.selection.ordinal}};
+  if (!coordinate.decision) {
+    object["decision"] = nullptr;
+    return object;
+  }
+  const auto &point = *coordinate.decision;
+  llvm::json::Object decision;
+  if (auto width = point.rootRelativeIndexWidth()) {
+    decision["address_projection"] = "root_relative";
+    decision["canonical_index_width"] = *width;
+  } else if (point.isPointerAddressed()) {
+    decision["address_projection"] = "pointer_addressed";
+  }
+  if (point.forallOwnershipShape)
+    decision["forall_ownership_shape"] =
+        *point.forallOwnershipShape ==
+                frontend::ForallOwnershipShape::LogicalThreadDomain
+            ? "logical_thread_domain"
+            : "graph_parallel";
+  if (point.directCallSpecializationShape)
+    decision["direct_call_specialization_shape"] = "uniform_exact_constants";
+  if (point.directCallInlining)
+    decision["direct_call_inlining"] =
+        encodeStructuredRoot(point.directCallInlining->callSite);
+  object["decision"] = std::move(decision);
+  return object;
+}
+
+llvm::json::Object serializeOwnershipRejection(
+    const StructuredOwnershipCandidateRejectionRecord &rejection) {
+  using Kind = frontend::SpatialOwnershipCandidateRejectionKind;
+  llvm::json::Object object{
+      {"rejection_kind", rejection.kind == Kind::NonFinalizable
+                             ? "non_finalizable"
+                             : "exact_fabric_inadmissible"},
+      {"diagnostic", rejection.message}};
+  if (rejection.memoryContract)
+    object["memory_contract"] =
+        dataflow::memoryContractClassSpelling(*rejection.memoryContract);
+  return object;
+}
+
 llvm::json::Object
 serializeTemporalWitness(const PreMappingTemporalWitness &witness) {
   return llvm::json::Object{
@@ -424,6 +470,38 @@ llvm::json::Object serializePreMappingSelectionEvidence(
     selected.push_back(std::move(selectedCandidate));
   }
   object["selected_candidates"] = std::move(selected);
+  return object;
+}
+
+llvm::json::Object serializePreMappingNoFeasibleEvidence(
+    const CompletedPreMappingNoFeasibleCandidate &outcome) {
+  llvm::json::Object object{
+      {"schema", "loom.pre_mapping.evidence.2"},
+      {"status", "completed_no_feasible_candidate"},
+      {"completeness", serializeCompleteness(outcome.completeness)}};
+  addOptionalRoot(object, "source_program", outcome.sourceProgram);
+  addOptionalRoot(object, "fabric", outcome.fabric);
+  addOptionalRoot(object, "workload", outcome.workload);
+  addOptionalRoot(object, "runtime_input", outcome.runtimeInput);
+  llvm::json::Array dispositions;
+  for (const auto &entry : outcome.dispositions) {
+    auto coordinate = serializeOwnershipCoordinate(entry.coordinate);
+    if (const auto *candidate =
+            std::get_if<ArtifactRootReference>(&entry.result))
+      coordinate["candidate"] = encodeRoot(*candidate);
+    else
+      coordinate["rejection"] = serializeOwnershipRejection(
+          std::get<StructuredOwnershipCandidateRejectionRecord>(entry.result));
+    dispositions.push_back(std::move(coordinate));
+  }
+  object["scope_dispositions"] = std::move(dispositions);
+  llvm::json::Array finalization;
+  for (const auto &entry : outcome.finalizationRejections) {
+    auto coordinate = serializeOwnershipCoordinate(entry.coordinate);
+    coordinate["rejection"] = serializeOwnershipRejection(entry.rejection);
+    finalization.push_back(std::move(coordinate));
+  }
+  object["finalization_rejections"] = std::move(finalization);
   return object;
 }
 

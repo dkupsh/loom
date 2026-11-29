@@ -1841,6 +1841,20 @@ bound the source effects. A root-relative view additionally requires its exact
 base and offset relation. A unique target object alone does not replace the
 value of a dynamically offset pointer.
 
+For a straight-line callable that returns an integer load through a loaded
+cursor and stores an advance of that cursor back to the same slot, the
+`loom.compiler.structured_ownership.generator.v4` boundary captures the
+loaded pointer, performs the integer load and any pure zero extension in
+Spatial, and waits before the Instruction Core performs the original
+pointer calculation and writeback. This preserves the order even when the
+packed read aliases the cursor slot. Returning the packed scalar uses the
+ordinary caller-owned result storage.
+
+When pre-Mapping completes without a feasible candidate, the CLI planning
+evidence supplies `scope_dispositions` and `finalization_rejections`. Each
+records its exact scope and decision, and each refusal carries the
+classification, message and memory contract when available.
+
 Sn uses two ownership carriers:
 
 * `dataflow.thread` is the selected AccCore carrier. Its body remains the

@@ -1286,7 +1286,8 @@ exploreStructuredCompilationToPreMapping(
         *sourceReference, fabric.reference(), *workloadReference,
         *runtimeInputReference, std::move(candidateInventory),
         std::move(*completeness), *frontierPolicyDigest,
-        sourceHostOnlyRuntimePicoseconds, std::move(finalizationRejections)}};
+        sourceHostOnlyRuntimePicoseconds, std::move(finalizationRejections),
+        std::move(dispositions)}};
   }
     std::vector<PreMappingFrontierCandidate> rankedInputs;
     rankedInputs.reserve(semanticAlternatives.size());
@@ -1771,7 +1772,8 @@ exploreStructuredCompilationToPreMapping(
         *sourceReference, fabric.reference(), *workloadReference,
         *runtimeInputReference, std::move(candidateInventory),
         std::move(*noFeasibleCompleteness), *frontierPolicyDigest,
-        sourceHostOnlyRuntimePicoseconds, std::move(finalizationRejections)}};
+        sourceHostOnlyRuntimePicoseconds, std::move(finalizationRejections),
+        std::move(dispositions)}};
   }
   const StructuredOwnershipSharedEvaluationStatistics sharedStatistics =
       sharedEvaluation.statistics();
