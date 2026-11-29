@@ -1494,12 +1494,14 @@ considered. A canonical graph never contains a general call.
 For scalar F32 and F64 cosine, ownership can retain an exact pre-pass in the
 HostCore callable when the Fabric refuses correctly rounded cosine. The
 pre-pass runs before the selected thread launch and keeps one Spatial region
-in the thread. Its ordered argument slice may use kernel inputs, the proved
-loop induction, constants, and effect-free arithmetic that the Spatial
-region does not consume. Each source cosine still evaluates once per source
-iteration. An unproved domain, a dependence on Spatial computation, or an
-observable floating-point environment refuses the cut. An admitted Fabric
-cosine remains eligible for the ordinary ownership decision.
+in the thread. The implementation requires a positive constant iteration
+extent and a zero-based unit-step induction. Its ordered argument slice may
+use scalar kernel arguments, the induction, constants, and effect-free
+arithmetic that the Spatial region does not consume. Each source cosine
+still evaluates once per source iteration. An unproved domain, a dependence
+on Spatial computation, or an observable floating-point environment refuses
+the cut. An admitted Fabric cosine remains eligible for the ordinary ownership
+decision.
 
 The caller allocates one typed staging object per cosine from the exact
 iteration extent and passes its pointer across the ordinary thread boundary.
