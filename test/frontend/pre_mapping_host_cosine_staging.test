@@ -1,7 +1,8 @@
 # RUN: mkdir -p %t.store
-# RUN: loom-pre-mapping --operator-protocol-symbol=window --candidate-jobs=1 \
+# RUN: sed 's/@main()/@boot()/' %S/Inputs/host-cosine-staging.ll > %t.boot.ll
+# RUN: loom-pre-mapping --application-entry=boot --operator-protocol-symbol=window --candidate-jobs=1 \
 # RUN:   --artifact-store=%t.store --counts=%t.json -o %t.mlir \
-# RUN:   %S/Inputs/host-cosine-staging.ll
+# RUN:   %t.boot.ll
 # RUN: FileCheck %s --input-file=%t.mlir
 # RUN: FileCheck %s --check-prefix=REPLAY --input-file=%t.json
 # RUN: sed '/%continue = icmp ne i64 %next, 16$/s/16$/2048/' \

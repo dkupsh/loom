@@ -12,7 +12,6 @@
 #include "mlir/Bytecode/BytecodeWriter.h"
 #include "mlir/Dialect/LLVMIR/LLVMAttrs.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
-#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/AsmState.h"
 #include "mlir/IR/AttrTypeSubElements.h"
 #include "mlir/IR/Block.h"
@@ -221,12 +220,12 @@ llvm::Error removeTransients(ModuleOp module) {
         continue;
       }
       if (name == hostCosineStagingAttrName) {
-        const bool host = op->getParentOfType<LLVM::LLVMFuncOp>() &&
-                          !op->getParentOfType<dataflow::ThreadOp>();
-        if (host && isa<UnitAttr>(attribute.getValue()) &&
-            isa<LLVM::AllocaOp, scf::ForOp>(op))
+        auto host = dyn_cast<LLVM::LLVMFuncOp>(op->getParentOp());
+        if (isa<LLVM::AllocaOp>(op) && isa<UnitAttr>(attribute.getValue()) &&
+            host && op->getBlock() == &host.getBody().front())
           continue;
-        result = invalid("malformed HostCore cosine staging marker");
+        result = invalid(
+            "HostCore cosine staging marker requires an entry-block alloca");
         return WalkResult::interrupt();
       }
       if (name.starts_with("loom.")) {

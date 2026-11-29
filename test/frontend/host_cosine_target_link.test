@@ -8,3 +8,4 @@
 # CHECK: [[HOST:[^:]+]]: {{[0-9a-f]+}} b __loom_dispatch_base
 # CHECK: [[HOST]]: {{[0-9a-f]+}} t __loom_freestanding_cos
 # CHECK: [[HOST]]: {{[0-9a-f]+}} T __loom_host_entry
+# CHECK: [[HOST]]: {{[0-9a-f]+}} t __loom_selected_callable_0

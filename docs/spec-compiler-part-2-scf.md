@@ -1494,8 +1494,10 @@ considered. A canonical graph never contains a general call.
 For scalar F32 and F64 cosine, ownership can retain an exact pre-pass in the
 HostCore callable when the Fabric refuses correctly rounded cosine. The
 pre-pass runs before the selected thread launch and keeps one Spatial region
-in the thread. The implementation requires a positive constant iteration
-extent and a zero-based unit-step induction. Its ordered argument slice may
+in the thread. The launch must be the thread's sole use, in the caller's entry
+block, with a rank-zero grid and no Spatial stream ports. The staged cosines
+must share one loop body with a positive constant extent and a zero-based
+unit-step induction. Its ordered argument slice may
 use scalar kernel arguments, the induction, constants, and effect-free
 arithmetic that the Spatial region does not consume. Each source cosine
 still evaluates once per source iteration. An unproved domain, a dependence
@@ -1506,9 +1508,18 @@ decision.
 The caller allocates one static entry-block staging object per cosine from
 the exact iteration extent and passes its pointer across the ordinary thread
 boundary. Staging requires a closed, acyclic HostCore caller closure. A
-recursive caller, an indirect call in the closure, or a callable exposed to
-external re-entry refuses staging. The source process entry may enter the
-closure directly.
+recursive caller, an escaped callable address, or an indirect call in the
+closure or its reachable callees refuses staging. Callers must have internal
+or private linkage, except for the source invocation's selected entry symbol.
+Without a bound entry symbol, every caller must have internal or private
+linkage. External declarations in the reachable call graph are trusted only
+when they carry LLVM's `nocallback` attribute. Source inline assembly in
+this graph and source module assembly refuse staging.
+
+Structured artifacts accept the staging budget marker only on HostCore
+entry-block allocations. Executable lowering marks each materialized staging
+callable `noinline` and disables conflicting inlining directives on its
+call paths, preserving separate frames at multiple invocation sites.
 The exact Fabric participates in every ownership materialization. The HostCore
 ABI budgets at most 16 KiB of the 64 KiB guest invocation stack for all staging
 objects in the module, including objects retained from earlier ownership cuts.

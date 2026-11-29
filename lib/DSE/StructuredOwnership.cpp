@@ -11,6 +11,7 @@
 #include "Simulator/NativeSimulationOracle.h"
 #include "Simulator/SimulationArtifacts.h"
 
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/ThreadPool.h"
 #include "llvm/Support/Threading.h"
@@ -159,12 +160,13 @@ struct OwnershipGenerationState final {
 llvm::Expected<OwnershipAttemptResult> materializeOwnershipWorkItem(
     const frontend::StructuredProgramCandidate &parent,
     const fabric::FinalizedFabricRoot &fabric,
-    const StructuredOwnershipGenerationOptions &options,
+    llvm::StringRef entrySymbol,
     const ArtifactStore &artifactStore, const OwnershipWorkItem &workItem,
     llvm::ArrayRef<frontend::StructuredOperationSourceProvenance>
         sourceProvenance) {
   auto candidate = frontend::materializeStructuredSpatialOwnershipDecision(
-      parent, workItem.scope, workItem.decision, fabric, sourceProvenance);
+      parent, workItem.scope, workItem.decision, fabric, sourceProvenance,
+      entrySymbol);
   if (!candidate) {
     std::optional<StructuredOwnershipCandidateRejectionRecord> rejection;
     llvm::Error unhandled = llvm::handleErrors(
@@ -189,6 +191,26 @@ llvm::Expected<OwnershipAttemptResult> materializeOwnershipWorkItem(
 }
 
 } // namespace
+
+llvm::Expected<std::string> detail::structuredWorkloadEntrySymbol(
+    const frontend::StructuredProgramCandidate &source,
+    const sim::CanonicalSimulationWorkload &workload) {
+  const sim::StructuredProgramSimulationWorkload *structured =
+      workload.structuredProgram();
+  if (!structured)
+    return invalid("pre-Mapping workload is not Structured");
+  auto view = source.view();
+  if (!view)
+    return view.takeError();
+  auto entity = view->resolve(structured->entryRef);
+  if (!entity)
+    return entity.takeError();
+  auto function =
+      llvm::dyn_cast_or_null<mlir::LLVM::LLVMFuncOp>(entity->operation);
+  if (!function || function.isExternal())
+    return invalid("Structured workload entry is not a defined LLVM callable");
+  return function.getSymName().str();
+}
 
 llvm::StringRef toString(StructuredOwnershipSelectionMode value) {
   switch (value) {
@@ -495,12 +517,16 @@ generateStructuredOwnershipCandidatesImpl(
     std::optional<OwnershipAttemptResult> attempt;
     std::optional<llvm::Error> error;
   };
+  auto entrySymbol =
+      detail::structuredWorkloadEntrySymbol(sourceProgram, workload);
+  if (!entrySymbol)
+    return entrySymbol.takeError();
   std::vector<WorkResult> results(workItems.size());
   auto execute = [&](const frontend::StructuredProgramCandidate &workerParent,
                      std::size_t index) {
-    auto result =
-        materializeOwnershipWorkItem(workerParent, fabric, options, artifactStore,
-                                     workItems[index], sourceProvenance);
+    auto result = materializeOwnershipWorkItem(
+        workerParent, fabric, *entrySymbol, artifactStore, workItems[index],
+        sourceProvenance);
     if (!result) {
       results[index].error.emplace(result.takeError());
       return;

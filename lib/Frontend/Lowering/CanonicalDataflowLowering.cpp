@@ -45,8 +45,7 @@ lowerStructuredModuleInPlace(mlir::ModuleOp module,
   buildLoweringPipeline(pipeline);
   if (failed(pipeline.run(module)))
     return invalid("mechanical SCF-to-Dataflow lowering failed");
-  // The marker governs Structured ownership and native replay. The lowered
-  // HostCore executable binds strict cosine independently at LLVM linkage.
+  // The Structured marker identifies allocations charged to the staging budget.
   module.walk([](mlir::Operation *operation) {
     operation->removeDiscardableAttr(frontend::hostCosineStagingAttrName);
   });

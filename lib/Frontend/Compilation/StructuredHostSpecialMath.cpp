@@ -62,7 +62,8 @@ llvm::Error exceedsStagingCapacity() {
 // The module total bounds live staging storage only when each staging frame
 // can appear once on a call stack. Prove the same property for its callers.
 bool hasClosedAcyclicCallers(mlir::ModuleOp module,
-                            llvm::ArrayRef<mlir::LLVM::LLVMFuncOp> hosts) {
+                            llvm::ArrayRef<mlir::LLVM::LLVMFuncOp> hosts,
+                            llvm::StringRef entrySymbol) {
   if (auto assembly = module->getAttrOfType<mlir::ArrayAttr>("llvm.module_asm");
       assembly && !assembly.empty())
     return false;
@@ -87,12 +88,11 @@ bool hasClosedAcyclicCallers(mlir::ModuleOp module,
         node->getCallableRegion()->getParentOp());
     if (!function)
       return false;
-    // The source main is a process entry. Other externally visible callers
-    // can be entered through links outside the proved closure.
+    // Only the bound source invocation entry may be externally visible.
     using Linkage = mlir::LLVM::linkage::Linkage;
     if (function.getLinkage() != Linkage::Internal &&
         function.getLinkage() != Linkage::Private &&
-        function.getSymName() != "main")
+        function.getSymName() != entrySymbol)
       return false;
     auto uses = mlir::SymbolTable::getSymbolUses(function, module);
     if (!uses || !llvm::all_of(*uses, [&](const auto &use) {
@@ -121,7 +121,7 @@ bool hasClosedAcyclicCallers(mlir::ModuleOp module,
       auto call = llvm::dyn_cast<mlir::CallOpInterface>(op);
       if (!call)
         return mlir::WalkResult::advance();
-      if (!call.getCallableForCallee().dyn_cast<mlir::SymbolRefAttr>())
+      if (!llvm::isa<mlir::SymbolRefAttr>(call.getCallableForCallee()))
         return mlir::WalkResult::interrupt();
       if (auto *callee = graph.resolveCallable(call, symbols);
           !callee->isExternal()) {
@@ -130,9 +130,9 @@ bool hasClosedAcyclicCallers(mlir::ModuleOp module,
       }
       auto declaration = llvm::dyn_cast_or_null<mlir::LLVM::LLVMFuncOp>(
           call.resolveCallableInTable(&symbols));
-      if (declaration && declaration.getNocallbackAttr())
-        return mlir::WalkResult::advance();
-      return mlir::WalkResult::interrupt();
+      return declaration && declaration.getNocallbackAttr()
+                 ? mlir::WalkResult::advance()
+                 : mlir::WalkResult::interrupt();
     });
     if (result.wasInterrupted())
       return false;
@@ -240,7 +240,8 @@ void appendStageBuffer(dataflow::ThreadLaunchOp launch,
 } // namespace
 
 llvm::Error stageHostCosines(PreparedSpatialOwnershipSelection &prepared,
-                             const fabric::FinalizedFabricRoot &fabric) {
+                             const fabric::FinalizedFabricRoot &fabric,
+                             llvm::StringRef entrySymbol) {
   auto spatial =
       llvm::cast<loom::SpatialRegionOp>(prepared.materializedSpatialRegion);
   llvm::SmallVector<mlir::math::CosOp> cosines;
@@ -275,27 +276,34 @@ llvm::Error stageHostCosines(PreparedSpatialOwnershipSelection &prepared,
     return admissionError;
   std::uint64_t stagingBytes = 0;
   llvm::SmallSetVector<mlir::Operation *, 4> stagingCallables;
-  auto existingStaging = prepared.module->walk([&](mlir::LLVM::AllocaOp buffer) {
+  llvm::Error stagingError = llvm::Error::success();
+  prepared.module->walk([&](mlir::LLVM::AllocaOp buffer) {
     if (!buffer->hasAttr(hostCosineStagingAttrName))
       return mlir::WalkResult::advance();
-    auto host = buffer->getParentOfType<mlir::LLVM::LLVMFuncOp>();
-    if (!host || buffer->getBlock() != &host.getBody().front())
+    auto host = llvm::dyn_cast<mlir::LLVM::LLVMFuncOp>(buffer->getParentOp());
+    if (!host || buffer->getBlock() != &host.getBody().front()) {
+      stagingError = llvm::make_error<SpatialOwnershipCandidateRejection>(
+          SpatialOwnershipCandidateRejectionKind::NonFinalizable,
+          "cosine staging allocation left its HostCore entry block");
       return mlir::WalkResult::interrupt();
+    }
     stagingCallables.insert(host);
     auto bytes = analysis::projectFixedAllocationByteCount(buffer);
-    return bytes && addStagingBytes(stagingBytes, *bytes)
-               ? mlir::WalkResult::advance()
-               : mlir::WalkResult::interrupt();
+    if (!bytes || !addStagingBytes(stagingBytes, *bytes)) {
+      stagingError = exceedsStagingCapacity();
+      return mlir::WalkResult::interrupt();
+    }
+    return mlir::WalkResult::advance();
   });
-  if (existingStaging.wasInterrupted())
-    return exceedsStagingCapacity();
+  if (stagingError)
+    return stagingError;
   auto requireClosedCallers = [&]() -> llvm::Error {
     if (stagingCallables.empty())
       return llvm::Error::success();
     auto hosts = llvm::map_to_vector(stagingCallables, [](auto *op) {
       return llvm::cast<mlir::LLVM::LLVMFuncOp>(op);
     });
-    if (!hasClosedAcyclicCallers(prepared.module.get(), hosts))
+    if (!hasClosedAcyclicCallers(prepared.module.get(), hosts, entrySymbol))
       return refuse("cosine staging requires closed, acyclic HostCore callers");
     return llvm::Error::success();
   };

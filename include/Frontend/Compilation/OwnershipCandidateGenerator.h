@@ -386,14 +386,16 @@ prepareSpatialOwnershipSelection(
 
 /// Materializes ownership into a complete immutable Structured child without
 /// prematurely deriving D0. Later compiler generators consume this ordinary
-/// Artifact and resolve their own decisions.
+/// Artifact and resolve their own decisions. Only an explicitly bound source
+/// invocation entry is exempt from the cosine staging linkage check.
 llvm::Expected<MaterializedStructuredOwnershipCandidate>
 materializeStructuredSpatialOwnershipDecision(
     const StructuredProgramCandidate &parent,
     const SpatialOwnershipScope &scope,
     const SpatialOwnershipDecisionPoint &decision,
     const ::loom::fabric::FinalizedFabricRoot &exactFabric,
-    llvm::ArrayRef<StructuredOperationSourceProvenance> sourceProvenance = {});
+    llvm::ArrayRef<StructuredOperationSourceProvenance> sourceProvenance = {},
+    llvm::StringRef entrySymbol = {});
 
 /// Promotes one effect-form forall inside an already materialized rank-zero
 /// Spatial ownership carrier into that carrier's dense logical thread domain.
@@ -422,7 +424,8 @@ materializeSpatialOwnershipDecision(
     const SpatialOwnershipDecisionPoint &decision,
     const ::loom::fabric::FinalizedFabricRoot &fabric,
     const lowering::CanonicalDataflowLoweringOptions &lowering = {},
-    llvm::ArrayRef<StructuredOperationSourceProvenance> sourceProvenance = {});
+    llvm::ArrayRef<StructuredOperationSourceProvenance> sourceProvenance = {},
+    llvm::StringRef entrySymbol = {});
 
 /// Materializes one exact dependency-closed Spatial ownership scope. A
 /// callable selection retains the callable as the LLVM ABI authority; a

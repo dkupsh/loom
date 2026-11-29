@@ -15,6 +15,7 @@
 #include "DSE/StructuredMemoryCommunicationCandidateGenerator.h"
 #include "DSE/StructuredOwnershipCandidateGenerator.h"
 #include "DSE/StructuredOwnershipInvocation.h"
+#include "DSE/StructuredOwnershipInvocationInternal.h"
 #include "DSE/StructuredScheduleCandidateGenerator.h"
 #include "DSE/StructuredSpecialMathAccuracyCandidateGenerator.h"
 #include "Evaluation/Evidence.h"
@@ -181,26 +182,6 @@ protocolCallableSymbols(const frontend::StructuredProgramCandidate &source,
   return symbols;
 }
 
-llvm::Expected<std::string> structuredWorkloadEntrySymbol(
-    const frontend::StructuredProgramCandidate &source,
-    const sim::CanonicalSimulationWorkload &workload) {
-  const sim::StructuredProgramSimulationWorkload *structured =
-      workload.structuredProgram();
-  if (!structured)
-    return invalid("pre-Mapping workload is not Structured");
-  auto view = source.view();
-  if (!view)
-    return view.takeError();
-  auto entity = view->resolve(structured->entryRef);
-  if (!entity)
-    return entity.takeError();
-  auto function =
-      llvm::dyn_cast_or_null<mlir::LLVM::LLVMFuncOp>(entity->operation);
-  if (!function || function.isExternal())
-    return invalid("Structured workload entry is not a defined LLVM callable");
-  return function.getSymName().str();
-}
-
 llvm::Expected<std::vector<frontend::StructuredEntityRef>>
 resolveProtocolCallableRoots(const frontend::StructuredProgramCandidate &parent,
                              llvm::ArrayRef<std::string> symbols) {
@@ -328,7 +309,8 @@ exploreStructuredCompilationToPreMapping(
   if (!sourceReference)
     return sourceReference.takeError();
   auto entrySymbol =
-      structuredWorkloadEntrySymbol(compilation.structuredProgram, workload);
+      detail::structuredWorkloadEntrySymbol(compilation.structuredProgram,
+                                            workload);
   if (!entrySymbol)
     return entrySymbol.takeError();
   auto systemView = fabric::requireSystemRoot(fabric.view());

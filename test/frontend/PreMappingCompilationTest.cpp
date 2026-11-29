@@ -1765,11 +1765,13 @@ void cosineStagingBudgetIncludesSelectedParent(const char *atLimitPath,
   llvm::IRBuilder<> builder(entry.getTerminator());
   builder.CreateCall(other, {&entry.front()});
 
-  auto stage = [&](const auto &parent, llvm::StringRef symbol) {
+  auto stage = [&](const auto &parent, llvm::StringRef symbol,
+                   llvm::StringRef entrySymbol = "main") {
     loom::frontend::SpatialOwnershipDecisionPoint decision{
         loom::frontend::PointerAddressedAddressProjection{}};
     return loom::frontend::materializeStructuredSpatialOwnershipDecision(
-        parent, {findCallable(test, parent, symbol)}, decision, fabric);
+        parent, {findCallable(test, parent, symbol)}, decision, fabric, {},
+        entrySymbol);
   };
   auto requireStagingRefusal = [&](auto candidate) {
     if (candidate)
@@ -1789,6 +1791,7 @@ void cosineStagingBudgetIncludesSelectedParent(const char *atLimitPath,
 
   auto raised = take(test, loom::frontend::raiseLlvmModuleToStructured(
                                std::move(atLimit), fabric));
+  requireStagingRefusal(stage(raised.structuredProgram, "window", {}));
   auto first = take(test, stage(raised.structuredProgram, "window"));
   requireStagingRefusal(stage(first.structuredProgram, "other_window"));
 

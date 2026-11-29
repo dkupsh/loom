@@ -95,6 +95,7 @@ llvm::Expected<std::unique_ptr<llvm::Module>> materializeHostOnlyModule(
 llvm::Expected<std::unique_ptr<llvm::Module>> materializeHostDispatchModule(
     const llvm::Module &finalLinkedModule,
     const dataflow::CanonicalDataflowArtifact &dataflow,
+    const frontend::StructuredProgramCandidate &structured,
     const ApplicationSourceInvocation &sourceInvocation,
     const ApplicationSpatialInvocationPlan &plan);
 

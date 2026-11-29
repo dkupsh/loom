@@ -1,5 +1,6 @@
 #include "Frontend/IR/StructuredProgramArtifact.h"
 #include "Dataflow/IR/DataflowDialect.h"
+#include "Frontend/IR/HostCosineStaging.h"
 #include "Frontend/IR/LoomDialect.h"
 #include "Frontend/Lowering/CanonicalDataflowLowering.h"
 #include "Synthetic/ShapeWitness.h"
@@ -9,6 +10,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/IRMapping.h"
@@ -53,8 +55,8 @@ mlir::MLIRContext &context() {
     mlir::DialectRegistry registry;
     registry.insert<mlir::arith::ArithDialect, mlir::func::FuncDialect,
                     mlir::DLTIDialect, mlir::LLVM::LLVMDialect,
-                    mlir::memref::MemRefDialect, dataflow::DataflowDialect,
-                    loom::LoomDialect>();
+                    mlir::memref::MemRefDialect, mlir::scf::SCFDialect,
+                    dataflow::DataflowDialect, loom::LoomDialect>();
     auto *created =
         new mlir::MLIRContext(registry, mlir::MLIRContext::Threading::DISABLED);
     created->loadAllAvailableDialects();
@@ -333,6 +335,43 @@ module {
   require(test, !rejected,
           "root-relative address marker was accepted on a non-memory op");
   llvm::consumeError(rejected.takeError());
+}
+
+void cosineStagingMarkerRequiresEntryAlloca() {
+  const char *test = __func__;
+  auto module = parse(test, R"mlir(
+module {
+  llvm.func @entry() {
+    %count = llvm.mlir.constant(4 : i64) : i64
+    %static = llvm.alloca %count x f64 : (i64) -> !llvm.ptr
+    llvm.br ^next
+  ^next:
+    %dynamic = llvm.alloca %count x f64 : (i64) -> !llvm.ptr
+    %zero = arith.constant 0 : index
+    %one = arith.constant 1 : index
+    scf.for %i = %zero to %one step %one {
+    }
+    llvm.return
+  }
+}
+)mlir");
+  auto marker = loom::frontend::hostCosineStagingAttrName;
+  auto unit = mlir::UnitAttr::get(module->getContext());
+  llvm::SmallVector<mlir::Operation *> allocations;
+  module->walk([&](mlir::LLVM::AllocaOp alloca) { allocations.push_back(alloca); });
+  require(test, allocations.size() == 2, "missing fixture allocations");
+  allocations.front()->setDiscardableAttr(marker, unit);
+  (void)take(test, loom::frontend::finalizeStructuredProgram(module.get()));
+  allocations.front()->removeDiscardableAttr(marker);
+  auto rejectMarkerOn = [&](mlir::Operation *op) {
+    op->setDiscardableAttr(marker, unit);
+    auto rejected = loom::frontend::finalizeStructuredProgram(module.get());
+    require(test, !rejected, "accepted a marker outside an entry-block alloca");
+    llvm::consumeError(rejected.takeError());
+    op->removeDiscardableAttr(marker);
+  };
+  rejectMarkerOn(allocations.back());
+  module->walk([&](mlir::scf::ForOp loop) { rejectMarkerOn(loop); });
 }
 
 void referencesAreParentAndKindChecked() {
@@ -623,6 +662,7 @@ int main() {
   finalizationProjectsSourceProvenanceOutsideIdentity();
   semanticOperationChangesIdentity();
   addressProjectionChangesIdentity();
+  cosineStagingMarkerRequiresEntryAlloca();
   referencesAreParentAndKindChecked();
   importedCandidateReencodesExactly();
   graphFreeInstructionCoreProgramPublishesDataflowArtifact();

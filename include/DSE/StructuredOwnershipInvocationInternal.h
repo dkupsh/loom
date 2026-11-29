@@ -9,6 +9,10 @@
 
 namespace loom::dse::detail {
 
+llvm::Expected<std::string> structuredWorkloadEntrySymbol(
+    const frontend::StructuredProgramCandidate &source,
+    const sim::CanonicalSimulationWorkload &workload);
+
 /// Invocation-local, removable index for exact D0-rooted rewrite lineage.
 /// Canonical Artifact references and typed decisions remain the authorities;
 /// this cache only avoids rescanning or rewalking unrelated derivations.

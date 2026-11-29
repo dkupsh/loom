@@ -89,9 +89,10 @@ materializeSpatialOwnershipDecision(
     const SpatialOwnershipDecisionPoint &decision,
     const fabric::FinalizedFabricRoot &fabric,
     const lowering::CanonicalDataflowLoweringOptions &lowering,
-    llvm::ArrayRef<StructuredOperationSourceProvenance> sourceProvenance) {
+    llvm::ArrayRef<StructuredOperationSourceProvenance> sourceProvenance,
+    llvm::StringRef entrySymbol) {
   auto structured = materializeStructuredSpatialOwnershipDecision(
-      parent, scope, decision, fabric, sourceProvenance);
+      parent, scope, decision, fabric, sourceProvenance, entrySymbol);
   if (!structured)
     return structured.takeError();
   return finalizeSpatialOwnershipCandidate(std::move(*structured), fabric,
