@@ -513,6 +513,33 @@ void centralGeneratorPublishesFinalizedUniformShapes() {
   if (fused != 1 || split != 1)
     fail("central generator duplicated or omitted one execution shape");
 
+  mlir::OwningOpRef<mlir::ModuleOp> other(
+      llvm::cast<mlir::ModuleOp>(parent.module()->clone()));
+  other->lookupSymbol<mlir::LLVM::LLVMFuncOp>("entry").setSymName(
+      "other_entry");
+  auto otherParent =
+      take(loom::frontend::finalizeStructuredProgram(other.get()));
+  auto otherReference =
+      take(loom::frontend::publishStructuredProgram(otherParent, store));
+  auto boundedInputs =
+      take(loom::dse::bindStructuredExecutionShapeCandidateGeneratorInputs(
+          {parentReference, otherReference}));
+  const loom::dse::CandidateGeneratorOutputDemand demand{
+      loom::dse::CandidateGeneratorOutputSlotRef(0), 2};
+  auto bounded = take(loom::dse::invokeCandidateGenerator(
+      boundedInputs, binding, store, blobs,
+      loom::dse::CandidateGeneratorInvocationView({}, {demand})));
+  const auto *incomplete =
+      std::get_if<loom::dse::IncompleteCandidateGeneratorResult>(
+          &bounded.outcome);
+  if (!incomplete ||
+      incomplete->reason !=
+          loom::dse::CandidateGeneratorIncompleteReason::SemanticLimitReached ||
+      incomplete->lineageEdges.size() != 2 ||
+      incomplete->lineageEdges.front().parents ==
+          incomplete->lineageEdges.back().parents)
+    fail("bounded execution shape did not offer one variant to each parent");
+
   const loom::ArtifactRootReference closedReference =
       completed->outputBindings.front().artifacts.front();
   auto closedInputs =
