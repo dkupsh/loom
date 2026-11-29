@@ -87,12 +87,11 @@ materializeSpatialOwnershipDecision(
     const StructuredProgramCandidate &parent,
     const SpatialOwnershipScope &scope,
     const SpatialOwnershipDecisionPoint &decision,
-    const fabric::FinalizedFabricRoot &fabric,
+    const fabric::FinalizedFabricRoot &fabric, llvm::StringRef entrySymbol,
     const lowering::CanonicalDataflowLoweringOptions &lowering,
-    llvm::ArrayRef<StructuredOperationSourceProvenance> sourceProvenance,
-    llvm::StringRef entrySymbol) {
+    llvm::ArrayRef<StructuredOperationSourceProvenance> sourceProvenance) {
   auto structured = materializeStructuredSpatialOwnershipDecision(
-      parent, scope, decision, fabric, sourceProvenance, entrySymbol);
+      parent, scope, decision, fabric, entrySymbol, sourceProvenance);
   if (!structured)
     return structured.takeError();
   return finalizeSpatialOwnershipCandidate(std::move(*structured), fabric,
@@ -108,7 +107,7 @@ materializeSpatialOwnership(const StructuredProgramCandidate &parent,
       parent, {selection},
       {options.addressProjection, options.forallOwnershipShape,
        options.directCallSpecializationShape, options.directCallInlining},
-      fabric, options.lowering);
+      fabric, /*entrySymbol=*/{}, options.lowering);
 }
 
 } // namespace loom::frontend

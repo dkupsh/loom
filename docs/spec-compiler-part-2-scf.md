@@ -1497,7 +1497,9 @@ pre-pass runs before the selected thread launch and keeps one Spatial region
 in the thread. The launch must be the thread's sole use, in the caller's entry
 block, with a rank-zero grid and no Spatial stream ports. The staged cosines
 must share one loop body with a positive constant extent and a zero-based
-unit-step induction. Its ordered argument slice may
+unit-step induction. The extent must fit in a signed 32-bit integer.
+Cosines marked `afn` or carrying a non-exact accuracy tier never enter the
+pre-pass. The ordered argument slice may
 use scalar kernel arguments, the induction, constants, and effect-free
 arithmetic that the Spatial region does not consume. Each source cosine
 still evaluates once per source iteration. An unproved domain, a dependence
@@ -1517,7 +1519,9 @@ when they carry LLVM's `nocallback` attribute. Source inline assembly in
 this graph and source module assembly refuse staging.
 
 Structured artifacts accept the staging budget marker only on HostCore
-entry-block allocations. Executable lowering marks each materialized staging
+entry-block allocations. A later cut that moves a retained staging allocation
+out of the entry block receives a typed `NonFinalizable` refusal.
+Executable lowering marks each materialized staging
 callable `noinline` and disables conflicting inlining directives on its
 call paths, preserving separate frames at multiple invocation sites.
 The exact Fabric participates in every ownership materialization. The HostCore

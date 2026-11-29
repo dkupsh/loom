@@ -165,8 +165,8 @@ llvm::Expected<OwnershipAttemptResult> materializeOwnershipWorkItem(
     llvm::ArrayRef<frontend::StructuredOperationSourceProvenance>
         sourceProvenance) {
   auto candidate = frontend::materializeStructuredSpatialOwnershipDecision(
-      parent, workItem.scope, workItem.decision, fabric, sourceProvenance,
-      entrySymbol);
+      parent, workItem.scope, workItem.decision, fabric, entrySymbol,
+      sourceProvenance);
   if (!candidate) {
     std::optional<StructuredOwnershipCandidateRejectionRecord> rejection;
     llvm::Error unhandled = llvm::handleErrors(
@@ -252,16 +252,24 @@ generateStructuredOwnershipCandidatesImpl(
   std::optional<ArtifactRootReference> ownedRuntimeInputReference;
   std::optional<sim::NativeStructuredProgramObservations>
       ownedParentObservations;
+  std::string standaloneEntrySymbol;
+  llvm::StringRef entrySymbol;
   const ArtifactRootReference *parentReference = nullptr;
   const ArtifactRootReference *workloadReference = nullptr;
   const ArtifactRootReference *runtimeInputReference = nullptr;
   const sim::NativeStructuredProgramObservations *parentObservations = nullptr;
   if (preparedSource) {
+    entrySymbol = preparedSource->entrySymbol;
     parentReference = &preparedSource->generationParentReference;
     workloadReference = &preparedSource->workloadReference;
     runtimeInputReference = &preparedSource->runtimeInputReference;
     parentObservations = &preparedSource->generationParentObservations;
   } else {
+    auto entry = detail::structuredWorkloadEntrySymbol(sourceProgram, workload);
+    if (!entry)
+      return entry.takeError();
+    standaloneEntrySymbol = std::move(*entry);
+    entrySymbol = standaloneEntrySymbol;
     auto publishedParent =
         frontend::publishStructuredProgram(parent, artifactStore);
     if (!publishedParent)
@@ -517,15 +525,11 @@ generateStructuredOwnershipCandidatesImpl(
     std::optional<OwnershipAttemptResult> attempt;
     std::optional<llvm::Error> error;
   };
-  auto entrySymbol =
-      detail::structuredWorkloadEntrySymbol(sourceProgram, workload);
-  if (!entrySymbol)
-    return entrySymbol.takeError();
   std::vector<WorkResult> results(workItems.size());
   auto execute = [&](const frontend::StructuredProgramCandidate &workerParent,
                      std::size_t index) {
     auto result = materializeOwnershipWorkItem(
-        workerParent, fabric, *entrySymbol, artifactStore, workItems[index],
+        workerParent, fabric, entrySymbol, artifactStore, workItems[index],
         sourceProvenance);
     if (!result) {
       results[index].error.emplace(result.takeError());

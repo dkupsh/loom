@@ -1647,9 +1647,8 @@ materializeStructuredSpatialOwnershipDecision(
     const StructuredProgramCandidate &parent,
     const SpatialOwnershipScope &scope,
     const SpatialOwnershipDecisionPoint &decision,
-    const fabric::FinalizedFabricRoot &exactFabric,
-    llvm::ArrayRef<StructuredOperationSourceProvenance> sourceProvenance,
-    llvm::StringRef entrySymbol) {
+    const fabric::FinalizedFabricRoot &exactFabric, llvm::StringRef entrySymbol,
+    llvm::ArrayRef<StructuredOperationSourceProvenance> sourceProvenance) {
   auto prepared = prepareSpatialOwnershipSelection(parent, scope, decision,
                                                    sourceProvenance);
   if (!prepared)

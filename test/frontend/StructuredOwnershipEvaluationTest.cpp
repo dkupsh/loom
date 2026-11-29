@@ -23,6 +23,7 @@
 #include "Frontend/Analysis/StructuredProtocolDependencies.h"
 #include "Frontend/Compilation/OwnershipCandidateGenerator.h"
 #include "Frontend/Compilation/PreMappingCompilation.h"
+#include "Frontend/IR/HostCosineStaging.h"
 #include "Simulator/NativeSimulationOracle.h"
 #include "Simulator/SimulationArtifacts.h"
 #include "Simulator/SourceBackedDfgValidation.h"
@@ -452,6 +453,76 @@ void verifyStagedOwnershipEvidence(
       fail("ownership DSE materialized a workload-inapplicable scope");
 }
 
+void replayCosineFromOwnershipLineage(const char *fixture,
+                                      const char *storePath) {
+  const loom::ArtifactStore store(storePath);
+  const auto &config = loom::defaultResolvedConfig();
+  auto design = take(loom::adg::buildBuiltinTarget(
+      store, config.hardwareTarget.templateIdentity,
+      config.hardwareTarget.schemaVersion.major,
+      config.hardwareTarget.schemaVersion.minor,
+      config.hardwareTarget.parameters));
+  const auto &fabric = design.roots().front();
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic diagnostic;
+  auto input = llvm::parseIRFile(fixture, diagnostic, context);
+  if (!input) {
+    diagnostic.print(fixture, llvm::errs());
+    fail("cannot read the staged cosine fixture");
+  }
+  auto raised = take(
+      loom::frontend::raiseLlvmModuleToStructured(std::move(input), fabric));
+  const auto &source = raised.structuredProgram;
+  auto view = take(source.view());
+  loom::sim::StructuredProgramSimulationWorkload workloadDraft{
+      findCallable(source, "boot")};
+  workloadDraft.observableContract.returnValue = true;
+  auto workload =
+      take(loom::sim::finalizeSimulationWorkload(workloadDraft, view));
+  auto runtimeInput = take(loom::sim::finalizeSimulationRuntimeInput(
+      loom::sim::StructuredProgramSimulationRuntimeInputDraft{
+          workload.identity()},
+      workload, view));
+  loom::dse::StructuredOwnershipInvocation invocation(
+      source, source, workload, runtimeInput, fabric, config, {}, 1,
+      {100000, 1000000, 256ULL * 1024ULL * 1024ULL}, raised.sourceProvenance);
+  loom::dse::StructuredOwnershipInvocationScope scope(invocation);
+  loom::dse::StructuredOwnershipGenerationOptions options;
+  const auto kernel = findCallable(source, "window");
+  options.protocolCallableRoots = {kernel};
+  auto generated = take(loom::dse::generateStructuredOwnershipCandidates(
+      source, source, workload, runtimeInput, fabric, options, store));
+  for (const auto &disposition : generated.dispositions) {
+    const auto &coordinate = disposition.coordinate;
+    const auto *candidate =
+        std::get_if<loom::ArtifactRootReference>(&disposition.result);
+    if (!candidate || coordinate.scope.selection != kernel ||
+        !coordinate.decision || !coordinate.decision->addressProjection)
+      continue;
+    const auto *address =
+        std::get_if<loom::frontend::RootRelativeAddressProjection>(
+            &*coordinate.decision->addressProjection);
+    if (!address || address->canonicalIndexWidth != 64)
+      continue;
+    // A new invocation has the ownership decision but no transient replay
+    // or finalized candidate state, as when only finding Evidence is retained.
+    auto selected =
+        take(invocation.materializeSelectedCandidate(*candidate, store));
+    bool staged = false;
+    selected.candidate.structuredProgram.module().walk(
+        [&](mlir::Operation *op) {
+          staged |= op->hasAttr(loom::frontend::hostCosineStagingAttrName);
+        });
+    if (!staged || !selected.functionalReplay ||
+        selected.functionalReplay->dynamicActivations != 1 ||
+        selected.functionalReplay->status !=
+            loom::sim::SourceBackedDfgValidationStatus::Equivalent)
+      fail("ownership-only rematerialization lost staged cosine replay");
+    return;
+  }
+  fail("staged cosine fixture produced no root-relative ownership candidate");
+}
+
 void runEvaluationAnchor() {
   loom::evaluation::models::StructuredEvaluationInvocationCache evaluationCache;
   loom::evaluation::models::StructuredEvaluationInvocationCacheScope
@@ -525,13 +596,13 @@ void runEvaluationAnchor() {
       tinyDecisions.front();
   auto spatial = take(loom::frontend::materializeSpatialOwnershipDecision(
       compiled.structuredProgram, spatialScope, spatialDecision,
-      design.roots().front()));
+      design.roots().front(), /*entrySymbol=*/{}));
   auto cold = take(loom::frontend::materializeSpatialOwnershipDecision(
       compiled.structuredProgram, coldScope, coldDecision,
-      design.roots().front()));
+      design.roots().front(), /*entrySymbol=*/{}));
   auto warm = take(loom::frontend::materializeSpatialOwnershipDecision(
       compiled.structuredProgram, warmScope, warmDecision,
-      design.roots().front()));
+      design.roots().front(), /*entrySymbol=*/{}));
   const loom::frontend::SpatialOwnershipScope combinedWarmScope{
       findCallable(spatial.structuredProgram, "warm")};
   auto combinedWarmDecisions =
@@ -541,10 +612,11 @@ void runEvaluationAnchor() {
     fail("independent ownership composition changed the decision domain");
   auto combined = take(loom::frontend::materializeSpatialOwnershipDecision(
       spatial.structuredProgram, combinedWarmScope,
-      combinedWarmDecisions.front(), design.roots().front()));
+      combinedWarmDecisions.front(), design.roots().front(),
+      /*entrySymbol=*/{}));
   auto tiny = take(loom::frontend::materializeSpatialOwnershipDecision(
       compiled.structuredProgram, tinyScope, tinyDecision,
-      design.roots().front()));
+      design.roots().front(), /*entrySymbol=*/{}));
   auto incorrect = take(loom::frontend::raiseLlvmModuleToStructured(
       parseFunctionallyIncorrectModule(context),
       design.roots().front().reference(), store));
@@ -1516,13 +1588,19 @@ void runEvaluationAnchor() {
 
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
   if (llvm::Error error =
           loom::evaluation::models::registerStructuredFabricAnalyticModel())
     fail(llvm::toString(std::move(error)));
   if (llvm::Error error = loom::evaluation::models::
           registerCanonicalDataflowFabricAnalyticModel())
     fail(llvm::toString(std::move(error)));
+  if (argc == 3) {
+    replayCosineFromOwnershipLineage(argv[1], argv[2]);
+    return EXIT_SUCCESS;
+  }
+  if (argc != 1)
+    fail("expected a fixture and artifact store");
   exactUniformCallArgumentsAreCandidateLocal();
   centralPlanEvaluatesScheduleChildren();
   ownershipLineageRejectsAnOutOfRangeScope();

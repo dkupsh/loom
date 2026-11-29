@@ -550,7 +550,8 @@ void ownershipLineageRejectsAnOutOfRangeScope() {
   llvm::consumeError(invalidCallEncoding.takeError());
   auto invalidCallMaterialization =
       loom::frontend::materializeStructuredSpatialOwnershipDecision(
-          parent, validScope, invalidCallPoint, builtinOwnershipTestFabric());
+          parent, validScope, invalidCallPoint, builtinOwnershipTestFabric(),
+          /*entrySymbol=*/{});
   if (invalidCallMaterialization)
     fail("ownership materializer accepted an unknown direct-call "
          "specialization");
@@ -567,7 +568,8 @@ void ownershipLineageRejectsAnOutOfRangeScope() {
   llvm::consumeError(invalidWidthEncoding.takeError());
   auto invalidWidthMaterialization =
       loom::frontend::materializeStructuredSpatialOwnershipDecision(
-          parent, validScope, invalidWidthPoint, builtinOwnershipTestFabric());
+          parent, validScope, invalidWidthPoint, builtinOwnershipTestFabric(),
+          /*entrySymbol=*/{});
   if (invalidWidthMaterialization)
     fail("ownership materializer accepted an unsupported root-relative width");
   llvm::consumeError(invalidWidthMaterialization.takeError());

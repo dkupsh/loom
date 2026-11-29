@@ -546,6 +546,7 @@ public:
   std::optional<ArtifactRootReference> sourceReference;
   std::optional<ArtifactRootReference> workloadReference;
   std::optional<ArtifactRootReference> runtimeInputReference;
+  std::string entrySymbol;
   std::optional<sim::NativeStructuredProgramObservations>
       ownedSourceObservations;
   const sim::NativeStructuredProgramObservations *sourceObservations = nullptr;
@@ -741,6 +742,11 @@ llvm::Error StructuredOwnershipInvocation::prepareInputs(
                 impl.runtimeInput.identity()))
     return invalid("prepared roots differ from the bound invocation");
 
+  auto entrySymbol =
+      detail::structuredWorkloadEntrySymbol(impl.sourceProgram, impl.workload);
+  if (!entrySymbol)
+    return entrySymbol.takeError();
+
   std::optional<sim::NativeStructuredProgramObservations> observations;
   const sim::NativeStructuredProgramObservations *sourceObservations = nullptr;
   if (impl.sharedEvaluation) {
@@ -790,6 +796,7 @@ llvm::Error StructuredOwnershipInvocation::prepareInputs(
   impl.sourceReference.emplace(source);
   impl.workloadReference.emplace(workload);
   impl.runtimeInputReference.emplace(runtimeInput);
+  impl.entrySymbol = std::move(*entrySymbol);
   if (observations) {
     impl.ownedSourceObservations.emplace(std::move(*observations));
     impl.sourceObservations = &*impl.ownedSourceObservations;
@@ -1216,7 +1223,8 @@ detail::StructuredOwnershipInvocationAccess::preparedSource(
     return invalid("input preparation has not completed");
   return StructuredOwnershipPreparedSource{
       *impl.generationParentReference, *impl.workloadReference,
-      *impl.runtimeInputReference, *impl.generationParentObservations};
+      *impl.runtimeInputReference, *impl.generationParentObservations,
+      impl.entrySymbol};
 }
 
 const ResolvedConfig &detail::StructuredOwnershipInvocationAccess::config(
@@ -1849,7 +1857,7 @@ llvm::Error detail::StructuredOwnershipInvocationAccess::primeFunctionalReplay(
           lineage->ownership.front();
       auto direct = frontend::materializeSpatialOwnershipDecision(
           impl.generationParent, derivation.scope, derivation.decision,
-          impl.fabric, impl.lowering, impl.sourceProvenance);
+          impl.fabric, impl.entrySymbol, impl.lowering, impl.sourceProvenance);
       if (!direct) {
         // The exact Fabric or the Dataflow boundary refused this generated
         // decision: the candidate cannot execute, so its functional Evidence

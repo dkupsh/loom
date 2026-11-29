@@ -394,8 +394,8 @@ materializeStructuredSpatialOwnershipDecision(
     const SpatialOwnershipScope &scope,
     const SpatialOwnershipDecisionPoint &decision,
     const ::loom::fabric::FinalizedFabricRoot &exactFabric,
-    llvm::ArrayRef<StructuredOperationSourceProvenance> sourceProvenance = {},
-    llvm::StringRef entrySymbol = {});
+    llvm::StringRef entrySymbol,
+    llvm::ArrayRef<StructuredOperationSourceProvenance> sourceProvenance = {});
 
 /// Promotes one effect-form forall inside an already materialized rank-zero
 /// Spatial ownership carrier into that carrier's dense logical thread domain.
@@ -423,9 +423,9 @@ materializeSpatialOwnershipDecision(
     const SpatialOwnershipScope &scope,
     const SpatialOwnershipDecisionPoint &decision,
     const ::loom::fabric::FinalizedFabricRoot &fabric,
+    llvm::StringRef entrySymbol,
     const lowering::CanonicalDataflowLoweringOptions &lowering = {},
-    llvm::ArrayRef<StructuredOperationSourceProvenance> sourceProvenance = {},
-    llvm::StringRef entrySymbol = {});
+    llvm::ArrayRef<StructuredOperationSourceProvenance> sourceProvenance = {});
 
 /// Materializes one exact dependency-closed Spatial ownership scope. A
 /// callable selection retains the callable as the LLVM ABI authority; a

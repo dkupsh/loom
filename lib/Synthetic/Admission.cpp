@@ -182,7 +182,7 @@ compileSynthetic(const GenerationOptions &options, StringRef directory,
     diagnostics.clear();
     auto candidate = frontend::materializeStructuredSpatialOwnershipDecision(
         raised->artifact, {callables->front()}, decision, fabric,
-        raised->sourceProvenance);
+        /*entrySymbol=*/{}, raised->sourceProvenance);
     if (!candidate) {
       addDiagnostic(candidate.takeError());
       continue;

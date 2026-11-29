@@ -253,7 +253,8 @@ loom::frontend::StructuredProgramCandidate materializeRootRelativeOwnership(
     fail("ownership domain omitted the exact root-relative address decision");
   auto materialized =
       take(loom::frontend::materializeStructuredSpatialOwnershipDecision(
-          parent, {scope}, *selected, builtinOwnershipTestFabric()));
+          parent, {scope}, *selected, builtinOwnershipTestFabric(),
+          /*entrySymbol=*/{}));
   return std::move(materialized.structuredProgram);
 }
 

@@ -1087,7 +1087,7 @@ void wholeCallableNormalizesPointerInduction() {
           fail(test, "pointer-induction scope has no exact address domain");
         return take(test, loom::frontend::materializeSpatialOwnershipDecision(
                               compiled.structuredProgram, {selection}, *chosen,
-                              design.roots().front()));
+                              design.roots().front(), /*entrySymbol=*/{}));
       };
 
   auto runtimeStride =
@@ -1534,7 +1534,7 @@ void operationFmulAddDecisionIsCandidateLocal() {
   auto owned =
       take(test, loom::frontend::materializeStructuredSpatialOwnershipDecision(
                      compiled.structuredProgram, {loop}, ownershipDecision,
-                     design.roots().front()));
+                     design.roots().front(), /*entrySymbol=*/{}));
   auto shaped =
       take(test, loom::frontend::materializeStructuredExecutionShapeDecision(
                      std::move(owned),
@@ -1646,7 +1646,7 @@ void unifiedOwnershipDomainMaterializesExplicitDecision() {
   auto owned =
       take(test, loom::frontend::materializeStructuredSpatialOwnershipDecision(
                      compiled.structuredProgram, *operationScope, decision,
-                     design.roots().front()));
+                     design.roots().front(), /*entrySymbol=*/{}));
   auto shaped =
       take(test, loom::frontend::materializeStructuredExecutionShapeDecision(
                      std::move(owned),
@@ -1770,7 +1770,7 @@ void cosineStagingBudgetIncludesSelectedParent(const char *atLimitPath,
     loom::frontend::SpatialOwnershipDecisionPoint decision{
         loom::frontend::PointerAddressedAddressProjection{}};
     return loom::frontend::materializeStructuredSpatialOwnershipDecision(
-        parent, {findCallable(test, parent, symbol)}, decision, fabric, {},
+        parent, {findCallable(test, parent, symbol)}, decision, fabric,
         entrySymbol);
   };
   auto requireStagingRefusal = [&](auto candidate) {

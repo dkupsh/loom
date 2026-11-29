@@ -5,6 +5,7 @@
 # RUN:   %t.boot.ll
 # RUN: FileCheck %s --input-file=%t.mlir
 # RUN: FileCheck %s --check-prefix=REPLAY --input-file=%t.json
+# RUN: loom-structured-ownership-evaluation-test %t.boot.ll %t.store
 # RUN: sed '/%continue = icmp ne i64 %next, 16$/s/16$/2048/' \
 # RUN:   %S/Inputs/host-cosine-staging.ll > %t.at-limit.ll
 # RUN: sed '/%continue = icmp ne i64 %next, 16$/s/16$/2049/' \

@@ -54,6 +54,7 @@ struct StructuredOwnershipPreparedSource final {
   const ArtifactRootReference &workloadReference;
   const ArtifactRootReference &runtimeInputReference;
   const sim::NativeStructuredProgramObservations &generationParentObservations;
+  llvm::StringRef entrySymbol;
 };
 
 struct StructuredOwnershipCandidateState final {
