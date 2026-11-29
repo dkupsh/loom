@@ -12,6 +12,7 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 
 def run(*args):
@@ -38,8 +39,8 @@ def compile_inventory(args, work):
     for selection, scopes in (
         ("band", ["--whole-callable-spatial=real_band"]),
         ("scalar", ["--whole-callable-spatial=real_scalar"]),
-        ("application", ["--operator-protocol-symbol=real_band",
-                         "--operator-protocol-symbol=real_scalar",
+        ("application", ["--operator-protocol-symbol=real_scalar",
+                         "--operator-protocol-symbol=real_mix",
                          "--ownership-selection-mode=semantic-conformance"]),
     ):
         store = work / f"{selection}-store"
@@ -180,6 +181,10 @@ def check_population(serial, parallel, first, second, real):
         band, = [row for row in workloads if row["identity"]["tree"].get("archetype") == "SimdBand"]
         assert {"workload": {"identity": band["name"], "kind": "synthetic"}, "graph": None,
                 "reason": "RealSignature"} in data["excluded_workloads"]
+        excluded_ids = {
+            item["workload"]["identity"] for item in data["excluded_workloads"]
+            if item["graph"] is None
+        }
         real_pairs = {}
         assert data["problems"], data["failed_pairs"]
         for entry in data["problems"]:
@@ -193,6 +198,7 @@ def check_population(serial, parallel, first, second, real):
                         "physical_timing_profile"):
                 assert (serial / "artifact-store" / problem[key]["artifact"]).is_file()
             for workload in entry["workloads"]:
+                assert workload["identity"] not in excluded_ids
                 if workload["kind"] == "synthetic":
                     selected = names[workload["identity"]]
                     assert selected["outcome"]["kind"] == "Admitted"
@@ -238,57 +244,98 @@ def check_population(serial, parallel, first, second, real):
                     "admitted": 1, "target": 2} in data["cell_coverage"]
 
 
-def check_graph_siblings(config, work, real):
+def check_graph_siblings(config, work, real, tools):
     from loomml.train import corpus
 
-    def selected(name, split, kind):
+    config = replace(config, fabrics=tuple(
+        replace(fabric, dimension=4, temporal_sites=4) for fabric in config.fabrics
+    ))
+
+    def selected(name, split):
         item = real[name]
         dataflow = corpus.native.decode_reference(item["dataflow"]["root"])
         signatures = json.dumps(item["signatures"], sort_keys=True, separators=(",", ":"))
         source = work / item["dataflow"]["store"]
-        return corpus._Workload(corpus.WorkloadRef(item["identity"], kind), split,
-                                ("test",), dataflow, signatures, source)
+        fabric = next(fabric.name for fabric in config.fabrics if fabric.split is split)
+        ref = corpus.WorkloadRef(item["identity"], corpus.WorkloadKind.SYNTHETIC)
+        return corpus._Workload(ref, split, (fabric,), dataflow, signatures, source)
 
-    # Ordinary whole-callable and multi-operator compilation share one graph.
-    # Exercise the graph gate with those actual owner-selected Artifacts.
-    band = selected("band", corpus.Split.TEST, corpus.WorkloadKind.REAL)
-    multi = selected("application", corpus.Split.TRAIN, corpus.WorkloadKind.SYNTHETIC)
-    real_signature, = real["band"]["signatures"]["graph_topology_signatures"]
-    matched, sibling = sorted(real["application"]["signatures"]["graph_topology_signatures"],
-                              key=lambda row: row["signature"] != real_signature["signature"])
-    assert matched["signature"] == real_signature["signature"]
-    kept, excluded = corpus._collisions((band, multi))
-    assert kept[multi.ref] == (sibling["graph"],)
-    assert excluded[corpus.Split.TRAIN] == [(multi.ref, matched["graph"],
-                                            corpus.Collision.REAL_SIGNATURE)]
-    cross_split = replace(band, split=corpus.Split.VALIDATION,
-                          ref=replace(band.ref, kind=corpus.WorkloadKind.SYNTHETIC))
-    kept, excluded = corpus._collisions((cross_split, multi))
-    assert cross_split.ref not in kept and kept[multi.ref] == (sibling["graph"],)
-    assert excluded[corpus.Split.TRAIN] == [(multi.ref, matched["graph"],
-                                            corpus.Collision.CROSS_SPLIT_SIGNATURE)]
-    assert excluded[corpus.Split.VALIDATION] == [
-        (cross_split.ref, real_signature["graph"], corpus.Collision.CROSS_SPLIT_SIGNATURE)
+    train, validation, _ = tuple(corpus.Split)
+    multi = selected("application", train)
+    real_signature, = real["scalar"]["signatures"]["graph_topology_signatures"]
+    application_graphs = real["application"]["signatures"]["graph_topology_signatures"]
+    assert len(application_graphs) == 2
+    matched, = [row for row in application_graphs if row["signature"] == real_signature["signature"]]
+    sibling, = [row for row in application_graphs if row != matched]
+
+    # Supply compiled selections at the generation boundary. Population still
+    # imports the Artifacts and invokes the ordinary mapper for the retained graphs.
+    def populate(name, expected_graphs, synthetic_split=None):
+        path = work / f"{name}-inventory.json"
+        rows = []
+        generated = [multi]
+        if synthetic_split is None:
+            rows.append(real["scalar"])
+        else:
+            generated.insert(0, selected("scalar", synthetic_split))
+        path.write_text(json.dumps({"workloads": rows}))
+
+        def generate(split, *_):
+            selections = [workload for workload in generated if workload.split is split]
+            digest = hashlib.sha256("".join(w.signatures for w in selections).encode()).hexdigest()
+            return selections, [], [], digest
+
+        with (
+            patch.object(corpus, "_generate", generate),
+            patch.object(corpus.native, "populate", wraps=corpus.native.populate) as mapper,
+        ):
+            populations = corpus.populate(config, path, tools, work / name, workers=2)
+        graphs, = [call.args[3] for call in mapper.call_args_list if call.args[0] == multi.dataflow]
+        assert sorted(graphs) == sorted(expected_graphs)
+        return {split: json.loads(population.canonical_bytes)
+                for split, population in populations.items()}
+
+    def graph_exclusion(workload, graph, reason):
+        return {"workload": {"identity": workload, "kind": "synthetic"},
+                "graph": graph, "reason": reason.value}
+
+    identity = multi.ref.identity
+    against_real = populate("graph-real", [sibling["graph"]])
+    across_splits = populate("graph-cross-split", [sibling["graph"]], validation)
+    same_split = populate("graph-same-split", [matched["graph"], sibling["graph"]], train)
+    assert against_real[train]["excluded_workloads"] == [
+        graph_exclusion(identity, matched["graph"], corpus.Collision.REAL_SIGNATURE)
     ]
-    same_split = replace(cross_split, split=corpus.Split.TRAIN)
-    store_path = work / "graph-collision-store"
-    store_path.mkdir()
-    store = corpus.ArtifactStore(str(store_path))
-    assert corpus.native.import_workload(multi.dataflow, multi.signatures, str(multi.source), store) is None
-    fabric = corpus.native.build_fabric(corpus.native.fabric_spec(4, 1, 4, 125), store, str(store_path))
-    result, = corpus.native.populate(multi.dataflow, fabric, config.tech_mapping, kept[multi.ref], store)
-    assert result.graph == sibling["graph"] and len(result.problems) == 2 and not result.failures
-    timing = result.problems[0].physical_timing_profile
-    assert result.problems[1].physical_timing_profile == timing
-    assert result.problems[0].tech_mapping != result.problems[1].tech_mapping
-    assert result.problems[0].constraints != result.problems[1].constraints
+    assert across_splits[train]["excluded_workloads"] == [
+        graph_exclusion(identity, matched["graph"], corpus.Collision.CROSS_SPLIT_SIGNATURE)
+    ]
+    assert across_splits[validation]["excluded_workloads"] == [
+        graph_exclusion(real["scalar"]["identity"], real_signature["graph"],
+                        corpus.Collision.CROSS_SPLIT_SIGNATURE)
+    ]
+    assert not across_splits[validation]["problems"]
+    assert not across_splits[validation]["failed_pairs"]
+    assert not same_split[train]["excluded_workloads"]
+    assert not same_split[train]["failed_pairs"]
+
+    siblings = against_real[train]["problems"]
+    assert len(siblings) == 2 and siblings == across_splits[train]["problems"]
+    assert not against_real[train]["failed_pairs"] and not across_splits[train]["failed_pairs"]
+    first, second = (entry["problem"] for entry in siblings)
+    timing = first["physical_timing_profile"]
+    assert second["physical_timing_profile"] == timing
+    assert first["tech_mapping"] != second["tech_mapping"]
+    assert first["constraints"] != second["constraints"]
     assert b"loom.fabric.physical_timing.normalized_topology.1.0" in (
-        store_path / timing.artifact.hex()
+        work / "graph-real" / "artifact-store" / timing["artifact"]
     ).read_bytes()
-    kept, excluded = corpus._collisions((same_split, multi))
-    assert kept[same_split.ref] == (real_signature["graph"],)
-    assert set(kept[multi.ref]) == {matched["graph"], sibling["graph"]}
-    assert not excluded[corpus.Split.TRAIN]
+    unfiltered = same_split[train]["problems"]
+    multi_provenance = {"identity": identity, "kind": "synthetic"}
+    scalar_provenance = {"identity": real["scalar"]["identity"], "kind": "synthetic"}
+    assert all(entry in unfiltered for entry in siblings)
+    assert any(entry not in siblings and multi_provenance in entry["workloads"]
+               for entry in unfiltered)
+    assert any(scalar_provenance in entry["workloads"] for entry in unfiltered)
 
 
 def main():
@@ -323,7 +370,7 @@ def main():
     reversed_config = replace(config, fabrics=config.fabrics[::-1], lineages=config.lineages[::-1])
     parallel_populations = corpus.populate(reversed_config, inventory, tools, parallel, workers=4)
     check_population(serial, parallel, populations, parallel_populations, real)
-    check_graph_siblings(config, work, real)
+    check_graph_siblings(config, work, real, tools)
     print(args.order, "verified corpus problems and serial/parallel manifests")
 
 
