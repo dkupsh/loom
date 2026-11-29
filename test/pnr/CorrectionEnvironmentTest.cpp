@@ -165,7 +165,7 @@ void checkReplay(const ResolvedCorrectionEnvironmentView &view,
             "altered root did not fail with the expected typed reason");
   };
   auto altered = record;
-  altered.replay.freezeDescriptor += ".changed";
+  altered.replay.freezeDescriptor = "loom.spatial_pnr.freeze.2.27";
   rejected(altered, Failure::ReplayDescriptor);
   altered = record;
   altered.replay.correctionDescriptor = "loom.spatial_pnr.correction 2.0";

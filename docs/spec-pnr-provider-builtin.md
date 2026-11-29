@@ -12,7 +12,7 @@ digests; this document introduces no new persistent schema:
 ```text
 Spatial:
   loom.spatial_pnr.config.16.0
-  loom.spatial_pnr.freeze.2.27
+  loom.spatial_pnr.freeze.2.28
   loom.mapping.pnr.objective 3.5
   selected FabricPhysicalTimingProfile descriptor and digest
 
@@ -146,11 +146,13 @@ alternatives, residual nets, routing topology, resource contracts, packed-row
 fragments, tags, compiled handshake owner models and fragments, potential
 Fabric-owned Temporal-switch contention relation incidence, progress
 dependencies, objective inputs, and reverse indexes.
-Freeze descriptor `loom.spatial_pnr.freeze.2.27` covers those observable
-domains and the typed seed closure and Action outcomes below. Internal storage
-layout is not replay state.
+Freeze descriptor `loom.spatial_pnr.freeze.2.28` covers those observable
+domains and the typed seed closure and Action outcomes below. In a partial
+candidate, a recurrence edge with an unbound endpoint has pending timing.
+The selected placement of a bound endpoint must have its required timing row.
+Internal storage layout is not replay state.
 The frozen-model cache key is a SHA-256 over the domain
-`loom.spatial_pnr.frozen_model.key.v2.27`, whose minor follows the freeze
+`loom.spatial_pnr.frozen_model.key.v2.28`, whose minor follows the freeze
 descriptor, plus the exact `D/T/F/C/K` identities, the ResolvedConfig view
 descriptor and digest, the freeze descriptor, the importer identity
 `loom.spatial_pnr.importers.2.1`, the native layout tag

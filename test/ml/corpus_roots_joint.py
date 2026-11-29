@@ -91,6 +91,9 @@ def conflicting_assignment(problem, witness):
 
 def verify_roots(work, serial_workers, fixture, store):
     view, counterpart = write_populations(work, fixture, "config", "counterpart")
+    feedback = codec.decode_problem(fixture["feedback"])
+    unbound = core.prepare_root(view, feedback, core.RootRecipe.empty(0), store)
+    assert unbound.facts.unplaced > 0
     named = view.counterpart_from_preset("quick_explore")
     view.validate_counterpart(named)
     assert named.digest != counterpart.digest

@@ -380,6 +380,15 @@ projectEdge(const SpatialCandidateState &candidate,
   const FrozenRecurrenceActor &producer = actors[edge.producerActor];
   const FrozenRecurrenceActor &consumer = actors[edge.consumerActor];
 
+  const auto unbound = [&](const FrozenRecurrenceActor &actor) {
+    return (actor.ownerKind == FrozenRecurrenceActorOwnerKind::Compute
+                ? candidate.computeBinding(actor.owner).placement
+                : candidate.memoryBinding(actor.owner).placement) ==
+           getInvalidPnrIndex();
+  };
+  if (candidate.supportsUnbinding() && (unbound(producer) || unbound(consumer)))
+    return ProjectionValue{std::nullopt, "recurrence_endpoint_unbound"};
+
   llvm::Expected<std::optional<std::uint64_t>> publication =
       producer.ownerKind == FrozenRecurrenceActorOwnerKind::Compute
           ? computePublicationLatency(candidate, edge.producerActor, producer,

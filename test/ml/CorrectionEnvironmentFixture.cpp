@@ -4,6 +4,7 @@
 // Usage: loom-correction-environment-fixture <store-directory>
 
 #include "ADG/Builder.h"
+#include "ADG/Builtin.h"
 #include "Config/ResolvedConfig.h"
 #include "Dataflow/IR/DataflowCanonicalArtifact.h"
 #include "Dataflow/IR/DataflowDialect.h"
@@ -76,6 +77,25 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
                                                         &context);
   if (!module)
     fail("cannot parse the join Dataflow");
+  return take(::dataflow::finalizeCanonicalDataflow(*module));
+}
+
+::dataflow::CanonicalDataflowArtifact
+buildFeedback(mlir::MLIRContext &context) {
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
+  dataflow.graph private @feedback(%start: none, %phase: i1) -> ()
+      attributes {input_segments = array<i32: 1, 0, 0>,
+                  result_segments = array<i32: 0, 0, 0>} {
+    %carried = dataflow.carry %phase, %start, %lanes#1 : none
+    %lanes:2 = dataflow.demux %phase, %carried : (i1, none) -> (none, none)
+    dataflow.graph.return values() streams() memories() complete(%lanes#0 : none)
+  }
+}
+)mlir",
+                                                        &context);
+  if (!module)
+    fail("cannot parse the feedback Dataflow");
   return take(::dataflow::finalizeCanonicalDataflow(*module));
 }
 
@@ -354,6 +374,13 @@ int main(int argc, char **argv) {
       {"problem", problemJson(buildJoin(context),
                               buildTwoPlacementFabric(store), learned, store)}};
   if (corpus) {
+    adg::DesignBuilder feedbackDesign(store);
+    auto feedbackCore = take(adg::expandBuiltinSpatialCore(
+        feedbackDesign, adg::BuiltinTargetPreset::Small));
+    require(feedbackCore.spatialCore.close(feedbackCore.outputs));
+    const auto feedbackFabric = take(std::move(feedbackDesign).finalize());
+    output["feedback"] = problemJson(
+        buildFeedback(context), feedbackFabric.roots().front(), learned, store);
     constexpr unsigned chainLength = 9;
     const auto crossbar = buildSyncCrossbar(store, chainLength + 1);
     output["crossbar"] = problemJson(buildSyncChain(context, chainLength),
