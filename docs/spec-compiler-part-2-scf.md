@@ -1505,12 +1505,13 @@ decision.
 
 The caller allocates one typed staging object per cosine from the exact
 iteration extent and passes its pointer across the ordinary thread boundary.
-The exact Fabric participates in every ownership materialization. The total
-staging extent per root is the checked sum of every buffer's element count
-times its element size. The HostCore ABI allows up to 16 KiB per root, one
-quarter of the 64 KiB guest invocation stack, and reserves the remaining
-space for ordinary stack use. Oversized staging receives a typed exact-Fabric
-admission refusal before allocation or replay.
+The exact Fabric participates in every ownership materialization. The HostCore
+ABI budgets at most 16 KiB of the 64 KiB guest invocation stack for all staging
+objects in the module, including objects retained from earlier ownership cuts
+and objects in nested call frames. The checked sum accounts for buffer sizes
+and alignment padding. Ordinary stack use retains the remaining budget.
+Oversized staging receives a typed exact-Fabric admission refusal before
+allocation or replay.
 
 The selected graph imports each staging object through the existing
 memory-service relation as a naturally aligned, read-only argument disjoint

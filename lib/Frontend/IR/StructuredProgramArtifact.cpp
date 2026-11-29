@@ -3,13 +3,16 @@
 #include "Common/ArtifactFinalizer.h"
 #include "Common/CanonicalRelation.h"
 #include "Dataflow/IR/DataflowDialect.h"
+#include "Dataflow/IR/DataflowOps.h"
 #include "Dataflow/IR/OperationSchema.h"
+#include "Frontend/IR/HostCosineStaging.h"
 #include "Frontend/IR/LoomDialect.h"
 
 #include "mlir/Bytecode/BytecodeReader.h"
 #include "mlir/Bytecode/BytecodeWriter.h"
 #include "mlir/Dialect/LLVMIR/LLVMAttrs.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/AsmState.h"
 #include "mlir/IR/AttrTypeSubElements.h"
 #include "mlir/IR/Block.h"
@@ -217,6 +220,15 @@ llvm::Error removeTransients(ModuleOp module) {
         }
         continue;
       }
+      if (name == hostCosineStagingAttrName) {
+        const bool host = op->getParentOfType<LLVM::LLVMFuncOp>() &&
+                          !op->getParentOfType<dataflow::ThreadOp>();
+        if (host && isa<UnitAttr>(attribute.getValue()) &&
+            isa<LLVM::AllocaOp, scf::ForOp>(op))
+          continue;
+        result = invalid("malformed HostCore cosine staging marker");
+        return WalkResult::interrupt();
+      }
       if (name.starts_with("loom.")) {
         result = invalid(llvm::Twine("unresolved Loom-specific attribute '") +
                          name + "' on " + op->getName().getStringRef());
@@ -335,7 +347,8 @@ operationIntrinsic(Operation *op, SmallVectorImpl<SymbolRefAttr> &symbols,
         continue;
       if (registeredOnly && !registered.contains(name) &&
           name != loom::rootRelativeAddressAttrName &&
-          name != loom::kSpecialMathAccuracyAttrName)
+          name != loom::kSpecialMathAccuracyAttrName &&
+          name != hostCosineStagingAttrName)
         continue;
       stream << name << '=';
       serializeAttribute(stream, entry.getValue(), symbols, asmState);

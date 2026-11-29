@@ -101,7 +101,11 @@ SPATIAL_CACHE = {
     "miss_status_entries": 4,
 }
 STACK_BASE = 0x83F00000
-STACK_STRIDE = 0x00010000
+_stack_header = (REPOSITORY_ROOT / "include/Runtime/GuestStackABI.h").read_text()
+_stack_match = re.search(r"guestInvocationStackBytes\s*=\s*(\d+)\s*;", _stack_header)
+if _stack_match is None:
+    raise RuntimeError("guest invocation stack ABI size is missing")
+STACK_STRIDE = int(_stack_match.group(1))
 EXPECTED_VALUE = 0x1122334455667788
 EXPECTED_SYSTEM_MEMORY = 0x8877665544332211
 ACC_CORE_OCCURRENCE_KIND = 9

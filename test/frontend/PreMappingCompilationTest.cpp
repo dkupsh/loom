@@ -1,4 +1,5 @@
 #include "Frontend/Compilation/PreMappingCompilation.h"
+#include "OwnershipTestFabric.h"
 #include "ADG/Builtin.h"
 #include "Common/ArtifactStore.h"
 #include "Common/IndexWidth.h"
@@ -23,6 +24,7 @@
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 
 #include <cstdlib>
 #include <memory>
@@ -1742,9 +1744,64 @@ void operationSpatialOwnershipExternalizesEscapedResult() {
     fail(test, "cannot remove artifact store directory: " + cleanup.message());
 }
 
+void cosineStagingBudgetIncludesSelectedParent(const char *atLimitPath,
+                                               const char *oversizedPath) {
+  const char *test = __func__;
+  llvm::LLVMContext context;
+  const auto &fabric = builtinOwnershipTestFabric();
+  auto parse = [&](const char *path) {
+    llvm::SMDiagnostic diagnostic;
+    auto module = llvm::parseIRFile(path, diagnostic, context);
+    if (!module || !module->getFunction("window"))
+      fail(test, "cannot read the cosine fixture");
+    return module;
+  };
+  auto atLimit = parse(atLimitPath);
+  llvm::ValueToValueMapTy mapping;
+  auto *other = llvm::CloneFunction(atLimit->getFunction("window"), mapping);
+  other->setName("other_window");
+  other->setLinkage(llvm::GlobalValue::ExternalLinkage);
+
+  auto stage = [&](const auto &parent, llvm::StringRef symbol) {
+    loom::frontend::SpatialOwnershipDecisionPoint decision{
+        loom::frontend::PointerAddressedAddressProjection{}};
+    return loom::frontend::materializeStructuredSpatialOwnershipDecision(
+        parent, {findCallable(test, parent, symbol)}, decision, fabric);
+  };
+  auto requireCapacityRefusal = [&](auto candidate) {
+    if (candidate)
+      fail(test, "accepted staging beyond the module budget");
+    bool capacityRefusal = false;
+    auto unhandled = llvm::handleErrors(
+        candidate.takeError(),
+        [&](const loom::frontend::SpatialOwnershipCandidateRejection &error) {
+          capacityRefusal = error.kind() ==
+              loom::frontend::SpatialOwnershipCandidateRejectionKind::ExactFabricInadmissible &&
+              llvm::StringRef(error.message()).contains("HostCore module capacity");
+        });
+    if (unhandled)
+      fail(test, llvm::toString(std::move(unhandled)));
+    if (!capacityRefusal)
+      fail(test, "staging did not receive a typed capacity refusal");
+  };
+
+  auto raised = take(test, loom::frontend::raiseLlvmModuleToStructured(
+                               std::move(atLimit), fabric));
+  auto first = take(test, stage(raised.structuredProgram, "window"));
+  requireCapacityRefusal(stage(first.structuredProgram, "other_window"));
+
+  auto oversized = take(test, loom::frontend::raiseLlvmModuleToStructured(
+                                  parse(oversizedPath), fabric));
+  requireCapacityRefusal(stage(oversized.structuredProgram, "window"));
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
+  if (argc == 4 && llvm::StringRef(argv[1]) == "cosine-staging-module-budget") {
+    cosineStagingBudgetIncludesSelectedParent(argv[2], argv[3]);
+    return EXIT_SUCCESS;
+  }
   if (argc != 2)
     fail("test selection", "expected exactly one test case name");
 

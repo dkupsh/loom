@@ -2,6 +2,7 @@
 
 #include "Dataflow/IR/DataflowGraphValidation.h"
 #include "Dataflow/IR/DataflowOps.h"
+#include "Frontend/IR/HostCosineStaging.h"
 #include "Frontend/IR/LoomOps.h"
 #include "Frontend/Lowering/Passes.h"
 
@@ -44,6 +45,11 @@ lowerStructuredModuleInPlace(mlir::ModuleOp module,
   buildLoweringPipeline(pipeline);
   if (failed(pipeline.run(module)))
     return invalid("mechanical SCF-to-Dataflow lowering failed");
+  // The marker governs Structured ownership and native replay. The lowered
+  // HostCore executable binds strict cosine independently at LLVM linkage.
+  module.walk([](mlir::Operation *operation) {
+    operation->removeDiscardableAttr(frontend::hostCosineStagingAttrName);
+  });
   if (llvm::Error error = dataflow::validateFinalizedProgram(module))
     return error;
   return llvm::Error::success();

@@ -6,7 +6,9 @@
 #include "Dataflow/IR/DataflowOps.h"
 #include "Dataflow/IR/OperationSchema.h"
 #include "Frontend/Analysis/CountedLoopProjection.h"
+#include "Frontend/Analysis/MemoryAddressProjection.h"
 #include "Frontend/Compilation/FabricCapabilityIndex.h"
+#include "Frontend/IR/HostCosineStaging.h"
 #include "Frontend/IR/LoomDialect.h"
 #include "Frontend/IR/LoomOps.h"
 #include "Runtime/GuestStackABI.h"
@@ -34,6 +36,25 @@ llvm::Error refuse(const llvm::Twine &reason) {
        dataflow::operationSchemaSpelling(dataflow::OperationSchemaId::MathCos) +
        ": " + reason)
           .str());
+}
+
+// Align every object to the largest staging element alignment so padding
+// between binary32 and binary64 objects also fits inside the budget.
+bool addStagingBytes(std::uint64_t &used, std::uint64_t bytes) {
+  constexpr std::uint64_t alignment = sizeof(std::uint64_t);
+  auto rounded = llvm::checkedAddUnsigned(bytes, alignment - 1);
+  auto total = rounded ? llvm::checkedAddUnsigned(
+                             used, *rounded - *rounded % alignment)
+                       : std::nullopt;
+  if (!total || *total > runtime::hostPrepassStagingBytes)
+    return false;
+  used = *total;
+  return true;
+}
+
+llvm::Error exceedsStagingCapacity() {
+  return refuse(llvm::Twine("cosine staging exceeds the HostCore module capacity of ") +
+                llvm::Twine(runtime::hostPrepassStagingBytes) + " bytes");
 }
 
 struct StagingDomain final {
@@ -169,6 +190,17 @@ llvm::Error stageHostCosines(PreparedSpatialOwnershipSelection &prepared,
   });
   if (admissionError)
     return admissionError;
+  std::uint64_t stagingBytes = 0;
+  auto existingStaging = prepared.module->walk([&](mlir::LLVM::AllocaOp buffer) {
+    if (!buffer->hasAttr(hostCosineStagingAttrName))
+      return mlir::WalkResult::advance();
+    auto bytes = analysis::projectFixedAllocationByteCount(buffer);
+    return bytes && addStagingBytes(stagingBytes, *bytes)
+               ? mlir::WalkResult::advance()
+               : mlir::WalkResult::interrupt();
+  });
+  if (existingStaging.wasInterrupted())
+    return exceedsStagingCapacity();
   if (cosines.empty())
     return llvm::Error::success();
 
@@ -196,17 +228,12 @@ llvm::Error stageHostCosines(PreparedSpatialOwnershipSelection &prepared,
       }))
     return refuse("cosines do not share one exact ordered iteration domain");
 
-  std::uint64_t stagingBytes = 0;
   for (auto cosine : cosines) {
     const auto bytes = llvm::checkedMulUnsigned(
         static_cast<std::uint64_t>(domain->extent),
         static_cast<std::uint64_t>(cosine.getType().getIntOrFloatBitWidth() / 8));
-    const auto total = bytes ? llvm::checkedAddUnsigned(stagingBytes, *bytes)
-                             : std::nullopt;
-    if (!total || *total > runtime::hostPrepassStagingBytes)
-      return refuse(llvm::Twine("cosine staging exceeds the HostCore capacity of ") +
-                    llvm::Twine(runtime::hostPrepassStagingBytes) + " bytes");
-    stagingBytes = *total;
+    if (!bytes || !addStagingBytes(stagingBytes, *bytes))
+      return exceedsStagingCapacity();
   }
 
   mlir::IRMapping mapping;
@@ -254,6 +281,7 @@ llvm::Error stageHostCosines(PreparedSpatialOwnershipSelection &prepared,
     auto buffer = mlir::LLVM::AllocaOp::create(
         hostBuilder, loc, addressType, cosine.getType(), count,
         cosine.getType().getIntOrFloatBitWidth() / 8);
+    buffer->setDiscardableAttr(hostCosineStagingAttrName, builder.getUnitAttr());
     buffers.try_emplace(cosine, buffer);
   }
   mlir::Value zero = mlir::arith::ConstantIndexOp::create(hostBuilder, loc, 0);
@@ -261,6 +289,7 @@ llvm::Error stageHostCosines(PreparedSpatialOwnershipSelection &prepared,
       mlir::arith::ConstantIndexOp::create(hostBuilder, loc, domain->extent);
   mlir::Value one = mlir::arith::ConstantIndexOp::create(hostBuilder, loc, 1);
   auto stage = mlir::scf::ForOp::create(hostBuilder, loc, zero, end, one);
+  stage->setDiscardableAttr(hostCosineStagingAttrName, builder.getUnitAttr());
   mlir::OpBuilder stageBuilder(stage.getBody()->getTerminator());
   mlir::Value induction = stage.getInductionVar();
   if (!domain->induction.getType().isIndex())

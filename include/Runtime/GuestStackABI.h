@@ -5,7 +5,7 @@
 
 namespace loom::runtime {
 
-inline constexpr std::uint64_t guestInvocationStackBytes = 64 * 1024;
+inline constexpr std::uint64_t guestInvocationStackBytes = 65536;
 inline constexpr std::uint64_t hostPrepassStagingBytes =
     guestInvocationStackBytes / 4;
 

@@ -1,6 +1,7 @@
 #include "NativeExecutionSupport.h"
 
 #include "DeterministicTranscendental.h"
+#include "Frontend/IR/HostCosineStaging.h"
 
 #include "mlir/Conversion/ArithCommon/AttrToLLVMConverter.h"
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
@@ -13,8 +14,10 @@
 #include "mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h"
 #include "mlir/Conversion/UBToLLVM/UBToLLVM.h"
 #include "mlir/Conversion/VectorToLLVM/ConvertVectorToLLVM.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Pass/PassManager.h"
@@ -247,7 +250,22 @@ llvm::Error materializeDeterministicUnaryMath(mlir::ModuleOp module) {
         builder, operation.getLoc(), type, operation.getOperand(),
         mlir::arith::convertArithFastMathAttrToLLVM(
             operation.getFastMathFlagsAttr()));
-    operation.replaceAllUsesWith(replacement.getResult());
+    mlir::Value result = replacement.getResult();
+    auto loop = operation->template getParentOfType<mlir::scf::ForOp>();
+    if (loop && loop->hasAttr(frontend::hostCosineStagingAttrName)) {
+      if (!llvm::isa<mlir::math::CosOp>(operation.getOperation()) ||
+          (!type.isF32() && !type.isF64()))
+        return invalid("unsupported HostCore cosine staging marker");
+      auto floatingType = llvm::cast<mlir::FloatType>(type);
+      auto loc = operation.getLoc();
+      auto nanValue = llvm::APFloat::getQNaN(floatingType.getFloatSemantics());
+      auto nan = mlir::arith::ConstantOp::create(
+          builder, loc, type, builder.getFloatAttr(floatingType, nanValue));
+      auto isNan = mlir::arith::CmpFOp::create(
+          builder, loc, mlir::arith::CmpFPredicate::UNO, result, result);
+      result = mlir::arith::SelectOp::create(builder, loc, isNan, nan, result);
+    }
+    operation.replaceAllUsesWith(result);
     operation.erase();
   }
   return llvm::Error::success();

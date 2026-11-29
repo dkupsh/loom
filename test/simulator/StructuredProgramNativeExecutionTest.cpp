@@ -1,5 +1,6 @@
 #include "Dataflow/IR/DataflowDialect.h"
 #include "Frontend/IR/LoomDialect.h"
+#include "Frontend/IR/HostCosineStaging.h"
 #include "Frontend/IR/StructuredProgramArtifact.h"
 #include "Runtime/OrderedChannelABI.h"
 #include "Simulator/NativeSimulationOracle.h"
@@ -344,49 +345,72 @@ void typedCosineUsesCanonicalNativeSemantics() {
     fail(test, "cannot initialize the native target");
   auto target = take(test, llvm::orc::JITTargetMachineBuilder::detectHost());
   llvm::DataLayout layout = take(test, target.getDefaultDataLayoutForTarget());
-  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
-module {
-  llvm.func @kernel() -> f32 {
-    %input = arith.constant 0x3E3D4952 : f32
-    %result = math.cos %input : f32
-    llvm.return %result : f32
+  const struct {
+    llvm::StringLiteral input;
+    llvm::StringLiteral type;
+    bool staged;
+    llvm::APInt expected;
+  } cases[] = {
+      {"0x3E3D4952", "f32", false, llvm::APInt(32, 0x3f7ba384)},
+      {"0xFFC0002A", "f32", false, llvm::APInt(32, 0xffc0002a)},
+      {"0xFFC0002A", "f32", true, llvm::APInt(32, 0x7fc00000)},
+      {"0xFFF0000000000000", "f64", true,
+       llvm::APInt(64, 0x7ff8000000000000ULL)},
+  };
+  for (const auto &entry : cases) {
+    std::string computation;
+    if (entry.staged) {
+      computation =
+          (llvm::Twine(" %zero = arith.constant 0 : index"
+                       " %one = arith.constant 1 : index"
+                       " %result = scf.for %i = %zero to %one step %one"
+                       " iter_args(%previous = %input) -> (") +
+           entry.type + ") { %cos = math.cos %input : " + entry.type +
+           " scf.yield %cos : " + entry.type + " } {" +
+           loom::frontend::hostCosineStagingAttrName + "}").str();
+    } else {
+      computation = (llvm::Twine(" %result = math.cos %input : ") +
+                     entry.type).str();
+    }
+    std::string source =
+        (llvm::Twine("module { llvm.func @kernel() -> ") + entry.type +
+         " { %input = arith.constant " + entry.input + " : " + entry.type +
+         computation + " llvm.return %result : " + entry.type + " } }").str();
+    auto module = mlir::parseSourceString<mlir::ModuleOp>(source, &context());
+    if (!module)
+      fail(test, "cannot parse the typed cosine program");
+    module->getOperation()->setAttr(
+        "llvm.target_triple",
+        mlir::StringAttr::get(&context(), "riscv64-unknown-unknown-elf"));
+    module->getOperation()->setAttr(
+        "llvm.data_layout",
+        mlir::StringAttr::get(&context(), layout.getStringRepresentation()));
+
+    auto program =
+        take(test, loom::frontend::finalizeStructuredProgram(module.get()));
+    auto view = take(test, program.view());
+    loom::sim::StructuredProgramSimulationWorkload workloadDraft{
+        entryRef(test, view)};
+    workloadDraft.observableContract.returnValue = true;
+    auto workload =
+        take(test, loom::sim::finalizeSimulationWorkload(workloadDraft, view));
+    loom::sim::StructuredProgramSimulationRuntimeInputDraft inputDraft{
+        workload.identity()};
+    auto input = take(test, loom::sim::finalizeSimulationRuntimeInput(
+                                inputDraft, workload, view));
+
+    auto execution =
+        take(test,
+             loom::sim::executeNativeStructuredProgram(program, workload, input));
+    require(test,
+            execution.returnValue && execution.returnValue->tokenCount == 1 &&
+                execution.returnValue->lanes.size() == 1 &&
+                execution.returnValue->lanes.front().state ==
+                    loom::sim::SemanticState::Defined &&
+                execution.returnValue->lanes.front().bits ==
+                    entry.expected,
+            "typed cosine differed from its execution owner");
   }
-}
-)mlir",
-                                                        &context());
-  if (!module)
-    fail(test, "cannot parse the typed cosine program");
-  module->getOperation()->setAttr(
-      "llvm.target_triple",
-      mlir::StringAttr::get(&context(), "riscv64-unknown-unknown-elf"));
-  module->getOperation()->setAttr(
-      "llvm.data_layout",
-      mlir::StringAttr::get(&context(), layout.getStringRepresentation()));
-
-  auto program =
-      take(test, loom::frontend::finalizeStructuredProgram(module.get()));
-  auto view = take(test, program.view());
-  loom::sim::StructuredProgramSimulationWorkload workloadDraft{
-      entryRef(test, view)};
-  workloadDraft.observableContract.returnValue = true;
-  auto workload =
-      take(test, loom::sim::finalizeSimulationWorkload(workloadDraft, view));
-  loom::sim::StructuredProgramSimulationRuntimeInputDraft inputDraft{
-      workload.identity()};
-  auto input = take(test, loom::sim::finalizeSimulationRuntimeInput(
-                              inputDraft, workload, view));
-
-  auto execution =
-      take(test,
-           loom::sim::executeNativeStructuredProgram(program, workload, input));
-  require(test,
-          execution.returnValue && execution.returnValue->tokenCount == 1 &&
-              execution.returnValue->lanes.size() == 1 &&
-              execution.returnValue->lanes.front().state ==
-                  loom::sim::SemanticState::Defined &&
-              execution.returnValue->lanes.front().bits ==
-                  llvm::APInt(32, 0x3f7ba384),
-          "typed cosine used the ambient host libm result");
 }
 
 void selectedOwnershipCarriersExecuteAsWholeProgram() {

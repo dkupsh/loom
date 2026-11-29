@@ -382,22 +382,21 @@ operation in a host-only comparison image. Approximate intrinsics, constrained
 intrinsics, and ordinary source-library calls retain their existing lowering.
 The runtime evaluates in round-to-nearest ties-to-even, restores the caller's
 floating-point control and exception flags, and has no `errno` effects. The
-native functional oracle uses MPFR for finite operands. For every NaN or
-infinity operand, the runtime and oracle return the same positive canonical
-quiet NaN in the result format, matching the RISC-V convention.
+native functional oracle uses MPFR for finite operands. When replaying a
+HostCore-staged cosine, the oracle uses the runtime's positive canonical quiet
+NaN for NaN and infinity inputs. Fabric operations retain the NaN behavior
+declared by their Fabric capability.
 
-The runtime adapts the MIT-licensed CORE-MATH cosine sources from revision
-`ab06d0343b076ad2f076c3d5968f84c3d6f4e4c2`. The upstream SHA-256 values are
-`acf28c798f4994c050ab51ba2994596f35b33e718d39fb83da2a208b05bdd8cf` for
-`src/binary32/cos/cosf.c` and
-`cb3c1c305f8f49bb49ae1903554ce4c0466461fe48e2e3f96b66da5ae20c601d` for
-`src/binary64/cos/cos.c`. The vendored files retain their license notices.
+The CORE-MATH revision, source and vendored hashes, and adaptation patch are
+recorded in `lib/Application/FreestandingMath/core-math-cosine.json`. The
+vendored files retain their MIT license notices.
 The freestanding adaptation uses canonical quiet NaNs, bounded integer
 rounding for the exact reduction helpers, and a trap for the upstream
 internal rounding-test failure. The offline build verifies the vendored
 hashes and reverses the recorded adaptation patch to verify the upstream
-hashes. The frontend revision fingerprints the runtime sources and their
-executable lowering owner.
+hashes. Executable artifacts identify the resulting linked bytes through their
+code blob digest. There is no separate runtime source revision in those
+artifacts.
 
 Generated runtime glue is derived only after the exact SystemMapping has
 selected executable contexts. A host callable may be replaced by Thread

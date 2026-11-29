@@ -4,10 +4,11 @@
 # RUN:   %S/Inputs/host-cosine-staging.ll
 # RUN: FileCheck %s --input-file=%t.mlir
 # RUN: FileCheck %s --check-prefix=REPLAY --input-file=%t.json
-# RUN: sed 's/16/16384/g' %S/Inputs/host-cosine-staging.ll > %t.oversized.ll
-# RUN: not loom-pre-mapping --whole-callable-spatial=window --canonical-index-width=32 \
-# RUN:   --artifact-store=%t.store --counts=%t.oversized.json %t.oversized.ll 2>&1 \
-# RUN:   | FileCheck %s --check-prefix=CAPACITY
+# RUN: sed '/%continue = icmp ne i64 %next, 16$/s/16$/2048/' \
+# RUN:   %S/Inputs/host-cosine-staging.ll > %t.at-limit.ll
+# RUN: sed '/%continue = icmp ne i64 %next, 16$/s/16$/2049/' \
+# RUN:   %S/Inputs/host-cosine-staging.ll > %t.oversized.ll
+# RUN: loom-pre-mapping-compilation-test cosine-staging-module-budget %t.at-limit.ll %t.oversized.ll
 
 # CHECK-LABEL: dataflow.graph private
 # CHECK-SAME: llvm.align = 8 : i64, llvm.noalias, llvm.readonly
@@ -27,5 +28,3 @@
 
 # REPLAY: "selected_candidates_with_functional_replay": 1
 # REPLAY: "status": "completed_selection"
-# CAPACITY: exact Fabric admits no operation resource for actor math.cos:
-# CAPACITY-SAME: cosine staging exceeds the HostCore capacity of 16384 bytes
