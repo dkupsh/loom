@@ -1,4 +1,5 @@
 #include "Frontend/Analysis/MemoryAddressProjection.h"
+#include "SimulationPointerCapture.h"
 #include "StructuredProgramNativeExecutionInternal.h"
 
 #include "Common/PointerLayout.h"
@@ -283,7 +284,7 @@ llvm::Expected<WorkloadCaptureCallbackNames> instrumentWorkloadBackedCapture(
   const mlir::Type lifecycleType =
       mlir::LLVM::LLVMFunctionType::get(voidType, {});
   const mlir::Type memoryRootType =
-      mlir::LLVM::LLVMFunctionType::get(voidType, {i64, pointer});
+      mlir::LLVM::LLVMFunctionType::get(voidType, {i64, pointer, pointer});
   const mlir::Type objectRegistrationType = mlir::LLVM::LLVMFunctionType::get(
       voidType, {pointer, i64, i64, i64, i64});
   const mlir::Type stackObjectEndType =
@@ -705,9 +706,10 @@ llvm::Expected<WorkloadCaptureCallbackNames> instrumentWorkloadBackedCapture(
       return invalid("memory root has no pointer-valued selected boundary");
     mlir::Value ordinalValue = mlir::LLVM::ConstantOp::create(
         before, location, i64, before.getI64IntegerAttr(ordinal));
+    mlir::Value base = mlir::LLVM::ZeroOp::create(before, location, pointer);
     mlir::LLVM::CallOp::create(
         before, location, mlir::TypeRange{}, *names.memoryRoot,
-        mlir::ValueRange{ordinalValue, root.boundaryPointer});
+        mlir::ValueRange{ordinalValue, root.boundaryPointer, base});
   }
   std::uint64_t runtimeOrdinal = 0;
   for (auto [ordinal, input] : llvm::enumerate(plan.valueInputs)) {
@@ -943,6 +945,18 @@ llvm::Expected<WorkloadCaptureCallbackNames> instrumentWorkloadBackedCapture(
   if (mlir::failed(mlir::verify(module)))
     return invalid("workload-backed capture instrumentation does not verify");
   return names;
+}
+
+void bindWorkloadCaptureAllocationBases(mlir::ModuleOp module,
+                                        llvm::StringRef memoryRootCallback) {
+  module.walk([&](mlir::LLVM::CallOp call) {
+    if (call.getCallee() != memoryRootCallback)
+      return;
+    mlir::Value pointer = call.getCalleeOperands()[1];
+    if (mlir::Value base = capture_detail::nativeCaptureAllocationBase(
+            pointer, call.getOperation()))
+      call.getCalleeOperandsMutable().slice(2, 1).assign(base);
+  });
 }
 
 } // namespace loom::sim::native_detail

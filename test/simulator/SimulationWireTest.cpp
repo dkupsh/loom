@@ -1308,10 +1308,11 @@ void exposureTargetsAndDiffBaseline() {
         SpatialMemoryObservable{MemoryExposureTarget{0}, form});
     return workload;
   };
-  auto inputFor = [&](const CanonicalSimulationWorkload &finalizedWorkload) {
+  auto inputFor = [&](const CanonicalSimulationWorkload &finalizedWorkload,
+                      std::uint64_t byteOffset = 0) {
     SpatialSimulationRuntimeInputDraft draft{finalizedWorkload.identity()};
     draft.memoryObjects = {byteObject(40, 0x11)};
-    draft.memoryRootBindings = {RuntimeMemoryBindingDraft{rootM, 0, 0}};
+    draft.memoryRootBindings = {RuntimeMemoryBindingDraft{rootM, 0, byteOffset}};
     return finalizeSimulationRuntimeInput(draft, finalizedWorkload, view);
   };
 
@@ -1325,6 +1326,18 @@ void exposureTargetsAndDiffBaseline() {
     fail(test, "the passthrough-exposure workload finalizes");
   require(test, !isRejected(inputFor(*observedImported)),
           "a diff over an imported-root exposure has a baseline");
+  auto onePast = inputFor(*observedImported, 40);
+  if (!onePast)
+    fail(test, llvm::toString(onePast.takeError()));
+  auto replay = simulateRetiredDfgWorkload(artifact, *observedImported, *onePast);
+  if (!replay)
+    fail(test, llvm::toString(replay.takeError()));
+  const auto &diff =
+      std::get<DiffMemoryObservation>(replay->observations.memories.front());
+  require(test, diff.byteCount == 40 && diff.runs.empty(),
+          "an observed one-past root covers its backing object");
+  require(test, isRejected(inputFor(*observedImported, 41)),
+          "an out-of-bounds root cannot be installed");
 
   // A fresh-allocation exposure has no runtime byte baseline: the diff form
   // is rejected, FullState is accepted.

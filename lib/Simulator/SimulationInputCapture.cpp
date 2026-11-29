@@ -18,6 +18,7 @@
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallVector.h"
 #include <limits>
 #include <optional>
@@ -728,6 +729,50 @@ llvm::Expected<ResolvedOperationObject> resolveOperationObject(
           "operation memory boundary may select distinct backing views");
   }
   return *result;
+}
+
+bool proveAllocationBase(mlir::Value value,
+                         llvm::DenseSet<mlir::Value> &active) {
+  if (auto allocation = value.getDefiningOp<mlir::LLVM::AllocaOp>())
+    return frontend::analysis::projectFixedAllocationByteCount(allocation)
+        .has_value();
+  if (auto address = value.getDefiningOp<mlir::LLVM::AddressOfOp>()) {
+    auto global =
+        mlir::SymbolTable::lookupNearestSymbolFrom<mlir::LLVM::GlobalOp>(
+            address, address.getGlobalNameAttr());
+    if (!global || (!global.getValueOrNull() && !global.getInitializerBlock()))
+      return false;
+    auto bytes = fixedTypeByteCount(global, global.getGlobalType());
+    if (bytes)
+      return true;
+    llvm::consumeError(bytes.takeError());
+    return false;
+  }
+  auto argument = llvm::dyn_cast<mlir::BlockArgument>(value);
+  if (!argument)
+    return false;
+  auto callable =
+      llvm::dyn_cast<mlir::LLVM::LLVMFuncOp>(argument.getOwner()->getParentOp());
+  if (!callable || callable.isExternal() || callable.isVarArg() ||
+      argument.getOwner() != &callable.getBody().front() ||
+      (callable.getLinkage() != mlir::LLVM::Linkage::Internal &&
+       callable.getLinkage() != mlir::LLVM::Linkage::Private) ||
+      !active.insert(value).second)
+    return false;
+  llvm::scope_exit clear([&] { active.erase(value); });
+  auto uses = mlir::SymbolTable::getSymbolUses(
+      callable.getOperation(), callable->getParentOfType<mlir::ModuleOp>());
+  if (!uses || uses->empty())
+    return false;
+  return llvm::all_of(*uses, [&](const mlir::SymbolTable::SymbolUse &use) {
+    auto call = llvm::dyn_cast<mlir::LLVM::CallOp>(use.getUser());
+    const unsigned ordinal = argument.getArgNumber();
+    return call && call.getCalleeAttr() &&
+           mlir::SymbolTable::lookupNearestSymbolFrom<mlir::LLVM::LLVMFuncOp>(
+               call, call.getCalleeAttr()) == callable &&
+           ordinal < call.getCalleeOperands().size() &&
+           proveAllocationBase(call.getCalleeOperands()[ordinal], active);
+  });
 }
 
 CanonicalValueSequence exceptionalValue(const detail::LaneShape &shape,
@@ -1536,6 +1581,28 @@ deriveOperationSimulationInputCapturePlan(
   return deriveOperationSimulationInputCapturePlanImpl(
       program, launch, boundaryInputs, boundaryResults, invocationPath,
       memorySources);
+}
+
+mlir::Value capture_detail::nativeCaptureAllocationBase(
+    mlir::Value pointer, mlir::Operation *callback) {
+  llvm::DenseMap<OperationPointerVisit, std::uint64_t> visited;
+  llvm::SmallVector<OperationPointerOrigin, 4> roots;
+  std::unique_ptr<frontend::analysis::StoredMemoryProvenance> storedMemory;
+  if (llvm::Error error = collectOperationPointerRoots(
+          pointer, visited, roots, {}, storedMemory)) {
+    llvm::consumeError(std::move(error));
+    return {};
+  }
+  if (roots.size() != 1 || roots.front().staticRoot != roots.front().captureBase)
+    return {};
+  mlir::Value base = roots.front().staticRoot;
+  auto callable = callback->getParentOfType<mlir::LLVM::LLVMFuncOp>();
+  if (!callable || base.getType() != pointer.getType() ||
+      enclosingLlvmCallable(base) != callable ||
+      !mlir::DominanceInfo(callable).dominates(base, callback))
+    return {};
+  llvm::DenseSet<mlir::Value> active;
+  return proveAllocationBase(base, active) ? base : mlir::Value{};
 }
 
 } // namespace loom::sim

@@ -638,11 +638,12 @@ compareObservations(const SpatialSimulationWorkload &workload,
       return executionFailed("DFG runtime input has no memory-root binding");
     const RuntimeMemoryObject &expectedObject =
         nativeFinalObjects[binding->binding.objectOrdinal];
-    const std::uint64_t byteOffset = binding->binding.byteOffset;
     llvm::ArrayRef<SemanticMemoryByte> expected(expectedObject.initialBytes);
+    const std::uint64_t byteOffset = detail::observedMemoryByteOffset(
+        binding->binding.byteOffset, expected.size());
     if (byteOffset > expected.size() ||
-        full->bytes.size() > expected.size() - byteOffset)
-      return executionFailed("DFG memory observation exceeds native object");
+        full->bytes.size() != expected.size() - byteOffset)
+      return executionFailed("DFG memory observation has a different extent");
     expected = expected.slice(byteOffset, full->bytes.size());
     for (auto [actual, byte] : llvm::zip_equal(full->bytes, expected)) {
       if (actual.state != byte.state ||

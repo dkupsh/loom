@@ -359,6 +359,11 @@ typed view over that same byte object. It does not serialize a native pointer,
 duplicate a view binding, or execute a conversion actor. Several formal views
 may therefore share one object ordinal while retaining their distinct exact
 memref element types.
+A Spatial root binding may be one past the last byte of its exact object.
+The binding preserves object identity. A memory observation of this root
+covers its complete backing object, including effects addressed relative to
+the one-past position. Every access must resolve its complete byte range
+within the object.
 
 Objects have no author-selected persistent IDs. Before serialization, roots
 that share one runtime object form an equivalence class. The canonical key for

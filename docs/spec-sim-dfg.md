@@ -187,6 +187,10 @@ then derives that root's exact byte offset from the concrete boundary pointer
 for every dynamic invocation. A static offset may not stand in for this
 invocation-local binding, and the ephemeral pointer does not enter either
 persistent Simulation schema.
+At a one-past boundary the native provider requires the allocation base
+proved by the SSA origin and its closed direct callers. That base selects
+the live object even when the one-past address equals a different object's
+base. The recorded offset remains one past the end.
 
 Source-backed capture uses one invocation-local object registry for globals,
 stack allocations, runtime allocations, descriptor-reached objects, aliases,

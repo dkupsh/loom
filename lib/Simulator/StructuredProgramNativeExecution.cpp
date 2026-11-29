@@ -1203,6 +1203,9 @@ llvm::Expected<NativeProgramExecutionResult> executePreparedProgramModule(
       capture.logicalChannels.resize(
           ownershipProjection->channels->lineageCount);
   }
+  if (workloadCaptureNames && workloadCaptureNames->memoryRoot)
+    native_detail::bindWorkloadCaptureAllocationBases(
+        *module, *workloadCaptureNames->memoryRoot);
   auto native = detail::lowerStructuredModuleToLlvm(std::move(module));
   if (!native)
     return native.takeError();

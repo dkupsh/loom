@@ -31,6 +31,11 @@
 // field names, padding, native layout, JSON, or MLIR authority.
 namespace loom::sim::detail {
 
+inline std::uint64_t observedMemoryByteOffset(std::uint64_t bindingOffset,
+                                              std::uint64_t objectBytes) {
+  return bindingOffset == objectBytes ? 0 : bindingOffset;
+}
+
 llvm::Error invalid(const llvm::Twine &message);
 
 //===----------------------------------------------------------------------===//

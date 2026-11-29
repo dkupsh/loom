@@ -444,7 +444,8 @@ projectTrackedPointer(const WorkloadCaptureActiveCall &active,
   return true;
 }
 
-void workloadCaptureMemoryRoot(std::uint64_t rootOrdinal, void *pointer) {
+void workloadCaptureMemoryRoot(std::uint64_t rootOrdinal, void *pointer,
+                               void *allocationBase) {
   if (!activeWorkloadCapture || activeWorkloadCapture->error)
     return;
   WorkloadCaptureContext &context = *activeWorkloadCapture;
@@ -460,7 +461,29 @@ void workloadCaptureMemoryRoot(std::uint64_t rootOrdinal, void *pointer) {
   }
   std::optional<std::pair<std::uint64_t, std::uint64_t>> resolved =
       resolveRuntimeObject(pointer);
+  if (allocationBase) {
+    resolved.reset();
+    auto origin = resolveRuntimeObject(allocationBase);
+    if (origin && origin->second == 0) {
+      const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+      const auto base = reinterpret_cast<std::uintptr_t>(allocationBase);
+      const std::uint64_t extent =
+          context.runtimeObjects[origin->first].byteCount;
+      // The SSA base identifies this object even if its one-past address
+      // coincides with the start of another live object.
+      if (address >= base && address - base <= extent)
+        resolved = std::pair<std::uint64_t, std::uint64_t>{origin->first,
+                                                           address - base};
+    }
+  }
   if (!resolved) {
+    if (resolveRuntimeObject(pointer, /*admitOnePast=*/true)) {
+      recordWorkloadCaptureError(
+          std::make_error_code(std::errc::not_supported),
+          "selected memory root reaches one-past storage without an exact "
+          "object binding");
+      return;
+    }
     recordWorkloadCaptureError(
         std::make_error_code(std::errc::not_supported),
         "selected memory root is not owned by the runtime object registry");
