@@ -149,7 +149,7 @@ loom::ResolvedPnrAnnealingPolicy policy() {
 }
 
 void calibrationUsesExactQuantileAndTarget() {
-  const std::array<loom::dse::ObjectiveWideValue, 3> deltas{
+  std::array<loom::dse::ObjectiveWideValue, 3> deltas{
       loom::dse::ObjectiveWideValue{0, 100},
       loom::dse::ObjectiveWideValue{0, 1}, loom::dse::ObjectiveWideValue{0, 4}};
   require(take(loom::pnr::calibrateAnnealingTemperature(policy(), deltas)) ==

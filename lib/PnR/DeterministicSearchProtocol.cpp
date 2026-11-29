@@ -11,7 +11,6 @@
 #include <limits>
 #include <optional>
 #include <system_error>
-#include <vector>
 
 using namespace loom;
 using namespace loom::pnr;
@@ -83,23 +82,18 @@ positiveDeltaRatioIndex(dse::ObjectiveWideValue delta,
   return quotient.getZExtValue();
 }
 
-bool thresholdReachesTarget(std::uint64_t threshold,
-                            ResolvedExactRatio target) {
-  llvm::APInt left(128, threshold);
-  left *= llvm::APInt(128, target.denominator);
-  llvm::APInt right(128, target.numerator);
-  right <<= 64;
-  return left.uge(right);
-}
+using Wide = unsigned __int128;
 
 std::optional<std::uint64_t>
 maximumTargetRatioIndex(ResolvedExactRatio target) {
   const llvm::ArrayRef<std::uint64_t> thresholds = expNegativeQ64Thresholds();
+  const Wide scaledTarget = static_cast<Wide>(target.numerator) << 64;
   std::size_t firstMiss = 0;
   std::size_t end = thresholds.size();
   while (firstMiss < end) {
     const std::size_t middle = firstMiss + (end - firstMiss) / 2;
-    if (thresholdReachesTarget(thresholds[middle], target))
+    if (static_cast<Wide>(thresholds[middle]) * target.denominator >=
+        scaledTarget)
       firstMiss = middle + 1;
     else
       end = middle;
@@ -226,36 +220,35 @@ llvm::Expected<bool> loom::pnr::acceptAnnealingDelta(
 
 llvm::Expected<std::uint64_t> loom::pnr::calibrateAnnealingTemperature(
     const ResolvedPnrAnnealingPolicy &policy,
-    llvm::ArrayRef<dse::ObjectiveWideValue> positiveDeltas) {
+    llvm::MutableArrayRef<dse::ObjectiveWideValue> positiveDeltas) {
   if (llvm::Error error = validateResolvedPnrAnnealingPolicy(policy))
     return std::move(error);
   if (positiveDeltas.empty())
     return policy.minimumTemperature;
 
-  std::vector<dse::ObjectiveWideValue> sorted(positiveDeltas.begin(),
-                                              positiveDeltas.end());
-  std::stable_sort(sorted.begin(), sorted.end());
-  llvm::APInt quantileProduct(128, policy.positiveDeltaQuantile.numerator);
-  quantileProduct *= llvm::APInt(128, sorted.size() - 1);
-  const std::uint64_t quantileIndex =
-      quantileProduct
-          .udiv(llvm::APInt(128, policy.positiveDeltaQuantile.denominator))
-          .getZExtValue();
-  const dse::ObjectiveWideValue selected = sorted[quantileIndex];
+  const auto quantile = policy.positiveDeltaQuantile;
+  const std::size_t quantileIndex =
+      static_cast<Wide>(quantile.numerator) * (positiveDeltas.size() - 1) /
+      quantile.denominator;
+  const auto selected = positiveDeltas.begin() + quantileIndex;
+  std::nth_element(positiveDeltas.begin(), selected, positiveDeltas.end());
+  const Wide magnitude = (static_cast<Wide>(selected->high) << 64) |
+                         selected->low;
   const std::optional<std::uint64_t> maximumRatio =
       maximumTargetRatioIndex(policy.targetInitialAcceptance);
-  if (!maximumRatio || (selected.high == 0 && selected.low == 0))
+  if (!maximumRatio || magnitude == 0)
     return policy.fallbackTemperature;
 
-  llvm::APInt numerator = wideMagnitude(selected).zext(192);
-  numerator *= llvm::APInt(192, 256);
-  const llvm::APInt denominator(192, *maximumRatio);
-  llvm::APInt temperature = numerator.udiv(denominator);
-  if (!numerator.urem(denominator).isZero())
-    ++temperature;
-  if (temperature.ugt(std::numeric_limits<std::uint64_t>::max()))
+  // The bound checks the result before scaling a potentially full-width delta.
+  const Wide maximumNumerator =
+      static_cast<Wide>(std::numeric_limits<std::uint64_t>::max()) *
+      *maximumRatio;
+  if (magnitude > maximumNumerator / 256)
     return policy.fallbackTemperature;
-  return std::max(temperature.getZExtValue(), policy.minimumTemperature);
+  const Wide numerator = magnitude * 256;
+  const auto temperature = static_cast<std::uint64_t>(
+      numerator / *maximumRatio + (numerator % *maximumRatio != 0));
+  return std::max(temperature, policy.minimumTemperature);
 }
 
 llvm::Expected<std::uint64_t>

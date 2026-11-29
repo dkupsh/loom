@@ -49,10 +49,11 @@ acceptAnnealingDelta(dse::ObjectiveSignedDifference delta,
                      DeterministicPnrRandomStream &acceptanceStream);
 
 /// Calibrates the smallest integer temperature whose table probability reaches
-/// the configured target for the stable quantile of positive energy deltas.
+/// the configured target for the quantile of positive energy deltas.
+/// Partitions the caller's sample storage in place.
 llvm::Expected<std::uint64_t> calibrateAnnealingTemperature(
     const ResolvedPnrAnnealingPolicy &policy,
-    llvm::ArrayRef<dse::ObjectiveWideValue> positiveDeltas);
+    llvm::MutableArrayRef<dse::ObjectiveWideValue> positiveDeltas);
 
 llvm::Expected<std::uint64_t>
 annealingProposalsPerLevel(const ResolvedPnrAnnealingPolicy &policy,
