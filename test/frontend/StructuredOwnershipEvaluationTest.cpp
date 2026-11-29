@@ -504,8 +504,9 @@ void replayCosineFromOwnershipLineage(const char *fixture,
             &*coordinate.decision->addressProjection);
     if (!address || address->canonicalIndexWidth != 64)
       continue;
-    // A new invocation has the ownership decision but no transient replay
-    // or finalized candidate state, as when only finding Evidence is retained.
+    // No evaluation step runs, so the selected candidate has neither a
+    // materialized nor a finalized record and replay must rebuild it from its
+    // ownership lineage.
     auto selected =
         take(invocation.materializeSelectedCandidate(*candidate, store));
     bool staged = false;

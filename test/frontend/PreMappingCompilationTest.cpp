@@ -771,9 +771,9 @@ void explicitWholeCallableSpatialOwnership() {
                      compiled.structuredProgram, callable));
   if (decisionDomain.size() != 1 || decisionDomain.front().addressProjection)
     fail(test, "constant GEP invented a dynamic ownership decision");
-  auto selected = take(
-      test, loom::frontend::materializeSpatialOwnership(
-                compiled.structuredProgram, callable, design.roots().front()));
+  auto selected = take(test, loom::frontend::materializeSpatialOwnership(
+                                 compiled.structuredProgram, callable,
+                                 design.roots().front(), /*entrySymbol=*/{}));
 
   if (selected.structuredProgram.identity() == parentIdentity)
     fail(test, "ownership materialization did not create a child candidate");
@@ -843,7 +843,7 @@ void wholeCallableExternalizesGlobalMemoryCapability() {
       test, loom::frontend::materializeSpatialOwnership(
                 compiled.structuredProgram,
                 findCallable(test, compiled.structuredProgram, "global_lookup"),
-                design.roots().front()));
+                design.roots().front(), /*entrySymbol=*/{}));
 
   auto wrapper =
       selected.structuredProgram.module().lookupSymbol<mlir::LLVM::LLVMFuncOp>(
@@ -909,7 +909,7 @@ void wholeCallableExternalizesUndefValue() {
       test, loom::frontend::materializeSpatialOwnership(
                 compiled.structuredProgram,
                 findCallable(test, compiled.structuredProgram, "undef_store"),
-                design.roots().front()));
+                design.roots().front(), /*entrySymbol=*/{}));
   const auto &view = selected.canonicalDataflow.view();
   if (view.graphs().size() != 1)
     fail(test, "undef boundary did not produce one graph");
@@ -945,7 +945,7 @@ void wholeCallableRequiresCanonicalAddressIndexDecision() {
   auto candidate = loom::frontend::materializeSpatialOwnership(
       compiled.structuredProgram,
       findCallable(test, compiled.structuredProgram, "kernel"),
-      design.roots().front());
+      design.roots().front(), /*entrySymbol=*/{});
   if (candidate)
     fail(test, "whole-callable ownership silently selected an index width");
   std::string message = llvm::toString(candidate.takeError());
@@ -958,7 +958,7 @@ void wholeCallableRequiresCanonicalAddressIndexDecision() {
       take(test, loom::frontend::materializeSpatialOwnership(
                      compiled.structuredProgram,
                      findCallable(test, compiled.structuredProgram, "kernel"),
-                     design.roots().front(), options));
+                     design.roots().front(), /*entrySymbol=*/{}, options));
   unsigned indexWidth =
       take(test, loom::getIndexBitWidth(selected.structuredProgram.module()));
   if (indexWidth != 32)
@@ -972,7 +972,7 @@ void wholeCallableRequiresCanonicalAddressIndexDecision() {
            loom::frontend::materializeSpatialOwnership(
                compiled.structuredProgram,
                findCallable(test, compiled.structuredProgram, "unsigned_index"),
-               design.roots().front(), options));
+               design.roots().front(), /*entrySymbol=*/{}, options));
   const auto &unsignedView = unsignedIndex.canonicalDataflow.view();
   if (unsignedView.graphs().size() != 1 || unsignedView.actors().empty())
     fail(test, "proven nonnegative extended index did not publish its graph");
@@ -980,7 +980,7 @@ void wholeCallableRequiresCanonicalAddressIndexDecision() {
   auto unprovenUnsigned = loom::frontend::materializeSpatialOwnership(
       compiled.structuredProgram,
       findCallable(test, compiled.structuredProgram, "unsigned_may_not_fit"),
-      design.roots().front(), options);
+      design.roots().front(), /*entrySymbol=*/{}, options);
   if (unprovenUnsigned)
     fail(test, "unproven unsigned index narrowing was accepted");
   message = llvm::toString(unprovenUnsigned.takeError());
@@ -1023,7 +1023,7 @@ void wholeCallableNormalizesPointerInduction() {
       loom::frontend::RootRelativeAddressProjection{32};
   auto narrow = loom::frontend::materializeSpatialOwnership(
       compiled.structuredProgram, callable, design.roots().front(),
-      narrowOptions);
+      /*entrySymbol=*/{}, narrowOptions);
   if (narrow)
     fail(test, "insufficient pointer induction width was accepted");
   std::string message = llvm::toString(narrow.takeError());
@@ -1033,9 +1033,10 @@ void wholeCallableNormalizesPointerInduction() {
 
   loom::frontend::SpatialOwnershipOptions options;
   options.addressProjection = loom::frontend::RootRelativeAddressProjection{64};
-  auto selected = take(test, loom::frontend::materializeSpatialOwnership(
-                                 compiled.structuredProgram, callable,
-                                 design.roots().front(), options));
+  auto selected =
+      take(test, loom::frontend::materializeSpatialOwnership(
+                     compiled.structuredProgram, callable,
+                     design.roots().front(), /*entrySymbol=*/{}, options));
   auto sourceStructuredView = take(test, compiled.structuredProgram.view());
   auto selectedStructuredView = take(test, selected.structuredProgram.view());
   if (selected.blockActivityLineage.size() !=
@@ -1145,11 +1146,12 @@ void wholeCallableNormalizesNestedPointerInduction() {
                      design.roots().front().reference(), store));
   loom::frontend::SpatialOwnershipOptions options;
   options.addressProjection = loom::frontend::RootRelativeAddressProjection{64};
-  auto selected = take(test, loom::frontend::materializeSpatialOwnership(
-                                 compiled.structuredProgram,
-                                 findCallable(test, compiled.structuredProgram,
-                                              "nested_pointer_induction"),
-                                 design.roots().front(), options));
+  auto selected =
+      take(test, loom::frontend::materializeSpatialOwnership(
+                     compiled.structuredProgram,
+                     findCallable(test, compiled.structuredProgram,
+                                  "nested_pointer_induction"),
+                     design.roots().front(), /*entrySymbol=*/{}, options));
   const auto &view = selected.canonicalDataflow.view();
   if (view.graphs().size() != 1 || view.actors().empty())
     fail(test, "nested pointer induction did not publish its graph");
@@ -1184,7 +1186,8 @@ void explicitOperationSpatialOwnership() {
   loom::frontend::StructuredEntityRef loop =
       findStructuredLoop(test, compiled.structuredProgram, "kernel");
   auto implicit = loom::frontend::materializeSpatialOwnership(
-      compiled.structuredProgram, loop, design.roots().front());
+      compiled.structuredProgram, loop, design.roots().front(),
+      /*entrySymbol=*/{});
   if (implicit)
     fail(test, "operation ownership silently selected an index width");
   std::string implicitMessage = llvm::toString(implicit.takeError());
@@ -1194,9 +1197,10 @@ void explicitOperationSpatialOwnership() {
 
   loom::frontend::SpatialOwnershipOptions options;
   options.addressProjection = loom::frontend::RootRelativeAddressProjection{32};
-  auto selected = take(test, loom::frontend::materializeSpatialOwnership(
-                                 compiled.structuredProgram, loop,
-                                 design.roots().front(), options));
+  auto selected =
+      take(test, loom::frontend::materializeSpatialOwnership(
+                     compiled.structuredProgram, loop, design.roots().front(),
+                     /*entrySymbol=*/{}, options));
 
   if (selected.structuredProgram.identity() == parentIdentity)
     fail(test, "operation ownership did not create a child candidate");
@@ -1295,7 +1299,7 @@ void explicitOperationSpatialOwnership() {
   auto unproven = loom::frontend::materializeSpatialOwnership(
       compiled.structuredProgram,
       findStructuredLoop(test, compiled.structuredProgram, "dynamic"),
-      design.roots().front(), options);
+      design.roots().front(), /*entrySymbol=*/{}, options);
   if (unproven)
     fail(test, "runtime-bounded wide GEP index was narrowed without proof");
   std::string unprovenMessage;
@@ -1345,7 +1349,7 @@ void operationOwnershipInternalizesConstants() {
       loom::frontend::materializeSpatialOwnership(
           compiled.structuredProgram,
           findStructuredLoop(test, compiled.structuredProgram, "byte_offset"),
-          design.roots().front(), options));
+          design.roots().front(), /*entrySymbol=*/{}, options));
 
   auto wrapper =
       selected.structuredProgram.module().lookupSymbol<mlir::LLVM::LLVMFuncOp>(
@@ -1691,7 +1695,7 @@ void operationSpatialOwnershipExternalizesEscapedResult() {
       test, loom::frontend::materializeSpatialOwnership(
                 compiled.structuredProgram,
                 findStructuredLoop(test, compiled.structuredProgram, "accum"),
-                design.roots().front(), options));
+                design.roots().front(), /*entrySymbol=*/{}, options));
 
   auto wrapper =
       selected.structuredProgram.module().lookupSymbol<mlir::LLVM::LLVMFuncOp>(

@@ -102,12 +102,13 @@ llvm::Expected<MaterializedOwnershipCandidate>
 materializeSpatialOwnership(const StructuredProgramCandidate &parent,
                             const StructuredEntityRef &selection,
                             const fabric::FinalizedFabricRoot &fabric,
+                            llvm::StringRef entrySymbol,
                             const SpatialOwnershipOptions &options) {
   return materializeSpatialOwnershipDecision(
       parent, {selection},
       {options.addressProjection, options.forallOwnershipShape,
        options.directCallSpecializationShape, options.directCallInlining},
-      fabric, /*entrySymbol=*/{}, options.lowering);
+      fabric, entrySymbol, options.lowering);
 }
 
 } // namespace loom::frontend

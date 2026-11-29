@@ -437,11 +437,14 @@ materializeSpatialOwnershipDecision(
 /// loom.spatial_region. Value live-outs cross the thread boundary through
 /// caller-owned result storage, while dataflow.thread retains no data results.
 /// Fabric is used only for hard-negative actor-capability pruning; this
-/// function performs no Mapping or QoR choice.
+/// function performs no Mapping or QoR choice. `entrySymbol` is the bound
+/// application entry, or empty when no entry is bound, exactly as for
+/// materializeSpatialOwnershipDecision.
 llvm::Expected<MaterializedOwnershipCandidate>
 materializeSpatialOwnership(const StructuredProgramCandidate &parent,
                             const StructuredEntityRef &selection,
                             const ::loom::fabric::FinalizedFabricRoot &fabric,
+                            llvm::StringRef entrySymbol,
                             const SpatialOwnershipOptions &options = {});
 
 } // namespace loom::frontend
