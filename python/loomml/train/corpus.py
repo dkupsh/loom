@@ -14,6 +14,7 @@ import json
 import os
 import subprocess
 from collections import defaultdict
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import Enum
@@ -283,15 +284,16 @@ def _read_real(path, fabrics):
             yield _Workload(ref, Split.TEST, fabrics,
                             failure=RealFailure.MISSING_SIGNATURES)
         else:
+            signatures = _json(row["signatures"])
             try:
                 selection = row["dataflow"]
                 reference = native.decode_reference(selection["root"])
                 source = path.parent / selection["store"]
             except (KeyError, TypeError, ValueError):
-                yield _Workload(ref, Split.TEST, fabrics, failure=RealFailure.INVALID_SELECTION)
+                yield _Workload(ref, Split.TEST, fabrics, signatures=signatures,
+                                failure=RealFailure.INVALID_SELECTION)
             else:
-                yield _Workload(ref, Split.TEST, fabrics, reference,
-                                _json(row["signatures"]), source)
+                yield _Workload(ref, Split.TEST, fabrics, reference, signatures, source)
 
 
 def _generate(split, requests, tools, directory, source, workers):
@@ -326,7 +328,7 @@ def _generate(split, requests, tools, directory, source, workers):
     return workloads, duplicates, pairings, hashlib.sha256(manifest).hexdigest()
 
 
-def _collisions(workloads):
+def _collisions(workloads: Sequence[_Workload]):
     """Decide all cross-split collisions before keeping any same-split graph."""
     whole = defaultdict(set)
     graph = defaultdict(set)
@@ -475,6 +477,9 @@ def populate(
         )
         workloads.extend(generated)
 
+    # Signed selections remain collision evidence if their Artifact becomes
+    # unavailable to the mapper. Unsigned inventory rows have no signatures.
+    retained, excluded = _collisions([w for w in workloads if w.signatures])
     with ThreadPoolExecutor(max_workers=workers) as pool:
         fabrics = dict(zip(fabric_specs, pool.map(
             lambda spec: native.build_fabric(spec, store, str(store_path)),
@@ -490,19 +495,17 @@ def populate(
 
         failures = {split: [] for split in Split}
         selected = []
-        for workload, failure in zip(workloads, pool.map(import_workload, workloads), strict=True):
+        inputs = [w for w in workloads if w.failure is not None or w.ref in retained]
+        for workload, failure in zip(inputs, pool.map(import_workload, inputs), strict=True):
             if failure is None:
                 selected.append(workload)
             else:
                 for name in workload.fabrics:
                     failures[workload.split].append(_failure(workload, name, fabrics[name], failure))
-        retained, excluded = _collisions(selected)
         admitted = {split: dict.fromkeys(targets[split], 0) for split in Split}
         pairs = []
         for workload in selected:
-            graphs = retained.get(workload.ref)
-            if graphs is None:
-                continue
+            graphs = retained[workload.ref]
             for cell in workload.cells:
                 admitted[workload.split][cell] += 1
             for name in workload.fabrics:
