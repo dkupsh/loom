@@ -148,8 +148,13 @@ finite aggregate grant; the validator never resets it between activations.
 An explicit aggregate cap for either dimension overrides its derived default.
 Capture-memory and complete-invocation wall-time limits are not multiplied.
 All activation, value, stream, memory and whole-program comparisons remain
-required. The shared native profile cache may supply exact observations but
-never replace DFG replay. A zero observed domain still reaches the ordinary
+required for equivalence. A concrete graph mismatch retains the replay prefix
+through its first differing activation while native execution finishes the
+whole-program observation and counts every capture. The replay publisher
+retains the graph named by those workload roots and writes each distinct
+runtime input once per validation. The shared native profile
+cache may supply exact observations but never replace DFG replay. A zero
+observed domain still reaches the ordinary
 Inapplicable result. Diagnostics retain the exact identities, observed count,
 resolved aggregate grants and which dimensions were explicitly capped.
 

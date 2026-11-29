@@ -929,9 +929,11 @@ llvm::Expected<SourceBackedDfgValidationResult> validateSourceBackedDfgReplay(
           *replayInput->spatial(), *nativeFinalObjects, result);
       if (!equivalent)
         return equivalent.takeError();
+      if (llvm::Error error = accountExecution(execution->report))
+        return error;
       if (!*equivalent)
         result.status = SourceBackedDfgValidationStatus::Mismatch;
-      return accountExecution(execution->report);
+      return llvm::Error::success();
     };
     std::optional<llvm::Error> deferredReplayFailure;
     auto captureAndReplay =
@@ -940,7 +942,11 @@ llvm::Expected<SourceBackedDfgValidationResult> validateSourceBackedDfgReplay(
           std::numeric_limits<std::uint64_t>::max())
         return executionFailed("selected activation count overflowed");
       ++capturedActivationCount;
-      if (deferredReplayFailure)
+      // A concrete counterexample already rules out this candidate. Finish
+      // the native execution to check its whole-program observations, while
+      // retaining just the ordered replay prefix through the counterexample.
+      if (deferredReplayFailure ||
+          result.status == SourceBackedDfgValidationStatus::Mismatch)
         return llvm::Error::success();
       if (llvm::Error error = replayActivation(std::move(call)))
         deferredReplayFailure.emplace(std::move(error));
@@ -966,11 +972,14 @@ llvm::Expected<SourceBackedDfgValidationResult> validateSourceBackedDfgReplay(
           fields["replayed_activations"] =
               result.dynamicActivations - firstRegionActivation;
           fields["replay_failed"] = deferredReplayFailure.has_value();
+          fields["graph_mismatch"] =
+              result.status == SourceBackedDfgValidationStatus::Mismatch;
         });
     const bool wholeProgramMismatch =
         sourceObservations && !haveEquivalentFunctionalObservations(
                                   *sourceObservations, *selectedObservations);
-    if (wholeProgramMismatch) {
+    if (wholeProgramMismatch ||
+        result.status == SourceBackedDfgValidationStatus::Mismatch) {
       if (deferredReplayFailure)
         llvm::consumeError(std::move(*deferredReplayFailure));
       result.status = SourceBackedDfgValidationStatus::Mismatch;
@@ -983,8 +992,6 @@ llvm::Expected<SourceBackedDfgValidationResult> validateSourceBackedDfgReplay(
     }
     if (deferredReplayFailure)
       return std::move(*deferredReplayFailure);
-    if (result.status == SourceBackedDfgValidationStatus::Mismatch)
-      return result;
   }
   if (result.dynamicActivations == 0 &&
       result.status == SourceBackedDfgValidationStatus::Equivalent)

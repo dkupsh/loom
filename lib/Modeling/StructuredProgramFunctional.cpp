@@ -708,7 +708,8 @@ llvm::Error primeStructuredProgramFunctionalReplay(
     return error;
 
   const auto publishReplayCase =
-      detail::createSourceBackedReplayCasePublisher(artifactStore);
+      detail::createSourceBackedReplayCasePublisher(
+          artifactStore, invocation.candidate.canonicalDataflow);
   auto classified = classifyReplayResult(sim::validateSourceBackedDfgReplay(
       invocation.sourceProgram, invocation.candidate,
       invocation.simulationWorkload, invocation.simulationRuntimeInput,

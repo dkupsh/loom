@@ -1,6 +1,7 @@
 #include "StructuredEvaluationInvocationCacheInternal.h"
 
 #include "Common/ArtifactLocalReference.h"
+#include "Dataflow/IR/DataflowCanonicalArtifact.h"
 #include "Simulator/SimulationArtifacts.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -249,21 +250,32 @@ loom::evaluation::models::detail::importCachedFabricRoot(
 
 sim::SourceBackedDfgReplayCasePublisher
 loom::evaluation::models::detail::createSourceBackedReplayCasePublisher(
-    const ArtifactStore &store) {
-  return [&store, lastWorkload = std::optional<ArtifactRootReference>{}](
+    const ArtifactStore &store,
+    const dataflow::CanonicalDataflowArtifact &program) {
+  return [&store, &program, lastWorkload = std::optional<ArtifactRootReference>{},
+          publishedInputs = std::map<ArtifactIdentity::Storage,
+                                     ArtifactRootReference>{}](
              const sim::CanonicalSimulationWorkload &workload,
              const sim::CanonicalSimulationRuntimeInput &runtimeInput) mutable
       -> llvm::Expected<sim::SourceBackedDfgReplayCaseReference> {
+    if (!lastWorkload)
+      if (auto published = dataflow::publishCanonicalDataflow(program, store);
+          !published)
+        return published.takeError();
     if (!lastWorkload || lastWorkload->artifact != workload.identity()) {
       auto published = sim::publishSimulationWorkload(workload, store);
       if (!published)
         return published.takeError();
       lastWorkload = std::move(*published);
     }
-    auto input = sim::publishSimulationRuntimeInput(runtimeInput, store);
-    if (!input)
-      return input.takeError();
-    return sim::SourceBackedDfgReplayCaseReference{*lastWorkload,
-                                                 std::move(*input)};
+    const auto &key = runtimeInput.identity().bytes();
+    auto found = publishedInputs.find(key);
+    if (found == publishedInputs.end()) {
+      auto input = sim::publishSimulationRuntimeInput(runtimeInput, store);
+      if (!input)
+        return input.takeError();
+      found = publishedInputs.try_emplace(key, std::move(*input)).first;
+    }
+    return sim::SourceBackedDfgReplayCaseReference{*lastWorkload, found->second};
   };
 }

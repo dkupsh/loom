@@ -152,10 +152,12 @@ private:
 
 StructuredEvaluationInvocationCache *currentStructuredEvaluationCache();
 
-/// Publishes source-backed replay inputs synchronously. The closure retains
-/// only the last Workload root after durable publication has succeeded.
+/// Publishes the exact graph and replay inputs synchronously. Repeated
+/// runtime-input identities reuse the already published root.
 sim::SourceBackedDfgReplayCasePublisher
-createSourceBackedReplayCasePublisher(const ArtifactStore &store);
+createSourceBackedReplayCasePublisher(
+    const ArtifactStore &store,
+    const dataflow::CanonicalDataflowArtifact &program);
 
 /// Strict-imports on the first exact-reference miss and otherwise returns the
 /// sealed invocation-local view. The cache is removable and never repairs or
