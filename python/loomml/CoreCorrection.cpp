@@ -1,11 +1,13 @@
 // loomml._core.correction: the correction environment's native boundary.
 
 #include "Config/ResolvedConfig.h"
+#include "Fabric/Identity/FabricRefBytes.h"
 #include "PnR/CorrectionEnvironment.h"
 
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/operators.h>
+#include <nanobind/stl/array.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
@@ -993,6 +995,39 @@ nb::object prepareRoot(const ResolvedCorrectionEnvironmentView &view,
   return nb::cast(PreparedRoot{std::move(*prepared)});
 }
 
+nb::object checkProblem(const ResolvedCorrectionEnvironmentView &view,
+                        const CorrectionProblemRef &problem,
+                        const ArtifactStore &store) {
+  auto admission = take(unlocked([&] {
+    return CorrectionRootCache::prepareProblem(view, problem, store);
+  }));
+  const auto *rejected = std::get_if<SpatialPnrGenerationOutcome>(&admission);
+  if (!rejected)
+    return nb::none();
+  return std::visit(
+      [](const auto &failure) -> nb::object {
+        using Outcome = std::decay_t<decltype(failure)>;
+        if constexpr (std::is_same_v<Outcome, ProvenInfeasibleSpatialMapping>)
+          return nb::cast(failure.proofKind);
+        else if constexpr (std::is_same_v<Outcome, GeneratedSpatialMappings> ||
+                           std::is_same_v<Outcome,
+                                          InterruptedSpatialPnrGeneration>)
+          llvm_unreachable("unexpected uncontrolled pre-restart outcome");
+        else
+          return nb::cast(failure.reason);
+      },
+      *rejected);
+}
+
+template <typename Ref> Ref decodeAssignmentRef(const nb::bytes &value) {
+  auto decoded = loom::fabric::decodeFabricRef<Ref>(bytesOf(value));
+  if (!decoded) {
+    llvm::consumeError(decoded.takeError());
+    raisePrecondition("invalid canonical Fabric reference in assignment");
+  }
+  return std::move(*decoded);
+}
+
 Corpus adoptCorpus(const ResolvedCorrectionEnvironmentView &view,
                    const CorrectionEnvironmentIdentity &identity,
                    const ConfigBytes &config, const ConfigBytes &counterpart,
@@ -1161,6 +1196,43 @@ void bindEnums(nb::module_ &module) {
   nb::enum_<CorrectionFeasibilityLabel>(module, "FeasibilityLabel")
       .value("WITNESS_KNOWN", CorrectionFeasibilityLabel::WitnessKnown)
       .value("UNKNOWN", CorrectionFeasibilityLabel::Unknown);
+  using Proof = SpatialPnrInfeasibilityProofKind;
+  nb::enum_<Proof>(module, "InfeasibilityProof")
+      .value("FrozenDerivedContext", Proof::FrozenDerivedContext)
+      .value("FrozenActiveProblem", Proof::FrozenActiveProblem)
+      .value("InitializerRelation", Proof::InitializerRelation)
+      .value("GraphBoundaryEndpointHall", Proof::GraphBoundaryEndpointHall);
+  using Unsupported = UnsupportedSpatialPnrGenerationReason;
+  nb::enum_<Unsupported>(module, "UnsupportedProblem")
+      .value("RoutingNegotiation", Unsupported::RoutingNegotiation)
+      .value("ExactRepairCapability", Unsupported::ExactRepairCapability)
+      .value("SlotSearchCapability", Unsupported::SlotSearchCapability)
+      .value("OutOfCatalog", Unsupported::OutOfCatalog)
+      .value("ObservationUnrepresentable",
+             Unsupported::ObservationUnrepresentable);
+  using Incomplete = IncompleteSpatialPnrGenerationReason;
+  nb::enum_<Incomplete>(module, "IncompleteProblem")
+      .value("ProofNotEstablished", Incomplete::ProofNotEstablished)
+      .value("NoPreparedSeed", Incomplete::NoPreparedSeed)
+      .value("SemanticLimitReached", Incomplete::SemanticLimitReached);
+  using Invalid = InvalidSpatialPnrGenerationReason;
+  nb::enum_<Invalid>(module, "InvalidProblem")
+      .value("FrozenInput", Invalid::FrozenInput)
+      .value("CorrectionTraceMismatch", Invalid::CorrectionTraceMismatch);
+  using Work = SpatialPnrWorkKind;
+  nb::enum_<Work>(module, "WorkUnit")
+      .value("SeedAttempt", Work::SeedAttempt)
+      .value("AssignmentAttemptPerSeed", Work::InitializerAssignment)
+      .value("EndpointExpansion", Work::EndpointExpansion)
+      .value("NegotiationIteration", Work::NegotiationIteration)
+      .value("CalibrationProposal", Work::CalibrationProposal)
+      .value("ProposalPerLevelBase", Work::AnnealingBaseProposal)
+      .value("ProposalPerMovableDecision", Work::AnnealingMovableProposal)
+      .value("ExactRepairRegionDecision", Work::ExactRepairRegionDecision)
+      .value("ExactRepairSolverCall", Work::ExactRepairSolverCall)
+      .value("LocalTransferAdoptionProbe", Work::LocalTransferAdoptionProbe)
+      .value("FinalClosureAttempt", Work::FinalClosureAttempt)
+      .value("CorrectionStep", Work::CorrectionStep);
 }
 
 void bindValues(nb::module_ &module) {
@@ -1304,12 +1376,96 @@ void bindValues(nb::module_ &module) {
                      return bytesOf(view.canonicalViewBytes());
                    })
       .def_prop_ro("identity", &ResolvedCorrectionEnvironmentView::identity)
+      .def_prop_ro(
+          "restart_count",
+          [](const ResolvedCorrectionEnvironmentView &view) {
+            return view.config().policy().search.initializer.seedAttemptCount;
+          })
+      .def(
+          "counterpart_from_preset",
+          [](const ResolvedCorrectionEnvironmentView &view,
+             const std::string &preset) {
+            return take(unlocked([&]() -> llvm::Expected<ConfigBytes> {
+              if (!isBuiltinConfigProfile(preset))
+                return llvm::make_error<CorrectionEnvironmentError>(
+                    Failure::CounterpartConfig,
+                    "counterpart requires a builtin preset");
+              auto config = resolveConfigProfile(preset);
+              if (!config)
+                return config.takeError();
+              const auto search = config->dse.spatialPnr.search.searchMode;
+              config->dse.spatialPnr = view.config().policy();
+              config->dse.spatialPnr.search.searchMode = search;
+              config->dse.objectiveCatalogs =
+                  view.config().selectedObjectiveCatalogs();
+              auto projected = projectResolvedSpatialPnrConfigView(*config);
+              if (!projected)
+                return projected.takeError();
+              return ConfigBytes{projected->schemaDescriptorBytes().vec(),
+                                 projected->canonicalViewBytes().vec(),
+                                 projected->digest()};
+            }));
+          },
+          nb::arg("preset"))
       .def("validate_counterpart",
            [](const ResolvedCorrectionEnvironmentView &view,
               const ConfigBytes &config) {
              (void)take(unlocked([&] { return view.adoptCounterpart(config.view()); }));
            });
 
+  using Binding = CorrectionAssignmentBinding;
+  nb::class_<Binding>(module, "AssignmentBinding")
+      .def_static(
+          "compute",
+          [](std::uint64_t entity, nb::bytes occurrence, nb::bytes context) {
+            return Binding{
+                loom::mapping::TechComputeRealizationRef{entity},
+                CorrectionComputeValueKey{
+                    decodeAssignmentRef<loom::fabric::FabricFuOccurrenceRef>(
+                        occurrence),
+                    decodeAssignmentRef<loom::fabric::InstructionContextRef>(
+                        context)}};
+          },
+          nb::arg("entity"), nb::arg("occurrence"), nb::arg("context"))
+      .def_static(
+          "memory",
+          [](std::uint64_t entity, nb::bytes occurrence) {
+            return Binding{
+                loom::mapping::TechMemoryRealizationRef{entity},
+                decodeAssignmentRef<loom::fabric::FabricMemoryOccurrenceRef>(
+                    occurrence)};
+          },
+          nb::arg("entity"), nb::arg("occurrence"))
+      .def_prop_ro("entity",
+                   [](const Binding &binding) {
+                     return std::visit([](auto ref) { return ref.entity; },
+                                       binding.realization);
+                   })
+      .def_prop_ro(
+          "occurrence",
+          [](const Binding &binding) {
+            if (const auto *compute =
+                    std::get_if<CorrectionComputeValueKey>(&binding.value))
+              return bytesOf(
+                  loom::fabric::canonicalFabricBytes(compute->occurrence));
+            return bytesOf(loom::fabric::canonicalFabricBytes(
+                std::get<loom::fabric::FabricMemoryOccurrenceRef>(
+                    binding.value)));
+          })
+      .def_prop_ro(
+          "context",
+          [](const Binding &binding) -> nb::object {
+            if (const auto *compute =
+                    std::get_if<CorrectionComputeValueKey>(&binding.value))
+              return bytesOf(
+                  loom::fabric::canonicalFabricBytes(compute->context));
+            return nb::none();
+          })
+      .def(nb::self == nb::self);
+  nb::class_<CorrectionWitness>(module, "Witness")
+      .def_ro("reference", &CorrectionWitness::reference)
+      .def_ro("bindings", &CorrectionWitness::bindings)
+      .def_ro("anchor_bindings", &CorrectionWitness::anchorBindings);
   nb::class_<RootRecipe>(module, "RootRecipe")
       .def_static("empty",
                   [](std::uint32_t ordinal) {
@@ -1323,6 +1479,20 @@ void bindValues(nb::module_ &module) {
                   [](std::uint32_t ordinal) {
                     return RootRecipe{CorrectionAnnealingFailure{ordinal}};
                   })
+      .def_static(
+          "assignment",
+          [](std::vector<Binding> bindings, std::uint32_t ordinal) {
+            return RootRecipe{
+                CorrectionAssignment{std::move(bindings), ordinal}};
+          },
+          nb::arg("bindings"), nb::arg("restart_ordinal"))
+      .def_prop_ro("bindings",
+                   [](const RootRecipe &recipe) {
+                     if (const auto *assignment =
+                             std::get_if<CorrectionAssignment>(&recipe.value))
+                       return assignment->bindings;
+                     return std::vector<Binding>{};
+                   })
       .def_prop_ro("restart_ordinal",
                    [](const RootRecipe &recipe) {
                      return std::visit(
@@ -1430,7 +1600,31 @@ void bindValues(nb::module_ &module) {
       });
   nb::class_<RootRejection>(module, "RootRejection")
       .def_ro("reason", &RootRejection::reason);
+  nb::class_<CorrectionRootFacts>(module, "RootFacts")
+      .def_ro("assignment", &CorrectionRootFacts::assignment)
+      .def_ro("anchors", &CorrectionRootFacts::anchors)
+      .def_ro("nets", &CorrectionRootFacts::nets)
+      .def_ro("unplaced", &CorrectionRootFacts::unplaced)
+      .def_ro("resident_occurrences", &CorrectionRootFacts::residentOccurrences)
+      .def_ro("occupied_resident_occurrences",
+              &CorrectionRootFacts::occupiedResidentOccurrences)
+      .def_prop_ro("violations",
+                   [](const CorrectionRootFacts &facts) {
+                     nb::dict counts;
+                     for (const auto &[kind, spelling] :
+                          mappingViolationDescriptors())
+                       counts[nb::str(spelling.data(), spelling.size())] =
+                           facts.violations[static_cast<std::size_t>(kind)];
+                     return counts;
+                   })
+      .def_ro("consumed_work", &CorrectionRootFacts::consumedWork);
   nb::class_<PreparedRoot>(module, "PreparedRoot")
+      .def_prop_ro(
+          "facts",
+          [](const PreparedRoot &root) -> const CorrectionRootFacts & {
+            return root.handle->facts();
+          },
+          nb::rv_policy::reference_internal)
       .def("record",
            [](const PreparedRoot &root, CorrectionFeasibilityLabel label) {
              return RootRecord{root.handle->record(label)};
@@ -1452,6 +1646,24 @@ void bindValues(nb::module_ &module) {
   module.def("prepare_root", &prepareRoot, nb::arg("view"), nb::arg("problem"),
              nb::arg("recipe"), nb::arg("store"),
              nb::arg("counterpart") = nb::none());
+  module.def("check_problem", &checkProblem, nb::arg("view"),
+             nb::arg("problem"), nb::arg("store"));
+  module.def(
+      "counterpart_witnesses",
+      [](const ResolvedCorrectionEnvironmentView &view,
+         const CorrectionProblemRef &problem, const ArtifactStore &store,
+         const ConfigBytes &counterpart) {
+        return take(
+            unlocked([&]() -> llvm::Expected<std::vector<CorrectionWitness>> {
+              auto config = view.adoptCounterpart(counterpart.view());
+              if (!config)
+                return config.takeError();
+              return CorrectionRootCache::counterpartWitnesses(view, problem,
+                                                               store, *config);
+            }));
+      },
+      nb::arg("view"), nb::arg("problem"), nb::arg("store"),
+      nb::arg("counterpart"));
 }
 
 void bindEnvironment(nb::module_ &module) {

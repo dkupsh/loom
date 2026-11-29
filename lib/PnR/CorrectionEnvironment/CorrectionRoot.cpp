@@ -126,9 +126,11 @@ CorrectionRootReplay replayFor(const ResolvedCorrectionEnvironmentView &view,
           spatialCorrectionDescriptor.str()};
 }
 
-llvm::Expected<CorrectionProblemAdmission>
-freezeProblem(const ResolvedCorrectionEnvironmentView &view,
-              const CorrectionProblemRef &problem, const ArtifactStore &store) {
+template <typename Run>
+auto withProblemInputs(const CorrectionProblemRef &problem,
+                       const ArtifactStore &store,
+                       const ResolvedPnrConfigView &config, Run run)
+    -> decltype(run(std::declval<SpatialPnrGenerationInputs>())) {
   auto dataflow = ::dataflow::importCanonicalDataflow(problem.dataflow, store);
   if (!dataflow)
     return fail(Failure::ProblemImport, llvm::toString(dataflow.takeError()));
@@ -152,8 +154,17 @@ freezeProblem(const ResolvedCorrectionEnvironmentView &view,
     return fail(Failure::ProblemImport,
                 "physical timing profile digest mismatch");
 
-  const auto &policy = *view.config().policy().search.correctionPolicy();
-  if (auto limit = spatialCorrectionInputStepLimit(policy, techMapping->view());
+  SpatialPnrGenerationInputs inputs{
+      dataflow->view(), techMapping->view(), fabric->view(), *timing,
+      config,           constraints->view(), store};
+  inputs.emitTopologyQualityDiagnostic = false;
+  return run(inputs);
+}
+
+llvm::Expected<CorrectionProblemAdmission>
+freezeProblem(SpatialPnrGenerationInputs inputs) {
+  const auto &policy = *inputs.config.policy().search.correctionPolicy();
+  if (auto limit = spatialCorrectionInputStepLimit(policy, inputs.techMapping);
       !limit)
     return SpatialPnrGenerationOutcome{InvalidSpatialPnrGeneration{
         InvalidSpatialPnrGenerationReason::FrozenInput,
@@ -161,10 +172,6 @@ freezeProblem(const ResolvedCorrectionEnvironmentView &view,
         llvm::toString(limit.takeError())}};
 
   ++cache().problemFreezes;
-  SpatialPnrGenerationInputs inputs{
-      dataflow->view(), techMapping->view(), fabric->view(), *timing,
-      view.config(),    constraints->view(), store};
-  inputs.emitTopologyQualityDiagnostic = false;
   auto checked = prepareSpatialPnrRestarts(inputs);
   if (auto *ready = std::get_if<SpatialPnrPreparedProblem>(&checked))
     return std::move(ready->problem);
@@ -324,8 +331,71 @@ llvm::Expected<CorrectionProblemAdmission> CorrectionRootCache::prepareProblem(
     const ResolvedCorrectionEnvironmentView &view,
     const CorrectionProblemRef &problem, const ArtifactStore &store) {
   return cache().problems.get(keyFor(view, problem), [&] {
-    return freezeProblem(view, problem, store);
+    return withProblemInputs(problem, store, view.config(), freezeProblem);
   });
+}
+
+llvm::Expected<std::vector<CorrectionWitness>>
+CorrectionRootCache::counterpartWitnesses(
+    const ResolvedCorrectionEnvironmentView &view,
+    const CorrectionProblemRef &ref, const ArtifactStore &store,
+    const ResolvedPnrConfigView &counterpart) {
+  if (!validCounterpart(view, counterpart))
+    return fail(Failure::CounterpartConfig,
+                "witnesses require the exact annealing counterpart");
+  auto admission = prepareProblem(view, ref, store);
+  if (!admission)
+    return admission.takeError();
+  const auto *problem = std::get_if<FrozenSpatialPnrProblemHandle>(&*admission);
+  if (!problem)
+    return fail(Failure::ProblemRejected,
+                "problem failed a provider pre-restart check");
+
+  return withProblemInputs(
+      ref, store, counterpart,
+      [&](SpatialPnrGenerationInputs inputs)
+          -> llvm::Expected<std::vector<CorrectionWitness>> {
+        auto outcome = generateSpatialMappings(inputs);
+        if (const auto *error =
+                std::get_if<InternalSpatialPnrGeneration>(&outcome))
+          return llvm::make_error<CorrectionEnvironmentError>(
+              Failure::OwnerInternal, error->diagnostic, error->reason);
+        if (std::holds_alternative<InterruptedSpatialPnrGeneration>(outcome))
+          return llvm::make_error<CorrectionEnvironmentError>(
+              Failure::OwnerInternal,
+              "uncontrolled counterpart was interrupted", Owner::Annealing);
+        const auto *generated = std::get_if<GeneratedSpatialMappings>(&outcome);
+        std::vector<CorrectionWitness> witnesses;
+        if (!generated)
+          return witnesses;
+        for (const auto &reference : generated->candidates) {
+          auto mapped = mapping::importSpatialMapping(reference, store);
+          if (!mapped)
+            return ownerError(Owner::CandidateVerification, mapped.takeError());
+          CorrectionAssignment assignment{{}, 0};
+          for (const auto &binding : mapped->view().computeBindings())
+            assignment.bindings.push_back(
+                {mapping::TechComputeRealizationRef{binding.realization},
+                 CorrectionComputeValueKey{binding.occurrence,
+                                           binding.context}});
+          for (const auto &binding : mapped->view().memoryEngineBindings())
+            assignment.bindings.push_back(
+                {mapping::TechMemoryRealizationRef{binding.realization},
+                 binding.occurrence});
+          auto resolved = resolveAssignment(**problem, assignment);
+          if (!resolved)
+            return ownerError(Owner::CandidateVerification,
+                              resolved.takeError());
+          CorrectionWitness witness{reference, {}, {}};
+          for (const auto &binding : *resolved) {
+            if (binding.domainSize > 1)
+              witness.anchorBindings.push_back(witness.bindings.size());
+            witness.bindings.push_back(binding.key);
+          }
+          witnesses.push_back(std::move(witness));
+        }
+        return witnesses;
+      });
 }
 
 llvm::Expected<PreparedCorrectionRootHandle> CorrectionRootCache::prepare(
@@ -421,6 +491,17 @@ llvm::Expected<PreparedCorrectionRootHandle> CorrectionRootCache::prepare(
     auto facts = rootFacts(**candidate, run.anchors().size(), work);
     if (!facts)
       return ownerError(Owner::Correction, facts.takeError());
+    if (std::holds_alternative<CorrectionAssignment>(canonicalRecipe) &&
+        facts->unplaced == 0) {
+      const auto &admitted =
+          view.config().policy().temporaryViolations.admitted;
+      for (const auto &[kind, spelling] : mappingViolationDescriptors())
+        if (facts->violations[static_cast<std::size_t>(kind)] != 0 &&
+            !llvm::is_contained(admitted, kind))
+          return fail(Failure::AssignmentIntrinsicInvalid,
+                      "full assignment has a disallowed violation: " +
+                          spelling);
+    }
 
     return PreparedCorrectionRootHandle(new PreparedCorrectionRoot(
         {ref, std::move(canonicalRecipe), replayFor(view, ref),

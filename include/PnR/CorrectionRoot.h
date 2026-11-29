@@ -172,6 +172,12 @@ struct CorrectionCacheStatistics final {
 using CorrectionProblemAdmission =
     std::variant<FrozenSpatialPnrProblemHandle, SpatialPnrGenerationOutcome>;
 
+struct CorrectionWitness final {
+  ArtifactRootReference reference;
+  std::vector<CorrectionAssignmentBinding> bindings;
+  std::vector<std::size_t> anchorBindings;
+};
+
 /// The process retains immutable freezes, constructed roots and deterministic
 /// rejections. No training store or mutable episode is retained in the cache.
 class CorrectionRootCache final {
@@ -180,6 +186,14 @@ public:
   prepareProblem(const ResolvedCorrectionEnvironmentView &view,
                  const CorrectionProblemRef &problem,
                  const ArtifactStore &store);
+
+  /// Run the ordinary counterpart once and project only its published
+  /// mappings. Anchor positions are in canonical frozen realization order.
+  static llvm::Expected<std::vector<CorrectionWitness>>
+  counterpartWitnesses(const ResolvedCorrectionEnvironmentView &view,
+                       const CorrectionProblemRef &problem,
+                       const ArtifactStore &store,
+                       const ResolvedPnrConfigView &counterpart);
 
   static llvm::Expected<PreparedCorrectionRootHandle>
   prepare(const ResolvedCorrectionEnvironmentView &view,

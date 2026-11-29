@@ -10,20 +10,28 @@ process.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 import subprocess
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
 from loomml._core import corpus as native
+from loomml._core import correction as core
 from loomml._core.correction import ArtifactRootReference, ArtifactStore, ConfigBytes
 from loomml._core.correction import EnvironmentView, ProblemRef
 from loomml.real_inventory import RealFailure
+
+from . import _corpus_codec as codec
+from ._corpus_codec import canonical_json as _json
+from ._corpus_codec import config as _config
+from ._corpus_codec import problem as _problem
+from ._corpus_codec import reference as _reference
 
 
 class Split(str, Enum):
@@ -92,15 +100,23 @@ class CellTarget:
 
 
 @dataclass(frozen=True)
+class ListedAssignment:
+    problem: ProblemRef
+    bindings: tuple[core.AssignmentBinding, ...]
+
+
+@dataclass(frozen=True)
 class CorpusConfig:
     seed: int
     fabrics: tuple[Fabric, ...]
     lineages: tuple[Lineage, ...]
     tech_mapping: native.TechMappingConfig
     correction: ConfigBytes
-    counterpart: ConfigBytes
+    counterpart: ConfigBytes | str
     cell_target: int = 100
     cell_targets: tuple[CellTarget, ...] = ()
+    construction_work_limits: Mapping[core.WorkUnit, int] = field(default_factory=dict)
+    assignments: tuple[ListedAssignment, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -134,6 +150,99 @@ class SplitPopulation:
         return hashlib.sha256(self.canonical_bytes).hexdigest()
 
 
+_POPULATION_SCHEMA = "loom.ml.correction_problem_population 1.0"
+_CORPUS_SCHEMA = "loom.ml.correction_corpus 1.0"
+_ROOT_FILES = "roots"
+_SYNTHETIC_MANIFESTS = "synthetic-manifests"
+
+
+def _manifest_path(directory, split):
+    return directory / f"{split.value.lower()}.manifest.json"
+
+
+@dataclass(frozen=True)
+class CorrectionCorpusManifest:
+    split: Split
+    canonical_bytes: bytes
+
+    def __post_init__(self):
+        payload = codec.decode_json(self.canonical_bytes)
+        if (payload["schema"] != _CORPUS_SCHEMA or not isinstance(self.split, Split)
+                or payload["split"] != self.split.value):
+            raise ValueError("corpus manifest schema or split mismatch")
+
+    @property
+    def digest(self) -> str:
+        return hashlib.sha256(self.canonical_bytes).hexdigest()
+
+    def adopt(self, directory: Path) -> core.Corpus:
+        """Restore exactly the starts admitted by this split's manifest."""
+        directory = Path(directory)
+        payload = json.loads(self.canonical_bytes)
+        config = codec.decode_config(payload["config"])
+        counterpart = codec.decode_config(payload["counterpart_config"])
+        view = core.EnvironmentView.project(config)
+        if payload["environment_descriptor_version"] != view.identity.environment_descriptor:
+            raise ValueError("corpus environment descriptor mismatch")
+        for digest in payload["synthetic_manifests"]:
+            codec.read_digest_file(directory / _SYNTHETIC_MANIFESTS, digest)
+        files, rows = [], {}
+        problems = {_json(row["problem"]) for row in payload["problems"]}
+        for row in payload["admitted"]:
+            digest = row["root_file_sha256"]
+            if _json(row["problem"]) not in problems:
+                raise ValueError("admitted root must name a problem of this split")
+            rows[digest] = row
+            files.append((codec.hex_digest(digest),
+                          codec.read_digest_file(directory / _ROOT_FILES, digest)))
+
+        def decode(data):
+            record = codec.decode_root(data)
+            row = rows[hashlib.sha256(data).hexdigest()]
+            if (row["problem"] != codec.problem(record.problem)
+                    or row["source"] != codec.SOURCE_NAMES[record.recipe.kind]
+                    or row["feasibility"] != codec.feasibility(record.feasibility)):
+                raise ValueError("root file disagrees with its manifest row")
+            return record
+
+        return core.Corpus.adopt(
+            view, view.identity, config, counterpart, core.Split[self.split.name],
+            files, decode, ArtifactStore(str(directory / "artifact-store")),
+        )
+
+
+@dataclass(frozen=True)
+class CorrectionCorpus:
+    manifests: tuple[CorrectionCorpusManifest, ...]
+
+    def __post_init__(self):
+        if tuple(manifest.split for manifest in self.manifests) != tuple(Split):
+            raise ValueError("a corpus requires Train, Validation, and Test manifests in order")
+        _check_shared_config([json.loads(manifest.canonical_bytes)
+                              for manifest in self.manifests])
+
+    @property
+    def digest(self) -> str:
+        return hashlib.sha256(b"".join(bytes.fromhex(manifest.digest)
+                                       for manifest in self.manifests)).hexdigest()
+
+    @classmethod
+    def open(cls, directory: Path) -> CorrectionCorpus:
+        directory = Path(directory)
+        return cls(tuple(CorrectionCorpusManifest(split, _manifest_path(directory, split)
+                                                  .read_bytes()) for split in Split))
+
+    def manifest(self, split: Split) -> CorrectionCorpusManifest:
+        if not isinstance(split, Split):
+            raise ValueError("select a typed correction corpus split")
+        return self.manifests[tuple(Split).index(split)]
+
+
+class RootAdmissionReason(Enum):
+    WORK_LIMIT = "ConstructionWorkLimit"
+    DUPLICATE = "DuplicateStart"
+
+
 @dataclass(frozen=True)
 class _Request:
     split: Split
@@ -154,10 +263,6 @@ class _Workload:
     source: Path | None = None
     cells: frozenset[Cell] = frozenset()
     failure: _Failure | None = None
-
-
-def _json(value) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 def _cells(tree, size_bin):
@@ -348,35 +453,11 @@ def _collisions(workloads: Sequence[_Workload]):
     return kept, excluded
 
 
-def _reference(reference):
-    return {
-        "schema_identity": reference.schema_identity,
-        "schema_version": list(reference.schema_version),
-        "artifact": reference.artifact.hex(),
-    }
-
-
-def _problem(problem):
-    return {
-        "dataflow": _reference(problem.dataflow),
-        "tech_mapping": _reference(problem.tech_mapping),
-        "fabric": _reference(problem.fabric),
-        "constraints": _reference(problem.constraints),
-        "physical_timing_profile": _reference(problem.physical_timing_profile),
-        "physical_timing_digest": problem.physical_timing_digest.hex(),
-    }
-
-
 def _workload(ref):
     result = {"identity": ref.identity, "kind": ref.kind.value}
     if ref.application is not None:
         result["application"] = ref.application
     return result
-
-
-def _config(config):
-    return {"descriptor": config.descriptor.hex(), "digest": config.digest.hex(),
-            "canonical_bytes": config.canonical_bytes.hex()}
 
 
 def _failure(workload, fabric_name, fabric, failure, graph=None, candidate=None):
@@ -398,6 +479,14 @@ def _failure(workload, fabric_name, fabric, failure, graph=None, candidate=None)
     }
 
 
+def _worker_count(workers):
+    if workers is None:
+        workers = len(os.sched_getaffinity(0))
+    if not 1 <= workers < 2**32:
+        raise ValueError("workers must be a positive uint32")
+    return workers
+
+
 def populate(
     config: CorpusConfig,
     real_inventory: Path,
@@ -412,13 +501,12 @@ def populate(
     inputs to root construction. The returned problem entries also retain
     the native references for in-process construction.
     """
-    if workers is None:
-        workers = len(os.sched_getaffinity(0))
-    if not 1 <= workers < 2**32:
-        raise ValueError("workers must be a positive uint32")
+    workers = _worker_count(workers)
     fabric_specs, requests, lineage_splits, targets = _plan(config)
     environment = EnvironmentView.project(config.correction)
-    environment.validate_counterpart(config.counterpart)
+    counterpart = (environment.counterpart_from_preset(config.counterpart)
+                   if isinstance(config.counterpart, str) else config.counterpart)
+    environment.validate_counterpart(counterpart)
     test_fabrics = tuple(sorted(f.name for f in config.fabrics if f.split is Split.TEST))
     workloads = list(_read_real(Path(real_inventory), test_fabrics))
     directory = Path(output).resolve()
@@ -509,10 +597,10 @@ def populate(
             for _, (reference, provenance) in sorted(problems[split].items())
         )
         payload = {
-            "schema": "loom.ml.correction_problem_population 1.0",
+            "schema": _POPULATION_SCHEMA,
             "split": split.value,
             "config": _config(config.correction),
-            "counterpart_config": _config(config.counterpart),
+            "counterpart_config": _config(counterpart),
             "tech_mapping_config": _config(config.tech_mapping),
             "environment_descriptor_version": environment.identity.environment_descriptor,
             "synthetic_manifests": [synthetic_digests[split]],
@@ -556,3 +644,223 @@ def populate(
         pending.write_bytes(canonical_bytes)
         pending.replace(path)
     return populations
+
+
+def _check_shared_config(payloads):
+    first = payloads[0]
+    for key in ("config", "counterpart_config", "environment_descriptor_version",
+                "generator_revision", "corpus_seed"):
+        if any(row[key] != first[key] for row in payloads[1:]):
+            raise ValueError(f"corpus split manifests disagree on {key}")
+
+
+def _witness_assignments(seed, witness):
+    bindings = witness.bindings
+    anchors = witness.anchor_bindings
+    size = len(anchors)
+    for count in (2, 4, 8, (size + 7) // 8, (size + 3) // 4):
+        if count >= size:
+            continue
+        key = hashlib.sha256(
+            b"loom.ml.correction_corpus.witness_removals.1.0" + seed.to_bytes(8, "big")
+            + witness.reference.artifact + count.to_bytes(8, "big")
+        ).digest()
+        # Rank each anchor by its stream word and draw without replacement.
+        drawn = sorted(anchors, key=lambda anchor: hashlib.sha256(
+            key + anchor.to_bytes(8, "big"),
+        ).digest())[:count]
+        removed = set(drawn)
+        yield core.RootRecipe.assignment(
+            [binding for position, binding in enumerate(bindings) if position not in removed], 0,
+        )
+
+
+def _native_reason(reason, owner=None):
+    return {"kind": type(reason).__name__, "code": reason.name,
+            **({"owner": owner.name} if owner is not None else {})}
+
+
+def _admission_reason(reason, **details):
+    return {"kind": type(reason).__name__, "code": reason.value, **details}
+
+
+def _publish(path, data):
+    pending = path.with_suffix(path.suffix + ".next")
+    pending.write_bytes(data)
+    pending.replace(path)
+
+
+def _construct_problem(problem_row, view, counterpart, seed, listed, limits, store, roots):
+    problem = codec.decode_problem(problem_row)
+    try:
+        reason = core.check_problem(view, problem, store)
+    except core.PreconditionError as error:
+        if error.reason is not core.Failure.PROBLEM_IMPORT:
+            raise
+        reason = error.reason
+    if reason is not None:
+        return [], [((-1, 0), {"problem": problem_row, "reason": _native_reason(reason)})]
+
+    constructed = []
+    for make in (core.RootRecipe.empty, core.RootRecipe.restart_start,
+                 core.RootRecipe.annealing_failure):
+        for ordinal in range(view.restart_count):
+            recipe = make(ordinal)
+            result = _prepare_candidate(view, problem, recipe, store, counterpart)
+            if (recipe.kind is core.RecipeKind.ANNEALING_FAILURE
+                    and isinstance(result, core.RootRejection)
+                    and result.reason is core.Failure.ANNEALING_FEASIBLE):
+                continue
+            constructed.append((recipe, result))
+
+    witnesses = core.counterpart_witnesses(view, problem, store, counterpart)
+    label = (core.FeasibilityLabel.WITNESS_KNOWN if witnesses
+             else core.FeasibilityLabel.UNKNOWN)
+    witness_recipes = (recipe for witness in witnesses
+                       for recipe in _witness_assignments(seed, witness))
+    for recipe in itertools.chain(witness_recipes, listed):
+        constructed.append((recipe, _prepare_candidate(view, problem, recipe, store)))
+
+    admitted, rejected = [], []
+    seen = {}
+    for recipe, root in constructed:
+        order = (recipe.kind.value, recipe.restart_ordinal)
+        reason = _candidate_rejection(root, limits)
+        if reason is None:
+            facts = root.facts
+            start = (recipe.restart_ordinal, tuple((entry.entity, entry.occurrence, entry.context)
+                                                  for entry in facts.assignment))
+            if start in seen:
+                reason = _admission_reason(RootAdmissionReason.DUPLICATE,
+                                           admitted_root=seen[start])
+        if reason is not None:
+            rejected.append((order, {"candidate_root": {"problem": problem_row,
+                                                        "recipe": codec.recipe(recipe)},
+                                     "reason": reason}))
+            continue
+        data = codec.encode_root(root.record(label))
+        digest = hashlib.sha256(data).hexdigest()
+        _publish(roots / digest, data)
+        seen[start] = digest
+        admitted.append((order, {
+            "root_file_sha256": digest,
+            "problem": problem_row,
+            "source": codec.SOURCE_NAMES[recipe.kind],
+            "feasibility": codec.feasibility(label),
+            "anchor_count": facts.anchors,
+            "net_count": facts.nets,
+            "start_occupied_resident_occurrence_count": facts.occupied_resident_occurrences,
+            "resident_occurrence_count": facts.resident_occurrences,
+            "start_unplaced_count": facts.unplaced,
+            "start_violation_counts": facts.violations,
+        }))
+    return admitted, rejected
+
+
+def _prepare_candidate(view, problem, recipe, store, counterpart=None):
+    try:
+        return core.prepare_root(view, problem, recipe, store, counterpart)
+    except core.OwnerInternalError as error:
+        return error
+
+
+def _candidate_rejection(root, limits):
+    if isinstance(root, core.RootRejection):
+        return _native_reason(root.reason)
+    if isinstance(root, core.OwnerInternalError):
+        return _native_reason(root.reason, root.owner)
+    consumed = root.facts.consumed_work
+    exceeded = [{"unit": unit.name, "limit": limit, "consumed": consumed[unit.value]}
+                for unit, limit in limits if consumed[unit.value] > limit]
+    if exceeded:
+        return _admission_reason(RootAdmissionReason.WORK_LIMIT, exceeded=exceeded)
+    return None
+
+
+def construct_roots(
+    directory: Path, *, assignments: Sequence[ListedAssignment] = (),
+    construction_work_limits: Mapping[core.WorkUnit, int] | None = None,
+    workers: int | None = None,
+) -> CorrectionCorpus:
+    """Construct and admit roots from the split populations in a corpus directory."""
+    directory = Path(directory).resolve()
+    workers = _worker_count(workers)
+    limits = tuple((construction_work_limits or {}).items())
+    if any(not isinstance(unit, core.WorkUnit) or type(limit) is not int or not 0 <= limit < 2**64
+           for unit, limit in limits):
+        raise ValueError("construction limits are uint64 ceilings on named Spatial work units")
+    limits = sorted(limits, key=lambda item: item[0].value)
+
+    populations = []
+    for split in Split:
+        path = directory / f"{split.value.lower()}.population.json"
+        payload = codec.decode_json(path.read_bytes())
+        if payload["schema"] != _POPULATION_SCHEMA or payload["split"] != split.value:
+            raise ValueError("population manifest schema or split mismatch")
+        populations.append(payload)
+    _check_shared_config(populations)
+    settings = populations[0]
+    view = core.EnvironmentView.project(codec.decode_config(settings["config"]))
+    if settings["environment_descriptor_version"] != view.identity.environment_descriptor:
+        raise ValueError("population environment descriptor mismatch")
+    counterpart = codec.decode_config(settings["counterpart_config"])
+    view.validate_counterpart(counterpart)
+    seed = settings["corpus_seed"]
+    assignments_by_problem = defaultdict(list)
+    for assignment in assignments:
+        key = _json(_problem(assignment.problem))
+        assignments_by_problem[key].append(core.RootRecipe.assignment(assignment.bindings, 0))
+    problems = [row["problem"] for population in populations for row in population["problems"]]
+    problem_keys = {_json(problem) for problem in problems}
+    if len(problem_keys) != len(problems):
+        raise ValueError("corpus problems must be unique across the split populations")
+    if assignments_by_problem.keys() - problem_keys:
+        raise ValueError("an assignment must name a generated corpus problem")
+
+    roots = directory / _ROOT_FILES
+    roots.mkdir(exist_ok=True)
+    synthetic_manifests = directory / _SYNTHETIC_MANIFESTS
+    synthetic_manifests.mkdir(exist_ok=True)
+    store = ArtifactStore(str(directory / "artifact-store"))
+
+    def construct(problem):
+        return _construct_problem(problem, view, counterpart, seed,
+                                  assignments_by_problem.get(_json(problem), ()),
+                                  limits, store, roots)
+
+    manifests = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = pool.map(construct, problems)
+        for split, payload in zip(Split, populations, strict=True):
+            admitted, rejected = [], []
+            for _ in payload["problems"]:
+                accepted, refused = next(results)
+                admitted.extend(accepted)
+                rejected.extend(refused)
+            digest, = payload["synthetic_manifests"]
+            data = (directory / split.value.lower() / "manifest.json").read_bytes()
+            if hashlib.sha256(data).digest() != codec.hex_digest(digest):
+                raise ValueError("synthetic manifest digest mismatch")
+            _publish(synthetic_manifests / digest, data)
+            # Problem jobs are independent. The stable sort restores the
+            # source and slot order without losing order inside a listing.
+            for name in ("tech_mapping_config", "synthetic_pairings", "fabrics"):
+                del payload[name]
+            payload.update(schema=_CORPUS_SCHEMA,
+                           admitted=[row for _, row in sorted(admitted, key=lambda entry: entry[0])],
+                           rejected=[row for _, row in sorted(rejected, key=lambda entry: entry[0])])
+            manifests.append(CorrectionCorpusManifest(split, codec.canonical_bytes(payload)))
+
+    corpus = CorrectionCorpus(tuple(manifests))
+    for manifest in corpus.manifests:
+        _publish(_manifest_path(directory, manifest.split), manifest.canonical_bytes)
+    return corpus
+
+
+def build(config: CorpusConfig, real_inventory: Path, tools: SyntheticTools, output: Path,
+          *, workers: int | None = None) -> CorrectionCorpus:
+    """Populate the exact problems and publish the three correction manifests."""
+    populate(config, real_inventory, tools, output, workers=workers)
+    return construct_roots(output, assignments=config.assignments,
+                           construction_work_limits=config.construction_work_limits,
+                           workers=workers)
