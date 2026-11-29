@@ -1,0 +1,144 @@
+"""RLlib ownership and ragged batch adaptation for the correction actor."""
+
+import torch
+from ray.rllib.core.columns import Columns
+from ray.rllib.core.rl_module.torch import TorchRLModule
+from ray.rllib.utils.spaces.ragged import RaggedBatch
+
+from loomml._core import correction as native
+
+from .actor import CorrectionActor, _row_owners, disjoint_union
+from .distribution import CANDIDATE_SET, CorrectionActionDistribution, action_inputs
+
+
+# The environment and archive use different spellings for the same columns.
+# The class and exclusion columns remain available to the native candidate
+# builder through the original observation.
+_ACTOR_INPUT = {
+    "node.Kind": "node_kind",
+    "node.Operation": "node_operation",
+    "node.CoveredOperations": "node_covered_operations",
+    "node.BitWidth": "node_bit_width",
+    "node.ContextCapacity": "node_context_capacity",
+    "node.ContextOccupied": "node_context_occupied",
+    "node.Overuse": "node_overuse",
+    "node.RoutePressure": "node_route_pressure",
+    "node.RouteHeadroom": "node_route_headroom",
+    "node.DomainSize": "node_domain_size",
+    "node.Movable": "node_movable",
+    "node.ResidentDemand": "node_resident_demand",
+    "node.Bound": "node_bound",
+    "node.FanIn": "node_fan_in",
+    "node.FanOut": "node_fan_out",
+    "node.Sinks": "node_sinks",
+    "node.UnroutedSinks": "node_unrouted_sinks",
+    "node.TagState": "node_tag_state",
+    "arc.source": "arc_source",
+    "arc.target": "arc_target",
+    "arc.kind": "arc_kind",
+    "arc.attribute": "arc_attribute",
+    "global": "global",
+}
+
+
+def actor_input(observation):
+    """Project a tensor observation onto the exported actor input contract."""
+    return {key: observation[name] for key, name in _ACTOR_INPUT.items()}
+
+
+def _observation_union(observations):
+    columns = actor_input(observations)
+    batch_size = observations["global"].size(0)
+    return disjoint_union(
+        [
+            {key: column[row] for key, column in columns.items()}
+            for row in range(batch_size)
+        ]
+    )
+
+
+def encode_batch(actor, observations):
+    """Encode the observation column batch once, including for value heads."""
+    graphs = _observation_union(observations)
+    return graphs, actor.core.encode(graphs)
+
+
+def _anchor_rows(logits, graphs):
+    counts = graphs.anchor_offsets.diff().tolist()
+    return RaggedBatch(logits.split(counts))
+
+
+def _candidate_union(candidates, anchors):
+    lengths = [len(row) for row in candidates["occurrence"]]
+    flat = {key: torch.cat(tuple(rows)) for key, rows in candidates.items()}
+    counts = anchors.new_tensor(lengths, dtype=torch.long)
+    owners = _row_owners(counts, flat["occurrence"].numel())
+    return flat, owners, lengths
+
+
+def _native_candidates(observations, anchors):
+    sets = [
+        native.candidate_set(
+            {key: column[row].numpy() for key, column in observations.items()}, anchor
+        )
+        for row, anchor in enumerate(anchors.tolist())
+    ]
+    # Native outputs are read-only NumPy arrays. The returned tensors own
+    # their storage with the same dtypes and no padded rows.
+    return {
+        key: RaggedBatch(torch.from_numpy(item[key].copy()) for item in sets)
+        for key in sets[0]
+    }
+
+
+class CorrectionRLModule(TorchRLModule):
+    """Own the actor and score the native domains on the two RLlib paths."""
+
+    def setup(self):
+        self.actor = CorrectionActor()
+
+    def get_inference_action_dist_cls(self):
+        return CorrectionActionDistribution
+
+    get_exploration_action_dist_cls = get_inference_action_dist_cls
+    get_train_action_dist_cls = get_inference_action_dist_cls
+
+    def _forward(self, batch, **kwargs):
+        observations = batch[Columns.OBS]
+        if observations["global"].device.type != "cpu":
+            raise ValueError("correction sampling requires CPU observations")
+        graphs, encoding = encode_batch(self.actor, observations)
+
+        def score_values(anchors):
+            candidates = _native_candidates(observations, anchors)
+            flat, owners, lengths = _candidate_union(candidates, anchors)
+            values = self.actor.core.score_values(
+                graphs, encoding, anchors.long(), flat, owners
+            )
+            return RaggedBatch(values.split(lengths)), candidates
+
+        actions, logp, logits = CorrectionActionDistribution.draw(
+            _anchor_rows(self.actor.core.score_anchors(graphs, encoding), graphs),
+            score_values,
+        )
+        return {
+            Columns.ACTIONS: actions,
+            Columns.ACTION_LOGP: logp,
+            Columns.ACTION_DIST_INPUTS: logits,
+        }
+
+    def _forward_train(self, batch, **kwargs):
+        graphs = _observation_union(batch[Columns.OBS])
+        candidates = batch[Columns.ACTION_DIST_INPUTS][CANDIDATE_SET]
+        anchors = batch[Columns.ACTIONS][:, 0]
+        flat, owners, lengths = _candidate_union(candidates, anchors)
+        _, anchor_logits, value_logits = self.actor.core(
+            graphs, anchors.long(), flat, owners
+        )
+        logits = action_inputs(
+            _anchor_rows(anchor_logits, graphs),
+            RaggedBatch(value_logits.split(lengths)),
+            anchors,
+            candidates,
+        )
+        return {Columns.ACTION_DIST_INPUTS: logits}

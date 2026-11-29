@@ -370,6 +370,24 @@ heads:
   logit_scale in [1, 8] multiplies anchor and hardware scores
 ```
 
+The actor encodes an unpadded disjoint graph union. Node, arc, anchor, and
+candidate indices are resolved with their own graph offsets. Attention
+normalizes over incoming arcs at each destination and head, and typed
+exchange reduces only within a graph and node block. Absent blocks have
+zero mean, maximum, log-count, and presence. Both exported methods are
+single-graph calls into this same actor core.
+
+The operation embedding's size comes from the canonical operation table
+installed with the actor. The native candidate builder uses the hardware
+class ordinals. Value rows use the native candidate occurrence, context
+state, features, and support. The instruction context ordinal identifies
+the candidate in the native domain.
+
+The effective `logit_scale` is `1 + 7 * sigmoid(raw)`, where the actor
+stores the learned scalar `core.logit_scale_unconstrained`.
+`core.score_scale()` computes the effective scale inside the scripted
+archive.
+
 ## Action Distribution
 
 The policy defines one autoregressive distribution over the profile's step

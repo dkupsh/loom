@@ -467,6 +467,8 @@ the scheduled rate.
   output layer start at zero.
 * Exchange gates start at one, so each branch starts silent but receives
   gradient.
+* The actor's scale parameter starts at zero, for an effective
+  `logit_scale` of 4.5.
 * Outcome readouts start at their priors, as above.
 * All other tensors use the framework's default initialization under the run
   seed.
@@ -484,8 +486,11 @@ The env-runner connector records in the episode, at contract widths, the
 taken anchor's candidate set and the behavior policy's distribution inputs:
 its anchor logits and the taken anchor's masked value logits. These are
 RLlib's action distribution inputs, so its PPO loss computes the ratio and
-both KL terms from them. Learners read the candidate set from the batch to
-score the taken anchor's values and never recompute it. Learners allocate
+both KL terms from them. The RLModule carries the taken prefix's anchor
+ordinal and one copy of its candidate set with these logits. The
+distribution checks the value logits against the recorded support before
+normalizing them. Learners read the same candidate set from the batch to
+score the taken anchor's values. Learners allocate
 accelerators only after the corpus, curriculum, and environment fingerprint
 are sealed. RLlib synchronizes weights to env runners after each update.
 

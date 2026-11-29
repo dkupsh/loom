@@ -1,0 +1,207 @@
+"""Check mixed-size actor scoring and taken-prefix PPO statistics on CPU."""
+
+import io
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(sys.argv[1]).resolve(strict=True)))
+
+import numpy as np
+import torch
+from ray.rllib.core.columns import Columns
+from ray.rllib.utils.spaces.ragged import RaggedBatch
+
+from loomml._core import correction as native
+from loomml.env.correction import ACTION_SPACE, OBSERVATION_SPACE
+from loomml.rllib.correction.distribution import (
+    CANDIDATE_SET,
+    CorrectionActionDistribution,
+    action_inputs,
+)
+from loomml.rllib.correction.module import CorrectionRLModule, actor_input, encode_batch
+
+
+def observation(kinds, arcs, **columns):
+    source, target, kind, attribute = zip(*arcs) if arcs else ((), (), (), ())
+    columns.update(
+        node_kind=kinds,
+        arc_source=source,
+        arc_target=target,
+        arc_kind=kind,
+        arc_attribute=attribute,
+    )
+    result = {}
+    for name, dtype, length in native.OBSERVATION_MEMBERS:
+        if name in columns:
+            result[name] = np.asarray(columns[name], dtype=dtype)
+        elif name.startswith("node_"):
+            result[name] = np.full(len(kinds), -1, dtype=dtype)
+        else:
+            result[name] = np.zeros(length or 0, dtype=dtype)
+    return result
+
+
+def actor_cases():
+    # An unbound memory anchor, with neither arcs nor several node blocks.
+    memory = observation(
+        [3, 3, 9], [],
+        node_operation=[-1, -1, 0],
+        node_movable=[-1, -1, 1],
+        node_bound=[-1, -1, 0],
+        node_context_capacity=[2, 2, -1],
+        node_context_occupied=[0, 0, -1],
+        node_overuse=[0, 0, -1],
+        node_hardware_class=[-1, -1, 0],
+        node_domain_size=[-1, -1, 2],
+        class_support=[1, 1],
+    )
+    # Two compute anchors, one occupying the other's exchangeable value.
+    # Fabric, containment, dataflow and placement arcs all enter attention.
+    compute = observation(
+        [0, 0, 2, 2, 7, 8, 8, 10],
+        [
+            (0, 4, 0, -1), (4, 0, 1, -1), (4, 1, 0, -1), (1, 4, 1, -1),
+            (0, 2, 2, -1), (2, 0, 3, -1), (1, 3, 2, -1), (3, 1, 3, -1),
+            (5, 7, 4, 0), (7, 5, 5, 0), (7, 6, 4, 1), (6, 7, 5, 1),
+            (5, 2, 6, 0), (2, 5, 7, 0), (6, 3, 6, 0), (3, 6, 7, 0),
+            (7, 4, 8, -1),
+        ],
+        node_operation=[-1, -1, -1, -1, -1, 1, 2, -1],
+        node_context_capacity=[2, 1, -1, -1, -1, -1, -1, -1],
+        node_context_occupied=[1, 1, -1, -1, -1, -1, -1, -1],
+        node_overuse=[0, 0, -1, -1, 0, -1, -1, -1],
+        node_route_pressure=[-1, -1, -1, -1, 1, -1, -1, -1],
+        node_route_headroom=[-1, -1, -1, -1, 0, -1, -1, -1],
+        node_domain_size=[-1, -1, -1, -1, -1, 3, 3, -1],
+        node_hardware_class=[-1, -1, -1, -1, -1, 0, 0, -1],
+        node_movable=[-1, -1, -1, -1, -1, 1, 1, -1],
+        node_bound=[-1, -1, -1, -1, -1, 1, 1, -1],
+        node_tag_state=[-1, -1, -1, -1, -1, -1, -1, 0],
+        class_support=[0, 0, 1, 1],
+    )
+    return memory, compute
+
+
+def check_actor():
+    torch.manual_seed(27)
+    module = CorrectionRLModule(
+        observation_space=OBSERVATION_SPACE, action_space=ACTION_SPACE, model_config={}
+    )
+    actor = module.actor
+    for exchange in (actor.core.encoder.exchange_after_two, actor.core.encoder.exchange_after_four):
+        assert not exchange.projection.weight.count_nonzero()
+        assert not exchange.projection.bias.count_nonzero()
+        assert torch.all(exchange.gate == 1)
+        # Nonzero updates expose cross-graph leakage in typed pooling.
+        with torch.no_grad():
+            exchange.projection.weight.normal_(std=0.01)
+    pair_output = actor.core.hardware_compatibility.pair_residual[-1]
+    assert not pair_output.weight.count_nonzero()
+    assert not pair_output.bias.count_nonzero()
+    with torch.no_grad():
+        pair_output.weight.normal_(std=0.01)
+        for raw_scale, expected in ((-1000, 1), (0, 4.5), (1000, 8)):
+            actor.core.logit_scale_unconstrained.fill_(raw_scale)
+            assert actor.core.score_scale().item() == expected
+        actor.core.logit_scale_unconstrained.zero_()
+    archive = io.BytesIO()
+    torch.jit.save(torch.jit.script(actor), archive)
+    archive.seek(0)
+    scripted = torch.jit.load(archive)
+    assert set(scripted._c._method_names()) == {"anchor_logits", "value_logits"}
+
+    raw = actor_cases()
+    observations = [
+        {key: torch.from_numpy(col) for key, col in row.items()} for row in raw
+    ]
+    batch = {
+        Columns.OBS: {
+            key: torch.stack([row[key] for row in observations])
+            if key == "global"
+            else RaggedBatch(row[key] for row in observations)
+            for key in observations[0]
+        }
+    }
+    acting = module.forward_exploration(batch)
+    behavior = acting[Columns.ACTION_DIST_INPUTS]
+    actions = acting[Columns.ACTIONS]
+    assert actions.dtype == torch.int32
+    for index, obs in enumerate(observations):
+        anchor, value = actions[index].tolist()
+        candidates = {key: rows[index] for key, rows in behavior[CANDIDATE_SET].items()}
+        reference = native.candidate_set(raw[index], anchor)
+        for key, tensor in candidates.items():
+            assert tensor.numpy().dtype == reference[key].dtype
+            np.testing.assert_array_equal(tensor.numpy(), reference[key])
+        assert candidates["supported"][value]
+        exported_obs = actor_input(obs)
+        anchor_logits = scripted.anchor_logits(exported_obs)
+        value_logits = scripted.value_logits(exported_obs, anchor, candidates)
+        torch.testing.assert_close(anchor_logits, behavior["anchor"][index])
+        torch.testing.assert_close(value_logits, behavior["value"][index])
+        assert torch.equal(value_logits.isneginf(), ~candidates["supported"])
+    assert behavior[CANDIDATE_SET]["supported"][0].tolist() == [True, True]
+    assert (~behavior[CANDIDATE_SET]["supported"][1]).sum() == 1
+
+    # The offset metadata also exposes each graph's rows to training-only heads.
+    graphs, encoding = encode_batch(actor, batch[Columns.OBS])
+    assert graphs.node_offsets.tolist() == [0, 3, 11]
+    assert graphs.anchor_offsets.tolist() == [0, 1, 3]
+    assert encoding.nodes.shape == (11, 64)
+    with patch.object(native, "candidate_set") as builder:
+        learner = module.forward_train({**batch, **acting})
+    builder.assert_not_called()
+    new = CorrectionActionDistribution.from_logits(learner[Columns.ACTION_DIST_INPUTS])
+    old = CorrectionActionDistribution.from_logits(behavior)
+    torch.testing.assert_close(new.logp(actions), acting[Columns.ACTION_LOGP])
+    torch.testing.assert_close(old.kl(new), torch.zeros(2, dtype=torch.double))
+    loss = -(new.logp(actions) + new.entropy()).mean()
+    loss.backward()
+    assert all(p.grad is not None and p.grad.isfinite().all() for p in actor.parameters())
+
+
+def check_distribution():
+    supports = RaggedBatch([torch.tensor([True, False, True]), torch.tensor([True])])
+    anchors = torch.tensor([1, 0], dtype=torch.int32)
+    actions = torch.tensor([[1, 2], [0, 0]], dtype=torch.int32)
+    old_anchor = RaggedBatch([torch.tensor([-0.5, 1.5]), torch.tensor([2.0])])
+    new_anchor = RaggedBatch([torch.tensor([1.0, 0.5]), torch.tensor([-1.0])])
+    old_value = RaggedBatch([torch.tensor([-2.0, -torch.inf, 0.5]), torch.tensor([1.0])])
+    new_value = RaggedBatch([torch.tensor([1.5, -torch.inf, 2.0]), torch.tensor([0.0])])
+
+    def inputs(anchor, value):
+        return action_inputs(anchor, value, anchors, {"supported": supports})
+
+    old = CorrectionActionDistribution.from_logits(inputs(old_anchor, old_value))
+    new = CorrectionActionDistribution.from_logits(inputs(new_anchor, new_value))
+    categorical = torch.distributions.Categorical
+    old_a, new_a = (categorical(logits=rows[0].double()) for rows in (old_anchor, new_anchor))
+    old_v, new_v = (
+        categorical(logits=rows[0][supports[0]].double()) for rows in (old_value, new_value)
+    )
+    kl = torch.distributions.kl_divergence
+    torch.testing.assert_close(old.kl(new)[0], kl(old_a, new_a) + kl(old_v, new_v))
+    torch.testing.assert_close(old.entropy()[0], old_a.entropy() + old_v.entropy())
+    torch.testing.assert_close(
+        old.logp(actions)[0], old_a.log_prob(torch.tensor(1)) + old_v.log_prob(torch.tensor(1))
+    )
+    for result in (old.kl(new), old.entropy(), old.logp(actions)):
+        assert result[1] == 0
+
+    for support, bad in ((True, -torch.inf), (True, torch.inf), (True, torch.nan), (False, 0.0)):
+        corrupted = old_value[0].clone()
+        corrupted[0 if support else 1] = bad
+        try:
+            CorrectionActionDistribution.from_logits(
+                inputs(old_anchor, RaggedBatch([corrupted, old_value[1]]))
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"accepted invalid logit {bad} with support {support}")
+
+
+if __name__ == "__main__":
+    check_actor()
+    check_distribution()
