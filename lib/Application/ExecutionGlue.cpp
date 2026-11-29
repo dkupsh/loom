@@ -1319,17 +1319,29 @@ llvm::Error linkFreestandingRuntime(llvm::Module &module) {
   llvm::Function *requiredExp = module.getFunction("expf");
   bool requiresExp =
       requiredExp && requiredExp->isDeclaration() && !requiredExp->use_empty();
-  for (const llvm::Function &function : module)
-    for (const llvm::BasicBlock &block : function)
-      for (const llvm::Instruction &instruction : block) {
-        const auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+  for (llvm::Function &function : module)
+    for (llvm::BasicBlock &block : function)
+      for (llvm::Instruction &instruction : block) {
+        auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
         const llvm::Function *callee =
             call ? call->getCalledFunction() : nullptr;
-        if (!callee || callee->getIntrinsicID() != llvm::Intrinsic::exp)
+        if (!callee)
           continue;
-        if (!call->getType()->isFloatTy())
-          return invalid("freestanding runtime does not provide double exp");
-        requiresExp = true;
+        if (callee->getIntrinsicID() == llvm::Intrinsic::exp) {
+          if (!call->getType()->isFloatTy())
+            return invalid("freestanding runtime does not provide double exp");
+          requiresExp = true;
+        }
+        // The original HostCore closure can still contain the unconstrained
+        // intrinsic, including when building the host-only comparison image.
+        if (callee->getIntrinsicID() == llvm::Intrinsic::cos &&
+            (call->getType()->isFloatTy() || call->getType()->isDoubleTy())) {
+          llvm::StringRef name = call->getType()->isFloatTy()
+                                     ? freestandingCosineF32
+                                     : freestandingCosine;
+          call->setCalledFunction(
+              module.getOrInsertFunction(name, call->getFunctionType()));
+        }
       }
   auto requiresEntry = [&](llvm::StringRef name) {
     llvm::Function *function = module.getFunction(name);
@@ -1446,6 +1458,9 @@ llvm::Expected<std::unique_ptr<llvm::Module>> materializeHostOnlyModule(
     const llvm::Module &finalLinkedModule,
     const ApplicationSourceInvocation &sourceInvocation) {
   auto module = llvm::CloneModule(finalLinkedModule);
+  if (module->getNamedValue(freestandingCosine) ||
+      module->getNamedValue(freestandingCosineF32))
+    return invalid("final-linked module defines a reserved math runtime entry");
   if (llvm::Error error = addHostEntry(*module, sourceInvocation, nullptr, 0))
     return std::move(error);
   if (llvm::Error error = linkFreestandingRuntime(*module))
