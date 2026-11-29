@@ -322,6 +322,7 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
         mapping_debug::Level::Detail, mapping_debug::Stage::DataflowLowering,
         mapping_debug::Event::DerivedContext, [&](llvm::json::Object &fields) {
           fields["context_kind"] = "structured_scop_refusal";
+          fields["structured_program"] = formatArtifactIdentityHex(loop.parent);
           fields["loop_ordinal"] = loop.ordinal;
           fields["refusal_kind"] =
               frontend::structuredScopRefusalKindSpelling(kind);
