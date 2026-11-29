@@ -1,7 +1,5 @@
 #include "CorrectionEnvironmentInternal.h"
 
-#include "PnR/SpatialAnnealingSearch.h"
-
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Endian.h"
 
@@ -149,30 +147,13 @@ llvm::Error ResolvedCorrectionEnvironmentView::validateIdentity(
   return llvm::Error::success();
 }
 
-static llvm::Error validateCounterpartConfig(
-    const ResolvedCorrectionEnvironmentView &view,
-    const ResolvedPnrConfigView &counterpart) {
+llvm::Error ResolvedCorrectionEnvironmentView::validateCounterpart(
+    const ResolvedPnrConfigView &counterpart) const {
   if (counterpart.domain() != PnrConfigDomain::Spatial ||
       counterpart.policy().search.correctionPolicy() ||
-      !sameSpatialPnrConfigOutsideSlotSearch(view.config(), counterpart))
+      !sameSpatialPnrConfigOutsideSlotSearch(config(), counterpart))
     return fail(Failure::CounterpartConfig,
                 "counterpart must differ only in its Spatial slot search");
-  const auto &annealing = counterpart.policy().search.annealingSearch().annealing;
-  if (auto error = SpatialAnnealingSearchScratch::validateCalibrationCapacity(
-          annealing))
-    return fail(Failure::CounterpartConfig, llvm::toString(std::move(error)));
-  return llvm::Error::success();
-}
-
-llvm::Error ResolvedCorrectionEnvironmentView::validateCounterpartForAnnealing(
-    const ResolvedPnrConfigView &counterpart) const {
-  if (auto error = validateCounterpartConfig(*this, counterpart))
-    return error;
-  const auto &annealing = counterpart.policy().search.annealingSearch().annealing;
-  if (auto error = SpatialAnnealingSearchScratch::validateCalibrationReservation(
-          annealing))
-    return correction_detail::ownerError(
-        InternalSpatialPnrGenerationReason::Annealing, std::move(error));
   return llvm::Error::success();
 }
 
@@ -183,7 +164,7 @@ ResolvedCorrectionEnvironmentView::adoptCounterpart(
       counterpart.descriptor, counterpart.bytes, counterpart.digest);
   if (!config)
     return fail(Failure::CounterpartConfig, llvm::toString(config.takeError()));
-  if (auto error = validateCounterpartConfig(*this, *config))
+  if (auto error = validateCounterpart(*config))
     return std::move(error);
   return config;
 }

@@ -250,16 +250,11 @@ def verify_rejections(work, fixture):
 
 
 def verify_witness_failure(work, fixture, ordinary, listed):
-    write_populations(work, fixture, "limited_config", "unrepresentable_calibration_counterpart")
-    try:
-        corpus.construct_roots(work, workers=2)
-    except core.MalformedViewError as error:
-        assert error.reason is core.Failure.COUNTERPART_CONFIG
-    else:
-        raise AssertionError("a shared calibration count exceeding native capacity was accepted")
-
-    for counterpart_name in ("oversized_calibration_counterpart", "oversized_proposals_counterpart"):
+    for counterpart_name in ("unrepresentable_calibration_counterpart",
+                             "oversized_calibration_counterpart",
+                             "oversized_proposals_counterpart"):
         view, counterpart = write_populations(work, fixture, "limited_config", counterpart_name)
+        view.validate_counterpart(counterpart)
         failed = corpus.construct_roots(work, assignments=(listed,), workers=2)
         reopened = corpus.CorrectionCorpus.open(work)
         for split in corpus.Split:
@@ -278,14 +273,6 @@ def verify_witness_failure(work, fixture, ordinary, listed):
         assert not accepted and len(failures) == view.restart_count
         assert all(failure == reason for _, failure in failures)
         assert all(row["feasibility"] == "Unknown" for row in payload["admitted"])
-        if counterpart_name == "oversized_calibration_counterpart":
-            try:
-                view.validate_counterpart(counterpart)
-            except core.OwnerInternalError as error:
-                assert error.reason is core.Failure.OWNER_INTERNAL
-                assert error.owner is core.OwnerReason.ANNEALING
-            else:
-                raise AssertionError("the calibration reservation exceeded scratch capacity")
 
 
 def verify_relocated(work):

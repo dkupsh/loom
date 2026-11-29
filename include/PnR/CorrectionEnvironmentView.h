@@ -125,9 +125,9 @@ public:
   llvm::Expected<ResolvedPnrConfigView>
   adoptCounterpart(CorrectionConfigBytes counterpart) const;
 
-  /// Validates an adopted counterpart for launching annealing.
-  llvm::Error validateCounterpartForAnnealing(
-      const ResolvedPnrConfigView &counterpart) const;
+  /// Checks whether the counterpart differs only in the Spatial slot search.
+  llvm::Error
+  validateCounterpart(const ResolvedPnrConfigView &counterpart) const;
 
 private:
   ResolvedCorrectionEnvironmentView(
