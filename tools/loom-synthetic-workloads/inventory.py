@@ -63,7 +63,7 @@ def verify_counts(signature: dict, counts: dict, path: Path) -> dict:
     return signature
 
 
-def signatures(binary: Path, directory: Path) -> dict:
+def sign_selected_dataflow(binary: Path, directory: Path) -> tuple[dict, str]:
     counts_path = directory / "program.counts.json"
     evidence = read_d0_evidence(counts_path)
     if evidence.selected_root is None:
@@ -73,7 +73,14 @@ def signatures(binary: Path, directory: Path) -> dict:
         str(directory / "artifact-store"), evidence.selected_root,
     ]
     parsed = json.loads(invoke("SignatureFailed", command))
-    return verify_counts(parsed, evidence.counts, counts_path)
+    return verify_counts(parsed, evidence.counts, counts_path), evidence.selected_root
+
+
+def dataflow_selection(directory: Path, inventory: Path, root: str) -> dict:
+    return {
+        "store": os.path.relpath(directory / "artifact-store", inventory),
+        "root": root,
+    }
 
 
 def corpus_outcomes(args, cases, externals: Path) -> tuple[Path, dict]:
@@ -209,7 +216,7 @@ def corpus_outcomes(args, cases, externals: Path) -> tuple[Path, dict]:
     return root, by_identity
 
 
-def corpus_row(binary: Path, root: Path, case, result: dict) -> dict:
+def corpus_row(binary: Path, root: Path, case, result: dict, inventory: Path) -> dict:
     row = {
         "identity": case.identity, "suite": case.suite, "workload": case.case,
         "manifest_row": case.as_dict(),
@@ -225,7 +232,9 @@ def corpus_row(binary: Path, root: Path, case, result: dict) -> dict:
         }
         return row
     try:
-        row["signatures"] = signatures(binary, directory)
+        signed, selected = sign_selected_dataflow(binary, directory)
+        row["signatures"] = signed
+        row["dataflow"] = dataflow_selection(directory, inventory, selected)
     except (InvocationError, OSError, KeyError, TypeError, ValueError) as error:
         row["signature_failure"] = {"category": "SignatureFailed", "detail": str(error)}
     return row
@@ -300,13 +309,14 @@ def portfolio_row(args, binary: Path, externals: Path, selection: dict) -> dict:
         invoke("PreMappingFailed", command, directory / "pre-mapping.log")
         # Both the independent root-reference export and the selected ordinary
         # planning root must identify the emitted text and stored artifact.
-        signed = signatures(binary, directory)
+        signed, selected = sign_selected_dataflow(binary, directory)
         parsed = json.loads(invoke(
             "SignatureFailed", [str(binary), "signatures-reference", str(store), str(reference)]
         ))
         if signed != verify_counts(parsed, read_d0_evidence(counts).counts, counts):
             raise ValueError("portfolio root export disagrees with planning selection")
         row["signatures"] = signed
+        row["dataflow"] = dataflow_selection(directory, args.output, selected)
     except (InvocationError, OSError, KeyError, TypeError, ValueError) as error:
         category = error.stage if isinstance(error, InvocationError) else "SignatureFailed"
         row["failure"] = {"category": category, "detail": str(error), "status": "fail"}
@@ -345,7 +355,12 @@ def main(argv: list[str]) -> int:
     root, outcomes = corpus_outcomes(args, cases, externals)
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         rows = list(
-            pool.map(lambda case: corpus_row(binary, root, case, outcomes[case.identity]), cases)
+            pool.map(
+                lambda case: corpus_row(
+                    binary, root, case, outcomes[case.identity], args.output
+                ),
+                cases,
+            )
         )
         rows.extend(
             pool.map(lambda entry: portfolio_row(args, binary, externals, entry), selection["rows"])

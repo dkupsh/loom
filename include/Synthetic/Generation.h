@@ -61,9 +61,12 @@ struct GenerationOptions {
 /// Validates the whole input and installed profile before creating output.
 /// Each independent frontend invocation has private state. Uniqueness is
 /// resolved in canonical identity order over the completed run.
+/// With a store, also publish the finalized Dataflow of successful attempts.
+/// Consumers select roots through the manifest, never through store contents.
 llvm::Expected<SyntheticWorkloadManifest>
 generateWorkloads(llvm::ArrayRef<WorkloadRequest> requests,
-                  const GenerationOptions &options);
+                  const GenerationOptions &options,
+                  const ArtifactStore *store = nullptr);
 
 /// Decode exact canonical manifest bytes for this generator and profile.
 llvm::Expected<SyntheticWorkloadManifest>

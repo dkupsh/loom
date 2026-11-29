@@ -348,13 +348,18 @@ takes a JSON array of requested identities. Each identity has `tree`,
 `combinator` and ordered `children`. A `Nest` additionally names its
 `depth`, `bounds`, and `perfect` policy. The tool prints the canonical
 manifest digest.
+An optional trailing `ARTIFACT_STORE` names an existing store in which to
+publish successful attempts' finalized Dataflow. Select the applicable
+Dataflow roots from the admitted rows of the resulting manifest.
 
 `loom-synthetic-workloads inventory OUT --jobs N` derives the real workload
 inventory through the compiler corpus and application manifest owners. It
 uses their linked-source compilation and verifies emitted Canonical
 Dataflow through the artifact owner before computing signatures. Every
 real workload must have all three signatures. The tool preserves failed
-rows and returns a failure when coverage is incomplete. `--corpus-report`
+rows and returns a failure when coverage is incomplete. Each signed row
+carries its exact selected Dataflow root reference and an ArtifactStore
+path relative to the inventory document. `--corpus-report`
 resumes from a complete ordinary `d0` gate report whose source selection,
 ordered effective operator protocol, input and compiler runtime provenance,
 and selected artifacts match the current authoritative inventory.

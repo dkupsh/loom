@@ -294,7 +294,7 @@ void normalize(std::string &diagnostic, StringRef directory) {
 llvm::Expected<std::optional<AdmittedWorkload>>
 attemptWorkload(const GenerationOptions &options, StringRef directory,
                 WorkloadAttempt &attempt, std::uint64_t target,
-                std::uint64_t seed) {
+                std::uint64_t seed, const ArtifactStore *store) {
   if (auto ec = llvm::sys::fs::create_directories(directory))
     return llvm::createStringError(ec, directory);
   auto emission = detail::emitWorkload(attempt.realized, seed);
@@ -332,11 +332,18 @@ attemptWorkload(const GenerationOptions &options, StringRef directory,
   if (!detail::sizeInRange(signatures.size, target))
     return reject(SyntheticRejection::SizeOutOfRange,
                   "compiled size outside 80–120% of target");
+  if (store) {
+    auto published = dataflow::publishCanonicalDataflow(compiled->artifact,
+                                                         *store);
+    if (!published)
+      return published.takeError();
+  }
   return AdmittedWorkload{std::move(signatures), std::move(*witnesses)};
 }
 
 llvm::Error generateOne(WorkloadRecord &record,
-                        const GenerationOptions &options) {
+                        const GenerationOptions &options,
+                        const ArtifactStore *store) {
   std::uint64_t entropy = 0;
   auto identityDigest =
       digestBytes(canonicalJson(serializeIdentity(record.request)));
@@ -348,7 +355,7 @@ llvm::Error generateOne(WorkloadRecord &record,
     auto admitted = attemptWorkload(
         options,
         attemptDirectory(options.outputDirectory, record.name, ordinal),
-        attempt, record.request.targetSize, record.request.seed);
+        attempt, record.request.targetSize, record.request.seed, store);
     if (!admitted)
       return admitted.takeError();
     record.attempts.push_back(std::move(attempt));
@@ -492,7 +499,8 @@ llvm::Error detail::validateRecord(const WorkloadRecord &record) {
 
 llvm::Expected<SyntheticWorkloadManifest>
 generateWorkloads(llvm::ArrayRef<WorkloadRequest> requests,
-                  const GenerationOptions &options) {
+                  const GenerationOptions &options,
+                  const ArtifactStore *store) {
   if (requests.empty() || !options.workers || options.outputDirectory.empty())
     return llvm::createStringError(
         std::errc::invalid_argument,
@@ -533,7 +541,7 @@ generateWorkloads(llvm::ArrayRef<WorkloadRequest> requests,
       auto index = next.fetch_add(1, std::memory_order_relaxed);
       if (index >= ordered.size())
         return;
-      if (auto error = generateOne(ordered[index].record, resolved))
+      if (auto error = generateOne(ordered[index].record, resolved, store))
         failures[index] = llvm::toString(std::move(error));
     }
   };

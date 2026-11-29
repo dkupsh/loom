@@ -28,9 +28,9 @@ llvm::Expected<std::string> executable(StringRef path) {
 }
 
 llvm::Error generate(llvm::ArrayRef<StringRef> args) {
-  if (args.size() != 5)
+  if (args.size() != 5 && args.size() != 6)
     return invalid("usage: loom-synthetic-workloads generate REQUESTS OUT "
-                   "CLANG LOOM_CC WORKERS");
+                   "CLANG LOOM_CC WORKERS [ARTIFACT_STORE]");
   auto document = llvm::MemoryBuffer::getFile(args[0]);
   if (!document)
     return llvm::errorCodeToError(document.getError());
@@ -56,8 +56,12 @@ llvm::Error generate(llvm::ArrayRef<StringRef> args) {
   auto driver = executable(args[3]);
   if (!driver)
     return driver.takeError();
-  auto manifest =
-      generateWorkloads(requests, {*clang, *driver, args[1].str(), workers});
+  std::optional<loom::ArtifactStore> store;
+  if (args.size() == 6)
+    store.emplace(args[5]);
+  auto manifest = generateWorkloads(
+      requests, {*clang, *driver, args[1].str(), workers},
+      store ? &*store : nullptr);
   if (!manifest)
     return manifest.takeError();
   llvm::outs() << hexDigest(manifest->digest()) << '\n';
