@@ -1796,9 +1796,12 @@ void cosineStagingBudgetIncludesSelectedParent(const char *atLimitPath,
                                   parse(oversizedPath), fabric));
   requireStagingRefusal(stage(oversized.structuredProgram, "window"));
 
-  enum class Caller { SelfRecursive, MutualRecursive, External, Escaped };
+  enum class Caller {
+    SelfRecursive, MutualRecursive, External, Escaped, Opaque, CallbackFree
+  };
   for (auto condition : {Caller::SelfRecursive, Caller::MutualRecursive,
-                         Caller::External, Caller::Escaped}) {
+                         Caller::External, Caller::Escaped, Caller::Opaque,
+                         Caller::CallbackFree}) {
     auto module = parse(atLimitPath);
     auto *window = module->getFunction("window");
     auto *caller = llvm::Function::Create(
@@ -1822,13 +1825,25 @@ void cosineStagingBudgetIncludesSelectedParent(const char *atLimitPath,
     if (condition == Caller::Escaped)
       new llvm::GlobalVariable(*module, caller->getType(), false,
           llvm::GlobalValue::ExternalLinkage, caller, "callback");
+    if (condition == Caller::Opaque || condition == Caller::CallbackFree) {
+      auto *declaration = llvm::Function::Create(
+          caller->getFunctionType(), llvm::GlobalValue::ExternalLinkage,
+          "external_call", *module);
+      if (condition == Caller::CallbackFree)
+        declaration->addFnAttr(llvm::Attribute::NoCallback);
+      body.CreateCall(declaration, {caller->getArg(0)});
+    }
     body.CreateRetVoid();
     auto &main = module->getFunction("main")->getEntryBlock();
     llvm::IRBuilder<> callSite(main.getTerminator());
     callSite.CreateCall(caller, {&main.front()});
     auto raised = take(test, loom::frontend::raiseLlvmModuleToStructured(
                                  std::move(module), fabric));
-    requireStagingRefusal(stage(raised.structuredProgram, "window"));
+    auto candidate = stage(raised.structuredProgram, "window");
+    if (condition == Caller::CallbackFree)
+      (void)take(test, std::move(candidate));
+    else
+      requireStagingRefusal(std::move(candidate));
   }
 }
 

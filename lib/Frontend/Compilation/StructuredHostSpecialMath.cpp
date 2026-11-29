@@ -130,11 +130,7 @@ bool hasClosedAcyclicCallers(mlir::ModuleOp module,
       }
       auto declaration = llvm::dyn_cast_or_null<mlir::LLVM::LLVMFuncOp>(
           call.resolveCallableInTable(&symbols));
-      auto attributes = declaration ? declaration.getPassthroughAttr()
-                                    : mlir::ArrayAttr{};
-      if (attributes && llvm::is_contained(
-                            attributes, mlir::StringAttr::get(op->getContext(),
-                                                              "nocallback")))
+      if (declaration && declaration.getNocallbackAttr())
         return mlir::WalkResult::advance();
       return mlir::WalkResult::interrupt();
     });
