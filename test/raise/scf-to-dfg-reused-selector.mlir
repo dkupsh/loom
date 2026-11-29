@@ -3,6 +3,8 @@
 // RUN: FileCheck %s --check-prefix=ALL < %t.all.json
 // RUN: loom-dfg-sim %t.mlir --graph reused_selector --arg 0=false --arg 1=true --arg 2=2 --arg 3=3 --memref 4=5,7,9 --output %t.middle.json
 // RUN: FileCheck %s --check-prefix=MIDDLE < %t.middle.json
+// RUN: loom-dfg-sim %t.mlir --graph reused_selector --arg 0=true --arg 1=false --arg 2=2 --arg 3=3 --memref 4=5,7,9 --output %t.reused.json
+// RUN: FileCheck %s --check-prefix=REUSED < %t.reused.json
 
 // The final conditional reuses the first selector. Its projections depend
 // on earlier merges and must not be required to prove those merges.
@@ -14,6 +16,10 @@
 // MIDDLE-NEXT: "none",
 // MIDDLE-NEXT: "i32:15"
 // MIDDLE: "status": "pass"
+// REUSED: "final_outputs": [
+// REUSED-NEXT: "none",
+// REUSED-NEXT: "i32:27"
+// REUSED: "status": "pass"
 
 dataflow.graph private @reused_selector(
     %start: none, %a: i1, %b: i1, %count: index, %initial: i32,

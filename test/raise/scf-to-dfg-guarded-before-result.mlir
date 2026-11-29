@@ -3,6 +3,8 @@
 // RUN: FileCheck %s --check-prefix=MULTIPLE < %t.multiple.json
 // RUN: loom-dfg-sim %t.mlir --graph guarded_before --arg 0=true --arg 1=0 --arg 2=0 --arg 3=3 --memref 4=5,7,9 --memref 5=99,99,99 --output %t.empty.json
 // RUN: FileCheck %s --check-prefix=EMPTY < %t.empty.json
+// RUN: loom-dfg-sim %t.mlir --graph guarded_before --arg 0=true --arg 1=2 --arg 2=0 --arg 3=3 --memref 4=5,7,9 --memref 5=99,99,99 --output %t.empty-inner.json
+// RUN: FileCheck %s --check-prefix=EMPTY-INNER < %t.empty-inner.json
 // RUN: loom-dfg-sim %t.mlir --graph guarded_before --arg 0=false --arg 1=2 --arg 2=2 --arg 3=3 --memref 4=5,7,9 --memref 5=99,99,99 --output %t.untaken.json
 // RUN: FileCheck %s --check-prefix=UNTAKEN < %t.untaken.json
 // RUN: sed -E 's/(arith.cmpi )slt(, .* : i(32|64))/\1sle\2/' %t.mlir > %t.bad-guard.mlir
@@ -28,6 +30,15 @@
 // EMPTY-NEXT: "none",
 // EMPTY-NEXT: "i32:0"
 // EMPTY: "status": "pass"
+// EMPTY-INNER: "final_memory_state": {
+// EMPTY-INNER: "arg5": [
+// EMPTY-INNER-NEXT: "i32:0",
+// EMPTY-INNER-NEXT: "i32:0",
+// EMPTY-INNER-NEXT: "i32:0"
+// EMPTY-INNER: "final_outputs": [
+// EMPTY-INNER-NEXT: "none",
+// EMPTY-INNER-NEXT: "i32:0"
+// EMPTY-INNER: "status": "pass"
 // UNTAKEN: "final_memory_state": {
 // UNTAKEN: "arg5": [
 // UNTAKEN-NEXT: "i32:99",

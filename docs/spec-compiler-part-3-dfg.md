@@ -1605,9 +1605,18 @@ or exits; a gated body phase controls state local to the body region
 whose value stream has already been normalized.
 
 Equal counted stream recurrences can establish ordered token alignment.
-Each stream still owns its recurrence proof. In particular, a later stream
-with the same bounds can depend on the earlier stream's exit for its initial
-memory frontier.
+Each stream owns its carry and invariant activation proof. In particular, a
+later stream with the same bounds can depend on the earlier stream's exit for
+its initial memory frontier.
+
+The verifier can prove a guarded child gate close aligned with every parent
+firing, including the parent's closing firing. It requires the child stream's
+init, limit, and step to align with every parent firing and the child stream to
+close once per activation. The guard must be a `cmpi` using the child stream's
+predicate and the same init and limit SSA values, in that order. The gate must
+consume the child stream's phase and its input value must align with that
+phase. The gate produces one close on lane 1 of the guard. The empty lane
+forwards the child loop exit without waiting for a gate close.
 
 ### 6.1 `scf.if`
 
@@ -1853,14 +1862,6 @@ Before therefore executes `K + 1` times when after executes `K`. The final
 false before effects are included in the outgoing pair. A final-false read
 updates `R_P` at loop exit and a following write must wait for it. False does
 not consume dummy feedback.
-
-A counted loop in the before region can have one activation per before
-firing, including the final false firing. To prove its guarded completion,
-the verifier requires the counted loop's inputs to align with those firings
-and the guard to compare the exact stream bounds with the stream predicate.
-The empty lane forwards the loop exit. The nonempty lane joins that exit
-with the capture gates' close events. The resulting event can participate
-in the enclosing while's completion or the publication of its final value.
 
 ### 6.3 `scf.for` with `scf.yield`
 

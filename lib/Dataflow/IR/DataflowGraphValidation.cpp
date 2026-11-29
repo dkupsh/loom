@@ -1421,13 +1421,15 @@ private:
       if (auto stream = llvm::dyn_cast<dataflow::StreamOp>(def))
         return truePhaseOnly && value == stream.getIv() &&
                haveEquivalentPhaseCardinality(phase, stream.getPhase());
+      // Equal stream schedules do not establish that another stream's state
+      // has a fresh initial token for this activation.
       if (auto invariant = llvm::dyn_cast<dataflow::InvariantOp>(def))
         return !truePhaseOnly && value == invariant.getOutput() &&
-               haveEquivalentPhaseCardinality(invariant.getCond(), phase) &&
+               haveEquivalentCorrespondence(invariant.getCond(), phase) &&
                isExactOne(invariant.getInit());
       if (auto carry = llvm::dyn_cast<dataflow::CarryOp>(def)) {
         if (truePhaseOnly || value != carry.getOutput() ||
-            !haveEquivalentPhaseCardinality(carry.getCond(), phase) ||
+            !haveEquivalentCorrespondence(carry.getCond(), phase) ||
             !isExactOne(carry.getInit()))
           return false;
         bool inserted = insertAlignedCarryAssumption(carry.getOutput());

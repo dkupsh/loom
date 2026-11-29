@@ -10,6 +10,9 @@
 // RUN: not loom-dfg-sim %t.dir/stream-activated-schedule.mlir --graph stream_activated_schedule --arg 0=0 --arg 1=7 --output %t.dir/stream-activated.json 2>&1 | FileCheck %s --check-prefix=STREAM-ACTIVATED
 // RUN: not loom-dfg-sim %t.dir/stateful-activated-schedule.mlir --graph stateful_activated_schedule --arg 0=7 --arg 0=9 --output %t.dir/stateful-activated.json 2>&1 | FileCheck %s --check-prefix=STATEFUL-ACTIVATED
 // RUN: not loom-lower %t.dir/recursive-nested-activation.mlir -o %t.dir/recursive.out.mlir 2>&1 | FileCheck %s --check-prefix=RECURSIVE-NESTED
+// RUN: not loom-lower %t.dir/sibling-graph-init.mlir -o %t.dir/sibling-carry.out.mlir 2>&1 | FileCheck %s --check-prefix=SIBLING-INIT
+// RUN: sed -e 's/dataflow.carry %b, %zero, %bnext/dataflow.invariant %b, %zero/' -e '/%bnext =/d' %t.dir/sibling-graph-init.mlir > %t.dir/sibling-invariant.mlir
+// RUN: not loom-lower %t.dir/sibling-invariant.mlir -o %t.dir/sibling-invariant.out.mlir 2>&1 | FileCheck %s --check-prefix=SIBLING-INIT
 // RUN: not loom-lower %t.dir/unselected-stream-lane.mlir -o %t.dir/unselected-stream-lane.out.mlir 2>&1 | FileCheck %s --check-prefix=UNSELECTED-STREAM-LANE
 // RUN: not loom-lower %t.dir/parallelize-under-supplied.mlir -o %t.dir/parallelize-under-supplied.out.mlir 2>&1 | FileCheck %s --check-prefix=PARALLELIZE-UNDER-SUPPLIED
 // RUN: not loom-lower %t.dir/serialize-under-supplied.mlir -o %t.dir/serialize-under-supplied.out.mlir 2>&1 | FileCheck %s --check-prefix=SERIALIZE-UNDER-SUPPLIED
@@ -22,6 +25,8 @@
 // RUN: test ! -e %t.dir/stream-activated.json
 // RUN: test ! -e %t.dir/stateful-activated.json
 // RUN: test ! -e %t.dir/recursive.out.mlir
+// RUN: test ! -e %t.dir/sibling-carry.out.mlir
+// RUN: test ! -e %t.dir/sibling-invariant.out.mlir
 // RUN: test ! -e %t.dir/unselected-stream-lane.out.mlir
 // RUN: test ! -e %t.dir/parallelize-under-supplied.out.mlir
 // RUN: test ! -e %t.dir/serialize-under-supplied.out.mlir
@@ -34,6 +39,7 @@
 // STREAM-ACTIVATED: graph @stream_activated_schedule value output #0 is not statically exact-one
 // STATEFUL-ACTIVATED: graph @stateful_activated_schedule value output #0 is not statically exact-one
 // RECURSIVE-NESTED: graph @recursive_nested_activation value output #0 is not statically exact-one
+// SIBLING-INIT: graph @sibling_graph_init value output #0 is not statically exact-one
 // UNSELECTED-STREAM-LANE: graph @unselected_stream_lane completion witness #0 is not statically one-shot
 // PARALLELIZE-UNDER-SUPPLIED: graph @parallelize_under_supplied stream output #0 has no statically proven close/commit
 // SERIALIZE-UNDER-SUPPLIED: graph @serialize_under_supplied stream output #0 has no statically proven close/commit
@@ -326,4 +332,40 @@ module {
     dataflow.graph.return values() streams(%scalar_phase : i1) memories()
         complete(%close#0 : none)
   }
+}
+
+//--- sibling-graph-init.mlir
+// The two inner streams have the same bounds on every outer firing.
+// The sibling's state has one graph-level init token, so it cannot feed
+// the sum on later outer firings.
+dataflow.graph private @sibling_graph_init(%start: none, %n: i64, %m: i64) -> i64
+    attributes {input_segments = array<i32: 2, 0, 0>,
+                result_segments = array<i32: 1, 0, 0>} {
+  %zero = dataflow.constant %start {const_value = 0 : i64} : i64
+  %one = dataflow.constant %start {const_value = 1 : i64} : i64
+  %i, %p = dataflow.stream %zero, %n, %one step add while slt : i64
+  %zi = dataflow.invariant %p, %zero : i64
+  %zd:2 = dataflow.demux %p, %zi : (i1, i64) -> (i64, i64)
+  %mi = dataflow.invariant %p, %m : i64
+  %md:2 = dataflow.demux %p, %mi : (i1, i64) -> (i64, i64)
+  %oi = dataflow.invariant %p, %one : i64
+  %od:2 = dataflow.demux %p, %oi : (i1, i64) -> (i64, i64)
+  %oc = dataflow.carry %p, %zero, %onext : i64
+  %ocd:2 = dataflow.demux %p, %oc : (i1, i64) -> (i64, i64)
+  %j, %a = dataflow.stream %zd#1, %md#1, %od#1 step add while slt : i64
+  %k, %b = dataflow.stream %zd#1, %md#1, %od#1 step add while slt : i64
+  %bc = dataflow.carry %b, %zero, %bnext : i64
+  %bd:2 = dataflow.demux %b, %bc : (i1, i64) -> (i64, i64)
+  %bnext = arith.addi %bd#1, %k : i64
+  %ac = dataflow.carry %a, %ocd#1, %anext : i64
+  %ad:2 = dataflow.demux %a, %ac : (i1, i64) -> (i64, i64)
+  %anext = arith.addi %ad#1, %bd#1 : i64
+  %onext = arith.addi %ad#0, %ad#0 : i64
+  %cc = dataflow.carry %p, %start, %cnext : none
+  %ccd:2 = dataflow.demux %p, %cc : (i1, none) -> (none, none)
+  %actl = dataflow.carry %a, %ccd#1, %actld#1 : none
+  %actld:2 = dataflow.demux %a, %actl : (i1, none) -> (none, none)
+  %cj:1 = dataflow.sync %actld#0 : (none) -> (none)
+  %cnext = dataflow.sync %cj#0 : (none) -> (none)
+  dataflow.graph.return %ccd#0, %ocd#0 : none, i64
 }
