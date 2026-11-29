@@ -409,8 +409,16 @@ int main(int argc, char **argv) {
         encode(unrepresentableCalibration);
     auto oversizedCalibration = limited;
     oversizedCalibration.dse.spatialPnr.search.annealingSearch()
-        .annealing.calibrationProposalCount = UINT64_C(1) << 56;
+        .annealing.calibrationProposalCount = UINT64_C(1) << 29;
     output["oversized_calibration_counterpart"] = encode(oversizedCalibration);
+    auto allocationFailure = limited;
+    auto &allocationPolicy =
+        allocationFailure.dse.spatialPnr.search.annealingSearch().annealing;
+    allocationPolicy.calibrationProposalCount = 4093;
+    output["allocation_failure_counterpart"] = encode(allocationFailure);
+    output["calibration_fault_bytes"] =
+        static_cast<std::int64_t>(allocationPolicy.calibrationProposalCount *
+                                  sizeof(loom::dse::ObjectiveWideValue));
     auto oversizedProposals = limited;
     oversizedProposals.dse.spatialPnr.search.annealingSearch()
         .annealing.proposalsPerMovableDecision =

@@ -62,6 +62,8 @@ struct SpatialRestartResult final {
   std::optional<SpatialFinalizedRestart> finalized = std::nullopt;
   std::optional<SpatialCorrectionRestartSummary> correction = std::nullopt;
   std::optional<std::uint64_t> unplacedRealizations = std::nullopt;
+  bool resourceExhausted = false;
+  std::uint64_t workerScratchReservationBytes = 0;
 };
 
 SpatialRestartResult

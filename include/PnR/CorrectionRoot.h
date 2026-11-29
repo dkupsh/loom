@@ -178,6 +178,13 @@ struct CorrectionWitness final {
   std::vector<std::size_t> anchorBindings;
 };
 
+/// Sizes the corpus problem pool for one counterpart calibration per worker.
+/// The counterpart has already passed structural validation.
+std::uint32_t
+correctionConstructionWorkerCount(const ResolvedPnrConfigView &counterpart,
+                                  std::uint32_t requestedWorkers,
+                                  std::uint64_t memoryBytes);
+
 /// A construction job retains freezes and reusable seeds for its lifetime.
 /// The process cache additionally retains prepared roots for replay.
 class CorrectionRootCache final {

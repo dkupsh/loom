@@ -8,6 +8,15 @@
 
 namespace loom::pnr::detail {
 
+std::uint32_t memoryLimitedWorkerCount(std::uint64_t workerMemoryBytes,
+                                       std::uint64_t workerReservationBytes) {
+  if (workerReservationBytes == 0)
+    return 1;
+  return static_cast<std::uint32_t>(
+      std::clamp(workerMemoryBytes / workerReservationBytes, UINT64_C(1),
+                 std::uint64_t{std::numeric_limits<std::uint32_t>::max()}));
+}
+
 SpatialPnrWorkerAllocation resolveWorkerAllocation(
     std::uint32_t configuredWorkerCount, std::uint32_t restartCount,
     const SpatialActiveProblemStatistics &problemStatistics,
@@ -53,14 +62,8 @@ SpatialPnrWorkerAllocation resolveWorkerAllocation(
         *executionBudget.memoryBytes > sharedBytes
             ? *executionBudget.memoryBytes - sharedBytes
             : 0;
-    const std::uint64_t memoryWorkers =
-        allocation.workerScratchReservationBytes == 0
-            ? 1
-            : std::max(UINT64_C(1),
-                       workerBytes / allocation.workerScratchReservationBytes);
-    allocation.memoryLimitedWorkerCount =
-        static_cast<std::uint32_t>(std::min<std::uint64_t>(
-            memoryWorkers, std::numeric_limits<std::uint32_t>::max()));
+    allocation.memoryLimitedWorkerCount = memoryLimitedWorkerCount(
+        workerBytes, allocation.workerScratchReservationBytes);
     allocation.actualWorkerCount = std::min(
         allocation.actualWorkerCount, *allocation.memoryLimitedWorkerCount);
   }

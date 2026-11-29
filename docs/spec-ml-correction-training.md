@@ -134,10 +134,15 @@ member, a learning target, or a training metric.
 
 The builder validates the structure of the shared counterpart config before
 constructing roots. The annealing owner checks the calibration reservation
-when scratch is needed. For any witness owner failure, the manifest records
-the problem, the `Assignment` source, and the typed reason with its owner. Independently
+when scratch is needed, using the builtin
+[worker scratch ceiling](spec-pnr-provider-builtin.md#spatial-restart-sequence).
+For a deterministic witness owner failure, the manifest records the problem, the
+`Assignment` source, and the typed reason with its owner. Independently
 constructed candidates, including full assignments listed by the corpus,
-remain eligible for construction and adoption.
+remain eligible for construction and adoption. The builder sizes the
+problem pool using available execution memory and the counterpart's
+calibration reservation. A resource exhaustion failure leaves construction
+incomplete and prevents publication of the split manifests.
 
 Every candidate root is constructed by the environment before admission, in
 one order: source in the table order of the curriculum's source mix, then
@@ -230,6 +235,10 @@ A manifest's digest is the SHA-256 of its canonical JSON bytes: sorted keys,
 no insignificant whitespace, UTF-8. The **corpus digest** is the SHA-256 of
 the concatenated raw 32-byte Train, Validation, and Test manifest digests, in
 that order.
+
+Every split manifest is independent of worker count and host memory limits.
+Only a complete construction publishes a canonical corpus. Files staged
+during incomplete construction confer no admission.
 
 Data is selected only through a manifest. Recursive discovery of root files
 is forbidden, because it would also find holdouts and rejected candidates. A

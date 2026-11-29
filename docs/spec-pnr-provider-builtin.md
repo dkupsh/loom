@@ -308,11 +308,13 @@ canonical restart zero supplies a deterministic retained-scratch estimate for
 the active problem; that already-required result is retained and is not
 generated again. The shared frozen-problem projection is charged once.
 Spatial annealing reserves one calibration delta per configured proposal.
-The annealing owner bounds that reservation by the host's physical memory
-capacity and the process address-space limit where available. The reserved
-vector capacity contributes to retained worker scratch. A representable
-reservation above those limits or a failed allocation is an `Annealing`
-owner failure.
+Each delta is 16 bytes. The annealing scratch owner caps this reservation
+at 16 MiB per worker and returns a typed `Annealing` owner failure above
+that ceiling. It selects the calibration quantile in the reserved sample
+storage. Worker admission includes the configured reservation for any
+admissible calibration count, even if restart zero did not reach calibration.
+An allocation failure during annealing reports resource exhaustion with
+the `Annealing` owner.
 Root-complete exhaustive ranking may transfer its already constructed
 ordinal-zero seed to this same owner; the handoff is consumed once and its
 initializer and routing work is charged once. The formal owner still performs

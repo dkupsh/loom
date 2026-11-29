@@ -48,6 +48,7 @@ enum class CorrectionEnvironmentFailure : std::uint8_t {
   Precondition,
   OwnerInternal,
   RewardCapacity,
+  ResourceExhausted,
 };
 
 class CorrectionEnvironmentError final

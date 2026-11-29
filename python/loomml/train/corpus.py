@@ -13,6 +13,7 @@ import hashlib
 import itertools
 import json
 import os
+import resource
 import subprocess
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
@@ -487,6 +488,19 @@ def _worker_count(workers):
     return workers
 
 
+def _available_worker_memory():
+    page_bytes = os.sysconf("SC_PAGE_SIZE")
+    available = max(0, os.sysconf("SC_AVPHYS_PAGES")) * page_bytes
+    address_limit, _ = resource.getrlimit(resource.RLIMIT_AS)
+    if address_limit != resource.RLIM_INFINITY:
+        try:
+            mapped_pages = int(Path("/proc/self/statm").read_text().split()[0])
+        except FileNotFoundError:
+            mapped_pages = 0
+        available = min(available, max(0, address_limit - mapped_pages * page_bytes))
+    return available
+
+
 def populate(
     config: CorpusConfig,
     real_inventory: Path,
@@ -789,7 +803,7 @@ def construct_roots(
     construction_work_limits: Mapping[core.WorkUnit, int] | None = None,
     workers: int | None = None,
 ) -> CorrectionCorpus:
-    """Construct and admit roots from the split populations in a corpus directory."""
+    """Construct and admit roots, publishing manifests only for a complete build."""
     directory = Path(directory).resolve()
     workers = _worker_count(workers)
     limits = tuple((construction_work_limits or {}).items())
@@ -811,7 +825,8 @@ def construct_roots(
     if settings["environment_descriptor_version"] != view.identity.environment_descriptor:
         raise ValueError("population environment descriptor mismatch")
     counterpart = codec.decode_config(settings["counterpart_config"])
-    view.validate_counterpart(counterpart)
+    workers = core.construction_worker_count(
+        view, counterpart, workers, _available_worker_memory())
     seed = settings["corpus_seed"]
     assignments_by_problem = defaultdict(list)
     for assignment in assignments:

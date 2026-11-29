@@ -275,6 +275,8 @@ struct InternalSpatialPnrGeneration final {
   InternalSpatialPnrGenerationReason reason;
   SpatialPnrGenerationAccounting accounting;
   std::string diagnostic;
+  /// A physical allocation failed during execution.
+  bool resourceExhausted = false;
 };
 
 using SpatialPnrGenerationOutcome =

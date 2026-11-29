@@ -19,6 +19,14 @@ namespace loom::pnr {
 
 struct SpatialPathFinderSeed;
 
+class SpatialAnnealingScratchExhausted final
+    : public llvm::ErrorInfo<SpatialAnnealingScratchExhausted> {
+public:
+  static char ID;
+  void log(llvm::raw_ostream &stream) const override;
+  std::error_code convertToErrorCode() const override;
+};
+
 struct SpatialAnnealingStatistics final {
   bool interrupted = false;
   bool exactClosureReached = false;
@@ -97,10 +105,9 @@ struct SpatialAnnealingStatistics final {
 /// domains, transition machinery, and calibration samples.
 class SpatialAnnealingSearchScratch final {
 public:
-  static llvm::Error
-  validateCalibrationCapacity(const ResolvedPnrAnnealingPolicy &policy);
-  static llvm::Error
-  validateCalibrationReservation(const ResolvedPnrAnnealingPolicy &policy);
+  /// Returns the reservation for an admissible calibration proposal count.
+  static std::optional<std::size_t>
+  calibrationReservationBytes(const ResolvedPnrAnnealingPolicy &policy);
 
   llvm::Expected<SpatialAnnealingStatistics>
   run(SpatialCandidateStateHandle &candidate, std::uint64_t seedAttemptOrdinal,
@@ -120,6 +127,8 @@ public:
       SpatialPnrWorkLedgerView workLedger = {});
 
   std::size_t retainedStorageBytes() const;
+  std::size_t
+  reservedStorageBytes(const ResolvedPnrAnnealingPolicy &policy) const;
 
 private:
   /// Classifies one Action probe failure. A missing kind means the failure

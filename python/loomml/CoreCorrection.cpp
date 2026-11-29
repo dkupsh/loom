@@ -42,6 +42,7 @@ enum class FailureFamily : std::uint8_t {
   MalformedView,
   FingerprintMismatch,
   OwnerInternal,
+  ResourceExhausted,
   RootRejection,
 };
 
@@ -72,6 +73,8 @@ FailureFamily familyOf(Failure reason) {
   case Failure::OwnerInternal:
   case Failure::RewardCapacity:
     return FailureFamily::OwnerInternal;
+  case Failure::ResourceExhausted:
+    return FailureFamily::ResourceExhausted;
   case Failure::ProblemRejected:
   case Failure::RestartOrdinal:
   case Failure::ReplayDescriptor:
@@ -100,6 +103,7 @@ struct ExceptionTypes final {
   PyObject *malformedView = nullptr;
   PyObject *fingerprintMismatch = nullptr;
   PyObject *ownerInternal = nullptr;
+  PyObject *resourceExhausted = nullptr;
 };
 
 /// Module-lifetime references, created once at import.
@@ -145,6 +149,8 @@ PyObject *exceptionType(const NativeFailure &failure) {
     return exceptions.fingerprintMismatch;
   case FailureFamily::OwnerInternal:
     return exceptions.ownerInternal;
+  case FailureFamily::ResourceExhausted:
+    return exceptions.resourceExhausted;
   }
   return exceptions.ownerInternal;
 }
@@ -1151,7 +1157,8 @@ void bindEnums(nb::module_ &module) {
       .value("EPISODE_INDEX_EXHAUSTED", Failure::EpisodeIndexExhausted)
       .value("PRECONDITION", Failure::Precondition)
       .value("OWNER_INTERNAL", Failure::OwnerInternal)
-      .value("REWARD_CAPACITY", Failure::RewardCapacity);
+      .value("REWARD_CAPACITY", Failure::RewardCapacity)
+      .value("RESOURCE_EXHAUSTED", Failure::ResourceExhausted);
   nb::enum_<Owner>(module, "OwnerReason")
       .value("FROZEN_MODEL_CONSTRUCTION", Owner::FrozenModelConstruction)
       .value("SEED_CONSTRUCTION", Owner::SeedConstruction)
@@ -1657,6 +1664,15 @@ void bindValues(nb::module_ &module) {
           },
           nb::arg("view"), nb::arg("problem"), nb::arg("store"),
           nb::arg("counterpart"));
+  module.def("construction_worker_count",
+             [](const ResolvedCorrectionEnvironmentView &view,
+                const ConfigBytes &counterpart, std::uint32_t workers,
+                std::uint64_t memoryBytes) {
+               auto config = take(unlocked(
+                   [&] { return view.adoptCounterpart(counterpart.view()); }));
+               return correctionConstructionWorkerCount(config, workers,
+                                                        memoryBytes);
+             });
   auto process =
       nb::cast(&CorrectionRootCache::process(), nb::rv_policy::reference);
   for (const char *method :
@@ -1781,12 +1797,12 @@ void bindEnvironment(nb::module_ &module) {
 /// The exception each native reason raises, and the reasons root
 /// construction returns as data, derived from the classification above.
 void bindFailureTable(nb::module_ &module) {
-  static_assert(static_cast<unsigned>(Failure::RewardCapacity) == 36,
+  static_assert(static_cast<unsigned>(Failure::ResourceExhausted) == 37,
                 "bind every CorrectionEnvironmentFailure");
   nb::dict raised;
   nb::list rejections;
   nb::object members = module.attr("Failure").attr("__members__");
-  if (nb::len(members) != 37)
+  if (nb::len(members) != 38)
     throw std::runtime_error("the Failure enum binding is incomplete");
   for (nb::handle member : members.attr("values")()) {
     const auto reason = nb::cast<Failure>(member);
@@ -1823,6 +1839,8 @@ void bindCorrection(nb::module_ &core) {
       newException(module, "FingerprintMismatchError", exceptions.base);
   exceptions.ownerInternal =
       newException(module, "OwnerInternalError", exceptions.base);
+  exceptions.resourceExhausted =
+      newException(module, "ResourceExhaustedError", exceptions.base);
   if (pthread_atfork(nullptr, nullptr, afterForkInChild))
     throw std::runtime_error("cannot register the fork handler");
   bindEnums(module);

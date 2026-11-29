@@ -8,7 +8,7 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Error.h"
-#include "llvm/Support/MathExtras.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
 #include <limits>
@@ -17,11 +17,6 @@
 #include <system_error>
 #include <type_traits>
 #include <utility>
-
-#if defined(__unix__) || defined(__APPLE__)
-#include <sys/resource.h>
-#include <unistd.h>
-#endif
 
 using namespace loom;
 using namespace loom::pnr;
@@ -335,35 +330,25 @@ void emitSpatialActionEvent(
 
 } // namespace
 
-llvm::Error SpatialAnnealingSearchScratch::validateCalibrationCapacity(
-    const ResolvedPnrAnnealingPolicy &policy) {
-  if (policy.calibrationProposalCount >
-      std::vector<dse::ObjectiveWideValue>{}.max_size())
-    return searchError("calibration sample capacity exceeds host size_t");
-  return llvm::Error::success();
+char SpatialAnnealingScratchExhausted::ID;
+
+void SpatialAnnealingScratchExhausted::log(llvm::raw_ostream &stream) const {
+  stream << "Spatial annealing could not allocate scratch";
 }
 
-llvm::Error SpatialAnnealingSearchScratch::validateCalibrationReservation(
+std::error_code SpatialAnnealingScratchExhausted::convertToErrorCode() const {
+  return std::make_error_code(std::errc::not_enough_memory);
+}
+
+std::optional<std::size_t>
+SpatialAnnealingSearchScratch::calibrationReservationBytes(
     const ResolvedPnrAnnealingPolicy &policy) {
-  std::uint64_t budget = std::numeric_limits<std::uint64_t>::max();
-#if defined(_SC_PHYS_PAGES)
-  const long pages = ::sysconf(_SC_PHYS_PAGES);
-  const long pageBytes = ::sysconf(_SC_PAGESIZE);
-  if (pages > 0 && pageBytes > 0)
-    budget = llvm::SaturatingMultiply<std::uint64_t>(pages, pageBytes);
-#endif
-#if defined(RLIMIT_AS)
-  struct rlimit addressSpace;
-  if (::getrlimit(RLIMIT_AS, &addressSpace) == 0 &&
-      addressSpace.rlim_cur != RLIM_INFINITY)
-    budget = std::min<std::uint64_t>(budget, addressSpace.rlim_cur);
-#endif
+  constexpr std::size_t maximumCalibrationBytes = 16 * 1024 * 1024;
+  static_assert(sizeof(dse::ObjectiveWideValue) == 16);
   if (policy.calibrationProposalCount >
-      budget / sizeof(dse::ObjectiveWideValue))
-    return llvm::createStringError(
-        std::make_error_code(std::errc::not_enough_memory),
-        "Spatial annealing calibration reservation exceeds host memory capacity");
-  return llvm::Error::success();
+      maximumCalibrationBytes / sizeof(dse::ObjectiveWideValue))
+    return std::nullopt;
+  return policy.calibrationProposalCount * sizeof(dse::ObjectiveWideValue);
 }
 
 llvm::Expected<std::optional<SpatialActionTransitionFailureKind>>
@@ -406,7 +391,7 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
     std::uint64_t seedAttemptOrdinal,
     const ResolvedPnrAnnealingSearch &annealingSearch,
     ExecutionControlView executionControl,
-    SpatialPnrWorkLedgerView workLedger) {
+    SpatialPnrWorkLedgerView workLedger) try {
   if (!candidateHandle)
     return searchError("candidate owner is null");
   SpatialCandidateState &candidate = *candidateHandle;
@@ -440,19 +425,12 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
     return statistics;
   }
   const ResolvedPnrAnnealingPolicy &annealing = annealingSearch.annealing;
-  if (auto error = validateCalibrationCapacity(annealing))
-    return std::move(error);
-  if (auto error = validateCalibrationReservation(annealing))
-    return std::move(error);
+  if (!calibrationReservationBytes(annealing))
+    return searchError(
+        "Spatial annealing calibration reservation exceeds the scratch limit");
   positiveCalibrationDeltas_.clear();
-  try {
-    positiveCalibrationDeltas_.reserve(
-        static_cast<std::size_t>(annealing.calibrationProposalCount));
-  } catch (const std::bad_alloc &) {
-    return llvm::createStringError(
-        std::make_error_code(std::errc::not_enough_memory),
-        "Spatial annealing could not reserve calibration scratch");
-  }
+  positiveCalibrationDeltas_.reserve(
+      static_cast<std::size_t>(annealing.calibrationProposalCount));
   if (llvm::Error error = actionDomain_.prepare(problem))
     return std::move(error);
   if (llvm::Error error =
@@ -1180,6 +1158,8 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
   emitProvisionalHandshakeProjectionStatistics(
       actionExecutor_.handshakeProjectionStatistics(), seedAttemptOrdinal);
   return statistics;
+} catch (const std::bad_alloc &) {
+  return llvm::make_error<SpatialAnnealingScratchExhausted>();
 }
 
 std::size_t SpatialAnnealingSearchScratch::retainedStorageBytes() const {
@@ -1187,4 +1167,13 @@ std::size_t SpatialAnnealingSearchScratch::retainedStorageBytes() const {
          actionExecutor_.retainedStorageBytes() +
          retainedBytes(positiveCalibrationDeltas_) +
          retainedBytes(inactiveActionKeys_);
+}
+
+std::size_t SpatialAnnealingSearchScratch::reservedStorageBytes(
+    const ResolvedPnrAnnealingPolicy &policy) const {
+  const std::size_t calibrationBytes =
+      retainedBytes(positiveCalibrationDeltas_);
+  return retainedStorageBytes() - calibrationBytes +
+         std::max(calibrationBytes,
+                  calibrationReservationBytes(policy).value_or(0));
 }

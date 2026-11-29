@@ -3,6 +3,8 @@
 import argparse
 import hashlib
 import json
+import os
+import resource
 import shutil
 import subprocess
 import sys
@@ -16,6 +18,7 @@ def arguments():
         parser.add_argument(name, type=Path)
     parser.add_argument("--order", choices=("torch-first", "core-first"))
     parser.add_argument("--relocated", action="store_true")
+    parser.add_argument("--resource-case", choices=("address-space-limits", "allocation-failure"))
     return parser.parse_args()
 
 
@@ -251,7 +254,6 @@ def verify_rejections(work, fixture):
 
 def verify_witness_failure(work, fixture, ordinary, listed):
     for counterpart_name in ("unrepresentable_calibration_counterpart",
-                             "oversized_calibration_counterpart",
                              "oversized_proposals_counterpart"):
         view, counterpart = write_populations(work, fixture, "limited_config", counterpart_name)
         view.validate_counterpart(counterpart)
@@ -273,6 +275,71 @@ def verify_witness_failure(work, fixture, ordinary, listed):
         assert not accepted and len(failures) == view.restart_count
         assert all(failure == reason for _, failure in failures)
         assert all(row["feasibility"] == "Unknown" for row in payload["admitted"])
+
+
+def verify_resource_cases(args, work, fixture):
+    command = [sys.executable, "-I", __file__,
+               *(str(getattr(args, name)) for name in
+                 ("site", "fixture", "generator", "clang", "loom_cc", "work")),
+               "--order", "core-first", "--resource-case"]
+    for case, counterpart in (
+        ("address-space-limits", "oversized_calibration_counterpart"),
+        ("allocation-failure", "allocation_failure_counterpart"),
+    ):
+        target = args.work / case
+        target.mkdir()
+        for directory in ("artifact-store", "train", "validation", "test"):
+            shutil.copytree(work / directory, target / directory)
+        write_populations(target, fixture, "limited_config", counterpart)
+        env = os.environ | {"OPENBLAS_NUM_THREADS": "1"}
+        if case == "allocation-failure":
+            source = Path(__file__).with_name("CalibrationAllocationFault.c")
+            library = target / "fail-allocation.so"
+            subprocess.run([args.clang, "-shared", "-fPIC", source, "-o", library], check=True)
+            env.update(LD_PRELOAD=str(library.resolve()),
+                       LOOM_TEST_CALIBRATION_ALLOC_BYTES=str(fixture["calibration_fault_bytes"]))
+        subprocess.run([*command, case], env=env, check=True)
+
+
+def assert_deterministic_reservation(work):
+    settings = json.loads((work / "train.population.json").read_bytes())
+    view = core.EnvironmentView.project(codec.decode_config(settings["config"]))
+    counterpart = codec.decode_config(settings["counterpart_config"])
+    limits = resource.getrlimit(resource.RLIMIT_AS)
+    results = []
+    try:
+        # At 8 GiB process mappings leave no room for an 8 GiB allocation.
+        for address_space, workers in ((4 << 30, 1), (8 << 30, 4)):
+            resource.setrlimit(resource.RLIMIT_AS, (address_space, limits[1]))
+            view.validate_counterpart(counterpart)
+            result = corpus.construct_roots(work, workers=workers)
+            for manifest in result.manifests:
+                manifest.adopt(work)
+            results.append(result)
+    finally:
+        resource.setrlimit(resource.RLIMIT_AS, limits)
+    assert tuple(m.canonical_bytes for m in results[0].manifests) == tuple(
+        m.canonical_bytes for m in results[1].manifests)
+    train = results[1].manifest(corpus.Split.TRAIN)
+    accepted, rejected = candidates(work, train, "AnnealingFailure")
+    assert not accepted and len(rejected) == view.restart_count
+    reason = {"kind": "Failure", "code": "OWNER_INTERNAL", "owner": "ANNEALING"}
+    assert all(failure == reason for _, failure in rejected)
+    assert {
+        "problem": settings["problems"][0]["problem"],
+        "source": "Assignment", "reason": reason,
+    } in json.loads(train.canonical_bytes)["rejected"]
+
+
+def assert_incomplete_construction(work):
+    try:
+        corpus.construct_roots(work, workers=2)
+    except core.ResourceExhaustedError as error:
+        assert error.reason is core.Failure.RESOURCE_EXHAUSTED
+        assert error.owner is core.OwnerReason.ANNEALING
+    else:
+        raise AssertionError("allocation failure published a canonical corpus")
+    assert not list(work.glob("*.manifest.json"))
 
 
 def verify_relocated(work):
@@ -347,6 +414,11 @@ def main():
     global core, corpus, codec
     from loomml._core import correction as core
     from loomml.train import _corpus_codec as codec, corpus
+    if args.resource_case:
+        check = (assert_deterministic_reservation if args.resource_case == "address-space-limits"
+                 else assert_incomplete_construction)
+        check(args.work / args.resource_case)
+        return
     if args.order == "core-first":
         assert "torch" not in sys.modules and "ray" not in sys.modules
         import torch
@@ -360,6 +432,7 @@ def main():
     if args.order == "core-first":
         verify_rejections(work, fixture)
         verify_temporary_violation_policy(fixture, store)
+        verify_resource_cases(args, work, fixture)
     print(args.order, "verified correction corpus manifest and native construction")
 
 

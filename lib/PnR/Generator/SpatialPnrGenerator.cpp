@@ -735,8 +735,10 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
     runRestart(0);
     // Only the ordinary executor and tail supply the builtin estimate.
     // The observation, trace and incumbent reservation was computed above.
+    const auto &restart = restartResults.front();
     workerScratchReservationBytes = reserveWithBuiltinScratch(
-        restartResults.front().workerScratchRetainedBytes);
+        policy ? restart.workerScratchRetainedBytes
+               : restart.workerScratchReservationBytes);
     firstPendingRestart = 1;
   }
   detail::SpatialPnrWorkerAllocation workerAllocation =
@@ -858,6 +860,13 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
     }
   }
 
+  for (const auto &restart : resultRestarts) {
+    if (restart.resourceExhausted) {
+      llvm::consumeError(std::move(accountingErrors));
+      return InternalSpatialPnrGeneration{restart.internalReason, accounting,
+                                          restart.diagnostic, true};
+    }
+  }
   if (accountingErrors)
     return internal(InternalSpatialPnrGenerationReason::AccountingOverflow,
                     accounting, std::move(accountingErrors));

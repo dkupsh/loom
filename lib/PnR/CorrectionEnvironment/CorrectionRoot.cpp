@@ -2,6 +2,7 @@
 
 #include "Common/ArtifactLocalReference.h"
 #include "Fabric/Artifact/FabricArtifact.h"
+#include "Generator/SpatialPnrExecution.h"
 #include "Generator/SpatialPnrRestart.h"
 #include "PnR/SpatialAnnealingSearch.h"
 #include "PnR/SpatialCanonicalSeed.h"
@@ -25,6 +26,13 @@ using SeedKey = std::pair<ProblemKey, std::uint32_t>;
 using RootKey =
     std::tuple<SeedKey, std::size_t, std::vector<std::pair<PnrIndex, PnrIndex>>,
                std::optional<ComponentViewDigest::Storage>>;
+
+llvm::Error generationError(const InternalSpatialPnrGeneration &failure) {
+  return llvm::make_error<CorrectionEnvironmentError>(
+      failure.resourceExhausted ? Failure::ResourceExhausted
+                                : Failure::OwnerInternal,
+      failure.diagnostic, failure.reason);
+}
 
 struct CachedError final {
   Failure kind;
@@ -265,8 +273,14 @@ constructCandidate(const FrozenSpatialPnrProblemHandle &problem,
       auto result = annealing.run(
           *candidate, ordinal, counterpart->policy().search.annealingSearch(),
           {}, work.ledger());
-      if (!result)
-        return ownerError(Owner::Annealing, result.takeError());
+      if (!result) {
+        auto error = result.takeError();
+        if (error.isA<SpatialAnnealingScratchExhausted>())
+          return llvm::make_error<CorrectionEnvironmentError>(
+              Failure::ResourceExhausted, llvm::toString(std::move(error)),
+              Owner::Annealing);
+        return ownerError(Owner::Annealing, std::move(error));
+      }
       if (result->interrupted)
         return llvm::make_error<CorrectionEnvironmentError>(
             Failure::OwnerInternal, "uncontrolled annealing was interrupted",
@@ -301,6 +315,19 @@ constructCandidate(const FrozenSpatialPnrProblemHandle &problem,
 }
 
 } // namespace
+
+std::uint32_t
+correctionConstructionWorkerCount(const ResolvedPnrConfigView &counterpart,
+                                  std::uint32_t requestedWorkers,
+                                  std::uint64_t memoryBytes) {
+  const auto calibrationBytes =
+      SpatialAnnealingSearchScratch::calibrationReservationBytes(
+          counterpart.policy().search.annealingSearch().annealing);
+  if (!calibrationBytes)
+    return requestedWorkers;
+  return std::min(requestedWorkers, detail::memoryLimitedWorkerCount(
+                                        memoryBytes, *calibrationBytes));
+}
 
 struct CorrectionRootCache::Storage final {
   Memo<ProblemKey, CorrectionProblemAdmission> problems;
@@ -365,8 +392,7 @@ CorrectionRootCache::counterpartWitnesses(
         auto outcome = generateSpatialMappings(inputs);
         if (const auto *error =
                 std::get_if<InternalSpatialPnrGeneration>(&outcome))
-          return llvm::make_error<CorrectionEnvironmentError>(
-              Failure::OwnerInternal, error->diagnostic, error->reason);
+          return generationError(*error);
         if (std::holds_alternative<InterruptedSpatialPnrGeneration>(outcome))
           return llvm::make_error<CorrectionEnvironmentError>(
               Failure::OwnerInternal,
@@ -431,8 +457,7 @@ llvm::Expected<PreparedCorrectionRootHandle> CorrectionRootCache::prepare(
     const auto &outcome = std::get<SpatialPnrGenerationOutcome>(*admission);
     if (const auto *internal =
             std::get_if<InternalSpatialPnrGeneration>(&outcome))
-      return llvm::make_error<CorrectionEnvironmentError>(
-          Failure::OwnerInternal, internal->diagnostic, internal->reason);
+      return generationError(*internal);
     return llvm::make_error<CorrectionEnvironmentError>(
         Failure::ProblemRejected, "problem failed a provider pre-restart check",
         std::nullopt, outcome);
@@ -535,8 +560,12 @@ llvm::Expected<PreparedCorrectionRootHandle> CorrectionRootCache::prepare(
     std::get<2>(key).emplace_back(binding.realization, binding.value);
   auto result = storage_->roots->get(key, [&]() -> llvm::Expected<RootResult> {
     auto prepared = build();
-    if (!prepared)
-      return CachedError::take(prepared.takeError());
+    if (!prepared) {
+      auto saved = CachedError::take(prepared.takeError());
+      if (saved.kind == Failure::ResourceExhausted)
+        return saved.error();
+      return saved;
+    }
     return std::move(*prepared);
   });
   if (!result)

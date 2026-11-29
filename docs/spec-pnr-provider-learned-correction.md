@@ -39,7 +39,7 @@ loom.spatial_pnr.config.16.0
 loom.spatial_pnr.freeze.2.28
 loom.mapping.pnr.objective 3.5
 selected FabricPhysicalTimingProfile descriptor and digest
-loom.spatial_pnr.correction 2.2
+loom.spatial_pnr.correction 2.3
 ModelParameterBundle root of the selected policy, or under replay the
   SpatialCorrectionTrace that names it
 ```

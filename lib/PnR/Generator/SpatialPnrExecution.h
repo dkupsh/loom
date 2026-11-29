@@ -27,6 +27,9 @@ struct SpatialPnrWorkerAllocation final {
   bool memoryCalibrated = false;
 };
 
+std::uint32_t memoryLimitedWorkerCount(std::uint64_t workerMemoryBytes,
+                                       std::uint64_t workerReservationBytes);
+
 SpatialPnrWorkerAllocation resolveWorkerAllocation(
     std::uint32_t configuredWorkerCount, std::uint32_t restartCount,
     const SpatialActiveProblemStatistics &problemStatistics,

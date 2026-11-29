@@ -197,8 +197,11 @@ SpatialRestartResult restartInternal(InternalSpatialPnrGenerationReason reason,
 SpatialRestartResult restartInternal(InternalSpatialPnrGenerationReason reason,
                                      SpatialPnrGenerationAccounting accounting,
                                      llvm::Error error) {
-  return restartInternal(reason, std::move(accounting),
-                         llvm::toString(std::move(error)));
+  const bool resourceExhausted = error.isA<SpatialAnnealingScratchExhausted>();
+  auto result = restartInternal(reason, std::move(accounting),
+                                llvm::toString(std::move(error)));
+  result.resourceExhausted = resourceExhausted;
+  return result;
 }
 
 SpatialRestartResult restartInterrupted(
@@ -854,12 +857,17 @@ SpatialRestartResult detail::runSpatialRestart(
   SpatialRestartResult result =
       runSpatialRestartImpl(problem, attempt, executionControl, annealing, tail,
                             std::move(preparedSeedHandoff));
-  const std::uint64_t searchBytes = annealing.retainedStorageBytes();
   const std::uint64_t tailBytes = tail.retainedStorageBytes();
+  const auto withTail = [tailBytes](std::uint64_t searchBytes) {
+    return tailBytes +
+           std::min(searchBytes,
+                    std::numeric_limits<std::uint64_t>::max() - tailBytes);
+  };
   result.workerScratchRetainedBytes =
-      searchBytes > std::numeric_limits<std::uint64_t>::max() - tailBytes
-          ? std::numeric_limits<std::uint64_t>::max()
-          : searchBytes + tailBytes;
+      withTail(annealing.retainedStorageBytes());
+  result.workerScratchReservationBytes =
+      withTail(annealing.reservedStorageBytes(
+          problem->config().policy().search.annealingSearch().annealing));
   return result;
 }
 

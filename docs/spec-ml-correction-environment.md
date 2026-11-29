@@ -481,7 +481,8 @@ following:
 * a correction run started at the root would not end at run start.
 
 A root that fails any check is rejected with a typed reason and is never
-repaired. A provider change that alters construction must change a replay
+repaired. Resource exhaustion aborts construction and permits retrying the
+same recipe. A provider change that alters construction must change a replay
 descriptor, so stale roots are rejected rather than reinterpreted: the
 freeze descriptor versions the frozen domains and hard relations that a
 root's bindings are checked against, and the correction descriptor versions
@@ -489,7 +490,8 @@ root admission, the start state, transition outcomes, and work charges.
 Correction 2.1 records the full `Assignment` check against `C`'s
 temporary-violation policy. Correction 2.2 records partial starts with
 pending recurrence timing for unbound endpoints, as defined by Spatial
-freeze 2.28. Because the
+freeze 2.28. Correction 2.3 records the builtin calibration scratch ceiling
+for `AnnealingFailure` admission. Because the
 fingerprint includes the correction descriptor, a new correction version also
 refuses every capture, curriculum, and checkpoint made under the earlier one,
 even for the same `C`.
