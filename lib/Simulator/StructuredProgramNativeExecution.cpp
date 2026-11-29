@@ -1205,7 +1205,7 @@ llvm::Expected<NativeProgramExecutionResult> executePreparedProgramModule(
   }
   if (workloadCaptureNames && workloadCaptureNames->memoryRoot)
     native_detail::bindWorkloadCaptureAllocationBases(
-        *module, *workloadCaptureNames->memoryRoot);
+        *module, *workloadCaptureNames, entry.getSymName());
   auto native = detail::lowerStructuredModuleToLlvm(std::move(module));
   if (!native)
     return native.takeError();

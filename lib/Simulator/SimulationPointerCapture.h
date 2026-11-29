@@ -16,7 +16,10 @@ threadMemorySourceForRoot(const dataflow::CanonicalLogicalMemoryRootView &root,
 /// Return an SSA base known to originate at a finite allocation on every
 /// direct call path. The base is available at the native memory-root callback.
 mlir::Value nativeCaptureAllocationBase(mlir::Value pointer,
-                                        mlir::Operation *callback);
+                                        mlir::Operation *callback,
+                                        llvm::StringRef entrySymbol,
+                                        llvm::ArrayRef<mlir::LLVM::CallOp>
+                                            invocationPath = {});
 
 struct PointerValueTargetProjection final {
   SimulationPointerValueTargetCapture target;

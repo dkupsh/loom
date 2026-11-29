@@ -204,6 +204,11 @@ the live object even when the one-past address equals a different object's
 base. The recorded offset remains one past the end. At a shared address
 boundary, the provider rejects the capture when the live backing object
 cannot be proved.
+The proof follows closed direct callers within the exact native entry's
+invocation. A descriptor load may supply a base through its proved reaching
+store or a local initializer whose address has only read-only uses. The
+descriptor proof excludes the capture callbacks in its analysis projection.
+The native execution still observes every capture callback.
 
 Source-backed capture uses one invocation-local object registry for globals,
 stack allocations, runtime allocations, descriptor-reached objects, aliases,

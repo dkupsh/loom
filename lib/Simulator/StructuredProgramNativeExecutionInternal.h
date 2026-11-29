@@ -141,7 +141,8 @@ llvm::Expected<WorkloadCaptureCallbackNames> instrumentWorkloadBackedCapture(
     const WorkloadBackedSimulationInputCapturePlan &plan);
 
 void bindWorkloadCaptureAllocationBases(mlir::ModuleOp module,
-                                        llvm::StringRef memoryRootCallback);
+                                        const WorkloadCaptureCallbackNames &,
+                                        llvm::StringRef entrySymbol);
 
 llvm::Expected<NativeStructuredProgramObservations>
 visitProjectedWorkloadBackedSimulationInputCaptures(
