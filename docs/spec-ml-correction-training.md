@@ -65,6 +65,15 @@ owners:
     operations; and
   * Spatial versus Temporal PEs.
 
+  Let `N` be the total resident site count, `S` the Spatial site count,
+  and `p` the configured expensive-site fraction in integer parts per
+  thousand, from 0 through 1000.
+  The total expensive-capability site count is `E = floor(N * p / 1000)`.
+  Apportion `E` in proportion to the Spatial and Temporal site counts.
+  Spatial receives `floor((E * S + floor(N / 2)) / N)` sites, which rounds
+  its exact share to the nearest integer and gives exact half-site ties to
+  Spatial. Temporal receives the remainder of `E`.
+
   The corpus configuration owns each split's Fabric list, sampled over these
   axes within the split's interconnect variants, and the pairing. Each
   synthetic identity is generated for one paired Fabric of its split, which
