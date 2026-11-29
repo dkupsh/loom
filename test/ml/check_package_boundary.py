@@ -22,6 +22,8 @@ def main():
         assert Path(module.__file__).resolve().is_relative_to(site), module
     for child in pkgutil.walk_packages(env.__path__, env.__name__ + "."):
         importlib.import_module(child.name)
+    corpus = importlib.import_module("loomml.train.corpus")
+    assert Path(corpus.__file__).resolve().is_relative_to(site), corpus
 
 
 if __name__ == "__main__":
