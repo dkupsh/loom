@@ -718,8 +718,12 @@ backend advice.
 The current Structured Schedule generator consumes a finite set of exact
 Structured Program references and one exact finalized Fabric. It derives one
 invocation-local proposal for every canonical atomic schedule coordinate that
-passes the cheap exact analysis gates and emits the input set plus every
-distinct materialized child allowed by the central plan's output demand. A
+passes the cheap exact analysis gates. With a finite output demand, the
+provider reserves up to two slots for distinct materialized schedules while
+keeping room for at least one unchanged parent when the intent permits
+pass-through. It fills unused slots with deferred unchanged parents in
+canonical input order. Selecting all available outputs ends exploration
+before another parent's SCoP analysis. A
 proposal is not an Artifact or another Schedule representation: it binds the
 typed decision and any frozen exact-SCoP view already produced for that loop to
 the exact enumerating Fabric reference. Provider materialization and exact
@@ -740,6 +744,13 @@ trip count is not emitted by this generator. Dynamic, non-host-representable,
 prime, and unit trip counts have no such SCF factor decision in the current
 contract; other generator families or later invocations may still transform
 their enclosing structure.
+
+For exact vector SCoP analysis, a signed zero-based unit-step i32 loop whose
+projected upper bound directly sign-extends an i32 LLVM callable entry
+argument can use that invariant as an exact parameter when the Affine
+provider cannot construct its index set. The relation bounds the parameter
+to the i32 range and constrains the iteration to `0 <= iv < upper`. Access,
+alias, dependence and materialization checks still apply independently.
 
 The general exact polyhedral analysis domain is a top-level unit-step
 `scf.for` or `affine.for` tree whose complete statement domains, accesses,
@@ -1090,15 +1101,15 @@ inspected loop scopes, every syntactically present schedule coordinate before
 its exact legality/capability gate, exact polyhedral dependence-provider
 queries, generated proposals selected by the independent bounds, and actual
 materialization attempts. A dependence or schedule refusal carries the query
-count already consumed, so failed proof work enters the same ledger. A typed
-refusal
-consumes its attempt but no distinct output slot; a later proposal may fill
-that slot until the attempt grant is exhausted. A materialized identity no-op
-or a child identity already present in the output set likewise consumes its
-attempt without publishing a self edge or occupying another output slot.
+count already consumed, so failed proof work enters the same ledger. Before
+an attempt, the provider screens Fabric-backed vector reduction masks and
+single-loop pinned polyhedral schedules whose cloned pointer address actor
+has no exact Fabric resource. A materialization refusal or a duplicate child
+discovered during materialization consumes an attempt and leaves the output
+slot available.
 
 The provider for this behavior has implementation semantic identity
-`loom.compiler.structured_schedule.generator.v14`. Results from an earlier
+`loom.compiler.structured_schedule.generator.v15`. Results from an earlier
 semantic identity cannot be reinterpreted as this candidate domain.
 
 ### Structured ExecutionShape Generator
@@ -1133,7 +1144,11 @@ target-code-generation choice may cross the ExecutionShape boundary.
 
 The resolved current component view is empty. Worker count and cached typed
 candidates are invocation-local execution policy and do not change the finite
-semantic domain. A cache entry is keyed by the exact Structured Artifact
+semantic domain. Under a finite output demand the
+`loom.compiler.structured_execution_shape.generator.v3` provider offers each
+parent its first eligible variant in canonical parent order before offering
+any parent's second variant. An unchanged parent participates in the first
+pass. A cache entry is keyed by the exact Structured Artifact
 reference and must match its already validated canonical bytes; it is removable
 and cannot serve as a second candidate authority.
 

@@ -435,7 +435,7 @@ void descriptorOwnsOnlyStructuredPreClosure() {
   const loom::dse::CandidateGeneratorDescriptor &descriptor =
       loom::dse::structuredExecutionShapeCandidateGeneratorDescriptor();
   if (descriptor.implementationSemanticIdentity !=
-      "loom.compiler.structured_execution_shape.generator.v2")
+      "loom.compiler.structured_execution_shape.generator.v3")
     fail("execution-shape descriptor retained its D0 semantic identity");
   if (descriptor.inputSlots.size() != 1)
     fail("execution-shape descriptor retained a non-Structured input");

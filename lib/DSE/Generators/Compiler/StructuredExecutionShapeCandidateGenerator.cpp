@@ -97,7 +97,7 @@ const CandidateGeneratorOwnerLineagePayloadContract lineageContract{
 const CandidateGeneratorDescriptor descriptor{
     structuredExecutionShapeCandidateGeneratorKind,
     "compiler.structured_execution_shape",
-    "loom.compiler.structured_execution_shape.generator.v2",
+    "loom.compiler.structured_execution_shape.generator.v3",
     inputSlots,
     outputSlots,
     ResolvedDseConfigViewContract{descriptorBytes(), validateConfig},
@@ -161,6 +161,42 @@ invokeProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
     truncated = true;
     return false;
   };
+  const auto publishDecision =
+      [&](const ArtifactRootReference &reference,
+          const frontend::StructuredExecutionShapeDecision &decision,
+          frontend::MaterializedStructuredOwnershipCandidate parent)
+      -> llvm::Error {
+    auto child = frontend::materializeStructuredExecutionShapeDecision(
+        std::move(parent), decision);
+    if (!child)
+      return child.takeError();
+    auto published =
+        frontend::publishStructuredProgram(child->structuredProgram, store);
+    if (!published)
+      return published.takeError();
+    if (llvm::Error error = recordStructuredCandidate(
+            reference, *published, decision, std::move(*child), store))
+      return error;
+    auto ownerPayload =
+        frontend::encodeStructuredExecutionShapeDecision(decision);
+    if (!ownerPayload)
+      return ownerPayload.takeError();
+    lineageEdges.push_back(CandidateGeneratorLineageEdge{
+        CandidateGeneratorLineageEdgeKind::CandidateDecision,
+        CandidateGeneratorOutputSlotRef(0),
+        *published,
+        {reference},
+        std::move(*ownerPayload)});
+    outputs.push_back(std::move(*published));
+    ++consumedDecisionAttempts;
+    return llvm::Error::success();
+  };
+
+  struct ParentDecisions final {
+    const ArtifactRootReference *reference;
+    std::vector<frontend::StructuredExecutionShapeDecision> decisions;
+  };
+  std::vector<ParentDecisions> deferred;
   for (const ArtifactRootReference &reference :
        inputBindings[StructuredProgramsInput].artifacts) {
     auto parent = cloneParentState(invocation, reference, store);
@@ -185,40 +221,33 @@ invokeProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
       continue;
     }
 
-    for (auto item : llvm::enumerate(*decisions)) {
+    if (!outputAvailable())
+      continue;
+    if (llvm::Error error =
+            publishDecision(reference, decisions->front(), std::move(*parent)))
+      return std::move(error);
+    if (decisions->size() > 1)
+      deferred.push_back({&reference, std::move(*decisions)});
+  }
+
+  for (std::size_t variant = 1; !truncated; ++variant) {
+    bool hasVariant = false;
+    for (const auto &parent : deferred) {
+      if (variant >= parent.decisions.size())
+        continue;
       if (!outputAvailable())
         break;
-      const frontend::StructuredExecutionShapeDecision &decision = item.value();
-      llvm::Expected<frontend::MaterializedStructuredOwnershipCandidate>
-          candidate = item.index() == 0
-                          ? std::move(parent)
-                          : cloneParentState(invocation, reference, store);
+      hasVariant = true;
+      auto candidate = cloneParentState(invocation, *parent.reference, store);
       if (!candidate)
         return candidate.takeError();
-      auto child = frontend::materializeStructuredExecutionShapeDecision(
-          std::move(*candidate), decision);
-      if (!child)
-        return child.takeError();
-      auto published =
-          frontend::publishStructuredProgram(child->structuredProgram, store);
-      if (!published)
-        return published.takeError();
-      if (llvm::Error error = recordStructuredCandidate(
-              reference, *published, decision, std::move(*child), store))
+      if (llvm::Error error =
+              publishDecision(*parent.reference, parent.decisions[variant],
+                              std::move(*candidate)))
         return std::move(error);
-      auto ownerPayload =
-          frontend::encodeStructuredExecutionShapeDecision(decision);
-      if (!ownerPayload)
-        return ownerPayload.takeError();
-      lineageEdges.push_back(CandidateGeneratorLineageEdge{
-          CandidateGeneratorLineageEdgeKind::CandidateDecision,
-          CandidateGeneratorOutputSlotRef(0),
-          *published,
-          {reference},
-          std::move(*ownerPayload)});
-      outputs.push_back(std::move(*published));
-      ++consumedDecisionAttempts;
     }
+    if (!hasVariant)
+      break;
   }
   std::vector<CandidateGeneratorOutputBinding> outputBindings = {
       {CandidateGeneratorOutputSlotRef(0), std::move(outputs)}};
