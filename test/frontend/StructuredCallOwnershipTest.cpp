@@ -1,3 +1,5 @@
+#include "OwnershipTestFabric.h"
+
 #include "ADG/Builtin.h"
 #include "Common/ArtifactStore.h"
 #include "Dataflow/IR/OperationSchema.h"
@@ -438,7 +440,7 @@ void exactDirectCallSiteProducesAnInlineCandidate() {
     fail("decision domain omitted the exact no-inline coordinate");
   auto unresolved =
       loom::frontend::materializeStructuredSpatialOwnershipDecision(
-          program, {kernel}, *noInlineDecision);
+          program, {kernel}, *noInlineDecision, design.roots().front());
   if (unresolved)
     fail("a general call entered a materialized Spatial region");
   bool classifiedNonFinalizable = false;
@@ -479,7 +481,7 @@ void exactDirectCallSiteProducesAnInlineCandidate() {
       loom::frontend::DirectCallInliningDecision{helper};
   auto invalidCandidate =
       loom::frontend::materializeStructuredSpatialOwnershipDecision(
-          program, {kernel}, invalid);
+          program, {kernel}, invalid, design.roots().front());
   if (invalidCandidate)
     fail("a non-call operation was accepted as an inline call site");
   bool invalidBecameCandidateRejection = false;
@@ -494,7 +496,7 @@ void exactDirectCallSiteProducesAnInlineCandidate() {
 
   auto materialized =
       take(loom::frontend::materializeStructuredSpatialOwnershipDecision(
-          program, {kernel}, *inlineDecision));
+          program, {kernel}, *inlineDecision, design.roots().front()));
   if (!materialized.blockActivityLineage.empty())
     fail("direct-call inlining published a non-exact activity projection");
   bool retainedCallInSpatialRegion = false;
@@ -556,7 +558,7 @@ void exactDirectCallLeafProducesAnAtomicCandidate() {
 
   auto unresolved =
       loom::frontend::materializeStructuredSpatialOwnershipDecision(
-          program, {call}, decisions.front());
+          program, {call}, decisions.front(), builtinOwnershipTestFabric());
   if (unresolved)
     fail("a direct-call leaf entered a Spatial region without inlining");
   bool classifiedNonFinalizable = false;
@@ -578,7 +580,7 @@ void exactDirectCallLeafProducesAnAtomicCandidate() {
 
   auto materialized =
       take(loom::frontend::materializeStructuredSpatialOwnershipDecision(
-          program, {call}, decisions.back()));
+          program, {call}, decisions.back(), builtinOwnershipTestFabric()));
   bool sawThreadLaunch = false;
   bool sawCallerMultiply = false;
   bool sawCallInSpatialRegion = false;
@@ -609,7 +611,7 @@ void exactDirectCallLeafDropsDeadResultsAtTheOwnershipBoundary() {
 
   auto materialized =
       take(loom::frontend::materializeStructuredSpatialOwnershipDecision(
-          program, {call}, *inlineDecision));
+          program, {call}, *inlineDecision, builtinOwnershipTestFabric()));
   bool sawZeroResultSpatial = false;
   bool sawCallInSpatialRegion = false;
   materialized.structuredProgram.module().walk(
@@ -651,7 +653,7 @@ void nestedStructuredScopeRequiresExactActivityObservations() {
     fail("nested structured scope omitted its exact inline coordinate");
   auto materialized =
       take(loom::frontend::materializeStructuredSpatialOwnershipDecision(
-          program, {loop}, *inlineDecision));
+          program, {loop}, *inlineDecision, builtinOwnershipTestFabric()));
   if (!materialized.blockActivityLineage.empty())
     fail("nested direct-call inlining published aggregate callee activity as "
          "an exact candidate projection");
@@ -674,7 +676,7 @@ void pinnedInlinerRefusalIsCandidateLocal() {
   if (inlineDecision == decisions.end())
     fail("pinned-inliner refusal was hidden from the decision domain");
   auto rejected = loom::frontend::materializeStructuredSpatialOwnershipDecision(
-      program, {kernel}, *inlineDecision);
+      program, {kernel}, *inlineDecision, builtinOwnershipTestFabric());
   if (rejected)
     fail("a no-inline callable was inlined");
   bool candidateLocal = false;
@@ -738,7 +740,7 @@ void callablePreflightRejectsAnUnregisteredIntrinsic() {
   if (inlineDecision == decisions.end())
     fail("caller omitted the exact inline decision");
   auto rejected = loom::frontend::materializeStructuredSpatialOwnershipDecision(
-      program, {caller}, *inlineDecision);
+      program, {caller}, *inlineDecision, builtinOwnershipTestFabric());
   if (rejected)
     fail("an unregistered intrinsic entered the inlined Spatial candidate");
   bool candidateLocal = false;
@@ -785,7 +787,7 @@ void topLevelCalleeAllocationUsesTheMaterializedGraphFrontier() {
     fail("allocating callee omitted the exact inline decision");
   auto materialized =
       take(loom::frontend::materializeStructuredSpatialOwnershipDecision(
-          program, {caller}, *inlineDecision));
+          program, {caller}, *inlineDecision, design.roots().front()));
   auto finalized = take(loom::frontend::finalizeSpatialOwnershipCandidate(
       std::move(materialized), design.roots().front()));
   const auto &view = finalized.canonicalDataflow.view();
@@ -842,7 +844,7 @@ void selectedDynamicPointerServiceCutIsNonFinalizable() {
     fail("descriptor-pointer loop did not have one exact decision");
 
   auto rejected = loom::frontend::materializeStructuredSpatialOwnershipDecision(
-      program, {loop}, decisions.front());
+      program, {loop}, decisions.front(), builtinOwnershipTestFabric());
   if (rejected)
     fail("an unbound dynamic pointer service entered a Spatial candidate");
   bool classifiedNonFinalizable = false;
@@ -927,7 +929,7 @@ module attributes {
     fail("the inline's address domain lost an exact projection");
   auto materialized =
       take(loom::frontend::materializeStructuredSpatialOwnershipDecision(
-          program, {scope}, *rootRelative));
+          program, {scope}, *rootRelative, builtinOwnershipTestFabric()));
   unsigned stores = 0;
   materialized.structuredProgram.module().walk(
       [&](loom::SpatialRegionOp spatial) {

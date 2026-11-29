@@ -375,11 +375,16 @@ semantics; this step introduces no input-specific rewriting or target fallback.
 The code-generation diagnostic reports total, IR optimization, and object
 emission durations from this one invocation.
 
-HostCore staging of a selected correctly rounded cosine links the
-freestanding cosine runtime. The runtime accepts binary32 and binary64,
-evaluates in round-to-nearest ties-to-even, and restores the caller's
-floating-point control and exception flags. It neither reads nor writes
-`errno`. The native functional oracle evaluates the same operation with MPFR.
+HostCore executable linking binds unconstrained scalar binary32 and binary64
+`llvm.cos` calls without `afn` to the freestanding cosine runtime. This single
+binding covers selected staging code and the strict version of the same
+operation in a host-only comparison image. Approximate intrinsics, constrained
+intrinsics, and ordinary source-library calls retain their existing lowering.
+The runtime evaluates in round-to-nearest ties-to-even, restores the caller's
+floating-point control and exception flags, and has no `errno` effects. The
+native functional oracle uses MPFR for finite operands. For every NaN or
+infinity operand, the runtime and oracle return the same positive canonical
+quiet NaN in the result format, matching the RISC-V convention.
 
 The runtime adapts the MIT-licensed CORE-MATH cosine sources from revision
 `ab06d0343b076ad2f076c3d5968f84c3d6f4e4c2`. The upstream SHA-256 values are
@@ -389,7 +394,10 @@ The runtime adapts the MIT-licensed CORE-MATH cosine sources from revision
 `src/binary64/cos/cos.c`. The vendored files retain their license notices.
 The freestanding adaptation uses canonical quiet NaNs, bounded integer
 rounding for the exact reduction helpers, and a trap for the upstream
-internal rounding-test failure.
+internal rounding-test failure. The offline build verifies the vendored
+hashes and reverses the recorded adaptation patch to verify the upstream
+hashes. The frontend revision fingerprints the runtime sources and their
+executable lowering owner.
 
 Generated runtime glue is derived only after the exact SystemMapping has
 selected executable contexts. A host callable may be replaced by Thread

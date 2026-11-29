@@ -1647,8 +1647,8 @@ materializeStructuredSpatialOwnershipDecision(
     const StructuredProgramCandidate &parent,
     const SpatialOwnershipScope &scope,
     const SpatialOwnershipDecisionPoint &decision,
-    llvm::ArrayRef<StructuredOperationSourceProvenance> sourceProvenance,
-    const fabric::FinalizedFabricRoot *exactFabric) {
+    const fabric::FinalizedFabricRoot &exactFabric,
+    llvm::ArrayRef<StructuredOperationSourceProvenance> sourceProvenance) {
   auto prepared = prepareSpatialOwnershipSelection(parent, scope, decision,
                                                    sourceProvenance);
   if (!prepared)
@@ -1670,9 +1670,8 @@ materializeStructuredSpatialOwnershipDecision(
             materializePreparedOperation(*prepared, prepared->operation))
       return std::move(error);
   }
-  if (exactFabric)
-    if (llvm::Error error = detail::stageHostCosines(*prepared, *exactFabric))
-      return std::move(error);
+  if (llvm::Error error = detail::stageHostCosines(*prepared, exactFabric))
+    return std::move(error);
   return finalizeStructuredOwnershipCandidate(*prepared);
 }
 

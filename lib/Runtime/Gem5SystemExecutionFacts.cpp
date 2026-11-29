@@ -33,6 +33,7 @@
 #include "Runtime/Gem5SimulationBinding.h"
 #include "Runtime/Gem5SpatialChannel.h"
 #include "Runtime/Gem5SpatialChannelPlan.h"
+#include "Runtime/GuestStackABI.h"
 #include "Simulator/SimulationArtifacts.h"
 #include "Simulator/SimulationExecution.h"
 #include "Simulator/SpatialInvocation.h"
@@ -1660,10 +1661,12 @@ deriveFactsUncached(const EvaluationRequest &request,
     maximumCpuId = std::max(maximumCpuId, processor.parameters.cpuId);
   auto stackCount = checkedAdd(maximumCpuId, 1, "gem5 stack count");
   if (!stackCount ||
-      *stackCount > std::numeric_limits<std::uint64_t>::max() / kGem5StackBytes)
+      *stackCount > std::numeric_limits<std::uint64_t>::max() /
+                        guestInvocationStackBytes)
     return invalid("gem5 stack arena size overflows uint64");
   auto stackEnd =
-      checkedAdd(stackBase, *stackCount * kGem5StackBytes, "gem5 stack arena");
+      checkedAdd(stackBase, *stackCount * guestInvocationStackBytes,
+                 "gem5 stack arena");
   if (!stackEnd)
     return stackEnd.takeError();
   if (*stackEnd > memoryEnd)
@@ -1724,7 +1727,7 @@ deriveFactsUncached(const EvaluationRequest &request,
                       *hostReturnAddress,
                       dispatchAddress,
                       stackBase,
-                      kGem5StackBytes,
+                      guestInvocationStackBytes,
                       *memory,
                       systemRuntime.maximumSimulatedTicks,
                       std::move(artifactDependencies),

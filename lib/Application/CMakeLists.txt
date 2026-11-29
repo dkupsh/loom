@@ -1,4 +1,5 @@
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
+find_package(Git REQUIRED)
 
 add_library(LoomApplicationPortfolio
   Manifest.cpp
@@ -105,6 +106,19 @@ add_custom_command(
   VERBATIM
 )
 set(cosine_sources "${CMAKE_CURRENT_SOURCE_DIR}/FreestandingMath")
+set(cosine_provenance "${CMAKE_CURRENT_BINARY_DIR}/CoreMathCosineVerified")
+add_custom_command(
+  OUTPUT "${cosine_provenance}"
+  COMMAND "${Python3_EXECUTABLE}" "${cosine_sources}/verify_core_math.py"
+    "${cosine_sources}/core-math-cosine.json" "${GIT_EXECUTABLE}"
+  COMMAND "${CMAKE_COMMAND}" -E touch "${cosine_provenance}"
+  DEPENDS "${cosine_sources}/verify_core_math.py"
+    "${cosine_sources}/core-math-cosine.json"
+    "${cosine_sources}/core-math-cosine.patch.json"
+    "${cosine_sources}/Cosine.c" "${cosine_sources}/Cosine.h"
+    "${cosine_sources}/CoreMathCos.inc" "${cosine_sources}/CoreMathCosf.inc"
+  VERBATIM
+)
 foreach(operation IN ITEMS Cos Cosf)
   set(part "${CMAKE_CURRENT_BINARY_DIR}/LoomFreestanding_${operation}.bc")
   set(format_option)
@@ -116,8 +130,7 @@ foreach(operation IN ITEMS Cos Cosf)
     COMMAND "${LLVM_TOOLS_BINARY_DIR}/clang"
       ${LOOM_FREESTANDING_TARGET_OPTIONS} -std=c17 -ffp-contract=off -fno-math-errno
       ${format_option} -c "${cosine_sources}/Cosine.c" -o "${part}"
-    DEPENDS "${cosine_sources}/Cosine.c" "${cosine_sources}/Cosine.h"
-      "${cosine_sources}/CoreMath${operation}.inc"
+    DEPENDS "${cosine_provenance}"
     VERBATIM
   )
   list(APPEND cosine_bitcode "${part}")

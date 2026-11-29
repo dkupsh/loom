@@ -164,7 +164,7 @@ llvm::Expected<OwnershipAttemptResult> materializeOwnershipWorkItem(
     llvm::ArrayRef<frontend::StructuredOperationSourceProvenance>
         sourceProvenance) {
   auto candidate = frontend::materializeStructuredSpatialOwnershipDecision(
-      parent, workItem.scope, workItem.decision, sourceProvenance, &fabric);
+      parent, workItem.scope, workItem.decision, fabric, sourceProvenance);
   if (!candidate) {
     std::optional<StructuredOwnershipCandidateRejectionRecord> rejection;
     llvm::Error unhandled = llvm::handleErrors(

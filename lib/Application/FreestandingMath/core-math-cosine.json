@@ -1,0 +1,26 @@
+{
+  "upstream_repository": "https://gitlab.inria.fr/core-math/core-math",
+  "upstream_revision": "ab06d0343b076ad2f076c3d5968f84c3d6f4e4c2",
+  "upstream_sources": [
+    {
+      "upstream_path": "src/binary64/cos/cos.c",
+      "upstream_sha256": "cb3c1c305f8f49bb49ae1903554ce4c0466461fe48e2e3f96b66da5ae20c601d",
+      "vendored_path": "CoreMathCos.inc"
+    },
+    {
+      "upstream_path": "src/binary32/cos/cosf.c",
+      "upstream_sha256": "acf28c798f4994c050ab51ba2994596f35b33e718d39fb83da2a208b05bdd8cf",
+      "vendored_path": "CoreMathCosf.inc"
+    }
+  ],
+  "adaptation_patch": {
+    "path": "core-math-cosine.patch.json",
+    "sha256": "98e3b4864c76c7a854b30de7068bf521604c06e26582f06f0d3208311b834d92"
+  },
+  "vendored_sha256": {
+    "CoreMathCos.inc": "2a5fa93d991b097deab182dad2304d177d63536b633517e2c23d545a4b4a42a6",
+    "CoreMathCosf.inc": "47ce26e04d327ba1b0acacb3d7e89e985332d1e1bf2b790bfe018d131ffa2675",
+    "Cosine.c": "6127f9a047e107095fbc9bfc7786e1d91f65d20333da378827e8f98e67948ccb",
+    "Cosine.h": "b7d56ffc7b9b76cf5a3fe8903efbf6970223ee782f46e3b466eab876e29bc770"
+  }
+}

@@ -61,6 +61,7 @@ add_executable(loom-pre-mapping-compilation-test
 add_executable(loom-synthetic-shape-witness-test SyntheticShapeWitnessTest.cpp)
 
 target_link_libraries(loom-synthetic-shape-witness-test PRIVATE
+  LoomADGBuilder
   LoomFrontendCompilation
   LoomFrontendRaising
   LoomSyntheticWitness
@@ -73,6 +74,7 @@ if(LLVM_LINK_LLVM_DYLIB AND TARGET LLVM)
   target_link_libraries(loom-synthetic-shape-witness-test PRIVATE LLVM)
 else()
   target_link_libraries(loom-synthetic-shape-witness-test PRIVATE
+  LoomADGBuilder
     LLVMCore
     LLVMIRReader
     LLVMSupport
@@ -388,6 +390,7 @@ add_executable(loom-source-backed-attention-channel-test
 )
 
 target_link_libraries(loom-source-backed-attention-channel-test PRIVATE
+  LoomADGBuilder
   LoomFrontendCompilation
   LoomSimulator
   MLIRDataflow

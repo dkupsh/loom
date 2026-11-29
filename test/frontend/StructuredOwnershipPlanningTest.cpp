@@ -1,3 +1,5 @@
+#include "OwnershipTestFabric.h"
+
 #include "StructuredOwnershipEvaluationTestSupport.h"
 
 #include "ADG/Builtin.h"
@@ -548,7 +550,7 @@ void ownershipLineageRejectsAnOutOfRangeScope() {
   llvm::consumeError(invalidCallEncoding.takeError());
   auto invalidCallMaterialization =
       loom::frontend::materializeStructuredSpatialOwnershipDecision(
-          parent, validScope, invalidCallPoint);
+          parent, validScope, invalidCallPoint, builtinOwnershipTestFabric());
   if (invalidCallMaterialization)
     fail("ownership materializer accepted an unknown direct-call "
          "specialization");
@@ -565,7 +567,7 @@ void ownershipLineageRejectsAnOutOfRangeScope() {
   llvm::consumeError(invalidWidthEncoding.takeError());
   auto invalidWidthMaterialization =
       loom::frontend::materializeStructuredSpatialOwnershipDecision(
-          parent, validScope, invalidWidthPoint);
+          parent, validScope, invalidWidthPoint, builtinOwnershipTestFabric());
   if (invalidWidthMaterialization)
     fail("ownership materializer accepted an unsupported root-relative width");
   llvm::consumeError(invalidWidthMaterialization.takeError());

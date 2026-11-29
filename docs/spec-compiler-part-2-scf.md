@@ -1505,11 +1505,19 @@ decision.
 
 The caller allocates one typed staging object per cosine from the exact
 iteration extent and passes its pointer across the ordinary thread boundary.
-The selected graph imports the object through the existing memory-service
-relation and loads at the matching induction value. The staged value retains
-its source format. Source-backed replay executes the pre-pass and captures the
-actual staged bytes as graph inputs. This allocation belongs to the caller and
-uses the same lifetime as the launch and its retirement wait.
+The exact Fabric participates in every ownership materialization. The total
+staging extent per root is the checked sum of every buffer's element count
+times its element size. The HostCore ABI allows up to 16 KiB per root, one
+quarter of the 64 KiB guest invocation stack, and reserves the remaining
+space for ordinary stack use. Oversized staging receives a typed exact-Fabric
+admission refusal before allocation or replay.
+
+The selected graph imports each staging object through the existing
+memory-service relation as a naturally aligned, read-only argument disjoint
+from the kernel's other objects. It loads the original format at the matching
+induction value. Source-backed replay executes the pre-pass and captures the
+actual staged bytes as graph inputs. The caller owns each allocation through
+the launch and its retirement wait.
 
 The current `SpatialOwnershipDecisionPoint` contract represents candidate-local direct
 call inlining with an optional exact parent-local operation reference. The

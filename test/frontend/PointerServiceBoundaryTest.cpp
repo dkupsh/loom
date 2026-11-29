@@ -1,3 +1,5 @@
+#include "OwnershipTestFabric.h"
+
 #include "ADG/Builtin.h"
 #include "Common/ArtifactStore.h"
 #include "Dataflow/IR/DataflowOps.h"
@@ -161,7 +163,7 @@ loom::frontend::MaterializedOwnershipCandidate lowerPointerAddressedCandidate(
 
   auto structured =
       take(loom::frontend::materializeStructuredSpatialOwnershipDecision(
-          program, scope, decision));
+          program, scope, decision, fabric));
   auto projected = take(
       loom::lowering::lowerStructuredProgramToCanonicalDataflowWithProjection(
           structured.structuredProgram));
@@ -363,7 +365,8 @@ module attributes {
             *domain.back().addressProjection))
       fail("explicit index width changed the exact address domain");
     return loom::frontend::materializeStructuredSpatialOwnershipDecision(
-        program, {function}, pointerAddressed ? domain.back() : domain.front());
+        program, {function}, pointerAddressed ? domain.back() : domain.front(),
+        builtinOwnershipTestFabric());
   };
 
   for (llvm::StringRef name : {"fixed", "fixed_bounded"}) {
@@ -503,7 +506,7 @@ void equalWidthWrappingProjectionRefused() {
           fail("wrapping fixture lost its independent address projections");
         auto relative =
             loom::frontend::materializeStructuredSpatialOwnershipDecision(
-                program, {function}, domain.front());
+                program, {function}, domain.front(), builtinOwnershipTestFabric());
         if (bounded) {
           auto candidate = take(std::move(relative));
           (void)take(
@@ -536,7 +539,7 @@ void equalWidthWrappingProjectionRefused() {
           fail("wrapping offset did not receive a typed projection refusal");
         auto pointer =
             take(loom::frontend::materializeStructuredSpatialOwnershipDecision(
-                program, {function}, domain.back()));
+                program, {function}, domain.back(), builtinOwnershipTestFabric()));
         auto lowered =
             take(loom::lowering::
                      lowerStructuredProgramToCanonicalDataflowWithProjection(

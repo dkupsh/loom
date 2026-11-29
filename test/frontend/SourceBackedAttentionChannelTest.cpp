@@ -1,3 +1,5 @@
+#include "OwnershipTestFabric.h"
+
 #include "Dataflow/IR/DataflowCanonicalArtifact.h"
 #include "Dataflow/IR/DataflowOps.h"
 #include "Frontend/Compilation/OwnershipCandidateGenerator.h"
@@ -81,7 +83,7 @@ materializeCallLeaf(const loom::frontend::StructuredProgramCandidate &parent,
          callee);
   auto child =
       take(loom::frontend::materializeStructuredSpatialOwnershipDecision(
-          parent, {call}, *selected));
+          parent, {call}, *selected, builtinOwnershipTestFabric()));
   return std::move(child.structuredProgram);
 }
 

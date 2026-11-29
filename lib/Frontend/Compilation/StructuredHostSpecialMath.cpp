@@ -9,6 +9,7 @@
 #include "Frontend/Compilation/FabricCapabilityIndex.h"
 #include "Frontend/IR/LoomDialect.h"
 #include "Frontend/IR/LoomOps.h"
+#include "Runtime/GuestStackABI.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -21,6 +22,7 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/Support/CheckedArithmetic.h"
 
 namespace loom::frontend::detail {
 namespace {
@@ -101,7 +103,8 @@ mlir::Value stageElementAddress(mlir::OpBuilder &builder, mlir::Location loc,
 
 void appendStageBuffer(dataflow::ThreadLaunchOp launch,
                        dataflow::ThreadOp thread, loom::SpatialRegionOp spatial,
-                       mlir::Value buffer, mlir::BlockArgument &spatialBuffer) {
+                       mlir::Value buffer, unsigned alignment,
+                       mlir::BlockArgument &spatialBuffer) {
   auto type = buffer.getType();
   auto loc = buffer.getLoc();
   llvm::SmallVector<mlir::Type> inputs(thread.getFunctionType().getInputs());
@@ -112,7 +115,13 @@ void appendStageBuffer(dataflow::ThreadLaunchOp launch,
     arguments.push_back(
         mlir::function_interface_impl::getArgAttrDict(thread, i));
   mlir::Builder builder(thread.getContext());
-  arguments.push_back(builder.getDictionaryAttr({}));
+  using LLVM = mlir::LLVM::LLVMDialect;
+  arguments.push_back(builder.getDictionaryAttr({
+      builder.getNamedAttr(LLVM::getNoAliasAttrName(), builder.getUnitAttr()),
+      builder.getNamedAttr(LLVM::getReadonlyAttrName(), builder.getUnitAttr()),
+      builder.getNamedAttr(LLVM::getAlignAttrName(),
+                           builder.getI64IntegerAttr(alignment)),
+  }));
   thread.setFunctionType(builder.getFunctionType(inputs, {}));
   mlir::function_interface_impl::setAllArgAttrDicts(thread, arguments);
   mlir::BlockArgument formal =
@@ -187,6 +196,19 @@ llvm::Error stageHostCosines(PreparedSpatialOwnershipSelection &prepared,
       }))
     return refuse("cosines do not share one exact ordered iteration domain");
 
+  std::uint64_t stagingBytes = 0;
+  for (auto cosine : cosines) {
+    const auto bytes = llvm::checkedMulUnsigned(
+        static_cast<std::uint64_t>(domain->extent),
+        static_cast<std::uint64_t>(cosine.getType().getIntOrFloatBitWidth() / 8));
+    const auto total = bytes ? llvm::checkedAddUnsigned(stagingBytes, *bytes)
+                             : std::nullopt;
+    if (!total || *total > runtime::hostPrepassStagingBytes)
+      return refuse(llvm::Twine("cosine staging exceeds the HostCore capacity of ") +
+                    llvm::Twine(runtime::hostPrepassStagingBytes) + " bytes");
+    stagingBytes = *total;
+  }
+
   mlir::IRMapping mapping;
   auto &threadBody = thread.getBody().front();
   for (auto [argument, operand] : llvm::zip_equal(
@@ -229,8 +251,9 @@ llvm::Error stageHostCosines(PreparedSpatialOwnershipSelection &prepared,
   auto addressType = mlir::LLVM::LLVMPointerType::get(host.getContext());
   llvm::DenseMap<mlir::Operation *, mlir::Value> buffers;
   for (auto cosine : cosines) {
-    auto buffer = mlir::LLVM::AllocaOp::create(hostBuilder, loc, addressType,
-                                               cosine.getType(), count);
+    auto buffer = mlir::LLVM::AllocaOp::create(
+        hostBuilder, loc, addressType, cosine.getType(), count,
+        cosine.getType().getIntOrFloatBitWidth() / 8);
     buffers.try_emplace(cosine, buffer);
   }
   mlir::Value zero = mlir::arith::ConstantIndexOp::create(hostBuilder, loc, 0);
@@ -266,7 +289,7 @@ llvm::Error stageHostCosines(PreparedSpatialOwnershipSelection &prepared,
   for (auto cosine : cosines) {
     mlir::BlockArgument argument;
     appendStageBuffer(launch, thread, spatial, buffers.lookup(cosine),
-                      argument);
+                      cosine.getType().getIntOrFloatBitWidth() / 8, argument);
     mlir::OpBuilder graphBuilder(cosine);
     auto address = stageElementAddress(graphBuilder, cosine.getLoc(), argument,
                                        cosine.getType(), domain->induction);

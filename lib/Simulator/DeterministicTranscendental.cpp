@@ -160,6 +160,11 @@ evaluateDeterministicUnaryMath(dataflow::OperationSchemaId schema,
     return llvm::createStringError(
         std::errc::not_supported,
         "deterministic unary math supports only f16, bf16, f32, and f64");
+  if (schema == dataflow::OperationSchemaId::MathCos &&
+      (&semantics == &llvm::APFloat::IEEEsingle() ||
+       &semantics == &llvm::APFloat::IEEEdouble()) &&
+      (operand.isNaN() || operand.isInfinity()))
+    return llvm::APFloat::getQNaN(semantics);
   if (operand.isNaN())
     return operand.makeQuiet();
 

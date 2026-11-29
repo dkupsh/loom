@@ -1530,7 +1530,8 @@ void operationFmulAddDecisionIsCandidateLocal() {
       loom::frontend::RootRelativeAddressProjection{32}};
   auto owned =
       take(test, loom::frontend::materializeStructuredSpatialOwnershipDecision(
-                     compiled.structuredProgram, {loop}, ownershipDecision));
+                     compiled.structuredProgram, {loop}, ownershipDecision,
+                     design.roots().front()));
   auto shaped =
       take(test, loom::frontend::materializeStructuredExecutionShapeDecision(
                      std::move(owned),
@@ -1641,7 +1642,8 @@ void unifiedOwnershipDomainMaterializesExplicitDecision() {
       loom::frontend::RootRelativeAddressProjection{32}};
   auto owned =
       take(test, loom::frontend::materializeStructuredSpatialOwnershipDecision(
-                     compiled.structuredProgram, *operationScope, decision));
+                     compiled.structuredProgram, *operationScope, decision,
+                     design.roots().front()));
   auto shaped =
       take(test, loom::frontend::materializeStructuredExecutionShapeDecision(
                      std::move(owned),

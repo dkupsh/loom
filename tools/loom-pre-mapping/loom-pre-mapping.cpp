@@ -594,8 +594,8 @@ int main(int argc, char **argv) {
         ownershipOptions.forallOwnershipShape,
         ownershipOptions.directCallSpecializationShape};
     auto owned = loom::frontend::materializeStructuredSpatialOwnershipDecision(
-        explicitInput->structuredProgram, {*callable}, ownershipDecision, {},
-        &design->roots().front());
+        explicitInput->structuredProgram, {*callable}, ownershipDecision,
+        design->roots().front());
     if (!owned)
       return reportError(owned.takeError());
     auto executionShapes =
@@ -650,8 +650,8 @@ int main(int argc, char **argv) {
         ownershipOptions.forallOwnershipShape,
         ownershipOptions.directCallSpecializationShape};
     auto owned = loom::frontend::materializeStructuredSpatialOwnershipDecision(
-        explicitInput->structuredProgram, {*operation}, ownershipDecision, {},
-        &design->roots().front());
+        explicitInput->structuredProgram, {*operation}, ownershipDecision,
+        design->roots().front());
     if (!owned)
       return reportError(owned.takeError());
     auto executionShapes =
