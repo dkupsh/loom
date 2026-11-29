@@ -16,7 +16,10 @@ sys.path.insert(0, str(TEST_ROOT))
 
 import corpus_inventory  # noqa: E402
 import corpus_workload_provider  # noqa: E402
-from corpus_workload_errors import WorkloadProviderError  # noqa: E402
+from corpus_workload_errors import (  # noqa: E402
+    CmsisNnProtocolSourceUnavailable,
+    WorkloadProviderError,
+)
 
 
 def _workload(case: str) -> corpus_inventory.ProgramWorkload:
@@ -835,7 +838,6 @@ class GeneratedCmsisNnProtocolTest(unittest.TestCase):
             "arm-fully-connected-s16-get-buffer-size-mve": "0",
             "arm-svdf-s8-get-buffer-size-dsp": "0",
             "arm-svdf-s8-get-buffer-size-mve": ("kDimensions.n * sizeof(int32_t)"),
-            "arm-convolve-s8-get-buffer-size-mve": "704",
             "arm-depthwise-conv-s8-opt-get-buffer-size-dsp": "330",
             "arm-depthwise-conv-s8-opt-get-buffer-size-mve": "7440",
             "arm-convolve-1-x-n-s4-get-buffer-size": "660",
@@ -851,7 +853,6 @@ class GeneratedCmsisNnProtocolTest(unittest.TestCase):
             "arm-depthwise-conv-wrapper-s4-get-buffer-size-mve": "7440",
             "arm-depthwise-conv-wrapper-s8-get-buffer-size-dsp": "330",
             "arm-depthwise-conv-wrapper-s8-get-buffer-size-mve": "7440",
-            "arm-transpose-conv-s8-get-buffer-size-mve": "3588",
         }
         external_root = corpus_inventory.resolve_externals_root(ROOT)
 
@@ -875,6 +876,48 @@ class GeneratedCmsisNnProtocolTest(unittest.TestCase):
                     self.assertEqual(
                         harness.protocol_symbols(workload.executable),
                         (workload.protocol[0].symbol,),
+                    )
+
+    def test_private_buffer_size_query_compiles_at_its_attested_source(self) -> None:
+        workload = _workload("arm-convolve-s8-get-buffer-size-mve")
+        external_root = corpus_inventory.resolve_externals_root(ROOT)
+        (definition,) = workload.producer.definitions
+        owner = external_root / definition.removeprefix("externals/")
+        with tempfile.TemporaryDirectory(dir=ROOT / "temp") as directory:
+            harness = corpus_workload_provider.materialize_cmsis_nn_harness(
+                (workload,), external_root, Path(directory) / "harness"
+            )
+            (symbol,) = harness.protocol_symbols(workload.executable)
+            adapter = harness.protocol_source(workload.executable)
+            self.assertEqual(harness.inline_definitions(workload.executable), (owner,))
+            self.assertIn(f'#include "{owner}"', adapter.read_text())
+            self.assertIn(
+                f"return {workload.protocol[0].symbol}(input, filter);",
+                adapter.read_text(),
+            )
+            runner = adapter.with_name("OperatorProtocol.c").read_text()
+            self.assertIn(f"{symbol}(&kInputDimensions, &kFilterDimensions)", runner)
+            self.assertIn("const int32_t expected = 704;", runner)
+            cmake = (harness.source_dir / "CMakeLists.txt").read_text()
+            self.assertIn(str(adapter), cmake)
+            self.assertNotIn(definition.removeprefix("externals/cmsis-nn/"), cmake)
+
+    def test_unavailable_protocols_keep_their_original_selection(self) -> None:
+        cases = (
+            "arm-nn-is-convolve-1-x-n",
+            "arm-nn-is-convolve-1x1-fast",
+            "arm-nn-is-convolve-1x1",
+            "arm-transpose-conv-s8-get-buffer-size-mve",
+        )
+        external_root = corpus_inventory.resolve_externals_root(ROOT)
+        for case in cases:
+            with self.subTest(case=case):
+                workload = _workload(case)
+                with self.assertRaisesRegex(
+                    CmsisNnProtocolSourceUnavailable, workload.protocol[0].symbol
+                ):
+                    corpus_workload_provider.validate_cmsis_nn_harness_row(
+                        workload, external_root
                     )
 
     def test_generated_elementwise_mul_protocols_use_independent_oracles(self) -> None:
@@ -1032,9 +1075,6 @@ class GeneratedCmsisNnProtocolTest(unittest.TestCase):
     def test_header_defined_shape_predicates_cover_true_and_false_cases(self) -> None:
         cases = (
             "arm-check-broadcast-required",
-            "arm-nn-is-convolve-1-x-n",
-            "arm-nn-is-convolve-1x1-fast",
-            "arm-nn-is-convolve-1x1",
         )
         external_root = corpus_inventory.resolve_externals_root(ROOT)
 

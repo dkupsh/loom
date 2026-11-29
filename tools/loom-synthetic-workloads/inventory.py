@@ -18,7 +18,8 @@ import corpus_gate
 import corpus_inventory
 import corpus_compilation_environment
 from corpus_d0_evidence import read_d0_evidence
-from corpus_d0_provenance import artifact_evidence
+from corpus_d0_provenance import artifact_evidence, cmsis_nn_adapter_build_evidence
+from corpus_nn_protocol import uses_private_cmsis_nn_adapter
 from corpus_workload_provider import (
     WorkloadProviderError, cmake_provider_directory, effective_protocol_symbols,
     supports_typed_cmsis_dsp_runner, verify_typed_cmsis_dsp_build,
@@ -213,6 +214,19 @@ def corpus_outcomes(args, cases, externals: Path) -> tuple[Path, dict]:
                 ) from exc
             if not expected_protocol or recorded.get("operator_protocol_symbols") != expected_protocol:
                 raise ValueError(f"{case.identity}: d0 operator protocol selection differs")
+            uses_adapter = uses_private_cmsis_nn_adapter(case)
+            if args.corpus_report and uses_adapter:
+                build = cmake_provider_directory(root, case.suite, case.target_profile) / "target"
+                try:
+                    adapter_evidence = cmsis_nn_adapter_build_evidence(
+                        build, case, externals, expected_protocol[0]
+                    )
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    raise ValueError(f"{case.identity}: cannot attest CMSIS-NN private adapter: {exc}") from exc
+                if recorded.get("private_adapter_build_evidence") != adapter_evidence:
+                    raise ValueError(f"{case.identity}: d0 private adapter provenance differs")
+            elif "private_adapter_build_evidence" in recorded and not uses_adapter:
+                raise ValueError(f"{case.identity}: d0 outcome has unexpected private adapter evidence")
             directory = corpus_gate.case_out_dir(root, case)
             evidence = read_d0_evidence(directory / "program.counts.json")
             if (
@@ -224,7 +238,10 @@ def corpus_outcomes(args, cases, externals: Path) -> tuple[Path, dict]:
             ):
                 raise ValueError(f"{case.identity}: d0 selected artifact provenance differs")
         else:
-            if {"artifact_evidence", "operator_protocol_symbols", "unity_build_evidence"} & recorded.keys():
+            if {
+                "artifact_evidence", "operator_protocol_symbols", "unity_build_evidence",
+                "private_adapter_build_evidence",
+            } & recorded.keys():
                 raise ValueError(f"{case.identity}: failed d0 outcome carries successful selection evidence")
             if args.corpus_report:
                 result["category"] = RealFailure(result["category"])

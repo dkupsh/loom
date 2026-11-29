@@ -57,6 +57,7 @@ class _CmakeTarget:
     direct_source: Path | None = None
     operator_sources: tuple[Path, ...] = ()
     compiler_flags: tuple[str, ...] = ()
+    private_adapter: Path | None = None
 
     def __post_init__(self) -> None:
         if (self.case_directory is None) == (self.direct_source is None):
@@ -158,6 +159,8 @@ endforeach()
             f'  "${{LOOM_CMSIS_NN_SOURCE}}/{_cmake_quote(source)}"'
             for source in item.operator_sources
         )
+        if item.private_adapter is not None:
+            operator_sources += f'\n  "{_cmake_quote(item.private_adapter)}"'
         direct_blocks.append(
             f'''add_executable({item.target}
   "{_cmake_quote(item.direct_source)}"
@@ -369,21 +372,34 @@ def materialize_cmsis_nn_harness(
             generated.mkdir(parents=True)
             direct_source = generated / "OperatorProtocol.c"
             direct_source.write_text(projection.source, encoding="utf-8")
+            operator_sources = _operator_sources(
+                workload,
+                external_root,
+                allow_empty=projection.compiled_owner is None,
+            )
+            private_adapter = None
+            if projection.private_adapter is not None:
+                assert projection.compiled_owner is not None
+                private_adapter = generated / "PrivateAdapter.c"
+                private_adapter.write_text(projection.private_adapter, encoding="utf-8")
+                operator_sources = tuple(
+                    source for source in operator_sources
+                    if external_root / "cmsis-nn" / source != projection.compiled_owner
+                )
             targets.append(target)
             protocol_symbol_sets.append(selection.symbols)
-            protocol_sources.append(projection.compiled_owner or direct_source)
+            protocol_sources.append(
+                private_adapter or projection.compiled_owner or direct_source
+            )
             expected_entry_results.append(0)
             inline_definition_sets.append(projection.inline_definition_sources)
             cmake_targets.append(
                 _CmakeTarget(
                     target,
                     direct_source=direct_source,
-                    operator_sources=_operator_sources(
-                        workload,
-                        external_root,
-                        allow_empty=projection.compiled_owner is None,
-                    ),
+                    operator_sources=operator_sources,
                     compiler_flags=workload.compiler_flags,
+                    private_adapter=private_adapter,
                 )
             )
             continue

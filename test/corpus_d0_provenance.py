@@ -14,6 +14,8 @@ from typing import Callable
 
 import corpus_inventory
 import corpus_compilation_environment
+import corpus_nn_workload_provider
+from corpus_link_ownership import load_compilation_owners
 
 
 class CompilerRuntimeError(ValueError):
@@ -179,6 +181,53 @@ def _unity_build_evidence(build_dir: Path) -> dict:
     if (build_dir / "TestCases").resolve(strict=True) != source_dir / "TestCases":
         raise ValueError("CMSIS-NN Unity logical source path differs")
     return {"harness_sha256": _tree_digest(source_dir), **_ninja_build_evidence(build_dir)}
+
+
+def cmsis_nn_adapter_build_evidence(
+    build_dir: Path, case: corpus_inventory.ProgramWorkload,
+    external_root: Path, protocol_symbol: str,
+) -> dict:
+    generated = corpus_nn_workload_provider.select_protocol(
+        case, external_root, protocol_symbol
+    ).generated
+    assert generated is not None and generated.private_adapter is not None
+    assert generated.compiled_owner is not None
+    source_dir = (
+        build_dir.parent / "harness" / "source" / "generated" / "targets" / case.executable
+    ).resolve()
+    adapter = source_dir / "PrivateAdapter.c"
+    runner = source_dir / "OperatorProtocol.c"
+    for path, expected in ((adapter, generated.private_adapter), (runner, generated.source)):
+        if path.read_bytes() != expected.encode("utf-8"):
+            raise ValueError(f"CMSIS-NN generated source differs: {path}")
+    owners, defect = load_compilation_owners(build_dir / "compile_commands.json")
+    if defect is not None:
+        raise ValueError(defect)
+    assert owners is not None
+    adapter_objects = [obj for obj, source in owners if source == adapter]
+    if len(adapter_objects) != 1:
+        raise ValueError("CMSIS-NN private adapter does not have one compiled object")
+    (obj,) = adapter_objects
+    relative = obj.relative_to(build_dir.resolve()).as_posix()
+    resolution = build_dir / "workloads" / f"{case.executable}.resolution.txt"
+    prefix = f"-r={relative},{protocol_symbol},"
+    prevailing = [
+        line for line in resolution.read_text().splitlines()
+        if line.startswith(prefix) and "p" in line.removeprefix(prefix)
+    ]
+    if len(prevailing) != 1:
+        raise ValueError("CMSIS-NN private adapter is not the prevailing protocol definition")
+    deps = _query(["ninja", "-C", str(build_dir), "-t", "deps", relative])
+    if str(generated.compiled_owner.resolve()) not in (
+        str((build_dir / line[4:]).resolve())
+        for line in deps.splitlines() if line.startswith("    ")
+    ):
+        raise ValueError("CMSIS-NN private adapter did not compile its pinned source")
+    return {
+        **_ninja_build_evidence(build_dir),
+        "adapter_object_sha256": file_digest(obj),
+        "resolution_sha256": file_digest(resolution),
+    }
 
 
 def dsp_build_evidence(build_dir: Path) -> dict:

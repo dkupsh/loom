@@ -732,6 +732,16 @@ currently pinned inputs the gate is:
 | Total | 892 |
 
 Profiles, producer aliases, and additional vectors do not multiply this total.
+
+The scalar CMSIS-NN selection for `arm_convolve_s8_get_buffer_size_mve`
+declares its pinned C translation unit as its definition owner. The provider
+compiles that unit with an appended adapter that calls the private helper
+through its original ABI. The independent query vector calls the adapter
+through the linked operator protocol. Build evidence binds the generated
+source, the pinned dependency, the object, and the LLD prevailing-symbol
+resolution. If a selected CMSIS-NN declaration or inline protocol has no
+implementation in the pinned closure, the provider reports
+`workload-provider-unavailable` and the selection remains in the inventory.
 They remain extended coverage and may reuse the same final link and DSE result.
 A pinned manifest, descriptor, build, or submodule change must update the
 selection and review its semantic delta before the strict importer accepts it.

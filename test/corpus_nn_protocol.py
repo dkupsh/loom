@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,7 +17,7 @@ import corpus_nn_matrix
 import corpus_nn_matrix_kernel
 import corpus_nn_pooling
 import corpus_nn_transpose
-from corpus_workload_errors import WorkloadProviderError
+from corpus_workload_errors import CmsisNnProtocolSourceUnavailable, WorkloadProviderError
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,16 @@ class GeneratedCmsisNnProtocol:
     protocol_symbol: str
     compiled_owner: Path | None
     inline_definition_sources: tuple[Path, ...] = ()
+    private_adapter: str | None = None
+
+
+_PRIVATE_CONVOLUTION_QUERY = "arm_convolve_s8_get_buffer_size_mve"
+_PRIVATE_CONVOLUTION_SOURCE = (
+    "externals/cmsis-nn/Source/ConvolutionFunctions/arm_convolve_get_buffer_sizes_s8.c"
+)
+_PRIVATE_CONVOLUTION_SOURCE_SHA256 = (
+    "b5c374866e86bf6a20bebc27bb4694acda13e9df1e830e2844e43ab662479ecb"
+)
 
 
 def _render_in_place_activation(
@@ -440,12 +451,18 @@ def _dimension_pair_query_renderer(
     symbol: str,
     expected: int,
 ) -> Callable[[str], str]:
-    def render(_wrapper_symbol: str) -> str:
+    def render(wrapper_symbol: str) -> str:
+        private = symbol == _PRIVATE_CONVOLUTION_QUERY
+        callable_symbol = wrapper_symbol if private else symbol
+        declaration = (
+            f"int32_t {wrapper_symbol}(const cmsis_nn_dims *, const cmsis_nn_dims *);\n"
+            if private else ""
+        )
         return f"""#include <stdint.h>
 
 #include "arm_nnfunctions.h"
 #include "arm_nnsupportfunctions.h"
-
+{declaration}
 static const cmsis_nn_dims kInputDimensions = {{
     .n = 1, .h = 5, .w = 7, .c = 11,
 }};
@@ -455,7 +472,7 @@ static const cmsis_nn_dims kFilterDimensions = {{
 
 int main(void)
 {{
-    const int32_t result = {symbol}(&kInputDimensions, &kFilterDimensions);
+    const int32_t result = {callable_symbol}(&kInputDimensions, &kFilterDimensions);
     const int32_t expected = {expected};
     return result == expected ? 0 : 1;
 }}
@@ -1210,9 +1227,9 @@ _RENDERERS: dict[tuple[str, str], Callable[[str], str]] = {
         "kDimensions.n * sizeof(int32_t)",
     ),
     (
-        "arm_convolve_s8_get_buffer_size_mve",
+        _PRIVATE_CONVOLUTION_QUERY,
         "int32_t (const cmsis_nn_dims *, const cmsis_nn_dims *)",
-    ): _dimension_pair_query_renderer("arm_convolve_s8_get_buffer_size_mve", 704),
+    ): _dimension_pair_query_renderer(_PRIVATE_CONVOLUTION_QUERY, 704),
     (
         "arm_depthwise_conv_s8_opt_get_buffer_size_dsp",
         "int32_t (const cmsis_nn_dims *, const cmsis_nn_dims *)",
@@ -1634,6 +1651,10 @@ def _compiled_definition_owner(
         for owner in source_owners
         if definition.search(owner.read_text(encoding="utf-8"))
     ]
+    if not owners:
+        raise CmsisNnProtocolSourceUnavailable(
+            f"pinned CMSIS-NN translation units do not define {symbol}"
+        )
     if len(owners) != 1:
         raise WorkloadProviderError(
             "generated CMSIS-NN protocol must resolve one compiled definition: "
@@ -1663,12 +1684,46 @@ def _header_definition_owner(
         )
         if definition.search(owner.read_text(encoding="utf-8"))
     ]
+    if not owners:
+        raise CmsisNnProtocolSourceUnavailable(
+            f"pinned CMSIS-NN headers do not define {symbol}: {workload.identity}"
+        )
     if len(owners) != 1:
         raise WorkloadProviderError(
             "generated CMSIS-NN inline protocol must resolve one definition "
             f"owner: {workload.identity}"
         )
     return owners[0]
+
+
+def _private_convolution_adapter(
+    workload: corpus_inventory.ProgramWorkload,
+    compiled_owner: Path,
+    wrapper_symbol: str,
+) -> str:
+    if workload.sources != (_PRIVATE_CONVOLUTION_SOURCE,) or (
+        hashlib.sha256(compiled_owner.read_bytes()).hexdigest()
+        != _PRIVATE_CONVOLUTION_SOURCE_SHA256
+    ):
+        raise CmsisNnProtocolSourceUnavailable(
+            f"private CMSIS-NN query requires its pinned translation unit: {workload.identity}"
+        )
+    return f"""#include "{compiled_owner.as_posix()}"
+
+__attribute__((noinline))
+int32_t {wrapper_symbol}(const cmsis_nn_dims *input, const cmsis_nn_dims *filter)
+{{
+    return {_PRIVATE_CONVOLUTION_QUERY}(input, filter);
+}}
+"""
+
+
+def uses_private_cmsis_nn_adapter(workload: corpus_inventory.ProgramWorkload) -> bool:
+    return (
+        isinstance(workload.producer, corpus_inventory.CmsisNnGeneratedWorkloadProducer)
+        and len(workload.protocol) == 1
+        and workload.protocol[0].symbol == _PRIVATE_CONVOLUTION_QUERY
+    )
 
 
 def render_generated_cmsis_nn_protocol(
@@ -1723,16 +1778,25 @@ def render_generated_cmsis_nn_protocol(
         if header_only
         else _compiled_definition_owner(public_symbol, source_owners)
     )
+    inline_owners = (
+        (_header_definition_owner(public_symbol, workload, external_root),)
+        if header_only
+        else ()
+    )
     _validate_protocol_declarations(workload, external_root)
+    private_adapter = None
+    if uses_private_cmsis_nn_adapter(workload):
+        assert compiled_owner is not None
+        private_adapter = _private_convolution_adapter(
+            workload, compiled_owner, wrapper_symbol
+        )
+        inline_owners = (compiled_owner,)
     return GeneratedCmsisNnProtocol(
         source=renderer(wrapper_symbol),
-        protocol_symbol=wrapper_symbol if header_only else public_symbol,
+        protocol_symbol=wrapper_symbol if header_only or private_adapter else public_symbol,
         compiled_owner=compiled_owner,
-        inline_definition_sources=(
-            (_header_definition_owner(public_symbol, workload, external_root),)
-            if header_only
-            else ()
-        ),
+        inline_definition_sources=inline_owners,
+        private_adapter=private_adapter,
     )
 
 
