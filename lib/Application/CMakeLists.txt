@@ -105,54 +105,63 @@ add_custom_command(
     ${LOOM_LLVM_LIBC_RUNTIME_HEADERS}
   VERBATIM
 )
-set(cosine_sources "${CMAKE_CURRENT_SOURCE_DIR}/FreestandingMath")
-set(cosine_provenance "${CMAKE_CURRENT_BINARY_DIR}/CoreMathCosineVerified")
+set(special_math_sources "${CMAKE_CURRENT_SOURCE_DIR}/FreestandingMath")
+set(special_math_provenance "${CMAKE_CURRENT_BINARY_DIR}/CoreMathVerified")
+set(special_math_operations Cos Cosf Exp Expf Log Logf)
+set(special_math_inputs)
+foreach(operation IN LISTS special_math_operations)
+  list(APPEND special_math_inputs "${special_math_sources}/CoreMath${operation}.inc")
+endforeach()
 add_custom_command(
-  OUTPUT "${cosine_provenance}"
-  COMMAND "${Python3_EXECUTABLE}" "${cosine_sources}/verify_core_math.py"
-    "${cosine_sources}/core-math-cosine.json" "${GIT_EXECUTABLE}"
-  COMMAND "${CMAKE_COMMAND}" -E touch "${cosine_provenance}"
-  DEPENDS "${cosine_sources}/verify_core_math.py"
-    "${cosine_sources}/core-math-cosine.json"
-    "${cosine_sources}/core-math-cosine.patch.json"
-    "${cosine_sources}/Cosine.c" "${cosine_sources}/Cosine.h"
-    "${cosine_sources}/CoreMathCos.inc" "${cosine_sources}/CoreMathCosf.inc"
+  OUTPUT "${special_math_provenance}"
+  COMMAND "${Python3_EXECUTABLE}" "${special_math_sources}/verify_core_math.py"
+    "${special_math_sources}/core-math.json" "${GIT_EXECUTABLE}"
+  COMMAND "${CMAKE_COMMAND}" -E touch "${special_math_provenance}"
+  DEPENDS "${special_math_sources}/verify_core_math.py"
+    "${special_math_sources}/core-math.json"
+    "${special_math_sources}/core-math.patch.json"
+    "${special_math_sources}/SpecialMath.c" "${special_math_sources}/SpecialMath.h"
+    "${special_math_sources}/CoreMathDint.h" ${special_math_inputs}
   VERBATIM
 )
-foreach(operation IN ITEMS Cos Cosf)
+set(special_math_bitcode)
+foreach(operation IN LISTS special_math_operations)
   set(part "${CMAKE_CURRENT_BINARY_DIR}/LoomFreestanding_${operation}.bc")
-  set(format_option)
-  if(operation STREQUAL "Cosf")
-    set(format_option -DLOOM_FREESTANDING_BINARY32)
+  string(TOLOWER "${operation}" function)
+  set(format double)
+  if(operation MATCHES "f$")
+    set(format float)
   endif()
   add_custom_command(
     OUTPUT "${part}"
     COMMAND "${LLVM_TOOLS_BINARY_DIR}/clang"
       ${LOOM_FREESTANDING_TARGET_OPTIONS} -std=c17 -ffp-contract=off -fno-math-errno
-      ${format_option} -c "${cosine_sources}/Cosine.c" -o "${part}"
-    DEPENDS "${cosine_provenance}"
+      "-DLOOM_CORE_MATH_SOURCE=\"CoreMath${operation}.inc\""
+      "-DLOOM_CORE_MATH_OPERATION=${function}" "-DLOOM_FLOAT_TYPE=${format}"
+      -c "${special_math_sources}/SpecialMath.c" -o "${part}"
+    DEPENDS "${special_math_provenance}"
     VERBATIM
   )
-  list(APPEND cosine_bitcode "${part}")
+  list(APPEND special_math_bitcode "${part}")
 endforeach()
-set(cosine_runtime "${CMAKE_CURRENT_BINARY_DIR}/LoomFreestandingCosine.bc")
-set(LOOM_FREESTANDING_COSINE_HEADER
-  "${CMAKE_CURRENT_BINARY_DIR}/LoomFreestandingCosineBitcode.h")
+set(special_math_runtime "${CMAKE_CURRENT_BINARY_DIR}/LoomFreestandingSpecialMath.bc")
+set(LOOM_FREESTANDING_SPECIAL_MATH_HEADER
+  "${CMAKE_CURRENT_BINARY_DIR}/LoomFreestandingSpecialMathBitcode.h")
 add_custom_command(
-  OUTPUT "${cosine_runtime}"
+  OUTPUT "${special_math_runtime}"
   COMMAND "${LLVM_TOOLS_BINARY_DIR}/llvm-link"
-    ${cosine_bitcode} -o "${cosine_runtime}"
-  DEPENDS ${cosine_bitcode}
+    ${special_math_bitcode} -o "${special_math_runtime}"
+  DEPENDS ${special_math_bitcode}
   VERBATIM
 )
 add_custom_command(
-  OUTPUT "${LOOM_FREESTANDING_COSINE_HEADER}"
+  OUTPUT "${LOOM_FREESTANDING_SPECIAL_MATH_HEADER}"
   COMMAND "${Python3_EXECUTABLE}"
     "${LOOM_SOURCE_DIR}/scripts/embed_binary.py"
-    --input "${cosine_runtime}"
-    --output "${LOOM_FREESTANDING_COSINE_HEADER}"
-    --symbol freestandingCosineBitcode
-  DEPENDS "${cosine_runtime}" "${LOOM_SOURCE_DIR}/scripts/embed_binary.py"
+    --input "${special_math_runtime}"
+    --output "${LOOM_FREESTANDING_SPECIAL_MATH_HEADER}"
+    --symbol freestandingSpecialMathBitcode
+  DEPENDS "${special_math_runtime}" "${LOOM_SOURCE_DIR}/scripts/embed_binary.py"
   VERBATIM
 )
 add_custom_command(
@@ -223,7 +232,7 @@ add_library(LoomApplicationBuild
   ProductVisualization.cpp
   Quality.cpp
   "${LOOM_FREESTANDING_MATH_HEADER}"
-  "${LOOM_FREESTANDING_COSINE_HEADER}"
+  "${LOOM_FREESTANDING_SPECIAL_MATH_HEADER}"
   "${LOOM_FREESTANDING_MEMORY_HEADER}"
 )
 

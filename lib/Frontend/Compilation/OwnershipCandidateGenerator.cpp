@@ -1670,7 +1670,8 @@ materializeStructuredSpatialOwnershipDecision(
             materializePreparedOperation(*prepared, prepared->operation))
       return std::move(error);
   }
-  if (llvm::Error error = detail::stageHostCosines(*prepared, exactFabric, entrySymbol))
+  if (llvm::Error error =
+          detail::stageHostSpecialMath(*prepared, exactFabric, entrySymbol))
     return std::move(error);
   return finalizeStructuredOwnershipCandidate(*prepared);
 }

@@ -1451,6 +1451,16 @@ deriveOperationSimulationInputCapturePlanImpl(
           binding->baseByteOffset >= binding->byteCount ||
           !llvm::isa<mlir::LLVM::LLVMPointerType>(binding->base.getType()))
         return invalid("source-bound graph root has no finite SSA object");
+      // Pre-pass staging resolves to a caller-owned allocation whose finite
+      // backing extent is its proved capacity. The staged prefix and its
+      // defined padding share this object. Check the capture binding against
+      // the ABI allocation extent when its backing value is a fixed alloca.
+      if (auto allocation = binding->base.getDefiningOp<mlir::LLVM::AllocaOp>())
+        if (auto extent =
+                frontend::analysis::projectFixedAllocationByteCount(allocation);
+            extent && binding->byteCount > *extent)
+          return invalid(
+              "source-bound memory capture exceeds its host allocation");
       return ResolvedOperationObject{
           ResolvedObject{binding->base, binding->base, binding->byteCount,
                          binding->baseByteOffset}, binding->base};

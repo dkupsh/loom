@@ -387,7 +387,7 @@ prepareSpatialOwnershipSelection(
 /// Materializes ownership into a complete immutable Structured child without
 /// prematurely deriving D0. Later compiler generators consume this ordinary
 /// Artifact and resolve their own decisions. Only an explicitly bound source
-/// invocation entry is exempt from the cosine staging linkage check.
+/// invocation entry is exempt from the special-math staging linkage check.
 llvm::Expected<MaterializedStructuredOwnershipCandidate>
 materializeStructuredSpatialOwnershipDecision(
     const StructuredProgramCandidate &parent,

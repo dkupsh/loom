@@ -376,28 +376,31 @@ The code-generation diagnostic reports total, IR optimization, and object
 emission durations from this one invocation.
 
 HostCore executable linking binds unconstrained scalar binary32 and binary64
-`llvm.cos` calls without `afn` to the freestanding cosine runtime. This single
-binding covers selected staging code and the strict version of the same
-operation in a host-only comparison image. Approximate intrinsics, constrained
+`llvm.cos`, `llvm.log`, and `llvm.exp` calls without `afn` to one
+freestanding special-math runtime. The same binding covers staged code and
+the host-only comparison image. Approximate intrinsics, constrained
 intrinsics, and ordinary source-library calls retain their existing lowering.
 The runtime evaluates in round-to-nearest ties-to-even, restores the caller's
-floating-point control and exception flags, and has no `errno` effects. The
-native functional oracle uses MPFR for finite operands. Both Structured and
-LLVM replay use the same strict HostCore cosine binding rule as executable
-linking. For qualifying HostCore calls, including the host-only comparison,
-NaN and infinity inputs produce the runtime's positive canonical quiet NaN.
-Fabric operations retain the NaN behavior declared by their Fabric capability.
+floating-point control and exception flags, and has no `errno` effects.
+
+Structured and LLVM native replay use MPFR with the same result format,
+rounding mode, and strict HostCore NaN rule. All NaN results use the positive
+canonical quiet NaN. Cosine returns it for infinite inputs and logarithm
+returns it for negative nonzero inputs. Logarithm maps either zero to negative
+infinity and positive infinity to positive infinity. Exponential maps
+negative infinity to positive zero and positive infinity to positive
+infinity. Fabric operations retain the NaN behavior declared by their Fabric
+capability.
 
 The CORE-MATH revision, source and vendored hashes, and adaptation patch are
-recorded in `lib/Application/FreestandingMath/core-math-cosine.json`. The
-vendored files retain their MIT license notices.
-The freestanding adaptation uses canonical quiet NaNs, bounded integer
-rounding for the exact reduction helpers, and a trap for the upstream
-internal rounding-test failure. The offline build verifies the vendored
-hashes and reverses the recorded adaptation patch to verify the upstream
-hashes. Executable artifacts identify the resulting linked bytes through their
-code blob digest. There is no separate runtime source revision in those
-artifacts.
+recorded in `lib/Application/FreestandingMath/core-math.json`. The vendored
+files retain their MIT license notices. The freestanding adaptations use
+canonical quiet NaNs, remove host library and `errno` dependencies, preserve
+nearest-even reduction helpers, and trap on the upstream internal cosine
+rounding-test failure. The offline build checks the vendored hashes and
+reverses the recorded adaptation patch to recover and verify the upstream
+bytes. Executable artifacts identify the resulting linked bytes through
+their code blob digest.
 
 Generated runtime glue is derived only after the exact SystemMapping has
 selected executable contexts. A host callable may be replaced by Thread

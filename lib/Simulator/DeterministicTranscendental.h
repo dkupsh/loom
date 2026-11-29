@@ -8,9 +8,11 @@
 
 namespace loom::sim::detail {
 
-llvm::Expected<llvm::APFloat>
-evaluateDeterministicUnaryMath(dataflow::OperationSchemaId schema,
-                               const llvm::APFloat &operand);
+enum class UnaryMathNaNPolicy { PreserveInput, Canonical };
+
+llvm::Expected<llvm::APFloat> evaluateDeterministicUnaryMath(
+    dataflow::OperationSchemaId schema, const llvm::APFloat &operand,
+    UnaryMathNaNPolicy nanPolicy = UnaryMathNaNPolicy::PreserveInput);
 
 llvm::Expected<llvm::APFloat>
 evaluateDeterministicBinaryMath(dataflow::OperationSchemaId schema,

@@ -1,6 +1,6 @@
 #include "Frontend/IR/StructuredProgramArtifact.h"
 #include "Dataflow/IR/DataflowDialect.h"
-#include "Frontend/IR/HostCosineStaging.h"
+#include "Frontend/IR/HostSpecialMathStaging.h"
 #include "Frontend/IR/LoomDialect.h"
 #include "Frontend/Lowering/CanonicalDataflowLowering.h"
 #include "Synthetic/ShapeWitness.h"
@@ -355,7 +355,7 @@ module {
   }
 }
 )mlir");
-  auto marker = loom::frontend::hostCosineStagingAttrName;
+  auto marker = loom::frontend::hostSpecialMathStagingAttrName;
   auto unit = mlir::UnitAttr::get(module->getContext());
   llvm::SmallVector<mlir::Operation *> allocations;
   module->walk([&](mlir::LLVM::AllocaOp alloca) { allocations.push_back(alloca); });

@@ -146,7 +146,8 @@ llvm::APFloat roundedResult(mpfr_srcptr result,
 
 llvm::Expected<llvm::APFloat>
 evaluateDeterministicUnaryMath(dataflow::OperationSchemaId schema,
-                               const llvm::APFloat &operand) {
+                               const llvm::APFloat &operand,
+                               UnaryMathNaNPolicy nanPolicy) {
   static_assert(std::numeric_limits<double>::is_iec559 &&
                 std::numeric_limits<double>::digits == 53);
 
@@ -161,7 +162,9 @@ evaluateDeterministicUnaryMath(dataflow::OperationSchemaId schema,
         std::errc::not_supported,
         "deterministic unary math supports only f16, bf16, f32, and f64");
   if (operand.isNaN())
-    return operand.makeQuiet();
+    return nanPolicy == UnaryMathNaNPolicy::Canonical
+               ? llvm::APFloat::getQNaN(semantics)
+               : operand.makeQuiet();
 
   ScopedMpfrEnvironment environment;
   if (llvm::Error error = environment.select(semantics))
@@ -173,6 +176,8 @@ evaluateDeterministicUnaryMath(dataflow::OperationSchemaId schema,
   const int ternary = operation(result.get(), input.get(), MPFR_RNDN);
   (void)mpfr_subnormalize(result.get(), ternary, MPFR_RNDN);
 
+  if (nanPolicy == UnaryMathNaNPolicy::Canonical && mpfr_nan_p(result.get()))
+    return llvm::APFloat::getQNaN(semantics);
   return roundedResult(result.get(), semantics);
 }
 

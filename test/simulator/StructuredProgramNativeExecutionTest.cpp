@@ -1,4 +1,5 @@
 #include "Dataflow/IR/DataflowDialect.h"
+#include "Dataflow/IR/OperationSchema.h"
 #include "Frontend/IR/LoomDialect.h"
 #include "Frontend/IR/StructuredProgramArtifact.h"
 #include "Runtime/OrderedChannelABI.h"
@@ -337,30 +338,46 @@ void nonDefinedInputsFailClosed() {
           "unsupported semantic input used the wrong failure class");
 }
 
-void typedCosineUsesCanonicalNativeSemantics() {
+void typedSpecialMathUsesCanonicalNativeSemantics() {
   const char *test = __func__;
   if (llvm::InitializeNativeTarget() ||
       llvm::InitializeNativeTargetAsmPrinter())
     fail(test, "cannot initialize the native target");
   auto target = take(test, llvm::orc::JITTargetMachineBuilder::detectHost());
   llvm::DataLayout layout = take(test, target.getDefaultDataLayoutForTarget());
-  enum class CosineForm { Math, LlvmIntrinsic, Approximate, Fabric };
+  enum class MathForm { Math, LlvmIntrinsic, Approximate, Fabric };
+  using Schema = dataflow::OperationSchemaId;
   const struct {
+    Schema operation;
     llvm::StringLiteral input;
     llvm::StringLiteral type;
-    CosineForm form;
+    MathForm form;
     llvm::APInt expected;
   } cases[] = {
-      {"0x3E3D4952", "f32", CosineForm::Math, llvm::APInt(32, 0x3f7ba384)},
-      {"0xFFC0002A", "f32", CosineForm::Math, llvm::APInt(32, 0x7fc00000)},
-      {"0xFFF0000000000000", "f64", CosineForm::LlvmIntrinsic,
+      {Schema::MathCos, "0x3E3D4952", "f32", MathForm::Math,
+       llvm::APInt(32, 0x3f7ba384)},
+      {Schema::MathCos, "0xFFC0002A", "f32", MathForm::Math,
+       llvm::APInt(32, 0x7fc00000)},
+      {Schema::MathCos, "0xFFF0000000000000", "f64", MathForm::LlvmIntrinsic,
        llvm::APInt(64, 0x7ff8000000000000ULL)},
-      {"0xFFC0002A", "f32", CosineForm::Approximate, llvm::APInt(32, 0xffc0002a)},
-      {"0xFFC0002A", "f32", CosineForm::Fabric, llvm::APInt(32, 0xffc0002a)},
+      {Schema::MathCos, "0xFFC0002A", "f32", MathForm::Approximate,
+       llvm::APInt(32, 0xffc0002a)},
+      {Schema::MathCos, "0xFFC0002A", "f32", MathForm::Fabric,
+       llvm::APInt(32, 0xffc0002a)},
+      {Schema::MathLog, "0xBFF0000000000000", "f64", MathForm::LlvmIntrinsic,
+       llvm::APInt(64, 0x7ff8000000000000ULL)},
+      {Schema::MathLog, "0xFFC0002A", "f32", MathForm::Fabric,
+       llvm::APInt(32, 0xffc0002a)},
+      {Schema::MathExp, "0xFFF0000000000000", "f64", MathForm::Math,
+       llvm::APInt(64, 0)},
+      {Schema::MathExp, "0xFFC0002A", "f32", MathForm::Math,
+       llvm::APInt(32, 0x7fc00000)},
   };
   for (const auto &entry : cases) {
+    llvm::StringRef operation =
+        dataflow::operationSchemaSpelling(entry.operation);
     std::string source;
-    if (entry.form == CosineForm::Fabric) {
+    if (entry.form == MathForm::Fabric) {
       source = R"mlir(
 module {
   dataflow.thread private @selected domain(#dataflow.thread_domain<dense>)(
@@ -388,17 +405,21 @@ module {
   }
 }
 )mlir";
+      source.replace(source.find("math.cos"),
+                     std::string_view("math.cos").size(), operation);
     } else {
       std::string computation;
-      if (entry.form == CosineForm::LlvmIntrinsic) {
-        computation = (llvm::Twine(" %result = llvm.intr.cos(%input) : (") +
-                       entry.type + ") -> " + entry.type).str();
+      if (entry.form == MathForm::LlvmIntrinsic) {
+        computation = (llvm::Twine(" %result = llvm.intr.") +
+                       operation.drop_front(std::string_view("math.").size()) +
+                       "(%input) : (" + entry.type + ") -> " + entry.type)
+                          .str();
       } else {
-        llvm::StringRef flags = entry.form == CosineForm::Approximate
-                                    ? " fastmath<afn>"
-                                    : "";
-        computation = (llvm::Twine(" %result = math.cos %input") + flags +
-                       " : " + entry.type).str();
+        llvm::StringRef flags =
+            entry.form == MathForm::Approximate ? " fastmath<afn>" : "";
+        computation = (llvm::Twine(" %result = ") + operation + " %input" +
+                       flags + " : " + entry.type)
+                          .str();
       }
       source =
           (llvm::Twine("module { llvm.func @kernel() -> ") + entry.type +
@@ -407,7 +428,7 @@ module {
     }
     auto module = mlir::parseSourceString<mlir::ModuleOp>(source, &context());
     if (!module)
-      fail(test, "cannot parse the typed cosine program");
+      fail(test, "cannot parse the typed special-math program");
     module->getOperation()->setAttr(
         "llvm.target_triple",
         mlir::StringAttr::get(&context(), "riscv64-unknown-unknown-elf"));
@@ -428,20 +449,19 @@ module {
     auto input = take(test, loom::sim::finalizeSimulationRuntimeInput(
                                 inputDraft, workload, view));
 
-    auto execution = take(
-        test, entry.form == CosineForm::Fabric
-                  ? loom::sim::executeSelectedStructuredProgram(
-                        program, program, workload, input)
-                  : loom::sim::executeNativeStructuredProgram(
-                        program, workload, input));
+    auto execution =
+        take(test, entry.form == MathForm::Fabric
+                       ? loom::sim::executeSelectedStructuredProgram(
+                             program, program, workload, input)
+                       : loom::sim::executeNativeStructuredProgram(
+                             program, workload, input));
     require(test,
             execution.returnValue && execution.returnValue->tokenCount == 1 &&
                 execution.returnValue->lanes.size() == 1 &&
                 execution.returnValue->lanes.front().state ==
                     loom::sim::SemanticState::Defined &&
-                execution.returnValue->lanes.front().bits ==
-                    entry.expected,
-            "typed cosine differed from its execution owner");
+                execution.returnValue->lanes.front().bits == entry.expected,
+            "typed special math differed from its execution owner");
   }
 }
 
@@ -1349,7 +1369,7 @@ module {
 int main() {
   exactEntryPreservesAliasingAndObservations();
   nonDefinedInputsFailClosed();
-  typedCosineUsesCanonicalNativeSemantics();
+  typedSpecialMathUsesCanonicalNativeSemantics();
   selectedOwnershipCarriersExecuteAsWholeProgram();
   orderedLogicalChannelGenerationsCompleteMulticastSequences();
   forallAggregationRegionsAreNotProfileBlocks();

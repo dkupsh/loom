@@ -5,7 +5,7 @@
 #include "Dataflow/IR/DataflowDialect.h"
 #include "Dataflow/IR/DataflowOps.h"
 #include "Dataflow/IR/OperationSchema.h"
-#include "Frontend/IR/HostCosineStaging.h"
+#include "Frontend/IR/HostSpecialMathStaging.h"
 #include "Frontend/IR/LoomDialect.h"
 
 #include "mlir/Bytecode/BytecodeReader.h"
@@ -219,13 +219,13 @@ llvm::Error removeTransients(ModuleOp module) {
         }
         continue;
       }
-      if (name == hostCosineStagingAttrName) {
+      if (name == hostSpecialMathStagingAttrName) {
         auto host = dyn_cast<LLVM::LLVMFuncOp>(op->getParentOp());
         if (isa<LLVM::AllocaOp>(op) && isa<UnitAttr>(attribute.getValue()) &&
             host && op->getBlock() == &host.getBody().front())
           continue;
-        result = invalid(
-            "HostCore cosine staging marker requires an entry-block alloca");
+        result = invalid("HostCore special-math staging marker requires an "
+                         "entry-block alloca");
         return WalkResult::interrupt();
       }
       if (name.starts_with("loom.")) {
@@ -347,7 +347,7 @@ operationIntrinsic(Operation *op, SmallVectorImpl<SymbolRefAttr> &symbols,
       if (registeredOnly && !registered.contains(name) &&
           name != loom::rootRelativeAddressAttrName &&
           name != loom::kSpecialMathAccuracyAttrName &&
-          name != hostCosineStagingAttrName)
+          name != hostSpecialMathStagingAttrName)
         continue;
       stream << name << '=';
       serializeAttribute(stream, entry.getValue(), symbols, asmState);

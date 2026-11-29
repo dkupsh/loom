@@ -1,9 +1,9 @@
 #include "NativeExecutionSupport.h"
 
-#include "DeterministicTranscendental.h"
-#include "Runtime/StrictHostCosine.h"
 #include "Dataflow/IR/DataflowOps.h"
+#include "DeterministicTranscendental.h"
 #include "Frontend/IR/LoomOps.h"
+#include "Runtime/StrictHostSpecialMath.h"
 
 #include "mlir/Conversion/ArithCommon/AttrToLLVMConverter.h"
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
@@ -28,6 +28,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/TypeSwitch.h"
 #include "llvm/ExecutionEngine/Orc/ExecutionUtils.h"
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
 #include "llvm/IR/DataLayout.h"
@@ -51,7 +52,8 @@
 namespace loom::sim::detail {
 namespace {
 
-constexpr llvm::StringLiteral fabricCosineBundle = "loom.native_fabric_cosine";
+constexpr llvm::StringLiteral fabricSpecialMathBundle =
+    "loom.native_fabric_special_math";
 
 llvm::Error invalid(const llvm::Twine &message);
 llvm::Error executionFailed(const llvm::Twine &message);
@@ -76,32 +78,43 @@ constexpr llvm::StringLiteral binaryMathF64Symbol =
 
 template <typename Bits>
 Bits deterministicUnaryMathBits(const llvm::fltSemantics &semantics,
-                                std::uint32_t schemaOrdinal, Bits bits) {
+                                std::uint32_t schemaOrdinal, Bits bits,
+                                std::uint32_t canonicalNaN) {
   llvm::APFloat input(semantics, llvm::APInt(sizeof(Bits) * 8,
                                              static_cast<std::uint64_t>(bits)));
   llvm::APFloat result = llvm::cantFail(evaluateDeterministicUnaryMath(
-      static_cast<dataflow::OperationSchemaId>(schemaOrdinal), input));
+      static_cast<dataflow::OperationSchemaId>(schemaOrdinal), input,
+      canonicalNaN ? UnaryMathNaNPolicy::Canonical
+                   : UnaryMathNaNPolicy::PreserveInput));
   return static_cast<Bits>(result.bitcastToAPInt().getZExtValue());
 }
 
 std::uint16_t deterministicUnaryMathF16(std::uint32_t schema,
-                                        std::uint16_t bits) {
-  return deterministicUnaryMathBits(llvm::APFloat::IEEEhalf(), schema, bits);
+                                        std::uint16_t bits,
+                                        std::uint32_t canonicalNaN) {
+  return deterministicUnaryMathBits(llvm::APFloat::IEEEhalf(), schema, bits,
+                                    canonicalNaN);
 }
 
 std::uint16_t deterministicUnaryMathBF16(std::uint32_t schema,
-                                         std::uint16_t bits) {
-  return deterministicUnaryMathBits(llvm::APFloat::BFloat(), schema, bits);
+                                         std::uint16_t bits,
+                                         std::uint32_t canonicalNaN) {
+  return deterministicUnaryMathBits(llvm::APFloat::BFloat(), schema, bits,
+                                    canonicalNaN);
 }
 
 std::uint32_t deterministicUnaryMathF32(std::uint32_t schema,
-                                        std::uint32_t bits) {
-  return deterministicUnaryMathBits(llvm::APFloat::IEEEsingle(), schema, bits);
+                                        std::uint32_t bits,
+                                        std::uint32_t canonicalNaN) {
+  return deterministicUnaryMathBits(llvm::APFloat::IEEEsingle(), schema, bits,
+                                    canonicalNaN);
 }
 
 std::uint64_t deterministicUnaryMathF64(std::uint32_t schema,
-                                        std::uint64_t bits) {
-  return deterministicUnaryMathBits(llvm::APFloat::IEEEdouble(), schema, bits);
+                                        std::uint64_t bits,
+                                        std::uint32_t canonicalNaN) {
+  return deterministicUnaryMathBits(llvm::APFloat::IEEEdouble(), schema, bits,
+                                    canonicalNaN);
 }
 
 template <typename Bits>
@@ -434,35 +447,47 @@ llvm::Error initializeNativeTarget() {
   return llvm::Error::success();
 }
 
-void preserveFabricCosineOwnership(mlir::ModuleOp module) {
-  const auto intrinsicName = llvm::Intrinsic::getBaseName(llvm::Intrinsic::cos);
-  llvm::SmallVector<mlir::Operation *> cosines;
+void preserveFabricSpecialMathOwnership(mlir::ModuleOp module) {
+  llvm::SmallVector<std::pair<mlir::Operation *, llvm::Intrinsic::ID>>
+      operations;
   module.walk([&](mlir::Operation *op) {
     if (!op->getParentOfType<dataflow::ThreadOp>() &&
         !op->getParentOfType<loom::SpatialRegionOp>())
       return;
-    if (llvm::isa<mlir::math::CosOp, mlir::LLVM::CosOp>(op))
-      cosines.push_back(op);
-    else if (auto call = llvm::dyn_cast<mlir::LLVM::CallIntrinsicOp>(op);
-             call && llvm::Intrinsic::lookupIntrinsicID(call.getIntrin()) ==
-                         llvm::Intrinsic::cos)
-      cosines.push_back(op);
+    auto id =
+        llvm::TypeSwitch<mlir::Operation *, llvm::Intrinsic::ID>(op)
+            .Case<mlir::math::CosOp, mlir::LLVM::CosOp>(
+                [](auto) { return llvm::Intrinsic::cos; })
+            .Case<mlir::math::LogOp, mlir::LLVM::LogOp>(
+                [](auto) { return llvm::Intrinsic::log; })
+            .Case<mlir::math::ExpOp, mlir::LLVM::ExpOp>(
+                [](auto) { return llvm::Intrinsic::exp; })
+            .Case<mlir::LLVM::CallIntrinsicOp>([](auto call) {
+              return llvm::Intrinsic::lookupIntrinsicID(call.getIntrin());
+            })
+            .Default([](auto *) { return llvm::Intrinsic::not_intrinsic; });
+    if (isHostSpecialMathIntrinsic(id))
+      operations.emplace_back(op, id);
   });
-  for (auto *op : cosines) {
+  for (auto [op, id] : operations) {
     mlir::OpBuilder builder(op);
     auto call = llvm::dyn_cast<mlir::LLVM::CallIntrinsicOp>(op);
     if (!call) {
-      auto math = llvm::dyn_cast<mlir::math::CosOp>(op);
-      auto flags = math ? mlir::arith::convertArithFastMathAttrToLLVM(
-                              math.getFastMathFlagsAttr())
-                        : llvm::cast<mlir::LLVM::CosOp>(op).getFastmathFlagsAttr();
+      mlir::LLVM::FastmathFlagsAttr flags;
+      if (auto math = llvm::dyn_cast<mlir::arith::ArithFastMathInterface>(op))
+        flags = mlir::arith::convertArithFastMathAttrToLLVM(
+            math.getFastMathFlagsAttr());
+      else
+        flags = llvm::cast<mlir::LLVM::FastmathFlagsInterface>(op)
+                    .getFastmathAttr();
       call = mlir::LLVM::CallIntrinsicOp::create(
           builder, op->getLoc(), op->getResultTypes(),
-          builder.getStringAttr(intrinsicName), op->getOperands(), flags);
+          builder.getStringAttr(llvm::Intrinsic::getBaseName(id)),
+          op->getOperands(), flags);
       op->replaceAllUsesWith(call->getResults());
       op->erase();
     }
-    auto tag = builder.getStringAttr(fabricCosineBundle);
+    auto tag = builder.getStringAttr(fabricSpecialMathBundle);
     llvm::SmallVector<mlir::Attribute> tags;
     if (auto existing = call.getOpBundleTagsAttr())
       tags.append(existing.begin(), existing.end());
@@ -477,7 +502,7 @@ void preserveFabricCosineOwnership(mlir::ModuleOp module) {
 }
 
 llvm::Error lowerStructuredModuleToLlvmDialect(mlir::ModuleOp module) {
-  preserveFabricCosineOwnership(module);
+  preserveFabricSpecialMathOwnership(module);
   if (llvm::Error error = materializeDeterministicMathMlir(module))
     return error;
   mlir::DialectRegistry registry;
@@ -599,6 +624,8 @@ llvm::Error prepareDeterministicMathOracle(llvm::Module &module,
     llvm::IntegerType *schema = llvm::Type::getInt32Ty(module.getContext());
     llvm::SmallVector<llvm::Type *, 3> arguments = {schema};
     arguments.append(callback.operandCount, bits);
+    if (callback.operandCount == 1)
+      arguments.push_back(schema);
     llvm::FunctionCallee declaration = module.getOrInsertFunction(
         symbol, llvm::FunctionType::get(bits, arguments, false));
     declarations.try_emplace(symbol, declaration);
@@ -613,6 +640,9 @@ llvm::Error prepareDeterministicMathOracle(llvm::Module &module,
     llvm::FunctionCallee declaration = declarations.lookup(callback.symbol);
     llvm::IRBuilder<> builder(intrinsic);
     builder.SetCurrentDebugLocation(intrinsic->getDebugLoc());
+    const bool canonicalNaN =
+        isStrictHostSpecialMath(*intrinsic) &&
+        !intrinsic->getOperandBundle(fabricSpecialMathBundle);
     auto evaluateScalar = [&](llvm::ArrayRef<llvm::Value *> values) {
       llvm::IntegerType *bits =
           llvm::IntegerType::get(module.getContext(), callback.bitWidth);
@@ -622,6 +652,8 @@ llvm::Error prepareDeterministicMathOracle(llvm::Module &module,
       arguments.push_back(schemaOrdinal);
       for (llvm::Value *value : values)
         arguments.push_back(builder.CreateBitCast(value, bits));
+      if (operandCount == 1)
+        arguments.push_back(builder.getInt32(canonicalNaN));
       llvm::Value *resultBits = builder.CreateCall(declaration, arguments);
       return builder.CreateBitCast(resultBits, values.front()->getType());
     };
@@ -642,12 +674,6 @@ llvm::Error prepareDeterministicMathOracle(llvm::Module &module,
       for (unsigned operand = 0; operand < operandCount; ++operand)
         operands.push_back(intrinsic->getArgOperand(operand));
       replacement = evaluateScalar(operands);
-    }
-    if (isStrictHostCosine(*intrinsic) &&
-        !intrinsic->getOperandBundle(fabricCosineBundle)) {
-      auto *nan = llvm::ConstantFP::getNaN(type);
-      auto *isNan = builder.CreateFCmpUNO(replacement, replacement);
-      replacement = builder.CreateSelect(isNan, nan, replacement);
     }
     intrinsic->replaceAllUsesWith(replacement);
     intrinsic->eraseFromParent();

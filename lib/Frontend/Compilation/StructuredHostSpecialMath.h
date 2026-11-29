@@ -5,9 +5,9 @@
 
 namespace loom::frontend::detail {
 
-llvm::Error stageHostCosines(PreparedSpatialOwnershipSelection &prepared,
-                             const fabric::FinalizedFabricRoot &fabric,
-                             llvm::StringRef entrySymbol);
+llvm::Error stageHostSpecialMath(PreparedSpatialOwnershipSelection &prepared,
+                                 const fabric::FinalizedFabricRoot &fabric,
+                                 llvm::StringRef entrySymbol);
 
 } // namespace loom::frontend::detail
 

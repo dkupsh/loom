@@ -23,7 +23,7 @@
 #include "Frontend/Analysis/StructuredProtocolDependencies.h"
 #include "Frontend/Compilation/OwnershipCandidateGenerator.h"
 #include "Frontend/Compilation/PreMappingCompilation.h"
-#include "Frontend/IR/HostCosineStaging.h"
+#include "Frontend/IR/HostSpecialMathStaging.h"
 #include "Simulator/NativeSimulationOracle.h"
 #include "Simulator/SimulationArtifacts.h"
 #include "Simulator/SourceBackedDfgValidation.h"
@@ -512,7 +512,7 @@ void replayCosineFromOwnershipLineage(const char *fixture,
     bool staged = false;
     selected.candidate.structuredProgram.module().walk(
         [&](mlir::Operation *op) {
-          staged |= op->hasAttr(loom::frontend::hostCosineStagingAttrName);
+          staged |= op->hasAttr(loom::frontend::hostSpecialMathStagingAttrName);
         });
     if (!staged || !selected.functionalReplay ||
         selected.functionalReplay->dynamicActivations != 1 ||

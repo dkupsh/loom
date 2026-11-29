@@ -1,0 +1,56 @@
+{
+  "upstream_repository": "https://gitlab.inria.fr/core-math/core-math",
+  "upstream_revision": "ab06d0343b076ad2f076c3d5968f84c3d6f4e4c2",
+  "upstream_sources": [
+    {
+      "upstream_path": "src/binary64/cos/cos.c",
+      "upstream_sha256": "cb3c1c305f8f49bb49ae1903554ce4c0466461fe48e2e3f96b66da5ae20c601d",
+      "vendored_path": "CoreMathCos.inc"
+    },
+    {
+      "upstream_path": "src/binary32/cos/cosf.c",
+      "upstream_sha256": "acf28c798f4994c050ab51ba2994596f35b33e718d39fb83da2a208b05bdd8cf",
+      "vendored_path": "CoreMathCosf.inc"
+    },
+    {
+      "upstream_path": "src/binary64/log/log.c",
+      "upstream_sha256": "3b2b784a2cdefa04ee0d838fa0bf5530033d2e708c641195aea19353236debe2",
+      "vendored_path": "CoreMathLog.inc"
+    },
+    {
+      "upstream_path": "src/binary32/log/logf.c",
+      "upstream_sha256": "f7d7e750667536e362f81e1d5ac0453b2aa87a65443b48adecea18907882c719",
+      "vendored_path": "CoreMathLogf.inc"
+    },
+    {
+      "upstream_path": "src/binary64/log/dint.h",
+      "upstream_sha256": "0d69070f174709f3618b0d37cbdc126caffac7a487732cc346e877625329f031",
+      "vendored_path": "CoreMathDint.h"
+    },
+    {
+      "upstream_path": "src/binary64/exp/exp.c",
+      "upstream_sha256": "4b7250394cf2644fcbd1f5ef35c5a453c93bb41d9971928949b0a50de2fca13e",
+      "vendored_path": "CoreMathExp.inc"
+    },
+    {
+      "upstream_path": "src/binary32/exp/expf.c",
+      "upstream_sha256": "ff70094d1fa901d7060435e2eb30fc446f5fe2bd8ef06ab8a425d1207cfe7f5c",
+      "vendored_path": "CoreMathExpf.inc"
+    }
+  ],
+  "adaptation_patch": {
+    "path": "core-math.patch.json",
+    "sha256": "a80f966ecd9d75cea5c1a6e747dda66517b198e3bfe4217bf745e9f4f5948748"
+  },
+  "vendored_sha256": {
+    "CoreMathCos.inc": "2a5fa93d991b097deab182dad2304d177d63536b633517e2c23d545a4b4a42a6",
+    "CoreMathCosf.inc": "47ce26e04d327ba1b0acacb3d7e89e985332d1e1bf2b790bfe018d131ffa2675",
+    "CoreMathLog.inc": "4572c3855929f7bf4be825db08ebc30c8582ccb70c22159d84356de5330c6b18",
+    "CoreMathLogf.inc": "81dcd492496155a64f4ac212e1bf84ab25a5cd99c2d2dba571ddb8c5c10b1830",
+    "CoreMathDint.h": "1b99865f1f64ace8afe9bd195d40d5da84d2987792e4de2a2b9989a02d55eacd",
+    "CoreMathExp.inc": "dbf4023515144136767c91b52d3a0b858e143a8949398d329200dc449bdf5274",
+    "CoreMathExpf.inc": "59649af2db2bf8ac7a99699347236db9250a2ac19380514a94b5881d8f743e6a",
+    "SpecialMath.c": "ef76517d985535c1f8adc5a28bd65ef3445e0dccfba109d5642c3d82809c57a7",
+    "SpecialMath.h": "caf8cab78e98f8f5d729a80be1876111923bbee2d79aa9c5f27bdc0f3220f258"
+  }
+}

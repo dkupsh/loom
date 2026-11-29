@@ -21,8 +21,8 @@ namespace loom::sim::detail {
 
 llvm::Error initializeNativeTarget();
 
-/// Carry Fabric cosine ownership through the oracle's ephemeral inlining.
-void preserveFabricCosineOwnership(mlir::ModuleOp module);
+/// Carry Fabric special-math ownership through the oracle's ephemeral inlining.
+void preserveFabricSpecialMathOwnership(mlir::ModuleOp module);
 
 llvm::Error lowerStructuredModuleToLlvmDialect(mlir::ModuleOp module);
 

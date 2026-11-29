@@ -1854,11 +1854,66 @@ void cosineStagingBudgetIncludesSelectedParent(const char *atLimitPath,
   }
 }
 
+void runtimeSpecialMathStaging(const char *path) {
+  const char *test = __func__;
+  llvm::LLVMContext context;
+  const auto &fabric = builtinOwnershipTestFabric();
+  enum class Fixture { Disjoint, Overlapping, Oversized };
+  auto materialize = [&](Fixture fixture) {
+    llvm::SMDiagnostic diagnostic;
+    auto module = llvm::parseIRFile(path, diagnostic, context);
+    if (!module)
+      fail(test, "cannot read the runtime special-math fixture");
+    for (llvm::Instruction &instruction :
+         module->getFunction("main")->getEntryBlock()) {
+      if (auto *call = llvm::dyn_cast<llvm::CallInst>(&instruction);
+          fixture == Fixture::Overlapping && call &&
+          call->getCalledFunction() == module->getFunction("transform"))
+        call->setArgOperand(0, call->getArgOperand(1));
+      if (fixture == Fixture::Oversized && instruction.getName() == "size")
+        instruction.setOperand(
+            1, llvm::ConstantInt::get(instruction.getType(), 8191));
+    }
+    auto raised = take(test, loom::frontend::raiseLlvmModuleToStructured(
+                                 std::move(module), fabric));
+    loom::frontend::SpatialOwnershipDecisionPoint decision{
+        loom::frontend::PointerAddressedAddressProjection{}};
+    return loom::frontend::materializeStructuredSpatialOwnershipDecision(
+        raised.structuredProgram,
+        {findCallable(test, raised.structuredProgram, "transform")}, decision,
+        fabric, "main");
+  };
+  (void)take(test, materialize(Fixture::Disjoint));
+  for (const auto [fixture, reason] :
+       {std::pair{Fixture::Overlapping,
+                  llvm::StringRef("may overlap graph writes")},
+        std::pair{Fixture::Oversized,
+                  llvm::StringRef("exceeds the HostCore module capacity")}}) {
+    auto candidate = materialize(fixture);
+    if (candidate)
+      fail(test, "accepted unsafe runtime special-math staging");
+    auto unhandled = llvm::handleErrors(
+        candidate.takeError(),
+        [&](const loom::frontend::SpatialOwnershipCandidateRejection &error) {
+          using Kind = loom::frontend::SpatialOwnershipCandidateRejectionKind;
+          if (error.kind() != Kind::ExactFabricInadmissible ||
+              !llvm::StringRef(error.message()).contains(reason))
+            fail(test, error.message());
+        });
+    if (unhandled)
+      fail(test, llvm::toString(std::move(unhandled)));
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   if (argc == 4 && llvm::StringRef(argv[1]) == "cosine-staging-module-budget") {
     cosineStagingBudgetIncludesSelectedParent(argv[2], argv[3]);
+    return EXIT_SUCCESS;
+  }
+  if (argc == 3 && llvm::StringRef(argv[1]) == "runtime-special-math-staging") {
+    runtimeSpecialMathStaging(argv[2]);
     return EXIT_SUCCESS;
   }
   if (argc != 2)
