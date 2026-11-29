@@ -329,19 +329,14 @@ struct DerivedHostProgramEntry final {
 };
 
 llvm::Expected<DerivedHostProgramEntry>
-deriveHostProgramEntry(const ArtifactRootReference &structuredProgram,
-                       const ApplicationSourceInvocation &sourceInvocation,
-                       const ArtifactStore &artifacts) {
-  auto structured = frontend::importStructuredProgram(
-      structuredProgram, artifacts);
-  if (!structured)
-    return structured.takeError();
+deriveHostProgramEntry(const frontend::StructuredProgramCandidate &structured,
+                       const ApplicationSourceInvocation &sourceInvocation) {
   auto references =
-      frontend::resolveDefinedLlvmCallables(*structured,
+      frontend::resolveDefinedLlvmCallables(structured,
                                             {sourceInvocation.entrySymbol});
   if (!references)
     return references.takeError();
-  auto view = structured->view();
+  auto view = structured.view();
   if (!view)
     return view.takeError();
   auto entity = view->resolve(references->front());
@@ -521,8 +516,11 @@ llvm::Expected<deployment::FinalizedDeployment> buildApplicationHostOnlyDeployme
       *fabric, request.compilerTargetPolicy, artifacts);
   if (!targets)
     return targets.takeError();
-  auto entry = deriveHostProgramEntry(prepared.preMappingSourceProgram,
-                                      prepared.sourceInvocation, artifacts);
+  auto structured = frontend::importStructuredProgram(
+      prepared.preMappingSourceProgram, artifacts);
+  if (!structured)
+    return structured.takeError();
+  auto entry = deriveHostProgramEntry(*structured, prepared.sourceInvocation);
   if (!entry)
     return entry.takeError();
   entry->entry.abiSymbol = detail::applicationHostEntrySymbol.str();
@@ -650,15 +648,17 @@ llvm::Expected<ApplicationDeploymentArtifacts> buildApplicationDeployment(
     return invalid("dynamic invocation repeats one root");
 
   operationBegin = MonotonicClock::now();
-  auto hostEntry =
-      deriveHostProgramEntry((*software)->compilation.structuredProgram,
-                             prepared.sourceInvocation, artifacts);
+  auto structured = frontend::importStructuredProgram(
+      (*software)->compilation.structuredProgram, artifacts);
+  if (!structured)
+    return structured.takeError();
+  auto hostEntry = deriveHostProgramEntry(*structured, prepared.sourceInvocation);
   if (!hostEntry)
     return hostEntry.takeError();
   hostEntry->entry.abiSymbol = detail::applicationHostEntrySymbol.str();
   auto hostModule = detail::materializeHostDispatchModule(
-      finalLinkedModule, *imported->dataflow, prepared.sourceInvocation,
-      *invocationPlan);
+      finalLinkedModule, *imported->dataflow, *structured,
+      prepared.sourceInvocation, *invocationPlan);
   if (!hostModule)
     return hostModule.takeError();
   if (llvm::Error error =

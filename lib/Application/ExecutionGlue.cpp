@@ -1,12 +1,17 @@
 #include "ExecutionGlue.h"
+#include "FreestandingMath/Cosine.h"
+#include "LoomFreestandingCosineBitcode.h"
 #include "LoomFreestandingMathBitcode.h"
 #include "LoomFreestandingMemoryBitcode.h"
 
 #include "Dataflow/IR/DataflowCanonicalEntity.h"
 #include "Dataflow/IR/DataflowOps.h"
+#include "Frontend/IR/HostCosineStaging.h"
+#include "Frontend/IR/StructuredProgramArtifact.h"
 #include "Frontend/Raising/StructuredRaising.h"
 #include "Runtime/Gem5DispatchABI.h"
 #include "Runtime/Gem5SpatialBridgeABI.h"
+#include "Runtime/StrictHostCosine.h"
 #include "Simulator/SimulationArtifacts.h"
 
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
@@ -33,6 +38,7 @@
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Bitcode/BitcodeReader.h"
@@ -67,6 +73,15 @@
 
 namespace loom::application::detail {
 namespace {
+
+#define LOOM_STRING_LITERAL(token) #token
+#define LOOM_EXPAND_STRING_LITERAL(token) LOOM_STRING_LITERAL(token)
+constexpr llvm::StringLiteral freestandingCosine =
+    LOOM_EXPAND_STRING_LITERAL(LOOM_FREESTANDING_COS);
+constexpr llvm::StringLiteral freestandingCosineF32 =
+    LOOM_EXPAND_STRING_LITERAL(LOOM_FREESTANDING_COSF);
+#undef LOOM_EXPAND_STRING_LITERAL
+#undef LOOM_STRING_LITERAL
 
 llvm::Error invalid(const llvm::Twine &message) {
   return llvm::createStringError(
@@ -888,7 +903,12 @@ void clearDispatchAttributes(llvm::Function &function) {
   function.removeFnAttr(llvm::Attribute::WillReturn);
 }
 
-void clearDispatchAttributes(llvm::CallBase &call) {
+void bindSelectedCallable(llvm::CallBase &call, llvm::Function *target) {
+  call.setCalledFunction(target);
+  if (target->hasFnAttribute(llvm::Attribute::NoInline)) {
+    call.removeFnAttr(llvm::Attribute::AlwaysInline);
+    call.addFnAttr(llvm::Attribute::NoInline);
+  }
   call.removeFnAttr(llvm::Attribute::Memory);
   call.removeFnAttr(llvm::Attribute::MustProgress);
   call.removeFnAttr(llvm::Attribute::NoSync);
@@ -1254,6 +1274,9 @@ llvm::Error linkFreestandingRuntimeModule(llvm::Module &module,
 }
 
 llvm::Error linkFreestandingRuntime(llvm::Module &module) {
+  if (module.getNamedValue(freestandingCosine) ||
+      module.getNamedValue(freestandingCosineF32))
+    return invalid("final-linked module defines a reserved math runtime entry");
   // Target instruction selection can create memory libcalls after IR closure
   // pruning. Keep the admitted memory runtime entries available for that step.
   if (llvm::Error error = linkFreestandingRuntimeModule(
@@ -1266,29 +1289,62 @@ llvm::Error linkFreestandingRuntime(llvm::Module &module) {
   llvm::Function *requiredExp = module.getFunction("expf");
   bool requiresExp =
       requiredExp && requiredExp->isDeclaration() && !requiredExp->use_empty();
-  for (const llvm::Function &function : module)
-    for (const llvm::BasicBlock &block : function)
-      for (const llvm::Instruction &instruction : block) {
-        const auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+  for (llvm::Function &function : module)
+    for (llvm::BasicBlock &block : function)
+      for (llvm::Instruction &instruction : block) {
+        auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
         const llvm::Function *callee =
             call ? call->getCalledFunction() : nullptr;
-        if (!callee || callee->getIntrinsicID() != llvm::Intrinsic::exp)
+        if (!callee)
           continue;
-        if (!call->getType()->isFloatTy())
-          return invalid("freestanding runtime does not provide double exp");
-        requiresExp = true;
+        if (callee->getIntrinsicID() == llvm::Intrinsic::exp) {
+          if (!call->getType()->isFloatTy())
+            return invalid("freestanding runtime does not provide double exp");
+          requiresExp = true;
+        }
+        // The selected callable and its host comparison use the same strict
+        // scalar intrinsic. Approximate and constrained calls keep their
+        // existing lowering.
+        if (isStrictHostCosine(*call)) {
+          llvm::StringRef name = call->getType()->isFloatTy()
+                                     ? freestandingCosineF32
+                                     : freestandingCosine;
+          call->setCalledFunction(
+              module.getOrInsertFunction(name, call->getFunctionType()));
+        }
       }
-  if (!requiresExp)
+  auto requiresEntry = [&](llvm::StringRef name) {
+    llvm::Function *function = module.getFunction(name);
+    return function && function->isDeclaration() && !function->use_empty();
+  };
+  bool requiresCos = requiresEntry(freestandingCosine);
+  bool requiresCosf = requiresEntry(freestandingCosineF32);
+  if (requiresExp) {
+    const llvm::StringRef bytes(
+        reinterpret_cast<const char *>(freestandingMathBitcode),
+        sizeof(freestandingMathBitcode));
+    if (llvm::Error error = linkFreestandingRuntimeModule(
+            module, bytes, "loom-freestanding-math.bc"))
+      return error;
+    llvm::Function *linkedExp = module.getFunction("expf");
+    if (!linkedExp || linkedExp->isDeclaration())
+      return invalid("freestanding math runtime did not define required expf");
+  }
+  if (!requiresCos && !requiresCosf)
     return llvm::Error::success();
   const llvm::StringRef bytes(
-      reinterpret_cast<const char *>(freestandingMathBitcode),
-      sizeof(freestandingMathBitcode));
+      reinterpret_cast<const char *>(freestandingCosineBitcode),
+      sizeof(freestandingCosineBitcode));
   if (llvm::Error error = linkFreestandingRuntimeModule(
-          module, bytes, "loom-freestanding-math.bc"))
+          module, bytes, "loom-freestanding-cosine.bc"))
     return error;
-  llvm::Function *linkedExp = module.getFunction("expf");
-  if (!linkedExp || linkedExp->isDeclaration())
-    return invalid("freestanding math runtime did not define required expf");
+  for (auto [name, required] :
+       {std::pair<llvm::StringRef, bool>{freestandingCosine, requiresCos},
+        {freestandingCosineF32, requiresCosf}}) {
+    llvm::Function *linked = module.getFunction(name);
+    if (required && (!linked || linked->isDeclaration()))
+      return invalid("freestanding math runtime did not define " + name);
+  }
   return llvm::Error::success();
 }
 
@@ -1386,6 +1442,7 @@ llvm::Expected<std::unique_ptr<llvm::Module>> materializeHostOnlyModule(
 llvm::Expected<std::unique_ptr<llvm::Module>> materializeHostDispatchModule(
     const llvm::Module &finalLinkedModule,
     const dataflow::CanonicalDataflowArtifact &dataflow,
+    const frontend::StructuredProgramCandidate &structured,
     const ApplicationSourceInvocation &sourceInvocation,
     const ApplicationSpatialInvocationPlan &plan) {
   auto module = llvm::CloneModule(finalLinkedModule);
@@ -1417,6 +1474,12 @@ llvm::Expected<std::unique_ptr<llvm::Module>> materializeHostDispatchModule(
   std::vector<PreparedCallable> prepared;
   prepared.reserve(plan.callables.size());
   std::vector<std::uint8_t> assignedLaunches(plan.launches.size(), 0);
+  llvm::DenseSet<llvm::StringRef> stagingHosts;
+  structured.module().walk([&](mlir::LLVM::AllocaOp allocation) {
+    if (allocation->hasAttr(frontend::hostCosineStagingAttrName))
+      stagingHosts.insert(
+          allocation->getParentOfType<mlir::LLVM::LLVMFuncOp>().getSymName());
+  });
   for (const ApplicationSpatialInvocationPlan::Callable &callablePlan :
        plan.callables) {
     if (callablePlan.launchOrdinals.empty() ||
@@ -1429,6 +1492,11 @@ llvm::Expected<std::unique_ptr<llvm::Module>> materializeHostDispatchModule(
                                                 module->getContext());
     if (!translated)
       return translated.takeError();
+    if (stagingHosts.contains(callablePlan.sourceCallableSymbol)) {
+      // Preserve the staging frame even when several invocation sites exist.
+      translated->callable->removeFnAttr(llvm::Attribute::AlwaysInline);
+      translated->callable->addFnAttr(llvm::Attribute::NoInline);
+    }
     if (translated->rootDispatches.size() !=
             callablePlan.launchOrdinals.size() ||
         translated->rootWaits.size() != callablePlan.launchOrdinals.size())
@@ -1489,6 +1557,7 @@ llvm::Expected<std::unique_ptr<llvm::Module>> materializeHostDispatchModule(
     llvm::Function *callable = nullptr;
   };
   std::vector<MaterializedCallableSite> materializedSites;
+  llvm::SmallSetVector<llvm::Function *, 8> stagingFrames;
   std::uint64_t helperOrdinal = 0;
   for (const PendingCallableSite &pending : pendingSites) {
     PreparedCallable &preparedCallable = prepared[pending.callableOrdinal];
@@ -1527,6 +1596,8 @@ llvm::Expected<std::unique_ptr<llvm::Module>> materializeHostDispatchModule(
         preparedCallable.translated.rootWaits, waits, helperOrdinal);
     if (!callable)
       return callable.takeError();
+    if (stagingHosts.contains(callablePlan.sourceCallableSymbol))
+      stagingFrames.insert(*callable);
 
     std::vector<std::pair<llvm::CallInst *, llvm::Function *>> nestedBindings;
     llvm::DenseSet<llvm::CallInst *> nestedCalls;
@@ -1544,10 +1615,8 @@ llvm::Expected<std::unique_ptr<llvm::Module>> materializeHostDispatchModule(
         return invalid("nested dynamic invocation call is not exact");
       nestedBindings.push_back({nestedCall, nested.callable});
     }
-    for (const auto &[nestedCall, nestedCallable] : nestedBindings) {
-      nestedCall->setCalledFunction(nestedCallable);
-      clearDispatchAttributes(*nestedCall);
-    }
+    for (const auto &[nestedCall, nestedCallable] : nestedBindings)
+      bindSelectedCallable(*nestedCall, nestedCallable);
 
     llvm::CallInst *call = pending.hostCall;
     llvm::Function *selected =
@@ -1560,11 +1629,18 @@ llvm::Expected<std::unique_ptr<llvm::Module>> materializeHostDispatchModule(
                      callablePlan.sourceCallableSymbol);
     if (call->getFunctionType() != (*callable)->getFunctionType())
       return invalid("final-linked invocation call type differs from Dataflow");
-    call->setCalledFunction(*callable);
-    clearDispatchAttributes(*call);
+    bindSelectedCallable(*call, *callable);
     materializedSites.push_back({pending.path, *callable});
     ++helperOrdinal;
   }
+  // LLVM's flatten attribute can override noinline transitively.
+  for (unsigned index = 0; index < stagingFrames.size(); ++index)
+    for (llvm::User *user : stagingFrames[index]->users())
+      if (auto *call = llvm::dyn_cast<llvm::CallBase>(user);
+          call && call->getCalledFunction() == stagingFrames[index]) {
+        call->getCaller()->removeFnAttr(llvm::Attribute::Flatten);
+        stagingFrames.insert(call->getCaller());
+      }
   if (llvm::Error error =
           addHostEntry(*module, sourceInvocation, dispatchBase, targetCount))
     return std::move(error);

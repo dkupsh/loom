@@ -1,0 +1,11 @@
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: %loom-cc -x ir %S/Inputs/host-cosine-staging.ll -o %t/source.elf \
+# RUN:   --loom-operator-protocol-symbol=window \
+# RUN:   --loom-mapping-wall-time-limit-ms=%loom-timeout-medium-ms \
+# RUN:   --loom-deploy-output=%t/deployment
+# RUN: %python -c "from pathlib import Path; import subprocess, sys; blobs = Path(sys.argv[1]).iterdir(); images = [str(p) for p in blobs if p.read_bytes()[:4] == bytes((127, 69, 76, 70))]; subprocess.run(['llvm-nm', '--defined-only', '--print-file-name', *images], check=True)" %t/deployment/blobs | FileCheck %s
+
+# CHECK: [[HOST:[^:]+]]: {{[0-9a-f]+}} b __loom_dispatch_base
+# CHECK: [[HOST]]: {{[0-9a-f]+}} t __loom_freestanding_cos
+# CHECK: [[HOST]]: {{[0-9a-f]+}} T __loom_host_entry
+# CHECK: [[HOST]]: {{[0-9a-f]+}} t __loom_selected_callable_0

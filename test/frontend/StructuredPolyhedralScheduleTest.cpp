@@ -1,3 +1,5 @@
+#include "OwnershipTestFabric.h"
+
 #include "Frontend/Lowering/LoopIndependence.h"
 #include "ADG/Builtin.h"
 #include "Common/ArtifactStore.h"
@@ -251,7 +253,8 @@ loom::frontend::StructuredProgramCandidate materializeRootRelativeOwnership(
     fail("ownership domain omitted the exact root-relative address decision");
   auto materialized =
       take(loom::frontend::materializeStructuredSpatialOwnershipDecision(
-          parent, {scope}, *selected));
+          parent, {scope}, *selected, builtinOwnershipTestFabric(),
+          /*entrySymbol=*/{}));
   return std::move(materialized.structuredProgram);
 }
 

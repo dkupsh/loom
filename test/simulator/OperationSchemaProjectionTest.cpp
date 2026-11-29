@@ -419,11 +419,12 @@ void checkDeterministicCosineProvider() {
     mlir::Type type;
     PrimitiveValue zero;
     llvm::APInt one;
+    const llvm::fltSemantics &semantics;
   } cases[] = {
       {mlir::Float32Type::get(&context), floating32(0),
-       llvm::APInt(32, 0x3f800000U)},
+       llvm::APInt(32, 0x3f800000U), llvm::APFloat::IEEEsingle()},
       {mlir::Float64Type::get(&context), floating64(0),
-       llvm::APInt(64, 0x3ff0000000000000ULL)},
+       llvm::APInt(64, 0x3ff0000000000000ULL), llvm::APFloat::IEEEdouble()},
   };
 
   require(__func__,
@@ -449,6 +450,16 @@ void checkDeterministicCosineProvider() {
         __func__, loom::sim::evaluatePrimitiveOperation(cosine, {entry.zero}));
     require(__func__, definedBits(__func__, result) == entry.one,
             "typed cosine produced the wrong exact value at zero");
+    const llvm::APInt payload(entry.one.getBitWidth(), 42);
+    for (const auto &value :
+         {llvm::APFloat::getQNaN(entry.semantics, true, &payload),
+          llvm::APFloat::getSNaN(entry.semantics, false, &payload)}) {
+      result = takeValue(__func__, loom::sim::evaluatePrimitiveOperation(
+                                      cosine, {PrimitiveValue::floating(value)}));
+      require(__func__, definedBits(__func__, result) ==
+                            value.makeQuiet().bitcastToAPInt(),
+              "typed Fabric cosine did not preserve the quieted NaN payload");
+    }
   }
 }
 

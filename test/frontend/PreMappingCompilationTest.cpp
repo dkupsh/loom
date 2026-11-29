@@ -1,4 +1,5 @@
 #include "Frontend/Compilation/PreMappingCompilation.h"
+#include "OwnershipTestFabric.h"
 #include "ADG/Builtin.h"
 #include "Common/ArtifactStore.h"
 #include "Common/IndexWidth.h"
@@ -16,6 +17,7 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IRReader/IRReader.h"
 #include "llvm/Support/Error.h"
@@ -23,6 +25,7 @@
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 
 #include <cstdlib>
 #include <memory>
@@ -768,9 +771,9 @@ void explicitWholeCallableSpatialOwnership() {
                      compiled.structuredProgram, callable));
   if (decisionDomain.size() != 1 || decisionDomain.front().addressProjection)
     fail(test, "constant GEP invented a dynamic ownership decision");
-  auto selected = take(
-      test, loom::frontend::materializeSpatialOwnership(
-                compiled.structuredProgram, callable, design.roots().front()));
+  auto selected = take(test, loom::frontend::materializeSpatialOwnership(
+                                 compiled.structuredProgram, callable,
+                                 design.roots().front(), /*entrySymbol=*/{}));
 
   if (selected.structuredProgram.identity() == parentIdentity)
     fail(test, "ownership materialization did not create a child candidate");
@@ -840,7 +843,7 @@ void wholeCallableExternalizesGlobalMemoryCapability() {
       test, loom::frontend::materializeSpatialOwnership(
                 compiled.structuredProgram,
                 findCallable(test, compiled.structuredProgram, "global_lookup"),
-                design.roots().front()));
+                design.roots().front(), /*entrySymbol=*/{}));
 
   auto wrapper =
       selected.structuredProgram.module().lookupSymbol<mlir::LLVM::LLVMFuncOp>(
@@ -906,7 +909,7 @@ void wholeCallableExternalizesUndefValue() {
       test, loom::frontend::materializeSpatialOwnership(
                 compiled.structuredProgram,
                 findCallable(test, compiled.structuredProgram, "undef_store"),
-                design.roots().front()));
+                design.roots().front(), /*entrySymbol=*/{}));
   const auto &view = selected.canonicalDataflow.view();
   if (view.graphs().size() != 1)
     fail(test, "undef boundary did not produce one graph");
@@ -942,7 +945,7 @@ void wholeCallableRequiresCanonicalAddressIndexDecision() {
   auto candidate = loom::frontend::materializeSpatialOwnership(
       compiled.structuredProgram,
       findCallable(test, compiled.structuredProgram, "kernel"),
-      design.roots().front());
+      design.roots().front(), /*entrySymbol=*/{});
   if (candidate)
     fail(test, "whole-callable ownership silently selected an index width");
   std::string message = llvm::toString(candidate.takeError());
@@ -955,7 +958,7 @@ void wholeCallableRequiresCanonicalAddressIndexDecision() {
       take(test, loom::frontend::materializeSpatialOwnership(
                      compiled.structuredProgram,
                      findCallable(test, compiled.structuredProgram, "kernel"),
-                     design.roots().front(), options));
+                     design.roots().front(), /*entrySymbol=*/{}, options));
   unsigned indexWidth =
       take(test, loom::getIndexBitWidth(selected.structuredProgram.module()));
   if (indexWidth != 32)
@@ -969,7 +972,7 @@ void wholeCallableRequiresCanonicalAddressIndexDecision() {
            loom::frontend::materializeSpatialOwnership(
                compiled.structuredProgram,
                findCallable(test, compiled.structuredProgram, "unsigned_index"),
-               design.roots().front(), options));
+               design.roots().front(), /*entrySymbol=*/{}, options));
   const auto &unsignedView = unsignedIndex.canonicalDataflow.view();
   if (unsignedView.graphs().size() != 1 || unsignedView.actors().empty())
     fail(test, "proven nonnegative extended index did not publish its graph");
@@ -977,7 +980,7 @@ void wholeCallableRequiresCanonicalAddressIndexDecision() {
   auto unprovenUnsigned = loom::frontend::materializeSpatialOwnership(
       compiled.structuredProgram,
       findCallable(test, compiled.structuredProgram, "unsigned_may_not_fit"),
-      design.roots().front(), options);
+      design.roots().front(), /*entrySymbol=*/{}, options);
   if (unprovenUnsigned)
     fail(test, "unproven unsigned index narrowing was accepted");
   message = llvm::toString(unprovenUnsigned.takeError());
@@ -1020,7 +1023,7 @@ void wholeCallableNormalizesPointerInduction() {
       loom::frontend::RootRelativeAddressProjection{32};
   auto narrow = loom::frontend::materializeSpatialOwnership(
       compiled.structuredProgram, callable, design.roots().front(),
-      narrowOptions);
+      /*entrySymbol=*/{}, narrowOptions);
   if (narrow)
     fail(test, "insufficient pointer induction width was accepted");
   std::string message = llvm::toString(narrow.takeError());
@@ -1030,9 +1033,10 @@ void wholeCallableNormalizesPointerInduction() {
 
   loom::frontend::SpatialOwnershipOptions options;
   options.addressProjection = loom::frontend::RootRelativeAddressProjection{64};
-  auto selected = take(test, loom::frontend::materializeSpatialOwnership(
-                                 compiled.structuredProgram, callable,
-                                 design.roots().front(), options));
+  auto selected =
+      take(test, loom::frontend::materializeSpatialOwnership(
+                     compiled.structuredProgram, callable,
+                     design.roots().front(), /*entrySymbol=*/{}, options));
   auto sourceStructuredView = take(test, compiled.structuredProgram.view());
   auto selectedStructuredView = take(test, selected.structuredProgram.view());
   if (selected.blockActivityLineage.size() !=
@@ -1084,7 +1088,7 @@ void wholeCallableNormalizesPointerInduction() {
           fail(test, "pointer-induction scope has no exact address domain");
         return take(test, loom::frontend::materializeSpatialOwnershipDecision(
                               compiled.structuredProgram, {selection}, *chosen,
-                              design.roots().front()));
+                              design.roots().front(), /*entrySymbol=*/{}));
       };
 
   auto runtimeStride =
@@ -1142,11 +1146,12 @@ void wholeCallableNormalizesNestedPointerInduction() {
                      design.roots().front().reference(), store));
   loom::frontend::SpatialOwnershipOptions options;
   options.addressProjection = loom::frontend::RootRelativeAddressProjection{64};
-  auto selected = take(test, loom::frontend::materializeSpatialOwnership(
-                                 compiled.structuredProgram,
-                                 findCallable(test, compiled.structuredProgram,
-                                              "nested_pointer_induction"),
-                                 design.roots().front(), options));
+  auto selected =
+      take(test, loom::frontend::materializeSpatialOwnership(
+                     compiled.structuredProgram,
+                     findCallable(test, compiled.structuredProgram,
+                                  "nested_pointer_induction"),
+                     design.roots().front(), /*entrySymbol=*/{}, options));
   const auto &view = selected.canonicalDataflow.view();
   if (view.graphs().size() != 1 || view.actors().empty())
     fail(test, "nested pointer induction did not publish its graph");
@@ -1181,7 +1186,8 @@ void explicitOperationSpatialOwnership() {
   loom::frontend::StructuredEntityRef loop =
       findStructuredLoop(test, compiled.structuredProgram, "kernel");
   auto implicit = loom::frontend::materializeSpatialOwnership(
-      compiled.structuredProgram, loop, design.roots().front());
+      compiled.structuredProgram, loop, design.roots().front(),
+      /*entrySymbol=*/{});
   if (implicit)
     fail(test, "operation ownership silently selected an index width");
   std::string implicitMessage = llvm::toString(implicit.takeError());
@@ -1191,9 +1197,10 @@ void explicitOperationSpatialOwnership() {
 
   loom::frontend::SpatialOwnershipOptions options;
   options.addressProjection = loom::frontend::RootRelativeAddressProjection{32};
-  auto selected = take(test, loom::frontend::materializeSpatialOwnership(
-                                 compiled.structuredProgram, loop,
-                                 design.roots().front(), options));
+  auto selected =
+      take(test, loom::frontend::materializeSpatialOwnership(
+                     compiled.structuredProgram, loop, design.roots().front(),
+                     /*entrySymbol=*/{}, options));
 
   if (selected.structuredProgram.identity() == parentIdentity)
     fail(test, "operation ownership did not create a child candidate");
@@ -1292,7 +1299,7 @@ void explicitOperationSpatialOwnership() {
   auto unproven = loom::frontend::materializeSpatialOwnership(
       compiled.structuredProgram,
       findStructuredLoop(test, compiled.structuredProgram, "dynamic"),
-      design.roots().front(), options);
+      design.roots().front(), /*entrySymbol=*/{}, options);
   if (unproven)
     fail(test, "runtime-bounded wide GEP index was narrowed without proof");
   std::string unprovenMessage;
@@ -1342,7 +1349,7 @@ void operationOwnershipInternalizesConstants() {
       loom::frontend::materializeSpatialOwnership(
           compiled.structuredProgram,
           findStructuredLoop(test, compiled.structuredProgram, "byte_offset"),
-          design.roots().front(), options));
+          design.roots().front(), /*entrySymbol=*/{}, options));
 
   auto wrapper =
       selected.structuredProgram.module().lookupSymbol<mlir::LLVM::LLVMFuncOp>(
@@ -1530,7 +1537,8 @@ void operationFmulAddDecisionIsCandidateLocal() {
       loom::frontend::RootRelativeAddressProjection{32}};
   auto owned =
       take(test, loom::frontend::materializeStructuredSpatialOwnershipDecision(
-                     compiled.structuredProgram, {loop}, ownershipDecision));
+                     compiled.structuredProgram, {loop}, ownershipDecision,
+                     design.roots().front(), /*entrySymbol=*/{}));
   auto shaped =
       take(test, loom::frontend::materializeStructuredExecutionShapeDecision(
                      std::move(owned),
@@ -1641,7 +1649,8 @@ void unifiedOwnershipDomainMaterializesExplicitDecision() {
       loom::frontend::RootRelativeAddressProjection{32}};
   auto owned =
       take(test, loom::frontend::materializeStructuredSpatialOwnershipDecision(
-                     compiled.structuredProgram, *operationScope, decision));
+                     compiled.structuredProgram, *operationScope, decision,
+                     design.roots().front(), /*entrySymbol=*/{}));
   auto shaped =
       take(test, loom::frontend::materializeStructuredExecutionShapeDecision(
                      std::move(owned),
@@ -1686,7 +1695,7 @@ void operationSpatialOwnershipExternalizesEscapedResult() {
       test, loom::frontend::materializeSpatialOwnership(
                 compiled.structuredProgram,
                 findStructuredLoop(test, compiled.structuredProgram, "accum"),
-                design.roots().front(), options));
+                design.roots().front(), /*entrySymbol=*/{}, options));
 
   auto wrapper =
       selected.structuredProgram.module().lookupSymbol<mlir::LLVM::LLVMFuncOp>(
@@ -1740,9 +1749,118 @@ void operationSpatialOwnershipExternalizesEscapedResult() {
     fail(test, "cannot remove artifact store directory: " + cleanup.message());
 }
 
+void cosineStagingBudgetIncludesSelectedParent(const char *atLimitPath,
+                                               const char *oversizedPath) {
+  const char *test = __func__;
+  llvm::LLVMContext context;
+  const auto &fabric = builtinOwnershipTestFabric();
+  auto parse = [&](const char *path) {
+    llvm::SMDiagnostic diagnostic;
+    auto module = llvm::parseIRFile(path, diagnostic, context);
+    if (!module || !module->getFunction("window"))
+      fail(test, "cannot read the cosine fixture");
+    return module;
+  };
+  auto atLimit = parse(atLimitPath);
+  llvm::ValueToValueMapTy mapping;
+  auto *other = llvm::CloneFunction(atLimit->getFunction("window"), mapping);
+  other->setName("other_window");
+  auto &entry = atLimit->getFunction("main")->getEntryBlock();
+  llvm::IRBuilder<> builder(entry.getTerminator());
+  builder.CreateCall(other, {&entry.front()});
+
+  auto stage = [&](const auto &parent, llvm::StringRef symbol,
+                   llvm::StringRef entrySymbol = "main") {
+    loom::frontend::SpatialOwnershipDecisionPoint decision{
+        loom::frontend::PointerAddressedAddressProjection{}};
+    return loom::frontend::materializeStructuredSpatialOwnershipDecision(
+        parent, {findCallable(test, parent, symbol)}, decision, fabric,
+        entrySymbol);
+  };
+  auto requireStagingRefusal = [&](auto candidate) {
+    if (candidate)
+      fail(test, "accepted staging outside its stack contract");
+    bool refused = false;
+    auto unhandled = llvm::handleErrors(
+        candidate.takeError(),
+        [&](const loom::frontend::SpatialOwnershipCandidateRejection &error) {
+          refused = error.kind() ==
+              loom::frontend::SpatialOwnershipCandidateRejectionKind::ExactFabricInadmissible;
+        });
+    if (unhandled)
+      fail(test, llvm::toString(std::move(unhandled)));
+    if (!refused)
+      fail(test, "staging did not receive a typed refusal");
+  };
+
+  auto raised = take(test, loom::frontend::raiseLlvmModuleToStructured(
+                               std::move(atLimit), fabric));
+  requireStagingRefusal(stage(raised.structuredProgram, "window", {}));
+  auto first = take(test, stage(raised.structuredProgram, "window"));
+  requireStagingRefusal(stage(first.structuredProgram, "other_window"));
+
+  auto oversized = take(test, loom::frontend::raiseLlvmModuleToStructured(
+                                  parse(oversizedPath), fabric));
+  requireStagingRefusal(stage(oversized.structuredProgram, "window"));
+
+  enum class Caller {
+    SelfRecursive, MutualRecursive, External, Escaped, Opaque, CallbackFree
+  };
+  for (auto condition : {Caller::SelfRecursive, Caller::MutualRecursive,
+                         Caller::External, Caller::Escaped, Caller::Opaque,
+                         Caller::CallbackFree}) {
+    auto module = parse(atLimitPath);
+    auto *window = module->getFunction("window");
+    auto *caller = llvm::Function::Create(
+        window->getFunctionType(),
+        condition == Caller::External ? llvm::GlobalValue::ExternalLinkage
+                                      : llvm::GlobalValue::InternalLinkage,
+        "window_caller", *module);
+    llvm::IRBuilder<> body(llvm::BasicBlock::Create(context, "entry", caller));
+    body.CreateCall(window, {caller->getArg(0)});
+    if (condition == Caller::SelfRecursive)
+      body.CreateCall(caller, {caller->getArg(0)});
+    if (condition == Caller::MutualRecursive) {
+      auto *back = llvm::Function::Create(caller->getFunctionType(),
+          llvm::GlobalValue::InternalLinkage, "recursive_caller", *module);
+      body.CreateCall(back, {caller->getArg(0)});
+      llvm::IRBuilder<> backBody(
+          llvm::BasicBlock::Create(context, "entry", back));
+      backBody.CreateCall(caller, {back->getArg(0)});
+      backBody.CreateRetVoid();
+    }
+    if (condition == Caller::Escaped)
+      new llvm::GlobalVariable(*module, caller->getType(), false,
+          llvm::GlobalValue::ExternalLinkage, caller, "callback");
+    if (condition == Caller::Opaque || condition == Caller::CallbackFree) {
+      auto *declaration = llvm::Function::Create(
+          caller->getFunctionType(), llvm::GlobalValue::ExternalLinkage,
+          "external_call", *module);
+      if (condition == Caller::CallbackFree)
+        declaration->addFnAttr(llvm::Attribute::NoCallback);
+      body.CreateCall(declaration, {caller->getArg(0)});
+    }
+    body.CreateRetVoid();
+    auto &main = module->getFunction("main")->getEntryBlock();
+    llvm::IRBuilder<> callSite(main.getTerminator());
+    callSite.CreateCall(caller, {&main.front()});
+    auto raised = take(test, loom::frontend::raiseLlvmModuleToStructured(
+                                 std::move(module), fabric));
+    auto candidate = stage(raised.structuredProgram, "window");
+    if (condition == Caller::CallbackFree)
+      (void)take(test, std::move(candidate));
+    else
+      requireStagingRefusal(std::move(candidate));
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
+  if (argc == 4 && llvm::StringRef(argv[1]) == "cosine-staging-module-budget") {
+    cosineStagingBudgetIncludesSelectedParent(argv[2], argv[3]);
+    return EXIT_SUCCESS;
+  }
   if (argc != 2)
     fail("test selection", "expected exactly one test case name");
 

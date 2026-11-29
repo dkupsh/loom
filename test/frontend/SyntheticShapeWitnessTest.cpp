@@ -1,3 +1,5 @@
+#include "OwnershipTestFabric.h"
+
 #include "Synthetic/ShapeWitness.h"
 
 #include "Dataflow/IR/DataflowCanonicalArtifact.h"
@@ -51,6 +53,7 @@ void verifySourceWitness(
     auto candidate =
         loom::frontend::materializeStructuredSpatialOwnershipDecision(
             raised.artifact, {callables.front()}, decision,
+            builtinOwnershipTestFabric(), /*entrySymbol=*/{},
             raised.sourceProvenance);
     if (!candidate) {
       llvm::consumeError(candidate.takeError());

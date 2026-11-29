@@ -477,7 +477,8 @@ int main(int argc, char **argv) {
         compilationOptions.raising);
     if (!source)
       return reportError(source.takeError());
-    auto inputs = makeNullaryProgramInputs(source->structuredProgram, "main");
+    auto inputs =
+        makeNullaryProgramInputs(source->structuredProgram, applicationEntry);
     if (!inputs)
       return reportError(inputs.takeError());
     auto protocolRoots =
@@ -594,7 +595,8 @@ int main(int argc, char **argv) {
         ownershipOptions.forallOwnershipShape,
         ownershipOptions.directCallSpecializationShape};
     auto owned = loom::frontend::materializeStructuredSpatialOwnershipDecision(
-        explicitInput->structuredProgram, {*callable}, ownershipDecision);
+        explicitInput->structuredProgram, {*callable}, ownershipDecision,
+        design->roots().front(), applicationEntry);
     if (!owned)
       return reportError(owned.takeError());
     auto executionShapes =
@@ -649,7 +651,8 @@ int main(int argc, char **argv) {
         ownershipOptions.forallOwnershipShape,
         ownershipOptions.directCallSpecializationShape};
     auto owned = loom::frontend::materializeStructuredSpatialOwnershipDecision(
-        explicitInput->structuredProgram, {*operation}, ownershipDecision);
+        explicitInput->structuredProgram, {*operation}, ownershipDecision,
+        design->roots().front(), applicationEntry);
     if (!owned)
       return reportError(owned.takeError());
     auto executionShapes =

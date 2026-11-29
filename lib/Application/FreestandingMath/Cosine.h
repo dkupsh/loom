@@ -1,0 +1,7 @@
+#ifndef LOOM_APPLICATION_FREESTANDINGMATH_COSINE_H
+#define LOOM_APPLICATION_FREESTANDINGMATH_COSINE_H
+
+#define LOOM_FREESTANDING_COS __loom_freestanding_cos
+#define LOOM_FREESTANDING_COSF __loom_freestanding_cosf
+
+#endif

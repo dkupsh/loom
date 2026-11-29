@@ -1,4 +1,5 @@
 #include "StructuredProgramNativeExecutionInternal.h"
+#include "NativeExecutionSupport.h"
 
 #include "Dataflow/IR/DataflowOps.h"
 #include "Frontend/IR/LoomOps.h"
@@ -503,6 +504,7 @@ lowerLogicalChannels(mlir::ModuleOp module,
 
 llvm::Expected<SelectedWholeProgramProjection>
 projectSelectedWholeProgram(mlir::ModuleOp module) {
+  detail::preserveFabricCosineOwnership(module);
   if (llvm::Error error = inlineSpatialOwnershipCarriers(module))
     return error;
   auto threads = inlineDenseThreadOwnershipCarriers(module);

@@ -375,6 +375,30 @@ semantics; this step introduces no input-specific rewriting or target fallback.
 The code-generation diagnostic reports total, IR optimization, and object
 emission durations from this one invocation.
 
+HostCore executable linking binds unconstrained scalar binary32 and binary64
+`llvm.cos` calls without `afn` to the freestanding cosine runtime. This single
+binding covers selected staging code and the strict version of the same
+operation in a host-only comparison image. Approximate intrinsics, constrained
+intrinsics, and ordinary source-library calls retain their existing lowering.
+The runtime evaluates in round-to-nearest ties-to-even, restores the caller's
+floating-point control and exception flags, and has no `errno` effects. The
+native functional oracle uses MPFR for finite operands. Both Structured and
+LLVM replay use the same strict HostCore cosine binding rule as executable
+linking. For qualifying HostCore calls, including the host-only comparison,
+NaN and infinity inputs produce the runtime's positive canonical quiet NaN.
+Fabric operations retain the NaN behavior declared by their Fabric capability.
+
+The CORE-MATH revision, source and vendored hashes, and adaptation patch are
+recorded in `lib/Application/FreestandingMath/core-math-cosine.json`. The
+vendored files retain their MIT license notices.
+The freestanding adaptation uses canonical quiet NaNs, bounded integer
+rounding for the exact reduction helpers, and a trap for the upstream
+internal rounding-test failure. The offline build verifies the vendored
+hashes and reverses the recorded adaptation patch to verify the upstream
+hashes. Executable artifacts identify the resulting linked bytes through their
+code blob digest. There is no separate runtime source revision in those
+artifacts.
+
 Generated runtime glue is derived only after the exact SystemMapping has
 selected executable contexts. A host callable may be replaced by Thread
 Dispatch glue only when Canonical Dataflow proves a total value-only boundary:

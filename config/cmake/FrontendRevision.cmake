@@ -1,6 +1,7 @@
-# Fingerprint owners of source translation, raising, lowering and the
-# finalized Dataflow projection. Build the actual revision into the compiler
-# driver and each in-process consumer that requests this provenance.
+# Fingerprint source translation, raising, admission against the builtin
+# Fabric, and the finalized Dataflow projection. Embed the revision in the
+# compiler driver and in-process consumers of this frontend contract. Target
+# executable glue and freestanding libraries are outside that contract.
 file(GLOB_RECURSE _loom_frontend_owners CONFIGURE_DEPENDS
   RELATIVE "${LOOM_SOURCE_DIR}"
   "${LOOM_SOURCE_DIR}/include/Common/*"
@@ -9,6 +10,10 @@ file(GLOB_RECURSE _loom_frontend_owners CONFIGURE_DEPENDS
   "${LOOM_SOURCE_DIR}/lib/Frontend/*"
   "${LOOM_SOURCE_DIR}/include/Config/*"
   "${LOOM_SOURCE_DIR}/lib/Config/*"
+  "${LOOM_SOURCE_DIR}/include/ADG/*"
+  "${LOOM_SOURCE_DIR}/lib/ADG/*.cpp"
+  "${LOOM_SOURCE_DIR}/lib/ADG/*.h"
+  "${LOOM_SOURCE_DIR}/lib/Synthetic/Admission.cpp"
   "${LOOM_SOURCE_DIR}/include/Dataflow/*"
   "${LOOM_SOURCE_DIR}/lib/Dataflow/*"
   "${LOOM_SOURCE_DIR}/include/Mapping/IR/*"
@@ -19,12 +24,13 @@ file(GLOB_RECURSE _loom_frontend_owners CONFIGURE_DEPENDS
   "${LOOM_SOURCE_DIR}/lib/Fabric/Artifact/*"
   "${LOOM_SOURCE_DIR}/lib/Fabric/Identity/*"
   "${LOOM_SOURCE_DIR}/include/Runtime/SpatialInvocationWire.h"
+  "${LOOM_SOURCE_DIR}/include/Runtime/GuestStackABI.h"
   "${LOOM_SOURCE_DIR}/include/Application/ProductBuild.h"
   "${LOOM_SOURCE_DIR}/lib/Application/ProductBuild.cpp"
-  "${LOOM_SOURCE_DIR}/lib/Application/CMakeLists.txt"
   "${LOOM_SOURCE_DIR}/tools/loom-cc/*"
   "${LOOM_SOURCE_DIR}/tools/loom-tblgen/*"
   "${LOOM_SOURCE_DIR}/test/frontend/Inputs/minimal-c-runtime/*")
+list(REMOVE_ITEM _loom_frontend_owners lib/ADG/Export.cpp include/ADG/Export.h)
 list(APPEND _loom_frontend_owners
   CMakeLists.txt lib/CMakeLists.txt tools/CMakeLists.txt
   config/cmake/FrontendRevision.cmake config/cmake/WriteFrontendRevision.cmake

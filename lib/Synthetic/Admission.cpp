@@ -4,6 +4,7 @@
 #include "Manifest.h"
 #include "Profile.h"
 
+#include "ADG/Builtin.h"
 #include "Dataflow/IR/DataflowCanonicalArtifact.h"
 #include "Frontend/Compilation/OwnershipCandidateGenerator.h"
 #include "Frontend/Compilation/StructuredSpecialMathAccuracy.h"
@@ -12,6 +13,7 @@
 #include "mlir/IR/Diagnostics.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IRReader/IRReader.h"
@@ -109,9 +111,21 @@ selectExactMath(frontend::MaterializedStructuredOwnershipCandidate candidate) {
   }
 }
 
+llvm::Expected<adg::FinalizedFabricDesign> buildAdmissionFabric() {
+  llvm::SmallString<128> directory;
+  if (auto ec = llvm::sys::fs::createUniqueDirectory("loom-synthetic-fabric",
+                                                    directory))
+    return llvm::createStringError(ec, "cannot create synthetic Fabric store");
+  llvm::scope_exit cleanup(
+      [&] { (void)llvm::sys::fs::remove_directories(directory); });
+  ArtifactStore store(directory, ArtifactStore::Durability::Transient);
+  return adg::buildBuiltinTarget(store, adg::BuiltinTargetPreset::Small);
+}
+
 llvm::Expected<lowering::ProjectedCanonicalDataflow>
 compileSynthetic(const GenerationOptions &options, StringRef directory,
-                 const WorkloadTree &tree) {
+                 const WorkloadTree &tree,
+                 const fabric::FinalizedFabricRoot &fabric) {
   std::string mapping = "-ffile-prefix-map=" + directory.str() + "=/synthetic";
   std::string source = path(directory, detail::sourceName);
   llvm::SmallVector<StringRef, 16> arguments(detail::frontendFlags());
@@ -167,8 +181,8 @@ compileSynthetic(const GenerationOptions &options, StringRef directory,
   for (const auto &decision : *decisions) {
     diagnostics.clear();
     auto candidate = frontend::materializeStructuredSpatialOwnershipDecision(
-        raised->artifact, {callables->front()}, decision,
-        raised->sourceProvenance);
+        raised->artifact, {callables->front()}, decision, fabric,
+        /*entrySymbol=*/{}, raised->sourceProvenance);
     if (!candidate) {
       addDiagnostic(candidate.takeError());
       continue;
@@ -294,7 +308,8 @@ void normalize(std::string &diagnostic, StringRef directory) {
 llvm::Expected<std::optional<AdmittedWorkload>>
 attemptWorkload(const GenerationOptions &options, StringRef directory,
                 WorkloadAttempt &attempt, std::uint64_t target,
-                std::uint64_t seed, const ArtifactStore *store) {
+                std::uint64_t seed, const ArtifactStore *store,
+                const fabric::FinalizedFabricRoot &fabric) {
   if (auto ec = llvm::sys::fs::create_directories(directory))
     return llvm::createStringError(ec, directory);
   auto emission = detail::emitWorkload(attempt.realized, seed);
@@ -310,7 +325,7 @@ attemptWorkload(const GenerationOptions &options, StringRef directory,
     attempt.diagnostic = std::move(diagnostic);
     return std::nullopt;
   };
-  auto compiled = compileSynthetic(options, directory, attempt.realized);
+  auto compiled = compileSynthetic(options, directory, attempt.realized, fabric);
   if (!compiled)
     return reject(SyntheticRejection::CompileFailed,
                   llvm::toString(compiled.takeError()));
@@ -343,7 +358,8 @@ attemptWorkload(const GenerationOptions &options, StringRef directory,
 
 llvm::Error generateOne(WorkloadRecord &record,
                         const GenerationOptions &options,
-                        const ArtifactStore *store) {
+                        const ArtifactStore *store,
+                        const fabric::FinalizedFabricRoot &fabric) {
   std::uint64_t entropy = 0;
   auto identityDigest =
       digestBytes(canonicalJson(serializeIdentity(record.request)));
@@ -355,7 +371,7 @@ llvm::Error generateOne(WorkloadRecord &record,
     auto admitted = attemptWorkload(
         options,
         attemptDirectory(options.outputDirectory, record.name, ordinal),
-        attempt, record.request.targetSize, record.request.seed, store);
+        attempt, record.request.targetSize, record.request.seed, store, fabric);
     if (!admitted)
       return admitted.takeError();
     record.attempts.push_back(std::move(attempt));
@@ -534,6 +550,9 @@ generateWorkloads(llvm::ArrayRef<WorkloadRequest> requests,
   GenerationOptions resolved = options;
   resolved.outputDirectory = *output;
 
+  auto fabric = buildAdmissionFabric();
+  if (!fabric)
+    return fabric.takeError();
   std::atomic_size_t next{0};
   std::vector<std::string> failures(ordered.size());
   auto worker = [&] {
@@ -541,7 +560,8 @@ generateWorkloads(llvm::ArrayRef<WorkloadRequest> requests,
       auto index = next.fetch_add(1, std::memory_order_relaxed);
       if (index >= ordered.size())
         return;
-      if (auto error = generateOne(ordered[index].record, resolved, store))
+      if (auto error = generateOne(ordered[index].record, resolved, store,
+                                   fabric->roots().front()))
         failures[index] = llvm::toString(std::move(error));
     }
   };
@@ -613,7 +633,11 @@ compileAdmittedDataflow(const WorkloadRecord &record,
           std::errc::invalid_argument,
           "admitted attempt source or oracle digest differs");
   }
-  auto compiled = compileSynthetic(options, directory, last.realized);
+  auto fabric = buildAdmissionFabric();
+  if (!fabric)
+    return fabric.takeError();
+  auto compiled =
+      compileSynthetic(options, directory, last.realized, fabric->roots().front());
   if (!compiled)
     return compiled.takeError();
   auto signatures = computeSignatures(compiled->artifact.view());

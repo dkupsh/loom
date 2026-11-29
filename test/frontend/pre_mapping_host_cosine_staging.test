@@ -1,0 +1,32 @@
+# RUN: mkdir -p %t.store
+# RUN: sed 's/@main()/@boot()/' %S/Inputs/host-cosine-staging.ll > %t.boot.ll
+# RUN: loom-pre-mapping --application-entry=boot --operator-protocol-symbol=window --candidate-jobs=1 \
+# RUN:   --artifact-store=%t.store --counts=%t.json -o %t.mlir \
+# RUN:   %t.boot.ll
+# RUN: FileCheck %s --input-file=%t.mlir
+# RUN: FileCheck %s --check-prefix=REPLAY --input-file=%t.json
+# RUN: loom-structured-ownership-evaluation-test %t.boot.ll %t.store
+# RUN: sed '/%continue = icmp ne i64 %next, 16$/s/16$/2048/' \
+# RUN:   %S/Inputs/host-cosine-staging.ll > %t.at-limit.ll
+# RUN: sed '/%continue = icmp ne i64 %next, 16$/s/16$/2049/' \
+# RUN:   %S/Inputs/host-cosine-staging.ll > %t.oversized.ll
+# RUN: loom-pre-mapping-compilation-test cosine-staging-module-budget %t.at-limit.ll %t.oversized.ll
+
+# CHECK-LABEL: dataflow.graph private
+# CHECK-SAME: llvm.align = 8 : i64, llvm.noalias, llvm.readonly
+# CHECK-NOT: math.cos
+# CHECK: dataflow.load
+# CHECK: dataflow.store
+# CHECK-NOT: math.cos
+# CHECK: dataflow.graph.return
+# CHECK: dataflow.graph.launch
+# CHECK-LABEL: llvm.func internal @window
+# CHECK: llvm.alloca
+# CHECK: scf.for
+# CHECK: math.cos {{.*}} {loom.special_math_accuracy = "CorrectlyRounded"} : f64
+# CHECK: llvm.store
+# CHECK: dataflow.thread.launch
+# CHECK-NEXT: dataflow.thread.wait
+
+# REPLAY: "selected_candidates_with_functional_replay": 1
+# REPLAY: "status": "completed_selection"

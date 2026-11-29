@@ -723,7 +723,7 @@ void scalarLiveOutExecutesWithoutMemoryObjects() {
   auto candidate =
       take(test, loom::frontend::materializeSpatialOwnershipDecision(
                      compiled.structuredProgram, scope, domain.front(),
-                     design.roots().front()));
+                     design.roots().front(), /*entrySymbol=*/{}));
   const auto &view = candidate.canonicalDataflow.view();
   dataflow::RootedGraphLaunchRef launch = onlyLaunch(test, view);
   auto prepared =
@@ -802,7 +802,7 @@ void operationCandidateCapturesCallerOwnedMemory() {
   auto candidate =
       take(test, loom::frontend::materializeSpatialOwnershipDecision(
                      compiled.structuredProgram, scope, decisions.front(),
-                     design.roots().front()));
+                     design.roots().front(), /*entrySymbol=*/{}));
   const auto &view = candidate.canonicalDataflow.view();
   dataflow::RootedGraphLaunchRef launch = onlyLaunch(test, view);
   auto prepared =
@@ -858,7 +858,7 @@ void nestedOperationCandidateUsesExactCallPath() {
   auto candidate =
       take(test, loom::frontend::materializeSpatialOwnershipDecision(
                      compiled.structuredProgram, scope, decisions.front(),
-                     design.roots().front()));
+                     design.roots().front(), /*entrySymbol=*/{}));
   const auto &view = candidate.canonicalDataflow.view();
   dataflow::RootedGraphLaunchRef launch = onlyLaunch(test, view);
   auto prepared =
@@ -914,7 +914,7 @@ void operationCandidateCapturesInvocationLocalMemoryViews() {
   auto candidate =
       take(test, loom::frontend::materializeSpatialOwnershipDecision(
                      compiled.structuredProgram, scope, decisions.front(),
-                     design.roots().front()));
+                     design.roots().front(), /*entrySymbol=*/{}));
   const auto &view = candidate.canonicalDataflow.view();
   dataflow::RootedGraphLaunchRef launch = onlyLaunch(test, view);
   auto prepared =
@@ -971,7 +971,7 @@ void operationCandidateCapturesDescriptorLoadedMemory() {
   auto candidate =
       take(test, loom::frontend::materializeSpatialOwnershipDecision(
                      compiled.structuredProgram, scope, decisions.front(),
-                     design.roots().front()));
+                     design.roots().front(), /*entrySymbol=*/{}));
   const auto &view = candidate.canonicalDataflow.view();
   dataflow::RootedGraphLaunchRef launch = onlyLaunch(test, view);
   auto prepared =
@@ -1008,7 +1008,8 @@ void operationCandidateCapturesDescriptorLoadedMemory() {
   auto transitiveCandidate =
       take(test, loom::frontend::materializeSpatialOwnershipDecision(
                      compiled.structuredProgram, transitiveScope,
-                     transitiveDecisions.front(), design.roots().front()));
+                     transitiveDecisions.front(), design.roots().front(),
+                     /*entrySymbol=*/{}));
   const auto &transitiveView = transitiveCandidate.canonicalDataflow.view();
   dataflow::RootedGraphLaunchRef transitiveLaunch =
       onlyLaunch(test, transitiveView);
@@ -1061,9 +1062,10 @@ void operationCandidateCapturesDescriptorLoadedMemory() {
   if (nestedDecisions.empty())
     fail(test, "repeat/select descriptor loop has no ownership decision");
   auto nestedCandidate =
-      take(test, loom::frontend::materializeSpatialOwnershipDecision(
-                     compiled.structuredProgram, nestedScope,
-                     nestedDecisions.front(), design.roots().front()));
+      take(test,
+           loom::frontend::materializeSpatialOwnershipDecision(
+               compiled.structuredProgram, nestedScope, nestedDecisions.front(),
+               design.roots().front(), /*entrySymbol=*/{}));
   const auto &nestedView = nestedCandidate.canonicalDataflow.view();
   dataflow::RootedGraphLaunchRef nestedLaunch = onlyLaunch(test, nestedView);
   auto nestedPrepared =
@@ -1128,7 +1130,7 @@ void wholeCallableScalarResultUsesCallerStorage() {
       take(test, loom::frontend::materializeSpatialOwnership(
                      compiled.structuredProgram,
                      findCallable(test, compiled.structuredProgram, "accum"),
-                     design.roots().front()));
+                     design.roots().front(), /*entrySymbol=*/{}));
 
   auto callable =
       candidate.structuredProgram.module().lookupSymbol<mlir::LLVM::LLVMFuncOp>(
@@ -1243,7 +1245,7 @@ void sourceCandidateExecutesThroughTypedDfgInput() {
       take(test, loom::frontend::materializeSpatialOwnership(
                      compiled.structuredProgram,
                      findVecaddLoop(test, compiled.structuredProgram),
-                     design.roots().front(), ownership));
+                     design.roots().front(), /*entrySymbol=*/{}, ownership));
   const auto &view = candidate.canonicalDataflow.view();
   if (view.graphs().size() != 1 || view.actors().size() < 20)
     fail(test, "source candidate did not produce a substantive Dataflow graph");
@@ -1469,7 +1471,7 @@ void staticTableExecutesThroughTypedDfgInput() {
       test, loom::frontend::materializeSpatialOwnership(
                 compiled.structuredProgram,
                 findCallable(test, compiled.structuredProgram, "table_lookup"),
-                design.roots().front(), ownership));
+                design.roots().front(), /*entrySymbol=*/{}, ownership));
   const auto &view = candidate.canonicalDataflow.view();
   dataflow::RootedGraphLaunchRef launch = onlyLaunch(test, view);
   auto sources = take(test, loom::frontend::deriveRootedLogicalMemorySources(
@@ -1531,7 +1533,7 @@ void staticTableExecutesThroughTypedDfgInput() {
       loom::frontend::materializeSpatialOwnership(
           compiled.structuredProgram,
           findCallable(test, compiled.structuredProgram, "table_lookup_arg"),
-          design.roots().front(), ownership));
+          design.roots().front(), /*entrySymbol=*/{}, ownership));
   const auto &captureView = captureCandidate.canonicalDataflow.view();
   dataflow::RootedGraphLaunchRef captureLaunch = onlyLaunch(test, captureView);
   mlir::LLVM::CallOp hostCall;

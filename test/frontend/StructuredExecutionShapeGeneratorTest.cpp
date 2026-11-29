@@ -294,7 +294,8 @@ void selectedShapesRemainNativeObservable() {
           compiled.structuredProgram, callable));
   auto owned =
       take(loom::frontend::materializeStructuredSpatialOwnershipDecision(
-          compiled.structuredProgram, {callable}, ownershipDomain.front()));
+          compiled.structuredProgram, {callable}, ownershipDomain.front(),
+          design.roots().front(), /*entrySymbol=*/{}));
   auto shaped =
       take(loom::frontend::materializeStructuredExecutionShapeDecision(
           std::move(owned), {loom::raising::FMulAddExecutionShape::Fused}));

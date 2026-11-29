@@ -213,8 +213,9 @@ also checks the resolved C and math library bytes before producing files.
 Compiler arguments in the profile omit only invocation-specific file names.
 The target frontend uses ordinary optimized Clang source compilation, the
 standard raising and ownership boundaries, and mechanical canonical
-Dataflow lowering. Exact special-math accuracy, when required, is selected
-through the frontend's typed accuracy domain.
+Dataflow lowering. Ownership materialization receives the builtin Small
+Fabric. Exact special-math accuracy, when required, is selected through the
+frontend's typed accuracy domain.
 
 The build embeds an observed frontend content revision in the in-process
 generator and the source compiler driver. Its preimage includes repository

@@ -386,12 +386,15 @@ prepareSpatialOwnershipSelection(
 
 /// Materializes ownership into a complete immutable Structured child without
 /// prematurely deriving D0. Later compiler generators consume this ordinary
-/// Artifact and resolve their own decisions.
+/// Artifact and resolve their own decisions. Only an explicitly bound source
+/// invocation entry is exempt from the cosine staging linkage check.
 llvm::Expected<MaterializedStructuredOwnershipCandidate>
 materializeStructuredSpatialOwnershipDecision(
     const StructuredProgramCandidate &parent,
     const SpatialOwnershipScope &scope,
     const SpatialOwnershipDecisionPoint &decision,
+    const ::loom::fabric::FinalizedFabricRoot &exactFabric,
+    llvm::StringRef entrySymbol,
     llvm::ArrayRef<StructuredOperationSourceProvenance> sourceProvenance = {});
 
 /// Promotes one effect-form forall inside an already materialized rank-zero
@@ -420,6 +423,7 @@ materializeSpatialOwnershipDecision(
     const SpatialOwnershipScope &scope,
     const SpatialOwnershipDecisionPoint &decision,
     const ::loom::fabric::FinalizedFabricRoot &fabric,
+    llvm::StringRef entrySymbol,
     const lowering::CanonicalDataflowLoweringOptions &lowering = {},
     llvm::ArrayRef<StructuredOperationSourceProvenance> sourceProvenance = {});
 
@@ -433,11 +437,14 @@ materializeSpatialOwnershipDecision(
 /// loom.spatial_region. Value live-outs cross the thread boundary through
 /// caller-owned result storage, while dataflow.thread retains no data results.
 /// Fabric is used only for hard-negative actor-capability pruning; this
-/// function performs no Mapping or QoR choice.
+/// function performs no Mapping or QoR choice. `entrySymbol` is the bound
+/// application entry, or empty when no entry is bound, exactly as for
+/// materializeSpatialOwnershipDecision.
 llvm::Expected<MaterializedOwnershipCandidate>
 materializeSpatialOwnership(const StructuredProgramCandidate &parent,
                             const StructuredEntityRef &selection,
                             const ::loom::fabric::FinalizedFabricRoot &fabric,
+                            llvm::StringRef entrySymbol,
                             const SpatialOwnershipOptions &options = {});
 
 } // namespace loom::frontend

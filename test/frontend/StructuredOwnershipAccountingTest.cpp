@@ -453,7 +453,8 @@ void requireControlOnlyScopeProducesWork(
     for (const loom::frontend::SpatialOwnershipDecisionPoint &decision :
          decisions) {
       auto candidate = loom::frontend::materializeSpatialOwnershipDecision(
-          structured.structuredProgram, *scope, decision, fabric);
+          structured.structuredProgram, *scope, decision, fabric,
+          /*entrySymbol=*/{});
       if (candidate) {
         const auto &candidateView = candidate->canonicalDataflow.view();
         if (candidateView.graphs().empty() || candidateView.actors().empty())

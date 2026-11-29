@@ -1,3 +1,5 @@
+#include "OwnershipTestFabric.h"
+
 #include "ADG/Builtin.h"
 #include "Common/ArtifactStore.h"
 #include "Dataflow/IR/DataflowOps.h"
@@ -152,7 +154,7 @@ loom::frontend::MaterializedOwnershipCandidate lowerPointerAddressedCandidate(
     const loom::frontend::SpatialOwnershipDecisionPoint &decision,
     const loom::fabric::FinalizedFabricRoot &fabric) {
   auto unsupported = loom::frontend::materializeSpatialOwnershipDecision(
-      program, scope, decision, fabric);
+      program, scope, decision, fabric, /*entrySymbol=*/{});
   if (unsupported)
     fail("builtin Fabric admitted a direct pointer-addressed GEP");
   const std::string message = llvm::toString(unsupported.takeError());
@@ -161,7 +163,7 @@ loom::frontend::MaterializedOwnershipCandidate lowerPointerAddressedCandidate(
 
   auto structured =
       take(loom::frontend::materializeStructuredSpatialOwnershipDecision(
-          program, scope, decision));
+          program, scope, decision, fabric, /*entrySymbol=*/{}));
   auto projected = take(
       loom::lowering::lowerStructuredProgramToCanonicalDataflowWithProjection(
           structured.structuredProgram));
@@ -363,7 +365,8 @@ module attributes {
             *domain.back().addressProjection))
       fail("explicit index width changed the exact address domain");
     return loom::frontend::materializeStructuredSpatialOwnershipDecision(
-        program, {function}, pointerAddressed ? domain.back() : domain.front());
+        program, {function}, pointerAddressed ? domain.back() : domain.front(),
+        builtinOwnershipTestFabric(), /*entrySymbol=*/{});
   };
 
   for (llvm::StringRef name : {"fixed", "fixed_bounded"}) {
@@ -503,7 +506,8 @@ void equalWidthWrappingProjectionRefused() {
           fail("wrapping fixture lost its independent address projections");
         auto relative =
             loom::frontend::materializeStructuredSpatialOwnershipDecision(
-                program, {function}, domain.front());
+                program, {function}, domain.front(),
+                builtinOwnershipTestFabric(), /*entrySymbol=*/{});
         if (bounded) {
           auto candidate = take(std::move(relative));
           (void)take(
@@ -536,7 +540,8 @@ void equalWidthWrappingProjectionRefused() {
           fail("wrapping offset did not receive a typed projection refusal");
         auto pointer =
             take(loom::frontend::materializeStructuredSpatialOwnershipDecision(
-                program, {function}, domain.back()));
+                program, {function}, domain.back(),
+                builtinOwnershipTestFabric(), /*entrySymbol=*/{}));
         auto lowered =
             take(loom::lowering::
                      lowerStructuredProgramToCanonicalDataflowWithProjection(
@@ -588,7 +593,8 @@ void exactPointerAddressingFallback() {
     fail("address decision domain omitted an exact projection");
 
   auto normalized = loom::frontend::materializeSpatialOwnershipDecision(
-      compiled.structuredProgram, scope, *rootRelative, design.roots().front());
+      compiled.structuredProgram, scope, *rootRelative, design.roots().front(),
+      /*entrySymbol=*/{});
   if (normalized)
     fail("unproven root-relative pointer induction was accepted");
   std::string message = llvm::toString(normalized.takeError());

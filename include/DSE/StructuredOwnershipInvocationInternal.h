@@ -9,6 +9,10 @@
 
 namespace loom::dse::detail {
 
+llvm::Expected<std::string> structuredWorkloadEntrySymbol(
+    const frontend::StructuredProgramCandidate &source,
+    const sim::CanonicalSimulationWorkload &workload);
+
 /// Invocation-local, removable index for exact D0-rooted rewrite lineage.
 /// Canonical Artifact references and typed decisions remain the authorities;
 /// this cache only avoids rescanning or rewalking unrelated derivations.
@@ -50,6 +54,7 @@ struct StructuredOwnershipPreparedSource final {
   const ArtifactRootReference &workloadReference;
   const ArtifactRootReference &runtimeInputReference;
   const sim::NativeStructuredProgramObservations &generationParentObservations;
+  llvm::StringRef entrySymbol;
 };
 
 struct StructuredOwnershipCandidateState final {

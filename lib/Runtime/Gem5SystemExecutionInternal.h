@@ -84,7 +84,6 @@ inline constexpr std::uint64_t kMaximumGem5Ticks =
     kGem5StartupTickBudget +
     gem5MaximumDynamicSpatialInvocations * kGem5SpatialInvocationTickBudget;
 inline constexpr std::uint64_t kGem5PageBytes = 4096;
-inline constexpr std::uint64_t kGem5StackBytes = 64 * 1024;
 
 enum class Gem5SystemEngine { Dfg, Cgra, Rtl };
 enum class Gem5ProcessorModelKind { TimingSimple, O3 };

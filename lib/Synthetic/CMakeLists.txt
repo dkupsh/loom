@@ -27,6 +27,7 @@ add_mlir_library(LoomSynthetic
   ${LOOM_SOURCE_DIR}/include/Synthetic
 )
 target_link_libraries(LoomSynthetic PUBLIC
+  LoomADGBuilder
   MLIRDataflow
   LoomFrontendCompilation
   LoomSyntheticWitness

@@ -289,7 +289,7 @@ void requireThreadDomainChoice(
 
     auto threadDomain =
         take(loom::frontend::materializeSpatialOwnershipDecision(
-            source, {selected}, threadDecision, fabric));
+            source, {selected}, threadDecision, fabric, /*entrySymbol=*/{}));
     dataflow::ThreadOp thread;
     dataflow::ThreadLaunchOp launch;
     loom::SpatialRegionOp spatial;
@@ -358,7 +358,7 @@ void requireThreadDomainChoice(
     if (width == 64) {
       auto nonRetiring =
           take(loom::frontend::materializeSpatialOwnershipDecision(
-              source, {selected}, threadDecision, fabric));
+              source, {selected}, threadDecision, fabric, /*entrySymbol=*/{}));
       auto nonRetiringModule =
           mlir::OwningOpRef<mlir::ModuleOp>(llvm::cast<mlir::ModuleOp>(
               nonRetiring.canonicalDataflow.module()->clone()));
@@ -567,7 +567,7 @@ void requireIndexWidthRejection(
   if (decision == domain.end())
     fail("overflow fixture has no logical thread-domain decision");
   auto candidate = loom::frontend::materializeSpatialOwnershipDecision(
-      source, {selected}, *decision, fabric);
+      source, {selected}, *decision, fabric, /*entrySymbol=*/{});
   if (candidate)
     fail("unrepresentable 32-bit logical extent was accepted");
   const std::string error = llvm::toString(candidate.takeError());
@@ -624,7 +624,7 @@ void requireWidenedCoordinateRecovery(
   auto selected = findForall(source);
   auto decision = findThreadDecision(source, 32);
   auto candidate = take(loom::frontend::materializeSpatialOwnershipDecision(
-      source, {selected}, decision, fabric));
+      source, {selected}, decision, fabric, /*entrySymbol=*/{}));
   auto sourceView = take(source.view());
   loom::sim::StructuredProgramSimulationWorkload workloadDraft{
       findKernel(source)};
@@ -694,7 +694,7 @@ void requireDynamicThreadDomain(
   auto selected = findForall(source);
   auto decision = findThreadDecision(source, 64);
   auto candidate = take(loom::frontend::materializeSpatialOwnershipDecision(
-      source, {selected}, decision, fabric));
+      source, {selected}, decision, fabric, /*entrySymbol=*/{}));
   dataflow::ThreadLaunchOp launch;
   candidate.structuredProgram.module().walk(
       [&](dataflow::ThreadLaunchOp value) { launch = value; });
@@ -1017,7 +1017,8 @@ module {
       "llvm.data_layout", mlir::StringAttr::get(&context, nativeDataLayout()));
   auto source = take(loom::frontend::finalizeStructuredProgram(module.get()));
   auto rejected = loom::frontend::materializeSpatialOwnershipDecision(
-      source, {findForall(source)}, findThreadDecision(source, 32), fabric);
+      source, {findForall(source)}, findThreadDecision(source, 32), fabric,
+      /*entrySymbol=*/{});
   if (rejected)
     fail("scaled byte address overflow was accepted by a narrow index ABI");
   if (llvm::toString(rejected.takeError())
@@ -1067,7 +1068,7 @@ module {
       take(loom::frontend::finalizeStructuredProgram(acceptedModule.get()));
   auto candidate = take(loom::frontend::materializeSpatialOwnershipDecision(
       acceptedSource, {findForall(acceptedSource)},
-      findThreadDecision(acceptedSource, 32), fabric));
+      findThreadDecision(acceptedSource, 32), fabric, /*entrySymbol=*/{}));
 
   bool sawRootRelativeStore = false;
   bool sawResidualGep = false;
