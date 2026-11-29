@@ -1,6 +1,11 @@
 #include "StructuredAddressIndexNarrowing.h"
 #include "StructuredOwnershipAnalysis.h"
 
+#include "Dataflow/IR/DataflowOps.h"
+#include "Frontend/IR/LoomDialect.h"
+#include "Frontend/Lowering/CanonicalDataflowLowering.h"
+#include "Frontend/Lowering/GraphMemoryAddressing.h"
+
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -574,6 +579,84 @@ module {
   }
 }
 
+void refusesToSinkStoreAcrossLoad() {
+  mlir::DialectRegistry registry;
+  registry.insert<mlir::arith::ArithDialect, mlir::LLVM::LLVMDialect,
+                  mlir::scf::SCFDialect>();
+  mlir::MLIRContext context(registry, mlir::MLIRContext::Threading::DISABLED);
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+module {
+  llvm.func @kernel(%a: !llvm.ptr, %b: !llvm.ptr, %choice: i1, %data: i32) {
+    %selected = scf.if %choice -> (!llvm.ptr) {
+      scf.yield %a : !llvm.ptr
+    } else {
+      scf.yield %b : !llvm.ptr
+    }
+    %loaded = llvm.load %a : !llvm.ptr -> i32
+    llvm.store %data, %selected : i32, !llvm.ptr
+    llvm.return
+  }
+}
+)mlir",
+                                                        &context);
+  if (!module)
+    fail("cannot parse the effect ordering fixture");
+  auto kernel = module->lookupSymbol<mlir::LLVM::LLVMFuncOp>("kernel");
+  auto &block = kernel.getBody().front();
+  auto store =
+      llvm::cast<mlir::LLVM::StoreOp>(block.getTerminator()->getPrevNode());
+  if (loom::lowering::getSinkableMemorySelection(store))
+    fail("the store can cross an intervening load");
+  llvm::SmallVector<mlir::Operation *> body;
+  for (auto &operation : block.without_terminator())
+    body.push_back(&operation);
+  llvm::SmallVector<mlir::Value> inputs(block.getArguments());
+  if (!loom::frontend::detail::explainPointerAddressedMemoryRejection(body,
+                                                                      inputs))
+    fail("ownership accepted a branch-selected store graph lowering cannot "
+         "sink");
+}
+
+void reportsSurvivingExceptionalMemoryAddress() {
+  mlir::DialectRegistry registry;
+  registry.insert<mlir::arith::ArithDialect, mlir::DLTIDialect,
+                  mlir::LLVM::LLVMDialect, mlir::scf::SCFDialect,
+                  dataflow::DataflowDialect, loom::LoomDialect>();
+  mlir::MLIRContext context(registry, mlir::MLIRContext::Threading::DISABLED);
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
+  dataflow.graph private @kernel(%start: none, %base: !llvm.ptr,
+                                 %cond: i1, %guard: i1, %value: i32) -> ()
+      attributes {input_segments = array<i32: 4, 0, 0>,
+                  result_segments = array<i32: 0, 0, 0>} {
+    %placeholder = llvm.mlir.undef : !llvm.ptr
+    %selected = scf.if %cond -> (!llvm.ptr) {
+      scf.yield %base : !llvm.ptr
+    } else {
+      scf.yield %placeholder : !llvm.ptr
+    }
+    scf.if %guard {
+      llvm.store %value, %selected : i32, !llvm.ptr
+    }
+    dataflow.graph.return %start : none
+  }
+}
+)mlir",
+                                                        &context);
+  if (!module)
+    fail("cannot parse the exceptional memory fixture");
+  bool refused = false;
+  auto error = llvm::handleErrors(
+      loom::lowering::lowerStructuredModuleInPlace(*module),
+      [&](const loom::lowering::ExceptionalGraphMemoryAddress &) {
+        refused = true;
+      });
+  if (error)
+    fail(llvm::toString(std::move(error)));
+  if (!refused)
+    fail("retained exceptional memory address lacked a typed refusal");
+}
+
 } // namespace
 
 int main() {
@@ -585,6 +668,8 @@ int main() {
   normalizesUnsignedBoundedWhileIndexWithoutOverflowFlags();
   normalizesInboundsLoopDependentAdvance();
   specializesEffectfulPointerContinuation();
+  refusesToSinkStoreAcrossLoad();
+  reportsSurvivingExceptionalMemoryAddress();
   preservesReversedComparisonEndpoints();
   llvm::outs() << "structured address index narrowing anchor passed\n";
   return EXIT_SUCCESS;

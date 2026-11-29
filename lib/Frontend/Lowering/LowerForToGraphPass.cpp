@@ -5,6 +5,7 @@
 // the segmented payload boundary plus retirement frontier.
 
 #include "Frontend/Analysis/MemoryProvenance.h"
+#include "Frontend/Lowering/CanonicalDataflowLowering.h"
 #include "Frontend/Lowering/GraphParallelLowering.h"
 #include "Frontend/Lowering/Passes.h"
 #include "GraphMemoryLowering.h"
@@ -903,8 +904,12 @@ struct LowerForToGraphPass
                                  ::mlir::OperationPass<::mlir::ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerForToGraphPass)
 
-  LowerForToGraphPass() = default;
-  LowerForToGraphPass(const LowerForToGraphPass &) : PassWrapper() {}
+  explicit LowerForToGraphPass(::std::optional<llvm::Error> *refusal = nullptr)
+      : refusal(refusal) {}
+  LowerForToGraphPass(const LowerForToGraphPass &other)
+      : PassWrapper(), refusal(other.refusal) {}
+
+  ::std::optional<llvm::Error> *refusal;
 
   Statistic parallelCompletionCandidateInspections{
       this, "parallel-completion-candidate-inspections",
@@ -1230,6 +1235,16 @@ struct LowerForToGraphPass
     if (::mlir::failed(expander.run(module)))
       return ::mlir::failure();
     canonicalize(module);
+    if (auto *effect =
+            ::loom::lowering::findExceptionalGraphMemoryAccess(module)) {
+      auto error =
+          ::llvm::make_error<::loom::lowering::ExceptionalGraphMemoryAddress>();
+      if (refusal)
+        refusal->emplace(std::move(error));
+      else
+        effect->emitError() << ::llvm::toString(std::move(error));
+      return ::mlir::failure();
+    }
     if (::mlir::failed(::loom::lowering::lowerGraphMemory(module, &projections,
                                                           pointerServices)) ||
         ::mlir::failed(verify(module)))
@@ -1604,8 +1619,9 @@ struct LowerForToGraphPass
 namespace loom {
 namespace lowering {
 
-std::unique_ptr<::mlir::Pass> createLowerForToGraphPass() {
-  return std::make_unique<LowerForToGraphPass>();
+std::unique_ptr<::mlir::Pass>
+createLowerForToGraphPass(::std::optional<llvm::Error> *refusal) {
+  return std::make_unique<LowerForToGraphPass>(refusal);
 }
 
 void registerLowerForToGraphPass() {

@@ -927,8 +927,8 @@ and rejects an `undef` or `poison` binding. Exceptional pointers remain legal
 value-plane data when no memory service is acquired from them. Ownership
 outlining retains captured exceptional pointer producers inside the selected
 region, where ordinary canonicalization can erase unused placeholders. If a
-remaining memory access requires the exceptional pointer as its service base,
-publication refuses the candidate.
+retained exceptional placeholder still feeds a memory address after condition
+propagation, the ownership candidate is `NonFinalizable`.
 
 SCF-to-SCF optimization may choose rooted capability-plus-index addressing,
 first-class pointer execution in a SpatialCore, or InstructionCore ownership.

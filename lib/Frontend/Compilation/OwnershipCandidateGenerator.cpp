@@ -494,42 +494,6 @@ eligibleOwningCallable(mlir::Operation *operation) {
   return analysis.callable;
 }
 
-struct OperationClosure {
-  llvm::SmallVector<mlir::Value> liveIns;
-  llvm::SmallVector<mlir::Value> liveOuts;
-  llvm::SmallVector<mlir::arith::ConstantOp> constants;
-};
-
-/// Derives the selected operation's external SSA closure exactly once in
-/// deterministic first-use order. Scalar literals remain part of the selected
-/// program; only genuinely dynamic values cross its launch boundary.
-OperationClosure deriveOperationClosure(mlir::Operation *operation) {
-  OperationClosure closure;
-  llvm::SmallPtrSet<mlir::Value, 8> seen;
-  operation->walk([&](mlir::Operation *nested) {
-    for (mlir::Value operand : nested->getOperands()) {
-      if (auto argument = llvm::dyn_cast<mlir::BlockArgument>(operand)) {
-        if (operation->isAncestor(argument.getOwner()->getParentOp()))
-          continue;
-      } else if (operation->isAncestor(operand.getDefiningOp())) {
-        continue;
-      }
-      if (!seen.insert(operand).second)
-        continue;
-      if (auto constant = operand.getDefiningOp<mlir::arith::ConstantOp>()) {
-        closure.constants.push_back(constant);
-        continue;
-      }
-      closure.liveIns.push_back(operand);
-    }
-    return mlir::WalkResult::advance();
-  });
-  for (mlir::OpResult result : operation->getResults())
-    if (!result.use_empty())
-      closure.liveOuts.push_back(result);
-  return closure;
-}
-
 bool fitsSignedIndexWidth(__int128 value, unsigned width);
 
 llvm::Error verifyThreadDomainForall(mlir::scf::ForallOp forall) {
@@ -1068,7 +1032,7 @@ materializePreparedOperation(PreparedSpatialOwnershipSelection &prepared,
   auto activationSource = sourceBlockReference(prepared, operation->getBlock());
   if (!activationSource)
     return activationSource.takeError();
-  OperationClosure closure = deriveOperationClosure(operation);
+  auto closure = detail::deriveOperationClosure(operation);
   mlir::Location location = operation->getLoc();
   mlir::MLIRContext *context = module.getContext();
   mlir::OpBuilder builder(context);
@@ -1963,7 +1927,7 @@ prepareSpatialOwnershipSelection(
     });
     for (mlir::LLVM::AddressOfOp address : globalAddresses)
       address->moveBefore(operation);
-    OperationClosure closure = deriveOperationClosure(operation);
+    auto closure = detail::deriveOperationClosure(operation);
     liveIns.assign(closure.liveIns.begin(), closure.liveIns.end());
     liveOuts.assign(closure.liveOuts.begin(), closure.liveOuts.end());
   }

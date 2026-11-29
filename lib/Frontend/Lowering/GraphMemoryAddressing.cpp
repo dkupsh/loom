@@ -1,12 +1,15 @@
 #include "Frontend/Lowering/GraphMemoryAddressing.h"
 
+#include "Dataflow/IR/DataflowGraphValidation.h"
 #include "Dataflow/IR/DataflowOps.h"
 #include "Frontend/Analysis/MemoryProvenance.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Dominance.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 
@@ -96,16 +99,21 @@ private:
       return {};
     }
 
-    mlir::Value descriptor;
-    if (auto read = pointer.getDefiningOp<mlir::LLVM::LoadOp>())
-      descriptor = follow(read.getAddr());
-    else if (auto read = pointer.getDefiningOp<dataflow::LoadOp>()) {
-      if (llvm::isa<mlir::LLVM::LLVMPointerType>(read.getAddr().getType()))
+    if (auto *definition = pointer.getDefiningOp();
+        llvm::isa_and_nonnull<mlir::LLVM::LoadOp, dataflow::LoadOp>(
+            definition)) {
+      if (projection == PointerProjection::ExactBase)
+        return {};
+      mlir::Value descriptor;
+      if (auto read = llvm::dyn_cast<mlir::LLVM::LoadOp>(definition))
         descriptor = follow(read.getAddr());
-      else
-        descriptor = read.getMem();
-    }
-    if (descriptor && projection == PointerProjection::Object) {
+      else {
+        auto graphRead = llvm::cast<dataflow::LoadOp>(definition);
+        descriptor = llvm::isa<mlir::LLVM::LLVMPointerType>(
+                         graphRead.getAddr().getType())
+                         ? follow(graphRead.getAddr())
+                         : graphRead.getMem();
+      }
       mlir::Value target = bindings.lookup(descriptor);
       return target && isBoundaryRoot(target) ? target : mlir::Value{};
     }
@@ -183,7 +191,132 @@ private:
   PointerProjection projection;
 };
 
+// Visit only edges that forward the same pointer value or derive an address
+// from it. A load denotes its payload, independently of the descriptor address.
+bool hasExceptionalAddressOrigin(mlir::Value address) {
+  llvm::SmallVector<mlir::Value> pending{address};
+  llvm::DenseSet<mlir::Value> visited;
+  while (!pending.empty()) {
+    mlir::Value pointer = pending.pop_back_val();
+    if (!visited.insert(pointer).second)
+      continue;
+    if (dataflow::isStaticallyExceptionalPointer(pointer))
+      return true;
+    if (auto gep = pointer.getDefiningOp<mlir::LLVM::GEPOp>()) {
+      pending.push_back(gep.getBase());
+      continue;
+    }
+    if (auto select = pointer.getDefiningOp<mlir::arith::SelectOp>()) {
+      llvm::APInt condition;
+      if (!mlir::matchPattern(select.getCondition(),
+                              mlir::m_ConstantInt(&condition)))
+        pending.append({select.getTrueValue(), select.getFalseValue()});
+      else
+        pending.push_back(condition.isZero() ? select.getFalseValue()
+                                             : select.getTrueValue());
+      continue;
+    }
+    if (auto argument = llvm::dyn_cast<mlir::BlockArgument>(pointer)) {
+      auto *owner = argument.getOwner()->getParentOp();
+      unsigned lane = argument.getArgNumber();
+      if (auto loop = llvm::dyn_cast<mlir::scf::ForOp>(owner); loop && lane)
+        pending.append(
+            {loop.getInitArgs()[lane - 1], loop.getYieldedValues()[lane - 1]});
+      if (auto loop = llvm::dyn_cast<mlir::scf::WhileOp>(owner)) {
+        if (argument.getOwner() == loop.getBeforeBody())
+          pending.append(
+              {loop.getInits()[lane], loop.getYieldOp().getOperand(lane)});
+        else
+          pending.push_back(loop.getConditionOp().getArgs()[lane]);
+      }
+      continue;
+    }
+    auto result = llvm::cast<mlir::OpResult>(pointer);
+    unsigned lane = result.getResultNumber();
+    if (auto loop = llvm::dyn_cast<mlir::scf::ForOp>(result.getOwner()))
+      pending.push_back(loop.getRegionIterArgs()[lane]);
+    else if (auto loop = llvm::dyn_cast<mlir::scf::WhileOp>(result.getOwner()))
+      pending.push_back(loop.getConditionOp().getArgs()[lane]);
+    else if (llvm::isa<mlir::scf::IfOp, mlir::scf::IndexSwitchOp>(
+                 result.getOwner()))
+      for (mlir::Region &region : result.getOwner()->getRegions())
+        if (!region.empty())
+          if (auto yield = llvm::dyn_cast<mlir::scf::YieldOp>(
+                  region.front().getTerminator()))
+            pending.push_back(yield.getOperand(lane));
+  }
+  return false;
+}
+
 } // namespace
+
+mlir::Operation *findExceptionalGraphMemoryAccess(mlir::ModuleOp module) {
+  mlir::Operation *refused = nullptr;
+  module.walk([&](dataflow::GraphOp graph) {
+    auto placeholder = graph.getBody().walk([](mlir::Operation *operation) {
+      return llvm::any_of(operation->getResults(),
+                          dataflow::isStaticallyExceptionalPointer)
+                 ? mlir::WalkResult::interrupt()
+                 : mlir::WalkResult::advance();
+    });
+    if (!placeholder.wasInterrupted())
+      return mlir::WalkResult::advance();
+    return graph.getBody().walk([&](mlir::Operation *effect) {
+      mlir::Value address;
+      if (auto load = llvm::dyn_cast<mlir::LLVM::LoadOp>(effect))
+        address = load.getAddr();
+      else if (auto store = llvm::dyn_cast<mlir::LLVM::StoreOp>(effect))
+        address = store.getAddr();
+      else if (auto atomic = llvm::dyn_cast<mlir::LLVM::AtomicRMWOp>(effect))
+        address = atomic.getPtr();
+      else if (auto exchange =
+                   llvm::dyn_cast<mlir::LLVM::AtomicCmpXchgOp>(effect))
+        address = exchange.getPtr();
+      if (!address || !hasExceptionalAddressOrigin(address))
+        return mlir::WalkResult::advance();
+      refused = effect;
+      return mlir::WalkResult::interrupt();
+    });
+  });
+  return refused;
+}
+
+mlir::OpResult getSinkableMemorySelection(mlir::Operation *effect) {
+  mlir::Value address, stored;
+  if (auto load = llvm::dyn_cast<mlir::LLVM::LoadOp>(effect)) {
+    if (load.getVolatile_() ||
+        load.getOrdering() != mlir::LLVM::AtomicOrdering::not_atomic)
+      return {};
+    address = load.getAddr();
+  } else if (auto store = llvm::dyn_cast<mlir::LLVM::StoreOp>(effect)) {
+    if (store.getVolatile_() ||
+        store.getOrdering() != mlir::LLVM::AtomicOrdering::not_atomic)
+      return {};
+    address = store.getAddr();
+    stored = store.getValue();
+  } else {
+    return {};
+  }
+  auto selected = llvm::dyn_cast<mlir::OpResult>(address);
+  if (!selected || !selected.hasOneUse() ||
+      !llvm::isa<mlir::LLVM::LLVMPointerType>(selected.getType()))
+    return {};
+  if (llvm::isa<mlir::arith::SelectOp>(selected.getOwner()))
+    return stored ? mlir::OpResult{} : selected;
+  auto branch = llvm::dyn_cast<mlir::scf::IfOp>(selected.getOwner());
+  if (!branch || branch.getElseRegion().empty() ||
+      branch->getBlock() != effect->getBlock() ||
+      !llvm::isa<mlir::scf::YieldOp>(
+          branch.getThenRegion().front().getTerminator()) ||
+      !llvm::isa<mlir::scf::YieldOp>(
+          branch.getElseRegion().front().getTerminator()) ||
+      (stored && !mlir::DominanceInfo().properlyDominates(stored, branch)))
+    return {};
+  auto *between = branch->getNextNode();
+  while (between && between != effect && mlir::isPure(between))
+    between = between->getNextNode();
+  return between == effect ? selected : mlir::OpResult{};
+}
 
 mlir::Value resolveMemoryServiceBoundaryRoot(
     mlir::Value pointer, llvm::function_ref<bool(mlir::Value)> isBoundaryRoot,

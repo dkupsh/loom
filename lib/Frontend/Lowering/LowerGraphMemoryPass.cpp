@@ -29,11 +29,9 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
-#include "mlir/IR/Dominance.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
-#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassRegistry.h"
 #include "llvm/ADT/BitVector.h"
@@ -513,8 +511,7 @@ fixedStorageElementByteCount(::mlir::Operation *scope, ::mlir::Type type) {
   auto resultType = ::mlir::MemRefType::get(
       {static_cast<int64_t>(extent)}, element);
   ::mlir::OpBuilder::InsertionGuard guard(builder);
-  if (allocation->second.aggregate)
-    builder.setInsertionPointAfter(allocation->second.bytes.getDefiningOp());
+  builder.setInsertionPointAfter(allocation->second.bytes.getDefiningOp());
   auto zero = ::mlir::arith::ConstantIndexOp::create(builder, loc, 0);
   auto view = ::mlir::memref::ViewOp::create(
       builder, loc, resultType, allocation->second.bytes, zero, {});
@@ -543,13 +540,10 @@ void ensurePointerValueServices(RewriteCtx &ctx) {
 
 enum class ElementOffsetArithmetic { SignedNoWrap, Modular };
 
-::mlir::FailureOr<::mlir::Value>
-materializeRootRelativeAddress(::mlir::Operation *access, ::mlir::Value pointer,
-                               ::mlir::Type accessType, ::mlir::Value base,
-                               ::mlir::OpBuilder &builder, unsigned indexBits,
-                               ElementOffsetArithmetic arithmetic) {
-  auto resolved = ::loom::frontend::analysis::resolveLinearMemoryAddress(
-      pointer, accessType, indexBits);
+::mlir::FailureOr<::mlir::Value> materializeRootRelativeAddress(
+    ::mlir::Operation *access, ::mlir::Value base,
+    const ::loom::frontend::analysis::ResolvedLinearMemoryAddress *resolved,
+    ::mlir::OpBuilder &builder, ElementOffsetArithmetic arithmetic) {
   if (!resolved || resolved->terms.size() != resolved->elementTerms.size()) {
     access->emitError(
         "loom-lower-graph-memory: selected root-relative address has no "
@@ -566,6 +560,7 @@ materializeRootRelativeAddress(::mlir::Operation *access, ::mlir::Value pointer,
   }
 
   ::mlir::Location loc = access->getLoc();
+  const unsigned indexBits = resolved->addressBitWidth;
   auto integerType = builder.getIntegerType(indexBits);
   auto integerConstant = [&](std::int64_t value) -> ::mlir::Value {
     return ::mlir::arith::ConstantOp::create(
@@ -792,6 +787,7 @@ bool tryRewriteOne(::mlir::Operation *op, ::mlir::OpBuilder &builder,
   std::optional<::loom::frontend::analysis::ResolvedLinearMemoryAddress>
       localAddress;
   auto offsetArithmetic = ElementOffsetArithmetic::SignedNoWrap;
+  bool needsNativeProjection = false;
   if (!root) {
     auto resolved = ::loom::frontend::analysis::resolveLinearMemoryAddress(
         ptrArg, elemTy, ctx.indexBits);
@@ -804,18 +800,8 @@ bool tryRewriteOne(::mlir::Operation *op, ::mlir::OpBuilder &builder,
       auto allocation = ctx.localAllocations.find(pointerResolved->root);
       if (allocation == ctx.localAllocations.end())
         return false;
-      if (allocation->second.aggregate) {
-        // Compute the displacement in its native width. A defined access to
-        // this finite object fits the canonical index if the extent does.
-        if (!::llvm::isUIntN(ctx.indexBits - 1, allocation->second.byteCount))
-          return false;
-        resolved = ::loom::frontend::analysis::resolveLinearMemoryAddress(
-            ptrArg, elemTy, pointerResolved->llvmIndexBitWidth);
-        if (!resolved)
-          return false;
-      } else {
-        resolved = std::move(pointerResolved);
-      }
+      needsNativeProjection = allocation->second.aggregate;
+      resolved = std::move(pointerResolved);
     }
     root = resolved->root;
     localAllocation = ctx.localAllocations.contains(root);
@@ -833,6 +819,16 @@ bool tryRewriteOne(::mlir::Operation *op, ::mlir::OpBuilder &builder,
             localAddress->elementAllocByteCount ||
         localAddress->accessByteCount != localAddress->elementAllocByteCount)
       return false;
+    if (needsNativeProjection) {
+      const auto extent = ctx.localAllocations.lookup(root).byteCount;
+      const unsigned width = localAddress->llvmIndexBitWidth;
+      if (!::llvm::isUIntN(std::min(ctx.indexBits, width) - 1, extent))
+        return false;
+      localAddress = ::loom::frontend::analysis::resolveLinearMemoryAddress(
+          ptrArg, elemTy, width);
+      if (!localAddress)
+        return false;
+    }
     if (!::loom::frontend::analysis::provesExactRootRelativeOffset(
             *localAddress)) {
       const auto extent = ctx.localAllocations.lookup(root).byteCount;
@@ -845,10 +841,12 @@ bool tryRewriteOne(::mlir::Operation *op, ::mlir::OpBuilder &builder,
                                                     Flags::inboundsFlag);
           }))
         return false;
-      localAddress = ::loom::frontend::analysis::resolveLinearMemoryAddress(
-          ptrArg, elemTy, llvmWidth);
-      if (!localAddress)
-        return false;
+      if (localAddress->addressBitWidth != llvmWidth) {
+        localAddress = ::loom::frontend::analysis::resolveLinearMemoryAddress(
+            ptrArg, elemTy, llvmWidth);
+        if (!localAddress)
+          return false;
+      }
       // Inbounds steps stay inside this finite allocation. Reordering their
       // exact element terms can overflow an intermediate, so sum modulo the
       // native width and narrow only the final, bounded displacement.
@@ -879,12 +877,12 @@ bool tryRewriteOne(::mlir::Operation *op, ::mlir::OpBuilder &builder,
         return false;
       address = *projected;
     } else {
-      const unsigned projectionBits =
-          localAllocation && ctx.localAllocations.lookup(root).aggregate
-              ? localAddress->addressBitWidth
-              : ctx.indexBits;
+      if (!localAddress)
+        localAddress = ::loom::frontend::analysis::resolveLinearMemoryAddress(
+            ptrArg, elemTy, ctx.indexBits);
       auto projected = materializeRootRelativeAddress(
-          op, ptrArg, elemTy, root, builder, projectionBits, offsetArithmetic);
+          op, root, localAddress ? &*localAddress : nullptr, builder,
+          offsetArithmetic);
       if (::mlir::failed(projected))
         return false;
       address = *projected;
@@ -1038,22 +1036,17 @@ unsigned sinkBranchSelectedMemory(::dataflow::GraphOp graph,
                                   ::mlir::OpBuilder &builder) {
   ::llvm::SmallVector<::mlir::Operation *, 4> effects;
   graph.getBody().walk([&](::mlir::Operation *op) {
-    if (auto access = getLLVMMemoryAccess(op);
-        access && !access->isVolatile &&
-        access->ordering == ::mlir::LLVM::AtomicOrdering::not_atomic)
+    if (::loom::lowering::getSinkableMemorySelection(op))
       effects.push_back(op);
   });
 
   unsigned rewritten = 0;
   for (::mlir::Operation *effect : effects) {
+    auto selected = ::loom::lowering::getSinkableMemorySelection(effect);
+    if (!selected)
+      continue;
     auto load = ::llvm::dyn_cast<::mlir::LLVM::LoadOp>(effect);
     auto store = ::llvm::dyn_cast<::mlir::LLVM::StoreOp>(effect);
-    auto selected = ::llvm::dyn_cast<::mlir::OpResult>(
-        getLLVMMemoryAccess(effect)->address);
-    if (!selected || !selected.hasOneUse())
-      continue;
-    if (!::llvm::isa<::mlir::LLVM::LLVMPointerType>(selected.getType()))
-      continue;
 
     if (auto select =
             ::llvm::dyn_cast<::mlir::arith::SelectOp>(selected.getOwner())) {
@@ -1089,28 +1082,10 @@ unsigned sinkBranchSelectedMemory(::dataflow::GraphOp graph,
       continue;
     }
 
-    auto branch = ::llvm::dyn_cast<::mlir::scf::IfOp>(selected.getOwner());
-    if (!branch || branch.getElseRegion().empty() ||
-        branch->getBlock() != effect->getBlock())
-      continue;
-    // Moving the effect onto the predecessor arms must preserve its ordering
-    // and execute on precisely the paths that reach the original operation.
-    auto *between = branch->getNextNode();
-    while (between && between != effect && ::mlir::isPure(between))
-      between = between->getNextNode();
-    if (between != effect ||
-        (store &&
-         !::mlir::DominanceInfo().properlyDominates(store.getValue(), branch)))
-      continue;
-
+    auto branch = ::llvm::cast<::mlir::scf::IfOp>(selected.getOwner());
     unsigned resultIndex = selected.getResultNumber();
-    ::mlir::scf::YieldOp thenYield = ::llvm::dyn_cast<::mlir::scf::YieldOp>(
-        branch.getThenRegion().front().getTerminator());
-    ::mlir::scf::YieldOp elseYield = ::llvm::dyn_cast<::mlir::scf::YieldOp>(
-        branch.getElseRegion().front().getTerminator());
-    if (!thenYield || !elseYield || resultIndex >= thenYield.getNumOperands() ||
-        resultIndex >= elseYield.getNumOperands())
-      continue;
+    auto thenYield = branch.thenYield();
+    auto elseYield = branch.elseYield();
     for (::mlir::scf::YieldOp yield : {thenYield, elseYield}) {
       ::mlir::IRMapping mapping;
       mapping.map(selected, yield.getOperand(resultIndex));

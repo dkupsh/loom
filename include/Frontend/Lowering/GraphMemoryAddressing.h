@@ -96,6 +96,14 @@ mlir::Value resolveFixedMemoryServiceBase(
 /// graph-memory lowering owns direct branch selections among boundary roots.
 bool usesLoadedPointerService(mlir::Value pointer);
 
+/// Returns the selected pointer of a plain effect that graph memory can sink
+/// onto its original arms without changing effect order or execution paths.
+mlir::OpResult getSinkableMemorySelection(mlir::Operation *effect);
+
+/// Finds a graph memory effect whose surviving pointer lineage can be undef
+/// or poison. Call after the publisher has propagated constant conditions.
+mlir::Operation *findExceptionalGraphMemoryAccess(mlir::ModuleOp module);
+
 } // namespace loom::lowering
 
 #endif // LOOM_FRONTEND_LOWERING_GRAPHMEMORYADDRESSING_H

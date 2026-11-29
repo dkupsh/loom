@@ -140,16 +140,8 @@ llvm::Error propagateMemoryAliases(mlir::Block &entry, SimulatorState &state) {
         source = view.getSource();
         target = view.getResult();
         llvm::APInt shift;
-        auto constant =
-            view.getByteShift().getDefiningOp<dataflow::ConstantOp>();
-        auto literal =
-            constant
-                ? llvm::dyn_cast<mlir::IntegerAttr>(constant.getConstValue())
-                : mlir::IntegerAttr{};
-        if (literal)
-          shift = literal.getValue();
-        if ((!literal && !mlir::matchPattern(view.getByteShift(),
-                                             mlir::m_ConstantInt(&shift))) ||
+        if (!mlir::matchPattern(view.getByteShift(),
+                                mlir::m_ConstantInt(&shift)) ||
             !shift.isSignedIntN(64))
           return llvm::createStringError(
               std::errc::invalid_argument,

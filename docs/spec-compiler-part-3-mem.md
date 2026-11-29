@@ -111,8 +111,8 @@ accesses. The byte allocation preserves the exact LLVM DataLayout extent and
 the alloca's alignment. Typed field views share the byte allocation's ordering
 domain and require exact element-index projections.
 Each view contains only complete elements. The byte allocation retains any
-trailing bytes and its view shifts are static, including shifts represented
-by Dataflow constant operations. The views are defined with their allocation
+trailing bytes. The graph-local views emitted for these allocations use zero
+byte shifts and are defined with their allocation
 so that they dominate accesses in different control regions. With only
 inbounds GEPs, an aligned local displacement can be formed by modular
 arithmetic at the native pointer-index width. The displacement is narrowed
@@ -124,8 +124,8 @@ same block, all intervening operations must be pure, and the stored value must
 already be available before the branch. The original branch still controls
 which access contributes a completion event.
 
-A loop-carried pointer shares one object service only if its initial value
-and every backedge preserve that service root. For a post-tested loop, the
+A pointer carried by an SCF loop shares one object service only if its initial
+value and every backedge preserve that service root. For a post-tested loop, the
 condition's forwarded pointer determines the exit root. An access through a
 path-selected pointer may use one service when all arms resolve to that same
 root. Root-relative addressing still requires the offset from the exact
