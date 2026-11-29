@@ -168,6 +168,9 @@ void checkReplay(const ResolvedCorrectionEnvironmentView &view,
   altered.replay.freezeDescriptor += ".changed";
   rejected(altered, Failure::ReplayDescriptor);
   altered = record;
+  altered.replay.correctionDescriptor = "loom.spatial_pnr.correction 2.0";
+  rejected(altered, Failure::ReplayDescriptor);
+  altered = record;
   ++altered.objectiveCodes.front();
   rejected(altered, Failure::Objective);
   altered = record;

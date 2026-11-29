@@ -485,7 +485,9 @@ repaired. A provider change that alters construction must change a replay
 descriptor, so stale roots are rejected rather than reinterpreted: the
 freeze descriptor versions the frozen domains and hard relations that a
 root's bindings are checked against, and the correction descriptor versions
-the start state, transition outcomes, and work charges. Because the
+root admission, the start state, transition outcomes, and work charges.
+Correction 2.1 records the full `Assignment` check against `C`'s
+temporary-violation policy. Because the
 fingerprint includes the correction descriptor, a new correction version also
 refuses every capture, curriculum, and checkpoint made under the earlier one,
 even for the same `C`.
