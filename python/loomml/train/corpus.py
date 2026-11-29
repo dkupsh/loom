@@ -23,6 +23,7 @@ from pathlib import Path
 from loomml._core import corpus as native
 from loomml._core.correction import ArtifactRootReference, ArtifactStore, ConfigBytes
 from loomml._core.correction import EnvironmentView, ProblemRef
+from loomml.real_inventory import RealFailure
 
 
 class Split(str, Enum):
@@ -50,41 +51,6 @@ class Collision(str, Enum):
 class _SignatureKind(Enum):
     SEMANTIC = 1
     TOPOLOGY = 2
-
-
-class RealFailure(Enum):
-    """Failure categories from the real inventory and their producing owners."""
-
-    COMPILE = ("compile", "Compiler")
-    LLVM_ARTIFACT = ("llvm-artifact", "LLVMArtifact")
-    RAISE = ("raise", "Raise")
-    S0_ARTIFACT = ("s0-artifact", "S0Artifact")
-    VERIFY = ("verify", "Verify")
-    PRE_MAPPING = ("pre-mapping", "PreMapping")
-    D0_ARTIFACT = ("d0-artifact", "PreMapping")
-    FINAL_LINK = ("final-link", "FinalLink")
-    FINAL_LINK_ARTIFACT = ("final-link-artifact", "FinalLink")
-    PAYLOAD_IMPORT = ("payload-import", "PayloadImport")
-    LINKED_LLVM_ARTIFACT = ("linked-llvm-artifact", "PayloadImport")
-    DFG_SIM = ("dfg-sim", "DataflowSimulator")
-    DFG_SIM_ARTIFACT = ("dfg-sim-artifact", "DataflowSimulator")
-    SOURCE_COVERAGE = ("source-coverage", "CorpusInventory")
-    TARGET_PROFILE_UNSUPPORTED = ("target-profile-unsupported", "TargetProfile")
-    WORKLOAD_PROVIDER_UNAVAILABLE = ("workload-provider-unavailable", "WorkloadProvider")
-    TIMEOUT = ("timeout", "CorpusGate")
-    INTERNAL = ("internal", "CorpusGate")
-    PORTFOLIO_ADMISSION = ("PortfolioAdmissionFailed", "PortfolioAdmission")
-    PORTFOLIO_LINK = ("FinalLinkFailed", "FinalLink")
-    PORTFOLIO_PAYLOAD = ("PayloadImportFailed", "PayloadImport")
-    PORTFOLIO_PRE_MAPPING = ("PreMappingFailed", "PreMapping")
-    SIGNATURE = ("SignatureFailed", "SyntheticSignatures")
-    MISSING_SIGNATURES = ("MissingSignatures", "RealInventory")
-    INVALID_SELECTION = ("InvalidDataflowSelection", "RealInventory")
-    UNRECOGNIZED = ("UnrecognizedFailure", "RealInventory")
-
-    @classmethod
-    def decode(cls, category):
-        return next((reason for reason in cls if reason.value[0] == category), cls.UNRECOGNIZED)
 
 
 @dataclass(frozen=True)
@@ -277,7 +243,7 @@ def _read_real(path, fabrics):
         ref = WorkloadRef(identity, WorkloadKind.REAL, row.get("application"))
         report = row.get("failure", row.get("signature_failure"))
         if report is not None:
-            failure = RealFailure.decode(report["category"])
+            failure = RealFailure(report["category"])
             yield _Workload(ref, Split.TEST, fabrics, failure=failure)
         elif "signatures" not in row:
             yield _Workload(ref, Split.TEST, fabrics,
@@ -415,7 +381,7 @@ def _config(config):
 
 def _failure(workload, fabric_name, fabric, failure, graph=None, candidate=None):
     if isinstance(failure, RealFailure):
-        reason, owner = failure.value
+        owner, reason = failure.owner.value, failure.value
     elif isinstance(failure, native.SyntheticRejection):
         owner, reason = "SyntheticGeneration", failure.name
     else:

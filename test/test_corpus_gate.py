@@ -939,7 +939,7 @@ class InventoryAggregationTest(CorpusGateTestBase):
         row = {
             "identity": workload.identity, "suite": workload.suite,
             "case": workload.case, "sources": len(workload.sources),
-            "status": "fail", "category": "pre-mapping-failed",
+            "status": "fail", "category": corpus_gate.CATEGORY_PRE_MAPPING,
             "detail": "downstream failure", "d0_provenance": provenance,
         }
         args = SimpleNamespace(corpus_report=report)
@@ -955,6 +955,7 @@ class InventoryAggregationTest(CorpusGateTestBase):
             report.write_text(json.dumps({"stage": "d0", "cases": [row]}))
             _, outcomes = inventory.corpus_outcomes(args, [workload], externals)
             self.assertEqual(outcomes[workload.identity]["status"], "fail")
+            self.assertIs(outcomes[workload.identity]["category"], inventory.RealFailure.PRE_MAPPING)
             for evidence in ({"recipe_sha256": "recorded-build"}, {}, None):
                 with self.subTest(evidence=evidence):
                     provenance["typed_runner_evidence"] = evidence

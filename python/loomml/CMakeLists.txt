@@ -15,4 +15,4 @@ set_target_properties(_core PROPERTIES
 install(TARGETS _core LIBRARY DESTINATION loomml COMPONENT loomml)
 install(DIRECTORY env rllib train DESTINATION loomml COMPONENT loomml
   FILES_MATCHING PATTERN "*.py" PATTERN "__pycache__" EXCLUDE)
-install(FILES __init__.py DESTINATION loomml COMPONENT loomml)
+install(FILES __init__.py real_inventory.py DESTINATION loomml COMPONENT loomml)

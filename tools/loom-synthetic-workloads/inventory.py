@@ -23,31 +23,32 @@ from corpus_workload_provider import (
     WorkloadProviderError, cmake_provider_directory, effective_protocol_symbols,
     supports_typed_cmsis_dsp_runner, verify_typed_cmsis_dsp_build,
 )
+from loomml.real_inventory import RealFailure
 
 PORTFOLIO = ROOT / "test" / "applications" / "manifest.json"
 
 
 class InvocationError(RuntimeError):
-    def __init__(self, stage: str, command: list[str], diagnostic: str):
+    def __init__(self, reason: RealFailure, command: list[str], diagnostic: str):
         super().__init__(
             f"{shlex.join(command)}: {diagnostic.strip() or 'no diagnostic'}"
         )
-        self.stage = stage
+        self.reason = reason
 
 
-def invoke(stage: str, command: list[str], log: Path | None = None) -> str:
+def invoke(reason: RealFailure, command: list[str], log: Path | None = None) -> str:
     try:
         run = subprocess.run(
             command, capture_output=True, text=True, errors="replace", timeout=600,
             env=corpus_compilation_environment.environment(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise InvocationError(stage, command, str(exc)) from exc
+        raise InvocationError(reason, command, str(exc)) from exc
     if log is not None:
         log.write_text(shlex.join(command) + "\n" + run.stdout + run.stderr)
     if run.returncode:
         raise InvocationError(
-            stage, command, f"exit {run.returncode}\n{run.stderr[-8000:]}"
+            reason, command, f"exit {run.returncode}\n{run.stderr[-8000:]}"
         )
     return run.stdout
 
@@ -72,7 +73,7 @@ def sign_selected_dataflow(binary: Path, directory: Path) -> tuple[dict, str]:
         str(binary), "signatures", str(directory / "program.dfg.mlir"),
         str(directory / "artifact-store"), evidence.selected_root,
     ]
-    parsed = json.loads(invoke("SignatureFailed", command))
+    parsed = json.loads(invoke(RealFailure.SIGNATURE, command))
     return verify_counts(parsed, evidence.counts, counts_path), evidence.selected_root
 
 
@@ -110,7 +111,7 @@ def corpus_outcomes(args, cases, externals: Path) -> tuple[Path, dict]:
             return root, {
                 case.identity: {
                     "status": "fail",
-                    "category": "ToolchainUnavailable",
+                    "category": RealFailure.TOOLCHAIN_UNAVAILABLE,
                     "detail": str(exc),
                 }
                 for case in cases
@@ -211,8 +212,10 @@ def corpus_outcomes(args, cases, externals: Path) -> tuple[Path, dict]:
                     != (evidence.counts["graphs"], evidence.counts["actors"])
             ):
                 raise ValueError(f"{case.identity}: d0 selected artifact provenance differs")
-        elif {"artifact_evidence", "operator_protocol_symbols", "unity_build_evidence"} & recorded.keys():
-            raise ValueError(f"{case.identity}: failed d0 outcome carries successful selection evidence")
+        else:
+            if {"artifact_evidence", "operator_protocol_symbols", "unity_build_evidence"} & recorded.keys():
+                raise ValueError(f"{case.identity}: failed d0 outcome carries successful selection evidence")
+            result["category"] = RealFailure(result["category"])
     return root, by_identity
 
 
@@ -226,7 +229,7 @@ def corpus_row(binary: Path, root: Path, case, result: dict, inventory: Path) ->
     directory = corpus_gate.case_out_dir(root, case)
     if result["status"] != "pass":
         row["failure"] = {
-            "category": result["category"],
+            "category": result["category"].value,
             "detail": result["detail"],
             "status": result["status"],
         }
@@ -236,7 +239,9 @@ def corpus_row(binary: Path, root: Path, case, result: dict, inventory: Path) ->
         row["signatures"] = signed
         row["dataflow"] = dataflow_selection(directory, inventory, selected)
     except (InvocationError, OSError, KeyError, TypeError, ValueError) as error:
-        row["signature_failure"] = {"category": "SignatureFailed", "detail": str(error)}
+        row["signature_failure"] = {
+            "category": RealFailure.SIGNATURE.value, "detail": str(error),
+        }
     return row
 
 
@@ -258,7 +263,7 @@ def portfolio_row(args, binary: Path, externals: Path, selection: dict) -> dict:
     arguments = directory / "driver-arguments"
     try:
         invoke(
-            "PortfolioAdmissionFailed",
+            RealFailure.PORTFOLIO_ADMISSION,
             [
                 str(tools / "loom-application-build"),
                 f"--driver-arguments-output={arguments}",
@@ -279,13 +284,13 @@ def portfolio_row(args, binary: Path, externals: Path, selection: dict) -> dict:
         language = selection["build"]["language"]
         driver = tools / ("loom-c++" if language == "c++" else "loom-cc")
         invoke(
-            "FinalLinkFailed",
+            RealFailure.PORTFOLIO_LINK,
             [str(driver), *driver_args, "-save-temps=obj"],
             directory / "final-link.log",
         )
         bitcode = directory / "program.bc"
         invoke(
-            "PayloadImportFailed",
+            RealFailure.PORTFOLIO_PAYLOAD,
             corpus_gate.payload_import_command(
                 SimpleNamespace(payload=str(tools / "loom-payload")), final_link, bitcode
             ),
@@ -306,20 +311,20 @@ def portfolio_row(args, binary: Path, externals: Path, selection: dict) -> dict:
             selection["build"]["operator_protocol_symbols"],
         )
         command.append(f"--root-reference={reference}")
-        invoke("PreMappingFailed", command, directory / "pre-mapping.log")
+        invoke(RealFailure.PORTFOLIO_PRE_MAPPING, command, directory / "pre-mapping.log")
         # Both the independent root-reference export and the selected ordinary
         # planning root must identify the emitted text and stored artifact.
         signed, selected = sign_selected_dataflow(binary, directory)
         parsed = json.loads(invoke(
-            "SignatureFailed", [str(binary), "signatures-reference", str(store), str(reference)]
+            RealFailure.SIGNATURE, [str(binary), "signatures-reference", str(store), str(reference)]
         ))
         if signed != verify_counts(parsed, read_d0_evidence(counts).counts, counts):
             raise ValueError("portfolio root export disagrees with planning selection")
         row["signatures"] = signed
         row["dataflow"] = dataflow_selection(directory, args.output, selected)
     except (InvocationError, OSError, KeyError, TypeError, ValueError) as error:
-        category = error.stage if isinstance(error, InvocationError) else "SignatureFailed"
-        row["failure"] = {"category": category, "detail": str(error), "status": "fail"}
+        reason = error.reason if isinstance(error, InvocationError) else RealFailure.SIGNATURE
+        row["failure"] = {"category": reason.value, "detail": str(error), "status": "fail"}
     return row
 
 
@@ -342,7 +347,7 @@ def main(argv: list[str]) -> int:
     externals = corpus_inventory.resolve_externals_root(ROOT)
     selection = json.loads(
         invoke(
-            "PortfolioInventoryFailed",
+            RealFailure.PORTFOLIO_INVENTORY,
             [
                 str(binary.parent / "loom-application-manifest-inspect"),
                 f"--manifest={PORTFOLIO}",

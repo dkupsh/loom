@@ -58,8 +58,10 @@ ROOT = Path(__file__).resolve().parents[1]
 TEST_ROOT = ROOT / "test"
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(TEST_ROOT))
+sys.path.insert(0, str(ROOT / "python"))
 
 from config.timeout_budgets import Tier, seconds as timeout_seconds  # noqa: E402
+from loomml.real_inventory import RealFailure  # noqa: E402
 
 import corpus_inventory  # noqa: E402
 import corpus_compilation_environment  # noqa: E402
@@ -149,24 +151,24 @@ STANDARD_FLOAT16_TARGET_PROFILE = corpus_inventory.STANDARD_FLOAT16_TARGET_PROFI
 # structured counts are missing or malformed; "timeout" means the per-case
 # deadline killed the process group; "internal" means the gate itself hit an
 # unexpected error and never counts as a case pass.
-CATEGORY_COMPILE = "compile"
-CATEGORY_LLVM_ARTIFACT = "llvm-artifact"
-CATEGORY_RAISE = "raise"
-CATEGORY_S0_ARTIFACT = "s0-artifact"
-CATEGORY_VERIFY = "verify"
-CATEGORY_PRE_MAPPING = "pre-mapping"
-CATEGORY_D0_ARTIFACT = "d0-artifact"
-CATEGORY_FINAL_LINK = "final-link"
-CATEGORY_FINAL_LINK_ARTIFACT = "final-link-artifact"
-CATEGORY_PAYLOAD_IMPORT = "payload-import"
-CATEGORY_LINKED_LLVM_ARTIFACT = "linked-llvm-artifact"
-CATEGORY_DFG_SIM = "dfg-sim"
-CATEGORY_DFG_SIM_ARTIFACT = "dfg-sim-artifact"
-CATEGORY_SOURCE_COVERAGE = "source-coverage"
-CATEGORY_TARGET_PROFILE_UNSUPPORTED = "target-profile-unsupported"
-CATEGORY_WORKLOAD_PROVIDER_UNAVAILABLE = "workload-provider-unavailable"
-CATEGORY_TIMEOUT = "timeout"
-CATEGORY_INTERNAL = "internal"
+CATEGORY_COMPILE = RealFailure.COMPILE.value
+CATEGORY_LLVM_ARTIFACT = RealFailure.LLVM_ARTIFACT.value
+CATEGORY_RAISE = RealFailure.RAISE.value
+CATEGORY_S0_ARTIFACT = RealFailure.S0_ARTIFACT.value
+CATEGORY_VERIFY = RealFailure.VERIFY.value
+CATEGORY_PRE_MAPPING = RealFailure.PRE_MAPPING.value
+CATEGORY_D0_ARTIFACT = RealFailure.D0_ARTIFACT.value
+CATEGORY_FINAL_LINK = RealFailure.FINAL_LINK.value
+CATEGORY_FINAL_LINK_ARTIFACT = RealFailure.FINAL_LINK_ARTIFACT.value
+CATEGORY_PAYLOAD_IMPORT = RealFailure.PAYLOAD_IMPORT.value
+CATEGORY_LINKED_LLVM_ARTIFACT = RealFailure.LINKED_LLVM_ARTIFACT.value
+CATEGORY_DFG_SIM = RealFailure.DFG_SIM.value
+CATEGORY_DFG_SIM_ARTIFACT = RealFailure.DFG_SIM_ARTIFACT.value
+CATEGORY_SOURCE_COVERAGE = RealFailure.SOURCE_COVERAGE.value
+CATEGORY_TARGET_PROFILE_UNSUPPORTED = RealFailure.TARGET_PROFILE_UNSUPPORTED.value
+CATEGORY_WORKLOAD_PROVIDER_UNAVAILABLE = RealFailure.WORKLOAD_PROVIDER_UNAVAILABLE.value
+CATEGORY_TIMEOUT = RealFailure.TIMEOUT.value
+CATEGORY_INTERNAL = RealFailure.INTERNAL.value
 
 CXX_SUFFIXES = {".cc", ".cpp", ".cxx"}
 RISCV_GCC_NAME = "riscv64-unknown-elf-gcc"

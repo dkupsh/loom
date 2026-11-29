@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import struct
 import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 
 def run(*args):
@@ -58,6 +60,7 @@ def compile_inventory(args, work):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     import corpus_target_profile
     from corpus_gate import CATEGORY_TARGET_PROFILE_UNSUPPORTED
+    from corpus_inventory import SourceTranslationUnit
 
     arm = corpus_target_profile.resolve_target_profile("cmsis-nn", "mve", "riscv64-unknown-elf")
     assert arm.disposition is corpus_target_profile.TargetProfileDisposition.INCOMPATIBLE_ISA
@@ -69,13 +72,24 @@ def compile_inventory(args, work):
     }
     rows["unsigned"] = {"identity": "portfolio:corpus-fixture:unsigned",
                         "application": "corpus-fixture"}
+    inventory_tool = Path(__file__).resolve().parents[2] / "tools/loom-synthetic-workloads/inventory.py"
+    spec = importlib.util.spec_from_file_location("synthetic_inventory", inventory_tool)
+    producer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(producer)
+    case = SourceTranslationUnit("corpus-fixture", source.name, (source.name,))
+    missing = str(work / "missing-toolchain")
+    unavailable = SimpleNamespace(corpus_report=None, output=work, riscv_gcc=None,
+                                  gcc_toolchain=missing, sysroot=missing)
+    outcomes_root, outcomes = producer.corpus_outcomes(unavailable, (case,), work)
+    rows["toolchain"] = producer.corpus_row(args.generator, outcomes_root, case,
+                                           outcomes[case.identity], work)
     # Keep the signed selection when its object store is unavailable.
     unavailable_band = {**rows["band"], "dataflow": {
         **rows["band"]["dataflow"], "store": "unavailable-store",
     }}
     inventory = work / "inventory.json"
     inventory.write_text(json.dumps({"workloads": [
-        unavailable_band, rows["scalar"], rows["arm"], rows["unsigned"],
+        unavailable_band, rows["scalar"], rows["arm"], rows["unsigned"], rows["toolchain"],
     ]}))
     return inventory, rows
 
@@ -196,12 +210,13 @@ def check_population(serial, parallel, first, second, real):
                     real_pairs.setdefault(workload["identity"], set()).add(item["fabric"]["name"])
             assert real_pairs == {
                 real[name]["identity"]: {"test", "small-test"}
-                for name in ("band", "scalar", "arm", "unsigned")
+                for name in ("band", "scalar", "arm", "unsigned", "toolchain")
             }
             failures = [(i["owner"], i["reason"]) for i in data["failed_pairs"]]
             assert failures.count(("TargetProfile", "target-profile-unsupported")) == 2
             assert failures.count(("RealInventory", "MissingSignatures")) == 2
             assert failures.count(("Dataflow", "DataflowImportFailed")) == 2
+            assert failures.count(("Toolchain", "ToolchainUnavailable")) == 2
         else:
             assert not any(row["workload"]["kind"] == "real" for row in data["failed_pairs"])
             chain, = [row for row in workloads if
