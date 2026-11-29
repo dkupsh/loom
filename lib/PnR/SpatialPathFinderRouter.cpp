@@ -1455,12 +1455,8 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
           return completeIterationFailure(comparison.takeError());
         selectedRankImproved = *comparison < 0;
       }
-      if (selectedRankImproved) {
+      if (selectedRankImproved)
         bestRankObjective = *objective;
-        consecutiveNoProgressIterations = 0;
-      } else {
-        ++consecutiveNoProgressIterations;
-      }
 
       if (previousRankObjective) {
         auto comparison =
@@ -1497,10 +1493,22 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
         }
       }
     } else {
-      ++consecutiveNoProgressIterations;
       rankTrendTransition = RankTrendTransition::Ineligible;
     }
+    if (selectedRankImproved) {
+      consecutiveNoProgressIterations = 0;
+    } else {
+      constexpr auto unit = SpatialPnrWorkKind::ConsecutiveNoProgressIteration;
+      if (auto error = workLedger_.plan(unit))
+        return completeIterationFailure(std::move(error));
+      ++consecutiveNoProgressIterations;
+      if (auto error = workLedger_.consume(unit))
+        return completeIterationFailure(std::move(error));
+    }
     if (rankTrendTransition) {
+      constexpr auto unit = SpatialPnrWorkKind::NoProgressTrendTransition;
+      if (auto error = workLedger_.plan(unit))
+        return completeIterationFailure(std::move(error));
       if (trendCount == trendWindow) {
         const auto evicted =
             static_cast<RankTrendTransition>(rankTrendTransitions_[trendHead]);
@@ -1521,6 +1529,8 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
           *rankTrendTransition == RankTrendTransition::Ineligible ? 1 : 0;
       trendRegressedCount +=
           *rankTrendTransition == RankTrendTransition::Regressed ? 1 : 0;
+      if (auto error = workLedger_.consume(unit))
+        return completeIterationFailure(std::move(error));
     }
     loom::mapping_debug::emit(
         loom::mapping_debug::Level::Decision,

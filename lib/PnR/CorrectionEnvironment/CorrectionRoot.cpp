@@ -234,6 +234,12 @@ constructRestartStart(const ResolvedCorrectionEnvironmentView &view,
        summary.endpointExpansions);
   save(SpatialPnrWorkKind::NegotiationIteration,
        summary.plannedNegotiationIterations, summary.negotiationIterations);
+  save(SpatialPnrWorkKind::ConsecutiveNoProgressIteration,
+       summary.plannedConsecutiveNoProgressIterations,
+       summary.consecutiveNoProgressIterations);
+  save(SpatialPnrWorkKind::NoProgressTrendTransition,
+       summary.plannedNoProgressTrendTransitions,
+       summary.noProgressTrendTransitions);
   return RestartStart{std::move(*capture), std::move(*measures), work};
 }
 

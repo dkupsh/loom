@@ -6,6 +6,7 @@
 #include "Dataflow/IR/DataflowCanonicalEntity.h"
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Error.h"
 
 #include <cstdint>
@@ -36,7 +37,14 @@ enum class PnrWorkUnit : std::uint32_t {
   ExactRepairRegionDecision,
   ExactRepairSolverCall,
   CorrectionStep,
+  Count,
 };
+
+inline constexpr std::size_t pnrWorkUnitCount =
+    static_cast<std::size_t>(PnrWorkUnit::Count);
+
+llvm::ArrayRef<std::pair<PnrWorkUnit, llvm::StringLiteral>>
+pnrWorkUnitDescriptors();
 
 llvm::ArrayRef<std::uint8_t> resolvedSpatialPnrConfigSchemaDescriptorBytes();
 llvm::ArrayRef<std::uint8_t> resolvedSystemPnrConfigSchemaDescriptorBytes();

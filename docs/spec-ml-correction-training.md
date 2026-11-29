@@ -152,6 +152,12 @@ manifest, with its reason, when it:
 * duplicates an admitted root of the same problem by exact start assignment
   and restart ordinal.
 
+Ceilings use the builtin [Semantic Work Units](spec-pnr-provider-builtin.md#semantic-work-units).
+Each entered annealing temperature level counts once. The respective
+negotiation units count each increment of the consecutive no-progress
+counter and each transition appended to the rank trend window, including
+increments before a reset and transitions later evicted from the window.
+
 Which problems contribute no roots is owned by the environment's
 [Construction](spec-ml-correction-environment.md#construction) pre-restart
 checks.

@@ -175,7 +175,27 @@ rootFacts(const SpatialCandidateState &candidate, std::size_t anchors,
                             *violations,
                             0,
                             0,
-                            work.consumed};
+                            {}};
+  using Unit = PnrWorkUnit;
+  using Kind = SpatialPnrWorkKind;
+  const auto project = [&](Unit unit, Kind kind) {
+    facts.consumedWork[static_cast<std::size_t>(unit)] =
+        work.consumed[static_cast<std::size_t>(kind)];
+  };
+  project(Unit::SeedAttempt, Kind::SeedAttempt);
+  project(Unit::AssignmentAttemptPerSeed, Kind::InitializerAssignment);
+  project(Unit::EndpointExpansion, Kind::EndpointExpansion);
+  project(Unit::NegotiationIteration, Kind::NegotiationIteration);
+  project(Unit::ConsecutiveNoProgressIteration,
+          Kind::ConsecutiveNoProgressIteration);
+  project(Unit::NoProgressTrendTransition, Kind::NoProgressTrendTransition);
+  project(Unit::CalibrationProposal, Kind::CalibrationProposal);
+  project(Unit::TemperatureLevel, Kind::TemperatureLevel);
+  project(Unit::ProposalPerLevelBase, Kind::AnnealingBaseProposal);
+  project(Unit::ProposalPerMovableDecision, Kind::AnnealingMovableProposal);
+  project(Unit::ExactRepairRegionDecision, Kind::ExactRepairRegionDecision);
+  project(Unit::ExactRepairSolverCall, Kind::ExactRepairSolverCall);
+  project(Unit::CorrectionStep, Kind::CorrectionStep);
   std::vector<bool> occupied(frozen.linkBegin, false);
   for (auto [ordinal, realization] :
        llvm::enumerate(index.computeRealizations())) {

@@ -28,6 +28,14 @@ SpatialPnrWorkLedgerView workLedger(SpatialPathFinderSeedWorkSummary &summary) {
       &summary.plannedEndpointExpansions, &summary.endpointExpansions};
   counters[static_cast<std::size_t>(SpatialPnrWorkKind::NegotiationIteration)] =
       {&summary.plannedNegotiationIterations, &summary.negotiationIterations};
+  counters[static_cast<std::size_t>(
+      SpatialPnrWorkKind::ConsecutiveNoProgressIteration)] = {
+      &summary.plannedConsecutiveNoProgressIterations,
+      &summary.consecutiveNoProgressIterations};
+  counters[static_cast<std::size_t>(
+      SpatialPnrWorkKind::NoProgressTrendTransition)] = {
+      &summary.plannedNoProgressTrendTransitions,
+      &summary.noProgressTrendTransitions};
   return SpatialPnrWorkLedgerView(counters);
 }
 

@@ -190,6 +190,17 @@ def verify_rejections(work, fixture):
     assert sorted(row["restart_ordinal"] for row in accepted + [row for row, _ in failures]) == list(
         range(view.restart_count)
     )
+    temperature_limit = corpus.construct_roots(
+        rejected, workers=2, construction_work_limits={core.WorkUnit.TemperatureLevel: 0},
+    )
+    rejected_slots = temperature_limit.manifest(corpus.Split.VALIDATION)
+    under_limit, above_limit = candidates(rejected, rejected_slots, "AnnealingFailure")
+    assert not under_limit
+    assert [recipe["restart_ordinal"] for recipe, _ in above_limit] == list(range(view.restart_count))
+    assert all(reason == {
+        "kind": "RootAdmissionReason", "code": "ConstructionWorkLimit",
+        "exceeded": [{"unit": "TemperatureLevel", "limit": 0, "consumed": 1}],
+    } for _, reason in above_limit)
     # A configured per-unit ceiling applies after native construction.
     limit = corpus.construct_roots(rejected, workers=2,
                                   construction_work_limits={core.WorkUnit.SeedAttempt: 0})

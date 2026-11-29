@@ -790,8 +790,12 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
             *proposalCount)
       return searchError(
           "proposal work projection disagrees with the search domain");
+    if (auto error = workLedger.plan(SpatialPnrWorkKind::TemperatureLevel))
+      return std::move(error);
     if (llvm::Error error = addCount(statistics.temperatureLevelCount, 1,
                                      "annealing temperature level"))
+      return std::move(error);
+    if (auto error = workLedger.consume(SpatialPnrWorkKind::TemperatureLevel))
       return std::move(error);
     if (schedule->isFinalLevel())
       if (llvm::Error error = addCount(statistics.minimumTemperatureLevelCount,

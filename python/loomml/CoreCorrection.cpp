@@ -1220,20 +1220,9 @@ void bindEnums(nb::module_ &module) {
   nb::enum_<Invalid>(module, "InvalidProblem")
       .value("FrozenInput", Invalid::FrozenInput)
       .value("CorrectionTraceMismatch", Invalid::CorrectionTraceMismatch);
-  using Work = SpatialPnrWorkKind;
-  nb::enum_<Work>(module, "WorkUnit")
-      .value("SeedAttempt", Work::SeedAttempt)
-      .value("AssignmentAttemptPerSeed", Work::InitializerAssignment)
-      .value("EndpointExpansion", Work::EndpointExpansion)
-      .value("NegotiationIteration", Work::NegotiationIteration)
-      .value("CalibrationProposal", Work::CalibrationProposal)
-      .value("ProposalPerLevelBase", Work::AnnealingBaseProposal)
-      .value("ProposalPerMovableDecision", Work::AnnealingMovableProposal)
-      .value("ExactRepairRegionDecision", Work::ExactRepairRegionDecision)
-      .value("ExactRepairSolverCall", Work::ExactRepairSolverCall)
-      .value("LocalTransferAdoptionProbe", Work::LocalTransferAdoptionProbe)
-      .value("FinalClosureAttempt", Work::FinalClosureAttempt)
-      .value("CorrectionStep", Work::CorrectionStep);
+  nb::enum_<PnrWorkUnit> work(module, "WorkUnit");
+  for (const auto &[unit, spelling] : pnrWorkUnitDescriptors())
+    work.value(spelling.data(), unit);
 }
 
 void bindValues(nb::module_ &module) {

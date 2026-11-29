@@ -24,6 +24,9 @@ enum class PnrWorkKind : std::uint8_t {
   LocalTransferAdoptionProbe,
   FinalClosureAttempt,
   CorrectionStep,
+  TemperatureLevel,
+  ConsecutiveNoProgressIteration,
+  NoProgressTrendTransition,
   Count,
 };
 

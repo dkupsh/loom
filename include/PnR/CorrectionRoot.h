@@ -133,7 +133,7 @@ struct CorrectionRootFacts final {
   CorrectionViolationCounts violations;
   std::uint64_t residentOccurrences;
   std::uint64_t occupiedResidentOccurrences;
-  std::array<std::uint64_t, spatialPnrWorkKindCount> consumedWork;
+  std::array<std::uint64_t, pnrWorkUnitCount> consumedWork;
 };
 
 class PreparedCorrectionRoot;

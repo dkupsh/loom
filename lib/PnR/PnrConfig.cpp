@@ -1036,6 +1036,28 @@ llvm::Expected<ResolvedPnrConfigView> specializeResolvedSystemPnrConfigView(
       std::move(*canonical), std::move(bytes), *digest);
 }
 
+llvm::ArrayRef<std::pair<PnrWorkUnit, llvm::StringLiteral>>
+pnrWorkUnitDescriptors() {
+  using Unit = PnrWorkUnit;
+  static constexpr std::pair<Unit, llvm::StringLiteral> descriptors[] = {
+      {Unit::SeedAttempt, "SeedAttempt"},
+      {Unit::AssignmentAttemptPerSeed, "AssignmentAttemptPerSeed"},
+      {Unit::EndpointExpansion, "EndpointExpansion"},
+      {Unit::NegotiationIteration, "NegotiationIteration"},
+      {Unit::ConsecutiveNoProgressIteration, "ConsecutiveNoProgressIteration"},
+      {Unit::NoProgressTrendTransition, "NoProgressTrendTransition"},
+      {Unit::CalibrationProposal, "CalibrationProposal"},
+      {Unit::TemperatureLevel, "TemperatureLevel"},
+      {Unit::ProposalPerLevelBase, "ProposalPerLevelBase"},
+      {Unit::ProposalPerMovableDecision, "ProposalPerMovableDecision"},
+      {Unit::ExactRepairRegionDecision, "ExactRepairRegionDecision"},
+      {Unit::ExactRepairSolverCall, "ExactRepairSolverCall"},
+      {Unit::CorrectionStep, "CorrectionStep"},
+  };
+  static_assert(std::size(descriptors) == pnrWorkUnitCount);
+  return descriptors;
+}
+
 std::vector<DeterministicWorkBudgetEntry>
 deriveDeterministicWorkBudgetView(const ResolvedPnrConfigView &view) {
   const ResolvedPnrSearchPolicy &search = view.policy().search;
