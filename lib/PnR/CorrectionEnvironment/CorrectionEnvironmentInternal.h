@@ -17,8 +17,8 @@ inline llvm::Error ownerError(InternalSpatialPnrGenerationReason owner,
       llvm::toString(std::move(error)), owner);
 }
 
-bool validCounterpart(const ResolvedCorrectionEnvironmentView &view,
-                      const ResolvedPnrConfigView &counterpart);
+llvm::Error validateCounterpart(const ResolvedCorrectionEnvironmentView &view,
+                                const ResolvedPnrConfigView &counterpart);
 
 inline std::uint32_t restartOrdinal(const CorrectionRootRecipe &recipe) {
   return std::visit([](const auto &value) { return value.restartOrdinal; },

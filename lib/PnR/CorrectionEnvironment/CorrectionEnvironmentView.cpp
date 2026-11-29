@@ -1,5 +1,7 @@
 #include "CorrectionEnvironmentInternal.h"
 
+#include "PnR/SpatialAnnealingSearch.h"
+
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Endian.h"
 
@@ -147,12 +149,18 @@ llvm::Error ResolvedCorrectionEnvironmentView::validateIdentity(
   return llvm::Error::success();
 }
 
-bool correction_detail::validCounterpart(
+llvm::Error correction_detail::validateCounterpart(
     const ResolvedCorrectionEnvironmentView &view,
     const ResolvedPnrConfigView &counterpart) {
-  return counterpart.domain() == PnrConfigDomain::Spatial &&
-         !counterpart.policy().search.correctionPolicy() &&
-         sameSpatialPnrConfigOutsideSlotSearch(view.config(), counterpart);
+  if (counterpart.domain() != PnrConfigDomain::Spatial ||
+      counterpart.policy().search.correctionPolicy() ||
+      !sameSpatialPnrConfigOutsideSlotSearch(view.config(), counterpart))
+    return fail(Failure::CounterpartConfig,
+                "counterpart must differ only in its Spatial slot search");
+  if (auto error = SpatialAnnealingSearchScratch::validateCalibrationCapacity(
+          counterpart.policy().search.annealingSearch().annealing))
+    return fail(Failure::CounterpartConfig, llvm::toString(std::move(error)));
+  return llvm::Error::success();
 }
 
 llvm::Expected<ResolvedPnrConfigView>
@@ -162,9 +170,8 @@ ResolvedCorrectionEnvironmentView::adoptCounterpart(
       counterpart.descriptor, counterpart.bytes, counterpart.digest);
   if (!config)
     return fail(Failure::CounterpartConfig, llvm::toString(config.takeError()));
-  if (!correction_detail::validCounterpart(*this, *config))
-    return fail(Failure::CounterpartConfig,
-                "counterpart must differ only in its Spatial slot search");
+  if (auto error = correction_detail::validateCounterpart(*this, *config))
+    return std::move(error);
   return config;
 }
 

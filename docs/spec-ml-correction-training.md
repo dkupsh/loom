@@ -132,6 +132,12 @@ A witness is hidden supervision. Its bindings for the anchors a root leaves
 unbound, and the witness itself, never enter an observation, an `info`
 member, a learning target, or a training metric.
 
+The builder validates the shared counterpart config before constructing
+roots. If witness generation fails for one problem with an owner error,
+the manifest records the problem, the `Assignment` source, and the typed
+reason with its owner. The problem's independently constructed candidates,
+including full assignments listed by the corpus, remain eligible.
+
 Every candidate root is constructed by the environment before admission, in
 one order: source in the table order of the curriculum's source mix, then
 restart ordinal, then listing order. A candidate is retained in the
@@ -208,7 +214,7 @@ CorrectionCorpusManifest            // loom.ml.correction_corpus 1.0
                 occurrence count, resident occurrence count,
                 start unplaced count,
                 start violation counts } ]
-  rejected: [ { candidate root or problem, typed reason } ]
+  rejected: [ { candidate root or problem, optional source, typed reason } ]
   generator revision, corpus seed
 }
 ```

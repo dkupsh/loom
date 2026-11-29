@@ -702,12 +702,24 @@ def _construct_problem(problem_row, view, counterpart, seed, listed, limits, sto
     if reason is not None:
         return [], [((-1, 0), {"problem": problem_row, "reason": _native_reason(reason)})]
 
-    witnesses = construction.counterpart_witnesses(view, problem, store, counterpart)
+    admitted, rejected = [], []
+    try:
+        witnesses = construction.counterpart_witnesses(view, problem, store, counterpart)
+    except (core.OwnerInternalError, core.PreconditionError) as error:
+        if (isinstance(error, core.PreconditionError)
+                and error.reason is not core.Failure.PROBLEM_IMPORT):
+            raise
+        kind = core.RecipeKind.ASSIGNMENT
+        rejected.append(((kind.value, -1), {
+            "problem": problem_row,
+            "source": codec.SOURCE_NAMES[kind],
+            "reason": _native_reason(error.reason, getattr(error, "owner", None)),
+        }))
+        witnesses = ()
     label = (core.FeasibilityLabel.WITNESS_KNOWN if witnesses
              else core.FeasibilityLabel.UNKNOWN)
     witness_recipes = (recipe for witness in witnesses
                        for recipe in _witness_assignments(seed, witness))
-    admitted, rejected = [], []
     seen = {}
 
     def admit(recipe):

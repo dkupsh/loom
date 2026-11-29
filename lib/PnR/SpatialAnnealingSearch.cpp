@@ -327,6 +327,14 @@ void emitSpatialActionEvent(
 
 } // namespace
 
+llvm::Error SpatialAnnealingSearchScratch::validateCalibrationCapacity(
+    const ResolvedPnrAnnealingPolicy &policy) {
+  if (policy.calibrationProposalCount >
+      std::vector<dse::ObjectiveWideValue>{}.max_size())
+    return searchError("calibration sample capacity exceeds host size_t");
+  return llvm::Error::success();
+}
+
 llvm::Expected<std::optional<SpatialActionTransitionFailureKind>>
 SpatialAnnealingSearchScratch::consumeTransitionFailure(llvm::Error failure) {
   std::optional<SpatialActionTransitionFailureKind> consumed;
@@ -407,9 +415,8 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
     return std::move(error);
 
   const ResolvedPnrAnnealingPolicy &annealing = annealingSearch.annealing;
-  if (annealing.calibrationProposalCount >
-      positiveCalibrationDeltas_.max_size())
-    return searchError("calibration sample capacity exceeds host size_t");
+  if (auto error = validateCalibrationCapacity(annealing))
+    return std::move(error);
   positiveCalibrationDeltas_.clear();
   positiveCalibrationDeltas_.reserve(
       static_cast<std::size_t>(annealing.calibrationProposalCount));

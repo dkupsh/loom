@@ -342,9 +342,8 @@ CorrectionRootCache::counterpartWitnesses(
     const ResolvedCorrectionEnvironmentView &view,
     const CorrectionProblemRef &ref, const ArtifactStore &store,
     const ResolvedPnrConfigView &counterpart) {
-  if (!validCounterpart(view, counterpart))
-    return fail(Failure::CounterpartConfig,
-                "witnesses require the exact annealing counterpart");
+  if (auto error = validateCounterpart(view, counterpart))
+    return std::move(error);
   auto admission = prepareProblem(view, ref, store);
   if (!admission)
     return admission.takeError();
@@ -410,9 +409,13 @@ llvm::Expected<PreparedCorrectionRootHandle> CorrectionRootCache::prepare(
                 "root restart ordinal is outside C's slots");
   const bool isAnnealing =
       std::holds_alternative<CorrectionAnnealingFailure>(recipe);
-  if (isAnnealing && (!counterpart || !validCounterpart(view, *counterpart)))
-    return fail(Failure::CounterpartConfig,
-                "root requires an exact annealing counterpart");
+  if (isAnnealing) {
+    if (!counterpart)
+      return fail(Failure::CounterpartConfig,
+                  "root requires an annealing counterpart");
+    if (auto error = validateCounterpart(view, *counterpart))
+      return std::move(error);
+  }
 
   auto admission = prepareProblem(view, ref, store);
   if (!admission)

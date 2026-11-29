@@ -97,6 +97,9 @@ struct SpatialAnnealingStatistics final {
 /// domains, transition machinery, and calibration samples.
 class SpatialAnnealingSearchScratch final {
 public:
+  static llvm::Error
+  validateCalibrationCapacity(const ResolvedPnrAnnealingPolicy &policy);
+
   llvm::Expected<SpatialAnnealingStatistics>
   run(SpatialCandidateStateHandle &candidate, std::uint64_t seedAttemptOrdinal,
       ExecutionControlView executionControl = {},

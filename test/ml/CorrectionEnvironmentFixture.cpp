@@ -365,6 +365,16 @@ int main(int argc, char **argv) {
         .annealing.proposalsPerLevelBase = 16;
     output["limited_counterpart"] = encode(limited);
     output["limited_config"] = encode(learnedConfig(limited, 4));
+    auto oversizedCalibration = limited;
+    oversizedCalibration.dse.spatialPnr.search.annealingSearch()
+        .annealing.calibrationProposalCount =
+        std::numeric_limits<std::uint64_t>::max();
+    output["oversized_calibration_counterpart"] = encode(oversizedCalibration);
+    auto oversizedProposals = limited;
+    oversizedProposals.dse.spatialPnr.search.annealingSearch()
+        .annealing.proposalsPerMovableDecision =
+        std::numeric_limits<std::uint64_t>::max();
+    output["oversized_proposals_counterpart"] = encode(oversizedProposals);
     auto overflow = learned;
     overflow.dse.spatialPnr.search.searchMode =
         loom::ResolvedSpatialPnrSlotSearch{loom::ResolvedPnrCorrectionPolicy{

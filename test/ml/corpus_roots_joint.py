@@ -201,6 +201,8 @@ def verify_rejections(work, fixture):
     ] for _, reason in failures)
     assert len(candidates(rejected, validation, "Empty")[0]) == view.restart_count
 
+    verify_witness_failure(rejected, fixture, limited, listed)
+
     write_populations(rejected, fixture, "overflow_config", "counterpart")
     overflow = corpus.construct_roots(rejected, workers=2).manifest(corpus.Split.TRAIN)
     payload = json.loads(overflow.canonical_bytes)
@@ -209,6 +211,29 @@ def verify_rejections(work, fixture):
         "problem": payload["problems"][0]["problem"],
         "reason": {"kind": "InvalidProblem", "code": "FrozenInput"},
     }]
+
+
+def verify_witness_failure(work, fixture, ordinary, listed):
+    write_populations(work, fixture, "limited_config", "oversized_calibration_counterpart")
+    try:
+        corpus.construct_roots(work, workers=2)
+    except core.MalformedViewError as error:
+        assert error.reason is core.Failure.COUNTERPART_CONFIG
+    else:
+        raise AssertionError("a shared calibration count exceeding native capacity was accepted")
+
+    write_populations(work, fixture, "limited_config", "oversized_proposals_counterpart")
+    failed = corpus.construct_roots(work, assignments=(listed,), workers=2)
+    before = ordinary.manifest(corpus.Split.TRAIN)
+    after = failed.manifest(corpus.Split.TRAIN)
+    rows = json.loads(after.canonical_bytes)["rejected"]
+    assert {"problem": fixture["crossbar"], "source": "Assignment",
+            "reason": {"kind": "Failure", "code": "OWNER_INTERNAL", "owner": "ANNEALING"}} in rows
+    for kind in ("Empty", "RestartStart", "Assignment"):
+        assert candidates(work, after, kind) == candidates(work, before, kind)
+    _, failures = candidates(work, after, "AnnealingFailure")
+    assert failures and all(reason["owner"] == "ANNEALING" for _, reason in failures)
+    assert all(row["feasibility"] == "Unknown" for row in json.loads(after.canonical_bytes)["admitted"])
 
 
 def verify_relocated(work):
