@@ -11,14 +11,45 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace loom {
 
-/// Whether an Artifact I/O error (possibly with additional context) exhausted
-/// a host resource, such as memory, file descriptors, or filesystem space.
-bool artifactStoreResourceExhausted(const llvm::Error &error);
+enum class ArtifactErrorKind { Content, StoreIO };
+
+class ArtifactError : public llvm::ErrorInfo<ArtifactError, llvm::StringError> {
+public:
+  static char ID;
+
+  ArtifactError(ArtifactErrorKind kind, const llvm::Twine &message,
+                std::error_code code = llvm::inconvertibleErrorCode())
+      : ErrorInfo(message, code), kind_(kind) {}
+
+  ArtifactErrorKind kind() const { return kind_; }
+  void prependContext(const llvm::Twine &context);
+  void log(llvm::raw_ostream &stream) const override;
+
+private:
+  ArtifactErrorKind kind_;
+  std::string context_;
+};
+
+llvm::Error artifactContentError(const llvm::Twine &message);
+
+/// Mark the result of an already isolated content validation.
+llvm::Error artifactContentError(llvm::Error error);
+
+/// Attach a diagnostic without replacing the underlying typed failure.
+llvm::Error addArtifactErrorContext(llvm::Error error,
+                                    const llvm::Twine &context);
+
+/// Content requires positive classification of every failure. Storage I/O
+/// takes precedence in a combined error.
+std::optional<ArtifactErrorKind>
+classifyArtifactError(const llvm::Error &error);
 
 class ArtifactStore {
 public:

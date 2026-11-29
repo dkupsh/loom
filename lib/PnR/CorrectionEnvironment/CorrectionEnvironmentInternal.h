@@ -12,8 +12,8 @@ inline llvm::Error fail(CorrectionEnvironmentFailure kind,
 
 inline llvm::Error ownerError(InternalSpatialPnrGenerationReason owner,
                               llvm::Error error) {
-  const auto kind = artifactStoreResourceExhausted(error)
-                        ? CorrectionEnvironmentFailure::ResourceExhausted
+  const auto kind = classifyArtifactError(error) == ArtifactErrorKind::StoreIO
+                        ? CorrectionEnvironmentFailure::ArtifactIO
                         : CorrectionEnvironmentFailure::OwnerInternal;
   return llvm::make_error<CorrectionEnvironmentError>(
       kind, llvm::toString(std::move(error)), owner);

@@ -1412,8 +1412,13 @@ strictImportDecoded(const ArtifactIdentity &identity,
                     const CanonicalSemanticBytes &canonicalBytes,
                     DecodedFabricArtifact decoded, const ArtifactStore &store) {
   switch (decoded.rootKind) {
-  case FabricRootKind::Module:
-    return strictImportModule(identity, canonicalBytes, std::move(decoded));
+  case FabricRootKind::Module: {
+    auto imported =
+        strictImportModule(identity, canonicalBytes, std::move(decoded));
+    if (!imported)
+      return artifactContentError(imported.takeError());
+    return imported;
+  }
   case FabricRootKind::System:
     return strictImportSystem(identity, canonicalBytes, std::move(decoded),
                               store);
@@ -1450,10 +1455,12 @@ strictImport(const ArtifactRootReference &reference,
              const ArtifactStore &store, bool lookupCache = true) {
   if (reference.schemaIdentity != fabricArtifactSchema.identity ||
       reference.schemaVersion != fabricArtifactSchema.version)
-    return invalid("root reference has the wrong Fabric schema");
+    return artifactContentError(
+        invalid("root reference has the wrong Fabric schema"));
   if (finalizeArtifactIdentity(fabricArtifactSchema, canonicalBytes) !=
       reference.artifact)
-    return invalid("root reference identity does not match canonical bytes");
+    return artifactContentError(
+        invalid("root reference identity does not match canonical bytes"));
 
   std::shared_ptr<detail::FabricArtifactImportSessionState> session =
       lookupCache ? detail::currentFabricArtifactImportSession() : nullptr;
@@ -1477,7 +1484,7 @@ strictImport(const ArtifactRootReference &reference,
   });
   auto decoded = decodeFabricArtifactEnvelope(canonicalBytes.bytes());
   if (!decoded)
-    return decoded.takeError();
+    return artifactContentError(decoded.takeError());
   llvm::Expected<StrictImportResult> imported =
       strictImportDecoded(reference.artifact, &reference, canonicalBytes,
                           std::move(*decoded), store);
@@ -1503,13 +1510,15 @@ strictImportSystem(const ArtifactIdentity &identity,
                    const CanonicalSemanticBytes &canonicalBytes,
                    DecodedFabricArtifact decoded, const ArtifactStore &store) {
   if (decoded.rootKind != FabricRootKind::System)
-    return invalid("System importer received the wrong root kind");
+    return artifactContentError(
+        invalid("System importer received the wrong root kind"));
 
   std::vector<std::shared_ptr<const StrictImportResult>> importedModules;
   importedModules.reserve(decoded.dependencies.size());
   for (const FabricDirectDependency &dependency : decoded.dependencies) {
     if (dependency.role != FabricDependencyRole::ImportedModule)
-      return invalid("System root has a non-ImportedModule dependency");
+      return artifactContentError(
+          invalid("System root has a non-ImportedModule dependency"));
     auto bytes = store.get(dependency.root);
     if (!bytes)
       return bytes.takeError();
@@ -1520,52 +1529,58 @@ strictImportSystem(const ArtifactIdentity &identity,
     std::shared_ptr<const StrictImportResult> imported =
         std::move(*constructed);
     if (imported->view.rootKind() != FabricRootKind::Module)
-      return invalid("ImportedModule dependency has the wrong root kind");
+      return artifactContentError(
+          invalid("ImportedModule dependency has the wrong root kind"));
     importedModules.push_back(std::move(imported));
   }
 
   auto parsed =
       detail::parseFabricBytecodeModule(decoded.canonicalMlirBytecode);
   if (!parsed)
-    return parsed.takeError();
+    return artifactContentError(parsed.takeError());
   ModuleOp module = parsed->module.get();
   if (!llvm::hasSingleElement(module.getBody()->getOperations()))
-    return invalid("canonical payload does not contain exactly one root");
+    return artifactContentError(
+        invalid("canonical payload does not contain exactly one root"));
   auto root = dyn_cast<::fabric::SystemOp>(&module.getBody()->front());
   if (!root || root.getSymName() != canonicalRootName)
-    return invalid("canonical payload has no canonical System root");
+    return artifactContentError(
+        invalid("canonical payload has no canonical System root"));
 
   auto labeling =
       detail::computeFabricSystemCanonicalLabeling(root, decoded.dependencies);
   if (!labeling)
-    return labeling.takeError();
+    return artifactContentError(labeling.takeError());
   for (const detail::FabricSystemEntityCarrier &carrier : labeling->carriers) {
     auto stored = carrier.op->getAttrOfType<::fabric::EntityIdAttr>(
         systemEntityIdAttrName);
     if (!stored || stored.getId() != carrier.id)
-      return invalid(llvm::Twine("canonical System payload has stale entity ") +
-                     llvm::Twine(stored ? stored.getId() : ~0ULL) +
-                     "; expected " + llvm::Twine(carrier.id) + " on " +
-                     carrier.op->getName().getStringRef());
+      return artifactContentError(
+          invalid(llvm::Twine("canonical System payload has stale entity ") +
+                  llvm::Twine(stored ? stored.getId() : ~0ULL) + "; expected " +
+                  llvm::Twine(carrier.id) + " on " +
+                  carrier.op->getName().getStringRef()));
   }
 
   auto expectedOperation = labeling->canonicalOperationOrder.begin();
   for (Operation &operation : root.getBody().front()) {
     if (expectedOperation == labeling->canonicalOperationOrder.end() ||
         *expectedOperation != &operation)
-      return invalid("canonical System child operation order is not canonical");
+      return artifactContentError(
+          invalid("canonical System child operation order is not canonical"));
     ++expectedOperation;
   }
   if (expectedOperation != labeling->canonicalOperationOrder.end())
-    return invalid("canonical System child operation order is not canonical");
+    return artifactContentError(
+        invalid("canonical System child operation order is not canonical"));
 
   if (llvm::Error error = detail::verifyCanonicalFabricBytecodeStability(
           module, decoded.canonicalMlirBytecode))
-    return std::move(error);
+    return artifactContentError(std::move(error));
   auto view = buildSystemView(root, *labeling, identity, importedModules,
                               parsed->context);
   if (!view)
-    return view.takeError();
+    return artifactContentError(view.takeError());
   return StrictImportResult{std::move(decoded), std::move(*view), {}, {}};
 }
 
@@ -1982,7 +1997,8 @@ importEntireFabricRoot(const ArtifactRootReference &reference,
                        const ArtifactStore &store) {
   if (reference.schemaIdentity != fabricArtifactSchema.identity ||
       reference.schemaVersion != fabricArtifactSchema.version)
-    return invalid("root reference has the wrong Fabric schema");
+    return artifactContentError(
+        invalid("root reference has the wrong Fabric schema"));
   auto canonical = store.get(reference);
   if (!canonical)
     return canonical.takeError();

@@ -2,6 +2,7 @@
 
 import argparse
 import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -357,7 +358,9 @@ def assert_incomplete_construction(work):
     fault = ctypes.CDLL(os.environ["LD_PRELOAD"])
     fault.loom_test_refuse_allocation.argtypes = [ctypes.c_size_t]
     fault.loom_test_refuse_allocation.restype = None
-    fault.loom_test_refuse_artifact_read.argtypes = [ctypes.c_char_p]
+    fault.loom_test_refuse_artifact_io.argtypes = [
+        ctypes.c_char_p, ctypes.c_int, ctypes.c_bool,
+    ]
     allocation = int(os.environ["LOOM_TEST_CALIBRATION_ALLOC_BYTES"])
 
     clean = work.with_name(work.name + "-clean")
@@ -382,13 +385,25 @@ def assert_incomplete_construction(work):
     assert_resource_exhausted(lambda: corpus.construct_roots(work, workers=1), annealing)
     assert not list(work.glob("*.manifest.json"))
 
-    validation = json.loads((work / "validation.population.json").read_bytes())
-    artifact = validation["problems"][0]["problem"]["dataflow"]["artifact"]
-    path = work / "artifact-store" / artifact
-    assert fault.loom_test_refuse_artifact_read(os.fsencode(path)) == 0
-    assert_resource_exhausted(lambda: corpus.construct_roots(work, workers=1),
-                              core.OwnerReason.FROZEN_MODEL_CONSTRUCTION)
-    assert not list(work.glob("*.manifest.json"))
+    for split, opening, code in (
+        ("train", True, errno.EMFILE),
+        ("train", False, errno.EIO),
+        ("validation", False, errno.ENOMEM),
+    ):
+        population = json.loads((work / f"{split}.population.json").read_bytes())
+        artifact = population["problems"][0]["problem"]["dataflow"]["artifact"]
+        path = work / "artifact-store" / artifact
+        assert fault.loom_test_refuse_artifact_io(os.fsencode(path), code, opening) == 0
+        try:
+            corpus.construct_roots(work, workers=1)
+        except core.ArtifactIOError as error:
+            assert error.reason is core.Failure.ARTIFACT_IO
+            assert error.owner is core.OwnerReason.FROZEN_MODEL_CONSTRUCTION
+            assert "artifact_store_lookup:" in str(error)
+            assert os.strerror(code) in str(error)
+        else:
+            raise AssertionError("the selected Artifact fault did not stop construction")
+        assert not list(work.glob("*.manifest.json"))
     staged = {path.name: path.read_bytes() for path in (work / "roots").iterdir()}
     assert staged, "the earlier Train problem left no files to check on retry"
     retry = corpus.construct_roots(work, workers=1)

@@ -1146,14 +1146,15 @@ strictImport(const ArtifactIdentity &mappingIdentity,
              const ArtifactStore &store) {
   if (finalizeArtifactIdentity(mappingArtifactSchema, canonicalBytes) !=
       mappingIdentity)
-    return invalid("mapping identity does not match canonical bytes");
+    return artifactContentError(
+        invalid("mapping identity does not match canonical bytes"));
   auto parsed = parseTechRoot(canonicalBytes);
   if (!parsed)
-    return parsed.takeError();
+    return artifactContentError(parsed.takeError());
 
   auto dataflowIdentity = decodeIdentity(parsed->root.getDataflow());
   if (!dataflowIdentity)
-    return dataflowIdentity.takeError();
+    return artifactContentError(dataflowIdentity.takeError());
   ArtifactRootReference dataflowReference{
       ::dataflow::canonicalDataflowSchema.identity.str(),
       ::dataflow::canonicalDataflowSchema.version, *dataflowIdentity};
@@ -1164,7 +1165,7 @@ strictImport(const ArtifactIdentity &mappingIdentity,
 
   auto fabricIdentity = decodeIdentity(parsed->root.getFabric());
   if (!fabricIdentity)
-    return fabricIdentity.takeError();
+    return artifactContentError(fabricIdentity.takeError());
   ArtifactRootReference fabricReference{
       ::loom::fabric::fabricArtifactSchema.identity.str(),
       ::loom::fabric::fabricArtifactSchema.version, *fabricIdentity};
@@ -1175,12 +1176,13 @@ strictImport(const ArtifactIdentity &mappingIdentity,
   auto view = TechMappingView::import(mappingIdentity, parsed->root,
                                       dataflowView, fabric->view());
   if (!view)
-    return view.takeError();
+    return artifactContentError(view.takeError());
   auto rewritten = writeCanonicalMappingAssembly(parsed->root);
   if (!rewritten)
-    return rewritten.takeError();
+    return artifactContentError(rewritten.takeError());
   if (!rewritten->bytes().equals(canonicalBytes.bytes()))
-    return invalid("stored mapping payload is not canonical");
+    return artifactContentError(
+        invalid("stored mapping payload is not canonical"));
   return view;
 }
 
@@ -1283,7 +1285,8 @@ importTechMapping(const ArtifactRootReference &reference,
                   const ArtifactStore &store) {
   if (reference.schemaIdentity != mappingArtifactSchema.identity ||
       reference.schemaVersion != mappingArtifactSchema.version)
-    return invalid("root reference has the wrong Mapping schema");
+    return artifactContentError(
+        invalid("root reference has the wrong Mapping schema"));
   auto canonicalBytes = store.get(reference);
   if (!canonicalBytes)
     return canonicalBytes.takeError();

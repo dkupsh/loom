@@ -406,12 +406,16 @@ loom::fabric::importFabricPhysicalTimingProfile(
           fabricPhysicalTimingProfileArtifactSchema.identity ||
       reference.schemaVersion !=
           fabricPhysicalTimingProfileArtifactSchema.version)
-    return invalid("root reference has the wrong profile schema");
+    return artifactContentError(
+        invalid("root reference has the wrong profile schema"));
   auto bytes = store.get(fabricPhysicalTimingProfileArtifactSchema,
                          reference.artifact);
   if (!bytes)
     return bytes.takeError();
-  return decodeProfile(bytes->bytes(), fabric);
+  auto profile = decodeProfile(bytes->bytes(), fabric);
+  if (!profile)
+    return artifactContentError(profile.takeError());
+  return profile;
 }
 
 llvm::Expected<ArtifactIdentity>

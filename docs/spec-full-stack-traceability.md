@@ -466,9 +466,11 @@ Failure classification is exact:
   `artifact_identity_collision`; and
 * filesystem, flush, or durability failures are `artifact_store_io`.
 
-Artifact Store I/O errors preserve the underlying system error code.
-Callers distinguish host resource exhaustion from missing or invalid Artifact
-content, including when an import adds diagnostic context.
+Artifact Store I/O errors preserve their type and system error code when
+callers add diagnostic context. Missing objects, schema mismatches, and
+stored content that fails framing or identity verification carry a content
+failure. When a combined failure includes an I/O error, the I/O error takes
+precedence over a content failure.
 
 An `artifact_store_io` result from `put` does not promise absence. The caller
 returns no successful artifact reference for that attempt and uses idempotent

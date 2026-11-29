@@ -200,7 +200,8 @@ SpatialRestartResult restartInternal(InternalSpatialPnrGenerationReason reason,
   const bool resourceExhausted = error.isA<SpatialAnnealingScratchExhausted>();
   auto result = restartInternal(reason, std::move(accounting),
                                 llvm::toString(std::move(error)));
-  result.resourceExhausted = resourceExhausted;
+  if (resourceExhausted)
+    result.abort = SpatialPnrExecutionAbort::ResourceExhausted;
   return result;
 }
 

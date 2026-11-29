@@ -4,7 +4,6 @@
 #include "Common/ArtifactText.h"
 
 #include "llvm/ADT/ArrayRef.h"
-#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Support/FileSystem.h"
@@ -22,6 +21,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <system_error>
+#include <type_traits>
 #include <unistd.h>
 #include <vector>
 
@@ -33,23 +33,22 @@ struct OpenedArtifactObject {
   std::vector<std::uint8_t> preimage;
 };
 
-class ArtifactStoreIOError final
-    : public llvm::ErrorInfo<ArtifactStoreIOError, llvm::StringError> {
-public:
-  using ErrorInfo::ErrorInfo;
-  static char ID;
-};
-
-char ArtifactStoreIOError::ID;
+enum class ObjectKind { Stored, Temporary };
 
 llvm::Error storeError(llvm::StringRef code, const llvm::Twine &detail) {
-  return llvm::createStringError(llvm::inconvertibleErrorCode(),
-                                 code + ": " + detail);
+  return artifactContentError(code + ": " + detail);
 }
 
 llvm::Error storeIOError(std::error_code error, const llvm::Twine &detail) {
-  return llvm::make_error<ArtifactStoreIOError>(
+  return llvm::make_error<ArtifactError>(
+      ArtifactErrorKind::StoreIO,
       "artifact_store_io: " + detail + ": " + error.message(), error);
+}
+
+llvm::Error invalidObject(ObjectKind kind, const llvm::Twine &detail) {
+  if (kind == ObjectKind::Temporary)
+    return storeIOError(std::make_error_code(std::errc::io_error), detail);
+  return storeError("artifact_store_corruption", detail);
 }
 
 llvm::Error storeErrno(const llvm::Twine &detail) {
@@ -57,21 +56,18 @@ llvm::Error storeErrno(const llvm::Twine &detail) {
 }
 
 llvm::Expected<llvm::sys::fs::file_status>
-regularFileStatus(int file, llvm::StringRef nonRegularErrorCode,
-                  llvm::StringRef description) {
+regularFileStatus(int file, ObjectKind kind, llvm::StringRef description) {
   llvm::sys::fs::file_status status;
   if (std::error_code error = llvm::sys::fs::status(file, status))
     return storeIOError(error, "unable to inspect " + description);
   if (!llvm::sys::fs::is_regular_file(status))
-    return storeError(nonRegularErrorCode,
-                      llvm::Twine(description) + " is not a regular file");
+    return invalidObject(kind, description + " is not a regular file");
   return status;
 }
 
 llvm::Expected<OpenedArtifactObject>
-readOpenedObject(int file, llvm::StringRef description,
-                 llvm::StringRef objectErrorCode) {
-  auto status = regularFileStatus(file, objectErrorCode, description);
+readOpenedObject(int file, llvm::StringRef description, ObjectKind kind) {
+  auto status = regularFileStatus(file, kind, description);
   if (!status)
     return status.takeError();
 
@@ -87,33 +83,30 @@ readOpenedObject(int file, llvm::StringRef description,
 
 llvm::Expected<detail::ParsedArtifactIdentityPreimage> validateStoredObject(
     const OpenedArtifactObject &object, llvm::StringRef description,
-    const ArtifactIdentity &expectedIdentity, llvm::StringRef objectErrorCode) {
+    const ArtifactIdentity &expectedIdentity, ObjectKind kind) {
   auto parsed = detail::parseArtifactIdentityPreimage(object.preimage);
   if (!parsed)
-    return storeError(objectErrorCode,
-                      llvm::Twine(description) +
-                          " has an invalid identity preimage: " +
-                          llvm::toString(parsed.takeError()));
+    return invalidObject(kind, description +
+                                   " has an invalid identity preimage: " +
+                                   llvm::toString(parsed.takeError()));
 
   const ArtifactIdentity actualIdentity =
       detail::finalizeArtifactIdentityPreimage(object.preimage);
   if (actualIdentity != expectedIdentity)
-    return storeError(objectErrorCode, llvm::Twine(description) +
-                                           " does not match its derived key");
+    return invalidObject(kind, description + " does not match its derived key");
   return *parsed;
 }
 
 llvm::Error validateStoredObjectAgainstPreimage(
     const OpenedArtifactObject &object, llvm::StringRef description,
     const ArtifactIdentity &identity, llvm::ArrayRef<std::uint8_t> preimage,
-    llvm::StringRef objectErrorCode) {
+    ObjectKind kind) {
   // put already constructed and hashed this complete identity preimage. Full
   // byte equality proves both its framing and key without hashing the same
   // bytes again; a different object retains the independent error distinction.
   if (llvm::ArrayRef<std::uint8_t>(object.preimage).equals(preimage))
     return llvm::Error::success();
-  auto parsed = validateStoredObject(object, description, identity,
-                                     objectErrorCode);
+  auto parsed = validateStoredObject(object, description, identity, kind);
   if (!parsed)
     return parsed.takeError();
   return storeError("artifact_identity_collision",
@@ -124,6 +117,22 @@ llvm::Error closeFile(int &file, llvm::StringRef description) {
   if (std::error_code error = llvm::sys::fs::closeFile(file))
     return storeIOError(error, "unable to close " + description);
   return llvm::Error::success();
+}
+
+template <typename Read>
+auto withDescriptor(int file, llvm::StringRef description, Read read)
+    -> decltype(read(file)) {
+  auto result = read(file);
+  auto closed = closeFile(file, description);
+  if constexpr (std::is_same_v<decltype(result), llvm::Error>) {
+    return llvm::joinErrors(std::move(result), std::move(closed));
+  } else {
+    if (!result)
+      return llvm::joinErrors(result.takeError(), std::move(closed));
+    if (closed)
+      return std::move(closed);
+    return result;
+  }
 }
 
 llvm::Expected<int> openStoredObject(int directory,
@@ -139,32 +148,24 @@ llvm::Expected<int> openStoredObject(int directory,
                         "stored object is missing: '" + objectName + "'");
     return storeErrno("unable to open stored object handle");
   }
-  llvm::scope_exit closeHandle([&] {
-    if (handle != -1)
-      llvm::consumeError(closeFile(handle, "stored object handle"));
-  });
-
-  auto status =
-      regularFileStatus(handle, "artifact_store_corruption", "stored object");
+  auto status = regularFileStatus(handle, ObjectKind::Stored, "stored object");
   if (!status)
-    return status.takeError();
+    return llvm::joinErrors(status.takeError(),
+                            closeFile(handle, "stored object handle"));
 
   const std::string handlePath = "/proc/self/fd/" + std::to_string(handle);
   int file;
   do {
     file = ::open(handlePath.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
   } while (file == -1 && errno == EINTR);
-  if (file == -1)
-    return storeErrno("unable to open stored object for reading");
-  llvm::scope_exit closeFileOnFailure([&] {
-    if (file != -1)
-      llvm::consumeError(closeFile(file, "stored object"));
-  });
+  if (file == -1) {
+    auto error = storeErrno("unable to open stored object for reading");
+    return llvm::joinErrors(std::move(error),
+                            closeFile(handle, "stored object handle"));
+  }
 
   if (llvm::Error error = closeFile(handle, "stored object handle"))
-    return std::move(error);
-  closeHandle.release();
-  closeFileOnFailure.release();
+    return llvm::joinErrors(std::move(error), closeFile(file, "stored object"));
   return file;
 }
 
@@ -178,6 +179,23 @@ llvm::Expected<int> openStoreDirectory(llvm::StringRef root) {
   if (directory == -1)
     return storeErrno("unable to open required store root directory");
   return directory;
+}
+
+llvm::Expected<OpenedArtifactObject>
+loadStoredObject(llvm::StringRef root, llvm::StringRef objectName) {
+  auto directory = openStoreDirectory(root);
+  if (!directory)
+    return directory.takeError();
+  return withDescriptor(
+      *directory, "store directory",
+      [&](int directory) -> llvm::Expected<OpenedArtifactObject> {
+        auto file = openStoredObject(directory, objectName);
+        if (!file)
+          return file.takeError();
+        return withDescriptor(*file, "stored object", [](int file) {
+          return readOpenedObject(file, "stored object", ObjectKind::Stored);
+        });
+      });
 }
 
 llvm::Error syncFile(int file, llvm::StringRef description,
@@ -235,45 +253,130 @@ validateExistingObject(int directory, llvm::StringRef objectName,
   auto existing = openStoredObject(directory, objectName);
   if (!existing)
     return existing.takeError();
-  int file = *existing;
-  llvm::scope_exit closeExisting([&] {
-    if (file != -1)
-      llvm::consumeError(closeFile(file, "existing object"));
-  });
-  auto object =
-      readOpenedObject(file, "existing object", "artifact_store_corruption");
-  if (!object)
-    return object.takeError();
+  return withDescriptor(
+      *existing, "existing object", [&](int file) -> llvm::Expected<bool> {
+        auto object =
+            readOpenedObject(file, "existing object", ObjectKind::Stored);
+        if (!object)
+          return object.takeError();
+        if (llvm::Error error = validateStoredObjectAgainstPreimage(
+                *object, "existing object", identity, preimage,
+                ObjectKind::Stored))
+          return std::move(error);
+        if (llvm::Error error = syncFile(file, "existing object", durability))
+          return std::move(error);
+        return true;
+      });
+}
+
+llvm::Error writeStoredObject(int file, int directory,
+                              llvm::StringRef objectName,
+                              const ArtifactIdentity &identity,
+                              llvm::ArrayRef<std::uint8_t> preimage,
+                              ArtifactStore::Durability durability) {
+  {
+    llvm::raw_fd_ostream output(file, false);
+    output.write(reinterpret_cast<const char *>(preimage.data()),
+                 preimage.size());
+    output.flush();
+    if (std::error_code error = output.error()) {
+      output.clear_error();
+      return storeIOError(error, "unable to write temporary object");
+    }
+  }
+
+  if (llvm::Error error = syncFile(file, "temporary object", durability))
+    return error;
+  auto temporary =
+      readOpenedObject(file, "temporary object", ObjectKind::Temporary);
+  if (!temporary)
+    return temporary.takeError();
   if (llvm::Error error = validateStoredObjectAgainstPreimage(
-          *object, "existing object", identity, preimage,
-          "artifact_store_corruption"))
-    return std::move(error);
-  if (llvm::Error error = syncFile(file, "existing object", durability))
-    return std::move(error);
-  if (llvm::Error error = closeFile(file, "existing object"))
-    return std::move(error);
-  closeExisting.release();
-  return true;
+          *temporary, "temporary object", identity, preimage,
+          ObjectKind::Temporary))
+    return error;
+
+  const std::error_code publishError =
+      publishNoReplace(file, directory, objectName);
+  if (!publishError) {
+    auto published = openStoredObject(directory, objectName);
+    if (!published)
+      return published.takeError();
+    return withDescriptor(
+        *published, "published object", [&](int published) -> llvm::Error {
+          auto status = regularFileStatus(published, ObjectKind::Stored,
+                                          "published object");
+          if (!status)
+            return status.takeError();
+          if (status->getUniqueID() != temporary->status.getUniqueID())
+            return storeError("artifact_store_corruption",
+                              "published object is not the validated inode");
+          return llvm::Error::success();
+        });
+  }
+  if (publishError != std::errc::file_exists)
+    return storeIOError(publishError, "unable to publish object");
+
+  auto existing = validateExistingObject(directory, objectName, identity,
+                                         preimage, durability);
+  if (!existing)
+    return existing.takeError();
+  if (!*existing)
+    return storeError("artifact_store_missing",
+                      "stored object is missing: '" + objectName + "'");
+  return llvm::Error::success();
 }
 
 } // namespace
 
-bool artifactStoreResourceExhausted(const llvm::Error &error) {
-  bool exhausted = false;
+char ArtifactError::ID;
+
+void ArtifactError::prependContext(const llvm::Twine &context) {
+  context_ = (context + ": " + context_).str();
+}
+
+void ArtifactError::log(llvm::raw_ostream &stream) const {
+  stream << context_;
+  llvm::StringError::log(stream);
+}
+
+llvm::Error artifactContentError(const llvm::Twine &message) {
+  return llvm::make_error<ArtifactError>(ArtifactErrorKind::Content, message);
+}
+
+llvm::Error artifactContentError(llvm::Error error) {
+  if (!error || classifyArtifactError(error))
+    return error;
+  return artifactContentError(llvm::toString(std::move(error)));
+}
+
+llvm::Error addArtifactErrorContext(llvm::Error error,
+                                    const llvm::Twine &context) {
+  return llvm::handleErrors(
+      std::move(error),
+      [&](std::unique_ptr<ArtifactError> failure) -> llvm::Error {
+        failure->prependContext(context);
+        return llvm::Error(std::move(failure));
+      },
+      [&](std::unique_ptr<llvm::ErrorInfoBase> failure) -> llvm::Error {
+        return llvm::joinErrors(llvm::createStringError(context),
+                                llvm::Error(std::move(failure)));
+      });
+}
+
+std::optional<ArtifactErrorKind>
+classifyArtifactError(const llvm::Error &error) {
+  std::optional<ArtifactErrorKind> kind;
+  bool unclassified = false;
   llvm::visitErrors(error, [&](const llvm::ErrorInfoBase &failure) {
-    if (!failure.isA<ArtifactStoreIOError>())
-      return;
-    const std::error_code code = failure.convertToErrorCode();
-    exhausted |= code == std::errc::not_enough_memory ||
-                 code == std::errc::too_many_files_open ||
-                 code == std::errc::too_many_files_open_in_system ||
-                 code == std::errc::no_space_on_device ||
-                 code == std::errc::file_too_large ||
-                 code == std::errc::no_buffer_space ||
-                 code == std::errc::resource_unavailable_try_again ||
-                 code == std::error_condition(EDQUOT, std::generic_category());
+    if (!failure.isA<ArtifactError>())
+      unclassified = true;
+    else if (kind != ArtifactErrorKind::StoreIO)
+      kind = static_cast<const ArtifactError &>(failure).kind();
   });
-  return exhausted;
+  if (unclassified && kind != ArtifactErrorKind::StoreIO)
+    return std::nullopt;
+  return kind;
 }
 
 llvm::Expected<ArtifactIdentity>
@@ -288,98 +391,37 @@ ArtifactStore::put(const ArtifactSchemaDescriptor &schema,
   auto directoryOrError = openStoreDirectory(root_);
   if (!directoryOrError)
     return directoryOrError.takeError();
-  int directory = *directoryOrError;
-  llvm::scope_exit closeDirectoryOnFailure([&] {
-    if (directory != -1)
-      llvm::consumeError(closeFile(directory, "store directory"));
-  });
+  return withDescriptor(
+      *directoryOrError, "store directory",
+      [&](int directory) -> llvm::Expected<ArtifactIdentity> {
+        auto existing = validateExistingObject(directory, objectName, identity,
+                                               preimage, durability_);
+        if (!existing)
+          return existing.takeError();
+        if (!*existing) {
+          llvm::SmallString<256> temporaryModel(root_);
+          llvm::sys::path::append(temporaryModel, ".artifact-%%%%%%");
+          auto temporaryOrError = llvm::sys::fs::TempFile::create(
+              temporaryModel,
+              llvm::sys::fs::owner_read | llvm::sys::fs::owner_write);
+          if (!temporaryOrError)
+            return storeIOError(
+                llvm::errorToErrorCode(temporaryOrError.takeError()),
+                "unable to create temporary object");
+          llvm::sys::fs::TempFile &temporary = *temporaryOrError;
+          auto publication =
+              writeStoredObject(temporary.FD, directory, objectName, identity,
+                                preimage, durability_);
+          if (auto error = llvm::joinErrors(std::move(publication),
+                                            discardTemporary(temporary)))
+            return error;
+        }
 
-  auto existing = validateExistingObject(directory, objectName, identity,
-                                         preimage, durability_);
-  if (!existing)
-    return existing.takeError();
-  if (!*existing) {
-    llvm::SmallString<256> temporaryModel(root_);
-    llvm::sys::path::append(temporaryModel, ".artifact-%%%%%%");
-    auto temporaryOrError = llvm::sys::fs::TempFile::create(
-        temporaryModel, llvm::sys::fs::owner_read | llvm::sys::fs::owner_write);
-    if (!temporaryOrError)
-      return storeIOError(llvm::errorToErrorCode(temporaryOrError.takeError()),
-                          "unable to create temporary object");
-    llvm::sys::fs::TempFile temporary = std::move(*temporaryOrError);
-    llvm::scope_exit discardTemporaryOnFailure(
-        [&] { llvm::consumeError(temporary.discard()); });
-
-    {
-      llvm::raw_fd_ostream output(temporary.FD, false);
-      output.write(reinterpret_cast<const char *>(preimage.data()),
-                   preimage.size());
-      output.flush();
-      if (std::error_code error = output.error()) {
-        output.clear_error();
-        return storeIOError(error, "unable to write temporary object");
-      }
-    }
-
-    if (llvm::Error error =
-            syncFile(temporary.FD, "temporary object", durability_))
-      return std::move(error);
-    auto temporaryObject =
-        readOpenedObject(temporary.FD, "temporary object", "artifact_store_io");
-    if (!temporaryObject)
-      return temporaryObject.takeError();
-    if (llvm::Error error = validateStoredObjectAgainstPreimage(
-            *temporaryObject, "temporary object", identity, preimage,
-            "artifact_store_io"))
-      return std::move(error);
-
-    const std::error_code publishError =
-        publishNoReplace(temporary.FD, directory, objectName);
-    if (!publishError) {
-      auto published = openStoredObject(directory, objectName);
-      if (!published)
-        return published.takeError();
-      int publishedFile = *published;
-      llvm::scope_exit closePublishedOnFailure([&] {
-        if (publishedFile != -1)
-          llvm::consumeError(closeFile(publishedFile, "published object"));
+        if (llvm::Error error =
+                syncFile(directory, "store directory", durability_))
+          return error;
+        return identity;
       });
-
-      auto publishedStatus = regularFileStatus(
-          publishedFile, "artifact_store_corruption", "published object");
-      if (!publishedStatus)
-        return publishedStatus.takeError();
-      if (publishedStatus->getUniqueID() !=
-          temporaryObject->status.getUniqueID())
-        return storeError("artifact_store_corruption",
-                          "published object is not the validated inode");
-      if (llvm::Error error = closeFile(publishedFile, "published object"))
-        return std::move(error);
-      closePublishedOnFailure.release();
-    } else if (publishError == std::errc::file_exists) {
-      auto existing = validateExistingObject(directory, objectName, identity,
-                                             preimage, durability_);
-      if (!existing)
-        return existing.takeError();
-      if (!*existing)
-        return storeError("artifact_store_missing",
-                          "stored object is missing: '" + objectName + "'");
-    } else {
-      return storeIOError(publishError, "unable to publish object");
-    }
-
-    if (llvm::Error error = discardTemporary(temporary)) {
-      discardTemporaryOnFailure.release();
-      return std::move(error);
-    }
-    discardTemporaryOnFailure.release();
-  }
-  if (llvm::Error error = syncFile(directory, "store directory", durability_))
-    return std::move(error);
-  if (llvm::Error error = closeFile(directory, "store directory"))
-    return std::move(error);
-  closeDirectoryOnFailure.release();
-  return identity;
 }
 
 llvm::Expected<CanonicalSemanticBytes>
@@ -396,32 +438,12 @@ ArtifactStore::get(const ArtifactRootReference &reference) const {
 
 llvm::Expected<std::vector<std::uint8_t>>
 ArtifactStore::getStoredObject(const ArtifactRootReference &reference) const {
-  auto directoryOrError = openStoreDirectory(root_);
-  if (!directoryOrError)
-    return directoryOrError.takeError();
-  int directory = *directoryOrError;
-  llvm::scope_exit closeDirectory([&] {
-    if (directory != -1)
-      llvm::consumeError(closeFile(directory, "store directory"));
-  });
-
   const std::string objectName = formatArtifactIdentityHex(reference.artifact);
-  auto fileOrError = openStoredObject(directory, objectName);
-  if (!fileOrError)
-    return fileOrError.takeError();
-  int file = *fileOrError;
-  llvm::scope_exit closeObject([&] {
-    if (file != -1)
-      llvm::consumeError(closeFile(file, "stored object"));
-  });
-
-  auto object =
-      readOpenedObject(file, "stored object", "artifact_store_corruption");
+  auto object = loadStoredObject(root_, objectName);
   if (!object)
     return object.takeError();
-  auto parsed =
-      validateStoredObject(*object, "stored object", reference.artifact,
-                           "artifact_store_corruption");
+  auto parsed = validateStoredObject(*object, "stored object",
+                                     reference.artifact, ObjectKind::Stored);
   if (!parsed)
     return parsed.takeError();
   if (parsed->schemaIdentity != reference.schemaIdentity ||
@@ -429,12 +451,6 @@ ArtifactStore::getStoredObject(const ArtifactRootReference &reference) const {
     return storeError("artifact_schema_mismatch",
                       "stored object schema does not match exact reference");
 
-  if (llvm::Error error = closeFile(file, "stored object"))
-    return error;
-  closeObject.release();
-  if (llvm::Error error = closeFile(directory, "store directory"))
-    return error;
-  closeDirectory.release();
   return std::move(object->preimage);
 }
 
@@ -457,36 +473,18 @@ ArtifactStore::getExact(llvm::StringRef schemaIdentity,
       return found->second.bytes;
     }
   }
-  auto directoryOrError = openStoreDirectory(root_);
-  if (!directoryOrError)
-    return directoryOrError.takeError();
-  int directory = *directoryOrError;
-  llvm::scope_exit closeDirectory([&] {
-    if (directory != -1)
-      llvm::consumeError(closeFile(directory, "store directory"));
-  });
-
   const std::string objectName = formatArtifactIdentityHex(identity);
-  auto fileOrError = openStoredObject(directory, objectName);
-  if (!fileOrError)
-    return storeError(
-        "artifact_store_lookup",
-        "schema='" + schemaIdentity + "' version=" +
-            llvm::Twine(schemaVersion.major) + "." +
-            llvm::Twine(schemaVersion.minor) + "' identity='" + objectName +
-            "': " + llvm::toString(fileOrError.takeError()));
-  int file = *fileOrError;
-  llvm::scope_exit closeObject([&] {
-    if (file != -1)
-      llvm::consumeError(closeFile(file, "stored object"));
-  });
-
-  auto object =
-      readOpenedObject(file, "stored object", "artifact_store_corruption");
+  auto object = loadStoredObject(root_, objectName);
   if (!object)
-    return object.takeError();
+    return addArtifactErrorContext(
+        object.takeError(),
+        "artifact_store_lookup: "
+        "schema='" +
+            schemaIdentity + "' version=" + llvm::Twine(schemaVersion.major) +
+            "." + llvm::Twine(schemaVersion.minor) + " identity='" +
+            objectName + "'");
   auto parsed = validateStoredObject(*object, "stored object", identity,
-                                     "artifact_store_corruption");
+                                     ObjectKind::Stored);
   if (!parsed)
     return parsed.takeError();
 
@@ -502,12 +500,6 @@ ArtifactStore::getExact(llvm::StringRef schemaIdentity,
   std::vector<std::uint8_t> canonicalBytes(
       parsed->canonicalSemanticBytes.begin(),
       parsed->canonicalSemanticBytes.end());
-  if (llvm::Error error = closeFile(file, "stored object"))
-    return std::move(error);
-  closeObject.release();
-  if (llvm::Error error = closeFile(directory, "store directory"))
-    return std::move(error);
-  closeDirectory.release();
   CanonicalSemanticBytes verified(std::move(canonicalBytes));
   {
     VerifiedReadCache &cache = *verifiedReads_;

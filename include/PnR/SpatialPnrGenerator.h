@@ -271,12 +271,13 @@ enum class InternalSpatialPnrGenerationReason : std::uint8_t {
   Correction,
 };
 
+enum class SpatialPnrExecutionAbort { ResourceExhausted, ArtifactIO };
+
 struct InternalSpatialPnrGeneration final {
   InternalSpatialPnrGenerationReason reason;
   SpatialPnrGenerationAccounting accounting;
   std::string diagnostic;
-  /// A physical allocation failed during execution.
-  bool resourceExhausted = false;
+  std::optional<SpatialPnrExecutionAbort> abort = std::nullopt;
 };
 
 using SpatialPnrGenerationOutcome =

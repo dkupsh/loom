@@ -768,11 +768,15 @@ importCanonicalDataflow(const ::loom::ArtifactRootReference &reference,
                         const ::loom::ArtifactStore &store) {
   if (reference.schemaIdentity != canonicalDataflowSchema.identity ||
       reference.schemaVersion != canonicalDataflowSchema.version)
-    return invalid("canonical dataflow: foreign artifact schema");
+    return ::loom::artifactContentError(
+        invalid("canonical dataflow: foreign artifact schema"));
   auto bytes = store.get(reference);
   if (!bytes)
     return bytes.takeError();
-  return importCanonicalDataflow(reference.artifact, *bytes);
+  auto imported = importCanonicalDataflow(reference.artifact, *bytes);
+  if (!imported)
+    return ::loom::artifactContentError(imported.takeError());
+  return imported;
 }
 
 } // namespace dataflow
