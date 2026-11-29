@@ -44,7 +44,6 @@ class WorkloadKind(str, Enum):
 class Collision(str, Enum):
     REAL_SIGNATURE = "RealSignature"
     CROSS_SPLIT_SIGNATURE = "CrossSplitSignature"
-    DUPLICATE_GRAPH = "DuplicateGraph"
     DUPLICATE_TOPOLOGY = "DuplicateTopology"
 
 
@@ -329,7 +328,7 @@ def _generate(split, requests, tools, directory, source, workers):
 
 
 def _collisions(workloads: Sequence[_Workload]):
-    """Decide all cross-split collisions before keeping any same-split graph."""
+    """Exclude synthetic program and graph signatures shared with real or other splits."""
     whole = defaultdict(set)
     graph = defaultdict(set)
     real_whole = set()
@@ -355,7 +354,6 @@ def _collisions(workloads: Sequence[_Workload]):
 
     kept = {}
     excluded = {split: [] for split in Split}
-    seen = {split: set() for split in Split}
     for workload in workloads:
         program_keys, graph_keys = decoded[workload.ref]
         if workload.ref.kind is WorkloadKind.REAL:
@@ -375,10 +373,7 @@ def _collisions(workloads: Sequence[_Workload]):
                 reason = Collision.REAL_SIGNATURE
             elif len(graph[signature]) > 1:
                 reason = Collision.CROSS_SPLIT_SIGNATURE
-            elif signature in seen[workload.split]:
-                reason = Collision.DUPLICATE_GRAPH
             else:
-                seen[workload.split].add(signature)
                 retained.append(graph_id)
                 continue
             excluded[workload.split].append((workload.ref, graph_id, reason))

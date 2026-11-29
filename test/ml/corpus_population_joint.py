@@ -256,11 +256,6 @@ def check_graph_siblings(config, work, real):
         (cross_split.ref, real_signature["graph"], corpus.Collision.CROSS_SPLIT_SIGNATURE)
     ]
     same_split = replace(cross_split, split=corpus.Split.TRAIN)
-    kept, excluded = corpus._collisions((same_split, multi))
-    assert kept[same_split.ref] == (real_signature["graph"],)
-    assert kept[multi.ref] == (sibling["graph"],)
-    assert excluded[corpus.Split.TRAIN] == [(multi.ref, matched["graph"],
-                                            corpus.Collision.DUPLICATE_GRAPH)]
     store_path = work / "graph-collision-store"
     store_path.mkdir()
     store = corpus.ArtifactStore(str(store_path))
@@ -275,6 +270,10 @@ def check_graph_siblings(config, work, real):
     assert b"loom.fabric.physical_timing.normalized_topology.1.0" in (
         store_path / timing.artifact.hex()
     ).read_bytes()
+    kept, excluded = corpus._collisions((same_split, multi))
+    assert kept[same_split.ref] == (real_signature["graph"],)
+    assert set(kept[multi.ref]) == {matched["graph"], sibling["graph"]}
+    assert not excluded[corpus.Split.TRAIN]
 
 
 def main():
