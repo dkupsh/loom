@@ -85,7 +85,7 @@ Bits deterministicUnaryMathBits(const llvm::fltSemantics &semantics,
   llvm::APFloat result = llvm::cantFail(evaluateDeterministicUnaryMath(
       static_cast<dataflow::OperationSchemaId>(schemaOrdinal), input,
       canonicalNaN ? UnaryMathNaNPolicy::Canonical
-                   : UnaryMathNaNPolicy::PreserveInput));
+                   : UnaryMathNaNPolicy::PreservePayload));
   return static_cast<Bits>(result.bitcastToAPInt().getZExtValue());
 }
 

@@ -22,8 +22,10 @@ mlir::Value projectMemoryRoot(mlir::Value value);
 /// a closed private callable whose complete set of exact direct call sites
 /// supplies a proven-distinct pair. Callable evidence is rederived through
 /// Spatial and thread-launch boundaries; an indirect or escaping use rejects
-/// the proof.
-bool haveProvenDistinctMemoryRoots(mlir::Value lhs, mlir::Value rhs);
+/// the proof. A callable independently entered by the execution boundary may
+/// use local facts, while its in-module uses do not constrain its inputs.
+bool haveProvenDistinctMemoryRoots(mlir::Value lhs, mlir::Value rhs,
+                                   mlir::Operation *independentEntry = nullptr);
 
 } // namespace loom::frontend::analysis
 

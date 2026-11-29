@@ -176,8 +176,9 @@ formalCallableArgumentOrdinal(mlir::BlockArgument argument,
 
 class CompleteCallSiteProvenance final {
 public:
-  explicit CompleteCallSiteProvenance(mlir::ModuleOp module)
-      : users_(symbols_, module) {}
+  CompleteCallSiteProvenance(mlir::ModuleOp module,
+                             mlir::Operation *independentEntry)
+      : users_(symbols_, module), independentEntry_(independentEntry) {}
 
   bool proveDistinct(mlir::Value lhs, mlir::Value rhs) {
     lhs = projectMemoryRoot(lhs);
@@ -223,7 +224,7 @@ private:
     if (!argument)
       return std::nullopt;
     mlir::Operation *callable = argument.getOwner()->getParentOp();
-    if (!hasClosedDirectCallDomain(callable))
+    if (callable == independentEntry_ || !hasClosedDirectCallDomain(callable))
       return std::nullopt;
     std::optional<unsigned> ordinal =
         formalCallableArgumentOrdinal(argument, callable);
@@ -302,6 +303,7 @@ private:
 
   mlir::SymbolTableCollection symbols_;
   mlir::SymbolUserMap users_;
+  mlir::Operation *independentEntry_;
   llvm::SmallVector<std::pair<mlir::Value, mlir::Value>, 4> active_;
 };
 
@@ -356,7 +358,8 @@ mlir::Value projectMemoryRoot(mlir::Value value) {
   }
 }
 
-bool haveProvenDistinctMemoryRoots(mlir::Value lhs, mlir::Value rhs) {
+bool haveProvenDistinctMemoryRoots(mlir::Value lhs, mlir::Value rhs,
+                                   mlir::Operation *independentEntry) {
   lhs = projectMemoryRoot(lhs);
   rhs = projectMemoryRoot(rhs);
   if (haveDirectlyProvenDistinctMemoryRoots(lhs, rhs))
@@ -370,7 +373,8 @@ bool haveProvenDistinctMemoryRoots(mlir::Value lhs, mlir::Value rhs) {
       anchor ? anchor->getParentOfType<mlir::ModuleOp>() : mlir::ModuleOp{};
   if (!module)
     return false;
-  return CompleteCallSiteProvenance(module).proveDistinct(lhs, rhs);
+  return CompleteCallSiteProvenance(module, independentEntry)
+      .proveDistinct(lhs, rhs);
 }
 
 } // namespace loom::frontend::analysis

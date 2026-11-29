@@ -261,20 +261,30 @@ std::optional<StagingDomain> projectStagingDomain(mlir::Block *body,
   return domain;
 }
 
-bool guardExcludesZero(const StagingDomain &domain) {
-  if (!domain.guard)
-    return false;
-  auto compare = domain.guard.getDefiningOp<mlir::arith::CmpIOp>();
+bool branchExcludesZero(mlir::Value extent, mlir::Value guard, bool inThen) {
+  auto compare = guard.getDefiningOp<mlir::arith::CmpIOp>();
   if (!compare)
     return false;
   using Predicate = mlir::arith::CmpIPredicate;
-  if (compare.getPredicate() !=
-      (domain.inThenRegion ? Predicate::ne : Predicate::eq))
+  if (compare.getPredicate() != (inThen ? Predicate::ne : Predicate::eq))
     return false;
-  return (compare.getLhs() == domain.extent &&
+  return (compare.getLhs() == extent &&
           constantSignedValue(compare.getRhs()) == 0) ||
-         (compare.getRhs() == domain.extent &&
+         (compare.getRhs() == extent &&
           constantSignedValue(compare.getLhs()) == 0);
+}
+
+bool launchExcludesZero(mlir::Value extent, dataflow::ThreadLaunchOp launch) {
+  if (!extent)
+    return false;
+  for (auto *nested = launch.getOperation(); nested->getParentOp();
+       nested = nested->getParentOp())
+    if (auto branch = llvm::dyn_cast<mlir::scf::IfOp>(nested->getParentOp());
+        branch && branchExcludesZero(extent, branch.getCondition(),
+                                     nested->getParentRegion() ==
+                                         &branch.getThenRegion()))
+      return true;
+  return false;
 }
 
 struct ExtentRange final {
@@ -493,7 +503,8 @@ mlir::Value stageElementAddress(mlir::OpBuilder &builder, mlir::Location loc,
 
 bool provesReadMotion(loom::SpatialRegionOp spatial,
                       const llvm::SetVector<mlir::Operation *> &slice,
-                      const mlir::IRMapping &boundary) {
+                      const mlir::IRMapping &boundary,
+                      mlir::Operation *independentEntry) {
   llvm::SmallVector<mlir::Value> readRoots;
   for (mlir::Operation *operation : slice) {
     auto load = llvm::dyn_cast<mlir::LLVM::LoadOp>(operation);
@@ -527,7 +538,8 @@ bool provesReadMotion(loom::SpatialRegionOp spatial,
                   if (address && boundary.contains(address->root) &&
                       llvm::all_of(readRoots, [&](mlir::Value readRoot) {
                         return analysis::haveProvenDistinctMemoryRoots(
-                            readRoot, boundary.lookup(address->root));
+                            readRoot, boundary.lookup(address->root),
+                            independentEntry);
                       }))
                     return mlir::WalkResult::advance();
                 }
@@ -694,11 +706,13 @@ llvm::Error stageHostSpecialMath(PreparedSpatialOwnershipSelection &prepared,
       llvm::all_of(stagedActors, [](mlir::Operation *actor) {
         return llvm::isa<mlir::math::CosOp>(actor);
       });
-  if (onlyCosine && domain->constantExtent &&
-      (domain->guard || domain->order == IterationOrder::Descending ||
-       launch->getBlock() != &host.getBody().front()))
-    return reject("constant cosine staging requires an entry-block caller and "
-                  "an unguarded ascending loop");
+  if (onlyCosine && domain->constantExtent) {
+    if (domain->guard || domain->order == IterationOrder::Descending ||
+        launch->getBlock() != &host.getBody().front())
+      return reject("constant cosine staging requires an entry-block caller "
+                    "and an unguarded ascending loop");
+    domain->unsignedExtent = false;
+  }
 
   mlir::IRMapping mapping;
   auto &threadBody = thread.getBody().front();
@@ -724,7 +738,10 @@ llvm::Error stageHostSpecialMath(PreparedSpatialOwnershipSelection &prepared,
   if (!extentRange || !extentRange->maximum)
     return reject("special-math staging has no proved positive capacity");
   if (domain->order == IterationOrder::Descending &&
-      extentRange->minimum == 0 && !guardExcludesZero(*domain))
+      extentRange->minimum == 0 &&
+      !(domain->guard && branchExcludesZero(domain->extent, domain->guard,
+                                            domain->inThenRegion)) &&
+      !launchExcludesZero(mapping.lookupOrNull(domain->extent), launch))
     return reject("special-math staging cannot prove that a zero count skips "
                   "the countdown");
   for (auto *actor : stagedActors) {
@@ -759,7 +776,9 @@ llvm::Error stageHostSpecialMath(PreparedSpatialOwnershipSelection &prepared,
           actor);
     slice.insert(actor);
   }
-  if (!provesReadMotion(spatial, slice, mapping))
+  auto *independentEntry =
+      mlir::SymbolTable::lookupSymbolIn(prepared.module.get(), entrySymbol);
+  if (!provesReadMotion(spatial, slice, mapping, independentEntry))
     return reject("special-math source reads may overlap graph writes or cross "
                   "opaque effects");
   if (!allowReads) {

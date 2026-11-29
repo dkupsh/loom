@@ -1884,12 +1884,12 @@ void runtimeSpecialMathStaging(const char *path) {
         fabric, "main");
   };
   (void)take(test, materialize(Fixture::Disjoint));
-  for (const auto [fixture, reason] :
+  for (const auto &expectation :
        {std::pair{Fixture::Overlapping,
                   llvm::StringRef("may overlap graph writes")},
         std::pair{Fixture::Oversized,
                   llvm::StringRef("exceeds the HostCore module capacity")}}) {
-    auto candidate = materialize(fixture);
+    auto candidate = materialize(expectation.first);
     if (candidate)
       fail(test, "accepted unsafe runtime special-math staging");
     auto unhandled = llvm::handleErrors(
@@ -1897,7 +1897,7 @@ void runtimeSpecialMathStaging(const char *path) {
         [&](const loom::frontend::SpatialOwnershipCandidateRejection &error) {
           using Kind = loom::frontend::SpatialOwnershipCandidateRejectionKind;
           if (error.kind() != Kind::ExactFabricInadmissible ||
-              !llvm::StringRef(error.message()).contains(reason))
+              !llvm::StringRef(error.message()).contains(expectation.second))
             fail(test, error.message());
         });
     if (unhandled)
