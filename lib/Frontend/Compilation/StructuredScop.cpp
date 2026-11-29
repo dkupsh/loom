@@ -387,8 +387,8 @@ llvm::Expected<StructuredScopAnalysisOutcome> analyzeProjectedScop(
 
   llvm::SmallVector<mlir::Operation *> domainOperations = {loop.getOperation()};
   mlir::affine::FlatAffineValueConstraints domain;
-  if (mlir::failed(mlir::affine::getIndexSet(domainOperations, &domain)) &&
-      !establishSignedUnitStepDomain(sourceLoop, loop, domain))
+  if (!establishSignedUnitStepDomain(sourceLoop, loop, domain) &&
+      mlir::failed(mlir::affine::getIndexSet(domainOperations, &domain)))
     return refuse(loopReference,
                   StructuredScopRefusalKind::DomainProofNotEstablished);
 

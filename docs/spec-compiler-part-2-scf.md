@@ -746,11 +746,11 @@ contract; other generator families or later invocations may still transform
 their enclosing structure.
 
 For exact vector SCoP analysis, a signed zero-based unit-step i32 loop whose
-projected upper bound directly sign-extends an i32 LLVM callable entry
-argument can use that invariant as an exact parameter when the Affine
-provider cannot construct its index set. The relation bounds the parameter
-to the i32 range and constrains the iteration to `0 <= iv < upper`. Access,
-alias, dependence and materialization checks still apply independently.
+projected upper bound directly casts an i32 LLVM callable entry argument to
+a lossless signed index uses that invariant as an exact parameter. The
+relation bounds the parameter to the i32 range and constrains the iteration
+to `0 <= iv < upper`. Access, alias, dependence and materialization checks
+still apply independently.
 
 The general exact polyhedral analysis domain is a top-level unit-step
 `scf.for` or `affine.for` tree whose complete statement domains, accesses,
