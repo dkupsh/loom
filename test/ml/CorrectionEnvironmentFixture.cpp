@@ -147,6 +147,85 @@ lfabric::FinalizedFabricRoot buildTwoPlacementFabric(ArtifactStore &store) {
   return take(std::move(design).finalize()).roots().front();
 }
 
+::dataflow::CanonicalDataflowArtifact buildSyncChain(mlir::MLIRContext &context,
+                                                     unsigned count) {
+  std::string text;
+  llvm::raw_string_ostream ir(text);
+  ir << "module attributes {dlti.dl_spec = "
+        "#dlti.dl_spec<#dlti.dl_entry<index, 64>>} {\n"
+        "dataflow.graph private @sync_chain(%start: none, %a: i32) -> i32 "
+        "attributes {input_segments = array<i32: 1, 0, 0>, "
+        "result_segments = array<i32: 1, 0, 0>} {\n";
+  for (unsigned i = 0; i != count; ++i) {
+    ir << "%sync" << i << ":2 = dataflow.sync ";
+    if (i)
+      ir << "%sync" << i - 1 << "#0, %sync" << i - 1 << "#1";
+    else
+      ir << "%start, %a";
+    ir << " : (none, i32) -> (none, i32)\n";
+  }
+  ir << "dataflow.graph.return values(%sync" << count - 1
+     << "#1 : i32) streams() memories() complete(%sync" << count - 1
+     << "#0 : none)\n}}\n";
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(text, &context);
+  if (!module)
+    fail("cannot parse the sync chain");
+  return take(::dataflow::finalizeCanonicalDataflow(*module));
+}
+
+/// Two independent lane switches and buffered PE outputs allow any chain
+/// order while leaving each PE's resident claim exclusive.
+lfabric::FinalizedFabricRoot buildSyncCrossbar(ArtifactStore &store,
+                                               unsigned sites) {
+  const auto bits = take(adg::PortType::bits(128));
+  const auto payload = take(adg::PortType::bits(32));
+  const std::vector types(2, bits);
+  adg::DesignBuilder design(store);
+  auto core =
+      take(design.createSpatialCore("correction-sync-crossbar", types, types));
+  std::array<std::vector<adg::SpatialBackedge>, 2> feedback;
+  std::array<std::vector<adg::SpatialValue>, 2> outputs;
+  for (unsigned lane = 0; lane != types.size(); ++lane) {
+    std::vector<adg::SpatialValue> inputs{take(core.input(lane))};
+    for (unsigned i = 0; i != sites; ++i) {
+      feedback[lane].push_back(take(core.createBackedge(bits)));
+      inputs.push_back(feedback[lane].back().value());
+    }
+    auto ordinals = llvm::seq<unsigned>(inputs.size());
+    std::vector<unsigned> sources(ordinals.begin(), ordinals.end());
+    auto routes = take(core.addSwitch(
+        inputs, adg::SwitchSpec::spatial(std::vector(inputs.size(), bits),
+                                         std::vector(inputs.size(), bits),
+                                         std::vector(inputs.size(), sources))));
+    llvm::append_range(outputs[lane], routes.values());
+  }
+  for (unsigned i = 0; i != sites; ++i) {
+    auto pe = take(core.addPe({outputs[0][i], outputs[1][i]},
+                              adg::PeSpec::spatial(types, types)));
+    auto fu = take(pe.addFu({take(pe.input(0)), take(pe.input(1))},
+                            adg::FuSpec{{payload, payload}, types}));
+    auto sync = take(fu.addOperation(
+        {take(fu.input(0)), take(fu.input(1))},
+        adg::OperationCapabilitySpec{
+            ::fabric::ImplementationFamilyId::TokenSync,
+            ::fabric::RoutedTokenParams{128, 2},
+            {::dataflow::OperationSchemaId::DataflowSync},
+            {payload, payload},
+            ::fabric::oneCycleElasticOperationResourceContract()}));
+    require(fu.addCapabilityTemplate({{sync}, {}}));
+    require(fu.close({take(sync.output(0)), take(sync.output(1))}));
+    require(pe.close());
+    for (unsigned lane = 0; lane != types.size(); ++lane) {
+      auto value = take(
+          core.addFifo(take(pe.output(lane)), {bits, 1, false, std::nullopt}));
+      require(
+          core.resolveBackedge(std::move(feedback[lane][i]), value.value()));
+    }
+  }
+  require(core.close({outputs[0].back(), outputs[1].back()}));
+  return take(std::move(design).finalize()).roots().front();
+}
+
 /// The annealing counterpart of the learned config below.
 ResolvedConfig annealingConfig() {
   ResolvedConfig resolved = loom::defaultResolvedConfig();
@@ -211,30 +290,14 @@ llvm::json::Object referenceJson(const ArtifactRootReference &reference) {
       {"artifact", llvm::toHex(reference.artifact.bytes(), true)}};
 }
 
-} // namespace
-
-int main(int argc, char **argv) {
-  if (argc != 2)
-    fail("usage: loom-correction-environment-fixture <store-directory>");
-  ArtifactStore store(argv[1]);
-  mlir::DialectRegistry registry;
-  registry.insert<::dataflow::DataflowDialect, mlir::arith::ArithDialect,
-                  ::mapping::MappingDialect, mlir::DLTIDialect,
-                  mlir::func::FuncDialect, mlir::LLVM::LLVMDialect>();
-  mlir::MLIRContext context(registry, mlir::MLIRContext::Threading::DISABLED);
-
-  const auto dataflowArtifact = buildJoin(context);
+llvm::json::Object
+problemJson(const ::dataflow::CanonicalDataflowArtifact &dataflowArtifact,
+            const lfabric::FinalizedFabricRoot &fabric,
+            const ResolvedConfig &config, const ArtifactStore &store) {
   (void)take(::dataflow::publishCanonicalDataflow(dataflowArtifact, store));
   const auto &dataflow = dataflowArtifact.view();
-  const auto fabric = buildTwoPlacementFabric(store);
-  const auto annealing = annealingConfig();
-  const auto learned = learnedConfig(annealing, 4);
-  // A step limit beyond the correction run's native decision capacity.
-  const auto unbounded =
-      learnedConfig(annealing, std::numeric_limits<std::uint64_t>::max());
-
   const auto techConfig =
-      take(lmapping::projectResolvedTechMappingConfigView(learned));
+      take(lmapping::projectResolvedTechMappingConfigView(config));
   const std::array<::dataflow::GraphRef, 1> covers = {
       dataflow.graphs().front().ref};
   auto techOutcome = lmapping::generateTechMappings(
@@ -252,33 +315,62 @@ int main(int argc, char **argv) {
       lfabric::projectNormalizedFabricPhysicalTimingProfile(fabric.view()));
   const auto timingRef =
       take(lfabric::publishFabricPhysicalTimingProfile(timing, store));
-  const auto learnedView =
-      take(pnr::projectResolvedSpatialPnrConfigView(learned));
-  const auto annealingView =
-      take(pnr::projectResolvedSpatialPnrConfigView(annealing));
-  const auto problem = take(
-      pnr::freezeSpatialPnrProblem(dataflow, tech.view(), fabric.view(), timing,
-                                   learnedView, constraints.view()));
+  return llvm::json::Object{
+      {"dataflow",
+       referenceJson(::dataflow::canonicalDataflowSchema, dataflow.identity())},
+      {"tech_mapping", referenceJson(generated->candidates.front())},
+      {"fabric",
+       referenceJson(lfabric::fabricArtifactSchema, fabric.view().identity())},
+      {"constraints", referenceJson(constraints.reference())},
+      {"physical_timing_profile", referenceJson(timingRef)},
+      {"physical_timing_digest", llvm::toHex(timing.digest().bytes(), true)}};
+}
 
+} // namespace
+
+int main(int argc, char **argv) {
+  const bool corpus = argc == 3 && llvm::StringRef(argv[2]) == "--corpus";
+  if (argc != 2 && !corpus)
+    fail("usage: loom-correction-environment-fixture <store-directory> "
+         "[--corpus]");
+  ArtifactStore store(argv[1]);
+  mlir::DialectRegistry registry;
+  registry.insert<::dataflow::DataflowDialect, mlir::arith::ArithDialect,
+                  ::mapping::MappingDialect, mlir::DLTIDialect,
+                  mlir::func::FuncDialect, mlir::LLVM::LLVMDialect>();
+  mlir::MLIRContext context(registry, mlir::MLIRContext::Threading::DISABLED);
+
+  const auto encode = [](const ResolvedConfig &config) {
+    return configJson(take(pnr::projectResolvedSpatialPnrConfigView(config)));
+  };
+  const auto annealing = annealingConfig();
+  const auto learned = learnedConfig(annealing, 4);
+  const auto unbounded =
+      learnedConfig(annealing, std::numeric_limits<std::uint64_t>::max());
   llvm::json::Object output{
-      {"config", configJson(learnedView)},
-      {"counterpart", configJson(annealingView)},
-      {"unbounded_config",
-       configJson(take(pnr::projectResolvedSpatialPnrConfigView(unbounded)))},
-      {"problem",
-       llvm::json::Object{
-           {"dataflow", referenceJson(::dataflow::canonicalDataflowSchema,
-                                      problem->dataflowIdentity())},
-           {"tech_mapping", referenceJson(lmapping::mappingArtifactSchema,
-                                          problem->techMappingIdentity())},
-           {"fabric", referenceJson(lfabric::fabricArtifactSchema,
-                                    problem->fabricIdentity())},
-           {"constraints", referenceJson(lmapping::mappingConstraintSetSchema,
-                                         problem->constraintSetIdentity())},
-           {"physical_timing_profile", referenceJson(timingRef)},
-           {"physical_timing_digest",
-            llvm::toHex(problem->routing().physicalTimingProfileDigestBytes(),
-                        true)}}}};
+      {"config", encode(learned)},
+      {"counterpart", encode(annealing)},
+      {"unbounded_config", encode(unbounded)},
+      {"problem", problemJson(buildJoin(context),
+                              buildTwoPlacementFabric(store), learned, store)}};
+  if (corpus) {
+    constexpr unsigned chainLength = 9;
+    output["crossbar"] =
+        problemJson(buildSyncChain(context, chainLength),
+                    buildSyncCrossbar(store, chainLength + 1), learned, store);
+    auto limited = annealing;
+    limited.dse.spatialPnr.search.routing.endpointExpansionLimit = 1;
+    limited.dse.spatialPnr.search.annealingSearch().actionProposal = {1, 0, 0};
+    limited.dse.spatialPnr.search.annealingSearch()
+        .annealing.proposalsPerLevelBase = 16;
+    output["limited_counterpart"] = encode(limited);
+    output["limited_config"] = encode(learnedConfig(limited, 4));
+    auto overflow = learned;
+    overflow.dse.spatialPnr.search.searchMode =
+        loom::ResolvedSpatialPnrSlotSearch{loom::ResolvedPnrCorrectionPolicy{
+            4, std::numeric_limits<std::uint64_t>::max(), 3}};
+    output["overflow_config"] = encode(overflow);
+  }
   llvm::outs() << llvm::json::Value(std::move(output)) << '\n';
   return 0;
 }
