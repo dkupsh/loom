@@ -80,6 +80,11 @@ pointer-to-memref cast event, simulator-private alias bridge, or conversion
 semantics. Residual `builtin.unrealized_conversion_cast` is invalid Canonical
 Dataflow input. Registered first-class pointer operations execute through the
 same OperationSchema transition authority as every other actor.
+An invocation-local `memref.view` resolves its byte shift and dynamic extents
+from defined exact-one launch values or proven integer constant payloads.
+A triggered constant actor still observes its ordinary emission protocol.
+The view requires nonnegative indices in the signed runtime domain and a
+complete byte extent contained in the source storage.
 
 DFG-sim represents a defined pointer value by the exact runtime object ordinal,
 signed byte offset within that object, address space, and exact DataLayout-owned

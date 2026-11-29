@@ -15,6 +15,17 @@
 // RUN: loom-dfg-sim %s --graph fresh_dynamic_memory_export --arg 0=1 --arg 1=13 --output %t.dynamic.json
 // RUN: FileCheck %s --check-prefix=DYNAMIC < %t.dynamic.json
 // RUN: loom-dfg-sim %s --graph invocation_reentry --invocations 3 --arg 0=0 --arg 0=1 --arg 0=2 --memref 1=0,0,0 --output %t.reentry.json
+// RUN: loom-dfg-sim %s --graph shifted_byte_view --arg 0=1 --arg 1=2 --memref 2=9,17,31 --output %t.shifted.json
+// RUN: FileCheck %s --check-prefix=SHIFTED < %t.shifted.json
+// RUN: not loom-dfg-sim %s --graph shifted_byte_view --arg 0=-1 --arg 1=2 --memref 2=9,17,31 2>&1 | FileCheck %s --check-prefix=NEGATIVE
+// RUN: env LOOM_INDEX_WIDTH=128 not loom-dfg-sim %s --graph shifted_byte_view --arg 0=18446744073709551616 --arg 1=2 --memref 2=9,17,31 2>&1 | FileCheck %s --check-prefix=OVERFLOW
+// RUN: not loom-dfg-sim %s --graph shifted_byte_view --arg 0=2 --arg 1=2 --memref 2=9,17,31 2>&1 | FileCheck %s --check-prefix=EXTENT
+
+// SHIFTED-DAG: "status": "pass"
+// SHIFTED-DAG: "i8:17"
+// NEGATIVE: memref.view byte shift is negative
+// OVERFLOW: memref.view byte shift exceeds the signed runtime domain
+// EXTENT: memref.view extent exceeds its source storage
 // RUN: FileCheck %s --check-prefix=REENTRY < %t.reentry.json
 
 // EMPTY-STREAM-DAG: "status": "pass"
@@ -170,5 +181,17 @@ module {
         : memref<?xi32>
     dataflow.graph.return values() streams() memories()
         complete(%stored : none)
+  }
+
+  dataflow.graph private @shifted_byte_view(
+      %start: none, %shift: index, %extent: index, %memory: memref<3xi8>) -> i8
+      attributes {input_segments = array<i32: 2, 0, 1>,
+                  result_segments = array<i32: 1, 0, 0>} {
+    %view = memref.view %memory[%shift][%extent]
+        : memref<3xi8> to memref<?xi8>
+    %zero = dataflow.constant %start {const_value = 0 : index} : index
+    %byte, %done = dataflow.load %view[%zero] %start : memref<?xi8>
+    dataflow.graph.return values(%byte : i8) streams() memories()
+        complete(%done : none)
   }
 }

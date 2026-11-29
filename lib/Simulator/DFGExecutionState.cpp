@@ -12,6 +12,124 @@ namespace loom::sim {
 namespace LLVM_LIBRARY_VISIBILITY_NAMESPACE detail {
 namespace {
 
+llvm::Expected<std::int64_t>
+resolveViewIndex(mlir::Value value, const SimulatorState &state,
+                 llvm::StringRef operand) {
+  llvm::APInt bits;
+  bool isConstant = mlir::matchPattern(value, mlir::m_ConstantInt(&bits));
+  if (auto constant = value.getDefiningOp<dataflow::ConstantOp>()) {
+    // The trigger controls emission, while the actor schema fixes the value.
+    if (auto attr = llvm::dyn_cast<mlir::IntegerAttr>(constant.getConstValue())) {
+      bits = attr.getValue();
+      isConstant = true;
+    }
+  }
+  if (isConstant) {
+    auto width = resolvedTokenTypeBitWidth(value.getType(), state.graphScope);
+    if (!width)
+      return width.takeError();
+    if (!bits.isIntN(*width) && !bits.isSignedIntN(*width))
+      return llvm::createStringError(
+          std::errc::invalid_argument,
+          "memref.view %s is not representable at the graph index width",
+          operand.str().c_str());
+    bits = bits.sextOrTrunc(*width);
+  } else {
+    auto argument = llvm::dyn_cast<mlir::BlockArgument>(value);
+    auto graph = llvm::cast<dataflow::GraphOp>(state.graphScope);
+    auto observed = state.observedOutputs.find(value);
+    if (!argument || argument.getOwner() != &graph.getBody().front() ||
+        argument.getArgNumber() == 0 ||
+        graph.getInputPortKind(argument.getArgNumber() - 1) !=
+            dataflow::GraphPortKind::Value ||
+        observed == state.observedOutputs.end() || observed->second.size() != 1)
+      return llvm::createStringError(
+          std::errc::not_supported,
+          "memref.view %s is not an exact-one launch value",
+          operand.str().c_str());
+    const Token &token = observed->second.front();
+    if (token.kind != TokenKind::Integer ||
+        token.valueState != PrimitiveValueState::Defined ||
+        !token.hasExactBitPattern())
+      return llvm::createStringError(
+          std::errc::invalid_argument,
+          "memref.view %s is not a defined integer", operand.str().c_str());
+    bits = token.exactBitPattern();
+  }
+  if (bits.isNegative())
+    return llvm::createStringError(std::errc::invalid_argument,
+                                   "memref.view %s is negative",
+                                   operand.str().c_str());
+  if (!bits.isSignedIntN(64))
+    return llvm::createStringError(
+        std::errc::value_too_large,
+        "memref.view %s exceeds the signed runtime domain",
+        operand.str().c_str());
+  return bits.getSExtValue();
+}
+
+llvm::Error applyMemrefView(mlir::memref::ViewOp op, const SimulatorState &state,
+                            MemoryView &view) {
+  auto shift = resolveViewIndex(op.getByteShift(), state, "byte shift");
+  if (!shift)
+    return shift.takeError();
+  if (view.byteOffset < 0 ||
+      view.byteOffset > std::numeric_limits<std::int64_t>::max() - *shift)
+    return llvm::createStringError(
+        std::errc::value_too_large,
+        "memref.view byte offset exceeds the signed runtime domain");
+  const auto base = static_cast<std::uint64_t>(view.byteOffset);
+  const auto offset = static_cast<std::uint64_t>(view.byteOffset + *shift);
+  const std::uint64_t backingBytes = view.memory->bytes.size();
+  if (offset > backingBytes)
+    return llvm::createStringError(std::errc::invalid_argument,
+                                   "memref.view starts outside its storage");
+
+  const mlir::MemRefType sourceType = op.getSource().getType();
+  std::uint64_t availableBytes = backingBytes - base;
+  if (!sourceType.isDynamicDim(0))
+    availableBytes = std::min(
+        availableBytes, static_cast<std::uint64_t>(sourceType.getDimSize(0)));
+  if (static_cast<std::uint64_t>(*shift) > availableBytes)
+    return llvm::createStringError(std::errc::invalid_argument,
+                                   "memref.view starts outside its source");
+  availableBytes -= static_cast<std::uint64_t>(*shift);
+
+  auto elementBytes = byteSizeOfType(op.getType().getElementType(),
+                                      state.graphScope);
+  if (!elementBytes)
+    return elementBytes.takeError();
+  // Continue resolving extents after a zero dimension so every dynamic
+  // operand is validated. A zero extent requires no storage.
+  llvm::SmallVector<std::uint64_t> extents;
+  auto dynamic = op.getSizes().begin();
+  for (std::int64_t dimension : op.getType().getShape()) {
+    if (mlir::ShapedType::isDynamic(dimension)) {
+      auto extent = resolveViewIndex(*dynamic++, state, "dynamic extent");
+      if (!extent)
+        return extent.takeError();
+      dimension = *extent;
+    }
+    extents.push_back(static_cast<std::uint64_t>(dimension));
+  }
+  if (!llvm::is_contained(extents, 0)) {
+    std::uint64_t bytes = static_cast<std::uint64_t>(*elementBytes);
+    for (std::uint64_t extent : extents) {
+      if (bytes > availableBytes / extent)
+        return llvm::createStringError(
+            std::errc::invalid_argument,
+            "memref.view extent exceeds its source storage");
+      bytes *= extent;
+    }
+    if (bytes > availableBytes)
+      return llvm::createStringError(
+          std::errc::invalid_argument,
+          "memref.view extent exceeds its source storage");
+  }
+  view.byteOffset = static_cast<std::int64_t>(offset);
+  return llvm::Error::success();
+}
+
 llvm::Expected<std::size_t> allocationElementCount(mlir::memref::AllocOp alloc,
                                                    SimulatorState &state) {
   mlir::MemRefType type = alloc.getType();
@@ -118,39 +236,19 @@ llvm::Error initializeFreshMemoryRoots(mlir::Block &entry,
 }
 
 llvm::Error propagateMemoryAliases(mlir::Block &entry, SimulatorState &state) {
-  auto addByteShift = [](std::int64_t base,
-                         std::int64_t shift) -> std::optional<std::int64_t> {
-    if (shift > 0 && base > std::numeric_limits<std::int64_t>::max() - shift)
-      return std::nullopt;
-    if (shift < 0 && base < std::numeric_limits<std::int64_t>::min() - shift)
-      return std::nullopt;
-    return base + shift;
-  };
   bool changed = true;
   while (changed) {
     changed = false;
     for (mlir::Operation &op : entry.getOperations()) {
       mlir::Value source;
       mlir::Value target;
-      std::int64_t byteShift = 0;
+      auto memrefView = llvm::dyn_cast<mlir::memref::ViewOp>(op);
       if (auto cast = llvm::dyn_cast<mlir::memref::CastOp>(op)) {
         source = cast.getSource();
         target = cast.getDest();
-      } else if (auto view = llvm::dyn_cast<mlir::memref::ViewOp>(op)) {
-        source = view.getSource();
-        target = view.getResult();
-        llvm::APInt shift;
-        if (!mlir::matchPattern(view.getByteShift(),
-                                mlir::m_ConstantInt(&shift)) ||
-            !shift.isSignedIntN(64))
-          return llvm::createStringError(
-              std::errc::invalid_argument,
-              "memref.view byte shift is not a supported constant");
-        byteShift = shift.getSExtValue();
-        if (byteShift < 0)
-          return llvm::createStringError(
-              std::errc::invalid_argument,
-              "memref.view byte shift is negative");
+      } else if (memrefView) {
+        source = memrefView.getSource();
+        target = memrefView.getResult();
       } else {
         continue;
       }
@@ -163,12 +261,9 @@ llvm::Error propagateMemoryAliases(mlir::Block &entry, SimulatorState &state) {
       if (viewIt != state.memoryViews.end()) {
         MemoryView view = viewIt->second;
         auto targetMemref = mlir::dyn_cast<mlir::MemRefType>(target.getType());
-        auto shiftedOffset = addByteShift(view.byteOffset, byteShift);
-        if (!shiftedOffset)
-          return llvm::createStringError(
-              std::errc::value_too_large,
-              "memref.view byte offset exceeds the signed runtime domain");
-        view.byteOffset = *shiftedOffset;
+        if (memrefView)
+          if (llvm::Error error = applyMemrefView(memrefView, state, view))
+            return error;
         if (targetMemref) {
           view.elementType = targetMemref.getElementType();
           MemoryView &sourceView = viewIt->second;
@@ -186,12 +281,16 @@ llvm::Error propagateMemoryAliases(mlir::Block &entry, SimulatorState &state) {
       auto memoryIt = state.memories.find(source);
       if (memoryIt != state.memories.end()) {
         auto targetMemref = mlir::dyn_cast<mlir::MemRefType>(target.getType());
+        MemoryView view{memoryIt->second, source, 0,
+                        targetMemref ? targetMemref.getElementType()
+                                     : mlir::Type{}};
+        if (memrefView)
+          if (llvm::Error error = applyMemrefView(memrefView, state, view))
+            return error;
         state.memoryRootIds.try_emplace(target,
                                         memoryIt->second->logicalRootId);
         state.memories[target] = memoryIt->second;
-        state.memoryViews[target] = MemoryView{
-            memoryIt->second, source, byteShift,
-            targetMemref ? targetMemref.getElementType() : mlir::Type{}};
+        state.memoryViews[target] = view;
         changed = true;
         continue;
       }
@@ -204,17 +303,14 @@ llvm::Error propagateMemoryAliases(mlir::Block &entry, SimulatorState &state) {
       if (!memoryOrErr)
         return memoryOrErr.takeError();
       auto memory = *memoryOrErr;
-      auto shiftedOffset =
-          addByteShift(rawIt->second.byteOffset, byteShift);
-      if (!shiftedOffset)
-        return llvm::createStringError(
-            std::errc::value_too_large,
-            "memref.view byte offset exceeds the signed runtime domain");
-      MemoryView view{memory, source, *shiftedOffset,
+      MemoryView view{memory, source, rawIt->second.byteOffset,
                       targetMemref.getElementType()};
       state.memories[source] = memory;
-      state.memories[target] = memory;
       state.memoryViews[source] = view;
+      if (memrefView)
+        if (llvm::Error error = applyMemrefView(memrefView, state, view))
+          return error;
+      state.memories[target] = memory;
       state.memoryViews[target] = view;
       state.memoryRootIds.try_emplace(target, memory->logicalRootId);
       state.rawMemoryFixtures[target] = rawIt->second;
