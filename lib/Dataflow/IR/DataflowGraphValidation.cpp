@@ -517,8 +517,6 @@ struct CardinalityGraphIndex {
             invariant.getInit());
         continue;
       }
-      if (auto demux = llvm::dyn_cast<dataflow::DemuxOp>(op))
-        demuxesBySelector[demux.getSel()].push_back(demux);
     }
   }
 
@@ -540,20 +538,45 @@ struct CardinalityGraphIndex {
         result.append(entry.second);
   }
 
-  void collectDemuxes(mlir::Value selector,
-                      llvm::SmallVectorImpl<dataflow::DemuxOp> &result) const {
-    for (const auto &entry : demuxesBySelector)
-      if (haveEquivalentSelectorCorrespondence(entry.first, selector) ||
-          haveEquivalentPhaseCardinality(entry.first, selector))
-        result.append(entry.second);
-  }
-
   llvm::DenseMap<mlir::Value, llvm::SmallVector<dataflow::CarryOp, 4>>
       carriesByPhase;
   llvm::DenseMap<mlir::Value, llvm::SmallVector<mlir::Value, 4>>
       activationInputsByPhase;
-  llvm::DenseMap<mlir::Value, llvm::SmallVector<dataflow::DemuxOp, 4>>
-      demuxesBySelector;
+  void collectSelectedDemuxes(
+      mlir::Value value, mlir::Value selector, unsigned lane,
+      llvm::SmallVectorImpl<dataflow::DemuxOp> &demuxes) const {
+    // A selector can be reused after an earlier merge. Looking at unrelated
+    // later projections can recursively ask for the merge being proved.
+    llvm::DenseSet<mlir::Value> visited;
+    llvm::DenseSet<mlir::Value> closePhases;
+    llvm::SmallVector<mlir::Value, 16> pending{value};
+    while (!pending.empty()) {
+      mlir::Value current = pending.pop_back_val();
+      if (!visited.insert(current).second)
+        continue;
+      auto result = llvm::dyn_cast<mlir::OpResult>(current);
+      if (!result)
+        continue;
+      if (auto demux = llvm::dyn_cast<dataflow::DemuxOp>(result.getOwner())) {
+        mlir::Value phase = demux.getSel();
+        if (result.getResultNumber() == lane &&
+            (haveEquivalentSelectorCorrespondence(phase, selector) ||
+             haveEquivalentPhaseCardinality(phase, selector)))
+          demuxes.push_back(demux);
+        if (result.getResultNumber() == 0 && demux.getOutputs().size() == 2 &&
+            closePhases.insert(phase).second) {
+          // A false projection may require a proof of the whole recurrence.
+          llvm::SmallVector<dataflow::CarryOp, 4> carries;
+          collectCarries(phase, carries);
+          for (dataflow::CarryOp carry : carries)
+            pending.push_back(carry.getOutput());
+          collectActivationInputs(phase, pending);
+        }
+      }
+      pending.append(result.getOwner()->operand_begin(),
+                     result.getOwner()->operand_end());
+    }
+  }
 };
 
 // Nested selected-close proofs create analysis views with different local
@@ -852,9 +875,9 @@ private:
     GraphCardinalityAnalysis branch(graph, sharedState, causalDependencies);
     branch.inheritAssumptions(*this);
     llvm::SmallVector<dataflow::DemuxOp, 4> demuxes;
-    graphIndex->collectDemuxes(selector, demuxes);
+    graphIndex->collectSelectedDemuxes(value, selector, lane, demuxes);
     for (dataflow::DemuxOp demux : demuxes) {
-      if (lane >= demux.getOutputs().size() || !isExactOne(demux.getInput()))
+      if (!isExactOne(demux.getInput()))
         continue;
       branch.insertExactOneAssumption(demux.getOutputs()[lane]);
     }
@@ -868,10 +891,8 @@ private:
     GraphCardinalityAnalysis branch(graph, sharedState, causalDependencies);
     branch.inheritAssumptions(*this);
     llvm::SmallVector<dataflow::DemuxOp, 4> demuxes;
-    graphIndex->collectDemuxes(selector, demuxes);
+    graphIndex->collectSelectedDemuxes(value, selector, lane, demuxes);
     for (dataflow::DemuxOp demux : demuxes) {
-      if (lane >= demux.getOutputs().size())
-        continue;
       llvm::DenseSet<mlir::Value> visited;
       if (!isAligned(demux.getInput(), phase, assumption, truePhaseOnly,
                      visited))

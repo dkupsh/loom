@@ -1650,6 +1650,11 @@ loop body, or a selected parent-branch control stream for a nested if.
 %done_after = mux %cond, %done_else, %done_then : (i1, none, none) -> none
 ```
 
+When multiple selections reuse the same selector, the selected lane proof
+follows the operands of the value or event being proved, including recurrence
+state required for loop exits. A projection downstream of an earlier merge
+does not supply an assumption for that merge.
+
 * Each side's loads / stores fork from the side's local ctrl token
   and join back through a branch-local tail token.
 * Frontend `memref<...>` bindings are not demuxed. The branch-specific
