@@ -401,10 +401,15 @@ int main(int argc, char **argv) {
         .annealing.proposalsPerLevelBase = 16;
     output["limited_counterpart"] = encode(limited);
     output["limited_config"] = encode(learnedConfig(limited, 4));
-    auto oversizedCalibration = limited;
-    oversizedCalibration.dse.spatialPnr.search.annealingSearch()
+    auto unrepresentableCalibration = limited;
+    unrepresentableCalibration.dse.spatialPnr.search.annealingSearch()
         .annealing.calibrationProposalCount =
         std::numeric_limits<std::uint64_t>::max();
+    output["unrepresentable_calibration_counterpart"] =
+        encode(unrepresentableCalibration);
+    auto oversizedCalibration = limited;
+    oversizedCalibration.dse.spatialPnr.search.annealingSearch()
+        .annealing.calibrationProposalCount = UINT64_C(1) << 56;
     output["oversized_calibration_counterpart"] = encode(oversizedCalibration);
     auto oversizedProposals = limited;
     oversizedProposals.dse.spatialPnr.search.annealingSearch()

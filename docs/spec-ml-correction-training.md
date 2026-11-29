@@ -132,11 +132,13 @@ A witness is hidden supervision. Its bindings for the anchors a root leaves
 unbound, and the witness itself, never enter an observation, an `info`
 member, a learning target, or a training metric.
 
-The builder validates the shared counterpart config before constructing
-roots. If witness generation fails for one problem with an owner error,
-the manifest records the problem, the `Assignment` source, and the typed
-reason with its owner. The problem's independently constructed candidates,
-including full assignments listed by the corpus, remain eligible.
+The builder validates the shared counterpart config and checks its calibration
+reservation before constructing roots. If the reservation exceeds host
+capacity, counterpart searches are refused with a typed `Annealing` owner
+failure. For any witness owner failure, the manifest records the problem,
+the `Assignment` source, and the typed reason with its owner. Independently
+constructed candidates, including full assignments listed by the corpus,
+remain eligible for construction and adoption.
 
 Every candidate root is constructed by the environment before admission, in
 one order: source in the table order of the curriculum's source mix, then

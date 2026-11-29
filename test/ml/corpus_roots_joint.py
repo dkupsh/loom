@@ -250,7 +250,7 @@ def verify_rejections(work, fixture):
 
 
 def verify_witness_failure(work, fixture, ordinary, listed):
-    write_populations(work, fixture, "limited_config", "oversized_calibration_counterpart")
+    write_populations(work, fixture, "limited_config", "unrepresentable_calibration_counterpart")
     try:
         corpus.construct_roots(work, workers=2)
     except core.MalformedViewError as error:
@@ -258,18 +258,34 @@ def verify_witness_failure(work, fixture, ordinary, listed):
     else:
         raise AssertionError("a shared calibration count exceeding native capacity was accepted")
 
-    write_populations(work, fixture, "limited_config", "oversized_proposals_counterpart")
-    failed = corpus.construct_roots(work, assignments=(listed,), workers=2)
-    before = ordinary.manifest(corpus.Split.TRAIN)
-    after = failed.manifest(corpus.Split.TRAIN)
-    rows = json.loads(after.canonical_bytes)["rejected"]
-    assert {"problem": fixture["crossbar"], "source": "Assignment",
-            "reason": {"kind": "Failure", "code": "OWNER_INTERNAL", "owner": "ANNEALING"}} in rows
-    for kind in ("Empty", "RestartStart", "Assignment"):
-        assert candidates(work, after, kind) == candidates(work, before, kind)
-    _, failures = candidates(work, after, "AnnealingFailure")
-    assert failures and all(reason["owner"] == "ANNEALING" for _, reason in failures)
-    assert all(row["feasibility"] == "Unknown" for row in json.loads(after.canonical_bytes)["admitted"])
+    for counterpart_name in ("oversized_calibration_counterpart", "oversized_proposals_counterpart"):
+        view, counterpart = write_populations(work, fixture, "limited_config", counterpart_name)
+        failed = corpus.construct_roots(work, assignments=(listed,), workers=2)
+        reopened = corpus.CorrectionCorpus.open(work)
+        for split in corpus.Split:
+            before = ordinary.manifest(split)
+            after = reopened.manifest(split)
+            assert failed.manifest(split).canonical_bytes == after.canonical_bytes
+            after.adopt(work)
+            for kind in ("Empty", "RestartStart", "Assignment"):
+                assert candidates(work, after, kind) == candidates(work, before, kind)
+        train = failed.manifest(corpus.Split.TRAIN)
+        payload = json.loads(train.canonical_bytes)
+        reason = {"kind": "Failure", "code": "OWNER_INTERNAL", "owner": "ANNEALING"}
+        assert {"problem": fixture["crossbar"], "source": "Assignment",
+                "reason": reason} in payload["rejected"]
+        accepted, failures = candidates(work, train, "AnnealingFailure")
+        assert not accepted and len(failures) == view.restart_count
+        assert all(failure == reason for _, failure in failures)
+        assert all(row["feasibility"] == "Unknown" for row in payload["admitted"])
+        if counterpart_name == "oversized_calibration_counterpart":
+            try:
+                view.validate_counterpart(counterpart)
+            except core.OwnerInternalError as error:
+                assert error.reason is core.Failure.OWNER_INTERNAL
+                assert error.owner is core.OwnerReason.ANNEALING
+            else:
+                raise AssertionError("the calibration reservation exceeded scratch capacity")
 
 
 def verify_relocated(work):

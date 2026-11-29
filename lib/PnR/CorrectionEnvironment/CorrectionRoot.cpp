@@ -348,7 +348,7 @@ CorrectionRootCache::counterpartWitnesses(
     const ResolvedCorrectionEnvironmentView &view,
     const CorrectionProblemRef &ref, const ArtifactStore &store,
     const ResolvedPnrConfigView &counterpart) {
-  if (auto error = validateCounterpart(view, counterpart))
+  if (auto error = view.validateCounterpartForAnnealing(counterpart))
     return std::move(error);
   auto admission = prepareProblem(view, ref, store);
   if (!admission)
@@ -419,7 +419,7 @@ llvm::Expected<PreparedCorrectionRootHandle> CorrectionRootCache::prepare(
     if (!counterpart)
       return fail(Failure::CounterpartConfig,
                   "root requires an annealing counterpart");
-    if (auto error = validateCounterpart(view, *counterpart))
+    if (auto error = view.validateCounterpartForAnnealing(*counterpart))
       return std::move(error);
   }
 

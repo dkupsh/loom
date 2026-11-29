@@ -142,6 +142,10 @@ target_include_directories(LoomPnR PRIVATE
   ${LOOM_SOURCE_DIR}/lib
 )
 
+# Annealing translates calibration vector allocation failure at its owner.
+set_source_files_properties(SpatialAnnealingSearch.cpp PROPERTIES
+  COMPILE_OPTIONS -fexceptions)
+
 add_subdirectory(CpSat)
 add_subdirectory(Generator)
 

@@ -487,6 +487,16 @@ def _worker_count(workers):
     return workers
 
 
+def _validate_counterpart_for_construction(view, counterpart):
+    try:
+        view.validate_counterpart(counterpart)
+    except core.OwnerInternalError as error:
+        if error.owner is not core.OwnerReason.ANNEALING:
+            raise
+        # Native counterpart calls refuse the reservation before starting
+        # annealing. Independent population and root jobs can still proceed.
+
+
 def populate(
     config: CorpusConfig,
     real_inventory: Path,
@@ -506,7 +516,7 @@ def populate(
     environment = EnvironmentView.project(config.correction)
     counterpart = (environment.counterpart_from_preset(config.counterpart)
                    if isinstance(config.counterpart, str) else config.counterpart)
-    environment.validate_counterpart(counterpart)
+    _validate_counterpart_for_construction(environment, counterpart)
     test_fabrics = tuple(sorted(f.name for f in config.fabrics if f.split is Split.TEST))
     workloads = list(_read_real(Path(real_inventory), test_fabrics))
     directory = Path(output).resolve()
@@ -811,7 +821,7 @@ def construct_roots(
     if settings["environment_descriptor_version"] != view.identity.environment_descriptor:
         raise ValueError("population environment descriptor mismatch")
     counterpart = codec.decode_config(settings["counterpart_config"])
-    view.validate_counterpart(counterpart)
+    _validate_counterpart_for_construction(view, counterpart)
     seed = settings["corpus_seed"]
     assignments_by_problem = defaultdict(list)
     for assignment in assignments:

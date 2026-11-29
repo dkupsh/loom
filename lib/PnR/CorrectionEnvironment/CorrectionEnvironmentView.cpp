@@ -149,7 +149,7 @@ llvm::Error ResolvedCorrectionEnvironmentView::validateIdentity(
   return llvm::Error::success();
 }
 
-llvm::Error correction_detail::validateCounterpart(
+static llvm::Error validateCounterpartConfig(
     const ResolvedCorrectionEnvironmentView &view,
     const ResolvedPnrConfigView &counterpart) {
   if (counterpart.domain() != PnrConfigDomain::Spatial ||
@@ -157,9 +157,22 @@ llvm::Error correction_detail::validateCounterpart(
       !sameSpatialPnrConfigOutsideSlotSearch(view.config(), counterpart))
     return fail(Failure::CounterpartConfig,
                 "counterpart must differ only in its Spatial slot search");
+  const auto &annealing = counterpart.policy().search.annealingSearch().annealing;
   if (auto error = SpatialAnnealingSearchScratch::validateCalibrationCapacity(
-          counterpart.policy().search.annealingSearch().annealing))
+          annealing))
     return fail(Failure::CounterpartConfig, llvm::toString(std::move(error)));
+  return llvm::Error::success();
+}
+
+llvm::Error ResolvedCorrectionEnvironmentView::validateCounterpartForAnnealing(
+    const ResolvedPnrConfigView &counterpart) const {
+  if (auto error = validateCounterpartConfig(*this, counterpart))
+    return error;
+  const auto &annealing = counterpart.policy().search.annealingSearch().annealing;
+  if (auto error = SpatialAnnealingSearchScratch::validateCalibrationReservation(
+          annealing))
+    return correction_detail::ownerError(
+        InternalSpatialPnrGenerationReason::Annealing, std::move(error));
   return llvm::Error::success();
 }
 
@@ -170,7 +183,7 @@ ResolvedCorrectionEnvironmentView::adoptCounterpart(
       counterpart.descriptor, counterpart.bytes, counterpart.digest);
   if (!config)
     return fail(Failure::CounterpartConfig, llvm::toString(config.takeError()));
-  if (auto error = correction_detail::validateCounterpart(*this, *config))
+  if (auto error = validateCounterpartConfig(*this, *config))
     return std::move(error);
   return config;
 }

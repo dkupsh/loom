@@ -125,6 +125,10 @@ public:
   llvm::Expected<ResolvedPnrConfigView>
   adoptCounterpart(CorrectionConfigBytes counterpart) const;
 
+  /// Validates an adopted counterpart for launching annealing.
+  llvm::Error validateCounterpartForAnnealing(
+      const ResolvedPnrConfigView &counterpart) const;
+
 private:
   ResolvedCorrectionEnvironmentView(
       std::vector<std::uint8_t> bytes,

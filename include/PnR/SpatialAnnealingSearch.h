@@ -99,6 +99,8 @@ class SpatialAnnealingSearchScratch final {
 public:
   static llvm::Error
   validateCalibrationCapacity(const ResolvedPnrAnnealingPolicy &policy);
+  static llvm::Error
+  validateCalibrationReservation(const ResolvedPnrAnnealingPolicy &policy);
 
   llvm::Expected<SpatialAnnealingStatistics>
   run(SpatialCandidateStateHandle &candidate, std::uint64_t seedAttemptOrdinal,

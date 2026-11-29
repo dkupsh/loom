@@ -1400,7 +1400,12 @@ void bindValues(nb::module_ &module) {
       .def("validate_counterpart",
            [](const ResolvedCorrectionEnvironmentView &view,
               const ConfigBytes &config) {
-             (void)take(unlocked([&] { return view.adoptCounterpart(config.view()); }));
+             check(unlocked([&]() -> llvm::Error {
+               auto counterpart = view.adoptCounterpart(config.view());
+               if (!counterpart)
+                 return counterpart.takeError();
+               return view.validateCounterpartForAnnealing(*counterpart);
+             }));
            });
 
   using Binding = CorrectionAssignmentBinding;

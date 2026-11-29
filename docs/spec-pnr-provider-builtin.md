@@ -307,6 +307,12 @@ the minimum serial execution capacity. When a memory reservation is present,
 canonical restart zero supplies a deterministic retained-scratch estimate for
 the active problem; that already-required result is retained and is not
 generated again. The shared frozen-problem projection is charged once.
+Spatial annealing reserves one calibration delta per configured proposal.
+The annealing owner bounds that reservation by the host's physical memory
+capacity and the process address-space limit where available. The reserved
+vector capacity contributes to retained worker scratch. A representable
+reservation above those limits or a failed allocation is an `Annealing`
+owner failure.
 Root-complete exhaustive ranking may transfer its already constructed
 ordinal-zero seed to this same owner; the handoff is consumed once and its
 initializer and routing work is charged once. The formal owner still performs
