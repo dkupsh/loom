@@ -1,4 +1,5 @@
 #include "Simulator/SimulationExecution.h"
+#include "Simulator/DFGSimulator.h"
 
 #include "Common/ArtifactStore.h"
 #include "Common/BlobStore.h"
@@ -9,6 +10,7 @@
 #include "Evaluation/Request.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/DialectRegistry.h"
@@ -16,6 +18,7 @@
 #include "mlir/Parser/Parser.h"
 
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
@@ -82,7 +85,7 @@ mlir::MLIRContext &context() {
   static mlir::MLIRContext *instance = [] {
     mlir::DialectRegistry registry;
     registry.insert<dataflow::DataflowDialect, mlir::arith::ArithDialect,
-                    mlir::func::FuncDialect>();
+                    mlir::DLTIDialect, mlir::func::FuncDialect>();
     auto *result =
         new mlir::MLIRContext(registry, mlir::MLIRContext::Threading::DISABLED);
     result->loadAllAvailableDialects();
@@ -91,42 +94,47 @@ mlir::MLIRContext &context() {
   return *instance;
 }
 
-dataflow::CanonicalDataflowArtifact makeProgram(llvm::StringRef test) {
-  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
-module {
+dataflow::CanonicalDataflowArtifact makeProgram(llvm::StringRef test,
+                                                std::int64_t index) {
+  std::string source = R"mlir(
+module attributes {dlti.dl_spec = #dlti.dl_spec<
+    "dlti.endianness" = "little", index = 64 : i64>} {
   dataflow.graph private @add(%ctrl: none, %lhs: i32, %rhs: i32,
-                              %memory: memref<4xi8>) -> i32
+                              %memory: memref<?xi64>) -> i32
       attributes {
         input_segments = array<i32: 2, 0, 1>,
         result_segments = array<i32: 1, 0, 0>
       } {
     %sum = arith.addi %lhs, %rhs : i32
-    %index = arith.constant 1 : index
-    %stored = arith.constant 42 : i8
-    %store_done = dataflow.store %memory[%index] %stored %ctrl : memref<4xi8>
+    %index = arith.constant MEMORY_INDEX : index
+    %stored = arith.constant 42 : i64
+    %store_done = dataflow.store %memory[%index] %stored %ctrl : memref<?xi64>
     %published:2 = dataflow.sync %ctrl, %sum
         : (none, i32) -> (none, i32)
     dataflow.graph.return values(%published#1 : i32) streams() memories()
         complete(%published#0, %store_done : none, none)
   }
   dataflow.thread private @worker domain(#dataflow.thread_domain<dense>)
-      (%memory: memref<4xi8>)
+      (%memory: memref<?xi64>)
       ctrl (%ctrl: none) {
     %lhs = arith.constant 7 : i32
     %rhs = arith.constant 9 : i32
     %value, %done = dataflow.graph.launch @add deps(%ctrl)
         values(%lhs, %rhs) stream_inputs() memories(%memory) stream_outputs()
-        : (none, i32, i32, memref<4xi8>) -> (i32, none)
+        : (none, i32, i32, memref<?xi64>) -> (i32, none)
     dataflow.thread.yield %done : none
   }
-  func.func private @host(%memory: memref<4xi8>) {
+  func.func private @host(%memory: memref<?xi64>) {
     %thread = dataflow.thread.launch @worker(%memory)
-        : (memref<4xi8>) -> !dataflow.thread_token
+        : (memref<?xi64>) -> !dataflow.thread_token
     return
   }
 }
-)mlir",
-                                                        &context());
+)mlir";
+  constexpr llvm::StringLiteral indexMarker = "MEMORY_INDEX";
+  source.replace(source.find(indexMarker.str()), indexMarker.size(),
+                 std::to_string(index));
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(source, &context());
   if (!module)
     fail(test, "failed to parse Dataflow fixture");
   return take(test, dataflow::finalizeCanonicalDataflow(module.get()));
@@ -374,15 +382,22 @@ struct Inputs {
   CaseArtifactResolution resolution;
 };
 
+struct FixtureMemory {
+  std::uint64_t byteCount = 4;
+  std::uint64_t byteOffset = 0;
+  std::int64_t index = 1;
+};
+
 Inputs
 prepareInputs(llvm::StringRef test, const ArtifactStore &store,
               const BlobStore &blobs,
-              const EvaluationModelDescriptor &descriptor = modelDescriptor) {
+              const EvaluationModelDescriptor &descriptor = modelDescriptor,
+              FixtureMemory memory = {}) {
   llvm::cantFail(registerFindingDescriptor(terminalFindingDescriptor));
   llvm::cantFail(registerEvaluationCaseSignature(signatureDescriptor));
   llvm::cantFail(registerEvaluationModelDescriptor(descriptor));
 
-  auto program = makeProgram(test);
+  auto program = makeProgram(test, memory.index);
   const auto &view = program.view();
   const ArtifactRootReference dataflowRef =
       take(test, dataflow::publishCanonicalDataflow(program, store));
@@ -407,8 +422,8 @@ prepareInputs(llvm::StringRef test, const ArtifactStore &store,
   runtimeDraft.runtimeValues = {{0, value(7)}, {1, value(9)}};
   runtimeDraft.memoryObjects = {
       RuntimeMemoryObject{std::vector<SemanticMemoryByte>(
-          4, SemanticMemoryByte{SemanticState::Defined, 0})}};
-  runtimeDraft.memoryRootBindings = {{*memoryRoot, 0, 0}};
+          memory.byteCount, SemanticMemoryByte{SemanticState::Defined, 0})}};
+  runtimeDraft.memoryRootBindings = {{*memoryRoot, 0, memory.byteOffset}};
   auto runtime =
       take(test, finalizeSimulationRuntimeInput(runtimeDraft, workload, view));
   const ArtifactRootReference workloadRef =
@@ -491,6 +506,74 @@ void retiredExecutionRoundTripsThroughItsExactRequest() {
           imported.canonicalBytes().bytes() ==
               finalized.canonicalBytes().bytes(),
           "strict import changed canonical execution bytes");
+}
+
+void onePastReplayUsesTheWholeBackingObject() {
+  TemporaryDirectory directory(__func__);
+  const ArtifactStore store(directory.path());
+  const BlobStore blobs(directory.path());
+  auto inputs = prepareInputs(__func__, store, blobs, modelDescriptor,
+                              FixtureMemory{40, 40, -1});
+  auto runtime =
+      take(__func__, importSpatialSimulationInputs(inputs.workloadRef,
+                                                   inputs.runtimeRef, store));
+  ArtifactSchemaDescriptor oldSchema{simulationRuntimeInputSchema.identity,
+                                     SchemaVersion{2, 0}};
+  auto oldIdentity = take(
+      __func__, store.put(oldSchema, runtime.runtimeInput.canonicalBytes()));
+  expectErrorContains(__func__,
+                      importSpatialSimulationInputs(
+                          inputs.workloadRef,
+                          ArtifactRootReference{oldSchema.identity.str(),
+                                                oldSchema.version, oldIdentity},
+                          store),
+                      "foreign SimulationRuntimeInput reference schema");
+  auto replay = take(
+      __func__, simulateRetiredDfgWorkload(*runtime.dataflow, runtime.workload,
+                                           runtime.runtimeInput));
+  const auto &diff =
+      std::get<DiffMemoryObservation>(replay.observations.memories.front());
+  require(__func__,
+          diff.byteCount == 40 && diff.runs.size() == 1 &&
+              diff.runs.front().byteOffset == 32 &&
+              diff.runs.front().changedBytes.front().value == 42,
+          "negative indexing from one past lost the backing-object write");
+
+  auto execution = take(
+      __func__, finalizeSimulationExecution(
+                    SpatialSimulationExecution{inputs.requestRef,
+                                               RetiredExecution{},
+                                               std::move(replay.observations),
+                                               retiredProgress(__func__),
+                                               {}},
+                    inputs.resolution, store, blobs));
+  auto published = take(__func__, publishSimulationExecution(execution, store));
+  auto imported =
+      take(__func__, importSimulationExecution(published, inputs.resolution,
+                                               store, blobs));
+  require(__func__,
+          imported.canonicalBytes().bytes() ==
+              execution.canonicalBytes().bytes(),
+          "one-past replay does not strictly round trip");
+
+  auto oversized =
+      prepareInputs(__func__, store, blobs, modelDescriptor,
+                    FixtureMemory{8, 8, (std::int64_t{1} << 62) - 1});
+  auto wrapped =
+      take(__func__, importSpatialSimulationInputs(
+                         oversized.workloadRef, oversized.runtimeRef, store));
+  auto invalid = simulateRetiredDfgWorkload(
+      *wrapped.dataflow, wrapped.workload, wrapped.runtimeInput);
+  require(__func__, !invalid, "an overflowing address reached the object");
+  llvm::handleAllErrors(invalid.takeError(),
+                        [&](const NonRetiredDFGExecutionError &error) {
+    require(__func__,
+            llvm::any_of(error.report().diagnostics,
+                         [](llvm::StringRef diagnostic) {
+                           return diagnostic.contains("address is out of range");
+                         }),
+            "the non-retiring execution lost its range diagnostic");
+  });
 }
 
 void terminalControlsRequiredCompletionFacts() {
@@ -639,6 +722,7 @@ void modelControlsStoppedExecutionRetention() {
 
 int main() {
   retiredExecutionRoundTripsThroughItsExactRequest();
+  onePastReplayUsesTheWholeBackingObject();
   terminalControlsRequiredCompletionFacts();
   actorActivityUsesTheRootedGraphInventory();
   memoryDiffHasOneCanonicalRunPartition();

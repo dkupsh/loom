@@ -354,6 +354,7 @@ target_link_libraries(loom-simulator-simulation-execution-test PRIVATE
   LoomSimulator
   MLIRArithDialect
   MLIRDataflow
+  MLIRDLTIDialect
   MLIRFuncDialect
   MLIRIR
   MLIRParser

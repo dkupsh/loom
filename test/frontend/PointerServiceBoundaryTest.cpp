@@ -1,4 +1,5 @@
 #include "OwnershipTestFabric.h"
+#include "StructuredProgramWorkloadCapture.h"
 
 #include "ADG/Builtin.h"
 #include "Common/ArtifactStore.h"
@@ -26,6 +27,7 @@
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <array>
 #include <cstdlib>
 #include <memory>
 #include <string>
@@ -649,6 +651,36 @@ void exactPointerAddressingFallback() {
     fail("cannot remove artifact store: " + error.message());
 }
 
+void adjacentMemoryRootCapture() {
+  using namespace loom::sim::native_detail;
+  std::array<std::uint8_t, 8> bytes{1, 2, 3, 4, 5, 6, 7, 8};
+  for (auto *provenBase :
+       {static_cast<std::uint8_t *>(nullptr), bytes.data(), bytes.data() + 4}) {
+    WorkloadCaptureContext context;
+    context.rootCount = 1;
+    context.maxRetainedBytes = bytes.size();
+    context.runtimeObjects = {{bytes.data(), 4, {}, {}},
+                              {bytes.data() + 4, 4, {}, {}}};
+    activeWorkloadCapture = &context;
+    workloadCaptureBegin();
+    workloadCaptureMemoryRoot(0, bytes.data() + 4, provenBase);
+    activeWorkloadCapture = nullptr;
+    const auto &capture = *context.captures.front();
+    if (!provenBase) {
+      if (context.errorCode != std::make_error_code(std::errc::not_supported) ||
+          !capture.objects.empty())
+        fail("an ambiguous address acquired an object without provenance");
+      continue;
+    }
+    const bool first = provenBase == bytes.data();
+    if (context.error || capture.objects.size() != 1 ||
+        capture.memoryRootByteOffsets.size() != 1 ||
+        capture.memoryRootByteOffsets.front() != (first ? 4 : 0) ||
+        capture.objects.front().initialBytes.front() != (first ? 1 : 5))
+      fail("capture ignored the proved base at a shared object boundary");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -659,6 +691,7 @@ int main() {
   addressConstantSurvivesServicePrelude();
   equalWidthWrappingProjectionRefused();
   exactPointerAddressingFallback();
+  adjacentMemoryRootCapture();
   llvm::outs() << "pointer service boundary anchor passed\n";
   return EXIT_SUCCESS;
 }

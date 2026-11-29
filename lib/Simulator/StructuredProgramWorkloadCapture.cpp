@@ -212,6 +212,16 @@ resolveRuntimeObject(void *pointer, bool admitOnePast = false) {
   return onePast;
 }
 
+static bool isOnePastRuntimeObject(const WorkloadCaptureContext &context,
+                                   void *pointer) {
+  const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+  return llvm::any_of(context.runtimeObjects, [address](const auto &object) {
+    const auto base = reinterpret_cast<std::uintptr_t>(object.base);
+    return object.byteCount != 0 && address >= base &&
+           address - base == object.byteCount;
+  });
+}
+
 static bool rangesOverlap(std::uint64_t lhsOffset, std::uint64_t lhsBytes,
                           std::uint64_t rhsOffset, std::uint64_t rhsBytes) {
   if (lhsBytes == 0 || rhsBytes == 0)
@@ -459,10 +469,10 @@ void workloadCaptureMemoryRoot(std::uint64_t rootOrdinal, void *pointer,
         "memory-root callbacks are not in canonical order");
     return;
   }
-  std::optional<std::pair<std::uint64_t, std::uint64_t>> resolved =
-      resolveRuntimeObject(pointer);
+  std::optional<std::pair<std::uint64_t, std::uint64_t>> resolved;
+  const bool unprovedBoundary =
+      !allocationBase && isOnePastRuntimeObject(context, pointer);
   if (allocationBase) {
-    resolved.reset();
     auto origin = resolveRuntimeObject(allocationBase);
     if (origin && origin->second == 0) {
       const auto address = reinterpret_cast<std::uintptr_t>(pointer);
@@ -475,9 +485,12 @@ void workloadCaptureMemoryRoot(std::uint64_t rootOrdinal, void *pointer,
         resolved = std::pair<std::uint64_t, std::uint64_t>{origin->first,
                                                            address - base};
     }
+  } else if (!unprovedBoundary) {
+    resolved = resolveRuntimeObject(pointer);
   }
   if (!resolved) {
-    if (resolveRuntimeObject(pointer, /*admitOnePast=*/true)) {
+    if (unprovedBoundary ||
+        (allocationBase && isOnePastRuntimeObject(context, pointer))) {
       recordWorkloadCaptureError(
           std::make_error_code(std::errc::not_supported),
           "selected memory root reaches one-past storage without an exact "

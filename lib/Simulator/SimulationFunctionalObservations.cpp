@@ -68,6 +68,7 @@ validateMemoryObservation(const SpatialMemoryObservable &observable,
     return role.takeError();
   const MemoryRootBindingEntry *binding = findBinding(runtime, rootOf(*role));
   llvm::ArrayRef<SemanticMemoryByte> baseline;
+  std::uint64_t observationOffset = 0;
   if (binding) {
     if (binding->binding.objectOrdinal >= runtime.memoryObjects.size())
       return invalid("simulation execution: memory binding object is out of "
@@ -77,7 +78,9 @@ validateMemoryObservation(const SpatialMemoryObservable &observable,
     if (binding->binding.byteOffset > baseline.size())
       return invalid("simulation execution: memory binding offset is out of "
                      "range");
-    baseline = baseline.drop_front(binding->binding.byteOffset);
+    observationOffset =
+        observedMemoryByteOffset(binding->binding.byteOffset, baseline.size());
+    baseline = baseline.drop_front(observationOffset);
   }
 
   std::vector<SemanticMemoryByte> finalBytes;
@@ -134,9 +137,9 @@ validateMemoryObservation(const SpatialMemoryObservable &observable,
     }
   }
 
-  return std::optional<ImportedMemoryProjection>(ImportedMemoryProjection{
-      binding->binding.objectOrdinal, binding->binding.byteOffset,
-      std::move(finalBytes)});
+  return std::optional<ImportedMemoryProjection>(
+      ImportedMemoryProjection{binding->binding.objectOrdinal,
+                               observationOffset, std::move(finalBytes)});
 }
 
 llvm::Error

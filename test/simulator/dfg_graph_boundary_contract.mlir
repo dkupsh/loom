@@ -20,12 +20,23 @@
 // RUN: not loom-dfg-sim %s --graph shifted_byte_view --arg 0=-1 --arg 1=2 --memref 2=9,17,31 --output %t.negative.json 2>&1 | FileCheck %s --check-prefix=NEGATIVE
 // RUN: env LOOM_INDEX_WIDTH=128 not loom-dfg-sim %s --graph shifted_byte_view --arg 0=18446744073709551616 --arg 1=2 --memref 2=9,17,31 --output %t.overflow.json 2>&1 | FileCheck %s --check-prefix=OVERFLOW
 // RUN: not loom-dfg-sim %s --graph shifted_byte_view --arg 0=2 --arg 1=2 --memref 2=9,17,31 --output %t.extent.json 2>&1 | FileCheck %s --check-prefix=EXTENT
+// RUN: loom-dfg-sim %s --graph nested_byte_view --arg 0=2 --arg 1=1 --memref 2=9,17,31 --output %t.nested.json
+// RUN: FileCheck %s --check-prefix=SHIFTED < %t.nested.json
+// RUN: not loom-dfg-sim %s --graph nested_byte_view --arg 0=1 --arg 1=1 --memref 2=9,17,31 --output %t.nested-oob.json 2>&1 | FileCheck %s --check-prefix=EXTENT
+// RUN: loom-dfg-sim %s --graph cast_byte_view --arg 0=1 --memref 1=9,17,31 --output %t.cast-oob.json
+// RUN: FileCheck %s --check-prefix=RANGE-ERROR < %t.cast-oob.json
+// RUN: loom-dfg-sim %s --graph triggered_byte_view --arg 0=true --memref 1=9,17,31 --output %t.triggered.json
+// RUN: FileCheck %s --check-prefix=SHIFTED < %t.triggered.json
+// RUN: loom-dfg-sim %s --graph triggered_byte_view --arg 0=false --memref 1=9,17,31 --output %t.withheld.json
+// RUN: FileCheck %s --check-prefix=WITHHELD < %t.withheld.json
 
 // SHIFTED-DAG: "status": "pass"
 // SHIFTED-DAG: "i8:17"
 // NEGATIVE: memref.view byte shift is negative
 // OVERFLOW: memref.view byte shift exceeds the signed runtime domain
 // EXTENT: memref.view extent exceeds its source storage
+// RANGE-ERROR: dataflow.load address is out of range
+// WITHHELD: "status": "blocked"
 // RUN: FileCheck %s --check-prefix=REENTRY < %t.reentry.json
 
 // EMPTY-STREAM-DAG: "status": "pass"
@@ -191,6 +202,48 @@ module {
         : memref<3xi8> to memref<?xi8>
     %zero = dataflow.constant %start {const_value = 0 : index} : index
     %byte, %done = dataflow.load %view[%zero] %start : memref<?xi8>
+    dataflow.graph.return values(%byte : i8) streams() memories()
+        complete(%done : none)
+  }
+
+  dataflow.graph private @nested_byte_view(
+      %start: none, %outer_size: index, %inner_shift: index,
+      %memory: memref<3xi8>) -> i8
+      attributes {input_segments = array<i32: 2, 0, 1>,
+                  result_segments = array<i32: 1, 0, 0>} {
+    %zero = arith.constant 0 : index
+    %outer = memref.view %memory[%zero][%outer_size]
+        : memref<3xi8> to memref<?xi8>
+    %inner = memref.view %outer[%inner_shift][]
+        : memref<?xi8> to memref<1xi8>
+    %byte, %done = dataflow.load %inner[%zero] %start : memref<1xi8>
+    dataflow.graph.return values(%byte : i8) streams() memories()
+        complete(%done : none)
+  }
+
+  dataflow.graph private @cast_byte_view(
+      %start: none, %extent: index, %memory: memref<3xi8>) -> i8
+      attributes {input_segments = array<i32: 1, 0, 1>,
+                  result_segments = array<i32: 1, 0, 0>} {
+    %one = arith.constant 1 : index
+    %view = memref.view %memory[%one][%extent]
+        : memref<3xi8> to memref<?xi8>
+    %cast = memref.cast %view : memref<?xi8> to memref<1xi8>
+    %byte, %done = dataflow.load %cast[%one] %start : memref<1xi8>
+    dataflow.graph.return values(%byte : i8) streams() memories()
+        complete(%done : none)
+  }
+
+  dataflow.graph private @triggered_byte_view(
+      %start: none, %enabled: i1, %memory: memref<3xi8>) -> i8
+      attributes {input_segments = array<i32: 1, 0, 1>,
+                  result_segments = array<i32: 1, 0, 0>} {
+    %control:2 = dataflow.demux %enabled, %start
+        : (i1, none) -> (none, none)
+    %shift = dataflow.constant %control#1 {const_value = 1 : index} : index
+    %view = memref.view %memory[%shift][] : memref<3xi8> to memref<1xi8>
+    %zero = arith.constant 0 : index
+    %byte, %done = dataflow.load %view[%zero] %start : memref<1xi8>
     dataflow.graph.return values(%byte : i8) streams() memories()
         complete(%done : none)
   }
