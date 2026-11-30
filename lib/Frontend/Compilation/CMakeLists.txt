@@ -9,6 +9,7 @@ add_library(LoomFrontendCompilation
   StructuredAddressIndexNarrowing.cpp
   StructuredCallSpecialization.cpp
   StructuredOwnershipAnalysis.cpp
+  StructuredPointerInduction.cpp
   StructuredExecutionShape.cpp
   StructuredHostSpecialMath.cpp
   StructuredSpecialMathAccuracy.cpp

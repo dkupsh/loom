@@ -686,6 +686,67 @@ void typedDfgExecution() {
           "plain scalar accesses did not use their exact byte bases");
 }
 
+void contiguousVectorByteBases() {
+  const char *test = "contiguousVectorByteBases";
+  auto program = finalizeProgram(test, R"mlir(
+module attributes {dlti.dl_spec = #dlti.dl_spec<
+  "dlti.endianness" = "little", index = 32 : i64
+>} {
+  dataflow.graph private @copy(%ctrl: none, %src: memref<3xi32>,
+                              %dst: memref<3xi32>) -> () attributes {
+    input_segments = array<i32: 0, 0, 2>, result_segments = array<i32: 0, 0, 0>
+  } {
+    %index = arith.constant 1 : index
+    %value, %loaded = dataflow.load %src[%index] %ctrl
+        : memref<3xi32>, vector<2xi32>
+    %done = dataflow.store %dst[%index] %value %loaded
+        : memref<3xi32>, vector<2xi32>
+    dataflow.graph.return %done : none
+  }
+  dataflow.thread private @t domain(#dataflow.thread_domain<dense>)(
+      %src: memref<3xi32>, %dst: memref<3xi32>) ctrl (%ctrl: none) {
+    %done = dataflow.graph.launch @copy deps(%ctrl) values() stream_inputs()
+        memories(%src, %dst) stream_outputs()
+        : (none, memref<3xi32>, memref<3xi32>) -> none
+    dataflow.thread.yield %done : none
+  }
+  func.func private @host(%src: memref<3xi32>, %dst: memref<3xi32>) {
+    %thread = dataflow.thread.launch @t(%src, %dst)
+        : (memref<3xi32>, memref<3xi32>) -> !dataflow.thread_token
+    return
+  }
+}
+)mlir");
+  const auto &view = program.view();
+  auto source = rootByFormal(test, view, 0);
+  auto destination = rootByFormal(test, view, 1);
+  SpatialSimulationWorkload model{onlyLaunch(test, view)};
+  model.observableContract.memories.push_back(
+      {LogicalMemoryRootOrViewRef{destination},
+       MemoryObservationForm::FullState});
+  auto workload = llvm::cantFail(finalizeSimulationWorkload(model, view));
+
+  SpatialSimulationRuntimeInputDraft draft{workload.identity()};
+  draft.memoryObjects = {byteObject(14, 0), byteObject(14, 0)};
+  for (unsigned byte = 6; byte < 14; ++byte)
+    draft.memoryObjects[0].initialBytes[byte].value = byte;
+  draft.memoryRootBindings = {{source, 0, 2}, {destination, 1, 2}};
+  auto input =
+      llvm::cantFail(finalizeSimulationRuntimeInput(draft, workload, view));
+  auto execution = simulateRetiredDfgWorkload(program, workload, input);
+  if (!execution)
+    fail(test, llvm::toString(execution.takeError()));
+  const auto &bytes =
+      std::get<FullMemoryObservation>(execution->observations.memories.at(0))
+          .bytes;
+  require(test, bytes.size() == 12, "vector copy observed an incorrect extent");
+  for (auto [ordinal, byte] : llvm::enumerate(bytes))
+    require(test,
+            byte.state == SemanticState::Defined &&
+                byte.value == (ordinal < 4 ? 0 : ordinal + 2),
+            "vector lane used an incorrect byte address");
+}
+
 void pointerValueRoundtrip() {
   const char *test = "pointerValueRoundtrip";
   CanonicalDataflowArtifact artifact =
@@ -1752,6 +1813,7 @@ void freshExposureChain() {
 
 int main() {
   typedDfgExecution();
+  contiguousVectorByteBases();
   pointerValueRoundtrip();
   rootedLaunchOwnership();
   valueClassificationAndLanes();

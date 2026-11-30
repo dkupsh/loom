@@ -21,9 +21,11 @@
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SCCIterator.h"
@@ -604,6 +606,55 @@ bool containsHostSpecialMathStagingWrites(mlir::Operation *scope) {
                    : mlir::WalkResult::advance();
       })
       .wasInterrupted();
+}
+
+llvm::Error
+materializeConstantRotates(loom::SpatialRegionOp spatial,
+                           const fabric::FinalizedFabricRoot &fabric) {
+  std::optional<FabricCapabilityIndex> capabilities;
+  llvm::Error admissionError = llvm::Error::success();
+  spatial.walk([&](mlir::LLVM::FshlOp rotate) {
+    auto type = llvm::dyn_cast<mlir::IntegerType>(rotate.getType());
+    llvm::APInt amount;
+    if (!type || !type.isSignless() || rotate.getA() != rotate.getB() ||
+        !mlir::matchPattern(rotate.getC(), mlir::m_ConstantInt(&amount)))
+      return mlir::WalkResult::advance();
+
+    const unsigned width = type.getWidth();
+    const unsigned leftAmount = amount.urem(width);
+    if (!capabilities)
+      capabilities.emplace(fabric.view());
+    auto resourceCount = capabilities->admittingOperationResourceCount(rotate);
+    if (!resourceCount) {
+      admissionError = resourceCount.takeError();
+      return mlir::WalkResult::interrupt();
+    }
+    if (*resourceCount != 0)
+      return mlir::WalkResult::advance();
+    if (leftAmount == 0) {
+      rotate.getResult().replaceAllUsesWith(rotate.getA());
+      rotate.erase();
+      return mlir::WalkResult::advance();
+    }
+
+    // A nonzero residue gives two shifts strictly below the width. Neither
+    // shift introduces overflow promises or replaces poison with data.
+    mlir::OpBuilder builder(rotate);
+    auto location = rotate.getLoc();
+    auto leftShift =
+        mlir::arith::ConstantIntOp::create(builder, location, type, leftAmount);
+    auto rightShift = mlir::arith::ConstantIntOp::create(
+        builder, location, type, width - leftAmount);
+    auto left = mlir::arith::ShLIOp::create(builder, location, rotate.getA(),
+                                            leftShift);
+    auto right = mlir::arith::ShRUIOp::create(builder, location, rotate.getB(),
+                                              rightShift);
+    auto result = mlir::arith::OrIOp::create(builder, location, left, right);
+    rotate.getResult().replaceAllUsesWith(result.getResult());
+    rotate.erase();
+    return mlir::WalkResult::advance();
+  });
+  return admissionError;
 }
 
 llvm::Error stageHostSpecialMath(PreparedSpatialOwnershipSelection &prepared,

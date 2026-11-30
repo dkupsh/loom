@@ -250,36 +250,25 @@ unsupportedMemoryActorRepresentation(mlir::Operation *operation) {
   return std::nullopt;
 }
 
-static bool admitsPlainScalarByteBase(const MemoryView &view,
-                                      mlir::Operation *access) {
-  if (!access || view.byteCount || !view.elementType.isIntOrFloat())
-    return false;
-  mlir::Type payload;
-  if (auto load = mlir::dyn_cast<dataflow::LoadOp>(access))
-    payload = load.getData().getType();
-  else if (auto store = mlir::dyn_cast<dataflow::StoreOp>(access))
-    payload = store.getData().getType();
-  if (payload != view.elementType)
-    return false;
-  auto contract = dataflow::semantics::getMemoryActorContract(access);
-  return contract && !contract->atomic && !contract->isVolatile;
-}
-
 static std::optional<std::size_t>
 resolveElementByteOffset(const MemoryView &view, const llvm::APInt &address,
                          std::size_t elementByteCount,
                          llvm::SmallVectorImpl<std::string> &diagnostics,
                          llvm::StringRef diagnosticLabel,
-                         mlir::Operation *access = nullptr) {
+                         mlir::Operation *scope) {
   if (elementByteCount == 0) {
     diagnostics.push_back("memory element has zero storage size");
     return std::nullopt;
   }
-  // A runtime root names an exact byte base in the backing object. A plain
-  // scalar index scales the displacement from that base by the element size.
-  if (view.byteOffset < 0 ||
-      (static_cast<std::uint64_t>(view.byteOffset) % elementByteCount != 0 &&
-       !admitsPlainScalarByteBase(view, access))) {
+  // Each plain lane scales its index from the exact byte base. Atomic
+  // accesses also require an element-aligned base.
+  bool validBase = view.byteOffset >= 0;
+  if (validBase && scope &&
+      static_cast<std::uint64_t>(view.byteOffset) % elementByteCount != 0) {
+    auto contract = dataflow::semantics::getMemoryActorContract(scope);
+    validBase = !contract || !contract->atomic;
+  }
+  if (!validBase) {
     diagnostics.push_back("memory view byte offset is not element-aligned");
     return std::nullopt;
   }
@@ -317,7 +306,7 @@ resolveElementByteOffset(const MemoryView &view, const llvm::APInt &address,
   }
   return resolveElementByteOffset(view, address,
                                   static_cast<std::size_t>(*elementByteCount),
-                                  state.diagnostics, diagnosticLabel);
+                                  state.diagnostics, diagnosticLabel, scope);
 }
 
 std::optional<std::size_t>

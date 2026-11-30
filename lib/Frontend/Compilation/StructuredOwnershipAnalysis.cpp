@@ -5,7 +5,6 @@
 
 #include "Common/IndexWidth.h"
 #include "Frontend/Analysis/MemoryAddressProjection.h"
-#include "Frontend/Compilation/FabricCapabilityIndex.h"
 #include "Frontend/Compilation/OwnershipCandidateGenerator.h"
 #include "Frontend/IR/LoomDialect.h"
 #include "Frontend/IR/LoomOps.h"
@@ -28,55 +27,6 @@
 #include <algorithm>
 
 namespace loom::frontend::detail {
-
-llvm::Error
-materializeConstantRotates(loom::SpatialRegionOp spatial,
-                           const fabric::FinalizedFabricRoot &fabric) {
-  std::optional<FabricCapabilityIndex> capabilities;
-  llvm::Error admissionError = llvm::Error::success();
-  spatial.walk([&](mlir::LLVM::FshlOp rotate) {
-    auto type = llvm::dyn_cast<mlir::IntegerType>(rotate.getType());
-    llvm::APInt amount;
-    if (!type || !type.isSignless() || rotate.getA() != rotate.getB() ||
-        !mlir::matchPattern(rotate.getC(), mlir::m_ConstantInt(&amount)))
-      return mlir::WalkResult::advance();
-
-    const unsigned width = type.getWidth();
-    const unsigned leftAmount = amount.urem(width);
-    if (!capabilities)
-      capabilities.emplace(fabric.view());
-    auto resourceCount = capabilities->admittingOperationResourceCount(rotate);
-    if (!resourceCount) {
-      admissionError = resourceCount.takeError();
-      return mlir::WalkResult::interrupt();
-    }
-    if (*resourceCount != 0)
-      return mlir::WalkResult::advance();
-    if (leftAmount == 0) {
-      rotate.getResult().replaceAllUsesWith(rotate.getA());
-      rotate.erase();
-      return mlir::WalkResult::advance();
-    }
-
-    // A nonzero residue gives two shifts strictly below the width. Neither
-    // shift introduces overflow promises or replaces poison with data.
-    mlir::OpBuilder builder(rotate);
-    auto location = rotate.getLoc();
-    auto leftShift =
-        mlir::arith::ConstantIntOp::create(builder, location, type, leftAmount);
-    auto rightShift = mlir::arith::ConstantIntOp::create(
-        builder, location, type, width - leftAmount);
-    auto left = mlir::arith::ShLIOp::create(builder, location, rotate.getA(),
-                                            leftShift);
-    auto right = mlir::arith::ShRUIOp::create(builder, location, rotate.getB(),
-                                              rightShift);
-    auto result = mlir::arith::OrIOp::create(builder, location, left, right);
-    rotate.getResult().replaceAllUsesWith(result.getResult());
-    rotate.erase();
-    return mlir::WalkResult::advance();
-  });
-  return admissionError;
-}
 
 /// Derives the selected operation's external SSA closure exactly once in
 /// deterministic first-use order. Scalar literals remain part of the selected
