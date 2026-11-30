@@ -725,13 +725,14 @@ pass-through. These slots bound transformed publications when pass-through is
 allowed, even if some unchanged slots are vacant. When the bounded pre-Mapping
 invocation defers unchanged parents, it uses the transformed slots for
 schedules within an owned Spatial region. It fills unused slots with deferred
-unchanged parents in canonical input order. A full lane still allows domain
-inspection until the provider finds an eligible coordinate or an unchanged
-candidate that the grant excludes. A loop-free parent can fill a one-output
-grant and complete the search. A proof refusal discovered during inspection
-retains its typed disposition. A proposal binds the
-typed decision and any frozen exact-SCoP view already produced for that loop to
-the exact enumerating Fabric reference. Provider materialization and exact
+unchanged parents in canonical input order. When the full output grant
+excludes a deferred unchanged parent, the provider stops inspecting parents.
+A full transformed lane still allows domain inspection until the provider
+can identify an omitted coordinate or unchanged candidate. A loop-free
+parent can fill a one-output grant and complete the search. A proof refusal
+discovered during inspection retains its typed disposition. A proposal binds
+the typed decision and any frozen exact-SCoP view already produced for that
+loop to the exact enumerating Fabric reference. Provider materialization and exact
 Fabric capability may still return a typed local refusal. An empty input set
 produces an empty output set, so an ordered
 central plan remains total when an earlier generator has no candidates. Its
@@ -1118,7 +1119,7 @@ discovered during materialization consumes an attempt and leaves the output
 slot available.
 
 The provider for this behavior has implementation semantic identity
-`loom.compiler.structured_schedule.generator.v16`. Results from an earlier
+`loom.compiler.structured_schedule.generator.v17`. Results from an earlier
 semantic identity cannot be reinterpreted as this candidate domain.
 
 ### Structured ExecutionShape Generator
@@ -1158,7 +1159,9 @@ offers all eligible variants of each parent in turn. When the normal
 pre-Mapping ownership search produces no feasible candidate, the coordinator
 may revisit coordinates that recorded a typed ExecutionShape search limit.
 The expansion uses the remaining frontier grants and retains the original
-Generate evidence. Under its finite output demand, the provider offers each
+Generate evidence. If ownership generation is interrupted, the checkpoint
+reports the typed cancellation after retaining the invocation records and
+settling the grants. Under its finite output demand, the provider offers each
 parent one eligible variant per pass in canonical parent order. An unchanged
 parent participates in the first pass. Worker count and cached typed
 candidates are invocation-local execution policy. A cache entry uses the

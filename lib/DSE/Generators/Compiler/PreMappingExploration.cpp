@@ -1006,6 +1006,12 @@ exploreStructuredCompilationToPreMapping(
             addBudgetRecord(
                 coordinate, planningDispositionForIncomplete(
                                 incomplete->reason));
+            if (isCancellationReason(incomplete->reason))
+              return incompleteAt(
+                  PreMappingCheckpointBoundary::OwnershipGeneration,
+                  incomplete->reason, retainedSemanticCandidates(),
+                  std::move(satisfiedEvidence),
+                  std::move(planGenerateInvocations));
             continue;
           }
 

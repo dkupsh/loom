@@ -198,7 +198,7 @@ const CandidateGeneratorOwnerLineagePayloadContract lineageContract{
 const CandidateGeneratorDescriptor descriptor{
     structuredScheduleCandidateGeneratorKind,
     "compiler.structured_schedule",
-    "loom.compiler.structured_schedule.generator.v16",
+    "loom.compiler.structured_schedule.generator.v17",
     inputSlots,
     outputSlots,
     ResolvedDseConfigViewContract{descriptorBytes(), validateConfig},
@@ -304,6 +304,9 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
       boundedLanes
           ? std::optional<std::uint64_t>(unchangedCount + scheduleSlots)
           : maximumOutputs;
+  const auto outputGrantFull = [&] {
+    return maximumOutputs && outputs.size() == *maximumOutputs;
+  };
   bool truncated = false;
   bool cancelled = false;
   std::vector<CandidateGeneratorLineageEdge> lineageEdges;
@@ -498,6 +501,8 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
       cancelled = true;
       break;
     }
+    if (outputGrantFull() && !deferredUnchanged.empty())
+      break;
     auto parent = frontend::importStructuredProgram(reference, store);
     if (!parent)
       return parent.takeError();
@@ -716,7 +721,7 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
     }
   }
   for (const ArtifactRootReference &reference : deferredUnchanged) {
-    if (maximumOutputs && outputs.size() == *maximumOutputs) {
+    if (outputGrantFull()) {
       truncated = true;
       break;
     }
