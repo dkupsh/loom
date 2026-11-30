@@ -5,6 +5,7 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
+#include <type_traits>
 
 namespace nb = nanobind;
 
@@ -14,8 +15,12 @@ using namespace loom::pnr;
 
 template <typename Outcome>
 nb::class_<Outcome> bindOutcome(nb::module_ &module, const char *name) {
-  return nb::class_<Outcome>(module, name)
-      .def_ro("accounting", &Outcome::accounting);
+  auto cls = nb::class_<Outcome>(module, name)
+                 .def_ro("accounting", &Outcome::accounting);
+  if constexpr (!std::is_same_v<Outcome, InvalidSpatialPnrGeneration> &&
+                !std::is_same_v<Outcome, InternalSpatialPnrGeneration>)
+    cls.def_ro("correction_trace", &Outcome::correctionTrace);
+  return cls;
 }
 
 template <typename Outcome>

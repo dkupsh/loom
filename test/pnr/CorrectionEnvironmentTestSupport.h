@@ -36,6 +36,7 @@ struct CorrectionPolicyFixture final {
   llvm::StringRef artifactStore;
   llvm::StringRef blobStore;
   llvm::StringRef policyIdentity;
+  llvm::StringRef badScoresIdentity;
   llvm::StringRef report;
 };
 

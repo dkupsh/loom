@@ -1,5 +1,7 @@
 #include "SpatialCorrectionStorage.h"
 
+#include "SpatialPnrRestart.h"
+
 #include "Observation/CorrectionObservationInternal.h"
 #include "PnR/SpatialPnrStages.h"
 #include "SpatialBindingRelationModel.h"
@@ -390,6 +392,35 @@ boundSpatialCorrectionStorage(const FrozenSpatialPnrProblem &problem) {
                                         {layout.base.nodes.kind.size(),
                                          layout.maximumArcs, d.anchors,
                                          layout.maximumDomain}};
+}
+
+llvm::Expected<std::uint64_t>
+boundSpatialCorrectionTraceStorage(const FrozenSpatialPnrProblem &problem) {
+  const auto &search = problem.config().policy().search;
+  const auto anchors = problem.correctionObservation().anchors;
+  auto steps = spatialCorrectionStepLimit(*search.correctionPolicy(), anchors);
+  if (!steps)
+    return steps.takeError();
+
+  ByteBound trace;
+  const auto restarts = search.initializer.seedAttemptCount;
+  // Fixed descriptor/root framing and encode/store buffers.
+  trace.add(4096);
+  trace.add(2 * sizeof(SpatialCorrectionTraceSlot), {restarts});
+  trace.add(
+      2 * sizeof(std::pair<std::uint64_t, SpatialCorrectionRestartTransitions>),
+      {restarts});
+  // One candidate reference and slot header per restart, including its
+  // representation in the encoded trace and the store's framing.
+  trace.add(512, {restarts});
+  trace.add(sizeof(SpatialCorrectionTraceDecision),
+            {restarts, anchors ? *steps : 0});
+  // The writer grows geometrically. An internal failure instead renders
+  // the decisions into a diagnostic.
+  trace.add(std::max<std::uint64_t>(
+                3 * maximumSpatialCorrectionTraceDecisionWireBytes(), 512),
+            {restarts, anchors ? *steps : 0});
+  return trace.finish();
 }
 
 llvm::Expected<std::uint64_t> boundSpatialCorrectionBuiltinScratch(

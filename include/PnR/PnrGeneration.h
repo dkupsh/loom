@@ -8,9 +8,9 @@ namespace loom::pnr {
 /// Completeness of one provider's configured finite PnR work, independent of
 /// the validity of every candidate already published by that invocation.
 enum class PnrGenerationTermination : std::uint8_t {
-  FixedAttemptsCompleted,
-  SemanticLimitReached,
-  ProofNotEstablished,
+  FixedAttemptsCompleted = 0,
+  SemanticLimitReached = 1,
+  ProofNotEstablished = 2,
 };
 
 } // namespace loom::pnr

@@ -130,6 +130,8 @@ prepareSpatialPnrRestarts(const SpatialPnrGenerationInputs &inputs) {
   if (inputs.executionControl.stopRequested())
     return SpatialPnrInterruptionStage::FrozenModelConstruction;
 
+  // Freeze has resolved whole-domain proofs. Both learned invocation forms
+  // check the static observation here before the builtin pre-restart checks.
   if (inputs.config.policy().search.correctionPolicy())
     if (const auto &failure = correctionObservationAdmission(**problem))
       return SpatialPnrGenerationOutcome{UnsupportedSpatialPnrGeneration{

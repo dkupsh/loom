@@ -101,6 +101,8 @@ references, canonical Spatial config bytes, and the Artifact Store. For
 inference it also takes a Blob Store and the bundle reference. Annealing
 uses the same entry point without a bundle. The invocation returns a typed
 Spatial PnR outcome with accounting and any published Mapping references.
+An admitted inference outcome that publishes a trace also returns its exact
+Artifact reference as `correction_trace`.
 Refused root content returns `Invalid(FrozenInput)` and an Artifact Store
 I/O failure returns `InternalError` with an Artifact I/O abort. An interrupted
 result includes the owner's complete interruption snapshot.
@@ -439,8 +441,11 @@ that fails decides the outcome.
 
 Two outcomes publish no trace: `InternalError`, whose diagnostics carry the
 decisions taken, and an `Invalid` reached by frozen-input validation, which
-is an Input Admission failure. This profile owns the family, schema
-`loom.spatial_pnr.correction_trace 1.0`:
+is an Input Admission failure. An interruption observed during Input Admission has no trace. An interruption
+after admission publishes the recorded transitions, including an empty slot
+list if processing stopped before the first restart. Publication errors
+return `InternalError`, with the Artifact I/O abort for store I/O failures.
+This profile owns the family, schema `loom.spatial_pnr.correction_trace 1.0`:
 
 ```text
 SpatialCorrectionTrace {
@@ -498,7 +503,9 @@ SpatialCorrectionTrace {
   frames it.
 
 `policy_bundle` is provenance. Strict import checks its schema descriptor and
-identity syntax but never resolves it, so replay needs no bundle.
+identity syntax but never resolves it, so replay needs no bundle. Strict
+import resolves the four problem roots. Candidate references are expected
+output identities, so they may be absent from the importing store.
 
 Trace validation runs in three places:
 
@@ -711,7 +718,9 @@ running a calibration restart. Each worker's correction storage is bounded
 deterministically:
 
 * native observation buffers are sized by the frozen problem;
-* the decision trace holds at most the step limit decisions; and
+* each restart holds at most the step limit decisions, and inference
+  admission reserves their invocation-wide retention and trace encoding
+  across all configured slots; and
 * the three retained incumbents are each bounded by their retained
   representation: a fully routed snapshot by frozen-problem bounds on all of
   its fields, namely its binding, attachment, and memory selections, its

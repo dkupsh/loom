@@ -19,6 +19,9 @@ struct SpatialCorrectionStorageBounds final {
 llvm::Expected<SpatialCorrectionStorageBounds>
 boundSpatialCorrectionStorage(const FrozenSpatialPnrProblem &problem);
 
+llvm::Expected<std::uint64_t>
+boundSpatialCorrectionTraceStorage(const FrozenSpatialPnrProblem &problem);
+
 llvm::Expected<std::uint64_t> boundSpatialCorrectionBuiltinScratch(
     const FrozenSpatialPnrProblem &problem,
     const SpatialCorrectionStorageBounds &correction);

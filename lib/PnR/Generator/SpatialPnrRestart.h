@@ -1,7 +1,7 @@
 #ifndef LOOM_PNR_GENERATOR_SPATIALPNRRESTART_H
 #define LOOM_PNR_GENERATOR_SPATIALPNRRESTART_H
 
-#include "PnR/SpatialCorrection.h"
+#include "PnR/SpatialCorrectionTrace.h"
 #include "PnR/SpatialPnrGenerator.h"
 
 namespace loom::learned {
@@ -50,6 +50,11 @@ struct SpatialCorrectionRestartSummary final {
   std::optional<dse::ObjectiveVector> handoffObjective;
 };
 
+struct SpatialCorrectionRestartTransitions final {
+  std::vector<SpatialCorrectionTraceDecision> decisions;
+  std::optional<SpatialCorrectionEnding> ending;
+};
+
 struct SpatialRestartResult final {
   SpatialRestartDisposition disposition = SpatialRestartDisposition::Internal;
   SpatialPnrGenerationAccounting accounting;
@@ -68,6 +73,8 @@ struct SpatialRestartResult final {
   std::optional<std::uint64_t> unplacedRealizations = std::nullopt;
   std::optional<SpatialPnrExecutionAbort> abort = std::nullopt;
   std::uint64_t workerScratchReservationBytes = 0;
+  std::optional<SpatialCorrectionRestartTransitions> correctionTransitions =
+      std::nullopt;
 };
 
 SpatialRestartResult
@@ -80,6 +87,13 @@ SpatialRestartResult runSpatialCorrectionRestart(
     const SpatialPnrCorrectionInputs &inputs,
     const learned::ScriptedPolicy *scorer, std::uint64_t samplingSeed,
     ExecutionControlView control);
+
+std::size_t maximumSpatialCorrectionTraceDecisionWireBytes();
+
+/// Publishes the invocation reducer's one terminal trace.
+llvm::Expected<ArtifactRootReference>
+publishSpatialCorrectionTrace(const SpatialCorrectionTrace &trace,
+                              const ArtifactStore &store);
 
 void emitSpatialCorrectionRestart(std::uint32_t attempt,
                                   const SpatialRestartResult &result,

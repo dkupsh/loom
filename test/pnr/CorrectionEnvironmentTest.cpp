@@ -3,17 +3,21 @@
 
 #include "Common/BlobStore.h"
 #include "Config/ResolvedConfig.h"
+#include "Fabric/Artifact/FabricArtifact.h"
 #include "LearnedPolicy/CorrectionPolicyContract.h"
 #include "PnR/CorrectionEnvironment/CorrectionReward.h"
 #include "PnR/Generator/SpatialCorrectionStorage.h"
 #include "PnR/SpatialAnnealingSearch.h"
 #include "PnR/SpatialCanonicalSeed.h"
+#include "PnR/SpatialCorrectionTrace.h"
 #include "PnR/SpatialPnrStages.h"
 
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/JSON.h"
+#include "llvm/Support/ThreadPool.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <cfenv>
 #include <thread>
 
 namespace loom::pnr::test {
@@ -561,6 +565,149 @@ void checkCorrectionEnvironmentTail(const ResolvedConfig &annealingBase,
           "terminal quality or reward did not score lengthened routes");
 }
 
+namespace {
+
+/// Executes the speculative slot first so its scoring failure is already
+/// recorded when the ordinal-zero candidate closes the prefix. CPU multiply
+/// overflow in the test bundle is finite under round-toward-zero.
+class OrderedCorrectionWorkers final : public llvm::ThreadPoolInterface {
+public:
+  explicit OrderedCorrectionWorkers(
+      std::optional<unsigned> failingOrdinal = std::nullopt)
+      : failingOrdinal_(failingOrdinal) {}
+
+  void wait() override {
+    std::fenv_t original;
+    require(std::fegetenv(&original) == 0,
+            "cannot read the floating-point environment");
+    while (!tasks_.empty()) {
+      const unsigned ordinal = tasks_.size() - 1;
+      require(std::fesetround(ordinal == failingOrdinal_ ? FE_TONEAREST
+                                                         : FE_TOWARDZERO) == 0,
+              "cannot select the fixture scoring rounding mode");
+      auto task = std::move(tasks_.back());
+      tasks_.pop_back();
+      task();
+    }
+    require(std::fesetenv(&original) == 0,
+            "cannot restore the floating-point environment");
+  }
+  void wait(llvm::ThreadPoolTaskGroup &) override { wait(); }
+  unsigned getMaxConcurrency() const override { return 2; }
+
+private:
+  void asyncEnqueue(llvm::unique_function<void()> task,
+                    llvm::ThreadPoolTaskGroup *) override {
+    tasks_.push_back(std::move(task));
+  }
+
+  std::optional<unsigned> failingOrdinal_;
+  std::vector<llvm::unique_function<void()>> tasks_;
+};
+
+void checkCorrectionTracePrefix(const CorrectionProblemRef &problem,
+                                ResolvedConfig config,
+                                const ArtifactRootReference &badBundle,
+                                const ArtifactStore &store,
+                                const BlobStore &blobs) {
+  auto &search = config.dse.spatialPnr.search;
+  search.completionGoal = ResolvedPnrCompletionGoal::FirstVerifiedCandidate;
+  search.initializer.seedAttemptCount = 2;
+  const auto view = take(projectResolvedSpatialPnrConfigView(config));
+  const auto dataflow =
+      take(::dataflow::importCanonicalDataflow(problem.dataflow, store));
+  const auto tech =
+      take(mapping::importTechMapping(problem.techMapping, store));
+  const auto fabric =
+      take(fabric::importEntireFabricRoot(problem.fabric, store));
+  const auto constraints = take(
+      mapping::importSpatialMappingConstraintSet(problem.constraints, store));
+  const auto timing = take(fabric::importFabricPhysicalTimingProfile(
+      problem.physicalTimingProfile, fabric.view(), store));
+  const auto adopted =
+      take(evaluation::importModelParameterBundle(badBundle, store, blobs));
+  const SpatialPnrCorrectionInputs correction{
+      SpatialCorrectionPolicyInput{badBundle, std::cref(adopted)}, {}, {}};
+  SpatialPnrGenerationInputs inputs{
+      dataflow.view(),    tech.view(), fabric.view(), timing, view,
+      constraints.view(), store};
+  inputs.correction = &correction;
+  inputs.candidateWorkerCount = 2;
+  inputs.maximumCandidatePublications = 1;
+
+  OrderedCorrectionWorkers suffixError(1);
+  const auto scored = generateSpatialMappings(inputs, suffixError);
+  const auto *generated = std::get_if<GeneratedSpatialMappings>(&scored);
+  if (const auto *failure = std::get_if<InternalSpatialPnrGeneration>(&scored))
+    fixture::fail(failure->diagnostic);
+  require(generated && generated->correctionTrace &&
+              generated->candidates.size() == 1,
+          "suffix scoring failure replaced the prefix candidate");
+  const auto trace =
+      take(importSpatialCorrectionTrace(*generated->correctionTrace, store));
+  require(trace.invocation ==
+                  describeSpatialCorrectionTraceInvocation(inputs) &&
+              trace.policyBundle == badBundle &&
+              trace.outcome ==
+                  SpatialCorrectionTraceOutcome{
+                      PnrGenerationTermination::SemanticLimitReached} &&
+              trace.candidates == generated->candidates &&
+              trace.slots.size() == 2 && trace.slots[0].restartOrdinal == 0 &&
+              trace.slots[0].stop == SpatialCorrectionSlotStop::Completed &&
+              !trace.slots[0].decisions.empty() &&
+              trace.slots[1].restartOrdinal == 1 &&
+              trace.slots[1].stop == SpatialCorrectionSlotStop::SuffixFailed &&
+              trace.slots[1].decisions.empty() && !trace.slots[1].ending,
+          "trace lost the prefix decision or misclassified the failed suffix");
+
+  OrderedCorrectionWorkers prefixError(0);
+  const auto failure = generateSpatialMappings(inputs, prefixError);
+  const auto *internal = std::get_if<InternalSpatialPnrGeneration>(&failure);
+  require(
+      internal &&
+          internal->reason == InternalSpatialPnrGenerationReason::Correction &&
+          llvm::StringRef(internal->diagnostic).contains("logits violate") &&
+          llvm::StringRef(internal->diagnostic)
+              .contains("restart 1 correction decisions"),
+      "prefix scoring failure lost its owner or recorded diagnostics");
+  OrderedCorrectionWorkers pendingSuffix;
+  const auto bothScored = generateSpatialMappings(inputs, pendingSuffix);
+  const auto *first = std::get_if<GeneratedSpatialMappings>(&bothScored);
+  require(first && first->correctionTrace,
+          "prefix success did not publish a trace");
+  const auto pending =
+      take(importSpatialCorrectionTrace(*first->correctionTrace, store));
+  require(first->accounting.finalizedRestarts == 1 &&
+              pending.slots.size() == 2 &&
+              pending.slots[1].stop == SpatialCorrectionSlotStop::Interrupted &&
+              pending.slots[1].ending && !pending.slots[1].decisions.empty(),
+          "prefix closure completed an undecided suffix candidate");
+  struct AdmissionControl final {
+    mutable unsigned polls = 0;
+  } admissionControl;
+  inputs.executionControl =
+      ExecutionControlView(&admissionControl, [](const void *value) {
+        return ++static_cast<const AdmissionControl *>(value)->polls > 1;
+      });
+  const auto interrupted = generateSpatialMappings(inputs);
+  const auto *stopped =
+      std::get_if<InterruptedSpatialPnrGeneration>(&interrupted);
+  require(stopped && stopped->correctionTrace &&
+              stopped->snapshot.stage ==
+                  SpatialPnrInterruptionStage::FrozenModelConstruction,
+          "interruption after Input Admission failed to publish a trace");
+  const auto zeroSlots =
+      take(importSpatialCorrectionTrace(*stopped->correctionTrace, store));
+  require(zeroSlots.slots.empty() && zeroSlots.candidates.empty() &&
+              std::holds_alternative<SpatialCorrectionTraceInterrupted>(
+                  zeroSlots.outcome),
+          "pre-restart interruption recorded spurious search work");
+  llvm::outs() << "correction trace classified an identical prefix and suffix "
+                  "scoring failure\n";
+}
+
+} // namespace
+
 void checkCorrectionPolicyInference(const CorrectionPolicyFixture &fixture,
                                     const ResolvedConfig &annealingBase,
                                     const ResolvedConfig &learnedConfig,
@@ -571,10 +718,16 @@ void checkCorrectionPolicyInference(const CorrectionPolicyFixture &fixture,
   const auto counterpart = counterpartFor(annealingBase, learnedConfig);
   const BlobStore blobs(fixture.blobStore);
   const auto schema = evaluation::modelParameterBundleSchema;
-  const ArtifactRootReference bundle{
-      schema.identity.str(), schema.version,
-      take(ArtifactIdentity::fromBytes(
-          llvm::arrayRefFromStringRef(llvm::fromHex(fixture.policyIdentity))))};
+  const auto bundleRef = [&](llvm::StringRef identity) {
+    return ArtifactRootReference{
+        schema.identity.str(), schema.version,
+        take(ArtifactIdentity::fromBytes(
+            llvm::arrayRefFromStringRef(llvm::fromHex(identity))))};
+  };
+  const auto bundle = bundleRef(fixture.policyIdentity);
+  checkCorrectionTracePrefix(problem, learnedConfig,
+                             bundleRef(fixture.badScoresIdentity), store,
+                             blobs);
 
   const auto count = config.policy().search.initializer.seedAttemptCount;
   std::vector<std::vector<SpatialCorrectionAction>> actions(count);
@@ -606,8 +759,9 @@ void checkCorrectionPolicyInference(const CorrectionPolicyFixture &fixture,
           "fixture requires nonempty inference scratch");
   const std::uint64_t withoutBuiltin =
       frozen->statistics().context.retainedBytes +
-      native.sharedObservationBytes + native.workerBytes +
-      runtime->sharedBytes + runtime->workerBytes;
+      native.sharedObservationBytes +
+      take(detail::boundSpatialCorrectionTraceStorage(*frozen)) +
+      native.workerBytes + runtime->sharedBytes + runtime->workerBytes;
   const auto builtin =
       take(detail::boundSpatialCorrectionBuiltinScratch(*frozen, native));
   const auto minimum = withoutBuiltin + builtin;
@@ -654,8 +808,67 @@ void checkCorrectionPolicyInference(const CorrectionPolicyFixture &fixture,
           std::get_if<IncompleteSpatialPnrGeneration>(&scored))
     fixture::fail(incomplete->diagnostic);
   const auto *generated = std::get_if<GeneratedSpatialMappings>(&scored);
-  require(generated && !generated->candidates.empty(),
-          "native inference did not publish a Mapping");
+  require(generated && !generated->candidates.empty() &&
+              generated->correctionTrace,
+          "native inference did not publish a Mapping and trace");
+  auto trace =
+      take(importSpatialCorrectionTrace(*generated->correctionTrace, store));
+  require(trace.policyBundle == bundle &&
+              trace.candidates == generated->candidates &&
+              trace.slots.size() == count,
+          "native trace lost the bundle, candidates or slots");
+  for (const auto &[ordinal, slot] : llvm::enumerate(trace.slots))
+    require(slot.restartOrdinal == ordinal &&
+                slot.stop == SpatialCorrectionSlotStop::Completed &&
+                slot.decisions.size() == slots[ordinal]->decisions.size() &&
+                slot.ending == slots[ordinal]->ending,
+            "native trace differs from the correction transition observer");
+
+  const std::array<std::uint8_t, ArtifactIdentity::byteSize> absentBundle{};
+  trace.policyBundle.artifact = take(ArtifactIdentity::fromBytes(absentBundle));
+  auto opaqueBytes = take(encodeSpatialCorrectionTrace(trace));
+  const ArtifactRootReference opaqueReference{
+      spatialCorrectionTraceSchema.identity.str(),
+      spatialCorrectionTraceSchema.version,
+      take(store.put(spatialCorrectionTraceSchema, opaqueBytes))};
+  require(take(importSpatialCorrectionTrace(opaqueReference, store)) == trace,
+          "strict trace import resolved its absent policy bundle");
+  auto bytes = opaqueBytes.bytes();
+  std::vector<std::uint8_t> trailing(bytes.begin(), bytes.end());
+  trailing.push_back(0);
+  auto malformed =
+      decodeSpatialCorrectionTrace(CanonicalSemanticBytes(std::move(trailing)));
+  require(!malformed, "strict trace decoder accepted trailing bytes");
+  llvm::consumeError(malformed.takeError());
+
+  bool stopBeforeFinalization = false;
+  const ExecutionControlView control(
+      &stopBeforeFinalization,
+      [](const void *value) { return *static_cast<const bool *>(value); });
+  const auto stop = [&](std::uint32_t, llvm::ArrayRef<SpatialCorrectionAction>,
+                        std::optional<SpatialCorrectionEnding>) {
+    stopBeforeFinalization = true;
+  };
+  SpatialPnrCorrectionInputs stoppable = inference;
+  stoppable.record = stop;
+  const auto interrupted =
+      generateSpatialMappingsFromRefs(problem, configBytes(config), store,
+                                      &stoppable, 1, std::nullopt, control);
+  const auto *stopped =
+      std::get_if<InterruptedSpatialPnrGeneration>(&interrupted);
+  require(stopped && stopped->correctionTrace && stopped->candidates.empty() &&
+              stopped->snapshot.stage ==
+                  SpatialPnrInterruptionStage::CandidateFinalization,
+          "interrupted finalization failed to publish its trace");
+  const auto interruptedTrace =
+      take(importSpatialCorrectionTrace(*stopped->correctionTrace, store));
+  require(
+      interruptedTrace.slots.size() == 1 &&
+          interruptedTrace.slots[0].stop ==
+              SpatialCorrectionSlotStop::Interrupted &&
+          !interruptedTrace.slots[0].decisions.empty() &&
+          interruptedTrace.slots[0].ending,
+      "interruption erased transitions or completed a pending finalization");
   const auto replayed =
       invoke({std::nullopt, SpatialCorrectionReplay{slots}, {}});
   const auto *withoutBundle = std::get_if<GeneratedSpatialMappings>(&replayed);
