@@ -1156,19 +1156,24 @@ target-code-generation choice may cross the ExecutionShape boundary.
 The `loom.structured_execution_shape_generator.config.2.0` component view
 records the search order for
 `loom.compiler.structured_execution_shape.generator.v4`. The canonical order
-offers all eligible variants of each parent in turn. When the normal
-pre-Mapping ownership search produces no feasible candidate, the coordinator
-may revisit coordinates that recorded a typed ExecutionShape or Schedule
+offers all eligible variants of each parent in turn. Variants and unchanged
+parents share the output grant, so variants of earlier parents can exhaust
+the grant before a later parent can pass through. If the grant excludes an
+eligible output, the generator returns `SemanticLimitReached` with the
+outputs already published.
+
+When the normal pre-Mapping ownership search produces no feasible candidate,
+the coordinator may revisit coordinates that recorded a typed ExecutionShape or Schedule
 search limit. The expansion uses balanced schedule reservations and the
 remaining frontier grants, and retains the original
 Generate evidence. If ownership generation is interrupted, the checkpoint
 reports the typed cancellation after retaining the invocation records and
-settling the grants. Under its finite output demand, the provider offers each
-parent one eligible variant per pass in canonical parent order. An unchanged
-parent participates in the first pass. Worker count and cached typed
-candidates are invocation-local execution policy. A cache entry uses the
-exact Structured Artifact reference and must match its validated canonical
-bytes.
+settling the grants. Under a finite output demand, the parent-breadth order
+offers each parent one eligible variant per pass in canonical parent order.
+An unchanged parent participates in the first pass. Worker count and cached
+typed candidates are invocation-local execution policy. A cache entry uses
+the exact Structured Artifact reference and must match its validated
+canonical bytes.
 
 ### Structured SpecialMathAccuracy Generator
 
@@ -1903,6 +1908,11 @@ Spatial, and waits before the Instruction Core performs the original
 pointer calculation and writeback. This preserves the order even when the
 packed read aliases the cursor slot. Returning the packed scalar uses the
 ordinary caller-owned result storage.
+
+Ownership applies its publication grant to distinct successfully materialized
+accelerator candidates. A materialization attempt that ends in an exact
+refusal consumes the attempt and leaves the publication slot available to
+another successfully materialized candidate.
 
 When pre-Mapping completes without a feasible candidate, the CLI planning
 evidence supplies `scope_dispositions` and `finalization_rejections`. Each
