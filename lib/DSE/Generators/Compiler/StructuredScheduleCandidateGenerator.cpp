@@ -13,6 +13,7 @@
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Error.h"
 
 #include <algorithm>
@@ -198,7 +199,7 @@ const CandidateGeneratorOwnerLineagePayloadContract lineageContract{
 const CandidateGeneratorDescriptor descriptor{
     structuredScheduleCandidateGeneratorKind,
     "compiler.structured_schedule",
-    "loom.compiler.structured_schedule.generator.v18",
+    "loom.compiler.structured_schedule.generator.v19",
     inputSlots,
     outputSlots,
     ResolvedDseConfigViewContract{descriptorBytes(), validateConfig},
@@ -352,6 +353,12 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
           fields["refusal_kind_ordinal"] = static_cast<std::uint64_t>(kind);
         });
   };
+  const auto retainScheduleRefusal =
+      [&](const frontend::StructuredScopRefusal &refusal) {
+        if (invocation)
+          detail::StructuredOwnershipInvocationAccess::recordScheduleRefusal(
+              *invocation, refusal);
+      };
   const auto accountDecisionDomain =
       [&](const frontend::StructuredScheduleDecisionDomain &domain)
       -> llvm::Error {
@@ -359,8 +366,19 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
         std::numeric_limits<std::uint64_t>::max() - inspectedLoopScopes)
       return invalid("loop-scope accounting overflows u64");
     inspectedLoopScopes += domain.inspectedLoopScopes;
-    for (const frontend::StructuredScopRefusal &refusal : domain.refusals)
+    truncated |= domain.scopeDomainTruncated;
+    const bool logicalDomainRequired =
+        config->generationIntent() ==
+        StructuredScheduleGenerationIntent::RequireLogicalThreadDomain;
+    for (const frontend::StructuredScopRefusal &refusal : domain.refusals) {
       recordScopRefusal(refusal.loop, refusal.kind);
+      if (logicalDomainRequired &&
+          llvm::none_of(domain.proposals, [&](const auto &proposal) {
+            return proposal.decision().loop == refusal.loop &&
+                   producesLogicalThreadDomain(proposal.decision());
+          }))
+        retainScheduleRefusal(refusal);
+    }
     if (domain.inspectedDecisionCoordinates >
         std::numeric_limits<std::uint64_t>::max() -
             inspectedDecisionCoordinates)
@@ -413,6 +431,7 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
           [&](const frontend::StructuredScheduleProposalRefusal &error) {
             rejected = true;
             recordScopRefusal(error.loop(), error.kind());
+            retainScheduleRefusal({error.loop(), error.kind()});
           },
           [&](const frontend::SpatialOwnershipCandidateRejection &error)
               -> llvm::Error {
@@ -427,7 +446,7 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
                 ExactFabricInadmissible:
               ++exactFabricRejectedLogicalDomainCount;
               break;
-              }
+            }
             if (invocation)
               return detail::StructuredOwnershipInvocationAccess::
                   recordFinalizationRejection(
@@ -578,6 +597,7 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
               frontend::structuredScheduleProposalAvailabilityRefusal(
                   proposal)) {
         recordScopRefusal(decision.loop, *refusal);
+        retainScheduleRefusal({decision.loop, *refusal});
         continue;
       }
       if (config->generationIntent() ==

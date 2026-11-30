@@ -215,6 +215,23 @@ void noFeasibleOutcomePreservesTypedCause() {
               PairDisposition::NoPromisingCandidate,
           "exact candidate rejection became an incomplete outcome");
 
+  exactRejection.refusalCauses.push_back(
+      {loom::frontend::SpatialOwnershipCandidateRejectionKind::
+           ExactFabricInadmissible,
+       "missing Fabric resource", std::nullopt});
+  require(classifyPreMappingNoFeasibleOutcome(exactRejection) ==
+              PairDisposition::ExactHardwareIncompatible,
+          "common exact Fabric refusal did not explain the pair");
+  exactRejection.scheduleRefusals.push_back(
+      {{take(loom::ArtifactIdentity::fromBytes(
+            loom::ArtifactIdentity::Storage{})),
+        loom::frontend::StructuredEntityKind::Operation, 0},
+       loom::frontend::StructuredScopRefusalKind::UnsupportedEffect});
+  require(classifyPreMappingNoFeasibleOutcome(exactRejection) ==
+              PairDisposition::NoPromisingCandidate,
+          "Fabric refusal masked a separate terminal schedule refusal");
+  exactRejection.scheduleRefusals.clear();
+
   exactRejection.completeness.selectionComplete = false;
   require(classifyPreMappingNoFeasibleOutcome(exactRejection) ==
               PairDisposition::MappingProofNotEstablished,

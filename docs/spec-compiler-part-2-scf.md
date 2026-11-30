@@ -1120,9 +1120,12 @@ slot available.
 When every unchanged parent already fits, Schedule can use the remaining
 output grant for decisions within its existing materialization grant.
 An eligible decision left outside either grant produces `SemanticLimitReached`.
+Schedule and MemoryCommunication propagate an omitted scope as the same
+limit. Visiting the last eligible scope exactly at the grant completes the
+scope domain.
 
 The provider for this behavior has implementation semantic identity
-`loom.compiler.structured_schedule.generator.v18`. Results from an earlier
+`loom.compiler.structured_schedule.generator.v19`. Results from an earlier
 semantic identity cannot be reinterpreted as this candidate domain.
 
 ### Structured ExecutionShape Generator
@@ -1262,10 +1265,11 @@ decision payload are rejected rather than reinterpreted.
 
 The provider for this catalog, decision schema, and component-view schema has
 implementation semantic identity
-`loom.compiler.structured_memory_communication.generator.v4`. The existing
+`loom.compiler.structured_memory_communication.generator.v5`. The existing
 `loom.compiler.structured_memory_communication.generator.v1`,
-`loom.compiler.structured_memory_communication.generator.v2`, and
-`loom.compiler.structured_memory_communication.generator.v3` identities remain
+`loom.compiler.structured_memory_communication.generator.v2`,
+`loom.compiler.structured_memory_communication.generator.v3`, and
+`loom.compiler.structured_memory_communication.generator.v4` identities remain
 bound to their incompatible historical behavior and cannot be reinterpreted.
 Registry, manifest, cache, replay, and lineage validation must therefore
 distinguish the providers without a compatibility switch.
@@ -1501,8 +1505,10 @@ state, worker completion order, or wall time part of selection.
 For the terminal semantic-conformance gate, the planner reserves replay
 slots up to the bounded analytical exposure and the remaining replay grant.
 The terminal TopK remains the requested survivor width. A completed mismatch
-can expose the next ranked candidate inside that grant. When the grant leaves
-analytic candidates untried and no candidate survives, the result is incomplete.
+can expose the next ranked candidate inside that grant. The analytic ledger
+counts actual requests at both Promote nodes. The cached planner lookup
+reuses the evidence. When the grant leaves analytic candidates untried and no
+candidate survives, the result is incomplete.
 
 The descriptor-owned source-activity projection resolves this condition before
 ownership candidate cloning or publication. Such a scope is outside that exact
@@ -1917,9 +1923,12 @@ ownership search whose candidates all close with typed refusals also lists
 the distinct row causes in `refusal_causes`. A single entry identifies the
 common refusal. Exact Fabric refusals carry the rejected operation's full
 signature or memory contract. Completed replay mismatches carry their count
-under `functional_mismatch`. An empty frontier with omitted coordinate,
-materialization, evaluation, replay, or promotion work remains incomplete
-even before any candidate is retained.
+under `functional_mismatch`. Terminal Schedule refusals retain their loop
+references and typed SCoP reasons. The CLI and the application pair decision
+use a common ownership refusal only when every terminal cause agrees.
+An empty frontier with omitted coordinate, materialization, evaluation, replay,
+or promotion work remains incomplete even before any candidate is retained.
+The frontier policy digest identifies this replay allocation rule.
 
 Sn uses two ownership carriers:
 

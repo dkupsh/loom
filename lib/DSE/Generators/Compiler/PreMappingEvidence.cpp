@@ -108,6 +108,20 @@ void addOwnershipRefusals(
   object["finalization_rejections"] = std::move(finalization);
 }
 
+void addScheduleRefusals(
+    llvm::json::Object &object,
+    llvm::ArrayRef<frontend::StructuredScopRefusal> refusals) {
+  if (refusals.empty())
+    return;
+  llvm::json::Array entries;
+  for (const auto &refusal : refusals)
+    entries.push_back(llvm::json::Object{
+        {"loop", encodeStructuredRoot(refusal.loop)},
+        {"refusal_kind",
+         frontend::structuredScopRefusalKindSpelling(refusal.kind)}});
+  object["schedule_refusals"] = std::move(entries);
+}
+
 llvm::json::Object
 serializeTemporalWitness(const PreMappingTemporalWitness &witness) {
   return llvm::json::Object{
@@ -510,10 +524,21 @@ llvm::json::Object serializePreMappingNoFeasibleEvidence(
   addOptionalRoot(object, "runtime_input", outcome.runtimeInput);
   addOwnershipRefusals(object, outcome.dispositions,
                        outcome.finalizationRejections);
-  if (!outcome.refusalCauses.empty() || outcome.functionallyRefutedCandidates) {
+  addScheduleRefusals(object, outcome.scheduleRefusals);
+  if (!outcome.refusalCauses.empty() || outcome.functionallyRefutedCandidates ||
+      !outcome.scheduleRefusals.empty()) {
     llvm::json::Array causes;
     for (const auto &cause : outcome.refusalCauses)
       causes.push_back(serializeOwnershipRejection(cause));
+    std::vector<frontend::StructuredScopRefusalKind> scheduleKinds;
+    for (const auto &refusal : outcome.scheduleRefusals)
+      if (!llvm::is_contained(scheduleKinds, refusal.kind)) {
+        scheduleKinds.push_back(refusal.kind);
+        causes.push_back(llvm::json::Object{
+            {"rejection_kind", "schedule_refusal"},
+            {"refusal_kind",
+             frontend::structuredScopRefusalKindSpelling(refusal.kind)}});
+      }
     if (outcome.functionallyRefutedCandidates)
       causes.push_back(llvm::json::Object{
           {"rejection_kind", "functional_mismatch"},
@@ -540,6 +565,7 @@ llvm::json::Object serializePreMappingIncompleteEvidence(
       !incomplete.finalizationRejections.empty())
     addOwnershipRefusals(object, incomplete.dispositions,
                          incomplete.finalizationRejections);
+  addScheduleRefusals(object, incomplete.scheduleRefusals);
   if (incomplete.checkpoint) {
     const PreMappingCheckpoint &checkpoint = *incomplete.checkpoint;
     llvm::json::Array retained;

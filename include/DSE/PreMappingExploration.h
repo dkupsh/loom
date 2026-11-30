@@ -1,14 +1,15 @@
 #ifndef LOOM_DSE_PREMAPPINGEXPLORATION_H
 #define LOOM_DSE_PREMAPPINGEXPLORATION_H
 
+#include "Common/ExecutionControl.h"
 #include "DSE/Plan.h"
 #include "DSE/PreMappingFrontier.h"
 #include "DSE/StructuredOwnership.h"
 #include "DSE/StructuredOwnershipInvocation.h"
 #include "Evaluation/Models/SystemRuntimeAnalytic.h"
-#include "Common/ExecutionControl.h"
 #include "Frontend/Analysis/StructuredProtocolDependencies.h"
 #include "Frontend/Compilation/PreMappingCompilation.h"
+#include "Frontend/Compilation/StructuredScop.h"
 
 #include "llvm/Support/Error.h"
 
@@ -269,6 +270,15 @@ struct CompletedPreMappingNoFeasibleCandidate final {
   std::vector<StructuredOwnershipCandidateRejectionRecord> refusalCauses{};
   /// Completed functional mismatch findings within the adjudicated search.
   std::uint64_t functionallyRefutedCandidates = 0;
+  std::vector<frontend::StructuredScopRefusal> scheduleRefusals{};
+
+  const StructuredOwnershipCandidateRejectionRecord *
+  commonOwnershipRefusal() const {
+    if (!completeness.exactComplete() || refusalCauses.size() != 1 ||
+        functionallyRefutedCandidates || !scheduleRefusals.empty())
+      return nullptr;
+    return &refusalCauses.front();
+  }
 };
 
 struct IncompletePreMappingExploration final {
@@ -292,6 +302,7 @@ struct IncompletePreMappingExploration final {
   std::vector<StructuredOwnershipFinalizationRejection>
       finalizationRejections{};
   std::vector<StructuredOwnershipCandidateDisposition> dispositions{};
+  std::vector<frontend::StructuredScopRefusal> scheduleRefusals{};
 };
 
 using PreMappingExplorationOutcome =

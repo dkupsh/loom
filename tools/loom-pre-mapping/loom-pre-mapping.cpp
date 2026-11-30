@@ -548,11 +548,10 @@ int main(int argc, char **argv) {
       if (::llvm::Error error =
               writeJsonEvidenceFile(countsFilename, std::move(evidence)))
         return reportError(std::move(error));
-      if (noFeasible->refusalCauses.size() == 1 &&
-          noFeasible->functionallyRefutedCandidates == 0)
+      if (const auto *cause = noFeasible->commonOwnershipRefusal())
         return reportError(::llvm::createStringError(
             ::llvm::inconvertibleErrorCode(), "central DSE refused: %s",
-            noFeasible->refusalCauses.front().message.c_str()));
+            cause->message.c_str()));
       return reportError(::llvm::createStringError(
           ::llvm::inconvertibleErrorCode(),
           "central DSE completed without a feasible candidate after %" PRIu64

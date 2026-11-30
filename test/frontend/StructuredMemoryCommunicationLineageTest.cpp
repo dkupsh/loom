@@ -490,8 +490,8 @@ void catalogLineageIsClosed(llvm::StringRef directory) {
 
   if (loom::dse::structuredMemoryCommunicationCandidateGeneratorDescriptor()
           .implementationSemanticIdentity !=
-      "loom.compiler.structured_memory_communication.generator.v4")
-    fail("memory generator does not expose the v4 semantic identity");
+      "loom.compiler.structured_memory_communication.generator.v5")
+    fail("memory generator does not expose the v5 semantic identity");
   static constexpr std::array<llvm::StringLiteral, 3> legacyConfigSchemas = {
       "loom.structured_memory_communication_generator.config.1.0",
       "loom.structured_memory_communication_generator.config.2.0",

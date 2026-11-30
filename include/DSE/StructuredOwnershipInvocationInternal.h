@@ -148,6 +148,10 @@ public:
   /// Retains the typed finalization refusal of a candidate derived from one
   /// Ownership coordinate, so a domain that admits no candidate still owns
   /// the proof of why each coordinate was refused.
+  static void recordScheduleRefusal(StructuredOwnershipInvocation &invocation,
+                                    frontend::StructuredScopRefusal refusal);
+  static llvm::ArrayRef<frontend::StructuredScopRefusal>
+  scheduleRefusals(const StructuredOwnershipInvocation &invocation);
   static llvm::Error recordFinalizationRejection(
       StructuredOwnershipInvocation &invocation,
       const ArtifactRootReference &candidate,

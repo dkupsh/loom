@@ -169,6 +169,7 @@ public:
   bool generationRecorded = false;
   std::vector<StructuredOwnershipCandidateDisposition> dispositions;
   std::vector<StructuredOwnershipFinalizationRejection> finalizationRejections;
+  std::vector<frontend::StructuredScopRefusal> scheduleRefusals;
   std::map<ArtifactRootReference,
            frontend::MaterializedStructuredOwnershipCandidate,
            decltype(&artifactRootReferenceLess)>

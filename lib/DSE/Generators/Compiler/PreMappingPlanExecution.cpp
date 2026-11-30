@@ -11,7 +11,7 @@
 #include "DSE/StructuredExecutionShapeCandidateGenerator.h"
 #include "DSE/StructuredMemoryCommunicationCandidateGenerator.h"
 #include "DSE/StructuredOwnershipCandidateGenerator.h"
-#include "DSE/StructuredOwnershipInvocation.h"
+#include "DSE/StructuredOwnershipInvocationInternal.h"
 #include "DSE/StructuredScheduleCandidateGenerator.h"
 #include "DSE/StructuredSpecialMathAccuracyCandidateGenerator.h"
 #include "Evaluation/Evidence.h"
@@ -799,11 +799,6 @@ llvm::Expected<OwnershipSelectionOutcome> exploreOwnershipCandidates(
           consumedCompilerMaterializations(*selectionExecution);
       if (!programMaterializations)
         return programMaterializations.takeError();
-      const std::uint64_t evaluationCandidateCount =
-          selectionExecution->hasOutput({4, 0})
-              ? std::min<std::uint64_t>(
-                    selectionExecution->resolve({4, 0}).size(), layerWidth)
-              : 0;
       mapping_debug::emit(
           mapping_debug::Level::Detail, mapping_debug::Stage::DataflowLowering,
           mapping_debug::Event::DerivedContext,
@@ -839,7 +834,7 @@ llvm::Expected<OwnershipSelectionOutcome> exploreOwnershipCandidates(
           std::move(evidence),
           std::move(generateInvocations),
           *programMaterializations,
-          (baseline ? 1 : 0) + evaluationCandidateCount,
+          (baseline ? 1 : 0) + evaluationTiming.analyticCalls,
           evaluationTiming.functionalReplayCalls,
           evaluationTiming};
       result.resolvedDseConfigViewDigest = view->digest();
@@ -848,6 +843,11 @@ llvm::Expected<OwnershipSelectionOutcome> exploreOwnershipCandidates(
           invocation->finalizationRejections().end());
       result.dispositions.assign(invocation->dispositions().begin(),
                                  invocation->dispositions().end());
+      auto scheduleRefusals =
+          detail::StructuredOwnershipInvocationAccess::scheduleRefusals(
+              *invocation);
+      result.scheduleRefusals.assign(scheduleRefusals.begin(),
+                                     scheduleRefusals.end());
       return OwnershipSelectionOutcome{std::move(result)};
     }
     retainedIncompleteness.emplace(RetainedDsePlanIncompleteness{
@@ -941,7 +941,7 @@ llvm::Expected<OwnershipSelectionOutcome> exploreOwnershipCandidates(
       std::move(finalizationRejections),
       takeDsePlanGenerateInvocationRecords(std::move(*executed)),
       std::move(retainedIncompleteness), *programMaterializations,
-      (baseline ? 1 : 0) + evaluationCandidateCount,
+      (baseline ? 1 : 0) + evaluationTiming.analyticCalls,
       evaluationTiming.functionalReplayCalls, evaluationTiming,
       requireFunctionalReplay &&
           evaluationCandidateCount != functionallyRefutedCandidates,

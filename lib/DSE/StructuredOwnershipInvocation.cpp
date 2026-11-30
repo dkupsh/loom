@@ -718,6 +718,18 @@ detail::StructuredOwnershipInvocationAccess::recordScheduleCandidate(
   return llvm::Error::success();
 }
 
+void detail::StructuredOwnershipInvocationAccess::recordScheduleRefusal(
+    StructuredOwnershipInvocation &invocation,
+    frontend::StructuredScopRefusal refusal) {
+  invocation.impl_->scheduleRefusals.push_back(std::move(refusal));
+}
+
+llvm::ArrayRef<frontend::StructuredScopRefusal>
+detail::StructuredOwnershipInvocationAccess::scheduleRefusals(
+    const StructuredOwnershipInvocation &invocation) {
+  return invocation.impl_->scheduleRefusals;
+}
+
 llvm::Error
 detail::StructuredOwnershipInvocationAccess::recordFinalizationRejection(
     StructuredOwnershipInvocation &invocation,

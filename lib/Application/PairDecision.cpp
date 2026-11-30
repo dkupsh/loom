@@ -462,10 +462,12 @@ ApplicationPairDecisionDisposition prioritizeIncompletePairDisposition(
 
 ApplicationPairDecisionDisposition classifyPreMappingNoFeasibleOutcome(
     const dse::CompletedPreMappingNoFeasibleCandidate &outcome) {
-  // A representable candidate the exact Fabric refused is the decision; a
-  // coordinate whose schedule intent had no applicable candidate does not
-  // turn that hardware refusal into an unsupported program.
-  const bool fabricRefused = exactFabricOwnershipRejection(outcome) != nullptr;
+  if (outcome.completeness.exactComplete() &&
+      (!outcome.refusalCauses.empty() || !outcome.scheduleRefusals.empty() ||
+       outcome.functionallyRefutedCandidates))
+    return exactFabricOwnershipRejection(outcome)
+               ? ApplicationPairDecisionDisposition::ExactHardwareIncompatible
+               : ApplicationPairDecisionDisposition::NoPromisingCandidate;
   std::vector<ApplicationPairDecisionDisposition> causes;
   for (const dse::PreMappingCandidatePlanningRecord &record :
        outcome.candidateInventory) {
@@ -478,9 +480,7 @@ ApplicationPairDecisionDisposition classifyPreMappingNoFeasibleOutcome(
     case dse::PreMappingCandidatePlanningDisposition::ExactGateRejected:
       break;
     case dse::PreMappingCandidatePlanningDisposition::Unsupported:
-      if (!fabricRefused)
-        causes.push_back(
-            ApplicationPairDecisionDisposition::UnsupportedSemantic);
+      causes.push_back(ApplicationPairDecisionDisposition::UnsupportedSemantic);
       break;
     case dse::PreMappingCandidatePlanningDisposition::Unknown:
     case dse::PreMappingCandidatePlanningDisposition::Retained:
@@ -512,37 +512,18 @@ ApplicationPairDecisionDisposition classifyPreMappingNoFeasibleOutcome(
         ApplicationPairDecisionDisposition::MappingProofNotEstablished);
   if (!causes.empty())
     return prioritizeIncompletePairDisposition(causes, false);
-  // The program then keeps its verified host path, and the decision names
-  // the incompatible hardware rather than an absent candidate.
-  return fabricRefused
-             ? ApplicationPairDecisionDisposition::ExactHardwareIncompatible
-             : ApplicationPairDecisionDisposition::NoPromisingCandidate;
+  return ApplicationPairDecisionDisposition::NoPromisingCandidate;
 }
 
 const dse::StructuredOwnershipCandidateRejectionRecord *
 exactFabricOwnershipRejection(
     const dse::CompletedPreMappingNoFeasibleCandidate &outcome) {
-  // A refusal explains the outcome only when no Dataflow candidate was ever
-  // planned; once candidates exist, their own records own the reason.
-  if (llvm::any_of(outcome.candidateInventory,
-                   [](const dse::PreMappingCandidatePlanningRecord &record) {
-                     return record.structuredProgram.has_value();
-                   }))
-    return nullptr;
-  const dse::StructuredOwnershipCandidateRejectionRecord *first = nullptr;
-  for (const dse::StructuredOwnershipFinalizationRejection &finalization :
-       outcome.finalizationRejections) {
-    const dse::StructuredOwnershipCandidateRejectionRecord *rejection =
-        &finalization.rejection;
-    if (rejection->kind != frontend::SpatialOwnershipCandidateRejectionKind::
-                               ExactFabricInadmissible)
-      continue;
-    if (rejection->memoryContract)
-      return rejection;
-    if (!first)
-      first = rejection;
-  }
-  return first;
+  const auto *rejection = outcome.commonOwnershipRefusal();
+  return rejection && rejection->kind ==
+                          frontend::SpatialOwnershipCandidateRejectionKind::
+                              ExactFabricInadmissible
+             ? rejection
+             : nullptr;
 }
 
 ApplicationPairDecisionRecord deriveApplicationPairDecision(
