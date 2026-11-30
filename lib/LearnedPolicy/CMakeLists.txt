@@ -100,7 +100,7 @@ endfunction()
 if(LOOM_ENABLE_LEARNED_CORRECTION)
   loom_add_cpu_policy_runtime()
   add_executable(loom-correction-policy-digest ArchitectureDigestMain.cpp)
-  llvm_update_compile_flags(loom-correction-policy-digest)
+  target_compile_options(loom-correction-policy-digest PRIVATE -fno-exceptions)
   target_link_libraries(loom-correction-policy-digest PRIVATE
     LoomScriptedPolicyCPU LLVMSupport)
 endif()
