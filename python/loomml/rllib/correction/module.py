@@ -1,9 +1,11 @@
-"""RLlib ownership and ragged batch adaptation for the correction actor."""
+"""RLlib ownership and ragged batch adaptation for the correction policy."""
 
+from collections.abc import Mapping
 from pathlib import Path
 
 import torch
 from ray.rllib.core.columns import Columns
+from ray.rllib.core.rl_module.apis import InferenceOnlyAPI, ValueFunctionAPI
 from ray.rllib.core.rl_module.torch import TorchRLModule
 from ray.rllib.utils.spaces.ragged import RaggedBatch
 
@@ -11,6 +13,8 @@ from loomml._core import correction as native
 
 from .actor import OPERATION_TABLE_FILENAME, CorrectionActor, _row_owners, disjoint_union
 from .distribution import CANDIDATE_SET, CorrectionActionDistribution, action_inputs
+from .outcome_targets import OUTCOME_PRIORS
+from .value import OutcomeHeads, ScalarCritic, pool_nodes
 
 
 # The environment and archive use different spellings for the same columns.
@@ -93,12 +97,27 @@ def _native_candidates(observations, anchors):
     }
 
 
-class CorrectionRLModule(TorchRLModule):
-    """Own the actor and score the native domains on the two RLlib paths."""
+class CorrectionRLModule(TorchRLModule, ValueFunctionAPI, InferenceOnlyAPI):
+    """Own the actor and critic. Train priors in model_config enable the outcomes."""
 
     def setup(self):
         table = Path(__file__).with_name(OPERATION_TABLE_FILENAME)
         self.actor = CorrectionActor(table)
+        if not self.inference_only:
+            self.critic = ScalarCritic()
+            config = self.model_config
+            if isinstance(config, Mapping) and OUTCOME_PRIORS in config:
+                self.outcomes = OutcomeHeads(config[OUTCOME_PRIORS])
+
+    def get_non_inference_attributes(self):
+        return ["critic", "outcomes"]
+
+    def compute_values(self, batch, embeddings=None):
+        if embeddings is None:
+            with torch.no_grad():
+                graphs, encoding = encode_batch(self.actor, batch[Columns.OBS])
+                embeddings = pool_nodes(graphs, encoding.nodes)
+        return self.critic(embeddings)
 
     def get_inference_action_dist_cls(self):
         return CorrectionActionDistribution
@@ -135,7 +154,7 @@ class CorrectionRLModule(TorchRLModule):
         candidates = batch[Columns.ACTION_DIST_INPUTS][CANDIDATE_SET]
         anchors = batch[Columns.ACTIONS][:, 0]
         flat, owners, lengths = _candidate_union(candidates, anchors)
-        _, anchor_logits, value_logits = self.actor.core(
+        encoding, anchor_logits, value_logits = self.actor.core(
             graphs, anchors.long(), flat, owners
         )
         logits = action_inputs(
@@ -144,4 +163,7 @@ class CorrectionRLModule(TorchRLModule):
             anchors,
             candidates,
         )
-        return {Columns.ACTION_DIST_INPUTS: logits}
+        return {
+            Columns.ACTION_DIST_INPUTS: logits,
+            Columns.EMBEDDINGS: pool_nodes(graphs, encoding.nodes),
+        }

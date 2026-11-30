@@ -1,0 +1,266 @@
+"""Exercise correction value heads through RLlib and the actor archive on CPU."""
+
+import io
+import sys
+from pathlib import Path
+from unittest.mock import patch
+from zipfile import ZipFile
+
+sys.path.insert(0, str(Path(sys.argv[1]).resolve(strict=True)))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import numpy as np
+import torch
+from ray.rllib.connectors.common import BatchIndividualItems, NumpyToTensor
+from ray.rllib.connectors.learner import (
+    AddOneTsToEpisodesAndTruncate,
+    GeneralAdvantageEstimation,
+)
+from ray.rllib.core import DEFAULT_MODULE_ID
+from ray.rllib.core.columns import Columns
+from ray.rllib.env.single_agent_episode import SingleAgentEpisode
+from ray.rllib.evaluation.postprocessing import Postprocessing
+
+from correction_actor_joint import _batch, actor_cases
+from loomml._core import correction as native
+from loomml.env.correction import (
+    ACTION_SPACE,
+    OBSERVATION_SPACE,
+    QUALITY_TARGET,
+    QUALITY_TARGET_PRESENT,
+    VIOLATIONS,
+)
+from loomml.rllib.correction.actor import GraphUnion, script_actor
+from loomml.rllib.correction.module import CorrectionRLModule
+from loomml.rllib.correction.outcome_targets import (
+    OUTCOME_PRIORS,
+    OUTCOME_TARGETS,
+    AddCorrectionOutcomeTargets,
+    outcome_priors_from_manifest,
+)
+from loomml.rllib.correction.value import pool_nodes
+from loomml.train._corpus_codec import canonical_bytes
+from loomml.train.corpus import CorrectionCorpusManifest, Split
+
+
+def check_pooling():
+    owners = torch.tensor([0, 0, 2])
+    offsets = torch.tensor([0, 2, 2, 3])
+    graphs = GraphUnion({}, owners, offsets, owners[:0], torch.zeros_like(offsets))
+    nodes = torch.tensor([[-4., 2.], [-2., 6.], [8., -9.]], requires_grad=True)
+    expected = torch.tensor([
+        [-3., 4., -6. / 2**0.5, 8. / 2**0.5, -2., 6.],
+        [0., 0., 0., 0., 0., 0.],
+        [8., -9., 8., -9., 8., -9.],
+    ])
+    pooled = pool_nodes(graphs, nodes)
+    torch.testing.assert_close(pooled, expected)
+    torch.testing.assert_close(pool_nodes(graphs, nodes[[1, 0, 2]]), expected)
+    pooled.sum().backward()
+    assert nodes.grad.isfinite().all()
+
+
+def manifest(split, starts):
+    correction, annealing = native.Corpus.current_replay()
+    return CorrectionCorpusManifest(split, canonical_bytes({
+        "schema": "loom.ml.correction_corpus 1.0",
+        "split": split.value,
+        "correction_replay_descriptor": correction,
+        "annealing_replay_descriptor": annealing,
+        "admitted": starts,
+        "rejected": [{"anchor_count": 999}],
+    }))
+
+
+def check_priors():
+    kinds = (
+        "unrouted_obligation", "capacity_overuse", "tag_unassigned", "tag_conflict",
+        "hard_progress_violation", "progress_proof_debt",
+        "runtime_counterexample_violation", "selected_handshake_violation",
+    )
+    starts = [
+        {"anchor_count": anchors, "start_violation_counts": dict(zip(kinds, counts))}
+        for anchors, counts in (
+            (2, (0, 2, 0, 0, 0, 0, 0, 0)),
+            (8, (0, 8, 1, 2, 3, 4, 5, 9)),
+        )
+    ]
+    priors = outcome_priors_from_manifest(manifest(Split.TRAIN, starts))
+    assert priors == {
+        "overuse": (0.5, 0.0), "other": (0.375, 0.5), "unrouted": (0.0, 1.0),
+    }
+    for wrong in (manifest(Split.VALIDATION, starts), manifest(Split.TRAIN, [])):
+        try:
+            outcome_priors_from_manifest(wrong)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("accepted an invalid Train prior source")
+    return priors
+
+
+def check_heads(module, batch, priors):
+    acting = module.forward_exploration(batch)
+    with patch.object(module.actor.core, "encode", wraps=module.actor.core.encode) as encode:
+        output = module.forward_train({**batch, **acting})
+        pooled = output[Columns.EMBEDDINGS]
+        values = module.compute_values(batch, embeddings=pooled)
+        assert encode.call_count == 1
+    assert values.shape == (2,)
+    torch.testing.assert_close(values, module.compute_values(batch))
+    values.sum().backward()
+    assert all(p.grad is not None for p in module.critic.parameters())
+    assert all(p.grad is None for p in module.actor.parameters())
+    assert all(p.grad is None for p in module.outcomes.parameters())
+
+    outcome_heads = module.outcomes.heads
+    normalizers = [module.critic.network[0], *(head[0] for head in outcome_heads.values())]
+    assert len({id(norm.weight) for norm in normalizers}) == len(normalizers)
+    predictions = module.outcomes(pooled).predictions
+    for name, (count, _) in priors.items():
+        head = outcome_heads[name]
+        assert head[-1].weight.count_nonzero() == 0
+        torch.testing.assert_close(predictions[name][:, 0], torch.full((2,), count))
+        probability = {"overuse": 0.001, "other": 0.5, "unrouted": 0.999}[name]
+        torch.testing.assert_close(predictions[name][:, 1].sigmoid(),
+                                   torch.full((2,), probability))
+    assert outcome_heads["quality"][-1].weight.count_nonzero() == 0
+    torch.testing.assert_close(predictions["quality"], torch.full((2,), 0.5))
+
+    # Start the readouts away from zero so a missing detach would reach
+    # the encoder. Each head can also supply its own explicit channel.
+    with torch.no_grad():
+        for head in outcome_heads.values():
+            head[-1].weight.normal_()
+    for name, head in outcome_heads.items():
+        module.zero_grad(set_to_none=True)
+        leaf, predictions = module.outcomes(pooled)
+        assert leaf.is_leaf and leaf.requires_grad
+        predictions[name].sum().backward()
+        assert leaf.grad is not None and leaf.grad.count_nonzero()
+        assert all(p.grad is None for p in module.actor.parameters())
+        assert all(p.grad is not None for p in head.parameters())
+        for other, unrelated in outcome_heads.items():
+            if other != name:
+                assert all(p.grad is None for p in unrelated.parameters())
+        torch.autograd.backward(pooled, leaf.grad, retain_graph=True)
+        assert any(p.grad is not None and p.grad.count_nonzero()
+                   for p in module.actor.core.encoder.parameters())
+
+
+def episode(observation, steps, counts, quality, **kwargs):
+    terminal = {
+        VIOLATIONS: counts,
+        QUALITY_TARGET: quality if quality is not None else 0.0,
+        QUALITY_TARGET_PRESENT: quality is not None,
+    }
+    return SingleAgentEpisode(
+        observations=[observation] * (steps + 1),
+        actions=[np.zeros(2, dtype=np.int32)] * steps,
+        rewards=[1.0] * steps,
+        infos=[{}] * steps + [terminal],
+        len_lookback_buffer=0,
+        observation_space=OBSERVATION_SPACE,
+        action_space=ACTION_SPACE,
+        **kwargs,
+    ).to_numpy()
+
+
+def check_targets_and_gae(module, observations):
+    feasible, infeasible = observations
+    episodes = [
+        episode(feasible, 2, (0,) * 8, 0.625, terminated=True),
+        episode(infeasible, 3, (2, 4, 1, 2, 1, 2, 1, 1), None, terminated=True),
+        # Unplaced realizations can make an episode infeasible with zero violations.
+        episode(feasible, 1, (0,) * 8, None, terminated=True),
+    ]
+    connector = AddCorrectionOutcomeTargets()
+    for kwargs in ({}, {"truncated": True}, {"terminated": True, "t_started": 1}):
+        incomplete = episode(feasible, 1, (0,) * 8, None, **kwargs)
+        try:
+            connector(rl_module=module, batch={}, episodes=[incomplete])
+        except ValueError as error:
+            assert "complete terminated episode" in str(error)
+        else:
+            raise AssertionError("accepted an incomplete correction episode")
+
+    # PPO prepends this connector before custom target construction.
+    shared_data = {}
+    batch = AddOneTsToEpisodesAndTruncate()(
+        rl_module=module, batch={}, episodes=episodes, shared_data=shared_data
+    )
+    connector(rl_module=module, batch=batch, episodes=episodes, shared_data=shared_data)
+    for item in (BatchIndividualItems(), NumpyToTensor(as_learner_connector=True)):
+        batch = item(rl_module=module, batch=batch, episodes=episodes, shared_data=shared_data)
+    targets = batch[OUTCOME_TARGETS]
+    assert batch[Columns.LOSS_MASK].tolist() == [
+        True, True, False, True, True, True, False, True, False,
+    ]
+    for name, count in (("overuse", 4), ("other", 8), ("unrouted", 2)):
+        # The second episode has two anchors. Every other target is zero count.
+        expected = torch.tensor([[0., 1.]] * 3 + [[count / (count + 2), 0.]] * 4
+                                + [[0., 1.]] * 2)
+        torch.testing.assert_close(targets[name], expected)
+    assert targets[QUALITY_TARGET_PRESENT].dtype == torch.bool
+    assert targets[QUALITY_TARGET_PRESENT].tolist() == [True] * 3 + [False] * 6
+    torch.testing.assert_close(targets["quality"][targets[QUALITY_TARGET_PRESENT]],
+                               torch.full((3,), 0.625))
+
+    rows = [feasible] * 3 + [infeasible] * 4 + [feasible] * 2
+    tensor_rows = [{key: torch.from_numpy(col) for key, col in row.items()} for row in rows]
+    batch.update(_batch(tensor_rows))
+    batch[Columns.REWARDS] = torch.tensor(
+        [reward for sample in episodes for reward in sample.get_rewards()]
+    )
+    multi_module = module.as_multi_rl_module()
+    gae_module = multi_module[DEFAULT_MODULE_ID]
+    gae = GeneralAdvantageEstimation(gamma=1, lambda_=0.97)
+
+    def value_targets():
+        with torch.no_grad():
+            result = gae(rl_module=multi_module, batch={DEFAULT_MODULE_ID: batch},
+                         episodes=episodes)[DEFAULT_MODULE_ID]
+        return result[Postprocessing.VALUE_TARGETS][batch[Columns.LOSS_MASK]]
+
+    baseline = value_targets()
+    with torch.no_grad():
+        for head in gae_module.outcomes.heads.values():
+            head[-1].bias.add_(50)
+    torch.testing.assert_close(value_targets(), baseline, rtol=0, atol=0)
+    with torch.no_grad():
+        gae_module.critic.network[-1].bias.add_(50)
+    assert not torch.equal(value_targets(), baseline)
+
+
+def check_export(module):
+    actor_state = module.actor.state_dict()
+    assert set(module.get_state(inference_only=True)) == {
+        f"actor.{name}" for name in actor_state
+    }
+    assert any(name.startswith("outcomes.") for name in module.state_dict())
+    assert any(name.startswith("critic.") for name in module.state_dict())
+    archive = script_actor(module.actor)
+    loaded = torch.jit.load(io.BytesIO(archive))
+    assert set(loaded._c._method_names()) == {"anchor_logits", "value_logits"}
+    assert loaded.state_dict().keys() == actor_state.keys()
+    for name, value in loaded.state_dict().items():
+        torch.testing.assert_close(value, actor_state[name], rtol=0, atol=0)
+    with ZipFile(io.BytesIO(archive)) as payload:
+        for path in payload.namelist():
+            if "/code/" in path:
+                code = payload.read(path)
+                assert b"ScalarCritic" not in code and b"OutcomeHeads" not in code
+
+
+torch.manual_seed(29)
+check_pooling()
+priors = check_priors()
+module = CorrectionRLModule(
+    observation_space=OBSERVATION_SPACE, action_space=ACTION_SPACE,
+    model_config={OUTCOME_PRIORS: priors},
+)
+observations = actor_cases()
+check_heads(module, _batch([{key: torch.from_numpy(col) for key, col in row.items()}
+                           for row in observations]), priors)
+check_targets_and_gae(module, observations)
+check_export(module)

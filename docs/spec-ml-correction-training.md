@@ -404,19 +404,24 @@ encoder:
     a feasible outcome.
 
   Each count head predicts `v / (v + N)` with squared error, and `P(v = 0)`
-  with binary cross-entropy. The quality head predicts its value with squared
-  error. Count targets come from the eight exact violation counts, and the
-  quality target from the quality value, that the environment reports in
-  terminal `info`; each reaches every row of that episode in the batch,
-  which always holds the whole episode. An infeasible episode carries no
-  quality target.
+  with binary cross-entropy on its zero-count logit. `N` is the episode's
+  anchor count, as in the shaping potential. The quality head predicts its
+  value with squared error. Count targets come from the eight exact violation
+  counts, and the quality target from the quality value, that the environment
+  reports in terminal `info`. A learner connector copies these targets to
+  every row of the complete episode before batching and minibatching. The
+  terminal quality-presence bit masks out the quality target for an infeasible
+  episode. RLlib's loss mask excludes any artificial rows it adds for GAE.
 
-Every value head reads the pooled embedding: the mean, the size-normalized
-sum, and the maximum over the graph's rows, then a layer norm. Its prediction
-therefore does not depend on node order, and its input scale does not depend
-on graph size. Each outcome head adds one hidden layer of its own and a
-readout that starts at its target's prior: zero weights, with the prior level
-in the bias. A count head's priors are the means, over the admitted Train
+The pooled embedding concatenates the mean, the sum divided by the square
+root of the row count, and the elementwise maximum over a graph's encoded
+node rows. Each reduction gives a zero vector for an empty graph. Each head
+has its own affine layer norm over the concatenation, one hidden layer at
+encoder width with GELU, and a readout. Pooling is invariant to node order,
+and the layer norm normalizes the head's input scale.
+
+Each outcome readout starts with zero weights and a bias set from the
+target's prior. A count head's priors are the means, over the admitted Train
 roots, of the start value of `v / (v + N)` and of the indicator `v = 0`; the
 `v / (v + N)` readout's bias is its prior, and the `P(v = 0)` readout's bias
 is the logit of its prior clamped to `[1/1000, 999/1000]`. The quality
@@ -426,9 +431,10 @@ head's bias is the fixed value `1/2`.
 
 The actor, encoder, and scalar critic train through RLlib's PPO loss, the
 **main channel**. Each outcome head's own parameters train only on its own
-loss. On the shared encoder, each outcome head contributes one **outcome
-channel**, so that no channel pushes against the policy or a higher-priority
-head. Channels have this priority order and budget:
+loss. The outcome heads read a detached leaf of the pooled embedding. The
+training forward exposes the original differentiable embedding, so the
+learner can propagate each loss's gradient on the leaf into the shared
+encoder separately. Each **outcome channel** has a priority and budget.
 
 | Channel | Budget |
 |---|---:|
