@@ -64,7 +64,7 @@ def run_worker(site, fixture, work):
 
     invalid(invoke(), "requires one policy bundle or correction trace")
     invalid(invoke("00" * 32), "missing")
-    invalid(invoke(wrong), "bundle contract")
+    invalid(invoke(wrong), "parameter contract is unregistered")
     invalid(invoke(valid, cfg="counterpart"), "require learned correction")
     invalid(invoke(valid, cfg="overflow_config", root="small_crossbar"), "overflows")
     interrupted = invoke(valid, timeout_ms=0)
