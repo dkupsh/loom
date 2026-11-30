@@ -766,6 +766,7 @@ using ApplicationBuildPreparationOutcome = std::variant<
 /// without creating another persistent application or candidate identity.
 llvm::Expected<ApplicationBuildPreparationOutcome>
 prepareApplicationBuild(const llvm::Module &finalLinkedModule,
+                        const CompilerTargetBinding &hostCompilerTarget,
                         ApplicationBuildRequest request,
                         const ArtifactStore &artifacts, const BlobStore &blobs);
 

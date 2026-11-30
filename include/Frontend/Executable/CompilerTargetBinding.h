@@ -3,6 +3,7 @@
 
 #include "Common/Artifact.h"
 #include "Common/BlobDigest.h"
+#include "Common/InvocationRuntime.h"
 #include "Fabric/Artifact/FabricSystemContracts.h"
 #include "Fabric/Identity/FabricRefs.h"
 #include "Frontend/Payload/RelocatableAcceleratorPayload.h"
@@ -166,6 +167,7 @@ public:
   const LlvmProviderIdentity &compilerProvider() const { return provider_; }
   llvm::StringRef targetTriple() const { return targetTriple_; }
   llvm::StringRef dataLayout() const { return dataLayout_; }
+  InvocationRuntime invocationRuntime() const;
   fabric::RiscVAbi backendAbi() const { return backendAbi_; }
   CompilerObjectFormat objectFormat() const { return objectFormat_; }
   fabric::RiscVCodeModel codeModel() const { return codeModel_; }

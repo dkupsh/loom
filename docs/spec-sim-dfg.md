@@ -137,10 +137,10 @@ invocation proof for a root owner. Inline assembly in the entry or callback
 closure also makes the paths `Unsupported`.
 For attribute-based calls, the proof assumes that LLVM external declarations
 with `nocallback` do not retain the pointer argument.
-The application owner selects the invocation runtime for each execution target
-and passes that choice to root selection, path and coordinate projection, and
-HostCore staging. Prepared software carries the runtime into deployment and
-runtime validation. The static gem5 guest uses the attribute-only call boundary.
+The execution target selects the invocation runtime for root selection, path
+and coordinate projection, and HostCore staging. The compiler target binding
+selects the attribute-only call boundary for static guests. Prepared software
+carries the runtime into deployment and runtime validation.
 An unresolved `free` or replaceable C++ delete import is a typed
 `compiler_target_link_unsupported_deallocator` refusal on the final-linked
 application module before guest Artifact publication. The subsequent

@@ -356,9 +356,11 @@ The Structured analytic owner derives complete candidate host activity
 from exact block observations or total activity-preserving lineage. Its
 invocation cache retains that count and the optional Runtime estimate together
 under the exact candidate, Fabric, workload, runtime input, and resolved model
-configuration. Pre-Mapping planning copies these derived observations with the
-exact Structured root; it does not reinterpret protocol-root activity as the
-complete residual program. Source host-only Runtime is obtained through the
+configuration. Structured analytic and functional evaluation require a bound
+invocation cache that supplies the selected runtime. Pre-Mapping planning
+copies these derived observations with the exact Structured root; it does not
+reinterpret protocol-root activity as the complete residual program. Source
+host-only Runtime is obtained through the
 same model using the exact source root, before candidate enumeration. These
 are analytic picosecond observations, not native or target clock measurements.
 Candidate ranking continues to belong to the central ObjectiveProgram.

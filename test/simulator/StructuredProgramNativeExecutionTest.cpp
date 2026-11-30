@@ -2,6 +2,7 @@
 #include "Dataflow/IR/OperationSchema.h"
 #include "Frontend/IR/LoomDialect.h"
 #include "Frontend/IR/StructuredProgramArtifact.h"
+#include "NativeAllocatorRuntime.h"
 #include "Runtime/OrderedChannelABI.h"
 #include "Simulator/NativeSimulationOracle.h"
 #include "Simulator/SimulationArtifacts.h"
@@ -16,6 +17,8 @@
 #include "mlir/Parser/Parser.h"
 
 #include "llvm/ExecutionEngine/Orc/JITTargetMachineBuilder.h"
+#include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Module.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/raw_ostream.h"
@@ -1003,6 +1006,24 @@ void negativeDynamicThreadExtentFailsExecution() {
           "negative dynamic thread extent used the wrong failure class");
 }
 
+void projectedAllocatorContractMismatchIsRefused() {
+  constexpr llvm::StringLiteral test("projected allocator contract mismatch");
+  llvm::LLVMContext context;
+  llvm::Module module("allocator-contract", context);
+  auto evidence = loom::sim::native_detail::verifyNativeAllocatorRuntime(
+      module, std::string(64, '0'));
+  require(test, !evidence, "native replay accepted a foreign contract digest");
+  llvm::handleAllErrors(
+      evidence.takeError(), [&](const llvm::ErrorInfoBase &e) {
+        require(test,
+                e.convertToErrorCode() == std::errc::not_supported &&
+                    llvm::StringRef(e.message())
+                        .contains("native module differs from its projected "
+                                  "allocator contract"),
+                "foreign contract digest used the wrong refusal");
+      });
+}
+
 void runtimeAllocationsEnterTheCaptureRegistry() {
   const char *test = __func__;
   if (llvm::InitializeNativeTarget() ||
@@ -1412,6 +1433,7 @@ int main() {
   storedPointerPayloadExecutesThroughNativeObjectRegistry();
   denseThreadDomainsPreserveWholeProgramSemantics();
   negativeDynamicThreadExtentFailsExecution();
+  projectedAllocatorContractMismatchIsRefused();
   runtimeAllocationsEnterTheCaptureRegistry();
   stackLifetimeMarkersPreserveAllocationExtents();
   pointerCaptureFollowsSelectedMemoryEffects();

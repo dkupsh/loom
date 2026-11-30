@@ -186,6 +186,12 @@ decodeCompilerTargetBinding(llvm::StringRef canonicalJson,
   return binding;
 }
 
+InvocationRuntime CompilerTargetBinding::invocationRuntime() const {
+  // Compiler target bindings describe static guest images. Host-side source
+  // replay still uses the guest call boundary.
+  return InvocationRuntime::AttributeOnly;
+}
+
 llvm::Expected<FinalizedCompilerTargetBinding>
 resolveCompilerTargetBinding(const CompilerProcessorArchitectureRef &processor,
                              const CompilerTargetPolicy &policy,

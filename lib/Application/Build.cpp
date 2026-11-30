@@ -1149,9 +1149,12 @@ llvm::Expected<ApplicationBuildPreparationOutcome> prepareApplicationBuildImpl(
 
 } // namespace
 
-llvm::Expected<ApplicationBuildPreparationOutcome> prepareApplicationBuild(
-    const llvm::Module &finalLinkedModule, ApplicationBuildRequest request,
-    const ArtifactStore &artifacts, const BlobStore &blobs) {
+llvm::Expected<ApplicationBuildPreparationOutcome>
+prepareApplicationBuild(const llvm::Module &finalLinkedModule,
+                        const CompilerTargetBinding &hostCompilerTarget,
+                        ApplicationBuildRequest request,
+                        const ArtifactStore &artifacts,
+                        const BlobStore &blobs) {
   // Before source/workload/runtime roots exist there is no sound
   // InvocationManifest run-key to publish.  Close that narrow boundary with
   // an explicit owner-level status instead of emitting a bare Missing join.
@@ -1160,6 +1163,8 @@ llvm::Expected<ApplicationBuildPreparationOutcome> prepareApplicationBuild(
       request.portfolioInput;
   const ExecutionControlView executionControl =
       request.preMappingOptions.executionControl;
+  request.preMappingOptions.ownership.runtime =
+      hostCompilerTarget.invocationRuntime();
   auto outcome = prepareApplicationBuildImpl(
       finalLinkedModule, std::move(request), artifacts, blobs);
   if (outcome)

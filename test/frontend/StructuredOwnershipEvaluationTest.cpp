@@ -527,10 +527,6 @@ void replayCosineFromOwnershipLineage(const char *fixture,
 }
 
 void runEvaluationAnchor() {
-  loom::evaluation::models::StructuredEvaluationInvocationCache evaluationCache(
-      loom::InvocationRuntime::NativeJit);
-  loom::evaluation::models::StructuredEvaluationInvocationCacheScope
-      evaluationCacheScope(evaluationCache);
   llvm::SmallString<128> directory;
   std::error_code error = llvm::sys::fs::createUniqueDirectory(
       "loom-structured-fabric-evaluation", directory);
@@ -629,6 +625,27 @@ void runEvaluationAnchor() {
   const loom::ArtifactRootReference baselineRef =
       take(loom::frontend::publishStructuredProgram(compiled.structuredProgram,
                                                     store));
+  const auto requireUnboundRuntime = [&](const auto &prepared) {
+    auto evidence = loom::evaluation::evaluateRequest(
+        prepared.request, prepared.resolution, store, blobs);
+    if (evidence || llvm::errorToErrorCode(evidence.takeError()) !=
+                        std::errc::not_supported)
+      fail("Structured Evaluation requires a bound invocation runtime");
+  };
+  requireUnboundRuntime(
+      take(loom::evaluation::models::prepareStructuredFabricEvaluation(
+          baselineRef, design.roots().front().reference(),
+          inputs.workloadReference, inputs.runtimeInputReference,
+          loom::defaultResolvedConfig(), store, blobs)));
+  requireUnboundRuntime(take(
+      loom::evaluation::models::prepareStructuredProgramFunctionalEvaluation(
+          baselineRef, inputs.workloadReference, inputs.runtimeInputReference,
+          loom::defaultResolvedConfig(), store, blobs)));
+
+  loom::evaluation::models::StructuredEvaluationInvocationCache evaluationCache(
+      loom::InvocationRuntime::NativeJit);
+  loom::evaluation::models::StructuredEvaluationInvocationCacheScope
+      evaluationCacheScope(evaluationCache);
   const loom::ArtifactRootReference spatialRef =
       take(loom::frontend::publishStructuredProgram(spatial.structuredProgram,
                                                     store));

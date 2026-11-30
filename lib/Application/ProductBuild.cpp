@@ -272,7 +272,7 @@ struct PreparedProductTarget final {
   fabric::FinalizedFabricRoot system;
   std::vector<ArtifactRootReference> physicalTimingProfiles;
   CompilerTargetPolicy compilerPolicy;
-  InvocationRuntime runtime;
+  CompilerTargetBinding hostCompilerTarget;
   CompilerTargetCommandLineProjection commandLine;
   std::optional<PortfolioInput> portfolioInput;
   std::optional<ArtifactRootReference> fpaWeight;
@@ -592,8 +592,8 @@ prepareProductTarget(const ProductBuildOptions &options) {
       *system, compilerPolicy, (*workspace)->artifacts());
   if (!compilerTargets)
     return compilerTargets.takeError();
-  auto commandLine =
-      projectCompilerTargetCommandLine(compilerTargets->host().binding());
+  const auto &hostCompilerTarget = compilerTargets->host().binding();
+  auto commandLine = projectCompilerTargetCommandLine(hostCompilerTarget);
   if (!commandLine)
     return commandLine.takeError();
   for (const auto &group : compilerTargets->instructionGroups()) {
@@ -610,7 +610,7 @@ prepareProductTarget(const ProductBuildOptions &options) {
   return PreparedProductTarget{
       std::move(*workspace),     std::move(config),
       std::move(*system),        std::move(timingReferences),
-      std::move(compilerPolicy), InvocationRuntime::AttributeOnly,
+      std::move(compilerPolicy), hostCompilerTarget,
       std::move(*commandLine),   std::move(*portfolioInput),
       std::move(fpa->weight),    std::move(fpa->conditions)};
 }
@@ -946,12 +946,12 @@ prepareProductSourceInvocation(const llvm::Module &module,
 }
 
 dse::PreMappingExplorationOptions makeProductPreMappingOptions(
-    InvocationRuntime runtime,
+    const CompilerTargetBinding &hostCompilerTarget,
     const frontend::PreMappingCompilationOptions &compilationOptions,
     const ProductBuildOptions &options, std::uint64_t softwareFrontierLimit,
     ExecutionControlView executionControl) {
   dse::PreMappingExplorationOptions preMappingOptions{
-      {runtime,
+      {hostCompilerTarget.invocationRuntime(),
        compilationOptions.lowering,
        {evaluation::MetricRequestOrdinal(0),
         ResolvedObjectiveDirection::Minimize, softwareFrontierLimit},
@@ -981,13 +981,13 @@ llvm::Expected<PreparedApplicationBuild> prepareMappedApplication(
   if (!jointPolicy)
     return jointPolicy.takeError();
   frontend::PreMappingCompilationOptions compilationOptions;
-  auto preMappingOptions =
-      makeProductPreMappingOptions(target.runtime, compilationOptions, options,
-                                   softwareFrontierLimit, executionControl);
+  auto preMappingOptions = makeProductPreMappingOptions(
+      target.hostCompilerTarget, compilationOptions, options,
+      softwareFrontierLimit, executionControl);
   dse::ResourceTimeFrontierPolicy resourceTimePolicy;
   resourceTimePolicy.spectrumEndpoint = options.mappingSpectrumEndpoint;
   auto outcome = prepareApplicationBuild(
-      module,
+      module, target.hostCompilerTarget,
       {std::move(invocation->sourceInvocation), options.operatorProtocolSymbols,
        target.system.reference(), target.physicalTimingProfiles, target.config,
        std::move(*jointPolicy), std::move(compilationOptions),
@@ -1446,7 +1446,7 @@ public:
         options_.operatorProtocolSymbols, target_.system, target_.config,
         compilationOptions,
         makeProductPreMappingOptions(
-            target_.runtime, compilationOptions, options_,
+            target_.hostCompilerTarget, compilationOptions, options_,
             dse::singlePreMappingSelectionLimit, executionControl),
         target_.workspace->artifacts(), target_.workspace->blobs(),
         &*invocation->oracle);

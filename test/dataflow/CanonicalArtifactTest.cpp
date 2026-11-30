@@ -1685,6 +1685,15 @@ module {
   auto addressLeak = finalize(test, escapedAddress + "}");
   requireHeapRefusal(addressLeak, loom::InvocationRuntime::NativeJit);
 
+  auto escapedDistance = heapCallback;
+  escapedDistance.insert(
+      escapedDistance.find("    llvm.call @_ZdlPvm(%heap"),
+      R"mlir(    %escaped = llvm.inttoptr %length : i32 to !llvm.ptr
+    llvm.call @dispatch(%escaped) : (!llvm.ptr) -> ()
+)mlir");
+  auto distanceLeak = finalize(test, escapedDistance + "}");
+  requireHeapRefusal(distanceLeak, loom::InvocationRuntime::NativeJit);
+
   const std::string allocatorPrefix =
       modulePrefix + "llvm.func @malloc(i64) -> !llvm.ptr\n";
   auto constructed = finalize(test, allocatorPrefix + R"mlir(

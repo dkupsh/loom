@@ -33,6 +33,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -793,13 +794,18 @@ evaluate(const EvaluationRequest &request, const CaseArtifactResolution &,
                      request.modelBinding().resolvedModelConfig().digest());
   StructuredEvaluationInvocationCache *cache =
       detail::currentStructuredEvaluationCache();
+  if (!cache)
+    return llvm::createStringError(
+        std::make_error_code(std::errc::not_supported),
+        "structured_fabric_runtime_unbound: evaluation requires an active "
+        "invocation cache");
   std::shared_ptr<const CachedAnalysis> cachedAnalysis;
   using AnalyticFlightMap =
       decltype(std::declval<StructuredEvaluationInvocationCache::Impl &>()
                    .analyticFlights);
   std::unique_ptr<detail::CacheFlightGuard<
       detail::StructuredAnalyticCacheKey, AnalyticFlightMap>> analyticFlight;
-  if (cache) {
+  {
     auto &impl = detail::StructuredEvaluationCacheAccess::impl(*cache);
     std::unique_lock<std::mutex> lock(impl.mutex);
     while (true) {
@@ -853,8 +859,7 @@ evaluate(const EvaluationRequest &request, const CaseArtifactResolution &,
         *request.workload(), *request.runtimeInput(), artifactStore);
     if (!inputs)
       return inputs.takeError();
-    const InvocationRuntime runtime =
-        cache ? cache->runtime() : InvocationRuntime::AttributeOnly;
+    const InvocationRuntime runtime = cache->runtime();
     bool hasSpatialOwnership = false;
     program->module().walk(
         [&](::loom::SpatialRegionOp) { hasSpatialOwnership = true; });
@@ -913,7 +918,7 @@ evaluate(const EvaluationRequest &request, const CaseArtifactResolution &,
     }
     analysis.hostDynamicLeafExecutions =
         activity->hostInstructionLeafExecutions;
-    if (cache) {
+    {
       auto &impl = detail::StructuredEvaluationCacheAccess::impl(*cache);
       auto cached = std::make_shared<const CachedAnalysis>(analysis);
       std::lock_guard<std::mutex> lock(impl.mutex);
