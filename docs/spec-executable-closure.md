@@ -399,8 +399,10 @@ canonical quiet NaNs, remove host library and `errno` dependencies, preserve
 nearest-even reduction helpers, and trap on the upstream internal cosine
 rounding-test failure. The offline build checks the vendored hashes and
 reverses the recorded adaptation patch to recover and verify the upstream
-bytes. Executable artifacts identify the resulting linked bytes through
-their code blob digest.
+bytes. The HostCore operation table defines the intrinsic and dialect
+operation names and the freestanding entry symbols. The build checks that
+the sources selected by the table match the manifest. Executable artifacts
+identify the resulting linked bytes through their code blob digest.
 
 Generated runtime glue is derived only after the exact SystemMapping has
 selected executable contexts. A host callable may be replaced by Thread

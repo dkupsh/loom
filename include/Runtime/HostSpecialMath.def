@@ -1,0 +1,4 @@
+// The mnemonic matches the LLVM intrinsic and the MLIR operation suffix.
+LOOM_HOST_SPECIAL_MATH(cos)
+LOOM_HOST_SPECIAL_MATH(log)
+LOOM_HOST_SPECIAL_MATH(exp)

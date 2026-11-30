@@ -107,17 +107,38 @@ add_custom_command(
 )
 set(special_math_sources "${CMAKE_CURRENT_SOURCE_DIR}/FreestandingMath")
 set(special_math_provenance "${CMAKE_CURRENT_BINARY_DIR}/CoreMathVerified")
-set(special_math_operations Cos Cosf Exp Expf Log Logf)
+set(special_math_table "${LOOM_SOURCE_DIR}/include/Runtime/HostSpecialMath.def")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${special_math_table}")
+file(STRINGS "${special_math_table}" special_math_rows)
+set(special_math_operations)
+foreach(row IN LISTS special_math_rows)
+  string(STRIP "${row}" row)
+  if(row STREQUAL "" OR row MATCHES "^//")
+    continue()
+  endif()
+  if(NOT row MATCHES "^LOOM_HOST_SPECIAL_MATH[(]([a-z][a-z0-9]*)[)]$")
+    message(FATAL_ERROR "Invalid HostCore special-math table entry: ${row}")
+  endif()
+  set(name "${CMAKE_MATCH_1}")
+  string(SUBSTRING "${name}" 0 1 initial)
+  string(TOUPPER "${initial}" initial)
+  string(SUBSTRING "${name}" 1 -1 suffix)
+  list(APPEND special_math_operations "${initial}${suffix}" "${initial}${suffix}f")
+endforeach()
+list(SORT special_math_operations)
+set(special_math_vendored_files)
 set(special_math_inputs)
 foreach(operation IN LISTS special_math_operations)
+  list(APPEND special_math_vendored_files "CoreMath${operation}.inc")
   list(APPEND special_math_inputs "${special_math_sources}/CoreMath${operation}.inc")
 endforeach()
 add_custom_command(
   OUTPUT "${special_math_provenance}"
   COMMAND "${Python3_EXECUTABLE}" "${special_math_sources}/verify_core_math.py"
     "${special_math_sources}/core-math.json" "${GIT_EXECUTABLE}"
+    ${special_math_vendored_files}
   COMMAND "${CMAKE_COMMAND}" -E touch "${special_math_provenance}"
-  DEPENDS "${special_math_sources}/verify_core_math.py"
+  DEPENDS "${special_math_table}" "${special_math_sources}/verify_core_math.py"
     "${special_math_sources}/core-math.json"
     "${special_math_sources}/core-math.patch.json"
     "${special_math_sources}/SpecialMath.c" "${special_math_sources}/SpecialMath.h"
@@ -151,7 +172,7 @@ add_custom_command(
   OUTPUT "${special_math_runtime}"
   COMMAND "${LLVM_TOOLS_BINARY_DIR}/llvm-link"
     ${special_math_bitcode} -o "${special_math_runtime}"
-  DEPENDS ${special_math_bitcode}
+  DEPENDS "${special_math_provenance}" ${special_math_bitcode}
   VERBATIM
 )
 add_custom_command(

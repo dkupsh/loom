@@ -11,14 +11,16 @@
 
 #include "Dataflow/IR/DataflowOps.h"
 #include "Dataflow/IR/OperationSchema.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/Parser/Parser.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringSwitch.h"
-#include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IRReader/IRReader.h"
 #include "llvm/Support/Error.h"
@@ -1859,6 +1861,14 @@ void runtimeSpecialMathStaging(const char *path) {
   const char *test = __func__;
   llvm::LLVMContext context;
   const auto &fabric = builtinOwnershipTestFabric();
+  auto stage = [&](const loom::frontend::StructuredProgramCandidate &program,
+                   llvm::StringRef callable) {
+    loom::frontend::SpatialOwnershipDecisionPoint decision{
+        loom::frontend::PointerAddressedAddressProjection{}};
+    return loom::frontend::materializeStructuredSpatialOwnershipDecision(
+        program, {findCallable(test, program, callable)}, decision, fabric,
+        "main");
+  };
   enum class Fixture { Disjoint, Overlapping, Oversized };
   auto materialize = [&](Fixture fixture) {
     llvm::SMDiagnostic diagnostic;
@@ -1877,12 +1887,7 @@ void runtimeSpecialMathStaging(const char *path) {
     }
     auto raised = take(test, loom::frontend::raiseLlvmModuleToStructured(
                                  std::move(module), fabric));
-    loom::frontend::SpatialOwnershipDecisionPoint decision{
-        loom::frontend::PointerAddressedAddressProjection{}};
-    return loom::frontend::materializeStructuredSpatialOwnershipDecision(
-        raised.structuredProgram,
-        {findCallable(test, raised.structuredProgram, "transform")}, decision,
-        fabric, "main");
+    return stage(raised.structuredProgram, "transform");
   };
   auto staged = take(test, materialize(Fixture::Disjoint));
   auto view = take(test, staged.structuredProgram.view());
@@ -1904,12 +1909,7 @@ void runtimeSpecialMathStaging(const char *path) {
   }
   if (!foundStaging)
     fail(test, "materialization did not retain a HostCore pre-pass");
-  for (const auto &expectation :
-       {std::pair{Fixture::Overlapping,
-                  llvm::StringRef("may overlap graph writes")},
-        std::pair{Fixture::Oversized,
-                  llvm::StringRef("exceeds the HostCore module capacity")}}) {
-    auto candidate = materialize(expectation.first);
+  auto requireStagingRefusal = [&](auto candidate, llvm::StringRef reason) {
     if (candidate)
       fail(test, "accepted unsafe runtime special-math staging");
     auto unhandled = llvm::handleErrors(
@@ -1917,12 +1917,70 @@ void runtimeSpecialMathStaging(const char *path) {
         [&](const loom::frontend::SpatialOwnershipCandidateRejection &error) {
           using Kind = loom::frontend::SpatialOwnershipCandidateRejectionKind;
           if (error.kind() != Kind::ExactFabricInadmissible ||
-              !llvm::StringRef(error.message()).contains(expectation.second))
+              !llvm::StringRef(error.message()).contains(reason))
             fail(test, error.message());
         });
     if (unhandled)
       fail(test, llvm::toString(std::move(unhandled)));
+  };
+  requireStagingRefusal(materialize(Fixture::Overlapping),
+                        "may overlap graph writes");
+  requireStagingRefusal(materialize(Fixture::Oversized),
+                        "exceeds the HostCore module capacity");
+
+  auto guarded = mlir::parseSourceString<mlir::ModuleOp>(
+      R"mlir(
+module attributes {
+    llvm.data_layout = "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128",
+    llvm.target_triple = "riscv64-unknown-elf"} {
+  llvm.func internal @bounded(%out: !llvm.ptr, %n: i32, %d: i32) {
+    %zero = arith.constant 0 : i32
+    %one = arith.constant 1 : i32
+    %mask = arith.constant 63 : i32
+    %nonzero = arith.cmpi ne, %d, %zero : i32
+    scf.if %nonzero {
+      %quotient = arith.divsi %n, %d : i32
+      %upper = arith.andi %quotient, %mask : i32
+      scf.for %i = %zero to %upper step %one : i32 {
+        %value = arith.sitofp %i : i32 to f32
+        %log = math.log %value : f32
+        %dest = llvm.getelementptr inbounds %out[%i]
+            : (!llvm.ptr, i32) -> !llvm.ptr, f32
+        llvm.store %log, %dest : f32, !llvm.ptr
+      }
+    }
+    llvm.return
   }
+  llvm.func @main(%n: i32, %d: i32) -> i32 {
+    %size = llvm.mlir.constant(64 : i32) : i32
+    %out = llvm.alloca %size x f32 : (i32) -> !llvm.ptr
+    llvm.call @bounded(%out, %n, %d) : (!llvm.ptr, i32, i32) -> ()
+    %ok = llvm.mlir.constant(0 : i32) : i32
+    llvm.return %ok : i32
+  }
+}
+)mlir",
+      staged.structuredProgram.module().getContext());
+  if (!guarded)
+    fail(test, "cannot parse the guarded extent fixture");
+  auto stageGuarded = [&] {
+    return stage(
+        take(test, loom::frontend::finalizeStructuredProgram(*guarded)),
+        "bounded");
+  };
+  requireStagingRefusal(
+      stageGuarded(), "extent cannot be evaluated safely at the host boundary");
+
+  // The same guard and bound can be staged when the operation can be
+  // speculated.
+  guarded->walk([](mlir::arith::DivSIOp divide) {
+    mlir::OpBuilder builder(divide);
+    auto add = mlir::arith::AddIOp::create(builder, divide.getLoc(),
+                                           divide.getLhs(), divide.getRhs());
+    divide.replaceAllUsesWith(add.getResult());
+    divide.erase();
+  });
+  (void)take(test, stageGuarded());
 }
 
 } // namespace

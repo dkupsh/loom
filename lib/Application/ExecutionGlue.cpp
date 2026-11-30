@@ -41,6 +41,7 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
@@ -76,25 +77,17 @@ namespace {
 
 #define LOOM_STRING_LITERAL(token) #token
 #define LOOM_EXPAND_STRING_LITERAL(token) LOOM_STRING_LITERAL(token)
-#define LOOM_MATH_ENTRY(operation)                                             \
-  llvm::StringLiteral(                                                         \
-      LOOM_EXPAND_STRING_LITERAL(LOOM_FREESTANDING_MATH_ENTRY(operation)))
-constexpr llvm::StringRef freestandingSpecialMathEntry(llvm::Intrinsic::ID id,
-                                                       bool binary32) {
-  switch (id) {
-  case llvm::Intrinsic::cos:
-    return binary32 ? LOOM_MATH_ENTRY(cosf) : LOOM_MATH_ENTRY(cos);
-  case llvm::Intrinsic::log:
-    return binary32 ? LOOM_MATH_ENTRY(logf) : LOOM_MATH_ENTRY(log);
-  case llvm::Intrinsic::exp:
-    return binary32 ? LOOM_MATH_ENTRY(expf) : LOOM_MATH_ENTRY(exp);
-  default:
-    llvm_unreachable("unsupported HostCore special-math intrinsic");
-  }
-}
-#undef LOOM_MATH_ENTRY
+constexpr llvm::StringLiteral freestandingSpecialMathPrefix =
+    LOOM_EXPAND_STRING_LITERAL(LOOM_FREESTANDING_MATH_ENTRY());
 #undef LOOM_EXPAND_STRING_LITERAL
 #undef LOOM_STRING_LITERAL
+
+std::string freestandingSpecialMathEntry(const HostSpecialMathOperation &op,
+                                         bool binary32) {
+  return (llvm::Twine(freestandingSpecialMathPrefix) + op.mnemonic +
+          (binary32 ? "f" : ""))
+      .str();
+}
 
 llvm::Error invalid(const llvm::Twine &message) {
   return llvm::createStringError(
@@ -1287,10 +1280,10 @@ llvm::Error linkFreestandingRuntimeModule(llvm::Module &module,
 }
 
 llvm::Error linkFreestandingRuntime(llvm::Module &module) {
-  for (auto intrinsic : hostSpecialMathIntrinsics)
+  for (const auto &operation : hostSpecialMathOperations)
     for (bool binary32 : {false, true})
       if (module.getNamedValue(
-              freestandingSpecialMathEntry(intrinsic, binary32)))
+              freestandingSpecialMathEntry(operation, binary32)))
         return invalid(
             "final-linked module defines a reserved math runtime entry");
   // Target instruction selection can create memory libcalls after IR closure
@@ -1305,7 +1298,7 @@ llvm::Error linkFreestandingRuntime(llvm::Module &module) {
   llvm::Function *requiredExp = module.getFunction("expf");
   bool requiresExp =
       requiredExp && requiredExp->isDeclaration() && !requiredExp->use_empty();
-  llvm::SmallSetVector<llvm::StringRef, 6> requiredSpecialMath;
+  llvm::StringSet<> requiredSpecialMath;
   for (llvm::Function &function : module)
     for (llvm::BasicBlock &block : function)
       for (llvm::Instruction &instruction : block) {
@@ -1316,8 +1309,9 @@ llvm::Error linkFreestandingRuntime(llvm::Module &module) {
           continue;
         auto id = callee->getIntrinsicID();
         if (isStrictHostSpecialMath(*call)) {
-          llvm::StringRef name =
-              freestandingSpecialMathEntry(id, call->getType()->isFloatTy());
+          auto name =
+              freestandingSpecialMathEntry(*lookupHostSpecialMathIntrinsic(id),
+                                           call->getType()->isFloatTy());
           requiredSpecialMath.insert(name);
           call->setCalledFunction(
               module.getOrInsertFunction(name, call->getFunctionType()));
@@ -1346,7 +1340,8 @@ llvm::Error linkFreestandingRuntime(llvm::Module &module) {
   if (llvm::Error error = linkFreestandingRuntimeModule(
           module, bytes, "loom-freestanding-special-math.bc"))
     return error;
-  for (llvm::StringRef name : requiredSpecialMath) {
+  for (auto &entry : requiredSpecialMath) {
+    llvm::StringRef name = entry.getKey();
     llvm::Function *linked = module.getFunction(name);
     if (!linked || linked->isDeclaration())
       return invalid("freestanding math runtime did not define " + name);

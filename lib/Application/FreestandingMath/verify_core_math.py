@@ -14,9 +14,19 @@ def check_digest(path, expected):
         raise SystemExit(f"{path.name} has SHA-256 {digest}, expected {expected}")
 
 
-def verify(manifest, git):
+def verify(manifest, git, compiled_sources):
     root = manifest.parent
     metadata = json.loads(manifest.read_text(encoding="utf-8"))
+    manifest_sources = {
+        source["vendored_path"]
+        for source in metadata["upstream_sources"]
+        if source["vendored_path"].endswith(".inc")
+    }
+    if sorted(compiled_sources) != sorted(manifest_sources):
+        raise SystemExit(
+            f"compiled CORE-MATH sources {sorted(compiled_sources)} "
+            f"do not match the manifest {sorted(manifest_sources)}"
+        )
     for name, digest in metadata["vendored_sha256"].items():
         check_digest(root / name, digest)
 
@@ -42,4 +52,4 @@ def verify(manifest, git):
 
 
 if __name__ == "__main__":
-    verify(Path(sys.argv[1]), sys.argv[2])
+    verify(Path(sys.argv[1]), sys.argv[2], sys.argv[3:])

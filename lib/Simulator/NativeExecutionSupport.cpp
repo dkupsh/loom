@@ -28,7 +28,6 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
-#include "llvm/ADT/TypeSwitch.h"
 #include "llvm/ExecutionEngine/Orc/ExecutionUtils.h"
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
 #include "llvm/IR/DataLayout.h"
@@ -454,20 +453,18 @@ void preserveFabricSpecialMathOwnership(mlir::ModuleOp module) {
     if (!op->getParentOfType<dataflow::ThreadOp>() &&
         !op->getParentOfType<loom::SpatialRegionOp>())
       return;
-    auto id =
-        llvm::TypeSwitch<mlir::Operation *, llvm::Intrinsic::ID>(op)
-            .Case<mlir::math::CosOp, mlir::LLVM::CosOp>(
-                [](auto) { return llvm::Intrinsic::cos; })
-            .Case<mlir::math::LogOp, mlir::LLVM::LogOp>(
-                [](auto) { return llvm::Intrinsic::log; })
-            .Case<mlir::math::ExpOp, mlir::LLVM::ExpOp>(
-                [](auto) { return llvm::Intrinsic::exp; })
-            .Case<mlir::LLVM::CallIntrinsicOp>([](auto call) {
-              return llvm::Intrinsic::lookupIntrinsicID(call.getIntrin());
-            })
-            .Default([](auto *) { return llvm::Intrinsic::not_intrinsic; });
-    if (isHostSpecialMathIntrinsic(id))
-      operations.emplace_back(op, id);
+    const HostSpecialMathOperation *operation = nullptr;
+    if (auto call = llvm::dyn_cast<mlir::LLVM::CallIntrinsicOp>(op)) {
+      operation = lookupHostSpecialMathIntrinsic(
+          llvm::Intrinsic::lookupIntrinsicID(call.getIntrin()));
+    } else {
+      auto mnemonic = op->getName().getStringRef();
+      if (mnemonic.consume_front("math.") ||
+          mnemonic.consume_front("llvm.intr."))
+        operation = lookupHostSpecialMathMnemonic(mnemonic);
+    }
+    if (operation)
+      operations.emplace_back(op, operation->intrinsic);
   });
   for (auto [op, id] : operations) {
     mlir::OpBuilder builder(op);

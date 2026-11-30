@@ -25,6 +25,8 @@ file(GLOB_RECURSE _loom_frontend_owners CONFIGURE_DEPENDS
   "${LOOM_SOURCE_DIR}/lib/Fabric/Identity/*"
   "${LOOM_SOURCE_DIR}/include/Runtime/SpatialInvocationWire.h"
   "${LOOM_SOURCE_DIR}/include/Runtime/GuestStackABI.h"
+  "${LOOM_SOURCE_DIR}/include/Runtime/HostSpecialMath.def"
+  "${LOOM_SOURCE_DIR}/include/Runtime/StrictHostSpecialMath.h"
   "${LOOM_SOURCE_DIR}/include/Application/ProductBuild.h"
   "${LOOM_SOURCE_DIR}/lib/Application/ProductBuild.cpp"
   "${LOOM_SOURCE_DIR}/tools/loom-cc/*"

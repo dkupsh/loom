@@ -12,11 +12,11 @@
 #include "Frontend/IR/LoomDialect.h"
 #include "Frontend/IR/LoomOps.h"
 #include "Runtime/GuestStackABI.h"
+#include "Runtime/StrictHostSpecialMath.h"
 
 #include "mlir/Analysis/CallGraph.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
-#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/IRMapping.h"
@@ -223,6 +223,7 @@ std::optional<StagingDomain> projectStagingDomain(mlir::Block *body,
   std::optional<StagingDomain> domain;
   if (auto loop = llvm::dyn_cast<mlir::scf::ForOp>(operation)) {
     auto upper = constantSignedValue(loop.getUpperBound());
+    // Positive constant bounds have the same signed and unsigned extent.
     if (constantSignedValue(loop.getLowerBound()) == 0 &&
         constantSignedValue(loop.getStep()) == 1 &&
         (!upper || (*upper > 0 && llvm::isInt<32>(*upper))))
@@ -232,7 +233,7 @@ std::optional<StagingDomain> projectStagingDomain(mlir::Block *body,
                              IterationOrder::Ascending,
                              {},
                              true,
-                             loop.getUnsignedCmp()};
+                             !upper && loop.getUnsignedCmp()};
   } else if (auto loop = llvm::dyn_cast<mlir::scf::WhileOp>(operation);
              loop && loop.getBeforeBody() == body) {
     auto counted = analysis::projectExactPostTestedCountedLoop(loop);
@@ -451,14 +452,17 @@ std::optional<int64_t> projectLinearInductionStride(mlir::Value state,
   return std::nullopt;
 }
 
-bool collectArgumentSlice(mlir::Value value, const mlir::IRMapping &boundary,
-                          mlir::DominanceInfo &dominance, mlir::Operation *loop,
-                          mlir::Block *body, bool allowReads,
-                          llvm::SetVector<mlir::Operation *> &slice,
-                          llvm::MapVector<mlir::Value, int64_t> &inductions) {
+enum class StagingSliceKind { Extent, Argument };
+
+bool collectStagingSlice(mlir::Value value, const mlir::IRMapping &boundary,
+                         mlir::DominanceInfo &dominance, mlir::Operation *loop,
+                         mlir::Block *body, StagingSliceKind kind,
+                         llvm::SetVector<mlir::Operation *> &slice,
+                         llvm::MapVector<mlir::Value, int64_t> &inductions) {
   if (boundary.contains(value) || inductions.contains(value))
     return true;
-  if (allowReads)
+  const bool argument = kind == StagingSliceKind::Argument;
+  if (argument)
     if (auto stride = projectLinearInductionStride(value, body)) {
       inductions.insert({value, *stride});
       return true;
@@ -470,20 +474,23 @@ bool collectArgumentSlice(mlir::Value value, const mlir::IRMapping &boundary,
       (producer->getBlock() != body &&
        !dominance.properlyDominates(producer, loop)))
     return false;
+  // The extent slice runs before the launch, outside any Spatial guard.
+  if (!argument && producer->getBlock() != body && !mlir::isPure(producer))
+    return false;
   if (auto load = llvm::dyn_cast<mlir::LLVM::LoadOp>(producer)) {
-    if (!allowReads || producer->getBlock() != body || !isOrdinaryAccess(load))
+    if (!argument || producer->getBlock() != body || !isOrdinaryAccess(load))
       return false;
   } else if (!mlir::isMemoryEffectFree(producer) ||
              (producer->getName().getDialectNamespace() !=
                   mlir::arith::ArithDialect::getDialectNamespace() &&
-              !(allowReads &&
+              !(argument &&
                 llvm::isa<mlir::LLVM::GEPOp, mlir::LLVM::ConstantOp>(
                     producer)))) {
     return false;
   }
   for (mlir::Value operand : producer->getOperands())
-    if (!collectArgumentSlice(operand, boundary, dominance, loop, body,
-                              allowReads, slice, inductions))
+    if (!collectStagingSlice(operand, boundary, dominance, loop, body, kind,
+                             slice, inductions))
       return false;
   slice.insert(producer);
   return true;
@@ -606,6 +613,7 @@ llvm::Error stageHostSpecialMath(PreparedSpatialOwnershipSelection &prepared,
                                  llvm::StringRef entrySymbol) {
   auto spatial =
       llvm::cast<loom::SpatialRegionOp>(prepared.materializedSpatialRegion);
+  mlir::Block *spatialEntry = &spatial.getBody().front();
   llvm::SmallSetVector<mlir::Operation *, 4> stagedActors;
   std::optional<FabricCapabilityIndex> capabilities;
   llvm::Error admissionError = llvm::Error::success();
@@ -613,13 +621,10 @@ llvm::Error stageHostSpecialMath(PreparedSpatialOwnershipSelection &prepared,
   auto exact = builder.getStringAttr(stringifySpecialMathAccuracyTier(
       SpecialMathAccuracyTier::CorrectlyRounded));
   spatial.walk([&](mlir::Operation *actor) {
-    if (!llvm::isa<mlir::math::CosOp, mlir::math::LogOp, mlir::math::ExpOp>(
-            actor))
-      return mlir::WalkResult::advance();
-    // Straight-line log and exp remain available to ordinary Fabric
-    // ownership. Their HostCore pre-pass needs an exact loop ordinal.
-    if (!llvm::isa<mlir::math::CosOp>(actor) &&
-        !projectStagingDomain(actor->getBlock(), &spatial.getBody().front()))
+    auto mnemonic = actor->getName().getStringRef();
+    if (!mnemonic.consume_front("math.") ||
+        !lookupHostSpecialMathMnemonic(mnemonic) ||
+        actor->getBlock() == spatialEntry)
       return mlir::WalkResult::advance();
     auto type = actor->getResult(0).getType();
     auto flags = llvm::cast<mlir::arith::ArithFastMathInterface>(actor)
@@ -711,25 +716,12 @@ llvm::Error stageHostSpecialMath(PreparedSpatialOwnershipSelection &prepared,
     return error;
 
   mlir::Block *body = stagedActors.front()->getBlock();
-  mlir::Block *spatialEntry = &spatial.getBody().front();
   auto domain = projectStagingDomain(body, spatialEntry);
   if (!domain || !llvm::all_of(stagedActors, [body](mlir::Operation *actor) {
         return actor->getBlock() == body;
       }))
     return reject(
         "special-math staging requires one exact ordered iteration domain");
-
-  const bool onlyCosine =
-      llvm::all_of(stagedActors, [](mlir::Operation *actor) {
-        return llvm::isa<mlir::math::CosOp>(actor);
-      });
-  if (onlyCosine && domain->constantExtent) {
-    if (domain->guard || domain->order == IterationOrder::Descending ||
-        launch->getBlock() != &host.getBody().front())
-      return reject("constant cosine staging requires an entry-block caller "
-                    "and an unguarded ascending loop");
-    domain->unsignedExtent = false;
-  }
 
   mlir::IRMapping mapping;
   auto &threadBody = thread.getBody().front();
@@ -773,21 +765,22 @@ llvm::Error stageHostSpecialMath(PreparedSpatialOwnershipSelection &prepared,
   }
 
   auto collectExtentValue = [&](mlir::Value value) {
-    return collectArgumentSlice(value, mapping, dominance, loop, spatialEntry,
-                                false, extentSlice, inductions);
+    return collectStagingSlice(value, mapping, dominance, loop, spatialEntry,
+                               StagingSliceKind::Extent, extentSlice,
+                               inductions);
   };
   if ((!domain->constantExtent && !collectExtentValue(domain->extent)) ||
       (domain->guard && !collectExtentValue(domain->guard)))
-    return reject("special-math staging extent depends on work outside the "
-                  "host boundary");
+    return reject(
+        "special-math staging extent cannot be evaluated safely at the "
+        "host boundary");
 
-  // Keep the scalar slice for the existing constant cosine ownership domain.
-  const bool allowReads = !onlyCosine || !domain->constantExtent;
   mapping.map(domain->induction, domain->induction);
   llvm::SetVector<mlir::Operation *> slice;
   for (auto *actor : stagedActors) {
-    if (!collectArgumentSlice(actor->getOperand(0), mapping, dominance, loop,
-                              body, allowReads, slice, inductions))
+    if (!collectStagingSlice(actor->getOperand(0), mapping, dominance, loop,
+                             body, StagingSliceKind::Argument, slice,
+                             inductions))
       return refuse(
           "special-math argument depends on work outside the host slice",
           actor);
@@ -798,19 +791,6 @@ llvm::Error stageHostSpecialMath(PreparedSpatialOwnershipSelection &prepared,
   if (!provesReadMotion(spatial, slice, mapping, independentEntry))
     return reject("special-math source reads may overlap graph writes or cross "
                   "opaque effects");
-  if (!allowReads) {
-    for (mlir::Operation *producer : slice) {
-      if (llvm::isa<mlir::arith::ConstantOp>(producer) ||
-          stagedActors.contains(producer))
-        continue;
-      if (!llvm::all_of(producer->getUsers(), [&](mlir::Operation *user) {
-            return slice.contains(user);
-          }))
-        return reject(
-            "special-math argument computation also feeds the Fabric region");
-    }
-  }
-
   auto activity = llvm::find_if(prepared.sourceBlocks, [body](const auto &b) {
     return b.candidateBlock == body;
   });

@@ -5,10 +5,9 @@
 
 namespace loom::frontend {
 
-/// Identifies an allocation charged to the HostCore special-math staging
-/// budget. The wire spelling also identifies existing cosine staging artifacts.
+/// Identifies storage charged to the HostCore special-math staging budget.
 inline constexpr llvm::StringLiteral hostSpecialMathStagingAttrName =
-    "loom.host_cosine_staging";
+    "loom.host_special_math_staging";
 
 } // namespace loom::frontend
 

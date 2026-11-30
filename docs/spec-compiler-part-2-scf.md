@@ -1498,14 +1498,15 @@ launch with no Spatial stream ports. The launch must be the thread's sole
 use. The loop that writes the caller's staging allocation stays outside
 the Structured schedule domain. Operations marked `afn` or carrying a
 non-exact accuracy tier are ineligible. An operation the Fabric admits
-remains eligible for ordinary ownership. Log and exp without an eligible loop
-domain retain ordinary ownership and proceed through Fabric admission.
+remains eligible for ordinary ownership. Straight-line special math in
+the Spatial entry block proceeds through ordinary Fabric admission.
 
 All staged operations evaluate in one exact ordered loop domain. An ascending
 loop starts at zero and advances by one. A post-tested countdown decrements
 by one and stops at zero. A zero input must skip the countdown. A surrounding
 conditional can enable the loop when its condition is available at the host
-boundary. The pre-pass evaluates the original operation once for each
+boundary. Extent and guard calculations moved out of conditional regions must
+be safe to speculate. The pre-pass evaluates the original operation once for each
 executed source iteration. The graph reads the staged result at the matching
 zero-based ordinal.
 
@@ -1514,19 +1515,19 @@ integer widths and expressions, exact actual arguments at every direct call
 of a closed private callable, and integer elements of an immutable internal
 table when exact address analysis proves the access. A bound derived from
 callers stops at the selected entry. An observed trip count from replay
-provides no capacity proof. A missing domain, an unproved capacity, or a
-capacity exceeding the module budget receives a typed
+provides no capacity proof. A missing loop domain, an unproved capacity, or
+a capacity exceeding the module budget receives a typed
 `ExactFabricInadmissible` refusal.
 
 The ordered argument slice may use boundary values, the induction, constants,
-and effect-free arithmetic. For the existing constant cosine domain, that
-arithmetic must belong exclusively to the staging slice. Other admitted
-domains may use ordinary LLVM loads whose addresses project to boundary
-objects. Existing address analysis must prove that every graph write refers
-to an object distinct from each such read. Volatile, atomic, or opaque effects
-prevent moving those reads. Dependence on other loop-carried state or on a
-Fabric reduction remains ineligible. A source callable with an observable
-floating-point environment also refuses staging.
+and effect-free arithmetic. It may also use ordinary LLVM loads whose
+addresses project to boundary objects. Existing address analysis must prove
+that every graph write refers to an object distinct from each such read.
+Volatile, atomic, or opaque effects prevent moving those reads. A zero-based
+while-loop lane with a constant stride and identity after-region feedback
+can be reconstructed from the iteration ordinal. Other loop-carried state
+and Fabric reductions are ineligible sources. A source callable with an
+observable floating-point environment also refuses staging.
 
 The caller reserves a static entry-block allocation at the proved capacity
 for each staged result. The runtime trip count controls the written prefix.
