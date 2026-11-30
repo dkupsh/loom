@@ -3,6 +3,7 @@
 import os
 from copy import deepcopy
 from pathlib import Path
+import pickle
 
 import pyarrow.fs
 import ray
@@ -31,10 +32,11 @@ from .sampling import (
     SealedCorrectionEnv,
     TrainRunnerInputs,
     _environment_inputs,
-    publish_sampling_source,
-    register_sampling_source,
+    adopt_sampling_source,
+    require_matching_sampling_identity,
     require_sampling_identity,
     require_sampling_source,
+    sampling_identity_metadata,
     seal_sampling,
 )
 
@@ -86,7 +88,9 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
         # actors. Set it here in the isolated process before module creation.
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
         self._episode_cursors = env_creator.cursor_handle
-        self._environment_view, self._corpus = env_creator.source.adopt_environment(identity)
+        self._environment_view, self._corpus = adopt_sampling_source(
+            identity, env_creator.corpus_directory
+        )
         super().__init__(config=config.copy(), **kwargs)
 
     def make_env(self):
@@ -139,11 +143,6 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
 
 
 class CorrectionPPO(PPO):
-    def __init__(self, config=None, env=None, *, sampling_source=None, **kwargs):
-        if sampling_source is not None:
-            register_sampling_source(config.get("_sampling_seal"), sampling_source)
-        super().__init__(config=config, env=env, **kwargs)
-
     @classmethod
     def get_default_config(cls):
         return CorrectionPPOConfig(algo_class=cls)
@@ -152,30 +151,24 @@ class CorrectionPPO(PPO):
     def default_resource_request(cls, config):
         config = cls.get_default_config().update_from_dict(config)
         require_sampling_source(config)
-        resources = super().default_resource_request(config)
-        publish_sampling_source(config)
-        return resources
+        return super().default_resource_request(config)
 
     def setup(self, config):
-        self._sampling_source = require_sampling_source(self.config)
+        directory = require_sampling_source(self.config)
         self.episode_cursors = CorrectionEpisodeCursors(
             self.config.seed or 0, self.config.num_env_runners
         )
         # RLlib passes the creator only to the training runner group. The
-        # runtime handle and corpus source never enter the config.
+        # live cursor handle never enters the config.
         self.env_creator = TrainRunnerInputs(
-            self.config.sampling_seal, self._sampling_source, self.episode_cursors.handle
+            self.config.sampling_seal, directory, self.episode_cursors.handle
         )
         try:
             super().setup(config)
-            self.learner_group.episode_cursors = self.episode_cursors
+            self.learner_group.check_cursor_available = self.episode_cursors.availability_check()
         except BaseException:
             self.episode_cursors.close()
             raise
-
-    def get_ctor_args_and_kwargs(self):
-        args, kwargs = super().get_ctor_args_and_kwargs()
-        return args, {**kwargs, "sampling_source": self._sampling_source}
 
     @classmethod
     def from_checkpoint(cls, path, filesystem=None, **kwargs):
@@ -189,6 +182,12 @@ class CorrectionPPO(PPO):
     def restore_from_path(self, path, *, component=None, filesystem=None, **kwargs):
         if component is None:
             path, filesystem = _require_cursor_checkpoint(path, filesystem)
+            ctor_file = Path(path) / self.CLASS_AND_CTOR_ARGS_FILE_NAME
+            with filesystem.open_input_stream(ctor_file.as_posix()) as stream:
+                (saved_config,), _ = pickle.load(stream)["ctor_args_and_kwargs"]
+            require_matching_sampling_identity(
+                self.config.sampling_seal, saved_config.get("_sampling_seal")
+            )
         else:
             kwargs["component"] = component
         return super().restore_from_path(path, filesystem=filesystem, **kwargs)
@@ -233,7 +232,7 @@ class CorrectionPPO(PPO):
 
     def get_auto_filled_metrics(self, *args, **kwargs):
         result = super().get_auto_filled_metrics(*args, **kwargs)
-        result["correction_sampling_identity"] = self.config.sampling_seal.metadata()
+        result["correction_sampling_identity"] = sampling_identity_metadata(self.config.sampling_seal)
         return result
 
     def cleanup(self):
@@ -251,6 +250,7 @@ class CorrectionPPOConfig(PPOConfig):
     def __init__(self, algo_class=None):
         super().__init__(algo_class=algo_class or CorrectionPPO)
         self._sampling_seal = None
+        self._sampling_corpus_directory = None
         self.environment(
             SealedCorrectionEnv,
             disable_env_checking=True,
@@ -274,11 +274,17 @@ class CorrectionPPOConfig(PPOConfig):
     def sampling_seal(self):
         return self._sampling_seal
 
+    @property
+    def sampling_corpus_directory(self):
+        return self._sampling_corpus_directory
+
     def seal_sampling(self, *, corpus_directory, environment_config, curriculum):
         """Adopt the corpus and bind the prepared curriculum before requesting resources."""
         if self.sampling_seal is not None:
             raise ValueError("correction sampling inputs are already sealed")
-        self._sampling_seal = seal_sampling(corpus_directory, environment_config, curriculum)
+        self._sampling_seal, self._sampling_corpus_directory = seal_sampling(
+            corpus_directory, environment_config, curriculum
+        )
         return self
 
     def get_default_learner_class(self):

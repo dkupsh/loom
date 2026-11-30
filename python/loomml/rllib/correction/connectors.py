@@ -82,6 +82,10 @@ class PadPPOEpoch(ConnectorV2):
 class WholeEpisodePPOTorchLearner(PPOTorchLearner):
     """Keep padding out of PPO and reduce losses by valid rows across ranks."""
 
+    def __init__(self, *, config, **kwargs):
+        require_sampling_source(config)
+        super().__init__(config=config, **kwargs)
+
     def compute_loss_for_module(self, *, module_id, config, batch, fwd_out):
         valid_rows = batch[Columns.LOSS_MASK].sum()
         has_rows = bool(valid_rows)
@@ -169,7 +173,7 @@ class WholeEpisodeLearnerGroup(LearnerGroup):
         # The base destructor also runs if validation refuses construction.
         self._is_shut_down = True
         require_sampling_source(config)
-        self.episode_cursors = None
+        self.check_cursor_available = None
         super().__init__(config=config, **kwargs)
 
     def update(self, *, episodes=None, minibatch_size=None, **kwargs):
@@ -177,8 +181,8 @@ class WholeEpisodeLearnerGroup(LearnerGroup):
             raise ValueError("correction PPO updates require sampled episodes")
         if minibatch_size is not None and minibatch_size != self.config.minibatch_size:
             raise ValueError("correction PPO minibatches must use the configured size")
-        if self.episode_cursors is not None:
-            self.episode_cursors.require_available()
+        if self.check_cursor_available is not None:
+            self.check_cursor_available()
         require_complete_episodes(episodes)
         return super().update(
             training_data=_WholeEpisodeTrainingData(episodes=episodes),

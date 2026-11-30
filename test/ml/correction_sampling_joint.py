@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import pickle
+import shutil
 import subprocess
 import sys
 from time import monotonic, sleep
@@ -51,7 +52,7 @@ from loomml.rllib.correction.distribution import CANDIDATE_SET, CorrectionAction
 from loomml.rllib.correction.module import CorrectionRLModule
 from loomml.rllib.correction.runner import CorrectionEnvRunner, CorrectionPPO, CorrectionPPOConfig
 from loomml.rllib.correction import sampling
-from loomml.rllib.correction.sampling import CorrectionCurriculumBinding, CorrectionSamplingIdentity
+from loomml.rllib.correction.sampling import CorrectionCurriculumBinding
 from loomml.train import _corpus_codec as codec
 from loomml.train.corpus import CorrectionCorpus, CorrectionCorpusManifest, Split
 
@@ -140,7 +141,10 @@ class Audit(RLlibCallback):
         # Exercise Loom's copy with Gymnasium's defensive copy disabled.
         env.copy = False
         native_env = env.envs[0].unwrapped
-        roots = env_context["test_roots"]
+        roots = tuple(
+            bytes.fromhex(root) if isinstance(root, str) else root
+            for root in env_context["test_roots"]
+        )
         reset = native_env.reset
         advance = native_env.step
         columns = {}
@@ -267,6 +271,10 @@ def check_seal(config, directory, environment_config, other_config, binding):
     assert "seal correction sampling" in expect_refusal(
         lambda: WholeEpisodeLearnerGroup(config=config)
     )
+    with patch("ray.rllib.core.learner.torch.torch_learner.get_device", side_effect=AssertionError):
+        assert "seal correction sampling" in expect_refusal(lambda: gpu_config.learner_class(
+            config=gpu_config
+        ).build())
     expect_refusal(lambda: setattr(config, "sampling_seal", "forged"), AttributeError)
     expect_refusal(lambda: seal(config, curriculum={"corpus_digest": binding.corpus_digest}), TypeError)
     expect_refusal(lambda: CorrectionCurriculumBinding(binding.corpus_digest, b"short"))
@@ -288,15 +296,13 @@ def check_seal(config, directory, environment_config, other_config, binding):
         root_path.write_bytes(saved)
 
     seal(config)
-    assert config.sampling_seal.curriculum == binding
+    assert sampling.parse_sampling_identity(config.sampling_seal) == binding
     expect_refusal(lambda: vars(config.sampling_seal).clear(), TypeError)
-    expect_refusal(lambda: vars(config.sampling_seal.curriculum).clear(), TypeError)
     override = config.to_dict()
-    override["_sampling_seal"] = tuple.__new__(type(config.sampling_seal))
-    assert "seal correction sampling" in expect_refusal(
+    override["_sampling_seal"] = ()
+    assert "invalid correction sampling seal identity" in expect_refusal(
         lambda: CorrectionPPO.default_resource_request(override)
     )
-    expect_refusal(lambda: setattr(config.sampling_seal, "curriculum", None), AttributeError)
     gpu_config = config.copy().learners(num_gpus_per_learner=1)
     bundles = CorrectionPPO.default_resource_request(gpu_config).bundles
     assert sum(bundle.get("GPU", 0) for bundle in bundles) == 2
@@ -320,29 +326,31 @@ def check_seal(config, directory, environment_config, other_config, binding):
 def check_seal_restore(config):
     sealed = config.sampling_seal
     expect_refusal(lambda: sealed.__setstate__([b"forged"]), AttributeError)
+    assert type(sealed) is str
     assert copy(sealed) == deepcopy(sealed)
     for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
         assert pickle.loads(pickle.dumps(sealed, protocol)) == sealed
 
-    forged = CorrectionSamplingIdentity(CorrectionCurriculumBinding(
-        "0" * 64, sealed.environment_fingerprint
+    binding = sampling.parse_sampling_identity(sealed)
+    forged = sampling.encode_sampling_identity(CorrectionCurriculumBinding(
+        "0" * 64, binding.environment_fingerprint
     ))
     override = config.to_dict()
     override["_sampling_seal"] = pickle.loads(pickle.dumps(forged))
-    assert "no verified driver entry" in expect_refusal(
+    assert "differs from the sealed corpus digest" in expect_refusal(
         lambda: CorrectionPPO.default_resource_request(override)
     )
     direct = config.copy()
     direct._sampling_seal = deepcopy(forged)
-    assert "no verified driver entry" in expect_refusal(
+    assert "differs from the sealed corpus digest" in expect_refusal(
         lambda: WholeEpisodeLearnerGroup(config=direct)
     )
 
     @ray.remote(num_cpus=0)
     def lookup_in_trial(config):
-        return sampling.require_sampling_source(config).directory
+        return sampling.require_sampling_source(config)
 
-    assert ray.get(lookup_in_trial.remote(config)) == sampling.require_sampling_source(config).directory
+    assert ray.get(lookup_in_trial.remote(config)) == sampling.require_sampling_source(config)
 
 
 def sample_and_check_runner(runner):
@@ -516,8 +524,8 @@ def check_training(scratch, native_config, other_config, binding, roots):
     finally:
         algo.stop()
 
-    with patch("ray.tune.trainable.trainable.DEFAULT_STORAGE_PATH", str(scratch / "resumed")), patch.dict(
-        sampling._verified_sources, clear=True
+    with patch("ray.tune.trainable.trainable.DEFAULT_STORAGE_PATH", str(scratch / "resumed")), patch.object(
+        sampling, "_verified_sources", set()
     ):
         resumed = CorrectionPPO.from_checkpoint(checkpoint)
     try:
@@ -544,6 +552,35 @@ def check_training(scratch, native_config, other_config, binding, roots):
         resumed.stop()
 
     check_partial_batch_refusal(config, storage)
+    check_checkpoint_refuses_other_corpus(config, native_config, checkpoint, storage, scratch)
+
+
+def check_checkpoint_refuses_other_corpus(config, native_config, checkpoint, storage, scratch):
+    directory = scratch / "other_corpus"
+    shutil.copytree(config.sampling_corpus_directory, directory)
+    for split in Split:
+        path = directory / f"{split.value.lower()}.manifest.json"
+        manifest = codec.decode_json(path.read_bytes())
+        manifest["corpus_seed"] += 1
+        path.write_bytes(codec.canonical_bytes(manifest))
+    expected = sampling.parse_sampling_identity(config.sampling_seal)
+    corpus = CorrectionCorpus.open(directory)
+    other_config = config.copy().learners(num_learners=0)
+    other_config._sampling_seal = None
+    other_config.seal_sampling(
+        corpus_directory=directory,
+        environment_config=native_config,
+        curriculum=CorrectionCurriculumBinding(corpus.digest, expected.environment_fingerprint),
+    )
+    algo = CorrectionPPO(config=other_config, storage=storage)
+    try:
+        state = algo.episode_cursors.get_state()
+        assert "differs from the running seal" in expect_refusal(
+            lambda: algo.restore_from_path(checkpoint)
+        )
+        assert algo.episode_cursors.get_state() == state
+    finally:
+        algo.stop()
 
 
 def check_evaluation_runner_refusal(algo):
@@ -590,7 +627,9 @@ def check_reporting(algo, directory, root):
     try:
         with patch.object(CorrectionCorpusManifest, "adopt", side_effect=AssertionError("re-adopted")):
             result = deepcopy(algo.get_auto_filled_metrics())
-            assert result["correction_sampling_identity"] == algo.config.sampling_seal.metadata()
+            assert result["correction_sampling_identity"] == sampling.sampling_identity_metadata(
+                algo.config.sampling_seal
+            )
             assert pickle.loads(pickle.dumps(result["config"]))["_sampling_seal"] == algo.config.sampling_seal
     finally:
         moved.rename(path)

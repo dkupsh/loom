@@ -4,12 +4,10 @@ from collections import namedtuple
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple
-
-import ray
 
 from loomml._core import correction as native
 from loomml.env.correction import CorrectionEnv
+from loomml.train import _corpus_codec as codec
 from loomml.train.corpus import CorrectionCorpus, Split
 
 from .cursors import call_episode_cursor
@@ -34,104 +32,79 @@ class CorrectionCurriculumBinding(
         return super().__new__(cls, corpus_digest, environment_fingerprint)
 
 
-class CorrectionSamplingIdentity(NamedTuple):
-    """The immutable reference carried by config, checkpoints and results."""
-
-    curriculum: CorrectionCurriculumBinding
-
-    @property
-    def corpus_digest(self):
-        return self.curriculum.corpus_digest
-
-    @property
-    def environment_fingerprint(self):
-        return self.curriculum.environment_fingerprint
-
-    def metadata(self):
-        fingerprint = self.environment_fingerprint.hex()
-        return {
-            "corpus_digest": self.corpus_digest,
-            "environment_fingerprint": fingerprint,
-            "curriculum": {
-                "corpus_digest": self.curriculum.corpus_digest,
-                "environment_fingerprint": fingerprint,
-            },
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class _SamplingSource:
-    directory: Path
-    config_bytes: tuple[bytes, bytes, bytes]
-
-    def adopt_environment(self, identity):
-        corpus = CorrectionCorpus.open(self.directory)
-        view = native.EnvironmentView.project(native.ConfigBytes(*self.config_bytes))
-        if (
-            corpus.digest != identity.corpus_digest
-            or view.identity.fingerprint != identity.environment_fingerprint
-        ):
-            raise ValueError("correction curriculum does not match the corpus and environment")
-        adopted = corpus.manifest(Split.TRAIN).adopt(self.directory)
-        if view.identity != adopted.identity:
-            raise ValueError("correction environment config differs from the adopted corpus")
-        return view, adopted
-
-
-# Driver-local verified records. Tune trial drivers in other processes use the
-# job-owned publication to obtain the source and verify it before allocation.
-_verified_sources = {}
-_published_sources = {}
-
-
-@ray.remote(num_cpus=0)
-class _PublishedSamplingSource:
-    def __init__(self, source):
-        self._source = source
-
-    def get(self):
-        return self._source
-
-
-def _source_name(identity):
-    return f"loom.correction.seal.{identity.corpus_digest}.{identity.environment_fingerprint.hex()}"
-
-
-def _check_sampling_identity(identity):
-    if type(identity) is not CorrectionSamplingIdentity or len(identity) != 1:
-        raise ValueError("seal correction sampling before building learners")
-    if type(identity.curriculum) is not CorrectionCurriculumBinding:
+def encode_sampling_identity(curriculum):
+    if type(curriculum) is not CorrectionCurriculumBinding:
         raise TypeError("correction sampling requires a typed curriculum binding")
-    CorrectionCurriculumBinding(*identity.curriculum)
+    binding = CorrectionCurriculumBinding(*curriculum)
+    return binding.corpus_digest + binding.environment_fingerprint.hex()
 
 
-def register_sampling_source(identity, source):
-    _check_sampling_identity(identity)
-    if type(source) is not _SamplingSource:
-        raise TypeError("correction sampling requires a corpus source")
-    source.adopt_environment(identity)
-    _verified_sources[identity] = source
+def parse_sampling_identity(identity):
+    if type(identity) is not str or len(identity) != 128:
+        raise ValueError("invalid correction sampling seal identity")
+    return CorrectionCurriculumBinding(identity[:64], codec.hex_digest(identity[64:]))
+
+
+def sampling_identity_metadata(identity):
+    binding = parse_sampling_identity(identity)
+    record = {
+        "corpus_digest": binding.corpus_digest,
+        "environment_fingerprint": binding.environment_fingerprint.hex(),
+    }
+    return {**record, "curriculum": record.copy()}
+
+
+def require_matching_sampling_identity(expected, saved):
+    """Refuse a checkpoint from a different sealed sampling run."""
+    parse_sampling_identity(expected)
+    parse_sampling_identity(saved)
+    if saved != expected:
+        raise ValueError("checkpoint sampling seal differs from the running seal")
+
+
+def adopt_sampling_source(identity, directory):
+    binding = parse_sampling_identity(identity)
+    corpus = CorrectionCorpus.open(directory)
+    if corpus.digest != binding.corpus_digest:
+        raise ValueError("correction sampling source differs from the sealed corpus digest")
+    manifest = corpus.manifest(Split.TRAIN)
+    view = native.EnvironmentView.project(codec.decode_config(
+        codec.decode_json(manifest.canonical_bytes)["config"]
+    ))
+    if view.identity.fingerprint != binding.environment_fingerprint:
+        raise ValueError("correction sampling source differs from the sealed environment fingerprint")
+    adopted = manifest.adopt(directory)
+    if view.identity != adopted.identity:
+        raise ValueError("correction environment config differs from the adopted corpus")
+    return view, adopted
+
+
+# Each driver verifies source bytes before caching an identity and location.
+_verified_sources = set()
+
+
+def register_sampling_source(identity, directory, *, environment_identity=None):
+    view, _ = adopt_sampling_source(identity, directory)
+    if environment_identity is not None and environment_identity != view.identity:
+        raise ValueError("correction environment config differs from the adopted corpus")
+    _verified_sources.add((identity, directory))
 
 
 def seal_sampling(corpus_directory, environment_config, curriculum):
     if type(environment_config) is not native.ConfigBytes:
         raise TypeError("correction sampling requires native environment config bytes")
-    identity = CorrectionSamplingIdentity(curriculum)
-    source = _SamplingSource(
-        Path(corpus_directory).resolve(strict=True),
-        (
-            environment_config.descriptor,
-            environment_config.canonical_bytes,
-            environment_config.digest,
-        ),
-    )
-    register_sampling_source(identity, source)
-    return identity
+    identity = encode_sampling_identity(curriculum)
+    environment_identity = native.EnvironmentView.project(environment_config).identity
+    directory = str(Path(corpus_directory).resolve(strict=True))
+    register_sampling_source(identity, directory, environment_identity=environment_identity)
+    return identity, directory
 
 
 def require_sampling_identity(config):
     identity = getattr(config, "sampling_seal", None)
-    _check_sampling_identity(identity)
+    if identity is None:
+        raise ValueError("seal correction sampling before building learners")
+    parse_sampling_identity(identity)
     if config.env is not SealedCorrectionEnv:
         raise ValueError("correction sampling requires the sealed environment")
     return identity
@@ -139,34 +112,20 @@ def require_sampling_identity(config):
 
 def require_sampling_source(config):
     identity = require_sampling_identity(config)
-    if identity not in _verified_sources and ray.is_initialized():
-        try:
-            publication = ray.get_actor(_source_name(identity))
-        except ValueError:
-            pass
-        else:
-            register_sampling_source(identity, ray.get(publication.get.remote()))
-    try:
-        return _verified_sources[identity]
-    except KeyError:
-        raise ValueError("correction sampling identity has no verified driver entry") from None
-
-
-def publish_sampling_source(config):
-    source = require_sampling_source(config)
-    if ray.is_initialized():
-        identity = config.sampling_seal
-        _published_sources[identity] = _PublishedSamplingSource.options(
-            name=_source_name(identity), get_if_exists=True
-        ).remote(source)
+    directory = config.sampling_corpus_directory
+    if type(directory) is not str or not Path(directory).is_absolute():
+        raise ValueError("correction sampling requires an absolute corpus directory")
+    if (identity, directory) not in _verified_sources:
+        register_sampling_source(identity, directory)
+    return directory
 
 
 @dataclass(frozen=True, slots=True)
 class TrainRunnerInputs:
     """Runtime arguments sent only to the algorithm's Train actors."""
 
-    identity: CorrectionSamplingIdentity
-    source: _SamplingSource
+    identity: str
+    corpus_directory: str
     cursor_handle: object
 
     def __call__(self, context):

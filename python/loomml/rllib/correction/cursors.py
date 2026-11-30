@@ -1,5 +1,7 @@
 """Driver-owned reservations for native correction episode IDs."""
 
+from functools import partial
+
 import ray
 from ray.rllib.utils.checkpoints import Checkpointable
 
@@ -75,6 +77,9 @@ class CorrectionEpisodeCursors(Checkpointable):
 
     def require_available(self):
         call_episode_cursor(self.handle.ping)
+
+    def availability_check(self):
+        return partial(call_episode_cursor, self.handle.ping)
 
     def get_ctor_args_and_kwargs(self):
         return (self._run_seed, self._num_slots), {}
