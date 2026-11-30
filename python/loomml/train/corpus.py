@@ -166,6 +166,13 @@ def _manifest_replay(payload):
             payload.get("annealing_replay_descriptor", ""))
 
 
+def read_correction_root(directory: Path, digest: bytes) -> core.RootRecord:
+    """Read a root by its checked corpus file identity."""
+    return codec.decode_root(codec.read_digest_file(
+        Path(directory) / _ROOT_FILES, digest.hex(),
+    ))
+
+
 @dataclass(frozen=True)
 class CorrectionCorpusManifest:
     split: Split

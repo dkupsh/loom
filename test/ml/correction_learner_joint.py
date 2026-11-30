@@ -27,6 +27,7 @@ from torch.nn.parallel import DistributedDataParallel
 
 from correction_actor_joint import _batch, actor_cases
 from correction_sampling_joint import prepare_corpus
+from loomml._core import correction as native
 from loomml.env.correction import (
     ACTION_SPACE,
     OBSERVATION_SPACE,
@@ -38,6 +39,13 @@ from loomml.rllib.correction.gradient_channels import (
     OUTCOME_CHANNELS,
     _PROJECTION_TOLERANCE,
     project_outcome_channels,
+)
+from loomml.rllib.correction.curriculum import CurriculumBand, CurriculumCell, CurriculumStage
+from loomml.rllib.correction.curriculum_callbacks import CorrectionCurriculumCallbacks
+from loomml.rllib.correction.diagnostics import (
+    DIAGNOSTIC_GROUP,
+    CorrectionDiagnosticsCallbacks,
+    diagnostic_group,
 )
 from loomml.rllib.correction.learner import (
     PPO_LOSS_WEIGHTING,
@@ -359,7 +367,7 @@ def sample_episode(module, observation, rewards, quality, *, episode_index=None)
         QUALITY_TARGET: quality if quality is not None else 0.0,
         QUALITY_TARGET_PRESENT: quality is not None,
     }
-    return SingleAgentEpisode(
+    episode = SingleAgentEpisode(
         observations=observations,
         actions=actions,
         rewards=rewards,
@@ -370,9 +378,21 @@ def sample_episode(module, observation, rewards, quality, *, episode_index=None)
         action_space=ACTION_SPACE,
         terminated=True,
     ).to_numpy()
+    band = CurriculumBand.LOW
+    episode.custom_data[DIAGNOSTIC_GROUP] = diagnostic_group(
+        CurriculumStage.FOUNDATION, CurriculumCell(2, native.RecipeKind.EMPTY, band, band),
+        native.Handoff.FEASIBLE if quality is not None else native.Handoff.COMPLETE,
+        quality is not None,
+    )
+    return episode
 
 
 def check_recipe_and_update(config):
+    legacy = CorrectionTrainingRecipe.from_state({
+        **config.get_state(), "callbacks_class": [CorrectionCurriculumCallbacks],
+    })
+    assert CorrectionDiagnosticsCallbacks in legacy.callbacks_class
+    legacy.validate()
     assert config.gamma == 1 and config.lambda_ == 0.97
     assert (config.clip_param, config.num_epochs, config.use_kl_loss) == (0.1, 6, True)
     assert (config.kl_coeff, config.kl_target, config.entropy_coeff) == (0.2, 0.005, 0)

@@ -69,6 +69,20 @@ class _CategoricalRows:
     def entropy(self):
         return self._sum_by_row(-self.log_probs.exp() * self.supported_log_probs)
 
+    def top_two_margin(self):
+        highest = self.log_probs.new_full((len(self.lengths),), float("-inf"))
+        highest.scatter_reduce_(0, self.owner, self.log_probs, "amax")
+        indices = torch.arange(self.log_probs.numel(), device=self.owner.device)
+        first = self.offsets[1:].clone()
+        first.scatter_reduce_(
+            0, self.owner,
+            torch.where(self.log_probs == highest[self.owner], indices, first[self.owner]), "amin",
+        )
+        remaining = self.log_probs.masked_fill(indices == first[self.owner], float("-inf"))
+        second = highest.new_full(highest.shape, float("-inf"))
+        second.scatter_reduce_(0, self.owner, remaining, "amax")
+        return (highest - second).masked_fill(~second.isfinite(), float("nan"))
+
     def kl(self, other):
         if self.lengths != other.lengths or not torch.equal(self.support, other.support):
             raise ValueError("correction KL requires matching categorical supports")
@@ -134,6 +148,12 @@ class CorrectionActionDistribution(Distribution):
 
     def entropy(self, **kwargs):
         return self._anchors.entropy() + self._values.entropy()
+
+    def factor_diagnostics(self):
+        return (
+            self._anchors.entropy(), self._values.entropy(),
+            self._anchors.top_two_margin(), self._values.top_two_margin(),
+        )
 
     def kl(self, other, **kwargs):
         if not torch.equal(self._taken_anchors, other._taken_anchors):

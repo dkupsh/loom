@@ -16,10 +16,12 @@ from ray.rllib.connectors.learner import (
     GeneralAdvantageEstimation,
     NumpyToTensor,
 )
+from ray.rllib.core import COMPONENT_METRICS_LOGGER
 from ray.rllib.core.rl_module.rl_module import RLModuleSpec
 from ray.rllib.env.single_agent_env_runner import SingleAgentEnvRunner
 from ray.rllib.utils import force_list
 from ray.rllib.utils.from_config import NotProvided
+from ray.rllib.utils.metrics import ENV_RUNNER_SAMPLING_TIMER, LEARNER_UPDATE_TIMER, TIMERS
 from ray.tune.result import STDERR_FILE, STDOUT_FILE, TRIAL_INFO
 
 from .connectors import (
@@ -36,6 +38,7 @@ from .curriculum_callbacks import (
     CorrectionCurriculumCallbacks,
     CorrectionCurriculumState,
 )
+from .diagnostics import AddCorrectionDiagnosticGroups, CorrectionDiagnosticsCallbacks
 from .learner import (
     PPO_LOSS_WEIGHTING,
     _KL_COEFFICIENT_FLOOR,
@@ -70,6 +73,16 @@ def _require_separate_validation(config):
         or config.offline_evaluation_interval is not None
     ):
         raise ValueError("correction evaluation uses the separate Validation path")
+
+
+_CORRECTION_CALLBACKS = (CorrectionCurriculumCallbacks, CorrectionDiagnosticsCallbacks)
+
+
+def _correction_callbacks(callbacks):
+    return [
+        *_CORRECTION_CALLBACKS,
+        *(cls for cls in force_list(callbacks) if cls not in _CORRECTION_CALLBACKS),
+    ]
 
 
 def _require_sampling_checkpoint(path, filesystem):
@@ -196,6 +209,7 @@ class CorrectionPPO(PPO):
         try:
             super().setup(config)
             self.learner_group.check_cursor_available = self.episode_cursors.availability_check()
+            self._configure_diagnostic_timers()
         except BaseException:
             self.episode_cursors.close()
             raise
@@ -255,6 +269,14 @@ class CorrectionPPO(PPO):
         if COMPONENT_EPISODE_CURSORS in state:
             self.episode_cursors.set_state(state[COMPONENT_EPISODE_CURSORS])
         super().set_state(state)
+        if COMPONENT_METRICS_LOGGER in state:
+            self._configure_diagnostic_timers()
+
+    def _configure_diagnostic_timers(self):
+        for timer in (ENV_RUNNER_SAMPLING_TIMER, LEARNER_UPDATE_TIMER):
+            key = (TIMERS, timer)
+            self.metrics.delete(key, key_error=False)
+            self.metrics.log_time(key, reduce="sum")
 
     def restore_env_runners(self, env_runner_group):
         if (
@@ -298,7 +320,7 @@ class CorrectionPPOConfig(PPOConfig):
         super().__init__(algo_class=algo_class or CorrectionPPO)
         self._sampling_seal = None
         self._sampling_corpus_directory = None
-        self.callbacks(CorrectionCurriculumCallbacks)
+        self.callbacks(_CORRECTION_CALLBACKS)
         self.training(
             gamma=1,
             lambda_=0.97,
@@ -364,12 +386,15 @@ class CorrectionPPOConfig(PPOConfig):
 
     def callbacks(self, callbacks_class=NotProvided, **kwargs):
         if callbacks_class is not NotProvided:
-            callbacks_class = [
-                CorrectionCurriculumCallbacks,
-                *(cls for cls in force_list(callbacks_class)
-                  if cls is not CorrectionCurriculumCallbacks),
-            ]
+            callbacks_class = _correction_callbacks(callbacks_class)
         return super().callbacks(callbacks_class, **kwargs)
+
+    @classmethod
+    def from_state(cls, state):
+        # RLlib restores frozen config state without calling its callbacks setter.
+        return super().from_state({
+            **state, "callbacks_class": _correction_callbacks(state.get("callbacks_class")),
+        })
 
     def update_from_dict(self, config_dict):
         # PPOConfig accepts arbitrary new attributes from a dict by default.
@@ -384,8 +409,8 @@ class CorrectionPPOConfig(PPOConfig):
         validate_training_inputs(self)
         require_sampling_source(self)
         _require_separate_validation(self)
-        if CorrectionCurriculumCallbacks not in force_list(self.callbacks_class):
-            raise ValueError("correction PPO requires the curriculum callbacks")
+        if not all(cls in force_list(self.callbacks_class) for cls in _CORRECTION_CALLBACKS):
+            raise ValueError("correction PPO requires the curriculum and diagnostics callbacks")
         if self.evaluation_config:
             _require_separate_validation(self.get_evaluation_config_object())
         if self.num_envs_per_env_runner != 1:
@@ -435,6 +460,7 @@ class CorrectionPPOConfig(PPOConfig):
             input_observation_space, input_action_space, device=device
         )
         pipeline.prepend(AddCorrectionOutcomeTargets())
+        pipeline.prepend(AddCorrectionDiagnosticGroups())
         pipeline.prepend(WholeEpisodeLossMask())
         pipeline.append(AddObservationsFromEpisodesToBatch(as_learner_connector=True))
         pipeline.append(AddColumnsFromEpisodesToTrainBatch())

@@ -1,18 +1,48 @@
-"""Resume correction training only after verifying the saved trial sources."""
+"""Run a tracked correction trial and verify sealed sources before Tune restores."""
 
+from dataclasses import replace
 import json
 import os
+from pathlib import Path
 
 from ray import tune
 from ray.train._internal.storage import get_fs_and_path
 from ray.tune.execution.experiment_state import _find_newest_experiment_checkpoint
 
 from .runner import CorrectionPPO
+from .run_record import TrainingRunRecord, _TrainingRunRecordCallback
 from .sampling import register_sampling_source
+from .tracking import CorrectionWandbCallback
 
 
 class CorrectionTuneRestoreError(RuntimeError):
     """The saved correction experiment could not be verified for resume."""
+
+
+def fit_correction_run(config, *, run_config, record_path, tracker,
+                       loom_source_revision, pinned_dependency_revisions,
+                       checkpoint_lineage=()):
+    """Fit one correction trial, persist its lineage, and confirm tracker history."""
+    if not isinstance(tracker, CorrectionWandbCallback):
+        raise TypeError("correction training requires a verified W&B Tune callback")
+    record_path = Path(record_path).resolve()
+    record = TrainingRunRecord.from_config(
+        config, run_name=tracker.name, tracker_project=tracker.project,
+        loom_source_revision=loom_source_revision,
+        pinned_dependency_revisions=pinned_dependency_revisions,
+        checkpoint_lineage=checkpoint_lineage,
+    )
+    record_path.parent.mkdir(parents=True, exist_ok=True)
+    record.write(record_path, overwrite=False)
+    run_config = replace(run_config, callbacks=[
+        *(run_config.callbacks or ()), _TrainingRunRecordCallback(record_path), tracker,
+    ])
+    result, = tune.Tuner(
+        config.algo_class, param_space=config.to_dict(), run_config=run_config,
+    ).fit()
+    if result.error is not None:
+        raise result.error
+    return result
 
 
 def restore_correction_tuner(

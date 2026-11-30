@@ -44,6 +44,7 @@ from loomml._core import correction as native
 from loomml.env.correction import (
     ACTION_SPACE,
     ENDING,
+    OBJECTIVE,
     OBSERVATION_SPACE,
     QUALITY_TARGET_PRESENT,
     ROOT_SHA256,
@@ -67,7 +68,7 @@ from loomml.rllib.correction.runner import CorrectionEnvRunner, CorrectionPPO, C
 from loomml.rllib.correction import sampling
 from loomml.rllib.correction.sampling import CorrectionCurriculumBinding
 from loomml.train import _corpus_codec as codec
-from loomml.train.corpus import CorrectionCorpus, CorrectionCorpusManifest, Split
+from loomml.train.corpus import CorrectionCorpus, CorrectionCorpusManifest, Split, read_correction_root
 
 
 EPISODE_INDEX = "episode_index"
@@ -172,7 +173,7 @@ class Audit(RLlibCallback):
         reset = native_env.reset
         advance = native_env.step
         columns = {}
-        episode_index, t = None, None
+        episode_index, start_objective, t = None, None, None
 
         def draw(stage, stream):
             root = self.native_draw(stage, stream)
@@ -196,10 +197,13 @@ class Audit(RLlibCallback):
             return views
 
         def reset_observation(**kwargs):
-            nonlocal episode_index, t
+            nonlocal episode_index, start_objective, t
             t = 0
             columns.clear()
             raw, info = reset(**kwargs)
+            start_objective = tuple(read_correction_root(
+                env_runner.config.sampling_corpus_directory, info[ROOT_SHA256],
+            ).objective_codes)
             episode_index = native_env.next_episode.local_episode_index - 1
             return observation(raw), {**info, EPISODE_INDEX: episode_index}
 
@@ -217,6 +221,7 @@ class Audit(RLlibCallback):
                 info = {
                     **info,
                     ENDING: native.Ending.STEP_LIMIT_REACHED,
+                    OBJECTIVE: start_objective,
                     VIOLATIONS: (0,) * len(native.mapping_violation_keys()),
                     QUALITY_TARGET_PRESENT: False,
                 }
