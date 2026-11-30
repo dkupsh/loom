@@ -6,12 +6,13 @@ import math
 import sys
 from pathlib import Path
 from typing import Dict, List, NamedTuple, Tuple
+from zipfile import is_zipfile
 
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from .cpu_scoring import run_canonical_cpu_worker
+from .cpu_scoring import ActorExportError, ActorExportFailure, run_canonical_cpu_worker
 
 
 OPERATION_TABLE_FILENAME = "correction-policy-operations.1.0.json"
@@ -458,12 +459,17 @@ def script_actor(actor: CorrectionActor, *, loom_contract: str | None = None) ->
     """Return the evaluation-mode archive produced by a fresh CPU worker."""
     request = io.BytesIO()
     torch.save((actor.state_dict(), loom_contract), request)
-    return run_canonical_cpu_worker(
+    archive = run_canonical_cpu_worker(
         __name__,
         "_script_actor_worker",
         str(actor._operation_table),
         payload=request.getvalue(),
     )
+    if not is_zipfile(io.BytesIO(archive)):
+        raise ActorExportError(
+            ActorExportFailure.INVALID_RESPONSE, "Actor worker did not return a ZIP archive"
+        )
+    return archive
 
 
 def _script_actor_worker(operation_table: str) -> bytes:

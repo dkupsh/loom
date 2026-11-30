@@ -92,6 +92,11 @@ The generator and bundle exporter use the archive bytes returned by
 `script_actor`. Each call scripts and saves an evaluation-mode copy in a
 fresh canonical CPU worker, so the caller's previous TorchScript work
 cannot affect the archive's code records or paths.
+The worker returns the archive on a dedicated file descriptor with its byte
+length and SHA-256 digest. `script_actor` returns bytes only after these
+checks succeed and the payload is recognized as a ZIP archive. Launch,
+crash, timeout, and invalid-response failures raise `ActorExportError` with
+an `ActorExportFailure` reason. The worker timeout is 180 seconds.
 The architecture digest includes the scripted `training` attributes.
 Actor layers declare at most one TorchScript constant each. Projection
 widths form an ordered pair in one constant, so Python hash order cannot
@@ -390,8 +395,13 @@ On the canonical CPU path, the scripted single-graph methods and the batched
 core yield identical logit bits at the same dtype.
 `loomml.rllib.correction.cpu_scoring` launches a fresh interpreter for
 canonical work. The worker starts with `MKL_CBWR=COMPATIBLE` and one
-intra-op thread, disables oneDNN, and enables deterministic algorithms
-before running its entry point. Exact parity tests run in these workers.
+intra-op thread, pins ATen CPU dispatch to `default`, masks CUDA, disables
+oneDNN, and enables deterministic algorithms before running its entry point.
+The launch environment inherits only `PATH`, `LD_LIBRARY_PATH`, `TMPDIR`,
+and `PYTHONHASHSEED`. The worker uses the caller's Python executable and
+explicit package paths for imports. Torch, BLAS, and threading overrides in
+the caller's environment are excluded by the allowlist.
+Exact parity tests run in these workers.
 Architecture digest generation and bundle export call `script_actor`,
 which launches its own fresh worker and returns the archive. Rollout
 runners use their configured thread and backend settings.

@@ -20,7 +20,11 @@ from ray.rllib.utils.spaces.ragged import RaggedBatch
 from loomml._core import correction as native
 from loomml.env.correction import ACTION_SPACE, OBSERVATION_SPACE
 from loomml.rllib.correction.actor import script_actor
-from loomml.rllib.correction.cpu_scoring import run_canonical_cpu_worker
+from loomml.rllib.correction.cpu_scoring import (
+    ActorExportError,
+    ActorExportFailure,
+    run_canonical_cpu_worker,
+)
 from loomml.rllib.correction.distribution import (
     CANDIDATE_SET,
     CorrectionActionDistribution,
@@ -302,7 +306,8 @@ def check_export_isolation():
 
         torch.jit.script(torch.nn.Linear(2, 3))
         torch.jit.script(torch.nn.Linear(5, 7))
-        second = script_actor(module.actor, loom_contract="correction worker fixture")
+        with patch.dict(os.environ, {"PYTORCH_JIT": "0"}):
+            second = script_actor(module.actor, loom_contract="correction worker fixture")
         assert settings() == before
     finally:
         mkl.MKL_Set_Dynamic(prior_dynamic)
@@ -311,8 +316,24 @@ def check_export_isolation():
     second_paths, second_records = _code_records(second)
     assert first_records and first_paths == second_paths
     assert first_records == second_records
+    assert first == second
     with ZipFile(io.BytesIO(second)) as archive:
         assert archive.read("archive/extra/loom_contract") == b"correction worker fixture"
+
+    launch = subprocess.run
+
+    def append_to_response(*args, pass_fds, **kwargs):
+        completed = launch(*args, pass_fds=pass_fds, **kwargs)
+        os.write(pass_fds[0], b"unexpected trailing bytes")
+        return completed
+
+    with patch.object(subprocess, "run", side_effect=append_to_response):
+        try:
+            script_actor(module.actor)
+        except ActorExportError as error:
+            assert error.reason is ActorExportFailure.INVALID_RESPONSE
+        else:
+            raise AssertionError("accepted an actor worker response with trailing bytes")
 
 
 def check_distribution():
@@ -358,6 +379,7 @@ def check_distribution():
 
 def check_canonical_parity():
     assert torch.get_num_threads() == 1
+    assert torch.backends.cpu.get_cpu_capability() == "DEFAULT"
     assert not torch.backends.mkldnn.enabled
     assert torch.are_deterministic_algorithms_enabled()
     check_actor(assert_exact_scores)
@@ -366,11 +388,12 @@ def check_canonical_parity():
 
 if __name__ == "__main__":
     check_source_actor()
-    run_canonical_cpu_worker(
-        "correction_actor_joint",
-        "check_canonical_parity",
-        import_path=Path(__file__).resolve().parent,
-    )
+    with patch.dict(os.environ, {"ATEN_CPU_CAPABILITY": "avx2"}):
+        run_canonical_cpu_worker(
+            "correction_actor_joint",
+            "check_canonical_parity",
+            import_path=Path(__file__).resolve().parent,
+        )
     torch.set_num_threads(5)
     check_export_isolation()
     check_actor(assert_export_scores)
