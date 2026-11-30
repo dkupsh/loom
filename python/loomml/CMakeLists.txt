@@ -7,6 +7,11 @@ add_subdirectory("${_nanobind}" nanobind EXCLUDE_FROM_ALL)
 nanobind_add_module(_core NB_STATIC Core.cpp CoreCorrection.cpp CoreCorpus.cpp)
 target_compile_options(_core PRIVATE -fexceptions -frtti)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # CXX_LINKER_LAUNCHER restricts the export table. Older CMake ignores the
+  # property without a diagnostic and would export every linked symbol.
+  if(CMAKE_VERSION VERSION_LESS 3.21)
+    message(FATAL_ERROR "Building loomml._core requires CMake 3.21 or newer")
+  endif()
   set(_core_export_script "${CMAKE_CURRENT_SOURCE_DIR}/CoreExports.cmake")
   # Match the native linker convention. Localizing the toolchain symbols
   # must not relax indirect accesses to their MLIR type-ID data.
