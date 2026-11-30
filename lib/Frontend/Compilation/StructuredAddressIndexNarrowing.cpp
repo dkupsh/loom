@@ -1532,8 +1532,7 @@ bool hasNormalizablePointerSelectionRoots(mlir::Operation *selection) {
   for (mlir::Value result : selection->getResults()) {
     if (!llvm::isa<mlir::LLVM::LLVMPointerType>(result.getType()))
       continue;
-    llvm::DenseSet<mlir::Value> visiting;
-    if (!findPointerCapabilityRoot(result, visiting))
+    if (!hasSinglePointerCapabilityRoot(result))
       return false;
   }
   return true;
@@ -1739,6 +1738,11 @@ bool requiresCanonicalAddressIndexDecision(mlir::Operation *selectedOperation) {
   auto pointerLoops = collectPointerInductionLoops(selectedOperation);
   return containsDynamicAddressIndex(selectedOperation) ||
          !pointerLoops.empty();
+}
+
+bool hasSinglePointerCapabilityRoot(mlir::Value pointer) {
+  llvm::DenseSet<mlir::Value> visiting;
+  return findPointerCapabilityRoot(pointer, visiting).has_value();
 }
 
 std::optional<std::string>

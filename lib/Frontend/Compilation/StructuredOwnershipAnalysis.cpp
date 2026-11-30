@@ -389,6 +389,11 @@ bool needsSeparateServicePaths(mlir::scf::IfOp branch) {
     llvm::DenseSet<mlir::Value> uses;
     if (!pointerLineageRequiresMemoryService(result, uses))
       continue;
+    // A loop exit may differ from the entry pointer only by its offset.
+    // Preserve the shared continuation when address normalization proves
+    // that the branch arms carry the same invariant memory capability.
+    if (hasSinglePointerCapabilityRoot(result))
+      continue;
     llvm::SmallPtrSet<mlir::Value, 4> roots, visited;
     collectBranchPointerRoots(result, roots, visited);
     if (roots.size() > 1)

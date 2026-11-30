@@ -579,6 +579,64 @@ module {
   }
 }
 
+void preservesContinuationWithOneInductionBase() {
+  mlir::DialectRegistry registry;
+  registry.insert<mlir::arith::ArithDialect, mlir::DLTIDialect,
+                  mlir::LLVM::LLVMDialect, mlir::scf::SCFDialect>();
+  mlir::MLIRContext context(registry, mlir::MLIRContext::Threading::DISABLED);
+  context.loadAllAvailableDialects();
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+module attributes {llvm.data_layout = "e-p:64:64"} {
+  llvm.func @kernel(%base: !llvm.ptr, %skip: i1) -> i32 {
+    %count = arith.constant 4 : i32
+    %zero = arith.constant 0 : i32
+    %minus_one = arith.constant -1 : i32
+    %cursor = scf.if %skip -> (!llvm.ptr) {
+      scf.yield %base : !llvm.ptr
+    } else {
+      %result:2 = scf.while (%remaining = %count, %pointer = %base)
+          : (i32, !llvm.ptr) -> (i32, !llvm.ptr) {
+        %element = llvm.load %pointer : !llvm.ptr -> i32
+        %next = llvm.getelementptr inbounds %pointer[1]
+            : (!llvm.ptr) -> !llvm.ptr, i32
+        %decremented = arith.addi %remaining, %minus_one : i32
+        %more = arith.cmpi ne, %decremented, %zero : i32
+        scf.condition(%more) %decremented, %next : i32, !llvm.ptr
+      } do {
+      ^bb0(%remaining: i32, %pointer: !llvm.ptr):
+        scf.yield %remaining, %pointer : i32, !llvm.ptr
+      }
+      scf.yield %result#1 : !llvm.ptr
+    }
+    %value = llvm.load %cursor : !llvm.ptr -> i32
+    llvm.return %value : i32
+  }
+}
+)mlir",
+                                                        &context);
+  if (!module)
+    fail("cannot parse the common-base continuation fixture");
+  auto kernel = module->lookupSymbol<mlir::LLVM::LLVMFuncOp>("kernel");
+  auto specialized =
+      loom::frontend::detail::specializePointerServiceContinuations(
+          kernel,
+          [](const mlir::IRMapping &) { return llvm::Error::success(); });
+  if (!specialized)
+    fail(llvm::toString(specialized.takeError()));
+  if (*specialized)
+    fail("pointer induction with one memory base duplicated its continuation");
+  auto normalized = loom::frontend::detail::materializeAddressIndexContract(
+      *module, kernel, 64,
+      [](mlir::Block *, mlir::Block *) { return llvm::Error::success(); });
+  if (!normalized)
+    fail(llvm::toString(normalized.takeError()));
+  auto read = llvm::cast<mlir::LLVM::LoadOp>(
+      kernel.getBody().front().getTerminator()->getPrevNode());
+  auto address = read.getAddr().getDefiningOp<mlir::LLVM::GEPOp>();
+  if (!address || address.getBase() != kernel.getArgument(0))
+    fail("the shared continuation lost its invariant memory base");
+}
+
 void refusesToSinkStoreAcrossLoad() {
   mlir::DialectRegistry registry;
   registry.insert<mlir::arith::ArithDialect, mlir::LLVM::LLVMDialect,
@@ -668,6 +726,7 @@ int main() {
   normalizesUnsignedBoundedWhileIndexWithoutOverflowFlags();
   normalizesInboundsLoopDependentAdvance();
   specializesEffectfulPointerContinuation();
+  preservesContinuationWithOneInductionBase();
   refusesToSinkStoreAcrossLoad();
   reportsSurvivingExceptionalMemoryAddress();
   preservesReversedComparisonEndpoints();

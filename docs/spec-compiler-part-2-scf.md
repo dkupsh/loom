@@ -1867,7 +1867,9 @@ When a structured branch selects among distinct pointer roots, a continuation
 in the same block can be specialized under the original branch arms. Each
 arm then issues memory effects through its own exact service root. The rewrite
 preserves source block lineage, effect order, and the enclosing terminator's
-results. Continuation specialization bounds the total number of cloned
+results. Arms with one proved invariant capability share the continuation,
+including arms that carry different offsets from pointer induction.
+Continuation specialization bounds the total number of cloned
 operations per candidate and refuses a candidate that exceeds the bound.
 
 A loaded-pointer service may be completed by a source proof of its stored
