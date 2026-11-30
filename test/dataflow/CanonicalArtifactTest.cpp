@@ -10,6 +10,7 @@
 #include "Dataflow/IR/OperationSchema.h"
 
 #include "Common/ArtifactStore.h"
+#include "Common/LLVMCallBoundary.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/DLTI/DLTI.h"
@@ -94,6 +95,34 @@ mlir::OwningOpRef<mlir::ModuleOp> parse(const char *test,
     fail(test, "failed to parse fixture");
   return module;
 }
+
+void testDeallocationCallbackGuarantee() {
+  const char *test = "deallocation callback guarantee";
+  const std::string declarations = R"mlir(
+    llvm.func @_ZdlPvm(!llvm.ptr, i64)
+    llvm.func @_ZdaPvSt11align_val_tRKSt9nothrow_t(!llvm.ptr, i64, !llvm.ptr)
+    llvm.func @_Znwm(i64) -> !llvm.ptr
+    llvm.func @malloc(i64) -> !llvm.ptr
+  )mlir";
+  auto normal = parse(test, "module {" + declarations +
+                                "llvm.func @free(!llvm.ptr)\n}");
+  auto replaced = parse(test, "module {" + declarations + R"mlir(
+    llvm.func @free(%storage: !llvm.ptr) {
+      llvm.return
+    }
+  })mlir");
+  for (llvm::StringRef name :
+       {"free", "_ZdlPvm", "_ZdaPvSt11align_val_tRKSt9nothrow_t"}) {
+    require(test, hasNoCallbackGuarantee(normal->lookupSymbol(name)),
+            "the default deallocation contract was unavailable");
+    require(test, !hasNoCallbackGuarantee(replaced->lookupSymbol(name)),
+            "a replacement deallocator retained the default contract");
+  }
+  for (llvm::StringRef name : {"_Znwm", "malloc"})
+    require(test, !hasNoCallbackGuarantee(normal->lookupSymbol(name)),
+            "the deallocation contract admitted an allocator");
+}
+
 CanonicalDataflowArtifact finalize(const char *test, llvm::StringRef text) {
   mlir::OwningOpRef<mlir::ModuleOp> module = parse(test, text);
   llvm::Expected<CanonicalDataflowArtifact> artifact =
@@ -1427,6 +1456,51 @@ module {
     llvm.call @dispatch(%callback) : (!llvm.ptr) -> ()
     llvm.return
   }
+  llvm.func @stored_callback_entry() {
+    %one = llvm.mlir.constant(1 : i64) : i64
+    %slot = llvm.alloca %one x !llvm.struct<(ptr)> : (i64) -> !llvm.ptr
+    %field = llvm.getelementptr %slot[0, 0]
+        : (!llvm.ptr) -> !llvm.ptr, !llvm.struct<(ptr)>
+    %callback = llvm.mlir.addressof @owner : !llvm.ptr
+    llvm.store %callback, %field : !llvm.ptr, !llvm.ptr
+    llvm.call @dispatch(%slot) : (!llvm.ptr) -> ()
+    llvm.return
+  }
+  llvm.mlir.global internal constant @callback_slot() : !llvm.ptr {
+    %callback = llvm.mlir.addressof @owner : !llvm.ptr
+    llvm.return %callback : !llvm.ptr
+  }
+  llvm.func @global_callback_entry() {
+    %slot = llvm.mlir.addressof @callback_slot : !llvm.ptr
+    %callback = llvm.load %slot : !llvm.ptr -> !llvm.ptr
+    llvm.call @dispatch(%callback) : (!llvm.ptr) -> ()
+    llvm.return
+  }
+  llvm.func @dispatch_owner() {
+    %callback = llvm.mlir.addressof @owner : !llvm.ptr
+    llvm.call @dispatch(%callback) : (!llvm.ptr) -> ()
+    llvm.return
+  }
+  llvm.func @callback_trampoline() {
+    llvm.call @dispatch_owner() : () -> ()
+    llvm.return
+  }
+  llvm.func @chained_callback_entry() {
+    %callback = llvm.mlir.addressof @callback_trampoline : !llvm.ptr
+    llvm.call @dispatch(%callback) : (!llvm.ptr) -> ()
+    llvm.return
+  }
+  llvm.func @private_callback_slot_entry() {
+    %one = llvm.mlir.constant(1 : i64) : i64
+    %slot = llvm.alloca %one x !llvm.ptr : (i64) -> !llvm.ptr
+    %callback = llvm.mlir.addressof @owner : !llvm.ptr
+    llvm.store %callback, %slot : !llvm.ptr, !llvm.ptr
+    %stored = llvm.load %slot : !llvm.ptr -> !llvm.ptr
+    llvm.call @inspect(%stored) : (!llvm.ptr) -> ()
+    llvm.call @opaque_observer() : () -> ()
+    llvm.call @owner() : () -> ()
+    llvm.return
+  }
 }
 )mlir";
   auto artifact = finalize(test, source);
@@ -1458,6 +1532,11 @@ module {
       view.projectRootThreadLaunchesReachableFromAbiEntry("nocallback_entry"));
   require(test, nocallbackRoots == roots,
           "a nocallback declaration obscured the reachable root");
+  auto privateSlotRoots =
+      take(test, view.projectRootThreadLaunchesReachableFromAbiEntry(
+                     "private_callback_slot_entry"));
+  require(test, privateSlotRoots == roots,
+          "a private slot with traceable loads obscured the reachable root");
   auto callbackPaths = view.projectRootThreadInvocationPathsFromAbiEntry(
       "escaped_callback_entry", roots.front());
   require(test,
@@ -1466,7 +1545,8 @@ module {
           "an escaping callback acquired a finite invocation path");
   for (const char *entry :
        {"unknown_entry", "recursive_entry", "owner_with_recursive_descendant",
-        "escaped_callback_entry", "callback_only_entry"}) {
+        "escaped_callback_entry", "callback_only_entry", "stored_callback_entry",
+        "global_callback_entry", "chained_callback_entry"}) {
     auto unproved = view.projectRootThreadLaunchesReachableFromAbiEntry(entry);
     require(test, !unproved, "an unproved closure was admitted");
     require(test, llvm::errorToErrorCode(unproved.takeError()) ==
@@ -1578,6 +1658,7 @@ module {
 } // namespace
 
 int main() {
+  testDeallocationCallbackGuarantee();
   canonicalInvariance();
   reconvergentCardinalityRejection();
   artifactStoreRoundTrip();

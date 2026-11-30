@@ -33,6 +33,234 @@ llvm::Error unsupportedInvocation(const llvm::Twine &message) {
       "dataflow_direct_invocation_invalid: " + message);
 }
 
+class CallbackEscapeProjection {
+  mlir::ModuleOp module;
+  mlir::LLVM::LLVMFuncOp entry;
+  mlir::SymbolTableCollection symbols;
+  llvm::SmallPtrSet<mlir::Operation *, 32> reachable;
+  llvm::SmallPtrSet<mlir::Operation *, 16> callbackEntries;
+
+  bool followStorageLoads(mlir::Value address,
+                          llvm::SmallVectorImpl<mlir::Value> &values,
+                          llvm::SmallPtrSetImpl<mlir::Value> &seen) {
+    llvm::SmallVector<mlir::Value> addresses{address};
+    while (!addresses.empty()) {
+      mlir::Value alias = addresses.pop_back_val();
+      if (!seen.insert(alias).second)
+        continue;
+      for (mlir::Operation *user : alias.getUsers()) {
+        if (auto owner = user->getParentOfType<mlir::LLVM::LLVMFuncOp>();
+            owner && !reachable.contains(owner))
+          continue;
+        if (auto load = llvm::dyn_cast<mlir::LLVM::LoadOp>(user);
+            load && load.getAddr() == alias && !load.getVolatile_() &&
+            load.getOrdering() == mlir::LLVM::AtomicOrdering::not_atomic) {
+          values.push_back(load.getResult());
+          continue;
+        }
+        if (auto store = llvm::dyn_cast<mlir::LLVM::StoreOp>(user);
+            store && store.getAddr() == alias && store.getValue() != alias &&
+            !store.getVolatile_() &&
+            store.getOrdering() == mlir::LLVM::AtomicOrdering::not_atomic)
+          continue;
+        if (auto gep = llvm::dyn_cast<mlir::LLVM::GEPOp>(user);
+            gep && gep.getBase() == alias) {
+          addresses.push_back(gep.getResult());
+          continue;
+        }
+        if (llvm::isa<mlir::LLVM::BitcastOp, mlir::LLVM::AddrSpaceCastOp>(user)) {
+          addresses.push_back(user->getResult(0));
+          continue;
+        }
+        if (llvm::isa<mlir::LLVM::LifetimeStartOp, mlir::LLVM::LifetimeEndOp>(
+                user))
+          continue;
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool followGlobalLoads(mlir::LLVM::GlobalOp global,
+                         llvm::SmallVectorImpl<mlir::Value> &values,
+                         llvm::SmallPtrSetImpl<mlir::Value> &seen) {
+    if (global.getLinkage() != mlir::LLVM::Linkage::Private &&
+        global.getLinkage() != mlir::LLVM::Linkage::Internal)
+      return false;
+    auto uses = mlir::SymbolTable::getSymbolUses(global, module);
+    return uses && llvm::all_of(*uses, [&](const auto &use) {
+      auto address = llvm::dyn_cast<mlir::LLVM::AddressOfOp>(use.getUser());
+      return address && followStorageLoads(address.getResult(), values, seen);
+    });
+  }
+
+  bool followStoredValue(mlir::LLVM::StoreOp store, mlir::Value value,
+                         llvm::SmallVectorImpl<mlir::Value> &values,
+                         llvm::SmallPtrSetImpl<mlir::Value> &seen) {
+    if (store.getValue() != value || store.getVolatile_() ||
+        store.getOrdering() != mlir::LLVM::AtomicOrdering::not_atomic)
+      return false;
+    mlir::Value address = store.getAddr();
+    for (;;) {
+      if (auto gep = address.getDefiningOp<mlir::LLVM::GEPOp>())
+        address = gep.getBase();
+      else if (auto cast = address.getDefiningOp<mlir::LLVM::BitcastOp>())
+        address = cast.getArg();
+      else if (auto cast = address.getDefiningOp<mlir::LLVM::AddrSpaceCastOp>())
+        address = cast.getArg();
+      else
+        break;
+    }
+    if (address.getDefiningOp<mlir::LLVM::AllocaOp>())
+      return followStorageLoads(address, values, seen);
+    if (auto symbol = address.getDefiningOp<mlir::LLVM::AddressOfOp>())
+      if (auto global = symbols.lookupNearestSymbolFrom<mlir::LLVM::GlobalOp>(
+              symbol, symbol.getGlobalNameAttr()))
+        return followGlobalLoads(global, values, seen);
+    return false;
+  }
+
+  bool followReturns(mlir::LLVM::LLVMFuncOp callee,
+                     llvm::SmallVectorImpl<mlir::Value> &values) {
+    if (!callee || callee == entry || callbackEntries.contains(callee))
+      return false;
+    auto uses = mlir::SymbolTable::getSymbolUses(callee, module);
+    if (!uses)
+      return false;
+    for (const auto &use : *uses) {
+      auto call = llvm::dyn_cast<mlir::CallOpInterface>(use.getUser());
+      if (call && call.resolveCallableInTable(&symbols) == callee &&
+          reachable.contains(call->getParentOfType<mlir::LLVM::LLVMFuncOp>()))
+        llvm::append_range(values, call->getResults());
+    }
+    return true;
+  }
+
+  bool canEscapeToCallback(mlir::Value address) {
+    llvm::SmallPtrSet<mlir::Value, 16> visited;
+    llvm::SmallPtrSet<mlir::Value, 16> followedStorage;
+    llvm::SmallVector<mlir::Value> pending{address};
+    while (!pending.empty()) {
+      mlir::Value value = pending.pop_back_val();
+      if (!visited.insert(value).second)
+        continue;
+      for (mlir::OpOperand &use : value.getUses()) {
+        mlir::Operation *user = use.getOwner();
+        if (llvm::isa<mlir::LLVM::ICmpOp>(user))
+          continue;
+        if (llvm::isa<mlir::LLVM::BitcastOp, mlir::LLVM::AddrSpaceCastOp,
+                      mlir::LLVM::PtrToIntOp, mlir::LLVM::IntToPtrOp,
+                      mlir::LLVM::SelectOp, mlir::LLVM::InsertValueOp,
+                      mlir::LLVM::ExtractValueOp>(user)) {
+          pending.push_back(user->getResult(0));
+          continue;
+        }
+        if (auto branch = llvm::dyn_cast<mlir::BranchOpInterface>(user))
+          if (auto argument =
+                  branch.getSuccessorBlockArgument(use.getOperandNumber())) {
+            pending.push_back(*argument);
+            continue;
+          }
+        if (auto store = llvm::dyn_cast<mlir::LLVM::StoreOp>(user)) {
+          if (!followStoredValue(store, value, pending, followedStorage))
+            return true;
+          continue;
+        }
+        if (llvm::isa<mlir::LLVM::ReturnOp>(user)) {
+          if (auto global = user->getParentOfType<mlir::LLVM::GlobalOp>()) {
+            if (!followGlobalLoads(global, pending, followedStorage))
+              return true;
+          } else if (!followReturns(
+                         user->getParentOfType<mlir::LLVM::LLVMFuncOp>(), pending))
+            return true;
+          continue;
+        }
+        auto call = llvm::dyn_cast<mlir::CallOpInterface>(user);
+        if (!call)
+          return true;
+        auto arguments = call.getArgOperands();
+        if (arguments.empty() ||
+            use.getOperandNumber() < arguments.getBeginOperandIndex())
+          return true;
+        const unsigned ordinal =
+            use.getOperandNumber() - arguments.getBeginOperandIndex();
+        if (ordinal >= arguments.size())
+          return true;
+        auto callee = llvm::dyn_cast_or_null<mlir::LLVM::LLVMFuncOp>(
+            call.resolveCallableInTable(&symbols));
+        if (!callee)
+          return true;
+        if (callee.isExternal()) {
+          if (!loom::hasNoCallbackGuarantee(callee))
+            return true;
+          if (call->getNumResults() != 0)
+            llvm::append_range(pending, call->getResults());
+          continue;
+        }
+        mlir::Block &entry = callee.getBody().front();
+        if (ordinal >= entry.getNumArguments())
+          return true;
+        pending.push_back(entry.getArgument(ordinal));
+      }
+    }
+    return false;
+  }
+
+public:
+  CallbackEscapeProjection(mlir::ModuleOp module, mlir::LLVM::LLVMFuncOp entry)
+      : module(module), entry(entry) {}
+
+  void addReachable(mlir::Operation *function) { reachable.insert(function); }
+
+  llvm::Error requireProvablePaths(llvm::ArrayRef<mlir::Operation *> owners) {
+    while (true) {
+      bool expanded = false;
+      llvm::StringRef escaped;
+      auto checked = module.walk([&](mlir::LLVM::AddressOfOp address) {
+        auto caller = address->getParentOfType<mlir::LLVM::LLVMFuncOp>();
+        if (caller && !reachable.contains(caller))
+          return mlir::WalkResult::advance();
+        auto target = symbols.lookupNearestSymbolFrom<mlir::LLVM::LLVMFuncOp>(
+            address, address.getGlobalNameAttr());
+        if (!target || target.isExternal() || callbackEntries.contains(target) ||
+            !canEscapeToCallback(address.getResult()))
+          return mlir::WalkResult::advance();
+        callbackEntries.insert(target);
+        expanded = true;
+        escaped = target.getSymName();
+        llvm::SmallPtrSet<mlir::Operation *, 16> visited;
+        llvm::SmallVector<mlir::LLVM::LLVMFuncOp> pending{target};
+        while (!pending.empty()) {
+          auto function = pending.pop_back_val();
+          if (llvm::is_contained(owners, function.getOperation()))
+            return mlir::WalkResult::interrupt();
+          if (!visited.insert(function).second)
+            continue;
+          reachable.insert(function);
+          auto scanned = function.walk([&](mlir::CallOpInterface call) {
+            auto callee = llvm::dyn_cast_or_null<mlir::LLVM::LLVMFuncOp>(
+                call.resolveCallableInTable(&symbols));
+            if (!callee)
+              return mlir::WalkResult::interrupt();
+            if (!callee.isExternal())
+              pending.push_back(callee);
+            return mlir::WalkResult::advance();
+          });
+          if (scanned.wasInterrupted())
+            return mlir::WalkResult::interrupt();
+        }
+        return mlir::WalkResult::advance();
+      });
+      if (checked.wasInterrupted())
+        return unsupportedInvocation("application invocation closure has an "
+                                     "unproved callback through '" +
+                                     escaped + "'");
+      if (!expanded)
+        return llvm::Error::success();
+    }
+  }
+};
+
 class DirectInvocationClosure {
   struct Edge {
     mlir::CallOpInterface call;
@@ -57,92 +285,6 @@ class DirectInvocationClosure {
         llvm::append_range(pending, found->second);
     }
     return reached;
-  }
-
-  bool canEscapeToCallback(mlir::Value address,
-                           mlir::SymbolTableCollection &symbols) const {
-    llvm::SmallPtrSet<mlir::Value, 16> visited;
-    llvm::SmallVector<mlir::Value> pending{address};
-    while (!pending.empty()) {
-      mlir::Value value = pending.pop_back_val();
-      if (!visited.insert(value).second)
-        continue;
-      for (mlir::OpOperand &use : value.getUses()) {
-        mlir::Operation *user = use.getOwner();
-        if (llvm::isa<mlir::LLVM::ICmpOp>(user))
-          continue;
-        if (llvm::isa<mlir::LLVM::BitcastOp, mlir::LLVM::AddrSpaceCastOp,
-                      mlir::LLVM::PtrToIntOp, mlir::LLVM::IntToPtrOp,
-                      mlir::LLVM::SelectOp, mlir::LLVM::InsertValueOp,
-                      mlir::LLVM::ExtractValueOp>(user)) {
-          pending.push_back(user->getResult(0));
-          continue;
-        }
-        if (auto branch = llvm::dyn_cast<mlir::BranchOpInterface>(user))
-          if (auto argument =
-                  branch.getSuccessorBlockArgument(use.getOperandNumber())) {
-            pending.push_back(*argument);
-            continue;
-          }
-        if (llvm::isa<mlir::LLVM::ReturnOp>(user)) {
-          auto callee = user->getParentOfType<mlir::LLVM::LLVMFuncOp>();
-          if (auto incoming = callers.find(callee); incoming != callers.end())
-            for (mlir::Operation *caller : incoming->second)
-              for (const Edge &edge : edges.find(caller)->second)
-                if (edge.callee == callee)
-                  llvm::append_range(pending, edge.call->getResults());
-          continue;
-        }
-        auto call = llvm::dyn_cast<mlir::CallOpInterface>(user);
-        if (!call)
-          continue;
-        auto arguments = call.getArgOperands();
-        if (arguments.empty() ||
-            use.getOperandNumber() < arguments.getBeginOperandIndex())
-          continue;
-        const unsigned ordinal =
-            use.getOperandNumber() - arguments.getBeginOperandIndex();
-        if (ordinal >= arguments.size())
-          continue;
-        auto callee = llvm::dyn_cast_or_null<mlir::LLVM::LLVMFuncOp>(
-            call.resolveCallableInTable(&symbols));
-        if (!callee)
-          return true;
-        if (callee.isExternal()) {
-          if (!loom::hasNoCallbackGuarantee(callee))
-            return true;
-          continue;
-        }
-        auto &entry = callee.getBody().front();
-        if (ordinal >= entry.getNumArguments())
-          return true;
-        pending.push_back(entry.getArgument(ordinal));
-      }
-    }
-    return false;
-  }
-
-  bool callbackCanReachOwners(
-      mlir::LLVM::LLVMFuncOp target,
-      const llvm::SmallPtrSetImpl<mlir::Operation *> &reachingOwners,
-      mlir::SymbolTableCollection &symbols) const {
-    llvm::SmallPtrSet<mlir::Operation *, 16> visited;
-    llvm::SmallVector<mlir::LLVM::LLVMFuncOp> pending{target};
-    while (!pending.empty()) {
-      mlir::LLVM::LLVMFuncOp function = pending.pop_back_val();
-      if (reachingOwners.contains(function))
-        return true;
-      if (function.isExternal() || contains(function) ||
-          !visited.insert(function).second)
-        continue;
-      // Address-taken callbacks need not have a direct edge from the entry.
-      function.walk([&](mlir::CallOpInterface call) {
-        if (auto callee = llvm::dyn_cast_or_null<mlir::LLVM::LLVMFuncOp>(
-                call.resolveCallableInTable(&symbols)))
-          pending.push_back(callee);
-      });
-    }
-    return false;
   }
 
 public:
@@ -204,34 +346,20 @@ public:
   }
 
   llvm::Error
-  requireProvablePathsFor(mlir::ModuleOp module,
+  requireProvablePathsFor(mlir::ModuleOp module, mlir::LLVM::LLVMFuncOp entry,
                           llvm::ArrayRef<mlir::Operation *> owners) const {
     if (owners.empty() || (recursive.empty() && !hasOpaqueDeclaration))
       return llvm::Error::success();
-    const auto reachingOwners = ancestors(owners);
     if (hasOpaqueDeclaration) {
-      mlir::SymbolTableCollection symbols;
-      llvm::StringRef escaped;
-      auto checked = module.walk([&](mlir::LLVM::AddressOfOp address) {
-        auto caller = address->getParentOfType<mlir::LLVM::LLVMFuncOp>();
-        if (caller && !contains(caller))
-          return mlir::WalkResult::advance();
-        auto target = symbols.lookupNearestSymbolFrom<mlir::LLVM::LLVMFuncOp>(
-            address, address.getGlobalNameAttr());
-        if (!target ||
-            !callbackCanReachOwners(target, reachingOwners, symbols) ||
-            !canEscapeToCallback(address.getResult(), symbols))
-          return mlir::WalkResult::advance();
-        escaped = target.getSymName();
-        return mlir::WalkResult::interrupt();
-      });
-      if (checked.wasInterrupted())
-        return unsupportedInvocation("application invocation closure has an "
-                                     "unproved callback through '" +
-                                     escaped + "'");
+      CallbackEscapeProjection callbacks(module, entry);
+      for (mlir::Operation *function : llvm::make_first_range(edges))
+        callbacks.addReachable(function);
+      if (llvm::Error error = callbacks.requireProvablePaths(owners))
+        return error;
     }
     if (recursive.empty())
       return llvm::Error::success();
+    const auto reachingOwners = ancestors(owners);
     llvm::SmallPtrSet<mlir::Operation *, 16> reachedFromOwners;
     llvm::SmallVector<mlir::Operation *> pending(owners);
     while (!pending.empty()) {
@@ -312,7 +440,8 @@ CanonicalDataflowProgramView::projectRootThreadLaunchesReachableFromAbiEntry(
     if (closure.contains(owner))
       roots.push_back(root.ref);
   }
-  if (llvm::Error error = closure.requireProvablePathsFor(module_, owners))
+  if (llvm::Error error =
+          closure.requireProvablePathsFor(module_, entry, owners))
     return error;
   return roots;
 }
@@ -337,7 +466,8 @@ CanonicalDataflowProgramView::projectRootThreadInvocationPathsFromAbiEntry(
   if (llvm::Error error = closure.collect(entry))
     return error;
   if (llvm::Error error =
-          closure.requireProvablePathsFor(module_, {owner.getOperation()}))
+          closure.requireProvablePathsFor(module_, entry,
+                                          {owner.getOperation()}))
     return error;
   if (!closure.contains(owner))
     return invocationPathError(

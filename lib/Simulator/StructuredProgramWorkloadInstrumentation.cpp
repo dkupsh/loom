@@ -978,11 +978,11 @@ closedDescriptorPath(mlir::LLVM::LLVMFuncOp callable, mlir::ModuleOp module,
 }
 
 void bindWorkloadCaptureAllocationBases(
-    mlir::ModuleOp module, const WorkloadCaptureCallbackNames &names,
-    llvm::StringRef entrySymbol) {
+    mlir::ModuleOp module, llvm::StringRef memoryRootCallback,
+    llvm::StringRef entrySymbol, llvm::ArrayRef<llvm::StringRef> observerNames) {
   llvm::SmallVector<mlir::LLVM::CallOp> unresolved;
   module.walk([&](mlir::LLVM::CallOp call) {
-    if (call.getCallee() != *names.memoryRoot)
+    if (call.getCallee() != memoryRootCallback)
       return;
     mlir::Value pointer = call.getCalleeOperands()[1];
     if (mlir::Value base = capture_detail::nativeCaptureAllocationBase(
@@ -997,14 +997,8 @@ void bindWorkloadCaptureAllocationBases(
   // Replay callbacks observe the running program. They cannot clobber its
   // descriptors. Exclude those calls from the proof projection while keeping
   // the native module and its memory effects intact.
-  llvm::DenseSet<llvm::StringRef> observers{names.begin, names.end};
-  for (const auto *name :
-       {&names.registerObject, &names.endStackObject, &names.enterStackFrame,
-        &names.leaveStackFrame, &names.coordinate, &names.memoryRoot,
-        &names.value, &names.streamInput, &names.result, &names.streamOutput,
-        &names.memoryWrite, &names.pointerRead, &names.pointerWrite})
-    if (*name)
-      observers.insert(**name);
+  llvm::DenseSet<llvm::StringRef> observers(observerNames.begin(),
+                                           observerNames.end());
   mlir::IRMapping mapping;
   mlir::OwningOpRef<mlir::ModuleOp> proof(
       llvm::cast<mlir::ModuleOp>(module->clone(mapping)));
@@ -1019,7 +1013,8 @@ void bindWorkloadCaptureAllocationBases(
         builder, projected->getLoc(), root.getCalleeOperands()[1].getType()));
   }
   proof->walk([&](mlir::LLVM::CallOp call) {
-    if (auto callee = call.getCallee(); callee && observers.contains(*callee))
+    if (auto callee = call.getCallee();
+        callee && observers.contains(*callee) && call->getNumResults() == 0)
       call.erase();
   });
   for (auto [root, marker] : llvm::zip_equal(unresolved, markers)) {

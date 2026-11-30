@@ -125,6 +125,16 @@ owner or execute beneath one is `Unsupported`. An unrelated recursive
 helper leaves the root's direct invocation paths unchanged. An escape of a
 relevant function address to an external call without a `nocallback`
 guarantee makes the invocation paths `Unsupported`.
+The proof follows aliases, private storage loads, global initializers and
+the direct callees of any escaped callback. Stores with unproved consumers
+and uses whose propagation cannot be traced count as escapes.
+The invocation and HostCore staging caller proofs share the same
+`nocallback` predicate. In the closed native JIT module with the loom sysroot
+runtime, an external C `free` or replaceable C++ `operator delete` or
+`operator delete[]` declaration also has this guarantee when the module
+defines no replacement in the deallocation family. The default libstdc++
+deallocators delegate to `free`, and the glibc 2.34 or newer runtime has no
+`__free_hook`. This contract covers sized, aligned, and nothrow forms.
 For operation-owned Spatial ownership, it consumes the exact invocation-local
 ownership derivation, reimports that derivation's parent Structured Program,
 reapplies the selected typed decision without changing ownership, and observes
@@ -204,11 +214,17 @@ the live object even when the one-past address equals a different object's
 base. The recorded offset remains one past the end. At a shared address
 boundary, the provider rejects the capture when the live backing object
 cannot be proved.
-The proof follows closed direct callers within the exact native entry's
-invocation. A descriptor load may supply a base through its proved reaching
-store or a local initializer whose address has only read-only uses. The
-descriptor proof excludes the capture callbacks in its analysis projection.
-The native execution still observes every capture callback.
+Native replay compiles the program as one closed JIT module. The generated
+entry wrapper is the only outside caller of the exact workload ABI entry. The
+allocation-base proof excludes that ABI entry from caller forwarding because
+its incoming arguments originate in the wrapper. Within the closed module,
+private, internal, and non-interposable `dso_local` definitions can supply
+closed direct callers. A descriptor load may supply a base through its proved
+reaching store or through the initializer of a similarly bound global whose
+address has no unproved uses or writes. The analysis projection excludes
+observers such as block activation and workload capture. It retains callbacks
+that supply a program value or write guest memory. Native execution runs all
+callbacks.
 
 Source-backed capture uses one invocation-local object registry for globals,
 stack allocations, runtime allocations, descriptor-reached objects, aliases,
