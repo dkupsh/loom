@@ -2,7 +2,9 @@
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/SHA256.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <cstdint>
@@ -117,6 +119,42 @@ void materializedSymmetricOrderIsIdempotent() {
             "materialized symmetric canonical order was not a fixed point");
 }
 
+void refinementPreservesMaterializedOrder() {
+  const char *test = __func__;
+  const std::vector<std::string> vertices{
+      "leaf", "leaf", "leaf", "leaf", "leaf", "root", "leaf", "leaf"};
+  const std::vector<CanonicalRelationEdge> edges{
+      {0, 5, "z"}, {5, 1, "a"}, {2, 5, "aa"}, {5, 3, ""},
+      {6, 5, "z"}, {5, 7, "a"}, {7, 5, "a"}};
+
+  const auto result = canonicalize(test, vertices, edges);
+  const std::vector<std::uint32_t> expected{4, 0, 6, 2, 3, 1, 7, 5};
+  require(test, result.canonicalOrder == expected,
+          "refinement changed degree, direction, label, or orbit order");
+}
+
+void individualizationPreservesSparseColorStoppingRule() {
+  const char *test = __func__;
+  std::vector<std::string> vertices(8, "regular");
+  vertices.push_back("isolated");
+  constexpr std::uint32_t pairs[][2] = {
+      {0, 1}, {0, 2}, {0, 3}, {0, 6}, {1, 3}, {1, 5}, {1, 7}, {2, 4},
+      {2, 5}, {2, 6}, {3, 4}, {3, 6}, {4, 5}, {4, 7}, {5, 7}, {6, 7}};
+  std::vector<CanonicalRelationEdge> edges;
+  for (const auto &pair : pairs) {
+    edges.push_back({pair[0], pair[1], "edge"});
+    edges.push_back({pair[1], pair[0], "edge"});
+  }
+  const auto result = canonicalize(test, vertices, edges);
+  const std::vector<std::uint32_t> expected{8, 3, 0, 6, 1, 4, 2, 7, 5};
+  require(test, result.canonicalOrder == expected,
+          "individualization changed canonical vertex order");
+  require(test,
+          llvm::toHex(llvm::SHA256::hash(result.bytes.bytes()), true) ==
+              "ca2ac439bc33d6606cf8f20089e7496ed079c28bd3dfd591b07f12ee169ac2ab",
+          "individualization changed canonical bytes");
+}
+
 } // namespace
 
 int main() {
@@ -124,6 +162,8 @@ int main() {
   semanticRelationChangeChangesCanonicalResult();
   symmetricGraphProducesACompletePermutation();
   materializedSymmetricOrderIsIdempotent();
+  refinementPreservesMaterializedOrder();
+  individualizationPreservesSparseColorStoppingRule();
   llvm::outs() << "all canonical relation tests passed\n";
   return EXIT_SUCCESS;
 }

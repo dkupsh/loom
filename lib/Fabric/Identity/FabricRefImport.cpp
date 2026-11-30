@@ -12,6 +12,7 @@
 #include "FabricModuleBoundaryTransportValidation.h"
 #include "FabricPhysicalTagProjection.h"
 #include "FabricTraversalProjection.h"
+#include "FabricTraversalValidation.h"
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
@@ -1897,9 +1898,10 @@ loom::fabric::detail::buildFabricArtifactView(FabricArtifactViewData data) {
   if (llvm::Error error =
           detail::validateFabricModuleBoundaryTransportRelations(view))
     return std::move(error);
+  storage->physicalTraversalViews.reserve(view.admittedTraversals().size());
   for (const FabricPhysicalTraversalRef &traversal :
        view.admittedTraversals()) {
-    if (llvm::Error error = validateFabricRef(view, traversal))
+    if (llvm::Error error = detail::validateTraversalStructure(view, traversal))
       return std::move(error);
     auto projected = detail::projectFabricTraversal(view, traversal);
     if (!projected)

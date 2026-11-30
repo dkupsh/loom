@@ -396,6 +396,10 @@ algorithm. Individualization-refinement, orbit pruning, or another exact
 algorithm is an implementation choice. A resource bound may produce typed
 `Incomplete`; it may not publish a noncanonical identity.
 
+Refinement may leave singleton cells intact and compare cached neighbor keys
+within each remaining cell. These optimizations preserve the ordered
+partition, the leaf comparison, and the resulting canonical bytes.
+
 For one supported Loom codebase and resolved configuration, semantically
 equal hardware has identical canonical bytes and identity. Different canonical
 bytes under one digest are an internal error. A semantic hardware difference
@@ -571,6 +575,11 @@ Convenience queries such as `entityKind`, `hardwareDomainKind`,
 indexes over these same ranges. An implementation may cache the indexes, but a
 query and a scan of the authoritative range must always agree. A query is
 never an independent callback authority.
+
+When strict import validates the members of its own canonical traversal
+inventory, the inventory already establishes admission. Import still checks
+each traversal's structure and resolves point connections against the
+independent directed connection relation.
 
 The critical C++ boundary is conceptually:
 

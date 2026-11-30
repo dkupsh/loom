@@ -4,6 +4,7 @@
 #include "Fabric/Identity/FabricRefBytes.h"
 
 #include "mlir/IR/IRMapping.h"
+#include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Twine.h"
@@ -13,6 +14,8 @@
 
 #include <cstddef>
 #include <system_error>
+#include <unordered_set>
+#include <utility>
 #include <variant>
 
 namespace fabric {
@@ -23,6 +26,26 @@ llvm::Error invalid(const llvm::Twine &message) {
                                  "fabric_module_domain_invalid: " +
                                      message.str());
 }
+
+template <typename Member> struct MemberHash {
+  std::size_t operator()(const Member *member) const {
+    return llvm::hash_combine(
+        member->internal, member->direction, member->owner,
+        llvm::hash_combine_range(member->instancePath.begin(),
+                                 member->instancePath.end()),
+        member->role, member->ordinal);
+  }
+};
+
+template <typename Member> struct MemberEqual {
+  bool operator()(const Member *lhs, const Member *rhs) const {
+    return *lhs == *rhs;
+  }
+};
+
+template <typename Member>
+using MemberSet =
+    std::unordered_set<const Member *, MemberHash<Member>, MemberEqual<Member>>;
 
 llvm::Expected<std::vector<ModuleInstanceDomainSlotBinding>>
 decodeInstanceBindings(mlir::Operation *operation) {
@@ -341,35 +364,29 @@ llvm::Error ModuleDomainAuthoringRelation::ensureDefaultAssignments(
   defaultAssignments_ = true;
   clockSlots_ = 1;
   resetSlots_ = 1;
-  for (loom::fabric::FabricOrdinal ordinal = 0; ordinal < inputCount;
-       ++ordinal) {
-    if (llvm::Error error =
-            assignBoundary(loom::fabric::FabricPortDirection::Input, ordinal,
-                           loom::fabric::FabricClockResetKind::Clock, 0))
-      return error;
-    if (llvm::Error error =
-            assignBoundary(loom::fabric::FabricPortDirection::Input, ordinal,
-                           loom::fabric::FabricClockResetKind::Reset, 0))
-      return error;
+  using Direction = loom::fabric::FabricPortDirection;
+  using Kind = loom::fabric::FabricClockResetKind;
+  const auto appendDefaults = [&](const MemberKey &member) {
+    assignments_.push_back({member, Kind::Clock, 0});
+    assignments_.push_back({member, Kind::Reset, 0});
+  };
+  // This path starts with no assignments and creates both selected slots.
+  // Boundary keys are unique by construction. Keep member order and check
+  // duplicate internal keys as each pair of rows is appended.
+  for (auto [direction, count] : {std::make_pair(Direction::Input, inputCount),
+                                 std::make_pair(Direction::Output, outputCount)}) {
+    MemberKey member;
+    member.direction = direction;
+    for (; member.ordinal < count; ++member.ordinal)
+      appendDefaults(member);
   }
-  for (loom::fabric::FabricOrdinal ordinal = 0; ordinal < outputCount;
-       ++ordinal) {
-    if (llvm::Error error =
-            assignBoundary(loom::fabric::FabricPortDirection::Output, ordinal,
-                           loom::fabric::FabricClockResetKind::Clock, 0))
-      return error;
-    if (llvm::Error error =
-            assignBoundary(loom::fabric::FabricPortDirection::Output, ordinal,
-                           loom::fabric::FabricClockResetKind::Reset, 0))
-      return error;
-  }
+  MemberSet<MemberKey> seen;
+  seen.reserve(internalMembers_.size());
   for (const MemberKey &member : internalMembers_) {
-    if (llvm::Error error =
-            assignOne(member, loom::fabric::FabricClockResetKind::Clock, 0))
-      return error;
-    if (llvm::Error error =
-            assignOne(member, loom::fabric::FabricClockResetKind::Reset, 0))
-      return error;
+    if (!seen.insert(&member).second)
+      return invalid("domain member already has an assignment for this slot "
+                     "kind");
+    appendDefaults(member);
   }
   return llvm::Error::success();
 }
@@ -526,15 +543,17 @@ llvm::Error ModuleDomainAuthoringRelation::validateTotality(
     return invalid("member inventory overflows the assignment domain");
   if (memberCount > std::numeric_limits<std::size_t>::max() / 2)
     return invalid("member inventory exceeds the host container domain");
-  // Per-member exactness needs no second accounting authority: rows enter
-  // only through assignOne, which rejects a second same-kind row for one
-  // member; the sweep below rejects any row naming a member outside the
-  // signature or the registered internal inventory; and this cardinality
-  // check requires exactly two rows per member. Together these imply exactly
-  // one Clock row and one Reset row per valid member.
+  // Authoring rejects a second same-kind row for each member. This sweep
+  // rejects rows naming members outside the signature or the registered
+  // internal inventory. Requiring two rows per member then establishes
+  // exactly one Clock row and one Reset row for each member.
   if (assignments_.size() != static_cast<std::size_t>(memberCount) * 2)
     return invalid("domain assignments are not total over the Module member "
                    "inventory");
+  MemberSet<MemberKey> registered;
+  registered.reserve(internalMembers_.size());
+  for (const MemberKey &member : internalMembers_)
+    registered.insert(&member);
   for (const AssignmentRow &row : assignments_) {
     if (!row.member.internal) {
       loom::fabric::FabricOrdinal bound = 0;
@@ -551,13 +570,7 @@ llvm::Error ModuleDomainAuthoringRelation::validateTotality(
                        "signature");
       continue;
     }
-    bool registered = false;
-    for (const MemberKey &existing : internalMembers_)
-      if (existing == row.member) {
-        registered = true;
-        break;
-      }
-    if (!registered)
+    if (!registered.count(&row.member))
       return invalid("assignment names an unregistered internal domain "
                      "member");
   }
