@@ -4,6 +4,7 @@
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/bit.h"
+#include "llvm/Support/CheckedArithmetic.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/raw_ostream.h"
@@ -1697,4 +1698,64 @@ std::size_t EndpointRouteSearchScratch::retainedStorageBytes() const {
          routeQueueEntries_.capacity() * sizeof(RouteQueueEntry) +
          routeQueueMinimumHeap_.capacity() * sizeof(std::size_t) +
          path_.capacity() * sizeof(PnrIndex) + timingBytes;
+}
+
+std::optional<std::uint64_t> EndpointRouteSearchScratch::retainedStorageBound(
+    EndpointRoutingGraphView graph, std::uint64_t endpointExpansionLimit) {
+  const std::uint64_t endpoints = graph.endpointCount;
+  const std::uint64_t arcs = graph.arcs.size();
+  const auto states = llvm::checkedMulUnsigned(endpoints, UINT64_C(2));
+  if (!states)
+    return std::nullopt;
+  std::uint64_t maximumFanout = 0;
+  for (std::size_t i = 1; i < graph.adjacencyOffsets.size(); ++i)
+    maximumFanout = std::max<std::uint64_t>(maximumFanout,
+                                            graph.adjacencyOffsets[i] -
+                                                graph.adjacencyOffsets[i - 1]);
+
+  // Sources produce at most one label each. Each expansion produces at most
+  // one per outgoing arc. Oversized label domains fail at the router's
+  // PnrIndex limit, before another label could be retained.
+  constexpr auto labelLimit =
+      std::uint64_t{std::numeric_limits<PnrIndex>::max()};
+  const auto successors =
+      llvm::checkedMulUnsigned(endpointExpansionLimit, maximumFanout);
+  const auto labels =
+      llvm::checkedAddUnsigned(endpoints, successors.value_or(labelLimit));
+  const auto labelCount =
+      std::max(*states, std::min(labels.value_or(labelLimit), labelLimit));
+  const auto labelBytes = llvm::checkedMulUnsigned(
+      labelCount, 2 * (sizeof(TimingSearchLabel) + sizeof(PnrIndex)));
+  constexpr auto endpointWidth =
+      5 * sizeof(RouteCost) + 9 * sizeof(std::uint64_t) +
+      10 * sizeof(PnrIndex) + 2 * sizeof(std::size_t) +
+      2 * sizeof(RouteQueueEntry) + sizeof(std::uint8_t);
+  constexpr auto arcWidth =
+      2 * sizeof(RouteQueueEntry) + sizeof(RouteCost) + sizeof(std::uint64_t);
+  const auto endpointBytes = llvm::checkedMulUnsigned(endpoints, endpointWidth);
+  const auto arcBytes = llvm::checkedMulUnsigned(arcs, arcWidth);
+  if (!labelBytes || !endpointBytes || !arcBytes)
+    return std::nullopt;
+  auto workspace = llvm::checkedAddUnsigned(*endpointBytes, *arcBytes);
+  if (!workspace)
+    return std::nullopt;
+  workspace = llvm::checkedAddUnsigned(*workspace, *labelBytes);
+  if (!workspace)
+    return std::nullopt;
+
+  // Cache entry retention is capped by the same budget used in prepare().
+  // Its eligibility snapshot has at most one bit per traversal; charge it
+  // with the surrounding net-router traversal-indexed storage.
+  if (endpoints == 0 ||
+      endpoints > heuristicCacheByteBudget / sizeof(std::uint32_t))
+    return workspace;
+  constexpr auto cacheEntryWidth = sizeof(HeuristicCacheEntry) +
+                                   sizeof(std::array<std::uint8_t, 32>) +
+                                   sizeof(std::size_t) + 4 * sizeof(void *);
+  const auto cacheRows =
+      maximumHeuristicCacheEntryCount *
+      (cacheEntryWidth + endpoints * (sizeof(std::uint32_t) +
+                                      2 * sizeof(HeuristicCacheWideDistance)));
+  return llvm::checkedAddUnsigned(
+      *workspace, std::min<std::uint64_t>(cacheRows, heuristicCacheByteBudget));
 }

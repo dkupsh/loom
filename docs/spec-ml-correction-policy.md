@@ -528,9 +528,11 @@ The native scorer calls the two single-graph exports in inference mode. It
 adopts the observation's CPU columns at their native widths, samples the
 anchor, and projects the native candidate set only for that anchor. Each
 export must return a one-dimensional CPU float32 tensor of the exact factor
-size. The scorer checks logits against support before using libtorch's
-one-sample multinomial on float64 softmax weights. Each restart owns its CPU
-generator. The scorer returns typed failures across
+size. The scorer validates the logits, then samples each factor with
+Gumbel-max over its supported rows. It selects the largest
+`logit - log(-log(u))`, where each `u` is a float64 uniform draw strictly
+inside `(0, 1)` from the restart's own CPU generator. Masked rows consume no
+draws. The scorer returns typed failures across
 the native boundary, including failures raised by libtorch. It computes a
 checked worker reservation from the graph and maximum candidate-set shape
 and the adopted layer dimensions. The shared reservation includes the archive,

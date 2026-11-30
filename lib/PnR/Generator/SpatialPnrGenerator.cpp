@@ -670,6 +670,7 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
           "problem"};
   }
   std::uint64_t correctionScratchBytes = 0;
+  std::uint64_t workerScratchReservationBytes = 0;
   std::uint64_t sharedCorrectionObservationBytes = 0;
   std::uint64_t samplingSeed = 0;
   if (policy) {
@@ -700,12 +701,22 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
             : std::nullopt;
     if (!sharedBytes)
       return invalidInput("shared correction memory reservation overflows");
+    workerScratchReservationBytes = correctionScratchBytes;
     if (scorer) {
+      auto builtin =
+          detail::boundSpatialCorrectionBuiltinScratch(*problem, *bound);
+      if (!builtin)
+        return invalidInput(llvm::toString(builtin.takeError()));
+      const auto workerReservation =
+          llvm::checkedAddUnsigned(correctionScratchBytes, *builtin);
       const auto minimum =
-          llvm::checkedAddUnsigned(*sharedBytes, correctionScratchBytes);
+          workerReservation
+              ? llvm::checkedAddUnsigned(*sharedBytes, *workerReservation)
+              : std::nullopt;
       if (!minimum)
         return invalidInput(
             "correction invocation memory reservation overflows");
+      workerScratchReservationBytes = *workerReservation;
       if (executionBudget.memoryBytes &&
           *executionBudget.memoryBytes < *minimum)
         return InternalSpatialPnrGeneration{
@@ -833,10 +844,9 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
     }
   };
   const bool calibrateWorkerMemory =
-      executionBudget.memoryBytes && restartCount > 1 &&
+      !scorer && executionBudget.memoryBytes && restartCount > 1 &&
       (!replay || replay->slots.front().has_value());
   std::uint32_t firstPendingRestart = 0;
-  std::uint64_t workerScratchReservationBytes = correctionScratchBytes;
   const auto reserveWithBuiltinScratch = [&](std::uint64_t builtinBytes) {
     return correctionScratchBytes +
            std::min(builtinBytes, std::numeric_limits<std::uint64_t>::max() -
@@ -928,7 +938,7 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
     workerAllocation.maximumObservedWorkerScratchBytes =
         std::max(workerAllocation.maximumObservedWorkerScratchBytes,
                  restart.workerScratchRetainedBytes);
-  if (!executionBudget.memoryBytes)
+  if (!scorer && !executionBudget.memoryBytes)
     workerAllocation.workerScratchReservationBytes = reserveWithBuiltinScratch(
         workerAllocation.maximumObservedWorkerScratchBytes);
 

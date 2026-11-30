@@ -19,6 +19,10 @@ struct SpatialCorrectionStorageBounds final {
 llvm::Expected<SpatialCorrectionStorageBounds>
 boundSpatialCorrectionStorage(const FrozenSpatialPnrProblem &problem);
 
+llvm::Expected<std::uint64_t> boundSpatialCorrectionBuiltinScratch(
+    const FrozenSpatialPnrProblem &problem,
+    const SpatialCorrectionStorageBounds &correction);
+
 } // namespace loom::pnr::detail
 
 #endif // LOOM_PNR_GENERATOR_SPATIALCORRECTIONSTORAGE_H

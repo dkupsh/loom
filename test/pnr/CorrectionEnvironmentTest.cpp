@@ -604,17 +604,26 @@ void checkCorrectionPolicyInference(const CorrectionPolicyFixture &fixture,
                                                          native.inferenceShape);
   require(runtime && runtime->workerBytes > 0,
           "fixture requires nonempty inference scratch");
-  ExecutionResourceBudget insufficient;
-  insufficient.memoryBytes = frozen->statistics().context.retainedBytes +
-                             native.sharedObservationBytes +
-                             native.workerBytes + runtime->sharedBytes +
-                             runtime->workerBytes - 1;
-  const auto refused = invoke(inference, insufficient);
-  const auto *abort = std::get_if<InternalSpatialPnrGeneration>(&refused);
-  require(abort &&
-              abort->abort == SpatialPnrExecutionAbort::ResourceExhausted &&
-              abort->accounting == SpatialPnrGenerationAccounting{},
-          "inference exceeded the memory grant before admission");
+  const std::uint64_t withoutBuiltin =
+      frozen->statistics().context.retainedBytes +
+      native.sharedObservationBytes + native.workerBytes +
+      runtime->sharedBytes + runtime->workerBytes;
+  const auto builtin =
+      take(detail::boundSpatialCorrectionBuiltinScratch(*frozen, native));
+  const auto minimum = withoutBuiltin + builtin;
+  require(builtin > 0, "fixture requires builtin worker scratch");
+  for (const auto grant : {withoutBuiltin, minimum - 1}) {
+    ExecutionResourceBudget insufficient;
+    insufficient.memoryBytes = grant;
+    const auto refused = invoke(inference, insufficient);
+    const auto *abort = std::get_if<InternalSpatialPnrGeneration>(&refused);
+    require(abort &&
+                abort->abort == SpatialPnrExecutionAbort::ResourceExhausted &&
+                abort->accounting == SpatialPnrGenerationAccounting{} &&
+                llvm::none_of(
+                    slots, [](const auto &entry) { return entry.has_value(); }),
+            "inference started without its full worker reservation");
+  }
 
   SpatialCorrectionRun run(0);
   require(take(run.start(frozen, {})) == SpatialCorrectionStartKind::Ready,
@@ -638,7 +647,9 @@ void checkCorrectionPolicyInference(const CorrectionPolicyFixture &fixture,
     require(expected == draw(*sameSeed),
             "interleaving changed a correction generator's draws");
   }
-  const auto scored = invoke(inference);
+  ExecutionResourceBudget sufficient;
+  sufficient.memoryBytes = minimum;
+  const auto scored = invoke(inference, sufficient);
   if (const auto *incomplete =
           std::get_if<IncompleteSpatialPnrGeneration>(&scored))
     fixture::fail(incomplete->diagnostic);

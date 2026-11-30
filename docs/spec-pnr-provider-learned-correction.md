@@ -368,7 +368,8 @@ that order:
 1. an anchor, the software element;
 2. then one of its choices, the hardware element.
 
-Sampling uses the inference runtime's own random source. An invocation
+Each factor uses Gumbel-max over its supported rows. Sampling uses the
+inference runtime's own random source. An invocation
 draws a fresh seed and derives independent generator streams from that
 seed, the problem and search seed, and the restart ordinal. Worker scheduling
 does not assign or consume another restart's draws. Replaying decisions
@@ -701,10 +702,13 @@ Worker memory admission charges the retained policy archive and loaded
 module once per invocation, because workers share them read-only. The
 policy runtime bounds the scoring tensors and sampling storage from the
 adopted model dimensions and the frozen node, arc, anchor, and domain bounds.
-An unrepresentable reservation or an execution grant that cannot admit one
-inference worker is refused before any restart work. Admission does not measure
-correction storage from restart zero. Each worker's correction storage is
-bounded deterministically:
+The reservation also includes the builtin Action executor and restart tail,
+including closure and enabled exact-repair scratch. Their reservation uses the
+frozen domains and search limits. An unrepresentable reservation or an execution
+grant that cannot admit one worker's full reservation is refused before any
+restart work. Inference uses the full reservation to allocate workers without
+running a calibration restart. Each worker's correction storage is bounded
+deterministically:
 
 * native observation buffers are sized by the frozen problem;
 * the decision trace holds at most the step limit decisions; and
@@ -715,12 +719,10 @@ bounded deterministically:
   paths, and its tag entries; and the candidate capture by one candidate
   state.
 
-The retained-scratch estimate adds these bounds to the builtin estimate.
-After admission a reservation can change the worker count. The result of
-an uninterrupted replay never depends on that count. A replay whose restart
-zero is not `Completed`
-therefore allocates workers without the reservation's restart-zero estimate,
-and never executes an omitted slot to obtain it.
+Replay adds these native correction bounds to the builtin retained-scratch
+estimate. The result of an uninterrupted replay never depends on the allocated
+worker count. A replay whose restart zero is not `Completed` skips restart-zero
+calibration and never executes an omitted slot to obtain an estimate.
 
 Each slot plans and consumes one `SeedAttempt` at its slot boundary. The
 start state's bindings charge only their probes' units, and

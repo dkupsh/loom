@@ -154,7 +154,7 @@ ScriptedPolicyMemory::bound(CorrectionInferenceShape shape) const noexcept {
   projection(anchors, anchorInputWidth, anchorHiddenWidth);
   work.tensors(2, anchors, anchorHiddenWidth);
   projection(anchors, anchorHiddenWidth, 1);
-  work.tensors(8, anchors); // logits, float64 normalization and multinomial
+  work.tensors(2, anchors); // logits and contingency for a contiguous copy
 
   work.tensors(10, domain);        // candidate column/index tensors and mask
   work.tensors(12, domain, width); // context, queries, keys, products and sums
@@ -167,7 +167,7 @@ ScriptedPolicyMemory::bound(CorrectionInferenceShape shape) const noexcept {
   projection(domain, pairInputWidth, pairHiddenWidth);
   work.tensors(2, domain, pairHiddenWidth);
   projection(domain, pairHiddenWidth, 1);
-  work.tensors(12, domain); // scores, masks, normalization and multinomial
+  work.tensors(3, domain); // scores, masks and a possible contiguous copy
 
   if (!work.total || *work.total > std::numeric_limits<std::size_t>::max())
     return std::nullopt;

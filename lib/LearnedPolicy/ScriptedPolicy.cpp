@@ -1,4 +1,6 @@
 #include "LearnedPolicy/ScriptedPolicy.h"
+
+#include "CategoricalFactor.h"
 #include "PnR/CorrectionObservationData.h"
 #include "ScriptedPolicyArchitecture.h"
 #include "ScriptedPolicyMemory.h"
@@ -7,10 +9,10 @@
 #include <torch/script.h>
 
 #include <algorithm>
-#include <cmath>
 #include <cstring>
 #include <initializer_list>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <utility>
 
@@ -181,28 +183,14 @@ FactorSample sampleFactor(const c10::IValue &result, std::int64_t count,
 
   logits = logits.contiguous();
   const auto *scores = static_cast<const float *>(logits.const_data_ptr());
-  bool anySupported = false;
-  for (std::int64_t i = 0; i < count; ++i) {
-    if (!supported || supported[i]) {
-      if (!std::isfinite(scores[i]))
-        return {Error::InvalidLogit};
-      anySupported = true;
-    } else if (scores[i] != -std::numeric_limits<float>::infinity()) {
-      return {Error::InvalidLogit};
-    }
-  }
-  if (!anySupported)
+  std::lock_guard<std::mutex> lock(sampling.generator.mutex());
+  auto *generator = sampling.generator.get<at::CPUGeneratorImpl>();
+  const auto ordinal = detail::sampleCategoricalFactor(
+      scores, static_cast<std::int32_t>(count), supported,
+      [&] { return generator->random64(); });
+  if (!ordinal)
     return {Error::InvalidLogit};
-
-  // Preserve the probabilities of each factor without overflowing while
-  // normalizing any pair of finite float32 logits.
-  const auto probabilities = at::softmax(logits, 0, at::kDouble);
-  const auto ordinal = at::multinomial(probabilities, 1, /*replacement=*/false,
-                                       sampling.generator)
-                           .item<std::int64_t>();
-  if (ordinal < 0 || ordinal >= count || (supported && !supported[ordinal]))
-    return {Error::InternalError};
-  return {Error::None, static_cast<std::int32_t>(ordinal)};
+  return {Error::None, *ordinal};
 }
 
 } // namespace
