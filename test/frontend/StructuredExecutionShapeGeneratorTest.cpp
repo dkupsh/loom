@@ -435,7 +435,7 @@ void descriptorOwnsOnlyStructuredPreClosure() {
   const loom::dse::CandidateGeneratorDescriptor &descriptor =
       loom::dse::structuredExecutionShapeCandidateGeneratorDescriptor();
   if (descriptor.implementationSemanticIdentity !=
-      "loom.compiler.structured_execution_shape.generator.v3")
+      "loom.compiler.structured_execution_shape.generator.v4")
     fail("execution-shape descriptor retained its D0 semantic identity");
   if (descriptor.inputSlots.size() != 1)
     fail("execution-shape descriptor retained a non-Structured input");
@@ -536,8 +536,29 @@ void centralGeneratorPublishesFinalizedUniformShapes() {
       incomplete->reason !=
           loom::dse::CandidateGeneratorIncompleteReason::SemanticLimitReached ||
       incomplete->lineageEdges.size() != 2 ||
-      incomplete->lineageEdges.front().parents ==
+      incomplete->lineageEdges.front().parents !=
           incomplete->lineageEdges.back().parents)
+    fail(
+        "canonical execution shape did not finish the first parent's variants");
+
+  auto breadthConfig = take(
+      loom::dse::projectResolvedStructuredExecutionShapeGeneratorConfigView(
+          loom::dse::StructuredExecutionShapeSearchOrder::ParentBreadth));
+  auto breadthBinding =
+      take(loom::dse::resolveStructuredExecutionShapeCandidateGeneratorBinding(
+          breadthConfig));
+  auto breadth = take(loom::dse::invokeCandidateGenerator(
+      boundedInputs, breadthBinding, store, blobs,
+      loom::dse::CandidateGeneratorInvocationView({}, {demand})));
+  const auto *breadthIncomplete =
+      std::get_if<loom::dse::IncompleteCandidateGeneratorResult>(
+          &breadth.outcome);
+  if (!breadthIncomplete ||
+      breadthIncomplete->reason !=
+          loom::dse::CandidateGeneratorIncompleteReason::SemanticLimitReached ||
+      breadthIncomplete->lineageEdges.size() != 2 ||
+      breadthIncomplete->lineageEdges.front().parents ==
+          breadthIncomplete->lineageEdges.back().parents)
     fail("bounded execution shape did not offer one variant to each parent");
 
   const loom::ArtifactRootReference closedReference =

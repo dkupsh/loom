@@ -15,8 +15,14 @@ namespace loom::dse {
 inline constexpr CandidateGeneratorKind
     structuredExecutionShapeCandidateGeneratorKind(3);
 
+enum class StructuredExecutionShapeSearchOrder : std::uint8_t {
+  Canonical,
+  ParentBreadth,
+};
+
 class ResolvedStructuredExecutionShapeGeneratorConfigView final {
 public:
+  StructuredExecutionShapeSearchOrder searchOrder() const { return order_; }
   llvm::ArrayRef<std::uint8_t> canonicalViewBytes() const {
     return canonicalBytes_;
   }
@@ -24,14 +30,18 @@ public:
 
 private:
   ResolvedStructuredExecutionShapeGeneratorConfigView(
+      StructuredExecutionShapeSearchOrder order,
       std::vector<std::uint8_t> canonicalBytes, ComponentViewDigest digest)
-      : canonicalBytes_(std::move(canonicalBytes)), digest_(digest) {}
+      : order_(order), canonicalBytes_(std::move(canonicalBytes)),
+        digest_(digest) {}
 
+  StructuredExecutionShapeSearchOrder order_;
   std::vector<std::uint8_t> canonicalBytes_;
   ComponentViewDigest digest_;
 
   friend llvm::Expected<ResolvedStructuredExecutionShapeGeneratorConfigView>
-  projectResolvedStructuredExecutionShapeGeneratorConfigView();
+      projectResolvedStructuredExecutionShapeGeneratorConfigView(
+          StructuredExecutionShapeSearchOrder);
   friend llvm::Expected<ResolvedStructuredExecutionShapeGeneratorConfigView>
   adoptResolvedStructuredExecutionShapeGeneratorConfigView(
       llvm::ArrayRef<std::uint8_t>, llvm::ArrayRef<std::uint8_t>,
@@ -42,7 +52,9 @@ llvm::ArrayRef<std::uint8_t>
 resolvedStructuredExecutionShapeGeneratorConfigSchemaBytes();
 
 llvm::Expected<ResolvedStructuredExecutionShapeGeneratorConfigView>
-projectResolvedStructuredExecutionShapeGeneratorConfigView();
+projectResolvedStructuredExecutionShapeGeneratorConfigView(
+    StructuredExecutionShapeSearchOrder order =
+        StructuredExecutionShapeSearchOrder::Canonical);
 
 llvm::Expected<ResolvedStructuredExecutionShapeGeneratorConfigView>
 adoptResolvedStructuredExecutionShapeGeneratorConfigView(

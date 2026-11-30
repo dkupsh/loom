@@ -2,6 +2,7 @@
 #define LOOM_LIB_DSE_COMPILER_PREMAPPINGPLANEXECUTION_H
 
 #include "DSE/PreMappingExploration.h"
+#include "DSE/StructuredExecutionShapeCandidateGenerator.h"
 #include "DSE/StructuredOwnershipCandidateGenerator.h"
 #include "DSE/StructuredScheduleCandidateGenerator.h"
 
@@ -55,6 +56,8 @@ void emitOwnershipRejections(
 void mergeReferences(std::vector<ArtifactRootReference> &destination,
                      llvm::ArrayRef<ArtifactRootReference> source);
 
+bool hasExecutionShapeLimit(const DsePlanGenerateInvocationRecords &records);
+
 llvm::Expected<OwnershipSelectionOutcome> exploreOwnershipCandidates(
     const frontend::StructuredCompilation &generationParent,
     const ArtifactRootReference &generationParentReference,
@@ -67,6 +70,7 @@ llvm::Expected<OwnershipSelectionOutcome> exploreOwnershipCandidates(
     const fabric::FinalizedFabricRoot &fabric, const ResolvedConfig &config,
     const StructuredOwnershipExplorationOptions &options,
     StructuredOwnershipGenerationIntent ownershipIntent,
+    StructuredExecutionShapeSearchOrder shapeOrder,
     StructuredScheduleGenerationIntent scheduleIntent,
     std::uint64_t ownershipMaterializationAttemptLimit,
     std::uint64_t specialMathMaterializationAttemptLimit,

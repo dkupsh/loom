@@ -725,9 +725,11 @@ pass-through. These slots bound transformed publications when pass-through is
 allowed, even if some unchanged slots are vacant. When the bounded pre-Mapping
 invocation defers unchanged parents, it uses the transformed slots for
 schedules within an owned Spatial region. It fills unused slots with deferred
-unchanged parents in canonical input order. Filling the transformed lane
-ends exploration before another parent's SCoP analysis. A
-proposal is not an Artifact or another Schedule representation: it binds the
+unchanged parents in canonical input order. A full lane still allows domain
+inspection until the provider finds an eligible coordinate or an unchanged
+candidate that the grant excludes. A loop-free parent can fill a one-output
+grant and complete the search. A proof refusal discovered during inspection
+retains its typed disposition. A proposal binds the
 typed decision and any frozen exact-SCoP view already produced for that loop to
 the exact enumerating Fabric reference. Provider materialization and exact
 Fabric capability may still return a typed local refusal. An empty input set
@@ -1106,15 +1108,17 @@ inspected loop scopes, every syntactically present schedule coordinate before
 its exact legality/capability gate, exact polyhedral dependence-provider
 queries, generated proposals selected by the independent bounds, and actual
 materialization attempts. A dependence or schedule refusal carries the query
-count already consumed, so failed proof work enters the same ledger. Before
-an attempt, the provider screens Fabric-backed vector reduction masks and
-single-loop pinned polyhedral schedules whose cloned pointer address actor
-has no exact Fabric resource. A materialization refusal or a duplicate child
+count already consumed, so failed proof work enters the same ledger. The
+frontend's typed availability check screens Fabric-backed vector reduction
+masks before either a provider attempt or direct proposal materialization.
+Enumeration also screens single-loop pinned polyhedral schedules whose
+cloned pointer address actor has no exact Fabric resource. A materialization
+refusal or a duplicate child
 discovered during materialization consumes an attempt and leaves the output
 slot available.
 
 The provider for this behavior has implementation semantic identity
-`loom.compiler.structured_schedule.generator.v15`. Results from an earlier
+`loom.compiler.structured_schedule.generator.v16`. Results from an earlier
 semantic identity cannot be reinterpreted as this candidate domain.
 
 ### Structured ExecutionShape Generator
@@ -1147,15 +1151,19 @@ candidate to D0 and checks exact concrete Fabric admission. No unresolved
 parent, mixed Fused/Split child, hidden backend default, or
 target-code-generation choice may cross the ExecutionShape boundary.
 
-The resolved current component view is empty. Worker count and cached typed
-candidates are invocation-local execution policy and do not change the finite
-semantic domain. Under a finite output demand the
-`loom.compiler.structured_execution_shape.generator.v3` provider offers each
-parent its first eligible variant in canonical parent order before offering
-any parent's second variant. An unchanged parent participates in the first
-pass. A cache entry is keyed by the exact Structured Artifact
-reference and must match its already validated canonical bytes; it is removable
-and cannot serve as a second candidate authority.
+The `loom.structured_execution_shape_generator.config.2.0` component view
+records the search order for
+`loom.compiler.structured_execution_shape.generator.v4`. The canonical order
+offers all eligible variants of each parent in turn. When the normal
+pre-Mapping ownership search produces no feasible candidate, the coordinator
+may revisit coordinates that recorded a typed ExecutionShape search limit.
+The expansion uses the remaining frontier grants and retains the original
+Generate evidence. Under its finite output demand, the provider offers each
+parent one eligible variant per pass in canonical parent order. An unchanged
+parent participates in the first pass. Worker count and cached typed
+candidates are invocation-local execution policy. A cache entry uses the
+exact Structured Artifact reference and must match its validated canonical
+bytes.
 
 ### Structured SpecialMathAccuracy Generator
 

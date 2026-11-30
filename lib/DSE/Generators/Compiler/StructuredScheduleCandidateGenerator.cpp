@@ -198,7 +198,7 @@ const CandidateGeneratorOwnerLineagePayloadContract lineageContract{
 const CandidateGeneratorDescriptor descriptor{
     structuredScheduleCandidateGeneratorKind,
     "compiler.structured_schedule",
-    "loom.compiler.structured_schedule.generator.v15",
+    "loom.compiler.structured_schedule.generator.v16",
     inputSlots,
     outputSlots,
     ResolvedDseConfigViewContract{descriptorBytes(), validateConfig},
@@ -320,7 +320,9 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
   std::uint64_t nonFinalizableLogicalDomainCount = 0;
   std::uint64_t exactFabricRejectedLogicalDomainCount = 0;
   bool stopGeneration = false;
-  const auto outputAvailable = [&] {
+  // Reaching the bound only proves truncation when an eligible coordinate or
+  // an existing logical-domain candidate needs the slot.
+  const auto claimOutputOpportunity = [&] {
     if (!generationOutputLimit || outputs.size() < *generationOutputLimit)
       return true;
     truncated = true;
@@ -374,7 +376,7 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
     return llvm::Error::success();
   };
   const auto consumeMaterializationAttempt = [&]() {
-    if (!outputAvailable())
+    if (!claimOutputOpportunity())
       return false;
     if (config->maximumMaterializationAttempts() &&
         materializationAttempts == *config->maximumMaterializationAttempts()) {
@@ -490,7 +492,7 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
   };
   for (const ArtifactRootReference &reference :
        inputBindings[StructuredProgramsInput].artifacts) {
-    if (stopGeneration || !outputAvailable())
+    if (stopGeneration)
       break;
     if (invocationView.stopRequested()) {
       cancelled = true;
@@ -511,8 +513,11 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
       if (!hasLogicalDomain)
         return hasLogicalDomain.takeError();
       if (*hasLogicalDomain) {
-        if (seenOutputs.insert(reference).second)
+        if (seenOutputs.insert(reference).second) {
+          if (!claimOutputOpportunity())
+            break;
           outputs.push_back(reference);
+        }
         ++ownedLogicalDomainDecisionCount;
         ++materializedLogicalDomainCount;
         continue;
@@ -562,13 +567,10 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
                StructuredScheduleGenerationIntent::ForbidLogicalThreadDomain &&
            logical))
         continue;
-      // The Fabric-backed materializer has no masked-reduction lowering.
-      if (decision.vector &&
-          decision.vector->tailPolicy ==
-              frontend::StructuredVectorTailPolicy::ReductionMask) {
-        recordScopRefusal(
-            decision.loop,
-            frontend::StructuredScopRefusalKind::VectorLoweringUnavailable);
+      if (auto refusal =
+              frontend::structuredScheduleProposalAvailabilityRefusal(
+                  proposal)) {
+        recordScopRefusal(decision.loop, *refusal);
         continue;
       }
       if (config->generationIntent() ==
@@ -644,7 +646,7 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
 
       for (const frontend::StructuredEntityRef &transformedRoot :
            prefix.transformedScheduleRoots) {
-        if (stopGeneration || !outputAvailable())
+        if (stopGeneration)
           break;
         if (invocationView.stopRequested()) {
           cancelled = true;

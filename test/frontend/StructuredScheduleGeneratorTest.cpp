@@ -1456,6 +1456,39 @@ module attributes {dlti.dl_spec = #layout} {
   auto limitedBinding =
       take(loom::dse::resolveStructuredScheduleCandidateGeneratorBinding(
           limitedConfig));
+  const std::array<loom::dse::CandidateGeneratorOutputDemand, 1> oneOutput = {{
+      {loom::dse::CandidateGeneratorOutputSlotRef(0), 1},
+  }};
+  const loom::dse::CandidateGeneratorInvocationView unchangedOnly({}, oneOutput);
+  auto loopFree = parseProgram("module { func.func @kernel() { return } }");
+  auto loopFreeReference =
+      take(loom::frontend::publishStructuredProgram(loopFree, store));
+  auto loopFreeInputs =
+      take(loom::dse::bindStructuredScheduleCandidateGeneratorInputs(
+          {loopFreeReference}, attemptFabric.reference()));
+  auto loopFreeResult = take(loom::dse::invokeCandidateGenerator(
+      loopFreeInputs, limitedBinding, store, blobs, unchangedOnly));
+  const auto *loopFreeCompleted =
+      std::get_if<loom::dse::CompletedCandidateGeneratorResult>(
+          &loopFreeResult.outcome);
+  if (!loopFreeCompleted || loopFreeCompleted->outputBindings.size() != 1 ||
+      loopFreeCompleted->outputBindings.front().artifacts !=
+          std::vector<loom::ArtifactRootReference>{loopFreeReference} ||
+      !loopFreeCompleted->lineageEdges.empty())
+    fail("schedule search with a single unchanged output reported an omission");
+
+  auto omitted = take(loom::dse::invokeCandidateGenerator(
+      inputs, limitedBinding, store, blobs, unchangedOnly));
+  const auto *omittedIncomplete =
+      std::get_if<loom::dse::IncompleteCandidateGeneratorResult>(
+          &omitted.outcome);
+  if (!omittedIncomplete ||
+      omittedIncomplete->reason !=
+          loom::dse::CandidateGeneratorIncompleteReason::SemanticLimitReached ||
+      omitted.workSummary[1].consumed != 0 ||
+      omitted.workSummary[3].planned != 1)
+    fail("schedule search did not inspect a real omission before stopping");
+
   auto limited = take(loom::dse::invokeCandidateGenerator(
       inputs, limitedBinding, store, blobs, invocation));
   const auto *limitedIncomplete =

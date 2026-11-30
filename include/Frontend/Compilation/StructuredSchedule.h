@@ -200,6 +200,12 @@ materializeStructuredScheduleDecision(
     std::optional<StructuredEntityRef> trackedSpatialRegion = std::nullopt,
     llvm::ArrayRef<StructuredOperationSourceProvenance> sourceProvenance = {});
 
+/// Reports a known implementation refusal before materializing a Fabric-backed
+/// proposal. A proposal with no such refusal still needs exact admission.
+std::optional<StructuredScopRefusalKind>
+structuredScheduleProposalAvailabilityRefusal(
+    const StructuredScheduleProposal &proposal);
+
 /// Applies one enumerated proposal while reusing its frozen exact-SCoP proof.
 /// A provider or exact-Fabric negative is a typed proposal refusal.
 llvm::Expected<MaterializedStructuredScheduleCandidate>

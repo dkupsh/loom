@@ -532,6 +532,15 @@ consumedCompilerMaterializations(const CompletedDsePlanExecution &execution) {
 
 } // namespace
 
+bool hasExecutionShapeLimit(const DsePlanGenerateInvocationRecords &records) {
+  return llvm::any_of(records.incomplete(), [](const auto &record) {
+    return record.generatorBinding.descriptorRef().kind() ==
+               structuredExecutionShapeCandidateGeneratorKind &&
+           record.incompleteReason ==
+               CandidateGeneratorIncompleteReason::SemanticLimitReached;
+  });
+}
+
 llvm::Expected<OwnershipSelectionOutcome> exploreOwnershipCandidates(
     const frontend::StructuredCompilation &generationParent,
     const ArtifactRootReference &generationParentReference,
@@ -544,6 +553,7 @@ llvm::Expected<OwnershipSelectionOutcome> exploreOwnershipCandidates(
     const fabric::FinalizedFabricRoot &fabric, const ResolvedConfig &config,
     const StructuredOwnershipExplorationOptions &options,
     StructuredOwnershipGenerationIntent ownershipIntent,
+    StructuredExecutionShapeSearchOrder shapeOrder,
     StructuredScheduleGenerationIntent scheduleIntent,
     std::uint64_t ownershipMaterializationAttemptLimit,
     std::uint64_t specialMathMaterializationAttemptLimit,
@@ -636,7 +646,7 @@ llvm::Expected<OwnershipSelectionOutcome> exploreOwnershipCandidates(
   if (!scheduleConfig)
     return scheduleConfig.takeError();
   auto executionShapeConfig =
-      projectResolvedStructuredExecutionShapeGeneratorConfigView();
+      projectResolvedStructuredExecutionShapeGeneratorConfigView(shapeOrder);
   if (!executionShapeConfig)
     return executionShapeConfig.takeError();
   auto specialMathAccuracyConfig =
