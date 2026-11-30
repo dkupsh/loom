@@ -550,6 +550,8 @@ llvm::StringRef spelling(StructuredScheduleGenerationIntent intent) {
     return "require_logical_thread_domain";
   case StructuredScheduleGenerationIntent::ForbidLogicalThreadDomain:
     return "forbid_logical_thread_domain";
+  case StructuredScheduleGenerationIntent::PreserveUnchanged:
+    return "preserve_unchanged";
   }
   llvm_unreachable("unknown Structured Schedule generation intent");
 }
@@ -595,10 +597,11 @@ consumedCompilerMaterializations(const CompletedDsePlanExecution &execution) {
 
 } // namespace
 
-bool hasExecutionShapeLimit(const DsePlanGenerateInvocationRecords &records) {
+bool hasShapeOrScheduleLimit(const DsePlanGenerateInvocationRecords &records) {
   return llvm::any_of(records.incomplete(), [](const auto &record) {
-    return record.generatorBinding.descriptorRef().kind() ==
-               structuredExecutionShapeCandidateGeneratorKind &&
+    const auto kind = record.generatorBinding.descriptorRef().kind();
+    return (kind == structuredExecutionShapeCandidateGeneratorKind ||
+            kind == structuredScheduleCandidateGeneratorKind) &&
            record.incompleteReason ==
                CandidateGeneratorIncompleteReason::SemanticLimitReached;
   });

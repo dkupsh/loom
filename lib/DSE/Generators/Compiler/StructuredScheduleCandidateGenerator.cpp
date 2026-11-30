@@ -30,7 +30,7 @@ namespace loom::dse {
 namespace {
 
 constexpr llvm::StringLiteral configDescriptor =
-    "loom.structured_schedule_generator.config.3.0";
+    "loom.structured_schedule_generator.config.4.0";
 
 constexpr std::uint64_t reservedScheduleOutputs = 2;
 
@@ -116,7 +116,7 @@ llvm::Expected<DecodedConfig> decodeConfig(llvm::ArrayRef<std::uint8_t> bytes) {
   const std::uint64_t materializationLimit = readU64(8);
   const auto intent =
       static_cast<StructuredScheduleGenerationIntent>(bytes.back());
-  if (intent > StructuredScheduleGenerationIntent::ForbidLogicalThreadDomain)
+  if (intent > StructuredScheduleGenerationIntent::PreserveUnchanged)
     return invalid("config has an unknown generation intent");
   return DecodedConfig{limit,
                        materializationLimit == 0
@@ -199,7 +199,7 @@ const CandidateGeneratorOwnerLineagePayloadContract lineageContract{
 const CandidateGeneratorDescriptor descriptor{
     structuredScheduleCandidateGeneratorKind,
     "compiler.structured_schedule",
-    "loom.compiler.structured_schedule.generator.v19",
+    "loom.compiler.structured_schedule.generator.v20",
     inputSlots,
     outputSlots,
     ResolvedDseConfigViewContract{descriptorBytes(), validateConfig},
@@ -277,10 +277,11 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
     deferredUnchanged = inputBindings[StructuredProgramsInput].artifacts;
   const std::optional<std::uint64_t> maximumOutputs =
       invocationView.maximumOutputArtifacts(CandidateGeneratorOutputSlotRef(0));
+  const auto intent = config->generationIntent();
   const bool boundedLanes =
       maximumOutputs &&
-      config->generationIntent() !=
-          StructuredScheduleGenerationIntent::RequireLogicalThreadDomain;
+      intent != StructuredScheduleGenerationIntent::RequireLogicalThreadDomain &&
+      intent != StructuredScheduleGenerationIntent::PreserveUnchanged;
   const std::uint64_t scheduleSlots =
       boundedLanes && *maximumOutputs > 1
           ? std::min(reservedScheduleOutputs, *maximumOutputs - 1)
@@ -821,7 +822,7 @@ projectResolvedStructuredScheduleGeneratorConfigView(
   const std::uint64_t limit = config.dse.schedule.scopeExpansionLimit;
   if (limit == 0)
     return invalid("scope expansion limit must be positive");
-  if (intent > StructuredScheduleGenerationIntent::ForbidLogicalThreadDomain)
+  if (intent > StructuredScheduleGenerationIntent::PreserveUnchanged)
     return invalid("generation intent is unknown");
   if (maximumMaterializationAttempts && *maximumMaterializationAttempts == 0)
     return invalid("materialization attempt limit must be positive");

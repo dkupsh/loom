@@ -1,4 +1,5 @@
 #include "OwnershipTestFabric.h"
+#include "SimulationPointerCapture.h"
 #include "StructuredProgramWorkloadCapture.h"
 
 #include "ADG/Builtin.h"
@@ -13,6 +14,9 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/SymbolTable.h"
+#include "mlir/IR/Verifier.h"
 #include "mlir/InitAllDialects.h"
 #include "mlir/InitAllExtensions.h"
 #include "mlir/Parser/Parser.h"
@@ -704,6 +708,141 @@ void adjacentMemoryRootCapture() {
   }
 }
 
+void captureAllocationBasesThroughCalls() {
+  mlir::MLIRContext context;
+  context.loadDialect<mlir::LLVM::LLVMDialect>();
+  context.loadDialect<mlir::scf::SCFDialect>();
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+module {
+  llvm.mlir.global internal @table(0 : i64) : i64
+  llvm.mlir.global internal constant @constant_descriptor() : !llvm.struct<(i64, ptr)> {
+    %table = llvm.mlir.addressof @table : !llvm.ptr
+    %interior = llvm.getelementptr %table[4] : (!llvm.ptr) -> !llvm.ptr, i8
+    %empty = llvm.mlir.undef : !llvm.struct<(i64, ptr)>
+    %descriptor = llvm.insertvalue %interior, %empty[1] : !llvm.struct<(i64, ptr)>
+    llvm.return %descriptor : !llvm.struct<(i64, ptr)>
+  }
+  llvm.func @capture(i64, !llvm.ptr, !llvm.ptr)
+  llvm.func internal @initialize(%descriptor: !llvm.ptr, %enabled: i1) {
+    scf.if %enabled {
+      %source = llvm.mlir.addressof @constant_descriptor : !llvm.ptr
+      %field = llvm.getelementptr %source[0, 1] : (!llvm.ptr) -> !llvm.ptr, !llvm.struct<(i64, ptr)>
+      %interior = llvm.load %field : !llvm.ptr -> !llvm.ptr
+      llvm.store %interior, %descriptor : !llvm.ptr, !llvm.ptr
+    }
+    llvm.return
+  }
+  llvm.func internal @selected(%slice: !llvm.ptr, %descriptor: !llvm.ptr,
+                                %unproved: !llvm.ptr) {
+    %zero = llvm.mlir.constant(0 : i64) : i64
+    %none = llvm.mlir.zero : !llvm.ptr
+    %table = llvm.load %descriptor : !llvm.ptr -> !llvm.ptr
+    llvm.call @capture(%zero, %slice, %none) : (i64, !llvm.ptr, !llvm.ptr) -> ()
+    llvm.call @capture(%zero, %table, %none) : (i64, !llvm.ptr, !llvm.ptr) -> ()
+    llvm.call @capture(%zero, %unproved, %none) : (i64, !llvm.ptr, !llvm.ptr) -> ()
+    llvm.return
+  }
+  llvm.func @entry(%unproved: !llvm.ptr) {
+    %one = llvm.mlir.constant(1 : i64) : i64
+    %allocation = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+    %next_allocation = llvm.alloca %one x i64 : (i64) -> !llvm.ptr
+    %descriptor = llvm.alloca %one x !llvm.ptr : (i64) -> !llvm.ptr
+    %slice = llvm.getelementptr %allocation[4] : (!llvm.ptr) -> !llvm.ptr, i8
+    %next = llvm.getelementptr %next_allocation[4] : (!llvm.ptr) -> !llvm.ptr, i8
+    %true = llvm.mlir.constant(true) : i1
+    llvm.call @initialize(%descriptor, %true) : (!llvm.ptr, i1) -> ()
+    llvm.call @selected(%slice, %descriptor, %unproved) : (!llvm.ptr, !llvm.ptr, !llvm.ptr) -> ()
+    llvm.call @selected(%next, %descriptor, %unproved) : (!llvm.ptr, !llvm.ptr, !llvm.ptr) -> ()
+    llvm.return
+  }
+}
+)mlir",
+                                                        &context);
+  if (!module)
+    fail("cannot parse native allocation base fixture");
+  loom::sim::native_detail::bindWorkloadCaptureAllocationBases(
+      *module, "capture", "entry", {"capture"});
+  if (mlir::failed(mlir::verify(*module)))
+    fail("closed allocation base forwarding does not verify");
+  auto selected = module->lookupSymbol<mlir::LLVM::LLVMFuncOp>("selected");
+  auto entry = module->lookupSymbol<mlir::LLVM::LLVMFuncOp>("entry");
+  llvm::SmallVector<mlir::Value> bases;
+  selected.walk([&](mlir::LLVM::CallOp call) {
+    bases.push_back(call.getCalleeOperands()[2]);
+  });
+  if (bases.size() != 3 || selected.getNumArguments() != 4 ||
+      bases[0] != selected.getArgument(3))
+    fail("an interior argument lost its caller allocation base");
+  auto global = bases[1].getDefiningOp<mlir::LLVM::AddressOfOp>();
+  if (!global || global.getGlobalName() != "table")
+    fail("a completed initializer lost its descriptor allocation base");
+  if (!bases[2].getDefiningOp<mlir::LLVM::ZeroOp>())
+    fail("an outside entry argument acquired an allocation base");
+  entry.walk([&](mlir::LLVM::CallOp call) {
+    if (call.getCallee() != "selected")
+      return;
+    auto slice =
+        call.getCalleeOperands().front().getDefiningOp<mlir::LLVM::GEPOp>();
+    if (!slice || call.getCalleeOperands().back() != slice.getBase())
+      fail("the direct call did not pass the originating allocation");
+  });
+}
+
+void captureAllocationBaseFromWriterInvocation() {
+  mlir::MLIRContext context;
+  context.loadDialect<mlir::LLVM::LLVMDialect>();
+  context.loadDialect<mlir::scf::SCFDialect>();
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+module {
+  llvm.mlir.global internal @writer_allocation(0 : i64) : i64
+  llvm.mlir.global internal @reader_allocation(0 : i64) : i64
+  llvm.func @capture(i64, !llvm.ptr, !llvm.ptr)
+  llvm.func internal @store_or_capture(%base: !llvm.ptr,
+                                       %descriptor: !llvm.ptr, %write: i1) {
+    scf.if %write {
+      %end = llvm.getelementptr %base[8] : (!llvm.ptr) -> !llvm.ptr, i8
+      llvm.store %end, %descriptor : !llvm.ptr, !llvm.ptr
+    } else {
+      %pointer = llvm.load %descriptor : !llvm.ptr -> !llvm.ptr
+      %site = llvm.mlir.constant(0 : i64) : i64
+      %unknown = llvm.mlir.zero : !llvm.ptr
+      llvm.call @capture(%site, %pointer, %unknown) : (i64, !llvm.ptr, !llvm.ptr) -> ()
+    }
+    llvm.return
+  }
+  llvm.func @entry() {
+    %one = llvm.mlir.constant(1 : i64) : i64
+    %descriptor = llvm.alloca %one x !llvm.ptr : (i64) -> !llvm.ptr
+    %writer = llvm.mlir.addressof @writer_allocation : !llvm.ptr
+    %reader = llvm.mlir.addressof @reader_allocation : !llvm.ptr
+    %write = llvm.mlir.constant(true) : i1
+    %read = llvm.mlir.constant(false) : i1
+    llvm.call @store_or_capture(%writer, %descriptor, %write) : (!llvm.ptr, !llvm.ptr, i1) -> ()
+    llvm.call @store_or_capture(%reader, %descriptor, %read) : (!llvm.ptr, !llvm.ptr, i1) -> ()
+    llvm.return
+  }
+}
+)mlir",
+                                                        &context);
+  if (!module)
+    fail("cannot parse writer invocation fixture");
+
+  auto entry = module->lookupSymbol<mlir::LLVM::LLVMFuncOp>("entry");
+  auto callee =
+      module->lookupSymbol<mlir::LLVM::LLVMFuncOp>("store_or_capture");
+  auto reader = llvm::cast<mlir::LLVM::CallOp>(
+      entry.getBody().front().getTerminator()->getPrevNode());
+  mlir::LLVM::LoadOp descriptorLoad;
+  callee.walk([&](mlir::LLVM::LoadOp load) { descriptorLoad = load; });
+  auto base = loom::sim::capture_detail::nativeCaptureAllocationBase(
+      descriptorLoad.getResult(), "entry", {reader});
+  auto global =
+      base ? base.getDefiningOp<mlir::LLVM::AddressOfOp>()
+           : mlir::LLVM::AddressOfOp{};
+  if (!global || global.getGlobalName() != "writer_allocation")
+    fail("descriptor origin did not resolve in the writer invocation");
+}
+
 } // namespace
 
 int main() {
@@ -715,6 +854,8 @@ int main() {
   equalWidthWrappingProjectionRefused();
   exactPointerAddressingFallback();
   adjacentMemoryRootCapture();
+  captureAllocationBasesThroughCalls();
+  captureAllocationBaseFromWriterInvocation();
   llvm::outs() << "pointer service boundary anchor passed\n";
   return EXIT_SUCCESS;
 }

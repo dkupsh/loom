@@ -152,7 +152,7 @@ const ResolvedModelConfigViewContract kConfigView{
 const EvaluationModelDescriptor kModelDescriptor{
     builtinEvaluationModelKind(kModel),
     "canonical_dataflow_source_functional",
-    "loom.canonical_dataflow.source_functional.v2",
+    "loom.canonical_dataflow.source_functional.v3",
     caseSignatureRef(),
     {},
     {},

@@ -27,6 +27,11 @@ projectAllocationAlignment(mlir::LLVM::AllocaOp allocation);
 std::optional<std::uint64_t> getFixedAllocationStride(mlir::Operation *scope,
                                                       mlir::Type type);
 
+/// Returns the exact ABI offset of a field in a fixed LLVM structure.
+std::optional<std::uint64_t>
+getFixedStructFieldOffset(mlir::Operation *scope,
+                          mlir::LLVM::LLVMStructType type, unsigned ordinal);
+
 struct ExactElementStrideScale {
   std::int64_t scale = 1;
   unsigned exactSignedDivideShift = 0;

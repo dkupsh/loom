@@ -718,18 +718,25 @@ backend advice.
 The current Structured Schedule generator consumes a finite set of exact
 Structured Program references and one exact finalized Fabric. It derives one
 invocation-local proposal for every canonical atomic schedule coordinate that
-passes the cheap exact analysis gates. With a finite output demand, the
-provider reserves up to two slots for distinct materialized schedules while
-keeping room for at least one unchanged parent when the intent permits
-pass-through. It first admits unchanged parents in canonical order up to the
-output grant minus the reservation. If every unchanged parent is admitted,
-the remaining output grant can hold schedules within the existing
-materialization bound. If unchanged parents are deferred, the reservation
-bounds transformed publications. The bounded pre-Mapping invocation uses
-those slots for schedules within an owned Spatial region and fills unused
+passes the cheap exact analysis gates. The canonical unconstrained pre-Mapping
+search publishes unchanged parents first and uses remaining output slots for
+distinct materialized schedules. If it retains no alternative, it can revisit
+coordinates with an Execution Shape or Schedule semantic limit using the
+shared work ledger. This search uses parent-breadth Shape order and balanced
+Schedule for unconstrained coordinates. Required logical thread domains
+continue to use the constrained Schedule intent.
+
+The balanced intent reserves up to two slots
+for distinct materialized schedules while keeping room for at least one
+unchanged parent under a finite demand. It first admits unchanged parents in
+canonical order up to the output grant minus the reservation. If every
+unchanged parent is admitted, schedules can use the remaining output grant
+within the materialization bound. When unchanged parents are deferred, the
+reservation bounds transformed publications. The bounded pre-Mapping invocation
+uses those slots for schedules within an owned Spatial region and fills unused
 slots with deferred unchanged parents in canonical input order. When the full
-output grant excludes a deferred unchanged parent, the provider stops
-inspecting parents.
+output grant excludes a deferred unchanged parent, the provider stops inspecting
+parents.
 A full transformed lane still allows domain inspection until the provider
 can identify an omitted coordinate or unchanged candidate. A loop-free
 parent can fill a one-output grant and complete the search. A proof refusal
@@ -742,7 +749,7 @@ central plan remains total when an earlier generator has no candidates. Its
 resolved component view contains the positive `scope_expansion_limit` and an
 optional positive `maximum_materialization_attempts`; the latter is an
 independent grant, not an alias for the output Artifact bound. The component
-view schema is `loom.structured_schedule_generator.config.3.0`.
+view schema is `loom.structured_schedule_generator.config.4.0`.
 
 Loop scopes are `scf.for` and `affine.for` operations in the parent's canonical
 Structured operation order. The first `scope_expansion_limit` loop scopes form
@@ -1126,7 +1133,7 @@ same limit. Visiting the last eligible scope exactly at the grant completes
 the scope domain.
 
 The provider for this behavior has implementation semantic identity
-`loom.compiler.structured_schedule.generator.v19`. Results from an earlier
+`loom.compiler.structured_schedule.generator.v20`. Results from an earlier
 semantic identity cannot be reinterpreted as this candidate domain.
 
 ### Structured ExecutionShape Generator
@@ -1162,18 +1169,24 @@ target-code-generation choice may cross the ExecutionShape boundary.
 The `loom.structured_execution_shape_generator.config.2.0` component view
 records the search order for
 `loom.compiler.structured_execution_shape.generator.v4`. The canonical order
-offers all eligible variants of each parent in turn. When the normal
-pre-Mapping ownership search produces no feasible candidate, the coordinator
-may revisit coordinates that recorded a typed ExecutionShape search limit.
-The expansion uses the remaining frontier grants and retains the original
+offers all eligible variants of each parent in turn. Variants and unchanged
+parents share the output grant, so variants of earlier parents can exhaust
+the grant before a later parent can pass through. If the grant excludes an
+eligible output, the generator returns `SemanticLimitReached` with the
+outputs already published.
+
+When the normal pre-Mapping ownership search produces no feasible candidate,
+the coordinator may revisit coordinates that recorded a typed ExecutionShape or Schedule
+search limit. The expansion uses balanced schedule reservations and the
+remaining frontier grants, and retains the original
 Generate evidence. If ownership generation is interrupted, the checkpoint
 reports the typed cancellation after retaining the invocation records and
-settling the grants. Under its finite output demand, the provider offers each
-parent one eligible variant per pass in canonical parent order. An unchanged
-parent participates in the first pass. Worker count and cached typed
-candidates are invocation-local execution policy. A cache entry uses the
-exact Structured Artifact reference and must match its validated canonical
-bytes.
+settling the grants. Under a finite output demand, the parent-breadth order
+offers each parent one eligible variant per pass in canonical parent order.
+An unchanged parent participates in the first pass. Worker count and cached
+typed candidates are invocation-local execution policy. A cache entry uses
+the exact Structured Artifact reference and must match its validated
+canonical bytes.
 
 ### Structured SpecialMathAccuracy Generator
 
@@ -1893,7 +1906,9 @@ When a structured branch selects among distinct pointer roots, a continuation
 in the same block can be specialized under the original branch arms. Each
 arm then issues memory effects through its own exact service root. The rewrite
 preserves source block lineage, effect order, and the enclosing terminator's
-results. Continuation specialization bounds the total number of cloned
+results. Arms with one proved invariant capability share the continuation,
+including arms that carry different offsets from pointer induction.
+Continuation specialization bounds the total number of cloned
 operations per candidate and refuses a candidate that exceeds the bound.
 
 A loaded-pointer service may be completed by a source proof of its stored
@@ -1932,6 +1947,11 @@ the same cursor slot, only the packed store runs in Spatial. The Instruction
 Core waits for the store before it reloads the cursor, calculates the
 original pointer value, and writes it back. The reload remains necessary
 when the store overlaps the cursor slot.
+
+Ownership applies its publication grant to distinct successfully materialized
+accelerator candidates. A materialization attempt that ends in an exact
+refusal consumes the attempt and leaves the publication slot available to
+another successfully materialized candidate.
 
 The pre-Mapping CLI planning evidence can include `scope_dispositions` and
 `finalization_rejections` on a no-feasible result or an incomplete search.
