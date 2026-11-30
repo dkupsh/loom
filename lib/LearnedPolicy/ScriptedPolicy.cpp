@@ -1,4 +1,5 @@
 #include "LearnedPolicy/ScriptedPolicy.h"
+#include "PnR/CorrectionObservation.h"
 #include "ScriptedPolicyArchitecture.h"
 
 #include <torch/script.h>
@@ -85,7 +86,109 @@ bool matchesContract(caffe2::serialize::PyTorchStreamReader &reader,
          expected;
 }
 
+using TensorDict = c10::Dict<std::string, at::Tensor>;
+
+// The scripted methods only read these CPU inputs, which outlive each call.
+template <typename T>
+at::Tensor inputTensor(const T *data, at::IntArrayRef shape) {
+  const auto options =
+      at::TensorOptions().device(cpu).dtype(c10::CppTypeToScalarType<T>::value);
+  return data ? at::from_blob(const_cast<T *>(data), shape, options)
+              : at::empty(shape, options);
+}
+
+template <typename Range> at::Tensor inputTensor(const Range &range) {
+  return inputTensor(range.data(), {static_cast<std::int64_t>(range.size())});
+}
+
+TensorDict observationInput(const pnr::CorrectionObservation &obs) {
+  TensorDict input;
+  const auto &node = obs.nodes;
+  input.insert("node.Kind", inputTensor(node.kind));
+  input.insert("node.Operation", inputTensor(node.operation));
+  input.insert("node.CoveredOperations", inputTensor(node.coveredOperations));
+  input.insert("node.BitWidth", inputTensor(node.bitWidth));
+  input.insert("node.ContextCapacity", inputTensor(node.contextCapacity));
+  input.insert("node.ContextOccupied", inputTensor(node.contextOccupied));
+  input.insert("node.Overuse", inputTensor(node.overuse));
+  input.insert("node.RoutePressure", inputTensor(node.routePressure));
+  input.insert("node.RouteHeadroom", inputTensor(node.routeHeadroom));
+  input.insert("node.DomainSize", inputTensor(node.domainSize));
+  input.insert("node.Movable", inputTensor(node.movable));
+  input.insert("node.ResidentDemand", inputTensor(node.residentDemand));
+  input.insert("node.Bound", inputTensor(node.bound));
+  input.insert("node.FanIn", inputTensor(node.fanIn));
+  input.insert("node.FanOut", inputTensor(node.fanOut));
+  input.insert("node.Sinks", inputTensor(node.sinks));
+  input.insert("node.UnroutedSinks", inputTensor(node.unroutedSinks));
+  input.insert("node.TagState", inputTensor(node.tagState));
+  input.insert("arc.source", inputTensor(obs.arcs.source));
+  input.insert("arc.target", inputTensor(obs.arcs.target));
+  input.insert("arc.kind", inputTensor(obs.arcs.kind));
+  input.insert("arc.attribute", inputTensor(obs.arcs.attribute));
+  input.insert("global", inputTensor(obs.global));
+  return input;
+}
+
+TensorDict candidateInput(const pnr::CorrectionCandidateSet &set) {
+  const auto count = static_cast<std::int64_t>(set.occurrence.size());
+  const auto width = std::tuple_size_v<decltype(set.features)::value_type>;
+  static_assert(sizeof(decltype(set.features)::value_type) ==
+                width * sizeof(float));
+  TensorDict input;
+  input.insert("occurrence", inputTensor(set.occurrence));
+  input.insert("context", inputTensor(set.context));
+  input.insert(
+      "features",
+      inputTensor(set.features.empty() ? nullptr : set.features.front().data(),
+                  {count, width}));
+  input.insert("context_state", inputTensor(set.contextState));
+  input.insert("supported", inputTensor(set.supported.get(), {count}));
+  return input;
+}
+
+llvm::Expected<std::vector<float>> readLogits(const c10::IValue &result,
+                                              std::int64_t count) {
+  if (!result.isTensor())
+    return llvm::createStringError("correction policy did not return a Tensor");
+  auto logits = result.toTensor();
+  if (!logits.defined() || !logits.device().is_cpu() ||
+      logits.layout() != at::kStrided || logits.scalar_type() != at::kFloat ||
+      logits.dim() != 1 || logits.size(0) != count || count <= 0)
+    return llvm::createStringError(
+        "correction policy returned invalid logit shape or dtype");
+  logits = logits.contiguous();
+  const auto *scores = logits.const_data_ptr<float>();
+  return std::vector<float>(scores, scores + count);
+}
+
 } // namespace
+
+llvm::Expected<CorrectionPolicyLogits>
+scoreCorrectionPolicy(const ScriptedPolicy &policy,
+                      const pnr::CorrectionObservation &observation,
+                      std::int32_t anchor, std::int64_t anchors,
+                      const pnr::CorrectionCandidateSet &candidates) {
+  try {
+    c10::InferenceMode inference;
+    const auto input = observationInput(observation);
+    auto anchorLogits =
+        readLogits(policy.module.get_method("anchor_logits")({input}), anchors);
+    if (!anchorLogits)
+      return anchorLogits.takeError();
+    auto valueLogits = readLogits(policy.module.get_method("value_logits")(
+                                      {input, static_cast<std::int64_t>(anchor),
+                                       candidateInput(candidates)}),
+                                  candidates.occurrence.size());
+    if (!valueLogits)
+      return valueLogits.takeError();
+    return CorrectionPolicyLogits{std::move(*anchorLogits),
+                                  std::move(*valueLogits)};
+  } catch (const c10::Error &error) {
+    return llvm::createStringError("correction policy scoring failed: %s",
+                                   error.what_without_backtrace());
+  }
+}
 
 ScriptedPolicyDigestResult
 scriptedPolicyReferenceDigests(std::string_view archive) noexcept {
