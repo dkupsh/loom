@@ -43,6 +43,7 @@ def run_canonical_cpu_worker(
     *arguments: str,
     payload: bytes = b"",
     import_path: Path | None = None,
+    timeout_seconds: int | None = _WORKER_TIMEOUT_SECONDS,
 ) -> bytes:
     """Call an importable entry point in a fresh canonical interpreter."""
     environment = {
@@ -76,13 +77,13 @@ def run_canonical_cpu_worker(
                 input=payload,
                 stdout=subprocess.DEVNULL,
                 pass_fds=(fd,),
-                timeout=_WORKER_TIMEOUT_SECONDS,
+                timeout=timeout_seconds,
                 check=True,
             )
         except subprocess.TimeoutExpired as error:
             raise ActorExportError(
                 ActorExportFailure.TIMEOUT,
-                f"Actor worker timed out after {_WORKER_TIMEOUT_SECONDS} seconds",
+                f"CPU worker timed out after {timeout_seconds} seconds",
             ) from error
         except subprocess.CalledProcessError as error:
             raise ActorExportError(

@@ -382,6 +382,8 @@ problemJson(const ::dataflow::CanonicalDataflowArtifact &dataflowArtifact,
 int main(int argc, char **argv) {
   const bool corpus = argc == 3 && llvm::StringRef(argv[2]) == "--corpus";
   const bool trace = argc == 3 && llvm::StringRef(argv[2]) == "--trace";
+  const bool evaluation =
+      argc == 3 && llvm::StringRef(argv[2]) == "--evaluation";
   if (argc == 4 && llvm::StringRef(argv[2]) == "--verify-spatial") {
     const auto identity = take(ArtifactIdentity::fromBytes(
         llvm::arrayRefFromStringRef(llvm::fromHex(argv[3]))));
@@ -391,9 +393,9 @@ int main(int argc, char **argv) {
         ArtifactStore(argv[1])));
     return 0;
   }
-  if (argc != 2 && !corpus && !trace)
+  if (argc != 2 && !corpus && !trace && !evaluation)
     fail("usage: loom-correction-environment-fixture <store-directory> "
-         "[--corpus|--trace]");
+         "[--corpus|--trace|--evaluation]");
   ArtifactStore store(argv[1]);
   mlir::DialectRegistry registry;
   registry.insert<::dataflow::DataflowDialect, mlir::arith::ArithDialect,
@@ -420,6 +422,10 @@ int main(int argc, char **argv) {
     output["wide"] = problemJson(chain, wide, learned, store);
     output["proof"] = problemJson(chain, wide, learned, store, &context);
   }
+  if (evaluation)
+    output["wide"] =
+        problemJson(buildSyncChain(context, 3),
+                    buildSyncCrossbar(store, 3, 32768), learned, store);
   if (corpus) {
     adg::DesignBuilder feedbackDesign(store);
     auto feedbackCore = take(adg::expandBuiltinSpatialCore(

@@ -235,7 +235,7 @@ def run_worker(site, fixture, mapping_fixture, work):
     print("learned Spatial PnR passed trace publication, admission, and cold verification")
 
 
-def main(site, fixture, mapping_fixture, author, work):
+def publish_fixture_bundles(site, author, work):
     sys.path.insert(0, str(site))
     import torch
     from loomml.rllib.correction.actor import CorrectionActor, OPERATION_TABLE_FILENAME
@@ -265,6 +265,11 @@ def main(site, fixture, mapping_fixture, author, work):
         actor.core.hardware_head[-1].bias.fill_(torch.finfo(torch.float32).max)
     bad_scores, _ = publish("bad-scores.pt")
     (work / "bundle-refs").write_text(f"{valid}\n{wrong}\n{bad_scores}\n")
+    return valid, bad_scores
+
+
+def main(site, fixture, mapping_fixture, author, work):
+    publish_fixture_bundles(site, author, work)
     subprocess.run(
         [sys.executable, "-BI", __file__, "--worker", site, fixture,
          mapping_fixture, work],
