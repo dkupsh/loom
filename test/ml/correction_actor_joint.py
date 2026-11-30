@@ -31,6 +31,24 @@ from loomml.rllib.correction.distribution import (
     action_inputs,
 )
 from loomml.rllib.correction.module import CorrectionRLModule, actor_input, encode_batch
+from loomml.rllib.correction.outcome_targets import (
+    OUTCOME_PRIORS,
+    outcome_priors_from_manifest,
+)
+from loomml.train._corpus_codec import canonical_bytes
+from loomml.train.corpus import CorrectionCorpusManifest, Split
+
+
+def correction_manifest(split, starts):
+    correction, annealing = native.Corpus.current_replay()
+    return CorrectionCorpusManifest(split, canonical_bytes({
+        "schema": "loom.ml.correction_corpus 1.0",
+        "split": split.value,
+        "correction_replay_descriptor": correction,
+        "annealing_replay_descriptor": annealing,
+        "admitted": starts,
+        "rejected": [{"anchor_count": 999}],
+    }))
 
 
 def observation(kinds, arcs, **columns):
@@ -120,8 +138,13 @@ def assert_export_scores(scripted, batched):
 
 def check_actor(assert_scores):
     torch.manual_seed(27)
+    train = correction_manifest(Split.TRAIN, [{
+        "anchor_count": 1,
+        "start_violation_counts": dict.fromkeys(native.mapping_violation_keys(), 0),
+    }])
     module = CorrectionRLModule(
-        observation_space=OBSERVATION_SPACE, action_space=ACTION_SPACE, model_config={}
+        observation_space=OBSERVATION_SPACE, action_space=ACTION_SPACE,
+        model_config={OUTCOME_PRIORS: outcome_priors_from_manifest(train)},
     )
     actor = module.actor
     for exchange in (actor.core.encoder.exchange_after_two, actor.core.encoder.exchange_after_four):
@@ -277,7 +300,8 @@ sys.stdout.buffer.write(archive)
 
 def check_export_isolation():
     module = CorrectionRLModule(
-        observation_space=OBSERVATION_SPACE, action_space=ACTION_SPACE, model_config={}
+        observation_space=OBSERVATION_SPACE, action_space=ACTION_SPACE,
+        inference_only=True,
     )
     library = Path(torch.__file__).parent / "lib" / "libtorch_cpu.so"
     mkl = ctypes.CDLL(str(library), mode=os.RTLD_NOLOAD)

@@ -1599,6 +1599,15 @@ void bindValues(nb::module_ &module) {
       });
   nb::class_<RootRejection>(module, "RootRejection")
       .def_ro("reason", &RootRejection::reason);
+  module.def(
+      "mapping_violation_keys",
+      [] {
+        std::array<std::string, resolvedPnrViolationKindCount> keys;
+        for (const auto &[kind, spelling] : mappingViolationDescriptors())
+          keys[static_cast<std::size_t>(kind)] = spelling.str();
+        return keys;
+      },
+      "Mapping violation keys indexed by their native ordinal.");
   nb::class_<CorrectionRootFacts>(module, "RootFacts")
       .def_ro("assignment", &CorrectionRootFacts::assignment)
       .def_ro("anchors", &CorrectionRootFacts::anchors)
