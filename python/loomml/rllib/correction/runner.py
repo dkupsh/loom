@@ -16,8 +16,6 @@ from ray.rllib.connectors.learner import (
 from ray.rllib.core.rl_module.rl_module import RLModuleSpec
 from ray.rllib.env.single_agent_env_runner import SingleAgentEnvRunner
 
-from loomml._core import correction as native
-
 from .connectors import (
     PadPPOEpoch,
     WholeEpisodeLearnerGroup,
@@ -25,8 +23,9 @@ from .connectors import (
     WholeEpisodePPOTorchLearner,
     require_complete_episodes,
 )
+from .cursors import COMPONENT_EPISODE_CURSORS, _CURSOR_HANDLE, CorrectionEpisodeCursors
 from .module import CorrectionRLModule
-from .sampling import SealedCorrectionEnv, _ENVIRONMENT_INPUTS, _SamplingSeal
+from .sampling import SealedCorrectionEnv, _ENVIRONMENT_INPUTS, _SamplingSeal, require_sampling_seal
 
 
 class _CopyObservations(VectorObservationWrapper):
@@ -42,7 +41,7 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
     def __init__(self, *, config, **kwargs):
         if config.num_envs_per_env_runner != 1:
             raise ValueError("correction sampling requires one environment per runner")
-        seal = config._require_sampling_seal()
+        seal = require_sampling_seal(config)
         if not ray.is_initialized() or ray.get_runtime_context().get_actor_id() is None:
             raise ValueError("correction sampling requires a separate Ray actor")
         if config.num_gpus_per_env_runner != 0:
@@ -50,19 +49,15 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
         # The fork can leave inherited visibility unchanged for zero-device
         # actors. Set it here in the isolated process before module creation.
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        self._episode_cursors = config.env_config[_CURSOR_HANDLE]
         self._environment_view, self._corpus = seal.adopt_environment()
         super().__init__(config=config.copy(), **kwargs)
 
     def make_env(self):
-        # RLlib recreates the Gym environment on failure. Read the cursor
-        # from the retiring native instance before RLlib closes it.
-        next_episode = (
-            self.next_episode
-            if self.env is not None
-            else native.EpisodeId(self.config.seed or 0, self.worker_index, 0, 0)
-        )
+        if self.config.num_envs_per_env_runner != 1:
+            raise ValueError("correction sampling requires one environment per runner")
         self.config.env_config[_ENVIRONMENT_INPUTS] = (
-            self._environment_view, self._corpus, next_episode
+            self._environment_view, self._corpus, self._episode_cursors
         )
         try:
             super().make_env()
@@ -111,6 +106,33 @@ class CorrectionPPO(PPO):
     def get_default_config(cls):
         return CorrectionPPOConfig(algo_class=cls)
 
+    def setup(self, config):
+        self.episode_cursors = CorrectionEpisodeCursors(
+            self.config.seed or 0, self.config.num_env_runners
+        )
+        # RLlib captures this config in the EnvRunnerGroup's constructor
+        # arguments. Keep the handle out of the algorithm checkpoint config.
+        self.config.env_config[_CURSOR_HANDLE] = self.episode_cursors.handle
+        try:
+            super().setup(config)
+        except BaseException:
+            self.episode_cursors.close()
+            raise
+        finally:
+            del self.config.env_config[_CURSOR_HANDLE]
+
+    def get_checkpointable_components(self):
+        return [
+            (COMPONENT_EPISODE_CURSORS, self.episode_cursors),
+            *super().get_checkpointable_components(),
+        ]
+
+    def cleanup(self):
+        try:
+            super().cleanup()
+        finally:
+            self.episode_cursors.close()
+
 
 class CorrectionPPOConfig(PPOConfig):
     """Wire correction sampling into RLlib before building the Tune trial."""
@@ -154,18 +176,11 @@ class CorrectionPPOConfig(PPOConfig):
         )
         return self
 
-    def _require_sampling_seal(self):
-        if type(self.sampling_seal) is not _SamplingSeal:
-            raise ValueError("seal correction sampling before building learners")
-        if self.env is not SealedCorrectionEnv:
-            raise ValueError("correction sampling requires the sealed environment")
-        return self.sampling_seal
-
     def get_default_learner_class(self):
         return WholeEpisodePPOTorchLearner
 
     def validate(self):
-        self._require_sampling_seal()
+        require_sampling_seal(self)
         if self.num_envs_per_env_runner != 1:
             raise ValueError("correction sampling requires one environment per runner")
         super().validate()
@@ -196,7 +211,7 @@ class CorrectionPPOConfig(PPOConfig):
     def build_learner_group(
         self, *, env=None, spaces=None, rl_module_spec=None, placement_group=None
     ):
-        self._require_sampling_seal()
+        require_sampling_seal(self)
         if rl_module_spec is None:
             rl_module_spec = self.get_multi_rl_module_spec(env=env, spaces=spaces)
         return WholeEpisodeLearnerGroup(
@@ -204,7 +219,7 @@ class CorrectionPPOConfig(PPOConfig):
         )
 
     def build_learner(self, **kwargs):
-        self._require_sampling_seal()
+        require_sampling_seal(self)
         return super().build_learner(**kwargs)
 
     def build_learner_connector(self, input_observation_space, input_action_space, device=None):

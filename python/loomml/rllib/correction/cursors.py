@@ -1,0 +1,65 @@
+"""Driver-owned reservations for native correction episode IDs."""
+
+import ray
+from ray.rllib.utils.checkpoints import Checkpointable
+
+
+_EXHAUSTED = (1 << 64) - 1
+_CURSOR_HANDLE = "_correction_episode_cursors"
+COMPONENT_EPISODE_CURSORS = "correction_episode_cursors"
+
+
+@ray.remote(num_cpus=0, max_restarts=0)
+class _CursorStore:
+    def __init__(self, run_seed, num_slots):
+        self._run_seed = run_seed
+        self._next_indices = [0] * num_slots
+
+    def peek(self, worker_index):
+        if not 1 <= worker_index <= len(self._next_indices):
+            raise ValueError("unknown correction runner slot")
+        return self._run_seed, worker_index, 0, self._next_indices[worker_index - 1]
+
+    def reserve(self, worker_index):
+        cursor = self.peek(worker_index)
+        index = cursor[-1]
+        if index == _EXHAUSTED:
+            raise OverflowError("correction episode index exhausted")
+        self._next_indices[worker_index - 1] = index + 1
+        return cursor
+
+    def get_state(self):
+        return {"run_seed": self._run_seed, "next_indices": list(self._next_indices)}
+
+    def set_state(self, state):
+        indices = state["next_indices"]
+        if (
+            state["run_seed"] != self._run_seed
+            or len(indices) != len(self._next_indices)
+            or any(type(i) is not int or not 0 <= i <= _EXHAUSTED for i in indices)
+        ):
+            raise ValueError("correction episode cursor state differs from the driver")
+        if any(saved < current for saved, current in zip(indices, self._next_indices)):
+            raise ValueError("correction episode cursor restore would reuse a reservation")
+        self._next_indices[:] = indices
+
+
+class CorrectionEpisodeCursors(Checkpointable):
+    """The algorithm owns this service and checkpoints its per-slot state."""
+
+    def __init__(self, run_seed, num_slots):
+        self._run_seed = run_seed
+        self._num_slots = num_slots
+        self.handle = _CursorStore.remote(run_seed, num_slots)
+
+    def get_state(self, **kwargs):
+        return ray.get(self.handle.get_state.remote())
+
+    def set_state(self, state):
+        ray.get(self.handle.set_state.remote(state))
+
+    def get_ctor_args_and_kwargs(self):
+        return (self._run_seed, self._num_slots), {}
+
+    def close(self):
+        ray.kill(self.handle)

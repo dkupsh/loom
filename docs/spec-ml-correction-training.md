@@ -480,9 +480,9 @@ the scheduled rate.
 Sampling is RLlib's. Env runners are CPU processes with accelerator devices
 hidden, and learners own the accelerators. `CorrectionEnvRunner` masks CUDA
 inside each Ray actor before module construction and uses the actor's
-configured CPU thread settings. Each runner has exactly one environment,
-so the pinned sampler's complete-episode quota cannot discard a sibling
-trajectory. The runner copies every member of each
+configured CPU thread settings. Construction and recreation require exactly
+one environment per runner, so the pinned sampler's complete-episode quota
+cannot discard a sibling trajectory. The runner copies every member of each
 reset and transition observation before RLlib stores it in an episode.
 
 When acting, the env runner's RLModule scores anchors, samples one, obtains
@@ -514,12 +514,18 @@ across learners without splitting episodes. The learner connector uses
 RLlib's terminal flags and GAE over the real transitions of each episode.
 After GAE, learners pad epochs to equal minibatch counts across ranks.
 Each real transition contributes once per epoch. PPO masks padding and
-weights rank-local losses by their number of valid transitions.
+weights rank-local losses by their number of valid transitions. RLlib's
+trained-transition counters, including the iteration stopping threshold,
+count only those valid rows.
 
-An episode that shutdown or a tail `InternalError` discards never reaches a
-learner. Before recreating the environment on a tail error, the runner
-reads the retiring native instance's next episode ID and starts the
-replacement at that cursor. In `on_environment_created`, curriculum
+An episode that shutdown, an actor crash, or a tail `InternalError` discards
+never reaches a learner. The algorithm owns a checkpointable reservation
+service for the next local episode index of each runner slot. An environment
+reserves its ID from that service before invoking the native reset and root
+draw. A replacement uses the next unreserved ID even if a runner process
+died during the previous draw. The `correction_episode_cursors` checkpoint
+component exposes the service's run seed and next indices. In
+`on_environment_created`, curriculum
 callbacks can install the Train root distribution with
 `SealedCorrectionEnv.install_distribution` and read the runner's native
 `next_episode` cursor. They receive RLlib's reset and episode end events,

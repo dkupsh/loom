@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from time import monotonic, sleep
 from unittest.mock import patch
 
 if __name__ == "__main__":
@@ -25,12 +26,14 @@ from ray.rllib.core.columns import Columns
 from ray.rllib.core.rl_module.apis import ValueFunctionAPI
 from ray.rllib.core.rl_module.rl_module import RLModuleSpec
 from ray.rllib.evaluation.postprocessing import Postprocessing
+from ray.rllib.utils.metrics import ALL_MODULES, LEARNER_RESULTS, NUM_ENV_STEPS_TRAINED_LIFETIME
 from ray.rllib.utils.spaces.ragged import RaggedBatch
 from ray.train._internal.storage import StorageContext
 
 from loomml._core import correction as native
 from loomml.env.correction import ACTION_SPACE, OBSERVATION_SPACE, ROOT_SHA256
-from loomml.rllib.correction.connectors import WholeEpisodePPOTorchLearner
+from loomml.rllib.correction.connectors import WholeEpisodeLearnerGroup, WholeEpisodePPOTorchLearner
+from loomml.rllib.correction.cursors import COMPONENT_EPISODE_CURSORS, CorrectionEpisodeCursors
 from loomml.rllib.correction.distribution import CANDIDATE_SET, CorrectionActionDistribution
 from loomml.rllib.correction.module import CorrectionRLModule
 from loomml.rllib.correction.runner import CorrectionEnvRunner, CorrectionPPO, CorrectionPPOConfig
@@ -106,7 +109,7 @@ def choose_run_seed(directory, config, roots):
             view.identity, native.Split.TRAIN, roots,
             lambda stream: roots[stream.next_bounded(len(roots))],
         )
-        draws = tuple(probe.reset()[1] for _ in range(4))
+        draws = tuple(probe.reset()[1] for _ in range(16))
         if draws[0] != draws[1]:
             return seed, draws
     raise AssertionError("fixture needs distinct roots at its first two native episode IDs")
@@ -117,6 +120,7 @@ class Audit(RLlibCallback):
         self.started = []
         self.finished = []
         self.failed = False
+        self.crash_on_draw = False
 
     def on_environment_created(self, *, env, env_context, **kwargs):
         # Exercise Loom's copy with Gymnasium's defensive copy disabled.
@@ -129,7 +133,10 @@ class Audit(RLlibCallback):
         episode_index, t = None, None
 
         def draw(stream):
-            return roots[stream.next_bounded(len(roots))]
+            root = roots[stream.next_bounded(len(roots))]
+            if self.crash_on_draw:
+                os._exit(87)
+            return root
 
         def observation(raw):
             # Expose reused read-only buffers with distinguishable transition
@@ -148,10 +155,10 @@ class Audit(RLlibCallback):
 
         def reset_observation(**kwargs):
             nonlocal episode_index, t
-            episode_index = native_env.next_episode.local_episode_index
             t = 0
             columns.clear()
             raw, info = reset(**kwargs)
+            episode_index = native_env.next_episode.local_episode_index - 1
             return observation(raw), {**info, EPISODE_INDEX: episode_index}
 
         def transition(action):
@@ -243,6 +250,9 @@ def check_seal(config, directory, environment_config, other_config, binding):
         lambda: CorrectionPPO.default_resource_request(gpu_config)
     )
     assert "seal correction sampling" in expect_refusal(config.build_learner_group)
+    assert "seal correction sampling" in expect_refusal(
+        lambda: WholeEpisodeLearnerGroup(config=config)
+    )
     expect_refusal(lambda: setattr(config, "sampling_seal", "forged"), AttributeError)
     expect_refusal(lambda: seal(config, curriculum={"corpus_digest": binding.corpus_digest}), TypeError)
     expect_refusal(lambda: CorrectionCurriculumBinding(binding.corpus_digest, b"short"))
@@ -265,6 +275,13 @@ def check_seal(config, directory, environment_config, other_config, binding):
 
     seal(config)
     assert config.sampling_seal.curriculum == binding
+    expect_refusal(lambda: vars(config.sampling_seal).clear(), TypeError)
+    expect_refusal(lambda: vars(config.sampling_seal.curriculum).clear(), TypeError)
+    override = config.to_dict()
+    override["_sampling_seal"] = object.__new__(type(config.sampling_seal))
+    assert "seal correction sampling" in expect_refusal(
+        lambda: CorrectionPPO.default_resource_request(override)
+    )
     expect_refusal(lambda: setattr(config.sampling_seal, "curriculum", None), FrozenInstanceError)
     gpu_config = config.copy().learners(num_gpus_per_learner=1)
     bundles = CorrectionPPO.default_resource_request(gpu_config).bundles
@@ -286,13 +303,21 @@ def sample_and_check_runner(runner):
     audit = runner._callbacks[0]
     draws = runner.config.env_config["test_draws"]
     assert audit.failed
-    assert audit.started == list(enumerate(draws))
+    assert audit.started == list(enumerate(draws[:4]))
     assert audit.finished == [1, 2, 3]
     cursor = runner.next_episode
     assert (cursor.run_seed, cursor.env_runner_index, cursor.vector_index) == (
         runner.config.seed, 1, 0
     )
     assert cursor.local_episode_index == 4
+    env = runner.env
+    runner.config.env_runners(num_envs_per_env_runner=2)
+    try:
+        assert "one environment per runner" in expect_refusal(runner.make_env)
+        assert runner.env is env
+        assert not env.closed
+    finally:
+        runner.config.env_runners(num_envs_per_env_runner=1)
     runner.get_metrics()
     return episodes
 
@@ -376,6 +401,8 @@ def check_training(scratch, native_config, other_config, binding, roots):
                   num_gpus_per_learner=0)
         .rl_module(rl_module_spec=RLModuleSpec(module_class=ActorWithTestValues))
         .training(train_batch_size_per_learner=2, minibatch_size=2, num_epochs=2, gamma=1.0)
+        .reporting(min_train_timesteps_per_iteration=11)
+        .fault_tolerance(restart_failed_env_runners=True, delay_between_env_runner_restarts_s=0)
         .callbacks(Audit)
         .debugging(seed=seed)
     )
@@ -396,8 +423,13 @@ def check_training(scratch, native_config, other_config, binding, roots):
             return state[COMPONENT_RL_MODULE]
 
         before = runner_weights()
-        for first in (4, 6):
+        for first in (4, 8):
+            trained_metric = (LEARNER_RESULTS, ALL_MODULES, NUM_ENV_STEPS_TRAINED_LIFETIME)
+            previous_count = algo.metrics.peek(trained_metric, default=0)
             algo.train()
+            # One update trains ten real rows and allocates sixteen tensor
+            # rows. A threshold of eleven requires two updates.
+            assert algo.metrics.peek(trained_metric) - previous_count == 20
             result = algo.learner_group.foreach_learner(
                 lambda learner: (learner.row_visits, learner.valid_counts)
             )
@@ -405,7 +437,7 @@ def check_training(scratch, native_config, other_config, binding, roots):
             counts = sum((counter for counter, _ in visits), Counter())
             assert counts == {
                 (episode, t): 2
-                for episode in (first, first + 1)
+                for episode in (first + 2, first + 3)
                 for t in range(2 + episode % 2)
             }
             sizes_by_rank = sorted((sizes for _, sizes in visits), key=sum)
@@ -418,8 +450,52 @@ def check_training(scratch, native_config, other_config, binding, roots):
                 np.testing.assert_array_equal(weights, trained[name])
             assert any(not np.array_equal(weights, before[name]) for name, weights in after.items())
             before = after
+        check_restart(algo, scratch, draws)
     finally:
         algo.stop()
+
+
+def crash_during_draw(runner):
+    runner._callbacks[0].crash_on_draw = True
+    runner.sample(num_episodes=1)
+    raise AssertionError("the env runner should have exited during its native draw")
+
+
+def check_restart(algo, scratch, draws):
+    group = algo.env_runner_group
+    pid, = group.foreach_env_runner(lambda runner: os.getpid())
+    assert algo.episode_cursors.get_state()["next_indices"] == [12]
+    assert group.foreach_env_runner(crash_during_draw, timeout_seconds=30) == []
+    assert algo.episode_cursors.get_state()["next_indices"] == [13]
+    deadline = monotonic() + 45
+    while not group.healthy_env_runner_ids():
+        assert monotonic() < deadline, "Ray did not restart the crashed runner"
+        group.probe_unhealthy_env_runners(timeout_seconds=5)
+        sleep(0.1)
+
+    def sample_in_replacement(runner):
+        assert runner.next_episode.local_episode_index == 13
+        episode, = runner.sample(num_episodes=1)
+        return os.getpid(), episode.get_infos(0)
+
+    (replacement_pid, info), = group.foreach_env_runner(sample_in_replacement)
+    assert replacement_pid != pid
+    assert info[EPISODE_INDEX] == 13
+    assert info[ROOT_SHA256] == draws[13]
+    cursor = dict(algo.get_checkpointable_components())[COMPONENT_EPISODE_CURSORS]
+    checkpoint = cursor.save_to_path(scratch / "cursor_checkpoint")
+    restored = CorrectionEpisodeCursors.from_checkpoint(checkpoint)
+    try:
+        state = cursor.get_state()
+        assert restored.get_state() == state
+        assert ray.get(restored.handle.reserve.remote(1)) == (state["run_seed"], 1, 0, 14)
+    finally:
+        restored.close()
+
+    cursor.set_state({**state, "next_indices": [15]})
+    episode, = group.foreach_env_runner(lambda runner: runner.sample(num_episodes=1)[0])
+    assert episode.get_infos(0)[EPISODE_INDEX] == 15
+    assert episode.get_infos(0)[ROOT_SHA256] == draws[15]
 
 
 if __name__ == "__main__":

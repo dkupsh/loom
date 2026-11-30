@@ -2,15 +2,21 @@
 
 from math import ceil
 
+import numpy as np
 import torch
 from ray.rllib.algorithms.ppo.ppo_learner import LEARNER_RESULTS_KL_KEY
 from ray.rllib.algorithms.ppo.torch.ppo_torch_learner import PPOTorchLearner
 from ray.rllib.connectors.connector_v2 import ConnectorV2
+from ray.rllib.core import DEFAULT_AGENT_ID
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.learner.learner_group import LearnerGroup
 from ray.rllib.core.learner.training_data import TrainingData
+from ray.rllib.policy.sample_batch import MultiAgentBatch, SampleBatch
+from ray.rllib.utils.metrics import NUM_AGENT_STEPS_TRAINED, NUM_AGENT_STEPS_TRAINED_LIFETIME
 from ray.rllib.utils.spaces import graph_space_utils
 from ray.rllib.utils.spaces.ragged import RaggedBatch
+
+from .sampling import require_sampling_seal
 
 
 def require_complete_episodes(episodes):
@@ -105,6 +111,39 @@ class WholeEpisodePPOTorchLearner(PPOTorchLearner):
         # the mean over valid transitions instead.
         return loss * (torch.distributed.get_world_size() * valid_rows / totals[0])
 
+    @staticmethod
+    def _trained_metric_batch(batch):
+        # RLlib's metric hooks read only batch sizes. Preserve its counters
+        # without copying or slicing any of the graph data.
+        sizes = {
+            mid: data[Columns.LOSS_MASK].count_nonzero().item()
+            for mid, data in batch.policy_batches.items()
+        }
+        return MultiAgentBatch(
+            {
+                mid: SampleBatch({Columns.LOSS_MASK: np.ones(size, dtype=bool)})
+                for mid, size in sizes.items()
+            },
+            env_steps=sum(sizes.values()),
+        )
+
+    def _log_metrics(self, batch):
+        trained = self._trained_metric_batch(batch)
+        if trained.env_steps():
+            super()._log_metrics(trained)
+
+    def _log_steps_trained_metrics(self, batch):
+        trained = self._trained_metric_batch(batch)
+        super()._log_steps_trained_metrics(trained)
+        self.metrics.log_value(
+            (NUM_AGENT_STEPS_TRAINED, DEFAULT_AGENT_ID), trained.env_steps(), reduce="sum"
+        )
+        self.metrics.log_value(
+            (NUM_AGENT_STEPS_TRAINED_LIFETIME, DEFAULT_AGENT_ID),
+            trained.env_steps(),
+            reduce="lifetime_sum",
+        )
+
 
 class _WholeEpisodeTrainingData(TrainingData):
     def shard(self, num_shards, **kwargs):
@@ -125,6 +164,12 @@ class _WholeEpisodeTrainingData(TrainingData):
 
 class WholeEpisodeLearnerGroup(LearnerGroup):
     """Send intact correction trajectories through RLlib's learner pipeline."""
+
+    def __init__(self, *, config, **kwargs):
+        # The base destructor also runs if validation refuses construction.
+        self._is_shut_down = True
+        require_sampling_seal(config)
+        super().__init__(config=config, **kwargs)
 
     def update(self, *, episodes=None, minibatch_size=None, **kwargs):
         if episodes is None:
