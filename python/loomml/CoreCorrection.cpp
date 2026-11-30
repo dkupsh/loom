@@ -1,5 +1,7 @@
 // loomml._core.correction: the correction environment's native boundary.
 
+#include "SpatialEvaluationPublications.h"
+
 #include "Common/ArtifactLocalReference.h"
 #include "Common/BlobStore.h"
 #include "Config/ResolvedConfig.h"
@@ -324,8 +326,6 @@ ConfigBytes firstVerifiedConfig(const ConfigBytes &config) {
   }));
 }
 
-using EvaluationClock = std::chrono::steady_clock;
-
 std::optional<EvaluationClock::time_point>
 spatialDeadline(EvaluationClock::time_point start, std::uint64_t timeoutMs) {
   using Milliseconds = std::chrono::milliseconds;
@@ -337,14 +337,22 @@ spatialDeadline(EvaluationClock::time_point start, std::uint64_t timeoutMs) {
   return start + Milliseconds(timeoutMs);
 }
 
-SpatialPnrGenerationOutcome generateSpatialImpl(
-    const CorrectionProblemRef &problem, const ConfigBytes &config,
-    const ArtifactStore &store, const BlobStore *blobs,
-    const std::optional<ArtifactRootReference> &policyBundle,
-    std::uint32_t workers,
-    std::optional<std::uint64_t> maximumCandidatePublications,
-    std::optional<std::uint64_t> timeoutMs, EvaluationClock::time_point started,
-    SpatialPnrPublicationObserver observer = {}) {
+SpatialPnrGenerationOutcome invalidSpatialTimeout() {
+  return InvalidSpatialPnrGeneration{
+      InvalidSpatialPnrGenerationReason::FrozenInput,
+      {},
+      "the Spatial timeout is unrepresentable"};
+}
+
+SpatialPnrGenerationOutcome
+generateSpatialImpl(const CorrectionProblemRef &problem,
+                    const ConfigBytes &config, const ArtifactStore &store,
+                    const BlobStore *blobs,
+                    const std::optional<ArtifactRootReference> &policyBundle,
+                    std::uint32_t workers,
+                    std::optional<std::uint64_t> maximumCandidatePublications,
+                    std::optional<EvaluationClock::time_point> deadline,
+                    SpatialPnrPublicationObserver observer = {}) {
   SpatialPnrCorrectionInputs correction;
   if (policyBundle) {
     if (!blobs)
@@ -357,15 +365,8 @@ SpatialPnrGenerationOutcome generateSpatialImpl(
   }
 
   using Clock = EvaluationClock;
-  std::optional<Clock::time_point> deadline;
   ExecutionControlView control;
-  if (timeoutMs) {
-    deadline = spatialDeadline(started, *timeoutMs);
-    if (!deadline)
-      return InvalidSpatialPnrGeneration{
-          InvalidSpatialPnrGenerationReason::FrozenInput,
-          {},
-          "the Spatial timeout is unrepresentable"};
+  if (deadline) {
     control = ExecutionControlView{
         &*deadline,
         [](const void *context) {
@@ -392,9 +393,14 @@ generateSpatial(const CorrectionProblemRef &problem, const ConfigBytes &config,
                 std::uint32_t workers,
                 std::optional<std::uint64_t> maximumCandidatePublications,
                 std::optional<std::uint64_t> timeoutMs) {
+  std::optional<EvaluationClock::time_point> deadline;
+  if (timeoutMs) {
+    deadline = spatialDeadline(EvaluationClock::now(), *timeoutMs);
+    if (!deadline)
+      return invalidSpatialTimeout();
+  }
   return generateSpatialImpl(problem, config, store, blobs, policyBundle,
-                             workers, maximumCandidatePublications, timeoutMs,
-                             EvaluationClock::now());
+                             workers, maximumCandidatePublications, deadline);
 }
 
 llvm::ArrayRef<ArtifactRootReference>
@@ -413,67 +419,46 @@ nb::tuple evaluateSpatial(const CorrectionProblemRef &problem,
                           const std::optional<ArtifactRootReference> &bundle,
                           std::uint32_t workers, std::uint64_t timeoutMs) {
   auto view = takePolicy(unlocked([&] { return adoptConfig(config); }));
-  struct Publication final {
-    ArtifactRootReference root;
-    std::optional<dse::ObjectiveVector> objective;
-    EvaluationClock::time_point time;
-  };
-  std::vector<Publication> publications;
+  std::vector<SpatialEvaluationPublication> publications;
   std::mutex publicationMutex;
   const auto observe = [&](const auto &root, const auto &objective, auto time) {
     std::lock_guard lock(publicationMutex);
     publications.push_back({root, objective, time});
   };
   const auto started = EvaluationClock::now();
+  const auto deadline = spatialDeadline(started, timeoutMs);
   auto outcome =
-      generateSpatialImpl(problem, config, store, blobs, bundle, workers,
-                          std::nullopt, timeoutMs, started, observe);
+      deadline ? generateSpatialImpl(problem, config, store, blobs, bundle,
+                                     workers, std::nullopt, deadline, observe)
+               : invalidSpatialTimeout();
   const auto wallTime = EvaluationClock::now() - started;
 
   const auto candidates = publishedMappings(outcome);
   std::optional<std::uint64_t> firstNs;
   nb::object best = nb::none();
-  if (!candidates.empty()) {
+  if (deadline && !candidates.empty()) {
     const auto &catalogs = view.selectedObjectiveCatalogs();
     const auto &selection = view.policy().objectiveSelection;
     auto program =
         takePolicy(MappingObjectiveProgram::get(catalogs, selection));
-    const Publication *selected = nullptr;
-    auto first = EvaluationClock::time_point::max();
-    for (const auto &publication : publications) {
-      // A publication outside the retained outcome is not claim evidence.
-      if (!llvm::is_contained(candidates, publication.root))
-        continue;
-      if (!publication.objective)
-        throw nb::value_error("published Spatial Mapping has no objective");
-      first = std::min(first, publication.time);
-      if (!selected) {
-        selected = &publication;
-        continue;
+    const auto selected = takePolicy(selectSpatialEvaluationPublications(
+        publications, candidates, program, *deadline));
+    if (selected.best) {
+      nb::list levels;
+      for (auto level : catalogs.totalOrderings[selection.selectedTotalOrdering]
+                            .weightedLevels) {
+        const auto value = takePolicy(
+            program.weightedLevelValue(*selected.best->objective, level));
+        levels.append(nb::make_tuple(value.high, value.low));
       }
-      const auto comparison = takePolicy(program.compareSelectedRank(
-          *publication.objective, {}, *selected->objective, {}));
-      if (comparison < 0 ||
-          (comparison == 0 &&
-           artifactRootReferenceLess(publication.root, selected->root)))
-        selected = &publication;
+      auto codes = selected.best->objective->codes();
+      best = nb::make_tuple(
+          selected.best->root,
+          std::vector<std::uint64_t>(codes.begin(), codes.end()), levels);
+      firstNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    selected.first - started)
+                    .count();
     }
-    if (!selected)
-      throw nb::value_error("missing Spatial Mapping publication evidence");
-    nb::list levels;
-    for (auto level : catalogs.totalOrderings[selection.selectedTotalOrdering]
-                          .weightedLevels) {
-      const auto value =
-          takePolicy(program.weightedLevelValue(*selected->objective, level));
-      levels.append(nb::make_tuple(value.high, value.low));
-    }
-    auto codes = selected->objective->codes();
-    best = nb::make_tuple(
-        selected->root, std::vector<std::uint64_t>(codes.begin(), codes.end()),
-        levels);
-    firstNs =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(first - started)
-            .count();
   }
   return nb::make_tuple(
       std::move(outcome), std::move(best), firstNs,

@@ -903,15 +903,12 @@ runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
               .str();
       return;
     }
-    const auto publicationTime = inputs.observePublication
-                                     ? std::chrono::steady_clock::now()
-                                     : std::chrono::steady_clock::time_point{};
     restart.finalized.emplace(SpatialFinalizedRestart{
         finalized->reference(), summarizeCandidate(*restart.candidate)});
     if (inputs.observePublication)
       inputs.observePublication(restart.finalized->reference,
                                 restart.finalized->summary.objective,
-                                publicationTime);
+                                std::chrono::steady_clock::now());
     restart.candidate.reset();
   };
   std::atomic_uint32_t resultPrefixEnd{restartCount};

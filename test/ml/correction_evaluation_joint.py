@@ -208,6 +208,35 @@ def validation_controls(directory, corpus, exports, args, test_start, work):
     return validation.selected
 
 
+def validation_deadline_control(corpus, directory, exports, args):
+    earlier, later = exports[:2]
+    grant = 2
+    elapsed_ns = 2_000_091
+    retained = SimpleNamespace(candidates=("retained",),
+                               accounting=SimpleNamespace(finalized_restarts=1))
+    admitted = (retained, ("on-time",), 1_999_999, elapsed_ns)
+    late = (retained, None, None, elapsed_ns)
+    problems = evaluation._problems(corpus)[Split.VALIDATION]
+    artifacts = native.ArtifactStore(str(directory / "artifact-store"))
+    blobs = BlobStore(str(args["bundle_blob_store"]))
+    with (
+        patch.object(evaluation, "_root_diagnostics", return_value=iter(({}, {}))),
+        patch.object(evaluation, "_outcome_row", return_value={"outcome": "Interrupted"}),
+        patch.object(native, "evaluate_spatial_mappings", side_effect=(late, late, admitted, late)),
+    ):
+        report = evaluation._validation(corpus, directory, problems, artifacts, blobs,
+                                        (earlier, later), grant, 1)
+    rows = report["ranking"]
+    assert [row["checkpoint_ordinal"] for row in rows] == [1, 0]
+    assert [row["verified_mapping_rate"]["verified"] for row in rows] == [1, 0]
+    assert all(row["verified_mapping_rate"]["problems"] == 2 for row in rows)
+    for row in rows:
+        for result in row["problem_outcomes"]:
+            assert result["outcome"] == "Interrupted" and result["wall_time_ns"] == elapsed_ns
+            assert result["work"] == {"finalized_restarts": 1}
+    print("Validation publication admission passed (on-time checkpoint 1/2 beats late-only 0/2)")
+
+
 def test_controls(directory, corpus, export, args, fixture, test_start, work):
     # Test never evaluates Validation roots or the admitted Test root.
     validation = codec.decode_json(corpus.manifest(Split.VALIDATION).canonical_bytes)
@@ -281,7 +310,9 @@ def test_controls(directory, corpus, export, args, fixture, test_start, work):
                     subprocess.run([fixture, directory / "artifact-store",
                                     "--verify-spatial", mapping["artifact"]], check=True)
                     if goal == first:
-                        assert 0 < result["first_verified_candidate_wall_time_ns"] <= result["wall_time_ns"]
+                        elapsed = result["first_verified_candidate_wall_time_ns"]
+                        assert 0 < elapsed <= result["wall_time_ns"]
+                        assert elapsed < args["deadline_ms"] * 10**6
                 elif goal == first:
                     assert result["first_verified_candidate_wall_time_ns"] is None
                 assert "correction_steps" in result["work"]
@@ -320,6 +351,62 @@ def test_controls(directory, corpus, export, args, fixture, test_start, work):
     assert evaluation._paired_objectives(low, None) is None
     assert evaluation._paired_objectives(high, low)["better_arm"] == "annealing"
     assert evaluation._paired_objectives(low, high)["learned"]["weighted_levels"] == [2**64]
+    assert evaluation._paired_objectives(low, low)["better_arm"] is None
+    test_deadline_controls(corpus, export, blobs, store, rows["pair"], report)
+
+
+def test_deadline_controls(corpus, export, blobs, store, pair, report):
+    grant = 2
+    elapsed_ns = 2_000_091
+    first_ns = 1_999_999
+    manifest = corpus.manifest(Split.TEST)
+    problem = codec.decode_problem(pair["problem"])
+    configs = {goal: {arm: codec.decode_config(config) for arm, config in arms.items()}
+               for goal, arms in report["configs"].items()}
+    native_runs = {}
+    for goal, arms in configs.items():
+        for arm, config in arms.items():
+            bundle = export.bundle_root if arm == "learned" else None
+            outcome, best, _, _ = native.evaluate_spatial_mappings(
+                problem, config, store, blobs, bundle, 1, 10_000,
+            )
+            assert best is not None and best[0] in outcome.candidates
+            native_runs[config.digest] = (arm, outcome, best)
+    row = {key: pair[key] for key in ("problem", "workloads")}
+    for on_time_arm in ("annealing", "learned"):
+        def publications(problem, config, store, blobs, bundle, workers, deadline_ms):
+            assert (workers, deadline_ms) == (1, grant)
+            arm, outcome, best = native_runs[config.digest]
+            if arm == on_time_arm:
+                return outcome, best, first_ns, elapsed_ns
+            return outcome, None, None, elapsed_ns
+
+        with patch.object(native, "evaluate_spatial_mappings", side_effect=publications):
+            claim = evaluation._test_claim(
+                corpus, manifest, configs, [(evaluation.WorkloadKind.SYNTHETIC, row, problem)],
+                store, blobs, export, grant, 1,
+            )
+        synthetic = claim["synthetic_holdout"]
+        run, = synthetic["problems"]
+        assert claim["comparison_budget"] == "equal_per_problem_wall_time"
+        assert run["paired_objectives"] is None
+        for goal, arms in configs.items():
+            for arm, config in arms.items():
+                accepted = arm == on_time_arm
+                result = run["runs"][goal][arm]
+                _, native_outcome, best = native_runs[config.digest]
+                assert result["mapping_root"] == (codec.reference(best[0]) if accepted else None)
+                assert result["outcome"] == evaluation._OUTCOMES[type(native_outcome)]
+                assert result["wall_time_ns"] == elapsed_ns
+                assert result["work"] == evaluation._work_accounting(native_outcome)
+                if arm == "learned":
+                    assert result["trace_root"] == codec.reference(native_outcome.correction_trace)
+                if goal == evaluation._FIRST:
+                    assert result["first_verified_candidate_wall_time_ns"] == (first_ns if accepted else None)
+                else:
+                    assert synthetic["verified_mapping_rates"][arm] == evaluation._rate(int(accepted), 1)
+    print("Test publication admission passed (each arm late, first time and pairing excluded, "
+          "outcome, work, trace and elapsed preserved)")
 
 
 if __name__ == "__main__":
@@ -328,5 +415,6 @@ if __name__ == "__main__":
     view, test_start = fixture_corpus(directory, fixture, mapping_fixture, author, work)
     corpus, exports, args = fixture_exports(directory, work, view)
     selected = validation_controls(directory, corpus, exports, args, test_start, work)
+    validation_deadline_control(corpus, directory, exports, args)
     test_controls(directory, corpus, selected, args, fixture, test_start, work)
     print("authenticated fixture Validation and synthetic Test evaluation passed")

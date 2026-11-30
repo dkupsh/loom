@@ -9,7 +9,7 @@ from pathlib import Path
 import platform
 import sys
 
-from loomml._core import BlobStore, correction as native, generate_spatial_mappings
+from loomml._core import BlobStore, correction as native
 from loomml.train import _corpus_codec as codec
 from loomml.train.corpus import CorrectionCorpus, Split, WorkloadKind
 
@@ -269,14 +269,16 @@ def _validation(corpus, directory, problems, artifacts, blobs, exports, deadline
     for index, (export, recovery) in enumerate(zip(exports, diagnostics, strict=True)):
         results = []
         for row, problem in problems:
-            outcome = generate_spatial_mappings(
+            outcome, best, _, wall_ns = native.evaluate_spatial_mappings(
                 problem, configs["learned"], artifacts, blobs, export.bundle_root,
-                workers=workers, timeout_ms=deadline_ms,
+                workers, deadline_ms,
             )
             results.append({
                 "problem": row["problem"],
                 **_outcome_row(outcome, problem, configs["learned"], artifacts, export.bundle_root),
-                "verified": bool(getattr(outcome, "candidates", ())),
+                "verified": best is not None,
+                "wall_time_ns": wall_ns,
+                "work": _work_accounting(outcome),
             })
         ranking.append({
             **_export_reference(export),

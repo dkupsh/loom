@@ -3,6 +3,7 @@
 //
 // Usage: loom-correction-environment-fixture <store-directory>
 
+#include "../../python/loomml/SpatialEvaluationPublications.h"
 #include "ADG/Builder.h"
 #include "ADG/Builtin.h"
 #include "Config/ResolvedConfig.h"
@@ -18,6 +19,7 @@
 #include "Mapping/Tech/TechMappingGenerator.h"
 #include "PnR/CorrectionEnvironment.h"
 #include "PnR/PnrConfig.h"
+#include "PnR/SpatialPnrGenerator.h"
 #include "PnR/SpatialPnrProblem.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -377,9 +379,87 @@ problemJson(const ::dataflow::CanonicalDataflowArtifact &dataflowArtifact,
       {"physical_timing_digest", llvm::toHex(timing.digest().bytes(), true)}};
 }
 
+void checkEvaluationPublications() {
+  const auto config = loom::defaultResolvedConfig();
+  const auto &catalogs = config.dse.objectiveCatalogs;
+  const auto &ordering = config.dse.spatialPnr.objectiveSelection;
+  const auto program =
+      take(pnr::MappingObjectiveProgram::get(catalogs, ordering));
+  const auto vectors = take(loom::dse::ObjectiveProgram::get(catalogs));
+  auto good = vectors.makeVector();
+  auto worse = vectors.makeVector();
+  std::array<std::uint64_t, loom::resolvedPnrViolationKindCount> violations{};
+  std::array<std::uint64_t, pnr::mappingMeasureKindCount> measures{};
+  require(vectors.evaluate({violations, measures, {}}, good));
+  measures[static_cast<unsigned>(
+      pnr::MappingMeasureKind::OperandArrivalMismatchCycles)] = 1;
+  require(vectors.evaluate({violations, measures, {}}, worse));
+  if (take(program.compareSelectedRank(good, {}, worse, {})) >= 0)
+    fail("fixture needs two different objective ranks");
+
+  const auto reference = [](std::uint8_t byte) {
+    std::array<std::uint8_t, 32> digest{};
+    digest.fill(byte);
+    const auto schema = lmapping::mappingArtifactSchema;
+    return ArtifactRootReference{schema.identity.str(), schema.version,
+                                 take(ArtifactIdentity::fromBytes(digest))};
+  };
+  const auto first = reference(3);
+  const auto tied = reference(2);
+  const auto better = reference(1);
+  const auto unretained = reference(4);
+
+  using Clock = loomml::EvaluationClock;
+  using Publication = loomml::SpatialEvaluationPublication;
+  const Clock::time_point deadline{std::chrono::milliseconds(10)};
+  const Clock::duration tick{1};
+  const std::array<Publication, 4> mixed{{
+      {better, good, deadline + tick},
+      {tied, worse, deadline - tick},
+      {first, worse, deadline - 2 * tick},
+      {unretained, good, deadline - 3 * tick},
+  }};
+  // The observer can report out of timestamp order across restart workers.
+  const pnr::InterruptedSpatialPnrGeneration interrupted{
+      {first, tied, better}, {}, {}, std::nullopt};
+  const auto accepted = take(loomml::selectSpatialEvaluationPublications(
+      mixed, interrupted.candidates, program, deadline));
+  if (!accepted.best || accepted.best->root != tied ||
+      accepted.first != deadline - 2 * tick)
+    fail("expected the on-time interrupted Mapping, canonical tie and first "
+         "time");
+  const auto withMoreTime = take(loomml::selectSpatialEvaluationPublications(
+      mixed, interrupted.candidates, program, deadline + 2 * tick));
+  if (!withMoreTime.best || withMoreTime.best->root != better ||
+      withMoreTime.first != accepted.first)
+    fail("the better Mapping should win with sufficient budget");
+
+  const std::array<Publication, 2> lateOnly{{
+      {first, worse, deadline},
+      {better, good, deadline + tick},
+  }};
+  const std::array lateRetained{first, better};
+  const auto rejected = take(loomml::selectSpatialEvaluationPublications(
+      lateOnly, lateRetained, program, deadline));
+  if (rejected.best || rejected.first != Clock::time_point::max())
+    fail("the late-only interrupted Mapping leaked into evaluation");
+  const auto boundary = take(loomml::selectSpatialEvaluationPublications(
+      llvm::ArrayRef(lateOnly).take_front(), interrupted.candidates, program,
+      deadline));
+  if (boundary.best || boundary.first != Clock::time_point::max())
+    fail("a publication at the deadline leaked into evaluation");
+  llvm::outs() << "deterministic publication admission passed (on-time "
+                  "interruption, late better, late only, exact deadline, "
+                  "canonical tie, out-of-order delivery)\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
+  if (argc == 2 && llvm::StringRef(argv[1]) == "--evaluation-publications") {
+    checkEvaluationPublications();
+    return 0;
+  }
   const bool corpus = argc == 3 && llvm::StringRef(argv[2]) == "--corpus";
   const bool trace = argc == 3 && llvm::StringRef(argv[2]) == "--trace";
   const bool evaluation =

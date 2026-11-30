@@ -1,3 +1,4 @@
 # REQUIRES: loomml-installed, loom-cpu-policy, torch-python
+# RUN: %loom-correction-environment-fixture --evaluation-publications
 # RUN: rm -rf %t && mkdir -p %t
 # RUN: env CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 TMPDIR=%t %python -I %S/correction_evaluation_joint.py %loomml_site %loom-correction-environment-fixture %loom-system-candidate-state-test %loom-correction-policy-contract-test %t

@@ -296,8 +296,8 @@ using SpatialPnrGenerationOutcome =
 
 struct SpatialPnrCorrectionInputs;
 
-/// Optional evaluation telemetry at independent Mapping publication. Callers
-/// synchronize the observer when using multiple restart workers.
+/// Optional evaluation telemetry timed when a verified Mapping is finalized,
+/// before any caller-side observer synchronization across restart workers.
 using SpatialPnrPublicationObserver = llvm::function_ref<void(
     const ArtifactRootReference &, const std::optional<dse::ObjectiveVector> &,
     std::chrono::steady_clock::time_point)>;
