@@ -2,6 +2,7 @@
 #define LOOM_LEARNED_POLICY_SCRIPTED_POLICY_H
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string_view>
@@ -20,14 +21,23 @@ enum class ScriptedPolicyError {
   ArchitectureMismatch,
   NonfiniteParameter,
   InvalidLogitScale,
+  PayloadTooLarge,
 };
+
+inline constexpr std::size_t maximumCorrectionPolicyPayloadBytes =
+    256 * 1024 * 1024;
 
 using ScriptedPolicyDigest = std::array<std::uint8_t, 32>;
 class ScriptedPolicy;
 
+struct ScriptedPolicyDigests {
+  ScriptedPolicyDigest architecture{};
+  ScriptedPolicyDigest loadRecords{};
+};
+
 struct ScriptedPolicyDigestResult {
   ScriptedPolicyError error;
-  ScriptedPolicyDigest digest{};
+  ScriptedPolicyDigests digests{};
 };
 
 struct ScriptedPolicyAdoption {
@@ -35,19 +45,13 @@ struct ScriptedPolicyAdoption {
   std::shared_ptr<const ScriptedPolicy> policy;
 };
 
-/// Load a CPU TorchScript archive and check its contract bytes and methods.
-/// Policy adoption also requires the owning contract's architecture and
-/// parameter checks.
-[[nodiscard]] ScriptedPolicyError
-checkScriptedPolicyInterface(std::string_view archive,
-                             std::string_view expectedContract) noexcept;
-
+/// Derive a reference pin from the generator's trusted actor export.
 [[nodiscard]] ScriptedPolicyDigestResult
-scriptedPolicyArchitectureDigest(std::string_view archive) noexcept;
+scriptedPolicyReferenceDigests(std::string_view archive) noexcept;
 
 [[nodiscard]] ScriptedPolicyAdoption
 adoptScriptedPolicy(std::string_view archive, std::string_view expectedContract,
-                    const ScriptedPolicyDigest &expectedArchitecture) noexcept;
+                    const ScriptedPolicyDigests &expected) noexcept;
 
 } // namespace loom::learned
 

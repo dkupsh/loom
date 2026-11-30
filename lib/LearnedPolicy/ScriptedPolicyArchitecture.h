@@ -1,11 +1,7 @@
 #ifndef LOOM_LEARNED_POLICY_SCRIPTED_POLICY_ARCHITECTURE_H
 #define LOOM_LEARNED_POLICY_SCRIPTED_POLICY_ARCHITECTURE_H
 
-#include "LearnedPolicy/ScriptedPolicy.h"
-
-namespace caffe2::serialize {
-class PyTorchStreamReader;
-} // namespace caffe2::serialize
+#include "ScriptedPolicyArchive.h"
 
 namespace torch::jit {
 struct Module;
@@ -15,7 +11,8 @@ namespace loom::learned {
 
 ScriptedPolicyDigestResult
 digestArchitecture(caffe2::serialize::PyTorchStreamReader &reader,
-                   const torch::jit::Module &module);
+                   const torch::jit::Module &module,
+                   ScriptedPolicyArchiveHashes hashes);
 
 } // namespace loom::learned
 

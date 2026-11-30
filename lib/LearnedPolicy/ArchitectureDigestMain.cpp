@@ -15,11 +15,14 @@ int main(int argc, char **argv) {
     return 1;
   }
   const auto result =
-      loom::learned::scriptedPolicyArchitectureDigest((*archive)->getBuffer());
+      loom::learned::scriptedPolicyReferenceDigests((*archive)->getBuffer());
   if (result.error != loom::learned::ScriptedPolicyError::None) {
     llvm::errs() << "Cannot digest TorchScript architecture ("
                  << static_cast<int>(result.error) << ")\n";
     return 1;
   }
-  llvm::outs() << llvm::toHex(result.digest, /*LowerCase=*/true) << '\n';
+  llvm::outs() << llvm::toHex(result.digests.architecture, /*LowerCase=*/true)
+               << '\n'
+               << llvm::toHex(result.digests.loadRecords, /*LowerCase=*/true)
+               << '\n';
 }

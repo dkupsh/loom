@@ -26,17 +26,21 @@ add_library(LoomEvaluation
 add_dependencies(LoomEvaluation LoomImplementationFamiliesIncGen
   LoomOperationSchemasIncGen MLIRDataflowEnumsIncGen MLIRFabricEnumsIncGen)
 
-set(digest_file
-  "${LOOM_SOURCE_DIR}/config/ml/correction-policy-architecture.1.0.sha256")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${digest_file}")
-file(STRINGS "${digest_file}" architecture_digest)
-string(LENGTH "${architecture_digest}" architecture_digest_length)
-if(NOT architecture_digest_length EQUAL 64 OR
-   NOT architecture_digest MATCHES "^[0-9a-f]+$")
-  message(FATAL_ERROR "Invalid correction-policy architecture digest")
-endif()
+function(loom_read_policy_digest variable name)
+  set(path "${LOOM_SOURCE_DIR}/config/ml/correction-policy-${name}.1.0.sha256")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+  file(STRINGS "${path}" digest)
+  string(LENGTH "${digest}" length)
+  if(NOT length EQUAL 64 OR NOT digest MATCHES "^[0-9a-f]+$")
+    message(FATAL_ERROR "Invalid correction policy digest in ${path}")
+  endif()
+  set(${variable} "${digest}" PARENT_SCOPE)
+endfunction()
+loom_read_policy_digest(architecture_digest architecture)
+loom_read_policy_digest(load_records_digest load-records)
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/CorrectionPolicyArchitectureDigest.inc"
-  CONTENT "constexpr llvm::StringLiteral architectureDigestHex = \"@architecture_digest@\";\n"
+  CONTENT
+  "constexpr llvm::StringLiteral architectureDigestHex = \"@architecture_digest@\";\nconstexpr llvm::StringLiteral loadRecordsDigestHex = \"@load_records_digest@\";\n"
   @ONLY)
 
 if(LOOM_ENABLE_LEARNED_CORRECTION)

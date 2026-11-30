@@ -3,7 +3,6 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallPtrSet.h"
-#include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/bit.h"
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/SHA256.h"
@@ -50,33 +49,6 @@ void appendString(Bytes &bytes, std::string_view string) {
 
 void appendTag(Bytes &bytes, AttributeTag tag) {
   bytes.push_back(static_cast<std::uint8_t>(tag));
-}
-
-void hashLength(llvm::SHA256 &hash, std::uint64_t length) {
-  std::array<std::uint8_t, sizeof(length)> bytes;
-  llvm::support::endian::write64be(bytes.data(), length);
-  hash.update(bytes);
-}
-
-void hashCodeRecords(llvm::SHA256 &hash, PyTorchStreamReader &reader) {
-  auto records = reader.getAllRecords();
-  records.erase(std::remove_if(records.begin(), records.end(),
-                               [](llvm::StringRef path) {
-                                 return !path.starts_with("code/") ||
-                                        path.ends_with(".debug_pkl");
-                               }),
-                records.end());
-  std::sort(records.begin(), records.end());
-  std::uint64_t framedSize = 0;
-  for (const auto &path : records)
-    framedSize += sizeof(std::uint64_t) + reader.getRecordSize(path);
-  hashLength(hash, framedSize);
-  for (const auto &path : records) {
-    const auto [data, size] = reader.getRecord(path);
-    hashLength(hash, size);
-    hash.update(
-        llvm::ArrayRef(static_cast<const std::uint8_t *>(data.get()), size));
-  }
 }
 
 ScriptedPolicyDigest hashTensorBytes(const at::Tensor &tensor) {
@@ -235,7 +207,8 @@ void AttributeEncoder::attribute(Bytes &bytes, const c10::IValue &value) {
 
 ScriptedPolicyDigestResult
 digestArchitecture(PyTorchStreamReader &reader,
-                   const torch::jit::Module &module) {
+                   const torch::jit::Module &module,
+                   ScriptedPolicyArchiveHashes hashes) {
   AttributeEncoder encoder;
   Bytes attributes;
   encoder.module(attributes, module._ivalue());
@@ -254,13 +227,12 @@ digestArchitecture(PyTorchStreamReader &reader,
       return {encoder.error()};
   }
 
-  llvm::SHA256 hash;
-  hashCodeRecords(hash, reader);
-  hashLength(hash, attributes.size());
-  hash.update(attributes);
-  hashLength(hash, tensors.size());
-  hash.update(tensors);
-  return {ScriptedPolicyError::None, hash.final()};
+  hashPolicyLength(hashes.architecture, attributes.size());
+  hashes.architecture.update(attributes);
+  hashPolicyLength(hashes.architecture, tensors.size());
+  hashes.architecture.update(tensors);
+  return {ScriptedPolicyError::None,
+          {hashes.architecture.final(), hashes.loadRecords}};
 }
 
 } // namespace loom::learned

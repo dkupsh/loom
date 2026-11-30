@@ -6,6 +6,29 @@ add_subdirectory("${_nanobind}" nanobind EXCLUDE_FROM_ALL)
 
 nanobind_add_module(_core NB_STATIC Core.cpp CoreCorrection.cpp CoreCorpus.cpp)
 target_compile_options(_core PRIVATE -fexceptions -frtti)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(_core_exports "${CMAKE_CURRENT_BINARY_DIR}/Core.exports")
+  set(_core_export_script "${CMAKE_CURRENT_SOURCE_DIR}/CoreExports.cmake")
+  # Match the native linker convention. Localizing the toolchain symbols
+  # must not relax indirect accesses to their MLIR type-ID data.
+  target_link_options(_core PRIVATE "LINKER:--no-relax"
+    "LINKER:--version-script,${_core_exports}")
+  set_property(TARGET _core APPEND PROPERTY LINK_DEPENDS "${_core_exports}")
+  if(TARGET MLIR AND TARGET LLVM)
+    # Resolve toolchain references before scanning the transitive component
+    # archives. Keeping two copies would give MLIR conflicting type IDs.
+    target_link_options(_core PRIVATE
+      "LINKER:--push-state,--no-as-needed,$<TARGET_FILE:MLIR>,$<TARGET_FILE:LLVM>,--pop-state")
+    set(_core_mlir "$<TARGET_FILE:MLIR>")
+  endif()
+  add_custom_command(OUTPUT "${_core_exports}"
+    COMMAND "${CMAKE_COMMAND}" "-DOUTPUT=${_core_exports}" "-DNM=${CMAKE_NM}"
+      "-DMLIR_LIBRARY=${_core_mlir}" -P "${_core_export_script}"
+    DEPENDS "${_core_export_script}" ${_core_mlir}
+    VERBATIM)
+  add_custom_target(LoomCoreExports DEPENDS "${_core_exports}")
+  add_dependencies(_core LoomCoreExports)
+endif()
 set_property(TARGET _core PROPERTY LOOM_USES_TORCH_WHEEL ON)
 target_link_libraries(_core PRIVATE LoomCorrectionEnvironment
   LoomDSEHardwareGenerator LoomEvaluation LoomPnR LoomSynthetic)

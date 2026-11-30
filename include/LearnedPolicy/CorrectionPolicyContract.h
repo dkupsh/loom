@@ -16,6 +16,10 @@ correctionPolicyContract();
 /// Exact bytes of the TorchScript extra file required for this contract.
 llvm::StringRef correctionPolicyContractText();
 
+[[nodiscard]] ScriptedPolicyError
+checkCorrectionPolicyInterface(std::string_view archive,
+                               std::string_view expectedContract);
+
 class AdoptedCorrectionPolicy final {
 public:
   const ScriptedPolicy &scorer() const { return *scorer_; }

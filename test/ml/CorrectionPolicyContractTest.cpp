@@ -31,26 +31,10 @@ int main(int argc, char **argv) {
   if (argc != 3)
     return 2;
 
-#if LOOM_TEST_CPU_POLICY
-  const bool checkScale = llvm::StringRef(argv[1]) == "--validate-scale";
-#else
-  const bool checkScale = false;
-#endif
-  auto archive = llvm::MemoryBuffer::getFile(argv[checkScale ? 2 : 1]);
+  auto archive = llvm::MemoryBuffer::getFile(argv[1]);
   if (!archive)
     return 2;
   const auto bytes = (*archive)->getBuffer();
-#if LOOM_TEST_CPU_POLICY
-  if (checkScale) {
-    const auto digest = scriptedPolicyArchitectureDigest(bytes);
-    if (digest.error != ScriptedPolicyError::None)
-      return 2;
-    const auto adoption = adoptScriptedPolicy(
-        bytes, correctionPolicyContractText(), digest.digest);
-    return adoption.error == ScriptedPolicyError::InvalidLogitScale ? 0 : 1;
-  }
-#endif
-
   const auto payload = llvm::arrayRefFromStringRef(bytes);
   auto adopted = policy.adopt(payload);
   if (!adopted) {

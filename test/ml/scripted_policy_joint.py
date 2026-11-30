@@ -1,33 +1,33 @@
 """Exercise both Python loader orders and the CPU executable on one archive."""
 
 import argparse
-import ctypes
-import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict
 
 
 def create_archive(path, contract):
-    import torch
-    from torch import Tensor
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from correction_policy_contract import (
+        DIGEST,
+        OPERATION_TABLE_FILENAME,
+        CorrectionActor,
+        SetStateMarker,
+        export,
+        script_actor,
+    )
 
-    class Actor(torch.nn.Module):
-        @torch.jit.export
-        def anchor_logits(self, input: Dict[str, Tensor]) -> Tensor:
-            return input["node.Movable"].float()
-
-        @torch.jit.export
-        def value_logits(
-            self, input: Dict[str, Tensor], anchor: int, candidates: Dict[str, Tensor]
-        ) -> Tensor:
-            return candidates["features"][:, 0].masked_fill(
-                ~candidates["supported"], float("-inf")
-            )
-
-    module = torch.jit.script(Actor().eval())
-    torch.jit.save(module, str(path), _extra_files={"loom_contract": contract})
+    path.write_bytes(
+        script_actor(
+            CorrectionActor(DIGEST.with_name(OPERATION_TABLE_FILENAME)),
+            loom_contract=contract,
+        )
+    )
+    marker = path.with_suffix(".marker").resolve()
+    marker.unlink(missing_ok=True)
+    path.with_suffix(".refused.pt").write_bytes(
+        export(SetStateMarker(str(marker)), contract)
+    )
 
 
 def check_torch_mappings(maps, library_dir, required):
@@ -44,7 +44,7 @@ def check_torch_mappings(maps, library_dir, required):
     print("Mapped Torch libraries", *sorted(mapped), sep="\n")
 
 
-def check_python(archive, contract, native_joint, order):
+def check_python(archive, contract, order):
     if order == "torch-first":
         import torch
         import ray
@@ -62,24 +62,25 @@ def check_python(archive, contract, native_joint, order):
         _core.check_scripted_policy_interface(b"invalid archive", contract)
         == error.TORCH_FAILURE
     )
+    assert (
+        _core.check_scripted_policy_interface(
+            archive.with_suffix(".refused.pt").read_bytes(), contract
+        )
+        == error.ARCHITECTURE_MISMATCH
+    )
+    assert not archive.with_suffix(".marker").exists()
     if order == "core-first":
         assert "torch" not in sys.modules
         import ray
         import torch
 
     assert _core.checked_pnr_index(5) == 5
-    # The joint module resolves CP-SAT, OR-Tools and MLIR from _core, the
-    # process's only owner of them.
-    ctypes.CDLL(_core.__file__, mode=os.RTLD_NOLOAD | os.RTLD_GLOBAL)
-    native = ctypes.CDLL(str(native_joint))
-    native.loom_policy_native_joint.restype = ctypes.c_bool
-    assert native.loom_policy_native_joint()
     wheel_lib = Path(torch.__file__).resolve().parent / "lib"
     check_torch_mappings(
         Path("/proc/self/maps").read_text(), wheel_lib, {"libc10.so", "libtorch_cpu.so"}
     )
     print(
-        f"{order}: TorchScript, typed failure, native joint and wheel libraries verified"
+        f"{order}: pinned TorchScript, passive refusal and wheel libraries verified"
     )
 
 
@@ -87,20 +88,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("native_probe", type=Path)
-    parser.add_argument("native_joint", type=Path)
+    parser.add_argument("contract_tool", type=Path)
     parser.add_argument("--site", required=True, type=Path)
     parser.add_argument("--cpu-libtorch", required=True, type=Path)
     parser.add_argument("--order", choices=("torch-first", "core-first"))
     args = parser.parse_args()
     sys.path.insert(0, str(args.site.resolve(strict=True)))
-    contract = "loom.pnr.correction_policy 1.0 " + "0" * 64
+    contract = subprocess.check_output(
+        [args.contract_tool, "--contract"], text=True
+    ).strip()
     if args.order:
-        check_python(args.archive, contract, args.native_joint, args.order)
+        check_python(args.archive, contract, args.order)
         return
     create_archive(args.archive, contract)
     for order in ("torch-first", "core-first"):
         subprocess.run(
-            [sys.executable, "-I", __file__, *sys.argv[1:], "--order", order],
+            [sys.executable, "-BI", __file__, *sys.argv[1:], "--order", order],
             check=True,
         )
     native = subprocess.run(

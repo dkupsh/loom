@@ -21,7 +21,6 @@ public:
 namespace {
 
 const c10::Device cpu(c10::kCPU);
-constexpr char contractRecord[] = "loom_contract";
 
 class ArchiveView final : public caffe2::serialize::ReadAdapterInterface {
 public:
@@ -64,11 +63,7 @@ bool hasSignature(
   return true;
 }
 
-ScriptedPolicyError checkInterface(const torch::jit::Module &module,
-                                   std::string_view contract,
-                                   std::string_view expectedContract) {
-  if (contract != expectedContract)
-    return ScriptedPolicyError::ContractMismatch;
+ScriptedPolicyError checkInterface(const torch::jit::Module &module) {
   const auto dictionary =
       c10::DictType::create(c10::StringType::get(), c10::TensorType::get());
   if (!hasSignature(module, "anchor_logits", {{"input", dictionary}}) ||
@@ -80,32 +75,29 @@ ScriptedPolicyError checkInterface(const torch::jit::Module &module,
   return ScriptedPolicyError::None;
 }
 
-} // namespace
-
-ScriptedPolicyError
-checkScriptedPolicyInterface(std::string_view archive,
-                             std::string_view expectedContract) noexcept {
-  try {
-    torch::jit::ExtraFilesMap extraFiles{{contractRecord, ""}};
-    const auto module = torch::jit::load(std::make_shared<ArchiveView>(archive),
-                                         cpu, extraFiles,
-                                         /*load_debug_files=*/false);
-    return checkInterface(module, extraFiles.at(contractRecord),
-                          expectedContract);
-  } catch (const c10::Error &) {
-    return ScriptedPolicyError::TorchFailure;
-  } catch (...) {
-    return ScriptedPolicyError::InternalError;
-  }
+bool matchesContract(caffe2::serialize::PyTorchStreamReader &reader,
+                     std::string_view expected) {
+  if (!reader.hasRecord(policyContractRecord) ||
+      reader.getRecordSize(policyContractRecord) != expected.size())
+    return false;
+  const auto [data, size] = reader.getRecord(policyContractRecord);
+  return std::string_view(static_cast<const char *>(data.get()), size) ==
+         expected;
 }
 
+} // namespace
+
 ScriptedPolicyDigestResult
-scriptedPolicyArchitectureDigest(std::string_view archive) noexcept {
+scriptedPolicyReferenceDigests(std::string_view archive) noexcept {
   try {
+    if (const auto error = checkPolicyZip(archive);
+        error != ScriptedPolicyError::None)
+      return {error};
     const auto view = std::make_shared<ArchiveView>(archive);
-    const auto module = torch::jit::load(view, cpu, /*load_debug_files=*/false);
     caffe2::serialize::PyTorchStreamReader reader(view);
-    return digestArchitecture(reader, module);
+    const auto hashes = hashPolicyArchive(reader);
+    const auto module = torch::jit::load(view, cpu, /*load_debug_files=*/false);
+    return digestArchitecture(reader, module, hashes);
   } catch (const c10::Error &) {
     return {ScriptedPolicyError::TorchFailure};
   } catch (...) {
@@ -115,29 +107,32 @@ scriptedPolicyArchitectureDigest(std::string_view archive) noexcept {
 
 ScriptedPolicyAdoption
 adoptScriptedPolicy(std::string_view archive, std::string_view expectedContract,
-                    const ScriptedPolicyDigest &expectedArchitecture) noexcept {
+                    const ScriptedPolicyDigests &expected) noexcept {
   try {
+    if (const auto error = checkPolicyZip(archive);
+        error != ScriptedPolicyError::None)
+      return {error, {}};
     const auto view = std::make_shared<ArchiveView>(archive);
-    torch::jit::ExtraFilesMap extraFiles{{contractRecord, ""}};
-    auto module = torch::jit::load(view, cpu, extraFiles,
-                                   /*load_debug_files=*/false);
-    const auto interface =
-        checkInterface(module, extraFiles.at(contractRecord), expectedContract);
+    caffe2::serialize::PyTorchStreamReader reader(view);
+    if (!matchesContract(reader, expectedContract))
+      return {ScriptedPolicyError::ContractMismatch, {}};
+    const auto hashes = hashPolicyArchive(reader);
+    if (hashes.loadRecords != expected.loadRecords)
+      return {ScriptedPolicyError::ArchitectureMismatch, {}};
+
+    auto module = torch::jit::load(view, cpu, /*load_debug_files=*/false);
+    const auto interface = checkInterface(module);
     if (interface != ScriptedPolicyError::None)
       return {interface, {}};
 
-    caffe2::serialize::PyTorchStreamReader reader(view);
-    const auto architecture = digestArchitecture(reader, module);
+    const auto architecture = digestArchitecture(reader, module, hashes);
     if (architecture.error != ScriptedPolicyError::None)
       return {architecture.error, {}};
-    if (architecture.digest != expectedArchitecture)
+    if (architecture.digests.architecture != expected.architecture)
       return {ScriptedPolicyError::ArchitectureMismatch, {}};
 
     // Only the pinned architecture supplies the method used to derive scale.
     c10::InferenceMode inference;
-    for (const auto &parameter : module.parameters())
-      if (!at::isfinite(parameter).all().item<bool>())
-        return {ScriptedPolicyError::NonfiniteParameter, {}};
     const auto scale = module.attr("core")
                            .toModule()
                            .get_method("score_scale")({})
@@ -145,6 +140,9 @@ adoptScriptedPolicy(std::string_view archive, std::string_view expectedContract,
                            .item<double>();
     if (!(scale >= 1.0 && scale <= 8.0))
       return {ScriptedPolicyError::InvalidLogitScale, {}};
+    for (const auto &parameter : module.parameters())
+      if (!at::isfinite(parameter).all().item<bool>())
+        return {ScriptedPolicyError::NonfiniteParameter, {}};
     return {ScriptedPolicyError::None,
             std::make_shared<const ScriptedPolicy>(std::move(module))};
   } catch (const c10::Error &) {

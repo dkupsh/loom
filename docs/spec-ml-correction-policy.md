@@ -89,11 +89,13 @@ export of the recipe's pinned module source at
 `python/loomml/rllib/correction/actor.py`. The generator constructs the actor
 from that source and passes the canonical operation table from `config/ml`.
 The registered value is compiled from
-`config/ml/correction-policy-architecture.1.0.sha256`. Generate that file
+`config/ml/correction-policy-architecture.1.0.sha256`. The reference export
+also pins the loader inputs in `correction-policy-load-records.1.0.sha256`
+in the same directory. Generate both files
 with `scripts/generate_correction_policy_architecture.py`, passing the
 `build/lib/LearnedPolicy/loom-correction-policy-digest` executable from a
-CPU libtorch build. The executable computes the architecture digest from
-the archive.
+CPU libtorch build. The executable computes both digests from the trusted
+reference archive.
 The generator and bundle exporter use the archive bytes returned by
 `script_actor`. Each call scripts and saves an evaluation-mode copy in a
 fresh canonical CPU worker, so the caller's previous TorchScript work
@@ -107,12 +109,12 @@ The architecture digest includes the scripted `training` attributes.
 Actor layers declare at most one TorchScript constant each. Projection
 widths form an ordered pair in one constant, so Python hash order cannot
 change the scripted code records.
-The module path is part of the architecture pin because moving
-or renaming the source changes the digest. Version 1.0 may regenerate its
-digest only before the full training run starts. Smoke bundles are discarded.
-The digest is frozen from the start of the full training run. Any change to
-the digest after that point, including a PyTorch pin change that alters the
-code records, requires a new contract version.
+The module path is part of the architecture pin because moving or renaming
+the source changes the digest. Version 1.0 may regenerate the two digests only
+before the full training run starts. Smoke bundles are discarded. Both
+digests are frozen from the start of the full training run. Any change after
+that point, including a PyTorch pin change that alters the code records,
+requires a new contract version.
 
 A realization covering exactly one Dataflow operation takes that operation's
 table ordinal. A realization covering several operations takes `Composite`.
@@ -543,11 +545,24 @@ digits of the operation-table digest, with no trailing newline, and `adopt`
 compares them byte for byte. It contains only the actor.
 Training-only heads are never exported.
 
-`adopt` loads the archive through libtorch and rejects it, without repair,
-unless all of the following hold:
+`adopt` checks the ZIP read bounds for stored and expanded data before
+opening the archive. It then compares the `loom_contract` bytes and verifies
+the load-records digest by reading ZIP records without running the JIT.
+That digest begins with the same framed code part as the architecture
+digest. It appends records in archive-path order, each with its
+length-prefixed path. Code record paths bind the already hashed code to
+the loader's lookups. For tensor-storage records the path is followed by
+the length, and for other records it is followed by the length and bytes.
+The contract file, serialization identifier, and debug records are omitted
+from this digest. TorchScript module state and constants metadata are
+included, so a changed pickle cannot introduce different deserialization
+behavior. Parameter values remain free within the pinned storage layout.
 
-* it loads, and its `loom_contract` names this contract version and the
-  native operation-table digest;
+After the passive checks, `adopt` loads the pinned actor through libtorch
+with debug loading disabled and rejects it, without repair, unless all of
+the following hold:
+
+* it loads;
 * it hashes to the contract's architecture digest, and every tensor is
   dense and contiguous;
 * it exposes the interface methods with exactly the interface signatures;
@@ -564,6 +579,9 @@ build without it, `adopt` reports `Unsupported`, never an unknown contract.
 The native runtime uses the pinned CPU libtorch distribution. The Python
 extension uses the matching PyTorch wheel runtime. The runtime translates
 libtorch exceptions into typed failures at its boundary.
+The Python interface check uses the same adoption path. On Linux, the
+extension exports its Python initialization symbol and the type-ID data it
+shares with the pinned MLIR library.
 
 For this contract, `encode` returns the adopted archive's bytes unchanged,
 so the shared adopt and re-encode check holds trivially. The bundle's

@@ -4,7 +4,7 @@ namespace loom::learned {
 
 ScriptedPolicyAdoption
 adoptScriptedPolicy(std::string_view, std::string_view,
-                    const ScriptedPolicyDigest &) noexcept {
+                    const ScriptedPolicyDigests &) noexcept {
   return {ScriptedPolicyError::Unsupported, {}};
 }
 

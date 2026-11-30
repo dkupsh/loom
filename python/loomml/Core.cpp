@@ -1,4 +1,4 @@
-#include "LearnedPolicy/ScriptedPolicy.h"
+#include "LearnedPolicy/CorrectionPolicyContract.h"
 #include "PnR/PnrIndex.h"
 
 #include <nanobind/nanobind.h>
@@ -20,10 +20,17 @@ NB_MODULE(_core, module) {
       .value("TORCH_FAILURE", ScriptedPolicyError::TorchFailure)
       .value("CONTRACT_MISMATCH", ScriptedPolicyError::ContractMismatch)
       .value("INTERFACE_MISMATCH", ScriptedPolicyError::InterfaceMismatch)
-      .value("INTERNAL_ERROR", ScriptedPolicyError::InternalError);
+      .value("INTERNAL_ERROR", ScriptedPolicyError::InternalError)
+      .value("ARCHITECTURE_MISMATCH", ScriptedPolicyError::ArchitectureMismatch)
+      .value("INVALID_TENSOR_LAYOUT", ScriptedPolicyError::InvalidTensorLayout)
+      .value("INVALID_ARCHITECTURE_VALUE",
+             ScriptedPolicyError::InvalidArchitectureValue)
+      .value("NONFINITE_PARAMETER", ScriptedPolicyError::NonfiniteParameter)
+      .value("INVALID_LOGIT_SCALE", ScriptedPolicyError::InvalidLogitScale)
+      .value("PAYLOAD_TOO_LARGE", ScriptedPolicyError::PayloadTooLarge);
   module.def("check_scripted_policy_interface",
              [](nb::bytes archive, std::string_view contract) {
-               return loom::learned::checkScriptedPolicyInterface(
+               return loom::learned::checkCorrectionPolicyInterface(
                    {archive.c_str(), archive.size()}, contract);
              });
   auto capacityError = nb::steal<nb::object>(PyErr_NewException(

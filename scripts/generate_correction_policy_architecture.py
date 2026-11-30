@@ -10,16 +10,18 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DIGEST = ROOT / "config/ml/correction-policy-architecture.1.0.sha256"
+LOAD_RECORDS = DIGEST.with_name("correction-policy-load-records.1.0.sha256")
 
 
-def native_digest(tool: Path, archive: bytes) -> str:
+def native_digests(tool: Path, archive: bytes) -> tuple[str, str]:
     result = subprocess.run(
         [str(tool), "-"], input=archive, stdout=subprocess.PIPE, check=True
     )
     digest = result.stdout.decode("ascii")
-    if re.fullmatch(r"[0-9a-f]{64}\n", digest) is None:
-        raise ValueError("Native tool returned an invalid architecture digest")
-    return digest
+    if re.fullmatch(r"(?:[0-9a-f]{64}\n){2}", digest) is None:
+        raise ValueError("Native tool returned invalid correction policy digests")
+    architecture, load_records = digest.splitlines(keepends=True)
+    return architecture, load_records
 
 
 def main():
@@ -34,8 +36,11 @@ def main():
     )
 
     actor = CorrectionActor(DIGEST.with_name(OPERATION_TABLE_FILENAME))
-    digest = native_digest(args.native_digest_tool.resolve(), script_actor(actor))
-    DIGEST.write_text(digest, encoding="ascii")
+    architecture, load_records = native_digests(
+        args.native_digest_tool.resolve(), script_actor(actor)
+    )
+    DIGEST.write_text(architecture, encoding="ascii")
+    LOAD_RECORDS.write_text(load_records, encoding="ascii")
 
 
 if __name__ == "__main__":

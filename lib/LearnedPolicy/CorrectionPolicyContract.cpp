@@ -13,17 +13,19 @@ namespace {
 constexpr llvm::StringLiteral identity = "loom.pnr.correction_policy";
 constexpr SchemaVersion version{1, 0};
 constexpr std::uint32_t kind = 0;
-constexpr std::uint64_t maximumPayloadBytes = 256 * 1024 * 1024;
 #include "CorrectionPolicyArchitectureDigest.inc"
 
-const ScriptedPolicyDigest &registeredArchitecture() {
-  static const auto digest = [] {
-    const auto decoded = llvm::fromHex(architectureDigestHex);
-    ScriptedPolicyDigest digest;
-    std::copy(decoded.begin(), decoded.end(), digest.begin());
-    return digest;
-  }();
+ScriptedPolicyDigest decodeDigest(llvm::StringRef hex) {
+  const auto bytes = llvm::fromHex(hex);
+  ScriptedPolicyDigest digest;
+  std::copy(bytes.begin(), bytes.end(), digest.begin());
   return digest;
+}
+
+const ScriptedPolicyDigests &registeredDigests() {
+  static const ScriptedPolicyDigests digests{
+      decodeDigest(architectureDigestHex), decodeDigest(loadRecordsDigestHex)};
+  return digests;
 }
 
 llvm::Error adoptionError(std::errc code, llvm::StringRef message) {
@@ -56,14 +58,18 @@ llvm::Error adoptionError(ScriptedPolicyError error) {
     return adoptionError(std::errc::invalid_argument,
                          "unsupported TorchScript architecture value");
   case ScriptedPolicyError::ArchitectureMismatch:
-    return adoptionError(std::errc::invalid_argument,
-                         "architecture digest does not match");
+    return adoptionError(
+        std::errc::invalid_argument,
+        "architecture digest or archive load records do not match");
   case ScriptedPolicyError::NonfiniteParameter:
     return adoptionError(std::errc::invalid_argument,
                          "TorchScript parameter is nonfinite");
   case ScriptedPolicyError::InvalidLogitScale:
     return adoptionError(std::errc::invalid_argument,
                          "logit_scale is outside [1, 8]");
+  case ScriptedPolicyError::PayloadTooLarge:
+    return adoptionError(std::errc::invalid_argument,
+                         "archive exceeds the contract payload bound");
   }
   llvm_unreachable("unknown scripted policy error");
 }
@@ -76,7 +82,7 @@ correctionPolicyContract() {
       llvm::cantFail(
           evaluation::ModelParameterContractRef::get(identity, version, kind)),
       "docs/spec-ml-correction-policy.md",
-      maximumPayloadBytes,
+      maximumCorrectionPolicyPayloadBytes,
       AdoptedCorrectionPolicy::adopt,
       AdoptedCorrectionPolicy::encode,
   };
@@ -91,15 +97,25 @@ llvm::StringRef correctionPolicyContractText() {
   return text;
 }
 
+ScriptedPolicyError
+checkCorrectionPolicyInterface(std::string_view archive,
+                               std::string_view expectedContract) {
+  if (archive.size() > maximumCorrectionPolicyPayloadBytes)
+    return ScriptedPolicyError::PayloadTooLarge;
+  if (llvm::StringRef(expectedContract) != correctionPolicyContractText())
+    return ScriptedPolicyError::ContractMismatch;
+  return adoptScriptedPolicy(archive, expectedContract, registeredDigests())
+      .error;
+}
+
 llvm::Expected<evaluation::OwnerValue>
 AdoptedCorrectionPolicy::adopt(llvm::ArrayRef<std::uint8_t> archive) {
-  if (archive.size() > maximumPayloadBytes)
-    return adoptionError(std::errc::invalid_argument,
-                         "archive exceeds the contract payload bound");
+  if (archive.size() > maximumCorrectionPolicyPayloadBytes)
+    return adoptionError(ScriptedPolicyError::PayloadTooLarge);
   const auto bytes = llvm::StringRef(
       reinterpret_cast<const char *>(archive.data()), archive.size());
   auto result = adoptScriptedPolicy(bytes, correctionPolicyContractText(),
-                                    registeredArchitecture());
+                                    registeredDigests());
   if (result.error != ScriptedPolicyError::None)
     return adoptionError(result.error);
   return evaluation::OwnerValue::get(
