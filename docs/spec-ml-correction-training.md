@@ -340,6 +340,7 @@ Loom supplies only RLlib extension points, each adding a feature RLlib lacks:
 | Extension | RLlib extension point | Feature |
 |---|---|---|
 | environment | registered env creator | the correction environment |
+| sampling | CPU EnvRunner, connectors, and LearnerGroup | owned observations and whole trajectories |
 | policy module | Torch `RLModule` | encoder, anchor and hardware heads, critic, and outcome heads |
 | action distribution | Torch action distribution | the contract's masked autoregressive distribution |
 | PPO learner | subclass of the PPO Torch learner | outcome-head losses, gradient channels, parameter groups, and the KL coefficient floor |
@@ -477,7 +478,10 @@ the scheduled rate.
 ## Sampling
 
 Sampling is RLlib's. Env runners are CPU processes with accelerator devices
-hidden, and learners own the accelerators.
+hidden, and learners own the accelerators. `CorrectionEnvRunner` masks CUDA
+inside each Ray actor before module construction and uses the actor's
+configured CPU thread settings. The runner copies every member of each
+reset and transition observation before RLlib stores it in an episode.
 
 When acting, the env runner's RLModule scores anchors, samples one, obtains
 that anchor's candidate set from `loomml._core` on the observation copy, and
@@ -493,13 +497,21 @@ distribution checks the value logits against the recorded support before
 normalizing them. Learners read the same candidate set from the batch to
 score the taken anchor's values. Learners allocate
 accelerators only after the corpus, curriculum, and environment fingerprint
-are sealed. RLlib synchronizes weights to env runners after each update.
+are sealed. The driver hands the prepared curriculum, corpus digest, and
+environment fingerprint to `CorrectionPPOConfig.seal_sampling` before building
+the algorithm or requesting its Tune placement group. Curriculum callbacks
+can read the sealed curriculum through the runner's config. RLlib
+synchronizes weights to env runners after each update.
 
 Learner batches hold only complete, terminated episodes: the recipe sets
 RLlib's `batch_mode` to `complete_episodes`, so an env runner returns only
-episodes that have terminated. GAE runs over whole episodes with no
-fragment-end bootstrap, and an episode that shutdown or a tail
-`InternalError` discards never reaches a learner.
+episodes that have terminated. The runner meets the transition quota by
+collecting whole episodes, and the LearnerGroup balances transition counts
+across learners without splitting episodes. The learner connector uses
+RLlib's terminal flags and GAE over the real transitions of each episode.
+An episode that shutdown or a tail `InternalError` discards never reaches a
+learner. Curriculum callbacks receive RLlib's reset and episode end events,
+including the root from reset info on each completed episode.
 
 Validation evaluation runs in a separate CPU process, through the native
 kernel, on bundles exported from checkpoints, so it never shares learner

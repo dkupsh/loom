@@ -1,0 +1,197 @@
+"""CPU sampling and whole-episode PPO configuration for correction."""
+
+import os
+from copy import deepcopy
+from dataclasses import dataclass
+
+import ray
+from gymnasium.vector import VectorObservationWrapper
+from ray import cloudpickle
+from ray.rllib.algorithms.ppo import PPO, PPOConfig
+from ray.rllib.connectors.learner import (
+    AddColumnsFromEpisodesToTrainBatch,
+    AddObservationsFromEpisodesToBatch,
+    BatchIndividualItems,
+    GeneralAdvantageEstimation,
+    NumpyToTensor,
+)
+from ray.rllib.core.rl_module.rl_module import RLModuleSpec
+from ray.rllib.env.single_agent_env_runner import SingleAgentEnvRunner
+
+from .connectors import (
+    WholeEpisodeLearnerGroup,
+    WholeEpisodeLossMask,
+    require_complete_episodes,
+)
+from .module import CorrectionRLModule
+
+
+class _CopyObservations(VectorObservationWrapper):
+    def observations(self, observations):
+        # Copy at the Gym boundary, before RLlib inserts its reset and transition
+        # observations into episodes. Native buffers can be overwritten in place.
+        return deepcopy(observations)
+
+
+class CorrectionEnvRunner(SingleAgentEnvRunner):
+    """Sample correction trajectories in a CPU-only Ray actor."""
+
+    def __init__(self, *, config, **kwargs):
+        if not ray.is_initialized() or ray.get_runtime_context().get_actor_id() is None:
+            raise ValueError("correction sampling requires a separate Ray actor")
+        if config.num_gpus_per_env_runner != 0:
+            raise ValueError("correction env runners require zero GPUs")
+        # The fork can leave inherited visibility unchanged for zero-device
+        # actors. Set it here in the isolated process before module creation.
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        super().__init__(config=config, **kwargs)
+
+    def make_env(self):
+        super().make_env()
+        self.env = _CopyObservations(self.env)
+
+    def sample(
+        self,
+        *,
+        num_timesteps=None,
+        num_episodes=None,
+        explore=None,
+        random_actions=False,
+        force_reset=False,
+    ):
+        if random_actions or (num_timesteps is not None and num_episodes is not None):
+            raise ValueError("correction sampling requires policy actions and one sampling quota")
+        if num_episodes is not None:
+            episodes = super().sample(num_episodes=num_episodes, explore=explore)
+            require_complete_episodes(episodes)
+            return episodes
+
+        minimum = (
+            num_timesteps
+            if num_timesteps is not None
+            else self.config.get_rollout_fragment_length(self.worker_index)
+        )
+        # A timestep quota on the base runner would cut in-progress episodes.
+        episodes, rows = [], 0
+        while rows < minimum:
+            complete = super().sample(explore=explore, force_reset=force_reset)
+            require_complete_episodes(complete)
+            episodes.extend(complete)
+            rows += sum(map(len, complete))
+        return episodes
+
+
+@dataclass(frozen=True)
+class CorrectionSamplingSeal:
+    corpus_digest: str
+    environment_fingerprint: bytes
+    _curriculum_snapshot: bytes
+
+    @property
+    def curriculum(self):
+        """Return the prepared curriculum from its immutable snapshot."""
+        return cloudpickle.loads(self._curriculum_snapshot)
+
+
+class CorrectionPPO(PPO):
+    @classmethod
+    def get_default_config(cls):
+        return CorrectionPPOConfig(algo_class=cls)
+
+
+class CorrectionPPOConfig(PPOConfig):
+    """Wire correction sampling into RLlib before building the Tune trial."""
+
+    artificial_rows_per_chunk = 0
+
+    def __init__(self, algo_class=None):
+        super().__init__(algo_class=algo_class or CorrectionPPO)
+        self.sampling_seal = None
+        self.environment(disable_env_checking=True, clip_actions=False, normalize_actions=False)
+        self.env_runners(
+            env_runner_cls=CorrectionEnvRunner,
+            create_local_env_runner=False,
+            num_gpus_per_env_runner=0,
+            gym_env_vectorize_mode="sync",
+            batch_mode="complete_episodes",
+            rollout_fragment_length=64,
+        )
+        self.learners(add_default_connectors_to_learner_pipeline=False)
+        self.fault_tolerance(restart_failed_sub_environments=True)
+        self.rl_module(rl_module_spec=RLModuleSpec(module_class=CorrectionRLModule))
+
+    def seal_sampling(self, *, corpus_digest, curriculum, environment_fingerprint):
+        """Install the prepared inputs before requesting learner resources."""
+        if self.sampling_seal is not None:
+            raise ValueError("correction sampling inputs are already sealed")
+        if (
+            not isinstance(corpus_digest, str)
+            or len(corpus_digest) != 64
+            or any(digit not in "0123456789abcdef" for digit in corpus_digest)
+            or not isinstance(environment_fingerprint, bytes)
+            or len(environment_fingerprint) != 32
+            or curriculum is None
+        ):
+            raise ValueError("correction sampling requires a corpus, curriculum and fingerprint")
+        self.sampling_seal = CorrectionSamplingSeal(
+            corpus_digest, environment_fingerprint, cloudpickle.dumps(curriculum)
+        )
+        return self
+
+    def _require_sampling_seal(self):
+        if not isinstance(self.sampling_seal, CorrectionSamplingSeal):
+            raise ValueError("seal correction sampling before building learners")
+
+    def validate(self):
+        self._require_sampling_seal()
+        super().validate()
+        if self.in_evaluation:
+            return
+        if (
+            self.env_runner_cls is None
+            or not issubclass(self.env_runner_cls, CorrectionEnvRunner)
+            or self.create_local_env_runner
+            or self.num_env_runners < 1
+            or self.num_gpus_per_env_runner != 0
+            or self.gym_env_vectorize_mode != "sync"
+            or self.batch_mode != "complete_episodes"
+            or not self.restart_failed_sub_environments
+        ):
+            raise ValueError("correction PPO requires complete-episode CPU env runners")
+        if (
+            not self.enable_rl_module_and_learner
+            or not self.enable_env_runner_and_connector_v2
+            or self.is_multi_agent
+            or not self.use_gae
+            or self.add_default_connectors_to_learner_pipeline
+            or self.num_aggregator_actors_per_learner
+        ):
+            raise ValueError("correction PPO requires its single-agent whole-episode pipeline")
+
+    def build_learner_group(
+        self, *, env=None, spaces=None, rl_module_spec=None, placement_group=None
+    ):
+        self._require_sampling_seal()
+        if rl_module_spec is None:
+            rl_module_spec = self.get_multi_rl_module_spec(env=env, spaces=spaces)
+        return WholeEpisodeLearnerGroup(
+            config=self, module_spec=rl_module_spec, placement_group=placement_group
+        )
+
+    def build_learner(self, **kwargs):
+        self._require_sampling_seal()
+        return super().build_learner(**kwargs)
+
+    def build_learner_connector(self, input_observation_space, input_action_space, device=None):
+        pipeline = super().build_learner_connector(
+            input_observation_space, input_action_space, device=device
+        )
+        pipeline.prepend(WholeEpisodeLossMask())
+        pipeline.append(AddObservationsFromEpisodesToBatch(as_learner_connector=True))
+        pipeline.append(AddColumnsFromEpisodesToTrainBatch())
+        pipeline.append(BatchIndividualItems(multi_agent=False))
+        pipeline.append(NumpyToTensor(as_learner_connector=True, device=device))
+        # The fork's terminal flag gates both the bootstrap and the recurrence.
+        # A real terminal transition needs no extra row for either calculation.
+        pipeline.append(GeneralAdvantageEstimation(gamma=self.gamma, lambda_=self.lambda_))
+        return pipeline
