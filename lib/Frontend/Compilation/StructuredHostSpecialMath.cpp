@@ -65,8 +65,7 @@ llvm::Error exceedsStagingCapacity() {
 bool hasClosedAcyclicCallers(mlir::ModuleOp module,
                             llvm::ArrayRef<mlir::LLVM::LLVMFuncOp> hosts,
                             llvm::StringRef entrySymbol) {
-  if (auto assembly = module->getAttrOfType<mlir::ArrayAttr>("llvm.module_asm");
-      assembly && !assembly.empty())
+  if (hasModuleAssembly(module))
     return false;
   const mlir::CallGraph graph(module);
   using Node = mlir::CallGraphNode;

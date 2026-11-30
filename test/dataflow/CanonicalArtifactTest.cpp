@@ -10,7 +10,6 @@
 #include "Dataflow/IR/OperationSchema.h"
 
 #include "Common/ArtifactStore.h"
-#include "Common/LLVMCallBoundary.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/DLTI/DLTI.h"
@@ -94,53 +93,6 @@ mlir::OwningOpRef<mlir::ModuleOp> parse(const char *test,
   if (!module)
     fail(test, "failed to parse fixture");
   return module;
-}
-
-void testDeallocationCallbackGuarantee() {
-  const char *test = "deallocation callback guarantee";
-  const std::string declarations = R"mlir(
-    llvm.func @_ZdlPvm(!llvm.ptr, i64)
-    llvm.func @_ZdaPvSt11align_val_tRKSt9nothrow_t(!llvm.ptr, i64, !llvm.ptr)
-    llvm.func @_Znwm(i64) -> !llvm.ptr
-    llvm.func @malloc(i64) -> !llvm.ptr
-    llvm.func @inspect(!llvm.ptr) attributes {nocallback}
-  )mlir";
-  auto normal = parse(test, "module {" + declarations +
-                                "llvm.func @free(!llvm.ptr)\n}");
-  auto replaced = parse(test, "module {" + declarations + R"mlir(
-    llvm.func @free(%storage: !llvm.ptr) {
-      llvm.return
-    }
-  })mlir");
-  auto assembly = parse(
-      test, R"mlir(module attributes {llvm.module_asm = [".globl free"]} {)mlir" +
-                declarations + "llvm.func @free(!llvm.ptr)\n}");
-  LLVMCallbackGuarantees native(*normal, LLVMCallbackRuntime::NativeJit);
-  LLVMCallbackGuarantees guest(*normal, LLVMCallbackRuntime::AttributeOnly);
-  LLVMCallbackGuarantees overridden(*replaced, LLVMCallbackRuntime::NativeJit);
-  LLVMCallbackGuarantees nativeWithAsm(*assembly, LLVMCallbackRuntime::NativeJit);
-  for (llvm::StringRef name :
-       {"free", "_ZdlPvm", "_ZdaPvSt11align_val_tRKSt9nothrow_t"}) {
-    require(test, native.hasNoCallbackGuarantee(
-                      normal->lookupSymbol<mlir::LLVM::LLVMFuncOp>(name)),
-            "the default deallocation contract was unavailable");
-    require(test, !guest.hasNoCallbackGuarantee(
-                       normal->lookupSymbol<mlir::LLVM::LLVMFuncOp>(name)),
-            "the guest assumed the native deallocation contract");
-    require(test, !overridden.hasNoCallbackGuarantee(
-                       replaced->lookupSymbol<mlir::LLVM::LLVMFuncOp>(name)),
-            "a replacement deallocator retained the default contract");
-    require(test, !nativeWithAsm.hasNoCallbackGuarantee(
-                       assembly->lookupSymbol<mlir::LLVM::LLVMFuncOp>(name)),
-            "module assembly retained the native deallocation contract");
-  }
-  for (llvm::StringRef name : {"_Znwm", "malloc"})
-    require(test, !native.hasNoCallbackGuarantee(
-                       normal->lookupSymbol<mlir::LLVM::LLVMFuncOp>(name)),
-            "the deallocation contract admitted an allocator");
-  require(test, nativeWithAsm.hasNoCallbackGuarantee(
-                    assembly->lookupSymbol<mlir::LLVM::LLVMFuncOp>("inspect")),
-          "module assembly obscured the explicit nocallback attribute");
 }
 
 CanonicalDataflowArtifact finalize(const char *test, llvm::StringRef text) {
@@ -1510,6 +1462,24 @@ module {
     llvm.call @dispatch(%callback) : (!llvm.ptr) -> ()
     llvm.return
   }
+  llvm.func @inline_assembly_helper() {
+    %callback = llvm.mlir.addressof @owner : !llvm.ptr
+    llvm.inline_asm has_side_effects "call $0", "r" %callback : (!llvm.ptr) -> ()
+    llvm.return
+  }
+  llvm.func @inline_assembly_entry() {
+    llvm.call @inline_assembly_helper() : () -> ()
+    llvm.return
+  }
+  llvm.func @assembly_callback() {
+    llvm.inline_asm has_side_effects "call owner", "" : () -> ()
+    llvm.return
+  }
+  llvm.func @assembly_callback_entry() {
+    %callback = llvm.mlir.addressof @assembly_callback : !llvm.ptr
+    llvm.call @dispatch(%callback) : (!llvm.ptr) -> ()
+    llvm.return
+  }
   llvm.func @private_callback_slot_entry() {
     %one = llvm.mlir.constant(1 : i64) : i64
     %slot = llvm.alloca %one x !llvm.ptr : (i64) -> !llvm.ptr
@@ -1566,13 +1536,27 @@ module {
   for (const char *entry :
        {"unknown_entry", "recursive_entry", "owner_with_recursive_descendant",
         "escaped_callback_entry", "callback_only_entry", "stored_callback_entry",
-        "global_callback_entry", "chained_callback_entry"}) {
+        "global_callback_entry", "chained_callback_entry",
+        "inline_assembly_entry", "assembly_callback_entry"}) {
     auto unproved = view.projectRootThreadLaunchesReachableFromAbiEntry(entry);
     require(test, !unproved, "an unproved closure was admitted");
     require(test, llvm::errorToErrorCode(unproved.takeError()) ==
                       std::errc::not_supported,
             "an unproved closure lost its unsupported result");
   }
+
+  std::string moduleAssemblySource = source;
+  moduleAssemblySource.replace(
+      moduleAssemblySource.find("module {"), sizeof("module {") - 1,
+      R"mlir(module attributes {llvm.module_asm = [".globl owner"]} {)mlir");
+  auto moduleAssembly = finalize(test, moduleAssemblySource);
+  auto moduleAssemblyRoots =
+      moduleAssembly.view().projectRootThreadLaunchesReachableFromAbiEntry(
+          "direct_entry");
+  require(test, !moduleAssemblyRoots &&
+                    llvm::errorToErrorCode(moduleAssemblyRoots.takeError()) ==
+                        std::errc::not_supported,
+          "module assembly acquired a closed root invocation proof");
 
   const std::string modulePrefix = source.substr(0, source.find_last_of('}'));
   auto constructed = finalize(test, modulePrefix + R"mlir(
@@ -1602,7 +1586,7 @@ module {
 )mlir");
   auto unproved =
       constructed.view().projectRootThreadLaunchesReachableFromAbiEntry(
-          "constructor_slot_entry", LLVMCallbackRuntime::NativeJit);
+          "constructor_slot_entry");
   require(test, !unproved &&
                     llvm::errorToErrorCode(unproved.takeError()) ==
                         std::errc::not_supported,
@@ -1740,7 +1724,6 @@ module {
 } // namespace
 
 int main() {
-  testDeallocationCallbackGuarantee();
   canonicalInvariance();
   reconvergentCardinalityRejection();
   artifactStoreRoundTrip();

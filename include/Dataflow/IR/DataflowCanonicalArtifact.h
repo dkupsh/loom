@@ -37,10 +37,6 @@ class MLIRContext;
 class Operation;
 } // namespace mlir
 
-namespace loom {
-enum class LLVMCallbackRuntime;
-} // namespace loom
-
 namespace dataflow {
 
 class CanonicalDataflowArtifact;
@@ -302,9 +298,6 @@ public:
   llvm::Expected<std::vector<RootThreadLaunchRef>>
   projectRootThreadLaunchesReachableFromAbiEntry(
       llvm::StringRef entrySymbol) const;
-  llvm::Expected<std::vector<RootThreadLaunchRef>>
-  projectRootThreadLaunchesReachableFromAbiEntry(
-      llvm::StringRef entrySymbol, loom::LLVMCallbackRuntime runtime) const;
 
   /// Enumerate the complete direct, nonrecursive invocation paths from one
   /// exact ABI entry to the callable that owns `root`. Paths are in execution

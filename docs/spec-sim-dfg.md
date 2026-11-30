@@ -132,16 +132,11 @@ Global constructors and destructors can run independently of the selected
 entry. A defined function used by any symbol reference other than a direct
 callee or tracked address is an additional callback entry. A callback entry
 whose direct callees reach an evaluated owner makes its invocation paths
-`Unsupported`.
-The analysis assumes that an external with a `nocallback` guarantee does
-not retain a pointer argument. HostCore staging uses the LLVM attribute
-alone. Native replay can also use a library guarantee in the closed JIT
-module with the loom sysroot runtime. An external C `free` or replaceable
-C++ `operator delete` or `operator delete[]` declaration qualifies when
-the module defines no replacement in the deallocation family and contains
-no module assembly. The default libstdc++ deallocators delegate to `free`,
-and the glibc 2.34 or newer runtime has no `__free_hook`. This contract
-covers sized, aligned, and nothrow forms.
+`Unsupported`. A module containing assembly cannot provide a closed
+invocation proof for a root owner. Inline assembly in the entry or callback
+closure also makes the paths `Unsupported`.
+The analysis assumes that an external with LLVM's `nocallback` attribute
+does not retain a pointer argument.
 For operation-owned Spatial ownership, it consumes the exact invocation-local
 ownership derivation, reimports that derivation's parent Structured Program,
 reapplies the selected typed decision without changing ownership, and observes

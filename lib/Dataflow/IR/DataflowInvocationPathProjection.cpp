@@ -34,10 +34,15 @@ llvm::Error unsupportedInvocation(const llvm::Twine &message) {
       "dataflow_direct_invocation_invalid: " + message);
 }
 
+llvm::Error unsupportedInlineAssembly(mlir::LLVM::LLVMFuncOp function) {
+  return unsupportedInvocation(
+      "application invocation closure contains inline assembly in '" +
+      function.getSymName() + "'");
+}
+
 class CallbackEscapeProjection {
   mlir::ModuleOp module;
   mlir::LLVM::LLVMFuncOp entry;
-  const loom::LLVMCallbackGuarantees &guarantees;
   bool hasOpaqueDeclaration;
   mlir::SymbolTableCollection symbols;
   llvm::SmallPtrSet<mlir::Operation *, 32> reachable;
@@ -195,7 +200,7 @@ class CallbackEscapeProjection {
         if (!callee)
           return true;
         if (callee.isExternal()) {
-          if (!guarantees.hasNoCallbackGuarantee(callee))
+          if (!loom::hasNoCallbackGuarantee(callee))
             return true;
           if (call->getNumResults() != 0)
             llvm::append_range(pending, call->getResults());
@@ -225,13 +230,21 @@ class CallbackEscapeProjection {
       if (llvm::is_contained(owners, function.getOperation()))
         return unproved();
       if (function.isExternal()) {
-        hasOpaqueDeclaration |= !guarantees.hasNoCallbackGuarantee(function);
+        hasOpaqueDeclaration |= !loom::hasNoCallbackGuarantee(function);
         continue;
       }
       if (!callbackReachable.insert(function).second)
         continue;
       reachable.insert(function);
-      auto scanned = function.walk([&](mlir::CallOpInterface call) {
+      bool hasInlineAssembly = false;
+      auto scanned = function.walk([&](mlir::Operation *operation) {
+        if (llvm::isa<mlir::LLVM::InlineAsmOp>(operation)) {
+          hasInlineAssembly = true;
+          return mlir::WalkResult::interrupt();
+        }
+        auto call = llvm::dyn_cast<mlir::CallOpInterface>(operation);
+        if (!call)
+          return mlir::WalkResult::advance();
         auto callee = llvm::dyn_cast_or_null<mlir::LLVM::LLVMFuncOp>(
             call.resolveCallableInTable(&symbols));
         if (!callee)
@@ -240,7 +253,8 @@ class CallbackEscapeProjection {
         return mlir::WalkResult::advance();
       });
       if (scanned.wasInterrupted())
-        return unproved();
+        return hasInlineAssembly ? unsupportedInlineAssembly(function)
+                                 : unproved();
     }
     return llvm::Error::success();
   }
@@ -275,10 +289,8 @@ class CallbackEscapeProjection {
 
 public:
   CallbackEscapeProjection(mlir::ModuleOp module, mlir::LLVM::LLVMFuncOp entry,
-                           const loom::LLVMCallbackGuarantees &guarantees,
                            bool hasOpaqueDeclaration)
-      : module(module), entry(entry), guarantees(guarantees),
-        hasOpaqueDeclaration(hasOpaqueDeclaration) {}
+      : module(module), entry(entry), hasOpaqueDeclaration(hasOpaqueDeclaration) {}
 
   void addReachable(mlir::Operation *function) { reachable.insert(function); }
 
@@ -324,7 +336,6 @@ class DirectInvocationClosure {
   llvm::SmallPtrSet<mlir::Operation *, 16> active;
   llvm::SmallVector<mlir::LLVM::LLVMFuncOp> recursive;
   bool hasOpaqueDeclaration = false;
-  loom::LLVMCallbackGuarantees guarantees;
 
   llvm::SmallPtrSet<mlir::Operation *, 16>
   ancestors(llvm::ArrayRef<mlir::Operation *> owners) const {
@@ -341,10 +352,6 @@ class DirectInvocationClosure {
   }
 
 public:
-  DirectInvocationClosure(mlir::ModuleOp module,
-                          loom::LLVMCallbackRuntime runtime)
-      : guarantees(module, runtime) {}
-
   // Discover every resolved edge once. An unrelated recursive helper cannot
   // obscure an invocation, but an indirect or unresolved edge still can.
   llvm::Error collect(mlir::LLVM::LLVMFuncOp function) {
@@ -359,6 +366,10 @@ public:
     function.walk([&](mlir::Operation *operation) {
       if (error)
         return mlir::WalkResult::interrupt();
+      if (llvm::isa<mlir::LLVM::InlineAsmOp>(operation)) {
+        error = unsupportedInlineAssembly(function);
+        return mlir::WalkResult::interrupt();
+      }
       if (!mlir::isa<mlir::LLVM::CallOp, mlir::LLVM::InvokeOp>(operation))
         return mlir::WalkResult::advance();
       auto call = mlir::cast<mlir::CallOpInterface>(operation);
@@ -382,7 +393,7 @@ public:
         return mlir::WalkResult::interrupt();
       }
       if (callee.isExternal()) {
-        hasOpaqueDeclaration |= !guarantees.hasNoCallbackGuarantee(callee);
+        hasOpaqueDeclaration |= !loom::hasNoCallbackGuarantee(callee);
         return mlir::WalkResult::advance();
       }
       calls.push_back({call, callee});
@@ -407,9 +418,11 @@ public:
                           llvm::ArrayRef<mlir::Operation *> owners) const {
     if (owners.empty())
       return llvm::Error::success();
+    if (loom::hasModuleAssembly(module))
+      return unsupportedInvocation("application invocation closure contains "
+                                   "module assembly");
     {
-      CallbackEscapeProjection callbacks(module, entry, guarantees,
-                                         hasOpaqueDeclaration);
+      CallbackEscapeProjection callbacks(module, entry, hasOpaqueDeclaration);
       for (mlir::Operation *function : llvm::make_first_range(edges))
         callbacks.addReachable(function);
       if (llvm::Error error = callbacks.requireProvablePaths(owners))
@@ -472,13 +485,6 @@ public:
 llvm::Expected<std::vector<RootThreadLaunchRef>>
 CanonicalDataflowProgramView::projectRootThreadLaunchesReachableFromAbiEntry(
     llvm::StringRef entrySymbol) const {
-  return projectRootThreadLaunchesReachableFromAbiEntry(
-      entrySymbol, loom::LLVMCallbackRuntime::AttributeOnly);
-}
-
-llvm::Expected<std::vector<RootThreadLaunchRef>> CanonicalDataflowProgramView::
-    projectRootThreadLaunchesReachableFromAbiEntry(
-        llvm::StringRef entrySymbol, loom::LLVMCallbackRuntime runtime) const {
   if (entrySymbol.empty())
     return llvm::createStringError(llvm::inconvertibleErrorCode(),
                                    "application ABI entry symbol is empty");
@@ -491,7 +497,7 @@ llvm::Expected<std::vector<RootThreadLaunchRef>> CanonicalDataflowProgramView::
 
   std::vector<RootThreadLaunchRef> roots;
   llvm::SmallVector<mlir::Operation *> owners;
-  DirectInvocationClosure closure(module_, runtime);
+  DirectInvocationClosure closure;
   // Preserve the empty-root case, which has no invocation to project.
   if (!rootThreadLaunches_.empty())
     if (llvm::Error error = closure.collect(entry))
@@ -527,8 +533,7 @@ CanonicalDataflowProgramView::projectRootThreadInvocationPathsFromAbiEntry(
       mlir::SymbolTable::lookupSymbolIn(module_, entrySymbol));
   if (!entry || entry.isExternal())
     return invocationPathError("entry or target is not a defined LLVM callable");
-  DirectInvocationClosure closure(module_,
-                                  loom::LLVMCallbackRuntime::AttributeOnly);
+  DirectInvocationClosure closure;
   if (llvm::Error error = closure.collect(entry))
     return error;
   if (llvm::Error error =
