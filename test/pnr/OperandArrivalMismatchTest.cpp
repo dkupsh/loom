@@ -1535,7 +1535,9 @@ void partialCandidateWorkflow() {
   require(rejectedSeed &&
               rejectedSeed->reason ==
                   InvalidSpatialPnrGenerationReason::FrozenInput &&
-              rejectedSeed->accounting == SpatialPnrGenerationAccounting{},
+              rejectedSeed->accounting == SpatialPnrGenerationAccounting{} &&
+              llvm::StringRef(rejectedSeed->diagnostic)
+                  .contains("does not accept a transferred seed"),
           "learned correction admitted a transferred seed");
   const auto reserved = invoke(exhaustive, recordedInputs, 1);
   const auto *restoredMappings =
