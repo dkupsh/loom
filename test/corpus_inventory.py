@@ -8,10 +8,12 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from collections import Counter
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Sequence
 
@@ -473,7 +475,98 @@ def load_workload_inventory(repo_root: Path = ROOT) -> tuple[ProgramWorkload, ..
         raise InventoryError("operator gate execution count is stale")
     if expected_suite_counts != dict(sorted(suite_counts.items())):
         raise InventoryError("operator gate suite counts are stale")
+    _validate_cmsis_nn_declarations(
+        root,
+        external_root,
+        str(provenance["cmsis_nn_revision"]),
+        tuple(workload for workload in workloads if workload.suite == "cmsis-nn"),
+    )
     return tuple(workloads)
+
+
+_CMSIS_NN_HEADERS = ("Include/arm_nnfunctions.h", "Include/arm_nnsupportfunctions.h")
+_CMSIS_NN_DECLARATION_TARGETS = {
+    PORTABLE_SCALAR_TARGET_PROFILE: ("--target=riscv64-unknown-elf",),
+    "dsp": ("--target=arm-none-eabi", "-mcpu=cortex-m4"),
+    "mve": ("--target=arm-none-eabi", "-mcpu=cortex-m55", "-mfloat-abi=hard"),
+}
+_CMSIS_NN_FUNCTION_TYPE = re.compile(
+    r"([A-Za-z_][A-Za-z0-9_ *]*?)\s*\(([A-Za-z0-9_ *,]+)\)"
+)
+
+
+@lru_cache(maxsize=4)
+def _validate_cmsis_nn_declarations(
+    root: Path,
+    external_root: Path,
+    _revision: str,
+    workloads: tuple[ProgramWorkload, ...],
+) -> None:
+    # The importer verifies the checkout's revision and tracked cleanliness
+    # before reaching this cache. Include the row contracts in the cache key.
+    if not workloads:
+        return
+    clang = external_root / "llvm/build/bin/clang"
+    compiler = str(clang) if clang.is_file() else shutil.which("clang")
+    if not compiler:
+        raise InventoryError("Clang is required to validate pinned CMSIS-NN declarations")
+    nn_root = (external_root / "cmsis-nn").resolve()
+    probes: dict[tuple[str, tuple[str, ...]], list[str]] = {}
+    for workload in workloads:
+        producer = workload.producer
+        if isinstance(producer, CmsisNnGeneratedWorkloadProducer):
+            try:
+                owners = tuple(
+                    (nn_root / Path(definition).relative_to("externals/cmsis-nn"))
+                    .resolve().relative_to(nn_root).as_posix()
+                    for definition in producer.definitions
+                )
+            except ValueError as exc:
+                raise InventoryError(f"{workload.identity}: declaration owner escapes CMSIS-NN") from exc
+        else:
+            owners = _CMSIS_NN_HEADERS
+        profile = workload.target_profile
+        if profile not in _CMSIS_NN_DECLARATION_TARGETS:
+            raise InventoryError(f"{workload.identity}: no declaration probe for profile {profile}")
+        key = (profile, owners)
+        if key not in probes:
+            probes[key] = [f'#include {json.dumps(owner)}' for owner in owners]
+        source = probes[key]
+        source.append(f'#line 1 {json.dumps(workload.identity)}')
+        for call in workload.protocol:
+            matched = _CMSIS_NN_FUNCTION_TYPE.fullmatch(call.signature)
+            if (
+                not matched
+                or not matched[2].strip()
+                or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", call.symbol)
+            ):
+                raise InventoryError(f"{workload.identity}: malformed CMSIS-NN declaration contract")
+            result, parameters = matched.groups()
+            expected = f"loom_expected_{len(source)}"
+            source.append(f"typedef {result} {expected}({parameters});")
+            message = f"pinned declaration for {call.symbol} does not match {call.signature}"
+            source.append(
+                "_Static_assert(__builtin_types_compatible_p("
+                f"__typeof__({call.symbol}), {expected}), {json.dumps(message)});"
+            )
+
+    for (profile, _), source in probes.items():
+        command = [
+            compiler, "-fsyntax-only", "-ffreestanding",
+            *_CMSIS_NN_DECLARATION_TARGETS[profile],
+            "-I", str(root / "test/Inputs/cmsis-nn-declarations"),
+            "-I", str(nn_root / "Include"),
+            "-I", str(nn_root),
+            "-x", "c", "-",
+        ]
+        try:
+            completed = subprocess.run(
+                command, input="\n".join(source) + "\n", capture_output=True, text=True
+            )
+        except OSError as exc:
+            raise InventoryError(f"cannot check CMSIS-NN declarations with {compiler}") from exc
+        if completed.returncode:
+            raise InventoryError(f"CMSIS-NN declaration validation failed:\n{completed.stderr.strip()}")
 
 
 def _require_mapping(value: object, context: str) -> dict[str, object]:

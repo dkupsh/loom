@@ -186,13 +186,23 @@ verifyProductSourceOracle(const frontend::StructuredProgramCandidate &program,
   if (!observed)
     return observed.takeError();
   const auto &result = observed->returnValue;
-  auto matched = matchesProductOracle(oracle, result ? &*result : nullptr,
-                                      observed->memories, blobs);
-  if (!matched)
-    return matched.takeError();
-  if (!*matched)
+  auto comparison = compareProductOracle(oracle, result ? &*result : nullptr,
+                                         observed->memories, blobs);
+  if (!comparison)
+    return comparison.takeError();
+  switch (*comparison) {
+  case ProductOracleComparison::Match:
+    return llvm::Error::success();
+  case ProductOracleComparison::ReturnValueCount:
+    return invalid("product source oracle requires one return value");
+  case ProductOracleComparison::InvalidReturnValue:
+    return invalid("product source entry did not return zero");
+  case ProductOracleComparison::OutputObservationCount:
+    return invalid("product source oracle requires one output observation");
+  case ProductOracleComparison::OutputMismatch:
     return invalid("product source output differs from the manifest oracle");
-  return llvm::Error::success();
+  }
+  llvm_unreachable("unknown product oracle comparison");
 }
 
 llvm::Expected<dse::PreMappingExplorationOutcome> exploreApplicationPreMapping(

@@ -75,7 +75,6 @@ from corpus_d0_provenance import (  # noqa: E402
     dsp_build_evidence,
 )
 from corpus_nn_protocol import uses_private_cmsis_nn_adapter  # noqa: E402
-from corpus_workload_errors import CmsisNnProtocolSourceUnavailable  # noqa: E402
 from corpus_gate_outcome import CaseOutcome, CaseResult  # noqa: E402
 from corpus_gate_report import (  # noqa: E402
     CorpusGateReportContext,
@@ -1102,10 +1101,6 @@ def prepare_workload_providers(
                 for case in provider_cases:
                     try:
                         validate_cmsis_nn_harness_row(case, external_root)
-                    except CmsisNnProtocolSourceUnavailable as exc:
-                        results[case.identity] = StepFailure(
-                            RealFailure.WORKLOAD_PROVIDER_UNAVAILABLE, str(exc)
-                        )
                     except (OSError, WorkloadProviderError) as exc:
                         results[case.identity] = StepFailure(RealFailure.FINAL_LINK, str(exc))
                     else:

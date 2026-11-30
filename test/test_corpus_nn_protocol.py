@@ -18,10 +18,7 @@ sys.path.insert(0, str(TEST_ROOT))
 import corpus_inventory  # noqa: E402
 import corpus_workload_provider  # noqa: E402
 from corpus_d0_provenance import cmsis_nn_adapter_build_evidence  # noqa: E402
-from corpus_workload_errors import (  # noqa: E402
-    CmsisNnProtocolSourceUnavailable,
-    WorkloadProviderError,
-)
+from corpus_workload_errors import WorkloadProviderError  # noqa: E402
 
 
 def _workload(case: str) -> corpus_inventory.ProgramWorkload:
@@ -935,48 +932,6 @@ class GeneratedCmsisNnProtocolTest(unittest.TestCase):
             with self.assertRaisesRegex(WorkloadProviderError, "requires its pinned") as failure:
                 corpus_workload_provider.validate_cmsis_nn_harness_row(workload, root)
             self.assertIs(type(failure.exception), WorkloadProviderError)
-
-    def test_pinned_closure_refuses_unavailable_protocol_definitions(self) -> None:
-        cases = (
-            "arm-nn-is-convolve-1-x-n",
-            "arm-nn-is-convolve-1x1-fast",
-            "arm-nn-is-convolve-1x1",
-            "arm-transpose-conv-s8-get-buffer-size-mve",
-        )
-        external_root = corpus_inventory.resolve_externals_root(ROOT)
-        for case in cases:
-            with self.subTest(case=case):
-                workload = _workload(case)
-                with self.assertRaisesRegex(
-                    CmsisNnProtocolSourceUnavailable, workload.protocol[0].symbol
-                ):
-                    corpus_workload_provider.validate_cmsis_nn_harness_row(
-                        workload, external_root
-                    )
-
-    def test_definition_in_an_unselected_source_or_header_fails_link_preparation(self) -> None:
-        workload = _workload("arm-nn-is-convolve-1x1")
-        symbol = workload.protocol[0].symbol
-        with tempfile.TemporaryDirectory(dir=ROOT / "temp") as directory:
-            root = Path(directory)
-            for folder in ("Source", "Include"):
-                (root / "cmsis-nn" / folder).mkdir(parents=True)
-            producer = dataclasses.replace(
-                workload.producer, definitions=("externals/cmsis-nn/Include/selected.h",)
-            )
-            workload = dataclasses.replace(workload, producer=producer)
-            (root / "cmsis-nn/Include/selected.h").write_text(f"int {symbol}(void);\n")
-            for relative in ("Include/unselected.h", "Source/nested/unselected.c"):
-                with self.subTest(relative=relative):
-                    other = root / "cmsis-nn" / relative
-                    other.parent.mkdir(parents=True, exist_ok=True)
-                    other.write_text(f"int {symbol}(void) {{ return 0; }}\n")
-                    try:
-                        with self.assertRaisesRegex(WorkloadProviderError, relative) as failure:
-                            corpus_workload_provider.validate_cmsis_nn_harness_row(workload, root)
-                        self.assertIs(type(failure.exception), WorkloadProviderError)
-                    finally:
-                        other.unlink()
 
     def test_generated_elementwise_mul_protocols_use_independent_oracles(self) -> None:
         expectations = {

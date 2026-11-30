@@ -720,16 +720,10 @@ not be linked together.
 The checked-in representative conformance gate selects one real producer, one
 exact target profile, and one deterministic vector for each typed operator
 identity. `test/data/corpus-operator-gate-v1.jsonl` records that selection and
-its pinned-input provenance; `test/corpus_inventory.py` strictly imports it and
-rejects stale revisions, duplicate identities, or malformed rows. For the
-currently pinned inputs the gate is:
-
-| Suite | Representative operator executions |
-| --- | ---: |
-| LoomBench | 135 |
-| CMSIS-DSP | 571 |
-| CMSIS-NN | 186 |
-| Total | 892 |
+its pinned-input provenance. `test/corpus_inventory.py` checks the manifest's
+operator and suite counts against its rows and rejects stale revisions,
+duplicate identities, or malformed rows. The real workload inventory adds the
+selections from the application portfolio manifest and reports the total.
 
 Profiles, producer aliases, and additional vectors do not multiply this total.
 They remain extended coverage and may reuse the same final link and DSE result.
@@ -742,12 +736,11 @@ compiles that unit with an appended adapter that calls the private helper
 through its original ABI. The independent query vector calls the adapter
 through the linked operator protocol. Build evidence binds the generated
 source, the pinned dependency, the object, and the LLD prevailing-symbol
-resolution. Before reporting `workload-provider-unavailable` for a missing
-CMSIS-NN definition, the provider checks every `Source/**/*.c` file and the
-entire `Include/` tree in the pinned checkout. A symbol referenced outside a
-recognizable prototype blocks the absence refusal. An unresolved definition
-owner or an adapter source or digest mismatch fails final-link preparation.
-The inventory preserves each selection and its typed outcome.
+resolution. The inventory importer uses Clang type checks on the pinned
+declarations for every CMSIS-NN row, grouped by target profile and declaration
+owner. The checks include the private query's source file. A missing declaration
+or incompatible signature rejects the manifest. An unresolved definition owner
+or an adapter source or digest mismatch fails final-link preparation.
 
 A target profile is a general typed compiler and provider configuration, not a
 suite exception. The repository conformance profiles cover portable scalar

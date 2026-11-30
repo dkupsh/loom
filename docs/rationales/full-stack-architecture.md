@@ -273,8 +273,8 @@ never that proof.
 
 ## Why Real Applications Are A Separate Portfolio
 
-The 892-row corpus is broad operator evidence, not a substitute for complete
-applications. Its units intentionally isolate typed call protocols so failures
+The representative corpus provides broad evidence for individual operators.
+Its units intentionally isolate typed call protocols so failures
 can be localized and compilation work can be shared across vectors. That
 granularity does not exercise whole-program ownership, multi-stage data
 movement, cross-graph scheduling, SystemMapping, deployment, or sustained
@@ -288,10 +288,9 @@ kernel, and standalone softmax as aliases would conflate different protocols.
 Replacing those existing rows would discard valid corpus coverage. Keeping the
 new workflows outside the manifest would create a second application
 inventory. The selected closure therefore appends three ordinary LoomBench
-operator rows and advances the representative gate from 889 to 892 without
-removing or renaming any existing row. This preserves the manifest as the sole
-membership authority and lets each workflow retain its own source, protocol,
-and oracle.
+operator rows and preserves the existing selections. This keeps the manifest
+as the sole membership authority and gives each workflow its own source,
+protocol, and oracle.
 
 The real-application portfolio therefore starts with five complementary
 programs: bounded TinyML anomaly inference, a compact language-model kernel

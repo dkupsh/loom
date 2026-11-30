@@ -22,32 +22,36 @@
 
 namespace loom::application {
 
-llvm::Expected<bool>
-matchesProductOracle(const ProductOracleContract &contract,
+llvm::Expected<ProductOracleComparison>
+compareProductOracle(const ProductOracleContract &contract,
                      const sim::CanonicalValueSequence *returnValue,
                      llvm::ArrayRef<sim::MemoryObservationPayload> memories,
                      const BlobStore &blobs) {
   if (!returnValue || returnValue->tokenCount != 1 ||
-      returnValue->lanes.size() != 1 || memories.size() != 1)
-    return false;
+      returnValue->lanes.size() != 1)
+    return ProductOracleComparison::ReturnValueCount;
   const auto &lane = returnValue->lanes.front();
   if (lane.state != sim::SemanticState::Defined || lane.pointerTarget ||
       lane.bits.getBitWidth() != 32 || !lane.bits.isZero())
-    return false;
+    return ProductOracleComparison::InvalidReturnValue;
+  if (memories.size() != 1)
+    return ProductOracleComparison::OutputObservationCount;
   const auto *memory =
       std::get_if<sim::FullMemoryObservation>(&memories.front());
   if (!memory)
-    return false;
+    return ProductOracleComparison::OutputMismatch;
   auto expected = blobs.get(contract.expectedOutput);
   if (!expected)
     return expected.takeError();
-  return memory->bytes.size() == expected->size() &&
-         llvm::equal(
-             memory->bytes, *expected,
-             [](const sim::SemanticMemoryByte &actual, std::uint8_t byte) {
-               return actual.state == sim::SemanticState::Defined &&
-                      actual.value == byte;
-             });
+  if (memory->bytes.size() != expected->size() ||
+      !llvm::equal(
+          memory->bytes, *expected,
+          [](const sim::SemanticMemoryByte &actual, std::uint8_t byte) {
+            return actual.state == sim::SemanticState::Defined &&
+                   actual.value == byte;
+          }))
+    return ProductOracleComparison::OutputMismatch;
+  return ProductOracleComparison::Match;
 }
 
 namespace {
@@ -215,14 +219,14 @@ bool matchesExecutionProductOracle(
     return false;
   const auto *result =
       std::get_if<sim::PublishedValueResult>(&observations.valueResults.front());
-  auto matched = matchesProductOracle(*manifest.productOracle(),
-                                      result ? &result->value : nullptr,
-                                      observations.memories, blobs);
-  if (!matched) {
-    llvm::consumeError(matched.takeError());
+  auto comparison = compareProductOracle(*manifest.productOracle(),
+                                         result ? &result->value : nullptr,
+                                         observations.memories, blobs);
+  if (!comparison) {
+    llvm::consumeError(comparison.takeError());
     return false;
   }
-  return *matched;
+  return *comparison == ProductOracleComparison::Match;
 }
 
 llvm::Expected<evaluation::EvaluationModelResult> evaluateModel(

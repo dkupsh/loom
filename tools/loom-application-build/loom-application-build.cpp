@@ -9,10 +9,11 @@
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <chrono>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
-#include <optional>
 #include <vector>
 
 namespace {
@@ -185,6 +186,7 @@ int reportError(llvm::Error error) {
 } // namespace
 
 int main(int argc, char **argv) {
+  const auto invocationStart = std::chrono::steady_clock::now();
   llvm::InitLLVM init(argc, argv);
   llvm::InitializeAllTargetInfos();
   llvm::InitializeAllTargets();
@@ -217,7 +219,8 @@ int main(int argc, char **argv) {
   if (preMapping) {
     auto reference =
         (*invocation)
-            ->exportPreMappingFromFinalLink(finalLinkOutput, preMappingOutput);
+            ->exportPreMappingFromFinalLink(finalLinkOutput, preMappingOutput,
+                                            invocationStart);
     if (!reference)
       return reportError(reference.takeError());
     llvm::outs() << loom::formatArtifactLocalPayloadHex(

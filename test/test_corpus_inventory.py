@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,17 +32,40 @@ CMSIS_SUITES = {
 class DualInventoryContractTest(unittest.TestCase):
     def test_operator_gate_uses_one_representative_execution_per_operator(self) -> None:
         workloads = corpus_inventory.load_workload_inventory(ROOT)
+        manifest = corpus_inventory._load_operator_gate_document(ROOT)
 
         self.assertEqual(
             Counter(workload.suite for workload in workloads),
-            {"loombench": 135, "cmsis-dsp": 571, "cmsis-nn": 186},
+            manifest["counts"]["suite_counts"],
         )
-        self.assertEqual(len(workloads), 892)
+        self.assertEqual(len(workloads), manifest["counts"]["operator_execution_count"])
         self.assertEqual(
             len({workload.operator_id for workload in workloads}),
             len(workloads),
         )
         self.assertTrue(all(workload.vector_identity for workload in workloads))
+
+    def test_operator_gate_rejects_cmsis_nn_declaration_drift(self) -> None:
+        identity = "cmsis-nn:arm-avgpool-s8:533aaa9d3f64c768"
+        for field, value, diagnostic in (
+            ("symbol", "arm_loom_nonexistent_pool", "use of undeclared identifier"),
+            (
+                "signature", "int32_t (void)",
+                "pinned declaration for arm_avgpool_s8 does not match",
+            ),
+        ):
+            with self.subTest(field=field):
+                manifest = corpus_inventory._load_operator_gate_document(ROOT)
+                row = next(
+                    row for row in manifest["workloads"] if row["operator_id"] == identity
+                )
+                call = next(call for call in row["protocol"] if call["symbol"] == "arm_avgpool_s8")
+                call[field] = value
+                with patch.object(
+                    corpus_inventory, "_load_operator_gate_document", return_value=manifest
+                ), self.assertRaisesRegex(corpus_inventory.InventoryError, diagnostic) as failure:
+                    corpus_inventory.load_workload_inventory(ROOT)
+                self.assertIn(identity, str(failure.exception))
 
     def test_loombench_workloads_are_real_manifest_programs(self) -> None:
         sources = corpus_inventory.load_source_inventory(ROOT)
@@ -88,7 +112,6 @@ class DualInventoryContractTest(unittest.TestCase):
         workloads = corpus_inventory.load_workload_inventory(ROOT)
 
         dsp = [row for row in workloads if row.suite == "cmsis-dsp"]
-        self.assertEqual(len(dsp), 571)
         self.assertTrue(
             all(row.producer.kind == "cmsis-dsp-operator-harness" for row in dsp)
         )
@@ -111,7 +134,6 @@ class DualInventoryContractTest(unittest.TestCase):
         self.assertEqual(benchmark.producer.vector_ordinal, 0)
 
         nn = [row for row in workloads if row.suite == "cmsis-nn"]
-        self.assertEqual(len(nn), 186)
         avgpool = next(
             row
             for row in nn

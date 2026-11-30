@@ -126,30 +126,38 @@ productMappingRemainingTime(const void *opaque) {
 }
 
 llvm::Expected<ProductMappingExecutionDeadline>
-makeProductMappingExecutionDeadline(std::uint64_t requested) {
+makeProductMappingExecutionDeadline(
+    std::uint64_t requested,
+    MonotonicClock::time_point begin = MonotonicClock::now()) {
   if (requested == 0)
     return productError("loom_mapping_execution_policy_invalid",
                         "Mapping wall-time limit must be positive");
   constexpr std::uint64_t nanosecondsPerMillisecond = 1000000;
   if (requested >
-      std::numeric_limits<std::uint64_t>::max() / nanosecondsPerMillisecond)
+      std::numeric_limits<std::int64_t>::max() / nanosecondsPerMillisecond)
     return productError("loom_mapping_execution_policy_invalid",
                         "Mapping wall-time limit overflows nanoseconds");
-  const auto elapsed = std::chrono::system_clock::now().time_since_epoch();
-  const auto signedNow =
-      std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
-  if (signedNow <= 0)
+  const auto limit = std::chrono::milliseconds(requested);
+  const auto now = MonotonicClock::now();
+  if (begin > now ||
+      begin.time_since_epoch() < MonotonicClock::duration::zero() ||
+      begin > MonotonicClock::time_point::max() - limit)
+    return productError("loom_mapping_execution_policy_invalid",
+                        "monotonic clock cannot represent a Mapping deadline");
+  const auto unixNow = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count();
+  const auto elapsed = elapsedNanoseconds(begin);
+  if (unixNow <= 0 || static_cast<std::uint64_t>(unixNow) <= elapsed)
     return productError("loom_mapping_execution_policy_invalid",
                         "system clock cannot represent a Mapping deadline");
-  const std::uint64_t now = static_cast<std::uint64_t>(signedNow);
+  const std::uint64_t unixBegin = static_cast<std::uint64_t>(unixNow) - elapsed;
   const std::uint64_t duration = requested * nanosecondsPerMillisecond;
-  if (now > std::numeric_limits<std::uint64_t>::max() - duration)
+  if (unixBegin > std::numeric_limits<std::uint64_t>::max() - duration)
     return productError("loom_mapping_execution_policy_invalid",
                         "Mapping deadline overflows the system clock");
-  const auto begin = MonotonicClock::now();
-  return ProductMappingExecutionDeadline{
-      requested, now + duration, begin,
-      begin + std::chrono::milliseconds(requested)};
+  return ProductMappingExecutionDeadline{requested, unixBegin + duration, begin,
+                                         begin + limit};
 }
 
 class ProductMappingExecutionPolicyReporter final {
@@ -1406,7 +1414,8 @@ public:
 
   llvm::Expected<ArtifactRootReference>
   exportPreMappingFromFinalLink(llvm::StringRef finalLinkOutput,
-                                llvm::StringRef outputDirectory) {
+                                llvm::StringRef outputDirectory,
+                                MonotonicClock::time_point invocationStart) {
     if (!target_.portfolioInput ||
         !target_.portfolioInput->selection.build.productExecution)
       return productError(
@@ -1425,7 +1434,7 @@ public:
       return std::move(error);
 
     auto deadline = makeProductMappingExecutionDeadline(
-        options_.mappingWallTimeLimitMilliseconds);
+        options_.mappingWallTimeLimitMilliseconds, invocationStart);
     if (!deadline)
       return deadline.takeError();
     const ExecutionControlView executionControl{
@@ -1576,8 +1585,10 @@ ProductBuildInvocation::buildFromFinalLink(llvm::StringRef finalLinkOutput) {
 
 llvm::Expected<ArtifactRootReference>
 ProductBuildInvocation::exportPreMappingFromFinalLink(
-    llvm::StringRef finalLinkOutput, llvm::StringRef outputDirectory) {
-  return impl_->exportPreMappingFromFinalLink(finalLinkOutput, outputDirectory);
+    llvm::StringRef finalLinkOutput, llvm::StringRef outputDirectory,
+    std::chrono::steady_clock::time_point invocationStart) {
+  return impl_->exportPreMappingFromFinalLink(finalLinkOutput, outputDirectory,
+                                              invocationStart);
 }
 
 } // namespace loom::application
