@@ -408,8 +408,9 @@ encoder:
   anchor count, as in the shaping potential. The quality head predicts its
   value with squared error. Count targets come from the eight exact violation
   counts, and the quality target from the quality value, that the environment
-  reports in terminal `info`. A learner connector copies these targets to
-  every row of the complete episode before batching and minibatching. The
+  reports in terminal `info`. The learner decodes the count ordinals using
+  the native Mapping violation registry. A learner connector copies the targets
+  to every row of the complete episode before batching and minibatching. The
   terminal quality-presence bit masks out the quality target for an infeasible
   episode. RLlib's loss mask excludes any artificial rows it adds for GAE.
 
@@ -426,6 +427,10 @@ roots, of the start value of `v / (v + N)` and of the indicator `v = 0`; the
 `v / (v + N)` readout's bias is its prior, and the `P(v = 0)` readout's bias
 is the logit of its prior clamped to `[1/1000, 999/1000]`. The quality
 head's bias is the fixed value `1/2`.
+
+Training module setup requires priors computed from the admitted Train
+manifest. Each start row must carry the exact Mapping violation registry keys.
+Inference-only modules construct the actor without the training heads.
 
 ### Gradient Channels
 

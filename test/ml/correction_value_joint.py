@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import numpy as np
 import torch
+from ray import cloudpickle
 from ray.rllib.connectors.common import BatchIndividualItems, NumpyToTensor
 from ray.rllib.connectors.learner import (
     AddOneTsToEpisodesAndTruncate,
@@ -21,7 +22,7 @@ from ray.rllib.core.columns import Columns
 from ray.rllib.env.single_agent_episode import SingleAgentEpisode
 from ray.rllib.evaluation.postprocessing import Postprocessing
 
-from correction_actor_joint import _batch, actor_cases
+from correction_actor_joint import _batch, actor_cases, correction_manifest
 from loomml._core import correction as native
 from loomml.env.correction import (
     ACTION_SPACE,
@@ -31,16 +32,16 @@ from loomml.env.correction import (
     VIOLATIONS,
 )
 from loomml.rllib.correction.actor import GraphUnion, script_actor
-from loomml.rllib.correction.module import CorrectionRLModule
+from loomml.rllib.correction.module import CorrectionRLModule, CorrectionTrainingConfigError
 from loomml.rllib.correction.outcome_targets import (
+    COUNT_CHANNELS,
     OUTCOME_PRIORS,
     OUTCOME_TARGETS,
     AddCorrectionOutcomeTargets,
     outcome_priors_from_manifest,
 )
 from loomml.rllib.correction.value import pool_nodes
-from loomml.train._corpus_codec import canonical_bytes
-from loomml.train.corpus import CorrectionCorpusManifest, Split
+from loomml.train.corpus import Split
 
 
 def check_pooling():
@@ -60,24 +61,13 @@ def check_pooling():
     assert nodes.grad.isfinite().all()
 
 
-def manifest(split, starts):
-    correction, annealing = native.Corpus.current_replay()
-    return CorrectionCorpusManifest(split, canonical_bytes({
-        "schema": "loom.ml.correction_corpus 1.0",
-        "split": split.value,
-        "correction_replay_descriptor": correction,
-        "annealing_replay_descriptor": annealing,
-        "admitted": starts,
-        "rejected": [{"anchor_count": 999}],
-    }))
-
-
 def check_priors():
     kinds = (
-        "unrouted_obligation", "capacity_overuse", "tag_unassigned", "tag_conflict",
-        "hard_progress_violation", "progress_proof_debt",
-        "runtime_counterexample_violation", "selected_handshake_violation",
+        "UnroutedObligation", "CapacityOveruse", "TagUnassigned", "TagConflict",
+        "HardProgressViolation", "ProgressProofDebt",
+        "RuntimeCounterexampleViolation", "SelectedHandshakeViolation",
     )
+    assert tuple(native.mapping_violation_keys()) == kinds
     starts = [
         {"anchor_count": anchors, "start_violation_counts": dict(zip(kinds, counts))}
         for anchors, counts in (
@@ -85,18 +75,51 @@ def check_priors():
             (8, (0, 8, 1, 2, 3, 4, 5, 9)),
         )
     ]
-    priors = outcome_priors_from_manifest(manifest(Split.TRAIN, starts))
-    assert priors == {
-        "overuse": (0.5, 0.0), "other": (0.375, 0.5), "unrouted": (0.0, 1.0),
-    }
-    for wrong in (manifest(Split.VALIDATION, starts), manifest(Split.TRAIN, [])):
+    priors = outcome_priors_from_manifest(correction_manifest(Split.TRAIN, starts))
+    assert priors.counts == ((0.5, 0.0), (0.375, 0.5), (0.0, 1.0))
+    for wrong in (
+        correction_manifest(Split.VALIDATION, starts),
+        correction_manifest(Split.TRAIN, []),
+    ):
         try:
             outcome_priors_from_manifest(wrong)
         except ValueError:
             pass
         else:
             raise AssertionError("accepted an invalid Train prior source")
+
+    # A same-sized substitution catches acceptance based only on cardinality.
+    counts = starts[0]["start_violation_counts"].copy()
+    del counts["TagUnassigned"]
+    counts["wrong_kind"] = 3
+    wrong = {**starts[0], "start_violation_counts": counts}
+    try:
+        outcome_priors_from_manifest(correction_manifest(Split.TRAIN, [wrong]))
+    except ValueError as error:
+        assert "Mapping registry" in str(error)
+    else:
+        raise AssertionError("accepted an unknown Mapping violation key")
     return priors
+
+
+def check_setup(priors):
+    spaces = {"observation_space": OBSERVATION_SPACE, "action_space": ACTION_SPACE}
+    raw_priors = {
+        channel.value: pair for channel, pair in zip(COUNT_CHANNELS, priors.counts)
+    }
+    for config in (None, {}, {OUTCOME_PRIORS: raw_priors}):
+        try:
+            CorrectionRLModule(**spaces, model_config=config)
+        except CorrectionTrainingConfigError:
+            pass
+        else:
+            raise AssertionError("accepted training configuration without manifest priors")
+    inference = CorrectionRLModule(**spaces, model_config={}, inference_only=True)
+    assert set(inference.state_dict()) == {
+        f"actor.{name}" for name in inference.actor.state_dict()
+    }
+    config = cloudpickle.loads(cloudpickle.dumps({OUTCOME_PRIORS: priors}))
+    return CorrectionRLModule(**spaces, model_config=config)
 
 
 def check_heads(module, batch, priors):
@@ -117,7 +140,8 @@ def check_heads(module, batch, priors):
     normalizers = [module.critic.network[0], *(head[0] for head in outcome_heads.values())]
     assert len({id(norm.weight) for norm in normalizers}) == len(normalizers)
     predictions = module.outcomes(pooled).predictions
-    for name, (count, _) in priors.items():
+    for channel, (count, _) in zip(COUNT_CHANNELS, priors.counts):
+        name = channel.value
         head = outcome_heads[name]
         assert head[-1].weight.count_nonzero() == 0
         torch.testing.assert_close(predictions[name][:, 0], torch.full((2,), count))
@@ -255,10 +279,7 @@ def check_export(module):
 torch.manual_seed(29)
 check_pooling()
 priors = check_priors()
-module = CorrectionRLModule(
-    observation_space=OBSERVATION_SPACE, action_space=ACTION_SPACE,
-    model_config={OUTCOME_PRIORS: priors},
-)
+module = check_setup(priors)
 observations = actor_cases()
 check_heads(module, _batch([{key: torch.from_numpy(col) for key, col in row.items()}
                            for row in observations]), priors)

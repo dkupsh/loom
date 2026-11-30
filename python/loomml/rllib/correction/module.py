@@ -13,7 +13,7 @@ from loomml._core import correction as native
 
 from .actor import OPERATION_TABLE_FILENAME, CorrectionActor, _row_owners, disjoint_union
 from .distribution import CANDIDATE_SET, CorrectionActionDistribution, action_inputs
-from .outcome_targets import OUTCOME_PRIORS
+from .outcome_targets import OUTCOME_PRIORS, _OutcomePriors
 from .value import OutcomeHeads, ScalarCritic, pool_nodes
 
 
@@ -97,17 +97,26 @@ def _native_candidates(observations, anchors):
     }
 
 
+class CorrectionTrainingConfigError(ValueError):
+    """The training module is missing manifest-derived outcome priors."""
+
+
 class CorrectionRLModule(TorchRLModule, ValueFunctionAPI, InferenceOnlyAPI):
-    """Own the actor and critic. Train priors in model_config enable the outcomes."""
+    """Own the actor and the training-only value side."""
 
     def setup(self):
         table = Path(__file__).with_name(OPERATION_TABLE_FILENAME)
         self.actor = CorrectionActor(table)
-        if not self.inference_only:
-            self.critic = ScalarCritic()
-            config = self.model_config
-            if isinstance(config, Mapping) and OUTCOME_PRIORS in config:
-                self.outcomes = OutcomeHeads(config[OUTCOME_PRIORS])
+        if self.inference_only:
+            return
+        config = self.model_config
+        priors = config.get(OUTCOME_PRIORS) if isinstance(config, Mapping) else None
+        if type(priors) is not _OutcomePriors:
+            raise CorrectionTrainingConfigError(
+                "correction training requires outcome_priors_from_manifest(Train manifest)"
+            )
+        self.critic = ScalarCritic()
+        self.outcomes = OutcomeHeads(priors)
 
     def get_non_inference_attributes(self):
         return ["critic", "outcomes"]

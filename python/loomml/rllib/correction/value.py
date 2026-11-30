@@ -7,7 +7,7 @@ import torch
 from torch import Tensor, nn
 
 from .actor import GraphUnion, _Groups, _WIDTH, _group_max, _group_sum
-from .outcome_targets import COUNT_CHANNELS, OutcomeChannel
+from .outcome_targets import COUNT_CHANNELS, OutcomeChannel, _OutcomePriors
 
 
 _MIN_ZERO_PROBABILITY = 1 / 1000
@@ -54,14 +54,11 @@ class OutcomePredictions(NamedTuple):
 class OutcomeHeads(nn.Module):
     """Independent heads whose encoder gradients are requested per channel."""
 
-    def __init__(self, priors):
+    def __init__(self, priors: _OutcomePriors):
         super().__init__()
         self.heads = nn.ModuleDict()
-        if set(priors) != {channel.value for channel in COUNT_CHANNELS}:
-            raise ValueError("correction outcomes require the three Train count priors")
         with torch.no_grad():
-            for channel in COUNT_CHANNELS:
-                count, zero = priors[channel.value]
+            for channel, (count, zero) in zip(COUNT_CHANNELS, priors.counts, strict=True):
                 if not (0 <= count <= 1 and 0 <= zero <= 1):
                     raise ValueError("correction outcome priors must be in [0, 1]")
                 zero = min(max(zero, _MIN_ZERO_PROBABILITY), 1 - _MIN_ZERO_PROBABILITY)
