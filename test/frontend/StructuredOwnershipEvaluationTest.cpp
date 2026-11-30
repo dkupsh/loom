@@ -932,8 +932,9 @@ void runEvaluationAnchor() {
       take(loom::dse::projectResolvedDseConfigView(functionalPlanConfig));
   {
     loom::dse::StructuredOwnershipInvocation functionalInvocation(
-        compiled.structuredProgram, compiled.structuredProgram, inputs.workload,
-        inputs.runtimeInput, design.roots().front(),
+        loom::InvocationRuntime::NativeJit, compiled.structuredProgram,
+        compiled.structuredProgram, inputs.workload, inputs.runtimeInput,
+        design.roots().front(),
         loom::defaultResolvedConfig(), {}, 1,
         {100000, 1000000, 256ULL * 1024ULL * 1024ULL},
         compiled.sourceProvenance);
