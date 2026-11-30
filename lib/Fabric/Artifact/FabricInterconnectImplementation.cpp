@@ -384,11 +384,13 @@ detail::strictImportInterconnectImplementation(
     const ArtifactRootReference &reference,
     const DecodedFabricArtifact &decoded, const ArtifactStore &store) {
   if (decoded.rootKind != FabricRootKind::InterconnectImplementation)
-    return invalid("interconnect importer received the wrong root kind");
+    return artifactContentError(
+        invalid("interconnect importer received the wrong root kind"));
   if (decoded.dependencies.size() != 1 ||
       decoded.dependencies.front().role != FabricDependencyRole::RefinedSystem)
-    return invalid("interconnect implementation requires one exact RefinedSystem "
-                   "dependency");
+    return artifactContentError(
+        invalid("interconnect implementation requires one exact RefinedSystem "
+                "dependency"));
 
   auto refined =
       importEntireFabricRoot(decoded.dependencies.front().root, store);
@@ -396,31 +398,36 @@ detail::strictImportInterconnectImplementation(
     return refined.takeError();
   auto system = requireSystemRoot(refined->view());
   if (!system)
-    return system.takeError();
+    return artifactContentError(system.takeError());
   auto catalog = buildCatalog(*system);
   if (!catalog)
-    return catalog.takeError();
+    return artifactContentError(catalog.takeError());
 
   auto parsed = parseFabricBytecodeModule(decoded.canonicalMlirBytecode);
   if (!parsed)
-    return parsed.takeError();
+    return artifactContentError(parsed.takeError());
   ModuleOp module = parsed->module.get();
   if (!llvm::hasSingleElement(module.getBody()->getOperations()))
-    return invalid("canonical interconnect payload does not contain one root");
+    return artifactContentError(
+        invalid("canonical interconnect payload does not contain one root"));
   auto root = dyn_cast<::fabric::InterconnectImplementationOp>(
       &module.getBody()->front());
   if (!root || root.getSymName() != canonicalRootName)
-    return invalid("canonical payload has no canonical interconnect root");
+    return artifactContentError(
+        invalid("canonical payload has no canonical interconnect root"));
   if (llvm::Error error =
           validateCanonicalRoot(root, *catalog, system->artifact()))
-    return std::move(error);
+    return artifactContentError(std::move(error));
 
   detail::FabricArtifactViewData data(
       reference.artifact, FabricRootKind::InterconnectImplementation);
   data.contextOwner = parsed->context;
   data.canonicalModule =
       std::make_shared<OwningOpRef<ModuleOp>>(std::move(parsed->module));
-  return detail::buildFabricArtifactView(std::move(data));
+  auto view = detail::buildFabricArtifactView(std::move(data));
+  if (!view)
+    return artifactContentError(view.takeError());
+  return view;
 }
 
 llvm::Expected<FinalizedFabricRoot>

@@ -43,6 +43,7 @@ enum class FailureFamily : std::uint8_t {
   FingerprintMismatch,
   OwnerInternal,
   ResourceExhausted,
+  ArtifactIO,
   RootRejection,
 };
 
@@ -75,6 +76,8 @@ FailureFamily familyOf(Failure reason) {
     return FailureFamily::OwnerInternal;
   case Failure::ResourceExhausted:
     return FailureFamily::ResourceExhausted;
+  case Failure::ArtifactIO:
+    return FailureFamily::ArtifactIO;
   case Failure::ProblemRejected:
   case Failure::RestartOrdinal:
   case Failure::ReplayDescriptor:
@@ -104,6 +107,7 @@ struct ExceptionTypes final {
   PyObject *fingerprintMismatch = nullptr;
   PyObject *ownerInternal = nullptr;
   PyObject *resourceExhausted = nullptr;
+  PyObject *artifactIO = nullptr;
 };
 
 /// Module-lifetime references, created once at import.
@@ -151,6 +155,8 @@ PyObject *exceptionType(const NativeFailure &failure) {
     return exceptions.ownerInternal;
   case FailureFamily::ResourceExhausted:
     return exceptions.resourceExhausted;
+  case FailureFamily::ArtifactIO:
+    return exceptions.artifactIO;
   }
   return exceptions.ownerInternal;
 }
@@ -1160,7 +1166,8 @@ void bindEnums(nb::module_ &module) {
       .value("PRECONDITION", Failure::Precondition)
       .value("OWNER_INTERNAL", Failure::OwnerInternal)
       .value("REWARD_CAPACITY", Failure::RewardCapacity)
-      .value("RESOURCE_EXHAUSTED", Failure::ResourceExhausted);
+      .value("RESOURCE_EXHAUSTED", Failure::ResourceExhausted)
+      .value("ARTIFACT_IO", Failure::ArtifactIO);
   nb::enum_<Owner>(module, "OwnerReason")
       .value("FROZEN_MODEL_CONSTRUCTION", Owner::FrozenModelConstruction)
       .value("SEED_CONSTRUCTION", Owner::SeedConstruction)
@@ -1818,12 +1825,12 @@ void bindEnvironment(nb::module_ &module) {
 /// The exception each native reason raises, and the reasons root
 /// construction returns as data, derived from the classification above.
 void bindFailureTable(nb::module_ &module) {
-  static_assert(static_cast<unsigned>(Failure::ResourceExhausted) == 37,
+  static_assert(static_cast<unsigned>(Failure::ArtifactIO) == 38,
                 "bind every CorrectionEnvironmentFailure");
   nb::dict raised;
   nb::list rejections;
   nb::object members = module.attr("Failure").attr("__members__");
-  if (nb::len(members) != 38)
+  if (nb::len(members) != 39)
     throw std::runtime_error("the Failure enum binding is incomplete");
   for (nb::handle member : members.attr("values")()) {
     const auto reason = nb::cast<Failure>(member);
@@ -1862,6 +1869,8 @@ void bindCorrection(nb::module_ &core) {
       newException(module, "OwnerInternalError", exceptions.base);
   exceptions.resourceExhausted =
       newException(module, "ResourceExhaustedError", exceptions.base);
+  exceptions.artifactIO =
+      newException(module, "ArtifactIOError", exceptions.base);
   if (pthread_atfork(nullptr, nullptr, afterForkInChild))
     throw std::runtime_error("cannot register the fork handler");
   bindEnums(module);

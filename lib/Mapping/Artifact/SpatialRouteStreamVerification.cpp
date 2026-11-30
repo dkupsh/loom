@@ -1,29 +1,24 @@
 #include "Mapping/Artifact/SpatialRouteStreamVerification.h"
 
-#include "llvm/Support/raw_ostream.h"
-
 using namespace loom::mapping;
 
 char SplitBoundaryStreamConflict::ID;
 char SpatialPeIngressStreamConflict::ID;
 
-void SplitBoundaryStreamConflict::log(llvm::raw_ostream &stream) const {
-  stream << "split t2s boundary " << owner.id()
-         << " carries distinct logical nets on opposite outputs";
-}
+SplitBoundaryStreamConflict::SplitBoundaryStreamConflict(
+    fabric::FabricBoundaryOccurrenceRef owner)
+    : ErrorInfo(ArtifactErrorKind::Content,
+                "split t2s boundary " + llvm::Twine(owner.id()) +
+                    " carries distinct logical nets on opposite outputs"),
+      owner(owner) {}
 
-std::error_code SplitBoundaryStreamConflict::convertToErrorCode() const {
-  return llvm::inconvertibleErrorCode();
-}
-
-void SpatialPeIngressStreamConflict::log(llvm::raw_ostream &stream) const {
-  stream << "Spatial PE " << pe.id() << " input " << input
-         << " carries distinct logical nets to FU inputs";
-}
-
-std::error_code SpatialPeIngressStreamConflict::convertToErrorCode() const {
-  return llvm::inconvertibleErrorCode();
-}
+SpatialPeIngressStreamConflict::SpatialPeIngressStreamConflict(
+    fabric::FabricPeOccurrenceRef pe, fabric::FabricOrdinal input)
+    : ErrorInfo(ArtifactErrorKind::Content,
+                "Spatial PE " + llvm::Twine(pe.id()) + " input " +
+                    llvm::Twine(input) +
+                    " carries distinct logical nets to FU inputs"),
+      pe(pe), input(input) {}
 
 llvm::Error SpatialRouteStreamVerification::recordBoundaryTraversal(
     const fabric::FabricPhysicalTraversalRef &traversal,

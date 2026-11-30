@@ -301,7 +301,7 @@ llvm::Expected<MaterializedDeploymentPackage> materializeDeploymentPackage(
       return contents.takeError();
     files.push_back({"inputs/package/objects/" +
                          formatArtifactIdentityHex(reference.artifact),
-                     bytesToString(*contents), reference, false});
+                     (*contents)->getBuffer().str(), reference, false});
   }
   for (const BlobDigest &digest : closure.blobs()) {
     auto contents = blobs.get(digest);
@@ -329,7 +329,7 @@ llvm::Error appendStoredObject(std::vector<MaterializedBundleFile> &files,
   auto object = artifacts.getStoredObject(reference);
   if (!object)
     return object.takeError();
-  files.push_back({path, bytesToString(*object), reference, false});
+  files.push_back({path, (*object)->getBuffer().str(), reference, false});
   return llvm::Error::success();
 }
 
@@ -551,7 +551,7 @@ revalidateSystemInputsClosure(const CachedGem5SystemInputs &cached,
     auto object = artifacts.getStoredObject(reference);
     if (!object)
       return object.takeError();
-    addRevalidatedBytes(bytes, object->size());
+    addRevalidatedBytes(bytes, (*object)->getBufferSize());
   }
   for (const BlobDigest &digest : cached.deploymentClosure.blobs()) {
     auto size = blobs.verify(digest);

@@ -273,10 +273,11 @@ llvm::Error validateResidualProducer(
     const ::dataflow::CanonicalDataflowProgramView &dataflow,
     const TechMappingView &techMapping) {
   if (llvm::Error error = dataflow.validate(producer))
-    return contextual(std::move(error),
-                      "constraint producer endpoint does not resolve");
+    return artifactContentError(contextual(
+        std::move(error), "constraint producer endpoint does not resolve"));
   if (!techMapping.residualLogicalNet(producer))
-    return invalid("constraint producer has no residual logical net");
+    return artifactContentError(
+        invalid("constraint producer has no residual logical net"));
   return llvm::Error::success();
 }
 
@@ -286,18 +287,21 @@ llvm::Error validateResidualSink(
     const ::dataflow::CanonicalDataflowProgramView &dataflow,
     const TechMappingView &techMapping) {
   if (llvm::Error error = dataflow.validate(consumer))
-    return contextual(std::move(error),
-                      "constraint consumer endpoint does not resolve");
+    return artifactContentError(contextual(
+        std::move(error), "constraint consumer endpoint does not resolve"));
   auto consumers = dataflow.graphConsumers(producer);
   if (!consumers)
-    return contextual(consumers.takeError(),
-                      "constraint producer relation does not resolve");
+    return artifactContentError(
+        contextual(consumers.takeError(),
+                   "constraint producer relation does not resolve"));
   if (llvm::find(*consumers, consumer) == consumers->end())
-    return invalid("constraint transfer sink is not fed by its producer");
+    return artifactContentError(
+        invalid("constraint transfer sink is not fed by its producer"));
   const TechResidualLogicalNetView *net =
       techMapping.residualLogicalNet(producer);
   if (!net || llvm::find(net->sinks, consumer) == net->sinks.end())
-    return invalid("constraint transfer sink is realization-internal");
+    return artifactContentError(
+        invalid("constraint transfer sink is realization-internal"));
   return llvm::Error::success();
 }
 
@@ -349,7 +353,7 @@ decodeSubject(::mapping::SpatialConstraintProjection projection,
                         "constraint producer reference is malformed");
     if (llvm::Error error =
             validateResidualProducer(*producer, dataflow, techMapping))
-      return std::move(error);
+      return error;
     return SpatialConstraintSubject(std::move(*producer));
   }
   case Projection::SpatialTransferAttachment: {
@@ -373,7 +377,7 @@ decodeSubject(::mapping::SpatialConstraintProjection projection,
                           "constraint transfer consumer is malformed");
       if (llvm::Error error =
               validateResidualSink(*producer, *decoded, dataflow, techMapping))
-        return std::move(error);
+        return error;
       consumer = std::move(*decoded);
     }
     return SpatialConstraintSubject(SpatialConstraintTransferTerminal{
@@ -598,19 +602,19 @@ decodeNoGoodLiteral(Attribute attribute,
         decodeDataflow<::dataflow::CanonicalGraphProducerEndpointRef>(
             literal.getProducer(), dataflow.identity());
     if (!producer)
-      return contextual(producer.takeError(),
-                        "no-good net producer reference is malformed");
+      return artifactContentError(contextual(
+          producer.takeError(), "no-good net producer reference is malformed"));
     if (llvm::Error error =
             validateResidualProducer(*producer, dataflow, techMapping))
-      return std::move(error);
+      return error;
     std::optional<::dataflow::CanonicalGraphConsumerEndpointRef> consumer;
     if (literal.getConsumer()) {
       auto decoded =
           decodeDataflow<::dataflow::CanonicalGraphConsumerEndpointRef>(
               literal.getConsumer(), dataflow.identity());
       if (!decoded)
-        return contextual(decoded.takeError(),
-                          "no-good net sink reference is malformed");
+        return artifactContentError(contextual(
+            decoded.takeError(), "no-good net sink reference is malformed"));
       if (llvm::Error error =
               validateResidualSink(*producer, *decoded, dataflow, techMapping))
         return std::move(error);
@@ -619,12 +623,12 @@ decodeNoGoodLiteral(Attribute attribute,
     auto traversal = decodeFabric<::loom::fabric::FabricPhysicalTraversalRef>(
         literal.getTraversal());
     if (!traversal)
-      return contextual(traversal.takeError(),
-                        "no-good traversal reference is malformed");
+      return artifactContentError(contextual(
+          traversal.takeError(), "no-good traversal reference is malformed"));
     if (llvm::Error error =
             ::loom::fabric::validateFabricRef(fabric, *traversal))
-      return contextual(std::move(error),
-                        "no-good traversal does not resolve");
+      return artifactContentError(
+          contextual(std::move(error), "no-good traversal does not resolve"));
     return SpatialNoGoodLiteral(SpatialNetUsesTraversalLiteral{
         std::move(*producer), std::move(consumer), std::move(*traversal)});
   }
@@ -634,15 +638,16 @@ decodeNoGoodLiteral(Attribute attribute,
         decodeDataflow<::dataflow::CanonicalGraphProducerEndpointRef>(
             literal.getProducer(), dataflow.identity());
     if (!producer)
-      return contextual(producer.takeError(),
-                        "no-good tag producer reference is malformed");
+      return artifactContentError(contextual(
+          producer.takeError(), "no-good tag producer reference is malformed"));
     if (llvm::Error error =
             validateResidualProducer(*producer, dataflow, techMapping))
       return std::move(error);
     const llvm::APInt value = ::fabric::canonicalPhysicalTagValue(
         literal.getValue().getValue());
     if (value.getBitWidth() == 0)
-      return invalid("no-good Physical Tag value has zero width");
+      return artifactContentError(
+          invalid("no-good Physical Tag value has zero width"));
     return SpatialNoGoodLiteral(SpatialNetTagEqualsLiteral{
         std::move(*producer), literal.getSegmentOrdinal(), value});
   }
@@ -651,10 +656,11 @@ decodeNoGoodLiteral(Attribute attribute,
           dyn_cast<::mapping::SpatialMappingIdentityEqualsAttr>(attribute)) {
     auto reference = decodeRootReference(literal.getSpatialMapping());
     if (!reference)
-      return reference.takeError();
+      return artifactContentError(reference.takeError());
     if (reference->schemaIdentity != mappingArtifactSchema.identity ||
         reference->schemaVersion != mappingArtifactSchema.version)
-      return invalid("no-good parent has the wrong Mapping schema");
+      return artifactContentError(
+          invalid("no-good parent has the wrong Mapping schema"));
     for (const auto &cached : importedMappingCache) {
       if (cached.mapping != *reference)
         continue;
@@ -665,18 +671,21 @@ decodeNoGoodLiteral(Attribute attribute,
       if (view.dataflowIdentity() != dataflow.identity() ||
           view.techMappingIdentity() != techMapping.identity() ||
           view.fabricIdentity() != fabric.identity())
-        return invalid("no-good parent Mapping cache has foreign D/T/F owners");
+        return artifactContentError(
+            invalid("no-good parent Mapping cache has foreign D/T/F owners"));
       return SpatialNoGoodLiteral(SpatialMappingIdentityEqualsLiteral{
           std::move(*reference), cached.importedMapping});
     }
     auto parent = importSpatialMapping(*reference, store);
     if (!parent)
-      return contextual(parent.takeError(),
-                        "no-good parent SpatialMapping cannot be imported");
+      return addArtifactErrorContext(
+          parent.takeError(), "mapping_constraint_set_invalid: no-good parent "
+                              "SpatialMapping cannot be imported");
     if (parent->view().dataflowIdentity() != dataflow.identity() ||
         parent->view().techMappingIdentity() != techMapping.identity() ||
         parent->view().fabricIdentity() != fabric.identity())
-      return invalid("no-good parent SpatialMapping has foreign D/T/F owners");
+      return artifactContentError(
+          invalid("no-good parent SpatialMapping has foreign D/T/F owners"));
     return SpatialNoGoodLiteral(SpatialMappingIdentityEqualsLiteral{
         std::move(*reference),
         std::make_shared<const FinalizedSpatialMapping>(std::move(*parent))});
@@ -687,32 +696,32 @@ decodeNoGoodLiteral(Attribute attribute,
   auto producer = decodeDataflow<::dataflow::CanonicalGraphProducerEndpointRef>(
       terminalAttr.getProducer(), dataflow.identity());
   if (!producer)
-    return contextual(producer.takeError(),
-                      "no-good transfer producer is malformed");
+    return artifactContentError(contextual(
+        producer.takeError(), "no-good transfer producer is malformed"));
   if (llvm::Error error =
           validateResidualProducer(*producer, dataflow, techMapping))
-    return std::move(error);
+    return error;
   std::optional<::dataflow::CanonicalGraphConsumerEndpointRef> consumer;
   if (terminalAttr.getConsumer()) {
     auto decoded =
         decodeDataflow<::dataflow::CanonicalGraphConsumerEndpointRef>(
             terminalAttr.getConsumer(), dataflow.identity());
     if (!decoded)
-      return contextual(decoded.takeError(),
-                        "no-good transfer consumer is malformed");
+      return artifactContentError(contextual(
+          decoded.takeError(), "no-good transfer consumer is malformed"));
     if (llvm::Error error =
             validateResidualSink(*producer, *decoded, dataflow, techMapping))
-      return std::move(error);
+      return error;
     consumer = std::move(*decoded);
   }
   auto endpoint = decodeFabric<::loom::fabric::FabricTransportEndpointRef>(
       literal.getEndpoint());
   if (!endpoint)
-    return contextual(endpoint.takeError(),
-                      "no-good transport endpoint is malformed");
+    return artifactContentError(contextual(
+        endpoint.takeError(), "no-good transport endpoint is malformed"));
   if (llvm::Error error = ::loom::fabric::validateFabricRef(fabric, *endpoint))
-    return contextual(std::move(error),
-                      "no-good transport endpoint does not resolve");
+    return artifactContentError(contextual(
+        std::move(error), "no-good transport endpoint does not resolve"));
   return SpatialNoGoodLiteral(SpatialTransferAttachmentEqualsLiteral{
       SpatialConstraintTransferTerminal{std::move(*producer),
                                         std::move(consumer)},
@@ -874,20 +883,21 @@ strictImport(const ArtifactIdentity &identity,
                  importedMappingCache = {}) {
   if (finalizeArtifactIdentity(mappingConstraintSetSchema, canonicalBytes) !=
       identity)
-    return invalid("constraint identity does not match canonical bytes");
+    return artifactContentError(
+        invalid("constraint identity does not match canonical bytes"));
   auto parsed = parseSpatialConstraintRoot(canonicalBytes);
   if (!parsed)
-    return parsed.takeError();
+    return artifactContentError(parsed.takeError());
 
   auto dataflowIdentity = decodeIdentity(parsed->root.getDataflow());
   if (!dataflowIdentity)
-    return dataflowIdentity.takeError();
+    return artifactContentError(dataflowIdentity.takeError());
   auto techMappingIdentity = decodeIdentity(parsed->root.getTechMapping());
   if (!techMappingIdentity)
-    return techMappingIdentity.takeError();
+    return artifactContentError(techMappingIdentity.takeError());
   auto fabricIdentity = decodeIdentity(parsed->root.getFabric());
   if (!fabricIdentity)
-    return fabricIdentity.takeError();
+    return artifactContentError(fabricIdentity.takeError());
 
   ArtifactRootReference dataflowReference{
       ::dataflow::canonicalDataflowSchema.identity.str(),
@@ -918,9 +928,10 @@ strictImport(const ArtifactIdentity &identity,
     return view.takeError();
   auto rewritten = writeCanonicalSpatialConstraintAssembly(parsed->root);
   if (!rewritten)
-    return rewritten.takeError();
+    return artifactContentError(rewritten.takeError());
   if (!rewritten->bytes().equals(canonicalBytes.bytes()))
-    return invalid("stored Spatial constraint payload is not canonical");
+    return artifactContentError(
+        invalid("stored Spatial constraint payload is not canonical"));
   return view;
 }
 
@@ -987,26 +998,27 @@ SpatialMappingConstraintSetView::import(
         importedMappingCache) {
   auto dataflowIdentity = decodeIdentity(root.getDataflow());
   if (!dataflowIdentity)
-    return dataflowIdentity.takeError();
+    return artifactContentError(dataflowIdentity.takeError());
   auto techMappingIdentity = decodeIdentity(root.getTechMapping());
   if (!techMappingIdentity)
-    return techMappingIdentity.takeError();
+    return artifactContentError(techMappingIdentity.takeError());
   auto fabricIdentity = decodeIdentity(root.getFabric());
   if (!fabricIdentity)
-    return fabricIdentity.takeError();
+    return artifactContentError(fabricIdentity.takeError());
 
   if (*dataflowIdentity != dataflow.identity())
-    return invalid(
-        "Spatial constraint dataflow binding does not match importer");
+    return artifactContentError(
+        invalid("Spatial constraint dataflow binding does not match importer"));
   if (*techMappingIdentity != techMapping.identity())
-    return invalid(
-        "Spatial constraint TechMapping binding does not match importer");
+    return artifactContentError(invalid(
+        "Spatial constraint TechMapping binding does not match importer"));
   if (*fabricIdentity != fabric.identity())
-    return invalid("Spatial constraint Fabric binding does not match importer");
+    return artifactContentError(
+        invalid("Spatial constraint Fabric binding does not match importer"));
   if (techMapping.dataflowIdentity() != dataflow.identity() ||
       techMapping.fabricIdentity() != fabric.identity())
-    return invalid(
-        "Spatial constraint inputs do not form one exact D/T/F tuple");
+    return artifactContentError(
+        invalid("Spatial constraint inputs do not form one exact D/T/F tuple"));
 
   std::vector<SpatialConstraintClauseView> clauses;
   clauses.reserve(std::distance(root.getBody().front().begin(),
@@ -1020,11 +1032,11 @@ SpatialMappingConstraintSetView::import(
       auto subject = decodeSubject(projection, restriction.getSubject(),
                                    dataflow, techMapping);
       if (!subject)
-        return subject.takeError();
+        return artifactContentError(subject.takeError());
       auto domain =
           decodeDomain(projection, restriction.getAdmissibleDomain(), fabric);
       if (!domain)
-        return domain.takeError();
+        return artifactContentError(domain.takeError());
       clauses.emplace_back(SpatialDomainRestrictionView{
           projection, std::move(*subject), std::move(*domain)});
       continue;
@@ -1036,7 +1048,7 @@ SpatialMappingConstraintSetView::import(
       auto subjects = decodeSubjects(projection, equal.getSubjects(), dataflow,
                                      techMapping);
       if (!subjects)
-        return subjects.takeError();
+        return artifactContentError(subjects.takeError());
       clauses.emplace_back(SpatialEqualView{projection, std::move(*subjects)});
       continue;
     }
@@ -1047,7 +1059,7 @@ SpatialMappingConstraintSetView::import(
       auto subjects = decodeSubjects(projection, disjoint.getSubjects(),
                                      dataflow, techMapping);
       if (!subjects)
-        return subjects.takeError();
+        return artifactContentError(subjects.takeError());
       clauses.emplace_back(
           SpatialDisjointView{projection, std::move(*subjects)});
       continue;
@@ -1055,14 +1067,16 @@ SpatialMappingConstraintSetView::import(
     auto noGood =
         dyn_cast<::mapping::ConstraintRuntimeCounterexampleNoGoodOp>(operation);
     if (!noGood)
-      return invalid("Spatial constraint body holds an unknown clause kind");
+      return artifactContentError(
+          invalid("Spatial constraint body holds an unknown clause kind"));
     if (noGood.getLiterals().empty())
-      return invalid("runtime-counterexample no-good clause is empty");
+      return artifactContentError(
+          invalid("runtime-counterexample no-good clause is empty"));
     SpatialRuntimeCounterexampleNoGoodView clause;
     if (auto lineage = noGood.getLineage()) {
       auto decoded = decodeRuntimeCounterexampleLineage(*lineage);
       if (!decoded)
-        return decoded.takeError();
+        return artifactContentError(decoded.takeError());
       clause.lineage = std::move(*decoded);
     }
     clause.literals.reserve(noGood.getLiterals().size());
@@ -1267,7 +1281,8 @@ importSpatialMappingConstraintSet(const ArtifactRootReference &reference,
                                   const ArtifactStore &store) {
   if (reference.schemaIdentity != mappingConstraintSetSchema.identity ||
       reference.schemaVersion != mappingConstraintSetSchema.version)
-    return invalid("root reference has the wrong constraint schema");
+    return artifactContentError(
+        invalid("root reference has the wrong constraint schema"));
   auto canonicalBytes = store.get(reference);
   if (!canonicalBytes)
     return canonicalBytes.takeError();

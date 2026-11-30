@@ -2,6 +2,7 @@
 
 import argparse
 import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -303,6 +304,11 @@ def verify_resource_cases(args, work, fixture):
         write_populations(target, fixture, "limited_config", counterpart)
         env = os.environ | {"OPENBLAS_NUM_THREADS": "1"}
         if case == "allocation-failure":
+            publication = args.work / "publication-io"
+            publication.mkdir()
+            for directory in ("artifact-store", "train", "validation", "test"):
+                shutil.copytree(work / directory, publication / directory)
+            write_populations(publication, fixture, "config", "counterpart")
             source = Path(__file__).with_name("CalibrationAllocationFault.c")
             library = target / "fail-allocation.so"
             subprocess.run([args.clang, "-shared", "-fPIC", source, "-o", library], check=True)
@@ -353,11 +359,49 @@ def assert_resource_exhausted(invoke, owner):
         raise AssertionError("the selected resource fault did not stop native work")
 
 
+def assert_artifact_io(work, owner, diagnostic, detail):
+    try:
+        corpus.construct_roots(work, workers=1)
+    except core.ArtifactIOError as error:
+        assert error.reason is core.Failure.ARTIFACT_IO
+        assert error.owner is owner
+        assert diagnostic in str(error)
+        assert detail in str(error)
+    else:
+        raise AssertionError("the selected Artifact fault did not stop construction")
+    assert not list(work.glob("*.manifest.json"))
+
+
+def assert_publication_io(work, fault):
+    clean = work.with_name(work.name + "-clean")
+    shutil.copytree(work, clean)
+    reference = corpus.construct_roots(clean, workers=1)
+    settings = json.loads((work / "validation.population.json").read_bytes())
+    view = core.EnvironmentView.project(codec.decode_config(settings["config"]))
+    counterpart = codec.decode_config(settings["counterpart_config"])
+    problem = codec.decode_problem(settings["problems"][0]["problem"])
+    store = core.ArtifactStore(str(clean / "artifact-store"))
+    witnesses = core.RootConstruction().counterpart_witnesses(view, problem, store, counterpart)
+    digest = witnesses[0].reference.artifact.hex()
+    path = work / "artifact-store" / digest
+    path.unlink(missing_ok=True)
+    for already_exists in (False, True):
+        assert path.exists() == already_exists
+        assert fault.loom_test_refuse_artifact_io(os.fsencode(path), errno.ENOENT, True) == 0
+        assert_artifact_io(work, core.OwnerReason.CANDIDATE_FINALIZATION,
+                           "artifact_store_io:", os.strerror(errno.ENOENT))
+        assert path.is_file()
+    assert corpus.construct_roots(work, workers=1).digest == reference.digest
+
+
 def assert_incomplete_construction(work):
     fault = ctypes.CDLL(os.environ["LD_PRELOAD"])
     fault.loom_test_refuse_allocation.argtypes = [ctypes.c_size_t]
     fault.loom_test_refuse_allocation.restype = None
-    fault.loom_test_refuse_artifact_read.argtypes = [ctypes.c_char_p]
+    fault.loom_test_refuse_artifact_io.argtypes = [
+        ctypes.c_char_p, ctypes.c_int, ctypes.c_bool,
+    ]
+    fault.loom_test_end_artifact_read.argtypes = [ctypes.c_char_p]
     allocation = int(os.environ["LOOM_TEST_CALIBRATION_ALLOC_BYTES"])
 
     clean = work.with_name(work.name + "-clean")
@@ -382,13 +426,22 @@ def assert_incomplete_construction(work):
     assert_resource_exhausted(lambda: corpus.construct_roots(work, workers=1), annealing)
     assert not list(work.glob("*.manifest.json"))
 
-    validation = json.loads((work / "validation.population.json").read_bytes())
-    artifact = validation["problems"][0]["problem"]["dataflow"]["artifact"]
-    path = work / "artifact-store" / artifact
-    assert fault.loom_test_refuse_artifact_read(os.fsencode(path)) == 0
-    assert_resource_exhausted(lambda: corpus.construct_roots(work, workers=1),
-                              core.OwnerReason.FROZEN_MODEL_CONSTRUCTION)
-    assert not list(work.glob("*.manifest.json"))
+    for split, opening, code in (
+        ("train", True, errno.EMFILE),
+        ("train", False, errno.EIO),
+        ("validation", False, errno.ENOMEM),
+    ):
+        population = json.loads((work / f"{split}.population.json").read_bytes())
+        artifact = population["problems"][0]["problem"]["dataflow"]["artifact"]
+        path = work / "artifact-store" / artifact
+        assert fault.loom_test_refuse_artifact_io(os.fsencode(path), code, opening) == 0
+        assert_artifact_io(work, core.OwnerReason.FROZEN_MODEL_CONSTRUCTION,
+                           "artifact_store_lookup:", os.strerror(code))
+    fabric = settings["problems"][0]["problem"]["fabric"]["artifact"]
+    path = work / "artifact-store" / fabric
+    assert fault.loom_test_end_artifact_read(os.fsencode(path)) == 0
+    assert_artifact_io(work, core.OwnerReason.FROZEN_MODEL_CONSTRUCTION,
+                       "artifact_store_lookup:", "premature end")
     staged = {path.name: path.read_bytes() for path in (work / "roots").iterdir()}
     assert staged, "the earlier Train problem left no files to check on retry"
     retry = corpus.construct_roots(work, workers=1)
@@ -402,6 +455,7 @@ def assert_incomplete_construction(work):
     fault.loom_test_refuse_allocation(allocation)
     assert_resource_exhausted(lambda: train.adopt(clean), annealing)
     assert train.adopt(clean).split is core.Split.TRAIN
+    assert_publication_io(work.with_name("publication-io"), fault)
 
 
 def verify_relocated(work):

@@ -446,29 +446,37 @@ Publishing identical content deduplicates, including concurrent publication.
 Different content at an existing valid key is an identity collision; malformed
 framing or key/preimage mismatch is corruption. Publication never overwrites
 an existing object. The current ArtifactStore contract exposes no object
-mutation or deletion API;
-out-of-band removal is reported as missing and out-of-band modification as
-corruption.
+mutation or deletion API. During an exact lookup an absent object is missing.
+If publication discovers an object has disappeared after finding or linking
+it, publication reports an I/O failure.
 
 Validated reads derive the object path only from identity, reject symbolic
-links and non-regular files, verify the expected schema descriptor, recompute
-the digest, and return exactly the canonical semantic bytes. The caller
-provides an already established non-symlink store root; the store does not
-create parent directories.
+links and non-regular files, read the inspected length with positional reads,
+verify the expected schema descriptor, recompute the digest, and return
+exactly the canonical semantic bytes as an owning view into the read buffer.
+The store allocates that buffer fallibly. Allocation failure reports
+`artifact_store_io` with `ENOMEM`, and premature end of file reports
+`artifact_store_io` with `EIO`. Publication hashes and writes the framing
+and payload in order from their existing storage.
+The caller provides an already established non-symlink store root. The store
+expects the parent directories to exist.
 
 Failure classification is exact:
 
-* an absent identity is `artifact_store_missing`;
+* an absent identity at exact lookup is `artifact_store_missing`;
 * a present object with another schema is `artifact_schema_mismatch`;
 * malformed framing, a key/preimage mismatch, or an invalid stored object is
   `artifact_store_corruption`;
 * distinct complete preimages occupying one identity are
   `artifact_identity_collision`; and
-* filesystem, flush, or durability failures are `artifact_store_io`.
+* read-buffer allocation, filesystem, flush, or durability failures are
+  `artifact_store_io`.
 
-Artifact Store I/O errors preserve the underlying system error code.
-Callers distinguish host resource exhaustion from missing or invalid Artifact
-content, including when an import adds diagnostic context.
+Artifact Store I/O errors preserve their type and system error code when
+callers add diagnostic context. Missing objects, schema mismatches, and
+stored content that fails framing or identity verification carry a content
+failure. When a combined failure includes an I/O error, the I/O error takes
+precedence over a content failure.
 
 An `artifact_store_io` result from `put` does not promise absence. The caller
 returns no successful artifact reference for that attempt and uses idempotent

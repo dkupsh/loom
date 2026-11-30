@@ -12,18 +12,26 @@
 
 namespace loom::detail {
 
+struct ArtifactIdentityPreimage {
+  std::vector<std::uint8_t> header;
+  llvm::ArrayRef<std::uint8_t> canonicalSemanticBytes;
+};
+
 struct ParsedArtifactIdentityPreimage {
   llvm::StringRef schemaIdentity;
   SchemaVersion schemaVersion;
   llvm::ArrayRef<std::uint8_t> canonicalSemanticBytes;
 };
 
-std::vector<std::uint8_t>
+ArtifactIdentityPreimage
 buildArtifactIdentityPreimage(const ArtifactSchemaDescriptor &schema,
                               const CanonicalSemanticBytes &canonicalBytes);
 
 ArtifactIdentity
 finalizeArtifactIdentityPreimage(llvm::ArrayRef<std::uint8_t> preimage);
+
+ArtifactIdentity
+finalizeArtifactIdentityPreimage(const ArtifactIdentityPreimage &preimage);
 
 llvm::Expected<ParsedArtifactIdentityPreimage>
 parseArtifactIdentityPreimage(llvm::ArrayRef<std::uint8_t> preimage);

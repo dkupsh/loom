@@ -591,7 +591,7 @@ def check_failure_table():
     families = {
         core.PreconditionError, core.MalformedViewError,
         core.FingerprintMismatchError, core.OwnerInternalError,
-        core.ResourceExhaustedError,
+        core.ResourceExhaustedError, core.ArtifactIOError,
     }
     assert set(table.values()) == families
     assert all(issubclass(family, core.CorrectionError) for family in families)
@@ -599,6 +599,7 @@ def check_failure_table():
             if family is core.OwnerInternalError} == {
         core.Failure.OWNER_INTERNAL, core.Failure.REWARD_CAPACITY}
     assert table[core.Failure.RESOURCE_EXHAUSTED] is core.ResourceExhaustedError
+    assert table[core.Failure.ARTIFACT_IO] is core.ArtifactIOError
     assert core.Failure.ANNEALING_FEASIBLE in core.ROOT_REJECTION_REASONS
     assert all(table[reason] is core.PreconditionError
                for reason in core.ROOT_REJECTION_REASONS)

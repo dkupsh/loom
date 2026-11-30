@@ -6,6 +6,7 @@
 #include "Config/ResolvedConfig.h"
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/Error.h"
@@ -21,8 +22,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <fcntl.h>
+#include <fstream>
 #include <limits>
 #include <string>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -468,6 +471,81 @@ void storedCanonicalBytesRoundTrip() {
   }
 }
 
+void largeArtifactUnderAddressSpaceLimit() {
+  TemporaryDirectory directory(__func__);
+  ArtifactStore store(directory.path(), ArtifactStore::Durability::Transient);
+  struct rlimit inherited;
+  require(__func__, ::getrlimit(RLIMIT_AS, &inherited) == 0,
+          "unable to inspect address-space limit");
+  rlim_t mappedPages;
+  const long pageSize = ::sysconf(_SC_PAGESIZE);
+  require(__func__,
+          pageSize > 0 && static_cast<bool>(std::ifstream("/proc/self/statm") >>
+                                            mappedPages),
+          "unable to inspect mapped address space");
+  const rlim_t baseline = mappedPages * static_cast<rlim_t>(pageSize);
+  constexpr rlim_t preferredPayloadSize = 64u << 20;
+  const rlim_t headroom =
+      inherited.rlim_cur > baseline ? inherited.rlim_cur - baseline : 0;
+  const rlim_t payloadSize = std::min(preferredPayloadSize, headroom / 3);
+  if (payloadSize < preferredPayloadSize / 4) {
+    llvm::outs()
+        << "Insufficient inherited address space for large Artifact test\n";
+    return;
+  }
+  const auto limit = [&](rlim_t extra) {
+    const struct rlimit bounded{baseline + extra, inherited.rlim_max};
+    require(__func__, ::setrlimit(RLIMIT_AS, &bounded) == 0,
+            "unable to bound address space");
+  };
+
+  // The payload and one readback fit. An extra full-size copy cannot fit.
+  limit(payloadSize * 5 / 2);
+  constexpr std::uint8_t fill = 0x7b;
+  const ArtifactIdentity identity = [&] {
+    const CanonicalSemanticBytes bytes(
+        std::vector<std::uint8_t>(payloadSize, fill));
+    const auto published = takeExpected(__func__, store.put(testSchema, bytes));
+    require(__func__,
+            takeExpected(__func__, store.put(testSchema, bytes)) == published,
+            "large Artifact did not deduplicate");
+    return published;
+  }();
+
+  limit(payloadSize / 2);
+  auto unavailable = store.get(testSchema, identity);
+  require(__func__, !unavailable, "read exceeded the address-space limit");
+  auto error = unavailable.takeError();
+  require(__func__, classifyArtifactError(error) == ArtifactErrorKind::StoreIO,
+          "read allocation failure lost its I/O classification");
+  require(__func__,
+          llvm::errorToErrorCode(std::move(error)) ==
+              std::make_error_code(std::errc::not_enough_memory),
+          "read allocation failure lost ENOMEM");
+
+  // The raw preimage and the semantic view each fit independently.
+  limit(payloadSize * 3 / 2);
+  {
+    const auto stored = takeExpected(
+        __func__, store.getStoredObject({testSchema.identity.str(),
+                                         testSchema.version, identity}));
+    require(__func__,
+            stored->getBufferSize() > payloadSize &&
+                stored->getBuffer().back() == fill,
+            "large Artifact preimage did not round-trip");
+  }
+  const auto recovered = takeExpected(
+      __func__, ArtifactStore(directory.path()).get(testSchema, identity));
+  require(__func__,
+          recovered.bytes().size() == payloadSize &&
+              llvm::all_of(recovered.bytes(),
+                           [](std::uint8_t byte) { return byte == fill; }),
+          "large Artifact semantic bytes did not survive retry or store "
+          "destruction");
+  require(__func__, ::setrlimit(RLIMIT_AS, &inherited) == 0,
+          "unable to restore address-space limit");
+}
+
 void storedSchemaMismatchIsRejected() {
   TemporaryDirectory directory(__func__);
   ArtifactStore store(directory.path());
@@ -824,6 +902,7 @@ int main() {
   schemaVersionTextCodecIsCanonical();
   missingStoreRootIsRejected();
   finalizerMatchesKnownEnvelopeAndDigest();
+  largeArtifactUnderAddressSpaceLimit();
   identityBoundariesRejectInvalidValues();
   concurrentIdenticalPublishDeduplicates();
   postInsertionIoFailureKeepsCompleteObjectAndAllowsRetry();

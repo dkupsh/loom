@@ -22,7 +22,7 @@ enum class FabricArtifactDependencyFailureReason {
 };
 
 class FabricArtifactDependencyError final
-    : public llvm::ErrorInfo<FabricArtifactDependencyError> {
+    : public llvm::ErrorInfo<FabricArtifactDependencyError, ArtifactError> {
 public:
   static char ID;
 
@@ -31,12 +31,8 @@ public:
 
   FabricArtifactDependencyFailureReason reason() const { return reason_; }
 
-  void log(llvm::raw_ostream &stream) const override;
-  std::error_code convertToErrorCode() const override;
-
 private:
   FabricArtifactDependencyFailureReason reason_;
-  std::string message_;
 };
 
 class FabricArtifactDependencyClosureTraversal {

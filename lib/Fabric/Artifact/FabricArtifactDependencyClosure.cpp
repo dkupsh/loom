@@ -163,15 +163,7 @@ char FabricArtifactDependencyError::ID = 0;
 
 FabricArtifactDependencyError::FabricArtifactDependencyError(
     FabricArtifactDependencyFailureReason reason, std::string message)
-    : reason_(reason), message_(std::move(message)) {}
-
-void FabricArtifactDependencyError::log(llvm::raw_ostream &stream) const {
-  stream << message_;
-}
-
-std::error_code FabricArtifactDependencyError::convertToErrorCode() const {
-  return llvm::inconvertibleErrorCode();
-}
+    : ErrorInfo(ArtifactErrorKind::Content, message), reason_(reason) {}
 
 llvm::Expected<bool> FabricArtifactDependencyClosureTraversal::enter(
     const ArtifactRootReference &reference) {

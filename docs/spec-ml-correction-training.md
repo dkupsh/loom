@@ -141,8 +141,9 @@ For a deterministic witness owner failure, the manifest records the problem, the
 constructed candidates, including full assignments listed by the corpus,
 remain eligible for construction and adoption. The builder sizes the
 problem pool using available execution memory and the counterpart's
-calibration reservation. A resource exhaustion failure leaves construction
-incomplete and prevents publication of the split manifests.
+calibration reservation. Artifact Store I/O failure or calibration resource
+exhaustion leaves construction incomplete and prevents publication of the
+split manifests.
 
 Every candidate root is constructed by the environment before admission, in
 one order: source in the table order of the curriculum's source mix, then

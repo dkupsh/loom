@@ -1,6 +1,7 @@
 #ifndef LOOM_MAPPING_ARTIFACT_SPATIALROUTESTREAMVERIFICATION_H
 #define LOOM_MAPPING_ARTIFACT_SPATIALROUTESTREAMVERIFICATION_H
 
+#include "Common/ArtifactStore.h"
 #include "Fabric/IR/BoundaryDataPath.h"
 #include "Fabric/Identity/FabricRefs.h"
 
@@ -14,31 +15,23 @@
 namespace loom::mapping {
 
 class SplitBoundaryStreamConflict final
-    : public llvm::ErrorInfo<SplitBoundaryStreamConflict> {
+    : public llvm::ErrorInfo<SplitBoundaryStreamConflict, ArtifactError> {
 public:
   static char ID;
 
   explicit SplitBoundaryStreamConflict(
-      fabric::FabricBoundaryOccurrenceRef owner)
-      : owner(owner) {}
-
-  void log(llvm::raw_ostream &stream) const override;
-  std::error_code convertToErrorCode() const override;
+      fabric::FabricBoundaryOccurrenceRef owner);
 
   const fabric::FabricBoundaryOccurrenceRef owner;
 };
 
 class SpatialPeIngressStreamConflict final
-    : public llvm::ErrorInfo<SpatialPeIngressStreamConflict> {
+    : public llvm::ErrorInfo<SpatialPeIngressStreamConflict, ArtifactError> {
 public:
   static char ID;
 
   explicit SpatialPeIngressStreamConflict(fabric::FabricPeOccurrenceRef pe,
-                                          fabric::FabricOrdinal input)
-      : pe(pe), input(input) {}
-
-  void log(llvm::raw_ostream &stream) const override;
-  std::error_code convertToErrorCode() const override;
+                                          fabric::FabricOrdinal input);
 
   const fabric::FabricPeOccurrenceRef pe;
   const fabric::FabricOrdinal input;

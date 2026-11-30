@@ -481,9 +481,13 @@ following:
 * a correction run started at the root would not end at run start.
 
 A root that fails any deterministic check is rejected with a typed reason
-and is never repaired. Resource exhaustion during Artifact import or
-publication, or during calibration sample reservation, aborts construction
-and permits retrying the same recipe. A provider change that alters construction
+and is never repaired. An Artifact import produces `ProblemImport` only
+for a missing exact object or verified invalid content, including invalid
+closure dependencies. An operational Artifact Store failure during import
+or publication aborts construction with `ArtifactIO`. Allocation failure
+during calibration sample reservation aborts construction with
+`ResourceExhausted`. Both aborts permit retrying the same recipe.
+A provider change that alters construction
 must change a replay descriptor, so stale roots are rejected rather than
 reinterpreted: the freeze descriptor versions the frozen domains and hard
 relations used to check a root's bindings, and the correction descriptor versions

@@ -23,6 +23,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
@@ -727,7 +728,7 @@ llvm::Error publishDeploymentPackage(const FinalizedDeployment &deployment,
       return bytes.takeError();
     if (llvm::Error error = writeFile(
             childPath(objects, formatArtifactIdentityHex(reference.artifact)),
-            *bytes))
+            llvm::arrayRefFromStringRef((*bytes)->getBuffer())))
       return error;
   }
   for (const BlobDigest &digest : closure->blobs()) {

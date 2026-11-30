@@ -1463,20 +1463,21 @@ strictImport(const ArtifactIdentity &mappingIdentity,
              const ArtifactStore &store) {
   if (finalizeArtifactIdentity(mappingArtifactSchema, canonicalBytes) !=
       mappingIdentity)
-    return invalid("mapping identity does not match canonical bytes");
+    return artifactContentError(
+        invalid("mapping identity does not match canonical bytes"));
   auto parsed = parseSpatialRoot(canonicalBytes);
   if (!parsed)
-    return parsed.takeError();
+    return artifactContentError(parsed.takeError());
 
   auto dataflowIdentity = decodeIdentity(parsed->root.getDataflow());
-  auto fabricIdentity = decodeIdentity(parsed->root.getFabric());
-  auto techIdentity = decodeIdentity(parsed->root.getTechMapping());
   if (!dataflowIdentity)
-    return dataflowIdentity.takeError();
+    return artifactContentError(dataflowIdentity.takeError());
+  auto fabricIdentity = decodeIdentity(parsed->root.getFabric());
   if (!fabricIdentity)
-    return fabricIdentity.takeError();
+    return artifactContentError(fabricIdentity.takeError());
+  auto techIdentity = decodeIdentity(parsed->root.getTechMapping());
   if (!techIdentity)
-    return techIdentity.takeError();
+    return artifactContentError(techIdentity.takeError());
   auto dataflow = ::dataflow::importCanonicalDataflow(
       {::dataflow::canonicalDataflowSchema.identity.str(),
        ::dataflow::canonicalDataflowSchema.version, *dataflowIdentity},
@@ -1499,12 +1500,13 @@ strictImport(const ArtifactIdentity &mappingIdentity,
       SpatialMappingView::import(mappingIdentity, parsed->root, dataflowView,
                                  tech->view(), fabric->view());
   if (!view)
-    return view.takeError();
+    return artifactContentError(view.takeError());
   auto rewritten = writeCanonicalSpatialMappingAssembly(parsed->root);
   if (!rewritten)
-    return rewritten.takeError();
+    return artifactContentError(rewritten.takeError());
   if (!rewritten->bytes().equals(canonicalBytes.bytes()))
-    return invalid("stored SpatialMapping payload is not canonical");
+    return artifactContentError(
+        invalid("stored SpatialMapping payload is not canonical"));
   return view;
 }
 
@@ -1894,7 +1896,8 @@ importSpatialMapping(const ArtifactRootReference &reference,
                      const ArtifactStore &store) {
   if (reference.schemaIdentity != mappingArtifactSchema.identity ||
       reference.schemaVersion != mappingArtifactSchema.version)
-    return invalid("root reference has the wrong Mapping schema");
+    return artifactContentError(
+        invalid("root reference has the wrong Mapping schema"));
   detail::SystemMappingImportSessionState *session =
       detail::activeMappingImportSession();
   if (session && !detail::sessionOwnsStore(*session, store))

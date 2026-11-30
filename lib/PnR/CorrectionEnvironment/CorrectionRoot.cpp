@@ -28,10 +28,23 @@ using RootKey =
                std::optional<ComponentViewDigest::Storage>>;
 
 llvm::Error generationError(const InternalSpatialPnrGeneration &failure) {
-  return llvm::make_error<CorrectionEnvironmentError>(
-      failure.resourceExhausted ? Failure::ResourceExhausted
-                                : Failure::OwnerInternal,
-      failure.diagnostic, failure.reason);
+  Failure kind = Failure::OwnerInternal;
+  if (failure.abort) {
+    switch (*failure.abort) {
+    case SpatialPnrExecutionAbort::ResourceExhausted:
+      kind = Failure::ResourceExhausted;
+      break;
+    case SpatialPnrExecutionAbort::ArtifactIO:
+      kind = Failure::ArtifactIO;
+      break;
+    }
+  }
+  return llvm::make_error<CorrectionEnvironmentError>(kind, failure.diagnostic,
+                                                      failure.reason);
+}
+
+bool isExecutionAbort(Failure kind) {
+  return kind == Failure::ResourceExhausted || kind == Failure::ArtifactIO;
 }
 
 struct CachedError final {
@@ -124,9 +137,15 @@ CorrectionRootReplay replayFor(const ResolvedCorrectionEnvironmentView &view,
 }
 
 llvm::Error problemImportError(llvm::Error error) {
-  if (artifactStoreResourceExhausted(error))
-    return ownerError(Owner::FrozenModelConstruction, std::move(error));
-  return fail(Failure::ProblemImport, llvm::toString(std::move(error)));
+  if (const auto kind = classifyArtifactError(error)) {
+    switch (*kind) {
+    case ArtifactErrorKind::Content:
+      return fail(Failure::ProblemImport, llvm::toString(std::move(error)));
+    case ArtifactErrorKind::StoreIO:
+      return ownerError(Owner::FrozenModelConstruction, std::move(error));
+    }
+  }
+  return fail(Failure::Precondition, llvm::toString(std::move(error)));
 }
 
 template <typename Run>
@@ -178,9 +197,8 @@ freezeProblem(SpatialPnrGenerationInputs inputs,
   if (auto *ready = std::get_if<SpatialPnrPreparedProblem>(&checked))
     return std::move(ready->problem);
   if (auto *rejected = std::get_if<SpatialPnrGenerationOutcome>(&checked)) {
-    if (const auto *error =
-            std::get_if<InternalSpatialPnrGeneration>(rejected);
-        error && error->resourceExhausted)
+    if (const auto *error = std::get_if<InternalSpatialPnrGeneration>(rejected);
+        error && error->abort)
       return generationError(*error);
     return std::move(*rejected);
   }
@@ -493,7 +511,7 @@ llvm::Expected<PreparedCorrectionRootHandle> CorrectionRootCache::prepare(
           auto start = constructRestartStart(view, *problem, ordinal);
           if (!start) {
             auto saved = CachedError::take(start.takeError());
-            if (saved.kind == Failure::ResourceExhausted)
+            if (isExecutionAbort(saved.kind))
               return saved.error();
             return saved;
           }
@@ -575,7 +593,7 @@ llvm::Expected<PreparedCorrectionRootHandle> CorrectionRootCache::prepare(
     auto prepared = build();
     if (!prepared) {
       auto saved = CachedError::take(prepared.takeError());
-      if (saved.kind == Failure::ResourceExhausted)
+      if (isExecutionAbort(saved.kind))
         return saved.error();
       return saved;
     }

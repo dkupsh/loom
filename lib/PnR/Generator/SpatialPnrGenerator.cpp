@@ -634,7 +634,8 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
       restart.disposition = SpatialRestartDisposition::Internal;
       restart.internalReason =
           InternalSpatialPnrGenerationReason::CandidateFinalization;
-      restart.resourceExhausted = artifactStoreResourceExhausted(error);
+      if (classifyArtifactError(error) == ArtifactErrorKind::StoreIO)
+        restart.abort = SpatialPnrExecutionAbort::ArtifactIO;
       restart.diagnostic = llvm::toString(std::move(error));
     };
     // Finalization owns the capped slot even if progress admission declines
@@ -862,10 +863,10 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
   }
 
   for (const auto &restart : resultRestarts) {
-    if (restart.resourceExhausted) {
+    if (restart.abort) {
       llvm::consumeError(std::move(accountingErrors));
       return InternalSpatialPnrGeneration{restart.internalReason, accounting,
-                                          restart.diagnostic, true};
+                                          restart.diagnostic, restart.abort};
     }
   }
   if (accountingErrors)

@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -132,6 +133,18 @@ void artifactRoundTrip(loom::ArtifactStore &store) {
       loom::fabric::fabricPhysicalTimingProfileArtifactSchema.identity.str(),
       loom::fabric::fabricPhysicalTimingProfileArtifactSchema.version,
       malformedIdentity};
+  auto malformed = loom::fabric::importFabricPhysicalTimingProfile(
+      malformedReference, module.view(), store);
+  require(__func__, !malformed, "malformed profile import succeeded");
+  auto error = malformed.takeError();
+  require(__func__,
+          loom::classifyArtifactError(error) ==
+              loom::ArtifactErrorKind::Content,
+          "malformed profile import did not report a content failure");
+  require(__func__,
+          llvm::errorToErrorCode(std::move(error)) ==
+              std::make_error_code(std::errc::invalid_argument),
+          "malformed profile import lost its native error code");
   expectRejected(__func__,
                  loom::fabric::resolveFabricPhysicalTimingProfileOwner(
                      malformedReference, store),
