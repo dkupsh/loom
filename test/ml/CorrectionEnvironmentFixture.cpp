@@ -5,7 +5,6 @@
 
 #include "ADG/Builder.h"
 #include "ADG/Builtin.h"
-#include "Common/BlobStore.h"
 #include "Config/ResolvedConfig.h"
 #include "Dataflow/IR/DataflowCanonicalArtifact.h"
 #include "Dataflow/IR/DataflowDialect.h"
@@ -37,6 +36,7 @@ namespace {
 
 using loom::ArtifactIdentity;
 using loom::ArtifactRootReference;
+using loom::ArtifactSchemaDescriptor;
 using loom::ArtifactStore;
 using loom::ResolvedConfig;
 using loom::ResolvedPnrViolationKind;
@@ -293,6 +293,15 @@ llvm::json::Object configJson(const pnr::ResolvedPnrConfigView &config) {
       {"digest", llvm::toHex(config.digest().bytes(), true)}};
 }
 
+llvm::json::Object referenceJson(const ArtifactSchemaDescriptor &schema,
+                                 const ArtifactIdentity &identity) {
+  return llvm::json::Object{
+      {"schema_identity", schema.identity.str()},
+      {"schema_version",
+       llvm::json::Array{schema.version.major, schema.version.minor}},
+      {"artifact", llvm::toHex(identity.bytes(), true)}};
+}
+
 llvm::json::Object referenceJson(const ArtifactRootReference &reference) {
   return llvm::json::Object{
       {"schema_identity", reference.schemaIdentity},
@@ -301,10 +310,10 @@ llvm::json::Object referenceJson(const ArtifactRootReference &reference) {
       {"artifact", llvm::toHex(reference.artifact.bytes(), true)}};
 }
 
-pnr::CorrectionProblemRef
-publishProblem(const ::dataflow::CanonicalDataflowArtifact &dataflowArtifact,
-               const lfabric::FinalizedFabricRoot &fabric,
-               const ResolvedConfig &config, const ArtifactStore &store) {
+llvm::json::Object
+problemJson(const ::dataflow::CanonicalDataflowArtifact &dataflowArtifact,
+            const lfabric::FinalizedFabricRoot &fabric,
+            const ResolvedConfig &config, const ArtifactStore &store) {
   (void)take(::dataflow::publishCanonicalDataflow(dataflowArtifact, store));
   const auto &dataflow = dataflowArtifact.view();
   const auto techConfig =
@@ -326,34 +335,21 @@ publishProblem(const ::dataflow::CanonicalDataflowArtifact &dataflowArtifact,
       lfabric::projectNormalizedFabricPhysicalTimingProfile(fabric.view()));
   const auto timingRef =
       take(lfabric::publishFabricPhysicalTimingProfile(timing, store));
-  const auto dataflowSchema = ::dataflow::canonicalDataflowSchema;
-  const auto fabricSchema = lfabric::fabricArtifactSchema;
-  return {{dataflowSchema.identity.str(), dataflowSchema.version,
-           dataflow.identity()},
-          generated->candidates.front(),
-          {fabricSchema.identity.str(), fabricSchema.version,
-           fabric.view().identity()},
-          constraints.reference(),
-          timingRef,
-          timing.digest()};
-}
-
-llvm::json::Object problemJson(const pnr::CorrectionProblemRef &problem) {
   return llvm::json::Object{
-      {"dataflow", referenceJson(problem.dataflow)},
-      {"tech_mapping", referenceJson(problem.techMapping)},
-      {"fabric", referenceJson(problem.fabric)},
-      {"constraints", referenceJson(problem.constraints)},
-      {"physical_timing_profile", referenceJson(problem.physicalTimingProfile)},
-      {"physical_timing_digest",
-       llvm::toHex(problem.physicalTimingDigest.bytes(), true)}};
+      {"dataflow",
+       referenceJson(::dataflow::canonicalDataflowSchema, dataflow.identity())},
+      {"tech_mapping", referenceJson(generated->candidates.front())},
+      {"fabric",
+       referenceJson(lfabric::fabricArtifactSchema, fabric.view().identity())},
+      {"constraints", referenceJson(constraints.reference())},
+      {"physical_timing_profile", referenceJson(timingRef)},
+      {"physical_timing_digest", llvm::toHex(timing.digest().bytes(), true)}};
 }
 
 } // namespace
 
 int main(int argc, char **argv) {
   const bool corpus = argc == 3 && llvm::StringRef(argv[2]) == "--corpus";
-  const bool infer = argc == 5 && llvm::StringRef(argv[2]) == "--infer";
   if (argc == 4 && llvm::StringRef(argv[2]) == "--verify-spatial") {
     const auto identity = take(ArtifactIdentity::fromBytes(
         llvm::arrayRefFromStringRef(llvm::fromHex(argv[3]))));
@@ -363,7 +359,7 @@ int main(int argc, char **argv) {
         ArtifactStore(argv[1])));
     return 0;
   }
-  if (argc != 2 && !corpus && !infer)
+  if (argc != 2 && !corpus)
     fail("usage: loom-correction-environment-fixture <store-directory> "
          "[--corpus]");
   ArtifactStore store(argv[1]);
@@ -380,35 +376,12 @@ int main(int argc, char **argv) {
   const auto learned = learnedConfig(annealing, 4);
   const auto unbounded =
       learnedConfig(annealing, std::numeric_limits<std::uint64_t>::max());
-  const auto problem = publishProblem(
-      buildJoin(context), buildTwoPlacementFabric(store), learned, store);
-  if (infer) {
-    const loom::BlobStore blobs(argv[3]);
-    const auto schema = loom::evaluation::modelParameterBundleSchema;
-    const ArtifactRootReference bundle{
-        schema.identity.str(), schema.version,
-        take(ArtifactIdentity::fromBytes(
-            llvm::arrayRefFromStringRef(llvm::fromHex(argv[4]))))};
-    const auto view = take(pnr::projectResolvedSpatialPnrConfigView(learned));
-    const pnr::SpatialPnrCorrectionInputs input{
-        pnr::SpatialCorrectionPolicyInput{bundle, std::cref(blobs)}, {}, {}};
-    const auto outcome = take(pnr::generateSpatialMappingsFromRefs(
-        problem,
-        {view.schemaDescriptorBytes(), view.canonicalViewBytes(),
-         view.digest()},
-        store, &input, 2, std::nullopt));
-    const auto *generated =
-        std::get_if<pnr::GeneratedSpatialMappings>(&outcome);
-    if (!generated)
-      fail("correction policy did not generate a native Mapping");
-    for (const auto &candidate : generated->candidates)
-      llvm::outs() << llvm::toHex(candidate.artifact.bytes(), true) << '\n';
-    return 0;
-  }
-  llvm::json::Object output{{"config", encode(learned)},
-                            {"counterpart", encode(annealing)},
-                            {"unbounded_config", encode(unbounded)},
-                            {"problem", problemJson(problem)}};
+  llvm::json::Object output{
+      {"config", encode(learned)},
+      {"counterpart", encode(annealing)},
+      {"unbounded_config", encode(unbounded)},
+      {"problem", problemJson(buildJoin(context),
+                              buildTwoPlacementFabric(store), learned, store)}};
   if (corpus) {
     adg::DesignBuilder feedbackDesign(store);
     auto feedbackCore = take(adg::expandBuiltinSpatialCore(
@@ -416,14 +389,13 @@ int main(int argc, char **argv) {
     require(feedbackCore.spatialCore.close(feedbackCore.outputs));
     const auto feedbackFabric = take(std::move(feedbackDesign).finalize());
     output["feedback"] = problemJson(
-        publishProblem(buildFeedback(context), feedbackFabric.roots().front(),
-                       learned, store));
+        buildFeedback(context), feedbackFabric.roots().front(), learned, store);
     constexpr unsigned chainLength = 9;
     const auto crossbar = buildSyncCrossbar(store, chainLength + 1);
-    output["crossbar"] = problemJson(publishProblem(
-        buildSyncChain(context, chainLength), crossbar, learned, store));
-    output["small_crossbar"] = problemJson(
-        publishProblem(buildSyncChain(context, 2), crossbar, learned, store));
+    output["crossbar"] = problemJson(buildSyncChain(context, chainLength),
+                                     crossbar, learned, store);
+    output["small_crossbar"] =
+        problemJson(buildSyncChain(context, 2), crossbar, learned, store);
     auto debt = learned;
     constexpr auto proofDebt = ResolvedPnrViolationKind::ProgressProofDebt;
     debt.dse.objectiveCatalogs.weightedLevels[1].terms.push_back(

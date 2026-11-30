@@ -32,6 +32,19 @@ correctionProblemRef(const FrozenSpatialPnrProblem &problem,
           problem.routing().physicalTimingProfileDigestBytes()))};
 }
 
+struct CorrectionPolicyFixture final {
+  llvm::StringRef artifactStore;
+  llvm::StringRef blobStore;
+  llvm::StringRef policyIdentity;
+  llvm::StringRef report;
+};
+
+void checkCorrectionPolicyInference(const CorrectionPolicyFixture &fixture,
+                                    const ResolvedConfig &annealingBase,
+                                    const ResolvedConfig &learned,
+                                    const CorrectionProblemRef &problem,
+                                    const ArtifactStore &store);
+
 inline bool sameObservation(const CorrectionObservation &a,
                             const CorrectionObservation &b) {
   return a.nodes.columns() == b.nodes.columns() &&

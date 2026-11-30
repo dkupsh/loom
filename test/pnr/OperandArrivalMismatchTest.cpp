@@ -850,10 +850,13 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
 
 } // namespace
 
-void partialCandidateWorkflow() {
+void partialCandidateWorkflow(
+    const loom::pnr::test::CorrectionPolicyFixture *fixture) {
   using namespace loom::pnr::test::fixture;
-  TemporaryDirectory directory;
-  ArtifactStore store(directory.path());
+  std::optional<TemporaryDirectory> directory;
+  if (!fixture)
+    directory.emplace();
+  ArtifactStore store(fixture ? fixture->artifactStore : directory->path());
   auto context = makeContext();
   const auto artifact = buildLengtheningJoin(context);
   (void)take(::dataflow::publishCanonicalDataflow(artifact, store));
@@ -1222,6 +1225,23 @@ void partialCandidateWorkflow() {
     portClauses += "mapping.constraint.domain_restriction "
                    "projection(spatial_transfer_attachment) subject(" +
                    subject + ">) admissible_domain([" + values + "])\n";
+  }
+  if (fixture) {
+    search.completionGoal = ResolvedPnrCompletionGoal::ExhaustConfiguredWork;
+    auto &correction = std::get<ResolvedPnrCorrectionPolicy>(
+        std::get<ResolvedSpatialPnrSlotSearch>(search.searchMode));
+    correction.stepLimitFloor = 32;
+    correction.noProgressStepLimit = 32;
+    const auto frozen = freeze(learned, portClauses);
+    const auto timing =
+        take(loom::fabric::projectNormalizedFabricPhysicalTimingProfile(
+            fabric.view()));
+    const auto timingRef =
+        take(loom::fabric::publishFabricPhysicalTimingProfile(timing, store));
+    loom::pnr::test::checkCorrectionPolicyInference(
+        *fixture, resolved, learned,
+        loom::pnr::test::correctionProblemRef(*frozen, timingRef), store);
+    return;
   }
   const auto learnedProblem = freeze(learned, portClauses);
   const auto selected = published->computeBinding(0);

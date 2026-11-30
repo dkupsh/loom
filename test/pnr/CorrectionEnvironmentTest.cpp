@@ -1,12 +1,15 @@
 #include "CorrectionEnvironmentTestSupport.h"
 #include "SystemCandidateFixture.h"
 
+#include "Common/BlobStore.h"
 #include "Config/ResolvedConfig.h"
 #include "PnR/CorrectionEnvironment/CorrectionReward.h"
 #include "PnR/SpatialAnnealingSearch.h"
 #include "PnR/SpatialCanonicalSeed.h"
 #include "PnR/SpatialPnrStages.h"
 
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <thread>
@@ -554,6 +557,85 @@ void checkCorrectionEnvironmentTail(const ResolvedConfig &annealingBase,
               step.info.terminal->qualityTarget == quality.binary64() &&
               step.reward == endingReward(quality, true, 0),
           "terminal quality or reward did not score lengthened routes");
+}
+
+void checkCorrectionPolicyInference(const CorrectionPolicyFixture &fixture,
+                                    const ResolvedConfig &annealingBase,
+                                    const ResolvedConfig &learned,
+                                    const CorrectionProblemRef &problem,
+                                    const ArtifactStore &store) {
+  const auto config = take(projectResolvedSpatialPnrConfigView(learned));
+  const auto counterpart = counterpartFor(annealingBase, learned);
+  const BlobStore blobs(fixture.blobStore);
+  const auto schema = evaluation::modelParameterBundleSchema;
+  const ArtifactRootReference bundle{
+      schema.identity.str(), schema.version,
+      take(ArtifactIdentity::fromBytes(
+          llvm::arrayRefFromStringRef(llvm::fromHex(fixture.policyIdentity))))};
+
+  const auto count = config.policy().search.initializer.seedAttemptCount;
+  std::vector<std::vector<SpatialCorrectionAction>> actions(count);
+  std::vector<std::optional<SpatialRecordedCorrectionSlot>> slots(count);
+  const auto record = [&](std::uint32_t ordinal,
+                          llvm::ArrayRef<SpatialCorrectionAction> taken,
+                          std::optional<SpatialCorrectionEnding> ending) {
+    auto &decisions = actions[ordinal];
+    decisions.assign(taken.begin(), taken.end());
+    slots[ordinal] = SpatialRecordedCorrectionSlot{decisions, ending};
+  };
+  const auto invoke = [&](const SpatialPnrCorrectionInputs &correction) {
+    return take(generateSpatialMappingsFromRefs(
+        problem, configBytes(config), store, &correction, 2, std::nullopt));
+  };
+  const auto scored = invoke(
+      {SpatialCorrectionPolicyInput{bundle, std::cref(blobs)}, {}, record});
+  if (const auto *incomplete =
+          std::get_if<IncompleteSpatialPnrGeneration>(&scored))
+    fixture::fail(incomplete->diagnostic);
+  const auto *generated = std::get_if<GeneratedSpatialMappings>(&scored);
+  require(generated && !generated->candidates.empty(),
+          "native inference did not publish a Mapping");
+  const auto replayed =
+      invoke({std::nullopt, SpatialCorrectionReplay{slots}, {}});
+  const auto *withoutBundle = std::get_if<GeneratedSpatialMappings>(&replayed);
+  require(withoutBundle && withoutBundle->candidates == generated->candidates &&
+              withoutBundle->accounting == generated->accounting,
+          "the same choices produced a different Mapping without the bundle");
+
+  const auto configJson = [](const ResolvedPnrConfigView &view) {
+    return llvm::json::Object{
+        {"descriptor", llvm::toHex(view.schemaDescriptorBytes(), true)},
+        {"bytes", llvm::toHex(view.canonicalViewBytes(), true)},
+        {"digest", llvm::toHex(view.digest().bytes(), true)}};
+  };
+  const auto referenceJson = [](const ArtifactRootReference &reference) {
+    return llvm::json::Object{
+        {"schema_identity", reference.schemaIdentity},
+        {"schema_version", llvm::json::Array{reference.schemaVersion.major,
+                                             reference.schemaVersion.minor}},
+        {"artifact", llvm::toHex(reference.artifact.bytes(), true)}};
+  };
+  llvm::json::Array candidates;
+  for (const auto &candidate : generated->candidates)
+    candidates.push_back(llvm::toHex(candidate.artifact.bytes(), true));
+  llvm::json::Object report{
+      {"config", configJson(config)},
+      {"counterpart", configJson(counterpart)},
+      {"problem",
+       llvm::json::Object{
+           {"dataflow", referenceJson(problem.dataflow)},
+           {"tech_mapping", referenceJson(problem.techMapping)},
+           {"fabric", referenceJson(problem.fabric)},
+           {"constraints", referenceJson(problem.constraints)},
+           {"physical_timing_profile",
+            referenceJson(problem.physicalTimingProfile)},
+           {"physical_timing_digest",
+            llvm::toHex(problem.physicalTimingDigest.bytes(), true)}}},
+      {"candidates", std::move(candidates)}};
+  std::error_code error;
+  llvm::raw_fd_ostream output(fixture.report, error);
+  require(!error, "cannot write the correction policy fixture");
+  output << llvm::json::Value(std::move(report)) << '\n';
 }
 
 } // namespace loom::pnr::test

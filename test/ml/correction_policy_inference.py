@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 
-def run_worker(site, fixture, work):
+def run_worker(site, fixture, mapping_fixture, work):
     sys.path.insert(0, str(site))
     from loomml import _core
     from loomml._core import correction as core
@@ -36,8 +36,7 @@ def run_worker(site, fixture, work):
             bytes.fromhex(row["physical_timing_digest"]),
         )
 
-    def config(name):
-        row = info[name]
+    def config(row):
         return core.ConfigBytes(*(bytes.fromhex(row[key]) for key in (
             "descriptor", "bytes", "digest",
         )))
@@ -49,9 +48,9 @@ def run_worker(site, fixture, work):
             "loom.model_parameter_bundle", (1, 0), bytes.fromhex(identity),
         )
 
-    def invoke(policy=None, *, cfg="config", root="problem", **options):
+    def invoke(policy=None, *, cfg="config", root="problem", rows=info, **options):
         return _core.generate_spatial_mappings(
-            problem(info[root]), config(cfg), artifacts, blobs,
+            problem(rows[root]), config(rows[cfg]), artifacts, blobs,
             None if policy is None else bundle(policy), **options,
         )
 
@@ -78,25 +77,29 @@ def run_worker(site, fixture, work):
     assert failure.accounting.correction_steps == 0
     assert failure.accounting.publication_slots == 0
 
-    learned = invoke(valid, workers=2)
-    assert isinstance(learned, core.SpatialPnrGenerated), type(learned)
+    report = work / "native-inference.json"
+    subprocess.run(
+        [mapping_fixture, "correction-policy-fixture", artifact_dir, blob_dir,
+         valid, report],
+        check=True,
+    )
+    native = json.loads(report.read_text())
+    learned = invoke(valid, rows=native, workers=2)
+    assert isinstance(learned, core.SpatialPnrGenerated), getattr(
+        learned, "diagnostic", type(learned)
+    )
     assert learned.accounting.correction_steps > learned.accounting.seed_attempt_slots
     assert learned.accounting.initializer_assignment_attempts == 0
     assert learned.accounting.final_closure_attempts > 0
     assert learned.accounting.finalized_restarts >= len(learned.candidates) > 0
-    annealed = invoke(cfg="counterpart")
-    assert isinstance(annealed, core.SpatialPnrGenerated), type(annealed)
-    assert {row.artifact for row in learned.candidates} & {
-        row.artifact for row in annealed.candidates
-    }, "the equivalent learned and annealed Mapping must have one identity"
-    native_candidates = subprocess.check_output(
-        [fixture, artifact_dir, "--infer", blob_dir, valid], text=True
-    ).splitlines()
-    assert set(native_candidates) & {row.artifact.hex() for row in learned.candidates}
-    for candidate in learned.candidates:
+    annealed = invoke(cfg="counterpart", rows=native)
+    assert isinstance(annealed, core.SpatialPnrGenerated), getattr(
+        annealed, "diagnostic", type(annealed)
+    )
+    candidates = {row.artifact.hex() for row in learned.candidates + annealed.candidates}
+    for identity in candidates.union(native["candidates"]):
         subprocess.run(
-            [fixture, artifact_dir, "--verify-spatial", candidate.artifact.hex()],
-            check=True,
+            [fixture, artifact_dir, "--verify-spatial", identity], check=True,
         )
 
     blob = blob_dir / hashlib.sha256((work / "policy.pt").read_bytes()).hexdigest()
@@ -107,7 +110,7 @@ def run_worker(site, fixture, work):
     print("learned Spatial PnR passed scoring, admission, and cold verification")
 
 
-def main(site, fixture, author, work):
+def main(site, fixture, mapping_fixture, author, work):
     sys.path.insert(0, str(site))
     import torch
     from loomml.rllib.correction.actor import CorrectionActor, OPERATION_TABLE_FILENAME
@@ -119,6 +122,9 @@ def main(site, fixture, author, work):
     operations = site / "loomml" / "rllib" / "correction" / OPERATION_TABLE_FILENAME
     torch.manual_seed(17)
     actor = CorrectionActor(operations)
+    with torch.no_grad():
+        for parameter in actor.parameters():
+            parameter.zero_()
 
     def publish(name):
         archive = work / name
@@ -135,7 +141,8 @@ def main(site, fixture, author, work):
     bad_scores, _ = publish("bad-scores.pt")
     (work / "bundle-refs").write_text(f"{valid}\n{wrong}\n{bad_scores}\n")
     subprocess.run(
-        [sys.executable, "-BI", __file__, "--worker", site, fixture, work],
+        [sys.executable, "-BI", __file__, "--worker", site, fixture,
+         mapping_fixture, work],
         check=True,
     )
 
