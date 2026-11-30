@@ -1,6 +1,8 @@
 #include "Dataflow/IR/DataflowCanonicalArtifact.h"
 
+#include "CallbackHeapStorage.h"
 #include "Common/LLVMCallBoundary.h"
+#include "InvocationValueForwarding.h"
 
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -44,10 +46,19 @@ class CallbackEscapeProjection {
   mlir::ModuleOp module;
   mlir::LLVM::LLVMFuncOp entry;
   bool hasOpaqueDeclaration;
+  const loom::LLVMCallBoundary &boundary;
   mlir::SymbolTableCollection symbols;
+  std::optional<detail::CallbackHeapStorage> heapStorage;
   llvm::SmallPtrSet<mlir::Operation *, 32> reachable;
   llvm::SmallPtrSet<mlir::Operation *, 16> callbackEntries;
   llvm::SmallPtrSet<mlir::Operation *, 32> callbackReachable;
+
+  detail::CallbackHeapStorage *getHeapStorage() {
+    if (!heapStorage)
+      heapStorage.emplace(module, entry, reachable, callbackEntries, boundary,
+                          symbols);
+    return &*heapStorage;
+  }
 
   bool followStorageLoads(mlir::Value address,
                           llvm::SmallVectorImpl<mlir::Value> &values,
@@ -68,10 +79,14 @@ class CallbackEscapeProjection {
           continue;
         }
         if (auto store = llvm::dyn_cast<mlir::LLVM::StoreOp>(user);
-            store && store.getAddr() == alias && store.getValue() != alias &&
-            !store.getVolatile_() &&
-            store.getOrdering() == mlir::LLVM::AtomicOrdering::not_atomic)
-          continue;
+            store && !store.getVolatile_() &&
+            store.getOrdering() == mlir::LLVM::AtomicOrdering::not_atomic) {
+          if (store.getAddr() == alias && store.getValue() != alias)
+            continue;
+          if (store.getValue() == alias)
+            if (getHeapStorage()->followStoredAddress(store, addresses))
+              continue;
+        }
         if (auto gep = llvm::dyn_cast<mlir::LLVM::GEPOp>(user);
             gep && gep.getBase() == alias) {
           addresses.push_back(gep.getResult());
@@ -83,6 +98,13 @@ class CallbackEscapeProjection {
         }
         if (llvm::isa<mlir::LLVM::LifetimeStartOp, mlir::LLVM::LifetimeEndOp>(
                 user))
+          continue;
+        if (llvm::all_of(user->getOpOperands(), [&](mlir::OpOperand &use) {
+              return use.get() != alias ||
+                     detail::followBranchOperand(use, [&](mlir::Value target) {
+                       addresses.push_back(target);
+                     });
+            }))
           continue;
         return false;
       }
@@ -126,7 +148,8 @@ class CallbackEscapeProjection {
       if (auto global = symbols.lookupNearestSymbolFrom<mlir::LLVM::GlobalOp>(
               symbol, symbol.getGlobalNameAttr()))
         return followGlobalLoads(global, values, seen);
-    return false;
+    return boundary.hasAuditedAllocator() &&
+           getHeapStorage()->followStoredCallback(store.getAddr(), values);
   }
 
   bool followReturns(mlir::LLVM::LLVMFuncOp callee,
@@ -143,6 +166,26 @@ class CallbackEscapeProjection {
         llvm::append_range(values, call->getResults());
     }
     return true;
+  }
+
+  bool followInternalAlias(mlir::LLVM::AliasOp alias,
+                           llvm::SmallVectorImpl<mlir::Value> &values) {
+    if (alias.getLinkage() != mlir::LLVM::Linkage::Internal &&
+        alias.getLinkage() != mlir::LLVM::Linkage::Private)
+      return false;
+    auto uses = mlir::SymbolTable::getSymbolUses(alias, module);
+    return uses && llvm::all_of(*uses, [&](const auto &use) {
+             auto *user = use.getUser();
+             if (auto function =
+                     user->template getParentOfType<mlir::LLVM::LLVMFuncOp>();
+                 function && !reachable.contains(function))
+               return true;
+             auto address = llvm::dyn_cast<mlir::LLVM::AddressOfOp>(user);
+             if (!address)
+               return false;
+             values.push_back(address.getResult());
+             return true;
+           });
   }
 
   bool canEscapeToCallback(mlir::Value address) {
@@ -164,12 +207,9 @@ class CallbackEscapeProjection {
           pending.push_back(user->getResult(0));
           continue;
         }
-        if (auto branch = llvm::dyn_cast<mlir::BranchOpInterface>(user))
-          if (auto argument =
-                  branch.getSuccessorBlockArgument(use.getOperandNumber())) {
-            pending.push_back(*argument);
-            continue;
-          }
+        if (detail::followBranchOperand(
+                use, [&](mlir::Value target) { pending.push_back(target); }))
+          continue;
         if (auto store = llvm::dyn_cast<mlir::LLVM::StoreOp>(user)) {
           if (!followStoredValue(store, value, pending, followedStorage))
             return true;
@@ -179,8 +219,13 @@ class CallbackEscapeProjection {
           if (auto global = user->getParentOfType<mlir::LLVM::GlobalOp>()) {
             if (!followGlobalLoads(global, pending, followedStorage))
               return true;
+          } else if (auto alias =
+                         user->getParentOfType<mlir::LLVM::AliasOp>()) {
+            if (!followInternalAlias(alias, pending))
+              return true;
           } else if (!followReturns(
-                         user->getParentOfType<mlir::LLVM::LLVMFuncOp>(), pending))
+                         user->getParentOfType<mlir::LLVM::LLVMFuncOp>(),
+                         pending))
             return true;
           continue;
         }
@@ -200,7 +245,7 @@ class CallbackEscapeProjection {
         if (!callee)
           return true;
         if (callee.isExternal()) {
-          if (!loom::hasNoCallbackGuarantee(callee))
+          if (!boundary.hasNoCallbackGuarantee(callee))
             return true;
           if (call->getNumResults() != 0)
             llvm::append_range(pending, call->getResults());
@@ -219,6 +264,7 @@ class CallbackEscapeProjection {
                                llvm::ArrayRef<mlir::Operation *> owners) {
     if (!callbackEntries.insert(target).second)
       return llvm::Error::success();
+    heapStorage.reset();
     llvm::SmallVector<mlir::LLVM::LLVMFuncOp> pending{target};
     auto unproved = [&] {
       return unsupportedInvocation("application invocation closure has an "
@@ -230,7 +276,7 @@ class CallbackEscapeProjection {
       if (llvm::is_contained(owners, function.getOperation()))
         return unproved();
       if (function.isExternal()) {
-        hasOpaqueDeclaration |= !loom::hasNoCallbackGuarantee(function);
+        hasOpaqueDeclaration |= !boundary.hasNoCallbackGuarantee(function);
         continue;
       }
       if (!callbackReachable.insert(function).second)
@@ -289,8 +335,10 @@ class CallbackEscapeProjection {
 
 public:
   CallbackEscapeProjection(mlir::ModuleOp module, mlir::LLVM::LLVMFuncOp entry,
-                           bool hasOpaqueDeclaration)
-      : module(module), entry(entry), hasOpaqueDeclaration(hasOpaqueDeclaration) {}
+                           bool hasOpaqueDeclaration,
+                           const loom::LLVMCallBoundary &boundary)
+      : module(module), entry(entry),
+        hasOpaqueDeclaration(hasOpaqueDeclaration), boundary(boundary) {}
 
   void addReachable(mlir::Operation *function) { reachable.insert(function); }
 
@@ -336,6 +384,7 @@ class DirectInvocationClosure {
   llvm::SmallPtrSet<mlir::Operation *, 16> active;
   llvm::SmallVector<mlir::LLVM::LLVMFuncOp> recursive;
   bool hasOpaqueDeclaration = false;
+  loom::LLVMCallBoundary boundary;
 
   llvm::SmallPtrSet<mlir::Operation *, 16>
   ancestors(llvm::ArrayRef<mlir::Operation *> owners) const {
@@ -352,6 +401,10 @@ class DirectInvocationClosure {
   }
 
 public:
+  DirectInvocationClosure(mlir::ModuleOp module,
+                          loom::InvocationRuntime runtime)
+      : boundary(module, runtime) {}
+
   // Discover every resolved edge once. An unrelated recursive helper cannot
   // obscure an invocation, but an indirect or unresolved edge still can.
   llvm::Error collect(mlir::LLVM::LLVMFuncOp function) {
@@ -393,7 +446,7 @@ public:
         return mlir::WalkResult::interrupt();
       }
       if (callee.isExternal()) {
-        hasOpaqueDeclaration |= !loom::hasNoCallbackGuarantee(callee);
+        hasOpaqueDeclaration |= !boundary.hasNoCallbackGuarantee(callee);
         return mlir::WalkResult::advance();
       }
       calls.push_back({call, callee});
@@ -422,7 +475,8 @@ public:
       return unsupportedInvocation("application invocation closure contains "
                                    "module assembly");
     {
-      CallbackEscapeProjection callbacks(module, entry, hasOpaqueDeclaration);
+      CallbackEscapeProjection callbacks(module, entry, hasOpaqueDeclaration,
+                                         boundary);
       for (mlir::Operation *function : llvm::make_first_range(edges))
         callbacks.addReachable(function);
       if (llvm::Error error = callbacks.requireProvablePaths(owners))
@@ -484,7 +538,7 @@ public:
 
 llvm::Expected<std::vector<RootThreadLaunchRef>>
 CanonicalDataflowProgramView::projectRootThreadLaunchesReachableFromAbiEntry(
-    llvm::StringRef entrySymbol) const {
+    llvm::StringRef entrySymbol, loom::InvocationRuntime runtime) const {
   if (entrySymbol.empty())
     return llvm::createStringError(llvm::inconvertibleErrorCode(),
                                    "application ABI entry symbol is empty");
@@ -497,7 +551,7 @@ CanonicalDataflowProgramView::projectRootThreadLaunchesReachableFromAbiEntry(
 
   std::vector<RootThreadLaunchRef> roots;
   llvm::SmallVector<mlir::Operation *> owners;
-  DirectInvocationClosure closure;
+  DirectInvocationClosure closure(module_, runtime);
   // Preserve the empty-root case, which has no invocation to project.
   if (!rootThreadLaunches_.empty())
     if (llvm::Error error = closure.collect(entry))
@@ -519,7 +573,8 @@ CanonicalDataflowProgramView::projectRootThreadLaunchesReachableFromAbiEntry(
 
 llvm::Expected<std::vector<CanonicalDirectInvocationPathView>>
 CanonicalDataflowProgramView::projectRootThreadInvocationPathsFromAbiEntry(
-    llvm::StringRef entrySymbol, RootThreadLaunchRef root) const {
+    llvm::StringRef entrySymbol, RootThreadLaunchRef root,
+    loom::InvocationRuntime runtime) const {
   auto resolved = resolve(root);
   if (!resolved)
     return resolved.takeError();
@@ -533,7 +588,7 @@ CanonicalDataflowProgramView::projectRootThreadInvocationPathsFromAbiEntry(
       mlir::SymbolTable::lookupSymbolIn(module_, entrySymbol));
   if (!entry || entry.isExternal())
     return invocationPathError("entry or target is not a defined LLVM callable");
-  DirectInvocationClosure closure;
+  DirectInvocationClosure closure(module_, runtime);
   if (llvm::Error error = closure.collect(entry))
     return error;
   if (llvm::Error error =

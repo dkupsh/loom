@@ -1,6 +1,8 @@
 #ifndef LOOM_EVALUATION_MODELS_STRUCTUREDEVALUATIONINVOCATIONCACHE_H
 #define LOOM_EVALUATION_MODELS_STRUCTUREDEVALUATIONINVOCATIONCACHE_H
 
+#include "Common/InvocationRuntime.h"
+
 #include <cstdint>
 #include <memory>
 
@@ -48,6 +50,7 @@ public:
   class Impl;
 
   explicit StructuredEvaluationInvocationCache(
+      InvocationRuntime runtime,
       StructuredEvaluationInvocationCacheLimits limits = {});
   ~StructuredEvaluationInvocationCache();
 
@@ -58,8 +61,10 @@ public:
 
   StructuredEvaluationInvocationCacheStatistics statistics() const;
   const StructuredEvaluationInvocationCacheLimits &limits() const;
+  InvocationRuntime runtime() const { return runtime_; }
 
 private:
+  InvocationRuntime runtime_;
   std::unique_ptr<Impl> impl_;
 
   friend class detail::StructuredEvaluationCacheAccess;

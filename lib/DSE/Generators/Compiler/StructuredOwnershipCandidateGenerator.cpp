@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -26,7 +27,7 @@ namespace loom::dse {
 namespace {
 
 constexpr llvm::StringLiteral configDescriptor =
-    "loom.structured_ownership_generator.config.4.0";
+    "loom.structured_ownership_generator.config.5.0";
 
 enum InputSlot : std::uint32_t {
   StructuredProgramInput,
@@ -124,18 +125,19 @@ canonicalRoots(llvm::ArrayRef<frontend::StructuredEntityRef> roots) {
 }
 
 std::vector<std::uint8_t>
-encodeConfig(std::uint64_t scopeExpansionLimit,
+encodeConfig(InvocationRuntime runtime, std::uint64_t scopeExpansionLimit,
              std::optional<std::uint64_t> maximumMaterializationAttempts,
              llvm::ArrayRef<frontend::StructuredEntityRef> roots,
              StructuredOwnershipGenerationIntent generationIntent) {
   std::vector<std::uint8_t> bytes;
   const std::size_t rootBytes =
       roots.size() * frontend::structuredEntityRefWireSize;
-  bytes.reserve(25 + rootBytes);
+  bytes.reserve(26 + rootBytes);
   appendU64(bytes, scopeExpansionLimit);
   appendU64(bytes, maximumMaterializationAttempts.value_or(0));
   appendU64(bytes, roots.size());
   bytes.push_back(static_cast<std::uint8_t>(generationIntent));
+  bytes.push_back(static_cast<std::uint8_t>(runtime));
   for (const frontend::StructuredEntityRef &root : roots) {
     std::vector<std::uint8_t> encoded =
         frontend::encodeStructuredEntityRef(root);
@@ -145,6 +147,7 @@ encodeConfig(std::uint64_t scopeExpansionLimit,
 }
 
 struct DecodedConfig final {
+  InvocationRuntime runtime;
   std::uint64_t scopeExpansionLimit;
   std::optional<std::uint64_t> maximumMaterializationAttempts;
   std::vector<frontend::StructuredEntityRef> roots;
@@ -171,6 +174,12 @@ llvm::Expected<DecodedConfig> decodeConfig(llvm::ArrayRef<std::uint8_t> bytes) {
   if (generationIntent >
       StructuredOwnershipGenerationIntent::ForbidLogicalThreadDomain)
     return invalid("unknown generation intent");
+  if (offset == bytes.size())
+    return invalid("truncated invocation runtime");
+  const auto runtime = static_cast<InvocationRuntime>(bytes[offset++]);
+  if (runtime != InvocationRuntime::NativeJit &&
+      runtime != InvocationRuntime::AttributeOnly)
+    return invalid("unknown invocation runtime");
   if (*rootCount >
       (bytes.size() - offset) / frontend::structuredEntityRefWireSize)
     return invalid("protocol root count exceeds remaining bytes");
@@ -195,7 +204,7 @@ llvm::Expected<DecodedConfig> decodeConfig(llvm::ArrayRef<std::uint8_t> bytes) {
   if (*canonical != roots)
     return invalid("protocol roots are not in canonical order");
   return DecodedConfig{
-      *scopeLimit,
+      runtime, *scopeLimit,
       *materializationLimit == 0
           ? std::nullopt
           : std::optional<std::uint64_t>(*materializationLimit),
@@ -269,6 +278,20 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeOwnershipProvider(
   if (!config)
     return config.takeError();
 
+  auto *invocation = detail::StructuredOwnershipInvocationAccess::current();
+  if (!invocation)
+    return llvm::createStringError(
+        std::make_error_code(std::errc::not_supported),
+        "structured_ownership_runtime_unbound: generator requires a bound "
+        "invocation");
+  if (config->runtime() !=
+      detail::StructuredOwnershipInvocationAccess::runtime(*invocation))
+    return invalid("runtime input differs from the bound invocation");
+  const auto &exactFabric =
+      detail::StructuredOwnershipInvocationAccess::fabric(*invocation);
+  if (singleInput(inputBindings, FabricInput) != exactFabric.reference())
+    return invalid("Fabric input differs from the bound invocation");
+
   auto simulationInputs = sim::importStructuredProgramSimulationInputs(
       singleInput(inputBindings, WorkloadInput),
       singleInput(inputBindings, RuntimeInput), store);
@@ -280,29 +303,12 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeOwnershipProvider(
   if (!generationParent)
     return generationParent.takeError();
 
-  StructuredOwnershipInvocation *invocation =
-      detail::StructuredOwnershipInvocationAccess::current();
-  std::optional<fabric::FinalizedFabricRoot> importedFabric;
-  const fabric::FinalizedFabricRoot *exactFabric = nullptr;
-  if (invocation) {
-    exactFabric =
-        &detail::StructuredOwnershipInvocationAccess::fabric(*invocation);
-    if (singleInput(inputBindings, FabricInput) != exactFabric->reference())
-      return invalid("Fabric input differs from the bound invocation");
-  } else {
-    auto imported = fabric::importEntireFabricRoot(
-        singleInput(inputBindings, FabricInput), store);
-    if (!imported)
-      return imported.takeError();
-    importedFabric.emplace(std::move(*imported));
-    exactFabric = &*importedFabric;
-  }
   for (const frontend::StructuredEntityRef &root :
        config->protocolCallableRoots())
     if (root.parent != generationParent->identity())
       return invalid("protocol root belongs to a foreign Structured owner");
 
-  StructuredOwnershipGenerationOptions options;
+  StructuredOwnershipGenerationOptions options(config->runtime());
   options.scopeExpansionLimit = config->scopeExpansionLimit();
   options.maximumMaterializationAttempts =
       config->maximumMaterializationAttempts();
@@ -315,7 +321,7 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeOwnershipProvider(
   options.generationIntent = config->generationIntent();
   auto generated = generateStructuredOwnershipCandidates(
       *generationParent, simulationInputs->structuredProgram,
-      simulationInputs->workload, simulationInputs->runtimeInput, *exactFabric,
+      simulationInputs->workload, simulationInputs->runtimeInput, exactFabric,
       options, store);
   if (!generated)
     return generated.takeError();
@@ -423,10 +429,13 @@ resolvedStructuredOwnershipGeneratorConfigSchemaBytes() {
 
 llvm::Expected<ResolvedStructuredOwnershipGeneratorConfigView>
 projectResolvedStructuredOwnershipGeneratorConfigView(
-    const ResolvedConfig &config,
+    const ResolvedConfig &config, InvocationRuntime runtime,
     llvm::ArrayRef<frontend::StructuredEntityRef> protocolCallableRoots,
     StructuredOwnershipGenerationIntent generationIntent,
     std::optional<std::uint64_t> maximumMaterializationAttempts) {
+  if (runtime != InvocationRuntime::NativeJit &&
+      runtime != InvocationRuntime::AttributeOnly)
+    return invalid("unknown invocation runtime");
   if (config.dse.structuredOwnership.scopeExpansionLimit == 0)
     return invalid("scope expansion limit must be positive");
   auto roots = canonicalRoots(protocolCallableRoots);
@@ -439,13 +448,13 @@ projectResolvedStructuredOwnershipGeneratorConfigView(
       *maximumMaterializationAttempts == 0)
     return invalid("materialization attempt limit must be positive");
   std::vector<std::uint8_t> bytes =
-      encodeConfig(config.dse.structuredOwnership.scopeExpansionLimit,
+      encodeConfig(runtime, config.dse.structuredOwnership.scopeExpansionLimit,
                    maximumMaterializationAttempts, *roots, generationIntent);
   auto digest = computeComponentViewDigest(descriptorBytes(), bytes);
   if (!digest)
     return digest.takeError();
   return ResolvedStructuredOwnershipGeneratorConfigView(
-      config.dse.structuredOwnership.scopeExpansionLimit,
+      runtime, config.dse.structuredOwnership.scopeExpansionLimit,
       maximumMaterializationAttempts, std::move(*roots), generationIntent,
       std::move(bytes), std::move(*digest));
 }
@@ -464,15 +473,15 @@ adoptResolvedStructuredOwnershipGeneratorConfigView(
   if (!decoded)
     return decoded.takeError();
   std::vector<std::uint8_t> reencoded =
-      encodeConfig(decoded->scopeExpansionLimit,
+      encodeConfig(decoded->runtime, decoded->scopeExpansionLimit,
                    decoded->maximumMaterializationAttempts, decoded->roots,
                    decoded->generationIntent);
   if (llvm::ArrayRef<std::uint8_t>(reencoded) != canonicalViewBytes)
     return invalid("decoded config does not re-encode to the source bytes");
   return ResolvedStructuredOwnershipGeneratorConfigView(
-      decoded->scopeExpansionLimit, decoded->maximumMaterializationAttempts,
-      std::move(decoded->roots), decoded->generationIntent,
-      std::move(reencoded), digest);
+      decoded->runtime, decoded->scopeExpansionLimit,
+      decoded->maximumMaterializationAttempts, std::move(decoded->roots),
+      decoded->generationIntent, std::move(reencoded), digest);
 }
 
 const CandidateGeneratorDescriptor &

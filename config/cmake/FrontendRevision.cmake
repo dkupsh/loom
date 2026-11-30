@@ -36,7 +36,8 @@ list(REMOVE_ITEM _loom_frontend_owners lib/ADG/Export.cpp include/ADG/Export.h)
 list(APPEND _loom_frontend_owners
   CMakeLists.txt lib/CMakeLists.txt tools/CMakeLists.txt
   config/cmake/FrontendRevision.cmake config/cmake/WriteFrontendRevision.cmake
-  config/timeout-budgets.json .gitmodules)
+  config/timeout-budgets.json .gitmodules
+  lib/Simulator/NativeAllocatorRuntime.cpp)
 list(REMOVE_DUPLICATES _loom_frontend_owners)
 list(SORT _loom_frontend_owners)
 set(_loom_frontend_contents "")

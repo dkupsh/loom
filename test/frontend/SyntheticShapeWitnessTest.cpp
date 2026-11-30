@@ -52,9 +52,9 @@ void verifySourceWitness(
   for (const auto &decision : decisions) {
     auto candidate =
         loom::frontend::materializeStructuredSpatialOwnershipDecision(
-            raised.artifact, {callables.front()}, decision,
-            builtinOwnershipTestFabric(), /*entrySymbol=*/{},
-            raised.sourceProvenance);
+            loom::InvocationRuntime::NativeJit, raised.artifact,
+            {callables.front()}, decision, builtinOwnershipTestFabric(),
+            /*entrySymbol=*/{}, raised.sourceProvenance);
     if (!candidate) {
       llvm::consumeError(candidate.takeError());
       continue;

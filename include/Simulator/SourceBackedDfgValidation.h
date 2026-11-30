@@ -49,7 +49,7 @@ llvm::Expected<WorkloadBoundMemoryCapture> deriveWorkloadBoundMemoryCapture(
     const frontend::StructuredProgramCandidate &selectedProgram,
     const dataflow::CanonicalDataflowProgramView &dataflow,
     const ImportedStructuredProgramSimulationInputs &sourceInputs,
-    std::uint64_t maxRetainedCaptureBytes);
+    InvocationRuntime runtime, std::uint64_t maxRetainedCaptureBytes);
 
 enum class SourceBackedDfgValidationStatus : std::uint8_t {
   Equivalent,
@@ -91,6 +91,7 @@ struct SourceBackedDfgValidationResult final {
   double simulationSeconds = 0.0;
   std::map<dataflow::OperationSchemaId, std::uint64_t> operationFireCounts;
   std::optional<CanonicalValueSequence> sourceReturnValue;
+  std::optional<NativeAllocatorRuntimeEvidence> allocatorRuntime;
   std::uint64_t replayCaseOccurrences = 0;
   std::vector<SourceBackedDfgReplayCaseReference> replayCases;
 };
@@ -111,6 +112,7 @@ struct SourceBackedDfgValidationLimits final {
 /// its already computed source observation so the same execution also proves
 /// the whole-program transformation.
 llvm::Expected<SourceBackedDfgValidationResult> validateSourceBackedDfgReplay(
+    InvocationRuntime runtime,
     const frontend::StructuredProgramCandidate &sourceProgram,
     const frontend::MaterializedOwnershipCandidate &candidate,
     const CanonicalSimulationWorkload &workload,

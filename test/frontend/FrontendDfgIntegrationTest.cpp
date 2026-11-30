@@ -722,6 +722,7 @@ void scalarLiveOutExecutesWithoutMemoryObjects() {
   loom::frontend::SpatialOwnershipScope scope{loop};
   auto candidate =
       take(test, loom::frontend::materializeSpatialOwnershipDecision(
+                     loom::InvocationRuntime::NativeJit,
                      compiled.structuredProgram, scope, domain.front(),
                      design.roots().front(), /*entrySymbol=*/{}));
   const auto &view = candidate.canonicalDataflow.view();
@@ -801,6 +802,7 @@ void operationCandidateCapturesCallerOwnedMemory() {
     fail(test, "vecadd loop has no ownership decision");
   auto candidate =
       take(test, loom::frontend::materializeSpatialOwnershipDecision(
+                     loom::InvocationRuntime::NativeJit,
                      compiled.structuredProgram, scope, decisions.front(),
                      design.roots().front(), /*entrySymbol=*/{}));
   const auto &view = candidate.canonicalDataflow.view();
@@ -857,6 +859,7 @@ void nestedOperationCandidateUsesExactCallPath() {
     fail(test, "table lookup loop has no ownership decision");
   auto candidate =
       take(test, loom::frontend::materializeSpatialOwnershipDecision(
+                     loom::InvocationRuntime::NativeJit,
                      compiled.structuredProgram, scope, decisions.front(),
                      design.roots().front(), /*entrySymbol=*/{}));
   const auto &view = candidate.canonicalDataflow.view();
@@ -913,6 +916,7 @@ void operationCandidateCapturesInvocationLocalMemoryViews() {
     fail(test, "nested row loop has no ownership decision");
   auto candidate =
       take(test, loom::frontend::materializeSpatialOwnershipDecision(
+                     loom::InvocationRuntime::NativeJit,
                      compiled.structuredProgram, scope, decisions.front(),
                      design.roots().front(), /*entrySymbol=*/{}));
   const auto &view = candidate.canonicalDataflow.view();
@@ -970,6 +974,7 @@ void operationCandidateCapturesDescriptorLoadedMemory() {
     fail(test, "descriptor lookup loop has no ownership decision");
   auto candidate =
       take(test, loom::frontend::materializeSpatialOwnershipDecision(
+                     loom::InvocationRuntime::NativeJit,
                      compiled.structuredProgram, scope, decisions.front(),
                      design.roots().front(), /*entrySymbol=*/{}));
   const auto &view = candidate.canonicalDataflow.view();
@@ -1007,6 +1012,7 @@ void operationCandidateCapturesDescriptorLoadedMemory() {
     fail(test, "transitive descriptor leaf has no ownership decision");
   auto transitiveCandidate =
       take(test, loom::frontend::materializeSpatialOwnershipDecision(
+                     loom::InvocationRuntime::NativeJit,
                      compiled.structuredProgram, transitiveScope,
                      transitiveDecisions.front(), design.roots().front(),
                      /*entrySymbol=*/{}));
@@ -1061,11 +1067,11 @@ void operationCandidateCapturesDescriptorLoadedMemory() {
                      compiled.structuredProgram, nestedScope.selection));
   if (nestedDecisions.empty())
     fail(test, "repeat/select descriptor loop has no ownership decision");
-  auto nestedCandidate =
-      take(test,
-           loom::frontend::materializeSpatialOwnershipDecision(
-               compiled.structuredProgram, nestedScope, nestedDecisions.front(),
-               design.roots().front(), /*entrySymbol=*/{}));
+  auto nestedCandidate = take(
+      test, loom::frontend::materializeSpatialOwnershipDecision(
+                loom::InvocationRuntime::NativeJit, compiled.structuredProgram,
+                nestedScope, nestedDecisions.front(), design.roots().front(),
+                /*entrySymbol=*/{}));
   const auto &nestedView = nestedCandidate.canonicalDataflow.view();
   dataflow::RootedGraphLaunchRef nestedLaunch = onlyLaunch(test, nestedView);
   auto nestedPrepared =
@@ -1126,11 +1132,11 @@ void wholeCallableScalarResultUsesCallerStorage() {
   auto compiled = take(test, loom::frontend::compileLlvmModuleToPreMapping(
                                  parseScalarReduction(test, context),
                                  design.roots().front().reference(), store));
-  auto candidate =
-      take(test, loom::frontend::materializeSpatialOwnership(
-                     compiled.structuredProgram,
-                     findCallable(test, compiled.structuredProgram, "accum"),
-                     design.roots().front(), /*entrySymbol=*/{}));
+  auto candidate = take(
+      test, loom::frontend::materializeSpatialOwnership(
+                loom::InvocationRuntime::NativeJit, compiled.structuredProgram,
+                findCallable(test, compiled.structuredProgram, "accum"),
+                design.roots().front(), /*entrySymbol=*/{}));
 
   auto callable =
       candidate.structuredProgram.module().lookupSymbol<mlir::LLVM::LLVMFuncOp>(
@@ -1241,11 +1247,11 @@ void sourceCandidateExecutesThroughTypedDfgInput() {
   loom::frontend::SpatialOwnershipOptions ownership;
   ownership.addressProjection =
       loom::frontend::RootRelativeAddressProjection{32};
-  auto candidate =
-      take(test, loom::frontend::materializeSpatialOwnership(
-                     compiled.structuredProgram,
-                     findVecaddLoop(test, compiled.structuredProgram),
-                     design.roots().front(), /*entrySymbol=*/{}, ownership));
+  auto candidate = take(
+      test, loom::frontend::materializeSpatialOwnership(
+                loom::InvocationRuntime::NativeJit, compiled.structuredProgram,
+                findVecaddLoop(test, compiled.structuredProgram),
+                design.roots().front(), /*entrySymbol=*/{}, ownership));
   const auto &view = candidate.canonicalDataflow.view();
   if (view.graphs().size() != 1 || view.actors().size() < 20)
     fail(test, "source candidate did not produce a substantive Dataflow graph");
@@ -1469,7 +1475,7 @@ void staticTableExecutesThroughTypedDfgInput() {
       loom::frontend::RootRelativeAddressProjection{64};
   auto candidate = take(
       test, loom::frontend::materializeSpatialOwnership(
-                compiled.structuredProgram,
+                loom::InvocationRuntime::NativeJit, compiled.structuredProgram,
                 findCallable(test, compiled.structuredProgram, "table_lookup"),
                 design.roots().front(), /*entrySymbol=*/{}, ownership));
   const auto &view = candidate.canonicalDataflow.view();
@@ -1531,7 +1537,7 @@ void staticTableExecutesThroughTypedDfgInput() {
   auto captureCandidate = take(
       test,
       loom::frontend::materializeSpatialOwnership(
-          compiled.structuredProgram,
+          loom::InvocationRuntime::NativeJit, compiled.structuredProgram,
           findCallable(test, compiled.structuredProgram, "table_lookup_arg"),
           design.roots().front(), /*entrySymbol=*/{}, ownership));
   const auto &captureView = captureCandidate.canonicalDataflow.view();

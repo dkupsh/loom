@@ -1019,14 +1019,15 @@ llvm::Expected<PreMappingShadowRecall> evaluatePreMappingShadowRecall(
 llvm::Expected<PreMappingMaterializedProjection>
 projectPreMappingMaterializedCandidate(
     const dataflow::CanonicalDataflowProgramView &dataflow,
-    const fabric::FabricSystemRootView &system, llvm::StringRef entrySymbol) {
+    const fabric::FabricSystemRootView &system, llvm::StringRef entrySymbol,
+    InvocationRuntime runtime) {
   auto placeholder = ComponentViewDigest::fromBytes(
       std::array<std::uint8_t, ComponentViewDigest::byteSize>{});
   if (!placeholder)
     return placeholder.takeError();
   PreMappingMaterializedProjection result(*placeholder);
-  auto reachableRoots =
-      dataflow.projectRootThreadLaunchesReachableFromAbiEntry(entrySymbol);
+  auto reachableRoots = dataflow.projectRootThreadLaunchesReachableFromAbiEntry(
+      entrySymbol, runtime);
   if (!reachableRoots)
     return reachableRoots.takeError();
   result.rootThreadLaunchCount = reachableRoots->size();
@@ -1125,7 +1126,8 @@ projectPreMappingMaterializedCandidate(
       return;
     }
     ++result.rootedGraphLaunchCount;
-    auto extents = dataflow.projectStaticDenseExtents(launch, entrySymbol);
+    auto extents =
+        dataflow.projectStaticDenseExtents(launch, entrySymbol, runtime);
     if (!extents) {
       domainError = extents.takeError();
       return;

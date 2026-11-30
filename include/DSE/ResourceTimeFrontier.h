@@ -199,7 +199,7 @@ std::uint64_t resourceTimeProjectionRetainedBytes(
 llvm::Expected<ResourceTimeDataflowProjection> projectResourceTimeDataflow(
     const ::dataflow::CanonicalDataflowProgramView &dataflow,
     const ::loom::fabric::FabricSystemRootView &system,
-    llvm::StringRef entrySymbol,
+    llvm::StringRef entrySymbol, InvocationRuntime runtime,
     std::optional<std::uint64_t> estimatedRuntimePicoseconds = std::nullopt,
     llvm::ArrayRef<evaluation::models::AnalyticLaunchEstimate> launchEstimates =
         {},

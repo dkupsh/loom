@@ -3,6 +3,7 @@
 
 #include "Common/Artifact.h"
 #include "Common/ArtifactStore.h"
+#include "Common/InvocationRuntime.h"
 #include "Common/PointerLayout.h"
 #include "Dataflow/IR/DataflowCanonicalEntity.h"
 #include "Dataflow/IR/DataflowEnums.h"
@@ -261,7 +262,8 @@ public:
   /// dynamic, or path-dependent domains return std::nullopt or an error.
   llvm::Expected<std::optional<std::vector<std::uint64_t>>>
   projectStaticDenseExtents(RootedGraphLaunchRef ref,
-                            llvm::StringRef entrySymbol) const;
+                            llvm::StringRef entrySymbol,
+                            loom::InvocationRuntime runtime) const;
 
   /// Enumerate one direct rooted graph's statically bounded dense domain in
   /// canonical row-major order. A non-dense, nested, dynamic-bound, or
@@ -273,7 +275,8 @@ public:
   llvm::Expected<std::optional<std::vector<std::vector<std::uint64_t>>>>
   enumerateStaticDenseCoordinates(RootedGraphLaunchRef ref,
                                   std::uint64_t maximumPoints,
-                                  llvm::StringRef entrySymbol) const;
+                                  llvm::StringRef entrySymbol,
+                                  loom::InvocationRuntime runtime) const;
   llvm::Expected<CanonicalStaticGraphLaunchView>
   resolve(StaticGraphLaunchRef ref) const;
   llvm::Expected<CanonicalLogicalMemoryRootView>
@@ -297,14 +300,15 @@ public:
   /// do not define a complete static application closure.
   llvm::Expected<std::vector<RootThreadLaunchRef>>
   projectRootThreadLaunchesReachableFromAbiEntry(
-      llvm::StringRef entrySymbol) const;
+      llvm::StringRef entrySymbol, loom::InvocationRuntime runtime) const;
 
   /// Enumerate the complete direct, nonrecursive invocation paths from one
   /// exact ABI entry to the callable that owns `root`. Paths are in execution
   /// order and each call operation borrows the canonical program.
   llvm::Expected<std::vector<CanonicalDirectInvocationPathView>>
-  projectRootThreadInvocationPathsFromAbiEntry(llvm::StringRef entrySymbol,
-                                               RootThreadLaunchRef root) const;
+  projectRootThreadInvocationPathsFromAbiEntry(
+      llvm::StringRef entrySymbol, RootThreadLaunchRef root,
+      loom::InvocationRuntime runtime) const;
 
   //== Closed structural-reference generation, validation, and resolution ==//
 

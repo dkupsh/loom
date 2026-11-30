@@ -2,6 +2,7 @@
 #include "Dataflow/IR/OperationSchema.h"
 #include "Frontend/IR/LoomDialect.h"
 #include "Frontend/IR/StructuredProgramArtifact.h"
+#include "NativeAllocatorRuntime.h"
 #include "Runtime/OrderedChannelABI.h"
 #include "Simulator/NativeSimulationOracle.h"
 #include "Simulator/SimulationArtifacts.h"
@@ -16,6 +17,8 @@
 #include "mlir/Parser/Parser.h"
 
 #include "llvm/ExecutionEngine/Orc/JITTargetMachineBuilder.h"
+#include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Module.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/raw_ostream.h"
@@ -264,8 +267,9 @@ void exactEntryPreservesAliasingAndObservations() {
                      makeRuntimeInput(workload.identity()), workload, view));
 
   loom::sim::NativeStructuredProgramObservations execution =
-      take(test, loom::sim::executeNativeStructuredProgram(source.candidate,
-                                                           workload, input));
+      take(test, loom::sim::executeNativeStructuredProgram(
+                     loom::InvocationRuntime::NativeJit, source.candidate,
+                     workload, input));
   require(test, execution.returnValue.has_value(),
           "the selected return value was not observed");
   require(test,
@@ -330,8 +334,8 @@ void nonDefinedInputsFailClosed() {
   auto input =
       take(test, loom::sim::finalizeSimulationRuntimeInput(
                      makeRuntimeInput(workload.identity()), workload, view));
-  auto execution = loom::sim::executeNativeStructuredProgram(source.candidate,
-                                                             workload, input);
+  auto execution = loom::sim::executeNativeStructuredProgram(
+      loom::InvocationRuntime::NativeJit, source.candidate, workload, input);
   require(test, !execution, "the native provider concretized Poison input");
   const std::string error = llvm::toString(execution.takeError());
   require(test, error.find("_unsupported:") != std::string::npos,
@@ -452,9 +456,11 @@ module {
     auto execution =
         take(test, entry.form == MathForm::Fabric
                        ? loom::sim::executeSelectedStructuredProgram(
-                             program, program, workload, input)
+                             loom::InvocationRuntime::NativeJit, program,
+                             program, workload, input)
                        : loom::sim::executeNativeStructuredProgram(
-                             program, workload, input));
+                             loom::InvocationRuntime::NativeJit, program,
+                             workload, input));
     require(test,
             execution.returnValue && execution.returnValue->tokenCount == 1 &&
                 execution.returnValue->lanes.size() == 1 &&
@@ -480,10 +486,12 @@ void selectedOwnershipCarriersExecuteAsWholeProgram() {
   auto selected = selectedProgram(test, source.layout);
 
   const auto reference = take(test, loom::sim::executeNativeStructuredProgram(
+                                        loom::InvocationRuntime::NativeJit,
                                         source.candidate, workload, input));
   const auto candidate =
       take(test, loom::sim::executeSelectedStructuredProgram(
-                     selected, source.candidate, workload, input));
+                     loom::InvocationRuntime::NativeJit, selected,
+                     source.candidate, workload, input));
   require(test,
           loom::sim::haveEquivalentFunctionalObservations(reference, candidate),
           "selected ownership carriers changed whole-program semantics");
@@ -589,8 +597,10 @@ module {
                               inputDraft, workload, sourceView));
 
   const auto reference = take(
-      test, loom::sim::executeNativeStructuredProgram(source, workload, input));
+      test, loom::sim::executeNativeStructuredProgram(
+                loom::InvocationRuntime::NativeJit, source, workload, input));
   const auto candidate = take(test, loom::sim::executeSelectedStructuredProgram(
+                                        loom::InvocationRuntime::NativeJit,
                                         selected, source, workload, input));
   require(test,
           loom::sim::haveEquivalentFunctionalObservations(reference, candidate),
@@ -631,7 +641,8 @@ module {
 )mlir",
                              "consumer-first logical-channel program");
   auto blocked = loom::sim::executeSelectedStructuredProgram(
-      consumerFirst, source, workload, input);
+      loom::InvocationRuntime::NativeJit, consumerFirst, source, workload,
+      input);
   require(test, !blocked,
           "consumer-first serial projection executed an unwritten receive");
   const std::error_code blockedCode =
@@ -674,7 +685,8 @@ module {
 )mlir",
                             "logical-channel rate mismatch");
   auto mismatched = loom::sim::executeSelectedStructuredProgram(
-      rateMismatch, source, workload, input);
+      loom::InvocationRuntime::NativeJit, rateMismatch, source, workload,
+      input);
   require(test, !mismatched,
           "mismatched ordered-channel rates reached collective join");
   bool typedPendingConsumer = false;
@@ -705,10 +717,12 @@ void forallAggregationRegionsAreNotProfileBlocks() {
   auto selected = selectedForallProgram(test, source.layout);
 
   const auto reference = take(test, loom::sim::executeNativeStructuredProgram(
+                                        loom::InvocationRuntime::NativeJit,
                                         source.candidate, workload, input));
   const auto candidate =
       take(test, loom::sim::executeProfiledSelectedStructuredProgram(
-                     selected, source.candidate, workload, input));
+                     loom::InvocationRuntime::NativeJit, selected,
+                     source.candidate, workload, input));
   require(test,
           loom::sim::haveEquivalentFunctionalObservations(reference, candidate),
           "profiled forall ownership changed whole-program semantics");
@@ -791,9 +805,9 @@ module {
               input.canonicalBytes().bytes() ==
                   alternateInput.canonicalBytes().bytes(),
           "native stored-pointer bytes changed canonical runtime identity");
-  auto execution =
-      take(test,
-           loom::sim::executeNativeStructuredProgram(program, workload, input));
+  auto execution = take(
+      test, loom::sim::executeNativeStructuredProgram(
+                loom::InvocationRuntime::NativeJit, program, workload, input));
   require(test,
           execution.returnValue && execution.returnValue->lanes.size() == 1 &&
               execution.returnValue->lanes.front().bits ==
@@ -895,8 +909,10 @@ void denseThreadDomainsPreserveWholeProgramSemantics() {
   auto selected = denseThreadProgram(test, host.layout, true);
 
   const auto reference = take(
-      test, loom::sim::executeNativeStructuredProgram(source, workload, input));
+      test, loom::sim::executeNativeStructuredProgram(
+                loom::InvocationRuntime::NativeJit, source, workload, input));
   const auto candidate = take(test, loom::sim::executeSelectedStructuredProgram(
+                                        loom::InvocationRuntime::NativeJit,
                                         selected, source, workload, input));
   require(test,
           loom::sim::haveEquivalentFunctionalObservations(reference, candidate),
@@ -979,8 +995,8 @@ void negativeDynamicThreadExtentFailsExecution() {
                               inputDraft, workload, sourceView));
   auto selected = dynamicDenseThreadProgram(test, host.layout, true);
 
-  auto execution = loom::sim::executeSelectedStructuredProgram(selected, source,
-                                                               workload, input);
+  auto execution = loom::sim::executeSelectedStructuredProgram(
+      loom::InvocationRuntime::NativeJit, selected, source, workload, input);
   require(test, !execution, "a negative dynamic thread extent was accepted");
   const std::string error = llvm::toString(execution.takeError());
   require(test,
@@ -988,6 +1004,24 @@ void negativeDynamicThreadExtentFailsExecution() {
               error.find("logical thread extent is negative") !=
                   std::string::npos,
           "negative dynamic thread extent used the wrong failure class");
+}
+
+void projectedAllocatorContractMismatchIsRefused() {
+  constexpr llvm::StringLiteral test("projected allocator contract mismatch");
+  llvm::LLVMContext context;
+  llvm::Module module("allocator-contract", context);
+  auto evidence = loom::sim::native_detail::verifyNativeAllocatorRuntime(
+      module, std::string(64, '0'));
+  require(test, !evidence, "native replay accepted a foreign contract digest");
+  llvm::handleAllErrors(
+      evidence.takeError(), [&](const llvm::ErrorInfoBase &e) {
+        require(test,
+                e.convertToErrorCode() == std::errc::not_supported &&
+                    llvm::StringRef(e.message())
+                        .contains("native module differs from its projected "
+                                  "allocator contract"),
+                "foreign contract digest used the wrong refusal");
+      });
 }
 
 void runtimeAllocationsEnterTheCaptureRegistry() {
@@ -1086,6 +1120,28 @@ module {
   auto runtimeInput = take(test, loom::sim::finalizeSimulationRuntimeInput(
                                      runtimeDraft, workload, view));
 
+  const char *previousPreload = std::getenv("LD_PRELOAD");
+  const auto savedPreload = previousPreload
+                                ? std::optional<std::string>(previousPreload)
+                                : std::nullopt;
+  require(test, setenv("LD_PRELOAD", "loom-test-preload-missing.so", 1) == 0,
+          "cannot set the allocator precondition control");
+  auto guestOracle = take(test, loom::sim::executeNativeStructuredProgram(
+                                    loom::InvocationRuntime::AttributeOnly,
+                                    source, workload, runtimeInput));
+  auto nativeOracle = loom::sim::executeNativeStructuredProgram(
+      loom::InvocationRuntime::NativeJit, source, workload, runtimeInput);
+  require(test,
+          savedPreload ? setenv("LD_PRELOAD", savedPreload->c_str(), 1) == 0
+                       : unsetenv("LD_PRELOAD") == 0,
+          "cannot restore the allocator precondition control");
+  require(test, guestOracle.returnValue && !guestOracle.allocatorRuntime,
+          "attribute-only oracle unexpectedly used the allocator contract");
+  require(test,
+          !nativeOracle && llvm::errorToErrorCode(nativeOracle.takeError()) ==
+                               std::errc::not_supported,
+          "native JIT oracle accepted a failed allocator precondition");
+
   mlir::LLVM::LLVMFuncOp selected;
   module->walk([&](mlir::LLVM::LLVMFuncOp function) {
     if (function.getSymName() == "rewrite")
@@ -1106,9 +1162,9 @@ module {
 
   std::vector<loom::sim::NativeSimulationCallCapture> calls;
   if (llvm::Error error = loom::sim::visitWorkloadBackedSimulationInputCaptures(
-          std::move(module), selected.getOperation(), plan, source, workload,
-          runtimeInput, 1024 * 1024,
-          [&](loom::sim::NativeSimulationCallCapture &&capture) {
+          loom::InvocationRuntime::NativeJit, std::move(module),
+          selected.getOperation(), plan, source, workload, runtimeInput,
+          1024 * 1024, [&](loom::sim::NativeSimulationCallCapture &&capture) {
             calls.push_back(std::move(capture));
             return llvm::Error::success();
           }))
@@ -1218,8 +1274,9 @@ module {
                               kernel.getArgument(0)});
   std::vector<loom::sim::NativeSimulationCallCapture> calls;
   if (auto error = loom::sim::visitWorkloadBackedSimulationInputCaptures(
-          std::move(module), kernel, plan, source, workload, runtimeInput,
-          1024 * 1024, [&](loom::sim::NativeSimulationCallCapture &&capture) {
+          loom::InvocationRuntime::NativeJit, std::move(module), kernel, plan,
+          source, workload, runtimeInput, 1024 * 1024,
+          [&](loom::sim::NativeSimulationCallCapture &&capture) {
             calls.push_back(std::move(capture));
             return llvm::Error::success();
           }))
@@ -1325,9 +1382,9 @@ module {
 
   std::vector<loom::sim::NativeSimulationCallCapture> calls;
   if (llvm::Error error = loom::sim::visitWorkloadBackedSimulationInputCaptures(
-          std::move(module), kernel.getOperation(), plan, source, workload,
-          runtimeInput, 1024 * 1024,
-          [&](loom::sim::NativeSimulationCallCapture &&capture) {
+          loom::InvocationRuntime::NativeJit, std::move(module),
+          kernel.getOperation(), plan, source, workload, runtimeInput,
+          1024 * 1024, [&](loom::sim::NativeSimulationCallCapture &&capture) {
             calls.push_back(std::move(capture));
             return llvm::Error::success();
           }))
@@ -1350,9 +1407,9 @@ module {
           "the cloned program lost the pointer-reading kernel");
   plan.memoryRoots.front().boundaryPointer = scratchKernel.getArgument(0);
   llvm::Error error = loom::sim::visitWorkloadBackedSimulationInputCaptures(
-      std::move(selectedScratchModule), scratchKernel.getOperation(), plan,
-      source, workload, runtimeInput, 1024 * 1024,
-      [&](loom::sim::NativeSimulationCallCapture &&) {
+      loom::InvocationRuntime::NativeJit, std::move(selectedScratchModule),
+      scratchKernel.getOperation(), plan, source, workload, runtimeInput,
+      1024 * 1024, [&](loom::sim::NativeSimulationCallCapture &&) {
         return llvm::Error::success();
       });
   require(test, static_cast<bool>(error),
@@ -1376,6 +1433,7 @@ int main() {
   storedPointerPayloadExecutesThroughNativeObjectRegistry();
   denseThreadDomainsPreserveWholeProgramSemantics();
   negativeDynamicThreadExtentFailsExecution();
+  projectedAllocatorContractMismatchIsRefused();
   runtimeAllocationsEnterTheCaptureRegistry();
   stackLifetimeMarkersPreserveAllocationExtents();
   pointerCaptureFollowsSelectedMemoryEffects();

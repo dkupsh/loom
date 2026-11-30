@@ -159,13 +159,13 @@ struct OwnershipGenerationState final {
 
 llvm::Expected<OwnershipAttemptResult> materializeOwnershipWorkItem(
     const frontend::StructuredProgramCandidate &parent,
-    const fabric::FinalizedFabricRoot &fabric,
-    llvm::StringRef entrySymbol,
-    const ArtifactStore &artifactStore, const OwnershipWorkItem &workItem,
+    const fabric::FinalizedFabricRoot &fabric, llvm::StringRef entrySymbol,
+    InvocationRuntime runtime, const ArtifactStore &artifactStore,
+    const OwnershipWorkItem &workItem,
     llvm::ArrayRef<frontend::StructuredOperationSourceProvenance>
         sourceProvenance) {
   auto candidate = frontend::materializeStructuredSpatialOwnershipDecision(
-      parent, workItem.scope, workItem.decision, fabric, entrySymbol,
+      runtime, parent, workItem.scope, workItem.decision, fabric, entrySymbol,
       sourceProvenance);
   if (!candidate) {
     std::optional<StructuredOwnershipCandidateRejectionRecord> rejection;
@@ -283,14 +283,14 @@ generateStructuredOwnershipCandidatesImpl(
     if (!publishedRuntimeInput)
       return publishedRuntimeInput.takeError();
     auto sourceObservations = sim::executeNativeStructuredProgram(
-        sourceProgram, workload, runtimeInput);
+        options.runtime, sourceProgram, workload, runtimeInput);
     if (!sourceObservations)
       return sourceObservations.takeError();
     if (parent.identity() == sourceProgram.identity()) {
       ownedParentObservations.emplace(std::move(*sourceObservations));
     } else {
       auto observations = sim::executeProfiledSelectedStructuredProgram(
-          parent, sourceProgram, workload, runtimeInput);
+          options.runtime, parent, sourceProgram, workload, runtimeInput);
       if (!observations)
         return observations.takeError();
       ownedParentObservations.emplace(std::move(*observations));
@@ -529,8 +529,8 @@ generateStructuredOwnershipCandidatesImpl(
   auto execute = [&](const frontend::StructuredProgramCandidate &workerParent,
                      std::size_t index) {
     auto result = materializeOwnershipWorkItem(
-        workerParent, fabric, entrySymbol, artifactStore, workItems[index],
-        sourceProvenance);
+        workerParent, fabric, entrySymbol, options.runtime, artifactStore,
+        workItems[index], sourceProvenance);
     if (!result) {
       results[index].error.emplace(result.takeError());
       return;

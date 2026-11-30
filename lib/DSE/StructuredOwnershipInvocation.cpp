@@ -138,7 +138,7 @@ StructuredOwnershipSharedEvaluation::profiledObservations(
   }
 
   auto executed = sim::executeProfiledSelectedStructuredProgram(
-      candidateProgram, sourceProgram, simulationWorkload,
+      cache().runtime(), candidateProgram, sourceProgram, simulationWorkload,
       simulationRuntimeInput);
   if (!executed) {
     llvm::Error error = executed.takeError();
@@ -193,6 +193,7 @@ private:
 };
 
 StructuredOwnershipInvocation::StructuredOwnershipInvocation(
+    InvocationRuntime runtime,
     const frontend::StructuredProgramCandidate &generationParent,
     const frontend::StructuredProgramCandidate &sourceProgram,
     const sim::CanonicalSimulationWorkload &workload,
@@ -206,12 +207,11 @@ StructuredOwnershipInvocation::StructuredOwnershipInvocation(
     const StructuredOwnershipSharedEvaluation *sharedEvaluation,
     ExecutionControlView executionControl,
     bool generationParentFunctionallyVerified)
-    : impl_(std::make_unique<Impl>(generationParent, sourceProgram, workload,
-                                   runtimeInput, fabric, config, lowering,
-                                   candidateWorkerCount, functionalReplayLimits,
-                                   sourceProvenance, sharedEvaluation,
-                                   executionControl,
-                                   generationParentFunctionallyVerified)) {}
+    : impl_(std::make_unique<Impl>(
+          runtime, generationParent, sourceProgram, workload, runtimeInput,
+          fabric, config, lowering, candidateWorkerCount,
+          functionalReplayLimits, sourceProvenance, sharedEvaluation,
+          executionControl, generationParentFunctionallyVerified)) {}
 
 StructuredOwnershipInvocation::~StructuredOwnershipInvocation() = default;
 
@@ -252,10 +252,13 @@ llvm::Error StructuredOwnershipInvocation::prepareInputs(
   std::optional<sim::NativeStructuredProgramObservations> observations;
   const sim::NativeStructuredProgramObservations *sourceObservations = nullptr;
   if (impl.sharedEvaluation) {
+    if (impl.sharedEvaluation->cache().runtime() != impl.runtime)
+      return invalidOwnershipInvocation(
+          "shared evaluation belongs to a different invocation runtime");
     sourceObservations = &impl.sharedEvaluation->sourceObservations();
   } else {
     auto executed = sim::executeNativeStructuredProgram(
-        impl.sourceProgram, impl.workload, impl.runtimeInput);
+        impl.runtime, impl.sourceProgram, impl.workload, impl.runtimeInput);
     if (!executed)
       return executed.takeError();
     observations.emplace(std::move(*executed));
@@ -273,7 +276,7 @@ llvm::Error StructuredOwnershipInvocation::prepareInputs(
     parentObservations = **profiled;
   } else {
     auto profiled = sim::executeProfiledSelectedStructuredProgram(
-        impl.generationParent, impl.sourceProgram, impl.workload,
+        impl.runtime, impl.generationParent, impl.sourceProgram, impl.workload,
         impl.runtimeInput);
     if (!profiled)
       return profiled.takeError();
@@ -454,6 +457,7 @@ llvm::Error detail::StructuredOwnershipInvocationAccess::prepareGeneration(
       runtimeInput.identity() != impl.runtimeInput.identity() ||
       fabric.reference() != impl.fabric.reference())
     return invalidOwnershipInvocation("Generate inputs differ from the bound invocation");
+  options.runtime = impl.runtime;
   options.lowering = impl.lowering;
   options.candidateWorkerCount = impl.candidateWorkerCount;
   if (!impl.generationParentReference) {
@@ -503,6 +507,11 @@ const lowering::CanonicalDataflowLoweringOptions &
 detail::StructuredOwnershipInvocationAccess::loweringOptions(
     const StructuredOwnershipInvocation &invocation) {
   return invocation.impl_->lowering;
+}
+
+InvocationRuntime detail::StructuredOwnershipInvocationAccess::runtime(
+    const StructuredOwnershipInvocation &invocation) {
+  return invocation.impl_->runtime;
 }
 
 const fabric::FinalizedFabricRoot &
@@ -1036,8 +1045,8 @@ llvm::Error detail::StructuredOwnershipInvocationAccess::primeAnalyticCandidate(
     observations = sharedObservations.get();
   } else {
     auto profiled = sim::executeProfiledSelectedStructuredProgram(
-        state.structuredProgram, impl.sourceProgram, impl.workload,
-        impl.runtimeInput);
+        impl.runtime, state.structuredProgram, impl.sourceProgram,
+        impl.workload, impl.runtimeInput);
     if (!profiled) {
       llvm::consumeError(profiled.takeError());
       return llvm::Error::success();

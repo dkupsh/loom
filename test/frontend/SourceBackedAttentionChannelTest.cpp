@@ -83,7 +83,8 @@ materializeCallLeaf(const loom::frontend::StructuredProgramCandidate &parent,
          callee);
   auto child =
       take(loom::frontend::materializeStructuredSpatialOwnershipDecision(
-          parent, {call}, *selected, builtinOwnershipTestFabric(),
+          loom::InvocationRuntime::NativeJit, parent, {call}, *selected,
+          builtinOwnershipTestFabric(),
           /*entrySymbol=*/{}));
   return std::move(child.structuredProgram);
 }

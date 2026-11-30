@@ -73,14 +73,14 @@ struct ApplicationSpatialInvocationPlan final {
 llvm::Expected<ApplicationSpatialInvocationPlan>
 deriveApplicationSpatialInvocationPlan(
     const dataflow::CanonicalDataflowProgramView &dataflow,
-    llvm::StringRef entrySymbol);
+    llvm::StringRef entrySymbol, InvocationRuntime invocationRuntime);
 
 /// Retry a statically unsupported memory relation using exact source-backed
 /// finite-object provenance. All references are verified through their owners.
 llvm::Expected<ApplicationSpatialInvocationPlan>
 deriveApplicationSpatialInvocationPlan(
     const dataflow::CanonicalDataflowProgramView &dataflow,
-    llvm::StringRef entrySymbol,
+    llvm::StringRef entrySymbol, InvocationRuntime invocationRuntime,
     const ArtifactRootReference &selectedProgram,
     const ArtifactRootReference &sourceWorkload,
     const ArtifactRootReference &sourceRuntimeInput,

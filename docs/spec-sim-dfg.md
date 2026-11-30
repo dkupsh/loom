@@ -135,8 +135,56 @@ whose direct callees reach an evaluated owner makes its invocation paths
 `Unsupported`. A module containing assembly cannot provide a closed
 invocation proof for a root owner. Inline assembly in the entry or callback
 closure also makes the paths `Unsupported`.
-The analysis assumes that an external with LLVM's `nocallback` attribute
-does not retain a pointer argument.
+For attribute-based calls, the proof assumes that LLVM external declarations
+with `nocallback` do not retain the pointer argument.
+The execution target selects the invocation runtime for root selection, path
+and coordinate projection, and HostCore staging. The compiler target binding
+selects the attribute-only call boundary for static guests. Prepared software
+carries the runtime into deployment and runtime validation.
+An unresolved `free` or replaceable C++ delete import is a typed
+`compiler_target_link_unsupported_deallocator` refusal on the final-linked
+application module before guest Artifact publication. The subsequent
+deployment lowering introduces only dispatch glue and the fixed freestanding
+runtime imports. Native corpus signing uses the native JIT boundary. Its
+audited `free` and replaceable scalar and array delete declarations are
+callback-free and non-retaining when the module supplies none of the allocator
+or hook symbols and contains no module assembly. The classifier uses linker
+symbol spelling, including LLVM's explicit linker-name marker. Placement
+delete forms supplied by the application receive ordinary analysis.
+
+The heap proof follows the storage derived from audited allocations through
+resolved calls, address aliases, exact local pointer fields and nonvolatile
+copies between tracked heap objects. It accepts byte-for-byte relocation at
+the same offset within one tracked allocation site. Direct pointer accessors
+are evaluated at the call site from the actual argument, constant address
+projections and ordinary pointer loads. The proof honors LLVM struct-path
+TBAA when deciding which accesses can overlap. This uses the source's strict
+aliasing contract as represented in LLVM IR metadata. The storage analysis
+walks the module in order and propagates origins to a fixed point.
+
+Both runtimes follow branch forwarding, private aliases and addresses of
+private globals stored in exact closed stack slots. Ordinary loads of
+potentially stored callback values reenter the callback-value analysis. An
+address-only integer may feed comparisons or a difference of address
+projections whose uses remain within the distance calculation. This includes
+integer width changes and returns from private helpers with only resolved
+direct callers, provided every followed result remains a distance use. The
+`ptrtoint` exception requires subtraction from a corresponding same-heap
+`ptrtoaddr` and distance-only consumers such as vector sizing and indexing.
+Integer-to-pointer reconstruction, unknown destinations, untracked consumers
+and unresolved propagation preserve the conservative refusal.
+
+Only replay for the native JIT execution target enforces the allocator
+precondition. When that target uses an audited allocator or deallocator,
+Loom checks the loaded canonical paths and SHA-256 identities of glibc 2.35
+and Conda libstdc++ 15.2.0 before JIT execution. Configuration requires
+`LOOM_NATIVE_LIBSTDCXX_PATH`. The loader check verifies mapped executable
+segments and versioned symbol providers, excludes the malloc-debug DSO and
+allocator interposition, and requires empty `LD_PRELOAD` and `LD_AUDIT`.
+A failed check returns `native_allocator_runtime_unsupported`. The replay
+checks its contract classifier digest against the Dataflow projection and
+records both digests with the verified identities. The shared classifier and
+symbol inventory are in `include/Common/LLVMCallBoundary.h`.
 For operation-owned Spatial ownership, it consumes the exact invocation-local
 ownership derivation, reimports that derivation's parent Structured Program,
 reapplies the selected typed decision without changing ownership, and observes

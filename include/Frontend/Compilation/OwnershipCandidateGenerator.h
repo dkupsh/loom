@@ -1,6 +1,7 @@
 #ifndef LOOM_FRONTEND_COMPILATION_OWNERSHIPCANDIDATEGENERATOR_H
 #define LOOM_FRONTEND_COMPILATION_OWNERSHIPCANDIDATEGENERATOR_H
 
+#include "Common/InvocationRuntime.h"
 #include "Fabric/Artifact/FabricArtifact.h"
 #include "Frontend/IR/StructuredProgramArtifact.h"
 #include "Frontend/Lowering/CanonicalDataflowLowering.h"
@@ -390,7 +391,7 @@ prepareSpatialOwnershipSelection(
 /// invocation entry is exempt from the special-math staging linkage check.
 llvm::Expected<MaterializedStructuredOwnershipCandidate>
 materializeStructuredSpatialOwnershipDecision(
-    const StructuredProgramCandidate &parent,
+    InvocationRuntime runtime, const StructuredProgramCandidate &parent,
     const SpatialOwnershipScope &scope,
     const SpatialOwnershipDecisionPoint &decision,
     const ::loom::fabric::FinalizedFabricRoot &exactFabric,
@@ -419,7 +420,7 @@ finalizeSpatialOwnershipCandidate(
 /// ranking, fallback, implicit decision, or Mapping.
 llvm::Expected<MaterializedOwnershipCandidate>
 materializeSpatialOwnershipDecision(
-    const StructuredProgramCandidate &parent,
+    InvocationRuntime runtime, const StructuredProgramCandidate &parent,
     const SpatialOwnershipScope &scope,
     const SpatialOwnershipDecisionPoint &decision,
     const ::loom::fabric::FinalizedFabricRoot &fabric,
@@ -440,12 +441,11 @@ materializeSpatialOwnershipDecision(
 /// function performs no Mapping or QoR choice. `entrySymbol` is the bound
 /// application entry, or empty when no entry is bound, exactly as for
 /// materializeSpatialOwnershipDecision.
-llvm::Expected<MaterializedOwnershipCandidate>
-materializeSpatialOwnership(const StructuredProgramCandidate &parent,
-                            const StructuredEntityRef &selection,
-                            const ::loom::fabric::FinalizedFabricRoot &fabric,
-                            llvm::StringRef entrySymbol,
-                            const SpatialOwnershipOptions &options = {});
+llvm::Expected<MaterializedOwnershipCandidate> materializeSpatialOwnership(
+    InvocationRuntime runtime, const StructuredProgramCandidate &parent,
+    const StructuredEntityRef &selection,
+    const ::loom::fabric::FinalizedFabricRoot &fabric,
+    llvm::StringRef entrySymbol, const SpatialOwnershipOptions &options = {});
 
 } // namespace loom::frontend
 

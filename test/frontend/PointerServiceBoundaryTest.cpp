@@ -164,7 +164,8 @@ loom::frontend::MaterializedOwnershipCandidate lowerPointerAddressedCandidate(
     const loom::frontend::SpatialOwnershipDecisionPoint &decision,
     const loom::fabric::FinalizedFabricRoot &fabric) {
   auto unsupported = loom::frontend::materializeSpatialOwnershipDecision(
-      program, scope, decision, fabric, /*entrySymbol=*/{});
+      loom::InvocationRuntime::NativeJit, program, scope, decision, fabric,
+      /*entrySymbol=*/{});
   if (unsupported)
     fail("builtin Fabric admitted a direct pointer-addressed GEP");
   const std::string message = llvm::toString(unsupported.takeError());
@@ -173,7 +174,8 @@ loom::frontend::MaterializedOwnershipCandidate lowerPointerAddressedCandidate(
 
   auto structured =
       take(loom::frontend::materializeStructuredSpatialOwnershipDecision(
-          program, scope, decision, fabric, /*entrySymbol=*/{}));
+          loom::InvocationRuntime::NativeJit, program, scope, decision, fabric,
+          /*entrySymbol=*/{}));
   auto projected = take(
       loom::lowering::lowerStructuredProgramToCanonicalDataflowWithProjection(
           structured.structuredProgram));
@@ -205,8 +207,8 @@ void pointerServiceBoundary() {
   if (domain.size() != 1)
     fail("pointer cursor has an ambiguous ownership decision");
   auto candidate = take(loom::frontend::materializeSpatialOwnershipDecision(
-      compiled.structuredProgram, scope, domain.front(), design.roots().front(),
-      "main"));
+      loom::InvocationRuntime::NativeJit, compiled.structuredProgram, scope,
+      domain.front(), design.roots().front(), "main"));
 
   auto cursor =
       candidate.structuredProgram.module().lookupSymbol<mlir::LLVM::LLVMFuncOp>(
@@ -276,7 +278,8 @@ void pointerServiceBoundary() {
   auto runtimeInput = take(loom::sim::finalizeSimulationRuntimeInput(
       runtimeDraft, workload, sourceView));
   auto replay = take(loom::sim::validateSourceBackedDfgReplay(
-      compiled.structuredProgram, candidate, workload, runtimeInput,
+      loom::InvocationRuntime::NativeJit, compiled.structuredProgram, candidate,
+      workload, runtimeInput,
       {/*maxWavefrontSteps=*/1000, /*maxEventCount=*/10000,
        /*maxRetainedCaptureBytes=*/1024 * 1024}));
   if (replay.status != loom::sim::SourceBackedDfgValidationStatus::Equivalent ||
@@ -390,7 +393,8 @@ module attributes {
             *domain.back().addressProjection))
       fail("explicit index width changed the exact address domain");
     return loom::frontend::materializeStructuredSpatialOwnershipDecision(
-        program, {function}, pointerAddressed ? domain.back() : domain.front(),
+        loom::InvocationRuntime::NativeJit, program, {function},
+        pointerAddressed ? domain.back() : domain.front(),
         builtinOwnershipTestFabric(), /*entrySymbol=*/{});
   };
 
@@ -531,8 +535,9 @@ void equalWidthWrappingProjectionRefused() {
           fail("wrapping fixture lost its independent address projections");
         auto relative =
             loom::frontend::materializeStructuredSpatialOwnershipDecision(
-                program, {function}, domain.front(),
-                builtinOwnershipTestFabric(), /*entrySymbol=*/{});
+                loom::InvocationRuntime::NativeJit, program, {function},
+                domain.front(), builtinOwnershipTestFabric(),
+                /*entrySymbol=*/{});
         if (bounded) {
           auto candidate = take(std::move(relative));
           (void)take(
@@ -565,8 +570,9 @@ void equalWidthWrappingProjectionRefused() {
           fail("wrapping offset did not receive a typed projection refusal");
         auto pointer =
             take(loom::frontend::materializeStructuredSpatialOwnershipDecision(
-                program, {function}, domain.back(),
-                builtinOwnershipTestFabric(), /*entrySymbol=*/{}));
+                loom::InvocationRuntime::NativeJit, program, {function},
+                domain.back(), builtinOwnershipTestFabric(),
+                /*entrySymbol=*/{}));
         auto lowered =
             take(loom::lowering::
                      lowerStructuredProgramToCanonicalDataflowWithProjection(
@@ -618,7 +624,8 @@ void exactPointerAddressingFallback() {
     fail("address decision domain omitted an exact projection");
 
   auto normalized = loom::frontend::materializeSpatialOwnershipDecision(
-      compiled.structuredProgram, scope, *rootRelative, design.roots().front(),
+      loom::InvocationRuntime::NativeJit, compiled.structuredProgram, scope,
+      *rootRelative, design.roots().front(),
       /*entrySymbol=*/{});
   if (normalized)
     fail("unproven root-relative pointer induction was accepted");
@@ -663,7 +670,8 @@ void exactPointerAddressingFallback() {
   auto runtimeInput = take(loom::sim::finalizeSimulationRuntimeInput(
       runtimeDraft, workload, sourceView));
   auto replay = take(loom::sim::validateSourceBackedDfgReplay(
-      compiled.structuredProgram, candidate, workload, runtimeInput,
+      loom::InvocationRuntime::NativeJit, compiled.structuredProgram, candidate,
+      workload, runtimeInput,
       {/*maxWavefrontSteps=*/1000, /*maxEventCount=*/10000,
        /*maxRetainedCaptureBytes=*/1024 * 1024}));
   if (replay.status != loom::sim::SourceBackedDfgValidationStatus::Equivalent ||

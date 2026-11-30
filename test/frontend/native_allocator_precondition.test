@@ -1,0 +1,21 @@
+# RUN: split-file %s %t
+# RUN: not env LD_PRELOAD=loom-test-preload-missing.so loom-pre-mapping %t/test.ll --artifact-store=%t/store --counts=%t/counts.json -o %t/output.mlir 2>&1 | FileCheck %s
+
+# RUN: not %loom-cc -x ir %t/test.ll -o %t/guest.elf --loom-deploy-output=%t/deployment 2>&1 | FileCheck %s --check-prefix=GUEST
+
+# CHECK: native_allocator_runtime_unsupported: LD_PRELOAD is set
+# GUEST: compiler_target_link_unsupported_deallocator: static guest cannot resolve 'free'
+
+#--- test.ll
+target datalayout = "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128"
+target triple = "riscv64-unknown-elf"
+
+declare ptr @malloc(i64)
+declare void @free(ptr)
+
+define i32 @main() {
+  %p = call ptr @malloc(i64 8)
+  store volatile i8 37, ptr %p
+  call void @free(ptr %p)
+  ret i32 0
+}

@@ -396,6 +396,10 @@ add_executable(loom-simulator-structured-program-native-execution-test
   StructuredProgramNativeExecutionTest.cpp
 )
 
+target_include_directories(loom-simulator-structured-program-native-execution-test PRIVATE
+  ${LOOM_SOURCE_DIR}/lib/Simulator
+)
+
 target_link_libraries(loom-simulator-structured-program-native-execution-test PRIVATE
   LoomCommon
   LoomNativeSimulationOracle

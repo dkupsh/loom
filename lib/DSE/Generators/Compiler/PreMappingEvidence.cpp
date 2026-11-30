@@ -467,6 +467,11 @@ llvm::json::Object serializePreMappingSelectionEvidence(
     } else {
       selectedCandidate["planning_record_ordinal"] = nullptr;
     }
+    if (candidate.functionalReplay &&
+        candidate.functionalReplay->allocatorRuntime)
+      selectedCandidate["native_allocator_runtime"] =
+          sim::nativeAllocatorRuntimeEvidenceJson(
+              *candidate.functionalReplay->allocatorRuntime);
     selected.push_back(std::move(selectedCandidate));
   }
   object["selected_candidates"] = std::move(selected);

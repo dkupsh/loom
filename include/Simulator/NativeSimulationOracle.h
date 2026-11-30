@@ -17,6 +17,10 @@
 #include <variant>
 #include <vector>
 
+namespace llvm::json {
+class Object;
+}
+
 namespace loom::sim {
 
 /// Address-free source locators owned by the native finite-object registry.
@@ -106,6 +110,19 @@ struct NativeStructuredBlockActivation {
   std::uint64_t activations = 0;
 };
 
+/// Loaded identities verified before executing the audited native allocator.
+struct NativeAllocatorRuntimeEvidence final {
+  std::string libcPath;
+  std::string libcSha256;
+  std::string libstdcxxPath;
+  std::string libstdcxxSha256;
+  std::string classifierDigest;
+  std::optional<std::string> projectionContractDigest;
+};
+
+llvm::json::Object
+nativeAllocatorRuntimeEvidenceJson(const NativeAllocatorRuntimeEvidence &proof);
+
 /// Transient functional observations from executing one exact Structured
 /// Program workload. The workload remains the sole owner of selected targets
 /// and order; this provider result is not a persistent wire or workload key.
@@ -117,6 +134,7 @@ struct NativeStructuredProgramObservations {
   /// Counts, including zero, are invocation-local and all coarser dynamic
   /// coverage is derived from this one projection.
   std::vector<NativeStructuredBlockActivation> blockActivations;
+  std::optional<NativeAllocatorRuntimeEvidence> allocatorRuntime;
 };
 
 /// Returns whether one Structured block belongs to the native executable
@@ -175,6 +193,7 @@ struct WorkloadBackedSimulationInputCapturePlan final {
 /// before retargeting an ephemeral module clone to the host JIT.
 llvm::Expected<NativeStructuredProgramObservations>
 executeNativeStructuredProgram(
+    InvocationRuntime runtime,
     const frontend::StructuredProgramCandidate &program,
     const CanonicalSimulationWorkload &workload,
     const CanonicalSimulationRuntimeInput &runtimeInput);
@@ -186,6 +205,7 @@ executeNativeStructuredProgram(
 /// or execute the Canonical Dataflow projection in place of the candidate.
 llvm::Expected<NativeStructuredProgramObservations>
 executeSelectedStructuredProgram(
+    InvocationRuntime runtime,
     const frontend::StructuredProgramCandidate &selectedProgram,
     const frontend::StructuredProgramCandidate &sourceProgram,
     const CanonicalSimulationWorkload &workload,
@@ -197,6 +217,7 @@ executeSelectedStructuredProgram(
 /// a profile Artifact or make block counts persistent candidate state.
 llvm::Expected<NativeStructuredProgramObservations>
 executeProfiledSelectedStructuredProgram(
+    InvocationRuntime runtime,
     const frontend::StructuredProgramCandidate &selectedProgram,
     const frontend::StructuredProgramCandidate &sourceProgram,
     const CanonicalSimulationWorkload &workload,
@@ -207,7 +228,7 @@ executeProfiledSelectedStructuredProgram(
 /// nested calls; completed invocations are released immediately after the
 /// visitor returns. The source program still executes exactly once.
 llvm::Error visitWorkloadBackedSimulationInputCaptures(
-    mlir::OwningOpRef<mlir::ModuleOp> preparedModule,
+    InvocationRuntime runtime, mlir::OwningOpRef<mlir::ModuleOp> preparedModule,
     mlir::Operation *selectedOperation,
     const WorkloadBackedSimulationInputCapturePlan &plan,
     const frontend::StructuredProgramCandidate &sourceProgram,

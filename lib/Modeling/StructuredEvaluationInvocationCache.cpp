@@ -112,8 +112,8 @@ bool loom::evaluation::models::detail::operator==(
 }
 
 StructuredEvaluationInvocationCache::StructuredEvaluationInvocationCache(
-    StructuredEvaluationInvocationCacheLimits limits)
-    : impl_(std::make_unique<Impl>(std::move(limits))) {
+    InvocationRuntime runtime, StructuredEvaluationInvocationCacheLimits limits)
+    : runtime_(runtime), impl_(std::make_unique<Impl>(std::move(limits))) {
   if (impl_->limits.maximumAnalyticEntries == 0 ||
       impl_->limits.maximumFunctionalEntries == 0 ||
       impl_->limits.maximumDataflowFunctionalEntries == 0 ||

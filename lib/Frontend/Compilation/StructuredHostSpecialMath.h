@@ -18,7 +18,8 @@ llvm::Error materializeConstantRotates(
 
 llvm::Error stageHostSpecialMath(PreparedSpatialOwnershipSelection &prepared,
                                  const fabric::FinalizedFabricRoot &fabric,
-                                 llvm::StringRef entrySymbol);
+                                 llvm::StringRef entrySymbol,
+                                 InvocationRuntime runtime);
 
 } // namespace loom::frontend::detail
 

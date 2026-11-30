@@ -92,28 +92,27 @@ finalizeSpatialOwnershipCandidate(
 
 llvm::Expected<MaterializedOwnershipCandidate>
 materializeSpatialOwnershipDecision(
-    const StructuredProgramCandidate &parent,
+    InvocationRuntime runtime, const StructuredProgramCandidate &parent,
     const SpatialOwnershipScope &scope,
     const SpatialOwnershipDecisionPoint &decision,
     const fabric::FinalizedFabricRoot &fabric, llvm::StringRef entrySymbol,
     const lowering::CanonicalDataflowLoweringOptions &lowering,
     llvm::ArrayRef<StructuredOperationSourceProvenance> sourceProvenance) {
   auto structured = materializeStructuredSpatialOwnershipDecision(
-      parent, scope, decision, fabric, entrySymbol, sourceProvenance);
+      runtime, parent, scope, decision, fabric, entrySymbol, sourceProvenance);
   if (!structured)
     return structured.takeError();
   return finalizeSpatialOwnershipCandidate(std::move(*structured), fabric,
                                            lowering);
 }
 
-llvm::Expected<MaterializedOwnershipCandidate>
-materializeSpatialOwnership(const StructuredProgramCandidate &parent,
-                            const StructuredEntityRef &selection,
-                            const fabric::FinalizedFabricRoot &fabric,
-                            llvm::StringRef entrySymbol,
-                            const SpatialOwnershipOptions &options) {
+llvm::Expected<MaterializedOwnershipCandidate> materializeSpatialOwnership(
+    InvocationRuntime runtime, const StructuredProgramCandidate &parent,
+    const StructuredEntityRef &selection,
+    const fabric::FinalizedFabricRoot &fabric, llvm::StringRef entrySymbol,
+    const SpatialOwnershipOptions &options) {
   return materializeSpatialOwnershipDecision(
-      parent, {selection},
+      runtime, parent, {selection},
       {options.addressProjection, options.forallOwnershipShape,
        options.directCallSpecializationShape, options.directCallInlining},
       fabric, entrySymbol, options.lowering);

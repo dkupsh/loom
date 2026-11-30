@@ -1513,11 +1513,12 @@ void spatialMappingFeedbackReplaysAgainstItsSourceWorkload() {
   auto fabric = loom::test::buildFeedbackPruningSpatialCore(store);
 
   loom::dse::StructuredOwnershipInvocation invocation(
-      source, source, sourceInputs.workload, sourceInputs.runtimeInput, fabric,
-      loom::defaultResolvedConfig(), {}, 1,
+      loom::InvocationRuntime::NativeJit, source, source, sourceInputs.workload,
+      sourceInputs.runtimeInput, fabric, loom::defaultResolvedConfig(), {}, 1,
       {100000, 1000000, 256ULL * 1024ULL * 1024ULL});
   loom::dse::StructuredOwnershipInvocationScope invocationScope(invocation);
-  loom::dse::StructuredOwnershipGenerationOptions ownership;
+  loom::dse::StructuredOwnershipGenerationOptions ownership(
+      loom::InvocationRuntime::NativeJit);
   ownership.protocolCallableRoots = {
       loom::test::findStructuredCallable(source, "kernel")};
   auto generated = take(loom::dse::generateStructuredOwnershipCandidates(
