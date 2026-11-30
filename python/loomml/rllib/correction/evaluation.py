@@ -97,7 +97,7 @@ def rank_validation_checkpoints(
     exports, *, corpus_directory, checkpoint_store, export_store, bundle_blob_store,
     deadline_ms, workers=1,
 ):
-    """Rank oldest-first export handoffs by verified-Mapping count in a fresh CPU process.
+    """Rank oldest-first exports from one lineage in a fresh CPU process.
 
     The bundle roots must reside in the corpus's Artifact Store. The two
     trusted BlobStore locations come from the caller independently of the
@@ -145,13 +145,11 @@ def _verified_exports(request, corpus, artifacts):
             corpus_digest=corpus.digest,
         ))
         artifacts.require_model_parameter_bundle_root(root)
-    indices = {export.provenance.checkpoint_identity: index
-               for index, export in enumerate(exports)}
-    if len(indices) != len(exports) or any(
-        indices.get(entry.identity, -1) >= index
-        for index, export in enumerate(exports) for entry in export.provenance.chain[1:]
-    ):
-        raise CorrectionEvaluationError("Validation exports must be distinct and oldest first")
+    for earlier, later in zip(exports, exports[1:]):
+        if earlier.provenance.chain[0] not in later.provenance.chain[1:]:
+            raise CorrectionEvaluationError(
+                "Validation exports must be distinct and oldest first on one verified lineage"
+            )
     return exports
 
 

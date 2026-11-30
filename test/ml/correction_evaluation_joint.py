@@ -2,12 +2,15 @@
 
 from dataclasses import replace
 from hashlib import sha256
+from io import BytesIO
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path[:0] = [sys.argv[1], str(Path(__file__).resolve().parent)]
 
@@ -114,17 +117,36 @@ def fixture_exports(directory, work, view):
         "artifact_store": native.ArtifactStore(str(directory / "artifact-store")),
         "bundle_blob_store": BlobStore(str(args["bundle_blob_store"])),
     }
-    early, late = work / "earlier", work / "later"
+    early, late, sibling, independent = (work / name for name in
+                                         ("earlier", "later", "sibling", "independent"))
     fixture_checkpoint(early, checkpoint_store, seal, module.get_state())
     first = export_correction_bundle(early, **export_args)
-    shutil.copytree(early, late)
-    manifest = late / CHECKPOINT_MANIFEST
-    record = codec.decode_json(manifest.read_bytes())
+    record = codec.decode_json((early / CHECKPOINT_MANIFEST).read_bytes())
     record["parent_checkpoint_identity"] = first.provenance.checkpoint_identity
-    manifest.write_bytes(codec.canonical_bytes(record))
-    checkpoint_store.put(manifest.read_bytes())
-    second = export_correction_bundle(late, **export_args)
-    return corpus, (first, second), dict(args, corpus_directory=directory)
+    intermediate = checkpoint_store.put(codec.canonical_bytes(record))
+
+    def export_child(source, destination):
+        shutil.copytree(source, destination)
+        manifest = destination / CHECKPOINT_MANIFEST
+        child = codec.decode_json(manifest.read_bytes())
+        child["parent_checkpoint_identity"] = intermediate
+        raw = codec.canonical_bytes(child)
+        manifest.write_bytes(raw)
+        checkpoint_store.put(raw)
+        return export_correction_bundle(destination, **export_args)
+
+    second = export_child(early, late)
+    torch.manual_seed(377)
+    independent_module = CorrectionRLModule(
+        observation_space=OBSERVATION_SPACE, action_space=ACTION_SPACE,
+        model_config={OUTCOME_PRIORS: outcome_priors_from_manifest(corpus.manifest(Split.TRAIN))},
+    )
+    fixture_checkpoint(independent, checkpoint_store, seal, independent_module.get_state())
+    cold = export_correction_bundle(independent, **export_args)
+    branch = export_child(independent, sibling)
+    assert second.provenance.chain[1:] == branch.provenance.chain[1:]
+    assert not set(second.provenance.chain) & set(cold.provenance.chain)
+    return corpus, (first, second, branch, cold), dict(args, corpus_directory=directory)
 
 
 def validation_controls(directory, corpus, exports, args, test_start, work):
@@ -135,7 +157,7 @@ def validation_controls(directory, corpus, exports, args, test_start, work):
     hidden = work / "hidden-test-input"
     test_input.rename(hidden)
     try:
-        validation = evaluation.rank_validation_checkpoints(exports, deadline_ms=3000, **args)
+        validation = evaluation.rank_validation_checkpoints(exports[:2], deadline_ms=3000, **args)
     finally:
         hidden.rename(test_input)
     report = codec.decode_json(validation.canonical_bytes)
@@ -171,9 +193,18 @@ def validation_controls(directory, corpus, exports, args, test_start, work):
             row["episodes"] for row in diagnostics["groups"]
         } == expected_groups
     (work / "validation.json").write_bytes(validation.canonical_bytes)
-    error = evaluation.CorrectionEvaluationError
-    refusal("oldest first", lambda: evaluation.rank_validation_checkpoints(
-        exports[::-1], deadline_ms=0, **args), error)
+    first, second, sibling, independent = exports
+    assert second.provenance.chain[2:] == first.provenance.chain
+    for pair in ((second, first), (first, first), (second, sibling), (sibling, second),
+                 (second, independent), (independent, second)):
+        request = evaluation._request(pair, **args, deadline_ms=0, workers=1)
+        stdin = SimpleNamespace(buffer=BytesIO(codec.canonical_bytes(request)))
+        with patch.object(sys, "stdin", stdin), patch.object(evaluation, "_validation") as run:
+            refused = codec.decode_json(evaluation._cpu_evaluation("Validation"))
+        run.assert_not_called()
+        assert "distinct and oldest first on one verified lineage" in refused["error"]
+    print("verified lineage controls passed (ancestor gap tie, reversed, duplicate, "
+          "both sibling orders, both independent orders)")
     return validation.selected
 
 
