@@ -7,6 +7,12 @@ if(LOOM_ENABLE_LEARNED_CORRECTION)
     MLIRParser MLIRTransforms)
 endif()
 
+add_executable(loom-correction-policy-contract-test CorrectionPolicyContractTest.cpp)
+llvm_update_compile_flags(loom-correction-policy-contract-test)
+target_compile_definitions(loom-correction-policy-contract-test PRIVATE
+  LOOM_TEST_CPU_POLICY=$<BOOL:${LOOM_ENABLE_LEARNED_CORRECTION}>)
+target_link_libraries(loom-correction-policy-contract-test PRIVATE LoomEvaluation)
+
 if(LOOM_BUILD_PYTHON)
   # loomml._core owns the process's only OR-Tools copy, so this module carries
   # no OR-Tools or Loom code and resolves them from the loaded _core.

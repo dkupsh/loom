@@ -1,6 +1,7 @@
 #ifndef LOOM_PNR_CORRECTIONOBSERVATION_H
 #define LOOM_PNR_CORRECTIONOBSERVATION_H
 
+#include "PnR/CorrectionOperationTable.h"
 #include "PnR/SpatialCorrection.h"
 
 #include <array>
@@ -164,9 +165,6 @@ llvm::StringRef
 correctionObservationMemberName(CorrectionObservationMember member);
 std::string describeCorrectionObservationFailure(
     const CorrectionObservationFailure &failure);
-
-llvm::ArrayRef<llvm::StringRef> correctionOperationTable();
-llvm::StringRef correctionOperationTableDigest();
 
 /// Read the result of the frozen-only check for a learned-correction problem.
 const std::optional<CorrectionObservationFailure> &

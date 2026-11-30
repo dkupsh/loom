@@ -64,9 +64,7 @@ add_subdirectory(simulator)
 add_subdirectory(hardware)
 add_subdirectory(runtime)
 add_subdirectory(system)
-if(LOOM_ENABLE_LEARNED_CORRECTION OR LOOM_BUILD_PYTHON)
-  add_subdirectory(ml)
-endif()
+add_subdirectory(ml)
 
 configure_lit_site_cfg(
   ${CMAKE_CURRENT_SOURCE_DIR}/lit.site.cfg.py.in
@@ -321,6 +319,11 @@ if(LOOM_HAVE_CIRCT)
     loom-hw-probe
   )
 endif()
+
+if(LOOM_ENABLE_LEARNED_CORRECTION)
+  list(APPEND LOOM_TEST_DEPENDS loom-correction-policy-digest)
+endif()
+list(APPEND LOOM_TEST_DEPENDS loom-correction-policy-contract-test)
 
 add_lit_testsuite(check-loom "Running the Loom regression tests"
   ${CMAKE_CURRENT_BINARY_DIR}

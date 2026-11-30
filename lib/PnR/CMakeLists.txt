@@ -13,7 +13,6 @@ add_mlir_library(LoomPnR
   MappingObjective.cpp
   Observation/CorrectionCandidateSet.cpp
   Observation/CorrectionObservation.cpp
-  Observation/CorrectionOperationTable.cpp
   Observation/FrozenCorrectionObservation.cpp
   PnrIndex.cpp
   PnrConfig.cpp
@@ -126,6 +125,7 @@ add_mlir_library(LoomPnR
 
   LINK_LIBS PUBLIC
   LoomConfig
+  LoomCorrectionOperationTable
   LoomDeployment
   LoomFabricIdentity
   LoomFabricPhysicalTag

@@ -88,6 +88,12 @@ The native implementation takes the registered 1.0 digest from the reference
 export of the recipe's pinned module source at
 `python/loomml/rllib/correction/actor.py`. The generator constructs the actor
 from that source and passes the canonical operation table from `config/ml`.
+The registered value is compiled from
+`config/ml/correction-policy-architecture.1.0.sha256`. Generate that file
+with `scripts/generate_correction_policy_architecture.py`, passing the
+`build/lib/LearnedPolicy/loom-correction-policy-digest` executable from a
+CPU libtorch build. The executable computes the architecture digest from
+the archive.
 The generator and bundle exporter use the archive bytes returned by
 `script_actor`. Each call scripts and saves an evaluation-mode copy in a
 fresh canonical CPU worker, so the caller's previous TorchScript work
@@ -548,8 +554,16 @@ unless all of the following hold:
   and
 * every parameter is finite, and the logit scale is within its range.
 
+The architecture comparison rejects additional exported code and attributes,
+including training-only heads. After the digest matches, adoption reads the
+actor's effective scale from its scripted `score_scale` method. An accepted
+archive yields an opaque CPU scorer and the original archive bytes.
+
 The contract is registered in every build. Only `adopt` needs libtorch; in a
 build without it, `adopt` reports `Unsupported`, never an unknown contract.
+The native runtime uses the pinned CPU libtorch distribution. The Python
+extension uses the matching PyTorch wheel runtime. The runtime translates
+libtorch exceptions into typed failures at its boundary.
 
 For this contract, `encode` returns the adopted archive's bytes unchanged,
 so the shared adopt and re-encode check holds trivially. The bundle's

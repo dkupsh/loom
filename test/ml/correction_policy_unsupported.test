@@ -1,0 +1,5 @@
+# UNSUPPORTED: loom-cpu-policy
+# RUN: %loom-correction-policy-contract-test --contract | FileCheck %s --check-prefix=CONTRACT
+# RUN: %python -c "import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:]) != 3)" %loom-correction-policy-contract-test %s %t 2>&1 | FileCheck %s --check-prefix=ADOPT
+# CONTRACT: loom.pnr.correction_policy 1.0 {{([0-9a-f]{64})}}
+# ADOPT: Correction policy: Unsupported without libtorch

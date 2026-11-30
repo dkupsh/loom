@@ -21,3 +21,9 @@ endforeach()
 configure_file(CorrectionOperationTable.inc.in
   "${CMAKE_BINARY_DIR}/include/PnR/CorrectionOperationTable.inc" @ONLY
 )
+
+add_library(LoomCorrectionOperationTable STATIC CorrectionOperationTable.cpp)
+set_target_properties(LoomCorrectionOperationTable PROPERTIES
+  POSITION_INDEPENDENT_CODE ON)
+llvm_update_compile_flags(LoomCorrectionOperationTable)
+target_link_libraries(LoomCorrectionOperationTable PRIVATE LLVMSupport)

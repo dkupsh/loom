@@ -6,8 +6,9 @@ add_subdirectory("${_nanobind}" nanobind EXCLUDE_FROM_ALL)
 
 nanobind_add_module(_core NB_STATIC Core.cpp CoreCorrection.cpp CoreCorpus.cpp)
 target_compile_options(_core PRIVATE -fexceptions -frtti)
+set_property(TARGET _core PROPERTY LOOM_USES_TORCH_WHEEL ON)
 target_link_libraries(_core PRIVATE LoomCorrectionEnvironment
-  LoomDSEHardwareGenerator LoomPnR LoomScriptedPolicyWheel LoomSynthetic)
+  LoomDSEHardwareGenerator LoomEvaluation LoomPnR LoomSynthetic)
 set_target_properties(_core PROPERTIES
   INSTALL_RPATH
     "\$ORIGIN/../torch/lib;${LLVM_LIBRARY_DIR};${_loom_ortools_prefix}/lib")
