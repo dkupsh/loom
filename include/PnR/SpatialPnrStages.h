@@ -17,9 +17,16 @@ using SpatialPnrPreRestartResult =
     std::variant<SpatialPnrPreparedProblem, SpatialPnrGenerationOutcome,
                  SpatialPnrInterruptionStage>;
 
-/// Freezes the exact problem and preserves an early proof or admission
-/// outcome. After the freeze, checks the selected correction observation,
-/// repair capability, and the Dataflow progress basis in that order.
+/// Freezes the exact problem and preserves an early proof or admission outcome.
+SpatialPnrPreRestartResult
+freezeSpatialPnrRestarts(const SpatialPnrGenerationInputs &inputs);
+
+/// Checks the selected correction observation, repair capability, and the
+/// Dataflow progress basis in that order.
+std::optional<SpatialPnrGenerationOutcome>
+checkSpatialPnrPreRestart(const FrozenSpatialPnrProblem &problem,
+                          const SpatialPnrGenerationInputs &inputs);
+
 SpatialPnrPreRestartResult
 prepareSpatialPnrRestarts(const SpatialPnrGenerationInputs &inputs);
 

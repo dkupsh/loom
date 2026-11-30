@@ -349,11 +349,13 @@ generateSpatialImpl(const CorrectionProblemRef &problem,
                     const ConfigBytes &config, const ArtifactStore &store,
                     const BlobStore *blobs,
                     const std::optional<ArtifactRootReference> &policyBundle,
+                    const std::optional<ArtifactRootReference> &correctionTrace,
                     std::uint32_t workers,
                     std::optional<std::uint64_t> maximumCandidatePublications,
                     std::optional<EvaluationClock::time_point> deadline,
                     SpatialPnrPublicationObserver observer = {}) {
   SpatialPnrCorrectionInputs correction;
+  correction.replay = correctionTrace;
   if (policyBundle) {
     if (!blobs)
       return InvalidSpatialPnrGeneration{
@@ -381,8 +383,9 @@ generateSpatialImpl(const CorrectionProblemRef &problem,
   }
   return unlocked([&] {
     return generateSpatialMappingsFromRefs(
-        problem, config.view(), store, policyBundle ? &correction : nullptr,
-        workers, maximumCandidatePublications, control, {}, observer);
+        problem, config.view(), store,
+        policyBundle || correctionTrace ? &correction : nullptr, workers,
+        maximumCandidatePublications, control, {}, observer);
   });
 }
 
@@ -392,7 +395,8 @@ generateSpatial(const CorrectionProblemRef &problem, const ConfigBytes &config,
                 const std::optional<ArtifactRootReference> &policyBundle,
                 std::uint32_t workers,
                 std::optional<std::uint64_t> maximumCandidatePublications,
-                std::optional<std::uint64_t> timeoutMs) {
+                std::optional<std::uint64_t> timeoutMs,
+                const std::optional<ArtifactRootReference> &correctionTrace) {
   std::optional<EvaluationClock::time_point> deadline;
   if (timeoutMs) {
     deadline = spatialDeadline(EvaluationClock::now(), *timeoutMs);
@@ -400,7 +404,8 @@ generateSpatial(const CorrectionProblemRef &problem, const ConfigBytes &config,
       return invalidSpatialTimeout();
   }
   return generateSpatialImpl(problem, config, store, blobs, policyBundle,
-                             workers, maximumCandidatePublications, deadline);
+                             correctionTrace, workers,
+                             maximumCandidatePublications, deadline);
 }
 
 llvm::ArrayRef<ArtifactRootReference>
@@ -429,7 +434,8 @@ nb::tuple evaluateSpatial(const CorrectionProblemRef &problem,
   const auto deadline = spatialDeadline(started, timeoutMs);
   auto outcome =
       deadline ? generateSpatialImpl(problem, config, store, blobs, bundle,
-                                     workers, std::nullopt, deadline, observe)
+                                     std::nullopt, workers, std::nullopt,
+                                     deadline, observe)
                : invalidSpatialTimeout();
   const auto wallTime = EvaluationClock::now() - started;
 
@@ -2208,7 +2214,8 @@ void bindCorrection(nb::module_ &core) {
            nb::arg("blob_store").none() = nb::none(),
            nb::arg("policy_bundle").none() = nb::none(), nb::arg("workers") = 1,
            nb::arg("maximum_candidate_publications").none() = nb::none(),
-           nb::arg("timeout_ms").none() = nb::none());
+           nb::arg("timeout_ms").none() = nb::none(),
+           nb::arg("correction_trace").none() = nb::none());
   module.def("evaluate_spatial_mappings", &evaluateSpatial, nb::arg("problem"),
              nb::arg("config"), nb::arg("artifact_store"),
              nb::arg("blob_store").none(), nb::arg("policy_bundle").none(),

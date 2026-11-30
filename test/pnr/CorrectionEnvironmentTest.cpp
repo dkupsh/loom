@@ -7,6 +7,7 @@
 #include "LearnedPolicy/CorrectionPolicyContract.h"
 #include "PnR/CorrectionEnvironment/CorrectionReward.h"
 #include "PnR/Generator/SpatialCorrectionStorage.h"
+#include "PnR/Generator/SpatialPnrRestart.h"
 #include "PnR/SpatialAnnealingSearch.h"
 #include "PnR/SpatialCanonicalSeed.h"
 #include "PnR/SpatialCorrectionTrace.h"
@@ -605,11 +606,16 @@ private:
   std::vector<llvm::unique_function<void()>> tasks_;
 };
 
-void checkCorrectionTracePrefix(const CorrectionProblemRef &problem,
-                                ResolvedConfig config,
-                                const ArtifactRootReference &badBundle,
-                                const ArtifactStore &store,
-                                const BlobStore &blobs) {
+struct PrefixTraceFixture final {
+  ResolvedPnrConfigView config;
+  std::array<ArtifactRootReference, 2> traces;
+};
+
+PrefixTraceFixture
+checkCorrectionTracePrefix(const CorrectionProblemRef &problem,
+                           ResolvedConfig config,
+                           const ArtifactRootReference &badBundle,
+                           const ArtifactStore &store, const BlobStore &blobs) {
   auto &search = config.dse.spatialPnr.search;
   search.completionGoal = ResolvedPnrCompletionGoal::FirstVerifiedCandidate;
   search.initializer.seedAttemptCount = 2;
@@ -682,6 +688,76 @@ void checkCorrectionTracePrefix(const CorrectionProblemRef &problem,
               pending.slots[1].stop == SpatialCorrectionSlotStop::Interrupted &&
               pending.slots[1].ending && !pending.slots[1].decisions.empty(),
           "prefix closure completed an undecided suffix candidate");
+
+  const auto replayTrace = [&](const ArtifactRootReference &reference,
+                               std::uint32_t workers = 2) {
+    const SpatialPnrCorrectionInputs replay{std::nullopt, reference, {}};
+    auto replayInputs = inputs;
+    replayInputs.correction = &replay;
+    replayInputs.candidateWorkerCount = workers;
+    return generateSpatialMappings(replayInputs);
+  };
+  for (const auto &reference :
+       {*generated->correctionTrace, *first->correctionTrace}) {
+    const auto published = take(importSpatialCorrectionTrace(reference, store));
+    for (const auto workers : {1U, 2U, 4U}) {
+      const auto replayed = replayTrace(reference, workers);
+      const auto *result = std::get_if<GeneratedSpatialMappings>(&replayed);
+      require(result && result->candidates == published.candidates &&
+                  describeSpatialCorrectionTraceOutcome(replayed) ==
+                      std::optional{published.outcome} &&
+                  result->accounting.seedAttemptSlots == 1 &&
+                  result->accounting.correctionSteps ==
+                      published.slots[0].decisions.size(),
+              "replay executed or charged an interrupted or failed suffix");
+    }
+  }
+  auto missingPrefix = pending;
+  missingPrefix.slots[0].stop = SpatialCorrectionSlotStop::Interrupted;
+  missingPrefix.slots[1].stop = SpatialCorrectionSlotStop::Completed;
+  const auto expectMismatch = [&](const SpatialCorrectionTrace &changed,
+                                  llvm::StringRef diagnostic) {
+    const auto result = replayTrace(
+        take(detail::publishSpatialCorrectionTrace(changed, store)));
+    const auto *invalid = std::get_if<InvalidSpatialPnrGeneration>(&result);
+    require(
+        invalid &&
+            invalid->reason ==
+                InvalidSpatialPnrGenerationReason::CorrectionTraceMismatch &&
+            llvm::StringRef(invalid->diagnostic).contains(diagnostic),
+        "replay accepted an invalid result prefix");
+  };
+  expectMismatch(missingPrefix, "missing a Completed slot");
+  missingPrefix.slots.erase(missingPrefix.slots.begin());
+  expectMismatch(missingPrefix, "missing a Completed slot");
+  auto extraDecision = trace;
+  extraDecision.slots[0].decisions.push_back(
+      extraDecision.slots[0].decisions.back());
+  expectMismatch(extraDecision, "decisions or ending did not match");
+  auto outsideDomain = pending;
+  ++std::get<SpatialCorrectionTraceComputeValue>(
+        outsideDomain.slots[1].decisions[0].value)
+        .context.ordinal;
+  expectMismatch(outsideDomain, "outside the frozen anchor domain");
+  auto failedPrefix = pending;
+  failedPrefix.outcome = SpatialCorrectionTraceInterrupted{};
+  failedPrefix.slots[0].stop = SpatialCorrectionSlotStop::SuffixFailed;
+  failedPrefix.slots[1].stop = SpatialCorrectionSlotStop::Completed;
+  expectMismatch(failedPrefix, "suffix failure is within");
+  failedPrefix.slots[1].stop = SpatialCorrectionSlotStop::Interrupted;
+  expectMismatch(failedPrefix, "suffix failure is within");
+  auto recordedStop = trace;
+  recordedStop.outcome = SpatialCorrectionTraceInterrupted{};
+  const auto stoppedReplay = replayTrace(
+      take(detail::publishSpatialCorrectionTrace(recordedStop, store)));
+  const auto *stoppedResult =
+      std::get_if<InterruptedSpatialPnrGeneration>(&stoppedReplay);
+  require(stoppedResult && stoppedResult->candidates == generated->candidates &&
+              stoppedResult->accounting.seedAttemptSlots == 1 &&
+              stoppedResult->accounting.correctionSteps ==
+                  trace.slots[0].decisions.size(),
+          "recorded interruption did not retain its replayed candidate prefix");
+
   struct AdmissionControl final {
     mutable unsigned polls = 0;
   } admissionControl;
@@ -704,6 +780,7 @@ void checkCorrectionTracePrefix(const CorrectionProblemRef &problem,
           "pre-restart interruption recorded spurious search work");
   llvm::outs() << "correction trace classified an identical prefix and suffix "
                   "scoring failure\n";
+  return {view, {*generated->correctionTrace, *first->correctionTrace}};
 }
 
 } // namespace
@@ -725,19 +802,19 @@ void checkCorrectionPolicyInference(const CorrectionPolicyFixture &fixture,
             llvm::arrayRefFromStringRef(llvm::fromHex(identity))))};
   };
   const auto bundle = bundleRef(fixture.policyIdentity);
-  checkCorrectionTracePrefix(problem, learnedConfig,
-                             bundleRef(fixture.badScoresIdentity), store,
-                             blobs);
+  const auto prefix = checkCorrectionTracePrefix(
+      problem, learnedConfig, bundleRef(fixture.badScoresIdentity), store,
+      blobs);
 
   const auto count = config.policy().search.initializer.seedAttemptCount;
   std::vector<std::vector<SpatialCorrectionAction>> actions(count);
-  std::vector<std::optional<SpatialRecordedCorrectionSlot>> slots(count);
+  std::vector<std::optional<SpatialCorrectionEnding>> endings(count);
   const auto record = [&](std::uint32_t ordinal,
                           llvm::ArrayRef<SpatialCorrectionAction> taken,
                           std::optional<SpatialCorrectionEnding> ending) {
     auto &decisions = actions[ordinal];
     decisions.assign(taken.begin(), taken.end());
-    slots[ordinal] = SpatialRecordedCorrectionSlot{decisions, ending};
+    endings[ordinal] = ending;
   };
   const auto invoke = [&](const SpatialPnrCorrectionInputs &correction,
                           ExecutionResourceBudget budget = {}) {
@@ -771,12 +848,12 @@ void checkCorrectionPolicyInference(const CorrectionPolicyFixture &fixture,
     insufficient.memoryBytes = grant;
     const auto refused = invoke(inference, insufficient);
     const auto *abort = std::get_if<InternalSpatialPnrGeneration>(&refused);
-    require(abort &&
-                abort->abort == SpatialPnrExecutionAbort::ResourceExhausted &&
-                abort->accounting == SpatialPnrGenerationAccounting{} &&
-                llvm::none_of(
-                    slots, [](const auto &entry) { return entry.has_value(); }),
-            "inference started without its full worker reservation");
+    require(
+        abort && abort->abort == SpatialPnrExecutionAbort::ResourceExhausted &&
+            abort->accounting == SpatialPnrGenerationAccounting{} &&
+            llvm::none_of(endings,
+                          [](const auto &entry) { return entry.has_value(); }),
+        "inference started without its full worker reservation");
   }
 
   SpatialCorrectionRun run(0);
@@ -820,8 +897,8 @@ void checkCorrectionPolicyInference(const CorrectionPolicyFixture &fixture,
   for (const auto &[ordinal, slot] : llvm::enumerate(trace.slots))
     require(slot.restartOrdinal == ordinal &&
                 slot.stop == SpatialCorrectionSlotStop::Completed &&
-                slot.decisions.size() == slots[ordinal]->decisions.size() &&
-                slot.ending == slots[ordinal]->ending,
+                slot.decisions.size() == actions[ordinal].size() &&
+                slot.ending == endings[ordinal],
             "native trace differs from the correction transition observer");
 
   std::optional<ArtifactRootReference> published;
@@ -894,12 +971,129 @@ void checkCorrectionPolicyInference(const CorrectionPolicyFixture &fixture,
           !interruptedTrace.slots[0].decisions.empty() &&
           interruptedTrace.slots[0].ending,
       "interruption erased transitions or completed a pending finalization");
-  const auto replayed =
-      invoke({std::nullopt, SpatialCorrectionReplay{slots}, {}});
+  const auto replayedStop =
+      invoke({std::nullopt, stopped->correctionTrace, {}});
+  const auto *recordedStop =
+      std::get_if<InterruptedSpatialPnrGeneration>(&replayedStop);
+  require(recordedStop && recordedStop->candidates.empty() &&
+              recordedStop->accounting == SpatialPnrGenerationAccounting{},
+          "replay executed an interrupted slot awaiting finalization");
+  stopBeforeFinalization = false;
+  const SpatialPnrCorrectionInputs stoppableReplay{std::nullopt,
+                                                   opaqueReference, stop};
+  const auto stoppedAgain = generateSpatialMappingsFromRefs(
+      problem, configBytes(config), store, &stoppableReplay, 1, std::nullopt,
+      control);
+  const auto *ownStop =
+      std::get_if<InterruptedSpatialPnrGeneration>(&stoppedAgain);
+  require(ownStop && ownStop->candidates.empty() &&
+              ownStop->snapshot.stage ==
+                  SpatialPnrInterruptionStage::CandidateFinalization,
+          "replay interruption was mistaken for a changed candidate set");
+
+  const auto replayed = invoke({std::nullopt, opaqueReference, {}});
   const auto *withoutBundle = std::get_if<GeneratedSpatialMappings>(&replayed);
   require(withoutBundle && withoutBundle->candidates == generated->candidates &&
               withoutBundle->accounting == generated->accounting,
           "the same choices produced a different Mapping without the bundle");
+
+  const auto publish = [&](const SpatialCorrectionTrace &changed) {
+    return take(detail::publishSpatialCorrectionTrace(changed, store));
+  };
+  const auto expectInvalid = [&](const ArtifactRootReference &reference,
+                                 InvalidSpatialPnrGenerationReason reason,
+                                 llvm::StringRef diagnostic) {
+    const auto result = invoke({std::nullopt, reference, {}});
+    const auto *invalid = std::get_if<InvalidSpatialPnrGeneration>(&result);
+    require(invalid && invalid->reason == reason &&
+                llvm::StringRef(invalid->diagnostic).contains(diagnostic),
+            "replay did not return the expected typed invalid outcome");
+    if (reason == InvalidSpatialPnrGenerationReason::FrozenInput)
+      require(invalid->accounting == SpatialPnrGenerationAccounting{},
+              "failed admission executed replay work");
+  };
+  using Invalid = InvalidSpatialPnrGenerationReason;
+  auto malformedBytes = std::vector<std::uint8_t>(bytes.begin(), bytes.end());
+  malformedBytes.push_back(0);
+  auto malformedReference = opaqueReference;
+  malformedReference.artifact = take(store.put(
+      spatialCorrectionTraceSchema, CanonicalSemanticBytes(malformedBytes)));
+  expectInvalid(malformedReference, Invalid::FrozenInput, "trailing");
+  auto unordered = trace;
+  for (auto &slot : unordered.slots) {
+    slot.decisions.clear();
+    slot.ending.reset();
+  }
+  const auto framed = take(encodeSpatialCorrectionTrace(unordered));
+  auto unorderedBytes =
+      std::vector<std::uint8_t>(framed.bytes().begin(), framed.bytes().end());
+  // A slot with no decisions or ending occupies 8 + 8 + 1 + 1 bytes.
+  // Turn the last two ascending ordinals into duplicates.
+  const auto lastOrdinal = unorderedBytes.end() - 18;
+  std::copy_n(lastOrdinal - 18, 8, lastOrdinal);
+  malformedReference.artifact = take(store.put(
+      spatialCorrectionTraceSchema, CanonicalSemanticBytes(unorderedBytes)));
+  expectInvalid(malformedReference, Invalid::FrozenInput, "slot order");
+  auto changed = trace;
+  changed.slots.back().restartOrdinal = count;
+  expectInvalid(publish(changed), Invalid::FrozenInput, "exceeds configured");
+  changed = trace;
+  changed.slots.pop_back();
+  expectInvalid(publish(changed), Invalid::FrozenInput, "every configured");
+  for (const auto stop : {SpatialCorrectionSlotStop::Interrupted,
+                          SpatialCorrectionSlotStop::SuffixFailed}) {
+    changed = trace;
+    changed.slots.back().stop = stop;
+    expectInvalid(publish(changed), Invalid::FrozenInput,
+                  stop == SpatialCorrectionSlotStop::Interrupted
+                      ? "interrupted slot"
+                      : "suffix failure");
+  }
+  changed = trace;
+  changed.invocation.publicationCap = 1;
+  expectInvalid(publish(changed), Invalid::FrozenInput, "invocation differs");
+  changed = trace;
+  ++changed.invocation.correction.version.minor;
+  expectInvalid(publish(changed), Invalid::FrozenInput, "invocation differs");
+  changed = trace;
+  changed.invocation.config.digest = changed.invocation.physicalTiming.digest;
+  expectInvalid(publish(changed), Invalid::FrozenInput, "invocation differs");
+  changed = trace;
+  changed.invocation.roots.techMapping = changed.candidates.front();
+  expectInvalid(publish(changed), Invalid::FrozenInput, "invocation differs");
+
+  changed = trace;
+  changed.slots.clear();
+  expectInvalid(publish(changed), Invalid::CorrectionTraceMismatch,
+                "slotless trace reached restart processing");
+  changed = trace;
+  changed.slots[0].decisions.pop_back();
+  expectInvalid(publish(changed), Invalid::CorrectionTraceMismatch,
+                "recorded decisions ended");
+  changed = trace;
+  changed.slots[0].ending = SpatialCorrectionEnding::NoAnchors;
+  expectInvalid(publish(changed), Invalid::CorrectionTraceMismatch,
+                "ending did not match");
+  changed.slots[0].ending.reset();
+  expectInvalid(publish(changed), Invalid::CorrectionTraceMismatch,
+                "ending did not match");
+  changed = trace;
+  // This supported domain value is the current binding after the first
+  // transition, so using it as the second action is outside step support.
+  changed.slots[0].decisions[1] = changed.slots[0].decisions[0];
+  expectInvalid(publish(changed), Invalid::CorrectionTraceMismatch,
+                "unsupported");
+  changed = trace;
+  changed.candidates.clear();
+  const auto different = invoke({std::nullopt, publish(changed), {}});
+  const auto *disagreement =
+      std::get_if<InternalSpatialPnrGeneration>(&different);
+  require(disagreement &&
+              disagreement->reason ==
+                  InternalSpatialPnrGenerationReason::Correction &&
+              disagreement->accounting == generated->accounting,
+          "matching actions with different candidates did not report "
+          "InternalError");
 
   const auto configJson = [](const ResolvedPnrConfigView &view) {
     return llvm::json::Object{
@@ -917,9 +1111,14 @@ void checkCorrectionPolicyInference(const CorrectionPolicyFixture &fixture,
   llvm::json::Array candidates;
   for (const auto &candidate : generated->candidates)
     candidates.push_back(llvm::toHex(candidate.artifact.bytes(), true));
+  llvm::json::Array prefixTraces;
+  for (const auto &reference : prefix.traces)
+    prefixTraces.push_back(llvm::toHex(reference.artifact.bytes(), true));
   llvm::json::Object report{
       {"config", configJson(config)},
       {"counterpart", configJson(counterpart)},
+      {"prefix_config", configJson(prefix.config)},
+      {"prefix_traces", std::move(prefixTraces)},
       {"problem",
        llvm::json::Object{
            {"dataflow", referenceJson(problem.dataflow)},
