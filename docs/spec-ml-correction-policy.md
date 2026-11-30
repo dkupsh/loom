@@ -90,6 +90,9 @@ export of the recipe's pinned module source at
 from that source and passes the canonical operation table from `config/ml`.
 It scripts a copy in evaluation mode, the same mode used by bundle export.
 The architecture digest includes the scripted `training` attributes.
+Actor layers declare at most one TorchScript constant each. Projection
+widths form an ordered pair in one constant, so Python hash order cannot
+change the scripted code records.
 The module path is part of the architecture pin because moving
 or renaming the source changes the digest. Version 1.0 may regenerate its
 digest only before the full training run starts. Smoke bundles are discarded.
@@ -388,7 +391,8 @@ core yield identical logit bits at the same dtype. The owner is
 and enables deterministic algorithms. Parity tests, architecture digest
 generation, and bundle export use this configuration. Launch digest and
 export workers with `canonical_cpu_environment()` and script the actor
-through `script_actor`.
+through `script_actor`. Rollout runners use their configured thread and
+backend settings.
 
 Each CPU matrix panel uses the same GEMM shape, scalar readouts reduce each
 row, and segments reduce in original local arc or node order. The added

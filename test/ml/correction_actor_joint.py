@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
+from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(sys.argv[1]).resolve(strict=True)))
 
@@ -166,7 +167,16 @@ def check_actor(assert_scores):
         {key: torch.from_numpy(col) for key, col in row.items()} for row in raw
     ]
     batch = _batch(observations)
-    acting = module.forward_exploration(batch)
+    observed_threads = []
+    threads = torch.get_num_threads()
+    hook = actor.core.encoder.register_forward_pre_hook(
+        lambda _module, _inputs: observed_threads.append(torch.get_num_threads())
+    )
+    try:
+        acting = module.forward_exploration(batch)
+    finally:
+        hook.remove()
+    assert observed_threads == [threads]
     behavior = acting[Columns.ACTION_DIST_INPUTS]
     actions = acting[Columns.ACTIONS]
     assert actions.dtype == torch.int32
@@ -217,16 +227,13 @@ def check_actor(assert_scores):
 
 def check_source_actor():
     repo = Path(__file__).resolve().parents[2]
-    subprocess.run(
-        [
-            sys.executable,
-            "-IB",
-            "-c",
-            """
+    worker = """
 import inspect
 import json
 import sys
 from pathlib import Path
+
+import torch
 
 repo = Path(sys.argv[1])
 sys.path.insert(0, str(repo / "python"))
@@ -238,15 +245,36 @@ source = repo / "python/loomml/rllib/correction/actor.py"
 assert Path(inspect.getfile(CorrectionActor)) == source
 assert not source.with_name(OPERATION_TABLE_FILENAME).exists()
 table = repo / "config/ml" / OPERATION_TABLE_FILENAME
+torch.manual_seed(27)
 actor = script_actor(CorrectionActor(table))
 assert actor.core.encoder.embedding.operation.weight.size(0) == len(
     json.loads(table.read_text(encoding="utf-8"))
 ) + 1
-""",
-            str(repo),
-        ],
-        check=True,
-    )
+torch.jit.save(actor, sys.stdout.buffer)
+"""
+    environment = {
+        key: value
+        for key, value in canonical_cpu_environment().items()
+        if not key.startswith("PYTHON")
+    }
+
+    def code_records(hash_seed):
+        archive = subprocess.check_output(
+            [sys.executable, "-BPs", "-c", worker, str(repo)],
+            env={**environment, "PYTHONHASHSEED": hash_seed},
+        )
+        with ZipFile(io.BytesIO(archive)) as payload:
+            return {
+                path.partition("/")[2]: payload.read(path)
+                for path in payload.namelist()
+                if path.partition("/")[2].startswith("code/")
+                and not path.endswith(".debug_pkl")
+            }
+
+    first, second = (code_records(seed) for seed in ("17", "29"))
+    assert first and first.keys() == second.keys()
+    for path, code in first.items():
+        assert second[path] == code, path
 
 
 def check_distribution():

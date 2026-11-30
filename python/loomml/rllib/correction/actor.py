@@ -116,20 +116,36 @@ def _numeric(values: Tensor) -> Tensor:
     return torch.cat([magnitude.masked_fill(absent, 0.0), absent.float()], dim=-1)
 
 
+def _embedding(entries: int, width: int) -> nn.Embedding:
+    # TorchScript registers constants from a set. One key preserves
+    # vocabulary specialization without depending on that set's order.
+    embedding = nn.Embedding(entries, width)
+    embedding.__constants__ = ["num_embeddings"]
+    return embedding
+
+
+def _row_norm() -> nn.LayerNorm:
+    norm = nn.LayerNorm(_WIDTH)
+    norm.__constants__ = ["normalized_shape"]
+    return norm
+
+
 class _RowLinear(nn.Linear):
     """Project CPU rows with a batch-size-independent reduction."""
 
+    __constants__ = ["projection_shape"]
     panel_rows: int
 
     def __init__(self, in_features: int, out_features: int, bias: bool = True):
         super().__init__(in_features, out_features, bias=bias)
+        self.projection_shape = (in_features, out_features)
         self.panel_rows = _CPU_PROJECTION_ROWS
 
     def forward(self, input: Tensor) -> Tensor:
         rows = input.size(0)
         if input.device.type != "cpu" or rows == 0:
             return F.linear(input, self.weight, self.bias)
-        if self.out_features == 1:
+        if self.projection_shape[1] == 1:
             output = (input * self.weight).sum(dim=-1, keepdim=True)
             bias = self.bias
             return output if bias is None else output + bias
@@ -146,11 +162,11 @@ class _NodeEmbedding(nn.Module):
     def __init__(self, operations: int):
         super().__init__()
         # Index zero is a learned row for the contract's -1 sentinel.
-        self.kind = nn.Embedding(sum(_NODE_BLOCK_SIZES) + 1, _WIDTH)
-        self.operation = nn.Embedding(operations + 1, _WIDTH)
-        self.movable = nn.Embedding(3, _WIDTH)
-        self.bound = nn.Embedding(3, _WIDTH)
-        self.tag_state = nn.Embedding(5, _WIDTH)
+        self.kind = _embedding(sum(_NODE_BLOCK_SIZES) + 1, _WIDTH)
+        self.operation = _embedding(operations + 1, _WIDTH)
+        self.movable = _embedding(3, _WIDTH)
+        self.bound = _embedding(3, _WIDTH)
+        self.tag_state = _embedding(5, _WIDTH)
         self.numeric_columns = (
             "node.CoveredOperations",
             "node.BitWidth",
@@ -187,12 +203,12 @@ class _GraphAttention(nn.Module):
         self.head_width = _WIDTH // _HEADS
         self.width = _WIDTH
         self.attention_scale = 1.0 / math.sqrt(self.head_width)
-        self.attention_norm = nn.LayerNorm(_WIDTH)
+        self.attention_norm = _row_norm()
         self.qkv = _RowLinear(_WIDTH, 3 * _WIDTH)
-        self.arc_kind = nn.Embedding(9, 2 * _WIDTH)
+        self.arc_kind = _embedding(9, 2 * _WIDTH)
         self.arc_attribute = _RowLinear(2, 2 * _WIDTH, bias=False)
         self.update = _RowLinear(_WIDTH, _WIDTH)
-        self.ffn_norm = nn.LayerNorm(_WIDTH)
+        self.ffn_norm = _row_norm()
         self.ffn = nn.Sequential(
             _RowLinear(_WIDTH, 256), nn.GELU(), _RowLinear(256, _WIDTH)
         )
@@ -348,7 +364,7 @@ class CorrectionActorCore(nn.Module):
         super().__init__()
         self.encoder = _GraphEncoder(operations)
         self.anchor_head = _readout(_WIDTH + self.encoder.context_width, _WIDTH)
-        self.context_state = nn.Embedding(3, _WIDTH)
+        self.context_state = _embedding(3, _WIDTH)
         self.hardware_head = _readout(_WIDTH, _WIDTH)
         self.hardware_compatibility = _HardwareCompatibility()
         self.logit_scale_unconstrained = nn.Parameter(torch.zeros(()))
