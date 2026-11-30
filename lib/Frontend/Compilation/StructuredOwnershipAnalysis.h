@@ -14,7 +14,17 @@
 #include <string>
 #include <vector>
 
+namespace loom {
+class SpatialRegionOp;
+namespace fabric {
+class FinalizedFabricRoot;
+} // namespace fabric
+} // namespace loom
+
 namespace loom::frontend::detail {
+
+llvm::Error materializeConstantRotates(
+    loom::SpatialRegionOp spatial, const fabric::FinalizedFabricRoot &fabric);
 
 std::optional<std::string>
 explainCallableOwnershipRejection(mlir::LLVM::LLVMFuncOp function);

@@ -5,6 +5,7 @@
 
 #include "Common/IndexWidth.h"
 #include "Frontend/Analysis/MemoryAddressProjection.h"
+#include "Frontend/Compilation/FabricCapabilityIndex.h"
 #include "Frontend/Compilation/OwnershipCandidateGenerator.h"
 #include "Frontend/IR/LoomDialect.h"
 #include "Frontend/IR/LoomOps.h"
@@ -27,6 +28,55 @@
 #include <algorithm>
 
 namespace loom::frontend::detail {
+
+llvm::Error
+materializeConstantRotates(loom::SpatialRegionOp spatial,
+                           const fabric::FinalizedFabricRoot &fabric) {
+  std::optional<FabricCapabilityIndex> capabilities;
+  llvm::Error admissionError = llvm::Error::success();
+  spatial.walk([&](mlir::LLVM::FshlOp rotate) {
+    auto type = llvm::dyn_cast<mlir::IntegerType>(rotate.getType());
+    llvm::APInt amount;
+    if (!type || !type.isSignless() || rotate.getA() != rotate.getB() ||
+        !mlir::matchPattern(rotate.getC(), mlir::m_ConstantInt(&amount)))
+      return mlir::WalkResult::advance();
+
+    const unsigned width = type.getWidth();
+    const unsigned leftAmount = amount.urem(width);
+    if (!capabilities)
+      capabilities.emplace(fabric.view());
+    auto resourceCount = capabilities->admittingOperationResourceCount(rotate);
+    if (!resourceCount) {
+      admissionError = resourceCount.takeError();
+      return mlir::WalkResult::interrupt();
+    }
+    if (*resourceCount != 0)
+      return mlir::WalkResult::advance();
+    if (leftAmount == 0) {
+      rotate.getResult().replaceAllUsesWith(rotate.getA());
+      rotate.erase();
+      return mlir::WalkResult::advance();
+    }
+
+    // A nonzero residue gives two shifts strictly below the width. Neither
+    // shift introduces overflow promises or replaces poison with data.
+    mlir::OpBuilder builder(rotate);
+    auto location = rotate.getLoc();
+    auto leftShift =
+        mlir::arith::ConstantIntOp::create(builder, location, type, leftAmount);
+    auto rightShift = mlir::arith::ConstantIntOp::create(
+        builder, location, type, width - leftAmount);
+    auto left = mlir::arith::ShLIOp::create(builder, location, rotate.getA(),
+                                            leftShift);
+    auto right = mlir::arith::ShRUIOp::create(builder, location, rotate.getB(),
+                                              rightShift);
+    auto result = mlir::arith::OrIOp::create(builder, location, left, right);
+    rotate.getResult().replaceAllUsesWith(result.getResult());
+    rotate.erase();
+    return mlir::WalkResult::advance();
+  });
+  return admissionError;
+}
 
 /// Derives the selected operation's external SSA closure exactly once in
 /// deterministic first-use order. Scalar literals remain part of the selected
@@ -155,6 +205,47 @@ derivePostIncrementReadSlice(mlir::LLVM::LoadOp cursor,
     slice.body.push_back(extension);
   slice.liveIns.push_back(cursor.getResult());
   slice.liveOuts.push_back(boundary.outputs.front());
+  return slice;
+}
+
+std::optional<CallableSpatialSlice>
+derivePostIncrementStoreSlice(mlir::LLVM::LoadOp cursor,
+                              const CallableOwnershipBoundary &boundary) {
+  if (!cursor || !boundary.outputs.empty())
+    return std::nullopt;
+
+  auto nextNonConstant = [](mlir::Operation *op) {
+    op = op->getNextNode();
+    while (op->hasTrait<mlir::OpTrait::ConstantLike>())
+      op = op->getNextNode();
+    return op;
+  };
+  auto write = llvm::dyn_cast<mlir::LLVM::StoreOp>(nextNonConstant(cursor));
+  if (!write || write.getAddr() != cursor.getResult() ||
+      !llvm::isa<mlir::IntegerType>(write.getValue().getType()) ||
+      write.getVolatile_() ||
+      write.getOrdering() != mlir::LLVM::AtomicOrdering::not_atomic)
+    return std::nullopt;
+
+  auto reload = llvm::dyn_cast<mlir::LLVM::LoadOp>(nextNonConstant(write));
+  if (!reload || reload.getAddr() != cursor.getAddr() ||
+      reload.getType() != cursor.getType())
+    return std::nullopt;
+  auto advance = llvm::dyn_cast<mlir::LLVM::GEPOp>(nextNonConstant(reload));
+  if (!advance || advance.getBase() != reload.getResult())
+    return std::nullopt;
+  auto writeback =
+      llvm::dyn_cast<mlir::LLVM::StoreOp>(nextNonConstant(advance));
+  if (!writeback || writeback.getAddr() != cursor.getAddr() ||
+      writeback.getValue() != advance.getResult() ||
+      !llvm::isa<mlir::LLVM::ReturnOp>(nextNonConstant(writeback)))
+    return std::nullopt;
+
+  // The store can alias the cursor slot. The synchronous launch leaves the
+  // reload and the original pointer arithmetic after the completed write.
+  CallableSpatialSlice slice;
+  slice.body.push_back(write);
+  slice.liveIns.append({write.getValue(), cursor.getResult()});
   return slice;
 }
 
@@ -527,9 +618,10 @@ deriveCallableSpatialSlice(mlir::LLVM::LLVMFuncOp function,
   CallableSpatialSlice slice;
   mlir::Block &block = function.getBody().front();
   mlir::Operation *servicePrefixEnd = lastDynamicPointerServiceSource(block);
-  if (auto postIncrement = derivePostIncrementReadSlice(
-          llvm::dyn_cast_or_null<mlir::LLVM::LoadOp>(servicePrefixEnd),
-          boundary))
+  auto cursor = llvm::dyn_cast_or_null<mlir::LLVM::LoadOp>(servicePrefixEnd);
+  if (auto postIncrement = derivePostIncrementReadSlice(cursor, boundary))
+    return std::move(*postIncrement);
+  if (auto postIncrement = derivePostIncrementStoreSlice(cursor, boundary))
     return std::move(*postIncrement);
   bool afterServicePrefix = servicePrefixEnd == nullptr;
   for (mlir::Operation &operation : block.without_terminator()) {
