@@ -1505,6 +1505,13 @@ normalized profile in a target-characterized invocation is invalid. The
 profile kind remains available to every diagnostic and Evidence consumer, so
 a normalized result cannot be relabeled as target characterization.
 
+The Fabric's admitted physical traversal inventory supplies the profile's
+canonical row order, lexicographic by the unsigned canonical reference bytes.
+The profile carries exactly one delay and boundary record for each traversal.
+Providers may submit rows in any order. Strict import requires the serialized
+rows to appear in canonical order and re-derives the component-view digest
+from the exact canonical profile bytes.
+
 Every selected objective dimension must have a complete owner in the candidate
 domain. PnR config rejects Evaluation metric dimensions because the current
 provider has no online Evaluation owner. Missing measures cannot be replaced
