@@ -429,6 +429,7 @@ struct PointerInductionLane final {
   mlir::Type accessElementType;
   PointerInductionStride stride;
   mlir::LLVM::GEPNoWrapFlags derivedNoWrapFlags;
+  llvm::SmallVector<unsigned, 2> previousResultLanes;
 };
 
 struct PointerInductionLoop final {
@@ -593,14 +594,14 @@ mlir::Value invariantGepIndex(mlir::LLVM::GEPOp gep, mlir::scf::WhileOp loop) {
 std::optional<llvm::APInt>
 proveMaximumUnitStepIterations(mlir::scf::WhileOp loop, unsigned iterationLane);
 
-bool collectPointerAccessElementType(mlir::Value pointer,
-                                     mlir::Operation *ignored,
-                                     mlir::Region *region,
-                                     mlir::Type &accessType,
-                                     bool &foundAccess,
-                                     mlir::Operation *comparison = nullptr) {
+bool collectPointerAccessElementType(
+    mlir::Value pointer, mlir::Operation *ignored, mlir::Region *region,
+    mlir::Type &accessType, bool &foundAccess,
+    mlir::Operation *comparison = nullptr,
+    mlir::Operation *forwardingCondition = nullptr) {
   for (mlir::OpOperand &use : pointer.getUses()) {
-    if (use.getOwner() == ignored || use.getOwner() == comparison)
+    if (use.getOwner() == ignored || use.getOwner() == comparison ||
+        use.getOwner() == forwardingCondition)
       continue;
     if (!region->isAncestor(use.getOwner()->getParentRegion()))
       return false;
@@ -634,17 +635,49 @@ bool collectPointerAccessElementType(mlir::Value pointer,
 
 std::optional<mlir::Type> pointerLaneAccessElementType(
     mlir::BlockArgument pointer, mlir::LLVM::GEPOp update,
-    mlir::Operation *feedback, mlir::Operation *comparison = nullptr) {
+    mlir::Operation *feedback, mlir::Operation *comparison = nullptr,
+    mlir::Operation *forwardingCondition = nullptr) {
   mlir::Type accessType;
   bool foundAccess = false;
   mlir::Region *region = pointer.getOwner()->getParent();
   if (!collectPointerAccessElementType(pointer, update.getOperation(), region,
-                                       accessType, foundAccess, comparison) ||
+                                       accessType, foundAccess, comparison,
+                                       forwardingCondition) ||
       !collectPointerAccessElementType(update.getResult(), feedback, region,
                                        accessType, foundAccess, comparison) ||
       !foundAccess)
     return std::nullopt;
   return accessType;
+}
+
+// A condition can export the pre-update cursor in an extra exit lane. When
+// the corresponding state is dead in the before region and the after region
+// only forwards it, the lane can export the same pre-update offset.
+bool collectPreviousPointerResults(
+    mlir::scf::WhileOp loop, mlir::BlockArgument pointer,
+    llvm::SmallVectorImpl<unsigned> &resultLanes) {
+  auto condition = loop.getConditionOp();
+  auto *before = loop.getBeforeBody();
+  auto *after = loop.getAfterBody();
+  auto yield = loop.getYieldOp();
+  for (mlir::OpOperand &use : pointer.getUses()) {
+    if (use.getOwner() != condition.getOperation())
+      continue;
+    unsigned ordinal = use.getOperandNumber() - 1;
+    if (ordinal >= after->getNumArguments())
+      return false;
+    mlir::BlockArgument passed = after->getArgument(ordinal);
+    if (ordinal < before->getNumArguments()) {
+      if (!before->getArgument(ordinal).use_empty() ||
+          ordinal >= yield.getNumOperands() || !passed.hasOneUse() ||
+          yield.getOperand(ordinal) != passed)
+        return false;
+    } else if (!passed.use_empty()) {
+      return false;
+    }
+    resultLanes.push_back(ordinal);
+  }
+  return true;
 }
 
 std::optional<llvm::APInt> constantElementStride(mlir::LLVM::GEPOp update,
@@ -728,10 +761,15 @@ analyzePointerInductionLoop(mlir::scf::WhileOp loop) {
         ++feedbackUses;
     if (feedbackUses != 1)
       continue;
+    llvm::SmallVector<unsigned, 2> previousResultLanes;
+    if (!collectPreviousPointerResults(loop, before->getArgument(lane),
+                                       previousResultLanes))
+      continue;
     std::optional<mlir::Type> accessElementType = pointerLaneAccessElementType(
         before->getArgument(lane), update, condition,
         pointerTermination ? pointerTermination->comparison.getOperation()
-                           : nullptr);
+                           : nullptr,
+        condition);
     if (!accessElementType)
       continue;
 
@@ -777,7 +815,8 @@ analyzePointerInductionLoop(mlir::scf::WhileOp loop) {
       continue;
     result.lanes.push_back(PointerInductionLane{lane, loop.getInits()[lane],
                                                 update, *accessElementType,
-                                                std::move(stride), flags});
+                                                std::move(stride), flags,
+                                                std::move(previousResultLanes)});
   }
   if (result.lanes.empty() ||
       (pointerTermination &&
@@ -1116,6 +1155,15 @@ const PointerInductionLane *findPointerLane(const PointerInductionLoop &loop,
   return found == loop.lanes.end() ? nullptr : &*found;
 }
 
+const PointerInductionLane *
+findPointerResultLane(const PointerInductionLoop &loop, unsigned ordinal) {
+  auto found = llvm::find_if(loop.lanes, [&](const PointerInductionLane &lane) {
+    return lane.ordinal == ordinal ||
+           llvm::is_contained(lane.previousResultLanes, ordinal);
+  });
+  return found == loop.lanes.end() ? nullptr : &*found;
+}
+
 mlir::Value buildDerivedPointer(mlir::OpBuilder &builder,
                                 const PointerInductionLane &lane,
                                 mlir::Value offset, mlir::Location location) {
@@ -1178,7 +1226,8 @@ void normalizeInferredCountedPointerAddresses(mlir::Operation *selection,
                                       update,
                                       *element,
                                       {},
-                                      Flags::inbounds};
+                                      Flags::inbounds,
+                                      {}};
       lane.replaceAllUsesExcept(
           buildDerivedPointer(builder, projection, offset, loc), update);
       // No use observes the exit pointer. Keeping this lane invariant makes
@@ -1293,9 +1342,9 @@ rewritePointerInductionLoop(const PointerInductionLoop &plan, unsigned width,
   if (plan.pointerTermination) {
     auto termination = *plan.pointerTermination;
     auto begin = materializeByteOffset(builder, loop.getLoc(),
-                                        termination.begin, offsetType);
-    auto end = materializeByteOffset(builder, loop.getLoc(),
-                                      termination.end, offsetType);
+                                       termination.begin, offsetType);
+    auto end = materializeByteOffset(builder, loop.getLoc(), termination.end,
+                                     offsetType);
     terminationByteOffset =
         mlir::arith::SubIOp::create(builder, loop.getLoc(), end, begin);
   }
@@ -1305,6 +1354,11 @@ rewritePointerInductionLoop(const PointerInductionLoop &plan, unsigned width,
   for (const PointerInductionLane &lane : plan.lanes) {
     inits[lane.ordinal] = zero;
     resultTypes[lane.ordinal] = offsetType;
+    for (unsigned previous : lane.previousResultLanes) {
+      if (previous < inits.size())
+        inits[previous] = zero;
+      resultTypes[previous] = offsetType;
+    }
   }
 
   llvm::Error observerError = llvm::Error::success();
@@ -1345,6 +1399,8 @@ rewritePointerInductionLoop(const PointerInductionLoop &plan, unsigned width,
         localAdvances;
     for (const PointerInductionLane &lane : plan.lanes) {
       mlir::LLVM::GEPOp update = lane.update;
+      for (unsigned previous : lane.previousResultLanes)
+        nextOffsets[previous] = arguments[lane.ordinal];
       skippedUpdates.insert(update.getOperation());
       if (lane.stride.inboundsAdvance) {
         localAdvances.try_emplace(update, &lane);
@@ -1444,7 +1500,7 @@ rewritePointerInductionLoop(const PointerInductionLoop &plan, unsigned width,
     yields.reserve(loop.getYieldOp().getResults().size());
     for (auto [ordinal, value] :
          llvm::enumerate(loop.getYieldOp().getResults())) {
-      if (findPointerLane(plan, ordinal))
+      if (findPointerResultLane(plan, ordinal))
         yields.push_back(arguments[ordinal]);
       else
         yields.push_back(mapping.lookupOrDefault(value));
@@ -1462,7 +1518,7 @@ rewritePointerInductionLoop(const PointerInductionLoop &plan, unsigned width,
 
   builder.setInsertionPointAfter(replacement);
   for (unsigned ordinal = 0; ordinal < loop.getNumResults(); ++ordinal) {
-    if (const PointerInductionLane *lane = findPointerLane(plan, ordinal)) {
+    if (const auto *lane = findPointerResultLane(plan, ordinal)) {
       if (!loop.getResult(ordinal).use_empty()) {
         mlir::Value pointer = buildDerivedPointer(
             builder, *lane, replacement.getResult(ordinal), loop.getLoc());

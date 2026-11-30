@@ -1839,7 +1839,11 @@ recurrence. Constant-stride means invariant for that loop; the stride may be a
 runtime value defined outside the loop. The proof identifies one finite
 counted-loop domain, one exact access element type per pointer lane, an integral
 element stride with a finite value range, and an accumulated offset that fits
-the selected signed index width. A loop-dependent advance can use the same
+the selected signed index width. An extra exit lane that forwards the
+pre-update cursor can carry its pre-update offset when the corresponding
+state is unused by the next iteration. A consumer outside the normalized
+loop reconstructs that cursor from the same base and the exported offset.
+A loop-dependent advance can use the same
 element recurrence at the native LLVM index width when all of its GEPs stay
 within the initial object and its complete displacement has an exact element
 projection. When that proof is unavailable, the exact pointer recurrence

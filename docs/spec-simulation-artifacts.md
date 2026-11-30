@@ -368,6 +368,11 @@ typed view over that same byte object. It does not serialize a native pointer,
 duplicate a view binding, or execute a conversion actor. Several formal views
 may therefore share one object ordinal while retaining their distinct exact
 memref element types.
+A plain non-volatile scalar integer or floating-point access through an
+imported root scales its element index from the bound byte base. The base's
+displacement within the backing object can include a subelement component.
+Execution checks the full addressed byte range against that object.
+
 A Spatial root binding may be one past the last byte of its exact object.
 The binding preserves object identity. A memory observation of this root
 covers its complete backing object, including effects addressed relative to

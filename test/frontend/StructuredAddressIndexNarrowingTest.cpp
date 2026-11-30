@@ -38,25 +38,25 @@ void normalizesAsymmetricPointerInduction() {
 module attributes {
   llvm.data_layout = "e-m:e-p:64:64-i64:64-n32:64-S128"
 } {
-  llvm.func @kernel(%base: !llvm.ptr) {
+  llvm.func @kernel(%base: !llvm.ptr) -> !llvm.ptr {
     %c4_i32 = arith.constant 4 : i32
     %c0_i32 = arith.constant 0 : i32
     %c-1_i32 = arith.constant -1 : i32
     %c4_i64 = arith.constant 4 : i64
-    %result:3 = scf.while (%remaining = %c4_i32, %cursor = %base)
-        : (i32, !llvm.ptr) -> (i32, !llvm.ptr, i32) {
+    %result:4 = scf.while (%remaining = %c4_i32, %cursor = %base)
+        : (i32, !llvm.ptr) -> (i32, !llvm.ptr, i32, !llvm.ptr) {
       %value = llvm.load %cursor : !llvm.ptr -> i32
       %next_cursor = llvm.getelementptr inbounds %cursor[%c4_i64]
           : (!llvm.ptr, i64) -> !llvm.ptr, i8
       %next_remaining = arith.addi %remaining, %c-1_i32 : i32
       %more = arith.cmpi ne, %next_remaining, %c0_i32 : i32
-      scf.condition(%more) %next_remaining, %next_cursor, %value
-          : i32, !llvm.ptr, i32
+      scf.condition(%more) %next_remaining, %next_cursor, %value, %cursor
+          : i32, !llvm.ptr, i32, !llvm.ptr
     } do {
-    ^bb0(%remaining: i32, %cursor: !llvm.ptr, %last: i32):
+    ^bb0(%remaining: i32, %cursor: !llvm.ptr, %last: i32, %previous: !llvm.ptr):
       scf.yield %remaining, %cursor : i32, !llvm.ptr
     }
-    llvm.return
+    llvm.return %result#3 : !llvm.ptr
   }
 }
 )mlir",
@@ -75,7 +75,7 @@ module attributes {
 
   mlir::scf::WhileOp loop;
   function.walk([&](mlir::scf::WhileOp candidate) { loop = candidate; });
-  if (!loop || loop.getInits().size() != 2 || loop.getNumResults() != 3)
+  if (!loop || loop.getInits().size() != 2 || loop.getNumResults() != 4)
     fail("pointer induction did not preserve the asymmetric loop contract");
   auto initOffset =
       llvm::dyn_cast<mlir::IntegerType>(loop.getInits()[1].getType());
@@ -84,6 +84,17 @@ module attributes {
   if (!initOffset || initOffset.getWidth() != 64 || !resultOffset ||
       resultOffset.getWidth() != 64)
     fail("pointer induction did not materialize the selected offset width");
+  if (loop.getResult(3).getType() != initOffset ||
+      loop.getConditionOp().getArgs()[3] !=
+          loop.getBeforeBody()->getArgument(1))
+    fail("the exit lane did not preserve the pre-update offset");
+  auto returned = llvm::cast<mlir::LLVM::ReturnOp>(
+      function.getBody().front().getTerminator());
+  auto pointer = returned.getArg().getDefiningOp<mlir::LLVM::GEPOp>();
+  if (!pointer || pointer.getBase() != function.getArgument(0) ||
+      !llvm::hasSingleElement(pointer.getDynamicIndices()) ||
+      *pointer.getDynamicIndices().begin() != loop.getResult(3))
+    fail("the exit pointer was not rebuilt from its original base");
 }
 
 void normalizesInvariantDynamicByteStride() {

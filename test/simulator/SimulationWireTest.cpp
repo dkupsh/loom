@@ -620,6 +620,7 @@ void typedDfgExecution() {
   require(test, execution->observations.memories.size() == 3,
           "typed execution did not project its selected memories");
   const DiffMemoryObservation *diff = nullptr;
+  std::size_t diffPosition = 0;
   const FullMemoryObservation *rootAState = nullptr;
   const FullMemoryObservation *rootBState = nullptr;
   for (std::size_t index = 0;
@@ -635,9 +636,11 @@ void typedDfgExecution() {
     else if (root == rootB)
       rootBState = std::get_if<FullMemoryObservation>(
           &execution->observations.memories[index]);
-    else if (root == rootC)
+    else if (root == rootC) {
       diff = std::get_if<DiffMemoryObservation>(
           &execution->observations.memories[index]);
+      diffPosition = index;
+    }
   }
   require(test,
           rootAState && rootAState->bytes.size() == 1025 * sizeof(float) &&
@@ -654,6 +657,33 @@ void typedDfgExecution() {
                   SemanticState::Defined &&
               diff->runs.front().changedBytes.front().value == 0x40,
           "typed execution emitted a non-maximal or incorrect diff run");
+
+  for (RuntimeMemoryObject &object : draft.memoryObjects)
+    object.initialBytes.insert(object.initialBytes.begin(), 2,
+                               SemanticMemoryByte{SemanticState::Defined, 0});
+  for (RuntimeMemoryBindingDraft &binding : draft.memoryRootBindings)
+    binding.byteOffset += 2;
+  auto byteBaseInput = finalizeSimulationRuntimeInput(draft, *workload, view);
+  if (!byteBaseInput)
+    fail(test, llvm::toString(byteBaseInput.takeError()));
+  auto byteBaseExecution =
+      simulateRetiredDfgWorkload(*prepared, *workload, *byteBaseInput);
+  if (!byteBaseExecution)
+    fail(test, llvm::toString(byteBaseExecution.takeError()));
+  require(test, byteBaseExecution->observations.memories.size() == 3,
+          "byte-base execution did not return the complete observations");
+  const auto *byteBaseDiff = std::get_if<DiffMemoryObservation>(
+      &byteBaseExecution->observations.memories[diffPosition]);
+  require(test,
+          byteBaseDiff && byteBaseDiff->byteCount == diff->byteCount &&
+              byteBaseDiff->runs.size() == 1 &&
+              byteBaseDiff->runs.front().byteOffset ==
+                  diff->runs.front().byteOffset &&
+              byteBaseDiff->runs.front().changedBytes.size() == 1 &&
+              byteBaseDiff->runs.front().changedBytes.front().state ==
+                  SemanticState::Defined &&
+              byteBaseDiff->runs.front().changedBytes.front().value == 0x40,
+          "plain scalar accesses did not use their exact byte bases");
 }
 
 void pointerValueRoundtrip() {
