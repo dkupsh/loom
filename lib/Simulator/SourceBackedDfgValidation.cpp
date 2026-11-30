@@ -3,6 +3,7 @@
 
 #include "Common/ArtifactLocalReference.h"
 #include "Common/ArtifactText.h"
+#include "Common/LLVMCallBoundary.h"
 #include "Common/MappingDebugLog.h"
 
 #include "SimulationPointerCapture.h"
@@ -741,7 +742,7 @@ llvm::Expected<SourceBackedDfgValidationResult> validateSourceBackedDfgReplay(
   if (!entryFunction)
     return invalid("source-backed replay entry is not an LLVM function");
   auto reachableRoots = view.projectRootThreadLaunchesReachableFromAbiEntry(
-      entryFunction.getSymName());
+      entryFunction.getSymName(), LLVMCallbackRuntime::NativeJit);
   if (!reachableRoots)
     return reachableRoots.takeError();
 
@@ -1030,7 +1031,7 @@ llvm::Expected<WorkloadBoundMemoryCapture> deriveWorkloadBoundMemoryCapture(
   if (!entryFunction)
     return invalid("memory provenance entry is not an LLVM function");
   auto reachable = dataflow.projectRootThreadLaunchesReachableFromAbiEntry(
-      entryFunction.getSymName());
+      entryFunction.getSymName(), LLVMCallbackRuntime::NativeJit);
   if (!reachable)
     return reachable.takeError();
   auto projected = lowering::lowerStructuredProgramToCanonicalDataflowWithProjection(

@@ -103,6 +103,7 @@ void testDeallocationCallbackGuarantee() {
     llvm.func @_ZdaPvSt11align_val_tRKSt9nothrow_t(!llvm.ptr, i64, !llvm.ptr)
     llvm.func @_Znwm(i64) -> !llvm.ptr
     llvm.func @malloc(i64) -> !llvm.ptr
+    llvm.func @inspect(!llvm.ptr) attributes {nocallback}
   )mlir";
   auto normal = parse(test, "module {" + declarations +
                                 "llvm.func @free(!llvm.ptr)\n}");
@@ -111,16 +112,35 @@ void testDeallocationCallbackGuarantee() {
       llvm.return
     }
   })mlir");
+  auto assembly = parse(
+      test, R"mlir(module attributes {llvm.module_asm = [".globl free"]} {)mlir" +
+                declarations + "llvm.func @free(!llvm.ptr)\n}");
+  LLVMCallbackGuarantees native(*normal, LLVMCallbackRuntime::NativeJit);
+  LLVMCallbackGuarantees guest(*normal, LLVMCallbackRuntime::AttributeOnly);
+  LLVMCallbackGuarantees overridden(*replaced, LLVMCallbackRuntime::NativeJit);
+  LLVMCallbackGuarantees nativeWithAsm(*assembly, LLVMCallbackRuntime::NativeJit);
   for (llvm::StringRef name :
        {"free", "_ZdlPvm", "_ZdaPvSt11align_val_tRKSt9nothrow_t"}) {
-    require(test, hasNoCallbackGuarantee(normal->lookupSymbol(name)),
+    require(test, native.hasNoCallbackGuarantee(
+                      normal->lookupSymbol<mlir::LLVM::LLVMFuncOp>(name)),
             "the default deallocation contract was unavailable");
-    require(test, !hasNoCallbackGuarantee(replaced->lookupSymbol(name)),
+    require(test, !guest.hasNoCallbackGuarantee(
+                       normal->lookupSymbol<mlir::LLVM::LLVMFuncOp>(name)),
+            "the guest assumed the native deallocation contract");
+    require(test, !overridden.hasNoCallbackGuarantee(
+                       replaced->lookupSymbol<mlir::LLVM::LLVMFuncOp>(name)),
             "a replacement deallocator retained the default contract");
+    require(test, !nativeWithAsm.hasNoCallbackGuarantee(
+                       assembly->lookupSymbol<mlir::LLVM::LLVMFuncOp>(name)),
+            "module assembly retained the native deallocation contract");
   }
   for (llvm::StringRef name : {"_Znwm", "malloc"})
-    require(test, !hasNoCallbackGuarantee(normal->lookupSymbol(name)),
+    require(test, !native.hasNoCallbackGuarantee(
+                       normal->lookupSymbol<mlir::LLVM::LLVMFuncOp>(name)),
             "the deallocation contract admitted an allocator");
+  require(test, nativeWithAsm.hasNoCallbackGuarantee(
+                    assembly->lookupSymbol<mlir::LLVM::LLVMFuncOp>("inspect")),
+          "module assembly obscured the explicit nocallback attribute");
 }
 
 CanonicalDataflowArtifact finalize(const char *test, llvm::StringRef text) {
@@ -1553,6 +1573,68 @@ module {
                       std::errc::not_supported,
             "an unproved closure lost its unsupported result");
   }
+
+  const std::string modulePrefix = source.substr(0, source.find_last_of('}'));
+  auto constructed = finalize(test, modulePrefix + R"mlir(
+  llvm.mlir.global internal @constructor_slot() : !llvm.ptr {
+    %null = llvm.mlir.zero : !llvm.ptr
+    llvm.return %null : !llvm.ptr
+  }
+  llvm.func @fill_constructor_slot() {
+    %slot = llvm.mlir.addressof @constructor_slot : !llvm.ptr
+    %callback = llvm.mlir.addressof @owner : !llvm.ptr
+    llvm.store %callback, %slot : !llvm.ptr, !llvm.ptr
+    llvm.return
+  }
+  llvm.func @constructor() {
+    llvm.call @fill_constructor_slot() : () -> ()
+    llvm.return
+  }
+  llvm.mlir.global_ctors ctors = [@constructor], priorities = [0 : i32],
+      data = [#llvm.zero]
+  llvm.func @constructor_slot_entry() {
+    %slot = llvm.mlir.addressof @constructor_slot : !llvm.ptr
+    %callback = llvm.load %slot : !llvm.ptr -> !llvm.ptr
+    llvm.call @dispatch(%callback) : (!llvm.ptr) -> ()
+    llvm.return
+  }
+}
+)mlir");
+  auto unproved =
+      constructed.view().projectRootThreadLaunchesReachableFromAbiEntry(
+          "constructor_slot_entry", LLVMCallbackRuntime::NativeJit);
+  require(test, !unproved &&
+                    llvm::errorToErrorCode(unproved.takeError()) ==
+                        std::errc::not_supported,
+          "a callback stored by a constructor acquired a finite entry path");
+
+  auto destroyed = finalize(test, modulePrefix + R"mlir(
+  llvm.mlir.global_dtors dtors = [@callback_bridge], priorities = [0 : i32],
+      data = [#llvm.zero]
+}
+)mlir");
+  auto destructorPaths =
+      destroyed.view().projectRootThreadLaunchesReachableFromAbiEntry(
+          "absent_entry");
+  require(test, !destructorPaths &&
+                    llvm::errorToErrorCode(destructorPaths.takeError()) ==
+                        std::errc::not_supported,
+          "a destructor could reach an owner outside the ABI invocation");
+
+  auto equivalent = finalize(test, modulePrefix + R"mlir(
+  llvm.func @refer_to_callback() -> !llvm.ptr {
+    %callback = llvm.dso_local_equivalent @callback_bridge : !llvm.ptr
+    llvm.return %callback : !llvm.ptr
+  }
+}
+)mlir");
+  auto equivalentPaths =
+      equivalent.view().projectRootThreadLaunchesReachableFromAbiEntry(
+          "absent_entry");
+  require(test, !equivalentPaths &&
+                    llvm::errorToErrorCode(equivalentPaths.takeError()) ==
+                        std::errc::not_supported,
+          "an untracked function-symbol use acquired a finite entry path");
 
   // A shared acyclic closure below the root has one root path, regardless of
   // the number of syntactic paths through its ordinary helper functions.

@@ -128,13 +128,20 @@ guarantee makes the invocation paths `Unsupported`.
 The proof follows aliases, private storage loads, global initializers and
 the direct callees of any escaped callback. Stores with unproved consumers
 and uses whose propagation cannot be traced count as escapes.
-The invocation and HostCore staging caller proofs share the same
-`nocallback` predicate. In the closed native JIT module with the loom sysroot
-runtime, an external C `free` or replaceable C++ `operator delete` or
-`operator delete[]` declaration also has this guarantee when the module
-defines no replacement in the deallocation family. The default libstdc++
-deallocators delegate to `free`, and the glibc 2.34 or newer runtime has no
-`__free_hook`. This contract covers sized, aligned, and nothrow forms.
+Global constructors and destructors can run independently of the selected
+entry. A defined function used by any symbol reference other than a direct
+callee or tracked address is an additional callback entry. A callback entry
+whose direct callees reach an evaluated owner makes its invocation paths
+`Unsupported`.
+The analysis assumes that an external with a `nocallback` guarantee does
+not retain a pointer argument. HostCore staging uses the LLVM attribute
+alone. Native replay can also use a library guarantee in the closed JIT
+module with the loom sysroot runtime. An external C `free` or replaceable
+C++ `operator delete` or `operator delete[]` declaration qualifies when
+the module defines no replacement in the deallocation family and contains
+no module assembly. The default libstdc++ deallocators delegate to `free`,
+and the glibc 2.34 or newer runtime has no `__free_hook`. This contract
+covers sized, aligned, and nothrow forms.
 For operation-owned Spatial ownership, it consumes the exact invocation-local
 ownership derivation, reimports that derivation's parent Structured Program,
 reapplies the selected typed decision without changing ownership, and observes
@@ -215,9 +222,10 @@ base. The recorded offset remains one past the end. At a shared address
 boundary, the provider rejects the capture when the live backing object
 cannot be proved.
 Native replay compiles the program as one closed JIT module. The generated
-entry wrapper is the only outside caller of the exact workload ABI entry. The
-allocation-base proof excludes that ABI entry from caller forwarding because
-its incoming arguments originate in the wrapper. Within the closed module,
+wrapper calls the exact workload ABI entry with arguments from outside the
+source module. The JIT can separately invoke module constructors before the
+wrapper and destructors after it. The allocation-base proof excludes the
+workload ABI entry from caller forwarding. Within the closed module,
 private, internal, and non-interposable `dso_local` definitions can supply
 closed direct callers. A descriptor load may supply a base through its proved
 reaching store or through the initializer of a similarly bound global whose
