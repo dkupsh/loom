@@ -1,6 +1,7 @@
 """Exercise native recovery and two CPU PPO learners on the pinned fork."""
 
 from collections import Counter
+from contextlib import contextmanager
 from copy import copy, deepcopy
 import hashlib
 import json
@@ -30,17 +31,24 @@ import torch
 from ray.rllib.algorithms.ppo.torch.ppo_torch_learner import PPOTorchLearner
 from ray.rllib.algorithms.ppo import ppo
 from ray.rllib.callbacks.callbacks import RLlibCallback
-from ray.rllib.core import COMPONENT_RL_MODULE, DEFAULT_MODULE_ID
+from ray.rllib.algorithms.ppo.ppo_learner import COMPONENT_PPO_CONTROL
+from ray.rllib.core import (
+    COMPONENT_LEARNER_GROUP, COMPONENT_OPTIMIZER, COMPONENT_RL_MODULE, DEFAULT_MODULE_ID,
+)
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.learner.learner_group import LearnerGroup
 from ray.rllib.core.rl_module.apis import ValueFunctionAPI
-from ray.rllib.core.rl_module.rl_module import RLModuleSpec
+from ray.rllib.core.rl_module.rl_module import RLModule, RLModuleSpec
 from ray.rllib.evaluation.postprocessing import Postprocessing
-from ray.rllib.utils.metrics import ALL_MODULES, LEARNER_RESULTS, NUM_ENV_STEPS_TRAINED_LIFETIME
+from ray.rllib.utils.actor_manager import RemoteCallResults, ResultOrError
+from ray.rllib.utils.checkpoints import Checkpointable
+from ray.rllib.utils.metrics import (
+    ALL_MODULES, LEARNER_RESULTS, NUM_ENV_STEPS_TRAINED_LIFETIME, WEIGHTS_SEQ_NO,
+)
 from ray.rllib.utils.spaces.ragged import RaggedBatch
 from ray.train._internal.storage import StorageContext
 
-from loomml._core import correction as native
+from loomml._core import BlobStore, correction as native
 from loomml.env.correction import (
     ACTION_SPACE,
     ENDING,
@@ -66,6 +74,15 @@ from loomml.rllib.correction.module import CorrectionRLModule
 from loomml.rllib.correction.runner import CorrectionEnvRunner, CorrectionPPO, CorrectionPPOConfig
 from loomml.rllib.correction import sampling
 from loomml.rllib.correction.sampling import CorrectionCurriculumBinding
+from loomml.rllib.correction.training_state import (
+    CHECKPOINT_MANIFEST,
+    COMPONENT_TRAINING_STATE,
+    LEARNER_COMPONENT,
+    MODULE_COMPONENT,
+    CorrectionCheckpointError,
+    learner_weights_digest,
+    require_correction_checkpoint,
+)
 from loomml.train import _corpus_codec as codec
 from loomml.train.corpus import CorrectionCorpus, CorrectionCorpusManifest, Split
 
@@ -357,6 +374,10 @@ def check_seal(config, directory, environment_config, other_config, binding):
         lambda: CorrectionEnvRunner(config=vector_config)
     )
     expect_refusal(config.copy().environment("CartPole-v1").build_learner_group)
+    unchecked_start = config.copy().rl_module(rl_module_spec=RLModuleSpec(
+        module_class=ActorWithTestValues, load_state_path="unchecked-module",
+    ))
+    assert "use warm_start_from_checkpoint" in expect_refusal(unchecked_start.validate)
     for evaluation in (
         {"evaluation_num_env_runners": 1},
         {"evaluation_interval": 1},
@@ -482,6 +503,7 @@ def check_batch(config, episodes):
 def main(fixture, scratch):
     # Keep Ray's scratch directory local even when the checkout path would
     # exceed the length limit for Unix socket names.
+    check_lossless_checkpoint_weights()
     fd = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY)
     try:
         native_config, other_config, binding, roots = prepare_corpus(scratch / "corpus", fixture)
@@ -497,6 +519,8 @@ def main(fixture, scratch):
 
 def check_training(scratch, native_config, other_config, binding, roots):
     seed, draws, draw_sequence = choose_run_seed(scratch / "corpus", native_config, roots)
+    blob_store = scratch / "checkpoint_blobs"
+    blob_store.mkdir()
     config = (
         CorrectionPPOConfig()
         .environment(env_config={"test_draws": draws})
@@ -509,6 +533,7 @@ def check_training(scratch, native_config, other_config, binding, roots):
         .fault_tolerance(restart_failed_env_runners=True, delay_between_env_runner_restarts_s=0)
         .callbacks(Audit)
         .debugging(seed=seed)
+        .checkpoint_provenance(blob_store=blob_store)
     )
     check_seal(config, scratch / "corpus", native_config, other_config, binding)
     storage = StorageContext(
@@ -577,17 +602,20 @@ def check_training(scratch, native_config, other_config, binding, roots):
         check_checkpoint_requires_components(algo, Path(checkpoint), {
             COMPONENT_EPISODE_CURSORS: cursor_state[COMPONENT_EPISODE_CURSORS],
             COMPONENT_CURRICULUM: curriculum_state,
+            COMPONENT_TRAINING_STATE: algo.training_state.get_state(),
         })
+        check_checkpoint_authentication(algo, Path(checkpoint))
         check_reporting(algo, scratch / "corpus", roots[0])
         weights = algo.learner_group.get_weights()[DEFAULT_MODULE_ID]
         iteration = algo.training_iteration
+        check_failed_learner_restore(algo, checkpoint, learner_weights_digest(weights))
     finally:
         algo.stop()
 
     with patch("ray.tune.trainable.trainable.DEFAULT_STORAGE_PATH", str(scratch / "resumed")), patch.object(
         sampling, "_verified_sources", {}
     ):
-        resumed = CorrectionPPO.from_checkpoint(checkpoint)
+        resumed = CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store)
     try:
         assert resumed.training_iteration == iteration
         assert resumed.episode_cursors.get_state() == cursor_state[COMPONENT_EPISODE_CURSORS]
@@ -629,7 +657,7 @@ def check_training(scratch, native_config, other_config, binding, roots):
     finally:
         resumed.stop()
 
-    check_partial_batch_refusal(config, storage, checkpoint)
+    check_partial_batch_refusal(config, storage, Path(checkpoint), weights)
     check_checkpoint_refuses_other_corpus(config, native_config, checkpoint, storage, scratch)
 
 
@@ -653,9 +681,18 @@ def check_checkpoint_refuses_other_corpus(config, native_config, checkpoint, sto
     algo = CorrectionPPO(config=other_config, storage=storage)
     try:
         state = algo.episode_cursors.get_state()
-        assert "differs from the running seal" in expect_refusal(
-            lambda: algo.restore_from_path(checkpoint)
-        )
+        with patch.object(algo, "_restore_checkpoint_learners", side_effect=AssertionError("restored")):
+            assert "differs from the running seal" in expect_refusal(
+                lambda: algo.restore_from_path(checkpoint)
+            )
+            assert "differs from the running seal" in expect_refusal(
+                lambda: algo.warm_start_from_checkpoint(checkpoint)
+            )
+            assert "differs from the running seal" in expect_refusal(
+                lambda: algo.restore_from_path(
+                    Path(checkpoint) / COMPONENT_EPISODE_CURSORS, component=COMPONENT_EPISODE_CURSORS,
+                )
+            )
         assert algo.episode_cursors.get_state() == state
     finally:
         algo.stop()
@@ -682,17 +719,191 @@ def check_evaluation_runner_refusal(algo):
 
 
 def check_checkpoint_requires_components(algo, checkpoint, states):
-    for name, state in states.items():
+    for name in (*states, COMPONENT_LEARNER_GROUP):
         directory = checkpoint / name
         moved = directory.with_suffix(".moved")
         directory.rename(moved)
         try:
-            assert f"requires {name}" in expect_refusal(lambda: algo.restore_from_path(checkpoint))
-            assert f"requires {name}" in expect_refusal(lambda: CorrectionPPO.from_checkpoint(checkpoint))
-            algo.restore_from_path(moved, component=name)
-            assert algo.get_state(components=name)[name] == state
+            assert name in expect_refusal(lambda: algo.restore_from_path(checkpoint), CorrectionCheckpointError)
+            assert name in expect_refusal(
+                lambda: CorrectionPPO.from_checkpoint(
+                    checkpoint, blob_store=algo.config.checkpoint_blob_store,
+                )
+            )
         finally:
             moved.rename(directory)
+    for name in (COMPONENT_EPISODE_CURSORS, COMPONENT_CURRICULUM):
+        algo.restore_from_path(checkpoint / name, component=name)
+        assert algo.get_state(components=name)[name] == states[name]
+    assert "requires a verified learner restore" in expect_refusal(
+        lambda: algo.restore_from_path(
+            checkpoint / COMPONENT_TRAINING_STATE, component=COMPONENT_TRAINING_STATE,
+        ), CorrectionCheckpointError,
+    )
+
+
+@contextmanager
+def edit_checkpoint_file(path, replacement):
+    original = path.read_bytes() if path.exists() else None
+    path.write_bytes(replacement)
+    try:
+        yield
+    finally:
+        if original is None:
+            path.unlink()
+        else:
+            path.write_bytes(original)
+
+
+def check_lossless_checkpoint_weights():
+    module = torch.nn.Module()
+    module.register_buffer("node_block", torch.tensor([0], dtype=torch.int64))
+    original = learner_weights_digest(module.state_dict())
+    module.node_block.fill_(2**32)
+    changed = learner_weights_digest(module.state_dict())
+    assert changed != original
+    state = CorrectionRLModule.get_state(module)
+    assert state["node_block"].dtype == np.int64
+    module.node_block.zero_()
+    module.inference_only = False
+    CorrectionRLModule.set_state(module, pickle.loads(pickle.dumps(state)))
+    assert module.node_block.item() == 2**32
+    assert learner_weights_digest(module.state_dict()) == changed
+
+
+def check_checkpoint_authentication(algo, checkpoint):
+    manifest_file = checkpoint / CHECKPOINT_MANIFEST
+    manifest = codec.decode_json(manifest_file.read_bytes())
+    binding = sampling.parse_sampling_identity(algo.config.sampling_seal)
+    foreign_digest = f"{int(binding.corpus_digest[0], 16) ^ 1:x}" + binding.corpus_digest[1:]
+    fingerprint = binding.environment_fingerprint
+    foreign_seal = sampling.encode_sampling_identity(CorrectionCurriculumBinding(
+        binding.corpus_digest, bytes([fingerprint[0] ^ 1]) + fingerprint[1:],
+    ))
+    store_path = algo.config.checkpoint_blob_store
+    store = BlobStore(store_path)
+    provenance = algo.training_state.provenance
+    weights_path = f"{MODULE_COMPONENT}/{RLModule.STATE_FILE_NAME}.pkl"
+    learner_path = f"{LEARNER_COMPONENT}/{Checkpointable.STATE_FILE_NAME}.pkl"
+    weights = pickle.loads((checkpoint / weights_path).read_bytes())
+    assert weights["actor.core.encoder.node_block"].dtype == np.int64
+    learner = pickle.loads((checkpoint / learner_path).read_bytes())
+    foreign_parent = store.put(codec.canonical_bytes({
+        **manifest, "sampling_identity": foreign_digest + fingerprint.hex(),
+        "corpus_digest": foreign_digest,
+    }))
+
+    def refuse_before_decode(reason):
+        with patch.object(pickle, "load", side_effect=AssertionError("decoded before authentication")) as load:
+            calls = (
+                lambda: algo.restore_from_path(checkpoint),
+                lambda: algo.restore(str(checkpoint)),
+                lambda: CorrectionPPO.from_checkpoint(
+                    checkpoint, config=algo.config, blob_store=store_path,
+                ),
+                lambda: algo.warm_start_from_checkpoint(checkpoint),
+            )
+            for call in calls:
+                message = expect_refusal(call, CorrectionCheckpointError)
+                assert reason in message, (reason, message)
+            load.assert_not_called()
+        assert algo.training_state.provenance == provenance
+
+    for updates, publish, reason in (
+        ({"sampling_identity": foreign_seal}, False, "differs from the running seal"),
+        ({"parent_checkpoint_identity": foreign_parent}, False, "cannot verify correction checkpoint"),
+        ({"parent_checkpoint_identity": foreign_parent}, True, "lineage carries a different corpus"),
+        ({"parent_checkpoint_identity": foreign_digest}, True, foreign_digest),
+    ):
+        updated = codec.canonical_bytes({**manifest, **updates})
+        if publish:
+            store.put(updated)
+        with edit_checkpoint_file(manifest_file, updated):
+            refuse_before_decode(reason)
+
+    for relative_path in (
+        Checkpointable.CLASS_AND_CTOR_ARGS_FILE_NAME,
+        f"{COMPONENT_TRAINING_STATE}/{Checkpointable.STATE_FILE_NAME}.pkl",
+        f"{COMPONENT_CURRICULUM}/{Checkpointable.STATE_FILE_NAME}.pkl",
+        weights_path,
+        learner_path,
+        "_dict_checkpoint.pkl",
+    ):
+        with edit_checkpoint_file(checkpoint / relative_path, b"invalid pickle"):
+            refuse_before_decode(relative_path)
+
+    @contextmanager
+    def edit_authenticated_learner(replacement):
+        updated = codec.canonical_bytes({
+            **manifest,
+            "files": {**manifest["files"], learner_path: hashlib.sha256(replacement).hexdigest()},
+        })
+        store.put(updated)
+        with edit_checkpoint_file(checkpoint / learner_path, replacement), edit_checkpoint_file(
+            manifest_file, updated,
+        ):
+            yield
+
+    for replacement, reason in (
+        (b"invalid pickle", "cannot decode correction checkpoint payload"),
+        (pickle.dumps({}), "requires optimizer state"),
+        (pickle.dumps({**learner, COMPONENT_OPTIMIZER: {}}), "requires optimizer state"),
+        (pickle.dumps({key: value for key, value in learner.items() if key != COMPONENT_PPO_CONTROL}),
+         "requires PPO control state"),
+    ):
+        with edit_authenticated_learner(replacement), patch.object(
+            algo, "_restore_checkpoint_learners", side_effect=AssertionError("restored"),
+        ):
+            assert reason in expect_refusal(lambda: algo.restore_from_path(checkpoint), CorrectionCheckpointError)
+
+    def optimizer_registrations():
+        return [
+            result.get()
+            for result in algo.learner_group.foreach_learner(
+                lambda learner: {
+                    module_id: tuple(names) for module_id, names in learner._module_optimizers.items()
+                },
+                healthy_only=False,
+            )
+        ]
+
+    optimizers = learner[COMPONENT_OPTIMIZER]
+    (name, entry), = optimizers.items()
+    modified_buffer = deepcopy(entry)
+    first_buffer = next(iter(modified_buffer["state"]["state"].values()))
+    first_buffer["step"] = first_buffer["step"].astype(np.float64)
+    registrations = optimizer_registrations()
+    assert registrations
+    for modified, reason in (
+        ({"stale_optimizer": entry}, "optimizer names differ"),
+        ({**optimizers, "stale_optimizer": entry}, "optimizer names differ"),
+        ({name: {**entry, "module_id": "other_module"}}, "invalid correction checkpoint optimizer state"),
+        ({name: modified_buffer}, f"restored optimizer {name!r} differs"),
+    ):
+        replacement = pickle.dumps({**learner, COMPONENT_OPTIMIZER: modified})
+        with edit_authenticated_learner(replacement):
+            assert reason in expect_refusal(lambda: algo.restore_from_path(checkpoint), CorrectionCheckpointError)
+        assert optimizer_registrations() == registrations
+        assert algo.training_state.provenance == provenance
+    algo.restore_from_path(checkpoint)
+    assert algo.training_state.provenance == provenance
+
+
+def check_failed_learner_restore(algo, checkpoint, digest):
+    provenance = algo.training_state.provenance
+    for second_result, restore, reason in (
+        (ResultOrError(error=ValueError("state shape mismatch")), algo.warm_start_from_checkpoint,
+         "state shape mismatch"),
+        (ResultOrError(result="0" * 64), algo.restore_from_path, "restored learner weights differ"),
+    ):
+        results = RemoteCallResults()
+        results.add_result(1, ResultOrError(result=digest), None)
+        results.add_result(2, second_result, None)
+        with patch.object(algo.learner_group, "foreach_learner", return_value=results) as learners:
+            assert reason in expect_refusal(lambda: restore(checkpoint), CorrectionCheckpointError)
+            assert learners.call_args.kwargs == {"healthy_only": False}
+        assert algo.training_state.provenance == provenance
+        expect_refusal(algo.training_step, CorrectionCheckpointError)
 
 
 def check_reporting(algo, directory, root):
@@ -710,16 +921,61 @@ def check_reporting(algo, directory, root):
         moved.rename(path)
 
 
-def check_partial_batch_refusal(config, storage, checkpoint):
-    algo = CorrectionPPO(
-        config=config.copy().env_runners(num_env_runners=2).learners(num_learners=0),
-        storage=storage,
-    )
+def check_partial_batch_refusal(config, storage, checkpoint, weights):
+    target = config.copy().env_runners(num_env_runners=2).learners(num_learners=0)
+    algo = CorrectionPPO(config=target, storage=storage)
     try:
         assert "logical runner slots differ" in expect_refusal(
             lambda: algo.restore_from_path(checkpoint)
         )
-        algo.episode_cursors.set_state({"run_seed": config.seed, "next_indices": [1, 1]})
+        cursor_state = {"run_seed": config.seed, "next_indices": [1, 3]}
+        algo.episode_cursors.set_state(cursor_state)
+        curriculum_state = algo.curriculum_state.get_state()
+        corpus = sampling.parse_sampling_identity(config.sampling_seal).corpus_digest
+        def stale_runner_weights(runner):
+            runner.set_state({WEIGHTS_SEQ_NO: 10_000})
+            return runner.module.get_state()
+
+        before = algo.env_runner_group.foreach_env_runner(stale_runner_weights)
+        algo.warm_start_from_checkpoint(checkpoint)
+        after = algo.env_runner_group.foreach_env_runner(lambda runner: runner.module.get_state())
+        assert len(before) == len(after) == 2
+        for old, installed in zip(before, after, strict=True):
+            assert any(not np.array_equal(old[name], weight) for name, weight in installed.items())
+            for name, weight in installed.items():
+                np.testing.assert_array_equal(weight, weights[name])
+        assert algo.training_iteration == 0
+        assert algo.episode_cursors.get_state() == cursor_state
+        assert algo.curriculum_state.get_state() == curriculum_state
+        store = config.checkpoint_blob_store
+        with require_correction_checkpoint(checkpoint, blob_store=store) as verified:
+            source = verified.provenance
+        assert algo.training_state.provenance == source
+        for name, weight in algo.learner_group.get_weights()[DEFAULT_MODULE_ID].items():
+            np.testing.assert_array_equal(weight, weights[name])
+
+        restored_checkpoint = algo.save_to_path(checkpoint.parent / "two_slot_checkpoint")
+        chain = algo.training_state.provenance.chain
+        assert tuple(entry.corpus_digest for entry in chain) == (corpus, corpus)
+        assert chain[1:] == source.chain
+        assert "use warm_start_from_checkpoint" in expect_refusal(
+            lambda: algo.restore_from_path(restored_checkpoint, component=COMPONENT_LEARNER_GROUP)
+        )
+    finally:
+        algo.stop()
+
+    algo = CorrectionPPO(config=target, storage=storage)
+    try:
+        assert algo.episode_cursors.get_state()["next_indices"] == [0, 0]
+        algo.restore_from_path(restored_checkpoint)
+        assert algo.training_state.provenance.chain == chain
+
+        def first_episode_index(runner):
+            episode, = runner.sample(num_episodes=1)
+            return runner.worker_index, episode.get_infos(0)[EPISODE_INDEX]
+
+        started = algo.env_runner_group.foreach_env_runner(first_episode_index)
+        assert dict(started) == {1: 1, 2: 3}
 
         def sample_then_lose_cursor(*, worker_set, **kwargs):
             def sample(worker):

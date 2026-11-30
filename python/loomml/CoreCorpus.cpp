@@ -375,6 +375,21 @@ nb::bytes bytes(llvm::ArrayRef<std::uint8_t> value) {
 } // namespace
 
 void bindCorpus(nb::module_ &core) {
+  nb::class_<BlobStore>(core, "BlobStore")
+      .def("__init__", [](BlobStore *self, const std::string &root) {
+        new (self) BlobStore(root);
+      })
+      .def("put", [](const BlobStore &store, nb::bytes bytes) {
+        return formatBlobDigestHex(take(store.put(
+            {reinterpret_cast<const std::uint8_t *>(bytes.c_str()), bytes.size()})));
+      })
+      .def("get", [](const BlobStore &store, const std::string &hex,
+                     std::uint64_t maximumBytes) {
+        auto bytes = take(store.get(take(parseBlobDigestHex(hex)), maximumBytes));
+        return nb::bytes(reinterpret_cast<const char *>(bytes.data()),
+                         bytes.size());
+      });
+
   auto module = core.def_submodule("corpus");
   nb::enum_<Owner>(module, "Owner")
       .value("FabricTemplate", Owner::FabricTemplate)

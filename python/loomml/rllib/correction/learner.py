@@ -2,6 +2,7 @@
 
 import numpy as np
 import torch
+import tree
 from ray.rllib.algorithms.ppo.ppo import LEARNER_RESULTS_CURR_KL_COEFF_KEY
 from ray.rllib.algorithms.ppo.torch.ppo_torch_learner import PPOTorchLearner
 from ray.rllib.core import DEFAULT_AGENT_ID
@@ -110,6 +111,24 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
     def build(self):
         validate_training_inputs(self.config)
         super().build()
+        # A checkpoint before the first update still carries the controls
+        # that the first PPO loss will read.
+        for module_id in self.module.keys():
+            self.curr_kl_coeffs_per_module[module_id]
+            self.entropy_coeff_schedulers_per_module[module_id]
+
+    def _get_optimizer_state(self):
+        # Keep the dtype and shape of every buffer, including Adam's scalar step tensor.
+        def copy_buffer(value):
+            return value.detach().cpu().numpy().copy() if isinstance(value, torch.Tensor) else value
+
+        return {
+            name: {
+                "module_id": self._optimizer_name_to_module[name],
+                "state": tree.map_structure(copy_buffer, optimizer.state_dict()),
+            }
+            for name, optimizer in self._named_optimizers.items()
+        }
 
     def update(
         self,

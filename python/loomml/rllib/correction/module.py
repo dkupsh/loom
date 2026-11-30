@@ -121,6 +121,23 @@ class CorrectionRLModule(TorchRLModule, ValueFunctionAPI, InferenceOnlyAPI):
     def get_non_inference_attributes(self):
         return ["critic", "outcomes"]
 
+    def get_state(self, components=None, *, not_components=None, inference_only=False, **kwargs):
+        # RLlib's default conversion narrows integer buffers and floating-point
+        # parameters. Keep the tensor dtypes in both checkpoints and syncs.
+        omitted = self.get_non_inference_attributes() if inference_only else ()
+        return {
+            name: value.detach().cpu().numpy().copy()
+            for name, value in self.state_dict().items()
+            if name.partition(".")[0] not in omitted
+        }
+
+    def set_state(self, state):
+        missing, _ = self.load_state_dict(
+            {name: torch.tensor(value) for name, value in state.items()}, strict=False,
+        )
+        if self.inference_only and missing:
+            raise ValueError(f"missing correction inference weights: {missing}")
+
     def compute_values(self, batch, embeddings=None):
         if embeddings is None:
             with torch.no_grad():

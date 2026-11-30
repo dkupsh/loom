@@ -2,8 +2,9 @@
 
 import os
 from copy import deepcopy
+from hashlib import sha256
 from pathlib import Path
-import pickle
+from tempfile import TemporaryDirectory, mkdtemp
 
 import pyarrow.fs
 import ray
@@ -16,10 +17,21 @@ from ray.rllib.connectors.learner import (
     GeneralAdvantageEstimation,
     NumpyToTensor,
 )
+from ray.rllib.core import (
+    COMPONENT_LEARNER,
+    COMPONENT_LEARNER_GROUP,
+    COMPONENT_OPTIMIZER,
+    COMPONENT_RL_MODULE,
+    DEFAULT_MODULE_ID,
+)
 from ray.rllib.core.rl_module.rl_module import RLModuleSpec
 from ray.rllib.env.single_agent_env_runner import SingleAgentEnvRunner
 from ray.rllib.utils import force_list
+from ray.rllib.utils.checkpoints import Checkpointable
 from ray.rllib.utils.from_config import NotProvided
+from ray.rllib.utils.metrics import ENV_RUNNER_RESULTS, NUM_ENV_STEPS_SAMPLED_LIFETIME
+from ray.train._internal.checkpoint_manager import _TrainingResult
+from ray.tune import Checkpoint
 from ray.tune.result import STDERR_FILE, STDOUT_FILE, TRIAL_INFO
 
 from .connectors import (
@@ -53,13 +65,34 @@ from .sampling import (
     TrainRunnerInputs,
     _environment_inputs,
     adopt_sampling_source,
-    require_matching_sampling_identity,
+    parse_sampling_identity,
     require_sampling_curriculum,
     require_sampling_identity,
     require_sampling_source,
     sampling_identity_metadata,
     seal_sampling,
 )
+from .training_state import (
+    CHECKPOINT_MANIFEST,
+    COMPONENT_TRAINING_STATE,
+    CheckpointIdentity,
+    CheckpointProvenance,
+    CorrectionCheckpointError,
+    CorrectionTrainingState,
+    checkpoint_blob_store,
+    checkpoint_payload_digests,
+    checkpoint_record,
+    learner_weights_digest,
+    optimizer_state_digest,
+    read_saved_learner_weights,
+    require_correction_checkpoint,
+    require_empty_checkpoint_directory,
+    resolve_checkpoint_path,
+    verify_checkpoint_chain,
+)
+
+
+_WARM_START_REQUIRED = "use warm_start_from_checkpoint to restore correction module weights"
 
 
 def _require_separate_validation(config):
@@ -70,21 +103,6 @@ def _require_separate_validation(config):
         or config.offline_evaluation_interval is not None
     ):
         raise ValueError("correction evaluation uses the separate Validation path")
-
-
-def _require_sampling_checkpoint(path, filesystem):
-    path = os.fspath(path)
-    if filesystem is None:
-        filesystem, path = pyarrow.fs.FileSystem.from_uri(path)
-    for name, cls in (
-        (COMPONENT_EPISODE_CURSORS, CorrectionEpisodeCursors),
-        (COMPONENT_CURRICULUM, CorrectionCurriculumState),
-    ):
-        state = Path(path) / name / cls.STATE_FILE_NAME
-        candidates = [str(state.with_suffix(suffix)) for suffix in (".pkl", ".msgpack")]
-        if not any(info.is_file for info in filesystem.get_file_info(candidates)):
-            raise ValueError(f"full correction checkpoint requires {name} state")
-    return path, filesystem
 
 
 class _CopyObservations(VectorObservationWrapper):
@@ -137,6 +155,13 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
         """The native episode cursor, available to runner callbacks."""
         return self.env.unwrapped.envs[0].unwrapped.next_episode
 
+    def install_checkpoint_weights(self, weights):
+        # A missing sequence forces the update in RLlib. Reset the comparison
+        # baseline so subsequent learner updates can follow a restored counter.
+        self.set_state({COMPONENT_RL_MODULE: weights})
+        self._weights_seq_no = 0
+        return True
+
     def sample(
         self,
         *,
@@ -188,6 +213,8 @@ class CorrectionPPO(PPO):
         self.curriculum_state = CorrectionCurriculumState(
             self.config.sampling_seal, self.config.num_env_runners, cursors=self.episode_cursors
         )
+        self.training_state = CorrectionTrainingState(self.config.sampling_seal)
+        self._checkpoint_restore_failed = False
         # RLlib passes the creator only to the training runner group. The
         # live cursor handle never enters the config.
         self.env_creator = TrainRunnerInputs(
@@ -201,35 +228,227 @@ class CorrectionPPO(PPO):
             raise
 
     @classmethod
-    def from_checkpoint(cls, path, filesystem=None, **kwargs):
-        if not isinstance(path, (str, os.PathLike)):
-            with path.as_directory() as directory:
-                return cls.from_checkpoint(directory, **kwargs)
-        if kwargs.get("component") is None:
-            path, filesystem = _require_sampling_checkpoint(path, filesystem)
-        return super().from_checkpoint(path, filesystem=filesystem, **kwargs)
+    def from_checkpoint(cls, path, filesystem=None, *, blob_store=None, **kwargs):
+        if isinstance(path, Checkpoint):
+            path, filesystem = path.path, path.filesystem
+        config = kwargs.get("config")
+        if config is not None and not isinstance(config, dict):
+            config = config.get_state()
+        with require_correction_checkpoint(
+            path, filesystem, config=config, blob_store=blob_store, resume=True,
+        ) as verified:
+            if config is None:
+                config = verified.saved_config
+            if blob_store is not None:
+                config = {**config, "_checkpoint_blob_store": os.fspath(blob_store)}
+            kwargs["config"] = config
+            return super().from_checkpoint(str(verified.path), **kwargs)
+
+    def _restore_config(self):
+        return {
+            "_sampling_seal": self.config.sampling_seal,
+            "num_env_runners": self.config.num_env_runners,
+            "_checkpoint_blob_store": self.config.checkpoint_blob_store,
+        }
+
+    def restore(self, checkpoint_path):
+        # Trainable.restore updates iteration counters before load_checkpoint.
+        if isinstance(checkpoint_path, (str, os.PathLike)):
+            checkpoint_path = Checkpoint.from_directory(os.fspath(checkpoint_path))
+        if isinstance(checkpoint_path, Checkpoint):
+            checkpoint_path = _TrainingResult(checkpoint=checkpoint_path, metrics={})
+        checkpoint = checkpoint_path.checkpoint
+        with require_correction_checkpoint(
+            checkpoint.path, checkpoint.filesystem, config=self._restore_config(), resume=True,
+        ) as verified:
+            return super().restore(_TrainingResult(
+                checkpoint=Checkpoint.from_directory(str(verified.path)), metrics=checkpoint_path.metrics,
+            ))
 
     def restore_from_path(self, path, *, component=None, filesystem=None, **kwargs):
-        if component is None:
-            path, filesystem = _require_sampling_checkpoint(path, filesystem)
-            ctor_file = Path(path) / self.CLASS_AND_CTOR_ARGS_FILE_NAME
-            with filesystem.open_input_stream(ctor_file.as_posix()) as stream:
-                (saved_config,), _ = pickle.load(stream)["ctor_args_and_kwargs"]
-            require_matching_sampling_identity(
-                self.config.sampling_seal, saved_config.get("_sampling_seal")
-            )
-            if saved_config.get("num_env_runners") != self.config.num_env_runners:
-                raise ValueError("checkpoint correction logical runner slots differ from the run")
-        else:
-            kwargs["component"] = component
-        return super().restore_from_path(path, filesystem=filesystem, **kwargs)
+        path, filesystem = resolve_checkpoint_path(path, filesystem)
+        if component is not None:
+            # Accept an RLlib component path when it names that component
+            # under its original Algorithm checkpoint.
+            parts = component.split("/")
+            if any(part in ("", ".", "..") for part in parts):
+                raise CorrectionCheckpointError("invalid correction checkpoint component")
+            if tuple(path.parts[-len(parts):]) == tuple(parts):
+                path = path.parents[len(parts) - 1]
+        with require_correction_checkpoint(
+            path, filesystem, config=self._restore_config(), resume=component is None,
+        ) as verified:
+            if component is None:
+                return self._restore_verified_checkpoint(verified, **kwargs)
+            if parts[0] == COMPONENT_TRAINING_STATE:
+                raise CorrectionCheckpointError("checkpoint provenance requires a verified learner restore")
+            if parts[0] == COMPONENT_LEARNER_GROUP:
+                raise CorrectionCheckpointError(_WARM_START_REQUIRED)
+            return super().restore_from_path(verified.path.joinpath(*parts), component=component, **kwargs)
 
-    def save_to_path(self, *args, **kwargs):
-        with self.episode_cursors.checkpoint_snapshot():
-            return super().save_to_path(*args, **kwargs)
+    def _restore_verified_checkpoint(self, verified, **kwargs):
+        self._checkpoint_restore_failed = True
+        self._restore_checkpoint_learners(verified, verified.learner_state)
+        Checkpointable.restore_from_path(self, verified.path, **kwargs)
+        self.env_runner_group.sync_env_runner_states(
+            config=self.config,
+            from_worker=None,
+            env_steps_sampled=self.metrics.peek(
+                (ENV_RUNNER_RESULTS, NUM_ENV_STEPS_SAMPLED_LIFETIME), default=0,
+            ),
+            env_to_module=self.env_to_module_connector,
+            module_to_env=self.module_to_env_connector,
+        )
+        self._sync_checkpoint_weights()
+        self.training_state.adopt_verified(verified.provenance)
+        self._checkpoint_restore_failed = False
+
+    def _restore_all_subcomponents_from_path(
+        self, path, filesystem, only_comp_names=None, component=None, **kwargs,
+    ):
+        if component is None:
+            names = (
+                only_comp_names if only_comp_names is not None
+                else (name for name, _ in self.get_checkpointable_components())
+            )
+            only_comp_names = set(names) - {COMPONENT_TRAINING_STATE, COMPONENT_LEARNER_GROUP}
+        return super()._restore_all_subcomponents_from_path(
+            path, filesystem, only_comp_names=only_comp_names, component=component, **kwargs,
+        )
+
+    def warm_start_from_checkpoint(self, path, *, filesystem=None):
+        """Restore only the learner module after checking the source's ancestry."""
+        self._require_usable_checkpoint_state()
+        if isinstance(path, Checkpoint):
+            path, filesystem = path.path, path.filesystem
+        with require_correction_checkpoint(
+            path, filesystem, config={
+                "_sampling_seal": self.config.sampling_seal,
+                "_checkpoint_blob_store": self.config.checkpoint_blob_store,
+            },
+        ) as verified:
+            self._checkpoint_restore_failed = True
+            self._restore_checkpoint_learners(verified, None)
+            self._sync_checkpoint_weights()
+            self.training_state.adopt_verified(verified.provenance)
+            self._checkpoint_restore_failed = False
+
+    def _restore_checkpoint_learners(self, verified, learner_state):
+        payload = ray.put((learner_state, verified.weights))
+
+        def restore_learner(learner):
+            state, weights = ray.get(payload)
+            try:
+                if state is not None:
+                    saved = state[COMPONENT_OPTIMIZER]
+                    if saved.keys() != learner._named_optimizers.keys():
+                        raise CorrectionCheckpointError("checkpoint optimizer names differ from the live learner")
+                    for name, entry in saved.items():
+                        if entry["module_id"] != learner._optimizer_name_to_module.get(name):
+                            raise CorrectionCheckpointError(f"checkpoint optimizer {name!r} has a different module")
+                    expected = {name: optimizer_state_digest(entry["state"]) for name, entry in saved.items()}
+                    registrations = {
+                        module_id: tuple(names) for module_id, names in learner._module_optimizers.items()
+                    }
+                    learner.set_state(state)
+                    if registrations != {
+                        module_id: tuple(names) for module_id, names in learner._module_optimizers.items()
+                    }:
+                        raise CorrectionCheckpointError("restoring optimizer state changed learner registrations")
+                    for name, digest in expected.items():
+                        if optimizer_state_digest(learner._named_optimizers[name].state_dict()) != digest:
+                            raise CorrectionCheckpointError(f"restored optimizer {name!r} differs from the checkpoint")
+                module = learner.module[DEFAULT_MODULE_ID].unwrapped()
+                module.set_state(weights)
+                return learner_weights_digest(module.state_dict())
+            except Exception as error:
+                # Ray marks actors unhealthy on application errors. Report the
+                # refusal to the driver so a valid full restore can still recover.
+                return CorrectionCheckpointError(str(error))
+
+        try:
+            digests = self._collect_learner_checkpoint_digests(restore_learner)
+            if digests != {verified.weights_digest}:
+                raise CorrectionCheckpointError("restored learner weights differ from the checkpoint")
+        except Exception as error:
+            raise CorrectionCheckpointError(f"correction learner checkpoint restore failed: {error}") from error
+
+    def _collect_learner_checkpoint_digests(self, read_digest):
+        results = list(self.learner_group.foreach_learner(read_digest, healthy_only=False))
+        if len(results) != max(1, len(self.learner_group)):
+            raise CorrectionCheckpointError("checkpoint requires a result from every learner")
+        digests = set()
+        for result in results:
+            response = result.get()
+            if not result.ok or isinstance(response, CorrectionCheckpointError):
+                raise response
+            digests.add(response)
+        return digests
+
+    def _sync_checkpoint_weights(self):
+        try:
+            weights = self.learner_group.get_state(
+                components=f"{COMPONENT_LEARNER}/{COMPONENT_RL_MODULE}", inference_only=True,
+            )[COMPONENT_LEARNER][COMPONENT_RL_MODULE]
+            payload = ray.put(weights)
+            runners = self.env_runner_group
+            results = runners.foreach_env_runner(
+                lambda runner: runner.install_checkpoint_weights(ray.get(payload)),
+                local_env_runner=False, healthy_only=False,
+            )
+            if len(results) != runners.num_remote_env_runners() or not all(results):
+                raise CorrectionCheckpointError("checkpoint weight synchronization requires every runner")
+        except Exception as error:
+            raise CorrectionCheckpointError(f"correction checkpoint weight synchronization failed: {error}") from error
+
+    def _require_usable_checkpoint_state(self):
+        if self._checkpoint_restore_failed:
+            raise CorrectionCheckpointError("a failed correction restore requires a successful full restore")
+
+    def save_to_path(self, path=None, *, state=None, filesystem=None, use_msgpack=False):
+        self._require_usable_checkpoint_state()
+        if state is not None:
+            raise CorrectionCheckpointError("correction checkpoints require the running algorithm state")
+        store_path = self.config.checkpoint_blob_store
+        if path is None:
+            path = mkdtemp(prefix="loom-correction-checkpoint-")
+        path, filesystem = resolve_checkpoint_path(path, filesystem)
+        require_empty_checkpoint_directory(path, filesystem)
+        store = checkpoint_blob_store(store_path, path, filesystem)
+        seal = self.config.sampling_seal
+        prior = self.training_state.provenance
+        parent = prior.checkpoint_identity if prior is not None else None
+        parents = verify_checkpoint_chain(store, parent, seal).chain if parent is not None else ()
+        digests = self._collect_learner_checkpoint_digests(
+            lambda learner: learner_weights_digest(learner.module[DEFAULT_MODULE_ID].unwrapped().state_dict())
+        )
+        if len(digests) != 1:
+            raise CorrectionCheckpointError("learner weights differ at checkpoint save")
+        digest, = digests
+        with TemporaryDirectory(prefix="loom-correction-save-") as scratch:
+            saved_path, saved_fs = resolve_checkpoint_path(scratch)
+            with self.episode_cursors.checkpoint_snapshot():
+                super().save_to_path(saved_path, filesystem=saved_fs, use_msgpack=use_msgpack)
+            weights = read_saved_learner_weights(saved_path, saved_fs, use_msgpack=use_msgpack)
+            if learner_weights_digest(weights) != digest:
+                raise CorrectionCheckpointError("saved learner weights differ from the checkpoint identity")
+            record = checkpoint_record(seal, digest, parent, checkpoint_payload_digests(saved_path, saved_fs))
+            filesystem.create_dir(str(path), recursive=True)
+            pyarrow.fs.copy_files(
+                str(saved_path), str(path), source_filesystem=saved_fs, destination_filesystem=filesystem,
+            )
+        identity = sha256(record).hexdigest()
+        if store.put(record) != identity:
+            raise CorrectionCheckpointError("BlobStore returned a different checkpoint identity")
+        with filesystem.open_output_stream(str(path / CHECKPOINT_MANIFEST)) as stream:
+            stream.write(record)
+        entry = CheckpointIdentity(identity, parse_sampling_identity(seal).corpus_digest)
+        self.training_state.adopt_verified(CheckpointProvenance((entry, *parents)))
+        return str(path)
 
     def get_checkpointable_components(self):
         return [
+            (COMPONENT_TRAINING_STATE, self.training_state),
             (COMPONENT_CURRICULUM, self.curriculum_state),
             (COMPONENT_EPISODE_CURSORS, self.episode_cursors),
             *super().get_checkpointable_components(),
@@ -237,6 +456,8 @@ class CorrectionPPO(PPO):
 
     def get_state(self, components=None, *, not_components=None, **kwargs):
         state = super().get_state(components, not_components=not_components, **kwargs)
+        if self._check_component(COMPONENT_TRAINING_STATE, components, not_components):
+            state[COMPONENT_TRAINING_STATE] = self.training_state.get_state()
         curriculum = self._check_component(COMPONENT_CURRICULUM, components, not_components)
         cursors = self._check_component(COMPONENT_EPISODE_CURSORS, components, not_components)
         if curriculum and cursors:
@@ -250,6 +471,10 @@ class CorrectionPPO(PPO):
         return state
 
     def set_state(self, state):
+        if COMPONENT_LEARNER_GROUP in state:
+            raise CorrectionCheckpointError(_WARM_START_REQUIRED)
+        if COMPONENT_TRAINING_STATE in state:
+            raise CorrectionCheckpointError("checkpoint provenance requires a verified learner restore")
         if COMPONENT_CURRICULUM in state:
             self.curriculum_state.set_state(state[COMPONENT_CURRICULUM])
         if COMPONENT_EPISODE_CURSORS in state:
@@ -266,6 +491,7 @@ class CorrectionPPO(PPO):
         return super().restore_env_runners(env_runner_group)
 
     def training_step(self):
+        self._require_usable_checkpoint_state()
         self.episode_cursors.require_available()
         try:
             super().training_step()
@@ -298,6 +524,7 @@ class CorrectionPPOConfig(PPOConfig):
         super().__init__(algo_class=algo_class or CorrectionPPO)
         self._sampling_seal = None
         self._sampling_corpus_directory = None
+        self._checkpoint_blob_store = None
         self.callbacks(CorrectionCurriculumCallbacks)
         self.training(
             gamma=1,
@@ -346,6 +573,18 @@ class CorrectionPPOConfig(PPOConfig):
     def sampling_corpus_directory(self):
         return self._sampling_corpus_directory
 
+    @property
+    def checkpoint_blob_store(self):
+        return self._checkpoint_blob_store
+
+    def checkpoint_provenance(self, *, blob_store):
+        """Configure the independently provisioned Loom BlobStore for checkpoints."""
+        store = Path(blob_store).resolve(strict=True)
+        if not store.is_dir():
+            raise ValueError("checkpoint BlobStore must be an existing directory")
+        self._checkpoint_blob_store = str(store)
+        return self
+
     def seal_sampling(self, *, corpus_directory, environment_config, curriculum):
         """Adopt the corpus and bind the prepared curriculum before requesting resources."""
         if self.sampling_seal is not None:
@@ -384,6 +623,12 @@ class CorrectionPPOConfig(PPOConfig):
         validate_training_inputs(self)
         require_sampling_source(self)
         _require_separate_validation(self)
+        module_spec = self.rl_module_spec
+        module_specs = (module_spec,) if isinstance(module_spec, RLModuleSpec) else (
+            module_spec, *module_spec.rl_module_specs.values(),
+        )
+        if any(spec.load_state_path for spec in module_specs):
+            raise ValueError(_WARM_START_REQUIRED)
         if CorrectionCurriculumCallbacks not in force_list(self.callbacks_class):
             raise ValueError("correction PPO requires the curriculum callbacks")
         if self.evaluation_config:

@@ -18,9 +18,16 @@ import ray
 from ray import tune
 from ray.rllib.core.rl_module.rl_module import RLModuleSpec
 
-from correction_sampling_joint import ActorWithTestValues, Audit, expect_refusal, prepare_corpus
+from correction_sampling_joint import (
+    ActorWithTestValues,
+    Audit,
+    edit_checkpoint_file,
+    expect_refusal,
+    prepare_corpus,
+)
 from loomml.rllib.correction import sampling
 from loomml.rllib.correction.runner import CorrectionPPO, CorrectionPPOConfig
+from loomml.rllib.correction.training_state import CHECKPOINT_MANIFEST
 from loomml.rllib.correction.tuner import CorrectionTuneRestoreError, restore_correction_tuner
 from loomml.train import _corpus_codec as codec
 
@@ -38,6 +45,8 @@ class ResumeCorrectionPPO(CorrectionPPO):
 
 def start(fixture, scratch):
     env_config, _, binding, _ = prepare_corpus(scratch / "tune_corpus", fixture)
+    blob_store = scratch / "tune_checkpoint_blobs"
+    blob_store.mkdir()
     interrupt = scratch / "interrupt"
     interrupt.touch()
     config = (
@@ -49,6 +58,7 @@ def start(fixture, scratch):
         .training(train_batch_size_per_learner=4, minibatch_size=2, num_epochs=1)
         .callbacks(Audit)
         .debugging(seed=0)
+        .checkpoint_provenance(blob_store=blob_store)
         .seal_sampling(corpus_directory=scratch / "tune_corpus",
                        environment_config=env_config, curriculum=binding)
     )
@@ -72,7 +82,8 @@ def start(fixture, scratch):
 
 def restore(scratch):
     return restore_correction_tuner(
-        scratch / "resume", trainable=ResumeCorrectionPPO, resume_errored=True,
+        scratch / "resume", blob_store=scratch / "tune_checkpoint_blobs",
+        trainable=ResumeCorrectionPPO, resume_errored=True,
     )
 
 
@@ -112,8 +123,17 @@ def refuse_invalid_corpus(scratch):
             for path, raw in manifests.items():
                 path.write_bytes(raw)
         assert snapshots() == original
+        checkpoint, = experiment.glob("*/checkpoint_*")
+        manifest_file = checkpoint / CHECKPOINT_MANIFEST
+        manifest = codec.decode_json(manifest_file.read_bytes())
+        unanchored = codec.canonical_bytes({**manifest, "parent_checkpoint_identity": "0" * 64})
+        with edit_checkpoint_file(manifest_file, unanchored):
+            assert "cannot verify correction checkpoint" in expect_refusal(
+                lambda: restore(scratch), CorrectionTuneRestoreError
+            )
         tune_restore.assert_not_called()
-    print("Tune refused both corpus changes without modifying the snapshots", flush=True)
+        assert snapshots() == original
+    print("Tune refused corpus changes and an unpublished checkpoint identity", flush=True)
 
 
 def resume(scratch):
