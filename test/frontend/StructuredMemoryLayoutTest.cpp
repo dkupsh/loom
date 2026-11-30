@@ -211,8 +211,8 @@ void requireNativeOracle(const loom::sim::DFGSimulationReport &transformed) {
       workload.identity()};
   auto input = take(
       loom::sim::finalizeSimulationRuntimeInput(inputDraft, workload, view));
-  auto expected = take(
-      loom::sim::executeNativeStructuredProgram(reference, workload, input));
+  auto expected = take(loom::sim::executeNativeStructuredProgram(
+      loom::InvocationRuntime::NativeJit, reference, workload, input));
   if (!expected.returnValue || expected.returnValue->lanes.size() != 1 ||
       expected.returnValue->lanes.front().state !=
           loom::sim::SemanticState::Defined ||

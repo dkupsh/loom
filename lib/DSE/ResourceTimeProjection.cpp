@@ -131,7 +131,7 @@ llvm::Expected<ComponentViewDigest> deriveResourceTimeProjectionCacheKey(
 llvm::Expected<ResourceTimeDataflowProjection> projectResourceTimeDataflow(
     const ::dataflow::CanonicalDataflowProgramView &dataflow,
     const ::loom::fabric::FabricSystemRootView &system,
-    llvm::StringRef entrySymbol,
+    llvm::StringRef entrySymbol, InvocationRuntime runtime,
     std::optional<std::uint64_t> estimatedRuntimePicoseconds,
     llvm::ArrayRef<evaluation::models::AnalyticLaunchEstimate> launchEstimates,
     const evaluation::models::SystemPlatformModel *platform,
@@ -146,8 +146,8 @@ llvm::Expected<ResourceTimeDataflowProjection> projectResourceTimeDataflow(
       physicalModelSupport != ResourceTimeEstimateSupport::Unsupported)
     return invalid("resource-time physical model has a non-physical support "
                    "grade");
-  auto reachable =
-      dataflow.projectRootThreadLaunchesReachableFromAbiEntry(entrySymbol);
+  auto reachable = dataflow.projectRootThreadLaunchesReachableFromAbiEntry(
+      entrySymbol, runtime);
   if (!reachable)
     return reachable.takeError();
   if (reachable->empty())
@@ -227,7 +227,8 @@ llvm::Expected<ResourceTimeDataflowProjection> projectResourceTimeDataflow(
       if (!addedWeight)
         return invalid("resource-time region weight overflows");
       weight = *addedWeight;
-      auto extents = dataflow.projectStaticDenseExtents(launch, entrySymbol);
+      auto extents =
+          dataflow.projectStaticDenseExtents(launch, entrySymbol, runtime);
       if (!extents)
         return extents.takeError();
       if (!*extents) {

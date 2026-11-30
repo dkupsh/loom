@@ -773,6 +773,7 @@ void explicitWholeCallableSpatialOwnership() {
   if (decisionDomain.size() != 1 || decisionDomain.front().addressProjection)
     fail(test, "constant GEP invented a dynamic ownership decision");
   auto selected = take(test, loom::frontend::materializeSpatialOwnership(
+                                 loom::InvocationRuntime::NativeJit,
                                  compiled.structuredProgram, callable,
                                  design.roots().front(), /*entrySymbol=*/{}));
 
@@ -842,7 +843,7 @@ void wholeCallableExternalizesGlobalMemoryCapability() {
                                  design.roots().front().reference(), store));
   auto selected = take(
       test, loom::frontend::materializeSpatialOwnership(
-                compiled.structuredProgram,
+                loom::InvocationRuntime::NativeJit, compiled.structuredProgram,
                 findCallable(test, compiled.structuredProgram, "global_lookup"),
                 design.roots().front(), /*entrySymbol=*/{}));
 
@@ -908,7 +909,7 @@ void wholeCallableExternalizesUndefValue() {
                                  design.roots().front().reference(), store));
   auto selected = take(
       test, loom::frontend::materializeSpatialOwnership(
-                compiled.structuredProgram,
+                loom::InvocationRuntime::NativeJit, compiled.structuredProgram,
                 findCallable(test, compiled.structuredProgram, "undef_store"),
                 design.roots().front(), /*entrySymbol=*/{}));
   const auto &view = selected.canonicalDataflow.view();
@@ -944,7 +945,7 @@ void wholeCallableRequiresCanonicalAddressIndexDecision() {
                                  parseWholeCallableLoopModule(test, context),
                                  design.roots().front().reference(), store));
   auto candidate = loom::frontend::materializeSpatialOwnership(
-      compiled.structuredProgram,
+      loom::InvocationRuntime::NativeJit, compiled.structuredProgram,
       findCallable(test, compiled.structuredProgram, "kernel"),
       design.roots().front(), /*entrySymbol=*/{});
   if (candidate)
@@ -955,11 +956,11 @@ void wholeCallableRequiresCanonicalAddressIndexDecision() {
 
   loom::frontend::SpatialOwnershipOptions options;
   options.addressProjection = loom::frontend::RootRelativeAddressProjection{32};
-  auto selected =
-      take(test, loom::frontend::materializeSpatialOwnership(
-                     compiled.structuredProgram,
-                     findCallable(test, compiled.structuredProgram, "kernel"),
-                     design.roots().front(), /*entrySymbol=*/{}, options));
+  auto selected = take(
+      test, loom::frontend::materializeSpatialOwnership(
+                loom::InvocationRuntime::NativeJit, compiled.structuredProgram,
+                findCallable(test, compiled.structuredProgram, "kernel"),
+                design.roots().front(), /*entrySymbol=*/{}, options));
   unsigned indexWidth =
       take(test, loom::getIndexBitWidth(selected.structuredProgram.module()));
   if (indexWidth != 32)
@@ -971,7 +972,7 @@ void wholeCallableRequiresCanonicalAddressIndexDecision() {
   auto unsignedIndex =
       take(test,
            loom::frontend::materializeSpatialOwnership(
-               compiled.structuredProgram,
+               loom::InvocationRuntime::NativeJit, compiled.structuredProgram,
                findCallable(test, compiled.structuredProgram, "unsigned_index"),
                design.roots().front(), /*entrySymbol=*/{}, options));
   const auto &unsignedView = unsignedIndex.canonicalDataflow.view();
@@ -979,7 +980,7 @@ void wholeCallableRequiresCanonicalAddressIndexDecision() {
     fail(test, "proven nonnegative extended index did not publish its graph");
 
   auto unprovenUnsigned = loom::frontend::materializeSpatialOwnership(
-      compiled.structuredProgram,
+      loom::InvocationRuntime::NativeJit, compiled.structuredProgram,
       findCallable(test, compiled.structuredProgram, "unsigned_may_not_fit"),
       design.roots().front(), /*entrySymbol=*/{}, options);
   if (unprovenUnsigned)
@@ -1023,7 +1024,8 @@ void wholeCallableNormalizesPointerInduction() {
   narrowOptions.addressProjection =
       loom::frontend::RootRelativeAddressProjection{32};
   auto narrow = loom::frontend::materializeSpatialOwnership(
-      compiled.structuredProgram, callable, design.roots().front(),
+      loom::InvocationRuntime::NativeJit, compiled.structuredProgram, callable,
+      design.roots().front(),
       /*entrySymbol=*/{}, narrowOptions);
   if (narrow)
     fail(test, "insufficient pointer induction width was accepted");
@@ -1034,10 +1036,10 @@ void wholeCallableNormalizesPointerInduction() {
 
   loom::frontend::SpatialOwnershipOptions options;
   options.addressProjection = loom::frontend::RootRelativeAddressProjection{64};
-  auto selected =
-      take(test, loom::frontend::materializeSpatialOwnership(
-                     compiled.structuredProgram, callable,
-                     design.roots().front(), /*entrySymbol=*/{}, options));
+  auto selected = take(
+      test, loom::frontend::materializeSpatialOwnership(
+                loom::InvocationRuntime::NativeJit, compiled.structuredProgram,
+                callable, design.roots().front(), /*entrySymbol=*/{}, options));
   auto sourceStructuredView = take(test, compiled.structuredProgram.view());
   auto selectedStructuredView = take(test, selected.structuredProgram.view());
   if (selected.blockActivityLineage.size() !=
@@ -1088,6 +1090,7 @@ void wholeCallableNormalizesPointerInduction() {
         if (!chosen)
           fail(test, "pointer-induction scope has no exact address domain");
         return take(test, loom::frontend::materializeSpatialOwnershipDecision(
+                              loom::InvocationRuntime::NativeJit,
                               compiled.structuredProgram, {selection}, *chosen,
                               design.roots().front(), /*entrySymbol=*/{}));
       };
@@ -1147,12 +1150,12 @@ void wholeCallableNormalizesNestedPointerInduction() {
                      design.roots().front().reference(), store));
   loom::frontend::SpatialOwnershipOptions options;
   options.addressProjection = loom::frontend::RootRelativeAddressProjection{64};
-  auto selected =
-      take(test, loom::frontend::materializeSpatialOwnership(
-                     compiled.structuredProgram,
-                     findCallable(test, compiled.structuredProgram,
-                                  "nested_pointer_induction"),
-                     design.roots().front(), /*entrySymbol=*/{}, options));
+  auto selected = take(
+      test, loom::frontend::materializeSpatialOwnership(
+                loom::InvocationRuntime::NativeJit, compiled.structuredProgram,
+                findCallable(test, compiled.structuredProgram,
+                             "nested_pointer_induction"),
+                design.roots().front(), /*entrySymbol=*/{}, options));
   const auto &view = selected.canonicalDataflow.view();
   if (view.graphs().size() != 1 || view.actors().empty())
     fail(test, "nested pointer induction did not publish its graph");
@@ -1187,7 +1190,8 @@ void explicitOperationSpatialOwnership() {
   loom::frontend::StructuredEntityRef loop =
       findStructuredLoop(test, compiled.structuredProgram, "kernel");
   auto implicit = loom::frontend::materializeSpatialOwnership(
-      compiled.structuredProgram, loop, design.roots().front(),
+      loom::InvocationRuntime::NativeJit, compiled.structuredProgram, loop,
+      design.roots().front(),
       /*entrySymbol=*/{});
   if (implicit)
     fail(test, "operation ownership silently selected an index width");
@@ -1200,6 +1204,7 @@ void explicitOperationSpatialOwnership() {
   options.addressProjection = loom::frontend::RootRelativeAddressProjection{32};
   auto selected =
       take(test, loom::frontend::materializeSpatialOwnership(
+                     loom::InvocationRuntime::NativeJit,
                      compiled.structuredProgram, loop, design.roots().front(),
                      /*entrySymbol=*/{}, options));
 
@@ -1298,7 +1303,7 @@ void explicitOperationSpatialOwnership() {
     fail(test, "canonical graph dropped the loop's side-effecting store");
 
   auto unproven = loom::frontend::materializeSpatialOwnership(
-      compiled.structuredProgram,
+      loom::InvocationRuntime::NativeJit, compiled.structuredProgram,
       findStructuredLoop(test, compiled.structuredProgram, "dynamic"),
       design.roots().front(), /*entrySymbol=*/{}, options);
   if (unproven)
@@ -1348,7 +1353,7 @@ void operationOwnershipInternalizesConstants() {
   auto selected = take(
       test,
       loom::frontend::materializeSpatialOwnership(
-          compiled.structuredProgram,
+          loom::InvocationRuntime::NativeJit, compiled.structuredProgram,
           findStructuredLoop(test, compiled.structuredProgram, "byte_offset"),
           design.roots().front(), /*entrySymbol=*/{}, options));
 
@@ -1538,6 +1543,7 @@ void operationFmulAddDecisionIsCandidateLocal() {
       loom::frontend::RootRelativeAddressProjection{32}};
   auto owned =
       take(test, loom::frontend::materializeStructuredSpatialOwnershipDecision(
+                     loom::InvocationRuntime::NativeJit,
                      compiled.structuredProgram, {loop}, ownershipDecision,
                      design.roots().front(), /*entrySymbol=*/{}));
   auto shaped =
@@ -1650,6 +1656,7 @@ void unifiedOwnershipDomainMaterializesExplicitDecision() {
       loom::frontend::RootRelativeAddressProjection{32}};
   auto owned =
       take(test, loom::frontend::materializeStructuredSpatialOwnershipDecision(
+                     loom::InvocationRuntime::NativeJit,
                      compiled.structuredProgram, *operationScope, decision,
                      design.roots().front(), /*entrySymbol=*/{}));
   auto shaped =
@@ -1694,7 +1701,7 @@ void operationSpatialOwnershipExternalizesEscapedResult() {
   options.addressProjection = loom::frontend::RootRelativeAddressProjection{32};
   auto selected = take(
       test, loom::frontend::materializeSpatialOwnership(
-                compiled.structuredProgram,
+                loom::InvocationRuntime::NativeJit, compiled.structuredProgram,
                 findStructuredLoop(test, compiled.structuredProgram, "accum"),
                 design.roots().front(), /*entrySymbol=*/{}, options));
 
@@ -1775,8 +1782,8 @@ void cosineStagingBudgetIncludesSelectedParent(const char *atLimitPath,
     loom::frontend::SpatialOwnershipDecisionPoint decision{
         loom::frontend::PointerAddressedAddressProjection{}};
     return loom::frontend::materializeStructuredSpatialOwnershipDecision(
-        parent, {findCallable(test, parent, symbol)}, decision, fabric,
-        entrySymbol);
+        loom::InvocationRuntime::NativeJit, parent,
+        {findCallable(test, parent, symbol)}, decision, fabric, entrySymbol);
   };
   auto requireStagingRefusal = [&](auto candidate) {
     if (candidate)

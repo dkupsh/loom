@@ -1513,6 +1513,10 @@ this hierarchy through the workload-prioritized finite frontier defined by the
 central DSE specification. Every expanded scope retains its complete
 scope-local decision domain. Descendants beyond the resolved semantic expansion
 limit are outside the finite Generate domain rather than rejected candidates.
+The resolved ownership generator config includes the execution target's
+invocation runtime in the generator input identity. The provider requires
+the matching bound invocation and refuses an unbound request with
+`structured_ownership_runtime_unbound`.
 
 An ownership decision is one dependency-closed selected-entity decision, not
 separate whole-callable, structured-region, and direct-call semantics.

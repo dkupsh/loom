@@ -278,9 +278,10 @@ explore(const loom::fabric::FinalizedFabricRoot &fabric,
   auto input = take(
       loom::sim::finalizeSimulationRuntimeInput(inputDraft, workload, view));
   loom::dse::PreMappingExplorationOptions options{
-      {{},
+      {loom::InvocationRuntime::NativeJit,
+       {},
        {loom::evaluation::MetricRequestOrdinal(0),
-       loom::ResolvedObjectiveDirection::Minimize, 1},
+        loom::ResolvedObjectiveDirection::Minimize, 1},
        workers}};
   options.ownership.selectionMode =
       loom::dse::StructuredOwnershipSelectionMode::BenefitQualified;
@@ -453,7 +454,8 @@ void requireControlOnlyScopeProducesWork(
     for (const loom::frontend::SpatialOwnershipDecisionPoint &decision :
          decisions) {
       auto candidate = loom::frontend::materializeSpatialOwnershipDecision(
-          structured.structuredProgram, *scope, decision, fabric,
+          loom::InvocationRuntime::NativeJit, structured.structuredProgram,
+          *scope, decision, fabric,
           /*entrySymbol=*/{});
       if (candidate) {
         const auto &candidateView = candidate->canonicalDataflow.view();

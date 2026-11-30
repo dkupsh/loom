@@ -3,6 +3,7 @@
 
 #include "Common/ArtifactLocalReference.h"
 #include "Common/ArtifactText.h"
+#include "Common/LLVMCallBoundary.h"
 #include "Common/MappingDebugLog.h"
 
 #include "SimulationPointerCapture.h"
@@ -697,9 +698,19 @@ finalizeReplayWorkload(const WorkloadBackedSimulationInputCapturePlan &plan,
   return finalizeSimulationWorkload(draft, view);
 }
 
+std::string projectedAllocatorContract(InvocationRuntime runtime,
+                                       mlir::ModuleOp module) {
+  if (runtime != InvocationRuntime::NativeJit)
+    return {};
+  const auto contract =
+      classifyNativeAllocatorContract(module, /*inspectUses=*/true);
+  return contract.requiresRuntimeCheck() ? contract.digest() : std::string{};
+}
+
 } // namespace
 
 llvm::Expected<SourceBackedDfgValidationResult> validateSourceBackedDfgReplay(
+    InvocationRuntime runtime,
     const frontend::StructuredProgramCandidate &sourceProgram,
     const frontend::MaterializedOwnershipCandidate &candidate,
     const CanonicalSimulationWorkload &workload,
@@ -718,14 +729,16 @@ llvm::Expected<SourceBackedDfgValidationResult> validateSourceBackedDfgReplay(
                           "source capture");
   std::optional<NativeStructuredProgramObservations> ownedSourceObservations;
   if (!sourceObservations) {
-    auto observed =
-        executeNativeStructuredProgram(sourceProgram, workload, runtimeInput);
+    auto observed = executeNativeStructuredProgram(runtime, sourceProgram,
+                                                   workload, runtimeInput);
     if (!observed)
       return observed.takeError();
     ownedSourceObservations.emplace(std::move(*observed));
     sourceObservations = &*ownedSourceObservations;
   }
   const auto &view = candidate.canonicalDataflow.view();
+  const auto allocatorContract =
+      projectedAllocatorContract(runtime, candidate.canonicalDataflow.module());
   const StructuredProgramSimulationWorkload *structuredWorkload =
       workload.structuredProgram();
   if (!structuredWorkload)
@@ -741,7 +754,7 @@ llvm::Expected<SourceBackedDfgValidationResult> validateSourceBackedDfgReplay(
   if (!entryFunction)
     return invalid("source-backed replay entry is not an LLVM function");
   auto reachableRoots = view.projectRootThreadLaunchesReachableFromAbiEntry(
-      entryFunction.getSymName());
+      entryFunction.getSymName(), runtime);
   if (!reachableRoots)
     return reachableRoots.takeError();
 
@@ -765,6 +778,7 @@ llvm::Expected<SourceBackedDfgValidationResult> validateSourceBackedDfgReplay(
 
   SourceBackedDfgValidationResult result;
   result.status = SourceBackedDfgValidationStatus::Equivalent;
+  result.allocatorRuntime = sourceObservations->allocatorRuntime;
   std::chrono::steady_clock::duration remainingSimulationWallTime =
       limits.maxSimulationWallTime;
   for (frontend::StructuredEntityRef spatialRegion : spatialRegions) {
@@ -954,9 +968,10 @@ llvm::Expected<SourceBackedDfgValidationResult> validateSourceBackedDfgReplay(
     };
     auto selectedObservations =
         native_detail::visitProjectedWorkloadBackedSimulationInputCaptures(
-            std::move(selected->module), selected->spatial, selected->plan,
-            sourceProgram, workload, runtimeInput,
-            limits.maxRetainedCaptureBytes, captureAndReplay);
+            runtime, std::move(selected->module), selected->spatial,
+            selected->plan, sourceProgram, workload, runtimeInput,
+            limits.maxRetainedCaptureBytes, captureAndReplay,
+            allocatorContract);
     if (!selectedObservations) {
       if (deferredReplayFailure)
         return llvm::joinErrors(selectedObservations.takeError(),
@@ -975,6 +990,9 @@ llvm::Expected<SourceBackedDfgValidationResult> validateSourceBackedDfgReplay(
           fields["graph_mismatch"] =
               result.status == SourceBackedDfgValidationStatus::Mismatch;
         });
+    if (selectedObservations->allocatorRuntime)
+      result.allocatorRuntime =
+          std::move(selectedObservations->allocatorRuntime);
     const bool wholeProgramMismatch =
         sourceObservations && !haveEquivalentFunctionalObservations(
                                   *sourceObservations, *selectedObservations);
@@ -1013,7 +1031,7 @@ llvm::Expected<WorkloadBoundMemoryCapture> deriveWorkloadBoundMemoryCapture(
     const frontend::StructuredProgramCandidate &selectedProgram,
     const dataflow::CanonicalDataflowProgramView &dataflow,
     const ImportedStructuredProgramSimulationInputs &sourceInputs,
-    std::uint64_t maxRetainedCaptureBytes) {
+    InvocationRuntime runtime, std::uint64_t maxRetainedCaptureBytes) {
   const CanonicalSimulationWorkload &workload = sourceInputs.workload;
   const CanonicalSimulationRuntimeInput &runtimeInput = sourceInputs.runtimeInput;
   const auto *structuredWorkload = workload.structuredProgram();
@@ -1030,7 +1048,7 @@ llvm::Expected<WorkloadBoundMemoryCapture> deriveWorkloadBoundMemoryCapture(
   if (!entryFunction)
     return invalid("memory provenance entry is not an LLVM function");
   auto reachable = dataflow.projectRootThreadLaunchesReachableFromAbiEntry(
-      entryFunction.getSymName());
+      entryFunction.getSymName(), runtime);
   if (!reachable)
     return reachable.takeError();
   auto projected = lowering::lowerStructuredProgramToCanonicalDataflowWithProjection(
@@ -1039,6 +1057,8 @@ llvm::Expected<WorkloadBoundMemoryCapture> deriveWorkloadBoundMemoryCapture(
     return projected.takeError();
   if (projected->artifact.identity() != dataflow.identity())
     return invalid("memory provenance program does not derive this Dataflow");
+  const auto allocatorContract =
+      projectedAllocatorContract(runtime, projected->artifact.module());
   WorkloadBoundMemoryCapture result{selectedProgram.identity(),
                                     sourceInputs.structuredProgram.identity(),
                                     dataflow.identity(), workload.identity(),
@@ -1108,10 +1128,11 @@ llvm::Expected<WorkloadBoundMemoryCapture> deriveWorkloadBoundMemoryCapture(
       ++graph.dynamicActivations;
       return llvm::Error::success();
     };
-    auto observed = native_detail::visitProjectedWorkloadBackedSimulationInputCaptures(
-        std::move(selected->module), selected->spatial, plan,
-        sourceInputs.structuredProgram, workload,
-        runtimeInput, maxRetainedCaptureBytes, visit);
+    auto observed =
+        native_detail::visitProjectedWorkloadBackedSimulationInputCaptures(
+            runtime, std::move(selected->module), selected->spatial, plan,
+            sourceInputs.structuredProgram, workload, runtimeInput,
+            maxRetainedCaptureBytes, visit, allocatorContract);
     if (!observed)
       return observed.takeError();
     if (graph.dynamicActivations == 0)

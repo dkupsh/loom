@@ -90,8 +90,8 @@ void verifyResourceTimeSpectrumWorkflow(
   auto fabric =
       take(::loom::fabric::importEntireFabricRoot(fabricReference, store));
   auto system = take(::loom::fabric::requireSystemRoot(fabric.view()));
-  const auto projection =
-      take(dse::projectResourceTimeDataflow(dataflow, system, "host", 100));
+  const auto projection = take(dse::projectResourceTimeDataflow(
+      dataflow, system, "host", loom::InvocationRuntime::AttributeOnly, 100));
   require(projection.regions.size() == roots.size() &&
               projection.regionBounds.size() == roots.size(),
           "canonical resource-time projection lost its exact application "

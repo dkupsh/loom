@@ -631,8 +631,9 @@ llvm::Expected<ApplicationDeploymentArtifacts> buildApplicationDeployment(
       imported->mapping.view().dataflowIdentity()};
   auto invocationPlan = detail::deriveApplicationSpatialInvocationPlan(
       imported->dataflow->view(), prepared.sourceInvocation.entrySymbol,
-      (*software)->compilation.structuredProgram, prepared.preMappingWorkload,
-      prepared.preMappingRuntimeInput, artifacts, (*software)->invocationCaptureByteLimit);
+      (*software)->runtime, (*software)->compilation.structuredProgram,
+      prepared.preMappingWorkload, prepared.preMappingRuntimeInput, artifacts,
+      (*software)->invocationCaptureByteLimit);
   if (!invocationPlan)
     return invocationPlan.takeError();
   std::vector<dataflow::RootThreadLaunchRef> invocationRoots;

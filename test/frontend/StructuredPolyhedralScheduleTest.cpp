@@ -253,7 +253,8 @@ loom::frontend::StructuredProgramCandidate materializeRootRelativeOwnership(
     fail("ownership domain omitted the exact root-relative address decision");
   auto materialized =
       take(loom::frontend::materializeStructuredSpatialOwnershipDecision(
-          parent, {scope}, *selected, builtinOwnershipTestFabric(),
+          loom::InvocationRuntime::NativeJit, parent, {scope}, *selected,
+          builtinOwnershipTestFabric(),
           /*entrySymbol=*/{}));
   return std::move(materialized.structuredProgram);
 }
@@ -469,9 +470,10 @@ void requireEquivalentNativeObservations(
   auto input = take(
       loom::sim::finalizeSimulationRuntimeInput(inputDraft, workload, view));
   auto expected = take(loom::sim::executeNativeStructuredProgram(
-      executableParent, workload, input));
+      loom::InvocationRuntime::NativeJit, executableParent, workload, input));
   auto actual = take(loom::sim::executeSelectedStructuredProgram(
-      executableChild, executableParent, workload, input));
+      loom::InvocationRuntime::NativeJit, executableChild, executableParent,
+      workload, input));
   if (expected.memories.size() != 1 || actual.memories.size() != 1 ||
       !expected.returnValue || expected.returnValue->lanes.size() != 1 ||
       expected.returnValue->lanes.front().bits != llvm::APInt(32, 18) ||

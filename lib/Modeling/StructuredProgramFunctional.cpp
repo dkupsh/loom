@@ -292,9 +292,9 @@ sourceObservationsFor(
     const ArtifactRootReference &source,
     const ArtifactRootReference &workloadReference,
     const ArtifactRootReference &runtimeInputReference,
-    const sim::ImportedStructuredProgramSimulationInputs &inputs) {
-  StructuredEvaluationInvocationCache *cache =
-      detail::currentStructuredEvaluationCache();
+    const sim::ImportedStructuredProgramSimulationInputs &inputs,
+    StructuredEvaluationInvocationCache &cache) {
+  auto &impl = detail::StructuredEvaluationCacheAccess::impl(cache);
   detail::StructuredSourceObservationCacheKey key{source, workloadReference,
                                                   runtimeInputReference};
   std::unique_ptr<detail::CacheFlightGuard<
@@ -302,8 +302,7 @@ sourceObservationsFor(
       decltype(std::declval<StructuredEvaluationInvocationCache::Impl &>()
                    .sourceObservationFlights)>>
       sourceFlight;
-  if (cache) {
-    auto &impl = detail::StructuredEvaluationCacheAccess::impl(*cache);
+  {
     using SourceFlightMap = decltype(impl.sourceObservationFlights);
     std::unique_lock<std::mutex> lock(impl.mutex);
     while (true) {
@@ -333,14 +332,12 @@ sourceObservationsFor(
   }
 
   auto observations = sim::executeNativeStructuredProgram(
-      inputs.structuredProgram, inputs.workload, inputs.runtimeInput);
+      cache.runtime(), inputs.structuredProgram, inputs.workload,
+      inputs.runtimeInput);
   if (!observations)
     return observations.takeError();
   auto value = std::make_shared<const sim::NativeStructuredProgramObservations>(
       std::move(*observations));
-  if (!cache)
-    return value;
-  auto &impl = detail::StructuredEvaluationCacheAccess::impl(*cache);
   std::lock_guard<std::mutex> lock(impl.mutex);
   if (auto existing = impl.sourceObservations.find(key);
       existing != impl.sourceObservations.end()) {
@@ -378,6 +375,13 @@ evaluate(const EvaluationRequest &request, const CaseArtifactResolution &,
         llvm::inconvertibleErrorCode(),
         "structured_functional_model_invalid: exact case inputs are not "
         "total");
+  StructuredEvaluationInvocationCache *cache =
+      detail::currentStructuredEvaluationCache();
+  if (!cache)
+    return llvm::createStringError(
+        std::make_error_code(std::errc::not_supported),
+        "structured_functional_runtime_unbound: evaluation requires an "
+        "active invocation cache");
   auto candidate =
       frontend::importStructuredProgram(candidates.front(), artifactStore);
   if (!candidate)
@@ -390,25 +394,24 @@ evaluate(const EvaluationRequest &request, const CaseArtifactResolution &,
       frontend::structuredProgramArtifactSchema.identity.str(),
       frontend::structuredProgramArtifactSchema.version,
       inputs->structuredProgram.identity()};
+  const InvocationRuntime runtime = cache->runtime();
   bool mismatch = false;
   std::shared_ptr<const CachedReplayResult> replay;
   if (candidate->identity() == inputs->structuredProgram.identity()) {
     auto sourceObservations = sourceObservationsFor(
-        source, *request.workload(), *request.runtimeInput(), *inputs);
+        source, *request.workload(), *request.runtimeInput(), *inputs, *cache);
     if (!sourceObservations)
       return classifyNativeFailure(sourceObservations.takeError());
   } else {
     const detail::StructuredFunctionalCacheKey key = replayCacheKey(
         candidates.front(), *request.workload(), *request.runtimeInput());
-    StructuredEvaluationInvocationCache *cache =
-        detail::currentStructuredEvaluationCache();
     using FunctionalFlightMap =
         decltype(std::declval<StructuredEvaluationInvocationCache::Impl &>()
                      .functionalFlights);
     std::unique_ptr<detail::CacheFlightGuard<
         detail::StructuredFunctionalCacheKey, FunctionalFlightMap>>
         functionalFlight;
-    if (cache) {
+    {
       auto &impl = detail::StructuredEvaluationCacheAccess::impl(*cache);
       using FlightMap = decltype(impl.functionalFlights);
       std::unique_lock<std::mutex> lock(impl.mutex);
@@ -447,12 +450,13 @@ evaluate(const EvaluationRequest &request, const CaseArtifactResolution &,
                     OutcomeReason::ExecutionLimitReached}};
       mismatch = replay->kind == ReplayResultKind::Mismatch;
     } else {
-      auto sourceObservations = sourceObservationsFor(
-          source, *request.workload(), *request.runtimeInput(), *inputs);
+      auto sourceObservations =
+          sourceObservationsFor(source, *request.workload(),
+                                *request.runtimeInput(), *inputs, *cache);
       if (!sourceObservations)
         return classifyNativeFailure(sourceObservations.takeError());
       auto selectedObservations = sim::executeSelectedStructuredProgram(
-          *candidate, inputs->structuredProgram, inputs->workload,
+          runtime, *candidate, inputs->structuredProgram, inputs->workload,
           inputs->runtimeInput);
       if (!selectedObservations)
         return classifyNativeFailure(selectedObservations.takeError());
@@ -462,7 +466,7 @@ evaluate(const EvaluationRequest &request, const CaseArtifactResolution &,
           CachedReplayResult{mismatch ? ReplayResultKind::Mismatch
                                       : ReplayResultKind::Equivalent,
                              std::nullopt});
-      if (cache) {
+      {
         auto &impl = detail::StructuredEvaluationCacheAccess::impl(*cache);
         std::lock_guard<std::mutex> lock(impl.mutex);
         if (auto existing = impl.functionalResults.find(key);
@@ -660,7 +664,7 @@ llvm::Error primeStructuredProgramFunctionalReplay(
           artifactStore, invocation.candidate.canonicalDataflow);
   auto classified = detail::classifySourceBackedReplay(
       sim::validateSourceBackedDfgReplay(
-          invocation.sourceProgram, invocation.candidate,
+          invocation.runtime, invocation.sourceProgram, invocation.candidate,
           invocation.simulationWorkload, invocation.simulationRuntimeInput,
           invocation.limits, &invocation.sourceObservations, publishReplayCase),
       "structured_functional_replay");

@@ -1,11 +1,13 @@
 #include "Frontend/Executable/CompilerTargetLinker.h"
 
+#include "Common/LLVMCallBoundary.h"
 #include "Frontend/Executable/ExecutableElf.h"
 
 #include "lld/Common/Driver.h"
 
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/IR/Module.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FileUtilities.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -21,6 +23,20 @@
 LLD_HAS_DRIVER(elf)
 
 namespace loom {
+
+char CompilerTargetDeallocatorUnavailable::ID = 0;
+
+void CompilerTargetDeallocatorUnavailable::log(llvm::raw_ostream &stream) const {
+  stream << "compiler_target_link_unsupported_deallocator: static guest "
+            "cannot resolve '"
+         << symbol_ << "'";
+}
+
+std::error_code
+CompilerTargetDeallocatorUnavailable::convertToErrorCode() const {
+  return std::make_error_code(std::errc::not_supported);
+}
+
 namespace {
 
 llvm::Error invalid(const llvm::Twine &message) {
@@ -59,6 +75,25 @@ createWorkspaceFile(llvm::StringRef directory, llvm::StringRef model,
 }
 
 } // namespace
+
+llvm::Error requireGuestDeallocatorProviders(const llvm::Module &module) {
+  std::bitset<std::size(nativeAllocatorSymbols)> imported, defined;
+  for (const auto &value : module.global_values()) {
+    const auto *symbol = findNativeAllocatorSymbol(value.getName());
+    if (!symbol || symbol->kind != NativeAllocatorSymbolKind::Deallocator)
+      continue;
+    if (!value.isDeclaration())
+      defined.set(symbol - nativeAllocatorSymbols);
+    else if (!value.use_empty())
+      imported.set(symbol - nativeAllocatorSymbols);
+  }
+  const auto unresolved = imported & ~defined;
+  for (auto [index, symbol] : llvm::enumerate(nativeAllocatorSymbols))
+    if (unresolved.test(index))
+      return llvm::make_error<CompilerTargetDeallocatorUnavailable>(
+          symbol.name);
+  return llvm::Error::success();
+}
 
 llvm::Expected<std::vector<std::uint8_t>> linkCompilerTargetExecutable(
     llvm::ArrayRef<std::uint8_t> objectBytes,

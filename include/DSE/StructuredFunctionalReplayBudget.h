@@ -29,7 +29,7 @@ struct StructuredFunctionalReplayBudget final {
 
 llvm::Expected<sim::SourceBackedDfgValidationLimits>
 planStructuredFunctionalReplayBudget(
-    const StructuredFunctionalReplayBudget &budget,
+    InvocationRuntime runtime, const StructuredFunctionalReplayBudget &budget,
     const frontend::MaterializedOwnershipCandidate &candidate,
     const frontend::StructuredProgramCandidate &source,
     const sim::CanonicalSimulationWorkload &workload,

@@ -106,7 +106,8 @@ public:
     std::vector<StructuredMemoryCommunicationDerivation> memoryCommunication;
   };
 
-  Impl(const frontend::StructuredProgramCandidate &generationParent,
+  Impl(InvocationRuntime runtime,
+       const frontend::StructuredProgramCandidate &generationParent,
        const frontend::StructuredProgramCandidate &sourceProgram,
        const sim::CanonicalSimulationWorkload &workload,
        const sim::CanonicalSimulationRuntimeInput &runtimeInput,
@@ -119,15 +120,16 @@ public:
        const StructuredOwnershipSharedEvaluation *sharedEvaluation,
        ExecutionControlView executionControl,
        bool generationParentFunctionallyVerified)
-      : generationParent(generationParent), sourceProgram(sourceProgram),
-        workload(workload), runtimeInput(runtimeInput), fabric(fabric),
-        config(config), lowering(lowering),
-        candidateWorkerCount(candidateWorkerCount),
+      : runtime(runtime), generationParent(generationParent),
+        sourceProgram(sourceProgram), workload(workload),
+        runtimeInput(runtimeInput), fabric(fabric), config(config),
+        lowering(lowering), candidateWorkerCount(candidateWorkerCount),
         functionalReplayLimits(functionalReplayLimits),
         sourceProvenance(sourceProvenance.begin(), sourceProvenance.end()),
         sharedEvaluation(sharedEvaluation), executionControl(executionControl),
         generationParentFunctionallyVerified(
             generationParentFunctionallyVerified),
+        localEvaluationCache(runtime),
         structuredCandidates(&artifactRootReferenceLess),
         materialized(&artifactRootReferenceLess),
         specialMathMechanicalParents(&artifactRootReferenceLess),
@@ -135,6 +137,7 @@ public:
         selectedFunctionalReplays(&artifactRootReferenceLess),
         logicalThreadDomainFacts(&artifactRootReferenceLess) {}
 
+  InvocationRuntime runtime;
   const frontend::StructuredProgramCandidate &generationParent;
   const frontend::StructuredProgramCandidate &sourceProgram;
   const sim::CanonicalSimulationWorkload &workload;

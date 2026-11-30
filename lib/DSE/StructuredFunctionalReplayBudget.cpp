@@ -34,7 +34,7 @@ ArtifactRootReference reference(const ArtifactSchemaDescriptor &schema,
 
 llvm::Expected<sim::SourceBackedDfgValidationLimits>
 planStructuredFunctionalReplayBudget(
-    const StructuredFunctionalReplayBudget &budget,
+    InvocationRuntime runtime, const StructuredFunctionalReplayBudget &budget,
     const frontend::MaterializedOwnershipCandidate &candidate,
     const frontend::StructuredProgramCandidate &source,
     const sim::CanonicalSimulationWorkload &workload,
@@ -76,7 +76,7 @@ planStructuredFunctionalReplayBudget(
       observations = shared.get();
     } else {
       auto profiled = sim::executeProfiledSelectedStructuredProgram(
-          candidate.structuredProgram, source, workload, runtimeInput);
+          runtime, candidate.structuredProgram, source, workload, runtimeInput);
       if (!profiled)
         return profiled.takeError();
       owned.emplace(std::move(*profiled));

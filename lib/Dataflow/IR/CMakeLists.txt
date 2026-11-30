@@ -28,6 +28,7 @@ add_mlir_dialect_library(MLIRDataflow
   DataflowDialect.cpp
   DataflowGraphCausality.cpp
   DataflowGraphValidation.cpp
+  CallbackHeapStorage.cpp
   DataflowInvocationPathProjection.cpp
   DataflowLogicalDomainProjection.cpp
   DataflowInterfaces.cpp
@@ -66,6 +67,7 @@ target_link_libraries(MLIRDataflow PUBLIC
   MLIRDataflowEnums
 )
 mlir_target_link_libraries(MLIRDataflow PUBLIC
+  LLVMAnalysis
   MLIRRegisterAllDialects
   MLIRCallInterfaces
   MLIRArithDialect
@@ -74,6 +76,7 @@ mlir_target_link_libraries(MLIRDataflow PUBLIC
   MLIRIR
   MLIRLLVMDialect
   MLIRMathDialect
+  MLIRSCFDialect
   MLIRSideEffectInterfaces
   MLIRSupport
   MLIRTargetLLVMIRExport
