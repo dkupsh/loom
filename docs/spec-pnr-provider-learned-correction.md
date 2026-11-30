@@ -88,6 +88,20 @@ under the rules of [Input Admission](spec-pnr.md#input-admission). Strict
 import follows the one bundle import rule of
 [Model Parameters and Training](spec-dse-feedback.md#model-parameters-and-training).
 
+The ordinary native invocation takes the bundle's exact Artifact reference
+and its Blob Store. It checks the root's contract before adopting the
+payload. A caller that has already imported the bundle may hand over that
+adopted handle with its exact reference. Admission checks the handle and
+reference agree. It also checks the configured step bound against the total
+realization count before freezing the problem.
+
+The Python harness exposes this invocation as
+`loomml._core.generate_spatial_mappings`. It takes the exact problem
+references, canonical Spatial config bytes, and the Artifact Store. For
+inference it also takes a Blob Store and the bundle reference. Annealing
+uses the same entry point without a bundle. The invocation returns a typed
+Spatial PnR outcome with accounting and any published Mapping references.
+
 The contract's observation has static checks over the frozen problem.
 `OutOfCatalog` identifies an operation absent from the operation table.
 `ObservationUnrepresentable { member }` identifies a member whose column,

@@ -132,13 +132,13 @@ boundObservation(const FrozenSpatialPnrProblem &problem, const Dimensions &d) {
             {exclusions});
 
   // Candidate columns are reserved once at the anchor's exact domain size.
-  // Include their module-input copy plus the two float output buffers.
+  // Include their module-input copy, logits, and the sampling buffer.
   constexpr auto candidateWidth =
       sizeof(CorrectionNodeIndex) + sizeof(CorrectionContextOrdinal) +
       columnWidth<decltype(CorrectionCandidateSet::features)>() +
       sizeof(std::int8_t) + sizeof(bool);
-  bytes.add(2 * candidateWidth + sizeof(float), {domain});
-  bytes.add(sizeof(float), {d.anchors});
+  bytes.add(2 * candidateWidth + sizeof(float) + sizeof(double), {domain});
+  bytes.add(sizeof(float) + sizeof(double), {d.anchors});
 
   // Both adjacency lists own one vector per node and at most one node
   // index per directed arc in each list. Bound transient allocation growth

@@ -5,6 +5,15 @@
 
 #include "llvm/ADT/STLFunctionalExtras.h"
 
+#include <functional>
+
+namespace loom {
+class BlobStore;
+namespace evaluation {
+class FinalizedModelParameterBundle;
+}
+} // namespace loom
+
 namespace loom::pnr {
 
 inline constexpr llvm::StringLiteral spatialCorrectionDescriptor =
@@ -199,14 +208,14 @@ private:
   bool startSemanticLimitReached_ = false;
 };
 
-/// Native inputs after policy adoption or trace validation. Each worker
-/// supplies its run to the inference callback at a pre-scoring boundary.
-/// A live invocation may call the decoder and record sink on several workers.
-struct SpatialCorrectionInference final {
-  llvm::function_ref<llvm::Expected<SpatialCorrectionAction>(
-      std::uint32_t, const SpatialCorrectionRun &)>
-      decode;
-  std::uint64_t sharedParameterBytes;
+struct SpatialCorrectionPolicyInput final {
+  ArtifactRootReference reference;
+  /// The ordinary invocation imports against a Blob Store. A DSE invocation
+  /// hands over the already adopted bundle bound to the same reference.
+  std::variant<
+      std::reference_wrapper<const BlobStore>,
+      std::reference_wrapper<const evaluation::FinalizedModelParameterBundle>>
+      parameters;
 };
 
 struct SpatialRecordedCorrectionSlot final {
@@ -220,7 +229,9 @@ struct SpatialCorrectionReplay final {
 };
 
 struct SpatialPnrCorrectionInputs final {
-  std::variant<SpatialCorrectionInference, SpatialCorrectionReplay> source;
+  std::optional<SpatialCorrectionPolicyInput> policyBundle;
+  /// Slot inventory from the trace-adoption owner.
+  std::optional<SpatialCorrectionReplay> replay;
   /// Called with completed transitions even when this slot was interrupted.
   /// The caller owns any durable record and the reducer's final slot class.
   llvm::function_ref<void(std::uint32_t,

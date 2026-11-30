@@ -28,7 +28,9 @@ int main(int argc, char **argv) {
     llvm::outs() << correctionPolicyContractText() << '\n';
     return 0;
   }
-  if (argc != 3)
+  const bool reportBundleRefs =
+      argc == 4 && llvm::StringRef(argv[3]) == "--bundle-refs";
+  if (argc != 3 && !reportBundleRefs)
     return 2;
 
   auto archive = llvm::MemoryBuffer::getFile(argv[1]);
@@ -66,5 +68,26 @@ int main(int argc, char **argv) {
       llvm::ArrayRef(restored) != payload) {
     llvm::errs() << "Strict bundle import did not retain the adopted archive\n";
     return 1;
+  }
+  auto evaluationResult = inferModelParameters(cold, {});
+  if (evaluationResult ||
+      !llvm::StringRef(llvm::toString(evaluationResult.takeError()))
+           .contains("model parameter contract is unregistered")) {
+    llvm::errs() << "Evaluation accepted the registered Mapping policy\n";
+    return 1;
+  }
+  if (reportBundleRefs) {
+    const auto foreign = llvm::cantFail(
+        ModelParameterContractRef::get("loom.test.foreign_policy", {1, 0}, 0));
+    auto bytes = canonicalModelParameterContractReferenceBytes(foreign);
+    const auto &digest = cold.bundle().payloadDigest().bytes();
+    bytes.insert(bytes.end(), digest.begin(), digest.end());
+    const auto wrongContract =
+        llvm::cantFail(ArtifactStore(artifactRoot)
+                           .put(modelParameterBundleSchema,
+                                CanonicalSemanticBytes(std::move(bytes))));
+    llvm::outs() << llvm::toHex(authored.reference().artifact.bytes(), true)
+                 << '\n'
+                 << llvm::toHex(wrongContract.bytes(), true) << '\n';
   }
 }

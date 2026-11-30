@@ -524,6 +524,14 @@ The deployed provider runs the module through libtorch inside its own
 process. Training runs the same module in PyTorch, so the network has no
 second implementation and no parity check between two.
 
+The native scorer calls the two single-graph exports in inference mode. It
+adopts the observation's CPU columns at their native widths, samples the
+anchor, and projects the native candidate set only for that anchor. Each
+export must return a one-dimensional CPU float32 tensor of the exact factor
+size. The scorer checks logits against support before drawing a categorical
+sample from the factor's softmax. The scorer returns typed failures across
+the native boundary, including failures raised by libtorch.
+
 Inference need not be deterministic. Thread count, instruction-set dispatch,
 and the runtime's random source may change scores and samples between runs
 or hosts. Reproducibility comes from the profile's

@@ -343,6 +343,31 @@ constructCandidate(const FrozenSpatialPnrProblemHandle &problem,
 
 } // namespace
 
+llvm::Expected<SpatialPnrGenerationOutcome> generateSpatialMappingsFromRefs(
+    const CorrectionProblemRef &problem, CorrectionConfigBytes config,
+    const ArtifactStore &store, const SpatialPnrCorrectionInputs *correction,
+    std::uint32_t workers,
+    std::optional<std::uint64_t> maximumCandidatePublications,
+    ExecutionControlView control) {
+  auto view = adoptResolvedSpatialPnrConfigView(config.descriptor, config.bytes,
+                                                config.digest);
+  if (!view)
+    return SpatialPnrGenerationOutcome{InvalidSpatialPnrGeneration{
+        InvalidSpatialPnrGenerationReason::FrozenInput,
+        {},
+        llvm::toString(view.takeError())}};
+  return withProblemInputs(problem, store, *view,
+                           [&](SpatialPnrGenerationInputs inputs)
+                               -> llvm::Expected<SpatialPnrGenerationOutcome> {
+                             inputs.correction = correction;
+                             inputs.candidateWorkerCount = workers;
+                             inputs.maximumCandidatePublications =
+                                 maximumCandidatePublications;
+                             inputs.executionControl = control;
+                             return generateSpatialMappings(inputs);
+                           });
+}
+
 std::uint32_t
 correctionConstructionWorkerCount(const ResolvedPnrConfigView &counterpart,
                                   std::uint32_t requestedWorkers,
