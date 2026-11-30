@@ -721,12 +721,15 @@ invocation-local proposal for every canonical atomic schedule coordinate that
 passes the cheap exact analysis gates. With a finite output demand, the
 provider reserves up to two slots for distinct materialized schedules while
 keeping room for at least one unchanged parent when the intent permits
-pass-through. These slots bound transformed publications when pass-through is
-allowed, even if some unchanged slots are vacant. When the bounded pre-Mapping
-invocation defers unchanged parents, it uses the transformed slots for
-schedules within an owned Spatial region. It fills unused slots with deferred
-unchanged parents in canonical input order. When the full output grant
-excludes a deferred unchanged parent, the provider stops inspecting parents.
+pass-through. It first admits unchanged parents in canonical order up to the
+output grant minus the reservation. If every unchanged parent is admitted,
+the remaining output grant can hold schedules within the existing
+materialization bound. If unchanged parents are deferred, the reservation
+bounds transformed publications. The bounded pre-Mapping invocation uses
+those slots for schedules within an owned Spatial region and fills unused
+slots with deferred unchanged parents in canonical input order. When the full
+output grant excludes a deferred unchanged parent, the provider stops
+inspecting parents.
 A full transformed lane still allows domain inspection until the provider
 can identify an omitted coordinate or unchanged candidate. A loop-free
 parent can fill a one-output grant and complete the search. A proof refusal
@@ -1117,12 +1120,10 @@ cloned pointer address actor has no exact Fabric resource. A materialization
 refusal or a duplicate child
 discovered during materialization consumes an attempt and leaves the output
 slot available.
-When every unchanged parent already fits, Schedule can use the remaining
-output grant for decisions within its existing materialization grant.
 An eligible decision left outside either grant produces `SemanticLimitReached`.
-Schedule and MemoryCommunication propagate an omitted scope as the same
-limit. Visiting the last eligible scope exactly at the grant completes the
-scope domain.
+Ownership, Schedule, and MemoryCommunication propagate an omitted scope as the
+same limit. Visiting the last eligible scope exactly at the grant completes
+the scope domain.
 
 The provider for this behavior has implementation semantic identity
 `loom.compiler.structured_schedule.generator.v19`. Results from an earlier
@@ -1908,7 +1909,7 @@ value of a dynamically offset pointer.
 
 For a straight-line callable that returns an integer load through a loaded
 cursor and stores an advance of that cursor back to the same slot, the
-`loom.compiler.structured_ownership.generator.v4` boundary captures the
+`loom.compiler.structured_ownership.generator.v5` boundary captures the
 loaded pointer, performs the integer load and any pure zero extension in
 Spatial, and waits before the Instruction Core performs the original
 pointer calculation and writeback. This preserves the order even when the
@@ -1919,15 +1920,17 @@ The pre-Mapping CLI planning evidence can include `scope_dispositions` and
 `finalization_rejections` on a no-feasible result or an incomplete search.
 Each records its exact scope and decision. Each refusal carries its
 classification, diagnostic and memory contract when available. A complete
-ownership search whose candidates all close with typed refusals also lists
-the distinct row causes in `refusal_causes`. A single entry identifies the
-common refusal. Exact Fabric refusals carry the rejected operation's full
+search records one terminal outcome per coordinate in `coordinate_outcomes`,
+including `empty_required_schedule_domain` for a completed required Schedule
+domain with no candidates and no more specific refusal. The CLI and the
+application pair decision project the distinct causes into `refusal_causes`.
+A common ownership refusal requires that every coordinate closed with that
+same refusal. Exact Fabric refusals carry the rejected operation's full
 signature or memory contract. Completed replay mismatches carry their count
 under `functional_mismatch`. Terminal Schedule refusals retain their loop
-references and typed SCoP reasons. The CLI and the application pair decision
-use a common ownership refusal only when every terminal cause agrees. Pair
-diagnostics carry the same typed causes, including the exact Fabric
-capability when the terminal decisions have multiple causes.
+references and typed SCoP reasons. Incomplete plans retain Evidence published
+by all executed nodes, including Promote nodes before cancellation or after
+a tolerated Generate limit.
 An empty frontier with omitted coordinate, materialization, evaluation, replay,
 or promotion work remains incomplete even before any candidate is retained.
 The frontier policy digest identifies this replay allocation rule.

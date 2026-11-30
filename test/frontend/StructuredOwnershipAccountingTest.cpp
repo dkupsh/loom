@@ -3,6 +3,7 @@
 #include "Common/BlobStore.h"
 #include "Config/ResolvedConfig.h"
 #include "DSE/PreMappingExploration.h"
+#include "DSE/StructuredOwnershipCandidateGenerator.h"
 #include "Frontend/Compilation/OwnershipCandidateGenerator.h"
 #include "Simulator/SimulationArtifacts.h"
 
@@ -26,6 +27,14 @@
 #include <variant>
 
 namespace {
+
+constexpr std::size_t scheduleIntentCount = 3;
+
+bool isOwnershipGenerate(const loom::dse::GenerateInvocationRecord &record) {
+  return record.generatorBinding.descriptorRef() ==
+         loom::dse::structuredOwnershipCandidateGeneratorDescriptor()
+             .reference();
+}
 
 [[noreturn]] void fail(const std::string &message) {
   llvm::errs() << "structuredOwnershipAccounting: " << message << '\n';
@@ -311,7 +320,6 @@ explore(const loom::fabric::FinalizedFabricRoot &fabric,
 void requireCompleteAccounting(
     const loom::dse::CompletedPreMappingSelection &selection) {
   constexpr std::size_t ownershipDomainWidth = 11;
-  constexpr std::size_t scheduleIntentCount = 3;
   if (selection.dispositions.size() !=
       ownershipDomainWidth * scheduleIntentCount)
     fail("candidate domain included a declaration or omitted an attempt; "
@@ -421,16 +429,30 @@ void requireCompleteAccounting(
 void requireDeterministicScopeExpansionBudget(
     const loom::dse::CompletedPreMappingSelection &selection) {
   constexpr std::size_t dispositionsPerIntent = 3;
-  constexpr std::size_t scheduleIntentCount = 3;
-  if (selection.dispositions.size() !=
-      dispositionsPerIntent * scheduleIntentCount)
-    fail("scope expansion budget did not retain one complete decision domain; "
-         "observed=" + std::to_string(selection.dispositions.size()));
+  if (selection.dispositions.empty() ||
+      selection.dispositions.size() % dispositionsPerIntent != 0)
+    fail("scope expansion budget retained a partial decision domain");
   for (const loom::dse::StructuredOwnershipCandidateDisposition &disposition :
        selection.dispositions) {
     if (!disposition.coordinate.decision)
       fail("scope expansion budget selected the cold callable root first");
   }
+  std::size_t ownershipLimitCount = 0;
+  for (const auto &plan : selection.planGenerateInvocations)
+    for (auto [ordinal, invocation] : llvm::enumerate(plan.incomplete())) {
+      if (!isOwnershipGenerate(invocation))
+        continue;
+      ++ownershipLimitCount;
+      const auto &units = plan.incompleteWorkSummaries()[ordinal].units;
+      if (invocation.incompleteReason !=
+              loom::dse::CandidateGeneratorIncompleteReason::
+                  SemanticLimitReached ||
+          units.size() != 2 || units[0].consumed != 1 ||
+          units[1].consumed != dispositionsPerIntent)
+        fail("Ownership scope limit lost its visited decision domain");
+    }
+  if (ownershipLimitCount != scheduleIntentCount)
+    fail("Ownership completed with reachable scopes left in the frontier");
 }
 
 void requireControlOnlyScopeProducesWork(
@@ -629,6 +651,20 @@ int main() {
   requireCompleteAccounting(parallel);
   if (serial.dispositions != parallel.dispositions)
     fail("candidate worker count changed the disposition sequence");
+
+  const auto scopes = serial.planGenerateInvocations.front()
+                          .completedWorkSummaries()
+                          .front()
+                          .units.front()
+                          .consumed;
+  auto exactFit = explore(design.roots().front(), store, blobs, 1, scopes);
+  requireCompleteAccounting(exactFit);
+  std::size_t completedOwnershipInvocations = 0;
+  for (const auto &plan : exactFit.planGenerateInvocations)
+    completedOwnershipInvocations +=
+        llvm::count_if(plan.completed(), isOwnershipGenerate);
+  if (completedOwnershipInvocations != scheduleIntentCount)
+    fail("Ownership scope grant did not complete at exact fit");
 
   auto limitedSerial = explore(design.roots().front(), store, blobs, 1, 1);
   requireDeterministicScopeExpansionBudget(limitedSerial);

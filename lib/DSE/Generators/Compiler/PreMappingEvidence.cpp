@@ -512,25 +512,52 @@ llvm::json::Object serializePreMappingSelectionEvidence(
   return object;
 }
 
-llvm::json::Array serializePreMappingRefusalCauses(
-    const CompletedPreMappingNoFeasibleCandidate &outcome) {
+static llvm::StringRef
+spelling(PreMappingCoordinateTerminalCondition condition) {
+  using Condition = PreMappingCoordinateTerminalCondition;
+  switch (condition) {
+  case Condition::ExactGateRejected:
+    return "coordinate_exact_gate_rejected";
+  case Condition::EmptyRequiredScheduleDomain:
+    return "empty_required_schedule_domain";
+  case Condition::NoTypedRefusal:
+    return "no_typed_refusal";
+  }
+  llvm_unreachable("unknown pre-Mapping coordinate terminal condition");
+}
+
+static llvm::json::Array encodeCoordinateRefusals(
+    llvm::ArrayRef<PreMappingCoordinateOutcome> coordinates) {
   llvm::json::Array causes;
-  for (const auto &cause : outcome.refusalCauses)
-    causes.push_back(serializeOwnershipRejection(cause));
-  std::vector<frontend::StructuredScopRefusalKind> scheduleKinds;
-  for (const auto &refusal : outcome.scheduleRefusals)
-    if (!llvm::is_contained(scheduleKinds, refusal.kind)) {
-      scheduleKinds.push_back(refusal.kind);
-      causes.push_back(llvm::json::Object{
+  const auto include = [&](llvm::json::Value cause) {
+    if (!llvm::is_contained(causes, cause))
+      causes.push_back(std::move(cause));
+  };
+  std::uint64_t mismatches = 0;
+  for (const auto &coordinate : coordinates) {
+    for (const auto &refusal : coordinate.ownershipRefusals)
+      include(serializeOwnershipRejection(refusal));
+    for (const auto &refusal : coordinate.scheduleRefusals)
+      include(llvm::json::Object{
           {"rejection_kind", "schedule_refusal"},
           {"refusal_kind",
            frontend::structuredScopRefusalKindSpelling(refusal.kind)}});
-    }
-  if (outcome.functionallyRefutedCandidates)
+    for (const auto condition : coordinate.conditions)
+      include(llvm::json::Object{{"rejection_kind", spelling(condition)}});
+    mismatches += coordinate.functionalMismatches;
+  }
+  if (mismatches)
     causes.push_back(llvm::json::Object{
         {"rejection_kind", "functional_mismatch"},
-        {"rejected_candidates", outcome.functionallyRefutedCandidates}});
+        {"rejected_candidates", mismatches}});
   return causes;
+}
+
+llvm::json::Array serializePreMappingRefusalCauses(
+    const CompletedPreMappingNoFeasibleCandidate &outcome) {
+  if (!outcome.completeness.exactComplete())
+    return {};
+  return encodeCoordinateRefusals(outcome.coordinateOutcomes);
 }
 
 llvm::json::Object serializePreMappingNoFeasibleEvidence(
@@ -545,7 +572,17 @@ llvm::json::Object serializePreMappingNoFeasibleEvidence(
   addOptionalRoot(object, "runtime_input", outcome.runtimeInput);
   addOwnershipRefusals(object, outcome.dispositions,
                        outcome.finalizationRejections);
-  addScheduleRefusals(object, outcome.scheduleRefusals);
+  llvm::json::Array coordinates;
+  for (auto [ordinal, coordinate] : llvm::enumerate(outcome.coordinateOutcomes)) {
+    llvm::json::Object terminal{
+        {"coordinate_ordinal", ordinal},
+        {"schedule_intent", toString(coordinate.scheduleIntent)},
+        {"causes", encodeCoordinateRefusals(coordinate)}};
+    addScheduleRefusals(terminal, coordinate.scheduleRefusals);
+    coordinates.push_back(std::move(terminal));
+  }
+  if (!coordinates.empty())
+    object["coordinate_outcomes"] = std::move(coordinates);
   if (auto causes = serializePreMappingRefusalCauses(outcome); !causes.empty())
     object["refusal_causes"] = std::move(causes);
   return object;

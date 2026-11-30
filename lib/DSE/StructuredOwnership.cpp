@@ -479,7 +479,7 @@ generateStructuredOwnershipCandidatesImpl(
       item.sourceIndexNarrowingRejected = known->second;
     }
   }
-  bool candidateDomainTruncated = false;
+  bool candidateDomainTruncated = !frontier.empty();
   if (options.maximumMaterializationAttempts &&
       workItems.size() > *options.maximumMaterializationAttempts) {
     const std::size_t retained =

@@ -551,8 +551,10 @@ exploreStructuredCompilationToPreMapping(
   std::vector<DsePlanGenerateInvocationRecords> planGenerateInvocations;
   std::vector<RetainedDsePlanIncompleteness> retainedPlanIncompleteness;
   StructuredOwnershipEvaluationTiming evaluationTiming;
-  bool admittedStructuredCandidateWithoutRefusal = false;
-  std::uint64_t functionallyRefutedCandidates = 0;
+  std::vector<PreMappingCoordinateOutcome> coordinateOutcomes;
+  coordinateOutcomes.reserve(coordinatePlan->coordinates.size());
+  for (const auto &coordinate : coordinatePlan->coordinates)
+    coordinateOutcomes.push_back({coordinate.scheduleIntent, {}, {}, 0, {}});
   std::vector<frontend::StructuredScopRefusal> scheduleRefusals;
   bool ownershipProviderIncomplete = false;
   std::optional<DsePlanIncompleteReason> ownershipIncompleteReason;
@@ -612,28 +614,13 @@ exploreStructuredCompilationToPreMapping(
     auto completeness = deriveNoFeasibleCompleteness();
     if (!completeness)
       return completeness.takeError();
-    std::vector<StructuredOwnershipCandidateRejectionRecord> refusalCauses;
-    const bool everyCandidateRefused =
-        completeness->exactComplete() &&
-        !admittedStructuredCandidateWithoutRefusal &&
-        llvm::none_of(coordinatePlan->coordinates, [](const auto &coordinate) {
-          return coordinate.projection.exactGate ==
-                 PreMappingExactGateDisposition::Rejected;
-        });
-    if (everyCandidateRefused)
-      refusalCauses = pre_mapping::collectOwnershipRefusalCauses(
-          dispositions, finalizationRejections);
     return PreMappingExplorationOutcome{CompletedPreMappingNoFeasibleCandidate{
         std::move(satisfiedEvidence), std::move(planGenerateInvocations),
         *sourceReference, fabric.reference(), *workloadReference,
         *runtimeInputReference, std::move(candidateInventory), *completeness,
         *frontierPolicyDigest, sourceHostOnlyRuntimePicoseconds,
         std::move(finalizationRejections), std::move(dispositions),
-        std::move(refusalCauses),
-        everyCandidateRefused ? functionallyRefutedCandidates : 0,
-        everyCandidateRefused
-            ? std::move(scheduleRefusals)
-            : std::vector<frontend::StructuredScopRefusal>{}}};
+        std::move(coordinateOutcomes)}};
   };
   const auto retainedSemanticCandidates = [&]() {
     std::vector<ArtifactRootReference> retained;
@@ -764,12 +751,16 @@ exploreStructuredCompilationToPreMapping(
       if (expanding && !shapeLimitedCoordinates.test(indexedCoordinate.index()))
         continue;
       const PreMappingCoordinate &coordinate = indexedCoordinate.value();
+      auto &coordinateOutcome = coordinateOutcomes[indexedCoordinate.index()];
+      coordinateOutcome = {coordinate.scheduleIntent, {}, {}, 0, {}};
       if (options.executionControl.stopRequested())
         return incompleteWithOwnershipDiagnostics(
             PreMappingCheckpointBoundary::OwnershipGeneration,
             CandidateGeneratorIncompleteReason::CancelledOrTimeout);
       if (coordinate.projection.exactGate ==
           PreMappingExactGateDisposition::Rejected) {
+        coordinateOutcome.conditions.push_back(
+            PreMappingCoordinateTerminalCondition::ExactGateRejected);
         addPlanningRecord(
             coordinate,
             PreMappingCandidatePlanningDisposition::ExactGateRejected);
@@ -1085,10 +1076,7 @@ exploreStructuredCompilationToPreMapping(
               scheduleRefusals,
               detail::StructuredOwnershipInvocationAccess::scheduleRefusals(
                   *completed.invocation));
-          admittedStructuredCandidateWithoutRefusal |=
-              completed.admittedStructuredCandidateWithoutRefusal;
-          functionallyRefutedCandidates +=
-              completed.functionallyRefutedCandidates;
+          pre_mapping::recordCoordinateRefusals(coordinateOutcome, completed);
           if (completed.analyticFrontierTruncated)
             addPlanningRecord(
                 coordinate,

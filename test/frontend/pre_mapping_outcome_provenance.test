@@ -15,8 +15,10 @@
 # RUN: mkdir -p %t.fabric-refusal.store
 # RUN: not loom-pre-mapping --artifact-store=%t.fabric-refusal.store \
 # RUN:   --operator-protocol-symbol=write --counts=%t.fabric-refusal.json \
-# RUN:   -o %t.fabric-refusal.mlir %S/Inputs/no_feasible_cursor_write.ll
+# RUN:   -o %t.fabric-refusal.mlir %S/Inputs/no_feasible_cursor_write.ll \
+# RUN:   2> %t.fabric-refusal.log
 # RUN: FileCheck %s --input-file=%t.fabric-refusal.json --check-prefix=FABRIC-REFUSAL
+# RUN: FileCheck %s --input-file=%t.fabric-refusal.log --check-prefix=MIXED-REFUSAL
 
 # BOUNDED-DAG: "central_generate_invocations": {{[1-9][0-9]*}}
 # BOUNDED-DAG: "central_incomplete_generate_invocations": {{[1-9][0-9]*}}
@@ -31,3 +33,7 @@
 # FABRIC-REFUSAL-NEXT: {
 # FABRIC-REFUSAL-NEXT: "diagnostic": "exact Fabric admits no operation resource for actor llvm.getelementptr with type (!llvm.ptr{{(, i64)?}}) -> !llvm.ptr"
 # FABRIC-REFUSAL-NEXT: "rejection_kind": "exact_fabric_inadmissible"
+# FABRIC-REFUSAL: "rejection_kind": "empty_required_schedule_domain"
+
+# MIXED-REFUSAL: central DSE completed without a feasible candidate after
+# MIXED-REFUSAL-SAME: {{[1-9][0-9]*}} Generate invocations

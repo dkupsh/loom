@@ -33,6 +33,7 @@ struct CompletedOwnershipSelection final {
   bool admittedStructuredCandidateWithoutRefusal = false;
   bool analyticFrontierTruncated = false;
   std::uint64_t functionallyRefutedCandidates = 0;
+  bool emptyRequiredScheduleDomain = false;
 };
 using OwnershipSelectionOutcome =
     std::variant<CompletedOwnershipSelection, IncompletePreMappingExploration>;
@@ -55,10 +56,8 @@ planningDispositionForIncomplete(const DsePlanIncompleteReason &reason);
 
 bool isPlanningBudgetLimit(const PreMappingCandidatePlanningRecord &record);
 
-std::vector<StructuredOwnershipCandidateRejectionRecord>
-collectOwnershipRefusalCauses(
-    llvm::ArrayRef<StructuredOwnershipCandidateDisposition> dispositions,
-    llvm::ArrayRef<StructuredOwnershipFinalizationRejection> finalizations);
+void recordCoordinateRefusals(PreMappingCoordinateOutcome &coordinate,
+                              const CompletedOwnershipSelection &selection);
 
 void emitOwnershipRejections(
     llvm::ArrayRef<StructuredOwnershipCandidateDisposition> dispositions);

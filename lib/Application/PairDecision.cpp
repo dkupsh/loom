@@ -463,8 +463,15 @@ ApplicationPairDecisionDisposition prioritizeIncompletePairDisposition(
 ApplicationPairDecisionDisposition classifyPreMappingNoFeasibleOutcome(
     const dse::CompletedPreMappingNoFeasibleCandidate &outcome) {
   if (outcome.completeness.exactComplete() &&
-      (!outcome.refusalCauses.empty() || !outcome.scheduleRefusals.empty() ||
-       outcome.functionallyRefutedCandidates))
+      llvm::any_of(outcome.coordinateOutcomes, [](const auto &coordinate) {
+        return !coordinate.ownershipRefusals.empty() ||
+               !coordinate.scheduleRefusals.empty() ||
+               coordinate.functionalMismatches ||
+               llvm::is_contained(
+                   coordinate.conditions,
+                   dse::PreMappingCoordinateTerminalCondition::
+                       EmptyRequiredScheduleDomain);
+      }))
     return exactFabricOwnershipRejection(outcome)
                ? ApplicationPairDecisionDisposition::ExactHardwareIncompatible
                : ApplicationPairDecisionDisposition::NoPromisingCandidate;

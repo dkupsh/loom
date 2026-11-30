@@ -215,14 +215,29 @@ void noFeasibleOutcomePreservesTypedCause() {
               PairDisposition::NoPromisingCandidate,
           "exact candidate rejection became an incomplete outcome");
 
-  exactRejection.refusalCauses.push_back(
-      {loom::frontend::SpatialOwnershipCandidateRejectionKind::
-           ExactFabricInadmissible,
-       "missing Fabric resource", std::nullopt});
+  using Condition = loom::dse::PreMappingCoordinateTerminalCondition;
+  using Intent = loom::dse::PreMappingScheduleIntent;
+  exactRejection.coordinateOutcomes.push_back(
+      {Intent::Unconstrained,
+       {{loom::frontend::SpatialOwnershipCandidateRejectionKind::
+             ExactFabricInadmissible,
+         "missing Fabric resource", std::nullopt}},
+       {}, 0, {}});
+  exactRejection.coordinateOutcomes.push_back(
+      exactRejection.coordinateOutcomes.front());
   require(classifyPreMappingNoFeasibleOutcome(exactRejection) ==
               PairDisposition::ExactHardwareIncompatible,
           "common exact Fabric refusal did not explain the pair");
-  exactRejection.scheduleRefusals.push_back(
+  auto &temporal = exactRejection.coordinateOutcomes.back();
+  temporal = {Intent::TemporalReuse, {}, {}, 0,
+              {Condition::EmptyRequiredScheduleDomain}};
+  require(classifyPreMappingNoFeasibleOutcome(exactRejection) ==
+              PairDisposition::NoPromisingCandidate,
+          "Fabric refusal masked an empty required Schedule domain");
+  temporal.conditions.clear();
+  require(!exactRejection.commonOwnershipRefusal(),
+          "a coordinate without a typed cause inherited the Fabric refusal");
+  temporal.scheduleRefusals.push_back(
       {{take(loom::ArtifactIdentity::fromBytes(
             loom::ArtifactIdentity::Storage{})),
         loom::frontend::StructuredEntityKind::Operation, 0},
@@ -230,8 +245,6 @@ void noFeasibleOutcomePreservesTypedCause() {
   require(classifyPreMappingNoFeasibleOutcome(exactRejection) ==
               PairDisposition::NoPromisingCandidate,
           "Fabric refusal masked a separate terminal schedule refusal");
-  exactRejection.scheduleRefusals.clear();
-
   exactRejection.completeness.selectionComplete = false;
   require(classifyPreMappingNoFeasibleOutcome(exactRejection) ==
               PairDisposition::MappingProofNotEstablished,

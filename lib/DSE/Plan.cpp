@@ -1036,6 +1036,22 @@ CompletedDsePlanExecution::resolvePreferenceOrder(PlanOutputRef output) const {
              : llvm::ArrayRef<ArtifactRootReference>();
 }
 
+std::vector<ArtifactRootReference> CompletedDsePlanExecution::outputArtifacts(
+    const ArtifactSchemaDescriptor &schema) const {
+  std::vector<ArtifactRootReference> artifacts;
+  for (std::uint64_t node = 0; node < nodeOutputs_.size(); ++node)
+    for (PlanOutputRef output{node, 0}; hasOutput(output);
+         ++output.outputSlotOrdinal)
+      for (const ArtifactRootReference &reference : resolve(output))
+        if (reference.schemaIdentity == schema.identity &&
+            reference.schemaVersion == schema.version)
+          artifacts.push_back(reference);
+  llvm::sort(artifacts, artifactRootReferenceLess);
+  artifacts.erase(std::unique(artifacts.begin(), artifacts.end()),
+                  artifacts.end());
+  return artifacts;
+}
+
 bool CompletedDsePlanExecution::hasOutput(PlanOutputRef output) const {
   if (output.producerNodeOrdinal >= nodeOutputs_.size())
     return false;

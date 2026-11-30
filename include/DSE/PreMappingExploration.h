@@ -244,6 +244,20 @@ struct CompletedPreMappingSelection final {
   }
 };
 
+enum class PreMappingCoordinateTerminalCondition : std::uint8_t {
+  ExactGateRejected,
+  EmptyRequiredScheduleDomain,
+  NoTypedRefusal,
+};
+
+struct PreMappingCoordinateOutcome final {
+  PreMappingScheduleIntent scheduleIntent;
+  std::vector<StructuredOwnershipCandidateRejectionRecord> ownershipRefusals;
+  std::vector<frontend::StructuredScopRefusal> scheduleRefusals;
+  std::uint64_t functionalMismatches = 0;
+  std::vector<PreMappingCoordinateTerminalCondition> conditions;
+};
+
 struct CompletedPreMappingNoFeasibleCandidate final {
   std::vector<ArtifactRootReference> satisfiedEvidence;
   std::vector<DsePlanGenerateInvocationRecords> planGenerateInvocations;
@@ -259,25 +273,27 @@ struct CompletedPreMappingNoFeasibleCandidate final {
   PreMappingSearchCompleteness completeness;
   std::optional<ComponentViewDigest> frontierPolicyDigest;
   std::optional<std::uint64_t> sourceHostOnlyRuntimePicoseconds;
-  /// The typed finalization refusals of the ownership coordinates, retained
-  /// when the bounded front-end kept no Dataflow candidate: they are then the
-  /// only proof of why nothing was retained, and the application decision
-  /// states an exact-Fabric refusal from them. Later no-finalist outcomes
-  /// leave it empty.
   std::vector<StructuredOwnershipFinalizationRejection> finalizationRejections;
   std::vector<StructuredOwnershipCandidateDisposition> dispositions{};
-  /// Distinct typed causes of a fully adjudicated ownership search.
-  std::vector<StructuredOwnershipCandidateRejectionRecord> refusalCauses{};
-  /// Completed functional mismatch findings within the adjudicated search.
-  std::uint64_t functionallyRefutedCandidates = 0;
-  std::vector<frontend::StructuredScopRefusal> scheduleRefusals{};
+  /// One terminal outcome per plan coordinate in canonical plan order.
+  std::vector<PreMappingCoordinateOutcome> coordinateOutcomes{};
 
   const StructuredOwnershipCandidateRejectionRecord *
   commonOwnershipRefusal() const {
-    if (!completeness.exactComplete() || refusalCauses.size() != 1 ||
-        functionallyRefutedCandidates || !scheduleRefusals.empty())
+    if (!completeness.exactComplete() || coordinateOutcomes.empty())
       return nullptr;
-    return &refusalCauses.front();
+    const StructuredOwnershipCandidateRejectionRecord *common = nullptr;
+    for (const auto &coordinate : coordinateOutcomes) {
+      if (coordinate.ownershipRefusals.size() != 1 ||
+          !coordinate.scheduleRefusals.empty() || coordinate.functionalMismatches ||
+          !coordinate.conditions.empty())
+        return nullptr;
+      const auto &refusal = coordinate.ownershipRefusals.front();
+      if (common && !(*common == refusal))
+        return nullptr;
+      common = &refusal;
+    }
+    return common;
   }
 };
 

@@ -198,6 +198,9 @@ public:
 
   bool hasOutput(PlanOutputRef output) const;
   llvm::ArrayRef<ArtifactRootReference> resolve(PlanOutputRef output) const;
+  /// Canonical union of matching artifacts published by the executed nodes.
+  std::vector<ArtifactRootReference>
+  outputArtifacts(const ArtifactSchemaDescriptor &schema) const;
   /// Returns the invocation-local best-first order for a selected-candidate
   /// output when its Promote node used an objective total ordering. The
   /// ordinary output remains the canonical candidate set and is the only

@@ -129,24 +129,40 @@ bool isPlanningBudgetLimit(const PreMappingCandidatePlanningRecord &record) {
   llvm_unreachable("unknown pre-Mapping candidate disposition");
 }
 
-std::vector<StructuredOwnershipCandidateRejectionRecord>
-collectOwnershipRefusalCauses(
-    llvm::ArrayRef<StructuredOwnershipCandidateDisposition> dispositions,
-    llvm::ArrayRef<StructuredOwnershipFinalizationRejection> finalizations) {
-  std::vector<StructuredOwnershipCandidateRejectionRecord> causes;
+void recordCoordinateRefusals(PreMappingCoordinateOutcome &coordinate,
+                              const CompletedOwnershipSelection &selection) {
+  bool rejected = false;
+  auto &causes = coordinate.ownershipRefusals;
   const auto include =
       [&](const StructuredOwnershipCandidateRejectionRecord &rejection) {
+        rejected = true;
         if (!llvm::is_contained(causes, rejection))
           causes.push_back(rejection);
       };
-  for (const auto &entry : dispositions)
+  for (const auto &entry : selection.dispositions)
     if (const auto *rejection =
             std::get_if<StructuredOwnershipCandidateRejectionRecord>(
                 &entry.result))
       include(*rejection);
-  for (const auto &entry : finalizations)
+  for (const auto &entry : selection.finalizationRejections)
     include(entry.rejection);
-  return causes;
+  const auto schedule =
+      detail::StructuredOwnershipInvocationAccess::scheduleRefusals(
+          *selection.invocation);
+  llvm::append_range(coordinate.scheduleRefusals, schedule);
+  coordinate.functionalMismatches += selection.functionallyRefutedCandidates;
+  const auto includeCondition = [&](PreMappingCoordinateTerminalCondition kind) {
+    if (!llvm::is_contained(coordinate.conditions, kind))
+      coordinate.conditions.push_back(kind);
+  };
+  if (selection.emptyRequiredScheduleDomain)
+    includeCondition(
+        PreMappingCoordinateTerminalCondition::EmptyRequiredScheduleDomain);
+  if (selection.admittedStructuredCandidateWithoutRefusal ||
+      (selection.preferenceOrder.empty() && !rejected && schedule.empty() &&
+       !selection.emptyRequiredScheduleDomain &&
+       !selection.functionallyRefutedCandidates))
+    includeCondition(PreMappingCoordinateTerminalCondition::NoTypedRefusal);
 }
 
 void emitOwnershipRejections(
@@ -503,25 +519,6 @@ selectedPreferenceOrder(const CompletedDsePlanExecution &execution,
   return checked;
 }
 
-std::vector<ArtifactRootReference>
-retainedEvidence(const IncompleteDsePlanExecution &incomplete,
-                 llvm::ArrayRef<ArtifactRootReference> baselineEvidence) {
-  std::vector<ArtifactRootReference> result(baselineEvidence.begin(),
-                                            baselineEvidence.end());
-  for (std::size_t ordinal = 0; ordinal < incomplete.retainedOutputCount();
-       ++ordinal)
-    for (const ArtifactRootReference &reference :
-         incomplete.retainedOutput(ordinal))
-      if (reference.schemaIdentity ==
-              evaluation::EvaluationEvidence::artifactSchema.identity &&
-          reference.schemaVersion ==
-              evaluation::EvaluationEvidence::artifactSchema.version)
-        result.push_back(reference);
-  llvm::sort(result, artifactRootReferenceLess);
-  result.erase(std::unique(result.begin(), result.end()), result.end());
-  return result;
-}
-
 llvm::StringRef spelling(StructuredScheduleGenerationIntent intent) {
   switch (intent) {
   case StructuredScheduleGenerationIntent::Balanced:
@@ -822,7 +819,9 @@ llvm::Expected<OwnershipSelectionOutcome> exploreOwnershipCandidates(
             fields["selected_count"] = count(selectionNode, 0);
             fields["logical_thread_domain_count"] = 0;
           });
-      auto evidence = retainedEvidence(*incomplete, baselineEvidence);
+      auto evidence = selectionExecution->outputArtifacts(
+          evaluation::EvaluationEvidence::artifactSchema);
+      mergeReferences(evidence, baselineEvidence);
       const StructuredOwnershipEvaluationTiming evaluationTiming =
           invocation->evaluationTiming();
       std::vector<DsePlanGenerateInvocationRecords> generateInvocations;
@@ -906,7 +905,11 @@ llvm::Expected<OwnershipSelectionOutcome> exploreOwnershipCandidates(
         fields["logical_thread_domain_count"] = logicalThreadDomainCount;
       });
   std::vector<ArtifactRootReference> evidence = std::move(baselineEvidence);
-  mergeReferences(evidence, selectionExecution->resolve({selectionNode, 1}));
+  if (retainedIncompleteness)
+    mergeReferences(evidence, selectionExecution->outputArtifacts(
+                                  evaluation::EvaluationEvidence::artifactSchema));
+  else
+    mergeReferences(evidence, selectionExecution->resolve({selectionNode, 1}));
   std::vector<StructuredOwnershipCandidateDisposition> dispositions(
       invocation->dispositions().begin(), invocation->dispositions().end());
   std::vector<StructuredOwnershipFinalizationRejection> finalizationRejections(
@@ -935,6 +938,15 @@ llvm::Expected<OwnershipSelectionOutcome> exploreOwnershipCandidates(
           : 0;
   const StructuredOwnershipEvaluationTiming evaluationTiming =
       invocation->evaluationTiming();
+  const bool emptyRequiredScheduleDomain =
+      !retainedIncompleteness &&
+      scheduleIntent ==
+          StructuredScheduleGenerationIntent::RequireLogicalThreadDomain &&
+      !selectionExecution->resolve({1, 0}).empty() &&
+      selectionExecution->resolve({2, 0}).empty() &&
+      finalizationRejections.empty() &&
+      detail::StructuredOwnershipInvocationAccess::scheduleRefusals(
+          *invocation).empty();
   return OwnershipSelectionOutcome{CompletedOwnershipSelection{
       std::move(invocation), std::move(selected), std::move(*preferenceOrder),
       std::move(evidence), std::move(dispositions),
@@ -945,7 +957,8 @@ llvm::Expected<OwnershipSelectionOutcome> exploreOwnershipCandidates(
       evaluationTiming.functionalReplayCalls, evaluationTiming,
       requireFunctionalReplay &&
           evaluationCandidateCount != functionallyRefutedCandidates,
-      analyticFrontierTruncated, functionallyRefutedCandidates}};
+      analyticFrontierTruncated, functionallyRefutedCandidates,
+      emptyRequiredScheduleDomain}};
 }
 
 llvm::Expected<DataflowSelectionOutcome> exploreDataflowCandidates(
@@ -1056,7 +1069,8 @@ llvm::Expected<DataflowSelectionOutcome> exploreDataflowCandidates(
         selectionExecution->resolve({selectionNode, 0}).empty()) {
       const std::uint64_t nodeOrdinal = incomplete->nodeOrdinal();
       const DsePlanIncompleteReason reason = incomplete->reason();
-      auto evidence = retainedEvidence(*incomplete, {});
+      auto evidence = selectionExecution->outputArtifacts(
+          evaluation::EvaluationEvidence::artifactSchema);
       std::vector<DsePlanGenerateInvocationRecords> generateInvocations;
       generateInvocations.push_back(
           takeDsePlanGenerateInvocationRecords(std::move(*executed)));
@@ -1079,7 +1093,10 @@ llvm::Expected<DataflowSelectionOutcome> exploreDataflowCandidates(
   if (!preferenceOrder)
     return preferenceOrder.takeError();
   std::vector<ArtifactRootReference> evidence =
-      selectionExecution->resolve({selectionNode, 1}).vec();
+      retainedIncompleteness
+          ? selectionExecution->outputArtifacts(
+                evaluation::EvaluationEvidence::artifactSchema)
+          : selectionExecution->resolve({selectionNode, 1}).vec();
   return DataflowSelectionOutcome{CompletedDataflowSelection{
       std::move(selected), std::move(*preferenceOrder), std::move(evidence),
       takeDsePlanGenerateInvocationRecords(std::move(*executed)),
