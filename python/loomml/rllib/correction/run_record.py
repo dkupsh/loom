@@ -21,7 +21,7 @@ from .sampling import parse_sampling_identity, require_sampling_source
 from .tracking import TrackerHistoryRange, VerifiedTrackerReceipt
 
 if TYPE_CHECKING:
-    from .training_state import CheckpointIdentity, CheckpointProvenance
+    from .training_state import CheckpointProvenance
 
 
 class TrainingRunRecordError(ValueError):
@@ -32,41 +32,38 @@ class TrainingRunRecordError(ValueError):
 class CheckpointLineageEntry:
     training_iteration: int
     checkpoint: str
-    identity: CheckpointIdentity
-    parent: CheckpointIdentity | None
-
-    @classmethod
-    def from_verified(cls, iteration, path, provenance: CheckpointProvenance):
-        identity, *ancestors = provenance.chain
-        return cls(iteration, path, identity, ancestors[0] if ancestors else None)
+    provenance: CheckpointProvenance
 
 
 def _validate_lineage(lineage, corpus_digest):
     if not lineage:
         return
-    from .training_state import CheckpointIdentity
+    from .training_state import CheckpointIdentity, CheckpointProvenance
 
     previous = None
-    seen = set()
     for entry in lineage:
         if (
             type(entry) is not CheckpointLineageEntry
             or type(entry.training_iteration) is not int or entry.training_iteration <= 0
             or type(entry.checkpoint) is not str or not entry.checkpoint
-            or (previous is not None and (
-                entry.training_iteration <= previous.training_iteration or entry.parent != previous.identity
-            ))
+        ):
+            raise TrainingRunRecordError("invalid run record checkpoint entry")
+        if type(entry.provenance) is not CheckpointProvenance or not entry.provenance.chain:
+            raise TrainingRunRecordError("run record checkpoint requires its provenance chain")
+        chain = entry.provenance.chain
+        if previous is not None and (
+            entry.training_iteration <= previous.training_iteration
+            or chain[1:] != previous.provenance.chain
         ):
             raise TrainingRunRecordError("run record checkpoint lineage is out of order")
-        for identity in (entry.identity, entry.parent) if entry.parent is not None else (entry.identity,):
+        seen = set()
+        for identity in chain:
             if type(identity) is not CheckpointIdentity or identity.corpus_digest != corpus_digest:
                 raise TrainingRunRecordError("run record checkpoint belongs to a different corpus")
             codec.hex_digest(identity.identity)
-        if previous is None and entry.parent is not None:
-            seen.add(entry.parent.identity)
-        if entry.identity.identity in seen:
-            raise TrainingRunRecordError("run record checkpoint lineage repeats an identity")
-        seen.add(entry.identity.identity)
+            if identity.identity in seen:
+                raise TrainingRunRecordError("run record checkpoint lineage repeats an identity")
+            seen.add(identity.identity)
         previous = entry
 
 
@@ -180,11 +177,13 @@ class TrainingRunRecord:
             )
         lineage = payload["checkpoint_lineage"]
         if lineage:
-            from .training_state import CheckpointIdentity
+            from .training_state import CheckpointIdentity, CheckpointProvenance
 
             payload["checkpoint_lineage"] = tuple(CheckpointLineageEntry(
-                entry["training_iteration"], entry["checkpoint"], CheckpointIdentity(**entry["identity"]),
-                CheckpointIdentity(**entry["parent"]) if entry["parent"] is not None else None,
+                entry["training_iteration"], entry["checkpoint"],
+                CheckpointProvenance(tuple(
+                    CheckpointIdentity(**identity) for identity in entry["provenance"]["chain"]
+                )),
             ) for entry in lineage)
         else:
             payload["checkpoint_lineage"] = ()
@@ -226,7 +225,7 @@ class _TrainingRunRecordCallback(tune.Callback):
         verified = require_correction_checkpoint(
             checkpoint.path, checkpoint.filesystem, config=trial.config, blob_store=self.blob_store,
         )
-        return CheckpointLineageEntry.from_verified(iteration, checkpoint.path, verified.provenance)
+        return CheckpointLineageEntry(iteration, checkpoint.path, verified.provenance)
 
     def on_trial_start(self, *, trial, **kwargs):
         record = TrainingRunRecord._read(self.path)
@@ -240,7 +239,7 @@ class _TrainingRunRecordCallback(tune.Callback):
             surviving = tuple(entry for entry in record.checkpoint_lineage
                               if entry.training_iteration <= iteration)
             if not surviving or (surviving[-1].training_iteration != iteration
-                                 or surviving[-1].identity != restored.identity):
+                                 or surviving[-1].provenance != restored.provenance):
                 raise TrainingRunRecordError("restored checkpoint differs from the run record lineage")
             surviving = (*surviving[:-1], restored)
         if surviving != record.checkpoint_lineage:

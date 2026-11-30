@@ -238,8 +238,17 @@ class CorrectionWandbCallback(WandbLoggerCallback):
                 verifier.close()
 
     def get_state(self):
-        return {"trial_id": self._trial_id, "expected": self._expected.copy()}
+        return {
+            "trial_id": self._trial_id,
+            "active_run_id": self._run_id,
+            "expected": self._expected.copy(),
+        }
 
     def set_state(self, state):
+        expected = {int(index): tuple(receipt) for index, receipt in state["expected"].items()}
+        active_run = state.get("active_run_id")
+        if expected and not active_run:
+            raise CorrectionTrackerDeliveryError("saved W&B history has no active run ID")
         self._trial_id = state["trial_id"]
-        self._expected = {int(index): tuple(receipt) for index, receipt in state["expected"].items()}
+        self._run_id = active_run
+        self._expected = expected

@@ -5,6 +5,7 @@
 
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
@@ -67,4 +68,10 @@ int main(int argc, char **argv) {
     llvm::errs() << "Strict bundle import did not retain the adopted archive\n";
     return 1;
   }
+  const auto &reference = cold.reference();
+  llvm::outs() << llvm::json::Value(llvm::json::Object{
+      {"schema_identity", reference.schemaIdentity},
+      {"schema_version", llvm::json::Array{reference.schemaVersion.major,
+                                           reference.schemaVersion.minor}},
+      {"artifact", llvm::toHex(reference.artifact.bytes(), true)}}) << '\n';
 }

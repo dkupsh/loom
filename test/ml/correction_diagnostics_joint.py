@@ -22,11 +22,13 @@ if __name__ == "__main__":
 
 import ray
 from ray import tune
+from ray.train._internal.storage import StorageContext
 import torch
 import wandb
 
 from correction_sampling_joint import expect_refusal, prepare_corpus
 from loomml._core import correction as native
+from loomml.rllib.correction import actor
 from loomml.rllib.correction.diagnostics import DIAGNOSTICS, EXACT_OBJECTIVES
 from loomml.rllib.correction.distribution import CorrectionActionDistribution, action_inputs
 from loomml.rllib.correction.gradient_channels import OUTCOME_CHANNELS
@@ -37,6 +39,7 @@ from loomml.rllib.correction.run_record import (
     _TrainingRunRecordCallback,
 )
 from loomml.rllib.correction.tracking import CorrectionTrackerDeliveryError, CorrectionWandbCallback
+from loomml.rllib.correction.training_state import require_correction_checkpoint
 from loomml.rllib.correction.tuner import fit_correction_run
 from loomml.train import _corpus_codec as codec
 from loomml.train.corpus import CorrectionCorpus
@@ -50,6 +53,10 @@ _RATE = f"{DIAGNOSTICS}/overall/refused_step_rate"
 
 
 class RollbackPPO(CorrectionPPO):
+    def setup(self, config):
+        super().setup(config)
+        self.warm_start_from_checkpoint(self.config.env_config["warm_source"])
+
     def step(self):
         marker = Path(self.config.env_config["failure_marker"])
         if self.training_iteration == 3 and not marker.exists():
@@ -61,7 +68,7 @@ class RollbackPPO(CorrectionPPO):
 class TrackerHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
-        if self.path == "/sdk/otel/v1/metrics":
+        if self.path.startswith("/sdk/otel/v1/"):
             return self.respond({})
         if self.headers.get("Content-Encoding") == "gzip":
             body = gzip.decompress(body)
@@ -176,20 +183,71 @@ def check_supported_margins():
                                equal_nan=True)
 
 
-def main(fixture, scratch):
+def publish_warm_source(config, scratch):
+    storage = StorageContext(
+        storage_path=str(scratch), experiment_dir_name="warm-source", trial_dir_name="origin"
+    )
+    origin = CorrectionPPO(config=config, storage=storage)
+    try:
+        origin.save_to_path(scratch / "ancestor")
+        parent = origin.save_to_path(scratch / "parent")
+    finally:
+        origin.stop()
+    verified = require_correction_checkpoint(
+        parent, config=config.to_dict(), blob_store=config.checkpoint_blob_store,
+    )
+    assert len(verified.provenance.chain) == 2
+    return parent, verified.provenance
+
+
+def check_finished_restore(rows, path, tracker, trial, experiment):
+    record = TrainingRunRecord.read(path)
+    replace(record, tracker_receipt=None).write(path)
+    rows[5] = {**rows[4], "_step": 5, "training_iteration": 5}
+
+    def restore_finished():
+        return tune.Tuner.restore(str(experiment), trainable=RollbackPPO).fit()
+
+    for verify in (lambda: tracker.on_experiment_end([trial]), restore_finished):
+        error = expect_refusal(verify, CorrectionTrackerDeliveryError)
+        assert "unexpected W&B history row for training iteration 5" in error, error
+        assert "no verified tracker receipt" in expect_refusal(
+            lambda: TrainingRunRecord.read(path), TrainingRunRecordError,
+        )
+    del rows[5]
+    restore_finished()
+    assert TrainingRunRecord.read(path) == record
+
+
+def check_bundle(record, path, scratch, bundle_tool):
+    directory = scratch / "bundle"
+    for name in ("artifacts", "blobs"):
+        (directory / name).mkdir(parents=True)
+    contract = subprocess.check_output([bundle_tool, "--contract"], text=True).strip()
+    table = Path(actor.__file__).with_name(actor.OPERATION_TABLE_FILENAME)
+    archive = directory / "policy.pt"
+    torch.manual_seed(17)
+    archive.write_bytes(actor.script_actor(actor.CorrectionActor(table), loom_contract=contract))
+    # This fixture adopts the archive through the registry, finalizes the
+    # bundle into both stores, and cold-imports it before returning the root.
+    bundle = codec.decode_reference(json.loads(subprocess.check_output([bundle_tool, archive, directory])))
+    store = native.ArtifactStore(str(directory / "artifacts"))
+    foreign = native.ArtifactRootReference("loom.pnr.correction_policy", (1, 0), bundle.artifact)
+    assert "wrong Artifact schema" in expect_refusal(
+        lambda: replace(record, exported_bundle_roots=(foreign,)).write(path, artifact_store=store),
+    )
+    replace(record, exported_bundle_roots=(bundle,)).write(path, artifact_store=store)
+    assert TrainingRunRecord.read(path, artifact_store=store).exported_bundle_roots == (bundle,)
+
+
+def main(fixture, scratch, bundle_tool=None):
     check_supported_margins()
     directory = scratch / "corpus"
     env, _, binding, _ = prepare_corpus(directory, fixture)
     blobs = scratch / "checkpoint-blobs"
     blobs.mkdir()
-    artifacts = scratch / "bundles"
-    artifacts.mkdir()
-    bundle_store = native.ArtifactStore(str(artifacts))
-    bundle = codec.decode_reference(json.loads(
-        subprocess.check_output([fixture, artifacts, "--corpus"])
-    )["bundle_root"])
     config = (
-        CorrectionPPOConfig(algo_class=RollbackPPO)
+        CorrectionPPOConfig()
         .environment(env_config={"failure_marker": str(scratch / "rolled-back")})
         .env_runners(num_env_runners=1, rollout_fragment_length=1)
         .learners(num_learners=0, num_gpus_per_learner=0)
@@ -221,6 +279,9 @@ def main(fixture, scratch):
                     address="local", num_cpus=3, num_gpus=0, object_store_memory=100 * 1024 * 1024,
                     include_dashboard=False, _temp_dir=f"/proc/{os.getpid()}/fd/{fd}/ray",
                 )
+                parent, warm_provenance = publish_warm_source(config, scratch)
+                config = config.copy().environment(env_config={"warm_source": str(parent)})
+                config.algo_class = RollbackPPO
                 tracker = CorrectionWandbCallback(
                     entity=_ENTITY, project=_PROJECT, name=_NAME, timeout=25,
                     settings=wandb.Settings(base_url=server.url, mode="online", console="off",
@@ -250,6 +311,7 @@ def main(fixture, scratch):
                 check_metrics(result, rows, config)
                 trial = SimpleNamespace(trial_id=result.metrics["trial_id"])
                 receipt = tracker.receipt
+                check_finished_restore(rows, path, tracker, trial, scratch / _NAME)
                 server.alter_rate = True
                 error = expect_refusal(lambda: tracker.on_experiment_end([trial]), CorrectionTrackerDeliveryError)
                 assert "diagnostics differ for training iteration 4" in error, error
@@ -286,7 +348,8 @@ def main(fixture, scratch):
     assert record.tracker_receipt == receipt
     first, last = record.checkpoint_lineage
     assert [first.training_iteration, last.training_iteration] == [2, 4]
-    assert last.parent == first.identity
+    assert first.provenance.chain[1:] == warm_provenance.chain
+    assert last.provenance.chain[1:] == first.provenance.chain
     assert all(Path(entry.checkpoint).is_dir() for entry in record.checkpoint_lineage)
     pending = scratch / "pending.json"
     replace(record, tracker_receipt=None).write(pending)
@@ -312,10 +375,11 @@ def main(fixture, scratch):
         lambda: replace(record, checkpoint_lineage=(last, first)).canonical_bytes(),
         TrainingRunRecordError,
     )
-    foreign = native.ArtifactRootReference("loom.pnr.correction_policy", (1, 0), bundle.artifact)
-    assert "wrong Artifact schema" in expect_refusal(
-        lambda: replace(record, exported_bundle_roots=(foreign,)).write(path, artifact_store=bundle_store),
+    shortened = replace(last, provenance=replace(last.provenance, chain=last.provenance.chain[:-1]))
+    assert "lineage is out of order" in expect_refusal(
+        lambda: replace(record, checkpoint_lineage=(first, shortened)).canonical_bytes(),
+        TrainingRunRecordError,
     )
-    replace(record, exported_bundle_roots=(bundle,)).write(path, artifact_store=bundle_store)
+    if bundle_tool is not None:
+        check_bundle(record, path, scratch, bundle_tool)
     assert path.read_bytes() == codec.canonical_bytes(json.loads(path.read_bytes()))
-    assert TrainingRunRecord.read(path, artifact_store=bundle_store).exported_bundle_roots == (bundle,)

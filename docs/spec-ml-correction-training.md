@@ -779,11 +779,11 @@ recipe, sampling seal's environment fingerprint, three split manifest
 digests, seed, and Tune placement request.
 
 The driver writes the pending record before training, with a null
-`tracker_receipt`. Each checkpoint append uses the verified checkpoint
-identity and immediate parent from `CheckpointProvenance`, together with
-the saved iteration and path. Iterations increase along the surviving
-lineage, and each entry after the first names its predecessor as parent.
-The first entry can reference an earlier warm-start checkpoint. A rollback
+`tracker_receipt`. Each checkpoint append retains the full, newest-first
+`CheckpointProvenance` chain, together with the saved iteration and path.
+Iterations increase along the surviving lineage. Each entry after the
+first extends its predecessor's chain by one identity. The first entry
+retains all ancestors of a warm-start checkpoint. A rollback
 trims the record to the verified restore checkpoint. An append failure
 fails the run, including when Tune catches the save callback's exception.
 The completed record is published atomically after delivery verification.
@@ -799,7 +799,9 @@ in the run's nonsemantic training configuration. Each trial attempt
 gets a fresh W&B run ID under the same project. When Tune retries or
 resumes from a checkpoint, the callback retains expectations through the
 restored iteration. Uploaded rows from superseded iterations remain in the
-earlier run's history.
+earlier run's history. Tune saves the active W&B run ID with the callback
+state. Verification scans that run's complete history, including when Tune
+restores a finished trial without opening a new attempt.
 After Tune flushes the log, the callback scans the surviving ranges
 through the W&B public API, bypassing its history cache. It requires exactly
 one row per surviving iteration and compares every diagnostic value in its
