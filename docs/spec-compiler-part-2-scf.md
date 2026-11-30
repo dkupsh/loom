@@ -1925,7 +1925,9 @@ common refusal. Exact Fabric refusals carry the rejected operation's full
 signature or memory contract. Completed replay mismatches carry their count
 under `functional_mismatch`. Terminal Schedule refusals retain their loop
 references and typed SCoP reasons. The CLI and the application pair decision
-use a common ownership refusal only when every terminal cause agrees.
+use a common ownership refusal only when every terminal cause agrees. Pair
+diagnostics carry the same typed causes, including the exact Fabric
+capability when the terminal decisions have multiple causes.
 An empty frontier with omitted coordinate, materialization, evaluation, replay,
 or promotion work remains incomplete even before any candidate is retained.
 The frontier policy digest identifies this replay allocation rule.

@@ -7,6 +7,7 @@
 #include <cstdint>
 
 namespace loom::dse {
+struct CompletedPreMappingNoFeasibleCandidate;
 struct IncompletePreMappingExploration;
 struct ResourceTimeMappingFunnel;
 } // namespace loom::dse
@@ -78,7 +79,8 @@ void emitApplicationMappingDiagnostics(
 /// ApplicationMappingExecution exists. The detailed planning/checkpoint
 /// diagnostics remain emitted by their existing owners.
 void emitApplicationPairDecisionDiagnostics(
-    const ApplicationPairDecisionRecord &decision);
+    const ApplicationPairDecisionRecord &decision,
+    const dse::CompletedPreMappingNoFeasibleCandidate *noFeasible = nullptr);
 
 /// Shared presentation-only projection used by diagnostics and product
 /// visualization. The decision record remains the semantic owner.

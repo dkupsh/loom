@@ -461,7 +461,7 @@ llvm::Expected<ApplicationBuildPreparationOutcome> prepareApplicationBuildImpl(
             : toString(disposition),
         noFeasible->sourceHostOnlyRuntimePicoseconds, *invocationRunKey, false,
         request.portfolioInput);
-    emitApplicationPairDecisionDiagnostics(decision);
+    emitApplicationPairDecisionDiagnostics(decision, noFeasible);
     return ApplicationBuildPreparationOutcome{std::move(*noFeasible)};
   }
 

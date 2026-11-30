@@ -1,6 +1,6 @@
-# The exact product Fabric admits only plain non-volatile accesses. A candidate
-# carrying the atomic_access memory contract is refused before Mapping, the pair
-# decision names the class, and the program keeps its verified host path.
+# The atomic_access candidate is refused before Mapping. The pair lists the
+# exact memory-contract refusal alongside the other terminal refusals, and
+# the program keeps its verified host path.
 # RUN: rm -rf %t.deployment
 # RUN: clang -std=c11 -O1 -ffp-contract=off -fno-math-errno \
 # RUN:   %S/Inputs/product_atomic_access.c -o %t.native
@@ -11,7 +11,9 @@
 # RUN:   --loom-deploy-output=%t.deployment \
 # RUN:   --loom-mapping-wall-time-limit-ms=%loom-timeout-medium-ms \
 # RUN:   > %t.build.stdout 2> %t.build.stderr
-# RUN: grep 'loom_pre_mapping_exact_hardware_incompatible' %t.build.stderr
-# RUN: grep '"disposition":"exact_hardware_incompatible"' %t.build.stderr
+# RUN: grep 'loom_pre_mapping_no_feasible_candidate' %t.build.stderr
+# RUN: grep '"disposition":"no_promising_candidate"' %t.build.stderr | \
+# RUN:   grep '"refusal_causes":' | grep '"rejection_kind":"non_finalizable"' | \
+# RUN:   grep '"memory_contract":"atomic_access","rejection_kind":"exact_fabric_inadmissible"'
 # RUN: grep 'with the atomic_access memory contract' %t.build.stderr
 # RUN: grep '"host_only_baseline_complete":true' %t.build.stderr

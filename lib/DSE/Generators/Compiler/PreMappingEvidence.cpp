@@ -512,6 +512,27 @@ llvm::json::Object serializePreMappingSelectionEvidence(
   return object;
 }
 
+llvm::json::Array serializePreMappingRefusalCauses(
+    const CompletedPreMappingNoFeasibleCandidate &outcome) {
+  llvm::json::Array causes;
+  for (const auto &cause : outcome.refusalCauses)
+    causes.push_back(serializeOwnershipRejection(cause));
+  std::vector<frontend::StructuredScopRefusalKind> scheduleKinds;
+  for (const auto &refusal : outcome.scheduleRefusals)
+    if (!llvm::is_contained(scheduleKinds, refusal.kind)) {
+      scheduleKinds.push_back(refusal.kind);
+      causes.push_back(llvm::json::Object{
+          {"rejection_kind", "schedule_refusal"},
+          {"refusal_kind",
+           frontend::structuredScopRefusalKindSpelling(refusal.kind)}});
+    }
+  if (outcome.functionallyRefutedCandidates)
+    causes.push_back(llvm::json::Object{
+        {"rejection_kind", "functional_mismatch"},
+        {"rejected_candidates", outcome.functionallyRefutedCandidates}});
+  return causes;
+}
+
 llvm::json::Object serializePreMappingNoFeasibleEvidence(
     const CompletedPreMappingNoFeasibleCandidate &outcome) {
   llvm::json::Object object{
@@ -525,26 +546,8 @@ llvm::json::Object serializePreMappingNoFeasibleEvidence(
   addOwnershipRefusals(object, outcome.dispositions,
                        outcome.finalizationRejections);
   addScheduleRefusals(object, outcome.scheduleRefusals);
-  if (!outcome.refusalCauses.empty() || outcome.functionallyRefutedCandidates ||
-      !outcome.scheduleRefusals.empty()) {
-    llvm::json::Array causes;
-    for (const auto &cause : outcome.refusalCauses)
-      causes.push_back(serializeOwnershipRejection(cause));
-    std::vector<frontend::StructuredScopRefusalKind> scheduleKinds;
-    for (const auto &refusal : outcome.scheduleRefusals)
-      if (!llvm::is_contained(scheduleKinds, refusal.kind)) {
-        scheduleKinds.push_back(refusal.kind);
-        causes.push_back(llvm::json::Object{
-            {"rejection_kind", "schedule_refusal"},
-            {"refusal_kind",
-             frontend::structuredScopRefusalKindSpelling(refusal.kind)}});
-      }
-    if (outcome.functionallyRefutedCandidates)
-      causes.push_back(llvm::json::Object{
-          {"rejection_kind", "functional_mismatch"},
-          {"rejected_candidates", outcome.functionallyRefutedCandidates}});
+  if (auto causes = serializePreMappingRefusalCauses(outcome); !causes.empty())
     object["refusal_causes"] = std::move(causes);
-  }
   return object;
 }
 
