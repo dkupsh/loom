@@ -1,5 +1,6 @@
 #include "Simulator/NativeSimulationOracle.h"
 
+#include "NativeAllocatorRuntime.h"
 #include "NativeExecutionSupport.h"
 #include "SimulationWireInternal.h"
 #include "StructuredProgramNativeExecutionInternal.h"
@@ -1193,9 +1194,15 @@ llvm::Expected<NativeProgramExecutionResult> executePreparedProgramModule(
   std::unique_ptr<llvm::orc::LLJIT> targetJit = std::move(*targetJitOrError);
 
   CallbackNames callbackNames;
+  std::optional<NativeAllocatorRuntimeEvidence> allocatorRuntime;
   std::optional<WorkloadCaptureContext> workloadCapture;
   llvm::Error preparation =
       native->withModuleDo([&](llvm::Module &module) -> llvm::Error {
+        auto verifiedAllocator =
+            native_detail::verifyNativeAllocatorRuntime(module);
+        if (!verifiedAllocator)
+          return verifiedAllocator.takeError();
+        allocatorRuntime = std::move(*verifiedAllocator);
         if (llvm::Error error =
                 detail::retargetStructuredOracle(module, *targetJit))
           return error;
@@ -1234,6 +1241,7 @@ llvm::Expected<NativeProgramExecutionResult> executePreparedProgramModule(
   auto observations = buildObservations(*structured, *input, *plans, capture);
   if (!observations)
     return observations.takeError();
+  observations->allocatorRuntime = std::move(allocatorRuntime);
   return NativeProgramExecutionResult{std::move(*observations)};
 }
 

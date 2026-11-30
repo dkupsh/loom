@@ -1,11 +1,13 @@
 #include "Frontend/Executable/CompilerTargetLinker.h"
 
+#include "Common/LLVMCallBoundary.h"
 #include "Frontend/Executable/ExecutableElf.h"
 
 #include "lld/Common/Driver.h"
 
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/IR/Module.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FileUtilities.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -21,6 +23,20 @@
 LLD_HAS_DRIVER(elf)
 
 namespace loom {
+
+char CompilerTargetDeallocatorUnavailable::ID = 0;
+
+void CompilerTargetDeallocatorUnavailable::log(llvm::raw_ostream &stream) const {
+  stream << "compiler_target_link_unsupported_deallocator: static guest "
+            "cannot resolve '"
+         << symbol_ << "'";
+}
+
+std::error_code
+CompilerTargetDeallocatorUnavailable::convertToErrorCode() const {
+  return std::make_error_code(std::errc::not_supported);
+}
+
 namespace {
 
 llvm::Error invalid(const llvm::Twine &message) {
@@ -59,6 +75,17 @@ createWorkspaceFile(llvm::StringRef directory, llvm::StringRef model,
 }
 
 } // namespace
+
+llvm::Error requireGuestDeallocatorProviders(const llvm::Module &module) {
+  for (const auto &symbol : nativeAllocatorSymbols) {
+    if (symbol.kind != NativeAllocatorSymbolKind::Deallocator)
+      continue;
+    auto *value = module.getNamedValue(symbol.name);
+    if (value && value->isDeclaration() && !value->use_empty())
+      return llvm::make_error<CompilerTargetDeallocatorUnavailable>(symbol.name);
+  }
+  return llvm::Error::success();
+}
 
 llvm::Expected<std::vector<std::uint8_t>> linkCompilerTargetExecutable(
     llvm::ArrayRef<std::uint8_t> objectBytes,
@@ -125,8 +152,16 @@ llvm::Expected<std::vector<std::uint8_t>> linkCompilerTargetExecutable(
   llvm::raw_svector_ostream stderrStream(stderrStorage);
   const lld::Result result = lld::lldMain(arguments, stdoutStream, stderrStream,
                                           {{lld::Gnu, &lld::elf::link}});
-  if (result.retCode != 0)
+  if (result.retCode != 0) {
+    llvm::SmallVector<llvm::StringRef> lines;
+    stderrStream.str().split(lines, '\n');
+    for (auto line : lines)
+      if (line.consume_front("ld.lld: error: undefined symbol: "))
+        if (const auto *symbol = findNativeAllocatorSymbol(line.trim());
+            symbol && symbol->kind == NativeAllocatorSymbolKind::Deallocator)
+          return llvm::make_error<CompilerTargetDeallocatorUnavailable>(symbol->name);
     return invalid("LLD failed: " + stderrStream.str());
+  }
   if (!result.canRunAgain)
     return invalid("LLD completed without preserving reentrant state");
 

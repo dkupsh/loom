@@ -463,6 +463,7 @@ int main(int argc, char **argv) {
   compilationOptions.raising.applyPassManagerCommandLineOptions = true;
   compilationOptions.lowering.applyPassManagerCommandLineOptions = true;
 
+  constexpr auto invocationRuntime = loom::InvocationRuntime::NativeJit;
   std::optional<loom::frontend::PreMappingCompilation> compiled;
   std::vector<loom::dse::DsePlanGenerateInvocationRecords>
       planGenerateInvocations;
@@ -486,7 +487,8 @@ int main(int argc, char **argv) {
     if (!protocolRoots)
       return reportError(protocolRoots.takeError());
     loom::dse::PreMappingExplorationOptions exploration{
-        {compilationOptions.lowering,
+        {invocationRuntime,
+         compilationOptions.lowering,
          {loom::evaluation::MetricRequestOrdinal(0),
           loom::ResolvedObjectiveDirection::Minimize,
           loom::dse::singlePreMappingSelectionLimit},
@@ -599,8 +601,8 @@ int main(int argc, char **argv) {
         ownershipOptions.forallOwnershipShape,
         ownershipOptions.directCallSpecializationShape};
     auto owned = loom::frontend::materializeStructuredSpatialOwnershipDecision(
-        explicitInput->structuredProgram, {*callable}, ownershipDecision,
-        design->roots().front(), applicationEntry);
+        invocationRuntime, explicitInput->structuredProgram, {*callable},
+        ownershipDecision, design->roots().front(), applicationEntry);
     if (!owned)
       return reportError(owned.takeError());
     auto executionShapes =
@@ -655,8 +657,8 @@ int main(int argc, char **argv) {
         ownershipOptions.forallOwnershipShape,
         ownershipOptions.directCallSpecializationShape};
     auto owned = loom::frontend::materializeStructuredSpatialOwnershipDecision(
-        explicitInput->structuredProgram, {*operation}, ownershipDecision,
-        design->roots().front(), applicationEntry);
+        invocationRuntime, explicitInput->structuredProgram, {*operation},
+        ownershipDecision, design->roots().front(), applicationEntry);
     if (!owned)
       return reportError(owned.takeError());
     auto executionShapes =
@@ -749,8 +751,8 @@ int main(int argc, char **argv) {
   }
 
   if (!applicationWorkloadSetFilename.empty()) {
-    auto roots =
-        view.projectRootThreadLaunchesReachableFromAbiEntry(applicationEntry);
+    auto roots = view.projectRootThreadLaunchesReachableFromAbiEntry(
+        applicationEntry, invocationRuntime);
     if (!roots)
       return reportError(roots.takeError());
     std::vector<loom::ArtifactRootReference> workloads;

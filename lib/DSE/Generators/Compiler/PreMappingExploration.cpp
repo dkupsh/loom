@@ -1538,8 +1538,8 @@ exploreStructuredCompilationToPreMapping(
       const auto &view = imported->view();
       llvm::Expected<PreMappingMaterializedProjection> derived = [&]() {
         WorkTimer timer(frontierAccounting.programMaterializations);
-        return projectPreMappingMaterializedCandidate(view, *systemView,
-                                                      *entrySymbol);
+        return projectPreMappingMaterializedCandidate(
+            view, *systemView, *entrySymbol, options.ownership.runtime);
       }();
       if (!derived)
         return derived.takeError();

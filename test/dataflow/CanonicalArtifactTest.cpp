@@ -1495,40 +1495,47 @@ module {
 )mlir";
   auto artifact = finalize(test, source);
   const auto &view = artifact.view();
-  auto roots = take(test,
-      view.projectRootThreadLaunchesReachableFromAbiEntry("direct_entry"));
+  auto roots =
+      take(test, view.projectRootThreadLaunchesReachableFromAbiEntry(
+                     "direct_entry", loom::InvocationRuntime::AttributeOnly));
   require(test, roots.size() == 1, "direct invoke did not reach the root");
   auto paths = take(test, view.projectRootThreadInvocationPathsFromAbiEntry(
-                              "direct_entry", roots.front()));
+                              "direct_entry", roots.front(),
+                              loom::InvocationRuntime::AttributeOnly));
   require(test, paths.size() == 1 && paths.front().calls.size() == 1 &&
                     llvm::isa<mlir::LLVM::InvokeOp>(
                         paths.front().calls.front().getOperation()),
           "direct path lost its invoke edge");
-  auto absent = take(test,
-      view.projectRootThreadLaunchesReachableFromAbiEntry("absent_entry"));
+  auto absent =
+      take(test, view.projectRootThreadLaunchesReachableFromAbiEntry(
+                     "absent_entry", loom::InvocationRuntime::AttributeOnly));
   require(test, absent.empty(), "an uncalled owner became reachable");
-  auto siblingRoots = take(test,
-      view.projectRootThreadLaunchesReachableFromAbiEntry("sibling_entry"));
+  auto siblingRoots =
+      take(test, view.projectRootThreadLaunchesReachableFromAbiEntry(
+                     "sibling_entry", loom::InvocationRuntime::AttributeOnly));
   require(test, siblingRoots == roots,
           "unrelated recursion changed the reachable root");
-  auto siblingPaths = take(test,
-      view.projectRootThreadInvocationPathsFromAbiEntry("sibling_entry",
-                                                       roots.front()));
+  auto siblingPaths =
+      take(test, view.projectRootThreadInvocationPathsFromAbiEntry(
+                     "sibling_entry", roots.front(),
+                     loom::InvocationRuntime::AttributeOnly));
   require(test, siblingPaths.size() == 1 &&
                     siblingPaths.front().calls.size() == 1,
           "unrelated recursion changed the exact root invocation path");
   auto nocallbackRoots = take(
-      test,
-      view.projectRootThreadLaunchesReachableFromAbiEntry("nocallback_entry"));
+      test, view.projectRootThreadLaunchesReachableFromAbiEntry(
+                "nocallback_entry", loom::InvocationRuntime::AttributeOnly));
   require(test, nocallbackRoots == roots,
           "a nocallback declaration obscured the reachable root");
   auto privateSlotRoots =
       take(test, view.projectRootThreadLaunchesReachableFromAbiEntry(
-                     "private_callback_slot_entry"));
+                     "private_callback_slot_entry",
+                     loom::InvocationRuntime::AttributeOnly));
   require(test, privateSlotRoots == roots,
           "a private slot with traceable loads obscured the reachable root");
   auto callbackPaths = view.projectRootThreadInvocationPathsFromAbiEntry(
-      "escaped_callback_entry", roots.front());
+      "escaped_callback_entry", roots.front(),
+      loom::InvocationRuntime::AttributeOnly);
   require(test,
           !callbackPaths && llvm::errorToErrorCode(callbackPaths.takeError()) ==
                                 std::errc::not_supported,
@@ -1538,7 +1545,8 @@ module {
         "escaped_callback_entry", "callback_only_entry", "stored_callback_entry",
         "global_callback_entry", "chained_callback_entry",
         "inline_assembly_entry", "assembly_callback_entry"}) {
-    auto unproved = view.projectRootThreadLaunchesReachableFromAbiEntry(entry);
+    auto unproved = view.projectRootThreadLaunchesReachableFromAbiEntry(
+        entry, loom::InvocationRuntime::AttributeOnly);
     require(test, !unproved, "an unproved closure was admitted");
     require(test, llvm::errorToErrorCode(unproved.takeError()) ==
                       std::errc::not_supported,
@@ -1552,13 +1560,84 @@ module {
   auto moduleAssembly = finalize(test, moduleAssemblySource);
   auto moduleAssemblyRoots =
       moduleAssembly.view().projectRootThreadLaunchesReachableFromAbiEntry(
-          "direct_entry");
+          "direct_entry", loom::InvocationRuntime::AttributeOnly);
   require(test, !moduleAssemblyRoots &&
                     llvm::errorToErrorCode(moduleAssemblyRoots.takeError()) ==
                         std::errc::not_supported,
           "module assembly acquired a closed root invocation proof");
 
   const std::string modulePrefix = source.substr(0, source.find_last_of('}'));
+  const std::string heapCallback = modulePrefix + R"mlir(
+  llvm.func @malloc(i64) -> !llvm.ptr
+  llvm.func @_ZdlPvm(!llvm.ptr, i64)
+  llvm.func @register_heap_callback(%descriptor: !llvm.ptr, %target: !llvm.ptr) {
+    %offset = llvm.mlir.constant(8 : i64) : i64
+    %slot = llvm.getelementptr %descriptor[%offset]
+        : (!llvm.ptr, i64) -> !llvm.ptr, i8
+    %heap = llvm.load %slot : !llvm.ptr -> !llvm.ptr
+    llvm.store %target, %heap : !llvm.ptr, !llvm.ptr
+    llvm.return
+  }
+  llvm.func @heap_callback_entry() {
+    %one = llvm.mlir.constant(1 : i64) : i64
+    %eight = llvm.mlir.constant(8 : i64) : i64
+    %descriptor = llvm.alloca %one x !llvm.array<2 x ptr> : (i64) -> !llvm.ptr
+    %slot = llvm.getelementptr %descriptor[%eight]
+        : (!llvm.ptr, i64) -> !llvm.ptr, i8
+    %heap = llvm.call @malloc(%eight) : (i64) -> !llvm.ptr
+    llvm.store %heap, %slot : !llvm.ptr, !llvm.ptr
+    %target = llvm.mlir.addressof @owner : !llvm.ptr
+    llvm.call @register_heap_callback(%descriptor, %target)
+        : (!llvm.ptr, !llvm.ptr) -> ()
+    %relocated = llvm.call @malloc(%eight) : (i64) -> !llvm.ptr
+    "llvm.intr.memmove"(%relocated, %heap, %eight) <{isVolatile = false}>
+        : (!llvm.ptr, !llvm.ptr, i64) -> ()
+    %loaded = llvm.load %relocated : !llvm.ptr -> !llvm.ptr
+    llvm.call @inspect(%loaded) : (!llvm.ptr) -> ()
+    llvm.call @_ZdlPvm(%heap, %eight) : (!llvm.ptr, i64) -> ()
+    llvm.call @_ZdlPvm(%relocated, %eight) : (!llvm.ptr, i64) -> ()
+    llvm.call @owner() : () -> ()
+    llvm.return
+  }
+)mlir";
+  auto heap = finalize(test, heapCallback + "}");
+  auto nativeRoots = take(
+      test, heap.view().projectRootThreadLaunchesReachableFromAbiEntry(
+                "heap_callback_entry", loom::InvocationRuntime::NativeJit));
+  auto heapControl =
+      take(test, heap.view().projectRootThreadLaunchesReachableFromAbiEntry(
+                     "direct_entry", loom::InvocationRuntime::AttributeOnly));
+  require(test, nativeRoots == heapControl && nativeRoots.size() == 1,
+          "the native heap callback proof changed the direct root");
+  auto requireHeapRefusal = [&](const auto &artifact,
+                                loom::InvocationRuntime runtime) {
+    auto result =
+        artifact.view().projectRootThreadLaunchesReachableFromAbiEntry(
+            "heap_callback_entry", runtime);
+    require(test, !result, "an unproved heap callback was admitted");
+    require(test,
+            llvm::errorToErrorCode(result.takeError()) ==
+                std::errc::not_supported,
+            "the heap callback refusal lost its type");
+  };
+  requireHeapRefusal(heap, loom::InvocationRuntime::AttributeOnly);
+  auto replacement = finalize(
+      test,
+      heapCallback + "llvm.func @free(%memory: !llvm.ptr) { llvm.return } }");
+  requireHeapRefusal(replacement, loom::InvocationRuntime::NativeJit);
+  auto hook =
+      finalize(test, heapCallback +
+                         "llvm.mlir.global internal @__free_hook() : !llvm.ptr "
+                         "{ %null = llvm.mlir.zero : !llvm.ptr llvm.return "
+                         "%null : !llvm.ptr } }");
+  requireHeapRefusal(hook, loom::InvocationRuntime::NativeJit);
+  auto leaked = heapCallback;
+  leaked.replace(leaked.find("llvm.call @inspect(%loaded)"),
+                 sizeof("llvm.call @inspect(%loaded)") - 1,
+                 "llvm.call @dispatch(%loaded)");
+  auto leak = finalize(test, leaked + "}");
+  requireHeapRefusal(leak, loom::InvocationRuntime::NativeJit);
+
   auto constructed = finalize(test, modulePrefix + R"mlir(
   llvm.mlir.global internal @constructor_slot() : !llvm.ptr {
     %null = llvm.mlir.zero : !llvm.ptr
@@ -1586,7 +1665,7 @@ module {
 )mlir");
   auto unproved =
       constructed.view().projectRootThreadLaunchesReachableFromAbiEntry(
-          "constructor_slot_entry");
+          "constructor_slot_entry", loom::InvocationRuntime::AttributeOnly);
   require(test, !unproved &&
                     llvm::errorToErrorCode(unproved.takeError()) ==
                         std::errc::not_supported,
@@ -1599,7 +1678,7 @@ module {
 )mlir");
   auto destructorPaths =
       destroyed.view().projectRootThreadLaunchesReachableFromAbiEntry(
-          "absent_entry");
+          "absent_entry", loom::InvocationRuntime::AttributeOnly);
   require(test, !destructorPaths &&
                     llvm::errorToErrorCode(destructorPaths.takeError()) ==
                         std::errc::not_supported,
@@ -1614,7 +1693,7 @@ module {
 )mlir");
   auto equivalentPaths =
       equivalent.view().projectRootThreadLaunchesReachableFromAbiEntry(
-          "absent_entry");
+          "absent_entry", loom::InvocationRuntime::AttributeOnly);
   require(test, !equivalentPaths &&
                     llvm::errorToErrorCode(equivalentPaths.takeError()) ==
                         std::errc::not_supported,
@@ -1658,15 +1737,20 @@ module {
 )mlir";
   auto sharedArtifact = finalize(test, source);
   const auto &sharedView = sharedArtifact.view();
-  auto sharedRoots = take(test,
-      sharedView.projectRootThreadLaunchesReachableFromAbiEntry("direct_entry"));
+  auto sharedRoots =
+      take(test, sharedView.projectRootThreadLaunchesReachableFromAbiEntry(
+                     "direct_entry", loom::InvocationRuntime::AttributeOnly));
   require(test, sharedRoots.size() == 1, "shared closure lost its root");
-  auto single = take(test, sharedView.projectRootThreadInvocationPathsFromAbiEntry(
-                              "direct_entry", sharedRoots.front()));
+  auto single =
+      take(test, sharedView.projectRootThreadInvocationPathsFromAbiEntry(
+                     "direct_entry", sharedRoots.front(),
+                     loom::InvocationRuntime::AttributeOnly));
   require(test, single.size() == 1 && single.front().calls.size() == 1,
           "descendant paths changed root multiplicity");
-  auto diamond = take(test, sharedView.projectRootThreadInvocationPathsFromAbiEntry(
-                               "diamond_entry", sharedRoots.front()));
+  auto diamond =
+      take(test, sharedView.projectRootThreadInvocationPathsFromAbiEntry(
+                     "diamond_entry", sharedRoots.front(),
+                     loom::InvocationRuntime::AttributeOnly));
   require(test, diamond.size() == 4, "shared callees collapsed distinct paths");
   std::set<std::vector<mlir::Operation *>> distinct;
   for (const auto &path : diamond) {
@@ -1689,7 +1773,8 @@ module {
     auto unsafeArtifact = finalize(test, unsafe);
     const auto &unsafeView = unsafeArtifact.view();
     for (const char *entry : {"direct_entry", "owner"}) {
-      auto unproved = unsafeView.projectRootThreadLaunchesReachableFromAbiEntry(entry);
+      auto unproved = unsafeView.projectRootThreadLaunchesReachableFromAbiEntry(
+          entry, loom::InvocationRuntime::AttributeOnly);
       require(test, !unproved, "an unsafe descendant of the root was ignored");
       require(test, llvm::errorToErrorCode(unproved.takeError()) ==
                         std::errc::not_supported,

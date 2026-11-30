@@ -46,6 +46,7 @@ struct StructuredProgramFunctionalReplayInvocation final {
   const ::loom::sim::CanonicalSimulationWorkload &simulationWorkload;
   const ::loom::sim::CanonicalSimulationRuntimeInput &simulationRuntimeInput;
   const ::loom::sim::NativeStructuredProgramObservations &sourceObservations;
+  ::loom::InvocationRuntime runtime;
   ::loom::sim::SourceBackedDfgValidationLimits limits;
 };
 

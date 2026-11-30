@@ -35,6 +35,7 @@ struct CanonicalDataflowFunctionalReplayInvocation final {
   const sim::CanonicalSimulationWorkload &simulationWorkload;
   const sim::CanonicalSimulationRuntimeInput &simulationRuntimeInput;
   const sim::NativeStructuredProgramObservations &sourceObservations;
+  InvocationRuntime runtime;
   sim::SourceBackedDfgValidationLimits limits;
 };
 

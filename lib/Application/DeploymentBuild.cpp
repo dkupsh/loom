@@ -479,6 +479,8 @@ llvm::Expected<FinalizedInstructionCoreBinary> buildInstructionBinary(
                  entry.spatialInvocation.has_value();
         }))
       return invalid("InstructionCore invocation graph has no selected root");
+  if (llvm::Error error = requireGuestDeallocatorProviders(**module))
+    return error;
   auto object = emitCompilerTargetObject(std::move(*module), target.binding());
   if (!object)
     return object.takeError();
@@ -528,6 +530,8 @@ llvm::Expected<deployment::FinalizedDeployment> buildApplicationHostOnlyDeployme
                                                  prepared.sourceInvocation);
   if (!module)
     return module.takeError();
+  if (llvm::Error error = requireGuestDeallocatorProviders(**module))
+    return error;
   auto object = emitCompilerTargetObject(std::move(*module), targets->host().binding());
   if (!object)
     return object.takeError();
@@ -631,8 +635,10 @@ llvm::Expected<ApplicationDeploymentArtifacts> buildApplicationDeployment(
       imported->mapping.view().dataflowIdentity()};
   auto invocationPlan = detail::deriveApplicationSpatialInvocationPlan(
       imported->dataflow->view(), prepared.sourceInvocation.entrySymbol,
+      InvocationRuntime::AttributeOnly,
       (*software)->compilation.structuredProgram, prepared.preMappingWorkload,
-      prepared.preMappingRuntimeInput, artifacts, (*software)->invocationCaptureByteLimit);
+      prepared.preMappingRuntimeInput, artifacts,
+      (*software)->invocationCaptureByteLimit);
   if (!invocationPlan)
     return invocationPlan.takeError();
   std::vector<dataflow::RootThreadLaunchRef> invocationRoots;
@@ -664,6 +670,8 @@ llvm::Expected<ApplicationDeploymentArtifacts> buildApplicationDeployment(
   if (llvm::Error error =
           validateModuleCompilerTarget(**hostModule, targets->host().binding()))
     return std::move(error);
+  if (llvm::Error error = requireGuestDeallocatorProviders(**hostModule))
+    return error;
   auto hostObject = emitCompilerTargetObject(std::move(*hostModule),
                                              targets->host().binding());
   if (!hostObject)

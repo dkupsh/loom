@@ -193,6 +193,7 @@ private:
 };
 
 StructuredOwnershipInvocation::StructuredOwnershipInvocation(
+    InvocationRuntime runtime,
     const frontend::StructuredProgramCandidate &generationParent,
     const frontend::StructuredProgramCandidate &sourceProgram,
     const sim::CanonicalSimulationWorkload &workload,
@@ -206,12 +207,11 @@ StructuredOwnershipInvocation::StructuredOwnershipInvocation(
     const StructuredOwnershipSharedEvaluation *sharedEvaluation,
     ExecutionControlView executionControl,
     bool generationParentFunctionallyVerified)
-    : impl_(std::make_unique<Impl>(generationParent, sourceProgram, workload,
-                                   runtimeInput, fabric, config, lowering,
-                                   candidateWorkerCount, functionalReplayLimits,
-                                   sourceProvenance, sharedEvaluation,
-                                   executionControl,
-                                   generationParentFunctionallyVerified)) {}
+    : impl_(std::make_unique<Impl>(
+          runtime, generationParent, sourceProgram, workload, runtimeInput,
+          fabric, config, lowering, candidateWorkerCount,
+          functionalReplayLimits, sourceProvenance, sharedEvaluation,
+          executionControl, generationParentFunctionallyVerified)) {}
 
 StructuredOwnershipInvocation::~StructuredOwnershipInvocation() = default;
 
@@ -454,6 +454,7 @@ llvm::Error detail::StructuredOwnershipInvocationAccess::prepareGeneration(
       runtimeInput.identity() != impl.runtimeInput.identity() ||
       fabric.reference() != impl.fabric.reference())
     return invalidOwnershipInvocation("Generate inputs differ from the bound invocation");
+  options.runtime = impl.runtime;
   options.lowering = impl.lowering;
   options.candidateWorkerCount = impl.candidateWorkerCount;
   if (!impl.generationParentReference) {

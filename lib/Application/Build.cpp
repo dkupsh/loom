@@ -247,16 +247,18 @@ llvm::Expected<std::variant<std::vector<ArtifactRootReference>,
 publishApplicationWorkloads(
     const frontend::PublishedPreMappingCompilation &published,
     const dataflow::CanonicalDataflowArtifact &canonical,
-    llvm::StringRef entrySymbol, const ArtifactStore &artifacts) {
+    llvm::StringRef entrySymbol, InvocationRuntime runtime,
+    const ArtifactStore &artifacts) {
   const auto &view = canonical.view();
-  auto roots = view.projectRootThreadLaunchesReachableFromAbiEntry(entrySymbol);
+  auto roots =
+      view.projectRootThreadLaunchesReachableFromAbiEntry(entrySymbol, runtime);
   if (!roots)
     return roots.takeError();
 
   std::vector<ArtifactRootReference> workloads;
   for (dataflow::RootThreadLaunchRef root : *roots) {
-    auto invocationPaths =
-        view.projectRootThreadInvocationPathsFromAbiEntry(entrySymbol, root);
+    auto invocationPaths = view.projectRootThreadInvocationPathsFromAbiEntry(
+        entrySymbol, root, runtime);
     if (!invocationPaths)
       return invocationPaths.takeError();
     if (llvm::any_of(*invocationPaths,
@@ -279,7 +281,8 @@ publishApplicationWorkloads(
           launch.rootThreadLaunch != root)
         return;
       auto coordinates = view.enumerateStaticDenseCoordinates(
-          launch, runtime::gem5MaximumDynamicSpatialInvocations, entrySymbol);
+          launch, runtime::gem5MaximumDynamicSpatialInvocations, entrySymbol,
+          runtime);
       if (!coordinates) {
         workloadError = coordinates.takeError();
         return;
@@ -365,6 +368,11 @@ llvm::Expected<ApplicationBuildPreparationOutcome> prepareApplicationBuildImpl(
     const ArtifactStore &artifacts, const BlobStore &blobs) {
   ApplicationBuildOperationTimer timer(
       ApplicationBuildOperation::ApplicationPreparation);
+  if (request.preMappingOptions.ownership.runtime !=
+      InvocationRuntime::AttributeOnly)
+    return invalid("application deployment requires the static guest runtime");
+  if (llvm::Error error = requireGuestDeallocatorProviders(finalLinkedModule))
+    return error;
   if (llvm::Error error = dse::registerProductionDseOwners())
     return std::move(error);
   std::optional<ArtifactRootReference> edaPredictionModelWeight;
@@ -633,6 +641,7 @@ llvm::Expected<ApplicationBuildPreparationOutcome> prepareApplicationBuildImpl(
       const MonotonicClock::time_point projectionBegin = MonotonicClock::now();
       auto computedProjection = dse::projectResourceTimeDataflow(
           dataflowView, *systemView, request.sourceInvocation.entrySymbol,
+          request.preMappingOptions.ownership.runtime,
           planningRecord.estimatedRuntimePicoseconds,
           planningRecord.launchEstimates, &*platformModel,
           physicalModelSupport);
@@ -869,7 +878,8 @@ llvm::Expected<ApplicationBuildPreparationOutcome> prepareApplicationBuildImpl(
         return published.takeError();
       auto workloads = publishApplicationWorkloads(
           *published, pending->compilation.compilation.canonicalDataflow,
-          request.sourceInvocation.entrySymbol, artifacts);
+          request.sourceInvocation.entrySymbol,
+          request.preMappingOptions.ownership.runtime, artifacts);
       if (!workloads)
         return workloads.takeError();
       if (auto *unsupported =
@@ -899,9 +909,11 @@ llvm::Expected<ApplicationBuildPreparationOutcome> prepareApplicationBuildImpl(
           pending->compilation.compilation.canonicalDataflow.view();
       auto invocationPreflight = detail::deriveApplicationSpatialInvocationPlan(
           invocationDataflow, request.sourceInvocation.entrySymbol,
-          published->structuredProgram, completed.workload, completed.runtimeInput,
-          artifacts,
-          request.preMappingOptions.ownership.functionalReplayLimits.maxRetainedCaptureBytes);
+          request.preMappingOptions.ownership.runtime,
+          published->structuredProgram, completed.workload,
+          completed.runtimeInput, artifacts,
+          request.preMappingOptions.ownership.functionalReplayLimits
+              .maxRetainedCaptureBytes);
       if (!invocationPreflight) {
         const std::string diagnostic =
             llvm::toString(invocationPreflight.takeError());
@@ -1150,7 +1162,19 @@ llvm::Expected<ApplicationBuildPreparationOutcome> prepareApplicationBuild(
     return outcome;
 
   llvm::Error error = outcome.takeError();
-  const std::string diagnostic = llvm::toString(std::move(error));
+  std::optional<std::string> guestDeallocator;
+  std::string diagnostic;
+  llvm::handleAllErrors(
+      std::move(error),
+      [&](const CompilerTargetDeallocatorUnavailable &refusal) {
+        guestDeallocator = refusal.symbol().str();
+        diagnostic = refusal.message();
+      },
+      [&](const llvm::ErrorInfoBase &info) {
+        if (!diagnostic.empty())
+          diagnostic += '\n';
+        diagnostic += info.message();
+      });
   const ApplicationPairDecisionDisposition disposition =
       executionControl.stopRequested()
           ? ApplicationPairDecisionDisposition::CancelledOrTimeout
@@ -1160,6 +1184,9 @@ llvm::Expected<ApplicationBuildPreparationOutcome> prepareApplicationBuild(
   ApplicationPairDecisionRecord decision = makePreAdmissionFailurePairDecision(
       std::move(portfolioInput), requestedSystem, disposition, diagnostic);
   emitApplicationPairDecisionDiagnostics(decision);
+  if (guestDeallocator)
+    return llvm::make_error<CompilerTargetDeallocatorUnavailable>(
+        *guestDeallocator);
   return llvm::createStringError(
       std::make_error_code(std::errc::invalid_argument), diagnostic);
 }

@@ -290,7 +290,8 @@ void requireThreadDomainChoice(
 
     auto threadDomain =
         take(loom::frontend::materializeSpatialOwnershipDecision(
-            source, {selected}, threadDecision, fabric, /*entrySymbol=*/{}));
+            loom::InvocationRuntime::NativeJit, source, {selected},
+            threadDecision, fabric, /*entrySymbol=*/{}));
     dataflow::ThreadOp thread;
     dataflow::ThreadLaunchOp launch;
     loom::SpatialRegionOp spatial;
@@ -350,7 +351,8 @@ void requireThreadDomainChoice(
       fail("logical thread-domain activity lineage lost the Spatial body");
 
     auto replay = take(loom::sim::validateSourceBackedDfgReplay(
-        source, threadDomain, workload, input, {10000, 1000000, 1024 * 1024}));
+        loom::InvocationRuntime::NativeJit, source, threadDomain, workload,
+        input, {10000, 1000000, 1024 * 1024}));
     if (replay.status !=
             loom::sim::SourceBackedDfgValidationStatus::Equivalent ||
         replay.dynamicActivations != 8 || replay.wavefrontSteps == 0 ||
@@ -359,7 +361,8 @@ void requireThreadDomainChoice(
     if (width == 64) {
       auto nonRetiring =
           take(loom::frontend::materializeSpatialOwnershipDecision(
-              source, {selected}, threadDecision, fabric, /*entrySymbol=*/{}));
+              loom::InvocationRuntime::NativeJit, source, {selected},
+              threadDecision, fabric, /*entrySymbol=*/{}));
       auto nonRetiringModule =
           mlir::OwningOpRef<mlir::ModuleOp>(llvm::cast<mlir::ModuleOp>(
               nonRetiring.canonicalDataflow.module()->clone()));
@@ -385,8 +388,8 @@ void requireThreadDomainChoice(
           {},
           {}};
       auto nonRetiringReplay = take(loom::sim::validateSourceBackedDfgReplay(
-          source, nonRetiringCandidate, workload, input,
-          {10000, 1000000, 1024 * 1024}, nullptr,
+          loom::InvocationRuntime::NativeJit, source, nonRetiringCandidate,
+          workload, input, {10000, 1000000, 1024 * 1024}, nullptr,
           [&](const loom::sim::CanonicalSimulationWorkload &replayWorkload,
               const loom::sim::CanonicalSimulationRuntimeInput &replayInput)
               -> llvm::Expected<loom::sim::SourceBackedDfgReplayCaseReference> {
@@ -426,7 +429,8 @@ void requireThreadDomainChoice(
 
       auto shortened = withExtent(7);
       auto mismatched = take(loom::sim::validateSourceBackedDfgReplay(
-          source, shortened, workload, input, {10000, 1000000, 1024 * 1024}));
+          loom::InvocationRuntime::NativeJit, source, shortened, workload,
+          input, {10000, 1000000, 1024 * 1024}));
       if (mismatched.status !=
               loom::sim::SourceBackedDfgValidationStatus::Mismatch ||
           mismatched.dynamicActivations != 7)
@@ -434,7 +438,8 @@ void requireThreadDomainChoice(
 
       auto expanded = withExtent(9);
       auto mismatchBeforeReplay = take(loom::sim::validateSourceBackedDfgReplay(
-          source, expanded, workload, input, {1, 1, 1024 * 1024}));
+          loom::InvocationRuntime::NativeJit, source, expanded, workload, input,
+          {1, 1, 1024 * 1024}));
       if (mismatchBeforeReplay.status !=
               loom::sim::SourceBackedDfgValidationStatus::Mismatch ||
           mismatchBeforeReplay.dynamicActivations != 9 ||
@@ -443,7 +448,8 @@ void requireThreadDomainChoice(
         fail("expanded activation multiplicity was not rejected");
 
       auto limited = loom::sim::validateSourceBackedDfgReplay(
-          source, threadDomain, workload, input, {10000, 1000000, 32});
+          loom::InvocationRuntime::NativeJit, source, threadDomain, workload,
+          input, {10000, 1000000, 32});
       if (limited)
         fail("capture retained bytes exceeded an ignored execution limit");
       if (llvm::errorToErrorCode(limited.takeError()) !=
@@ -454,7 +460,8 @@ void requireThreadDomainChoice(
           [&](loom::sim::SourceBackedDfgValidationLimits limits,
               llvm::StringRef description) {
             auto result = loom::sim::validateSourceBackedDfgReplay(
-                source, threadDomain, workload, input, limits);
+                loom::InvocationRuntime::NativeJit, source, threadDomain,
+                workload, input, limits);
             if (result)
               fail((description + " was ignored").str());
             if (llvm::errorToErrorCode(result.takeError()) !=
@@ -580,7 +587,8 @@ void requireIndexWidthRejection(
   if (decision == domain.end())
     fail("overflow fixture has no logical thread-domain decision");
   auto candidate = loom::frontend::materializeSpatialOwnershipDecision(
-      source, {selected}, *decision, fabric, /*entrySymbol=*/{});
+      loom::InvocationRuntime::NativeJit, source, {selected}, *decision, fabric,
+      /*entrySymbol=*/{});
   if (candidate)
     fail("unrepresentable 32-bit logical extent was accepted");
   const std::string error = llvm::toString(candidate.takeError());
@@ -637,7 +645,8 @@ void requireWidenedCoordinateRecovery(
   auto selected = findForall(source);
   auto decision = findThreadDecision(source, 32);
   auto candidate = take(loom::frontend::materializeSpatialOwnershipDecision(
-      source, {selected}, decision, fabric, /*entrySymbol=*/{}));
+      loom::InvocationRuntime::NativeJit, source, {selected}, decision, fabric,
+      /*entrySymbol=*/{}));
   auto sourceView = take(source.view());
   loom::sim::StructuredProgramSimulationWorkload workloadDraft{
       findKernel(source)};
@@ -656,7 +665,8 @@ void requireWidenedCoordinateRecovery(
   auto input = take(loom::sim::finalizeSimulationRuntimeInput(
       inputDraft, workload, sourceView));
   auto replay = take(loom::sim::validateSourceBackedDfgReplay(
-      source, candidate, workload, input, {10000, 1000000, 1024 * 1024}));
+      loom::InvocationRuntime::NativeJit, source, candidate, workload, input,
+      {10000, 1000000, 1024 * 1024}));
   if (replay.status != loom::sim::SourceBackedDfgValidationStatus::Equivalent ||
       replay.dynamicActivations != 3)
     fail("coordinate recovery overflowed before exact division");
@@ -707,7 +717,8 @@ void requireDynamicThreadDomain(
   auto selected = findForall(source);
   auto decision = findThreadDecision(source, 64);
   auto candidate = take(loom::frontend::materializeSpatialOwnershipDecision(
-      source, {selected}, decision, fabric, /*entrySymbol=*/{}));
+      loom::InvocationRuntime::NativeJit, source, {selected}, decision, fabric,
+      /*entrySymbol=*/{}));
   dataflow::ThreadLaunchOp launch;
   candidate.structuredProgram.module().walk(
       [&](dataflow::ThreadLaunchOp value) { launch = value; });
@@ -756,7 +767,8 @@ void requireDynamicThreadDomain(
   auto input = take(loom::sim::finalizeSimulationRuntimeInput(
       inputDraft, workload, sourceView));
   auto replay = take(loom::sim::validateSourceBackedDfgReplay(
-      source, candidate, workload, input, {10000, 1000000, 1024 * 1024}));
+      loom::InvocationRuntime::NativeJit, source, candidate, workload, input,
+      {10000, 1000000, 1024 * 1024}));
   if (replay.status != loom::sim::SourceBackedDfgValidationStatus::Equivalent ||
       replay.dynamicActivations != 4)
     fail("dynamic lower and step did not replay the exact source domain");
@@ -1030,7 +1042,8 @@ module {
       "llvm.data_layout", mlir::StringAttr::get(&context, nativeDataLayout()));
   auto source = take(loom::frontend::finalizeStructuredProgram(module.get()));
   auto rejected = loom::frontend::materializeSpatialOwnershipDecision(
-      source, {findForall(source)}, findThreadDecision(source, 32), fabric,
+      loom::InvocationRuntime::NativeJit, source, {findForall(source)},
+      findThreadDecision(source, 32), fabric,
       /*entrySymbol=*/{});
   if (rejected)
     fail("scaled byte address overflow was accepted by a narrow index ABI");
@@ -1080,8 +1093,9 @@ module {
   auto acceptedSource =
       take(loom::frontend::finalizeStructuredProgram(acceptedModule.get()));
   auto candidate = take(loom::frontend::materializeSpatialOwnershipDecision(
-      acceptedSource, {findForall(acceptedSource)},
-      findThreadDecision(acceptedSource, 32), fabric, /*entrySymbol=*/{}));
+      loom::InvocationRuntime::NativeJit, acceptedSource,
+      {findForall(acceptedSource)}, findThreadDecision(acceptedSource, 32),
+      fabric, /*entrySymbol=*/{}));
 
   bool sawRootRelativeStore = false;
   bool sawResidualGep = false;

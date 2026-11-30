@@ -135,8 +135,38 @@ whose direct callees reach an evaluated owner makes its invocation paths
 `Unsupported`. A module containing assembly cannot provide a closed
 invocation proof for a root owner. Inline assembly in the entry or callback
 closure also makes the paths `Unsupported`.
-The analysis assumes that an external with LLVM's `nocallback` attribute
-does not retain a pointer argument.
+For attribute-based calls, the proof assumes that LLVM external declarations
+with `nocallback` do not retain the pointer argument.
+The application owner selects the invocation runtime for each execution target
+and passes that choice to root selection, path and coordinate projection, and
+HostCore staging. The static gem5 guest uses the attribute-only call boundary.
+An unresolved `free` or replaceable C++ delete import is a typed
+`compiler_target_link_unsupported_deallocator` refusal at its static link
+boundary. Native corpus signing and source-backed replay use the native JIT
+boundary. Its audited `free` and replaceable scalar and array delete
+declarations are callback-free and non-retaining when the module supplies
+none of the allocator or hook symbols and contains no module assembly.
+Placement delete forms supplied by the application receive ordinary analysis.
+
+The heap proof follows the storage derived from audited allocations through
+resolved calls, address aliases, exact local pointer fields and nonvolatile
+copies between tracked heap objects. It resolves private aliases and follows
+addresses of private globals through closed descriptor fields. Ordinary loads of potentially stored
+callback values reenter the callback-value analysis. Every storage address
+must remain closed through the tracked objects and covered deallocator calls.
+An unknown destination, untracked consumer or unresolved propagation preserves
+the conservative refusal.
+
+When a native replay uses an audited allocator or deallocator import, Loom
+checks the canonical loaded paths and SHA-256 identities of glibc 2.35 and
+Conda libstdc++ 15.2.0 before JIT execution. The libstdc++ path comes from the
+build environment. The loader check verifies mapped executable segments and
+versioned symbol providers, excludes the malloc-debug DSO and allocator
+interposition, and requires empty `LD_PRELOAD` and `LD_AUDIT`. A
+failed check returns `native_allocator_runtime_unsupported`. Successful
+source-backed replay records the verified identities and loader checks in its
+execution evidence. The entry-point and hook inventory is owned by
+`include/Common/LLVMCallBoundary.h`.
 For operation-owned Spatial ownership, it consumes the exact invocation-local
 ownership derivation, reimports that derivation's parent Structured Program,
 reapplies the selected typed decision without changing ownership, and observes

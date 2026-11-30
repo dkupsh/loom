@@ -221,10 +221,10 @@ ApplicationSpatialInvocationPlan::Launch::dispatchOperandOrdinal(
 static llvm::Expected<ApplicationSpatialInvocationPlan>
 deriveApplicationSpatialInvocationPlanImpl(
     const dataflow::CanonicalDataflowProgramView &dataflow,
-    llvm::StringRef entrySymbol,
+    llvm::StringRef entrySymbol, InvocationRuntime invocationRuntime,
     const SourceBoundInvocationMemory *sourceBound = nullptr) {
-  auto roots =
-      dataflow.projectRootThreadLaunchesReachableFromAbiEntry(entrySymbol);
+  auto roots = dataflow.projectRootThreadLaunchesReachableFromAbiEntry(
+      entrySymbol, invocationRuntime);
   if (!roots)
     return roots.takeError();
   if (roots->empty())
@@ -264,7 +264,7 @@ deriveApplicationSpatialInvocationPlanImpl(
       return shapes.takeError();
     auto coordinates = dataflow.enumerateStaticDenseCoordinates(
         graphs.front(), runtime::gem5MaximumDynamicSpatialInvocations,
-        entrySymbol);
+        entrySymbol, invocationRuntime);
     if (!coordinates)
       return coordinates.takeError();
     if (!*coordinates || (*coordinates)->empty())
@@ -327,7 +327,8 @@ deriveApplicationSpatialInvocationPlanImpl(
 
   for (const ApplicationSpatialInvocationPlan::Callable &callable : callables) {
     auto paths = dataflow.projectRootThreadInvocationPathsFromAbiEntry(
-        entrySymbol, boundaries[callable.launchOrdinals.front()].launch.root);
+        entrySymbol, boundaries[callable.launchOrdinals.front()].launch.root,
+        invocationRuntime);
     if (!paths)
       return paths.takeError();
     std::vector<std::pair<std::string, std::uint64_t>> leafLocators;
@@ -615,18 +616,21 @@ deriveApplicationSpatialInvocationPlanImpl(
 llvm::Expected<ApplicationSpatialInvocationPlan>
 deriveApplicationSpatialInvocationPlan(
     const dataflow::CanonicalDataflowProgramView &dataflow,
-    llvm::StringRef entrySymbol) {
-  return deriveApplicationSpatialInvocationPlanImpl(dataflow, entrySymbol);
+    llvm::StringRef entrySymbol, InvocationRuntime invocationRuntime) {
+  return deriveApplicationSpatialInvocationPlanImpl(dataflow, entrySymbol,
+                                                    invocationRuntime);
 }
 
 llvm::Expected<ApplicationSpatialInvocationPlan>
 deriveApplicationSpatialInvocationPlan(
     const dataflow::CanonicalDataflowProgramView &dataflow,
-    llvm::StringRef entrySymbol, const ArtifactRootReference &selectedProgram,
+    llvm::StringRef entrySymbol, InvocationRuntime invocationRuntime,
+    const ArtifactRootReference &selectedProgram,
     const ArtifactRootReference &sourceWorkload,
     const ArtifactRootReference &sourceRuntimeInput,
     const ArtifactStore &artifacts, std::uint64_t maxRetainedCaptureBytes) {
-  auto staticPlan = deriveApplicationSpatialInvocationPlanImpl(dataflow, entrySymbol);
+  auto staticPlan = deriveApplicationSpatialInvocationPlanImpl(
+      dataflow, entrySymbol, invocationRuntime);
   if (staticPlan)
     return std::move(*staticPlan);
   llvm::Error failure = llvm::handleErrors(staticPlan.takeError(),
@@ -655,12 +659,13 @@ deriveApplicationSpatialInvocationPlan(
   if (!callable || callable.getSymName() != entrySymbol)
     return invalid("source-bound invocation entry differs from its workload");
   auto capture = sim::deriveWorkloadBoundMemoryCapture(
-      *selected, dataflow, *inputs, maxRetainedCaptureBytes);
+      *selected, dataflow, *inputs, invocationRuntime, maxRetainedCaptureBytes);
   if (!capture)
     return capture.takeError();
   SourceBoundInvocationMemory source{*capture,
                                      *inputs->runtimeInput.structuredProgram()};
-  return deriveApplicationSpatialInvocationPlanImpl(dataflow, entrySymbol, &source);
+  return deriveApplicationSpatialInvocationPlanImpl(dataflow, entrySymbol,
+                                                    invocationRuntime, &source);
 }
 
 } // namespace loom::application::detail

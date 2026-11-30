@@ -509,7 +509,8 @@ CanonicalDataflowProgramView::projectStaticDenseExtents(
 
 llvm::Expected<std::optional<std::vector<std::uint64_t>>>
 CanonicalDataflowProgramView::projectStaticDenseExtents(
-    RootedGraphLaunchRef ref, llvm::StringRef entrySymbol) const {
+    RootedGraphLaunchRef ref, llvm::StringRef entrySymbol,
+    loom::InvocationRuntime runtime) const {
   auto logical = projectWholeRootedGraphLogicalDomain(ref);
   if (!logical)
     return logical.takeError();
@@ -526,7 +527,7 @@ CanonicalDataflowProgramView::projectStaticDenseExtents(
         "dataflow_logical_domain_invalid: root reference does not resolve a "
         "thread launch");
   auto paths = projectRootThreadInvocationPathsFromAbiEntry(
-      entrySymbol, ref.rootThreadLaunch);
+      entrySymbol, ref.rootThreadLaunch, runtime);
   if (!paths)
     return paths.takeError();
 
@@ -558,14 +559,14 @@ CanonicalDataflowProgramView::enumerateStaticDenseCoordinates(
 llvm::Expected<std::optional<std::vector<std::vector<std::uint64_t>>>>
 CanonicalDataflowProgramView::enumerateStaticDenseCoordinates(
     RootedGraphLaunchRef ref, std::uint64_t maximumPoints,
-    llvm::StringRef entrySymbol) const {
+    llvm::StringRef entrySymbol, loom::InvocationRuntime runtime) const {
   if (maximumPoints == 0)
     return llvm::createStringError(
         llvm::inconvertibleErrorCode(),
         "dataflow_logical_domain_invalid: coordinate enumeration bound is "
         "zero");
-  return enumerateDenseCoordinates(projectStaticDenseExtents(ref, entrySymbol),
-                                   maximumPoints);
+  return enumerateDenseCoordinates(
+      projectStaticDenseExtents(ref, entrySymbol, runtime), maximumPoints);
 }
 
 llvm::Expected<EventLogicalProjection>

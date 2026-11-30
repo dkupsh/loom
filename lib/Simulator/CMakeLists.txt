@@ -112,6 +112,7 @@ else()
 endif()
 
 add_mlir_library(LoomNativeSimulationOracle
+  NativeAllocatorRuntime.cpp
   NativeExecutionSupport.cpp
   NativeSimulationOracle.cpp
   SourceBackedDfgValidation.cpp
@@ -133,6 +134,14 @@ add_mlir_library(LoomNativeSimulationOracle
   LoomSimulator
   ${loom_native_oracle_llvm_libs}
 )
+set(loom_native_libstdcxx_path "")
+if(DEFINED ENV{CONDA_PREFIX})
+  file(REAL_PATH "$ENV{CONDA_PREFIX}/lib/libstdc++.so.6" loom_native_libstdcxx_path)
+endif()
+set_source_files_properties(NativeAllocatorRuntime.cpp PROPERTIES
+  COMPILE_DEFINITIONS "LOOM_NATIVE_LIBSTDCXX_PATH=\"${loom_native_libstdcxx_path}\"")
+target_link_libraries(LoomNativeSimulationOracle PRIVATE ${CMAKE_DL_LIBS})
+
 mlir_target_link_libraries(LoomNativeSimulationOracle PUBLIC
   MLIRArithToLLVM
   MLIRBuiltinToLLVMIRTranslation

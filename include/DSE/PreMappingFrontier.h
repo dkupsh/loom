@@ -442,7 +442,8 @@ llvm::Expected<PreMappingCoordinatePlan> buildPreMappingCoordinatePlan(
 llvm::Expected<PreMappingMaterializedProjection>
 projectPreMappingMaterializedCandidate(
     const dataflow::CanonicalDataflowProgramView &dataflow,
-    const fabric::FabricSystemRootView &system, llvm::StringRef entrySymbol);
+    const fabric::FabricSystemRootView &system, llvm::StringRef entrySymbol,
+    InvocationRuntime runtime);
 
 } // namespace loom::dse
 

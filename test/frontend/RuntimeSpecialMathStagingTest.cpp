@@ -60,8 +60,8 @@ void runtimeSpecialMathStaging(const char *path) {
     loom::frontend::SpatialOwnershipDecisionPoint decision{
         loom::frontend::PointerAddressedAddressProjection{}};
     return loom::frontend::materializeStructuredSpatialOwnershipDecision(
-        program, {findCallable(test, program, callable)}, decision, fabric,
-        "main");
+        loom::InvocationRuntime::AttributeOnly, program,
+        {findCallable(test, program, callable)}, decision, fabric, "main");
   };
   enum class Fixture { Disjoint, Overlapping, Oversized };
   auto materialize = [&](Fixture fixture) {

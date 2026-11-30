@@ -484,10 +484,12 @@ void replayCosineFromOwnershipLineage(const char *fixture,
           workload.identity()},
       workload, view));
   loom::dse::StructuredOwnershipInvocation invocation(
-      source, source, workload, runtimeInput, fabric, config, {}, 1,
+      loom::InvocationRuntime::NativeJit, source, source, workload,
+      runtimeInput, fabric, config, {}, 1,
       {100000, 1000000, 256ULL * 1024ULL * 1024ULL}, raised.sourceProvenance);
   loom::dse::StructuredOwnershipInvocationScope scope(invocation);
-  loom::dse::StructuredOwnershipGenerationOptions options;
+  loom::dse::StructuredOwnershipGenerationOptions options(
+      loom::InvocationRuntime::NativeJit);
   const auto kernel = findCallable(source, "window");
   options.protocolCallableRoots = {kernel};
   auto generated = take(loom::dse::generateStructuredOwnershipCandidates(
@@ -596,14 +598,15 @@ void runEvaluationAnchor() {
   const loom::frontend::SpatialOwnershipDecisionPoint tinyDecision =
       tinyDecisions.front();
   auto spatial = take(loom::frontend::materializeSpatialOwnershipDecision(
-      compiled.structuredProgram, spatialScope, spatialDecision,
-      design.roots().front(), /*entrySymbol=*/{}));
+      loom::InvocationRuntime::NativeJit, compiled.structuredProgram,
+      spatialScope, spatialDecision, design.roots().front(),
+      /*entrySymbol=*/{}));
   auto cold = take(loom::frontend::materializeSpatialOwnershipDecision(
-      compiled.structuredProgram, coldScope, coldDecision,
-      design.roots().front(), /*entrySymbol=*/{}));
+      loom::InvocationRuntime::NativeJit, compiled.structuredProgram, coldScope,
+      coldDecision, design.roots().front(), /*entrySymbol=*/{}));
   auto warm = take(loom::frontend::materializeSpatialOwnershipDecision(
-      compiled.structuredProgram, warmScope, warmDecision,
-      design.roots().front(), /*entrySymbol=*/{}));
+      loom::InvocationRuntime::NativeJit, compiled.structuredProgram, warmScope,
+      warmDecision, design.roots().front(), /*entrySymbol=*/{}));
   const loom::frontend::SpatialOwnershipScope combinedWarmScope{
       findCallable(spatial.structuredProgram, "warm")};
   auto combinedWarmDecisions =
@@ -612,12 +615,12 @@ void runEvaluationAnchor() {
   if (combinedWarmDecisions.size() != 1)
     fail("independent ownership composition changed the decision domain");
   auto combined = take(loom::frontend::materializeSpatialOwnershipDecision(
-      spatial.structuredProgram, combinedWarmScope,
-      combinedWarmDecisions.front(), design.roots().front(),
+      loom::InvocationRuntime::NativeJit, spatial.structuredProgram,
+      combinedWarmScope, combinedWarmDecisions.front(), design.roots().front(),
       /*entrySymbol=*/{}));
   auto tiny = take(loom::frontend::materializeSpatialOwnershipDecision(
-      compiled.structuredProgram, tinyScope, tinyDecision,
-      design.roots().front(), /*entrySymbol=*/{}));
+      loom::InvocationRuntime::NativeJit, compiled.structuredProgram, tinyScope,
+      tinyDecision, design.roots().front(), /*entrySymbol=*/{}));
   auto incorrect = take(loom::frontend::raiseLlvmModuleToStructured(
       parseFunctionallyIncorrectModule(context),
       design.roots().front().reference(), store));
@@ -1045,7 +1048,8 @@ void runEvaluationAnchor() {
       store, blobs));
 
   auto spatialReplay = take(loom::sim::validateSourceBackedDfgReplay(
-      compiled.structuredProgram, spatial, inputs.workload, inputs.runtimeInput,
+      loom::InvocationRuntime::NativeJit, compiled.structuredProgram, spatial,
+      inputs.workload, inputs.runtimeInput,
       {100000, 1000000, 256ULL * 1024ULL * 1024ULL}, &inputs.observations));
   if (spatialReplay.status !=
           loom::sim::SourceBackedDfgValidationStatus::Equivalent ||
@@ -1053,9 +1057,9 @@ void runEvaluationAnchor() {
       spatialReplay.wavefrontSteps == 0 || spatialReplay.eventCount == 0)
     fail("functional replay did not execute the selected graph activation");
   auto combinedReplay = take(loom::sim::validateSourceBackedDfgReplay(
-      compiled.structuredProgram, combined, inputs.workload,
-      inputs.runtimeInput, {100000, 1000000, 256ULL * 1024ULL * 1024ULL},
-      &inputs.observations,
+      loom::InvocationRuntime::NativeJit, compiled.structuredProgram, combined,
+      inputs.workload, inputs.runtimeInput,
+      {100000, 1000000, 256ULL * 1024ULL * 1024ULL}, &inputs.observations,
       [&](const loom::sim::CanonicalSimulationWorkload &,
           const loom::sim::CanonicalSimulationRuntimeInput &)
           -> llvm::Expected<loom::sim::SourceBackedDfgReplayCaseReference> {
@@ -1070,7 +1074,8 @@ void runEvaluationAnchor() {
       combinedReplay.wavefrontSteps == 0 || combinedReplay.eventCount == 0)
     fail("functional replay did not cover every reachable Spatial region");
   auto coldReplay = take(loom::sim::validateSourceBackedDfgReplay(
-      compiled.structuredProgram, cold, inputs.workload, inputs.runtimeInput,
+      loom::InvocationRuntime::NativeJit, compiled.structuredProgram, cold,
+      inputs.workload, inputs.runtimeInput,
       {100000, 1000000, 256ULL * 1024ULL * 1024ULL}, &inputs.observations));
   if (coldReplay.status !=
           loom::sim::SourceBackedDfgValidationStatus::Inapplicable ||
@@ -1087,6 +1092,7 @@ void runEvaluationAnchor() {
            inputs.workload,
            inputs.runtimeInput,
            inputs.observations,
+           loom::InvocationRuntime::NativeJit,
            {1, 1, 256ULL * 1024ULL * 1024ULL}},
           store);
   if (limitedReplay)
@@ -1110,6 +1116,7 @@ void runEvaluationAnchor() {
                inputs.workload,
                inputs.runtimeInput,
                inputs.observations,
+               loom::InvocationRuntime::NativeJit,
                {100000, 1000000, 256ULL * 1024ULL * 1024ULL}},
               store))
     fail(llvm::toString(std::move(error)));
@@ -1123,6 +1130,7 @@ void runEvaluationAnchor() {
                inputs.workload,
                inputs.runtimeInput,
                inputs.observations,
+               loom::InvocationRuntime::NativeJit,
                {100000, 1000000, 256ULL * 1024ULL * 1024ULL}},
               store))
     fail(llvm::toString(std::move(error)));
@@ -1136,6 +1144,7 @@ void runEvaluationAnchor() {
                inputs.workload,
                inputs.runtimeInput,
                inputs.observations,
+               loom::InvocationRuntime::NativeJit,
                {100000, 1000000, 256ULL * 1024ULL * 1024ULL}},
               store))
     fail(llvm::toString(std::move(error)));
@@ -1333,7 +1342,8 @@ void runEvaluationAnchor() {
     fail("dynamic power did not follow Spatial workload activity");
 
   loom::dse::PreMappingExplorationOptions exploration{
-      {{},
+      {loom::InvocationRuntime::NativeJit,
+       {},
        {loom::evaluation::MetricRequestOrdinal(0),
         loom::ResolvedObjectiveDirection::Minimize, 1}}};
   exploration.ownership.selectionMode =

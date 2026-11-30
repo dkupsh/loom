@@ -1609,7 +1609,7 @@ explainSpatialOwnershipSourceIndexNarrowingRejection(
 
 llvm::Expected<MaterializedStructuredOwnershipCandidate>
 materializeStructuredSpatialOwnershipDecision(
-    const StructuredProgramCandidate &parent,
+    InvocationRuntime runtime, const StructuredProgramCandidate &parent,
     const SpatialOwnershipScope &scope,
     const SpatialOwnershipDecisionPoint &decision,
     const fabric::FinalizedFabricRoot &exactFabric, llvm::StringRef entrySymbol,
@@ -1635,8 +1635,8 @@ materializeStructuredSpatialOwnershipDecision(
             materializePreparedOperation(*prepared, prepared->operation))
       return std::move(error);
   }
-  if (llvm::Error error =
-          detail::stageHostSpecialMath(*prepared, exactFabric, entrySymbol))
+  if (llvm::Error error = detail::stageHostSpecialMath(*prepared, exactFabric,
+                                                       entrySymbol, runtime))
     return std::move(error);
   return finalizeStructuredOwnershipCandidate(*prepared);
 }

@@ -660,7 +660,7 @@ llvm::Error primeStructuredProgramFunctionalReplay(
           artifactStore, invocation.candidate.canonicalDataflow);
   auto classified = detail::classifySourceBackedReplay(
       sim::validateSourceBackedDfgReplay(
-          invocation.sourceProgram, invocation.candidate,
+          invocation.runtime, invocation.sourceProgram, invocation.candidate,
           invocation.simulationWorkload, invocation.simulationRuntimeInput,
           invocation.limits, &invocation.sourceObservations, publishReplayCase),
       "structured_functional_replay");

@@ -261,7 +261,8 @@ void centralPlanEvaluatesScheduleChildren() {
   loom::ResolvedConfig config = loom::defaultResolvedConfig();
   config.dse.schedule.scopeExpansionLimit = 8;
   loom::dse::PreMappingExplorationOptions options{
-      {{},
+      {loom::InvocationRuntime::NativeJit,
+       {},
        {loom::evaluation::MetricRequestOrdinal(0),
         loom::ResolvedObjectiveDirection::Minimize, 64}}};
   options.ownership.selectionMode =
@@ -550,7 +551,8 @@ void ownershipLineageRejectsAnOutOfRangeScope() {
   llvm::consumeError(invalidCallEncoding.takeError());
   auto invalidCallMaterialization =
       loom::frontend::materializeStructuredSpatialOwnershipDecision(
-          parent, validScope, invalidCallPoint, builtinOwnershipTestFabric(),
+          loom::InvocationRuntime::NativeJit, parent, validScope,
+          invalidCallPoint, builtinOwnershipTestFabric(),
           /*entrySymbol=*/{});
   if (invalidCallMaterialization)
     fail("ownership materializer accepted an unknown direct-call "
@@ -568,7 +570,8 @@ void ownershipLineageRejectsAnOutOfRangeScope() {
   llvm::consumeError(invalidWidthEncoding.takeError());
   auto invalidWidthMaterialization =
       loom::frontend::materializeStructuredSpatialOwnershipDecision(
-          parent, validScope, invalidWidthPoint, builtinOwnershipTestFabric(),
+          loom::InvocationRuntime::NativeJit, parent, validScope,
+          invalidWidthPoint, builtinOwnershipTestFabric(),
           /*entrySymbol=*/{});
   if (invalidWidthMaterialization)
     fail("ownership materializer accepted an unsupported root-relative width");

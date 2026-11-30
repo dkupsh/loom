@@ -245,7 +245,8 @@ compileTarget(std::unique_ptr<llvm::Module> module,
   if (!protocolRoots)
     return protocolRoots.takeError();
   loom::dse::PreMappingExplorationOptions exploration{
-      {compilation.lowering,
+      {loom::InvocationRuntime::NativeJit,
+       compilation.lowering,
        {loom::evaluation::MetricRequestOrdinal(0),
         loom::ResolvedObjectiveDirection::Minimize, 1},
        candidateJobs}};
@@ -427,6 +428,9 @@ writeReport(llvm::StringRef path,
     actorReferences.push_back(std::move(reference));
   }
   root["actor_refs"] = std::move(actorReferences);
+  if (replay.allocatorRuntime)
+    root["native_allocator_runtime"] =
+        loom::sim::nativeAllocatorRuntimeEvidenceJson(*replay.allocatorRuntime);
   root["dynamic_calls"] = replay.dynamicActivations;
   root["value_lanes_compared"] = replay.valueLanesCompared;
   root["memory_bytes_compared"] = replay.memoryBytesCompared;

@@ -121,6 +121,7 @@ private:
 class StructuredOwnershipInvocation final {
 public:
   StructuredOwnershipInvocation(
+      InvocationRuntime runtime,
       const frontend::StructuredProgramCandidate &generationParent,
       const frontend::StructuredProgramCandidate &sourceProgram,
       const sim::CanonicalSimulationWorkload &workload,

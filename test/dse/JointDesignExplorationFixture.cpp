@@ -255,7 +255,8 @@ verifyAdjacentResourceTimeSchedule(
   if (!dataflowArtifact)
     return dataflowArtifact.takeError();
   const auto &dataflow = dataflowArtifact->view();
-  auto projection = projectResourceTimeDataflow(dataflow, system, "host", 100);
+  auto projection = projectResourceTimeDataflow(
+      dataflow, system, "host", loom::InvocationRuntime::AttributeOnly, 100);
   if (!projection)
     return projection.takeError();
   if (projection->regions.size() != 1 || projection->regionBounds.size() != 1 ||

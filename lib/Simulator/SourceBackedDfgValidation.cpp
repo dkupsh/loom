@@ -700,6 +700,7 @@ finalizeReplayWorkload(const WorkloadBackedSimulationInputCapturePlan &plan,
 } // namespace
 
 llvm::Expected<SourceBackedDfgValidationResult> validateSourceBackedDfgReplay(
+    InvocationRuntime runtime,
     const frontend::StructuredProgramCandidate &sourceProgram,
     const frontend::MaterializedOwnershipCandidate &candidate,
     const CanonicalSimulationWorkload &workload,
@@ -741,7 +742,7 @@ llvm::Expected<SourceBackedDfgValidationResult> validateSourceBackedDfgReplay(
   if (!entryFunction)
     return invalid("source-backed replay entry is not an LLVM function");
   auto reachableRoots = view.projectRootThreadLaunchesReachableFromAbiEntry(
-      entryFunction.getSymName());
+      entryFunction.getSymName(), runtime);
   if (!reachableRoots)
     return reachableRoots.takeError();
 
@@ -765,6 +766,7 @@ llvm::Expected<SourceBackedDfgValidationResult> validateSourceBackedDfgReplay(
 
   SourceBackedDfgValidationResult result;
   result.status = SourceBackedDfgValidationStatus::Equivalent;
+  result.allocatorRuntime = sourceObservations->allocatorRuntime;
   std::chrono::steady_clock::duration remainingSimulationWallTime =
       limits.maxSimulationWallTime;
   for (frontend::StructuredEntityRef spatialRegion : spatialRegions) {
@@ -975,6 +977,9 @@ llvm::Expected<SourceBackedDfgValidationResult> validateSourceBackedDfgReplay(
           fields["graph_mismatch"] =
               result.status == SourceBackedDfgValidationStatus::Mismatch;
         });
+    if (selectedObservations->allocatorRuntime)
+      result.allocatorRuntime =
+          std::move(selectedObservations->allocatorRuntime);
     const bool wholeProgramMismatch =
         sourceObservations && !haveEquivalentFunctionalObservations(
                                   *sourceObservations, *selectedObservations);
@@ -1013,7 +1018,7 @@ llvm::Expected<WorkloadBoundMemoryCapture> deriveWorkloadBoundMemoryCapture(
     const frontend::StructuredProgramCandidate &selectedProgram,
     const dataflow::CanonicalDataflowProgramView &dataflow,
     const ImportedStructuredProgramSimulationInputs &sourceInputs,
-    std::uint64_t maxRetainedCaptureBytes) {
+    InvocationRuntime runtime, std::uint64_t maxRetainedCaptureBytes) {
   const CanonicalSimulationWorkload &workload = sourceInputs.workload;
   const CanonicalSimulationRuntimeInput &runtimeInput = sourceInputs.runtimeInput;
   const auto *structuredWorkload = workload.structuredProgram();
@@ -1030,7 +1035,7 @@ llvm::Expected<WorkloadBoundMemoryCapture> deriveWorkloadBoundMemoryCapture(
   if (!entryFunction)
     return invalid("memory provenance entry is not an LLVM function");
   auto reachable = dataflow.projectRootThreadLaunchesReachableFromAbiEntry(
-      entryFunction.getSymName());
+      entryFunction.getSymName(), runtime);
   if (!reachable)
     return reachable.takeError();
   auto projected = lowering::lowerStructuredProgramToCanonicalDataflowWithProjection(

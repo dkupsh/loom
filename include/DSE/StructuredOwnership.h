@@ -48,6 +48,7 @@ struct StructuredOwnershipTopKSelection final {
 };
 
 struct StructuredOwnershipExplorationOptions final {
+  InvocationRuntime runtime;
   lowering::CanonicalDataflowLoweringOptions lowering;
   StructuredOwnershipTopKSelection selection;
   std::uint32_t candidateWorkerCount = 1;
@@ -62,6 +63,10 @@ struct StructuredOwnershipExplorationOptions final {
 };
 
 struct StructuredOwnershipGenerationOptions final {
+  InvocationRuntime runtime;
+  explicit StructuredOwnershipGenerationOptions(InvocationRuntime runtime)
+      : runtime(runtime) {}
+
   lowering::CanonicalDataflowLoweringOptions lowering;
   std::uint64_t scopeExpansionLimit = 64;
   /// Bounds cheap candidate materialization attempts after the complete

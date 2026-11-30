@@ -571,10 +571,11 @@ llvm::Expected<OwnershipSelectionOutcome> exploreOwnershipCandidates(
   // replaying every generated candidate.
   const std::uint64_t layerWidth = expansionLimit;
   auto invocation = std::make_unique<StructuredOwnershipInvocation>(
-      generationParent.structuredProgram, sourceProgram, workload, runtimeInput,
-      fabric, config, options.lowering, options.candidateWorkerCount,
-      options.functionalReplayLimits, generationParent.sourceProvenance,
-      sharedEvaluation, executionControl, generationParentFunctionallyVerified);
+      options.runtime, generationParent.structuredProgram, sourceProgram,
+      workload, runtimeInput, fabric, config, options.lowering,
+      options.candidateWorkerCount, options.functionalReplayLimits,
+      generationParent.sourceProvenance, sharedEvaluation, executionControl,
+      generationParentFunctionallyVerified);
 
   StructuredOwnershipInvocationScope invocationScope(*invocation);
   if (llvm::Error error = invocation->prepareInputs(

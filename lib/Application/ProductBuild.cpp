@@ -949,7 +949,8 @@ dse::PreMappingExplorationOptions makeProductPreMappingOptions(
     const ProductBuildOptions &options, std::uint64_t softwareFrontierLimit,
     ExecutionControlView executionControl) {
   dse::PreMappingExplorationOptions preMappingOptions{
-      {compilationOptions.lowering,
+      {InvocationRuntime::AttributeOnly,
+       compilationOptions.lowering,
        {evaluation::MetricRequestOrdinal(0),
         ResolvedObjectiveDirection::Minimize, softwareFrontierLimit},
        1}};

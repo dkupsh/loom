@@ -302,7 +302,7 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeOwnershipProvider(
     if (root.parent != generationParent->identity())
       return invalid("protocol root belongs to a foreign Structured owner");
 
-  StructuredOwnershipGenerationOptions options;
+  StructuredOwnershipGenerationOptions options(InvocationRuntime::NativeJit);
   options.scopeExpansionLimit = config->scopeExpansionLimit();
   options.maximumMaterializationAttempts =
       config->maximumMaterializationAttempts();

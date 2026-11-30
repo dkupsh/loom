@@ -71,10 +71,12 @@ llvm::Error exceedsStagingCapacity(mlir::Operation *actor = nullptr) {
 // The module total bounds live staging storage only when each staging frame
 // can appear once on a call stack. Prove the same property for its callers.
 bool hasClosedAcyclicCallers(mlir::ModuleOp module,
-                            llvm::ArrayRef<mlir::LLVM::LLVMFuncOp> hosts,
-                            llvm::StringRef entrySymbol) {
+                             llvm::ArrayRef<mlir::LLVM::LLVMFuncOp> hosts,
+                             llvm::StringRef entrySymbol,
+                             InvocationRuntime runtime) {
   if (hasModuleAssembly(module))
     return false;
+  const LLVMCallBoundary boundary(module, runtime);
   const mlir::CallGraph graph(module);
   using Node = mlir::CallGraphNode;
   llvm::DenseMap<Node *, llvm::SmallVector<Node *, 2>> callers;
@@ -136,7 +138,8 @@ bool hasClosedAcyclicCallers(mlir::ModuleOp module,
         reachable.insert(callee);
         return mlir::WalkResult::advance();
       }
-      return hasNoCallbackGuarantee(call.resolveCallableInTable(&symbols))
+      return boundary.hasNoCallbackGuarantee(
+                 call.resolveCallableInTable(&symbols))
                  ? mlir::WalkResult::advance()
                  : mlir::WalkResult::interrupt();
     });
@@ -608,7 +611,8 @@ bool containsHostSpecialMathStagingWrites(mlir::Operation *scope) {
 
 llvm::Error stageHostSpecialMath(PreparedSpatialOwnershipSelection &prepared,
                                  const fabric::FinalizedFabricRoot &fabric,
-                                 llvm::StringRef entrySymbol) {
+                                 llvm::StringRef entrySymbol,
+                                 InvocationRuntime runtime) {
   auto spatial =
       llvm::cast<loom::SpatialRegionOp>(prepared.materializedSpatialRegion);
   mlir::Block *spatialEntry = &spatial.getBody().front();
@@ -683,7 +687,8 @@ llvm::Error stageHostSpecialMath(PreparedSpatialOwnershipSelection &prepared,
     auto hosts = llvm::map_to_vector(stagingCallables, [](auto *op) {
       return llvm::cast<mlir::LLVM::LLVMFuncOp>(op);
     });
-    if (!hasClosedAcyclicCallers(prepared.module.get(), hosts, entrySymbol))
+    if (!hasClosedAcyclicCallers(prepared.module.get(), hosts, entrySymbol,
+                                 runtime))
       return reject(
           "special-math staging requires closed, acyclic HostCore callers");
     return llvm::Error::success();

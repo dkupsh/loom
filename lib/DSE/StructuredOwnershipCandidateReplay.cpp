@@ -633,8 +633,9 @@ llvm::Error detail::StructuredOwnershipInvocationAccess::primeFunctionalReplay(
       const StructuredOwnershipDerivation &derivation =
           lineage->ownership.front();
       auto direct = frontend::materializeSpatialOwnershipDecision(
-          impl.generationParent, derivation.scope, derivation.decision,
-          impl.fabric, impl.entrySymbol, impl.lowering, impl.sourceProvenance);
+          impl.runtime, impl.generationParent, derivation.scope,
+          derivation.decision, impl.fabric, impl.entrySymbol, impl.lowering,
+          impl.sourceProvenance);
       if (!direct) {
         // The exact Fabric or the Dataflow boundary refused this generated
         // decision: the candidate cannot execute, so its functional Evidence
@@ -689,7 +690,7 @@ llvm::Error detail::StructuredOwnershipInvocationAccess::primeFunctionalReplay(
               candidate,
               {*impl.workloadReference, *impl.runtimeInputReference,
                impl.sourceProgram, materialized->second, impl.workload,
-               impl.runtimeInput, *impl.sourceObservations,
+               impl.runtimeInput, *impl.sourceObservations, impl.runtime,
                *replayLimits},
               store))
     return error;
@@ -778,8 +779,7 @@ detail::StructuredOwnershipInvocationAccess::primeDataflowFunctionalReplay(
               dataflowCandidate, structuredParent,
               {*impl.workloadReference, *impl.runtimeInputReference,
                impl.sourceProgram, candidate, impl.workload, impl.runtimeInput,
-               *impl.sourceObservations,
-               *replayLimits},
+               *impl.sourceObservations, impl.runtime, *replayLimits},
               store))
     return error;
   impl.primedDataflowCandidates.insert(key);
