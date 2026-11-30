@@ -118,7 +118,7 @@ adoptScriptedPolicy(std::string_view archive, std::string_view expectedContract,
       return {ScriptedPolicyError::ContractMismatch, {}};
     const auto hashes = hashPolicyArchive(reader);
     if (hashes.loadRecords != expected.loadRecords)
-      return {ScriptedPolicyError::ArchitectureMismatch, {}};
+      return {ScriptedPolicyError::LoadRecordsMismatch, {}};
 
     auto module = torch::jit::load(view, cpu, /*load_debug_files=*/false);
     const auto interface = checkInterface(module);

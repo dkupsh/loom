@@ -14,6 +14,8 @@ inline constexpr char policyContractRecord[] = "extra/loom_contract";
 void hashPolicyLength(llvm::SHA256 &hash, std::uint64_t length);
 
 /// Bound the stored and expanded ZIP before the Torch reader can allocate.
+/// Only the layout torch.jit.save writes is accepted, so the directory
+/// validated here is the one the reader uses.
 [[nodiscard]] ScriptedPolicyError checkPolicyZip(std::string_view archive);
 
 struct ScriptedPolicyArchiveHashes {

@@ -66,7 +66,7 @@ def check_python(archive, contract, order):
         _core.check_scripted_policy_interface(
             archive.with_suffix(".refused.pt").read_bytes(), contract
         )
-        == error.ARCHITECTURE_MISMATCH
+        == error.LOAD_RECORDS_MISMATCH
     )
     assert not archive.with_suffix(".marker").exists()
     if order == "core-first":

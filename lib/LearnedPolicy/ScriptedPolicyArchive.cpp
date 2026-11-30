@@ -114,8 +114,15 @@ ScriptedPolicyError checkPolicyZip(std::string_view archive) {
       offset > beforeEnd.size() || size > beforeEnd.size() - offset ||
       count == 0 || count > size / zipDirectoryFileBytes)
     return ScriptedPolicyError::TorchFailure;
+  // The reader takes the directory from a zip64 trailer whenever the bytes
+  // before the end record start with a locator signature. Accept such a
+  // signature only as the trailer that names the directory validated here.
   const auto trailer = beforeEnd.substr(offset + size);
-  if (!trailer.empty() && !matchesEnd64(trailer, offset, size, count))
+  const bool locator =
+      beforeEnd.size() >= zipEndLocator64Bytes &&
+      hasSignature(beforeEnd.substr(beforeEnd.size() - zipEndLocator64Bytes),
+                   ZipSignature::EndLocator64);
+  if (trailer.empty() ? locator : !matchesEnd64(trailer, offset, size, count))
     return ScriptedPolicyError::TorchFailure;
 
   const auto files = archive.substr(0, offset);
@@ -133,9 +140,10 @@ ScriptedPolicyError checkPolicyZip(std::string_view archive) {
     const auto compressedLength = read32le(entry + 20);
     const auto length = read32le(entry + 24);
     const auto nameBytes = read16le(entry + 28);
-    const std::size_t entryBytes = zipDirectoryFileBytes + nameBytes +
-                                   read16le(entry + 30) + read16le(entry + 32);
-    if (entryBytes > directory.size() || read16le(entry + 34) != 0 ||
+    // torch.jit.save writes no directory extra fields or entry comments.
+    const std::size_t entryBytes = zipDirectoryFileBytes + nameBytes;
+    if (entryBytes > directory.size() || read16le(entry + 30) != 0 ||
+        read16le(entry + 32) != 0 || read16le(entry + 34) != 0 ||
         (flags & ~0x0808u) != 0 || (method != 0 && method != 8))
       return ScriptedPolicyError::TorchFailure;
     if (length > maximumCorrectionPolicyPayloadBytes - expandedBytes)

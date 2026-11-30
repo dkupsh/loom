@@ -18,6 +18,7 @@ enum class ScriptedPolicyError {
   Unsupported,
   InvalidTensorLayout,
   InvalidArchitectureValue,
+  LoadRecordsMismatch,
   ArchitectureMismatch,
   NonfiniteParameter,
   InvalidLogitScale,

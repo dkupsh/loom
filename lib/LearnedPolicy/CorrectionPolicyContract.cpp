@@ -57,10 +57,12 @@ llvm::Error adoptionError(ScriptedPolicyError error) {
   case ScriptedPolicyError::InvalidArchitectureValue:
     return adoptionError(std::errc::invalid_argument,
                          "unsupported TorchScript architecture value");
+  case ScriptedPolicyError::LoadRecordsMismatch:
+    return adoptionError(std::errc::invalid_argument,
+                         "archive load records do not match");
   case ScriptedPolicyError::ArchitectureMismatch:
-    return adoptionError(
-        std::errc::invalid_argument,
-        "architecture digest or archive load records do not match");
+    return adoptionError(std::errc::invalid_argument,
+                         "architecture digest does not match");
   case ScriptedPolicyError::NonfiniteParameter:
     return adoptionError(std::errc::invalid_argument,
                          "TorchScript parameter is nonfinite");

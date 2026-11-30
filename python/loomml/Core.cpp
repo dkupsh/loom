@@ -21,6 +21,7 @@ NB_MODULE(_core, module) {
       .value("CONTRACT_MISMATCH", ScriptedPolicyError::ContractMismatch)
       .value("INTERFACE_MISMATCH", ScriptedPolicyError::InterfaceMismatch)
       .value("INTERNAL_ERROR", ScriptedPolicyError::InternalError)
+      .value("LOAD_RECORDS_MISMATCH", ScriptedPolicyError::LoadRecordsMismatch)
       .value("ARCHITECTURE_MISMATCH", ScriptedPolicyError::ArchitectureMismatch)
       .value("INVALID_TENSOR_LAYOUT", ScriptedPolicyError::InvalidTensorLayout)
       .value("INVALID_ARCHITECTURE_VALUE",

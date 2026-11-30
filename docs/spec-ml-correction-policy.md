@@ -545,9 +545,17 @@ digits of the operation-table digest, with no trailing newline, and `adopt`
 compares them byte for byte. It contains only the actor.
 Training-only heads are never exported.
 
-`adopt` checks the ZIP read bounds for stored and expanded data before
-opening the archive. It then compares the `loom_contract` bytes and verifies
-the load-records digest by reading ZIP records without running the JIT.
+`adopt` checks the ZIP layout and its read bounds for stored and expanded
+data before opening the archive. It accepts only the layout `torch.jit.save`
+writes: one end record at the end of the archive, no archive or entry
+comments, no central-directory extra fields, and a central directory
+followed either by nothing or by exactly the zip64 end record and locator
+that name it. Without that trailer, a zip64 locator signature in the 20
+bytes before the end record is refused, because the reader would take its
+directory from the zip64 record instead. The directory checked for bounds
+is therefore the one the reader uses. `adopt` then compares the
+`loom_contract` bytes and verifies the load-records digest by reading ZIP
+records without running the JIT.
 That digest begins with the same framed code part as the architecture
 digest. It appends records in archive-path order, each with its
 length-prefixed path. Code record paths bind the already hashed code to
@@ -557,6 +565,8 @@ The contract file, serialization identifier, and debug records are omitted
 from this digest. TorchScript module state and constants metadata are
 included, so a changed pickle cannot introduce different deserialization
 behavior. Parameter values remain free within the pinned storage layout.
+A mismatch is reported as `LoadRecordsMismatch` before anything is loaded;
+`ArchitectureMismatch` is reserved for the digest of the loaded module.
 
 After the passive checks, `adopt` loads the pinned actor through libtorch
 with debug loading disabled and rejects it, without repair, unless all of
@@ -580,8 +590,10 @@ The native runtime uses the pinned CPU libtorch distribution. The Python
 extension uses the matching PyTorch wheel runtime. The runtime translates
 libtorch exceptions into typed failures at its boundary.
 The Python interface check uses the same adoption path. On Linux, the
-extension exports its Python initialization symbol and the type-ID data it
-shares with the pinned MLIR library.
+extension exports its Python initialization symbol and exactly the type-ID
+data it defines and shares with the pinned MLIR library. Its link derives
+that list from the type IDs the linked extension defines, so the version
+script never names an undefined symbol.
 
 For this contract, `encode` returns the adopted archive's bytes unchanged,
 so the shared adopt and re-encode check holds trivially. The bundle's
