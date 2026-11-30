@@ -18,7 +18,13 @@ import ray
 from ray import tune
 from ray.rllib.core.rl_module.rl_module import RLModuleSpec
 
-from correction_sampling_joint import ActorWithTestValues, Audit, expect_refusal, prepare_corpus
+from correction_sampling_joint import (
+    ActorWithTestValues,
+    Audit,
+    edit_checkpoint_training_state,
+    expect_refusal,
+    prepare_corpus,
+)
 from loomml.rllib.correction import sampling
 from loomml.rllib.correction.runner import CorrectionPPO, CorrectionPPOConfig
 from loomml.rllib.correction.tuner import CorrectionTuneRestoreError, restore_correction_tuner
@@ -112,8 +118,14 @@ def refuse_invalid_corpus(scratch):
             for path, raw in manifests.items():
                 path.write_bytes(raw)
         assert snapshots() == original
+        checkpoint, = experiment.glob("*/checkpoint_*")
+        with edit_checkpoint_training_state(checkpoint, warm_start_corpus_digests=["0" * 64]):
+            assert "lineage carries a different corpus" in expect_refusal(
+                lambda: restore(scratch), CorrectionTuneRestoreError
+            )
         tune_restore.assert_not_called()
-    print("Tune refused both corpus changes without modifying the snapshots", flush=True)
+        assert snapshots() == original
+    print("Tune refused corpus changes and foreign checkpoint lineage", flush=True)
 
 
 def resume(scratch):

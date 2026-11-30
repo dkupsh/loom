@@ -632,25 +632,28 @@ module parameters, optimizer state, learner state including the KL
 coefficient and learning-rate schedule position, connector state, and metrics
 state.
 
-Loom adds one checkpointable training-state component holding:
+Loom stores correction training state in three RLlib components.
+`correction_training_state` records the sampling seal, which encodes the
+corpus digest and environment fingerprint, and the corpus digests of runs
+in the warm-start lineage. `correction_curriculum` owns the curriculum
+stage, window, and pending outcomes. `correction_episode_cursors` owns each
+`(env runner, vector)` slot's next local episode index.
 
-* the corpus digest, and the corpus digests of every run in its warm-start
-  lineage;
-* the environment fingerprint;
-* curriculum controller state, including stage and window; and
-* each `(env runner, vector)` slot's next local episode index.
+Full restore and Tune resume require all three components. Preflight
+compares the checkpoint's seal with the running configuration and verifies
+the seal and lineage recorded in the components before RLlib restores any
+state. A checkpoint missing `correction_training_state` lacks the lineage
+required for restore. In-progress episodes are discarded. Each resumed
+slot starts a new episode at its saved next index.
 
-Restoration reads this component first and refuses a checkpoint whose
-corpus digest or environment fingerprint differs from the run's, before
-RLlib restores anything. Episodes in progress at a checkpoint are not saved;
-after a resume, each slot starts a new episode at its recorded index.
-
-A warm start loads module weights from another run's checkpoint through
-RLlib's component restore. A run that supports a Validation or Test claim may
-warm start only from a checkpoint whose own corpus digest, and every digest
-in its recorded warm-start lineage, equals the run's corpus digest.
-Otherwise some training in that lineage could have seen the current
-holdouts.
+`CorrectionPPO.warm_start_from_checkpoint` takes a source Algorithm
+checkpoint and uses RLlib's component restore to load only its learner
+module weights. It uses the same preflight, requiring the source corpus
+digest and environment fingerprint to match the target run. Every recorded
+ancestor must also have the same corpus digest. A foreign digest could
+indicate exposure to the current holdouts and causes refusal before any
+weights are loaded. A successful warm start records the source checkpoint's
+lineage and its own corpus digest in the target's next checkpoint.
 
 A checkpoint is not a bundle and is never imported into the semantic stack.
 

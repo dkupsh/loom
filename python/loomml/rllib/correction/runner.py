@@ -2,10 +2,7 @@
 
 import os
 from copy import deepcopy
-from pathlib import Path
-import pickle
 
-import pyarrow.fs
 import ray
 from gymnasium.vector import VectorObservationWrapper
 from ray.rllib.algorithms.ppo import PPO, PPOConfig
@@ -16,10 +13,17 @@ from ray.rllib.connectors.learner import (
     GeneralAdvantageEstimation,
     NumpyToTensor,
 )
+from ray.rllib.core import (
+    COMPONENT_LEARNER,
+    COMPONENT_LEARNER_GROUP,
+    COMPONENT_RL_MODULE,
+    DEFAULT_MODULE_ID,
+)
 from ray.rllib.core.rl_module.rl_module import RLModuleSpec
 from ray.rllib.env.single_agent_env_runner import SingleAgentEnvRunner
 from ray.rllib.utils import force_list
 from ray.rllib.utils.from_config import NotProvided
+from ray.tune import Checkpoint
 from ray.tune.result import STDERR_FILE, STDOUT_FILE, TRIAL_INFO
 
 from .connectors import (
@@ -53,13 +57,23 @@ from .sampling import (
     TrainRunnerInputs,
     _environment_inputs,
     adopt_sampling_source,
-    require_matching_sampling_identity,
     require_sampling_curriculum,
     require_sampling_identity,
     require_sampling_source,
     sampling_identity_metadata,
     seal_sampling,
 )
+from .training_state import (
+    COMPONENT_TRAINING_STATE,
+    CorrectionTrainingState,
+    require_correction_checkpoint,
+)
+
+
+_MODULE_COMPONENT = "/".join((
+    COMPONENT_LEARNER_GROUP, COMPONENT_LEARNER, COMPONENT_RL_MODULE, DEFAULT_MODULE_ID,
+))
+_WARM_START_REQUIRED = "use warm_start_from_checkpoint to restore correction module weights"
 
 
 def _require_separate_validation(config):
@@ -70,21 +84,6 @@ def _require_separate_validation(config):
         or config.offline_evaluation_interval is not None
     ):
         raise ValueError("correction evaluation uses the separate Validation path")
-
-
-def _require_sampling_checkpoint(path, filesystem):
-    path = os.fspath(path)
-    if filesystem is None:
-        filesystem, path = pyarrow.fs.FileSystem.from_uri(path)
-    for name, cls in (
-        (COMPONENT_EPISODE_CURSORS, CorrectionEpisodeCursors),
-        (COMPONENT_CURRICULUM, CorrectionCurriculumState),
-    ):
-        state = Path(path) / name / cls.STATE_FILE_NAME
-        candidates = [str(state.with_suffix(suffix)) for suffix in (".pkl", ".msgpack")]
-        if not any(info.is_file for info in filesystem.get_file_info(candidates)):
-            raise ValueError(f"full correction checkpoint requires {name} state")
-    return path, filesystem
 
 
 class _CopyObservations(VectorObservationWrapper):
@@ -188,6 +187,7 @@ class CorrectionPPO(PPO):
         self.curriculum_state = CorrectionCurriculumState(
             self.config.sampling_seal, self.config.num_env_runners, cursors=self.episode_cursors
         )
+        self.training_state = CorrectionTrainingState(self.config.sampling_seal)
         # RLlib passes the creator only to the training runner group. The
         # live cursor handle never enters the config.
         self.env_creator = TrainRunnerInputs(
@@ -205,24 +205,53 @@ class CorrectionPPO(PPO):
         if not isinstance(path, (str, os.PathLike)):
             with path.as_directory() as directory:
                 return cls.from_checkpoint(directory, **kwargs)
-        if kwargs.get("component") is None:
-            path, filesystem = _require_sampling_checkpoint(path, filesystem)
+        config = kwargs.get("config")
+        if config is not None and not isinstance(config, dict):
+            config = config.get_state()
+        path, filesystem, _ = require_correction_checkpoint(path, filesystem, config=config)
         return super().from_checkpoint(path, filesystem=filesystem, **kwargs)
+
+    def _restore_config(self):
+        return {
+            "_sampling_seal": self.config.sampling_seal,
+            "num_env_runners": self.config.num_env_runners,
+        }
+
+    def restore(self, checkpoint_path):
+        # Trainable.restore updates iteration counters before load_checkpoint.
+        if isinstance(checkpoint_path, str):
+            require_correction_checkpoint(checkpoint_path, config=self._restore_config())
+        else:
+            checkpoint = (
+                checkpoint_path if isinstance(checkpoint_path, Checkpoint) else checkpoint_path.checkpoint
+            )
+            require_correction_checkpoint(
+                checkpoint.path, checkpoint.filesystem, config=self._restore_config(),
+            )
+        return super().restore(checkpoint_path)
 
     def restore_from_path(self, path, *, component=None, filesystem=None, **kwargs):
         if component is None:
-            path, filesystem = _require_sampling_checkpoint(path, filesystem)
-            ctor_file = Path(path) / self.CLASS_AND_CTOR_ARGS_FILE_NAME
-            with filesystem.open_input_stream(ctor_file.as_posix()) as stream:
-                (saved_config,), _ = pickle.load(stream)["ctor_args_and_kwargs"]
-            require_matching_sampling_identity(
-                self.config.sampling_seal, saved_config.get("_sampling_seal")
+            path, filesystem, _ = require_correction_checkpoint(
+                path, filesystem, config=self._restore_config(),
             )
-            if saved_config.get("num_env_runners") != self.config.num_env_runners:
-                raise ValueError("checkpoint correction logical runner slots differ from the run")
         else:
+            if component.split("/", 1)[0] == COMPONENT_LEARNER_GROUP:
+                raise ValueError(_WARM_START_REQUIRED)
             kwargs["component"] = component
         return super().restore_from_path(path, filesystem=filesystem, **kwargs)
+
+    def warm_start_from_checkpoint(self, path, *, filesystem=None):
+        """Restore only the learner module after checking the source's ancestry."""
+        if isinstance(path, Checkpoint):
+            path, filesystem = path.path, path.filesystem
+        path, filesystem, lineage = require_correction_checkpoint(
+            path, filesystem, config={"_sampling_seal": self.config.sampling_seal},
+        )
+        super().restore_from_path(
+            path / _MODULE_COMPONENT, component=_MODULE_COMPONENT, filesystem=filesystem,
+        )
+        self.training_state.record_warm_start(lineage)
 
     def save_to_path(self, *args, **kwargs):
         with self.episode_cursors.checkpoint_snapshot():
@@ -230,6 +259,7 @@ class CorrectionPPO(PPO):
 
     def get_checkpointable_components(self):
         return [
+            (COMPONENT_TRAINING_STATE, self.training_state),
             (COMPONENT_CURRICULUM, self.curriculum_state),
             (COMPONENT_EPISODE_CURSORS, self.episode_cursors),
             *super().get_checkpointable_components(),
@@ -237,6 +267,8 @@ class CorrectionPPO(PPO):
 
     def get_state(self, components=None, *, not_components=None, **kwargs):
         state = super().get_state(components, not_components=not_components, **kwargs)
+        if self._check_component(COMPONENT_TRAINING_STATE, components, not_components):
+            state[COMPONENT_TRAINING_STATE] = self.training_state.get_state()
         curriculum = self._check_component(COMPONENT_CURRICULUM, components, not_components)
         cursors = self._check_component(COMPONENT_EPISODE_CURSORS, components, not_components)
         if curriculum and cursors:
@@ -250,6 +282,8 @@ class CorrectionPPO(PPO):
         return state
 
     def set_state(self, state):
+        if COMPONENT_TRAINING_STATE in state:
+            self.training_state.set_state(state[COMPONENT_TRAINING_STATE])
         if COMPONENT_CURRICULUM in state:
             self.curriculum_state.set_state(state[COMPONENT_CURRICULUM])
         if COMPONENT_EPISODE_CURSORS in state:
@@ -384,6 +418,12 @@ class CorrectionPPOConfig(PPOConfig):
         validate_training_inputs(self)
         require_sampling_source(self)
         _require_separate_validation(self)
+        module_spec = self.rl_module_spec
+        module_specs = (module_spec,) if isinstance(module_spec, RLModuleSpec) else (
+            module_spec, *module_spec.rl_module_specs.values(),
+        )
+        if any(spec.load_state_path for spec in module_specs):
+            raise ValueError(_WARM_START_REQUIRED)
         if CorrectionCurriculumCallbacks not in force_list(self.callbacks_class):
             raise ValueError("correction PPO requires the curriculum callbacks")
         if self.evaluation_config:

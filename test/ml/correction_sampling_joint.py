@@ -1,6 +1,7 @@
 """Exercise native recovery and two CPU PPO learners on the pinned fork."""
 
 from collections import Counter
+from contextlib import contextmanager
 from copy import copy, deepcopy
 import hashlib
 import json
@@ -30,7 +31,7 @@ import torch
 from ray.rllib.algorithms.ppo.torch.ppo_torch_learner import PPOTorchLearner
 from ray.rllib.algorithms.ppo import ppo
 from ray.rllib.callbacks.callbacks import RLlibCallback
-from ray.rllib.core import COMPONENT_RL_MODULE, DEFAULT_MODULE_ID
+from ray.rllib.core import COMPONENT_LEARNER_GROUP, COMPONENT_RL_MODULE, DEFAULT_MODULE_ID
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.learner.learner_group import LearnerGroup
 from ray.rllib.core.rl_module.apis import ValueFunctionAPI
@@ -66,6 +67,7 @@ from loomml.rllib.correction.module import CorrectionRLModule
 from loomml.rllib.correction.runner import CorrectionEnvRunner, CorrectionPPO, CorrectionPPOConfig
 from loomml.rllib.correction import sampling
 from loomml.rllib.correction.sampling import CorrectionCurriculumBinding
+from loomml.rllib.correction.training_state import COMPONENT_TRAINING_STATE
 from loomml.train import _corpus_codec as codec
 from loomml.train.corpus import CorrectionCorpus, CorrectionCorpusManifest, Split
 
@@ -357,6 +359,10 @@ def check_seal(config, directory, environment_config, other_config, binding):
         lambda: CorrectionEnvRunner(config=vector_config)
     )
     expect_refusal(config.copy().environment("CartPole-v1").build_learner_group)
+    unchecked_start = config.copy().rl_module(rl_module_spec=RLModuleSpec(
+        module_class=ActorWithTestValues, load_state_path="unchecked-module",
+    ))
+    assert "use warm_start_from_checkpoint" in expect_refusal(unchecked_start.validate)
     for evaluation in (
         {"evaluation_num_env_runners": 1},
         {"evaluation_interval": 1},
@@ -577,7 +583,9 @@ def check_training(scratch, native_config, other_config, binding, roots):
         check_checkpoint_requires_components(algo, Path(checkpoint), {
             COMPONENT_EPISODE_CURSORS: cursor_state[COMPONENT_EPISODE_CURSORS],
             COMPONENT_CURRICULUM: curriculum_state,
+            COMPONENT_TRAINING_STATE: algo.training_state.get_state(),
         })
+        check_checkpoint_refuses_invalid_training_state(algo, Path(checkpoint))
         check_reporting(algo, scratch / "corpus", roots[0])
         weights = algo.learner_group.get_weights()[DEFAULT_MODULE_ID]
         iteration = algo.training_iteration
@@ -629,7 +637,7 @@ def check_training(scratch, native_config, other_config, binding, roots):
     finally:
         resumed.stop()
 
-    check_partial_batch_refusal(config, storage, checkpoint)
+    check_partial_batch_refusal(config, storage, Path(checkpoint), weights)
     check_checkpoint_refuses_other_corpus(config, native_config, checkpoint, storage, scratch)
 
 
@@ -653,9 +661,13 @@ def check_checkpoint_refuses_other_corpus(config, native_config, checkpoint, sto
     algo = CorrectionPPO(config=other_config, storage=storage)
     try:
         state = algo.episode_cursors.get_state()
-        assert "differs from the running seal" in expect_refusal(
-            lambda: algo.restore_from_path(checkpoint)
-        )
+        with patch.object(ppo.PPO, "restore_from_path", side_effect=AssertionError("restored")):
+            assert "differs from the running seal" in expect_refusal(
+                lambda: algo.restore_from_path(checkpoint)
+            )
+            assert "differs from the running seal" in expect_refusal(
+                lambda: algo.warm_start_from_checkpoint(checkpoint)
+            )
         assert algo.episode_cursors.get_state() == state
     finally:
         algo.stop()
@@ -695,6 +707,44 @@ def check_checkpoint_requires_components(algo, checkpoint, states):
             moved.rename(directory)
 
 
+@contextmanager
+def edit_checkpoint_training_state(checkpoint, **changes):
+    path = checkpoint / COMPONENT_TRAINING_STATE / "state.pkl"
+    original = path.read_bytes()
+    path.write_bytes(pickle.dumps({**pickle.loads(original), **changes}))
+    try:
+        yield
+    finally:
+        path.write_bytes(original)
+
+
+def check_checkpoint_refuses_invalid_training_state(algo, checkpoint):
+    binding = sampling.parse_sampling_identity(algo.config.sampling_seal)
+    foreign_digest = f"{int(binding.corpus_digest[0], 16) ^ 1:x}" + binding.corpus_digest[1:]
+    fingerprint = binding.environment_fingerprint
+    foreign_fingerprint = bytes([fingerprint[0] ^ 1]) + fingerprint[1:]
+    foreign_seal = sampling.encode_sampling_identity(
+        CorrectionCurriculumBinding(binding.corpus_digest, foreign_fingerprint)
+    )
+    for changes, reason in (
+        ({"sampling_identity": foreign_seal}, "differs from the running seal"),
+        (
+            {"warm_start_corpus_digests": [binding.corpus_digest, foreign_digest]},
+            "lineage carries a different corpus",
+        ),
+    ):
+        with edit_checkpoint_training_state(checkpoint, **changes), patch.object(
+            ppo.PPO, "restore_from_path", side_effect=AssertionError("restored"),
+        ), patch.object(ppo.PPO, "restore", side_effect=AssertionError("restored")), patch.object(
+            ppo.PPO, "from_checkpoint", side_effect=AssertionError("restored"),
+        ):
+            assert reason in expect_refusal(lambda: algo.restore_from_path(checkpoint))
+            assert reason in expect_refusal(lambda: algo.restore(str(checkpoint)))
+            assert reason in expect_refusal(lambda: CorrectionPPO.from_checkpoint(checkpoint))
+            assert reason in expect_refusal(lambda: algo.warm_start_from_checkpoint(checkpoint))
+        assert algo.training_state.warm_start_corpus_digests == ()
+
+
 def check_reporting(algo, directory, root):
     path = directory / "roots" / root.hex()
     moved = path.with_suffix(".hidden")
@@ -710,7 +760,7 @@ def check_reporting(algo, directory, root):
         moved.rename(path)
 
 
-def check_partial_batch_refusal(config, storage, checkpoint):
+def check_partial_batch_refusal(config, storage, checkpoint, weights):
     algo = CorrectionPPO(
         config=config.copy().env_runners(num_env_runners=2).learners(num_learners=0),
         storage=storage,
@@ -719,7 +769,32 @@ def check_partial_batch_refusal(config, storage, checkpoint):
         assert "logical runner slots differ" in expect_refusal(
             lambda: algo.restore_from_path(checkpoint)
         )
-        algo.episode_cursors.set_state({"run_seed": config.seed, "next_indices": [1, 1]})
+        assert "use warm_start_from_checkpoint" in expect_refusal(
+            lambda: algo.restore_from_path(checkpoint, component=COMPONENT_LEARNER_GROUP)
+        )
+        cursor_state = {"run_seed": config.seed, "next_indices": [1, 3]}
+        algo.episode_cursors.set_state(cursor_state)
+        curriculum_state = algo.curriculum_state.get_state()
+        corpus = sampling.parse_sampling_identity(config.sampling_seal).corpus_digest
+        with edit_checkpoint_training_state(checkpoint, warm_start_corpus_digests=[corpus]):
+            algo.warm_start_from_checkpoint(checkpoint)
+        assert algo.training_iteration == 0
+        assert algo.episode_cursors.get_state() == cursor_state
+        assert algo.curriculum_state.get_state() == curriculum_state
+        assert algo.training_state.warm_start_corpus_digests == (corpus, corpus)
+        for name, weight in algo.learner_group.get_weights()[DEFAULT_MODULE_ID].items():
+            np.testing.assert_array_equal(weight, weights[name])
+
+        restored_checkpoint = algo.save_to_path(checkpoint.parent / "two_slot_checkpoint")
+        algo.restore_from_path(restored_checkpoint)
+        assert algo.training_state.warm_start_corpus_digests == (corpus, corpus)
+
+        def first_episode_index(runner):
+            episode, = runner.sample(num_episodes=1)
+            return runner.worker_index, episode.get_infos(0)[EPISODE_INDEX]
+
+        started = algo.env_runner_group.foreach_env_runner(first_episode_index)
+        assert dict(started) == {1: 1, 2: 3}
 
         def sample_then_lose_cursor(*, worker_set, **kwargs):
             def sample(worker):
