@@ -476,11 +476,13 @@ project(g) = g + R^T l,  l = argmin over l >= 0 of |g + R^T l|
 
 A component that agrees with the references is kept. `l` is solved as
 nonnegative least squares after a double-precision QR reduction of `R^T`,
-which avoids squaring the condition number. The solver checks independent
-active sets in the reduced system and reconstructs the gradient from the
-residual coordinates, clearing cancellation noise before capping. The learner
-caps the projected channel at its budget, as a fraction of the clipped main
-gradient, per tensor and globally over the encoder. It checks the
+which avoids squaring the condition number. The solver drops zero references,
+checks each independent active set for primal feasibility and nonnegative
+multipliers, and chooses the smallest residual in a fixed order. Inner
+products and norm comparisons use scaled operands to preserve their signs
+and relative sizes at extreme magnitudes. The learner caps the projected
+channel at its budget as a fraction of the clipped main gradient, per tensor
+and globally over the encoder. It checks the
 capped tensor after rounding to its stored gradient dtype. A tensor with a
 negative inner product with the main gradient or a higher channel
 contributes nothing.

@@ -19,31 +19,52 @@ _PROJECTION_TOLERANCE = 16 * np.finfo(np.float64).eps
 
 
 def _nnls_residual(factor, coordinates):
-    """Solve NNLS on the reduced system and return its projected coordinates."""
+    """Find the minimum residual among the KKT-feasible active sets."""
     rows, columns = factor.shape
-    best = coordinates
-    raw_norm = np.linalg.norm(coordinates)
-    best_norm = raw_norm
-    # There are at most four references. An optimal conic combination can
-    # always be represented by an independent subset of the columns.
-    for size in range(1, min(rows, columns) + 1):
+    best = None
+    best_norm = np.inf
+    # The empty set was checked before QR. The remaining sets have a fixed
+    # order, with larger supports first to break rounded residual ties.
+    for size in range(min(rows, columns), 0, -1):
         for subset in combinations(range(columns), size):
-            left, singular, right = np.linalg.svd(factor[:, subset])
-            if singular[-1] <= _PROJECTION_TOLERANCE * singular[0]:
+            basis, triangular = np.linalg.qr(factor[:, subset], mode="complete")
+            diagonal = np.abs(triangular.diagonal())
+            if diagonal.min() <= _PROJECTION_TOLERANCE * diagonal.max():
                 continue
-            rotated = left.T @ coordinates
-            coefficients = -right.T @ (rotated[:size] / singular)
-            if (coefficients < 0).any():
+            rotated = basis.T @ coordinates
+            dual = np.linalg.solve(triangular[:size], -rotated[:size])
+            if (dual < -_PROJECTION_TOLERANCE * np.abs(dual).max()).any():
                 continue
-            residual = rotated[size:]
-            norm = np.linalg.norm(residual)
+            # The orthogonal complement enforces complementary slackness
+            # without adding two potentially large, opposing vectors.
+            residual = basis[:, size:] @ rotated[size:]
+            norm = np.hypot.reduce(rotated[size:], initial=0.0)
+            if (factor.T @ residual < -_PROJECTION_TOLERANCE * norm).any():
+                continue
             if norm < best_norm:
-                best = left[:, size:] @ residual
+                best = residual
                 best_norm = norm
-    # Clear roundoff in the projected coordinates before rounding to the
-    # parameter dtype. The coordinates outside the QR factor are untouched.
-    threshold = _PROJECTION_TOLERANCE * raw_norm
-    return np.where(np.abs(best) <= threshold, 0.0, best)
+    if best is None:
+        raise ArithmeticError("no feasible active set for correction gradient projection")
+    return best
+
+
+def _in_scale(value, scale):
+    return value / scale.masked_fill(scale == 0, 1)
+
+
+def _scaled(vector):
+    """Represent a vector in power-of-two units of its maximum magnitude."""
+    maximum = vector.abs().amax()
+    _, exponent = torch.frexp(maximum)
+    scale = torch.ldexp(torch.ones_like(maximum), exponent - 1)
+    scale = scale.masked_fill(maximum == 0, 0)
+    return _in_scale(vector, scale), scale
+
+
+def _vector_norm(vector):
+    normalized, scale = _scaled(vector)
+    return torch.linalg.vector_norm(normalized) * scale
 
 
 def _project(raw, references):
@@ -51,11 +72,11 @@ def _project(raw, references):
     if not (torch.isfinite(products).all() & (products < 0).any()):
         return raw
 
-    # Positive rescaling of a reference leaves its half-space unchanged.
-    # Solve on the small QR factor in double precision. Forming the Gram
-    # matrix would square the condition number of nearly parallel columns.
+    # Zero references do not constrain the solution. Positive rescaling
+    # leaves the other half-spaces unchanged and makes the tolerance relative.
+    references = references[:, references.any(dim=0)]
     norms = torch.linalg.vector_norm(references, dim=0)
-    unit = references / norms.masked_fill(norms == 0, 1)
+    unit = references / norms
     reflectors, tau = torch.geqrf(unit)
     coordinates = torch.ormqr(reflectors, tau, raw[:, None], transpose=True)
     size = tau.numel()
@@ -63,9 +84,9 @@ def _project(raw, references):
     residual = _nnls_residual(reduced[:, :-1], reduced[:, -1])
     coordinates[:size, 0] = torch.as_tensor(residual, device=raw.device)
     projected = torch.ormqr(reflectors, tau, coordinates).squeeze(1)
-    # Inverse rotation can leave noise where the projection canceled the
-    # input. Clear that noise before casting, as long as it preserves feasibility.
-    canceled = projected.abs() <= _PROJECTION_TOLERANCE * raw.abs()
+    # Clear inverse-rotation noise only where the correction rounds to
+    # exactly the original component in working precision.
+    canceled = (raw - projected == raw) & (raw != 0)
     cleaned = projected.masked_fill(canceled, 0)
     return torch.where((references.T @ cleaned >= 0).all(), cleaned, projected)
 
@@ -76,14 +97,25 @@ def _cap_scale(norm, limit, dtype):
     return torch.where(norm > limit, (limit / norm) * (1 - torch.finfo(dtype).eps), 1)
 
 
-def _norm(norms, zero):
-    return torch.linalg.vector_norm(torch.stack(norms)) if norms else zero
+def _norm(measurements, zero):
+    if not measurements:
+        return zero, zero
+    norms, scales = (torch.stack(items) for items in zip(*measurements, strict=True))
+    common = scales.max()
+    return torch.linalg.vector_norm(norms * _in_scale(scales, common)), common
+
+
+def _common_norms(left, right):
+    left_norm, left_scale = left
+    right_norm, right_scale = right
+    common = torch.maximum(left_scale, right_scale)
+    return left_norm * _in_scale(left_scale, common), right_norm * _in_scale(right_scale, common)
 
 
 def _references(main, higher_channels, ref):
     return [
         main[ref],
-        *(final[ref].reshape(-1).double() for final in higher_channels if ref in final),
+        *(final[ref] for final in higher_channels if ref in final),
     ]
 
 
@@ -99,62 +131,85 @@ def project_outcome_channels(main, raw_channels):
     if not main:
         return final_channels, diagnostics
 
-    main_vectors = {ref: grad.reshape(-1).double() for ref, grad in main.items()}
-    main_norms = {ref: torch.linalg.vector_norm(grad) for ref, grad in main_vectors.items()}
-    main_norm = torch.linalg.vector_norm(torch.stack(tuple(main_norms.values())))
-    zero = main_norm.new_zeros(())
+    main_vectors = {}
+    main_norms = {}
+    for ref, grad in main.items():
+        vector, scale = _scaled(grad.reshape(-1).double())
+        main_vectors[ref] = vector
+        main_norms[ref] = torch.linalg.vector_norm(vector), scale
+    zero = scale.new_zeros(())
+    main_norm, main_scale = _norm(tuple(main_norms.values()), zero)
+    final_vectors = {}
 
     for channel, budget in _CHANNEL_BUDGETS.items():
         raw = raw_channels[channel]
         per_tensor = {}
+        per_tensor_norms = {}
         projected_norms = []
         raw_norms = []
-        products = []
+        products = {}
         changed = 0
         for ref, gradient in raw.items():
-            vector = gradient.reshape(-1).double()
-            raw_norms.append(torch.linalg.vector_norm(vector))
+            vector, scale = _scaled(gradient.reshape(-1).double())
+            raw_norms.append((torch.linalg.vector_norm(vector), scale))
             if ref not in main:
                 projected_norms.append(raw_norms[-1])
                 continue
-            directions = _references(main_vectors, final_channels.values(), ref)
+            directions = _references(main_vectors, final_vectors.values(), ref)
             directions = torch.stack(directions, dim=1)
             projected = _project(vector, directions)
             changed += projected is not vector
-            projected_norm = torch.linalg.vector_norm(projected)
-            projected_norms.append(projected_norm)
-            products.append(torch.dot(vector, main_vectors[ref]))
-            scale = _cap_scale(projected_norm, budget * main_norms[ref], gradient.dtype)
-            per_tensor[ref] = (projected * scale).to(gradient.dtype)
+            projected_norm = _vector_norm(projected)
+            projected_norms.append((projected_norm, scale))
+            bound, bound_scale = main_norms[ref]
+            bound = bound * budget
+            norm, limit = _common_norms((projected_norm, scale), (bound, bound_scale))
+            # Construct the capped vector in the main gradient's units. A
+            # direct limit/raw ratio could underflow before multiplication.
+            capped = _in_scale(projected, projected_norm) * bound
+            capped = capped * (1 - torch.finfo(gradient.dtype).eps) * bound_scale
+            stored = torch.where(norm > limit, capped, projected * scale).to(gradient.dtype)
+            per_tensor[ref] = stored
+            stored_vector, stored_scale = _scaled(stored.double())
+            per_tensor_norms[ref] = torch.linalg.vector_norm(stored_vector), stored_scale
+            products[ref] = torch.dot(vector, main_vectors[ref]), scale
 
-        capped_norm = _norm([
-            torch.linalg.vector_norm(gradient.double()) for gradient in per_tensor.values()
-        ], zero)
+        norm, limit = _common_norms(
+            _norm(tuple(per_tensor_norms.values()), zero), (budget * main_norm, main_scale)
+        )
         final = {}
+        vectors = {}
+        final_norms = []
         for ref, gradient in per_tensor.items():
-            scale = _cap_scale(capped_norm, budget * main_norm, gradient.dtype)
-            capped = (gradient.double() * scale).to(gradient.dtype)
-            directions = _references(main_vectors, final_channels.values(), ref)
+            capped = (gradient.double() * _cap_scale(norm, limit, gradient.dtype)).to(gradient.dtype)
+            directions = _references(main_vectors, final_vectors.values(), ref)
             # Test the stored result, including rounding from both caps.
             # A subnormal component can round above its tensor's budget.
-            vector = capped.double()
+            vector, scale = _scaled(capped.double())
             products_with_refs = torch.stack([torch.dot(d, vector) for d in directions])
             agrees = (products_with_refs.isfinite() & (products_with_refs >= 0)).all()
-            norm = torch.linalg.vector_norm(vector)
-            within_budget = norm.isfinite() & (norm <= budget * main_norms[ref])
-            final[ref] = capped.masked_fill(~(agrees & within_budget), 0).reshape(main[ref].shape)
+            tensor_norm = torch.linalg.vector_norm(vector)
+            bound, bound_scale = main_norms[ref]
+            measured, allowed = _common_norms((tensor_norm, scale), (budget * bound, bound_scale))
+            valid = agrees & tensor_norm.isfinite() & (measured <= allowed)
+            final[ref] = capped.masked_fill(~valid, 0).reshape(main[ref].shape)
+            vectors[ref] = vector.masked_fill(~valid, 0)
+            final_norms.append((tensor_norm.masked_fill(~valid, 0), scale.masked_fill(~valid, 0)))
         final_channels[channel] = final
+        final_vectors[channel] = vectors
 
-        raw_norm = _norm(raw_norms, zero)
-        capped_norm = _norm([
-            torch.linalg.vector_norm(gradient.double()) for gradient in final.values()
-        ], zero)
-        product = torch.stack(products).sum() if products else zero
+        raw_norm, raw_scale = _norm(raw_norms, zero)
+        projected_norm, projected_scale = _norm(projected_norms, zero)
+        capped_norm, capped_scale = _norm(final_norms, zero)
+        product = sum(
+            dot * _in_scale(scale, raw_scale) * _in_scale(main_norms[ref][1], main_scale)
+            for ref, (dot, scale) in products.items()
+        )
         denominator = raw_norm * main_norm
         diagnostics[channel] = {
-            "raw_norm": raw_norm,
-            "projected_norm": _norm(projected_norms, zero),
-            "capped_norm": capped_norm,
+            "raw_norm": raw_norm * raw_scale,
+            "projected_norm": projected_norm * projected_scale,
+            "capped_norm": capped_norm * capped_scale,
             "projected_tensors": changed,
             "raw_main_cosine": torch.where(denominator > 0, product / denominator, 0),
         }

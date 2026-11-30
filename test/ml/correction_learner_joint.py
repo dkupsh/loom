@@ -116,6 +116,72 @@ def check_projection():
     assert metrics[overuse]["projected_norm"] > metrics[overuse]["capped_norm"]
 
 
+def check_projection_boundaries():
+    overuse, other, unrouted, quality = OUTCOME_CHANNELS
+    main = {
+        "near_tangent": torch.tensor([1.0, 0.0, 0.0]),
+        "zero_reference": torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64),
+        "four_references": torch.eye(5)[0],
+    }
+    raw = {
+        overuse: {
+            "near_tangent": torch.tensor([0.0, 0.1, 0.0]),
+            "zero_reference": torch.tensor([-1.0, 0.0, 0.0], dtype=torch.float64),
+            "four_references": torch.eye(5)[1] * 0.1,
+        },
+        other: {
+            "near_tangent": torch.tensor([0.01, -1e-10, 0.01]),
+            "zero_reference": torch.tensor([-0.01, 1e-18, 0.0], dtype=torch.float64),
+            "four_references": torch.eye(5)[2] * 0.01,
+        },
+        unrouted: {"four_references": torch.eye(5)[3] * 0.01},
+        quality: {"four_references": torch.tensor([-1.0, -1.0, -1.0, -1.0, 0.005])},
+    }
+    final, _ = project_outcome_channels(main, raw)
+    expected = {
+        (other, "near_tangent"): torch.tensor([0.01, 0.0, 0.01]),
+        (other, "zero_reference"): torch.tensor([0.0, 1e-18, 0.0], dtype=torch.float64),
+        (quality, "four_references"): torch.eye(5)[4] * 0.005,
+    }
+    for (channel, name), vector in expected.items():
+        torch.testing.assert_close(final[channel][name], vector, atol=0, rtol=0)
+    assert final[overuse]["zero_reference"].count_nonzero() == 0
+
+    for _ in range(49):
+        repeat, _ = project_outcome_channels(main, raw)
+        for channel in OUTCOME_CHANNELS:
+            for name, vector in final[channel].items():
+                assert torch.equal(vector.view(torch.uint8), repeat[channel][name].view(torch.uint8))
+
+    # Compare directions and caps in units of the fixture scale.
+    for dtype, scales in (
+        (torch.float32, (1e-37, 1.0, 1e37)),
+        (torch.float64, (1e-200, 1.0, 1e200)),
+    ):
+        for scale in scales:
+            scale = torch.tensor(scale, dtype=dtype)
+            scaled_main = {"a": torch.tensor([1.0, 0.0], dtype=dtype) * scale}
+            scaled_raw = {channel: {} for channel in OUTCOME_CHANNELS}
+            scaled_raw[overuse]["a"] = torch.tensor([-1.0, 1.0], dtype=dtype) * scale
+            scaled_raw[other]["a"] = torch.tensor([1.0, -1.0], dtype=dtype) * scale
+            projected, metrics = project_outcome_channels(scaled_main, scaled_raw)
+            for channel, expected in ((overuse, [0.0, 0.15]), (other, [0.03, 0.0])):
+                vector = projected[channel]["a"] / scale
+                torch.testing.assert_close(vector, torch.tensor(expected, dtype=dtype))
+                assert vector.double().norm() <= torch.tensor(expected, dtype=torch.float64).norm()
+                for name in ("raw_norm", "projected_norm", "capped_norm", "raw_main_cosine"):
+                    assert metrics[channel][name].isfinite()
+
+    # The cap is representable even when the raw-to-main ratio is not.
+    main = {"a": torch.tensor([1e-200, 0.0], dtype=torch.float64)}
+    raw = {channel: {} for channel in OUTCOME_CHANNELS}
+    raw[overuse]["a"] = torch.tensor([-1e200, 1e200], dtype=torch.float64)
+    final, _ = project_outcome_channels(main, raw)
+    torch.testing.assert_close(
+        final[overuse]["a"] / 1e-200, torch.tensor([0.0, 0.15], dtype=torch.float64)
+    )
+
+
 def check_loss_values():
     present = torch.tensor([True, False, True])
     loss_mask = torch.tensor([True, True, False])
@@ -358,6 +424,7 @@ def check_recipe_and_update():
 if __name__ == "__main__":
     torch.manual_seed(30)
     check_projection()
+    check_projection_boundaries()
     check_loss_values()
     check_recipe_and_update()
     torch.multiprocessing.spawn(
