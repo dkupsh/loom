@@ -17,6 +17,15 @@ class Operation;
 
 namespace loom::lowering {
 
+/// The graph still uses an exceptional pointer after condition propagation.
+class ExceptionalGraphMemoryAddress final
+    : public llvm::ErrorInfo<ExceptionalGraphMemoryAddress> {
+public:
+  static char ID;
+  void log(llvm::raw_ostream &stream) const override;
+  std::error_code convertToErrorCode() const override;
+};
+
 /// Controls the mechanical Structured Program-to-Dataflow publication path.
 /// Dataflow-only candidate transforms and Mapping remain outside this boundary.
 struct CanonicalDataflowLoweringOptions {

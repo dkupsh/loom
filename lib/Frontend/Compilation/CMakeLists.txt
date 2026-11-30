@@ -19,6 +19,7 @@ add_library(LoomFrontendCompilation
   StructuredSchedule.cpp
   StructuredScop.cpp
   StructuredScopDomain.cpp
+  StructuredThreadDomainWidth.cpp
   StructuredVectorScheduleVerifier.cpp
 )
 

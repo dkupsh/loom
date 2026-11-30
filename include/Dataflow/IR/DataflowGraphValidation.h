@@ -22,6 +22,9 @@ bool retirementCoversClose(mlir::Value closeSignal,
 llvm::Error validateFinalizedGraph(GraphOp graph);
 llvm::Error validateFinalizedProgram(::mlir::ModuleOp module);
 
+/// Whether a pointer is directly defined by an undef or poison operation.
+bool isStaticallyExceptionalPointer(mlir::Value value);
+
 /// One producer or consumer binding of a logical channel under a single root
 /// thread launch. `site` is the `dataflow.channel.send`/`receive` operation or
 /// the `dataflow.graph.launch` operation; `streamOrdinal` and `sourceMap` are

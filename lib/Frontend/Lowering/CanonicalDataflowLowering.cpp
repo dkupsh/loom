@@ -20,6 +20,16 @@
 #include <set>
 
 namespace loom::lowering {
+
+char ExceptionalGraphMemoryAddress::ID = 0;
+void ExceptionalGraphMemoryAddress::log(llvm::raw_ostream &stream) const {
+  stream << "graph memory access can still use an exceptional pointer after "
+            "condition propagation";
+}
+std::error_code ExceptionalGraphMemoryAddress::convertToErrorCode() const {
+  return std::make_error_code(std::errc::not_supported);
+}
+
 namespace {
 
 llvm::Error invalid(const llvm::Twine &message) {
@@ -42,9 +52,15 @@ lowerStructuredModuleInPlace(mlir::ModuleOp module,
   if (options.applyPassManagerCommandLineOptions &&
       failed(mlir::applyPassManagerCLOptions(pipeline)))
     return invalid("cannot apply pass-manager command-line options");
-  buildLoweringPipeline(pipeline);
-  if (failed(pipeline.run(module)))
+  std::optional<llvm::Error> refusal;
+  buildLoweringPipeline(pipeline, &refusal);
+  if (failed(pipeline.run(module))) {
+    if (refusal)
+      return std::move(*refusal);
     return invalid("mechanical SCF-to-Dataflow lowering failed");
+  }
+  if (refusal)
+    return std::move(*refusal);
   // The Structured marker identifies allocations charged to the staging budget.
   module.walk([](mlir::Operation *operation) {
     operation->removeDiscardableAttr(frontend::hostSpecialMathStagingAttrName);

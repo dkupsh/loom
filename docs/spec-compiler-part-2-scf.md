@@ -1831,25 +1831,42 @@ recurrence. Constant-stride means invariant for that loop; the stride may be a
 runtime value defined outside the loop. The proof identifies one finite
 counted-loop domain, one exact access element type per pointer lane, an integral
 element stride with a finite value range, and an accumulated offset that fits
-the selected signed index width. This is an optimization candidate, not the
-only legal pointer representation. When that proof is unavailable, the exact
-pointer recurrence may remain a first-class Spatial value if OperationSchema,
+the selected signed index width. A loop-dependent advance can use the same
+element recurrence at the native LLVM index width when all of its GEPs stay
+within the initial object and its complete displacement has an exact element
+projection. When that proof is unavailable, the exact pointer recurrence
+may remain a first-class Spatial value if OperationSchema,
 Fabric capability, provider, and simulator contracts admit it. A candidate is
 non-finalizable only when neither exact representation is supported; no pass
 invents a dynamic memory capability or silently casts a pointer to one.
+An inferred zero-based, unit-step counted loop with an unobserved exit
+pointer can derive each iteration's pointer directly from the initial object
+and the exact inbounds constant stride.
 
 Every selected LLVM load or store must resolve one memory-service root at the
 exact Spatial boundary. Candidate preflight and graph-memory lowering consume
-the same pointer-lineage resolver. A pointer loaded from a descriptor may be an
-ordinary Spatial value, but using that loaded pointer for a second memory
-access also requires an independently bound service capability. If the service
-is unavailable at the larger cut, that coordinate is `NonFinalizable`; a
-smaller dependency-closed scope may take the loaded pointer as a live-in and
-bind its service explicitly. This is a candidate boundary choice, not a rule
-that pointer representation always belongs to InstructionCore. Once the
-mechanical Structured-to-Dataflow transaction begins, a residual memory
-operation remains an invocation failure and is never reclassified by its
-diagnostic text.
+the same pointer-lineage resolver. An inferred address contract can retain a
+carried pointer as the address operand when its object service is known and
+its displacement from the service base varies across iterations. A
+pointer-addressed candidate with an unbound access that cannot use a stored
+origin or guarded branch service is non-finalizable. A global address defined
+inside an outlined scope is captured from the invoking host scope, including
+when the definition came from an inlined call.
+Accesses to that global execute under their original guards. A pointer loaded
+from a descriptor may be an ordinary Spatial value. Using it for a second
+memory access also requires an independently bound service capability. A
+coordinate where that service is unavailable is `NonFinalizable`. A smaller
+dependency-closed scope may take the loaded pointer as a live-in and bind its
+service explicitly. Once the mechanical Structured-to-Dataflow transaction
+begins, a residual memory operation remains an invocation failure and is never
+reclassified by its diagnostic text.
+
+When a structured branch selects among distinct pointer roots, a continuation
+in the same block can be specialized under the original branch arms. Each
+arm then issues memory effects through its own exact service root. The rewrite
+preserves source block lineage, effect order, and the enclosing terminator's
+results. Continuation specialization bounds the total number of cloned
+operations per candidate and refuses a candidate that exceeds the bound.
 
 A loaded-pointer service may be completed by a source proof of its stored
 representation. The proof owns one complete invocation domain, finite

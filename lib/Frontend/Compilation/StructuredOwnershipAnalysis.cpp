@@ -3,7 +3,9 @@
 #include "StructuredAddressIndexNarrowing.h"
 #include "StructuredCallSpecialization.h"
 
+#include "Common/IndexWidth.h"
 #include "Frontend/Analysis/MemoryAddressProjection.h"
+#include "Frontend/Compilation/OwnershipCandidateGenerator.h"
 #include "Frontend/IR/LoomDialect.h"
 #include "Frontend/IR/LoomOps.h"
 #include "Frontend/Lowering/CanonicalDataflowLowering.h"
@@ -12,6 +14,7 @@
 #include "mlir/Analysis/TopologicalSortUtils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Builders.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
@@ -24,6 +27,37 @@
 #include <algorithm>
 
 namespace loom::frontend::detail {
+
+/// Derives the selected operation's external SSA closure exactly once in
+/// deterministic first-use order. Scalar literals remain part of the selected
+/// program; only genuinely dynamic values cross its launch boundary.
+OperationClosure deriveOperationClosure(mlir::Operation *operation) {
+  OperationClosure closure;
+  llvm::SmallPtrSet<mlir::Value, 8> seen;
+  operation->walk([&](mlir::Operation *nested) {
+    for (mlir::Value operand : nested->getOperands()) {
+      if (auto argument = llvm::dyn_cast<mlir::BlockArgument>(operand)) {
+        if (operation->isAncestor(argument.getOwner()->getParentOp()))
+          continue;
+      } else if (operation->isAncestor(operand.getDefiningOp())) {
+        continue;
+      }
+      if (!seen.insert(operand).second)
+        continue;
+      if (auto constant = operand.getDefiningOp<mlir::arith::ConstantOp>()) {
+        closure.constants.push_back(constant);
+        continue;
+      }
+      closure.liveIns.push_back(operand);
+    }
+    return mlir::WalkResult::advance();
+  });
+  for (mlir::OpResult result : operation->getResults())
+    if (!result.use_empty())
+      closure.liveOuts.push_back(result);
+  return closure;
+}
+
 namespace {
 
 bool pointerLineageRequiresMemoryService(mlir::Value pointer,
@@ -37,6 +71,13 @@ bool pointerLineageRequiresMemoryService(mlir::Value pointer,
         return true;
     } else if (auto store = llvm::dyn_cast<mlir::LLVM::StoreOp>(owner)) {
       if (store.getAddr() == pointer)
+        return true;
+    }
+    if (auto loop = llvm::dyn_cast<mlir::scf::WhileOp>(owner)) {
+      const unsigned lane = use.getOperandNumber();
+      if (lane < loop.getBeforeBody()->getNumArguments() &&
+          pointerLineageRequiresMemoryService(
+              loop.getBeforeBody()->getArgument(lane), visited))
         return true;
     }
     for (mlir::Value result : owner->getResults())
@@ -241,6 +282,10 @@ explainRootRelativeBoundaryRejection(mlir::Operation *operation) {
   if (!width)
     return std::nullopt;
   mlir::Block &entry = spatial.getBody().front();
+  auto isBoundary = [&](mlir::Value value) {
+    auto argument = llvm::dyn_cast<mlir::BlockArgument>(value);
+    return argument && argument.getOwner() == &entry;
+  };
   auto result = spatial.walk([&](mlir::Operation *access) {
     auto [address, element] = getSelectedRootRelativeAccess(access);
     if (!address)
@@ -248,11 +293,12 @@ explainRootRelativeBoundaryRejection(mlir::Operation *operation) {
     mlir::Value base = address;
     while (auto gep = base.getDefiningOp<mlir::LLVM::GEPOp>())
       base = gep.getBase();
-    auto argument = llvm::dyn_cast<mlir::BlockArgument>(base);
-    // Check the index proof for direct boundary roots. Other roots still
-    // require the existing, separate memory-service and fixed-base proofs.
-    if (!argument || argument.getOwner() != &entry)
+    // The local allocation owner proves its extent and storage shape during
+    // normalization. Imported views require an exact base at publication.
+    if (base.getDefiningOp<mlir::LLVM::AllocaOp>())
       return mlir::WalkResult::advance();
+    if (!lowering::resolveFixedMemoryServiceBase(base, isBoundary))
+      return mlir::WalkResult::interrupt();
     auto projected =
         analysis::resolveLinearMemoryAddress(address, element, *width);
     // Apply the byte/element equivalence proof to the completed boundary,
@@ -305,6 +351,174 @@ bool containsGeneralCall(mlir::Operation *selection) {
     return mlir::WalkResult::interrupt();
   });
   return contains;
+}
+
+namespace {
+
+void collectBranchPointerRoots(mlir::Value pointer,
+                               llvm::SmallPtrSetImpl<mlir::Value> &roots,
+                               llvm::SmallPtrSetImpl<mlir::Value> &visited) {
+  if (!visited.insert(pointer).second || roots.size() > 1)
+    return;
+  if (auto gep = pointer.getDefiningOp<mlir::LLVM::GEPOp>()) {
+    collectBranchPointerRoots(gep.getBase(), roots, visited);
+    return;
+  }
+  auto branch = pointer.getDefiningOp<mlir::scf::IfOp>();
+  if (!branch || branch.getElseRegion().empty()) {
+    roots.insert(pointer);
+    return;
+  }
+  unsigned ordinal = llvm::cast<mlir::OpResult>(pointer).getResultNumber();
+  for (auto yield : {branch.thenYield(), branch.elseYield()})
+    collectBranchPointerRoots(yield.getOperand(ordinal), roots, visited);
+}
+
+bool needsSeparateServicePaths(mlir::scf::IfOp branch) {
+  mlir::Operation *terminator = branch->getBlock()->getTerminator();
+  if (!branch->getParentRegion()->hasOneBlock() ||
+      branch.getElseRegion().empty() || branch->getNextNode() == terminator ||
+      !llvm::isa<mlir::LLVM::ReturnOp, mlir::scf::YieldOp,
+                 mlir::scf::ConditionOp>(terminator))
+    return false;
+
+  for (mlir::Value result : branch.getResults()) {
+    if (!llvm::isa<mlir::LLVM::LLVMPointerType>(result.getType()) ||
+        result.use_empty())
+      continue;
+    llvm::DenseSet<mlir::Value> uses;
+    if (!pointerLineageRequiresMemoryService(result, uses))
+      continue;
+    llvm::SmallPtrSet<mlir::Value, 4> roots, visited;
+    collectBranchPointerRoots(result, roots, visited);
+    if (roots.size() > 1)
+      return true;
+  }
+  return false;
+}
+
+llvm::Error specializeServiceContinuation(
+    mlir::scf::IfOp branch,
+    llvm::function_ref<llvm::Error(const mlir::IRMapping &)> observeClones) {
+  mlir::Operation *terminator = branch->getBlock()->getTerminator();
+  llvm::SmallVector<mlir::Operation *> continuation;
+  for (auto *next = branch->getNextNode(); next != terminator;
+       next = next->getNextNode())
+    continuation.push_back(next);
+
+  mlir::OpBuilder builder(branch);
+  auto specialized = mlir::scf::IfOp::create(
+      builder, branch.getLoc(), terminator->getOperandTypes(),
+      branch.getCondition(), /*withElseRegion=*/true);
+  specialized->setDiscardableAttrs(branch->getDiscardableAttrDictionary());
+  specialized.getThenRegion().takeBody(branch.getThenRegion());
+  specialized.getElseRegion().takeBody(branch.getElseRegion());
+  for (auto yield : {specialized.elseYield(), specialized.thenYield()}) {
+    mlir::IRMapping mapping;
+    for (auto [result, incoming] :
+         llvm::zip_equal(branch.getResults(), yield.getOperands()))
+      mapping.map(result, incoming);
+    builder.setInsertionPoint(yield);
+    if (yield == specialized.elseYield()) {
+      for (mlir::Operation *operation : continuation)
+        builder.clone(*operation, mapping);
+      if (llvm::Error error = observeClones(mapping))
+        return error;
+    } else {
+      for (mlir::Operation *operation : continuation) {
+        operation->walk([&](mlir::Operation *nested) {
+          for (mlir::OpOperand &operand : nested->getOpOperands())
+            operand.set(mapping.lookupOrDefault(operand.get()));
+        });
+        operation->moveBefore(yield);
+      }
+    }
+    llvm::SmallVector<mlir::Value> results;
+    for (mlir::Value operand : terminator->getOperands())
+      results.push_back(mapping.lookupOrDefault(operand));
+    mlir::scf::YieldOp::create(builder, yield.getLoc(), results);
+    yield.erase();
+  }
+  terminator->setOperands(specialized.getResults());
+  branch.erase();
+  return llvm::Error::success();
+}
+
+} // namespace
+
+llvm::Expected<bool> specializePointerServiceContinuations(
+    mlir::Operation *selection,
+    llvm::function_ref<llvm::Error(const mlir::IRMapping &)> observeClones) {
+  bool changed = false;
+  constexpr unsigned maxClonedContinuationOperations = 4096;
+  unsigned remaining = maxClonedContinuationOperations;
+  while (true) {
+    mlir::scf::IfOp branch;
+    selection->walk<mlir::WalkOrder::PreOrder>([&](mlir::scf::IfOp candidate) {
+      if (candidate.getOperation() == selection ||
+          !needsSeparateServicePaths(candidate))
+        return mlir::WalkResult::advance();
+      branch = candidate;
+      return mlir::WalkResult::interrupt();
+    });
+    if (!branch)
+      break;
+    auto *terminator = branch->getBlock()->getTerminator();
+    for (auto *next = branch->getNextNode(); next != terminator;
+         next = next->getNextNode()) {
+      auto budget = next->walk([&](mlir::Operation *) {
+        if (remaining == 0)
+          return mlir::WalkResult::interrupt();
+        --remaining;
+        return mlir::WalkResult::advance();
+      });
+      if (budget.wasInterrupted())
+        return llvm::make_error<SpatialOwnershipCandidateRejection>(
+            SpatialOwnershipCandidateRejectionKind::NonFinalizable,
+            "pointer-service continuation exceeds the operation cloning "
+            "budget");
+    }
+    if (llvm::Error error =
+            specializeServiceContinuation(branch, observeClones))
+      return error;
+    changed = true;
+  }
+  if (!changed)
+    return false;
+
+  // Specializing a continuation may expose an exact switch selector.
+  // Keep only its executed arm before checking any forwarded pointer roots.
+  selection->walk([&](mlir::scf::IndexSwitchOp branch) {
+    llvm::APInt selector;
+    if (!mlir::matchPattern(branch.getArg(), mlir::m_ConstantInt(&selector))) {
+      auto cast = branch.getArg().getDefiningOp<mlir::arith::IndexCastUIOp>();
+      if (!cast ||
+          !mlir::matchPattern(cast.getIn(), mlir::m_ConstantInt(&selector)))
+        return;
+      auto bits = ::loom::getIndexBitWidth(branch);
+      if (!bits) {
+        llvm::consumeError(bits.takeError());
+        return;
+      }
+      selector = selector.zextOrTrunc(*bits);
+    }
+    if (!selector.isSignedIntN(64))
+      return;
+    auto cases = branch.getCases();
+    auto found = llvm::find(cases, selector.getSExtValue());
+    auto &region = found == cases.end()
+                       ? branch.getDefaultRegion()
+                       : branch.getCaseRegions()[found - cases.begin()];
+    auto yield = llvm::cast<mlir::scf::YieldOp>(region.front().getTerminator());
+    for (auto &operation :
+         llvm::make_early_inc_range(region.front().without_terminator()))
+      operation.moveBefore(branch);
+    for (auto [result, value] :
+         llvm::zip_equal(branch.getResults(), yield.getOperands()))
+      result.replaceAllUsesWith(value);
+    branch.erase();
+  });
+  return true;
 }
 
 CallableSpatialSlice
@@ -366,6 +580,54 @@ deriveCallableOwnershipBoundary(mlir::LLVM::LLVMFuncOp function) {
           llvm::dyn_cast<mlir::LLVM::ReturnOp>(entry.getTerminator()))
     llvm::append_range(boundary.outputs, returnOp.getOperands());
   return boundary;
+}
+
+std::optional<std::string> explainPointerAddressedMemoryRejection(
+    llvm::ArrayRef<mlir::Operation *> selectedBody,
+    llvm::ArrayRef<mlir::Value> liveIns) {
+  llvm::SmallPtrSet<mlir::Value, 8> boundary(liveIns.begin(), liveIns.end());
+  auto hasService = [&](mlir::Value address) {
+    return lowering::resolveMemoryServiceBoundaryRoot(
+        address, [&](mlir::Value value) {
+          return boundary.contains(value) ||
+                 value.getDefiningOp<mlir::LLVM::AllocaOp>();
+        });
+  };
+  for (mlir::Operation *topLevel : selectedBody) {
+    std::optional<std::string> refusal;
+    topLevel->walk([&](mlir::Operation *op) {
+      mlir::Value address;
+      if (auto load = llvm::dyn_cast<mlir::LLVM::LoadOp>(op))
+        address = load.getAddr();
+      else if (auto store = llvm::dyn_cast<mlir::LLVM::StoreOp>(op))
+        address = store.getAddr();
+      if (!address || hasService(address) ||
+          lowering::usesLoadedPointerService(address))
+        return mlir::WalkResult::advance();
+      if (auto selected = lowering::getSinkableMemorySelection(op)) {
+        if (auto select =
+                llvm::dyn_cast<mlir::arith::SelectOp>(selected.getOwner());
+            select && hasService(select.getTrueValue()) &&
+            hasService(select.getFalseValue()))
+          return mlir::WalkResult::advance();
+        if (auto branch =
+                llvm::dyn_cast<mlir::scf::IfOp>(selected.getOwner())) {
+          unsigned result = selected.getResultNumber();
+          if (hasService(branch.thenYield().getOperand(result)) &&
+              hasService(branch.elseYield().getOperand(result)))
+            return mlir::WalkResult::advance();
+        }
+      }
+      refusal =
+          (llvm::Twine("pointer-addressed ") + op->getName().getStringRef() +
+           " has no exact graph-local or boundary service root")
+              .str();
+      return mlir::WalkResult::interrupt();
+    });
+    if (refusal)
+      return refusal;
+  }
+  return std::nullopt;
 }
 
 std::optional<std::string>

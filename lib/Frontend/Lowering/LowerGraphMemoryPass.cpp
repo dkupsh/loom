@@ -25,6 +25,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/AsmState.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -40,6 +41,8 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/DataLayout.h"
+#include "llvm/Support/MathExtras.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -381,42 +384,42 @@ struct RewriteCtx {
   struct LocalAllocation {
     ::mlir::Value bytes;
     std::uint64_t byteCount = 0;
+    bool aggregate = false;
   };
   ::llvm::DenseMap<::mlir::Value, LocalAllocation> localAllocations;
   ::llvm::DenseMap<ImportedViewKey, ::mlir::Value, ImportedViewKeyInfo>
       localViews;
 };
 
-std::optional<std::uint64_t> constantIntegerValue(::mlir::Value value) {
-  if (auto constant = value.getDefiningOp<::mlir::arith::ConstantOp>()) {
-    if (auto integer =
-            ::llvm::dyn_cast<::mlir::IntegerAttr>(constant.getValue()))
-      return integer.getValue().getLimitedValue();
-  }
-  if (auto constant = value.getDefiningOp<::dataflow::ConstantOp>()) {
-    if (auto integer =
-            ::llvm::dyn_cast<::mlir::IntegerAttr>(constant.getConstValue()))
-      return integer.getValue().getLimitedValue();
-  }
-  return std::nullopt;
+::mlir::Type getAllocaLeafType(::mlir::Type type) {
+  while (auto array = ::llvm::dyn_cast<::mlir::LLVM::LLVMArrayType>(type))
+    type = array.getElementType();
+  return type;
 }
 
-std::optional<std::pair<std::uint64_t, ::mlir::Type>>
-flattenStaticAllocaType(::mlir::Type type) {
-  std::uint64_t elements = 1;
-  while (auto array = ::llvm::dyn_cast<::mlir::LLVM::LLVMArrayType>(type)) {
-    const std::uint64_t count = array.getNumElements();
-    if (count == 0 ||
-        elements > std::numeric_limits<std::uint64_t>::max() / count)
-      return std::nullopt;
-    elements *= count;
-    type = array.getElementType();
+bool hasOnlyLocalAllocationUses(::mlir::Value base) {
+  ::llvm::SmallVector<::mlir::Value> pending{base};
+  while (!pending.empty()) {
+    ::mlir::Value pointer = pending.pop_back_val();
+    for (::mlir::OpOperand &use : pointer.getUses()) {
+      ::mlir::Operation *user = use.getOwner();
+      if (auto gep = ::llvm::dyn_cast<::mlir::LLVM::GEPOp>(user)) {
+        pending.push_back(gep.getResult());
+        continue;
+      }
+      if (::llvm::isa<::mlir::LLVM::LifetimeStartOp,
+                      ::mlir::LLVM::LifetimeEndOp>(user))
+        continue;
+      if (auto load = ::llvm::dyn_cast<::mlir::LLVM::LoadOp>(user);
+          load && load.getAddr() == pointer)
+        continue;
+      if (auto store = ::llvm::dyn_cast<::mlir::LLVM::StoreOp>(user);
+          store && &store.getAddrMutable() == &use)
+        continue;
+      return false;
+    }
   }
-  if (!::llvm::isa<::mlir::IntegerType, ::mlir::Float16Type,
-                   ::mlir::BFloat16Type, ::mlir::Float32Type,
-                   ::mlir::Float64Type>(type))
-    return std::nullopt;
-  return std::make_pair(elements, type);
+  return true;
 }
 
 ::mlir::LogicalResult materializeLocalAllocations(RewriteCtx &ctx,
@@ -430,19 +433,20 @@ flattenStaticAllocaType(::mlir::Type type) {
   ::mlir::Block &entry = ctx.graph.getBody().front();
   builder.setInsertionPointToStart(&entry);
   for (::mlir::LLVM::AllocaOp alloca : allocas) {
-    const auto count = constantIntegerValue(alloca.getArraySize());
-    const auto flattened = flattenStaticAllocaType(alloca.getElemType());
-    if (!count || *count == 0 || !flattened ||
-        *count > std::numeric_limits<std::uint64_t>::max() / flattened->first)
+    ::mlir::Type leaf = getAllocaLeafType(alloca.getElemType());
+    auto aggregate = ::llvm::dyn_cast<::mlir::LLVM::LLVMStructType>(leaf);
+    const bool scalar = ::llvm::isa<::mlir::IntegerType, ::mlir::Float16Type,
+                                    ::mlir::BFloat16Type, ::mlir::Float32Type,
+                                    ::mlir::Float64Type>(leaf);
+    if (!scalar && (!aggregate || aggregate.isOpaque()))
       return alloca.emitOpError(
-          "loom-lower-graph-memory: only static scalar LLVM alloca objects "
-          "can be represented as graph-local memory");
-    const std::uint64_t elements = *count * flattened->first;
-    if (elements >
-        static_cast<std::uint64_t>(std::numeric_limits<int64_t>::max()))
+          "loom-lower-graph-memory: LLVM alloca type has no local storage "
+          "representation");
+    if (aggregate &&
+        (alloca->getBlock() != &entry || !hasOnlyLocalAllocationUses(alloca)))
       return alloca.emitOpError(
-          "loom-lower-graph-memory: local alloca extent exceeds memref "
-          "dimension range");
+          "loom-lower-graph-memory: local aggregate alloca must be "
+          "nonescaping and allocated at graph entry");
     const auto byteCount =
         ::loom::frontend::analysis::projectFixedAllocationByteCount(alloca);
     if (!byteCount || *byteCount == 0 ||
@@ -453,11 +457,24 @@ flattenStaticAllocaType(::mlir::Type type) {
     auto byteType = ::mlir::IntegerType::get(ctx.graph.getContext(), 8);
     auto memrefType = ::mlir::MemRefType::get(
         {static_cast<int64_t>(*byteCount)}, byteType);
+    ::mlir::IntegerAttr alignment;
+    if (aggregate) {
+      auto bytes =
+          ::loom::frontend::analysis::projectAllocationAlignment(alloca);
+      if (!bytes || *bytes == 0 ||
+          *bytes >
+              static_cast<std::uint64_t>(std::numeric_limits<int64_t>::max()))
+        return alloca.emitOpError(
+            "loom-lower-graph-memory: local aggregate alloca has no "
+            "representable alignment");
+      alignment = builder.getI64IntegerAttr(*bytes);
+    }
     auto allocation = ::mlir::memref::AllocOp::create(
-        builder, alloca.getLoc(), memrefType, ::mlir::ValueRange{});
+        builder, alloca.getLoc(), memrefType, ::mlir::ValueRange{}, alignment);
     ctx.localAllocations.try_emplace(
         alloca.getRes(),
-        RewriteCtx::LocalAllocation{allocation.getMemref(), *byteCount});
+        RewriteCtx::LocalAllocation{allocation.getMemref(), *byteCount,
+                                    static_cast<bool>(aggregate)});
   }
   return ::mlir::success();
 }
@@ -482,14 +499,19 @@ fixedStorageElementByteCount(::mlir::Operation *scope, ::mlir::Type type) {
     return {};
   auto elementBytes = fixedStorageElementByteCount(ctx.graph, element);
   if (!elementBytes || *elementBytes == 0 ||
-      allocation->second.byteCount % *elementBytes != 0)
+      (!allocation->second.aggregate &&
+       allocation->second.byteCount % *elementBytes != 0))
     return {};
+  // A typed view covers complete elements. Any trailing aggregate bytes
+  // belong to the same allocation and remain accessible through byte views.
   const std::uint64_t extent = allocation->second.byteCount / *elementBytes;
   if (extent == 0 ||
       extent > static_cast<std::uint64_t>(std::numeric_limits<int64_t>::max()))
     return {};
   auto resultType = ::mlir::MemRefType::get(
       {static_cast<int64_t>(extent)}, element);
+  ::mlir::OpBuilder::InsertionGuard guard(builder);
+  builder.setInsertionPointAfter(allocation->second.bytes.getDefiningOp());
   auto zero = ::mlir::arith::ConstantIndexOp::create(builder, loc, 0);
   auto view = ::mlir::memref::ViewOp::create(
       builder, loc, resultType, allocation->second.bytes, zero, {});
@@ -516,22 +538,29 @@ void ensurePointerValueServices(RewriteCtx &ctx) {
   }
 }
 
-// Attempt to rewrite a single load or store. Returns true if a
-// rewrite happened.
-::mlir::FailureOr<::mlir::Value>
-materializeRootRelativeAddress(::mlir::Operation *access, ::mlir::Value pointer,
-                               ::mlir::Type accessType,
-                               ::mlir::OpBuilder &builder, unsigned indexBits) {
-  auto resolved = ::loom::frontend::analysis::resolveLinearMemoryAddress(
-      pointer, accessType, indexBits);
+enum class ElementOffsetArithmetic { SignedNoWrap, Modular };
+
+::mlir::FailureOr<::mlir::Value> materializeRootRelativeAddress(
+    ::mlir::Operation *access, ::mlir::Value base,
+    const ::loom::frontend::analysis::ResolvedLinearMemoryAddress *resolved,
+    ::mlir::OpBuilder &builder, ElementOffsetArithmetic arithmetic) {
   if (!resolved || resolved->terms.size() != resolved->elementTerms.size()) {
     access->emitError(
         "loom-lower-graph-memory: selected root-relative address has no "
         "exact canonical-index projection");
     return ::mlir::failure();
   }
+  if (resolved->root != base &&
+      !::loom::lowering::resolveFixedMemoryServiceBase(
+          resolved->root, [&](::mlir::Value value) { return value == base; })) {
+    access->emitError(
+        "root-relative access needs an exact offset from the memory-service "
+        "base");
+    return ::mlir::failure();
+  }
 
   ::mlir::Location loc = access->getLoc();
+  const unsigned indexBits = resolved->addressBitWidth;
   auto integerType = builder.getIntegerType(indexBits);
   auto integerConstant = [&](std::int64_t value) -> ::mlir::Value {
     return ::mlir::arith::ConstantOp::create(
@@ -570,11 +599,13 @@ materializeRootRelativeAddress(::mlir::Operation *access, ::mlir::Value pointer,
     if (elementTerm.scale != 1) {
       ::mlir::Value scale = integerConstant(elementTerm.scale);
       auto multiply = ::mlir::arith::MulIOp::create(builder, loc, term, scale);
-      multiply.setOverflowFlags(::mlir::arith::IntegerOverflowFlags::nsw);
+      if (arithmetic == ElementOffsetArithmetic::SignedNoWrap)
+        multiply.setOverflowFlags(::mlir::arith::IntegerOverflowFlags::nsw);
       term = multiply;
     }
     auto add = ::mlir::arith::AddIOp::create(builder, loc, result, term);
-    add.setOverflowFlags(::mlir::arith::IntegerOverflowFlags::nsw);
+    if (arithmetic == ElementOffsetArithmetic::SignedNoWrap)
+      add.setOverflowFlags(::mlir::arith::IntegerOverflowFlags::nsw);
     result = add;
   }
   return ::mlir::arith::IndexCastOp::create(builder, loc,
@@ -696,6 +727,29 @@ makeAtomicAccessContract(AtomicOp op, ::mlir::MLIRContext *context,
       context, *ordering, *scope, *alignment, granularity, op.getVolatile_());
 }
 
+struct LLVMMemoryAccess {
+  ::mlir::Value address;
+  ::mlir::Type payload;
+  ::mlir::LLVM::AtomicOrdering ordering;
+  bool isVolatile;
+};
+
+std::optional<LLVMMemoryAccess> getLLVMMemoryAccess(::mlir::Operation *op) {
+  if (auto load = ::llvm::dyn_cast<::mlir::LLVM::LoadOp>(op))
+    return LLVMMemoryAccess{load.getAddr(), load.getType(), load.getOrdering(),
+                            load.getVolatile_()};
+  if (auto store = ::llvm::dyn_cast<::mlir::LLVM::StoreOp>(op))
+    return LLVMMemoryAccess{store.getAddr(), store.getValue().getType(),
+                            store.getOrdering(), store.getVolatile_()};
+  if (auto rmw = ::llvm::dyn_cast<::mlir::LLVM::AtomicRMWOp>(op))
+    return LLVMMemoryAccess{rmw.getPtr(), rmw.getVal().getType(),
+                            rmw.getOrdering(), rmw.getVolatile_()};
+  if (auto cmp = ::llvm::dyn_cast<::mlir::LLVM::AtomicCmpXchgOp>(op))
+    return LLVMMemoryAccess{cmp.getPtr(), cmp.getCmp().getType(),
+                            cmp.getSuccessOrdering(), cmp.getVolatile_()};
+  return std::nullopt;
+}
+
 // Translate the LLVM memory spelling while keeping all ordering, scope,
 // alignment, volatility, and atomic-action semantics in Dataflow contracts.
 bool tryRewriteOne(::mlir::Operation *op, ::mlir::OpBuilder &builder,
@@ -718,37 +772,22 @@ bool tryRewriteOne(::mlir::Operation *op, ::mlir::OpBuilder &builder,
     return true;
   }
 
-  ::mlir::Value ptrArg;
-  ::mlir::Type elemTy;
+  auto access = getLLVMMemoryAccess(op);
+  if (!access)
+    return false;
+  ::mlir::Value ptrArg = access->address;
+  ::mlir::Type elemTy = access->payload;
   const bool isLoad = ::llvm::isa<::mlir::LLVM::LoadOp>(op);
   const bool isStore = ::llvm::isa<::mlir::LLVM::StoreOp>(op);
   const bool isRmw = ::llvm::isa<::mlir::LLVM::AtomicRMWOp>(op);
-  const bool isCmpXchg = ::llvm::isa<::mlir::LLVM::AtomicCmpXchgOp>(op);
-  if (isLoad) {
-    auto load = ::llvm::cast<::mlir::LLVM::LoadOp>(op);
-    ptrArg = load.getAddr();
-    elemTy = load.getResult().getType();
-  } else if (isStore) {
-    auto store = ::llvm::cast<::mlir::LLVM::StoreOp>(op);
-    ptrArg = store.getAddr();
-    elemTy = store.getValue().getType();
-  } else if (isRmw) {
-    auto rmw = ::llvm::cast<::mlir::LLVM::AtomicRMWOp>(op);
-    ptrArg = rmw.getPtr();
-    elemTy = rmw.getVal().getType();
-  } else if (isCmpXchg) {
-    auto cmp = ::llvm::cast<::mlir::LLVM::AtomicCmpXchgOp>(op);
-    ptrArg = cmp.getPtr();
-    elemTy = cmp.getCmp().getType();
-  } else {
-    return false;
-  }
 
   ::mlir::Value root =
       resolvePointerServiceRoot(ptrArg, ctx.graph, ctx.pointerServices);
   bool localAllocation = false;
   std::optional<::loom::frontend::analysis::ResolvedLinearMemoryAddress>
       localAddress;
+  auto offsetArithmetic = ElementOffsetArithmetic::SignedNoWrap;
+  bool needsNativeProjection = false;
   if (!root) {
     auto resolved = ::loom::frontend::analysis::resolveLinearMemoryAddress(
         ptrArg, elemTy, ctx.indexBits);
@@ -756,9 +795,12 @@ bool tryRewriteOne(::mlir::Operation *op, ::mlir::OpBuilder &builder,
       auto pointerResolved =
           ::loom::frontend::analysis::resolveLinearPointerAddress(ptrArg,
                                                                    elemTy);
-      if (!pointerResolved ||
-          !ctx.localAllocations.contains(pointerResolved->root))
+      if (!pointerResolved)
         return false;
+      auto allocation = ctx.localAllocations.find(pointerResolved->root);
+      if (allocation == ctx.localAllocations.end())
+        return false;
+      needsNativeProjection = allocation->second.aggregate;
       resolved = std::move(pointerResolved);
     }
     root = resolved->root;
@@ -766,11 +808,51 @@ bool tryRewriteOne(::mlir::Operation *op, ::mlir::OpBuilder &builder,
     if (localAllocation)
       localAddress = std::move(resolved);
   }
-  if (!root || (localAllocation && !ctx.localAllocations.contains(root)))
+  if (!root || (!localAllocation && !isGraphPtrBlockArg(root, ctx.graph)))
     return false;
   ::mlir::FailureOr<::mlir::Type> storage = storageElementType(op, elemTy);
   if (::mlir::failed(storage))
     return false;
+  if (localAllocation && ctx.localAllocations.lookup(root).aggregate) {
+    if (*storage != elemTy || !localAddress ||
+        fixedStorageElementByteCount(ctx.graph, *storage) !=
+            localAddress->elementAllocByteCount ||
+        localAddress->accessByteCount != localAddress->elementAllocByteCount)
+      return false;
+    if (needsNativeProjection) {
+      const auto extent = ctx.localAllocations.lookup(root).byteCount;
+      const unsigned width = localAddress->llvmIndexBitWidth;
+      if (!::llvm::isUIntN(std::min(ctx.indexBits, width) - 1, extent))
+        return false;
+      localAddress = ::loom::frontend::analysis::resolveLinearMemoryAddress(
+          ptrArg, elemTy, width);
+      if (!localAddress)
+        return false;
+    }
+    if (!::loom::frontend::analysis::provesExactRootRelativeOffset(
+            *localAddress)) {
+      const auto extent = ctx.localAllocations.lookup(root).byteCount;
+      const unsigned llvmWidth = localAddress->llvmIndexBitWidth;
+      if (!::llvm::isUIntN(std::min(ctx.indexBits, llvmWidth) - 1, extent) ||
+          !::llvm::all_of(localAddress->gepsLeafToRoot, [](auto *operation) {
+            using Flags = ::mlir::LLVM::GEPNoWrapFlags;
+            auto gep = ::llvm::cast<::mlir::LLVM::GEPOp>(operation);
+            return ::mlir::LLVM::bitEnumContainsAny(gep.getNoWrapFlags(),
+                                                    Flags::inboundsFlag);
+          }))
+        return false;
+      if (localAddress->addressBitWidth != llvmWidth) {
+        localAddress = ::loom::frontend::analysis::resolveLinearMemoryAddress(
+            ptrArg, elemTy, llvmWidth);
+        if (!localAddress)
+          return false;
+      }
+      // Inbounds steps stay inside this finite allocation. Reordering their
+      // exact element terms can overflow an intermediate, so sum modulo the
+      // native width and narrow only the final, bounded displacement.
+      offsetArithmetic = ElementOffsetArithmetic::Modular;
+    }
+  }
   ::mlir::Location loc = op->getLoc();
   ::mlir::OpBuilder::InsertionGuard guard(builder);
   builder.setInsertionPoint(op);
@@ -795,8 +877,12 @@ bool tryRewriteOne(::mlir::Operation *op, ::mlir::OpBuilder &builder,
         return false;
       address = *projected;
     } else {
+      if (!localAddress)
+        localAddress = ::loom::frontend::analysis::resolveLinearMemoryAddress(
+            ptrArg, elemTy, ctx.indexBits);
       auto projected = materializeRootRelativeAddress(
-          op, ptrArg, elemTy, builder, ctx.indexBits);
+          op, root, localAddress ? &*localAddress : nullptr, builder,
+          offsetArithmetic);
       if (::mlir::failed(projected))
         return false;
       address = *projected;
@@ -946,25 +1032,26 @@ std::optional<unsigned> getGraphIndexBits(::dataflow::GraphOp graph) {
   return std::nullopt;
 }
 
-unsigned sinkBranchSelectedLoads(::dataflow::GraphOp graph,
-                                 ::mlir::OpBuilder &builder) {
-  ::llvm::SmallVector<::mlir::LLVM::LoadOp, 4> loads;
-  graph.getBody().walk([&](::mlir::LLVM::LoadOp load) {
-    if (!load.getVolatile_() &&
-        load.getOrdering() == ::mlir::LLVM::AtomicOrdering::not_atomic)
-      loads.push_back(load);
+unsigned sinkBranchSelectedMemory(::dataflow::GraphOp graph,
+                                  ::mlir::OpBuilder &builder) {
+  ::llvm::SmallVector<::mlir::Operation *, 4> effects;
+  graph.getBody().walk([&](::mlir::Operation *op) {
+    if (::loom::lowering::getSinkableMemorySelection(op))
+      effects.push_back(op);
   });
 
   unsigned rewritten = 0;
-  for (::mlir::LLVM::LoadOp load : loads) {
-    auto selected = ::llvm::dyn_cast<::mlir::OpResult>(load.getAddr());
-    if (!selected || !selected.hasOneUse())
+  for (::mlir::Operation *effect : effects) {
+    auto selected = ::loom::lowering::getSinkableMemorySelection(effect);
+    if (!selected)
       continue;
-    if (!::llvm::isa<::mlir::LLVM::LLVMPointerType>(selected.getType()))
-      continue;
+    auto load = ::llvm::dyn_cast<::mlir::LLVM::LoadOp>(effect);
+    auto store = ::llvm::dyn_cast<::mlir::LLVM::StoreOp>(effect);
 
     if (auto select =
             ::llvm::dyn_cast<::mlir::arith::SelectOp>(selected.getOwner())) {
+      if (!load)
+        continue;
       ::mlir::OpBuilder::InsertionGuard guard(builder);
       builder.setInsertionPoint(load);
       auto cloneLoadAndYield = [&](::mlir::OpBuilder &bodyBuilder,
@@ -995,43 +1082,56 @@ unsigned sinkBranchSelectedLoads(::dataflow::GraphOp graph,
       continue;
     }
 
-    auto branch = ::llvm::dyn_cast<::mlir::scf::IfOp>(selected.getOwner());
-    if (!branch || branch.getElseRegion().empty())
-      continue;
-
+    auto branch = ::llvm::cast<::mlir::scf::IfOp>(selected.getOwner());
     unsigned resultIndex = selected.getResultNumber();
-    ::mlir::scf::YieldOp thenYield = ::llvm::dyn_cast<::mlir::scf::YieldOp>(
-        branch.getThenRegion().front().getTerminator());
-    ::mlir::scf::YieldOp elseYield = ::llvm::dyn_cast<::mlir::scf::YieldOp>(
-        branch.getElseRegion().front().getTerminator());
-    if (!thenYield || !elseYield || resultIndex >= thenYield.getNumOperands() ||
-        resultIndex >= elseYield.getNumOperands())
-      continue;
+    auto thenYield = branch.thenYield();
+    auto elseYield = branch.elseYield();
     for (::mlir::scf::YieldOp yield : {thenYield, elseYield}) {
       ::mlir::IRMapping mapping;
-      mapping.map(load.getAddr(), yield.getOperand(resultIndex));
+      mapping.map(selected, yield.getOperand(resultIndex));
       ::mlir::OpBuilder::InsertionGuard guard(builder);
       builder.setInsertionPoint(yield);
-      auto cloned = ::llvm::cast<::mlir::LLVM::LoadOp>(
-          builder.clone(*load.getOperation(), mapping));
-      yield.setOperand(resultIndex, cloned.getResult());
+      ::mlir::Operation *cloned = builder.clone(*effect, mapping);
+      if (load)
+        yield.setOperand(resultIndex, cloned->getResult(0));
     }
-    selected.setType(load.getResult().getType());
-    load.getResult().replaceAllUsesWith(selected);
-    load.erase();
+    if (load) {
+      selected.setType(load.getType());
+      load.getResult().replaceAllUsesWith(selected);
+      load.erase();
+    } else {
+      store.erase();
+      ::mlir::OpBuilder::InsertionGuard guard(builder);
+      builder.setInsertionPoint(branch);
+      ::llvm::SmallVector<::mlir::Type> resultTypes(branch.getResultTypes());
+      resultTypes.erase(resultTypes.begin() + resultIndex);
+      auto replacement = ::mlir::scf::IfOp::create(
+          builder, branch.getLoc(), resultTypes, branch.getCondition(), true);
+      replacement->setDiscardableAttrs(branch->getDiscardableAttrDictionary());
+      for (auto [oldRegion, newRegion] :
+           ::llvm::zip_equal(branch->getRegions(), replacement->getRegions()))
+        newRegion.takeBody(oldRegion);
+      thenYield->eraseOperand(resultIndex);
+      elseYield->eraseOperand(resultIndex);
+      unsigned nextResult = 0;
+      for (auto [index, result] : ::llvm::enumerate(branch.getResults()))
+        if (index != resultIndex)
+          result.replaceAllUsesWith(replacement.getResult(nextResult++));
+      branch.erase();
+    }
     ++rewritten;
   }
   return rewritten;
 }
 
-::mlir::LogicalResult
-checkGraphRegionLoweringPreconditionsAfterLoadSinking(::mlir::ModuleOp module) {
+::mlir::LogicalResult checkGraphRegionLoweringPreconditionsAfterMemorySinking(
+    ::mlir::ModuleOp module) {
   ::mlir::OwningOpRef<::mlir::ModuleOp> scratch(
       ::mlir::cast<::mlir::ModuleOp>(module->clone()));
   ::mlir::OpBuilder builder(module.getContext());
   scratch->walk([&](::dataflow::GraphOp graph) {
     if (!graph.isExternal())
-      (void)sinkBranchSelectedLoads(graph, builder);
+      (void)sinkBranchSelectedMemory(graph, builder);
   });
   return ::loom::lowering::checkGraphRegionLoweringPreconditions(*scratch);
 }
@@ -1058,7 +1158,7 @@ checkGraphRegionLoweringPreconditionsAfterLoadSinking(::mlir::ModuleOp module) {
   if (::mlir::failed(materializeLocalAllocations(ctx, builder)))
     return ::mlir::failure();
 
-  (void)sinkBranchSelectedLoads(graph, builder);
+  (void)sinkBranchSelectedMemory(graph, builder);
 
   // Collect rewrite targets up front so the walk is independent of
   // mutations performed by tryRewriteOne.
@@ -1094,10 +1194,42 @@ checkGraphRegionLoweringPreconditionsAfterLoadSinking(::mlir::ModuleOp module) {
     if (!lacksCompletion)
       return ::mlir::WalkResult::advance();
 
-    op->emitError() << "loom-lower-graph-memory: residual memory operation '"
-                    << op->getName().getStringRef()
-                    << "' has no explicit completion event or local-memory "
-                       "normalization";
+    auto error = op->emitError()
+                 << "loom-lower-graph-memory: residual memory operation '"
+                 << op->getName().getStringRef()
+                 << "' has no explicit completion event or local-memory "
+                    "normalization";
+    if (auto access = getLLVMMemoryAccess(op)) {
+      ::mlir::Value root = access->address;
+      while (auto gep = root.getDefiningOp<::mlir::LLVM::GEPOp>())
+        root = gep.getBase();
+      auto producerName = [](::mlir::Value value) {
+        if (auto *producer = value.getDefiningOp())
+          return producer->getName().getStringRef();
+        return ::llvm::cast<::mlir::BlockArgument>(value)
+            .getOwner()
+            ->getParentOp()
+            ->getName()
+            .getStringRef();
+      };
+      auto storage = storageElementType(op, access->payload);
+      auto width =
+          ::mlir::DataLayout::closest(op).getTypeSizeInBits(access->payload);
+      std::string rootOperand;
+      ::llvm::raw_string_ostream rootStream(rootOperand);
+      root.printAsOperand(rootStream,
+                          ::mlir::OpPrintingFlags().useLocalScope());
+      error << " (address producer " << producerName(access->address)
+            << ", address root " << rootOperand << " (" << producerName(root)
+            << ')';
+      if (::mlir::succeeded(storage))
+        error << ", storage element " << *storage;
+      error << ", payload width " << width.getKnownMinValue()
+            << (width.isScalable() ? " scalable bits" : " bits") << ", effect "
+            << op->getName().getStringRef() << ' '
+            << ::mlir::LLVM::stringifyAtomicOrdering(access->ordering)
+            << (access->isVolatile ? " volatile" : "") << ')';
+    }
     return ::mlir::WalkResult::interrupt();
   });
   return result.wasInterrupted() ? ::mlir::failure() : ::mlir::success();
@@ -1187,7 +1319,7 @@ namespace lowering {
   // therefore failure-atomic at its caller's publication boundary.
   if (::mlir::failed(checkGraphIndexWidths(module)) ||
       ::mlir::failed(
-          checkGraphRegionLoweringPreconditionsAfterLoadSinking(module)) ||
+          checkGraphRegionLoweringPreconditionsAfterMemorySinking(module)) ||
       ::mlir::failed(checkNormalizedMemoryEffects(module, pointerServices)))
     return ::mlir::failure();
 

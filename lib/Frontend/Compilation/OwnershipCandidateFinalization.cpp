@@ -69,7 +69,15 @@ finalizeSpatialOwnershipCandidate(
       lowering::lowerStructuredProgramToCanonicalDataflowWithProjection(
           candidate.structuredProgram, loweringOptions);
   if (!projected)
-    return projected.takeError();
+    return llvm::handleErrors(
+        projected.takeError(),
+        [](const lowering::ExceptionalGraphMemoryAddress &error) {
+          std::string message;
+          llvm::raw_string_ostream stream(message);
+          error.log(stream);
+          return reject(SpatialOwnershipCandidateRejectionKind::NonFinalizable,
+                        stream.str());
+        });
   if (llvm::Error error =
           requireExactFabricCapabilities(projected->artifact, fabric))
     return std::move(error);

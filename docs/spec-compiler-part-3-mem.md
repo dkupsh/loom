@@ -105,6 +105,32 @@ with an independently bound service capability. Neither path materializes a
 graph-body bridge. `builtin.unrealized_conversion_cast` is never a canonical
 root, view, actor, or boundary bridge.
 
+A fixed LLVM aggregate allocated at graph entry may use one graph-local byte
+allocation when its pointer stays within its address expressions and memory
+accesses. The byte allocation preserves the exact LLVM DataLayout extent and
+the alloca's alignment. Typed field views share the byte allocation's ordering
+domain and require exact element-index projections.
+Each view contains only complete elements. The byte allocation retains any
+trailing bytes. The graph-local views emitted for these allocations use zero
+byte shifts and are defined with their allocation
+so that they dominate accesses in different control regions. With only
+inbounds GEPs, an aligned local displacement can be formed by modular
+arithmetic at the native pointer-index width. The displacement is narrowed
+only after the fixed allocation extent establishes that it fits.
+
+A plain load or store through a single-use structured branch result may move
+to the yielding branch arms. The source branch must precede the effect in the
+same block, all intervening operations must be pure, and the stored value must
+already be available before the branch. The original branch still controls
+which access contributes a completion event.
+
+A pointer carried by an SCF loop shares one object service only if its initial
+value and every backedge preserve that service root. For a post-tested loop, the
+condition's forwarded pointer determines the exit root. An access through a
+path-selected pointer may use one service when all arms resolve to that same
+root. Root-relative addressing still requires the offset from the exact
+service base.
+
 The Canonical Dataflow finalizer assigns one `LogicalMemoryRootRef` to each
 static imported-memory formal role and canonical fresh-allocation definition.
 An imported graph memory argument does not create a competing root: its exact

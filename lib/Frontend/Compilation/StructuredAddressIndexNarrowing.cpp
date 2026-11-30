@@ -260,131 +260,6 @@ bool provesSignedFit(mlir::Value value, unsigned targetWidth) {
          provesForInductionDomain(value, targetWidth);
 }
 
-struct ThreadDomainSignedRange final {
-  __int128 minimum = 0;
-  __int128 maximum = 0;
-};
-
-std::optional<unsigned> semanticIntegerWidth(mlir::Type type,
-                                             unsigned indexWidth) {
-  if (llvm::isa<mlir::IndexType>(type))
-    return indexWidth;
-  if (auto integer = llvm::dyn_cast<mlir::IntegerType>(type))
-    return integer.getWidth();
-  return std::nullopt;
-}
-
-std::optional<ThreadDomainSignedRange>
-fullThreadDomainSignedRange(unsigned width) {
-  if (width == 0 || width > 64)
-    return std::nullopt;
-  const __int128 limit = static_cast<__int128>(1) << (width - 1);
-  return ThreadDomainSignedRange{-limit, limit - 1};
-}
-
-std::optional<ThreadDomainSignedRange>
-inferThreadDomainSignedRange(mlir::Value value, unsigned indexWidth);
-
-std::optional<ThreadDomainSignedRange>
-inferThreadDomainUnsignedExtensionRange(mlir::Value value, unsigned indexWidth,
-                                        unsigned resultWidth) {
-  auto sourceWidth = semanticIntegerWidth(value.getType(), indexWidth);
-  if (!sourceWidth || *sourceWidth == 0 || *sourceWidth > 64 ||
-      resultWidth == 0 || resultWidth > 64)
-    return std::nullopt;
-  __int128 minimum = 0;
-  __int128 maximum = (static_cast<__int128>(1) << *sourceWidth) - 1;
-  if (mlir::IntegerAttr constant = integerConstant(value)) {
-    minimum = constant.getValue().getZExtValue();
-    maximum = minimum;
-  }
-  auto destination = fullThreadDomainSignedRange(resultWidth);
-  if (!destination || maximum > destination->maximum)
-    return destination;
-  return ThreadDomainSignedRange{minimum, maximum};
-}
-
-std::optional<ThreadDomainSignedRange>
-projectThreadDomainSignedCast(ThreadDomainSignedRange source,
-                              unsigned resultWidth) {
-  auto destination = fullThreadDomainSignedRange(resultWidth);
-  if (!destination)
-    return std::nullopt;
-  if (source.minimum < destination->minimum ||
-      source.maximum > destination->maximum)
-    return destination;
-  return source;
-}
-
-std::optional<ThreadDomainSignedRange>
-inferThreadDomainSignedRange(mlir::Value value, unsigned indexWidth) {
-  auto resultWidth = semanticIntegerWidth(value.getType(), indexWidth);
-  if (!resultWidth)
-    return std::nullopt;
-  if (mlir::IntegerAttr constant = integerConstant(value)) {
-    if (constant.getValue().getBitWidth() > 64)
-      return std::nullopt;
-    const __int128 exact = constant.getValue().getSExtValue();
-    return ThreadDomainSignedRange{exact, exact};
-  }
-  if (auto cast = value.getDefiningOp<mlir::arith::IndexCastOp>()) {
-    auto source = inferThreadDomainSignedRange(cast.getIn(), indexWidth);
-    return source ? projectThreadDomainSignedCast(*source, *resultWidth)
-                  : std::nullopt;
-  }
-  if (auto cast = value.getDefiningOp<mlir::arith::IndexCastUIOp>())
-    return inferThreadDomainUnsignedExtensionRange(cast.getIn(), indexWidth,
-                                                   *resultWidth);
-  if (auto extension = value.getDefiningOp<mlir::arith::ExtSIOp>()) {
-    auto source = inferThreadDomainSignedRange(extension.getIn(), indexWidth);
-    return source ? projectThreadDomainSignedCast(*source, *resultWidth)
-                  : std::nullopt;
-  }
-  if (auto extension = value.getDefiningOp<mlir::arith::ExtUIOp>())
-    return inferThreadDomainUnsignedExtensionRange(extension.getIn(),
-                                                   indexWidth, *resultWidth);
-  if (auto maximum = value.getDefiningOp<mlir::arith::MaxSIOp>()) {
-    auto lhs = inferThreadDomainSignedRange(maximum.getLhs(), indexWidth);
-    auto rhs = inferThreadDomainSignedRange(maximum.getRhs(), indexWidth);
-    if (!lhs || !rhs)
-      return std::nullopt;
-    return ThreadDomainSignedRange{std::max(lhs->minimum, rhs->minimum),
-                                   std::max(lhs->maximum, rhs->maximum)};
-  }
-  if (auto minimum = value.getDefiningOp<mlir::arith::MinSIOp>()) {
-    auto lhs = inferThreadDomainSignedRange(minimum.getLhs(), indexWidth);
-    auto rhs = inferThreadDomainSignedRange(minimum.getRhs(), indexWidth);
-    if (!lhs || !rhs)
-      return std::nullopt;
-    return ThreadDomainSignedRange{std::min(lhs->minimum, rhs->minimum),
-                                   std::min(lhs->maximum, rhs->maximum)};
-  }
-  if (auto select = value.getDefiningOp<mlir::arith::SelectOp>()) {
-    auto trueRange =
-        inferThreadDomainSignedRange(select.getTrueValue(), indexWidth);
-    auto falseRange =
-        inferThreadDomainSignedRange(select.getFalseValue(), indexWidth);
-    if (!trueRange || !falseRange)
-      return std::nullopt;
-    return ThreadDomainSignedRange{
-        std::min(trueRange->minimum, falseRange->minimum),
-        std::max(trueRange->maximum, falseRange->maximum)};
-  }
-  return fullThreadDomainSignedRange(*resultWidth);
-}
-
-std::optional<ThreadDomainSignedRange>
-inferThreadDomainSignedRange(mlir::OpFoldResult value, unsigned indexWidth) {
-  if (auto dynamic = llvm::dyn_cast<mlir::Value>(value))
-    return inferThreadDomainSignedRange(dynamic, indexWidth);
-  auto integer =
-      llvm::dyn_cast<mlir::IntegerAttr>(llvm::cast<mlir::Attribute>(value));
-  if (!integer || integer.getValue().getBitWidth() > 64)
-    return std::nullopt;
-  const __int128 exact = integer.getValue().getSExtValue();
-  return ThreadDomainSignedRange{exact, exact};
-}
-
 llvm::Error
 materializeDataLayoutEndiannessProjectionImpl(mlir::ModuleOp module) {
   mlir::MLIRContext *context = module.getContext();
@@ -544,6 +419,7 @@ struct PointerInductionStride final {
   mlir::Value invariantIndex;
   uint64_t elementScale = 1;
   unsigned exactSignedDivideShift = 0;
+  std::optional<analysis::ResolvedLinearMemoryAddress> inboundsAdvance;
 };
 
 struct PointerInductionLane final {
@@ -620,6 +496,17 @@ proveUnitStepTermination(mlir::scf::WhileOp loop) {
     if (compare.getPredicate() == mlir::arith::CmpIPredicate::ne &&
         comparisonValue && isDefinedOutsideLoop(comparisonValue, loop))
       return UnitStepTermination{lane, integer.getWidth()};
+
+    if (compare.getPredicate() == mlir::arith::CmpIPredicate::ne) {
+      mlir::Value current = before->getArgument(lane);
+      mlir::Value bound;
+      if (compare.getLhs() == current)
+        bound = compare.getRhs();
+      else if (compare.getRhs() == current)
+        bound = compare.getLhs();
+      if (bound && isDefinedOutsideLoop(bound, loop))
+        return UnitStepTermination{lane, integer.getWidth()};
+    }
 
     if (delta.getValue().isOne() && comparisonValue &&
         isDefinedOutsideLoop(comparisonValue, loop)) {
@@ -745,18 +632,15 @@ bool collectPointerAccessElementType(mlir::Value pointer,
   return true;
 }
 
-std::optional<mlir::Type>
-pointerLaneAccessElementType(mlir::BlockArgument pointer,
-                             mlir::LLVM::GEPOp update,
-                             mlir::scf::ConditionOp condition,
-                             mlir::Operation *comparison = nullptr) {
+std::optional<mlir::Type> pointerLaneAccessElementType(
+    mlir::BlockArgument pointer, mlir::LLVM::GEPOp update,
+    mlir::Operation *feedback, mlir::Operation *comparison = nullptr) {
   mlir::Type accessType;
   bool foundAccess = false;
   mlir::Region *region = pointer.getOwner()->getParent();
   if (!collectPointerAccessElementType(pointer, update.getOperation(), region,
                                        accessType, foundAccess, comparison) ||
-      !collectPointerAccessElementType(update.getResult(),
-                                       condition.getOperation(), region,
+      !collectPointerAccessElementType(update.getResult(), feedback, region,
                                        accessType, foundAccess, comparison) ||
       !foundAccess)
     return std::nullopt;
@@ -812,13 +696,12 @@ analyzePointerInductionLoop(mlir::scf::WhileOp loop) {
                   : pointerTermination->begin.addressBitWidth,
       termination ? proveMaximumUnitStepIterations(loop, termination->lane)
                   : std::nullopt,
-      {}, pointerTermination};
-  unsigned pointerLanes = 0;
+      {},
+      pointerTermination};
   for (unsigned lane = 0; lane < before->getNumArguments(); ++lane) {
     if (!llvm::isa<mlir::LLVM::LLVMPointerType>(
             before->getArgument(lane).getType()))
       continue;
-    ++pointerLanes;
     if (lane >= loop.getInits().size() || lane >= condition.getArgs().size() ||
         lane >= after->getNumArguments() || lane >= yield.getResults().size() ||
         loop.getInits()[lane].getType() !=
@@ -828,46 +711,79 @@ analyzePointerInductionLoop(mlir::scf::WhileOp loop) {
         after->getArgument(lane).getType() !=
             before->getArgument(lane).getType() ||
         yield.getResults()[lane] != after->getArgument(lane))
-      return std::nullopt;
+      continue;
 
     auto update = condition.getArgs()[lane].getDefiningOp<mlir::LLVM::GEPOp>();
-    if (!update || update->getParentRegion() != &loop.getBefore() ||
-        update.getBase() != before->getArgument(lane))
-      return std::nullopt;
+    if (!update || update->getParentRegion() != &loop.getBefore())
+      continue;
+    mlir::Value laneArgument = before->getArgument(lane);
+    mlir::Value base = update.getBase();
+    while (auto gep = base.getDefiningOp<mlir::LLVM::GEPOp>())
+      base = gep.getBase();
+    if (base != laneArgument)
+      continue;
     unsigned feedbackUses = 0;
     for (mlir::OpOperand &use : update.getResult().getUses())
       if (use.getOwner() == condition.getOperation())
         ++feedbackUses;
     if (feedbackUses != 1)
-      return std::nullopt;
+      continue;
     std::optional<mlir::Type> accessElementType = pointerLaneAccessElementType(
         before->getArgument(lane), update, condition,
         pointerTermination ? pointerTermination->comparison.getOperation()
                            : nullptr);
     if (!accessElementType)
-      return std::nullopt;
+      continue;
 
     PointerInductionStride stride;
-    if (std::optional<llvm::APInt> rawStride = constantGepIndex(update)) {
-      stride.constantElements =
-          constantElementStride(update, *rawStride, *accessElementType);
-      if (!stride.constantElements)
-        return std::nullopt;
-    } else {
-      stride.invariantIndex = invariantGepIndex(update, loop);
-      std::optional<loom::frontend::analysis::ExactElementStrideScale> scale =
-          dynamicElementScale(update, stride.invariantIndex,
-                              *accessElementType);
-      if (!stride.invariantIndex || !scale)
-        return std::nullopt;
-      stride.elementScale = static_cast<uint64_t>(scale->scale);
-      stride.exactSignedDivideShift = scale->exactSignedDivideShift;
+    auto flags = update.getNoWrapFlags();
+    if (update.getBase() == laneArgument) {
+      if (auto rawStride = constantGepIndex(update))
+        stride.constantElements =
+            constantElementStride(update, *rawStride, *accessElementType);
+      else if (auto index = invariantGepIndex(update, loop)) {
+        if (auto scale =
+                dynamicElementScale(update, index, *accessElementType)) {
+          stride.invariantIndex = index;
+          stride.elementScale = static_cast<uint64_t>(scale->scale);
+          stride.exactSignedDivideShift = scale->exactSignedDivideShift;
+        }
+      }
     }
-    result.lanes.push_back(PointerInductionLane{
-        lane, loop.getInits()[lane], update, *accessElementType,
-        std::move(stride), update.getNoWrapFlags()});
+    if (!stride.constantElements && !stride.invariantIndex &&
+        !pointerTermination) {
+      auto type =
+          llvm::cast<mlir::LLVM::LLVMPointerType>(laneArgument.getType());
+      auto layout = resolvePointerLayout(update, type.getAddressSpace());
+      if (!layout) {
+        llvm::consumeError(layout.takeError());
+        continue;
+      }
+      using GepFlags = mlir::LLVM::GEPNoWrapFlags;
+      auto advance = analysis::resolveLinearMemoryAddress(
+          update, *accessElementType, layout->addressBits);
+      if (!advance || !analysis::provesExactRootRelativeOffset(*advance) ||
+          !llvm::all_of(advance->gepsLeafToRoot, [](mlir::Operation *op) {
+            return mlir::LLVM::bitEnumContainsAny(
+                llvm::cast<mlir::LLVM::GEPOp>(op).getNoWrapFlags(),
+                GepFlags::inboundsFlag);
+          }))
+        continue;
+      stride.inboundsAdvance = std::move(advance);
+      flags = GepFlags::inbounds;
+    }
+    if (!stride.constantElements && !stride.invariantIndex &&
+        !stride.inboundsAdvance)
+      continue;
+    result.lanes.push_back(PointerInductionLane{lane, loop.getInits()[lane],
+                                                update, *accessElementType,
+                                                std::move(stride), flags});
   }
-  if (pointerLanes == 0 || result.lanes.size() != pointerLanes)
+  if (result.lanes.empty() ||
+      (pointerTermination &&
+       llvm::none_of(result.lanes, [&](const PointerInductionLane &lane) {
+         return lane.ordinal == pointerTermination->pointerLane;
+       })))
     return std::nullopt;
   return result;
 }
@@ -1127,6 +1043,14 @@ bool pointerOffsetsFit(const PointerInductionLoop &loop, unsigned width) {
       width != loop.pointerTermination->begin.addressBitWidth)
     return false;
   for (const PointerInductionLane &lane : loop.lanes) {
+    if (const auto &advance = lane.stride.inboundsAdvance) {
+      // Each update stays within the initial object. Its accumulated element
+      // displacement therefore fits the native signed index width even when
+      // the advance is computed by a nested loop.
+      if (width != advance->llvmIndexBitWidth)
+        return false;
+      continue;
+    }
     SignedRange range{llvm::APInt(1, 0), llvm::APInt(1, 0)};
     uint64_t scale = lane.stride.elementScale;
     if (lane.stride.constantElements) {
@@ -1169,7 +1093,16 @@ bool pointerOffsetsFit(const PointerInductionLoop &loop, unsigned width) {
                    range, scale, loop.iterationStateWidth,
                    loop.maximumIterations,
                    boundedByObject ? width : std::min(width, byteLimit))) {
-      return false;
+      // A native-width recurrence needs the exact stride and the inbounds
+      // object proof, even when the integer trip count can cycle over its
+      // entire width. A narrower recurrence still needs the range bound.
+      if (!boundedByObject || width != layout->addressBits)
+        return false;
+      auto update = lane.update;
+      auto advance = analysis::resolveLinearMemoryAddress(
+          update.getResult(), lane.accessElementType, width);
+      if (!advance || !analysis::provesExactRootRelativeOffset(*advance))
+        return false;
     }
   }
   return true;
@@ -1192,6 +1125,68 @@ mlir::Value buildDerivedPointer(mlir::OpBuilder &builder,
       lane.base, mlir::ValueRange{offset}, lane.derivedNoWrapFlags);
   derived->setDiscardableAttrs(update->getDiscardableAttrDictionary());
   return derived.getResult();
+}
+
+void normalizeInferredCountedPointerAddresses(mlir::Operation *selection,
+                                              unsigned width) {
+  selection->walk([&](mlir::scf::ForOp loop) {
+    auto iv =
+        llvm::dyn_cast<mlir::IntegerType>(loop.getInductionVar().getType());
+    auto lower = integerConstant(loop.getLowerBound());
+    auto step = integerConstant(loop.getStep());
+    if (!iv || iv.getWidth() > width || loop.getUnsignedCmp() || !lower ||
+        !lower.getValue().isZero() || !step || !step.getValue().isOne())
+      return;
+
+    auto *yield = loop.getBody()->getTerminator();
+    for (auto [ordinal, lane] : llvm::enumerate(loop.getRegionIterArgs())) {
+      if (!loop.getResult(ordinal).use_empty() ||
+          !llvm::isa<mlir::LLVM::LLVMPointerType>(lane.getType()))
+        continue;
+      auto update =
+          yield->getOperand(ordinal).getDefiningOp<mlir::LLVM::GEPOp>();
+      using Flags = mlir::LLVM::GEPNoWrapFlags;
+      if (!update || update.getBase() != lane || !update->hasOneUse() ||
+          !mlir::LLVM::bitEnumContainsAny(update.getNoWrapFlags(),
+                                          Flags::inboundsFlag))
+        continue;
+      auto index = constantGepIndex(update);
+      auto element = pointerLaneAccessElementType(lane, update, yield);
+      if (!index || !element)
+        continue;
+      auto stride = constantElementStride(update, *index, *element);
+      auto advance =
+          analysis::resolveLinearMemoryAddress(update, *element, width);
+      if (!stride || !stride->isSignedIntN(width) || !advance ||
+          width != advance->llvmIndexBitWidth ||
+          !analysis::provesExactRootRelativeOffset(*advance))
+        continue;
+
+      mlir::OpBuilder builder = mlir::OpBuilder::atBlockBegin(loop.getBody());
+      auto loc = update.getLoc();
+      auto type = builder.getIntegerType(width);
+      mlir::Value iteration = loop.getInductionVar();
+      if (iv != type)
+        iteration = mlir::arith::ExtSIOp::create(builder, loc, type, iteration);
+      auto scale = mlir::arith::ConstantOp::create(
+          builder, loc, type,
+          builder.getIntegerAttr(type, stride->sextOrTrunc(width)));
+      mlir::Value offset =
+          mlir::arith::MulIOp::create(builder, loc, iteration, scale);
+      PointerInductionLane projection{static_cast<unsigned>(ordinal),
+                                      loop.getInitArgs()[ordinal],
+                                      update,
+                                      *element,
+                                      {},
+                                      Flags::inbounds};
+      lane.replaceAllUsesExcept(
+          buildDerivedPointer(builder, projection, offset, loc), update);
+      // No use observes the exit pointer. Keeping this lane invariant makes
+      // its dead feedback removable without changing the loop's block lineage.
+      yield->setOperand(ordinal, lane);
+      update.erase();
+    }
+  });
 }
 
 mlir::Value materializeElementStride(mlir::OpBuilder &builder,
@@ -1232,6 +1227,34 @@ mlir::Value materializeElementStride(mlir::OpBuilder &builder,
       builder, location, offsetType,
       builder.getIntegerAttr(offsetType, lane.stride.elementScale));
   return mlir::arith::MulIOp::create(builder, location, stride, scale);
+}
+
+mlir::Value
+materializeInboundsAdvance(mlir::OpBuilder &builder, mlir::Location loc,
+                           const analysis::ResolvedLinearMemoryAddress &advance,
+                           mlir::IntegerType type,
+                           const mlir::IRMapping &mapping) {
+  auto constant = [&](std::int64_t value) -> mlir::Value {
+    return mlir::arith::ConstantOp::create(builder, loc, type,
+                                           builder.getIntegerAttr(type, value));
+  };
+  mlir::Value offset = constant(advance.elementBias);
+  for (const auto &term : advance.elementTerms) {
+    mlir::Value index = mapping.lookupOrDefault(term.index);
+    if (index.getType() != type)
+      index = mlir::arith::ExtSIOp::create(builder, loc, type, index);
+    if (term.exactSignedDivideShift) {
+      auto divide = mlir::arith::ShRSIOp::create(
+          builder, loc, index, constant(term.exactSignedDivideShift));
+      divide.setIsExact(true);
+      index = divide;
+    }
+    if (term.scale != 1)
+      index = mlir::arith::MulIOp::create(builder, loc, index,
+                                          constant(term.scale));
+    offset = mlir::arith::AddIOp::create(builder, loc, offset, index);
+  }
+  return offset;
 }
 
 mlir::Value materializeByteOffset(
@@ -1318,9 +1341,15 @@ rewritePointerInductionLoop(const PointerInductionLoop &plan, unsigned width,
     llvm::SmallVector<mlir::Value, 4> nextOffsets(
         loop.getConditionOp().getArgs().size());
     llvm::SmallPtrSet<mlir::Operation *, 4> skippedUpdates;
+    llvm::DenseMap<mlir::Operation *, const PointerInductionLane *>
+        localAdvances;
     for (const PointerInductionLane &lane : plan.lanes) {
       mlir::LLVM::GEPOp update = lane.update;
       skippedUpdates.insert(update.getOperation());
+      if (lane.stride.inboundsAdvance) {
+        localAdvances.try_emplace(update, &lane);
+        continue;
+      }
       mlir::Value stride = materializeElementStride(
           bodyBuilder, lane, offsetType, update.getLoc());
       nextOffsets[lane.ordinal] = mlir::arith::AddIOp::create(
@@ -1354,6 +1383,17 @@ rewritePointerInductionLoop(const PointerInductionLoop &plan, unsigned width,
             bodyBuilder, operation.getLoc(), predicate, offset,
             terminationByteOffset);
         mapping.map(operation.getResult(0), compare.getResult());
+      } else if (const auto *lane = localAdvances.lookup(&operation)) {
+        auto loc = operation.getLoc();
+        mlir::Value stride = materializeInboundsAdvance(
+            bodyBuilder, loc, *lane->stride.inboundsAdvance, offsetType,
+            mapping);
+        auto &next = nextOffsets[lane->ordinal];
+        next = mlir::arith::AddIOp::create(bodyBuilder, loc,
+                                           arguments[lane->ordinal], stride);
+        auto update = lane->update;
+        mapping.map(update.getResult(),
+                    buildDerivedPointer(bodyBuilder, *lane, next, loc));
       } else if (!skippedUpdates.contains(&operation)) {
         bodyBuilder.clone(operation, mapping);
       }
@@ -1688,29 +1728,6 @@ llvm::Error materializeDataLayoutEndiannessProjection(mlir::ModuleOp module) {
   return materializeDataLayoutEndiannessProjectionImpl(module);
 }
 
-bool provesThreadDomainExtentFits(mlir::OpFoldResult lower,
-                                  mlir::OpFoldResult upper,
-                                  mlir::OpFoldResult step,
-                                  unsigned targetWidth) {
-  auto lowerRange = inferThreadDomainSignedRange(lower, targetWidth);
-  auto upperRange = inferThreadDomainSignedRange(upper, targetWidth);
-  auto stepRange = inferThreadDomainSignedRange(step, targetWidth);
-  auto targetRange = fullThreadDomainSignedRange(targetWidth);
-  if (!lowerRange || !upperRange || !stepRange || !targetRange ||
-      stepRange->minimum <= 0 || lowerRange->minimum < targetRange->minimum ||
-      lowerRange->maximum > targetRange->maximum ||
-      upperRange->minimum < targetRange->minimum ||
-      upperRange->maximum > targetRange->maximum ||
-      stepRange->maximum > targetRange->maximum)
-    return false;
-  const __int128 maximumDistance = upperRange->maximum - lowerRange->minimum;
-  const __int128 maximumExtent =
-      maximumDistance <= 0
-          ? 0
-          : (maximumDistance + stepRange->minimum - 1) / stepRange->minimum;
-  return maximumExtent <= targetRange->maximum;
-}
-
 std::optional<unsigned>
 getExplicitFixedAddressIndexWidth(mlir::ModuleOp module) {
   return explicitFixedIndexWidth(module);
@@ -1895,6 +1912,9 @@ materializeAddressIndexContract(mlir::ModuleOp module,
   if (llvm::Error error =
           rewritePointerSelections(selectedOperation, *effectiveWidth))
     return reject(llvm::toString(std::move(error)));
+  if (!canonicalIndexWidth)
+    normalizeInferredCountedPointerAddresses(selectedOperation,
+                                             *effectiveWidth);
 
   llvm::SmallVector<mlir::Operation *, 8> rootRelativeAccesses;
   std::string addressFailure;
@@ -1932,6 +1952,15 @@ materializeAddressIndexContract(mlir::ModuleOp module,
       }
       return mlir::WalkResult::advance();
     }
+    // An inferred address contract can retain the actual pointer on an
+    // object service. A carried pointer may identify that object while
+    // pointing past the service base on subsequent iterations.
+    if (!canonicalIndexWidth &&
+        lowering::resolveMemoryServiceBoundaryRoot(resolved->root,
+                                                   isSelectionBoundaryRoot) &&
+        !lowering::resolveFixedMemoryServiceBase(resolved->root,
+                                                 isSelectionBoundaryRoot))
+      return mlir::WalkResult::advance();
     rootRelativeAccesses.push_back(operation);
     return mlir::WalkResult::advance();
   });

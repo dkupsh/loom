@@ -8,6 +8,7 @@
 
 #include "Common/IndexWidth.h"
 #include "Dataflow/IR/DataflowAttrs.h"
+#include "Dataflow/IR/DataflowGraphValidation.h"
 #include "Dataflow/IR/DataflowOps.h"
 #include "Frontend/IR/LoomOps.h"
 #include "Frontend/Lowering/CanonicalDataflowLowering.h"
@@ -382,7 +383,7 @@ llvm::Error materializeThread(PreparedSpatialOwnershipSelection &prepared,
   for (auto [index, capture] : llvm::enumerate(captures))
     mapping.map(capture, boundary->captureArguments[index]);
   builder.setInsertionPointToEnd(boundary->spatialEntry);
-  for (mlir::Operation *dependency : prepared.addressIndexDependencies)
+  for (mlir::Operation *dependency : prepared.retainedBoundaryProducers)
     builder.clone(*dependency, mapping);
   for (mlir::Operation *operation : selectedBody)
     builder.clone(*operation, mapping);
@@ -491,42 +492,6 @@ eligibleOwningCallable(mlir::Operation *operation) {
     return invalid("selected operation owns no region");
   }
   return analysis.callable;
-}
-
-struct OperationClosure {
-  llvm::SmallVector<mlir::Value> liveIns;
-  llvm::SmallVector<mlir::Value> liveOuts;
-  llvm::SmallVector<mlir::arith::ConstantOp> constants;
-};
-
-/// Derives the selected operation's external SSA closure exactly once in
-/// deterministic first-use order. Scalar literals remain part of the selected
-/// program; only genuinely dynamic values cross its launch boundary.
-OperationClosure deriveOperationClosure(mlir::Operation *operation) {
-  OperationClosure closure;
-  llvm::SmallPtrSet<mlir::Value, 8> seen;
-  operation->walk([&](mlir::Operation *nested) {
-    for (mlir::Value operand : nested->getOperands()) {
-      if (auto argument = llvm::dyn_cast<mlir::BlockArgument>(operand)) {
-        if (operation->isAncestor(argument.getOwner()->getParentOp()))
-          continue;
-      } else if (operation->isAncestor(operand.getDefiningOp())) {
-        continue;
-      }
-      if (!seen.insert(operand).second)
-        continue;
-      if (auto constant = operand.getDefiningOp<mlir::arith::ConstantOp>()) {
-        closure.constants.push_back(constant);
-        continue;
-      }
-      closure.liveIns.push_back(operand);
-    }
-    return mlir::WalkResult::advance();
-  });
-  for (mlir::OpResult result : operation->getResults())
-    if (!result.use_empty())
-      closure.liveOuts.push_back(result);
-  return closure;
 }
 
 bool fitsSignedIndexWidth(__int128 value, unsigned width);
@@ -1067,7 +1032,7 @@ materializePreparedOperation(PreparedSpatialOwnershipSelection &prepared,
   auto activationSource = sourceBlockReference(prepared, operation->getBlock());
   if (!activationSource)
     return activationSource.takeError();
-  OperationClosure closure = deriveOperationClosure(operation);
+  auto closure = detail::deriveOperationClosure(operation);
   mlir::Location location = operation->getLoc();
   mlir::MLIRContext *context = module.getContext();
   mlir::OpBuilder builder(context);
@@ -1096,7 +1061,7 @@ materializePreparedOperation(PreparedSpatialOwnershipSelection &prepared,
   builder.setInsertionPointToEnd(boundary->spatialEntry);
   for (mlir::arith::ConstantOp constant : closure.constants)
     builder.clone(*constant, mapping);
-  for (mlir::Operation *dependency : prepared.addressIndexDependencies)
+  for (mlir::Operation *dependency : prepared.retainedBoundaryProducers)
     if (!mapping.contains(dependency->getResult(0)))
       builder.clone(*dependency, mapping);
   auto exactClosure = llvm::dyn_cast<mlir::scf::ExecuteRegionOp>(operation);
@@ -1826,6 +1791,23 @@ prepareSpatialOwnershipSelection(
   if (llvm::Error error = detail::materializeDataLayoutEndiannessProjection(
           selection->clone.get()))
     return std::move(error);
+  const bool pointerAddressed =
+      decision.addressProjection &&
+      std::holds_alternative<PointerAddressedAddressProjection>(
+          *decision.addressProjection);
+  if (!pointerAddressed) {
+    auto specialized = detail::specializePointerServiceContinuations(
+        operation, [&](const mlir::IRMapping &mapping) {
+          const auto sourceCount = selection->sourceBlocks.size();
+          return propagateInlinedBlockBindings(selection->sourceBlocks, mapping,
+                                               sourceCount);
+        });
+    if (!specialized)
+      return specialized.takeError();
+    if (*specialized)
+      if (llvm::Error error = retainLiveBlockLineage(*selection))
+        return std::move(error);
+  }
   llvm::DenseMap<mlir::Block *, std::size_t> blockLineage;
   blockLineage.reserve(selection->sourceBlocks.size());
   for (auto item : llvm::enumerate(selection->sourceBlocks))
@@ -1844,10 +1826,6 @@ prepareSpatialOwnershipSelection(
     blockLineage.try_emplace(replacement, bindingIndex);
     return llvm::Error::success();
   };
-  const bool pointerAddressed =
-      decision.addressProjection &&
-      std::holds_alternative<PointerAddressedAddressProjection>(
-          *decision.addressProjection);
   if (pointerAddressed) {
     bool requiresPointerStateNormalization = false;
     operation->walk([&](mlir::scf::WhileOp loop) {
@@ -1938,7 +1916,19 @@ prepareSpatialOwnershipSelection(
     }
     threadExtents = std::move(extents);
   } else {
-    OperationClosure closure = deriveOperationClosure(operation);
+    // Symbol addresses in an inlined closure can be defined inside a branch
+    // or loop. They are available at the host boundary without executing that
+    // region. Capture the global storage there and leave the accesses under
+    // their original control.
+    mlir::SymbolTableCollection symbols;
+    llvm::SmallVector<mlir::LLVM::AddressOfOp> globalAddresses;
+    operation->walk([&](mlir::LLVM::AddressOfOp address) {
+      if (!address.getRes().use_empty() && address.getGlobal(symbols))
+        globalAddresses.push_back(address);
+    });
+    for (mlir::LLVM::AddressOfOp address : globalAddresses)
+      address->moveBefore(operation);
+    auto closure = detail::deriveOperationClosure(operation);
     liveIns.assign(closure.liveIns.begin(), closure.liveIns.end());
     liveOuts.assign(closure.liveOuts.begin(), closure.liveOuts.end());
   }
@@ -1948,11 +1938,11 @@ prepareSpatialOwnershipSelection(
     selectedOperation.push_back(operation);
     memoryServiceBody = selectedOperation;
   }
-  std::vector<mlir::Operation *> addressIndexDependencies;
+  std::vector<mlir::Operation *> retainedBoundaryProducers;
   if (!sourceInductions && !pointerAddressed) {
     if (auto rejection = detail::retainAddressIndexDependencies(
             selection->clone.get(), memoryServiceBody, liveIns,
-            addressIndexDependencies))
+            retainedBoundaryProducers))
       return reject(SpatialOwnershipCandidateRejectionKind::NonFinalizable,
                     *rejection);
   }
@@ -1960,13 +1950,28 @@ prepareSpatialOwnershipSelection(
           detail::completeMemoryServiceBoundary(memoryServiceBody, liveIns))
     return reject(SpatialOwnershipCandidateRejectionKind::NonFinalizable,
                   *rejection);
+  if (pointerAddressed)
+    if (auto rejection = detail::explainPointerAddressedMemoryRejection(
+            memoryServiceBody, liveIns))
+      return reject(SpatialOwnershipCandidateRejectionKind::NonFinalizable,
+                    *rejection);
+  // A dead placeholder can disappear during graph canonicalization. Retain
+  // its producer in the selected body so the launch cannot turn it into an
+  // unconditional object-scoped memory service.
+  if (!sourceInductions)
+    llvm::erase_if(liveIns, [&](mlir::Value value) {
+      if (!dataflow::isStaticallyExceptionalPointer(value))
+        return false;
+      retainedBoundaryProducers.push_back(value.getDefiningOp());
+      return true;
+    });
   if (mlir::failed(mlir::verify(selection->clone.get())))
     return invalid("prepared ownership selection does not verify");
   return PreparedSpatialOwnershipSelection{
       std::move(selection->clone),
       operation,
       std::move(callableSpatialBody),
-      std::move(addressIndexDependencies),
+      std::move(retainedBoundaryProducers),
       std::move(liveIns),
       std::move(liveOuts),
       std::move(sourceInductions),

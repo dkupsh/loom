@@ -1,4 +1,10 @@
 #include "StructuredAddressIndexNarrowing.h"
+#include "StructuredOwnershipAnalysis.h"
+
+#include "Dataflow/IR/DataflowOps.h"
+#include "Frontend/IR/LoomDialect.h"
+#include "Frontend/Lowering/CanonicalDataflowLowering.h"
+#include "Frontend/Lowering/GraphMemoryAddressing.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/DLTI/DLTI.h"
@@ -6,6 +12,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/Verifier.h"
 #include "mlir/Parser/Parser.h"
 
 #include "llvm/Support/Error.h"
@@ -465,6 +472,191 @@ module attributes {llvm.data_layout = "e-p:64:64"} {
   }
 }
 
+void normalizesInboundsLoopDependentAdvance() {
+  mlir::DialectRegistry registry;
+  registry.insert<mlir::arith::ArithDialect, mlir::DLTIDialect,
+                  mlir::LLVM::LLVMDialect, mlir::scf::SCFDialect>();
+  mlir::MLIRContext context(registry, mlir::MLIRContext::Threading::DISABLED);
+  context.loadAllAvailableDialects();
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+module attributes {llvm.data_layout = "e-p:64:64"} {
+  llvm.func @kernel(%base: !llvm.ptr, %count: i16) {
+    %one = arith.constant 1 : i16
+    %minus_one = arith.constant -1 : i16
+    %placeholder = llvm.mlir.undef : !llvm.ptr
+    %result:3 = scf.while (%remaining = %count, %cursor = %base,
+                           %unused = %placeholder)
+        : (i16, !llvm.ptr, !llvm.ptr) -> (i16, !llvm.ptr, !llvm.ptr) {
+      %value = llvm.load %cursor : !llvm.ptr -> i32
+      %advance = arith.extui %remaining : i16 to i64
+      %shifted = llvm.getelementptr inbounds %cursor[%advance]
+          : (!llvm.ptr, i64) -> !llvm.ptr, i32
+      %next = llvm.getelementptr inbounds %shifted[1]
+          : (!llvm.ptr) -> !llvm.ptr, i32
+      %decremented = arith.addi %remaining, %minus_one : i16
+      %more = arith.cmpi ne, %remaining, %one : i16
+      scf.condition(%more) %decremented, %next, %unused
+          : i16, !llvm.ptr, !llvm.ptr
+    } do {
+    ^bb0(%remaining: i16, %cursor: !llvm.ptr, %unused: !llvm.ptr):
+      scf.yield %remaining, %cursor, %unused : i16, !llvm.ptr, !llvm.ptr
+    }
+    llvm.return
+  }
+}
+)mlir",
+                                                        &context);
+  if (!module)
+    fail("cannot parse the loop-dependent pointer advance fixture");
+  auto observe = [](mlir::Block *, mlir::Block *) {
+    return llvm::Error::success();
+  };
+  auto kernel = module->lookupSymbol<mlir::LLVM::LLVMFuncOp>("kernel");
+  auto narrow = loom::frontend::detail::materializeAddressIndexContract(
+      *module, kernel, 32, observe);
+  if (narrow)
+    fail("loop-dependent advance used a narrower index without a proof");
+  llvm::consumeError(narrow.takeError());
+  auto native = loom::frontend::detail::materializeAddressIndexContract(
+      *module, kernel, 64, observe);
+  if (!native)
+    fail(llvm::toString(native.takeError()));
+
+  mlir::scf::WhileOp loop;
+  kernel.walk([&](mlir::scf::WhileOp candidate) { loop = candidate; });
+  if (!loop || !loop.getResult(1).getType().isInteger(64) ||
+      !llvm::isa<mlir::LLVM::LLVMPointerType>(loop.getResult(2).getType()))
+    fail("the inbounds advance did not become an exact element recurrence");
+}
+
+void specializesEffectfulPointerContinuation() {
+  mlir::DialectRegistry registry;
+  registry.insert<mlir::arith::ArithDialect, mlir::LLVM::LLVMDialect,
+                  mlir::scf::SCFDialect>();
+  mlir::MLIRContext context(registry, mlir::MLIRContext::Threading::DISABLED);
+  context.loadAllAvailableDialects();
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+module {
+  llvm.func @kernel(%a: !llvm.ptr, %b: !llvm.ptr, %choice: i1) -> i32 {
+    %base = scf.if %choice -> (!llvm.ptr) {
+      scf.yield %a : !llvm.ptr
+    } else {
+      scf.yield %b : !llvm.ptr
+    }
+    %field = llvm.getelementptr inbounds %base[1]
+        : (!llvm.ptr) -> !llvm.ptr, i32
+    %value = llvm.load %field : !llvm.ptr -> i32
+    llvm.store %value, %field : i32, !llvm.ptr
+    llvm.return %value : i32
+  }
+}
+)mlir",
+                                                        &context);
+  if (!module)
+    fail("cannot parse the pointer-continuation fixture");
+  auto kernel = module->lookupSymbol<mlir::LLVM::LLVMFuncOp>("kernel");
+  auto specialized =
+      loom::frontend::detail::specializePointerServiceContinuations(
+          kernel,
+          [](const mlir::IRMapping &) { return llvm::Error::success(); });
+  if (!specialized)
+    fail(llvm::toString(specialized.takeError()));
+  if (!*specialized || mlir::failed(mlir::verify(*module)))
+    fail("the guarded memory continuation did not verify");
+  auto branch = llvm::cast<mlir::scf::IfOp>(kernel.getBody().front().front());
+  if (!branch.getResult(0).getType().isInteger(32))
+    fail("the continuation did not preserve its scalar result");
+  for (auto [ordinal, region] : llvm::enumerate(branch->getRegions())) {
+    auto &body = region.front();
+    auto gep = llvm::cast<mlir::LLVM::GEPOp>(body.front());
+    auto load = llvm::cast<mlir::LLVM::LoadOp>(gep->getNextNode());
+    auto store = llvm::cast<mlir::LLVM::StoreOp>(load->getNextNode());
+    if (gep.getBase() != kernel.getArgument(ordinal) ||
+        load.getAddr() != gep.getResult() ||
+        store.getAddr() != gep.getResult() ||
+        store.getValue() != load.getResult())
+      fail("the guarded continuation changed service root or effect order");
+  }
+}
+
+void refusesToSinkStoreAcrossLoad() {
+  mlir::DialectRegistry registry;
+  registry.insert<mlir::arith::ArithDialect, mlir::LLVM::LLVMDialect,
+                  mlir::scf::SCFDialect>();
+  mlir::MLIRContext context(registry, mlir::MLIRContext::Threading::DISABLED);
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+module {
+  llvm.func @kernel(%a: !llvm.ptr, %b: !llvm.ptr, %choice: i1, %data: i32) {
+    %selected = scf.if %choice -> (!llvm.ptr) {
+      scf.yield %a : !llvm.ptr
+    } else {
+      scf.yield %b : !llvm.ptr
+    }
+    %loaded = llvm.load %a : !llvm.ptr -> i32
+    llvm.store %data, %selected : i32, !llvm.ptr
+    llvm.return
+  }
+}
+)mlir",
+                                                        &context);
+  if (!module)
+    fail("cannot parse the effect ordering fixture");
+  auto kernel = module->lookupSymbol<mlir::LLVM::LLVMFuncOp>("kernel");
+  auto &block = kernel.getBody().front();
+  auto store =
+      llvm::cast<mlir::LLVM::StoreOp>(block.getTerminator()->getPrevNode());
+  if (loom::lowering::getSinkableMemorySelection(store))
+    fail("the store can cross an intervening load");
+  llvm::SmallVector<mlir::Operation *> body;
+  for (auto &operation : block.without_terminator())
+    body.push_back(&operation);
+  llvm::SmallVector<mlir::Value> inputs(block.getArguments());
+  if (!loom::frontend::detail::explainPointerAddressedMemoryRejection(body,
+                                                                      inputs))
+    fail("ownership accepted a branch-selected store graph lowering cannot "
+         "sink");
+}
+
+void reportsSurvivingExceptionalMemoryAddress() {
+  mlir::DialectRegistry registry;
+  registry.insert<mlir::arith::ArithDialect, mlir::DLTIDialect,
+                  mlir::LLVM::LLVMDialect, mlir::scf::SCFDialect,
+                  dataflow::DataflowDialect, loom::LoomDialect>();
+  mlir::MLIRContext context(registry, mlir::MLIRContext::Threading::DISABLED);
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
+  dataflow.graph private @kernel(%start: none, %base: !llvm.ptr,
+                                 %cond: i1, %guard: i1, %value: i32) -> ()
+      attributes {input_segments = array<i32: 4, 0, 0>,
+                  result_segments = array<i32: 0, 0, 0>} {
+    %placeholder = llvm.mlir.undef : !llvm.ptr
+    %selected = scf.if %cond -> (!llvm.ptr) {
+      scf.yield %base : !llvm.ptr
+    } else {
+      scf.yield %placeholder : !llvm.ptr
+    }
+    scf.if %guard {
+      llvm.store %value, %selected : i32, !llvm.ptr
+    }
+    dataflow.graph.return %start : none
+  }
+}
+)mlir",
+                                                        &context);
+  if (!module)
+    fail("cannot parse the exceptional memory fixture");
+  bool refused = false;
+  auto error = llvm::handleErrors(
+      loom::lowering::lowerStructuredModuleInPlace(*module),
+      [&](const loom::lowering::ExceptionalGraphMemoryAddress &) {
+        refused = true;
+      });
+  if (error)
+    fail(llvm::toString(std::move(error)));
+  if (!refused)
+    fail("retained exceptional memory address lacked a typed refusal");
+}
+
 } // namespace
 
 int main() {
@@ -474,6 +666,10 @@ int main() {
   normalizesWideCarrierWithNarrowTripCount();
   normalizesConditionallyExecutedPointerInduction();
   normalizesUnsignedBoundedWhileIndexWithoutOverflowFlags();
+  normalizesInboundsLoopDependentAdvance();
+  specializesEffectfulPointerContinuation();
+  refusesToSinkStoreAcrossLoad();
+  reportsSurvivingExceptionalMemoryAddress();
   preservesReversedComparisonEndpoints();
   llvm::outs() << "structured address index narrowing anchor passed\n";
   return EXIT_SUCCESS;

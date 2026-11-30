@@ -49,8 +49,9 @@ void registerLoweringPasses() {
   (void)once;
 }
 
-void buildLoweringPipeline(::mlir::PassManager &pm) {
-  buildPipelineOnOpPassManager(pm);
+void buildLoweringPipeline(::mlir::PassManager &pm,
+                           std::optional<llvm::Error> *refusal) {
+  pm.addPass(createLowerForToGraphPass(refusal));
 }
 
 } // namespace lowering

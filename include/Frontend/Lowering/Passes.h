@@ -4,10 +4,15 @@
 #include "mlir/Pass/Pass.h"
 
 #include <memory>
+#include <optional>
 
 namespace mlir {
 class PassManager;
 } // namespace mlir
+
+namespace llvm {
+class Error;
+}
 
 namespace loom {
 namespace lowering {
@@ -26,7 +31,8 @@ std::unique_ptr<::mlir::Pass> createLowerForallToThreadPass();
 // Published graph symbols are deterministic, collision-free, and
 // construction-local. graph_name may supply a readability/debug stem; symbol
 // spelling is not ownership, graph identity, or artifact identity.
-std::unique_ptr<::mlir::Pass> createLowerForToGraphPass();
+std::unique_ptr<::mlir::Pass>
+createLowerForToGraphPass(std::optional<llvm::Error> *refusal = nullptr);
 
 // Module-scope pass that expands SpatialCore-owned `memref.copy` inside
 // dataflow.graph bodies into a structured memref.load/memref.store element
@@ -62,7 +68,8 @@ void registerLoweringPasses();
 // The for-to-graph publisher internally owns canonicalization, graph
 // memref-copy expansion, graph memory/control lowering, constant promotion,
 // and native validation.
-void buildLoweringPipeline(::mlir::PassManager &pm);
+void buildLoweringPipeline(::mlir::PassManager &pm,
+                           std::optional<llvm::Error> *refusal = nullptr);
 
 } // namespace lowering
 } // namespace loom

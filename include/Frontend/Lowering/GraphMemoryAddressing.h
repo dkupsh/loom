@@ -86,10 +86,23 @@ mlir::Value resolveMemoryServiceBoundaryRoot(
     mlir::Value pointer, llvm::function_ref<bool(mlir::Value)> isBoundaryRoot,
     const PointerServiceBindings &bindings = PointerServiceBindings());
 
+/// Resolves a boundary pointer with the same exact address, including
+/// structured forwarding with zero displacement.
+mlir::Value resolveFixedMemoryServiceBase(
+    mlir::Value pointer, llvm::function_ref<bool(mlir::Value)> isBoundaryRoot);
+
 /// Returns whether a pointer lineage contains an LLVM pointer value loaded
 /// from memory. Source-origin completion is required only for this case;
 /// graph-memory lowering owns direct branch selections among boundary roots.
 bool usesLoadedPointerService(mlir::Value pointer);
+
+/// Returns the selected pointer of a plain effect that graph memory can sink
+/// onto its original arms without changing effect order or execution paths.
+mlir::OpResult getSinkableMemorySelection(mlir::Operation *effect);
+
+/// Finds a graph memory effect whose surviving pointer lineage can be undef
+/// or poison. Call after the publisher has propagated constant conditions.
+mlir::Operation *findExceptionalGraphMemoryAccess(mlir::ModuleOp module);
 
 } // namespace loom::lowering
 
