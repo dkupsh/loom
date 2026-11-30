@@ -362,6 +362,7 @@ tools = [
     "loom-structured-special-math-accuracy-generator-test",
     "loom-dataflow-rewrite-generator-test",
     "loom-pre-mapping-compilation-test",
+    "loom-runtime-special-math-staging-test",
     "loom-pointer-service-boundary-test",
     "mlir-opt",
     "mlir-translate",

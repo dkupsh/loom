@@ -1,4 +1,4 @@
-# RUN: loom-pre-mapping-compilation-test runtime-special-math-staging %S/Inputs/host-log-exp-staging.ll
+# RUN: loom-runtime-special-math-staging-test %S/Inputs/host-log-exp-staging.ll
 # RUN: mkdir -p %t.store
 # RUN: loom-pre-mapping --operator-protocol-symbol=transform --candidate-jobs=1 \
 # RUN:   --artifact-store=%t.store --counts=%t.json -o %t.mlir \

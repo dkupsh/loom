@@ -86,16 +86,35 @@ target_link_libraries(loom-pre-mapping-compilation-test PRIVATE
   LoomCommon
   LoomFrontendCompilation
 )
+
+add_executable(loom-runtime-special-math-staging-test
+  RuntimeSpecialMathStagingTest.cpp
+)
+
+target_link_libraries(loom-runtime-special-math-staging-test PRIVATE
+  LoomADGBuilder
+  LoomFrontendCompilation
+  MLIRArithDialect
+  MLIRIR
+  MLIRLLVMDialect
+  MLIRParser
+  MLIRSCFDialect
+)
+
 # The parser and verifier must use the same LLVM library as the frontend.
-if(LLVM_LINK_LLVM_DYLIB AND TARGET LLVM)
-  target_link_libraries(loom-pre-mapping-compilation-test PRIVATE LLVM)
-else()
-  target_link_libraries(loom-pre-mapping-compilation-test PRIVATE
-    LLVMCore
-    LLVMIRReader
-    LLVMSupport
-  )
-endif()
+foreach(test_target IN ITEMS
+    loom-pre-mapping-compilation-test
+    loom-runtime-special-math-staging-test)
+  if(LLVM_LINK_LLVM_DYLIB AND TARGET LLVM)
+    target_link_libraries(${test_target} PRIVATE LLVM)
+  else()
+    target_link_libraries(${test_target} PRIVATE
+      LLVMCore
+      LLVMIRReader
+      LLVMSupport
+    )
+  endif()
+endforeach()
 
 add_executable(loom-pointer-service-boundary-test
   PointerServiceBoundaryTest.cpp
