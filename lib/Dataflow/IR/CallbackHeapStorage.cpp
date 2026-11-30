@@ -512,10 +512,13 @@ bool CallbackHeapStorage::isDistanceOnly(mlir::Value distance,
       if (auto gep = llvm::dyn_cast<mlir::LLVM::GEPOp>(op))
         if (gep.getBase() != value)
           continue;
-      if (llvm::isa<mlir::LLVM::SubOp, mlir::arith::SubIOp, mlir::arith::AddIOp,
-                    mlir::arith::ShLIOp, mlir::arith::ShRSIOp,
-                    mlir::arith::ShRUIOp, mlir::arith::MaxUIOp,
-                    mlir::arith::MinUIOp, mlir::arith::SelectOp>(op)) {
+      if (llvm::isa<
+              mlir::LLVM::SubOp, mlir::arith::SubIOp, mlir::arith::AddIOp,
+              mlir::arith::ShLIOp, mlir::arith::ShRSIOp, mlir::arith::ShRUIOp,
+              mlir::arith::MaxUIOp, mlir::arith::MinUIOp, mlir::arith::SelectOp,
+              mlir::arith::TruncIOp, mlir::arith::ExtUIOp, mlir::arith::ExtSIOp,
+              mlir::LLVM::TruncOp, mlir::LLVM::ZExtOp, mlir::LLVM::SExtOp>(
+              op)) {
         pending.push_back(op->getResult(0));
         continue;
       }
@@ -527,6 +530,22 @@ bool CallbackHeapStorage::isDistanceOnly(mlir::Value distance,
         continue;
       if (isTransfer(op) && use.getOperandNumber() == 2)
         continue;
+      if (llvm::isa<mlir::LLVM::ReturnOp>(op)) {
+        auto owner = op->getParentOfType<mlir::LLVM::LLVMFuncOp>();
+        if (!owner || returnsToUnknown.contains(owner) ||
+            (owner.getLinkage() != mlir::LLVM::Linkage::Internal &&
+             owner.getLinkage() != mlir::LLVM::Linkage::Private))
+          return false;
+        auto uses =
+            mlir::SymbolTable::getSymbolUses(owner, owner->getParentOp());
+        if (!uses || !llvm::all_of(*uses, [&](const auto &use) {
+              auto call = llvm::dyn_cast<mlir::CallOpInterface>(use.getUser());
+              return call && call.resolveCallableInTable(&symbols) == owner;
+            }))
+          return false;
+        llvm::append_range(pending, callResults.lookup(owner));
+        continue;
+      }
       if (auto call = llvm::dyn_cast<mlir::CallOpInterface>(op)) {
         auto callee = llvm::dyn_cast_or_null<mlir::LLVM::LLVMFuncOp>(
             call.resolveCallableInTable(&symbols));

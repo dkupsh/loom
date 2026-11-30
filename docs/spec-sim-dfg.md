@@ -166,7 +166,9 @@ Both runtimes follow branch forwarding, private aliases and addresses of
 private globals stored in exact closed stack slots. Ordinary loads of
 potentially stored callback values reenter the callback-value analysis. An
 address-only integer may feed comparisons or a difference of address
-projections whose uses remain within the distance calculation. The
+projections whose uses remain within the distance calculation. This includes
+integer width changes and returns from private helpers with only resolved
+direct callers, provided every followed result remains a distance use. The
 `ptrtoint` exception requires subtraction from a corresponding same-heap
 `ptrtoaddr` and distance-only consumers such as vector sizing and indexing.
 Integer-to-pointer reconstruction, unknown destinations, untracked consumers

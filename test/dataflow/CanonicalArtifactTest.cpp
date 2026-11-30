@@ -1582,6 +1582,13 @@ module {
   const std::string heapCallback = modulePrefix + R"mlir(
   llvm.func @malloc(i64) -> !llvm.ptr
   llvm.func @_ZdlPvm(!llvm.ptr, i64)
+  llvm.func internal @vector_distance(%start: !llvm.ptr, %end: !llvm.ptr) -> i32 {
+    %a = llvm.ptrtoaddr %start : !llvm.ptr to i64
+    %b = llvm.ptrtoaddr %end : !llvm.ptr to i64
+    %difference = llvm.sub %b, %a : i64
+    %small = llvm.trunc %difference : i64 to i32
+    llvm.return %small : i32
+  }
   llvm.func @register_heap_callback(%descriptor: !llvm.ptr, %target: !llvm.ptr) {
     %offset = llvm.mlir.constant(8 : i64) : i64
     %slot = llvm.getelementptr %descriptor[%offset]
@@ -1597,6 +1604,10 @@ module {
     %slot = llvm.getelementptr %descriptor[%eight]
         : (!llvm.ptr, i64) -> !llvm.ptr, i8
     %heap = llvm.call @malloc(%eight) : (i64) -> !llvm.ptr
+    %end = llvm.getelementptr %heap[%eight] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+    %length = llvm.call @vector_distance(%heap, %end) : (!llvm.ptr, !llvm.ptr) -> i32
+    %zero = llvm.mlir.constant(0 : i32) : i32
+    %nonempty = llvm.icmp "ne" %length, %zero : i32
     llvm.store %heap, %slot : !llvm.ptr, !llvm.ptr
     %target = llvm.mlir.addressof @owner : !llvm.ptr
     llvm.call @register_heap_callback(%descriptor, %target)
