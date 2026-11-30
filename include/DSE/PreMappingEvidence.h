@@ -30,6 +30,8 @@ llvm::json::Object serializePreMappingSelectionEvidence(
     const CompletedPreMappingSelection &selection);
 llvm::json::Object serializePreMappingIncompleteEvidence(
     const IncompletePreMappingExploration &incomplete);
+llvm::json::Object serializePreMappingNoFeasibleEvidence(
+    const CompletedPreMappingNoFeasibleCandidate &outcome);
 
 } // namespace loom::dse
 

@@ -718,11 +718,21 @@ backend advice.
 The current Structured Schedule generator consumes a finite set of exact
 Structured Program references and one exact finalized Fabric. It derives one
 invocation-local proposal for every canonical atomic schedule coordinate that
-passes the cheap exact analysis gates and emits the input set plus every
-distinct materialized child allowed by the central plan's output demand. A
-proposal is not an Artifact or another Schedule representation: it binds the
-typed decision and any frozen exact-SCoP view already produced for that loop to
-the exact enumerating Fabric reference. Provider materialization and exact
+passes the cheap exact analysis gates. With a finite output demand, the
+provider reserves up to two slots for distinct materialized schedules while
+keeping room for at least one unchanged parent when the intent permits
+pass-through. These slots bound transformed publications when pass-through is
+allowed, even if some unchanged slots are vacant. When the bounded pre-Mapping
+invocation defers unchanged parents, it uses the transformed slots for
+schedules within an owned Spatial region. It fills unused slots with deferred
+unchanged parents in canonical input order. When the full output grant
+excludes a deferred unchanged parent, the provider stops inspecting parents.
+A full transformed lane still allows domain inspection until the provider
+can identify an omitted coordinate or unchanged candidate. A loop-free
+parent can fill a one-output grant and complete the search. A proof refusal
+discovered during inspection retains its typed disposition. A proposal binds
+the typed decision and any frozen exact-SCoP view already produced for that
+loop to the exact enumerating Fabric reference. Provider materialization and exact
 Fabric capability may still return a typed local refusal. An empty input set
 produces an empty output set, so an ordered
 central plan remains total when an earlier generator has no candidates. Its
@@ -740,6 +750,15 @@ trip count is not emitted by this generator. Dynamic, non-host-representable,
 prime, and unit trip counts have no such SCF factor decision in the current
 contract; other generator families or later invocations may still transform
 their enclosing structure.
+
+For exact vector SCoP analysis, scoped Affine conversion can retain the
+constant zero and one as index-cast symbols in the normalized upper bound of
+a signed i32 loop. With a wider signed index and an invariant upper bound
+cast from an i32 LLVM callable entry argument, substituting the established
+zero and one reduces the normalized bound to that argument. The exact
+relation bounds the parameter to the i32 range and constrains the iteration
+to `0 <= iv < upper`. Access, alias, dependence and materialization checks
+still apply independently.
 
 The general exact polyhedral analysis domain is a top-level unit-step
 `scf.for` or `affine.for` tree whose complete statement domains, accesses,
@@ -1090,15 +1109,17 @@ inspected loop scopes, every syntactically present schedule coordinate before
 its exact legality/capability gate, exact polyhedral dependence-provider
 queries, generated proposals selected by the independent bounds, and actual
 materialization attempts. A dependence or schedule refusal carries the query
-count already consumed, so failed proof work enters the same ledger. A typed
-refusal
-consumes its attempt but no distinct output slot; a later proposal may fill
-that slot until the attempt grant is exhausted. A materialized identity no-op
-or a child identity already present in the output set likewise consumes its
-attempt without publishing a self edge or occupying another output slot.
+count already consumed, so failed proof work enters the same ledger. The
+frontend's typed availability check screens Fabric-backed vector reduction
+masks before either a provider attempt or direct proposal materialization.
+Enumeration also screens single-loop pinned polyhedral schedules whose
+cloned pointer address actor has no exact Fabric resource. A materialization
+refusal or a duplicate child
+discovered during materialization consumes an attempt and leaves the output
+slot available.
 
 The provider for this behavior has implementation semantic identity
-`loom.compiler.structured_schedule.generator.v14`. Results from an earlier
+`loom.compiler.structured_schedule.generator.v17`. Results from an earlier
 semantic identity cannot be reinterpreted as this candidate domain.
 
 ### Structured ExecutionShape Generator
@@ -1131,11 +1152,21 @@ candidate to D0 and checks exact concrete Fabric admission. No unresolved
 parent, mixed Fused/Split child, hidden backend default, or
 target-code-generation choice may cross the ExecutionShape boundary.
 
-The resolved current component view is empty. Worker count and cached typed
-candidates are invocation-local execution policy and do not change the finite
-semantic domain. A cache entry is keyed by the exact Structured Artifact
-reference and must match its already validated canonical bytes; it is removable
-and cannot serve as a second candidate authority.
+The `loom.structured_execution_shape_generator.config.2.0` component view
+records the search order for
+`loom.compiler.structured_execution_shape.generator.v4`. The canonical order
+offers all eligible variants of each parent in turn. When the normal
+pre-Mapping ownership search produces no feasible candidate, the coordinator
+may revisit coordinates that recorded a typed ExecutionShape search limit.
+The expansion uses the remaining frontier grants and retains the original
+Generate evidence. If ownership generation is interrupted, the checkpoint
+reports the typed cancellation after retaining the invocation records and
+settling the grants. Under its finite output demand, the provider offers each
+parent one eligible variant per pass in canonical parent order. An unchanged
+parent participates in the first pass. Worker count and cached typed
+candidates are invocation-local execution policy. A cache entry uses the
+exact Structured Artifact reference and must match its validated canonical
+bytes.
 
 ### Structured SpecialMathAccuracy Generator
 
@@ -1842,6 +1873,20 @@ explicit matching wait proves retirement; its launch start and wait completion
 bound the source effects. A root-relative view additionally requires its exact
 base and offset relation. A unique target object alone does not replace the
 value of a dynamically offset pointer.
+
+For a straight-line callable that returns an integer load through a loaded
+cursor and stores an advance of that cursor back to the same slot, the
+`loom.compiler.structured_ownership.generator.v4` boundary captures the
+loaded pointer, performs the integer load and any pure zero extension in
+Spatial, and waits before the Instruction Core performs the original
+pointer calculation and writeback. This preserves the order even when the
+packed read aliases the cursor slot. Returning the packed scalar uses the
+ordinary caller-owned result storage.
+
+When pre-Mapping completes without a feasible candidate, the CLI planning
+evidence supplies `scope_dispositions` and `finalization_rejections`. Each
+records its exact scope and decision, and each refusal carries the
+classification, message and memory contract when available.
 
 Sn uses two ownership carriers:
 

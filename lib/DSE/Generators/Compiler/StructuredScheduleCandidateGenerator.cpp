@@ -15,6 +15,7 @@
 
 #include "llvm/Support/Error.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +30,8 @@ namespace {
 
 constexpr llvm::StringLiteral configDescriptor =
     "loom.structured_schedule_generator.config.3.0";
+
+constexpr std::uint64_t reservedScheduleOutputs = 2;
 
 enum InputSlot : std::uint32_t {
   StructuredProgramsInput,
@@ -195,7 +198,7 @@ const CandidateGeneratorOwnerLineagePayloadContract lineageContract{
 const CandidateGeneratorDescriptor descriptor{
     structuredScheduleCandidateGeneratorKind,
     "compiler.structured_schedule",
-    "loom.compiler.structured_schedule.generator.v14",
+    "loom.compiler.structured_schedule.generator.v17",
     inputSlots,
     outputSlots,
     ResolvedDseConfigViewContract{descriptorBytes(), validateConfig},
@@ -267,20 +270,45 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
     exactFabric = &*importedFabric;
   }
   std::vector<ArtifactRootReference> outputs;
+  llvm::ArrayRef<ArtifactRootReference> deferredUnchanged;
   if (config->generationIntent() !=
       StructuredScheduleGenerationIntent::RequireLogicalThreadDomain)
-    outputs = inputBindings[StructuredProgramsInput].artifacts;
+    deferredUnchanged = inputBindings[StructuredProgramsInput].artifacts;
   const std::optional<std::uint64_t> maximumOutputs =
       invocationView.maximumOutputArtifacts(CandidateGeneratorOutputSlotRef(0));
+  const bool boundedLanes =
+      maximumOutputs &&
+      config->generationIntent() !=
+          StructuredScheduleGenerationIntent::RequireLogicalThreadDomain;
+  const std::uint64_t scheduleSlots =
+      boundedLanes && *maximumOutputs > 1
+          ? std::min(reservedScheduleOutputs, *maximumOutputs - 1)
+          : 0;
+  const std::uint64_t unchangedLimit =
+      maximumOutputs.value_or(deferredUnchanged.size()) - scheduleSlots;
+  std::set<ArtifactRootReference, decltype(&artifactRootReferenceLess)>
+      seenOutputs(deferredUnchanged.begin(), deferredUnchanged.end(),
+                  &artifactRootReferenceLess);
+  const std::size_t unchangedCount =
+      std::min<std::uint64_t>(unchangedLimit, deferredUnchanged.size());
+  outputs.assign(deferredUnchanged.begin(),
+                 deferredUnchanged.begin() + unchangedCount);
+  deferredUnchanged = deferredUnchanged.drop_front(unchangedCount);
+  // Modifying an InstructionCore loop alone cannot justify displacing an
+  // unchanged candidate from the Spatial search.
+  const bool restrictToOwnedRegion =
+      config->generationIntent() ==
+          StructuredScheduleGenerationIntent::RequireLogicalThreadDomain ||
+      (invocation && !deferredUnchanged.empty());
+  const auto generationOutputLimit =
+      boundedLanes
+          ? std::optional<std::uint64_t>(unchangedCount + scheduleSlots)
+          : maximumOutputs;
+  const auto outputGrantFull = [&] {
+    return maximumOutputs && outputs.size() == *maximumOutputs;
+  };
   bool truncated = false;
   bool cancelled = false;
-  if (maximumOutputs && outputs.size() > *maximumOutputs) {
-    outputs.erase(outputs.begin() + static_cast<std::size_t>(*maximumOutputs),
-                  outputs.end());
-    truncated = true;
-  }
-  std::set<ArtifactRootReference, decltype(&artifactRootReferenceLess)>
-      seenOutputs(outputs.begin(), outputs.end(), &artifactRootReferenceLess);
   std::vector<CandidateGeneratorLineageEdge> lineageEdges;
   std::uint64_t inspectedLoopScopes = 0;
   std::uint64_t inspectedDecisionCoordinates = 0;
@@ -294,7 +322,16 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
   std::uint64_t materializedLogicalDomainCount = 0;
   std::uint64_t nonFinalizableLogicalDomainCount = 0;
   std::uint64_t exactFabricRejectedLogicalDomainCount = 0;
-  bool stopGeneration = truncated;
+  bool stopGeneration = false;
+  // Reaching the bound only proves truncation when an eligible coordinate or
+  // an existing logical-domain candidate needs the slot.
+  const auto claimOutputOpportunity = [&] {
+    if (!generationOutputLimit || outputs.size() < *generationOutputLimit)
+      return true;
+    truncated = true;
+    stopGeneration = true;
+    return false;
+  };
   bool proofIncomplete = false;
   const auto recordScopRefusal = [&](const frontend::StructuredEntityRef &loop,
                                      frontend::StructuredScopRefusalKind kind) {
@@ -306,6 +343,7 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
         mapping_debug::Level::Detail, mapping_debug::Stage::DataflowLowering,
         mapping_debug::Event::DerivedContext, [&](llvm::json::Object &fields) {
           fields["context_kind"] = "structured_scop_refusal";
+          fields["structured_program"] = formatArtifactIdentityHex(loop.parent);
           fields["loop_ordinal"] = loop.ordinal;
           fields["refusal_kind"] =
               frontend::structuredScopRefusalKindSpelling(kind);
@@ -341,10 +379,10 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
     return llvm::Error::success();
   };
   const auto consumeMaterializationAttempt = [&]() {
-    if ((maximumOutputs && outputs.size() == *maximumOutputs) ||
-        (config->maximumMaterializationAttempts() &&
-         materializationAttempts ==
-             *config->maximumMaterializationAttempts())) {
+    if (!claimOutputOpportunity())
+      return false;
+    if (config->maximumMaterializationAttempts() &&
+        materializationAttempts == *config->maximumMaterializationAttempts()) {
       truncated = true;
       stopGeneration = true;
       return false;
@@ -463,6 +501,8 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
       cancelled = true;
       break;
     }
+    if (outputGrantFull() && !deferredUnchanged.empty())
+      break;
     auto parent = frontend::importStructuredProgram(reference, store);
     if (!parent)
       return parent.takeError();
@@ -478,15 +518,13 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
       if (!hasLogicalDomain)
         return hasLogicalDomain.takeError();
       if (*hasLogicalDomain) {
-        if (maximumOutputs && outputs.size() == *maximumOutputs) {
-          truncated = true;
-          stopGeneration = true;
-        } else {
-          if (seenOutputs.insert(reference).second)
-            outputs.push_back(reference);
-          ++ownedLogicalDomainDecisionCount;
-          ++materializedLogicalDomainCount;
+        if (seenOutputs.insert(reference).second) {
+          if (!claimOutputOpportunity())
+            break;
+          outputs.push_back(reference);
         }
+        ++ownedLogicalDomainDecisionCount;
+        ++materializedLogicalDomainCount;
         continue;
       }
     }
@@ -506,15 +544,10 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
         return provenance.takeError();
       sourceProvenance.assign(provenance->begin(), provenance->end());
     }
-    if (config->generationIntent() ==
-            StructuredScheduleGenerationIntent::RequireLogicalThreadDomain &&
-        !trackedSpatialRegion)
+    if (restrictToOwnedRegion && !trackedSpatialRegion)
       continue;
     const std::optional<frontend::StructuredEntityRef> schedulingScope =
-        config->generationIntent() ==
-                StructuredScheduleGenerationIntent::RequireLogicalThreadDomain
-            ? trackedSpatialRegion
-            : std::nullopt;
+        restrictToOwnedRegion ? trackedSpatialRegion : std::nullopt;
     auto decisions = frontend::enumerateStructuredScheduleDecisions(
         *parent, *exactFabric, config->scopeExpansionLimit(), schedulingScope);
     if (!decisions)
@@ -539,6 +572,12 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
                StructuredScheduleGenerationIntent::ForbidLogicalThreadDomain &&
            logical))
         continue;
+      if (auto refusal =
+              frontend::structuredScheduleProposalAvailabilityRefusal(
+                  proposal)) {
+        recordScopRefusal(decision.loop, *refusal);
+        continue;
+      }
       if (config->generationIntent() ==
           StructuredScheduleGenerationIntent::RequireLogicalThreadDomain)
         ++ownedLogicalDomainDecisionCount;
@@ -680,6 +719,13 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
         }
       }
     }
+  }
+  for (const ArtifactRootReference &reference : deferredUnchanged) {
+    if (outputGrantFull()) {
+      truncated = true;
+      break;
+    }
+    outputs.push_back(reference);
   }
   if (config->generationIntent() ==
       StructuredScheduleGenerationIntent::RequireLogicalThreadDomain)

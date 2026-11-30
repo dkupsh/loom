@@ -435,7 +435,7 @@ void descriptorOwnsOnlyStructuredPreClosure() {
   const loom::dse::CandidateGeneratorDescriptor &descriptor =
       loom::dse::structuredExecutionShapeCandidateGeneratorDescriptor();
   if (descriptor.implementationSemanticIdentity !=
-      "loom.compiler.structured_execution_shape.generator.v2")
+      "loom.compiler.structured_execution_shape.generator.v4")
     fail("execution-shape descriptor retained its D0 semantic identity");
   if (descriptor.inputSlots.size() != 1)
     fail("execution-shape descriptor retained a non-Structured input");
@@ -512,6 +512,54 @@ void centralGeneratorPublishesFinalizedUniformShapes() {
   }
   if (fused != 1 || split != 1)
     fail("central generator duplicated or omitted one execution shape");
+
+  mlir::OwningOpRef<mlir::ModuleOp> other(
+      llvm::cast<mlir::ModuleOp>(parent.module()->clone()));
+  other->lookupSymbol<mlir::LLVM::LLVMFuncOp>("entry").setSymName(
+      "other_entry");
+  auto otherParent =
+      take(loom::frontend::finalizeStructuredProgram(other.get()));
+  auto otherReference =
+      take(loom::frontend::publishStructuredProgram(otherParent, store));
+  auto boundedInputs =
+      take(loom::dse::bindStructuredExecutionShapeCandidateGeneratorInputs(
+          {parentReference, otherReference}));
+  const loom::dse::CandidateGeneratorOutputDemand demand{
+      loom::dse::CandidateGeneratorOutputSlotRef(0), 2};
+  auto bounded = take(loom::dse::invokeCandidateGenerator(
+      boundedInputs, binding, store, blobs,
+      loom::dse::CandidateGeneratorInvocationView({}, {demand})));
+  const auto *incomplete =
+      std::get_if<loom::dse::IncompleteCandidateGeneratorResult>(
+          &bounded.outcome);
+  if (!incomplete ||
+      incomplete->reason !=
+          loom::dse::CandidateGeneratorIncompleteReason::SemanticLimitReached ||
+      incomplete->lineageEdges.size() != 2 ||
+      incomplete->lineageEdges.front().parents !=
+          incomplete->lineageEdges.back().parents)
+    fail(
+        "canonical execution shape did not finish the first parent's variants");
+
+  auto breadthConfig = take(
+      loom::dse::projectResolvedStructuredExecutionShapeGeneratorConfigView(
+          loom::dse::StructuredExecutionShapeSearchOrder::ParentBreadth));
+  auto breadthBinding =
+      take(loom::dse::resolveStructuredExecutionShapeCandidateGeneratorBinding(
+          breadthConfig));
+  auto breadth = take(loom::dse::invokeCandidateGenerator(
+      boundedInputs, breadthBinding, store, blobs,
+      loom::dse::CandidateGeneratorInvocationView({}, {demand})));
+  const auto *breadthIncomplete =
+      std::get_if<loom::dse::IncompleteCandidateGeneratorResult>(
+          &breadth.outcome);
+  if (!breadthIncomplete ||
+      breadthIncomplete->reason !=
+          loom::dse::CandidateGeneratorIncompleteReason::SemanticLimitReached ||
+      breadthIncomplete->lineageEdges.size() != 2 ||
+      breadthIncomplete->lineageEdges.front().parents ==
+          breadthIncomplete->lineageEdges.back().parents)
+    fail("bounded execution shape did not offer one variant to each parent");
 
   const loom::ArtifactRootReference closedReference =
       completed->outputBindings.front().artifacts.front();

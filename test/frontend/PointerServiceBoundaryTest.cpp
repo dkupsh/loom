@@ -63,9 +63,16 @@ define i32 @main() {
 entry:
   %bytes = alloca [2 x i8], align 1
   %descriptor = alloca ptr, align 8
+  store i16 4660, ptr %bytes, align 1
   store ptr %bytes, ptr %descriptor, align 8
   %value = call i32 @cursor(ptr %descriptor)
-  ret i32 %value
+  %actual = load ptr, ptr %descriptor, align 8
+  %expected = getelementptr inbounds i8, ptr %bytes, i64 2
+  %packed.matches = icmp eq i32 %value, 4660
+  %cursor.matches = icmp eq ptr %actual, %expected
+  %matches = and i1 %packed.matches, %cursor.matches
+  %status = select i1 %matches, i32 0, i32 1
+  ret i32 %status
 }
 )llvm";
   llvm::SMDiagnostic diagnostic;
@@ -194,31 +201,46 @@ void pointerServiceBoundary() {
       compiled.structuredProgram, scope.selection));
   if (domain.size() != 1)
     fail("pointer cursor has an ambiguous ownership decision");
-  auto candidate =
-      lowerPointerAddressedCandidate(compiled.structuredProgram, scope,
-                                     domain.front(), design.roots().front());
+  auto candidate = take(loom::frontend::materializeSpatialOwnershipDecision(
+      compiled.structuredProgram, scope, domain.front(), design.roots().front(),
+      "main"));
 
   auto cursor =
       candidate.structuredProgram.module().lookupSymbol<mlir::LLVM::LLVMFuncOp>(
           "cursor");
   if (!cursor)
     fail("candidate lost the LLVM callable authority");
-  unsigned hostPointerLoads = 0;
-  unsigned launches = 0;
+  mlir::LLVM::LoadOp pointerLoad;
+  mlir::LLVM::GEPOp advance;
+  mlir::LLVM::StoreOp writeback;
+  dataflow::ThreadLaunchOp launch;
+  dataflow::ThreadWaitOp wait;
   cursor.getBody().walk([&](mlir::Operation *operation) {
     if (auto load = llvm::dyn_cast<mlir::LLVM::LoadOp>(operation))
-      hostPointerLoads +=
-          llvm::isa<mlir::LLVM::LLVMPointerType>(load.getResult().getType());
-    launches += llvm::isa<dataflow::ThreadLaunchOp>(operation);
+      if (llvm::isa<mlir::LLVM::LLVMPointerType>(load.getResult().getType()))
+        pointerLoad = load;
+    if (auto gep = llvm::dyn_cast<mlir::LLVM::GEPOp>(operation))
+      advance = gep;
+    if (auto store = llvm::dyn_cast<mlir::LLVM::StoreOp>(operation))
+      writeback = store;
+    if (auto start = llvm::dyn_cast<dataflow::ThreadLaunchOp>(operation))
+      launch = start;
+    if (auto retire = llvm::dyn_cast<dataflow::ThreadWaitOp>(operation))
+      wait = retire;
   });
-  if (hostPointerLoads != 1 || launches != 1)
-    fail("dynamic pointer service source was not retained as one host prelude");
+  if (!pointerLoad || !launch || !wait || !advance || !writeback ||
+      advance.getBase() != pointerLoad.getResult() ||
+      writeback.getAddr() != pointerLoad.getAddr() ||
+      writeback.getValue() != advance.getResult() ||
+      !pointerLoad->isBeforeInBlock(launch) || !launch->isBeforeInBlock(wait) ||
+      !wait->isBeforeInBlock(advance) || !advance->isBeforeInBlock(writeback))
+    fail("packed read does not precede the original cursor writeback");
 
   unsigned services = 0;
   candidate.canonicalDataflow.module().walk(
       [&](dataflow::MemoryServiceOp) { ++services; });
-  if (services != 2)
-    fail("descriptor and pointee did not acquire distinct memory services");
+  if (services != 1)
+    fail("packed read did not acquire the pointee memory service");
 
   const auto &view = candidate.canonicalDataflow.view();
   if (view.graphs().size() != 1)
@@ -237,8 +259,8 @@ void pointerServiceBoundary() {
     if (llvm::isa<mlir::LLVM::LoadOp, mlir::LLVM::StoreOp>(operation))
       fail("canonical graph retained an imperative memory operation");
   });
-  if (loads != 1 || stores != 1 || geps != 1)
-    fail("pointer cursor graph lost load, pointer update, or store semantics");
+  if (loads != 1 || stores != 0 || geps != 0)
+    fail("packed read graph contains an unexpected memory or pointer actor");
 
   auto sourceView = take(compiled.structuredProgram.view());
   loom::sim::StructuredProgramSimulationWorkload workloadDraft{

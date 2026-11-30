@@ -29,6 +29,7 @@
 
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Error.h"
 
@@ -660,8 +661,17 @@ exploreStructuredCompilationToPreMapping(
         std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
         std::nullopt, std::nullopt});
 
-  if (plannerMode ==
-      StructuredOwnershipSelectionMode::SemanticConformance) {
+  // Finish the canonical search before offering breadth. Revisit only
+  // coordinates with a bounded Shape result, using the same work ledger.
+  llvm::SmallBitVector shapeLimitedCoordinates(
+      coordinatePlan->coordinates.size());
+  for (auto shapeOrder : {StructuredExecutionShapeSearchOrder::Canonical,
+                          StructuredExecutionShapeSearchOrder::ParentBreadth}) {
+    const bool expanding =
+        shapeOrder == StructuredExecutionShapeSearchOrder::ParentBreadth;
+    if (expanding &&
+        (!semanticAlternatives.empty() || shapeLimitedCoordinates.none()))
+      break;
     struct SemanticBeamState final {
       frontend::StructuredCompilation *parent = nullptr;
       bool parentFunctionallyVerified = true;
@@ -702,6 +712,8 @@ exploreStructuredCompilationToPreMapping(
     };
     for (const auto indexedCoordinate :
          llvm::enumerate(coordinatePlan->coordinates)) {
+      if (expanding && !shapeLimitedCoordinates.test(indexedCoordinate.index()))
+        continue;
       const PreMappingCoordinate &coordinate = indexedCoordinate.value();
       if (options.executionControl.stopRequested())
         return cancelledAt(PreMappingCheckpointBoundary::OwnershipGeneration,
@@ -941,12 +953,11 @@ exploreStructuredCompilationToPreMapping(
                   sourceCompilation.structuredProgram, *sourceReference,
                   workload, *workloadReference, runtimeInput,
                   *runtimeInputReference, fabric, config, generationOptions,
-                  ownershipIntent, scheduleIntent, ownershipAttemptLimit,
-                  specialMathAttemptLimit, expansionLimit,
-                  state.parentFunctionallyVerified,
-                  requireFunctionalReplay,
-                  options.executionControl, artifactStore, blobStore,
-                  &sharedEvaluation);
+                  ownershipIntent, shapeOrder, scheduleIntent,
+                  ownershipAttemptLimit, specialMathAttemptLimit,
+                  expansionLimit, state.parentFunctionallyVerified,
+                  requireFunctionalReplay, options.executionControl,
+                  artifactStore, blobStore, &sharedEvaluation);
           if (!explored)
             return explored.takeError();
           if (auto *incomplete =
@@ -956,6 +967,9 @@ exploreStructuredCompilationToPreMapping(
             accumulateEvaluationTiming(evaluationTiming,
                                        incomplete->evaluationTiming);
             mergeReferences(incomplete->retainedEvidence, satisfiedEvidence);
+            if (!expanding && llvm::any_of(incomplete->planGenerateInvocations,
+                                           pre_mapping::hasExecutionShapeLimit))
+              shapeLimitedCoordinates.set(indexedCoordinate.index());
             planGenerateInvocations.insert(
                 planGenerateInvocations.end(),
                 std::make_move_iterator(
@@ -992,6 +1006,12 @@ exploreStructuredCompilationToPreMapping(
             addBudgetRecord(
                 coordinate, planningDispositionForIncomplete(
                                 incomplete->reason));
+            if (isCancellationReason(incomplete->reason))
+              return incompleteAt(
+                  PreMappingCheckpointBoundary::OwnershipGeneration,
+                  incomplete->reason, retainedSemanticCandidates(),
+                  std::move(satisfiedEvidence),
+                  std::move(planGenerateInvocations));
             continue;
           }
 
@@ -1030,6 +1050,9 @@ exploreStructuredCompilationToPreMapping(
               std::make_move_iterator(
                   completed.finalizationRejections.begin()),
               std::make_move_iterator(completed.finalizationRejections.end()));
+          if (!expanding && pre_mapping::hasExecutionShapeLimit(
+                                completed.generateInvocations))
+            shapeLimitedCoordinates.set(indexedCoordinate.index());
           planGenerateInvocations.push_back(
               std::move(completed.generateInvocations));
           if (completed.retainedIncompleteness)
@@ -1286,7 +1309,8 @@ exploreStructuredCompilationToPreMapping(
         *sourceReference, fabric.reference(), *workloadReference,
         *runtimeInputReference, std::move(candidateInventory),
         std::move(*completeness), *frontierPolicyDigest,
-        sourceHostOnlyRuntimePicoseconds, std::move(finalizationRejections)}};
+        sourceHostOnlyRuntimePicoseconds, std::move(finalizationRejections),
+        std::move(dispositions)}};
   }
     std::vector<PreMappingFrontierCandidate> rankedInputs;
     rankedInputs.reserve(semanticAlternatives.size());
@@ -1771,7 +1795,8 @@ exploreStructuredCompilationToPreMapping(
         *sourceReference, fabric.reference(), *workloadReference,
         *runtimeInputReference, std::move(candidateInventory),
         std::move(*noFeasibleCompleteness), *frontierPolicyDigest,
-        sourceHostOnlyRuntimePicoseconds, std::move(finalizationRejections)}};
+        sourceHostOnlyRuntimePicoseconds, std::move(finalizationRejections),
+        std::move(dispositions)}};
   }
   const StructuredOwnershipSharedEvaluationStatistics sharedStatistics =
       sharedEvaluation.statistics();

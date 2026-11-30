@@ -262,6 +262,7 @@ struct CompletedPreMappingNoFeasibleCandidate final {
   /// states an exact-Fabric refusal from them. Later no-finalist outcomes
   /// leave it empty.
   std::vector<StructuredOwnershipFinalizationRejection> finalizationRejections;
+  std::vector<StructuredOwnershipCandidateDisposition> dispositions{};
 };
 
 struct IncompletePreMappingExploration final {

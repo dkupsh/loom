@@ -407,11 +407,7 @@ llvm::Error materializeThread(PreparedSpatialOwnershipSelection &prepared,
                                             boundary->threadOnlyArguments))
     mlir::LLVM::StoreOp::create(builder, location, value, slot);
 
-  sourceReturn.erase();
-  for (mlir::Operation *operation : llvm::reverse(selectedBody))
-    operation->erase();
-
-  builder.setInsertionPointToEnd(&source);
+  builder.setInsertionPoint(selectedBody.front());
   mlir::FlatSymbolRefAttr callee =
       mlir::FlatSymbolRefAttr::get(context, boundary->thread.getSymName());
   llvm::SmallVector<mlir::Value, 8> launchOperands(captures);
@@ -430,6 +426,10 @@ llvm::Error materializeThread(PreparedSpatialOwnershipSelection &prepared,
        llvm::zip_equal(callableBoundary.outputs, outputResultOrdinals))
     returnedValues.push_back(resultOrdinal ? loadedResults[*resultOrdinal]
                                            : output);
+  sourceReturn.erase();
+  for (mlir::Operation *operation : llvm::reverse(selectedBody))
+    operation->erase();
+  builder.setInsertionPointToEnd(&source);
   mlir::LLVM::ReturnOp::create(builder, location, returnedValues);
   return llvm::Error::success();
 }

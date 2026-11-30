@@ -21,6 +21,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Dominance.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Verifier.h"
@@ -328,6 +329,64 @@ findProjectedLoop(mlir::Block *block, mlir::Operation *predecessor,
   return result;
 }
 
+bool establishSignedUnitStepDomain(
+    mlir::Operation *source, mlir::affine::AffineForOp loop,
+    mlir::affine::FlatAffineValueConstraints &domain) {
+  auto sourceLoop = llvm::dyn_cast<mlir::scf::ForOp>(source);
+  if (!sourceLoop || sourceLoop.getUnsignedCmp() ||
+      !sourceLoop.getInductionVar().getType().isSignlessInteger(32) ||
+      mlir::getConstantIntValue(sourceLoop.getLowerBound()) != 0 ||
+      mlir::getConstantIntValue(sourceLoop.getStep()) != 1)
+    return false;
+
+  mlir::AffineMap upperMap = loop.getUpperBoundMap();
+  mlir::MLIRContext *context = loop.getContext();
+  mlir::AffineExpr step = mlir::getAffineSymbolExpr(0, context);
+  mlir::AffineExpr lower = mlir::getAffineSymbolExpr(1, context);
+  mlir::AffineExpr bound = mlir::getAffineSymbolExpr(2, context);
+  if (upperMap !=
+      mlir::AffineMap::get(0, 3, (step - lower + bound - 1).floorDiv(step)))
+    return false;
+
+  // Scoped conversion can leave the exact zero and one as index-cast symbols
+  // in the normalized bound. Substituting them reduces the map to the bound.
+  auto operands = loop.getUpperBoundOperands();
+  auto stepCast = operands[0].getDefiningOp<mlir::arith::IndexCastOp>();
+  auto lowerCast = operands[1].getDefiningOp<mlir::arith::IndexCastOp>();
+  if (!stepCast || !lowerCast ||
+      mlir::getConstantIntValue(stepCast.getIn()) != 1 ||
+      mlir::getConstantIntValue(lowerCast.getIn()) != 0)
+    return false;
+  mlir::Value upper = operands[2];
+  auto cast = upper.getDefiningOp<mlir::arith::IndexCastOp>();
+  const auto argument = cast ? llvm::dyn_cast<mlir::BlockArgument>(cast.getIn())
+                             : mlir::BlockArgument{};
+  auto callable = loop->getParentOfType<mlir::LLVM::LLVMFuncOp>();
+  if (!argument || !argument.getType().isSignlessInteger(32) || !callable ||
+      argument.getOwner() != &callable.getBody().front() ||
+      !mlir::DominanceInfo(callable).dominates(upper, loop.getOperation()))
+    return false;
+  auto indexWidth = getIndexBitWidth(loop);
+  if (!indexWidth) {
+    llvm::consumeError(indexWidth.takeError());
+    return false;
+  }
+  if (*indexWidth <= 32)
+    return false;
+
+  // The signed cast preserves the parameter and the unit-step IV cannot wrap
+  // before the exclusive bound. Nonpositive parameters give an empty domain.
+  llvm::SmallVector<mlir::Value, 2> values{loop.getInductionVar(), upper};
+  domain = mlir::affine::FlatAffineValueConstraints(1, 1, 0, values);
+  using mlir::presburger::BoundType;
+  domain.addBound(BoundType::LB, 0, 0);
+  domain.addBound(BoundType::LB, 1, std::numeric_limits<std::int32_t>::min());
+  domain.addBound(BoundType::UB, 1, std::numeric_limits<std::int32_t>::max());
+  const std::int64_t exclusiveUpper[] = {-1, 1, -1};
+  domain.addInequality(exclusiveUpper);
+  return true;
+}
+
 llvm::Expected<StructuredScopAnalysisOutcome> analyzeProjectedScop(
     const StructuredEntityRef &loopReference, mlir::Operation *sourceLoop,
     mlir::affine::AffineForOp loop, mlir::ModuleOp providerModule) {
@@ -341,7 +400,8 @@ llvm::Expected<StructuredScopAnalysisOutcome> analyzeProjectedScop(
 
   llvm::SmallVector<mlir::Operation *> domainOperations = {loop.getOperation()};
   mlir::affine::FlatAffineValueConstraints domain;
-  if (mlir::failed(mlir::affine::getIndexSet(domainOperations, &domain)))
+  if (!establishSignedUnitStepDomain(sourceLoop, loop, domain) &&
+      mlir::failed(mlir::affine::getIndexSet(domainOperations, &domain)))
     return refuse(loopReference,
                   StructuredScopRefusalKind::DomainProofNotEstablished);
 

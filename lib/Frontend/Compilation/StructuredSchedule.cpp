@@ -1039,6 +1039,27 @@ bool isSelectedRootRelativeAddressSupport(mlir::Operation *operation) {
 }
 
 llvm::Expected<bool>
+hasUnadmittedClonedPointerActor(mlir::scf::ForOp loop,
+                                const StructuredPolyhedralScopView &scop,
+                                const FabricCapabilityIndex &fabric) {
+  if (!loop || scop.loopCount != 1 || scop.maximumLoopDepth != 1 ||
+      scop.imperfectNest || staticTripCount(loop).value_or(0) == 0)
+    return false;
+  // The pinned materializer clones each GEP statement with the same operand
+  // and result types. The nonempty single loop has no conditional statements.
+  for (auto address : loop.getBody()->getOps<mlir::LLVM::GEPOp>()) {
+    if (isSelectedRootRelativeAddressSupport(address))
+      continue;
+    auto count = admittingStructuredActorResources(address, fabric);
+    if (!count)
+      return count.takeError();
+    if (*count == 0)
+      return true;
+  }
+  return false;
+}
+
+llvm::Expected<bool>
 fabricAdmitsVectorizedClosure(mlir::Operation *root,
                               const FabricCapabilityIndex &fabric) {
   bool admitted = true;
@@ -1333,8 +1354,23 @@ enumerateStructuredScheduleDecisions(
               }))
             refusals.push_back({entity.reference, kind});
         };
-        auto materializationRefusal = classifyPolyhedralScheduleMaterialization(
-            entity.operation, *frozen);
+        auto unadmittedPointerActor =
+            hasUnadmittedClonedPointerActor(scfLoop, *frozen, capabilityIndex);
+        if (!unadmittedPointerActor)
+          return unadmittedPointerActor.takeError();
+        const auto classifyMaterialization =
+            [&](const StructuredPolyhedralScopView &view)
+            -> llvm::Expected<std::optional<StructuredScopRefusalKind>> {
+          if (*unadmittedPointerActor &&
+              view.schedule.form !=
+                  StructuredPolyhedralScheduleForm::SourceOrder &&
+              !canMaterializeCanonicalPolyhedralSchedule(entity.operation,
+                                                         view))
+            return StructuredScopRefusalKind::FabricCapabilityUnavailable;
+          return classifyPolyhedralScheduleMaterialization(entity.operation,
+                                                           view);
+        };
+        auto materializationRefusal = classifyMaterialization(*frozen);
         if (!materializationRefusal)
           return materializationRefusal.takeError();
         if (frozen->schedule.form !=
@@ -1363,8 +1399,7 @@ enumerateStructuredScheduleDecisions(
               std::make_shared<StructuredPolyhedralScopView>(*frozen);
           tiledScop->schedule = tiled.schedule;
           tiledScop->tiledSchedules.clear();
-          auto tiledRefusal = classifyPolyhedralScheduleMaterialization(
-              entity.operation, *tiledScop);
+          auto tiledRefusal = classifyMaterialization(*tiledScop);
           if (!tiledRefusal)
             return tiledRefusal.takeError();
           if (*tiledRefusal) {
@@ -1735,11 +1770,6 @@ materializeStructuredScheduleImpl(
         return invalid("vector lowering rejected the selected coordinate");
       }
       mlir::scf::ForOp loweredLoop = std::get<mlir::scf::ForOp>(*lowered);
-      if (fabric && decision.vector->tailPolicy ==
-                        StructuredVectorTailPolicy::ReductionMask)
-        return llvm::make_error<StructuredScheduleProposalRefusal>(
-            decision.loop,
-            StructuredScopRefusalKind::VectorLoweringUnavailable);
       if (fabric) {
         auto admitted =
             fabricAdmitsVectorizedClosure(loweredLoop.getOperation(), *fabric);
@@ -1868,6 +1898,15 @@ materializeStructuredScheduleDecision(
                                            sourceProvenance);
 }
 
+std::optional<StructuredScopRefusalKind>
+structuredScheduleProposalAvailabilityRefusal(
+    const StructuredScheduleProposal &proposal) {
+  const auto &vector = proposal.decision().vector;
+  if (vector && vector->tailPolicy == StructuredVectorTailPolicy::ReductionMask)
+    return StructuredScopRefusalKind::VectorLoweringUnavailable;
+  return std::nullopt;
+}
+
 llvm::Expected<MaterializedStructuredScheduleCandidate>
 materializeStructuredScheduleProposal(
     const StructuredProgramCandidate &parent,
@@ -1888,6 +1927,9 @@ materializeStructuredScheduleProposal(
     return invalid("schedule proposal has an inconsistent polyhedral SCoP");
   if (proposal.exactScop_ && proposal.polyhedralScop_)
     return invalid("schedule proposal has competing exact SCoP views");
+  if (auto refusal = structuredScheduleProposalAvailabilityRefusal(proposal))
+    return llvm::make_error<StructuredScheduleProposalRefusal>(
+        proposal.decision_.loop, *refusal);
   FabricCapabilityIndex capabilityIndex(fabric.view());
   return materializeStructuredScheduleImpl(
       parent, proposal.decision_, proposal.exactScop_.get(),

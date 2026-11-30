@@ -61,6 +61,62 @@ mlir::Operation *lastDynamicPointerServiceSource(mlir::Block &block) {
   return last;
 }
 
+std::optional<CallableSpatialSlice>
+derivePostIncrementReadSlice(mlir::LLVM::LoadOp cursor,
+                             const CallableOwnershipBoundary &boundary) {
+  if (!cursor || boundary.outputs.size() != 1 ||
+      !boundary.outputs.front().hasOneUse())
+    return std::nullopt;
+  mlir::Value packed = boundary.outputs.front();
+  mlir::Operation *extension = packed.getDefiningOp();
+  if (auto zext = llvm::dyn_cast_or_null<mlir::LLVM::ZExtOp>(extension))
+    packed = zext.getArg();
+  else if (auto ext = llvm::dyn_cast_or_null<mlir::arith::ExtUIOp>(extension))
+    packed = ext.getIn();
+  else
+    extension = nullptr;
+
+  auto read = packed.getDefiningOp<mlir::LLVM::LoadOp>();
+  if (!read || read.getAddr() != cursor.getResult() ||
+      !llvm::isa<mlir::IntegerType>(packed.getType()) || read.getVolatile_() ||
+      read.getOrdering() != mlir::LLVM::AtomicOrdering::not_atomic ||
+      !packed.hasOneUse())
+    return std::nullopt;
+
+  mlir::LLVM::StoreOp writeback;
+  mlir::Operation *terminator = cursor->getBlock()->getTerminator();
+  for (mlir::Operation *op = cursor->getNextNode(); op != terminator;
+       op = op->getNextNode()) {
+    if (op == read.getOperation() || op == extension ||
+        op->hasTrait<mlir::OpTrait::ConstantLike>() ||
+        llvm::isa<mlir::LLVM::GEPOp>(op))
+      continue;
+    auto store = llvm::dyn_cast<mlir::LLVM::StoreOp>(op);
+    if (!store || writeback || store.getAddr() != cursor.getAddr() ||
+        store.getVolatile_() ||
+        store.getOrdering() != mlir::LLVM::AtomicOrdering::not_atomic)
+      return std::nullopt;
+    auto advance = store.getValue().getDefiningOp<mlir::LLVM::GEPOp>();
+    if (!advance || advance->getBlock() != read->getBlock() ||
+        advance.getBase() != cursor.getResult() ||
+        !read->isBeforeInBlock(advance) || !advance->isBeforeInBlock(store))
+      return std::nullopt;
+    writeback = store;
+  }
+  if (!writeback)
+    return std::nullopt;
+
+  // The load must finish before updating the cursor even if the two addresses
+  // alias. The wrapper retains the original pointer calculation and store.
+  CallableSpatialSlice slice;
+  slice.body.push_back(read);
+  if (extension)
+    slice.body.push_back(extension);
+  slice.liveIns.push_back(cursor.getResult());
+  slice.liveOuts.push_back(boundary.outputs.front());
+  return slice;
+}
+
 bool isDefinedInSelection(
     mlir::Value value,
     const llvm::SmallPtrSetImpl<mlir::Operation *> &selected) {
@@ -257,6 +313,10 @@ deriveCallableSpatialSlice(mlir::LLVM::LLVMFuncOp function,
   CallableSpatialSlice slice;
   mlir::Block &block = function.getBody().front();
   mlir::Operation *servicePrefixEnd = lastDynamicPointerServiceSource(block);
+  if (auto postIncrement = derivePostIncrementReadSlice(
+          llvm::dyn_cast_or_null<mlir::LLVM::LoadOp>(servicePrefixEnd),
+          boundary))
+    return std::move(*postIncrement);
   bool afterServicePrefix = servicePrefixEnd == nullptr;
   for (mlir::Operation &operation : block.without_terminator()) {
     if (!afterServicePrefix) {
