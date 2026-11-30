@@ -657,6 +657,8 @@ drivers obtain the store location independently of the checkpoint.
 Filesystem write permission on that BlobStore is the training writer's
 authority to publish. `CorrectionPPO.from_checkpoint` and
 `restore_correction_tuner` take the trusted store location from the caller.
+The Tune experiment directory is trusted, and authentication covers only
+checkpoint payloads.
 
 Full restore, selective restore, Tune resume, and warm start verify the parent
 Algorithm checkpoint before loading state. Preflight verifies the JSON
@@ -665,10 +667,13 @@ with the run's, and checks all payload hashes. A missing, unlisted, or
 changed file causes refusal before any checkpoint payload is deserialized.
 Restore reads a private snapshot of the authenticated bytes. Malformed
 state and a missing learner subtree cause refusal. Full resume also
-requires optimizer and PPO control state. The lineage is installed only
-after every learner acknowledges the restore and reports the expected
-live tensor digest. Any learner or runner synchronization failure prevents
-the algorithm from continuing until a successful full restore.
+requires optimizer and PPO control state. Each learner verifies the saved
+optimizer names and module ownership before loading state, then checks its
+optimizer registrations and lossless optimizer state digests after loading.
+The lineage is installed only after every learner acknowledges the restore
+and reports the expected live tensor digest. Any learner or runner
+synchronization failure prevents the algorithm from continuing until a
+successful full restore.
 
 In-progress episodes are discarded. Each resumed slot starts a new episode
 at its saved next index. `CorrectionPPO.warm_start_from_checkpoint` loads the
@@ -772,6 +777,9 @@ substitute for the provider comparison.
 An evaluation claim records:
 
 * the bundle root;
+* the [trusted export record](#bundle-export) and verified
+  `CheckpointProvenance`. The record's checkpoint identity equals the head
+  of the chain, and every link records the claim corpus digest.
 * the descriptor and canonical bytes of each arm's config view under each
   completion goal, each checked against its digest, so every run's `C` can
   be adopted again;

@@ -20,6 +20,7 @@ from ray.rllib.connectors.learner import (
 from ray.rllib.core import (
     COMPONENT_LEARNER,
     COMPONENT_LEARNER_GROUP,
+    COMPONENT_OPTIMIZER,
     COMPONENT_RL_MODULE,
     DEFAULT_MODULE_ID,
 )
@@ -82,6 +83,7 @@ from .training_state import (
     checkpoint_payload_digests,
     checkpoint_record,
     learner_weights_digest,
+    optimizer_state_digest,
     read_saved_learner_weights,
     require_correction_checkpoint,
     require_empty_checkpoint_directory,
@@ -336,11 +338,33 @@ class CorrectionPPO(PPO):
 
         def restore_learner(learner):
             state, weights = ray.get(payload)
-            if state is not None:
-                learner.set_state(state)
-            module = learner.module[DEFAULT_MODULE_ID].unwrapped()
-            module.set_state(weights)
-            return learner_weights_digest(module.state_dict())
+            try:
+                if state is not None:
+                    saved = state[COMPONENT_OPTIMIZER]
+                    if saved.keys() != learner._named_optimizers.keys():
+                        raise CorrectionCheckpointError("checkpoint optimizer names differ from the live learner")
+                    for name, entry in saved.items():
+                        if entry["module_id"] != learner._optimizer_name_to_module.get(name):
+                            raise CorrectionCheckpointError(f"checkpoint optimizer {name!r} has a different module")
+                    expected = {name: optimizer_state_digest(entry["state"]) for name, entry in saved.items()}
+                    registrations = {
+                        module_id: tuple(names) for module_id, names in learner._module_optimizers.items()
+                    }
+                    learner.set_state(state)
+                    if registrations != {
+                        module_id: tuple(names) for module_id, names in learner._module_optimizers.items()
+                    }:
+                        raise CorrectionCheckpointError("restoring optimizer state changed learner registrations")
+                    for name, digest in expected.items():
+                        if optimizer_state_digest(learner._named_optimizers[name].state_dict()) != digest:
+                            raise CorrectionCheckpointError(f"restored optimizer {name!r} differs from the checkpoint")
+                module = learner.module[DEFAULT_MODULE_ID].unwrapped()
+                module.set_state(weights)
+                return learner_weights_digest(module.state_dict())
+            except Exception as error:
+                # Ray marks actors unhealthy on application errors. Report the
+                # refusal to the driver so a valid full restore can still recover.
+                return CorrectionCheckpointError(str(error))
 
         try:
             digests = self._collect_learner_checkpoint_digests(restore_learner)
@@ -355,9 +379,10 @@ class CorrectionPPO(PPO):
             raise CorrectionCheckpointError("checkpoint requires a result from every learner")
         digests = set()
         for result in results:
-            if not result.ok:
-                raise result.get()
-            digests.add(result.get())
+            response = result.get()
+            if not result.ok or isinstance(response, CorrectionCheckpointError):
+                raise response
+            digests.add(response)
         return digests
 
     def _sync_checkpoint_weights(self):

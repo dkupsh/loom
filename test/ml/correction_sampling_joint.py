@@ -832,13 +832,8 @@ def check_checkpoint_authentication(algo, checkpoint):
         with edit_checkpoint_file(checkpoint / relative_path, b"invalid pickle"):
             refuse_before_decode(relative_path)
 
-    for replacement, reason in (
-        (b"invalid pickle", "cannot decode correction checkpoint payload"),
-        (pickle.dumps({}), "requires optimizer state"),
-        (pickle.dumps({**learner, COMPONENT_OPTIMIZER: {}}), "requires optimizer state"),
-        (pickle.dumps({key: value for key, value in learner.items() if key != COMPONENT_PPO_CONTROL}),
-         "requires PPO control state"),
-    ):
+    @contextmanager
+    def edit_authenticated_learner(replacement):
         updated = codec.canonical_bytes({
             **manifest,
             "files": {**manifest["files"], learner_path: hashlib.sha256(replacement).hexdigest()},
@@ -846,8 +841,51 @@ def check_checkpoint_authentication(algo, checkpoint):
         store.put(updated)
         with edit_checkpoint_file(checkpoint / learner_path, replacement), edit_checkpoint_file(
             manifest_file, updated,
-        ), patch.object(algo, "_restore_checkpoint_learners", side_effect=AssertionError("restored")):
+        ):
+            yield
+
+    for replacement, reason in (
+        (b"invalid pickle", "cannot decode correction checkpoint payload"),
+        (pickle.dumps({}), "requires optimizer state"),
+        (pickle.dumps({**learner, COMPONENT_OPTIMIZER: {}}), "requires optimizer state"),
+        (pickle.dumps({key: value for key, value in learner.items() if key != COMPONENT_PPO_CONTROL}),
+         "requires PPO control state"),
+    ):
+        with edit_authenticated_learner(replacement), patch.object(
+            algo, "_restore_checkpoint_learners", side_effect=AssertionError("restored"),
+        ):
             assert reason in expect_refusal(lambda: algo.restore_from_path(checkpoint), CorrectionCheckpointError)
+
+    def optimizer_registrations():
+        return [
+            result.get()
+            for result in algo.learner_group.foreach_learner(
+                lambda learner: {
+                    module_id: tuple(names) for module_id, names in learner._module_optimizers.items()
+                },
+                healthy_only=False,
+            )
+        ]
+
+    optimizers = learner[COMPONENT_OPTIMIZER]
+    (name, entry), = optimizers.items()
+    modified_buffer = deepcopy(entry)
+    first_buffer = next(iter(modified_buffer["state"]["state"].values()))
+    first_buffer["step"] = first_buffer["step"].astype(np.float64)
+    registrations = optimizer_registrations()
+    assert registrations
+    for modified, reason in (
+        ({"stale_optimizer": entry}, "optimizer names differ"),
+        ({**optimizers, "stale_optimizer": entry}, "optimizer names differ"),
+        ({name: {**entry, "module_id": "other_module"}}, "invalid correction checkpoint optimizer state"),
+        ({name: modified_buffer}, f"restored optimizer {name!r} differs"),
+    ):
+        replacement = pickle.dumps({**learner, COMPONENT_OPTIMIZER: modified})
+        with edit_authenticated_learner(replacement):
+            assert reason in expect_refusal(lambda: algo.restore_from_path(checkpoint), CorrectionCheckpointError)
+        assert optimizer_registrations() == registrations
+        assert algo.training_state.provenance == provenance
+    algo.restore_from_path(checkpoint)
     assert algo.training_state.provenance == provenance
 
 

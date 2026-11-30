@@ -7,6 +7,7 @@ from math import isfinite
 import os
 from pathlib import Path
 import pickle
+from struct import pack
 from tempfile import TemporaryDirectory
 
 import numpy as np
@@ -135,12 +136,46 @@ def learner_weights_digest(weights):
         raise CorrectionCheckpointError("invalid correction checkpoint learner weights")
     digest = sha256()
     for name, value in sorted(weights.items()):
-        array = value.detach().cpu().numpy() if isinstance(value, torch.Tensor) else value
-        if not isinstance(array, np.ndarray) or array.dtype.kind not in "biufc":
-            raise CorrectionCheckpointError(f"invalid correction checkpoint tensor {name!r}")
-        dtype = array.dtype.newbyteorder("<")
-        digest.update(codec.canonical_bytes([name, dtype.str, array.shape, array.nbytes]))
-        digest.update(array.astype(dtype, copy=False).tobytes(order="C"))
+        _hash_tensor(digest, name, value)
+    return digest.hexdigest()
+
+
+def _hash_tensor(digest, name, value):
+    array = value.detach().cpu().numpy() if isinstance(value, torch.Tensor) else value
+    if not isinstance(array, np.ndarray) or array.dtype.kind not in "biufc":
+        raise CorrectionCheckpointError(f"invalid correction checkpoint tensor {name!r}")
+    dtype = array.dtype.newbyteorder("<")
+    digest.update(codec.canonical_bytes([name, dtype.str, array.shape, array.nbytes]))
+    digest.update(array.astype(dtype, copy=False).tobytes(order="C"))
+
+
+def optimizer_state_digest(state):
+    """Hash optimizer buffers and the exact types and values of their metadata."""
+    digest = sha256()
+
+    def update(value):
+        if isinstance(value, (np.ndarray, torch.Tensor)):
+            _hash_tensor(digest, None, value)
+        elif isinstance(value, dict):
+            if any(type(key) not in (str, int) for key in value):
+                raise CorrectionCheckpointError("invalid correction optimizer state key")
+            digest.update(codec.canonical_bytes(["dict", len(value)]))
+            for key in sorted(value, key=codec.canonical_bytes):
+                update(key)
+                update(value[key])
+        elif type(value) in (list, tuple):
+            digest.update(codec.canonical_bytes([type(value).__name__, len(value)]))
+            for item in value:
+                update(item)
+        elif type(value) is float:
+            digest.update(b'["float"]')
+            digest.update(pack("<d", value))
+        elif value is None or type(value) in (bool, int, str):
+            digest.update(codec.canonical_bytes(["scalar", value]))
+        else:
+            raise CorrectionCheckpointError("invalid correction optimizer state value")
+
+    update(state)
     return digest.hexdigest()
 
 
