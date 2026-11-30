@@ -14,10 +14,12 @@
 #include "PnR/SpatialCanonicalSeed.h"
 #include "PnR/SpatialPnrProblem.h"
 
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/StringRef.h"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -294,6 +296,12 @@ using SpatialPnrGenerationOutcome =
 
 struct SpatialPnrCorrectionInputs;
 
+/// Optional evaluation telemetry at independent Mapping publication. Callers
+/// synchronize the observer when using multiple restart workers.
+using SpatialPnrPublicationObserver = llvm::function_ref<void(
+    const ArtifactRootReference &, const std::optional<dse::ObjectiveVector> &,
+    std::chrono::steady_clock::time_point)>;
+
 struct SpatialPnrGenerationInputs final {
   const ::dataflow::CanonicalDataflowProgramView &dataflow;
   const ::loom::mapping::TechMappingView &techMapping;
@@ -320,6 +328,7 @@ struct SpatialPnrGenerationInputs final {
   /// pass. The formal owner consumes the handoff and accounts its seed work.
   SpatialPathFinderSeedHandoffHandle preparedCanonicalSeed = nullptr;
   const SpatialPnrCorrectionInputs *correction = nullptr;
+  SpatialPnrPublicationObserver observePublication = {};
 };
 
 /// Runs the fixed canonical Spatial restart sequence for one exact D/T/F/C/K

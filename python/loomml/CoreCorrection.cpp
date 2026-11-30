@@ -1,11 +1,13 @@
 // loomml._core.correction: the correction environment's native boundary.
 
+#include "Common/ArtifactLocalReference.h"
 #include "Common/BlobStore.h"
 #include "Config/ResolvedConfig.h"
 #include "Evaluation/ModelParameterBundle.h"
 #include "Fabric/Identity/FabricRefBytes.h"
 #include "LearnedPolicy/CorrectionPolicyContract.h"
 #include "PnR/CorrectionEnvironment.h"
+#include "PnR/SpatialCorrectionTrace.h"
 
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
@@ -25,6 +27,7 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <mutex>
 
 namespace nb = nanobind;
 
@@ -286,15 +289,62 @@ struct ConfigBytes final {
   ComponentViewDigest digest;
 
   CorrectionConfigBytes view() const { return {descriptor, bytes, digest}; }
+
+  static ConfigBytes fromView(const ResolvedPnrConfigView &view) {
+    return {view.schemaDescriptorBytes().vec(), view.canonicalViewBytes().vec(),
+            view.digest()};
+  }
 };
 
-SpatialPnrGenerationOutcome
-generateSpatial(const CorrectionProblemRef &problem, const ConfigBytes &config,
-                const ArtifactStore &store, const BlobStore *blobs,
-                const std::optional<ArtifactRootReference> &policyBundle,
-                std::uint32_t workers,
-                std::optional<std::uint64_t> maximumCandidatePublications,
-                std::optional<std::uint64_t> timeoutMs) {
+template <typename T> T takePolicy(llvm::Expected<T> value) {
+  if (!value)
+    throw nb::value_error(llvm::toString(value.takeError()).c_str());
+  return std::move(*value);
+}
+
+llvm::Expected<ResolvedPnrConfigView> adoptConfig(const ConfigBytes &config) {
+  return adoptResolvedSpatialPnrConfigView(config.descriptor, config.bytes,
+                                           config.digest);
+}
+
+ConfigBytes firstVerifiedConfig(const ConfigBytes &config) {
+  return takePolicy(unlocked([&]() -> llvm::Expected<ConfigBytes> {
+    auto view = adoptConfig(config);
+    if (!view)
+      return view.takeError();
+    ResolvedConfig settings;
+    settings.dse.spatialPnr = view->policy();
+    settings.dse.spatialPnr.search.completionGoal =
+        ResolvedPnrCompletionGoal::FirstVerifiedCandidate;
+    settings.dse.objectiveCatalogs = view->selectedObjectiveCatalogs();
+    auto first = projectResolvedSpatialPnrConfigView(settings);
+    if (!first)
+      return first.takeError();
+    return ConfigBytes::fromView(*first);
+  }));
+}
+
+using EvaluationClock = std::chrono::steady_clock;
+
+std::optional<EvaluationClock::time_point>
+spatialDeadline(EvaluationClock::time_point start, std::uint64_t timeoutMs) {
+  using Milliseconds = std::chrono::milliseconds;
+  const auto maximum = std::chrono::duration_cast<Milliseconds>(
+                           EvaluationClock::time_point::max() - start)
+                           .count();
+  if (timeoutMs > static_cast<std::uint64_t>(maximum))
+    return std::nullopt;
+  return start + Milliseconds(timeoutMs);
+}
+
+SpatialPnrGenerationOutcome generateSpatialImpl(
+    const CorrectionProblemRef &problem, const ConfigBytes &config,
+    const ArtifactStore &store, const BlobStore *blobs,
+    const std::optional<ArtifactRootReference> &policyBundle,
+    std::uint32_t workers,
+    std::optional<std::uint64_t> maximumCandidatePublications,
+    std::optional<std::uint64_t> timeoutMs, EvaluationClock::time_point started,
+    SpatialPnrPublicationObserver observer = {}) {
   SpatialPnrCorrectionInputs correction;
   if (policyBundle) {
     if (!blobs)
@@ -306,22 +356,18 @@ generateSpatial(const CorrectionProblemRef &problem, const ConfigBytes &config,
         SpatialCorrectionPolicyInput{*policyBundle, std::cref(*blobs)});
   }
 
-  using Clock = std::chrono::steady_clock;
-  using Milliseconds = std::chrono::milliseconds;
-  auto deadline = Clock::time_point::max();
+  using Clock = EvaluationClock;
+  std::optional<Clock::time_point> deadline;
   ExecutionControlView control;
   if (timeoutMs) {
-    const auto now = Clock::now();
-    const auto maximum =
-        std::chrono::duration_cast<Milliseconds>(deadline - now).count();
-    if (*timeoutMs > static_cast<std::uint64_t>(maximum))
+    deadline = spatialDeadline(started, *timeoutMs);
+    if (!deadline)
       return InvalidSpatialPnrGeneration{
           InvalidSpatialPnrGenerationReason::FrozenInput,
           {},
           "the Spatial timeout is unrepresentable"};
-    deadline = now + Milliseconds(*timeoutMs);
     control = ExecutionControlView{
-        &deadline,
+        &*deadline,
         [](const void *context) {
           return Clock::now() >=
                  *static_cast<const Clock::time_point *>(context);
@@ -335,8 +381,122 @@ generateSpatial(const CorrectionProblemRef &problem, const ConfigBytes &config,
   return unlocked([&] {
     return generateSpatialMappingsFromRefs(
         problem, config.view(), store, policyBundle ? &correction : nullptr,
-        workers, maximumCandidatePublications, control);
+        workers, maximumCandidatePublications, control, {}, observer);
   });
+}
+
+SpatialPnrGenerationOutcome
+generateSpatial(const CorrectionProblemRef &problem, const ConfigBytes &config,
+                const ArtifactStore &store, const BlobStore *blobs,
+                const std::optional<ArtifactRootReference> &policyBundle,
+                std::uint32_t workers,
+                std::optional<std::uint64_t> maximumCandidatePublications,
+                std::optional<std::uint64_t> timeoutMs) {
+  return generateSpatialImpl(problem, config, store, blobs, policyBundle,
+                             workers, maximumCandidatePublications, timeoutMs,
+                             EvaluationClock::now());
+}
+
+llvm::ArrayRef<ArtifactRootReference>
+publishedMappings(const SpatialPnrGenerationOutcome &outcome) {
+  if (const auto *generated = std::get_if<GeneratedSpatialMappings>(&outcome))
+    return generated->candidates;
+  if (const auto *interrupted =
+          std::get_if<InterruptedSpatialPnrGeneration>(&outcome))
+    return interrupted->candidates;
+  return {};
+}
+
+nb::tuple evaluateSpatial(const CorrectionProblemRef &problem,
+                          const ConfigBytes &config, const ArtifactStore &store,
+                          const BlobStore *blobs,
+                          const std::optional<ArtifactRootReference> &bundle,
+                          std::uint32_t workers, std::uint64_t timeoutMs) {
+  auto view = takePolicy(unlocked([&] { return adoptConfig(config); }));
+  struct Publication final {
+    ArtifactRootReference root;
+    std::optional<dse::ObjectiveVector> objective;
+    EvaluationClock::time_point time;
+  };
+  std::vector<Publication> publications;
+  std::mutex publicationMutex;
+  const auto observe = [&](const auto &root, const auto &objective, auto time) {
+    std::lock_guard lock(publicationMutex);
+    publications.push_back({root, objective, time});
+  };
+  const auto started = EvaluationClock::now();
+  auto outcome =
+      generateSpatialImpl(problem, config, store, blobs, bundle, workers,
+                          std::nullopt, timeoutMs, started, observe);
+  const auto wallTime = EvaluationClock::now() - started;
+
+  const auto candidates = publishedMappings(outcome);
+  std::optional<std::uint64_t> firstNs;
+  nb::object best = nb::none();
+  if (!candidates.empty()) {
+    const auto &catalogs = view.selectedObjectiveCatalogs();
+    const auto &selection = view.policy().objectiveSelection;
+    auto program =
+        takePolicy(MappingObjectiveProgram::get(catalogs, selection));
+    const Publication *selected = nullptr;
+    auto first = EvaluationClock::time_point::max();
+    for (const auto &publication : publications) {
+      // A publication outside the retained outcome is not claim evidence.
+      if (!llvm::is_contained(candidates, publication.root))
+        continue;
+      if (!publication.objective)
+        throw nb::value_error("published Spatial Mapping has no objective");
+      first = std::min(first, publication.time);
+      if (!selected) {
+        selected = &publication;
+        continue;
+      }
+      const auto comparison = takePolicy(program.compareSelectedRank(
+          *publication.objective, {}, *selected->objective, {}));
+      if (comparison < 0 ||
+          (comparison == 0 &&
+           artifactRootReferenceLess(publication.root, selected->root)))
+        selected = &publication;
+    }
+    if (!selected)
+      throw nb::value_error("missing Spatial Mapping publication evidence");
+    nb::list levels;
+    for (auto level : catalogs.totalOrderings[selection.selectedTotalOrdering]
+                          .weightedLevels) {
+      const auto value =
+          takePolicy(program.weightedLevelValue(*selected->objective, level));
+      levels.append(nb::make_tuple(value.high, value.low));
+    }
+    auto codes = selected->objective->codes();
+    best = nb::make_tuple(
+        selected->root, std::vector<std::uint64_t>(codes.begin(), codes.end()),
+        levels);
+    firstNs =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(first - started)
+            .count();
+  }
+  return nb::make_tuple(
+      std::move(outcome), std::move(best), firstNs,
+      std::chrono::duration_cast<std::chrono::nanoseconds>(wallTime).count());
+}
+
+void verifySpatialTrace(const ArtifactRootReference &traceRef,
+                        const CorrectionProblemRef &problem,
+                        const ConfigBytes &config, const ArtifactStore &store,
+                        const ArtifactRootReference &bundle,
+                        const SpatialPnrGenerationOutcome &outcome) {
+  auto trace = takePolicy(
+      unlocked([&] { return importSpatialCorrectionTrace(traceRef, store); }));
+  const SpatialCorrectionTraceRoots roots{problem.dataflow, problem.techMapping,
+                                          problem.fabric, problem.constraints};
+  if (!(trace.invocation.roots == roots) ||
+      trace.invocation.config.digest != config.digest ||
+      trace.invocation.physicalTiming.digest != problem.physicalTimingDigest ||
+      trace.invocation.publicationCap || trace.policyBundle != bundle ||
+      !(describeSpatialCorrectionTraceOutcome(outcome) ==
+        std::optional{trace.outcome}) ||
+      publishedMappings(outcome) != llvm::ArrayRef(trace.candidates))
+    throw nb::value_error("Spatial correction trace does not bind this run");
 }
 
 struct RootRecipe final {
@@ -1044,10 +1204,40 @@ struct AdoptedPolicy final {
   evaluation::OwnerValue parameters;
 };
 
-template <typename T> T takePolicy(llvm::Expected<T> value) {
-  if (!value)
-    throw nb::value_error(llvm::toString(value.takeError()).c_str());
-  return std::move(*value);
+struct PolicySampler final {
+  explicit PolicySampler(std::uint64_t seed)
+      : stream(unlocked(
+            [&] { return learned::createCorrectionSamplingStream(seed); })) {
+    if (!stream)
+      throw nb::value_error("correction policy sampling is unavailable");
+  }
+
+  std::shared_ptr<learned::CorrectionSamplingStream> stream;
+  std::mutex mutex;
+};
+
+nb::object samplePolicyAction(Environment &environment,
+                              const AdoptedPolicy &adopted,
+                              PolicySampler &sampler) {
+  Environment::Use use(environment);
+  const auto *observation = environment.native().activeObservation();
+  if (!observation)
+    raisePrecondition("policy sampling requires an active correction episode");
+  const auto anchors = std::count(observation->nodes.movable.begin(),
+                                  observation->nodes.movable.end(), 1);
+  const auto *policy =
+      adopted.parameters.getIf<learned::AdoptedCorrectionPolicy>();
+  const auto action = unlocked([&] {
+    std::lock_guard lock(sampler.mutex);
+    return learned::sampleCorrectionAction(policy->scorer(), *sampler.stream,
+                                           *observation, anchors,
+                                           buildCorrectionCandidateSet);
+  });
+  return use.deliver([&] {
+    if (action.error != learned::CorrectionScoringError::None)
+      throw nb::value_error("correction policy failed to sample an action");
+    return nb::make_tuple(action.anchor, action.value);
+  });
 }
 
 void bindPolicy(nb::module_ &module) {
@@ -1063,6 +1253,22 @@ void bindPolicy(nb::module_ &module) {
         }))};
       },
       nb::arg("archive"));
+  module.def(
+      "load_policy_bundle",
+      [](const ArtifactRootReference &root, const ArtifactStore &artifacts,
+         const BlobStore &blobs) {
+        auto bundle = takePolicy(unlocked([&] {
+          return evaluation::importModelParameterBundle(root, artifacts, blobs);
+        }));
+        if (!bundle.parametersIf<AdoptedCorrectionPolicy>())
+          throw nb::value_error("bundle does not contain a correction policy");
+        return AdoptedPolicy{bundle.ownerParameters()};
+      },
+      nb::arg("root"), nb::arg("artifact_store"), nb::arg("blob_store"));
+  nb::class_<PolicySampler>(module, "PolicySampler")
+      .def(nb::init<std::uint64_t>(), nb::arg("seed"));
+  module.def("sample_policy_action", &samplePolicyAction,
+             nb::arg("environment"), nb::arg("policy"), nb::arg("sampler"));
   nb::class_<AdoptedPolicy>(module, "AdoptedPolicy")
       .def(
           "score",
@@ -1456,17 +1662,16 @@ void bindValues(nb::module_ &module) {
                       auto view = projectResolvedSpatialPnrConfigView(*config);
                       if (!view)
                         return view.takeError();
-                      return ConfigBytes{view->schemaDescriptorBytes().vec(),
-                                         view->canonicalViewBytes().vec(),
-                                         view->digest()};
+                      return ConfigBytes::fromView(*view);
                     }));
                   })
-      .def_prop_ro("descriptor", [](const ConfigBytes &config) {
-        return bytesOf(config.descriptor);
-      })
-      .def_prop_ro("canonical_bytes", [](const ConfigBytes &config) {
-        return bytesOf(config.bytes);
-      })
+      .def("first_verified_candidate", &firstVerifiedConfig)
+      .def_prop_ro(
+          "descriptor",
+          [](const ConfigBytes &config) { return bytesOf(config.descriptor); })
+      .def_prop_ro(
+          "canonical_bytes",
+          [](const ConfigBytes &config) { return bytesOf(config.bytes); })
       .def_prop_ro("digest", [](const ConfigBytes &config) {
         return bytesOf(config.digest.bytes());
       });
@@ -1543,9 +1748,7 @@ void bindValues(nb::module_ &module) {
               auto projected = projectResolvedSpatialPnrConfigView(*config);
               if (!projected)
                 return projected.takeError();
-              return ConfigBytes{projected->schemaDescriptorBytes().vec(),
-                                 projected->canonicalViewBytes().vec(),
-                                 projected->digest()};
+              return ConfigBytes::fromView(*projected);
             }));
           },
           nb::arg("preset"))
@@ -2021,6 +2224,22 @@ void bindCorrection(nb::module_ &core) {
            nb::arg("policy_bundle").none() = nb::none(), nb::arg("workers") = 1,
            nb::arg("maximum_candidate_publications").none() = nb::none(),
            nb::arg("timeout_ms").none() = nb::none());
+  module.def("evaluate_spatial_mappings", &evaluateSpatial, nb::arg("problem"),
+             nb::arg("config"), nb::arg("artifact_store"),
+             nb::arg("blob_store").none(), nb::arg("policy_bundle").none(),
+             nb::arg("workers"), nb::arg("timeout_ms"));
+  module.def(
+      "validate_spatial_deadline",
+      [](std::uint64_t timeoutMs) {
+        if (!spatialDeadline(EvaluationClock::now(), timeoutMs))
+          throw nb::value_error(
+              "deadline_ms exceeds the monotonic clock range");
+      },
+      nb::arg("timeout_ms"));
+  module.def("verify_spatial_correction_trace", &verifySpatialTrace,
+             nb::arg("trace"), nb::arg("problem"), nb::arg("config"),
+             nb::arg("artifact_store"), nb::arg("policy_bundle"),
+             nb::arg("outcome"));
 }
 
 } // namespace loomml

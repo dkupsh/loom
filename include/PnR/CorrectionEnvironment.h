@@ -169,6 +169,9 @@ public:
   reset(std::optional<CorrectionFileSha256> overrideRoot = std::nullopt);
   llvm::Expected<CorrectionStepResult> step(SpatialCorrectionAction action);
 
+  /// The owner-produced observation for policy scoring during an episode.
+  const CorrectionObservation *activeObservation() const;
+
   const CorrectionEpisodeId &nextEpisode() const { return nextEpisode_; }
   const CorrectionResetStatistics &resetStatistics() const {
     return statistics_;

@@ -348,7 +348,8 @@ SpatialPnrGenerationOutcome generateSpatialMappingsFromRefs(
     const ArtifactStore &store, const SpatialPnrCorrectionInputs *correction,
     std::uint32_t workers,
     std::optional<std::uint64_t> maximumCandidatePublications,
-    ExecutionControlView control, ExecutionResourceBudget budget) {
+    ExecutionControlView control, ExecutionResourceBudget budget,
+    SpatialPnrPublicationObserver observePublication) {
   auto view = adoptResolvedSpatialPnrConfigView(config.descriptor, config.bytes,
                                                 config.digest);
   if (!view)
@@ -366,6 +367,7 @@ SpatialPnrGenerationOutcome generateSpatialMappingsFromRefs(
                               maximumCandidatePublications;
                           inputs.executionControl = control;
                           inputs.executionBudget = budget;
+                          inputs.observePublication = observePublication;
                           return generateSpatialMappings(inputs);
                         });
   if (outcome)

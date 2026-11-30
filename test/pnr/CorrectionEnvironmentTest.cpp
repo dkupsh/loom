@@ -824,6 +824,31 @@ void checkCorrectionPolicyInference(const CorrectionPolicyFixture &fixture,
                 slot.ending == slots[ordinal]->ending,
             "native trace differs from the correction transition observer");
 
+  std::optional<ArtifactRootReference> published;
+  const auto begin = std::chrono::steady_clock::now();
+  const auto observePublication = [&](const ArtifactRootReference &root,
+                                      const auto &objective, auto time) {
+    require(objective && time >= begin,
+            "verified publication lacks objective or timing evidence");
+    published = root;
+  };
+  const ExecutionControlView stopAfterPublication(
+      &published, [](const void *value) {
+        return static_cast<const std::optional<ArtifactRootReference> *>(value)
+            ->has_value();
+      });
+  const auto retained = generateSpatialMappingsFromRefs(
+      problem, configBytes(config), store, &inference, 1, std::nullopt,
+      stopAfterPublication, sufficient, observePublication);
+  const auto *retainedOutcome =
+      std::get_if<InterruptedSpatialPnrGeneration>(&retained);
+  require(published && retainedOutcome && retainedOutcome->correctionTrace &&
+              retainedOutcome->candidates == std::vector{*published} &&
+              take(importSpatialCorrectionTrace(
+                       *retainedOutcome->correctionTrace, store))
+                      .candidates == retainedOutcome->candidates,
+          "an interrupted invocation lost its independently verified Mapping");
+
   const std::array<std::uint8_t, ArtifactIdentity::byteSize> absentBundle{};
   trace.policyBundle.artifact = take(ArtifactIdentity::fromBytes(absentBundle));
   auto opaqueBytes = take(encodeSpatialCorrectionTrace(trace));

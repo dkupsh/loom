@@ -282,6 +282,10 @@ CorrectionEnvironment::reset(std::optional<CorrectionFileSha256> overrideRoot) {
   return CorrectionResetResult{&observation_, {root.identity}};
 }
 
+const CorrectionObservation *CorrectionEnvironment::activeObservation() const {
+  return episode_ && episode_->active ? &observation_ : nullptr;
+}
+
 llvm::Expected<CorrectionStepResult>
 CorrectionEnvironment::step(SpatialCorrectionAction action) {
   if (!episode_ || !episode_->active)

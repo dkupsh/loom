@@ -29,7 +29,8 @@ SpatialPnrGenerationOutcome generateSpatialMappingsFromRefs(
     const ArtifactStore &store, const SpatialPnrCorrectionInputs *correction,
     std::uint32_t workers,
     std::optional<std::uint64_t> maximumCandidatePublications,
-    ExecutionControlView control = {}, ExecutionResourceBudget budget = {});
+    ExecutionControlView control = {}, ExecutionResourceBudget budget = {},
+    SpatialPnrPublicationObserver observePublication = {});
 
 using CorrectionRealizationKey =
     std::variant<mapping::TechComputeRealizationRef,
