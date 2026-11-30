@@ -83,6 +83,31 @@ llvm::json::Object serializeOwnershipRejection(
   return object;
 }
 
+void addOwnershipRefusals(
+    llvm::json::Object &object,
+    llvm::ArrayRef<StructuredOwnershipCandidateDisposition> dispositions,
+    llvm::ArrayRef<StructuredOwnershipFinalizationRejection> rejections) {
+  llvm::json::Array scopeDispositions;
+  for (const auto &entry : dispositions) {
+    auto coordinate = serializeOwnershipCoordinate(entry.coordinate);
+    if (const auto *candidate =
+            std::get_if<ArtifactRootReference>(&entry.result))
+      coordinate["candidate"] = encodeRoot(*candidate);
+    else
+      coordinate["rejection"] = serializeOwnershipRejection(
+          std::get<StructuredOwnershipCandidateRejectionRecord>(entry.result));
+    scopeDispositions.push_back(std::move(coordinate));
+  }
+  object["scope_dispositions"] = std::move(scopeDispositions);
+  llvm::json::Array finalization;
+  for (const auto &entry : rejections) {
+    auto coordinate = serializeOwnershipCoordinate(entry.coordinate);
+    coordinate["rejection"] = serializeOwnershipRejection(entry.rejection);
+    finalization.push_back(std::move(coordinate));
+  }
+  object["finalization_rejections"] = std::move(finalization);
+}
+
 llvm::json::Object
 serializeTemporalWitness(const PreMappingTemporalWitness &witness) {
   return llvm::json::Object{
@@ -483,25 +508,18 @@ llvm::json::Object serializePreMappingNoFeasibleEvidence(
   addOptionalRoot(object, "fabric", outcome.fabric);
   addOptionalRoot(object, "workload", outcome.workload);
   addOptionalRoot(object, "runtime_input", outcome.runtimeInput);
-  llvm::json::Array dispositions;
-  for (const auto &entry : outcome.dispositions) {
-    auto coordinate = serializeOwnershipCoordinate(entry.coordinate);
-    if (const auto *candidate =
-            std::get_if<ArtifactRootReference>(&entry.result))
-      coordinate["candidate"] = encodeRoot(*candidate);
-    else
-      coordinate["rejection"] = serializeOwnershipRejection(
-          std::get<StructuredOwnershipCandidateRejectionRecord>(entry.result));
-    dispositions.push_back(std::move(coordinate));
+  addOwnershipRefusals(object, outcome.dispositions,
+                       outcome.finalizationRejections);
+  if (!outcome.refusalCauses.empty() || outcome.functionallyRefutedCandidates) {
+    llvm::json::Array causes;
+    for (const auto &cause : outcome.refusalCauses)
+      causes.push_back(serializeOwnershipRejection(cause));
+    if (outcome.functionallyRefutedCandidates)
+      causes.push_back(llvm::json::Object{
+          {"rejection_kind", "functional_mismatch"},
+          {"rejected_candidates", outcome.functionallyRefutedCandidates}});
+    object["refusal_causes"] = std::move(causes);
   }
-  object["scope_dispositions"] = std::move(dispositions);
-  llvm::json::Array finalization;
-  for (const auto &entry : outcome.finalizationRejections) {
-    auto coordinate = serializeOwnershipCoordinate(entry.coordinate);
-    coordinate["rejection"] = serializeOwnershipRejection(entry.rejection);
-    finalization.push_back(std::move(coordinate));
-  }
-  object["finalization_rejections"] = std::move(finalization);
   return object;
 }
 
@@ -518,6 +536,10 @@ llvm::json::Object serializePreMappingIncompleteEvidence(
   object["completeness"] = serializeCompleteness(incomplete.completeness);
   object["evaluation_timing"] =
       serializePreMappingEvaluationTiming(incomplete.evaluationTiming);
+  if (!incomplete.dispositions.empty() ||
+      !incomplete.finalizationRejections.empty())
+    addOwnershipRefusals(object, incomplete.dispositions,
+                         incomplete.finalizationRejections);
   if (incomplete.checkpoint) {
     const PreMappingCheckpoint &checkpoint = *incomplete.checkpoint;
     llvm::json::Array retained;

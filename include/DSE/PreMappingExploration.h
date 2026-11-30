@@ -265,6 +265,10 @@ struct CompletedPreMappingNoFeasibleCandidate final {
   /// leave it empty.
   std::vector<StructuredOwnershipFinalizationRejection> finalizationRejections;
   std::vector<StructuredOwnershipCandidateDisposition> dispositions{};
+  /// Distinct typed causes of a fully adjudicated ownership search.
+  std::vector<StructuredOwnershipCandidateRejectionRecord> refusalCauses{};
+  /// Completed functional mismatch findings within the adjudicated search.
+  std::uint64_t functionallyRefutedCandidates = 0;
 };
 
 struct IncompletePreMappingExploration final {
@@ -285,6 +289,9 @@ struct IncompletePreMappingExploration final {
   std::optional<ComponentViewDigest> resolvedDseConfigViewDigest =
       std::nullopt;
   std::optional<std::uint64_t> sourceHostOnlyRuntimePicoseconds = std::nullopt;
+  std::vector<StructuredOwnershipFinalizationRejection>
+      finalizationRejections{};
+  std::vector<StructuredOwnershipCandidateDisposition> dispositions{};
 };
 
 using PreMappingExplorationOutcome =

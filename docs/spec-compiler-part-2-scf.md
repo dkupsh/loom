@@ -1117,9 +1117,12 @@ cloned pointer address actor has no exact Fabric resource. A materialization
 refusal or a duplicate child
 discovered during materialization consumes an attempt and leaves the output
 slot available.
+When every unchanged parent already fits, Schedule can use the remaining
+output grant for decisions within its existing materialization grant.
+An eligible decision left outside either grant produces `SemanticLimitReached`.
 
 The provider for this behavior has implementation semantic identity
-`loom.compiler.structured_schedule.generator.v17`. Results from an earlier
+`loom.compiler.structured_schedule.generator.v18`. Results from an earlier
 semantic identity cannot be reinterpreted as this candidate domain.
 
 ### Structured ExecutionShape Generator
@@ -1494,6 +1497,12 @@ functional Evidence remains an incomplete promotion and never triggers a
 refill. This staged acquisition produces the same final cost order as eager
 functional evaluation of every profitable candidate without making cache
 state, worker completion order, or wall time part of selection.
+
+For the terminal semantic-conformance gate, the planner reserves replay
+slots up to the bounded analytical exposure and the remaining replay grant.
+The terminal TopK remains the requested survivor width. A completed mismatch
+can expose the next ranked candidate inside that grant. When the grant leaves
+analytic candidates untried and no candidate survives, the result is incomplete.
 
 The descriptor-owned source-activity projection resolves this condition before
 ownership candidate cloning or publication. Such a scope is outside that exact
@@ -1900,10 +1909,17 @@ pointer calculation and writeback. This preserves the order even when the
 packed read aliases the cursor slot. Returning the packed scalar uses the
 ordinary caller-owned result storage.
 
-When pre-Mapping completes without a feasible candidate, the CLI planning
-evidence supplies `scope_dispositions` and `finalization_rejections`. Each
-records its exact scope and decision, and each refusal carries the
-classification, message and memory contract when available.
+The pre-Mapping CLI planning evidence can include `scope_dispositions` and
+`finalization_rejections` on a no-feasible result or an incomplete search.
+Each records its exact scope and decision. Each refusal carries its
+classification, diagnostic and memory contract when available. A complete
+ownership search whose candidates all close with typed refusals also lists
+the distinct row causes in `refusal_causes`. A single entry identifies the
+common refusal. Exact Fabric refusals carry the rejected operation's full
+signature or memory contract. Completed replay mismatches carry their count
+under `functional_mismatch`. An empty frontier with omitted coordinate,
+materialization, evaluation, replay, or promotion work remains incomplete
+even before any candidate is retained.
 
 Sn uses two ownership carriers:
 

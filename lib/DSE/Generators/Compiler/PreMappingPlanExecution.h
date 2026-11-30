@@ -30,6 +30,9 @@ struct CompletedOwnershipSelection final {
   std::uint64_t analyticEvaluations = 0;
   std::uint64_t functionalReplays = 0;
   StructuredOwnershipEvaluationTiming evaluationTiming;
+  bool admittedStructuredCandidateWithoutRefusal = false;
+  bool analyticFrontierTruncated = false;
+  std::uint64_t functionallyRefutedCandidates = 0;
 };
 using OwnershipSelectionOutcome =
     std::variant<CompletedOwnershipSelection, IncompletePreMappingExploration>;
@@ -49,6 +52,13 @@ bool isCancellationReason(const DsePlanIncompleteReason &reason);
 
 PreMappingCandidatePlanningDisposition
 planningDispositionForIncomplete(const DsePlanIncompleteReason &reason);
+
+bool isPlanningBudgetLimit(const PreMappingCandidatePlanningRecord &record);
+
+std::vector<StructuredOwnershipCandidateRejectionRecord>
+collectOwnershipRefusalCauses(
+    llvm::ArrayRef<StructuredOwnershipCandidateDisposition> dispositions,
+    llvm::ArrayRef<StructuredOwnershipFinalizationRejection> finalizations);
 
 void emitOwnershipRejections(
     llvm::ArrayRef<StructuredOwnershipCandidateDisposition> dispositions);
@@ -74,9 +84,10 @@ llvm::Expected<OwnershipSelectionOutcome> exploreOwnershipCandidates(
     StructuredScheduleGenerationIntent scheduleIntent,
     std::uint64_t ownershipMaterializationAttemptLimit,
     std::uint64_t specialMathMaterializationAttemptLimit,
-    std::uint64_t expansionLimit, bool generationParentFunctionallyVerified,
-    bool requireFunctionalReplay, ExecutionControlView executionControl,
-    const ArtifactStore &artifactStore, const BlobStore &blobStore,
+    std::uint64_t expansionLimit, std::uint64_t functionalReplayWidth,
+    bool generationParentFunctionallyVerified, bool requireFunctionalReplay,
+    ExecutionControlView executionControl, const ArtifactStore &artifactStore,
+    const BlobStore &blobStore,
     const StructuredOwnershipSharedEvaluation *sharedEvaluation);
 
 llvm::Expected<DataflowSelectionOutcome> exploreDataflowCandidates(

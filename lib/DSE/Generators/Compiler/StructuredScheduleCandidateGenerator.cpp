@@ -198,7 +198,7 @@ const CandidateGeneratorOwnerLineagePayloadContract lineageContract{
 const CandidateGeneratorDescriptor descriptor{
     structuredScheduleCandidateGeneratorKind,
     "compiler.structured_schedule",
-    "loom.compiler.structured_schedule.generator.v17",
+    "loom.compiler.structured_schedule.generator.v18",
     inputSlots,
     outputSlots,
     ResolvedDseConfigViewContract{descriptorBytes(), validateConfig},
@@ -300,8 +300,10 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
       config->generationIntent() ==
           StructuredScheduleGenerationIntent::RequireLogicalThreadDomain ||
       (invocation && !deferredUnchanged.empty());
+  // With no deferred parent to protect, the remaining output grant can
+  // hold Schedule decisions. The materialization grant still bounds attempts.
   const auto generationOutputLimit =
-      boundedLanes
+      boundedLanes && !deferredUnchanged.empty()
           ? std::optional<std::uint64_t>(unchangedCount + scheduleSlots)
           : maximumOutputs;
   const auto outputGrantFull = [&] {
