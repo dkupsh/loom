@@ -26,7 +26,7 @@ def create_archive(path, contract):
                 ~candidates["supported"], float("-inf")
             )
 
-    module = torch.jit.script(Actor())
+    module = torch.jit.script(Actor().eval())
     torch.jit.save(module, str(path), _extra_files={"loom_contract": contract})
 
 

@@ -86,8 +86,22 @@ architecture.
 
 The native implementation takes the registered 1.0 digest from the reference
 export of the recipe's pinned module source at
-`python/loomml/rllib/correction/actor.py`. The generator scripts that module
-at this path. The module path is part of the architecture pin because moving
+`python/loomml/rllib/correction/actor.py`. The generator constructs the actor
+from that source and passes the canonical operation table from `config/ml`.
+The generator and bundle exporter use the archive bytes returned by
+`script_actor`. Each call scripts and saves an evaluation-mode copy in a
+fresh canonical CPU worker, so the caller's previous TorchScript work
+cannot affect the archive's code records or paths.
+The worker returns the archive on a dedicated file descriptor with its byte
+length and SHA-256 digest. `script_actor` returns bytes only after these
+checks succeed and the payload is recognized as a ZIP archive. Launch,
+crash, timeout, and invalid-response failures raise `ActorExportError` with
+an `ActorExportFailure` reason. The worker timeout is 180 seconds.
+The architecture digest includes the scripted `training` attributes.
+Actor layers declare at most one TorchScript constant each. Projection
+widths form an ordered pair in one constant, so Python hash order cannot
+change the scripted code records.
+The module path is part of the architecture pin because moving
 or renaming the source changes the digest. Version 1.0 may regenerate its
 digest only before the full training run starts. Smoke bundles are discarded.
 The digest is frozen from the start of the full training run. Any change to
@@ -370,6 +384,48 @@ heads:
   logit_scale in [1, 8] multiplies anchor and hardware scores
 ```
 
+The actor encodes an unpadded disjoint graph union. Node, arc, anchor, and
+candidate indices are resolved with their own graph offsets. Attention
+normalizes over incoming arcs at each destination and head, and typed
+exchange reduces only within a graph and node block. Absent blocks have
+zero mean, maximum, log-count, and presence. Both exported methods are
+single-graph calls into this same actor core.
+
+On the canonical CPU path, the scripted single-graph methods and the batched
+core yield identical logit bits at the same dtype.
+`loomml.rllib.correction.cpu_scoring` launches a fresh interpreter for
+canonical work. The worker starts with `MKL_CBWR=COMPATIBLE` and one
+intra-op thread, pins ATen CPU dispatch to `default`, masks CUDA, disables
+oneDNN, and enables deterministic algorithms before running its entry point.
+The launch environment inherits only `PATH`, `LD_LIBRARY_PATH`, `TMPDIR`,
+and `PYTHONHASHSEED`. The worker uses the caller's Python executable and
+explicit package paths for imports. Torch, BLAS, and threading overrides in
+the caller's environment are excluded by the allowlist.
+Exact parity tests run in these workers.
+Architecture digest generation and bundle export call `script_actor`,
+which launches its own fresh worker and returns the archive. Rollout
+runners use their configured thread and backend settings.
+
+Each CPU matrix panel uses the same GEMM shape, scalar readouts reduce each
+row, and segments reduce in original local arc or node order. The added
+panel rows are internal to the projection. The CUDA learner uses
+`F.linear` and `index_add_` for its forward computation. Other CPU settings
+and cross-device comparisons follow the
+[bundle export tolerance](spec-ml-correction-training.md#bundle-export).
+
+The operation embedding's size comes from the canonical operation table
+passed to the actor constructor. The installed RLModule passes the packaged
+copy of that table. The native candidate builder uses the hardware
+class ordinals. Value rows use the native candidate occurrence, context
+state, features, and support. The instruction context ordinal identifies
+the candidate in the native domain.
+
+The effective `logit_scale` is `1 + 7 * sigmoid(raw)`, where the actor
+stores the learned scalar `core.logit_scale_unconstrained`. A raw value of
+zero maps to the midpoint of `[1, 8]`.
+`core.score_scale()` computes the effective scale inside the scripted
+archive.
+
 ## Action Distribution
 
 The policy defines one autoregressive distribution over the profile's step
@@ -411,8 +467,8 @@ The profile's decoding samples each factor in turn.
 ## Module Interface
 
 The policy is one TorchScript module, exported from the training module's
-actor with `torch.jit.script`. Its two methods are pure functions with
-exactly these signatures:
+actor with `torch.jit.script` in evaluation mode. Its two methods are pure
+functions with exactly these signatures:
 
 ```text
 anchor_logits(input: Dict[str, Tensor]) -> Tensor

@@ -467,6 +467,9 @@ the scheduled rate.
   output layer start at zero.
 * Exchange gates start at one, so each branch starts silent but receives
   gradient.
+* The actor's raw scale parameter starts at zero, which the
+  [policy's sigmoid parameterization](spec-ml-correction-policy.md#recipe)
+  maps to the midpoint of `[1, 8]`.
 * Outcome readouts start at their priors, as above.
 * All other tensors use the framework's default initialization under the run
   seed.
@@ -484,8 +487,11 @@ The env-runner connector records in the episode, at contract widths, the
 taken anchor's candidate set and the behavior policy's distribution inputs:
 its anchor logits and the taken anchor's masked value logits. These are
 RLlib's action distribution inputs, so its PPO loss computes the ratio and
-both KL terms from them. Learners read the candidate set from the batch to
-score the taken anchor's values and never recompute it. Learners allocate
+both KL terms from them. The RLModule carries the taken prefix's anchor
+ordinal and one copy of its candidate set with these logits. The
+distribution checks the value logits against the recorded support before
+normalizing them. Learners read the same candidate set from the batch to
+score the taken anchor's values. Learners allocate
 accelerators only after the corpus, curriculum, and environment fingerprint
 are sealed. RLlib synchronizes weights to env runners after each update.
 
@@ -530,10 +536,14 @@ A checkpoint is not a bundle and is never imported into the semantic stack.
 
 ## Bundle Export
 
-Export turns a checkpoint's actor into a bundle:
+Export turns a checkpoint's actor into a bundle using the
+[canonical CPU worker](spec-ml-correction-policy.md#recipe).
 
-1. Script the actor module with `torch.jit.script` and save it with
-   `torch.jit.save`, adding the `loom_contract` extra file.
+1. Call `script_actor` with the checkpoint actor and the `loom_contract`
+   contents. Its fresh worker scripts an evaluation-mode copy and saves
+   the archive with that extra file. Use the returned bytes for adoption
+   and publication. The architecture digest generator uses the same
+   entry point and computes the architecture digest from the returned archive.
 2. Run the contract's `adopt` through libtorch, exposed by `loomml._core`.
 3. Check the loaded module against the training module on a panel of at
    least 64 correction states drawn from Validation problems, including
