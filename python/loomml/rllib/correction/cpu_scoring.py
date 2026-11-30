@@ -1,7 +1,9 @@
-"""Canonical CPU settings for correction actor parity and export."""
+"""Fresh CPU workers for correction actor parity and export."""
 
+import importlib
 import os
-from contextlib import contextmanager
+import subprocess
+import sys
 from pathlib import Path
 
 
@@ -9,45 +11,53 @@ _MKL_MODE = "COMPATIBLE"
 _THREADS = 1
 
 
-def canonical_cpu_environment() -> dict[str, str]:
-    """Set the worker environment before PyTorch initializes oneMKL."""
-    return {
-        **os.environ,
-        "MKL_CBWR": _MKL_MODE,
-        "MKL_NUM_THREADS": str(_THREADS),
-        "OMP_NUM_THREADS": str(_THREADS),
+def run_canonical_cpu_worker(
+    module: str,
+    function: str,
+    *arguments: str,
+    payload: bytes = b"",
+    import_path: Path | None = None,
+) -> bytes:
+    """Call an importable entry point in a fresh canonical interpreter."""
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("PYTHON") or key == "PYTHONHASHSEED"
     }
-
-
-def has_canonical_mkl() -> bool:
-    """Check the MKL mode in the Linux worker's startup environment."""
-    setting = f"MKL_CBWR={_MKL_MODE}".encode()
-    return (
-        os.environ.get("MKL_CBWR") == _MKL_MODE
-        and setting in Path("/proc/self/environ").read_bytes().split(b"\0")
+    environment.update(
+        MKL_CBWR=_MKL_MODE,
+        MKL_NUM_THREADS=str(_THREADS),
+        OMP_NUM_THREADS=str(_THREADS),
+    )
+    launcher = Path(__file__).resolve()
+    return subprocess.check_output(
+        [
+            sys.executable,
+            "-BPs",
+            str(launcher),
+            str(launcher.parents[3]),
+            str(import_path) if import_path is not None else "",
+            module,
+            function,
+            *arguments,
+        ],
+        env=environment,
+        input=payload,
     )
 
 
-@contextmanager
-def canonical_cpu_scoring():
-    """Apply the scoring settings in a dedicated parity or export worker."""
-    if not has_canonical_mkl():
-        raise RuntimeError(
-            "Launch the correction worker with canonical_cpu_environment()"
-        )
+if __name__ == "__main__":
+    package_root, import_path, module, function, *arguments = sys.argv[1:]
+    if import_path:
+        sys.path.insert(0, import_path)
+    sys.path.insert(0, package_root)
 
     import torch
 
-    threads = torch.get_num_threads()
-    onednn = torch.backends.mkldnn.enabled
-    deterministic = torch.are_deterministic_algorithms_enabled()
-    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
-    try:
-        torch.set_num_threads(_THREADS)
-        torch.backends.mkldnn.enabled = False
-        torch.use_deterministic_algorithms(True)
-        yield
-    finally:
-        torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
-        torch.backends.mkldnn.enabled = onednn
-        torch.set_num_threads(threads)
+    torch.set_num_threads(_THREADS)
+    torch.backends.mkldnn.enabled = False
+    torch.use_deterministic_algorithms(True)
+
+    result = getattr(importlib.import_module(module), function)(*arguments)
+    if result is not None:
+        sys.stdout.buffer.write(result)

@@ -1,5 +1,6 @@
 """Check mixed-size actor scoring and taken-prefix PPO statistics on CPU."""
 
+import ctypes
 import io
 import os
 import subprocess
@@ -8,20 +9,8 @@ from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
 
-sys.path.insert(0, str(Path(sys.argv[1]).resolve(strict=True)))
-
-from loomml.rllib.correction.cpu_scoring import (
-    canonical_cpu_environment,
-    canonical_cpu_scoring,
-    has_canonical_mkl,
-)
-
-if __name__ == "__main__" and not has_canonical_mkl():
-    os.execve(
-        sys.executable,
-        [sys.executable, "-IB", __file__, sys.argv[1]],
-        canonical_cpu_environment(),
-    )
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(sys.argv[1]).resolve(strict=True)))
 
 import numpy as np
 import torch
@@ -31,6 +20,7 @@ from ray.rllib.utils.spaces.ragged import RaggedBatch
 from loomml._core import correction as native
 from loomml.env.correction import ACTION_SPACE, OBSERVATION_SPACE
 from loomml.rllib.correction.actor import script_actor
+from loomml.rllib.correction.cpu_scoring import run_canonical_cpu_worker
 from loomml.rllib.correction.distribution import (
     CANDIDATE_SET,
     CorrectionActionDistribution,
@@ -149,10 +139,7 @@ def check_actor(assert_scores):
             assert actor.core.score_scale().item() == expected
         assert midpoint == (1 + 8) / 2
         actor.core.logit_scale_unconstrained.zero_()
-    archive = io.BytesIO()
-    torch.jit.save(script_actor(actor), archive)
-    archive.seek(0)
-    scripted = torch.jit.load(archive)
+    scripted = torch.jit.load(io.BytesIO(script_actor(actor)))
     assert actor.training
     assert all(not module.training for module in scripted.modules())
     assert set(scripted._c._method_names()) == {"anchor_logits", "value_logits"}
@@ -225,10 +212,22 @@ def check_actor(assert_scores):
     assert all(p.grad is not None and p.grad.isfinite().all() for p in actor.parameters())
 
 
+def _code_records(archive):
+    with ZipFile(io.BytesIO(archive)) as payload:
+        paths = payload.namelist()
+        return paths, {
+            path: payload.read(path)
+            for path in paths
+            if path.partition("/")[2].startswith("code/")
+            and not path.endswith(".debug_pkl")
+        }
+
+
 def check_source_actor():
     repo = Path(__file__).resolve().parents[2]
     worker = """
 import inspect
+import io
 import json
 import sys
 from pathlib import Path
@@ -246,15 +245,16 @@ assert Path(inspect.getfile(CorrectionActor)) == source
 assert not source.with_name(OPERATION_TABLE_FILENAME).exists()
 table = repo / "config/ml" / OPERATION_TABLE_FILENAME
 torch.manual_seed(27)
-actor = script_actor(CorrectionActor(table))
+archive = script_actor(CorrectionActor(table))
+actor = torch.jit.load(io.BytesIO(archive))
 assert actor.core.encoder.embedding.operation.weight.size(0) == len(
     json.loads(table.read_text(encoding="utf-8"))
 ) + 1
-torch.jit.save(actor, sys.stdout.buffer)
+sys.stdout.buffer.write(archive)
 """
     environment = {
         key: value
-        for key, value in canonical_cpu_environment().items()
+        for key, value in os.environ.items()
         if not key.startswith("PYTHON")
     }
 
@@ -263,18 +263,56 @@ torch.jit.save(actor, sys.stdout.buffer)
             [sys.executable, "-BPs", "-c", worker, str(repo)],
             env={**environment, "PYTHONHASHSEED": hash_seed},
         )
-        with ZipFile(io.BytesIO(archive)) as payload:
-            return {
-                path.partition("/")[2]: payload.read(path)
-                for path in payload.namelist()
-                if path.partition("/")[2].startswith("code/")
-                and not path.endswith(".debug_pkl")
-            }
+        return _code_records(archive)[1]
 
     first, second = (code_records(seed) for seed in ("17", "29"))
     assert first and first.keys() == second.keys()
     for path, code in first.items():
         assert second[path] == code, path
+
+
+def check_export_isolation():
+    module = CorrectionRLModule(
+        observation_space=OBSERVATION_SPACE, action_space=ACTION_SPACE, model_config={}
+    )
+    library = Path(torch.__file__).parent / "lib" / "libtorch_cpu.so"
+    mkl = ctypes.CDLL(str(library), mode=os.RTLD_NOLOAD)
+    mkl.MKL_Set_Dynamic.argtypes = (ctypes.c_int,)
+    mkl.MKL_Set_Dynamic.restype = None
+    mkl.mkl_serv_get_dynamic.argtypes = ()
+    mkl.mkl_serv_get_dynamic.restype = ctypes.c_int
+
+    def settings():
+        return (
+            torch.get_num_threads(),
+            torch.get_num_interop_threads(),
+            torch.backends.mkldnn.enabled,
+            torch.are_deterministic_algorithms_enabled(),
+            torch.is_deterministic_algorithms_warn_only_enabled(),
+            mkl.mkl_serv_get_dynamic(),
+        )
+
+    prior_dynamic = mkl.mkl_serv_get_dynamic()
+    try:
+        mkl.MKL_Set_Dynamic(1)
+        before = settings()
+        assert before[0] == 5 and before[-1] == 1
+        first = script_actor(module.actor, loom_contract="correction worker fixture")
+        assert settings() == before
+
+        torch.jit.script(torch.nn.Linear(2, 3))
+        torch.jit.script(torch.nn.Linear(5, 7))
+        second = script_actor(module.actor, loom_contract="correction worker fixture")
+        assert settings() == before
+    finally:
+        mkl.MKL_Set_Dynamic(prior_dynamic)
+
+    first_paths, first_records = _code_records(first)
+    second_paths, second_records = _code_records(second)
+    assert first_records and first_paths == second_paths
+    assert first_records == second_records
+    with ZipFile(io.BytesIO(second)) as archive:
+        assert archive.read("archive/extra/loom_contract") == b"correction worker fixture"
 
 
 def check_distribution():
@@ -318,11 +356,22 @@ def check_distribution():
             raise AssertionError(f"accepted invalid logit {bad} with support {support}")
 
 
+def check_canonical_parity():
+    assert torch.get_num_threads() == 1
+    assert not torch.backends.mkldnn.enabled
+    assert torch.are_deterministic_algorithms_enabled()
+    check_actor(assert_exact_scores)
+    check_distribution()
+
+
 if __name__ == "__main__":
     check_source_actor()
-    with canonical_cpu_scoring():
-        check_actor(assert_exact_scores)
-        check_distribution()
+    run_canonical_cpu_worker(
+        "correction_actor_joint",
+        "check_canonical_parity",
+        import_path=Path(__file__).resolve().parent,
+    )
     torch.set_num_threads(5)
+    check_export_isolation()
     check_actor(assert_export_scores)
     assert torch.get_num_threads() == 5

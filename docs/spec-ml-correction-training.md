@@ -536,12 +536,14 @@ A checkpoint is not a bundle and is never imported into the semantic stack.
 
 ## Bundle Export
 
-Export turns a checkpoint's actor into a bundle in a worker using the
-[canonical CPU scoring configuration](spec-ml-correction-policy.md#recipe).
+Export turns a checkpoint's actor into a bundle using the
+[canonical CPU worker](spec-ml-correction-policy.md#recipe).
 
-1. Script a copy of the actor in evaluation mode using `script_actor` and
-   save it with `torch.jit.save`, adding the `loom_contract` extra file.
-   The architecture digest generator uses the same scripting entry point.
+1. Call `script_actor` with the checkpoint actor and the `loom_contract`
+   contents. Its fresh worker scripts an evaluation-mode copy and saves
+   the archive with that extra file. Use the returned bytes for adoption
+   and publication. The architecture digest generator uses the same
+   entry point and computes the architecture digest from the returned archive.
 2. Run the contract's `adopt` through libtorch, exposed by `loomml._core`.
 3. Check the loaded module against the training module on a panel of at
    least 64 correction states drawn from Validation problems, including

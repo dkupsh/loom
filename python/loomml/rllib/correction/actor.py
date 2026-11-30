@@ -1,8 +1,9 @@
 """The scriptable actor for CorrectionPolicyRecipe 1.0."""
 
+import io
 import json
 import math
-from copy import deepcopy
+import sys
 from pathlib import Path
 from typing import Dict, List, NamedTuple, Tuple
 
@@ -10,7 +11,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from .cpu_scoring import canonical_cpu_scoring
+from .cpu_scoring import run_canonical_cpu_worker
 
 
 OPERATION_TABLE_FILENAME = "correction-policy-operations.1.0.json"
@@ -427,9 +428,12 @@ class CorrectionActorCore(nn.Module):
 class CorrectionActor(nn.Module):
     """The exported single-graph interface over the learner's actor core."""
 
+    __jit_ignored_attributes__ = ["_operation_table"]
+
     def __init__(self, operation_table: Path):
         super().__init__()
-        operations = json.loads(operation_table.read_text(encoding="utf-8"))
+        self._operation_table = operation_table.resolve()
+        operations = json.loads(self._operation_table.read_text(encoding="utf-8"))
         self.core = CorrectionActorCore(len(operations))
 
     @torch.jit.export
@@ -450,7 +454,25 @@ class CorrectionActor(nn.Module):
         )
 
 
-def script_actor(actor: CorrectionActor) -> torch.jit.ScriptModule:
-    """Script an evaluation-mode copy in a canonical CPU worker."""
-    with canonical_cpu_scoring():
-        return torch.jit.script(deepcopy(actor).eval())
+def script_actor(actor: CorrectionActor, *, loom_contract: str | None = None) -> bytes:
+    """Return the evaluation-mode archive produced by a fresh CPU worker."""
+    request = io.BytesIO()
+    torch.save((actor.state_dict(), loom_contract), request)
+    return run_canonical_cpu_worker(
+        __name__,
+        "_script_actor_worker",
+        str(actor._operation_table),
+        payload=request.getvalue(),
+    )
+
+
+def _script_actor_worker(operation_table: str) -> bytes:
+    state, contract = torch.load(
+        io.BytesIO(sys.stdin.buffer.read()), map_location="cpu", weights_only=True
+    )
+    actor = CorrectionActor(Path(operation_table))
+    actor.load_state_dict(state, assign=True)
+    archive = io.BytesIO()
+    extra = {} if contract is None else {"loom_contract": contract}
+    torch.jit.save(torch.jit.script(actor.eval()), archive, _extra_files=extra)
+    return archive.getvalue()
