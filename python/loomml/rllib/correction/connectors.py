@@ -2,17 +2,12 @@
 
 from math import ceil
 
-import numpy as np
 import torch
 from ray.rllib.algorithms.ppo.ppo_learner import LEARNER_RESULTS_KL_KEY
-from ray.rllib.algorithms.ppo.torch.ppo_torch_learner import PPOTorchLearner
 from ray.rllib.connectors.connector_v2 import ConnectorV2
-from ray.rllib.core import DEFAULT_AGENT_ID
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.learner.learner_group import LearnerGroup
 from ray.rllib.core.learner.training_data import TrainingData
-from ray.rllib.policy.sample_batch import MultiAgentBatch, SampleBatch
-from ray.rllib.utils.metrics import NUM_AGENT_STEPS_TRAINED, NUM_AGENT_STEPS_TRAINED_LIFETIME
 from ray.rllib.utils.spaces import graph_space_utils
 from ray.rllib.utils.spaces.ragged import RaggedBatch
 
@@ -79,74 +74,30 @@ class PadPPOEpoch(ConnectorV2):
         return batch
 
 
-class WholeEpisodePPOTorchLearner(PPOTorchLearner):
-    """Keep padding out of PPO and reduce losses by valid rows across ranks."""
+def whole_episode_ppo_loss(learner, upstream, *, module_id, config, batch, fwd_out):
+    """Weight RLlib's PPO loss by each rank's number of real transitions."""
+    valid_rows = batch[Columns.LOSS_MASK].sum()
+    has_rows = bool(valid_rows)
+    if not has_rows:
+        # Keep the PPO graph alive for DDP on a rank that has only padding.
+        mask = batch[Columns.LOSS_MASK].clone()
+        mask[0] = True
+        batch = {**batch, Columns.LOSS_MASK: mask}
+    loss = upstream(module_id=module_id, config=config, batch=batch, fwd_out=fwd_out)
+    if not learner.distributed:
+        return loss if has_rows else loss * 0
 
-    def __init__(self, *, config, **kwargs):
-        require_sampling_source(config)
-        super().__init__(config=config, **kwargs)
-
-    def compute_loss_for_module(self, *, module_id, config, batch, fwd_out):
-        valid_rows = batch[Columns.LOSS_MASK].sum()
-        has_rows = bool(valid_rows)
-        if not has_rows:
-            # RLlib's masked mean needs a nonzero denominator. Run one
-            # placeholder through the loss graph so every rank participates
-            # in DDP, then give that rank zero weight.
-            mask = batch[Columns.LOSS_MASK].clone()
-            mask[0] = True
-            batch = {**batch, Columns.LOSS_MASK: mask}
-        loss = super().compute_loss_for_module(
-            module_id=module_id, config=config, batch=batch, fwd_out=fwd_out
-        )
-        if not torch.distributed.is_initialized():
-            return loss
-
-        with torch.no_grad():
-            kl_key = (module_id, LEARNER_RESULTS_KL_KEY)
-            totals = loss.new_zeros(2)
-            totals[0] = valid_rows
-            if config.use_kl_loss and has_rows:
-                totals[1] = self.metrics.peek(kl_key) * valid_rows
-            torch.distributed.all_reduce(totals)
-            if config.use_kl_loss:
-                self.metrics.log_value(kl_key, totals[1] / totals[0], window=1)
-        # DDP averages gradients across ranks. Undo that division and take
-        # the mean over valid transitions instead.
-        return loss * (torch.distributed.get_world_size() * valid_rows / totals[0])
-
-    @staticmethod
-    def _trained_metric_batch(batch):
-        # RLlib's metric hooks read only batch sizes. Preserve its counters
-        # without copying or slicing any of the graph data.
-        sizes = {
-            mid: data[Columns.LOSS_MASK].count_nonzero().item()
-            for mid, data in batch.policy_batches.items()
-        }
-        return MultiAgentBatch(
-            {
-                mid: SampleBatch({Columns.LOSS_MASK: np.ones(size, dtype=bool)})
-                for mid, size in sizes.items()
-            },
-            env_steps=sum(sizes.values()),
-        )
-
-    def _log_metrics(self, batch):
-        trained = self._trained_metric_batch(batch)
-        if trained.env_steps():
-            super()._log_metrics(trained)
-
-    def _log_steps_trained_metrics(self, batch):
-        trained = self._trained_metric_batch(batch)
-        super()._log_steps_trained_metrics(trained)
-        self.metrics.log_value(
-            (NUM_AGENT_STEPS_TRAINED, DEFAULT_AGENT_ID), trained.env_steps(), reduce="sum"
-        )
-        self.metrics.log_value(
-            (NUM_AGENT_STEPS_TRAINED_LIFETIME, DEFAULT_AGENT_ID),
-            trained.env_steps(),
-            reduce="lifetime_sum",
-        )
+    with torch.no_grad():
+        kl_key = (module_id, LEARNER_RESULTS_KL_KEY)
+        totals = loss.new_zeros(2)
+        totals[0] = valid_rows
+        if config.use_kl_loss and has_rows:
+            totals[1] = learner.metrics.peek(kl_key) * valid_rows
+        torch.distributed.all_reduce(totals)
+        denominator = totals[0].clamp_min(1)
+        if config.use_kl_loss:
+            learner.metrics.log_value(kl_key, totals[1] / denominator, window=1)
+    return loss * (torch.distributed.get_world_size() * valid_rows / denominator)
 
 
 class _WholeEpisodeTrainingData(TrainingData):

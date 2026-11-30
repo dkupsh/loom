@@ -76,7 +76,7 @@ def adopt_sampling_source(identity, directory):
     adopted = manifest.adopt(directory)
     if view.identity != adopted.identity:
         raise ValueError("correction environment config differs from the adopted corpus")
-    return view, adopted
+    return view, adopted, manifest
 
 
 # Each driver verifies source bytes before caching an identity and location.
@@ -86,10 +86,11 @@ _verified_sources = set()
 def register_sampling_source(identity, directory, *, environment_identity=None):
     if type(directory) is not str or not Path(directory).is_absolute():
         raise ValueError("correction sampling requires an absolute corpus directory")
-    view, _ = adopt_sampling_source(identity, directory)
+    view, _, manifest = adopt_sampling_source(identity, directory)
     if environment_identity is not None and environment_identity != view.identity:
         raise ValueError("correction environment config differs from the adopted corpus")
     _verified_sources.add((identity, directory))
+    return manifest
 
 
 def seal_sampling(corpus_directory, environment_config, curriculum):
@@ -98,8 +99,8 @@ def seal_sampling(corpus_directory, environment_config, curriculum):
     identity = encode_sampling_identity(curriculum)
     environment_identity = native.EnvironmentView.project(environment_config).identity
     directory = str(Path(corpus_directory).resolve(strict=True))
-    register_sampling_source(identity, directory, environment_identity=environment_identity)
-    return identity, directory
+    manifest = register_sampling_source(identity, directory, environment_identity=environment_identity)
+    return identity, directory, manifest
 
 
 def require_sampling_identity(config):

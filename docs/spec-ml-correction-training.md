@@ -381,7 +381,10 @@ Recipe fields are RLlib PPO settings, except the one marked as an extension:
 | `minibatch_size` | 4096 |
 
 The KL floor is applied after RLlib's own coefficient update, and only bounds
-it from below.
+it from below. The recipe validates `gamma` and the online sampler input
+before training. A learner update accepts sampled episodes through the
+learner connector. The recipe uses RLlib's `lr` setting and rejects PyTorch
+learning-rate scheduler overrides before startup.
 
 The action distribution's `kl` is the chain-rule sum along the taken action's
 prefix: the anchor factor's KL, plus the value factor's KL given the taken
@@ -415,6 +418,10 @@ encoder:
   to every row of the complete episode before batching and minibatching. The
   terminal quality-presence bit masks out the quality target for an infeasible
   episode. RLlib's loss mask excludes any artificial rows it adds for GAE.
+  The count losses are averaged over valid transitions. The quality loss is
+  averaged over transitions with a quality target. A minibatch with no
+  quality targets across the learners leaves the quality head's optimizer
+  state and weights untouched.
 
 The pooled embedding concatenates the mean, the sum divided by the square
 root of the row count, and the elementwise maximum over a graph's encoded
@@ -442,6 +449,13 @@ loss. The outcome heads read a detached leaf of the pooled embedding. The
 training forward exposes the original differentiable embedding, so the
 learner can propagate each loss's gradient on the leaf into the shared
 encoder separately. Each **outcome channel** has a priority and budget.
+For distributed PPO, each outcome gradient is reduced across the learner
+ranks before projection. Each loss is normalized by the global count of
+valid transitions with a target for that head. PPO row weighting wraps
+RLlib's PPO loss independently of the outcome losses.
+RLlib clips the main channel before the learner adds the resulting encoder
+contributions. The heads receive their own loss gradients independently of
+that PPO clipping, projection, and capping.
 
 | Channel | Budget |
 |---|---:|
@@ -450,9 +464,9 @@ encoder separately. Each **outcome channel** has a priority and budget.
 | unrouted | 2% |
 | quality | 1% |
 
-On every encoder tensor, in priority order, a channel's raw gradient `g` is
-replaced by its nearest gradient that has no negative inner product with the
-clipped main gradient or with any higher channel's final gradient:
+On every encoder tensor, in priority order, the learner projects a channel's
+raw gradient `g` toward the nearest gradient with no negative inner product
+with the clipped main gradient or any higher channel's final gradient:
 
 ```text
 R        = rows: clipped main gradient, then each higher channel's final
@@ -460,19 +474,27 @@ R        = rows: clipped main gradient, then each higher channel's final
 project(g) = g + R^T l,  l = argmin over l >= 0 of |g + R^T l|
 ```
 
-A component that agrees with the references is kept; only opposition is
-removed. `l` is solved as nonnegative least squares after a QR reduction of
-`R^T`, so nearly parallel references keep their conditioning. The projected
-channel is then capped at its budget, as a fraction of the clipped main
-gradient, per tensor and globally over the encoder. Conflict is judged on the
-capped result: a capped tensor that still has a negative inner product with
-the main gradient or a higher channel contributes nothing on that tensor.
+A component that agrees with the references is kept. `l` is solved as
+nonnegative least squares after a double-precision QR reduction of `R^T`,
+which avoids squaring the condition number. The solver drops zero references,
+checks each independent active set for primal feasibility and nonnegative
+multipliers, and chooses the smallest residual in a fixed order. The numerical
+projection is optimal to within `_PROJECTION_TOLERANCE`. Norm comparisons use
+scaled operands at extreme magnitudes. The learner caps the projected channel
+at its budget as a fraction of the clipped main gradient, per tensor and
+globally over the encoder. It certifies feasibility after rounding to the
+stored gradient dtype. It checks each dot product on the stored operands,
+using the individual product exponents and a bound on rounding and omitted
+terms.
+A tensor contributes zero if any dot product is negative or its sign cannot
+be certified as nonnegative.
 
 The outcome heads' own parameters, and the actor hardware head's
 anchor-conditioned terms (the bilinear term and `PairResidual`), each form an
 optimizer parameter group at 10 times the scheduled learning rate. At the
 base rate they stay near their initialization. Every other parameter uses
-the scheduled rate.
+the scheduled rate. The learner applies the multipliers when RLlib sets the
+initial rate and when its schedule advances.
 
 ### Initialization
 
@@ -515,7 +537,8 @@ are sealed. The driver passes the corpus directory, resolved native
 environment config, and typed `CorrectionCurriculumBinding` to
 `CorrectionPPOConfig.seal_sampling`. The driver adopts the Train manifest
 and verifies the corpus digest and projected environment fingerprint against
-the curriculum binding. The config carries the identity as a canonical hex
+the curriculum binding. The recipe initializes the outcome priors from that
+same Train manifest. The config carries the identity as a canonical hex
 string and the corpus directory as an absolute path. The directory contains
 the manifests, roots, and artifact store and must be accessible to Tune drivers
 and workers. A fresh driver verifies that source before Tune placement and
@@ -536,9 +559,12 @@ Learners receive only complete, terminated episodes. The recipe sets RLlib's
 collecting whole episodes, and the LearnerGroup balances transition counts
 across learners without splitting episodes. The learner connector uses
 RLlib's terminal flags and GAE over the real transitions of each episode.
-After GAE, learners pad epochs to equal minibatch counts across ranks.
+Outcome targets are broadcast before batching. After GAE, learners pad epochs
+to equal minibatch counts across ranks.
 Each real transition contributes once per epoch. PPO masks padding and
-weights rank-local losses by their number of valid transitions. RLlib's
+weights rank-local losses by their number of valid transitions. The same
+learner uses the original mask for the outcome channels, including on a rank
+with an all-padding minibatch. RLlib's
 trained-transition counters, including the iteration stopping threshold,
 count only those valid rows.
 

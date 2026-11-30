@@ -18,16 +18,28 @@ from ray.rllib.connectors.learner import (
 )
 from ray.rllib.core.rl_module.rl_module import RLModuleSpec
 from ray.rllib.env.single_agent_env_runner import SingleAgentEnvRunner
+from ray.tune.result import STDERR_FILE, STDOUT_FILE, TRIAL_INFO
 
 from .connectors import (
     PadPPOEpoch,
     WholeEpisodeLearnerGroup,
     WholeEpisodeLossMask,
-    WholeEpisodePPOTorchLearner,
     require_complete_episodes,
+    whole_episode_ppo_loss,
 )
 from .cursors import COMPONENT_EPISODE_CURSORS, CorrectionEpisodeCursors
+from .learner import (
+    PPO_LOSS_WEIGHTING,
+    _KL_COEFFICIENT_FLOOR,
+    CorrectionPPOTorchLearner,
+    validate_training_inputs,
+)
 from .module import CorrectionRLModule
+from .outcome_targets import (
+    OUTCOME_PRIORS,
+    AddCorrectionOutcomeTargets,
+    outcome_priors_from_manifest,
+)
 from .sampling import (
     SealedCorrectionEnv,
     TrainRunnerInputs,
@@ -88,7 +100,7 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
         # actors. Set it here in the isolated process before module creation.
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
         self._episode_cursors = env_creator.cursor_handle
-        self._environment_view, self._corpus = adopt_sampling_source(
+        self._environment_view, self._corpus, _ = adopt_sampling_source(
             identity, env_creator.corpus_directory
         )
         super().__init__(config=config.copy(), **kwargs)
@@ -251,6 +263,23 @@ class CorrectionPPOConfig(PPOConfig):
         super().__init__(algo_class=algo_class or CorrectionPPO)
         self._sampling_seal = None
         self._sampling_corpus_directory = None
+        self.training(
+            gamma=1,
+            lambda_=0.97,
+            clip_param=0.1,
+            num_epochs=6,
+            use_kl_loss=True,
+            kl_coeff=_KL_COEFFICIENT_FLOOR,
+            kl_target=0.005,
+            entropy_coeff=0,
+            vf_loss_coeff=3,
+            vf_clip_param=16,
+            lr=[[0, 1e-7], [100_000, 3e-5]],
+            grad_clip=40,
+            grad_clip_by="global_norm",
+            train_batch_size_per_learner=8192,
+            minibatch_size=4096,
+        )
         self.environment(
             SealedCorrectionEnv,
             disable_env_checking=True,
@@ -266,7 +295,10 @@ class CorrectionPPOConfig(PPOConfig):
             batch_mode="complete_episodes",
             rollout_fragment_length=64,
         )
-        self.learners(add_default_connectors_to_learner_pipeline=False)
+        self.learners(
+            add_default_connectors_to_learner_pipeline=False,
+            learner_config_dict={PPO_LOSS_WEIGHTING: whole_episode_ppo_loss},
+        )
         self.fault_tolerance(restart_failed_sub_environments=True)
         self.rl_module(rl_module_spec=RLModuleSpec(module_class=CorrectionRLModule))
 
@@ -282,15 +314,29 @@ class CorrectionPPOConfig(PPOConfig):
         """Adopt the corpus and bind the prepared curriculum before requesting resources."""
         if self.sampling_seal is not None:
             raise ValueError("correction sampling inputs are already sealed")
-        self._sampling_seal, self._sampling_corpus_directory = seal_sampling(
+        identity, directory, manifest = seal_sampling(
             corpus_directory, environment_config, curriculum
         )
+        priors = outcome_priors_from_manifest(manifest)
+        self.rl_module(model_config={**self.model_config, OUTCOME_PRIORS: priors})
+        self._sampling_seal = identity
+        self._sampling_corpus_directory = directory
         return self
 
     def get_default_learner_class(self):
-        return WholeEpisodePPOTorchLearner
+        return CorrectionPPOTorchLearner
+
+    def update_from_dict(self, config_dict):
+        # PPOConfig accepts arbitrary new attributes from a dict by default.
+        # Restrict training settings while allowing Tune's runtime metadata.
+        runtime_keys = {TRIAL_INFO, STDOUT_FILE, STDERR_FILE, "multiagent"}
+        for key in config_dict.keys() - runtime_keys:
+            if not hasattr(self, self._translate_special_keys(key, warn_deprecated=False)):
+                raise ValueError(f"unknown correction training setting {key!r}")
+        return super().update_from_dict(config_dict)
 
     def validate(self):
+        validate_training_inputs(self)
         require_sampling_source(self)
         _require_separate_validation(self)
         if self.evaluation_config:
@@ -318,7 +364,8 @@ class CorrectionPPOConfig(PPOConfig):
             or not self.use_gae
             or self.add_default_connectors_to_learner_pipeline
             or self.num_aggregator_actors_per_learner
-            or not issubclass(self.learner_class, WholeEpisodePPOTorchLearner)
+            or not issubclass(self.learner_class, CorrectionPPOTorchLearner)
+            or self.learner_config_dict.get(PPO_LOSS_WEIGHTING) is not whole_episode_ppo_loss
         ):
             raise ValueError("correction PPO requires its single-agent whole-episode pipeline")
 
@@ -340,6 +387,7 @@ class CorrectionPPOConfig(PPOConfig):
         pipeline = super().build_learner_connector(
             input_observation_space, input_action_space, device=device
         )
+        pipeline.prepend(AddCorrectionOutcomeTargets())
         pipeline.prepend(WholeEpisodeLossMask())
         pipeline.append(AddObservationsFromEpisodesToBatch(as_learner_connector=True))
         pipeline.append(AddColumnsFromEpisodesToTrainBatch())
