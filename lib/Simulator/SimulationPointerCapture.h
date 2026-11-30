@@ -14,9 +14,9 @@ threadMemorySourceForRoot(const dataflow::CanonicalLogicalMemoryRootView &root,
                           detail::ResolvedLaunchContext &context);
 
 /// Return an SSA base known to originate at a finite allocation on every
-/// direct call path. The base is available at the native memory-root callback.
+/// direct call path. The native instrumentation binds this value at the
+/// callback through the supplied closed path or by rematerializing a global.
 mlir::Value nativeCaptureAllocationBase(mlir::Value pointer,
-                                        mlir::Operation *callback,
                                         llvm::StringRef entrySymbol,
                                         llvm::ArrayRef<mlir::LLVM::CallOp>
                                             invocationPath = {});

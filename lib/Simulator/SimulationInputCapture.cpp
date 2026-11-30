@@ -12,6 +12,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Dominance.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
@@ -425,42 +426,16 @@ static bool isWriteOnlyStackSlot(mlir::Value slot) {
          });
 }
 
-static mlir::Value readOnlyGlobalPointerInitializer(mlir::LLVM::LoadOp load) {
-  if (load.getVolatile_() ||
-      load.getOrdering() != mlir::LLVM::AtomicOrdering::not_atomic)
-    return {};
-  mlir::Value source = load.getAddr();
-  while (auto gep = source.getDefiningOp<mlir::LLVM::GEPOp>()) {
-    auto offset = constantGepByteOffset(gep);
-    if (!offset) {
-      llvm::consumeError(offset.takeError());
-      return {};
-    }
-    if (*offset != 0)
-      return {};
-    source = gep.getBase();
-  }
-  auto address = source.getDefiningOp<mlir::LLVM::AddressOfOp>();
-  if (!address)
-    return {};
-  auto global =
-      mlir::SymbolTable::lookupNearestSymbolFrom<mlir::LLVM::GlobalOp>(
-          address, address.getGlobalNameAttr());
-  if (!global || !global.getInitializerBlock() ||
-      (!global.getDsoLocal() &&
-       global.getLinkage() != mlir::LLVM::Linkage::Internal &&
-       global.getLinkage() != mlir::LLVM::Linkage::Private))
-    return {};
-
+static bool hasReadOnlyGlobalUses(mlir::LLVM::GlobalOp global) {
   auto uses = mlir::SymbolTable::getSymbolUses(
       global, global->getParentOfType<mlir::ModuleOp>());
   if (!uses)
-    return {};
+    return false;
   llvm::SmallVector<mlir::Value> pending;
   for (const auto &use : *uses) {
     auto user = llvm::dyn_cast<mlir::LLVM::AddressOfOp>(use.getUser());
     if (!user)
-      return {};
+      return false;
     pending.push_back(user.getResult());
   }
   llvm::DenseSet<mlir::Value> visited;
@@ -476,26 +451,60 @@ static mlir::Value readOnlyGlobalPointerInitializer(mlir::LLVM::LoadOp load) {
           isWriteOnlyStackSlot(store.getAddr()))
         continue;
       if (!llvm::isa<mlir::LLVM::GEPOp, mlir::LLVM::BitcastOp>(user))
-        return {};
+        return false;
       pending.push_back(user->getResult(0));
     }
   }
+  return true;
+}
+
+static mlir::Value readOnlyGlobalPointerInitializer(mlir::LLVM::LoadOp load) {
+  if (load.getVolatile_() ||
+      load.getOrdering() != mlir::LLVM::AtomicOrdering::not_atomic)
+    return {};
+  const auto slot = frontend::analysis::resolveLinearPointerAddress(
+      load.getAddr(), load.getType());
+  if (!slot || !slot->terms.empty() || slot->byteBias < 0)
+    return {};
+  auto address = slot->root.getDefiningOp<mlir::LLVM::AddressOfOp>();
+  if (!address)
+    return {};
+  auto global =
+      mlir::SymbolTable::lookupNearestSymbolFrom<mlir::LLVM::GlobalOp>(
+          address, address.getGlobalNameAttr());
+  if (!global || !global.getInitializerBlock() ||
+      global.getExternallyInitialized() ||
+      (!global.getDsoLocal() &&
+       global.getLinkage() != mlir::LLVM::Linkage::Internal &&
+       global.getLinkage() != mlir::LLVM::Linkage::Private) ||
+      (!global.getConstant() && !hasReadOnlyGlobalUses(global)))
+    return {};
 
   auto returned = llvm::dyn_cast<mlir::LLVM::ReturnOp>(
       global.getInitializerBlock()->getTerminator());
   if (!returned || returned.getNumOperands() != 1)
     return {};
   mlir::Value initializer = returned.getOperand(0);
+  const auto byteOffset = static_cast<std::uint64_t>(slot->byteBias);
   if (initializer.getType() == load.getType())
-    return initializer;
+    return byteOffset == 0 ? initializer : mlir::Value{};
   auto structure = llvm::dyn_cast<mlir::LLVM::LLVMStructType>(initializer.getType());
-  if (!structure || structure.isOpaque() || structure.getBody().empty() ||
-      structure.getBody().front() != load.getType())
+  if (!structure || structure.isOpaque())
     return {};
-  // The loaded slot is at offset zero, the start of the first struct field.
+  std::optional<unsigned> field;
+  for (auto [ordinal, type] : llvm::enumerate(structure.getBody())) {
+    if (type == load.getType() &&
+        frontend::analysis::getFixedStructFieldOffset(global, structure,
+                                                      ordinal) == byteOffset) {
+      field = ordinal;
+      break;
+    }
+  }
+  if (!field)
+    return {};
   while (auto insert = initializer.getDefiningOp<mlir::LLVM::InsertValueOp>()) {
     auto position = insert.getPosition();
-    if (position.size() == 1 && position.front() == 0)
+    if (position.size() == 1 && position.front() == *field)
       return insert.getValue();
     initializer = insert.getContainer();
   }
@@ -504,6 +513,14 @@ static mlir::Value readOnlyGlobalPointerInitializer(mlir::LLVM::LoadOp load) {
 
 using OperationPointerVisit =
     std::tuple<mlir::Value, mlir::Value, mlir::Operation *>;
+
+template <typename Select> mlir::Value constantPointerChoice(Select select) {
+  llvm::APInt condition;
+  if (!mlir::matchPattern(select.getCondition(),
+                          mlir::m_ConstantInt(&condition)))
+    return {};
+  return condition.isZero() ? select.getFalseValue() : select.getTrueValue();
+}
 
 mlir::LLVM::LLVMFuncOp enclosingLlvmCallable(mlir::Value value) {
   mlir::Operation *scope = value.getDefiningOp();
@@ -614,6 +631,8 @@ llvm::Error collectOperationPointerRoots(
     return collect(cast.getInputs().front());
   }
   if (auto select = pointer.getDefiningOp<mlir::arith::SelectOp>()) {
+    if (mlir::Value chosen = constantPointerChoice(select))
+      return collect(chosen);
     if (llvm::Error error = collectOperationPointerRoots(
             select.getTrueValue(), visited, roots, invocationPath, storedMemory,
             returnProjectionCalls, captureBase, staticByteOffset))
@@ -623,6 +642,8 @@ llvm::Error collectOperationPointerRoots(
         returnProjectionCalls, captureBase, staticByteOffset);
   }
   if (auto select = pointer.getDefiningOp<mlir::LLVM::SelectOp>()) {
+    if (mlir::Value chosen = constantPointerChoice(select))
+      return collect(chosen);
     if (llvm::Error error = collectOperationPointerRoots(
             select.getTrueValue(), visited, roots, invocationPath, storedMemory,
             returnProjectionCalls, captureBase, staticByteOffset))
@@ -824,6 +845,16 @@ llvm::Expected<ResolvedOperationObject> resolveOperationObject(
 
 bool proveAllocationBase(mlir::Value value, llvm::StringRef entrySymbol,
                          llvm::DenseSet<mlir::Value> &active) {
+  const auto proveChoice = [&](auto select) {
+    if (mlir::Value chosen = constantPointerChoice(select))
+      return proveAllocationBase(chosen, entrySymbol, active);
+    return proveAllocationBase(select.getTrueValue(), entrySymbol, active) &&
+           proveAllocationBase(select.getFalseValue(), entrySymbol, active);
+  };
+  if (auto select = value.getDefiningOp<mlir::LLVM::SelectOp>())
+    return proveChoice(select);
+  if (auto select = value.getDefiningOp<mlir::arith::SelectOp>())
+    return proveChoice(select);
   if (auto cast = value.getDefiningOp<mlir::LLVM::BitcastOp>())
     return proveAllocationBase(cast.getArg(), entrySymbol, active);
   if (auto gep = value.getDefiningOp<mlir::LLVM::GEPOp>()) {
@@ -1701,8 +1732,18 @@ deriveOperationSimulationInputCapturePlan(
 }
 
 mlir::Value capture_detail::nativeCaptureAllocationBase(
-    mlir::Value pointer, mlir::Operation *callback, llvm::StringRef entrySymbol,
+    mlir::Value pointer, llvm::StringRef entrySymbol,
     llvm::ArrayRef<mlir::LLVM::CallOp> invocationPath) {
+  llvm::DenseSet<mlir::Value> active;
+  // The selected pointer can itself be a base even when its arms come from
+  // different objects. Preserve that runtime choice in the capture operand.
+  mlir::Value localBase = pointer;
+  while (auto gep = localBase.getDefiningOp<mlir::LLVM::GEPOp>())
+    localBase = gep.getBase();
+  if (localBase.getType() == pointer.getType() &&
+      proveAllocationBase(localBase, entrySymbol, active))
+    return localBase;
+
   llvm::DenseMap<OperationPointerVisit, std::uint64_t> visited;
   llvm::SmallVector<OperationPointerOrigin, 4> roots;
   std::unique_ptr<frontend::analysis::StoredMemoryProvenance> storedMemory;
@@ -1711,18 +1752,20 @@ mlir::Value capture_detail::nativeCaptureAllocationBase(
     llvm::consumeError(std::move(error));
     return {};
   }
-  if (roots.size() != 1 || roots.front().staticByteOffset != 0)
+  if (roots.size() != 1)
     return {};
-  mlir::Value base = roots.front().captureBase;
-  auto callable = callback->getParentOfType<mlir::LLVM::LLVMFuncOp>();
-  if (!callable || base.getType() != pointer.getType() ||
-      enclosingLlvmCallable(base) != callable ||
-      !mlir::DominanceInfo(callable).dominates(base, callback))
+  const OperationPointerOrigin &origin = roots.front();
+  if (!proveAllocationBase(origin.staticRoot, entrySymbol, active))
     return {};
-  llvm::DenseSet<mlir::Value> active;
-  return proveAllocationBase(roots.front().staticRoot, entrySymbol, active)
-             ? base
-             : mlir::Value{};
+  // A global base is available by symbol even when a descriptor contains an
+  // interior address or an initializer supplied it from a different callable.
+  mlir::Value base = origin.staticRoot;
+  if (!base.getDefiningOp<mlir::LLVM::AddressOfOp>()) {
+    if (origin.staticByteOffset != 0)
+      return {};
+    base = origin.captureBase;
+  }
+  return base && base.getType() == pointer.getType() ? base : mlir::Value{};
 }
 
 } // namespace loom::sim

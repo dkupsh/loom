@@ -211,17 +211,8 @@ public:
         if (!destination || *offset != *destination ||
             !invocationOrdered(write, effect.frame, read, &frame))
           continue;
-        Frame *current = &frame;
-        mlir::Operation *point = read;
-        bool preserves = true;
-        while (current != effect.frame && current->caller) {
-          preserves &=
-              noInterveningWrite(nullptr, point, *current, *location, true);
-          point = current->start;
-          current = current->caller;
-        }
-        if (!preserves || current != effect.frame ||
-            !noInterveningWrite(write, point, *current, *location, true))
+        if (!preservesCallInterval(write, *effect.frame, read, frame,
+                                   *location))
           continue;
         if (local && local != write.getValue())
           return StoredPointerRefusal::DistinctPointerOrigins;
@@ -1234,6 +1225,75 @@ private:
       current = parent;
     }
     return false;
+  }
+
+  bool preservesCallInterval(mlir::Operation *write, Frame &writer,
+                             mlir::Operation *read, Frame &reader,
+                             const Address &location) {
+    llvm::SmallDenseSet<Frame *, 8> ancestors;
+    for (Frame *frame = &reader; frame; frame = frame->caller)
+      ancestors.insert(frame);
+    Frame *common = &writer;
+    while (common && !ancestors.contains(common))
+      common = common->caller;
+    if (!common)
+      return false;
+
+    for (Frame *frame = &writer; frame != common; frame = frame->caller) {
+      // A completed direct initializer may establish a field in a later
+      // sibling invocation. Prove the store executes and survives to return.
+      mlir::Operation *exit = frame->entry()->getTerminator();
+      if (frame->hasUnretiredAsyncEffect ||
+          !llvm::isa<mlir::LLVM::CallOp>(frame->start) ||
+          !llvm::isa<mlir::LLVM::ReturnOp>(exit) ||
+          !preservesWriteThroughReturn(write, exit, *frame, location))
+        return false;
+      write = frame->completion;
+    }
+    for (Frame *frame = &reader; frame != common; frame = frame->caller) {
+      if (!noInterveningWrite(nullptr, read, *frame, location, true))
+        return false;
+      read = frame->start;
+    }
+    return noInterveningWrite(write, read, *common, location, true);
+  }
+
+  bool preservesWriteThroughReturn(mlir::Operation *write,
+                                   mlir::Operation *exit, Frame &frame,
+                                   const Address &location) {
+    if (write->getBlock() != frame.entry()) {
+      Path actuals;
+      for (Frame *current = &frame; current->caller; current = current->caller)
+        for (auto [argument, operand] :
+             llvm::zip(current->entry()->getArguments(), current->actuals()))
+          actuals.aliases[argument] = operand;
+      while (write->getBlock() != frame.entry()) {
+        mlir::Operation *parent = write->getParentOp();
+        mlir::Region *executed = nullptr;
+        if (auto branch = llvm::dyn_cast<mlir::scf::IfOp>(parent)) {
+          if (auto selected = evaluate(branch.getCondition(), actuals))
+            executed = selected->isZero() ? &branch.getElseRegion()
+                                          : &branch.getThenRegion();
+        } else if (auto branch =
+                       llvm::dyn_cast<mlir::scf::IndexSwitchOp>(parent)) {
+          if (auto selected = evaluate(branch.getArg(), actuals)) {
+            executed = &branch.getDefaultRegion();
+            for (auto [ordinal, value] : llvm::enumerate(branch.getCases()))
+              if (*selected == llvm::APInt(selected->getBitWidth(), value,
+                                           /*isSigned=*/true)) {
+                executed = &branch.getCaseRegions()[ordinal];
+                break;
+              }
+          }
+        }
+        if (executed != write->getParentRegion() ||
+            !noInterveningWrite(write, write->getBlock()->getTerminator(),
+                                frame, location, true))
+          return false;
+        write = parent;
+      }
+    }
+    return noInterveningWrite(write, exit, frame, location, true);
   }
 
   void deriveReloadEquivalences(bool finiteWrites = false) {

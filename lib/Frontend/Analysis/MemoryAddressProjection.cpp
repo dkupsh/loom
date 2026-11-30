@@ -820,4 +820,25 @@ std::optional<std::uint64_t> getFixedAllocationStride(mlir::Operation *scope,
   return getMLIRAllocByteSize(mlir::DataLayout::closest(scope), type);
 }
 
+std::optional<std::uint64_t>
+getFixedStructFieldOffset(mlir::Operation *scope,
+                          mlir::LLVM::LLVMStructType type, unsigned ordinal) {
+  if (type.isOpaque() || ordinal >= type.getBody().size())
+    return std::nullopt;
+  if (auto layout = getModuleLLVMDataLayout(scope)) {
+    llvm::LLVMContext context;
+    mlir::LLVM::TypeToLLVMIRTranslator translator(context);
+    auto *translated = llvm::dyn_cast_or_null<llvm::StructType>(
+        translator.translateType(type));
+    if (!translated || !translated->isSized())
+      return std::nullopt;
+    auto offset =
+        layout->getStructLayout(translated)->getElementOffset(ordinal);
+    return offset.isScalable() ? std::nullopt
+                               : std::optional(offset.getFixedValue());
+  }
+  return getStructElementOffset(mlir::DataLayout::closest(scope), type,
+                                ordinal);
+}
+
 } // namespace loom::frontend::analysis
