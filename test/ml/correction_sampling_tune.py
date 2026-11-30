@@ -44,6 +44,8 @@ class ResumeCorrectionPPO(CorrectionPPO):
 
 def start(fixture, scratch):
     env_config, _, binding, _ = prepare_corpus(scratch / "tune_corpus", fixture)
+    blob_store = scratch / "tune_checkpoint_blobs"
+    blob_store.mkdir()
     interrupt = scratch / "interrupt"
     interrupt.touch()
     config = (
@@ -55,6 +57,7 @@ def start(fixture, scratch):
         .training(train_batch_size_per_learner=4, minibatch_size=2, num_epochs=1)
         .callbacks(Audit)
         .debugging(seed=0)
+        .checkpoint_provenance(blob_store=blob_store)
         .seal_sampling(corpus_directory=scratch / "tune_corpus",
                        environment_config=env_config, curriculum=binding)
     )
@@ -78,7 +81,8 @@ def start(fixture, scratch):
 
 def restore(scratch):
     return restore_correction_tuner(
-        scratch / "resume", trainable=ResumeCorrectionPPO, resume_errored=True,
+        scratch / "resume", blob_store=scratch / "tune_checkpoint_blobs",
+        trainable=ResumeCorrectionPPO, resume_errored=True,
     )
 
 
@@ -119,13 +123,13 @@ def refuse_invalid_corpus(scratch):
                 path.write_bytes(raw)
         assert snapshots() == original
         checkpoint, = experiment.glob("*/checkpoint_*")
-        with edit_checkpoint_training_state(checkpoint, warm_start_corpus_digests=["0" * 64]):
-            assert "lineage carries a different corpus" in expect_refusal(
+        with edit_checkpoint_training_state(checkpoint, checkpoint_identity="0" * 64):
+            assert "cannot verify correction checkpoint" in expect_refusal(
                 lambda: restore(scratch), CorrectionTuneRestoreError
             )
         tune_restore.assert_not_called()
         assert snapshots() == original
-    print("Tune refused corpus changes and foreign checkpoint lineage", flush=True)
+    print("Tune refused corpus changes and an unpublished checkpoint identity", flush=True)
 
 
 def resume(scratch):

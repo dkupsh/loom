@@ -22,6 +22,7 @@ class CorrectionTuneRestoreError(RuntimeError):
 def restore_correction_tuner(
     path,
     *,
+    blob_store,
     trainable=CorrectionPPO,
     resume_unfinished=True,
     resume_errored=False,
@@ -31,6 +32,7 @@ def restore_correction_tuner(
     path = os.fspath(path)
     context = f"experiment {path}"
     try:
+        trusted_store = Path(blob_store).resolve(strict=True)
         filesystem, fs_path = get_fs_and_path(path, storage_filesystem)
         snapshot = _find_newest_experiment_checkpoint(fs_path, fs=filesystem)
         if snapshot is None:
@@ -46,6 +48,9 @@ def restore_correction_tuner(
             trial = json.loads(trial_json)
             context = f"trial {trial['trial_id']} in experiment {path}"
             config = trial["config"]
+            saved_store = Path(config["_checkpoint_blob_store"]).resolve(strict=True)
+            if saved_store != trusted_store:
+                raise ValueError("saved trial uses a different checkpoint BlobStore")
             identity, directory = config["_sampling_seal"], config["_sampling_corpus_directory"]
             source = (identity, directory)
             if source not in verified:
@@ -70,7 +75,9 @@ def restore_correction_tuner(
                 storage.experiment_dir_name = experiment.name
                 saved_trial.set_storage(storage)
                 checkpoint = saved_trial.checkpoint
-                require_correction_checkpoint(checkpoint.path, checkpoint.filesystem, config=config)
+                require_correction_checkpoint(
+                    checkpoint.path, checkpoint.filesystem, config=config, blob_store=trusted_store,
+                )
     except Exception as error:
         raise CorrectionTuneRestoreError(f"cannot verify correction Tune {context}: {error}") from error
 

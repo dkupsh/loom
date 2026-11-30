@@ -634,26 +634,40 @@ state.
 
 Loom stores correction training state in three RLlib components.
 `correction_training_state` records the sampling seal, which encodes the
-corpus digest and environment fingerprint, and the corpus digests of runs
-in the warm-start lineage. `correction_curriculum` owns the curriculum
+corpus digest and environment fingerprint, and the checkpoint identity.
+`correction_curriculum` owns the curriculum
 stage, window, and pending outcomes. `correction_episode_cursors` owns each
 `(env runner, vector)` slot's next local episode index.
 
-Full restore and Tune resume require all three components. Preflight
-compares the checkpoint's seal with the running configuration and verifies
-the seal and lineage recorded in the components before RLlib restores any
-state. A checkpoint missing `correction_training_state` lacks the lineage
-required for restore. In-progress episodes are discarded. Each resumed
-slot starts a new episode at its saved next index.
+The checkpoint identity is the SHA-256 of a canonical JSON record containing
+the sampling seal, corpus digest, learner weight digest, and parent checkpoint
+identity. The learner weight digest covers every named weight's checkpoint
+dtype, shape, and logical bytes in name order. Saves publish the identity
+record to Loom's BlobStore. The first checkpoint of a cold run has no parent. Subsequent saves
+link to the last verified save or restore, and a warm start establishes its
+source checkpoint as the parent of the next save.
 
-`CorrectionPPO.warm_start_from_checkpoint` takes a source Algorithm
-checkpoint and uses RLlib's component restore to load only its learner
-module weights. It uses the same preflight, requiring the source corpus
-digest and environment fingerprint to match the target run. Every recorded
-ancestor must also have the same corpus digest. A foreign digest could
-indicate exposure to the current holdouts and causes refusal before any
-weights are loaded. A successful warm start records the source checkpoint's
-lineage and its own corpus digest in the target's next checkpoint.
+`CorrectionPPOConfig.checkpoint_provenance(blob_store=...)` configures a
+provisioned BlobStore outside the checkpoint directory. The run and claim
+drivers obtain the store location independently of the checkpoint and restrict
+publication to trusted writers. `CorrectionPPO.from_checkpoint` and
+`restore_correction_tuner` take the trusted store location from the caller.
+
+Full restore, selective restore, Tune resume, and warm start verify the parent
+Algorithm checkpoint before loading state. Preflight requires the learner
+subtree and all three correction components. It compares the sampling seal
+with the run's, hashes the saved learner tensors, and resolves every link
+through the configured BlobStore. A missing identity, missing link, changed
+weights, or foreign corpus digest causes refusal. The lineage is installed
+only after every learner acknowledges the restore and reports the expected
+weight digest. Any learner or runner synchronization failure prevents the
+algorithm from continuing until a successful full restore.
+
+In-progress episodes are discarded. Each resumed slot starts a new episode
+at its saved next index. `CorrectionPPO.warm_start_from_checkpoint` loads the
+verified learner module weights and synchronizes every runner before sampling
+resumes. The target keeps its optimizer, curriculum, and cursor state. A
+standalone lineage component cannot be restored.
 
 A checkpoint is not a bundle and is never imported into the semantic stack.
 
@@ -661,6 +675,13 @@ A checkpoint is not a bundle and is never imported into the semantic stack.
 
 Export turns a checkpoint's actor into a bundle using the
 [canonical CPU worker](spec-ml-correction-policy.md#recipe).
+
+Call `require_correction_checkpoint` with the independently configured
+BlobStore before export. Export uses the returned verified weights and passes
+the corresponding `CheckpointProvenance` value to the Validation or Test
+claim gate. The gate must require this provenance, verify the identity chain
+through the trusted BlobStore, and require every recorded corpus digest to
+match the claim corpus.
 
 1. Call `script_actor` with the checkpoint actor and the `loom_contract`
    contents. Its fresh worker scripts an evaluation-mode copy and saves
