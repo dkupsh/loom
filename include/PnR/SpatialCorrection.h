@@ -233,7 +233,8 @@ struct SpatialPnrCorrectionInputs final {
   /// Slot inventory from the trace-adoption owner.
   std::optional<SpatialCorrectionReplay> replay;
   /// Called with completed transitions even when this slot was interrupted.
-  /// The caller owns any durable record and the reducer's final slot class.
+  /// This observer runs before the reducer determines the slot's stop class.
+  /// Durable trace publication belongs to the invocation.
   llvm::function_ref<void(std::uint32_t,
                           llvm::ArrayRef<SpatialCorrectionAction>,
                           std::optional<SpatialCorrectionEnding>)>

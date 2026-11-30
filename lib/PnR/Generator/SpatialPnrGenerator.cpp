@@ -2,6 +2,7 @@
 
 #include "Common/ArtifactLocalReference.h"
 #include "Common/MappingDebugLog.h"
+#include "Fabric/Identity/FabricRefText.h"
 #include "LearnedPolicy/CorrectionPolicyContract.h"
 #include "Mapping/Artifact/MappingProgressAnalysis.h"
 #include "PnR/FabricTopologyQualityDiagnostic.h"
@@ -501,8 +502,122 @@ spatialPnrInterruptionStageSpelling(SpatialPnrInterruptionStage stage) {
   llvm_unreachable("unknown Spatial PnR interruption stage");
 }
 
-
 namespace {
+
+std::optional<SpatialCorrectionSlotStop>
+classifySpatialCorrectionSlot(const SpatialRestartResult &restart,
+                              bool contributesToResult) {
+  using Disposition = SpatialRestartDisposition;
+  if (restart.disposition == Disposition::Internal) {
+    if (contributesToResult ||
+        restart.internalReason ==
+            InternalSpatialPnrGenerationReason::AccountingOverflow)
+      return std::nullopt;
+    return SpatialCorrectionSlotStop::SuffixFailed;
+  }
+  // The prefix closure can leave a verified candidate waiting for its
+  // publication decision even though the restart tail already finished.
+  if (restart.disposition == Disposition::Interrupted ||
+      (!contributesToResult && restart.disposition == Disposition::Candidate))
+    return SpatialCorrectionSlotStop::Interrupted;
+  return SpatialCorrectionSlotStop::Completed;
+}
+
+struct SpatialCorrectionInvocationTrace final {
+  std::optional<ArtifactRootReference> policyBundle;
+  std::vector<SpatialCorrectionTraceSlot> slots;
+  std::vector<std::pair<std::uint64_t, SpatialCorrectionRestartTransitions>>
+      fatalSlots;
+};
+
+void appendCorrectionDecisions(
+    llvm::raw_ostream &stream, std::uint64_t ordinal,
+    llvm::ArrayRef<SpatialCorrectionTraceDecision> decisions) {
+  if (decisions.empty())
+    return;
+  stream << "\nrestart " << ordinal << " correction decisions:";
+  for (const auto &decision : decisions) {
+    stream << " (";
+    if (const auto *compute =
+            std::get_if<SpatialCorrectionTraceComputeValue>(&decision.value)) {
+      stream << "compute "
+             << std::get<mapping::TechComputeRealizationRef>(decision.anchor)
+                    .entity
+             << " -> ";
+      fabric::printFabricRef(stream, compute->occurrence);
+      stream << ", ";
+      fabric::printFabricRef(stream, compute->context);
+    } else {
+      stream
+          << "memory "
+          << std::get<mapping::TechMemoryRealizationRef>(decision.anchor).entity
+          << " -> ";
+      fabric::printFabricRef(
+          stream, std::get<fabric::FabricMemoryOccurrenceRef>(decision.value));
+    }
+    stream << ')';
+  }
+}
+
+SpatialPnrGenerationOutcome
+finishSpatialCorrectionInvocation(const SpatialPnrGenerationInputs &inputs,
+                                  SpatialPnrGenerationOutcome outcome,
+                                  SpatialCorrectionInvocationTrace recorded) {
+  if (!recorded.policyBundle)
+    return outcome;
+  if (auto *failure = std::get_if<InternalSpatialPnrGeneration>(&outcome)) {
+    llvm::raw_string_ostream stream(failure->diagnostic);
+    for (const auto &slot : recorded.slots)
+      appendCorrectionDecisions(stream, slot.restartOrdinal, slot.decisions);
+    for (const auto &[ordinal, transitions] : recorded.fatalSlots)
+      appendCorrectionDecisions(stream, ordinal, transitions.decisions);
+    return outcome;
+  }
+  auto traceOutcome = describeSpatialCorrectionTraceOutcome(outcome);
+  if (!traceOutcome)
+    return outcome;
+  assert(recorded.fatalSlots.empty() &&
+         "cannot publish an internal slot failure");
+  return std::visit(
+      [&](auto &result) -> SpatialPnrGenerationOutcome {
+        if constexpr (std::is_same_v<std::decay_t<decltype(result)>,
+                                     InvalidSpatialPnrGeneration> ||
+                      std::is_same_v<std::decay_t<decltype(result)>,
+                                     InternalSpatialPnrGeneration>) {
+          llvm_unreachable("unpublishable trace outcome");
+        } else {
+          std::vector<ArtifactRootReference> candidates;
+          if constexpr (std::is_same_v<std::decay_t<decltype(result)>,
+                                       GeneratedSpatialMappings> ||
+                        std::is_same_v<std::decay_t<decltype(result)>,
+                                       InterruptedSpatialPnrGeneration>)
+            candidates = result.candidates;
+          SpatialCorrectionTrace trace{
+              describeSpatialCorrectionTraceInvocation(inputs),
+              std::move(*recorded.policyBundle), *traceOutcome,
+              std::move(candidates), std::move(recorded.slots)};
+          auto published = publishSpatialCorrectionTrace(trace, inputs.store);
+          if (!published) {
+            auto error = published.takeError();
+            const bool artifactIO =
+                classifyArtifactError(error) == ArtifactErrorKind::StoreIO;
+            InternalSpatialPnrGeneration failure{
+                InternalSpatialPnrGenerationReason::Correction,
+                result.accounting, llvm::toString(std::move(error)),
+                artifactIO ? std::optional{SpatialPnrExecutionAbort::ArtifactIO}
+                           : std::nullopt};
+            llvm::raw_string_ostream stream(failure.diagnostic);
+            for (const auto &slot : trace.slots)
+              appendCorrectionDecisions(stream, slot.restartOrdinal,
+                                        slot.decisions);
+            return failure;
+          }
+          result.correctionTrace = std::move(*published);
+          return std::move(result);
+        }
+      },
+      outcome);
+}
 
 llvm::Expected<evaluation::FinalizedModelParameterBundle>
 admitSpatialCorrectionBundle(const SpatialCorrectionPolicyInput &input,
@@ -563,8 +678,9 @@ SpatialPnrGenerationOutcome spatialCorrectionBundleFailure(llvm::Error error) {
 }
 
 SpatialPnrGenerationOutcome
-generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
-                            llvm::ThreadPoolInterface *invocationWorkers) {
+runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
+                            llvm::ThreadPoolInterface *invocationWorkers,
+                            SpatialCorrectionInvocationTrace &trace) {
   const ExecutionResourceTracker resources;
   SpatialPnrGenerationAccounting accounting;
   if (inputs.maximumCandidatePublications &&
@@ -572,6 +688,10 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
     return InvalidSpatialPnrGeneration{
         InvalidSpatialPnrGenerationReason::FrozenInput, accounting,
         "maximum candidate publications must be positive"};
+  if (inputs.candidateWorkerCount == 0)
+    return InvalidSpatialPnrGeneration{
+        InvalidSpatialPnrGenerationReason::FrozenInput, accounting,
+        "candidate worker count must be positive"};
   ExecutionResourceBudget executionBudget = inputs.executionBudget;
   if (executionBudget.cpuCores && *executionBudget.cpuCores == 0)
     executionBudget.cpuCores.reset();
@@ -626,6 +746,7 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
       if (!parameters)
         return invalidInput("bundle has no adopted correction policy");
       scorer = &parameters->scorer();
+      trace.policyBundle = correction->policyBundle->reference;
     }
   }
 
@@ -643,10 +764,6 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
 
   const std::uint32_t restartCount =
       inputs.config.policy().search.initializer.seedAttemptCount;
-  if (inputs.candidateWorkerCount == 0)
-    return InvalidSpatialPnrGeneration{
-        InvalidSpatialPnrGenerationReason::FrozenInput, accounting,
-        "candidate worker count must be positive"};
   const bool firstVerifiedCandidate =
       inputs.config.policy().search.completionGoal ==
       ResolvedPnrCompletionGoal::FirstVerifiedCandidate;
@@ -671,14 +788,14 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
   }
   std::uint64_t correctionScratchBytes = 0;
   std::uint64_t workerScratchReservationBytes = 0;
-  std::uint64_t sharedCorrectionObservationBytes = 0;
+  std::uint64_t sharedCorrectionBytes = 0;
   std::uint64_t samplingSeed = 0;
   if (policy) {
     auto bound = detail::boundSpatialCorrectionStorage(*problem);
     if (!bound)
       return invalidInput(llvm::toString(bound.takeError()));
     correctionScratchBytes = bound->workerBytes;
-    sharedCorrectionObservationBytes = bound->sharedObservationBytes;
+    sharedCorrectionBytes = bound->sharedObservationBytes;
     if (scorer) {
       const auto inference =
           learned::boundCorrectionInference(*scorer, bound->inferenceShape);
@@ -691,10 +808,17 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
         return invalidInput("correction worker memory reservation overflows");
       correctionScratchBytes = *workerBytes;
       sharedPolicyBytes = inference->sharedBytes;
+      auto traceBytes = detail::boundSpatialCorrectionTraceStorage(*problem);
+      if (!traceBytes)
+        return invalidInput(llvm::toString(traceBytes.takeError()));
+      auto sharedCorrection =
+          llvm::checkedAddUnsigned(sharedCorrectionBytes, *traceBytes);
+      if (!sharedCorrection)
+        return invalidInput("shared correction memory reservation overflows");
+      sharedCorrectionBytes = *sharedCorrection;
     }
     const auto sharedProblemBytes = llvm::checkedAddUnsigned(
-        problem->statistics().context.retainedBytes,
-        sharedCorrectionObservationBytes);
+        problem->statistics().context.retainedBytes, sharedCorrectionBytes);
     const auto sharedBytes =
         sharedProblemBytes
             ? llvm::checkedAddUnsigned(sharedPolicyBytes, *sharedProblemBytes)
@@ -866,7 +990,7 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
       detail::resolveWorkerAllocation(
           inputs.candidateWorkerCount, restartCount, problem->statistics(),
           workerScratchReservationBytes, executionBudget, calibrateWorkerMemory,
-          sharedPolicyBytes, sharedCorrectionObservationBytes);
+          sharedPolicyBytes, sharedCorrectionBytes);
   if (calibrateWorkerMemory && !replay)
     workerAllocation.actualWorkerCount =
         std::max(1U, std::min(workerAllocation.actualWorkerCount,
@@ -883,7 +1007,8 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
 
   if (workerCount == 1) {
     while (firstPendingRestart <
-           (replay ? restartCount : resultPrefixEnd.load()))
+               (replay ? restartCount : resultPrefixEnd.load()) &&
+           (!scorer || !inputs.executionControl.stopRequested()))
       runRestart(firstPendingRestart++);
   } else {
     std::optional<llvm::DefaultThreadPool> ownedWorkers;
@@ -903,20 +1028,21 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
         restarts.wait();
       }
     } else {
-      std::atomic_uint32_t nextRestart{firstPendingRestart};
+      std::atomic_uint64_t nextRestart{firstPendingRestart};
       for (std::uint32_t worker = 0; worker != workerCount; ++worker)
         restarts.async([&] {
-          while (true) {
-            const std::uint32_t attempt =
+          while (!scorer || !inputs.executionControl.stopRequested()) {
+            const std::uint64_t attempt =
                 nextRestart.fetch_add(1, std::memory_order_relaxed);
             if (attempt >= restartCount)
               break;
-            runRestart(attempt);
+            runRestart(static_cast<std::uint32_t>(attempt));
           }
         });
       // Waiting runs child work in the borrowed pool without an idle parent.
       restarts.wait();
-      firstPendingRestart = restartCount;
+      firstPendingRestart =
+          std::min<std::uint64_t>(restartCount, nextRestart.load());
     }
   }
   restartResults.resize(firstPendingRestart);
@@ -952,7 +1078,7 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
   std::optional<std::uint32_t> interruptedOrdinal;
   llvm::Error accountingErrors = llvm::Error::success();
   for (const auto indexedRestart : llvm::enumerate(restartResults)) {
-    const SpatialRestartResult &restart = indexedRestart.value();
+    SpatialRestartResult &restart = indexedRestart.value();
     accountingErrors = llvm::joinErrors(
         std::move(accountingErrors),
         accumulateRestartAccounting(restart.accounting, accounting));
@@ -963,6 +1089,17 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
         std::move(accountingErrors),
         verifySpatialPnrWorkAccounting(restart.accounting, requireClosedWork));
     const bool contributesToResult = indexedRestart.index() < resultRestartCount;
+    if (restart.correctionTransitions) {
+      auto &transitions = *restart.correctionTransitions;
+      auto stop = classifySpatialCorrectionSlot(restart, contributesToResult);
+      if (stop)
+        trace.slots.push_back({indexedRestart.index(),
+                               std::move(transitions.decisions),
+                               transitions.ending, *stop});
+      else
+        trace.fatalSlots.emplace_back(indexedRestart.index(),
+                                      std::move(transitions));
+    }
     emitSpatialCorrectionRestart(
         static_cast<std::uint32_t>(indexedRestart.index()), restart,
         spelling(restart.disposition),
@@ -1004,6 +1141,11 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
       return InvalidSpatialPnrGeneration{
           InvalidSpatialPnrGenerationReason::CorrectionTraceMismatch,
           accounting, restart.diagnostic};
+
+  if (!trace.fatalSlots.empty()) {
+    const auto &restart = restartResults[trace.fatalSlots.front().first];
+    return internal(restart.internalReason, accounting, restart.diagnostic);
+  }
 
   const bool hasCandidateRestart =
       llvm::any_of(restartResults, [](const SpatialRestartResult &restart) {
@@ -1133,6 +1275,15 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
           ? "no fixed restart reached independent final verification"
           : representative->diagnostic,
       std::move(*fifoCapacityShortfall)};
+}
+
+SpatialPnrGenerationOutcome
+generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
+                            llvm::ThreadPoolInterface *workers) {
+  SpatialCorrectionInvocationTrace trace;
+  auto outcome = runSpatialMappingInvocation(inputs, workers, trace);
+  return finishSpatialCorrectionInvocation(inputs, std::move(outcome),
+                                           std::move(trace));
 }
 
 } // namespace

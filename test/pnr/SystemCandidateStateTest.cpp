@@ -1739,9 +1739,9 @@ void graphBindingWorkflow() {
 }
 
 int main(int argc, char **argv) {
-  if (argc == 6 && llvm::StringRef(argv[1]) == "correction-policy-fixture") {
-    const loom::pnr::test::CorrectionPolicyFixture fixture{argv[2], argv[3],
-                                                           argv[4], argv[5]};
+  if (argc == 7 && llvm::StringRef(argv[1]) == "correction-policy-fixture") {
+    const loom::pnr::test::CorrectionPolicyFixture fixture{
+        argv[2], argv[3], argv[4], argv[5], argv[6]};
     partialCandidateWorkflow(&fixture);
     return EXIT_SUCCESS;
   }

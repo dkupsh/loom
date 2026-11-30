@@ -122,6 +122,7 @@ struct GeneratedSpatialMappings final {
   std::vector<ArtifactRootReference> candidates;
   PnrGenerationTermination termination;
   SpatialPnrGenerationAccounting accounting;
+  std::optional<ArtifactRootReference> correctionTrace = std::nullopt;
 };
 
 /// Exact graph-boundary all-different deficit observed before Spatial search.
@@ -159,12 +160,13 @@ struct ProvenInfeasibleSpatialMapping final {
   std::optional<SpatialGraphBoundaryEndpointHallDeficit>
       graphBoundaryEndpointHall = std::nullopt;
   SpatialPnrInfeasibilityProofKind proofKind;
+  std::optional<ArtifactRootReference> correctionTrace = std::nullopt;
 };
 
 enum class IncompleteSpatialPnrGenerationReason : std::uint8_t {
-  ProofNotEstablished,
-  NoPreparedSeed,
-  SemanticLimitReached,
+  ProofNotEstablished = 0,
+  NoPreparedSeed = 1,
+  SemanticLimitReached = 2,
 };
 
 struct IncompleteSpatialPnrGeneration final {
@@ -177,6 +179,7 @@ struct IncompleteSpatialPnrGeneration final {
   /// infeasible.
   std::optional<SpatialFifoCapacitySuggestion> fifoCapacityShortfall =
       std::nullopt;
+  std::optional<ArtifactRootReference> correctionTrace = std::nullopt;
 };
 
 enum class SpatialPnrInterruptionStage : std::uint8_t {
@@ -232,6 +235,7 @@ struct InterruptedSpatialPnrGeneration final {
   std::vector<ArtifactRootReference> candidates;
   SpatialPnrGenerationAccounting accounting;
   SpatialPnrInterruptionSnapshot snapshot;
+  std::optional<ArtifactRootReference> correctionTrace = std::nullopt;
 };
 
 enum class UnsupportedSpatialPnrGenerationReason : std::uint8_t {
@@ -246,6 +250,7 @@ struct UnsupportedSpatialPnrGeneration final {
   UnsupportedSpatialPnrGenerationReason reason;
   SpatialPnrGenerationAccounting accounting;
   std::string diagnostic;
+  std::optional<ArtifactRootReference> correctionTrace = std::nullopt;
 };
 
 enum class InvalidSpatialPnrGenerationReason : std::uint8_t {

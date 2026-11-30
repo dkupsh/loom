@@ -67,6 +67,21 @@ decodeCorrectionAction(const learned::ScriptedPolicy &scorer,
   llvm_unreachable("unknown correction scoring error");
 }
 
+SpatialCorrectionTraceDecision traceDecision(const SpatialCorrectionRun &run,
+                                             SpatialCorrectionAction action) {
+  const auto &index = run.candidate().problem().realizations();
+  auto binding = run.binding(action);
+  if (const auto *compute = std::get_if<SpatialComputeBindingAction>(&binding))
+    return {
+        index.computeRealizations()[compute->realization].reference,
+        SpatialCorrectionTraceComputeValue{
+            index.computePlacements()[compute->placement].fu,
+            index.computeInstructionContexts()[compute->instructionContext]}};
+  const auto &memory = std::get<SpatialMemoryBindingAction>(binding);
+  return {index.memoryRealizations()[memory.realization].reference,
+          index.memoryPlacements()[memory.placement].memory};
+}
+
 llvm::json::Value objectiveCodes(const dse::ObjectiveVector &objective) {
   llvm::json::Array codes;
   for (auto code : objective.codes())
@@ -106,6 +121,13 @@ SpatialRestartResult runSpatialCorrectionRestart(
       if (!result.correction)
         result.correction.emplace();
       result.correction->run = correction.statistics();
+    }
+    if (scorer) {
+      auto &transitions = result.correctionTransitions.emplace();
+      transitions.ending = correction.statistics().ending;
+      transitions.decisions.reserve(correction.decisions().size());
+      for (auto action : correction.decisions())
+        transitions.decisions.push_back(traceDecision(correction, action));
     }
     if (inputs.record)
       inputs.record(attempt, correction.decisions(),

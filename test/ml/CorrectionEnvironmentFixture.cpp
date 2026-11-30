@@ -196,8 +196,9 @@ lfabric::FinalizedFabricRoot buildTwoPlacementFabric(ArtifactStore &store) {
 /// Two independent lane switches and buffered PE outputs allow any chain
 /// order while leaving each PE's resident claim exclusive.
 lfabric::FinalizedFabricRoot buildSyncCrossbar(ArtifactStore &store,
-                                               unsigned sites) {
-  const auto bits = take(adg::PortType::bits(128));
+                                               unsigned sites,
+                                               unsigned bitWidth = 128) {
+  const auto bits = take(adg::PortType::bits(bitWidth));
   const auto payload = take(adg::PortType::bits(32));
   const std::vector types(2, bits);
   adg::DesignBuilder design(store);
@@ -228,7 +229,7 @@ lfabric::FinalizedFabricRoot buildSyncCrossbar(ArtifactStore &store,
         {take(fu.input(0)), take(fu.input(1))},
         adg::OperationCapabilitySpec{
             ::fabric::ImplementationFamilyId::TokenSync,
-            ::fabric::RoutedTokenParams{128, 2},
+            ::fabric::RoutedTokenParams{bitWidth, 2},
             {::dataflow::OperationSchemaId::DataflowSync},
             {payload, payload},
             ::fabric::oneCycleElasticOperationResourceContract()}));
@@ -313,7 +314,8 @@ llvm::json::Object referenceJson(const ArtifactRootReference &reference) {
 llvm::json::Object
 problemJson(const ::dataflow::CanonicalDataflowArtifact &dataflowArtifact,
             const lfabric::FinalizedFabricRoot &fabric,
-            const ResolvedConfig &config, const ArtifactStore &store) {
+            const ResolvedConfig &config, const ArtifactStore &store,
+            mlir::MLIRContext *proveEmptyDomain = nullptr) {
   (void)take(::dataflow::publishCanonicalDataflow(dataflowArtifact, store));
   const auto &dataflow = dataflowArtifact.view();
   const auto techConfig =
@@ -328,9 +330,38 @@ problemJson(const ::dataflow::CanonicalDataflowArtifact &dataflowArtifact,
     fail("TechMapping did not publish exactly one candidate");
   const auto tech =
       take(lmapping::importTechMapping(generated->candidates.front(), store));
-  const auto constraints =
-      take(lmapping::finalizeEmptySpatialMappingConstraintSet(
+  const auto constraints = [&] {
+    if (!proveEmptyDomain)
+      return take(lmapping::finalizeEmptySpatialMappingConstraintSet(
           dataflow, tech.view(), fabric.view(), store));
+    const auto attr = [](const ArtifactIdentity &identity) {
+      std::string text;
+      llvm::raw_string_ostream stream(text);
+      stream << "#mapping.artifact_identity<[";
+      llvm::interleaveComma(identity.bytes(), stream, [&](auto byte) {
+        stream << static_cast<int>(static_cast<std::int8_t>(byte));
+      });
+      stream << "]>";
+      return text;
+    };
+    const std::string text =
+        "module { mapping.constraints.spatial dataflow(" +
+        attr(dataflow.identity()) + ") tech_mapping(" +
+        attr(tech.view().identity()) + ") fabric(" +
+        attr(fabric.view().identity()) +
+        ") { mapping.constraint.domain_restriction "
+        "projection(compute_placement) "
+        "subject(#mapping.compute_realization_ref<" +
+        std::to_string(tech.view().computeRealizations().front().entityId) +
+        ">) admissible_domain([]) } }";
+    auto module =
+        mlir::parseSourceString<mlir::ModuleOp>(text, proveEmptyDomain);
+    if (!module)
+      fail("cannot parse the empty placement domain");
+    return take(lmapping::finalizeSpatialMappingConstraintSet(
+        *module->getOps<::mapping::ConstraintsSpatialOp>().begin(), dataflow,
+        tech.view(), fabric.view(), store));
+  }();
   const auto timing = take(
       lfabric::projectNormalizedFabricPhysicalTimingProfile(fabric.view()));
   const auto timingRef =
@@ -350,6 +381,7 @@ problemJson(const ::dataflow::CanonicalDataflowArtifact &dataflowArtifact,
 
 int main(int argc, char **argv) {
   const bool corpus = argc == 3 && llvm::StringRef(argv[2]) == "--corpus";
+  const bool trace = argc == 3 && llvm::StringRef(argv[2]) == "--trace";
   if (argc == 4 && llvm::StringRef(argv[2]) == "--verify-spatial") {
     const auto identity = take(ArtifactIdentity::fromBytes(
         llvm::arrayRefFromStringRef(llvm::fromHex(argv[3]))));
@@ -359,9 +391,9 @@ int main(int argc, char **argv) {
         ArtifactStore(argv[1])));
     return 0;
   }
-  if (argc != 2 && !corpus)
+  if (argc != 2 && !corpus && !trace)
     fail("usage: loom-correction-environment-fixture <store-directory> "
-         "[--corpus]");
+         "[--corpus|--trace]");
   ArtifactStore store(argv[1]);
   mlir::DialectRegistry registry;
   registry.insert<::dataflow::DataflowDialect, mlir::arith::ArithDialect,
@@ -382,6 +414,12 @@ int main(int argc, char **argv) {
       {"unbounded_config", encode(unbounded)},
       {"problem", problemJson(buildJoin(context),
                               buildTwoPlacementFabric(store), learned, store)}};
+  if (trace) {
+    const auto wide = buildSyncCrossbar(store, 2, 32768);
+    const auto chain = buildSyncChain(context, 2);
+    output["wide"] = problemJson(chain, wide, learned, store);
+    output["proof"] = problemJson(chain, wide, learned, store, &context);
+  }
   if (corpus) {
     adg::DesignBuilder feedbackDesign(store);
     auto feedbackCore = take(adg::expandBuiltinSpatialCore(

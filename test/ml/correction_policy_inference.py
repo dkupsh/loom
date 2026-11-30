@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -20,6 +21,64 @@ def run_worker(site, fixture, mapping_fixture, work):
     info = json.loads(subprocess.check_output(
         [fixture, artifact_dir, "--corpus"], text=True
     ))
+
+    pre_restart = json.loads(subprocess.check_output(
+        [fixture, artifact_dir, "--trace"], text=True
+    ))
+    trace_schema = "loom.spatial_pnr.correction_trace"
+    identity_domain = b"loom.artifact.identity.v1\x00"
+
+    def trace_names():
+        prefix = identity_domain + struct.pack(">I", len(trace_schema)) + trace_schema.encode()
+        names = set()
+        for path in artifact_dir.iterdir():
+            if path.is_file():
+                with path.open("rb") as stream:
+                    if stream.read(len(prefix)) == prefix:
+                        names.add(path.name)
+        return names
+
+    def object_bytes(reference):
+        object_path = artifact_dir / reference.artifact.hex()
+        stored = object_path.read_bytes()
+        assert hashlib.sha256(stored).digest() == reference.artifact
+        return stored
+
+    def zero_slot_trace(result, root, outcome_bytes):
+        trace = result.correction_trace
+        assert trace.schema_identity == trace_schema
+        assert trace.schema_version == (1, 0)
+
+        def root_bytes(reference):
+            name = reference["schema_identity"].encode()
+            return (struct.pack(">I", len(name)) + name
+                    + struct.pack(">II", *reference["schema_version"])
+                    + bytes.fromhex(reference["artifact"]))
+
+        def descriptor(name, major, minor):
+            name = name.encode()
+            return struct.pack(">Q", len(name)) + name + struct.pack(">II", major, minor)
+
+        config = pre_restart["config"]
+        semantic = b"".join(root_bytes(root[name]) for name in (
+            "dataflow", "tech_mapping", "fabric", "constraints",
+        ))
+        semantic += root_bytes({
+            "schema_identity": "loom.model_parameter_bundle",
+            "schema_version": (1, 0),
+            "artifact": valid,
+        })
+        semantic += descriptor("loom.spatial_pnr.config", 16, 0)
+        semantic += bytes.fromhex(config["digest"])
+        semantic += descriptor("loom.fabric.physical_timing_profile", 1, 0)
+        semantic += bytes.fromhex(root["physical_timing_digest"])
+        semantic += descriptor("loom.spatial_pnr.freeze", 2, 28)
+        semantic += descriptor("loom.mapping.pnr.objective", 3, 5)
+        semantic += descriptor("loom.spatial_pnr.correction", 2, 3)
+        semantic += b"\x00" + outcome_bytes + struct.pack(">QQ", 0, 0)
+        expected = (identity_domain + struct.pack(">I", len(trace_schema)) + trace_schema.encode()
+                    + struct.pack(">IIQ", 1, 0, len(semantic)) + semantic)
+        assert object_bytes(trace) == expected
 
     def ref(row):
         return core.ArtifactRootReference(
@@ -62,6 +121,7 @@ def run_worker(site, fixture, mapping_fixture, work):
         assert result.accounting.seed_attempt_slots == 0
         assert result.accounting.planned_correction_steps == 0
 
+    before = trace_names()
     invalid(invoke(), "requires one policy bundle or correction trace")
     invalid(invoke("00" * 32), "missing")
     invalid(invoke(wrong), "parameter contract is unregistered")
@@ -71,6 +131,10 @@ def run_worker(site, fixture, mapping_fixture, work):
     missing_dataflow = dict(exact["dataflow"], artifact="00" * 32)
     invalid(invoke(valid, rows=dict(info, problem=dict(exact, dataflow=missing_dataflow))),
             "missing")
+    mixed_constraints = dict(exact, constraints=pre_restart["wide"]["constraints"])
+    invalid(invoke(valid, rows=dict(info, problem=mixed_constraints)), "MappingConstraintSet is bound")
+    invalid(invoke(valid, rows=dict(pre_restart), root="proof", workers=0),
+            "worker count")
     wrong_timing = dict(exact, physical_timing_digest="00" * 32)
     invalid(invoke(valid, rows=dict(info, problem=wrong_timing)),
             "physical timing profile digest mismatch")
@@ -102,17 +166,43 @@ def run_worker(site, fixture, mapping_fixture, work):
         snapshot.resources.process_cpu_time_delta_ns >= 0
     )
 
+    assert interrupted.correction_trace is None
+    assert trace_names() == before
     failure = invoke(bad_scores)
     assert isinstance(failure, core.SpatialPnrInternalError), type(failure)
     assert failure.reason == core.OwnerReason.CORRECTION
     assert "logits violate support or finiteness" in failure.diagnostic
     assert failure.accounting.correction_steps == 0
     assert failure.accounting.publication_slots == 0
+    assert trace_names() == before
+
+    static = invoke(valid, root="wide", rows=pre_restart)
+    assert isinstance(static, core.SpatialPnrUnsupported), getattr(
+        static, "diagnostic", type(static)
+    )
+    assert static.reason == core.UnsupportedProblem.ObservationUnrepresentable
+    assert static.accounting.seed_attempt_slots == 0
+    zero_slot_trace(static, pre_restart["wide"], b"\x04")
+    proof = invoke(valid, root="proof", rows=pre_restart)
+    assert isinstance(proof, core.SpatialPnrProvenInfeasible), getattr(
+        proof, "diagnostic", type(proof)
+    )
+    assert proof.proof_kind == core.InfeasibilityProof.FrozenActiveProblem
+    assert proof.accounting.seed_attempt_slots == 0
+    zero_slot_trace(proof, pre_restart["proof"], b"\x01\x01")
+    assert len(trace_names() - before) == 2
+
+    incomplete = invoke(valid, root="crossbar", workers=2)
+    assert isinstance(incomplete, core.SpatialPnrIncomplete), type(incomplete)
+    assert incomplete.reason == core.IncompleteProblem.SemanticLimitReached
+    assert incomplete.accounting.seed_attempt_slots == 4
+    assert incomplete.correction_trace.schema_identity == trace_schema
+    assert incomplete.correction_trace.artifact.hex() in trace_names()
 
     report = work / "native-inference.json"
     subprocess.run(
         [mapping_fixture, "correction-policy-fixture", artifact_dir, blob_dir,
-         valid, report],
+         valid, bad_scores, report],
         check=True,
     )
     native = json.loads(report.read_text())
@@ -124,10 +214,13 @@ def run_worker(site, fixture, mapping_fixture, work):
     assert learned.accounting.initializer_assignment_attempts == 0
     assert learned.accounting.final_closure_attempts > 0
     assert learned.accounting.finalized_restarts >= len(learned.candidates) > 0
+    assert learned.correction_trace.schema_identity == trace_schema
+    assert learned.correction_trace.artifact.hex() in trace_names()
     annealed = invoke(cfg="counterpart", rows=native)
     assert isinstance(annealed, core.SpatialPnrGenerated), getattr(
         annealed, "diagnostic", type(annealed)
     )
+    assert annealed.correction_trace is None
     candidates = {row.artifact.hex() for row in learned.candidates + annealed.candidates}
     for identity in candidates.union(native["candidates"]):
         subprocess.run(
@@ -139,7 +232,7 @@ def run_worker(site, fixture, mapping_fixture, work):
     invalid(invoke(valid), "blob")
     blob.write_bytes(b"corrupt")
     invalid(invoke(valid), "blob")
-    print("learned Spatial PnR passed scoring, admission, and cold verification")
+    print("learned Spatial PnR passed trace publication, admission, and cold verification")
 
 
 def main(site, fixture, mapping_fixture, author, work):
