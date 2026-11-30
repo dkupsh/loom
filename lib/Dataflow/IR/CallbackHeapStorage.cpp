@@ -310,6 +310,16 @@ bool CallbackHeapStorage::tracksStoredPointerLoads(
              !rangesOverlap(location.offset, size.getFixedValue(),
                             destination.offset, pointerBytes)))
           continue;
+        // A byte-for-byte relocation inside the same tracked allocation site
+        // preserves the abstract location of the stored pointer. The loads
+        // that can observe its new copy are already checked in this object.
+        if (isOrdinary(load) && load.getType().isInteger(8) &&
+            llvm::all_of(load.getResult().getUses(), [&](auto &use) {
+              auto copy = llvm::dyn_cast<mlir::LLVM::StoreOp>(use.getOwner());
+              return copy && use.getOperandNumber() == 0 &&
+                     copiesWithinHeap(copy);
+            }))
+          continue;
         if (size.isScalable() || size.getFixedValue() != pointerBytes ||
             !canPropagatePointer(load, store, location.offset,
                                  destination.offset, pointerBytes))
