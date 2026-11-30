@@ -371,6 +371,9 @@ The eight rules have these exact legality boundaries:
   demux outputs; their true lanes have no consumer. One identical recurrence
   supplies the complete collector set and those demux selectors. The original
   and cloned streams must each retain a causal close witness at graph return.
+  Enumeration validates the rewritten graph, including its output and
+  completion cardinality. A split that fails the graph proof yields no
+  candidate.
   Identical recurrence operands, step kind, and predicate establish ordered
   phase cardinality, not interchangeable retirement evidence. This is an
   optional DSE candidate; ordinary lowering retains one stream, and runtime
@@ -559,6 +562,9 @@ each rule lands in IR.
    `done_out = all_of(graph.return.complete)`. It never appears among the
    return operands, and no effect scan or graph-quiescence rule can replace
    the explicit frontier.
+   Each value result and each completion witness must have exactly one token
+   per invocation. The verifier also checks that the completion frontier
+   covers actor retirement under the selectors along each dependency path.
 4. The HostCore-to-AccCore data plane is the explicit ordinary-operand segment
    of `dataflow.thread.launch`. Values, memrefs, dynamic source lower bounds,
    source steps, and other launch parameters cross directly as typed SSA
@@ -1601,6 +1607,23 @@ streams. The loop-level phase decides whether the source loop continues
 or exits; a gated body phase controls state local to the body region
 whose value stream has already been normalized.
 
+Equal counted stream recurrences can establish ordered token alignment.
+Each stream owns its carry and invariant activation proof. In particular, a
+later stream with the same bounds can depend on the earlier stream's exit for
+its initial memory frontier. An invariant can align across distinct streams
+with identical schedules when their shared stream inputs and the invariant
+init are all exact-one at graph scope.
+
+The verifier can prove a guarded child gate close aligned with every parent
+firing, including the parent's closing firing. The child stream's init,
+limit, and step must align with every parent firing, as must the initial
+values of its carries and invariants. The child stream must close once per
+activation. The guard must be a `cmpi` using the child stream's predicate and
+the same init and limit SSA values, in that order. The gate must consume the
+child stream's phase and its input value must align with that phase. The
+gate produces one close on lane 1 of the guard. The empty lane forwards the
+child loop exit without waiting for a gate close.
+
 ### 6.1 `scf.if`
 
 Source shape:
@@ -1641,6 +1664,12 @@ loop body, or a selected parent-branch control stream for a nested if.
 %result = mux %cond, %v_else, %v_then : (i1, T, T) -> T
 %done_after = mux %cond, %done_else, %done_then : (i1, none, none) -> none
 ```
+
+When multiple selections reuse the same selector, the selected lane proof
+follows the operands of the value or event being proved, including recurrence
+state required for loop exits. A projection downstream of an earlier merge
+does not supply an assumption for that merge. An aligned carry output anchors
+the current firing. Its feedback belongs to a later firing.
 
 * Each side's loads / stores fork from the side's local ctrl token
   and join back through a branch-local tail token.

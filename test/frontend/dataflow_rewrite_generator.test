@@ -1,1 +1,2 @@
-# RUN: loom-dataflow-rewrite-generator-test
+# RUN: loom-lower %S/../raise/scf-to-dfg-reused-selector.mlir -o %t.mlir
+# RUN: loom-dataflow-rewrite-generator-test %t.mlir

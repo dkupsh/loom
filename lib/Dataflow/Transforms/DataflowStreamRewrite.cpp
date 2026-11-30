@@ -57,22 +57,31 @@ StreamOp splitCompletionPhase(StreamOp stream,
   return completion;
 }
 
-// Check both physical instances against the existing causal-close owner on a
-// graph-local clone. The proof does not infer retirement from equal counts.
-bool hasSplitCloseWitnesses(StreamOp stream) {
+bool applyValidCompletionSplit(StreamOp source,
+                               const CompletionCollectors &collectors) {
+  auto completion = splitCompletionPhase(source, collectors);
+  auto graph = source->getParentOfType<GraphOp>();
+  auto ret = llvm::cast<GraphReturnOp>(graph.getBody().front().getTerminator());
+  if (!retirementCoversClose(source.getPhase(), ret.getComplete()) ||
+      !retirementCoversClose(completion.getPhase(), ret.getComplete()))
+    return false;
+
+  // The split changes the alignment of the collectors and can invalidate
+  // cardinality even when both streams have causal close witnesses.
+  if (llvm::Error error = validateFinalizedGraph(graph)) {
+    llvm::consumeError(std::move(error));
+    return false;
+  }
+  return true;
+}
+
+bool hasValidCompletionSplit(StreamOp stream) {
   auto graph = stream->getParentOfType<GraphOp>();
   mlir::IRMapping mapping;
   mlir::OwningOpRef<GraphOp> candidate(
       llvm::cast<GraphOp>(graph->clone(mapping)));
   auto source = llvm::cast<StreamOp>(mapping.lookup(stream.getOperation()));
-  auto collectors = collectCompletions(source);
-  if (collectors.carries.empty())
-    return false;
-  auto completion = splitCompletionPhase(source, collectors);
-  auto ret =
-      llvm::cast<GraphReturnOp>(candidate->getBody().front().getTerminator());
-  return retirementCoversClose(source.getPhase(), ret.getComplete()) &&
-         retirementCoversClose(completion.getPhase(), ret.getComplete());
+  return applyValidCompletionSplit(source, collectCompletions(source));
 }
 
 } // namespace
@@ -85,7 +94,7 @@ enumerateStreamCompletionPhaseSplitDecisions(
     auto stream = llvm::dyn_cast<StreamOp>(actor.op);
     if (!stream || collectCompletions(stream).carries.empty())
       continue;
-    if (hasSplitCloseWitnesses(stream))
+    if (hasValidCompletionSplit(stream))
       decisions.emplace_back(
           StreamCompletionPhaseSplitRewrite{actor.ref.entity});
   }
@@ -103,16 +112,17 @@ materializeStreamCompletionPhaseSplitProjection(
   if (!actor)
     return actor.takeError();
   auto stream = llvm::dyn_cast<StreamOp>(actor->op);
-  if (!stream || !hasSplitCloseWitnesses(stream))
+  if (!stream || collectCompletions(stream).carries.empty())
     return llvm::createStringError(
         llvm::inconvertibleErrorCode(),
         "dataflow_stream_rewrite_invalid: source lacks separable completion "
-        "collectors with independent close witnesses");
+        "collectors");
   mlir::IRMapping mapping;
   mlir::OwningOpRef<mlir::ModuleOp> candidate(
       llvm::cast<mlir::ModuleOp>(parent.module()->clone(mapping)));
   auto source = llvm::cast<StreamOp>(mapping.lookup(stream.getOperation()));
-  splitCompletionPhase(source, collectCompletions(source));
+  if (!applyValidCompletionSplit(source, collectCompletions(source)))
+    return std::optional<MaterializedDataflowRewriteProjection>{};
   return finalizeDataflowRewriteCandidate(parent, *candidate, mapping,
                                           trackedStaticGraphLaunches);
 }

@@ -491,6 +491,106 @@ void exactParentAndOneAtomicChildArePublished() {
     fail("cannot remove ArtifactStore directory: " + cleanup.message());
 }
 
+void expectRejectedCompletionSplits(
+    const dataflow::CanonicalDataflowArtifact &parent) {
+  auto decisions = take(dataflow::enumerateFixedDataflowRewriteDecisions(parent));
+  if (llvm::any_of(decisions, [](const auto &decision) {
+        return std::holds_alternative<
+            dataflow::StreamCompletionPhaseSplitRewrite>(decision);
+      }))
+    fail("enumeration offered a completion split that fails cardinality");
+
+  llvm::SmallString<128> directory;
+  if (std::error_code error = llvm::sys::fs::createUniqueDirectory(
+          "loom-dataflow-rewrite-rejected-completion", directory))
+    fail("cannot create ArtifactStore directory: " + error.message());
+  loom::ArtifactStore store(directory);
+  llvm::SmallString<128> blobPath(directory);
+  llvm::sys::path::append(blobPath, "blobs");
+  if (std::error_code error = llvm::sys::fs::create_directories(blobPath))
+    fail("cannot create BlobStore directory: " + error.message());
+  const loom::BlobStore blobs(blobPath);
+  auto design = take(loom::adg::buildBuiltinTarget(
+      store, loom::adg::BuiltinTargetPreset::Small));
+  auto parentReference = take(dataflow::publishCanonicalDataflow(parent, store));
+  auto inputs = take(loom::dse::bindDataflowRewriteCandidateGeneratorInputs(
+      {parentReference}, design.roots().front().reference()));
+  auto config =
+      take(loom::dse::projectResolvedDataflowRewriteGeneratorConfigView(
+          loom::defaultResolvedConfig()));
+  auto binding =
+      take(loom::dse::resolveDataflowRewriteCandidateGeneratorBinding(config));
+  auto outcome =
+      take(loom::dse::invokeCandidateGenerator(inputs, binding, store, blobs));
+  auto *completed = std::get_if<loom::dse::CompletedCandidateGeneratorResult>(
+      &outcome.outcome);
+  if (!completed || !completed->lineageEdges.empty() ||
+      outcome.workSummary.size() != 1 ||
+      outcome.workSummary.front().consumed != 0)
+    fail("search expanded a rejected completion split");
+
+  if (std::error_code error = llvm::sys::fs::remove_directories(directory))
+    fail("cannot remove ArtifactStore directory: " + error.message());
+}
+
+void rejectedCompletionSplitsKeepSearchUsable(const char *reusedSelector) {
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+module {
+  dataflow.graph private @nested_completion(
+      %start: none, %n: i16, %lower: i16, %upper: i16, %step: i16,
+      %memory: memref<4xi16>) -> ()
+      attributes {input_segments = array<i32: 4, 0, 1>,
+                  result_segments = array<i32: 0, 0, 0>} {
+    %zero = dataflow.constant %start {const_value = 0 : i16} : i16
+    %one = dataflow.constant %start {const_value = 1 : i16} : i16
+    %i, %p = dataflow.stream %zero, %n, %one step add while slt : i16
+    %li = dataflow.invariant %p, %lower : i16
+    %ld:2 = dataflow.demux %p, %li : (i1, i16) -> (i16, i16)
+    %ui = dataflow.invariant %p, %upper : i16
+    %ud:2 = dataflow.demux %p, %ui : (i1, i16) -> (i16, i16)
+    %si = dataflow.invariant %p, %step : i16
+    %sd:2 = dataflow.demux %p, %si : (i1, i16) -> (i16, i16)
+    %oc = dataflow.carry %p, %start, %onext#0 : none
+    %ocd:2 = dataflow.demux %p, %oc : (i1, none) -> (none, none)
+    %iv, %q = dataflow.stream %ld#1, %ud#1, %sd#1 step add while slt : i16
+    %issue = dataflow.invariant %q, %ocd#1 : none
+    %collected = dataflow.carry %q, %ocd#1, %written : none
+    %issue_lane:2 = dataflow.demux %q, %issue : (i1, none) -> (none, none)
+    %done_lane:2 = dataflow.demux %q, %collected : (i1, none) -> (none, none)
+    %index = arith.index_cast %iv : i16 to index
+    %written = dataflow.store %memory[%index] %iv %issue_lane#1 : memref<4xi16>
+    %onext:2 = dataflow.sync %issue_lane#0, %done_lane#0 : (none, none) -> (none, none)
+    dataflow.graph.return values() streams() memories()
+        complete(%ocd#0 : none)
+  }
+}
+)mlir",
+                                                        &context());
+  if (!module)
+    fail("cannot parse the nested completion fixture");
+  auto parent = take(dataflow::finalizeCanonicalDataflow(module.get()));
+  const auto actors = parent.view().actors();
+  auto inner =
+      llvm::find_if(actors, [](const dataflow::CanonicalActorView &actor) {
+        auto stream = mlir::dyn_cast<dataflow::StreamOp>(actor.op);
+        return stream && stream.getInit().getDefiningOp<dataflow::DemuxOp>();
+      });
+  if (inner == actors.end())
+    fail("nested completion fixture has no inner stream");
+  dataflow::DataflowRewriteDecision split =
+      dataflow::StreamCompletionPhaseSplitRewrite{inner->ref.entity};
+  if (take(dataflow::materializeDataflowRewrite(parent, split)))
+    fail("materialization accepted a completion split that fails cardinality");
+
+  expectRejectedCompletionSplits(parent);
+
+  auto reused = mlir::parseSourceFile<mlir::ModuleOp>(reusedSelector, &context());
+  if (!reused)
+    fail("cannot parse the lowered reused-selector fixture");
+  expectRejectedCompletionSplits(
+      take(dataflow::finalizeCanonicalDataflow(reused.get())));
+}
+
 void inverseCycleChargesWorkWithoutPublishingCyclicLineage() {
   llvm::SmallString<128> directory;
   std::error_code error = llvm::sys::fs::createUniqueDirectory(
@@ -1083,12 +1183,15 @@ void decompositionUsesRegisteredSoftwareSemanticsAndOneValidator() {
 
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+  if (argc != 2)
+    fail("expected the lowered reused-selector fixture");
   configRoundTripsAndRejectsZeroLimit();
   invalidInMemoryDecisionFailsClosed();
   lineageCodecRejectsAnOutOfRangeActor();
   lineageRejectsAValidForeignChild();
   exactParentAndOneAtomicChildArePublished();
+  rejectedCompletionSplitsKeepSearchUsable(argv[1]);
   inverseCycleChargesWorkWithoutPublishingCyclicLineage();
   workerSchedulingPreservesFormalResult();
   wideVectorActorIsChunkedForExactNarrowComputeFabric();

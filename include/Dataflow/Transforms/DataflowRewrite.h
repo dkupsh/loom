@@ -200,8 +200,8 @@ dataflowRewriteExpansionCost(const CanonicalDataflowArtifact &parent,
                              const DataflowRewriteDecision &decision);
 
 /// Applies one exact decision to a private clone and finalizes the complete
-/// result. A no-op returns an empty optional; a changed result has a distinct
-/// immutable identity.
+/// result. A no-op or rejected completion split returns an empty optional.
+/// A changed result has a distinct immutable identity.
 llvm::Expected<std::optional<CanonicalDataflowArtifact>>
 materializeDataflowRewrite(const CanonicalDataflowArtifact &parent,
                            const DataflowRewriteDecision &decision);

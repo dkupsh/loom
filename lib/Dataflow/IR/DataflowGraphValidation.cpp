@@ -21,6 +21,7 @@
 #include "llvm/Support/Errc.h"
 
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -190,11 +191,26 @@ bool hasProvenDistinctActiveAddresses(dataflow::StoreOp store) {
 }
 
 using SelectorLanes = llvm::DenseMap<mlir::Value, unsigned>;
+using SelectorCorrespondenceCache =
+    llvm::DenseMap<std::pair<mlir::Value, mlir::Value>, bool>;
 
-SelectorLanes::iterator findEquivalentSelector(SelectorLanes &lanes,
-                                               mlir::Value selector) {
+SelectorLanes::iterator
+findEquivalentSelector(SelectorLanes &lanes, mlir::Value selector,
+                       SelectorCorrespondenceCache &correspondence) {
+  // Insertion already excludes equivalent selectors, so a direct hit is
+  // unique within the active path.
+  if (auto exact = lanes.find(selector); exact != lanes.end())
+    return exact;
   return llvm::find_if(lanes, [&](const auto &entry) {
-    return haveEquivalentSelectorCorrespondence(entry.first, selector);
+    auto pair = std::make_pair(entry.first, selector);
+    if (std::less<const void *>{}(pair.second.getAsOpaquePointer(),
+                                  pair.first.getAsOpaquePointer()))
+      std::swap(pair.first, pair.second);
+    auto [known, inserted] = correspondence.try_emplace(pair, false);
+    if (inserted)
+      known->second =
+          haveEquivalentSelectorCorrespondence(pair.first, pair.second);
+    return known->second;
   });
 }
 
@@ -217,14 +233,16 @@ bool isCovered(dataflow::detail::GraphCausalDependencyCache &causalDependencies,
 
 bool coversFalseClose(mlir::Value witness, mlir::Value closeSignal,
                       llvm::DenseSet<mlir::Value> &visited,
-                      SelectorLanes &selectorLanes) {
+                      SelectorLanes &selectorLanes,
+                      SelectorCorrespondenceCache &correspondence) {
   if (!witness)
     return false;
 
   std::optional<mlir::Value> insertedSelector;
   if (auto result = llvm::dyn_cast<mlir::OpResult>(witness)) {
     if (auto demux = llvm::dyn_cast<dataflow::DemuxOp>(result.getOwner())) {
-      auto it = findEquivalentSelector(selectorLanes, demux.getSel());
+      auto it =
+          findEquivalentSelector(selectorLanes, demux.getSel(), correspondence);
       if (it != selectorLanes.end()) {
         if (it->second != result.getResultNumber())
           return false;
@@ -247,11 +265,12 @@ bool coversFalseClose(mlir::Value witness, mlir::Value closeSignal,
     return false;
 
   auto covers = [&](mlir::Value value) {
-    return coversFalseClose(value, closeSignal, visited, selectorLanes);
+    return coversFalseClose(value, closeSignal, visited, selectorLanes,
+                            correspondence);
   };
   auto coversInLane = [&](mlir::Value value, mlir::Value selector,
                           unsigned lane) {
-    auto it = findEquivalentSelector(selectorLanes, selector);
+    auto it = findEquivalentSelector(selectorLanes, selector, correspondence);
     bool inserted = it == selectorLanes.end();
     if (!inserted) {
       if (it->second != lane)
@@ -325,6 +344,32 @@ bool coversFalseClose(mlir::Value witness, mlir::Value closeSignal,
   return false;
 }
 
+class RetirementCloseAnalysis {
+public:
+  explicit RetirementCloseAnalysis(mlir::ValueRange completion)
+      : completion(completion) {}
+
+  bool covers(mlir::Value closeSignal) {
+    if (auto known = coverage.find(closeSignal); known != coverage.end())
+      return known->second;
+    // Only whole-frontier queries have an empty path and recursion stack.
+    // The recursive walk continues to check each inherited lane constraint.
+    bool covered = llvm::any_of(completion, [&](mlir::Value witness) {
+      llvm::DenseSet<mlir::Value> visited;
+      SelectorLanes selectorLanes;
+      return coversFalseClose(witness, closeSignal, visited, selectorLanes,
+                              correspondence);
+    });
+    coverage.try_emplace(closeSignal, covered);
+    return covered;
+  }
+
+private:
+  mlir::ValueRange completion;
+  SelectorCorrespondenceCache correspondence;
+  llvm::DenseMap<mlir::Value, bool> coverage;
+};
+
 mlir::Value statefulCloseSignal(mlir::Operation *op) {
   if (auto stream = llvm::dyn_cast<dataflow::StreamOp>(op))
     return stream.getPhase();
@@ -372,6 +417,7 @@ enum class AlignmentQueryKind : uint8_t {
   Close,
   TruePhaseClose,
   GateClose,
+  TruePhaseGateClose,
   SiblingGateClose,
   SelectedClose,
   SelectedTruePhaseClose,
@@ -471,15 +517,16 @@ struct CardinalityGraphIndex {
             invariant.getInit());
         continue;
       }
-      if (auto demux = llvm::dyn_cast<dataflow::DemuxOp>(op))
-        demuxesBySelector[demux.getSel()].push_back(demux);
     }
   }
 
+  // Equal stream schedules can align tokens across actors. A recurrence proof
+  // only collects state driven by its own selector and equivalent compute
+  // copies of that selector.
   void collectCarries(mlir::Value phase,
                       llvm::SmallVectorImpl<dataflow::CarryOp> &result) const {
     for (const auto &entry : carriesByPhase)
-      if (haveEquivalentPhaseCardinality(entry.first, phase))
+      if (haveEquivalentCorrespondence(entry.first, phase))
         result.append(entry.second);
   }
 
@@ -487,15 +534,7 @@ struct CardinalityGraphIndex {
   collectActivationInputs(mlir::Value phase,
                           llvm::SmallVectorImpl<mlir::Value> &result) const {
     for (const auto &entry : activationInputsByPhase)
-      if (haveEquivalentPhaseCardinality(entry.first, phase))
-        result.append(entry.second);
-  }
-
-  void collectDemuxes(mlir::Value selector,
-                      llvm::SmallVectorImpl<dataflow::DemuxOp> &result) const {
-    for (const auto &entry : demuxesBySelector)
-      if (haveEquivalentSelectorCorrespondence(entry.first, selector) ||
-          haveEquivalentPhaseCardinality(entry.first, selector))
+      if (haveEquivalentCorrespondence(entry.first, phase))
         result.append(entry.second);
   }
 
@@ -503,8 +542,42 @@ struct CardinalityGraphIndex {
       carriesByPhase;
   llvm::DenseMap<mlir::Value, llvm::SmallVector<mlir::Value, 4>>
       activationInputsByPhase;
-  llvm::DenseMap<mlir::Value, llvm::SmallVector<dataflow::DemuxOp, 4>>
-      demuxesBySelector;
+  void collectSelectedDemuxes(
+      mlir::Value value, mlir::Value selector, unsigned lane,
+      llvm::function_ref<bool(mlir::Value)> isAlignmentBoundary,
+      llvm::SmallVectorImpl<dataflow::DemuxOp> &demuxes) const {
+    // A selector can be reused after an earlier merge. Looking at unrelated
+    // later projections can recursively ask for the merge being proved.
+    llvm::DenseSet<mlir::Value> visited;
+    llvm::DenseSet<mlir::Value> closePhases;
+    llvm::SmallVector<mlir::Value, 16> pending{value};
+    while (!pending.empty()) {
+      mlir::Value current = pending.pop_back_val();
+      if (isAlignmentBoundary(current) || !visited.insert(current).second)
+        continue;
+      auto result = llvm::dyn_cast<mlir::OpResult>(current);
+      if (!result)
+        continue;
+      if (auto demux = llvm::dyn_cast<dataflow::DemuxOp>(result.getOwner())) {
+        mlir::Value phase = demux.getSel();
+        if (result.getResultNumber() == lane &&
+            (haveEquivalentSelectorCorrespondence(phase, selector) ||
+             haveEquivalentPhaseCardinality(phase, selector)))
+          demuxes.push_back(demux);
+        if (result.getResultNumber() == 0 && demux.getOutputs().size() == 2 &&
+            closePhases.insert(phase).second) {
+          // A false projection may require a proof of the whole recurrence.
+          llvm::SmallVector<dataflow::CarryOp, 4> carries;
+          collectCarries(phase, carries);
+          for (dataflow::CarryOp carry : carries)
+            pending.push_back(carry.getOutput());
+          collectActivationInputs(phase, pending);
+        }
+      }
+      pending.append(result.getOwner()->operand_begin(),
+                     result.getOwner()->operand_end());
+    }
+  }
 };
 
 // Nested selected-close proofs create analysis views with different local
@@ -803,9 +876,10 @@ private:
     GraphCardinalityAnalysis branch(graph, sharedState, causalDependencies);
     branch.inheritAssumptions(*this);
     llvm::SmallVector<dataflow::DemuxOp, 4> demuxes;
-    graphIndex->collectDemuxes(selector, demuxes);
+    graphIndex->collectSelectedDemuxes(
+        value, selector, lane, [](mlir::Value) { return false; }, demuxes);
     for (dataflow::DemuxOp demux : demuxes) {
-      if (lane >= demux.getOutputs().size() || !isExactOne(demux.getInput()))
+      if (!isExactOne(demux.getInput()))
         continue;
       branch.insertExactOneAssumption(demux.getOutputs()[lane]);
     }
@@ -819,10 +893,15 @@ private:
     GraphCardinalityAnalysis branch(graph, sharedState, causalDependencies);
     branch.inheritAssumptions(*this);
     llvm::SmallVector<dataflow::DemuxOp, 4> demuxes;
-    graphIndex->collectDemuxes(selector, demuxes);
+    // An assumed carry output is available on the current parent firing.
+    // Traversing its feedback would collect projections from a later firing.
+    graphIndex->collectSelectedDemuxes(
+        value, selector, lane,
+        [&](mlir::Value input) {
+          return input == assumption || alignedCarryAssumptions.contains(input);
+        },
+        demuxes);
     for (dataflow::DemuxOp demux : demuxes) {
-      if (lane >= demux.getOutputs().size())
-        continue;
       llvm::DenseSet<mlir::Value> visited;
       if (!isAligned(demux.getInput(), phase, assumption, truePhaseOnly,
                      visited))
@@ -942,9 +1021,10 @@ private:
     mlir::Operation *def = result ? result.getOwner() : nullptr;
     if (!def)
       return false;
-    if (truePhaseOnly &&
-        (isSiblingGateCloseAligned(value, selector, lane, phase, assumption) ||
-         isNestedGateCloseAligned(value, selector, lane, phase, assumption)))
+    if ((truePhaseOnly &&
+         isSiblingGateCloseAligned(value, selector, lane, phase, assumption)) ||
+        isNestedGateCloseAligned(value, selector, lane, phase, assumption,
+                                 truePhaseOnly))
       return true;
     if (auto demux = llvm::dyn_cast<dataflow::DemuxOp>(def)) {
       if (haveEquivalentSelectorCorrespondence(demux.getSel(), selector) &&
@@ -1177,7 +1257,8 @@ private:
 
   bool isNestedGateCloseAligned(mlir::Value value, mlir::Value selector,
                                 unsigned lane, mlir::Value parentPhase,
-                                mlir::Value parentAssumption) {
+                                mlir::Value parentAssumption,
+                                bool truePhaseOnly) {
     auto gate = dataflow::semantics::getGateCloseProjection(value);
     if (!gate)
       return false;
@@ -1196,13 +1277,16 @@ private:
                          parentAssumption,
                          selector,
                          lane,
-                         AlignmentQueryKind::GateClose};
+                         truePhaseOnly ? AlignmentQueryKind::TruePhaseGateClose
+                                       : AlignmentQueryKind::GateClose};
     return evaluateAlignment(query, [&] {
       GraphCardinalityAnalysis activation(graph, sharedState,
                                           causalDependencies);
+      // A child in a while's before region can run even on the parent's
+      // closing firing. Its nonempty guard still selects one child close.
       return initializeNestedActivation(stream.getPhase(), parentPhase,
-                                        parentAssumption,
-                                        /*truePhaseOnly=*/true, activation) &&
+                                        parentAssumption, truePhaseOnly,
+                                        activation) &&
              activation.isOneClosePhase(stream.getPhase()) &&
              activation.isPhaseAligned(gate->getBeforeValue(),
                                        stream.getPhase());
@@ -1337,13 +1421,26 @@ private:
       if (auto stream = llvm::dyn_cast<dataflow::StreamOp>(def))
         return truePhaseOnly && value == stream.getIv() &&
                haveEquivalentPhaseCardinality(phase, stream.getPhase());
-      if (auto invariant = llvm::dyn_cast<dataflow::InvariantOp>(def))
-        return !truePhaseOnly && value == invariant.getOutput() &&
-               haveEquivalentPhaseCardinality(invariant.getCond(), phase) &&
-               isExactOne(invariant.getInit());
+      if (auto invariant = llvm::dyn_cast<dataflow::InvariantOp>(def)) {
+        if (truePhaseOnly || value != invariant.getOutput())
+          return false;
+        if (haveEquivalentCorrespondence(invariant.getCond(), phase))
+          return isExactOne(invariant.getInit());
+        if (!haveEquivalentPhaseCardinality(invariant.getCond(), phase))
+          return false;
+        // Distinct streams with identical inputs can share a fixed value
+        // only when their inputs and the invariant init arrive once per graph
+        // invocation. A nested activation's assumptions cannot prove this.
+        GraphCardinalityAnalysis invocation(graph, sharedState,
+                                            causalDependencies);
+        return invocation.isOneClosePhase(phase) &&
+               invocation.isExactOne(invariant.getInit());
+      }
+      // Equal schedules do not prove that another stream's carry belongs
+      // to this recurrence.
       if (auto carry = llvm::dyn_cast<dataflow::CarryOp>(def)) {
         if (truePhaseOnly || value != carry.getOutput() ||
-            !haveEquivalentPhaseCardinality(carry.getCond(), phase) ||
+            !haveEquivalentCorrespondence(carry.getCond(), phase) ||
             !isExactOne(carry.getInit()))
           return false;
         bool inserted = insertAlignedCarryAssumption(carry.getOutput());
@@ -1622,11 +1719,7 @@ private:
 
 bool dataflow::retirementCoversClose(mlir::Value closeSignal,
                                      mlir::ValueRange completion) {
-  return llvm::any_of(completion, [&](mlir::Value witness) {
-    llvm::DenseSet<mlir::Value> visited;
-    SelectorLanes selectorLanes;
-    return coversFalseClose(witness, closeSignal, visited, selectorLanes);
-  });
+  return RetirementCloseAnalysis(completion).covers(closeSignal);
 }
 
 llvm::Error dataflow::validateFinalizedGraph(GraphOp graph) {
@@ -1765,6 +1858,7 @@ llvm::Error dataflow::validateFinalizedGraph(GraphOp graph) {
       return graphError(llvm::Twine("retirement frontier does not causally ") +
                         "cover value output #" + llvm::Twine(index));
 
+  RetirementCloseAnalysis retirementClose(ret.getComplete());
   for (auto [index, stream] : llvm::enumerate(ret.getStreams())) {
     llvm::SmallVector<mlir::Value, 2> closeSignals;
     cardinality.collectStreamCloseSignals(stream, closeSignals);
@@ -1772,7 +1866,7 @@ llvm::Error dataflow::validateFinalizedGraph(GraphOp graph) {
         closeSignals.empty()
             ? isCovered(causalDependencies, stream, ret.getComplete())
             : llvm::all_of(closeSignals, [&](mlir::Value signal) {
-                return retirementCoversClose(signal, ret.getComplete());
+                return retirementClose.covers(signal);
               });
     if (!covered)
       return graphError(llvm::Twine("retirement frontier does not causally ") +
@@ -1800,8 +1894,7 @@ llvm::Error dataflow::validateFinalizedGraph(GraphOp graph) {
 
   for (mlir::Operation &op : entry.without_terminator()) {
     if (auto gate = llvm::dyn_cast<dataflow::GateOp>(op)) {
-      bool covered =
-          retirementCoversClose(gate.getAfterCond(), ret.getComplete());
+      bool covered = retirementClose.covers(gate.getAfterCond());
       if (!covered) {
         std::string message =
             "retirement frontier does not cover close/reset of "
@@ -1821,7 +1914,7 @@ llvm::Error dataflow::validateFinalizedGraph(GraphOp graph) {
     if (sourceCloses.empty())
       sourceCloses.push_back(closeSignal);
     if (!llvm::all_of(sourceCloses, [&](mlir::Value signal) {
-          return retirementCoversClose(signal, ret.getComplete());
+          return retirementClose.covers(signal);
         }))
       return graphError(
           llvm::Twine("retirement frontier does not cover close/reset of '") +
