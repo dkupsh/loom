@@ -380,13 +380,22 @@ exchange reduces only within a graph and node block. Absent blocks have
 zero mean, maximum, log-count, and presence. Both exported methods are
 single-graph calls into this same actor core.
 
-Exact equality compares the scripted single-graph methods and the batched
-core on the same device and dtype. CPU is the verified export path. Each
-CPU matrix panel uses the same GEMM shape, scalar readouts reduce each row,
-and segments reduce in original local arc or node order. The added panel
-rows are internal to the projection. The CUDA learner uses `F.linear` and
-`index_add_` for its forward computation. Cross-device agreement follows
-the [bundle export tolerance](spec-ml-correction-training.md#bundle-export).
+On the canonical CPU path, the scripted single-graph methods and the batched
+core yield identical logit bits at the same dtype. The owner is
+`loomml.rllib.correction.cpu_scoring`. Its worker environment sets
+`MKL_CBWR=COMPATIBLE` before PyTorch initializes oneMKL. Its
+`canonical_cpu_scoring()` context uses one intra-op thread, disables oneDNN,
+and enables deterministic algorithms. Parity tests, architecture digest
+generation, and bundle export use this configuration. Launch digest and
+export workers with `canonical_cpu_environment()` and script the actor
+through `script_actor`.
+
+Each CPU matrix panel uses the same GEMM shape, scalar readouts reduce each
+row, and segments reduce in original local arc or node order. The added
+panel rows are internal to the projection. The CUDA learner uses
+`F.linear` and `index_add_` for its forward computation. Other CPU settings
+and cross-device comparisons follow the
+[bundle export tolerance](spec-ml-correction-training.md#bundle-export).
 
 The operation embedding's size comes from the canonical operation table
 passed to the actor constructor. The installed RLModule passes the packaged

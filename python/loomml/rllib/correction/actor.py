@@ -10,6 +10,8 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from .cpu_scoring import canonical_cpu_scoring
+
 
 OPERATION_TABLE_FILENAME = "correction-policy-operations.1.0.json"
 _WIDTH = 64
@@ -433,5 +435,6 @@ class CorrectionActor(nn.Module):
 
 
 def script_actor(actor: CorrectionActor) -> torch.jit.ScriptModule:
-    """Script an evaluation-mode actor while preserving the live module."""
-    return torch.jit.script(deepcopy(actor).eval())
+    """Script an evaluation-mode copy in a canonical CPU worker."""
+    with canonical_cpu_scoring():
+        return torch.jit.script(deepcopy(actor).eval())

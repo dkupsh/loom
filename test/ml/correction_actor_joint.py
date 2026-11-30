@@ -1,12 +1,26 @@
 """Check mixed-size actor scoring and taken-prefix PPO statistics on CPU."""
 
 import io
+import os
 import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(sys.argv[1]).resolve(strict=True)))
+
+from loomml.rllib.correction.cpu_scoring import (
+    canonical_cpu_environment,
+    canonical_cpu_scoring,
+    has_canonical_mkl,
+)
+
+if __name__ == "__main__" and not has_canonical_mkl():
+    os.execve(
+        sys.executable,
+        [sys.executable, "-IB", __file__, sys.argv[1]],
+        canonical_cpu_environment(),
+    )
 
 import numpy as np
 import torch
@@ -85,7 +99,31 @@ def actor_cases():
     return memory, compute
 
 
-def check_actor():
+def _batch(observations):
+    return {
+        Columns.OBS: {
+            key: torch.stack([row[key] for row in observations])
+            if key == "global"
+            else RaggedBatch(row[key] for row in observations)
+            for key in observations[0]
+        }
+    }
+
+
+def assert_exact_scores(scripted, batched):
+    assert torch.equal(scripted.view(torch.int32), batched.view(torch.int32))
+
+
+def assert_export_scores(scripted, batched):
+    # The training spec's Bundle Export rule scales its tolerance by the
+    # scripted score. Its mask comparison is exact.
+    supported = ~scripted.isneginf()
+    assert torch.equal(supported, ~batched.isneginf())
+    tolerance = 1e-3 * (1 + scripted[supported].abs())
+    assert torch.all((batched[supported] - scripted[supported]).abs() <= tolerance)
+
+
+def check_actor(assert_scores):
     torch.manual_seed(27)
     module = CorrectionRLModule(
         observation_space=OBSERVATION_SPACE, action_space=ACTION_SPACE, model_config={}
@@ -127,14 +165,7 @@ def check_actor():
     observations = [
         {key: torch.from_numpy(col) for key, col in row.items()} for row in raw
     ]
-    batch = {
-        Columns.OBS: {
-            key: torch.stack([row[key] for row in observations])
-            if key == "global"
-            else RaggedBatch(row[key] for row in observations)
-            for key in observations[0]
-        }
-    }
+    batch = _batch(observations)
     acting = module.forward_exploration(batch)
     behavior = acting[Columns.ACTION_DIST_INPUTS]
     actions = acting[Columns.ACTIONS]
@@ -142,6 +173,13 @@ def check_actor():
     with patch.object(native, "candidate_set") as builder:
         learner = module.forward_train({**batch, **acting})[Columns.ACTION_DIST_INPUTS]
     builder.assert_not_called()
+
+    # Move the one-anchor graph from row zero across the panel boundary.
+    shifted = _batch([*observations[1:], observations[0]])
+    shifted_graphs, _ = encode_batch(actor, shifted[Columns.OBS])
+    assert shifted_graphs.node_offsets[-2:].tolist() == [63, 66]
+    shifted_scores = module.forward_exploration(shifted)[Columns.ACTION_DIST_INPUTS]
+
     for index, obs in enumerate(observations):
         anchor, value = actions[index].tolist()
         candidates = {key: rows[index] for key, rows in behavior[CANDIDATE_SET].items()}
@@ -154,12 +192,11 @@ def check_actor():
         anchor_logits = scripted.anchor_logits(exported_obs)
         value_logits = scripted.value_logits(exported_obs, anchor, candidates)
         for logits in (behavior, learner):
-            assert torch.equal(
-                anchor_logits.view(torch.int32), logits["anchor"][index].view(torch.int32)
-            )
-            assert torch.equal(
-                value_logits.view(torch.int32), logits["value"][index].view(torch.int32)
-            )
+            assert_scores(anchor_logits, logits["anchor"][index])
+            assert_scores(value_logits, logits["value"][index])
+        if index == 0:
+            assert_scores(anchor_logits, shifted_scores["anchor"][-1])
+            assert_scores(value_logits, shifted_scores["value"][-1])
         assert torch.equal(value_logits.isneginf(), ~candidates["supported"])
     assert behavior[CANDIDATE_SET]["supported"][0].tolist() == [True, True]
     assert (~behavior[CANDIDATE_SET]["supported"][1]).sum() == 1
@@ -255,5 +292,9 @@ def check_distribution():
 
 if __name__ == "__main__":
     check_source_actor()
-    check_actor()
-    check_distribution()
+    with canonical_cpu_scoring():
+        check_actor(assert_exact_scores)
+        check_distribution()
+    torch.set_num_threads(5)
+    check_actor(assert_export_scores)
+    assert torch.get_num_threads() == 5

@@ -536,7 +536,8 @@ A checkpoint is not a bundle and is never imported into the semantic stack.
 
 ## Bundle Export
 
-Export turns a checkpoint's actor into a bundle:
+Export turns a checkpoint's actor into a bundle in a worker using the
+[canonical CPU scoring configuration](spec-ml-correction-policy.md#recipe).
 
 1. Script a copy of the actor in evaluation mode using `script_actor` and
    save it with `torch.jit.save`, adding the `loom_contract` extra file.
