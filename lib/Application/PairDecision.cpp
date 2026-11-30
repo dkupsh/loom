@@ -463,14 +463,9 @@ ApplicationPairDecisionDisposition prioritizeIncompletePairDisposition(
 ApplicationPairDecisionDisposition classifyPreMappingNoFeasibleOutcome(
     const dse::CompletedPreMappingNoFeasibleCandidate &outcome) {
   if (outcome.completeness.exactComplete() &&
-      llvm::any_of(outcome.coordinateOutcomes, [](const auto &coordinate) {
-        return !coordinate.ownershipRefusals.empty() ||
-               !coordinate.scheduleRefusals.empty() ||
-               coordinate.functionalMismatches ||
-               llvm::is_contained(
-                   coordinate.conditions,
-                   dse::PreMappingCoordinateTerminalCondition::
-                       EmptyRequiredScheduleDomain);
+      !outcome.coordinateOutcomes.empty() &&
+      llvm::all_of(outcome.coordinateOutcomes, [](const auto &coordinate) {
+        return coordinate.hasTypedTerminalOutcome();
       }))
     return exactFabricOwnershipRejection(outcome)
                ? ApplicationPairDecisionDisposition::ExactHardwareIncompatible
@@ -499,6 +494,7 @@ ApplicationPairDecisionDisposition classifyPreMappingNoFeasibleOutcome(
       causes.push_back(ApplicationPairDecisionDisposition::CancelledOrTimeout);
       break;
     case dse::PreMappingCandidatePlanningDisposition::CoordinateBudget:
+    case dse::PreMappingCandidatePlanningDisposition::OwnershipGenerationBudget:
     case dse::PreMappingCandidatePlanningDisposition::
         ProgramMaterializationBudget:
     case dse::PreMappingCandidatePlanningDisposition::AnalyticEvaluationBudget:

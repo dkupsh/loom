@@ -65,6 +65,7 @@ enum class PreMappingCandidatePlanningDisposition : std::uint8_t {
   Unsupported,
   Unknown,
   CancelledOrTimeout,
+  OwnershipGenerationBudget,
 };
 
 llvm::StringRef toString(PreMappingCandidatePlanningDisposition value);
@@ -92,7 +93,10 @@ enum class PreMappingCheckpointBoundary : std::uint8_t {
   EvidencePromotion,
   DataflowPromotion,
   MappingAdmission,
+  FunctionalReplay,
 };
+
+llvm::StringRef toString(PreMappingCheckpointBoundary value);
 
 struct PreMappingProtocolRootActivity final {
   frontend::StructuredEntityRef root;
@@ -199,6 +203,8 @@ struct PreMappingCheckpoint final {
   /// snapshot of planning provenance, not a claim that the records were
   /// materialized or admitted to Mapping.
   std::vector<PreMappingCandidatePlanningRecord> candidateInventory;
+  std::optional<std::uint64_t> planNodeOrdinal = std::nullopt;
+  std::optional<ComponentViewDigest> resolvedDseConfigViewDigest = std::nullopt;
 };
 
 struct CompletedPreMappingSelection final {
@@ -248,6 +254,7 @@ enum class PreMappingCoordinateTerminalCondition : std::uint8_t {
   ExactGateRejected,
   EmptyRequiredScheduleDomain,
   NoTypedRefusal,
+  EmptyActiveOwnershipDomain,
 };
 
 struct PreMappingCoordinateOutcome final {
@@ -256,6 +263,8 @@ struct PreMappingCoordinateOutcome final {
   std::vector<frontend::StructuredScopRefusal> scheduleRefusals;
   std::uint64_t functionalMismatches = 0;
   std::vector<PreMappingCoordinateTerminalCondition> conditions;
+
+  bool hasTypedTerminalOutcome() const;
 };
 
 struct CompletedPreMappingNoFeasibleCandidate final {
@@ -319,6 +328,8 @@ struct IncompletePreMappingExploration final {
       finalizationRejections{};
   std::vector<StructuredOwnershipCandidateDisposition> dispositions{};
   std::vector<frontend::StructuredScopRefusal> scheduleRefusals{};
+  PreMappingCheckpointBoundary boundary =
+      PreMappingCheckpointBoundary::CoordinatePlanning;
 };
 
 using PreMappingExplorationOutcome =

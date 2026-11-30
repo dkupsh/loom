@@ -1922,7 +1922,11 @@ Each records its exact scope and decision. Each refusal carries its
 classification, diagnostic and memory contract when available. A complete
 search records one terminal outcome per coordinate in `coordinate_outcomes`,
 including `empty_required_schedule_domain` for a completed required Schedule
-domain with no candidates and no more specific refusal. The CLI and the
+domain with no candidates and no more specific refusal. Ownership reports
+`empty_active_ownership_domain` when the observed workload activates no
+eligible ownership scope and the provider has no accelerator candidate.
+An empty search missing a typed terminal outcome remains incomplete with
+`ProofNotEstablished`. The CLI and the
 application pair decision project the distinct causes into `refusal_causes`.
 A common ownership refusal requires that every coordinate closed with that
 same refusal. Exact Fabric refusals carry the rejected operation's full
@@ -1934,6 +1938,13 @@ a tolerated Generate limit.
 An empty frontier with omitted coordinate, materialization, evaluation, replay,
 or promotion work remains incomplete even before any candidate is retained.
 The frontier policy digest identifies this replay allocation rule.
+The final Structured shortlist records `SemanticLimitReached` once per
+distinct replay-verified root excluded from Dataflow promotion. Repeated
+references to an admitted root do not consume an additional candidate slot
+in this accounting. When a nested plan supplies the incomplete outcome, the
+checkpoint carries its resolved config digest, node ordinal and owning
+boundary so a generation limit is attributed to Ownership rather than
+Dataflow promotion.
 
 Sn uses two ownership carriers:
 

@@ -97,9 +97,13 @@ public:
       ArtifactRootReference generationParentReference,
       ArtifactRootReference workloadReference,
       ArtifactRootReference runtimeInputReference,
+      StructuredOwnershipActiveDomain activeDomain,
       llvm::ArrayRef<StructuredOwnershipCandidateDisposition> dispositions,
       std::vector<StructuredOwnershipCandidateState> candidates,
       const ArtifactStore &store);
+
+  static StructuredOwnershipActiveDomain
+  activeDomain(const StructuredOwnershipInvocation &invocation);
 
   static llvm::Expected<frontend::MaterializedStructuredOwnershipCandidate>
   clonePreClosureCandidate(StructuredOwnershipInvocation &invocation,

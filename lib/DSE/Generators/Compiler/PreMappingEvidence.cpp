@@ -235,6 +235,7 @@ llvm::json::Object serializePreMappingFunnelSummary(
     materialized += record.materializedProjection.has_value();
     switch (record.disposition) {
     case PreMappingCandidatePlanningDisposition::CoordinateBudget:
+    case PreMappingCandidatePlanningDisposition::OwnershipGenerationBudget:
     case PreMappingCandidatePlanningDisposition::ProgramMaterializationBudget:
     case PreMappingCandidatePlanningDisposition::AnalyticEvaluationBudget:
     case PreMappingCandidatePlanningDisposition::FunctionalReplayBudget:
@@ -522,6 +523,8 @@ spelling(PreMappingCoordinateTerminalCondition condition) {
     return "empty_required_schedule_domain";
   case Condition::NoTypedRefusal:
     return "no_typed_refusal";
+  case Condition::EmptyActiveOwnershipDomain:
+    return "empty_active_ownership_domain";
   }
   llvm_unreachable("unknown pre-Mapping coordinate terminal condition");
 }
@@ -613,6 +616,7 @@ llvm::json::Object serializePreMappingIncompleteEvidence(
       retained.push_back(encodeRoot(candidate));
     llvm::json::Object checkpointObject{
         {"boundary", static_cast<std::uint64_t>(checkpoint.boundary)},
+        {"boundary_kind", toString(checkpoint.boundary)},
         {"reason", toString(checkpoint.reason)},
         {"source_program", encodeRoot(checkpoint.sourceProgram)},
         {"fabric", encodeRoot(checkpoint.fabric)},
@@ -630,6 +634,11 @@ llvm::json::Object serializePreMappingIncompleteEvidence(
         {"coordinate_frontier_truncated",
          checkpoint.coordinateFrontierTruncated},
         {"retained_candidates", std::move(retained)}};
+    if (checkpoint.planNodeOrdinal)
+      checkpointObject["plan_node_ordinal"] = *checkpoint.planNodeOrdinal;
+    if (checkpoint.resolvedDseConfigViewDigest)
+      checkpointObject["resolved_dse_config_view_digest"] =
+          formatComponentViewDigestHex(*checkpoint.resolvedDseConfigViewDigest);
     llvm::json::Array inventory;
     for (auto indexed : llvm::enumerate(checkpoint.candidateInventory)) {
       llvm::json::Object candidate =

@@ -713,7 +713,9 @@ generateStructuredOwnershipCandidatesImpl(
       CompletedStructuredOwnershipGeneration{
           std::move(*candidateSet), std::move(dispositions),
           plannedScopeOrdinals.size(), plannedDecisionAttemptCount,
-          workItems.size(), candidateDomainTruncated},
+          workItems.size(), candidateDomainTruncated,
+          rootScopes.empty() ? StructuredOwnershipActiveDomain::Empty
+                             : StructuredOwnershipActiveDomain::NonEmpty},
       *parentReference, *workloadReference, *runtimeInputReference,
       std::move(materializedCandidates)};
 }
@@ -764,6 +766,7 @@ generateStructuredOwnershipCandidates(
             detail::StructuredOwnershipInvocationAccess::recordGeneration(
                 *invocation, generated->parentReference,
                 generated->workloadReference, generated->runtimeInputReference,
+                generated->completed.activeDomain,
                 generated->completed.dispositions,
                 std::move(generated->candidates), artifactStore))
       return std::move(error);

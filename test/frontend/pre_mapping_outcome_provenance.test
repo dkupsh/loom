@@ -19,6 +19,23 @@
 # RUN:   2> %t.fabric-refusal.log
 # RUN: FileCheck %s --input-file=%t.fabric-refusal.json --check-prefix=FABRIC-REFUSAL
 # RUN: FileCheck %s --input-file=%t.fabric-refusal.log --check-prefix=MIXED-REFUSAL
+# RUN: mkdir -p %t.inactive.store %t.shortlist.store %t.ownership-limit.store
+# RUN: not loom-pre-mapping --artifact-store=%t.inactive.store --candidate-jobs=1 \
+# RUN:   --operator-protocol-symbol=unused_add --counts=%t.inactive.json \
+# RUN:   -o %t.inactive.mlir %S/Inputs/inactive_ownership_add.ll
+# RUN: FileCheck %s --input-file=%t.inactive.json --check-prefix=INACTIVE
+# RUN: loom-pre-mapping --artifact-store=%t.shortlist.store --candidate-jobs=1 \
+# RUN:   --operator-protocol-symbol=write --counts=%t.shortlist.json \
+# RUN:   -o %t.shortlist.mlir %S/Inputs/nested_ownership_cursor_write.ll
+# RUN: FileCheck %s --input-file=%t.shortlist.json --check-prefix=SHORTLIST
+# RUN: printf 'dse:\n  structured_ownership:\n    scope_expansion_limit: 1\n' > %t.ownership-limit.yaml
+# RUN: not loom-pre-mapping --artifact-store=%t.ownership-limit.store --candidate-jobs=1 \
+# RUN:   --operator-protocol-symbol=write --counts=%t.ownership-limit.json \
+# RUN:   --loom-accel-profile=%t.ownership-limit.yaml \
+# RUN:   -o %t.ownership-limit.mlir %S/Inputs/nested_ownership_cursor_write.ll \
+# RUN:   2> %t.ownership-limit.log
+# RUN: FileCheck %s --input-file=%t.ownership-limit.json --check-prefix=OWNERSHIP
+# RUN: FileCheck %s --input-file=%t.ownership-limit.log --check-prefix=OWNERSHIP-LOCATION
 
 # BOUNDED-DAG: "central_generate_invocations": {{[1-9][0-9]*}}
 # BOUNDED-DAG: "central_incomplete_generate_invocations": {{[1-9][0-9]*}}
@@ -37,3 +54,23 @@
 
 # MIXED-REFUSAL: central DSE completed without a feasible candidate after
 # MIXED-REFUSAL-SAME: {{[1-9][0-9]*}} Generate invocations
+
+# INACTIVE-DAG: "central_incomplete_generate_invocations": 0
+# INACTIVE-DAG: "exact_complete": true
+# INACTIVE: "refusal_causes": [
+# INACTIVE-NEXT: {
+# INACTIVE-NEXT: "rejection_kind": "empty_active_ownership_domain"
+# INACTIVE-NEXT: }
+# INACTIVE-NEXT: ]
+
+# SHORTLIST-DAG: "central_incomplete_generate_invocations": 0
+# SHORTLIST-DAG: "budget_complete": false
+# SHORTLIST-DAG: "disposition": "dataflow_promotion_budget"
+# SHORTLIST-DAG: "incomplete_reason": "candidate_semantic_limit_reached"
+# SHORTLIST-DAG: "status": "completed_selection"
+
+# OWNERSHIP-DAG: "boundary_kind": "ownership_generation"
+# OWNERSHIP-DAG: "disposition": "ownership_generation_budget"
+# OWNERSHIP-DAG: "plan_node_ordinal": 0
+# OWNERSHIP-DAG: "reason": "candidate_semantic_limit_reached"
+# OWNERSHIP-LOCATION: at plan node 0 (ownership_generation)

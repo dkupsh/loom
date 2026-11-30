@@ -235,8 +235,18 @@ void noFeasibleOutcomePreservesTypedCause() {
               PairDisposition::NoPromisingCandidate,
           "Fabric refusal masked an empty required Schedule domain");
   temporal.conditions.clear();
-  require(!exactRejection.commonOwnershipRefusal(),
+  require(!temporal.hasTypedTerminalOutcome() &&
+              !exactRejection.commonOwnershipRefusal(),
           "a coordinate without a typed cause inherited the Fabric refusal");
+  temporal.conditions.push_back(Condition::EmptyActiveOwnershipDomain);
+  require(temporal.hasTypedTerminalOutcome() &&
+              classifyPreMappingNoFeasibleOutcome(exactRejection) ==
+                  PairDisposition::NoPromisingCandidate,
+          "an inactive ownership coordinate lost its typed cause");
+  temporal.conditions.push_back(Condition::NoTypedRefusal);
+  require(!temporal.hasTypedTerminalOutcome(),
+          "a typed refusal masked an unadjudicated alternative");
+  temporal.conditions.clear();
   temporal.scheduleRefusals.push_back(
       {{take(loom::ArtifactIdentity::fromBytes(
             loom::ArtifactIdentity::Storage{})),

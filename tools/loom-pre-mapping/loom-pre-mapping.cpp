@@ -523,7 +523,10 @@ int main(int argc, char **argv) {
         return reportError(std::move(error));
       const std::string location =
           incomplete->planNodeOrdinal
-              ? " at plan node " + std::to_string(*incomplete->planNodeOrdinal)
+              ? " at plan node " + std::to_string(*incomplete->planNodeOrdinal) +
+                    " (" + loom::dse::toString(incomplete->boundary).str() + ")"
+          : incomplete->checkpoint
+              ? " at " + loom::dse::toString(incomplete->boundary).str()
               : " before plan execution";
       return reportError(::llvm::createStringError(
           ::llvm::inconvertibleErrorCode(),
