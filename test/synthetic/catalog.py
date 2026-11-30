@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import shlex
 import shutil
 import subprocess
 import sys
@@ -39,8 +40,8 @@ def generate(name, rows, workers=1, compiler=clang, driver=loom_cc):
     return result, output
 
 
-def successful(name, rows, workers=1):
-    result, output = generate(name, rows, workers)
+def successful(name, rows, workers=1, driver=loom_cc):
+    result, output = generate(name, rows, workers, driver=driver)
     assert result.returncode == 0, result.stderr
     data = (output / "manifest.json").read_bytes()
     manifest = json.loads(data)
@@ -135,13 +136,10 @@ for row in serial:
         for attempt in attempts:
             assert attempt["reason"] == "SizeOutOfRange"
             assert set(attempt["files"]) == {"workload.c", "expected.txt"}
-    elif name == "Nest":
-        assert outcome["reason"] == "CompileFailed", row
-        assert len(attempts) == 1
-        assert set(attempts[0]["files"]) == {"workload.c"}
     else:
         assert outcome["reason"] == "ShapeNotPreserved", row
         assert len(attempts) == 1
+        assert attempts[0]["reason"] == "ShapeNotPreserved", row
         assert set(attempts[0]["files"]) == {"workload.c", "expected.txt"}
 assert set(admitted) == {name for name, _, _ in catalog} | {"ForkJoin"}
 assert admitted["SimdBand"]["identity"]["seed"] == 432
@@ -206,6 +204,26 @@ other_driver.write_text("#!/bin/sh\nprintf 'other-revision\\n'\n")
 other_driver.chmod(0o755)
 result, output = generate("bad-frontend", requests[:1], driver=str(other_driver))
 assert result.returncode and "frontend revision differs" in result.stderr and not output.exists()
+
+failing_driver = root / "compile-failure-frontend"
+real_driver = shlex.quote(shutil.which(loom_cc))
+failing_driver.write_text(f"""#!/bin/sh
+case "$1" in
+    --loom-frontend-revision|--loom-frontend-libraries|--version) exec {real_driver} "$@" ;;
+esac
+printf 'catalog controlled compilation failure\n' >&2
+exit 42
+""")
+failing_driver.chmod(0o755)
+failed_rows, _ = successful("compile-failed", requests[:1], driver=str(failing_driver))
+failed = failed_rows[0]["outcome"]
+assert failed["kind"] == "Rejected" and failed["reason"] == "CompileFailed", failed
+attempt, = failed["attempts"]
+assert attempt["reason"] == "CompileFailed", attempt
+assert "exited 42" in attempt["diagnostic"], attempt
+assert "catalog controlled compilation failure" in attempt["diagnostic"], attempt
+assert set(attempt["files"]) == {"workload.c"}, attempt
+assert not list((root / "compile-failed").rglob("expected.txt"))
 
 xor = request(leaf("SimdBand", {"lanes": 4}), 121)
 add = request(leaf("SimdBand", {"lanes": 4}, operations="IntegerArithmetic"), 121)
