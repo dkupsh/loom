@@ -5,6 +5,9 @@
 
 namespace loom::pnr::detail {
 
+std::vector<SpatialCorrectionAnchor>
+spatialCorrectionAnchors(const FrozenSpatialPnrProblem &problem);
+
 struct SpatialCorrectionMutation final {
   SpatialCorrectionResolution resolution;
   std::vector<SpatialMappingAction> actions;

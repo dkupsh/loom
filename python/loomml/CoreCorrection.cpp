@@ -291,8 +291,10 @@ generateSpatial(const CorrectionProblemRef &problem, const ConfigBytes &config,
                 const std::optional<ArtifactRootReference> &policyBundle,
                 std::uint32_t workers,
                 std::optional<std::uint64_t> maximumCandidatePublications,
-                std::optional<std::uint64_t> timeoutMs) {
+                std::optional<std::uint64_t> timeoutMs,
+                const std::optional<ArtifactRootReference> &correctionTrace) {
   SpatialPnrCorrectionInputs correction;
+  correction.replay = correctionTrace;
   if (policyBundle) {
     if (!blobs)
       return InvalidSpatialPnrGeneration{
@@ -331,8 +333,9 @@ generateSpatial(const CorrectionProblemRef &problem, const ConfigBytes &config,
   }
   return unlocked([&] {
     return generateSpatialMappingsFromRefs(
-        problem, config.view(), store, policyBundle ? &correction : nullptr,
-        workers, maximumCandidatePublications, control);
+        problem, config.view(), store,
+        policyBundle || correctionTrace ? &correction : nullptr, workers,
+        maximumCandidatePublications, control);
   });
 }
 
@@ -1943,7 +1946,8 @@ void bindCorrection(nb::module_ &core) {
            nb::arg("blob_store").none() = nb::none(),
            nb::arg("policy_bundle").none() = nb::none(), nb::arg("workers") = 1,
            nb::arg("maximum_candidate_publications").none() = nb::none(),
-           nb::arg("timeout_ms").none() = nb::none());
+           nb::arg("timeout_ms").none() = nb::none(),
+           nb::arg("correction_trace").none() = nb::none());
 }
 
 } // namespace loomml

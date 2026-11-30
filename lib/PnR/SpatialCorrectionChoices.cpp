@@ -7,6 +7,21 @@
 
 namespace loom::pnr {
 
+std::vector<SpatialCorrectionAnchor>
+detail::spatialCorrectionAnchors(const FrozenSpatialPnrProblem &problem) {
+  const auto &model = problem.bindingRelations();
+  std::vector<SpatialCorrectionAnchor> anchors;
+  for (PnrIndex realization = 0; realization < model.computeDecisionCount();
+       ++realization)
+    if (model.computeChoices(realization).size() > 1)
+      anchors.push_back({SpatialRealizationKind::Compute, realization});
+  for (PnrIndex realization = 0; realization < model.memoryDecisionCount();
+       ++realization)
+    if (model.memoryChoices(realization).size() > 1)
+      anchors.push_back({SpatialRealizationKind::Memory, realization});
+  return anchors;
+}
+
 PnrIndex
 SpatialCorrectionRun::domainSize(SpatialCorrectionAnchor anchor) const {
   const auto &model = candidate().problem().bindingRelations();

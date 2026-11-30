@@ -94,6 +94,7 @@ llvm::json::Value objectiveCodes(const dse::ObjectiveVector &objective) {
 SpatialRestartResult runSpatialCorrectionRestart(
     const FrozenSpatialPnrProblemHandle &problem, std::uint32_t attempt,
     const SpatialPnrCorrectionInputs &inputs,
+    const SpatialRecordedCorrectionSlot *recorded,
     const learned::ScriptedPolicy *scorer, std::uint64_t samplingSeed,
     ExecutionControlView control) {
   using Disposition = SpatialRestartDisposition;
@@ -103,15 +104,6 @@ SpatialRestartResult runSpatialCorrectionRestart(
   SpatialRestartResult result;
   result.internalReason = Owner::Correction;
   result.interruptionStage = Stage::SeedConstruction;
-
-  const SpatialRecordedCorrectionSlot *recorded = nullptr;
-  if (inputs.replay) {
-    if (!inputs.replay->slots[attempt]) {
-      result.disposition = Disposition::Omitted;
-      return result;
-    }
-    recorded = &*inputs.replay->slots[attempt];
-  }
 
   SpatialCorrectionRun correction(attempt);
   const auto finish = [&]() -> SpatialRestartResult {
@@ -218,6 +210,14 @@ SpatialRestartResult runSpatialCorrectionRestart(
       (recorded->decisions.size() != correction.decisions().size() ||
        recorded->ending != correction.statistics().ending))
     return mismatch("recorded correction decisions or ending did not match");
+  if (recorded &&
+      (result.accounting.correctionSteps != recorded->decisions.size() ||
+       result.accounting.plannedCorrectionSteps != recorded->decisions.size()))
+    return fail(
+        llvm::createStringError(
+            std::errc::io_error,
+            "replayed correction work differs from completed decisions"),
+        Owner::AccountingOverflow);
   if (correction.hasCompleteIncumbent() && control.stopRequested()) {
     result.disposition = Disposition::Interrupted;
     return finish();

@@ -15,6 +15,7 @@
 #include "Mapping/Tech/TechMappingConfig.h"
 #include "Mapping/Tech/TechMappingGenerator.h"
 #include "PnR/Generator/SpatialPnrAccounting.h"
+#include "PnR/Generator/SpatialPnrRestart.h"
 #include "PnR/MappingObjective.h"
 #include "PnR/SpatialBindingRelationModel.h"
 #include "PnR/SpatialCorrection.h"
@@ -1434,11 +1435,8 @@ void partialCandidateWorkflow(
   comparePartialState(unrouted.candidate(), *completeHandoff->candidate);
   requireSuccess(completeHandoff->candidate->verify());
 
-  const auto invoke = [&](const FrozenSpatialPnrProblemHandle &frozen,
-                          const SpatialPnrCorrectionInputs &decisions,
-                          std::optional<std::uint64_t> memory,
-                          SpatialPathFinderSeedHandoffHandle seed =
-                              nullptr) -> SpatialPnrGenerationOutcome {
+  const auto withInputs = [&](const FrozenSpatialPnrProblemHandle &frozen,
+                              const auto &useInputs) {
     const auto timing =
         take(loom::fabric::projectNormalizedFabricPhysicalTimingProfile(
             fabric.view()));
@@ -1452,10 +1450,19 @@ void partialCandidateWorkflow(
         frozen->config(), constraints.view(), store};
     inputs.candidateWorkerCount = 4;
     inputs.preparedActiveProblem = frozen;
-    inputs.executionBudget.memoryBytes = memory;
-    inputs.correction = &decisions;
-    inputs.preparedCanonicalSeed = std::move(seed);
-    return generateSpatialMappings(inputs);
+    return useInputs(inputs);
+  };
+  const auto invoke = [&](const FrozenSpatialPnrProblemHandle &frozen,
+                          const SpatialPnrCorrectionInputs &decisions,
+                          std::optional<std::uint64_t> memory,
+                          SpatialPathFinderSeedHandoffHandle seed =
+                              nullptr) -> SpatialPnrGenerationOutcome {
+    return withInputs(frozen, [&](SpatialPnrGenerationInputs &inputs) {
+      inputs.executionBudget.memoryBytes = memory;
+      inputs.correction = &decisions;
+      inputs.preparedCanonicalSeed = std::move(seed);
+      return generateSpatialMappings(inputs);
+    });
   };
 
   const auto tailFabric = buildLengtheningFabric(store, true);
@@ -1502,12 +1509,52 @@ void partialCandidateWorkflow(
       resolved, learned, *exhaustive, *environmentRefusal,
       *environmentUnconstrained, *environmentFixed, environmentTimingRef,
       action, store);
-  const std::array decisions{action};
-  std::array<std::optional<SpatialRecordedCorrectionSlot>, 4> slots;
-  slots.fill(SpatialRecordedCorrectionSlot{
-      decisions, SpatialCorrectionEnding::StepLimitReached});
-  const SpatialPnrCorrectionInputs recordedInputs{
-      std::nullopt, SpatialCorrectionReplay{slots}, {}};
+  const auto &index = exhaustive->realizations();
+  const auto choice = exhaustive->bindingRelations().computeChoices(0)[*value];
+  const SpatialCorrectionTraceDecision decision{
+      index.computeRealizations()[0].reference,
+      SpatialCorrectionTraceComputeValue{
+          index.computePlacements()[choice.placement].fu,
+          index.computeInstructionContexts()[choice.instructionContext]}};
+  SpatialPnrGenerationAccounting tailAccounting;
+  require(tail.run(*nativeHandoff->candidate, 0, SpatialSlotHandoff::Ordinary,
+                   tailAccounting)
+                  .kind == SpatialRestartTailResult::Kind::Candidate,
+          "fixture handoff did not independently pass the restart tail");
+  const auto expected = withInputs(exhaustive, [&](const auto &inputs) {
+    return take(finalizeSpatialMappingCandidate(
+                    *nativeHandoff->candidate, inputs.dataflow,
+                    inputs.techMapping, inputs.fabric, inputs.constraints,
+                    store))
+        .reference();
+  });
+  const auto traceFor = [&](const FrozenSpatialPnrProblemHandle &frozen,
+                            SpatialCorrectionTraceOutcome outcome,
+                            std::vector<ArtifactRootReference> candidates,
+                            SpatialCorrectionEnding ending) {
+    auto invocation =
+        withInputs(frozen, describeSpatialCorrectionTraceInvocation);
+    std::vector<SpatialCorrectionTraceSlot> slots;
+    for (std::uint32_t ordinal = 0; ordinal < 4; ++ordinal)
+      slots.push_back(
+          {ordinal, {decision}, ending, SpatialCorrectionSlotStop::Completed});
+    return SpatialCorrectionTrace{
+        std::move(invocation),
+        {"loom.model_parameter_bundle", {1, 0}, expected.artifact},
+        outcome,
+        std::move(candidates),
+        std::move(slots)};
+  };
+  const auto recorded = [&](const SpatialCorrectionTrace &trace) {
+    return SpatialPnrCorrectionInputs{
+        std::nullopt,
+        take(detail::publishSpatialCorrectionTrace(trace, store)),
+        {}};
+  };
+  auto trace =
+      traceFor(exhaustive, PnrGenerationTermination::FixedAttemptsCompleted,
+               {expected}, SpatialCorrectionEnding::StepLimitReached);
+  const auto recordedInputs = recorded(trace);
   auto bothInputs = recordedInputs;
   const loom::BlobStore unusedBlobs("unused");
   bothInputs.policyBundle.emplace(SpatialCorrectionPolicyInput{
@@ -1567,30 +1614,37 @@ void partialCandidateWorkflow(
               restoredMappings->accounting == generated->accounting &&
               restoredMappings->termination == generated->termination,
           "worker reservation changed recorded-decision execution");
-  slots[0].reset();
-  const auto omitted = invoke(exhaustive, recordedInputs, 1);
+  auto sparse = trace;
+  sparse.outcome = SpatialCorrectionTraceInterrupted{};
+  sparse.slots.erase(sparse.slots.begin());
+  const auto omitted = invoke(exhaustive, recorded(sparse), 1);
   const auto *remainingMappings =
-      std::get_if<GeneratedSpatialMappings>(&omitted);
+      std::get_if<InterruptedSpatialPnrGeneration>(&omitted);
   require(remainingMappings &&
               remainingMappings->candidates == generated->candidates &&
               remainingMappings->accounting.seedAttemptSlots == 3 &&
               remainingMappings->accounting.correctionSteps == 3,
-          "recordedInputs executed an omitted restart while resolving memory");
+          "replay executed an omitted restart while resolving memory");
 
-  const std::array<SpatialCorrectionAction, 1> unsupportedTrace = {{{1, 0}}};
-  slots[0] = SpatialRecordedCorrectionSlot{unsupportedTrace, slots[1]->ending};
-  const auto mismatched = invoke(exhaustive, recordedInputs, std::nullopt);
+  auto outsideDomain = trace;
+  ++std::get<loom::mapping::TechComputeRealizationRef>(
+        outsideDomain.slots[0].decisions[0].anchor)
+        .entity;
+  const auto mismatched =
+      invoke(exhaustive, recorded(outsideDomain), std::nullopt);
   const auto *invalid = std::get_if<InvalidSpatialPnrGeneration>(&mismatched);
   require(invalid &&
               invalid->reason ==
                   InvalidSpatialPnrGenerationReason::CorrectionTraceMismatch &&
-              invalid->accounting.correctionSteps == 3,
-          "replay charged an unsupported recorded action");
+              invalid->accounting.correctionSteps == 0,
+          "replay executed work before validating the frozen anchors");
 
-  slots.fill(SpatialRecordedCorrectionSlot{
-      decisions, SpatialCorrectionEnding::NoProgressLimitReached});
+  const auto refusedTrace =
+      traceFor(refusedProblem,
+               IncompleteSpatialPnrGenerationReason::SemanticLimitReached, {},
+               SpatialCorrectionEnding::NoProgressLimitReached);
   const auto noCompletion =
-      invoke(refusedProblem, recordedInputs, std::nullopt);
+      invoke(refusedProblem, recorded(refusedTrace), std::nullopt);
   const auto *incomplete =
       std::get_if<IncompleteSpatialPnrGeneration>(&noCompletion);
   require(incomplete && incomplete->accounting.preparedSeeds == 0 &&
