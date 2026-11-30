@@ -130,6 +130,9 @@ private:
     // Keep cells in color order and contiguous. A signature always starts
     // with the old color, so only vertices within a cell need to be compared.
     std::vector<std::size_t> offsets(*llvm::max_element(colors) + 1);
+    // Individualization can leave gaps. The canonical stopping rule compares
+    // against the full old color range, including unoccupied colors.
+    std::size_t previousClassCount = offsets.size();
     for (std::uint64_t color : colors)
       ++offsets[color];
     std::vector<std::size_t> cellEnds;
@@ -157,6 +160,10 @@ private:
         // still have a choice of order, reusing the same scratch buffer.
         if (end - begin > 1) {
           neighbors.clear();
+          std::size_t neighborCount = 0;
+          for (std::size_t index = begin; index < end; ++index)
+            neighborCount += degree(order[index]);
+          neighbors.reserve(neighborCount);
           for (std::size_t index = begin; index < end; ++index) {
             const std::uint32_t vertex = order[index];
             offsets[vertex] = neighbors.size();
@@ -191,8 +198,9 @@ private:
         refinedEnds.push_back(end);
         begin = end;
       }
-      if (refinedEnds.size() == cellEnds.size())
+      if (refinedEnds.size() == previousClassCount)
         return refined;
+      previousClassCount = refinedEnds.size();
       colors.swap(refined);
       cellEnds.swap(refinedEnds);
     }
