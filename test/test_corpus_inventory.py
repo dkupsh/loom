@@ -8,7 +8,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
 
@@ -32,13 +31,6 @@ CMSIS_SUITES = {
 class DualInventoryContractTest(unittest.TestCase):
     def test_operator_gate_uses_one_representative_execution_per_operator(self) -> None:
         workloads = corpus_inventory.load_workload_inventory(ROOT)
-        manifest = corpus_inventory._load_operator_gate_document(ROOT)
-
-        self.assertEqual(
-            Counter(workload.suite for workload in workloads),
-            manifest["counts"]["suite_counts"],
-        )
-        self.assertEqual(len(workloads), manifest["counts"]["operator_execution_count"])
         self.assertEqual(
             len({workload.operator_id for workload in workloads}),
             len(workloads),

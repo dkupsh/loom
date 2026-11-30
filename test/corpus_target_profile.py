@@ -6,7 +6,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
-import corpus_inventory
+TARGET_TRIPLE = "riscv64-unknown-elf"
+PORTABLE_SCALAR_TARGET_PROFILE = "riscv64-portable-scalar"
+STANDARD_FLOAT16_TARGET_PROFILE = "riscv64-standard-float16"
 
 
 class TargetProfileDisposition(Enum):
@@ -26,34 +28,52 @@ class ResolvedTargetProfile:
 class _TargetProfileSpec:
     instruction_set_family: str
     provider_available: bool
+    declaration_target: str
+    declaration_target_flags: tuple[str, ...] = ()
     suites: frozenset[str] | None = None
     compile_flags: tuple[str, ...] = ()
 
 
 _TARGET_PROFILES = {
-    corpus_inventory.PORTABLE_SCALAR_TARGET_PROFILE: _TargetProfileSpec(
+    PORTABLE_SCALAR_TARGET_PROFILE: _TargetProfileSpec(
         instruction_set_family="riscv",
         provider_available=True,
+        declaration_target=TARGET_TRIPLE,
     ),
-    corpus_inventory.STANDARD_FLOAT16_TARGET_PROFILE: _TargetProfileSpec(
+    STANDARD_FLOAT16_TARGET_PROFILE: _TargetProfileSpec(
         instruction_set_family="riscv",
         provider_available=True,
+        declaration_target=TARGET_TRIPLE,
         suites=frozenset({"cmsis-dsp"}),
         compile_flags=("-D__ARM_FP16_FORMAT_IEEE=1", "-D__fp16=_Float16"),
     ),
     "dsp": _TargetProfileSpec(
         instruction_set_family="arm",
         provider_available=False,
+        declaration_target="arm-none-eabi",
+        declaration_target_flags=("-mcpu=cortex-m4",),
     ),
     "mve": _TargetProfileSpec(
         instruction_set_family="arm",
         provider_available=False,
+        declaration_target="arm-none-eabi",
+        declaration_target_flags=("-mcpu=cortex-m55", "-mfloat-abi=hard"),
     ),
     "neon": _TargetProfileSpec(
         instruction_set_family="arm",
         provider_available=False,
+        declaration_target="aarch64-none-elf",
     ),
 }
+
+
+def declaration_compile_flags(target_profile: str) -> tuple[str, ...]:
+    spec = _TARGET_PROFILES[target_profile]
+    return (
+        f"--target={spec.declaration_target}",
+        *spec.declaration_target_flags,
+        *spec.compile_flags,
+    )
 
 
 def _instruction_set_family(target_triple: str) -> str:

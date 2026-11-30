@@ -736,10 +736,11 @@ compiles that unit with an appended adapter that calls the private helper
 through its original ABI. The independent query vector calls the adapter
 through the linked operator protocol. Build evidence binds the generated
 source, the pinned dependency, the object, and the LLD prevailing-symbol
-resolution. The inventory importer uses Clang type checks on the pinned
-declarations for every CMSIS-NN row, grouped by target profile and declaration
-owner. The checks include the private query's source file. A missing declaration
-or incompatible signature rejects the manifest. An unresolved definition owner
+resolution. The inventory importer uses the pinned LLVM tool directory and the
+corpus compilation environment to type-check the declarations for every CMSIS-NN
+row. The target profile supplies the compiler flags, and the checks include the
+private query's source file. The importer collects diagnostics from every
+declaration group before rejecting the manifest. An unresolved definition owner
 or an adapter source or digest mismatch fails final-link preparation.
 
 A target profile is a general typed compiler and provider configuration, not a

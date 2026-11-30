@@ -138,10 +138,7 @@ makeProductMappingExecutionDeadline(
     return productError("loom_mapping_execution_policy_invalid",
                         "Mapping wall-time limit overflows nanoseconds");
   const auto limit = std::chrono::milliseconds(requested);
-  const auto now = MonotonicClock::now();
-  if (begin > now ||
-      begin.time_since_epoch() < MonotonicClock::duration::zero() ||
-      begin > MonotonicClock::time_point::max() - limit)
+  if (begin > MonotonicClock::time_point::max() - limit)
     return productError("loom_mapping_execution_policy_invalid",
                         "monotonic clock cannot represent a Mapping deadline");
   const auto unixNow = std::chrono::duration_cast<std::chrono::nanoseconds>(

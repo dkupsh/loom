@@ -66,6 +66,7 @@ from loomml.real_inventory import RealFailure  # noqa: E402
 import corpus_inventory  # noqa: E402
 import corpus_compilation_environment  # noqa: E402
 import corpus_target_profile  # noqa: E402
+from corpus_target_profile import TARGET_TRIPLE  # noqa: E402
 from corpus_d0_evidence import PRE_MAPPING_COUNT_FIELDS, read_d0_evidence  # noqa: E402
 from corpus_d0_provenance import (  # noqa: E402
     CompilerRuntimeError,
@@ -120,7 +121,6 @@ from corpus_workload_provider import (  # noqa: E402
 # the pinned LLVM forms produced by clang for this target; the MLIR attribute
 # is the triple carried through the LLVMIR import into the Structured and
 # Canonical Dataflow modules.
-TARGET_TRIPLE = "riscv64-unknown-elf"
 TARGET_SINGLE_LETTER_EXTENSIONS = ("m", "a", "f", "d", "c")
 TARGET_MULTI_LETTER_EXTENSIONS = ("zicsr", "zifencei")
 TARGET_MARCH = (

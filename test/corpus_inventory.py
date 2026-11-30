@@ -8,7 +8,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 from collections import Counter
@@ -17,6 +16,12 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Sequence
 
+import corpus_compilation_environment
+from corpus_target_profile import (
+    PORTABLE_SCALAR_TARGET_PROFILE as PORTABLE_SCALAR_TARGET_PROFILE,
+    STANDARD_FLOAT16_TARGET_PROFILE as STANDARD_FLOAT16_TARGET_PROFILE,
+    declaration_compile_flags,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 APP_ROOT = ROOT / "test" / "app"
@@ -36,8 +41,6 @@ CMSIS_WORKLOAD_SUPPORT_SUBMODULES = (
     Path("externals/unity"),
 )
 OPERATOR_GATE_MANIFEST = Path("test/data/corpus-operator-gate-v1.jsonl")
-PORTABLE_SCALAR_TARGET_PROFILE = "riscv64-portable-scalar"
-STANDARD_FLOAT16_TARGET_PROFILE = "riscv64-standard-float16"
 
 
 class InventoryError(ValueError):
@@ -478,6 +481,7 @@ def load_workload_inventory(repo_root: Path = ROOT) -> tuple[ProgramWorkload, ..
     _validate_cmsis_nn_declarations(
         root,
         external_root,
+        _pinned_clang(external_root),
         str(provenance["cmsis_nn_revision"]),
         tuple(workload for workload in workloads if workload.suite == "cmsis-nn"),
     )
@@ -485,20 +489,33 @@ def load_workload_inventory(repo_root: Path = ROOT) -> tuple[ProgramWorkload, ..
 
 
 _CMSIS_NN_HEADERS = ("Include/arm_nnfunctions.h", "Include/arm_nnsupportfunctions.h")
-_CMSIS_NN_DECLARATION_TARGETS = {
-    PORTABLE_SCALAR_TARGET_PROFILE: ("--target=riscv64-unknown-elf",),
-    "dsp": ("--target=arm-none-eabi", "-mcpu=cortex-m4"),
-    "mve": ("--target=arm-none-eabi", "-mcpu=cortex-m55", "-mfloat-abi=hard"),
-}
 _CMSIS_NN_FUNCTION_TYPE = re.compile(
     r"([A-Za-z_][A-Za-z0-9_ *]*?)\s*\(([A-Za-z0-9_ *,]+)\)"
 )
+
+
+def _pinned_clang(external_root: Path) -> Path:
+    # Query the pinned LLVM package's tool directory, which also supplies
+    # LLVM_TOOLS_BINARY_DIR for lit's llvm_tools_dir.
+    llvm_config = external_root / "llvm/build/bin/llvm-config"
+    try:
+        tools_dir = Path(subprocess.check_output(
+            [llvm_config, "--bindir"], text=True,
+            env=corpus_compilation_environment.environment(),
+        ).strip())
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise InventoryError(f"cannot resolve pinned LLVM tools using {llvm_config}") from exc
+    clang = tools_dir / "clang"
+    if not tools_dir.is_absolute() or not clang.is_file() or not os.access(clang, os.X_OK):
+        raise InventoryError(f"pinned Clang is missing or not executable: {clang}")
+    return clang
 
 
 @lru_cache(maxsize=4)
 def _validate_cmsis_nn_declarations(
     root: Path,
     external_root: Path,
+    compiler: Path,
     _revision: str,
     workloads: tuple[ProgramWorkload, ...],
 ) -> None:
@@ -506,12 +523,8 @@ def _validate_cmsis_nn_declarations(
     # before reaching this cache. Include the row contracts in the cache key.
     if not workloads:
         return
-    clang = external_root / "llvm/build/bin/clang"
-    compiler = str(clang) if clang.is_file() else shutil.which("clang")
-    if not compiler:
-        raise InventoryError("Clang is required to validate pinned CMSIS-NN declarations")
     nn_root = (external_root / "cmsis-nn").resolve()
-    probes: dict[tuple[str, tuple[str, ...]], list[str]] = {}
+    probes: dict[tuple[tuple[str, ...], tuple[str, ...]], list[str]] = {}
     for workload in workloads:
         producer = workload.producer
         if isinstance(producer, CmsisNnGeneratedWorkloadProducer):
@@ -526,9 +539,13 @@ def _validate_cmsis_nn_declarations(
         else:
             owners = _CMSIS_NN_HEADERS
         profile = workload.target_profile
-        if profile not in _CMSIS_NN_DECLARATION_TARGETS:
-            raise InventoryError(f"{workload.identity}: no declaration probe for profile {profile}")
-        key = (profile, owners)
+        try:
+            flags = declaration_compile_flags(profile)
+        except KeyError as exc:
+            raise InventoryError(
+                f"{workload.identity}: no declaration probe for profile {profile}"
+            ) from exc
+        key = (flags, owners)
         if key not in probes:
             probes[key] = [f'#include {json.dumps(owner)}' for owner in owners]
         source = probes[key]
@@ -550,10 +567,12 @@ def _validate_cmsis_nn_declarations(
                 f"__typeof__({call.symbol}), {expected}), {json.dumps(message)});"
             )
 
-    for (profile, _), source in probes.items():
+    errors = []
+    environment = corpus_compilation_environment.environment()
+    for (flags, owners), source in probes.items():
         command = [
-            compiler, "-fsyntax-only", "-ffreestanding",
-            *_CMSIS_NN_DECLARATION_TARGETS[profile],
+            str(compiler), "-fsyntax-only", "-ffreestanding", "-ferror-limit=0",
+            *flags,
             "-I", str(root / "test/Inputs/cmsis-nn-declarations"),
             "-I", str(nn_root / "Include"),
             "-I", str(nn_root),
@@ -561,12 +580,16 @@ def _validate_cmsis_nn_declarations(
         ]
         try:
             completed = subprocess.run(
-                command, input="\n".join(source) + "\n", capture_output=True, text=True
+                command, input="\n".join(source) + "\n", capture_output=True,
+                text=True, env=environment,
             )
         except OSError as exc:
-            raise InventoryError(f"cannot check CMSIS-NN declarations with {compiler}") from exc
-        if completed.returncode:
-            raise InventoryError(f"CMSIS-NN declaration validation failed:\n{completed.stderr.strip()}")
+            errors.append(f"{', '.join(owners)}: cannot run {compiler}: {exc}")
+        else:
+            if completed.returncode:
+                errors.append(completed.stderr.strip() or f"{', '.join(owners)}: Clang exited {completed.returncode}")
+    if errors:
+        raise InventoryError("CMSIS-NN declaration validation failed:\n" + "\n".join(errors))
 
 
 def _require_mapping(value: object, context: str) -> dict[str, object]:

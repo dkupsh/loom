@@ -1490,13 +1490,14 @@ def _owned_path(raw_path: str, external_root: Path) -> Path:
 
 def _validate_protocol_declarations(
     workload: corpus_inventory.ProgramWorkload,
+    definitions: tuple[str, ...],
     external_root: Path,
 ) -> None:
-    producer = workload.producer
-    if not isinstance(producer, corpus_inventory.CmsisNnGeneratedWorkloadProducer):
-        raise WorkloadProviderError(
-            f"workload is not a generated CMSIS-NN protocol: {workload.identity}"
-        )
+    owners = tuple(_owned_path(definition, external_root) for definition in definitions)
+    if len(owners) == 1:
+        return
+    # The inventory checks the declarations themselves. When it lists more
+    # than one candidate file, require one direct owner for the full protocol.
     declarations = tuple(
         re.compile(
             rf"\b{re.escape(call.symbol)}\s*\([^;{{}}]*\)\s*(?:;|{{)",
@@ -1504,18 +1505,9 @@ def _validate_protocol_declarations(
         )
         for call in workload.protocol
     )
-    owners = [
-        owner
-        for owner in (
-            _owned_path(definition, external_root)
-            for definition in producer.definitions
-        )
-        if all(
-            declaration.search(owner.read_text(encoding="utf-8"))
-            for declaration in declarations
-        )
-    ]
-    if len(owners) != 1:
+    sources = (_c_source(owner) for owner in owners)
+    if sum(all(declaration.search(source) for declaration in declarations)
+           for source in sources) != 1:
         raise WorkloadProviderError(
             "generated CMSIS-NN protocol must resolve one declaration owner: "
             f"{workload.identity}"
@@ -1605,7 +1597,7 @@ def render_generated_cmsis_nn_protocol(
         raise WorkloadProviderError(
             f"generated CMSIS-NN protocol has an unsupported target: {workload.identity}"
         )
-    _validate_protocol_declarations(workload, external_root)
+    _validate_protocol_declarations(workload, producer.definitions, external_root)
     if producer.selector_kind == "generated-protocol":
         if not workload.sources:
             raise WorkloadProviderError(
