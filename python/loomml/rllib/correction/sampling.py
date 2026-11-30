@@ -10,6 +10,7 @@ from loomml.env.correction import CorrectionEnv
 from loomml.train import _corpus_codec as codec
 from loomml.train.corpus import CorrectionCorpus, Split
 
+from .curriculum import CorrectionCurriculum, CurriculumStage
 from .cursors import call_episode_cursor
 
 
@@ -79,8 +80,8 @@ def adopt_sampling_source(identity, directory):
     return view, adopted, manifest
 
 
-# Each driver verifies source bytes before caching an identity and location.
-_verified_sources = set()
+# Each driver verifies source bytes before caching the derived curriculum.
+_verified_sources = {}
 
 
 def register_sampling_source(identity, directory, *, environment_identity=None):
@@ -89,7 +90,7 @@ def register_sampling_source(identity, directory, *, environment_identity=None):
     view, _, manifest = adopt_sampling_source(identity, directory)
     if environment_identity is not None and environment_identity != view.identity:
         raise ValueError("correction environment config differs from the adopted corpus")
-    _verified_sources.add((identity, directory))
+    _verified_sources[identity, directory] = CorrectionCurriculum(manifest)
     return manifest
 
 
@@ -121,6 +122,11 @@ def require_sampling_source(config):
     return directory
 
 
+def require_sampling_curriculum(config):
+    directory = require_sampling_source(config)
+    return _verified_sources[config.sampling_seal, directory]
+
+
 @dataclass(frozen=True, slots=True)
 class TrainRunnerInputs:
     """Runtime arguments sent only to the algorithm's Train actors."""
@@ -144,6 +150,8 @@ class SealedCorrectionEnv(CorrectionEnv):
         self._worker_index = context.worker_index
         self._identity = self._view.identity
         self._distribution = None
+        self.curriculum_stage = CurriculumStage.FOUNDATION
+        self._reserved_index = None
         cursor = call_episode_cursor(self._cursors.peek, self._worker_index)
         super().__init__(self._make_native(cursor))
 
@@ -163,6 +171,8 @@ class SealedCorrectionEnv(CorrectionEnv):
 
     def install_distribution(self, support, draw):
         """Install this slot's Train root distribution from a runner callback."""
+        if self._distribution is not None:
+            raise ValueError("the sealed Train root distribution is already installed")
         support = tuple(support)
         self._environment.install_distribution(
             self._identity, native.Split.TRAIN, support, draw
@@ -172,7 +182,10 @@ class SealedCorrectionEnv(CorrectionEnv):
     def reset(self, *, seed=None, options=None):
         # Commit before invoking the draw. A process that dies after receiving
         # its reservation cannot replay that episode ID in its replacement.
-        cursor = call_episode_cursor(self._cursors.reserve, self._worker_index)
+        cursor, self.curriculum_stage = call_episode_cursor(
+            self._cursors.reserve_with_stage, self._worker_index
+        )
+        self._reserved_index = cursor[-1]
         if cursor[-1] != self.next_episode.local_episode_index:
             # The driver may have restored an advanced cursor after this
             # runner was constructed.
@@ -183,3 +196,8 @@ class SealedCorrectionEnv(CorrectionEnv):
                 )
             self._environment = environment
         return super().reset(seed=seed, options=options)
+
+    def complete_episode(self, success):
+        call_episode_cursor(
+            self._cursors.complete, self._worker_index, self._reserved_index, success
+        )

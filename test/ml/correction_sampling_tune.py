@@ -37,13 +37,12 @@ class ResumeCorrectionPPO(CorrectionPPO):
 
 
 def start(fixture, scratch):
-    env_config, _, binding, roots = prepare_corpus(scratch / "tune_corpus", fixture)
+    env_config, _, binding, _ = prepare_corpus(scratch / "tune_corpus", fixture)
     interrupt = scratch / "interrupt"
     interrupt.touch()
     config = (
         CorrectionPPOConfig()
-        .environment(env_config={"test_roots": [root.hex() for root in roots],
-                                 "interrupt": str(interrupt)})
+        .environment(env_config={"interrupt": str(interrupt)})
         .env_runners(num_env_runners=1, rollout_fragment_length=1)
         .learners(num_learners=0, num_gpus_per_learner=0)
         .rl_module(rl_module_spec=RLModuleSpec(module_class=ActorWithTestValues))
