@@ -203,6 +203,8 @@ class CorrectionCorpusManifest:
             files.append((codec.hex_digest(digest),
                           codec.read_digest_file(directory / _ROOT_FILES, digest)))
 
+        records = []
+
         def decode(data):
             record = codec.decode_root(data)
             row = rows[hashlib.sha256(data).hexdigest()]
@@ -210,13 +212,35 @@ class CorrectionCorpusManifest:
                     or row["source"] != codec.SOURCE_NAMES[record.recipe.kind]
                     or row["feasibility"] != codec.feasibility(record.feasibility)):
                 raise ValueError("root file disagrees with its manifest row")
+            records.append((row, record))
             return record
 
-        return core.Corpus.adopt(
+        store = ArtifactStore(str(directory / "artifact-store"))
+        corpus = core.Corpus.adopt(
             view, view.identity, config, counterpart, core.Split[self.split.name],
-            files, decode, ArtifactStore(str(directory / "artifact-store")),
-            _manifest_replay(payload),
+            files, decode, store, _manifest_replay(payload),
         )
+        for row, record in records:
+            # Corpus adoption has already replayed this root in the native
+            # process cache. The binding returns the same prepared start.
+            facts = core.prepare_root(view, record.problem, record.recipe, store, counterpart).facts
+            if facts.resident_occurrences == 0:
+                raise ValueError("correction root occupancy fraction requires resident occurrences")
+            if any(_json(row.get(key)) != _json(value)
+                   for key, value in _manifest_start_facts(facts).items()):
+                raise ValueError("correction root facts disagree with its manifest row")
+        return corpus
+
+
+def _manifest_start_facts(facts):
+    return {
+        "anchor_count": facts.anchors,
+        "net_count": facts.nets,
+        "start_occupied_resident_occurrence_count": facts.occupied_resident_occurrences,
+        "resident_occurrence_count": facts.resident_occurrences,
+        "start_unplaced_count": facts.unplaced,
+        "start_violation_counts": facts.violations,
+    }
 
 
 @dataclass(frozen=True)
@@ -776,12 +800,7 @@ def _construct_problem(problem_row, view, counterpart, seed, listed, limits, sto
             "problem": problem_row,
             "source": codec.SOURCE_NAMES[recipe.kind],
             "feasibility": codec.feasibility(label),
-            "anchor_count": facts.anchors,
-            "net_count": facts.nets,
-            "start_occupied_resident_occurrence_count": facts.occupied_resident_occurrences,
-            "resident_occurrence_count": facts.resident_occurrences,
-            "start_unplaced_count": facts.unplaced,
-            "start_violation_counts": facts.violations,
+            **_manifest_start_facts(facts),
         }))
     for make in (core.RootRecipe.empty, core.RootRecipe.restart_start,
                  core.RootRecipe.annealing_failure):

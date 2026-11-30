@@ -1,6 +1,5 @@
-"""Bridge complete correction episodes and the driver-owned stage gate."""
+"""Report terminal correction outcomes to the driver-owned cursor service."""
 
-from collections import deque
 from weakref import proxy
 
 from ray.rllib.callbacks.callbacks import RLlibCallback
@@ -10,99 +9,53 @@ from loomml._core import correction as native
 from loomml.env.correction import ENDING, HANDOFF, ROOT_SHA256
 
 from .curriculum import CurriculumStage
+from .curriculum_gate import CurriculumGate
 from .sampling import parse_sampling_identity, require_matching_sampling_identity
 
 
 COMPONENT_CURRICULUM = "correction_curriculum"
 EPISODE_CURRICULUM_STAGE = "correction_curriculum_stage"
-_WINDOW_SIZE = 400
-_SUCCESSES_REQUIRED = _WINDOW_SIZE * 85 // 100
 
 
 class CorrectionCurriculumState(Checkpointable):
-    """Checkpoint the stage and the most recent eligible handoff outcomes."""
+    """The seal-bound checkpoint view of the ordered gate."""
 
-    def __init__(self, sampling_identity):
+    def __init__(self, sampling_identity, num_slots, *, cursors=None):
         parse_sampling_identity(sampling_identity)
         self._identity = sampling_identity
-        self._stage = CurriculumStage.FOUNDATION
-        self._window = deque(maxlen=_WINDOW_SIZE)
-        self._publish_stage = None
+        self._num_slots = num_slots
+        self._gate = cursors if cursors is not None else CurriculumGate(num_slots)
 
     @property
     def stage(self):
-        return self._stage
+        return CurriculumStage(self._gate.get_curriculum_state()["stage"])
 
     @property
     def window(self):
-        return tuple(self._window)
-
-    def connect_stage_publisher(self, publish):
-        publish(self._stage)
-        self._publish_stage = publish
-
-    def observe(self, curriculum, episodes):
-        for episode in episodes:
-            outcome = self.eligible_outcome(curriculum, episode)
-            if outcome is not None:
-                self._window.append(outcome)
-
-    def eligible_outcome(self, curriculum, episode):
-        if (
-            not episode.is_terminated
-            or episode.is_truncated
-            or episode.t_started != 0
-            or episode.custom_data.get(EPISODE_CURRICULUM_STAGE) is not self.stage
-        ):
-            return None
-        terminal = episode.get_infos(-1)
-        if not isinstance(terminal.get(ENDING), native.Ending):
-            return None
-        root = curriculum.root(episode.get_infos(0)[ROOT_SHA256])
-        if (
-            root.start_feasible
-            or root.cell.geometry_band > self.stage
-            or root.cell.burden_band > self.stage
-        ):
-            return None
-        return terminal.get(HANDOFF) == native.Handoff.FEASIBLE
-
-    def advance_if_ready(self):
-        if (
-            self.stage is not CurriculumStage.HARD
-            and len(self._window) == _WINDOW_SIZE
-            and sum(self._window) >= _SUCCESSES_REQUIRED
-        ):
-            self._install(CurriculumStage(self.stage + 1), [])
-
-    def _install(self, stage, window):
-        if stage is not self.stage and self._publish_stage is not None:
-            self._publish_stage(stage)
-        self._stage = stage
-        self._window.clear()
-        self._window.extend(window)
+        return tuple(self._gate.get_curriculum_state()["window"])
 
     def get_state(self, **kwargs):
-        return {
-            "sampling_identity": self._identity,
-            "stage": int(self.stage),
-            "window": list(self._window),
-        }
+        return {"sampling_identity": self._identity, **self._gate.get_curriculum_state()}
 
     def set_state(self, state):
         require_matching_sampling_identity(self._identity, state["sampling_identity"])
-        stage, window = state["stage"], state["window"]
-        if (
-            type(stage) is not int
-            or type(window) is not list
-            or len(window) > _WINDOW_SIZE
-            or any(type(outcome) is not bool for outcome in window)
-        ):
-            raise ValueError("invalid correction curriculum checkpoint state")
-        self._install(CurriculumStage(stage), window)
+        self._gate.set_curriculum_state(state)
 
     def get_ctor_args_and_kwargs(self):
-        return (self._identity,), {}
+        return (self._identity, self._num_slots), {}
+
+
+def eligible_outcome(curriculum, episode):
+    stage = episode.custom_data[EPISODE_CURRICULUM_STAGE]
+    if not episode.is_terminated or episode.is_truncated or episode.t_started != 0:
+        return None
+    terminal = episode.get_infos(-1)
+    if not isinstance(terminal.get(ENDING), native.Ending):
+        return None
+    root = curriculum.root(episode.get_infos(0)[ROOT_SHA256])
+    if root.start_feasible or root.cell.geometry_band > stage or root.cell.burden_band > stage:
+        return None
+    return terminal.get(HANDOFF) == native.Handoff.FEASIBLE
 
 
 class CorrectionCurriculumCallbacks(RLlibCallback):
@@ -119,5 +72,6 @@ class CorrectionCurriculumCallbacks(RLlibCallback):
             env.envs[env_index].unwrapped.curriculum_stage
         )
 
-    def on_train_result(self, *, algorithm, **kwargs):
-        algorithm.curriculum_state.advance_if_ready()
+    def on_episode_end(self, *, env_runner, episode, env, env_index, **kwargs):
+        environment = env.envs[env_index].unwrapped
+        environment.complete_episode(eligible_outcome(env_runner.curriculum, episode))

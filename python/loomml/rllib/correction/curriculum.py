@@ -3,10 +3,12 @@
 from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
+from decimal import Context, Decimal
 from enum import IntEnum
 from fractions import Fraction
+from functools import total_ordering
 from itertools import accumulate
-from math import inf, log
+from math import inf
 from statistics import median
 
 from loomml._core import correction as native
@@ -50,13 +52,60 @@ class CurriculumRoot:
     start_feasible: bool
 
 
+@total_ordering
+@dataclass(frozen=True, slots=True)
+class GeometryScore:
+    """An exactly ordered natural logarithm plus a rational occupancy."""
+
+    anchor_net_product: int
+    occupancy: Fraction
+
+    @classmethod
+    def from_counts(cls, anchors, nets, occupied, residents):
+        if anchors <= 0 or nets < 0 or not 0 <= occupied <= residents or residents == 0:
+            raise ValueError("invalid correction geometry counts")
+        return cls(anchors * (1 + nets), Fraction(occupied, residents))
+
+    def __lt__(self, other):
+        if not isinstance(other, GeometryScore):
+            return NotImplemented
+        left, right = self.anchor_net_product, other.anchor_net_product
+        occupancy_difference = self.occupancy - other.occupancy
+        if left == right:
+            return occupancy_difference < 0
+        if left < right and occupancy_difference <= 0:
+            return True
+        if left > right and occupancy_difference >= 0:
+            return False
+
+        # Decimal ln is correctly rounded. Widen each result by one unit
+        # in its last place and refine until the difference has a known sign.
+        # The log of a positive rational other than 1 cannot be rational.
+        context = Context()
+        while True:
+            left_log, left_error = _log_bounds(left, context)
+            right_log, right_error = _log_bounds(right, context)
+            difference = left_log - right_log + occupancy_difference
+            error = left_error + right_error
+            if abs(difference) > error:
+                return difference < 0
+            context.prec *= 2
+
+
+def _log_bounds(value, context):
+    if value == 1:
+        return Fraction(0), Fraction(0)
+    rounded = context.ln(Decimal(value))
+    return Fraction(rounded), Fraction(10) ** rounded.as_tuple().exponent
+
+
 @dataclass(frozen=True, slots=True)
 class _Start:
     digest: bytes
     problem: str
     source: native.RecipeKind
     anchors: int
-    geometry: float
+    geometry: GeometryScore
     burden: Fraction
 
     @property
@@ -73,12 +122,9 @@ class _Start:
         violations = row.get("start_violation_counts")
         if not isinstance(violations, dict) or violations.keys() != violation_keys:
             raise ValueError("Train start violation counts must match the Mapping registry")
-        if residents == 0:
-            raise ValueError("Train root occupancy fraction requires resident occurrences")
-        if anchors == 0 or occupied > residents or unplaced > anchors:
+        geometry = GeometryScore.from_counts(anchors, nets, occupied, residents)
+        if unplaced > anchors:
             raise ValueError("invalid Train root shape for correction curriculum")
-        # Combine the logarithms so equal products give equal geometry terms.
-        geometry = log(anchors * (1 + nets)) + occupied / residents
         burden = Fraction(unplaced + sum(_count(violations, key) for key in violation_keys),
                           anchors)
         return cls(
@@ -180,6 +226,15 @@ class CorrectionCurriculum:
         """Return the diagnostics labels and actual start feasibility for a root."""
         return self._roots[digest]
 
+    def validation_cell(self, row) -> CurriculumCell:
+        """Use the Train cuts to label a Validation manifest row."""
+        start = _Start.from_row(row, set(native.mapping_violation_keys()))
+        return CurriculumCell(
+            start.size_class, start.source,
+            _band_for_cuts(start.geometry, self.geometry_cuts),
+            _band_for_cuts(start.burden, self.burden_cuts),
+        )
+
     def cell_probabilities(self, stage: CurriculumStage) -> dict[CurriculumCell, Fraction]:
         return {
             cell: p_size * p_source * p_pair
@@ -195,3 +250,10 @@ class CorrectionCurriculum:
         problems = self._problems[cell]
         roots = problems[stream.next_bounded(len(problems))]
         return roots[stream.next_bounded(len(roots))]
+
+
+def _band_for_cuts(value, cuts):
+    for band, cut in zip(CurriculumBand, cuts):
+        if cut == inf or value < cut:
+            return band
+    return CurriculumBand.HIGH

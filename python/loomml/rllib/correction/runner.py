@@ -2,7 +2,6 @@
 
 import os
 from copy import deepcopy
-from functools import partial
 from pathlib import Path
 import pickle
 
@@ -183,9 +182,11 @@ class CorrectionPPO(PPO):
     def setup(self, config):
         self.curriculum = require_sampling_curriculum(self.config)
         directory = self.config.sampling_corpus_directory
-        self.curriculum_state = CorrectionCurriculumState(self.config.sampling_seal)
         self.episode_cursors = CorrectionEpisodeCursors(
             self.config.seed or 0, self.config.num_env_runners
+        )
+        self.curriculum_state = CorrectionCurriculumState(
+            self.config.sampling_seal, self.config.num_env_runners, cursors=self.episode_cursors
         )
         # RLlib passes the creator only to the training runner group. The
         # live cursor handle never enters the config.
@@ -193,10 +194,8 @@ class CorrectionPPO(PPO):
             self.config.sampling_seal, directory, self.episode_cursors.handle
         )
         try:
-            self.curriculum_state.connect_stage_publisher(self.episode_cursors.set_curriculum_stage)
             super().setup(config)
             self.learner_group.check_cursor_available = self.episode_cursors.availability_check()
-            self.learner_group.observe_episodes = partial(self.curriculum_state.observe, self.curriculum)
         except BaseException:
             self.episode_cursors.close()
             raise
@@ -219,9 +218,15 @@ class CorrectionPPO(PPO):
             require_matching_sampling_identity(
                 self.config.sampling_seal, saved_config.get("_sampling_seal")
             )
+            if saved_config.get("num_env_runners") != self.config.num_env_runners:
+                raise ValueError("checkpoint correction logical runner slots differ from the run")
         else:
             kwargs["component"] = component
         return super().restore_from_path(path, filesystem=filesystem, **kwargs)
+
+    def save_to_path(self, *args, **kwargs):
+        with self.episode_cursors.checkpoint_snapshot():
+            return super().save_to_path(*args, **kwargs)
 
     def get_checkpointable_components(self):
         return [
@@ -232,9 +237,15 @@ class CorrectionPPO(PPO):
 
     def get_state(self, components=None, *, not_components=None, **kwargs):
         state = super().get_state(components, not_components=not_components, **kwargs)
-        if self._check_component(COMPONENT_CURRICULUM, components, not_components):
+        curriculum = self._check_component(COMPONENT_CURRICULUM, components, not_components)
+        cursors = self._check_component(COMPONENT_EPISODE_CURSORS, components, not_components)
+        if curriculum and cursors:
+            with self.episode_cursors.checkpoint_snapshot():
+                state[COMPONENT_CURRICULUM] = self.curriculum_state.get_state()
+                state[COMPONENT_EPISODE_CURSORS] = self.episode_cursors.get_state()
+        elif curriculum:
             state[COMPONENT_CURRICULUM] = self.curriculum_state.get_state()
-        if self._check_component(COMPONENT_EPISODE_CURSORS, components, not_components):
+        elif cursors:
             state[COMPONENT_EPISODE_CURSORS] = self.episode_cursors.get_state()
         return state
 

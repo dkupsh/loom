@@ -557,7 +557,7 @@ def check_training(scratch, native_config, other_config, binding, roots):
             before = after
         eligible = sum(
             cell.geometry_band is cell.burden_band is CurriculumBand.LOW
-            for cell in (algo.curriculum.root(root).cell for root in draws[4:12])
+            for cell in (algo.curriculum.root(root).cell for root in draws[1:12])
         )
         assert algo.curriculum_state.window == (False,) * eligible
         check_restart(algo, scratch, draws)
@@ -598,12 +598,15 @@ def check_training(scratch, native_config, other_config, binding, roots):
         (starts, stages), = resumed.env_runner_group.foreach_env_runner(
             lambda runner: (runner_audit(runner).started, runner_audit(runner).stages)
         )
-        expected = draw_sequence(seed, CurriculumStage.EXPANSION, start=16, count=4)
+        expected = (
+            draw_sequence(seed, CurriculumStage.EXPANSION, start=16, count=1)
+            + draw_sequence(seed, CurriculumStage.HARD, start=17, count=3)
+        )
         assert starts == list(enumerate(expected, start=16))
-        assert stages == [CurriculumStage.EXPANSION] * 4
+        assert stages == [CurriculumStage.EXPANSION] + [CurriculumStage.HARD] * 3
         assert resumed.episode_cursors.get_state()["next_indices"] == [20]
         assert resumed.curriculum_state.stage is CurriculumStage.HARD
-        assert resumed.curriculum_state.window == ()
+        assert resumed.curriculum_state.window == (False,) * 3
 
         def sample_stage(runner):
             episode, = runner.sample(num_episodes=1)
@@ -626,7 +629,7 @@ def check_training(scratch, native_config, other_config, binding, roots):
     finally:
         resumed.stop()
 
-    check_partial_batch_refusal(config, storage)
+    check_partial_batch_refusal(config, storage, checkpoint)
     check_checkpoint_refuses_other_corpus(config, native_config, checkpoint, storage, scratch)
 
 
@@ -707,12 +710,15 @@ def check_reporting(algo, directory, root):
         moved.rename(path)
 
 
-def check_partial_batch_refusal(config, storage):
+def check_partial_batch_refusal(config, storage, checkpoint):
     algo = CorrectionPPO(
         config=config.copy().env_runners(num_env_runners=2).learners(num_learners=0),
         storage=storage,
     )
     try:
+        assert "logical runner slots differ" in expect_refusal(
+            lambda: algo.restore_from_path(checkpoint)
+        )
         algo.episode_cursors.set_state({"run_seed": config.seed, "next_indices": [1, 1]})
 
         def sample_then_lose_cursor(*, worker_set, **kwargs):

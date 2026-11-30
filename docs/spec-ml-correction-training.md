@@ -251,6 +251,9 @@ can contribute to a corpus digest.
 Data is selected only through a manifest. Recursive discovery of root files
 is forbidden, because it would also find holdouts and rejected candidates. A
 relocated corpus resolves each file by its recorded digest.
+Adoption compares each admitted row's anchor, net, occupancy, unplaced, and
+violation counts with those of the replayed start. A mismatch or a replayed
+start with zero resident occurrences refuses adoption.
 
 ## Curriculum
 
@@ -274,6 +277,10 @@ band `floor(3r / n)`. The axis's **cut values** are the values of the first
 roots of bands 1 and 2, `c1 <= c2`; the cut of an empty band is the next
 band's, or positive infinity when there is none. A **cell** is the
 tuple `(size class, source, geometry band, burden band)`.
+Train ranking and Validation cut comparisons use the same geometry
+comparison on the integer product `anchors * (1 + nets)` and rational
+occupancy. Comparison refines the logarithm bounds until the order is
+resolved. Equal products and equal occupancy fractions are exact ties.
 
 A cell's probability is the product of three normalized factors:
 
@@ -321,10 +328,16 @@ episode is **eligible** when all three hold:
 An eligible episode **succeeds** when it handed off a feasible incumbent. An
 episode that never reached a complete state has no handoff and fails.
 
-The window spans training iterations within a stage. The driver orders
-eligible episodes across runners by their position in the incoming
-LearnerGroup batches. The controller evaluates the window after each training
-iteration and clears it when the stage advances. Hard is the last stage.
+The window spans training iterations within a stage. The controller orders
+episodes by `(local episode index, logical runner index, vector index)`.
+Runners report their terminal outcomes to the reservation service before
+returning samples. The controller processes the resolved prefix of this order,
+waiting at the first unfinished or unreserved ID. It skips discarded episodes
+and evaluates the gate after each eligible completion in that prefix. A stage
+advance clears the window. Hard is the last stage.
+The terminal report closes the reservation even if the sampler's reply
+arrives late. The next reservation for a slot discards any unfinished episode
+in that slot.
 
 The controller advances only when the window holds at least 400 eligible
 episodes and at least 85% of the 400 most recent succeeded.
@@ -581,10 +594,16 @@ reserves its ID from that service before invoking the native reset and root
 draw. A replacement uses the next unreserved ID even if a runner process
 died during the previous draw. A full algorithm checkpoint saves the
 service's run seed and next indices in `correction_episode_cursors`, and
-training resumes from those indices. A full restore requires that component
-and checks the saved seal identity against the running seal before restoring
-any component. The learner group receives an availability check for the cursor
-service and calls it when accepting sampled episodes, before dispatching an update.
+training resumes from those indices. Training assigns one logical slot per
+configured env runner at startup and fixes those slot identities for the run.
+A vacant logical slot holds the ordering boundary until a physical runner
+replaces it in the same slot. The number of available processes never
+renumbers the native stream keys. Restore checks the configured logical slot
+count. A full restore
+requires the cursor component and checks the saved seal identity against the
+running seal before restoring any component. The learner group receives an
+availability check for the cursor service and calls it when accepting sampled
+episodes, before dispatching an update.
 Loss of the service raises `CorrectionCursorServiceError`
 in the algorithm. The curriculum callback installs the sealed Train root
 distribution at `on_environment_created` through
@@ -596,8 +615,10 @@ that stage, the root digest from reset info, and the ending and handoff from
 terminal info to evaluate eligibility and success.
 
 The `correction_curriculum` checkpoint component holds the active stage and
-the eligible handoff window. Restoring it checks the sampling seal and
-publishes the restored stage to the reservation service.
+the eligible handoff window, and completed eligible outcomes waiting behind
+earlier IDs. The cursor and curriculum components are saved from the same
+reservation-service snapshot. Restoring checks the sampling seal and discards
+unfinished reservations at the saved indices.
 
 The correction config and runner reject RLlib evaluation. Only the training
 runner group receives the live cursor handle. Validation runs in a separate

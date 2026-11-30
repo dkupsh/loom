@@ -151,6 +151,7 @@ class SealedCorrectionEnv(CorrectionEnv):
         self._identity = self._view.identity
         self._distribution = None
         self.curriculum_stage = CurriculumStage.FOUNDATION
+        self._reserved_index = None
         cursor = call_episode_cursor(self._cursors.peek, self._worker_index)
         super().__init__(self._make_native(cursor))
 
@@ -184,6 +185,7 @@ class SealedCorrectionEnv(CorrectionEnv):
         cursor, self.curriculum_stage = call_episode_cursor(
             self._cursors.reserve_with_stage, self._worker_index
         )
+        self._reserved_index = cursor[-1]
         if cursor[-1] != self.next_episode.local_episode_index:
             # The driver may have restored an advanced cursor after this
             # runner was constructed.
@@ -194,3 +196,8 @@ class SealedCorrectionEnv(CorrectionEnv):
                 )
             self._environment = environment
         return super().reset(seed=seed, options=options)
+
+    def complete_episode(self, success):
+        call_episode_cursor(
+            self._cursors.complete, self._worker_index, self._reserved_index, success
+        )
