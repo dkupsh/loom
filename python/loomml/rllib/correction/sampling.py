@@ -84,6 +84,8 @@ _verified_sources = set()
 
 
 def register_sampling_source(identity, directory, *, environment_identity=None):
+    if type(directory) is not str or not Path(directory).is_absolute():
+        raise ValueError("correction sampling requires an absolute corpus directory")
     view, _ = adopt_sampling_source(identity, directory)
     if environment_identity is not None and environment_identity != view.identity:
         raise ValueError("correction environment config differs from the adopted corpus")
@@ -113,9 +115,7 @@ def require_sampling_identity(config):
 def require_sampling_source(config):
     identity = require_sampling_identity(config)
     directory = config.sampling_corpus_directory
-    if type(directory) is not str or not Path(directory).is_absolute():
-        raise ValueError("correction sampling requires an absolute corpus directory")
-    if (identity, directory) not in _verified_sources:
+    if type(directory) is not str or (identity, directory) not in _verified_sources:
         register_sampling_source(identity, directory)
     return directory
 

@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import sys
+from unittest.mock import patch
 
 if __name__ == "__main__":
     site = str(Path(sys.argv[1]).resolve(strict=True))
@@ -17,9 +18,11 @@ import ray
 from ray import tune
 from ray.rllib.core.rl_module.rl_module import RLModuleSpec
 
-from correction_sampling_joint import ActorWithTestValues, Audit, prepare_corpus
+from correction_sampling_joint import ActorWithTestValues, Audit, expect_refusal, prepare_corpus
 from loomml.rllib.correction import sampling
 from loomml.rllib.correction.runner import CorrectionPPO, CorrectionPPOConfig
+from loomml.rllib.correction.tuner import CorrectionTuneRestoreError, restore_correction_tuner
+from loomml.train import _corpus_codec as codec
 
 
 class ResumeCorrectionPPO(CorrectionPPO):
@@ -68,11 +71,55 @@ def start(fixture, scratch):
     print(f"Tune checkpoint saved cursor {saved_index}", flush=True)
 
 
+def restore(scratch):
+    return restore_correction_tuner(
+        scratch / "resume", trainable=ResumeCorrectionPPO, resume_errored=True,
+    )
+
+
+def refuse_invalid_corpus(scratch):
+    directory = scratch / "tune_corpus"
+    experiment = scratch / "resume"
+
+    def snapshots():
+        return {path.name: path.read_bytes() for path in experiment.iterdir() if path.is_file()}
+
+    original = snapshots()
+    assert any(name.startswith("experiment_state-") for name in original)
+    with patch.object(tune.Tuner, "restore") as tune_restore:
+        # Populate the process cache with the intact corpus.
+        restore(scratch)
+        tune_restore.assert_called_once()
+        tune_restore.reset_mock()
+
+        moved = directory.with_suffix(".saved")
+        directory.rename(moved)
+        try:
+            assert "No such file" in expect_refusal(lambda: restore(scratch), CorrectionTuneRestoreError)
+        finally:
+            moved.rename(directory)
+        assert snapshots() == original
+
+        manifests = {path: path.read_bytes() for path in directory.glob("*.manifest.json")}
+        try:
+            for path, raw in manifests.items():
+                manifest = codec.decode_json(raw)
+                manifest["corpus_seed"] += 1
+                path.write_bytes(codec.canonical_bytes(manifest))
+            assert "differs from the sealed corpus digest" in expect_refusal(
+                lambda: restore(scratch), CorrectionTuneRestoreError
+            )
+        finally:
+            for path, raw in manifests.items():
+                path.write_bytes(raw)
+        assert snapshots() == original
+        tune_restore.assert_not_called()
+    print("Tune refused both corpus changes without modifying the snapshots", flush=True)
+
+
 def resume(scratch):
     assert not sampling._verified_sources
-    result, = tune.Tuner.restore(
-        str(scratch / "resume"), trainable=ResumeCorrectionPPO, resume_errored=True,
-    ).fit()
+    result, = restore(scratch).fit()
     assert result.error is None, result.error
     assert (
         result.config["_sampling_seal"], result.config["_sampling_corpus_directory"]
@@ -88,6 +135,9 @@ def resume(scratch):
 
 
 def main(fixture, scratch, mode):
+    if mode == "refuse":
+        refuse_invalid_corpus(scratch)
+        return
     fd = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY)
     try:
         ray.init(address="local", num_cpus=3, num_gpus=0, object_store_memory=100 * 1024 * 1024,

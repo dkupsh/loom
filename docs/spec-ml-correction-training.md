@@ -512,6 +512,13 @@ seal during construction, before Torch selects its device. RLlib reports the
 identity under `correction_sampling_identity` and synchronizes weights to env
 runners after each update.
 
+Use `loomml.rllib.correction.tuner.restore_correction_tuner` to resume a
+correction Tune experiment. This is the supported restore entry point. It
+reads the latest experiment snapshot and re-adopts the corpus sources for
+all saved trial configs before invoking Tune. An invalid source raises
+`CorrectionTuneRestoreError` and leaves the experiment snapshot files
+unchanged. Restore access to the original sealed corpus before retrying.
+
 Learners receive only complete, terminated episodes. The recipe sets RLlib's
 `batch_mode` to `complete_episodes`. The runner meets the transition quota by
 collecting whole episodes, and the LearnerGroup balances transition counts
