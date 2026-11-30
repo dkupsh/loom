@@ -103,6 +103,8 @@ def compile_learner_rows(diagnostics, rows):
         for name, (count, total) in zip(
             _POLICY_METRICS, np.reshape(values, (-1, 2)), strict=True,
         ):
+            if name in ("anchor_margin", "value_margin"):
+                group[f"{name}_eligible"] = int(count)
             if count:
                 group[name] = float(total / count)
         predictions = totals[:, policy_end:].reshape(len(totals), len(_PREDICTIONS), 6)

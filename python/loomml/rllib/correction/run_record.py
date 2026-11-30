@@ -1,19 +1,88 @@
 """Non-Artifact provenance for one correction training run."""
 
-from dataclasses import dataclass, replace
-import json
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, replace
+from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import TYPE_CHECKING
 
 from ray import tune
+from ray.tune.experiment import Trial
 from ray.tune.result import TRAINING_ITERATION
 
-from loomml._core.correction import ArtifactRootReference
+from loomml._core.correction import ArtifactRootReference, ArtifactStore
 from loomml.train import _corpus_codec as codec
 from loomml.train.corpus import CorrectionCorpus, Split
 
 from .recipe import training_recipe_values
 from .sampling import parse_sampling_identity, require_sampling_source
+from .tracking import TrackerHistoryRange, VerifiedTrackerReceipt
+
+if TYPE_CHECKING:
+    from .training_state import CheckpointIdentity, CheckpointProvenance
+
+
+class TrainingRunRecordError(ValueError):
+    """The run record or its checkpoint lineage could not be published."""
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointLineageEntry:
+    training_iteration: int
+    checkpoint: str
+    identity: CheckpointIdentity
+    parent: CheckpointIdentity | None
+
+    @classmethod
+    def from_verified(cls, iteration, path, provenance: CheckpointProvenance):
+        identity, *ancestors = provenance.chain
+        return cls(iteration, path, identity, ancestors[0] if ancestors else None)
+
+
+def _validate_lineage(lineage, corpus_digest):
+    if not lineage:
+        return
+    from .training_state import CheckpointIdentity
+
+    previous = None
+    seen = set()
+    for entry in lineage:
+        if (
+            type(entry) is not CheckpointLineageEntry
+            or type(entry.training_iteration) is not int or entry.training_iteration <= 0
+            or type(entry.checkpoint) is not str or not entry.checkpoint
+            or (previous is not None and (
+                entry.training_iteration <= previous.training_iteration or entry.parent != previous.identity
+            ))
+        ):
+            raise TrainingRunRecordError("run record checkpoint lineage is out of order")
+        for identity in (entry.identity, entry.parent) if entry.parent is not None else (entry.identity,):
+            if type(identity) is not CheckpointIdentity or identity.corpus_digest != corpus_digest:
+                raise TrainingRunRecordError("run record checkpoint belongs to a different corpus")
+            codec.hex_digest(identity.identity)
+        if previous is None and entry.parent is not None:
+            seen.add(entry.parent.identity)
+        if entry.identity.identity in seen:
+            raise TrainingRunRecordError("run record checkpoint lineage repeats an identity")
+        seen.add(entry.identity.identity)
+        previous = entry
+
+
+def _validate_receipt(receipt, project, lineage):
+    if type(receipt) is not VerifiedTrackerReceipt or receipt.project != project or not receipt.entity:
+        raise TrainingRunRecordError("run record requires a verified tracker receipt")
+    codec.hex_digest(receipt.history_sha256)
+    last = 0
+    for segment in receipt.history:
+        if (type(segment) is not TrackerHistoryRange or not segment.run_id
+                or type(segment.first_iteration) is not int or type(segment.last_iteration) is not int
+                or segment.first_iteration != last + 1 or segment.last_iteration < segment.first_iteration):
+            raise TrainingRunRecordError("run record tracker history has invalid iteration ranges")
+        last = segment.last_iteration
+    if not last or (lineage and lineage[-1].training_iteration > last):
+        raise TrainingRunRecordError("run record tracker receipt does not cover checkpoint lineage")
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,12 +96,15 @@ class TrainingRunRecord:
     loom_source_revision: str
     pinned_dependency_revisions: dict[str, str]
     resources: dict
-    checkpoint_lineage: tuple[dict, ...] = ()
+    checkpoint_lineage: tuple[CheckpointLineageEntry, ...] = ()
     exported_bundle_roots: tuple[ArtifactRootReference, ...] = ()
+    tracker_receipt: VerifiedTrackerReceipt | None = None
 
     @classmethod
     def from_config(cls, config, *, run_name, tracker_project, loom_source_revision,
-                    pinned_dependency_revisions, checkpoint_lineage=()):
+                    pinned_dependency_revisions):
+        if type(config.seed) is not int:
+            raise TrainingRunRecordError("tracked correction training requires an explicit integer seed")
         directory = require_sampling_source(config)
         binding = parse_sampling_identity(config.sampling_seal)
         corpus = CorrectionCorpus.open(directory)
@@ -42,13 +114,12 @@ class TrainingRunRecord:
         return cls(
             run_name, tracker_project, binding.environment_fingerprint.hex(),
             {manifest.split.value: manifest.digest for manifest in corpus.manifests},
-            training_recipe_values(config), config.seed or 0, loom_source_revision,
+            training_recipe_values(config), config.seed, loom_source_revision,
             dict(pinned_dependency_revisions),
             {"bundles": placement.bundles, "strategy": placement.strategy},
-            tuple(checkpoint_lineage),
         )
 
-    def canonical_bytes(self):
+    def canonical_bytes(self, *, artifact_store: ArtifactStore | None = None):
         for value in (self.run_name, self.tracker_project, self.loom_source_revision):
             if not isinstance(value, str) or not value.strip():
                 raise ValueError("run record requires a name, tracker project and Loom revision")
@@ -66,10 +137,16 @@ class TrainingRunRecord:
             raise ValueError("run record requires named pinned dependency revisions")
         if not self.recipe or not self.resources:
             raise ValueError("run record requires the recipe and resources")
-        if any(not isinstance(item, dict) or not item for item in self.checkpoint_lineage):
-            raise ValueError("run record checkpoint lineage requires named fields")
-        if any(type(root) is not ArtifactRootReference for root in self.exported_bundle_roots):
-            raise ValueError("run record requires typed exported bundle roots")
+        corpus_digest = sha256(b"".join(
+            codec.hex_digest(self.corpus_manifest_digests[split.value]) for split in Split
+        )).hexdigest()
+        _validate_lineage(self.checkpoint_lineage, corpus_digest)
+        if self.tracker_receipt is not None:
+            _validate_receipt(self.tracker_receipt, self.tracker_project, self.checkpoint_lineage)
+        for root in self.exported_bundle_roots:
+            if self.tracker_receipt is None or not isinstance(artifact_store, ArtifactStore):
+                raise TrainingRunRecordError("bundle roots require a completed run and its Artifact Store")
+            artifact_store.require_model_parameter_bundle_root(root)
         payload = {
             "run_name": self.run_name,
             "tracker_project": self.tracker_project,
@@ -80,29 +157,49 @@ class TrainingRunRecord:
             "loom_source_revision": self.loom_source_revision,
             "pinned_dependency_revisions": self.pinned_dependency_revisions,
             "resources": self.resources,
-            "checkpoint_lineage": self.checkpoint_lineage,
+            "checkpoint_lineage": [asdict(entry) for entry in self.checkpoint_lineage],
             "exported_bundle_roots": [codec.reference(root) for root in self.exported_bundle_roots],
+            "tracker_receipt": asdict(self.tracker_receipt) if self.tracker_receipt is not None else None,
         }
-        return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
-                          allow_nan=False).encode("utf-8")
+        return codec.canonical_bytes(payload)
 
     @classmethod
-    def read(cls, path):
+    def read(cls, path, *, artifact_store: ArtifactStore | None = None):
+        return cls._read(path, artifact_store=artifact_store, require_receipt=True)
+
+    @classmethod
+    def _read(cls, path, *, artifact_store=None, require_receipt=False):
         data = Path(path).read_bytes()
         payload = codec.decode_json(data)
-        payload["checkpoint_lineage"] = tuple(payload["checkpoint_lineage"])
+        receipt = payload.get("tracker_receipt")
+        if receipt is None and require_receipt:
+            raise TrainingRunRecordError("run record has no verified tracker receipt")
+        if receipt is not None:
+            payload["tracker_receipt"] = VerifiedTrackerReceipt(
+                **{**receipt, "history": tuple(TrackerHistoryRange(**item) for item in receipt["history"])},
+            )
+        lineage = payload["checkpoint_lineage"]
+        if lineage:
+            from .training_state import CheckpointIdentity
+
+            payload["checkpoint_lineage"] = tuple(CheckpointLineageEntry(
+                entry["training_iteration"], entry["checkpoint"], CheckpointIdentity(**entry["identity"]),
+                CheckpointIdentity(**entry["parent"]) if entry["parent"] is not None else None,
+            ) for entry in lineage)
+        else:
+            payload["checkpoint_lineage"] = ()
         payload["exported_bundle_roots"] = tuple(
             codec.decode_reference(root) for root in payload["exported_bundle_roots"]
         )
         record = cls(**payload)
-        if record.canonical_bytes() != data:
+        if record.canonical_bytes(artifact_store=artifact_store) != data:
             raise ValueError("run record does not match the training run schema")
         return record
 
-    def write(self, path, *, overwrite=True):
+    def write(self, path, *, overwrite=True, artifact_store: ArtifactStore | None = None):
         """Publish or replace the canonical JSON file atomically."""
         path = Path(path)
-        data = self.canonical_bytes()
+        data = self.canonical_bytes(artifact_store=artifact_store)
         with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as stream:
             pending = Path(stream.name)
             try:
@@ -117,12 +214,61 @@ class TrainingRunRecord:
 
 
 class _TrainingRunRecordCallback(tune.Callback):
-    def __init__(self, path):
+    def __init__(self, path, tracker, blob_store):
         self.path = path
+        self.tracker = tracker
+        self.blob_store = blob_store
+        self._checkpoint_failure = None
+
+    def _verified(self, trial, checkpoint, iteration):
+        from .training_state import require_correction_checkpoint
+
+        verified = require_correction_checkpoint(
+            checkpoint.path, checkpoint.filesystem, config=trial.config, blob_store=self.blob_store,
+        )
+        return CheckpointLineageEntry.from_verified(iteration, checkpoint.path, verified.provenance)
+
+    def on_trial_start(self, *, trial, **kwargs):
+        record = TrainingRunRecord._read(self.path)
+        if not record.checkpoint_lineage:
+            return
+        saved = trial.latest_checkpoint_result
+        surviving = ()
+        if saved is not None:
+            iteration = saved.metrics[TRAINING_ITERATION]
+            restored = self._verified(trial, saved.checkpoint, iteration)
+            surviving = tuple(entry for entry in record.checkpoint_lineage
+                              if entry.training_iteration <= iteration)
+            if not surviving or (surviving[-1].training_iteration != iteration
+                                 or surviving[-1].identity != restored.identity):
+                raise TrainingRunRecordError("restored checkpoint differs from the run record lineage")
+            surviving = (*surviving[:-1], restored)
+        if surviving != record.checkpoint_lineage:
+            replace(record, checkpoint_lineage=surviving).write(self.path)
 
     def on_checkpoint(self, *, trial, checkpoint, **kwargs):
-        record = TrainingRunRecord.read(self.path)
-        entry = {"training_iteration": trial.last_result[TRAINING_ITERATION],
-                 "checkpoint": checkpoint.path}
-        if entry not in record.checkpoint_lineage:
-            replace(record, checkpoint_lineage=(*record.checkpoint_lineage, entry)).write(self.path)
+        try:
+            record = TrainingRunRecord._read(self.path)
+            entry = self._verified(trial, checkpoint, trial.last_result[TRAINING_ITERATION])
+            if entry not in record.checkpoint_lineage:
+                replace(record, checkpoint_lineage=(*record.checkpoint_lineage, entry)).write(self.path)
+        except Exception as error:
+            # Tune catches this hook's exception. Retain it for experiment completion.
+            self._checkpoint_failure = str(error)
+            raise
+
+    def on_experiment_end(self, *, trials, **kwargs):
+        if self._checkpoint_failure is not None:
+            raise TrainingRunRecordError(f"checkpoint append failed: {self._checkpoint_failure}")
+        if len(trials) == 1 and trials[0].status == Trial.TERMINATED:
+            receipt = self.tracker.receipt
+            if receipt is None:
+                raise TrainingRunRecordError("run record has no verified tracker receipt")
+            record = TrainingRunRecord._read(self.path)
+            replace(record, tracker_receipt=receipt).write(self.path)
+
+    def get_state(self):
+        return {"checkpoint_failure": self._checkpoint_failure}
+
+    def set_state(self, state):
+        self._checkpoint_failure = state["checkpoint_failure"]

@@ -763,27 +763,52 @@ file containing:
 * the checkpoint lineage; and
 * the exported bundle roots.
 
+A completed record also includes a verified tracker receipt. The receipt
+names the entity and project, identifies each surviving W&B history range
+by run ID and inclusive iteration bounds, and hashes the ordered iteration
+receipts.
+
 Bundles do not reference it, because a bundle's identity excludes provenance.
 
 Use `loomml.rllib.correction.tuner.fit_correction_run` to run one tracked
 trial. Its `CorrectionWandbCallback` names the W&B entity, project and
 descriptive run name. The driver supplies the Loom revision and pinned
-dependency revisions from its launch environment. The record captures the
-effective recipe, sampling seal's environment fingerprint, three split
-manifest digests, seed, and Tune placement request. It is written before
-training and atomically updated with the iteration and path of each saved
-checkpoint. If the driver has a prior checkpoint lineage, it supplies that
-lineage at launch. After export the caller adds the published
-`ArtifactRootReference` values to the same file with `TrainingRunRecord`.
+dependency revisions from its launch environment and sets an explicit
+integer seed in the training recipe. The record captures the effective
+recipe, sampling seal's environment fingerprint, three split manifest
+digests, seed, and Tune placement request.
+
+The driver writes the pending record before training, with a null
+`tracker_receipt`. Each checkpoint append uses the verified checkpoint
+identity and immediate parent from `CheckpointProvenance`, together with
+the saved iteration and path. Iterations increase along the surviving
+lineage, and each entry after the first names its predecessor as parent.
+The first entry can reference an earlier warm-start checkpoint. A rollback
+trims the record to the verified restore checkpoint. An append failure
+fails the run, including when Tune catches the save callback's exception.
+The completed record is published atomically after delivery verification.
+`TrainingRunRecord.read` requires the verified receipt.
+
+After export, the caller adds the published `ArtifactRootReference` values
+to the same record and supplies the Artifact Store on write and read. The
+model-parameter bundle owner verifies each reference through its root
+import.
 
 Tune's experiment-tracker callback sends each iteration to the W&B project
-in the run's nonsemantic training configuration. After Tune flushes the log,
-the callback scans the full run history through the W&B public API, bypassing
-the history cache. It requires exactly one diagnostic row for each reported
-iteration, including every metric key and the exact objective payload.
+in the run's nonsemantic training configuration. Each trial attempt
+gets a fresh W&B run ID under the same project. When Tune retries or
+resumes from a checkpoint, the callback retains expectations through the
+restored iteration. Uploaded rows from superseded iterations remain in the
+earlier run's history.
+After Tune flushes the log, the callback scans the surviving ranges
+through the W&B public API, bypassing its history cache. It requires exactly
+one row per surviving iteration and compares every diagnostic value in its
+JSON wire representation, including the exact objective text.
 Diagnostics never pass through `ResolvedConfig` or `--loom-local-config`. A
 tracker delivery failure raises `CorrectionTrackerDeliveryError`, even when
 W&B reports that the run finished.
+
+### Diagnostics
 
 The sampling and learner callbacks report each iteration under
 `correction_diagnostics`. Episode and transition measurements include the
@@ -814,7 +839,8 @@ padding, sharding, and minibatching.
 * Anchor and taken-prefix value entropy use the current policy on real
   learner transitions. Each top-two margin is the difference of the two
   largest supported scores in that factor. A margin is undefined with fewer
-  than two supported choices and is excluded from the mean.
+  than two supported choices and is excluded from the mean. Each factor
+  reports the number of transitions eligible for its margin.
 * Critic prediction error is squared error against the RLlib value target.
   Outcome prediction errors use the readouts' respective loss terms,
   including the quality-presence mask. Each readout reports the count of
@@ -822,6 +848,10 @@ padding, sharding, and minibatching.
   residual variance to target variance. Explained variance is undefined
   when target variance is zero and is omitted, as is prediction error when
   there are no eligible targets.
+The following measurements are reported once per iteration for the whole
+update workload. The source, size-class, band, and stage breakdown applies
+to the per-row diagnostics above.
+
 * For every outcome gradient channel, the iteration reports the mean raw,
   projected, and capped encoder norms, the total number of tensor
   projections changed, and the mean raw-channel cosine with the PPO-clipped

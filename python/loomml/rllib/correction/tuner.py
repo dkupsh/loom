@@ -10,7 +10,7 @@ from ray.train._internal.storage import get_fs_and_path
 from ray.tune.execution.experiment_state import _find_newest_experiment_checkpoint
 
 from .runner import CorrectionPPO
-from .run_record import TrainingRunRecord, _TrainingRunRecordCallback
+from .run_record import TrainingRunRecord, TrainingRunRecordError, _TrainingRunRecordCallback
 from .sampling import register_sampling_source
 from .tracking import CorrectionWandbCallback
 
@@ -20,8 +20,7 @@ class CorrectionTuneRestoreError(RuntimeError):
 
 
 def fit_correction_run(config, *, run_config, record_path, tracker,
-                       loom_source_revision, pinned_dependency_revisions,
-                       checkpoint_lineage=()):
+                       loom_source_revision, pinned_dependency_revisions):
     """Fit one correction trial, persist its lineage, and confirm tracker history."""
     if not isinstance(tracker, CorrectionWandbCallback):
         raise TypeError("correction training requires a verified W&B Tune callback")
@@ -30,12 +29,15 @@ def fit_correction_run(config, *, run_config, record_path, tracker,
         config, run_name=tracker.name, tracker_project=tracker.project,
         loom_source_revision=loom_source_revision,
         pinned_dependency_revisions=pinned_dependency_revisions,
-        checkpoint_lineage=checkpoint_lineage,
     )
+    blob_store = getattr(config, "checkpoint_blob_store", None)
+    if not blob_store:
+        raise TrainingRunRecordError("tracked correction training requires a checkpoint BlobStore")
     record_path.parent.mkdir(parents=True, exist_ok=True)
     record.write(record_path, overwrite=False)
     run_config = replace(run_config, callbacks=[
-        *(run_config.callbacks or ()), _TrainingRunRecordCallback(record_path), tracker,
+        *(run_config.callbacks or ()), tracker,
+        _TrainingRunRecordCallback(record_path, tracker, blob_store),
     ])
     result, = tune.Tuner(
         config.algo_class, param_space=config.to_dict(), run_config=run_config,

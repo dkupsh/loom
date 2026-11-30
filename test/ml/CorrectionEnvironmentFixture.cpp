@@ -8,6 +8,7 @@
 #include "Config/ResolvedConfig.h"
 #include "Dataflow/IR/DataflowCanonicalArtifact.h"
 #include "Dataflow/IR/DataflowDialect.h"
+#include "Evaluation/ModelParameterBundle.h"
 #include "Fabric/Artifact/FabricArtifactCodec.h"
 #include "Fabric/IR/OperationResourceContract.h"
 #include "Fabric/Identity/FabricPhysicalTiming.h"
@@ -374,6 +375,12 @@ int main(int argc, char **argv) {
       {"problem", problemJson(buildJoin(context),
                               buildTwoPlacementFabric(store), learned, store)}};
   if (corpus) {
+    using namespace loom::evaluation;
+    const auto bundle = take(parseModelParameterBundle(
+        R"({"owner_registry_identity":"loom.pnr.correction_policy","owner_registry_version_major":1,"owner_registry_version_minor":0,"owner_local_contract_kind":0,"payload_blob_digest":"0000000000000000000000000000000000000000000000000000000000000000"})"));
+    const auto bundleRoot = take(store.put(
+        modelParameterBundleSchema, canonicalModelParameterBundleBytes(bundle)));
+    output["bundle_root"] = referenceJson(modelParameterBundleSchema, bundleRoot);
     adg::DesignBuilder feedbackDesign(store);
     auto feedbackCore = take(adg::expandBuiltinSpatialCore(
         feedbackDesign, adg::BuiltinTargetPreset::Small));
