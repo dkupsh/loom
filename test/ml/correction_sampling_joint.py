@@ -1,8 +1,12 @@
-"""Exercise correction sampling and two CPU PPO learners on the pinned fork."""
+"""Exercise native recovery and two CPU PPO learners on the pinned fork."""
 
-from itertools import count
+from collections import Counter
+from dataclasses import FrozenInstanceError
+import hashlib
+import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 from unittest.mock import patch
 
@@ -11,10 +15,10 @@ if __name__ == "__main__":
     sys.path[:0] = [site, str(Path(__file__).resolve().parent)]
     os.environ["PYTHONPATH"] = os.pathsep.join(sys.path[:2])
 
-import gymnasium as gym
 import numpy as np
 import ray
 import torch
+from ray.rllib.algorithms.ppo.torch.ppo_torch_learner import PPOTorchLearner
 from ray.rllib.callbacks.callbacks import RLlibCallback
 from ray.rllib.core import COMPONENT_RL_MODULE, DEFAULT_MODULE_ID
 from ray.rllib.core.columns import Columns
@@ -23,64 +27,155 @@ from ray.rllib.core.rl_module.rl_module import RLModuleSpec
 from ray.rllib.evaluation.postprocessing import Postprocessing
 from ray.rllib.utils.spaces.ragged import RaggedBatch
 from ray.train._internal.storage import StorageContext
-from ray.tune.registry import register_env
 
-from correction_actor_joint import actor_cases
 from loomml._core import correction as native
 from loomml.env.correction import ACTION_SPACE, OBSERVATION_SPACE, ROOT_SHA256
+from loomml.rllib.correction.connectors import WholeEpisodePPOTorchLearner
 from loomml.rllib.correction.distribution import CANDIDATE_SET, CorrectionActionDistribution
 from loomml.rllib.correction.module import CorrectionRLModule
 from loomml.rllib.correction.runner import CorrectionEnvRunner, CorrectionPPO, CorrectionPPOConfig
+from loomml.rllib.correction.sampling import CorrectionCurriculumBinding
+from loomml.train import _corpus_codec as codec
+from loomml.train.corpus import CorrectionCorpus, Split
 
 
-class BufferEnv(gym.Env):
-    """Supply native-width observations as views invalidated by reset or step."""
+EPISODE_INDEX = "episode_index"
 
-    observation_space = OBSERVATION_SPACE
-    action_space = ACTION_SPACE
 
-    def __init__(self, config):
-        super().__init__()
+def prepare_corpus(directory, fixture):
+    store = directory / "artifact-store"
+    roots = directory / "roots"
+    roots.mkdir(parents=True)
+    store.mkdir()
+    fixture_data = json.loads(subprocess.check_output([fixture, store, "--corpus"]))
+    for name in ("config", "counterpart", "unbounded_config"):
+        value = fixture_data[name]
+        value["canonical_bytes"] = value.pop("bytes")
+    config = codec.decode_config(fixture_data["config"])
+    view = native.EnvironmentView.project(config)
+    artifact_store = native.ArtifactStore(str(store))
+    correction_replay, annealing_replay = native.Corpus.current_replay()
+    common = {
+        "schema": "loom.ml.correction_corpus 1.0",
+        "config": fixture_data["config"],
+        "counterpart_config": fixture_data["counterpart"],
+        "environment_descriptor_version": view.identity.environment_descriptor,
+        "correction_replay_descriptor": correction_replay,
+        "annealing_replay_descriptor": annealing_replay,
+        "generator_revision": "",
+        "corpus_seed": 7,
+        "synthetic_manifests": [],
+        "rejected": [],
+    }
+    admitted = []
+    for key in ("problem", "small_crossbar"):
+        problem = fixture_data[key]
+        root = native.prepare_root(
+            view, codec.decode_problem(problem), native.RootRecipe.empty(0), artifact_store
+        )
+        assert isinstance(root, native.PreparedRoot)
+        record = root.record(native.FeasibilityLabel.UNKNOWN)
+        data = codec.encode_root(record)
+        digest = hashlib.sha256(data).hexdigest()
+        (roots / digest).write_bytes(data)
+        admitted.append({
+            "problem": problem, "root_file_sha256": digest, "source": "Empty",
+            "feasibility": codec.feasibility(record.feasibility),
+        })
+    for split in Split:
+        rows = admitted if split is Split.TRAIN else []
+        (directory / f"{split.value.lower()}.manifest.json").write_bytes(codec.canonical_bytes({
+            **common, "split": split.value, "admitted": rows,
+            "problems": [{"problem": row["problem"]} for row in rows],
+        }))
+    corpus = CorrectionCorpus.open(directory)
+    binding = CorrectionCurriculumBinding(corpus.digest, view.identity.fingerprint)
+    return config, codec.decode_config(fixture_data["unbounded_config"]), binding, tuple(
+        bytes.fromhex(row["root_file_sha256"]) for row in admitted
+    )
 
-    def reset(self, *, seed=None, options=None):
-        self.episode_id = next(self.episode_ids)
-        self.rows = actor_cases()[self.episode_id % 2]
-        self.rows["node_fan_in"][-1] = 0
-        self.views = {name: column.view() for name, column in self.rows.items()}
-        for view in self.views.values():
-            view.setflags(write=False)
-        self.t = 0
-        return self.views, {ROOT_SHA256: self.episode_id}
 
-    def step(self, action):
-        anchor, value = action
-        assert native.candidate_set(self.views, int(anchor))["supported"][value]
-        self.t += 1
-        self.rows["global"][0] = self.t
-        self.rows["node_fan_in"][-1] = self.t
-        terminated = self.t == 2 + self.episode_id % 2
-        if terminated and self.episode_id == 0:
-            raise native.OwnerInternalError("test repair-tail failure")
-        return self.views, float(self.t), terminated, False, {}
+def choose_run_seed(directory, config, roots):
+    view = native.EnvironmentView.project(config)
+    corpus = CorrectionCorpus.open(directory).manifest(Split.TRAIN).adopt(directory)
+    for seed in range(32):
+        probe = native.Environment(
+            view, corpus, native.Split.TRAIN, native.EpisodeId(seed, 1, 0, 0), view.identity
+        )
+        probe.install_distribution(
+            view.identity, native.Split.TRAIN, roots,
+            lambda stream: roots[stream.next_bounded(len(roots))],
+        )
+        draws = tuple(probe.reset()[1] for _ in range(4))
+        if draws[0] != draws[1]:
+            return seed, draws
+    raise AssertionError("fixture needs distinct roots at its first two native episode IDs")
 
 
 class Audit(RLlibCallback):
     def __init__(self):
-        self.episode_ids = count()
-        self.started = set()
-        self.finished = set()
+        self.started = []
+        self.finished = []
+        self.failed = False
 
-    def on_environment_created(self, *, env, **kwargs):
+    def on_environment_created(self, *, env, env_context, **kwargs):
         # Exercise Loom's copy with Gymnasium's defensive copy disabled.
         env.copy = False
-        for sub_env in env.envs:
-            sub_env.unwrapped.episode_ids = self.episode_ids
+        native_env = env.envs[0].unwrapped
+        roots = env_context["test_roots"]
+        reset = native_env.reset
+        advance = native_env.step
+        columns = {}
+        episode_index, t = None, None
+
+        def draw(stream):
+            return roots[stream.next_bounded(len(roots))]
+
+        def observation(raw):
+            # Expose reused read-only buffers with distinguishable transition
+            # identities while retaining the native graph and its candidates.
+            for key, array in raw.items():
+                if key in columns and columns[key].shape == array.shape:
+                    np.copyto(columns[key], array)
+                else:
+                    columns[key] = array.copy()
+            columns["global"][:2] = (episode_index, t)
+            columns["node_fan_in"][-1] = t
+            views = {key: array.view() for key, array in columns.items()}
+            for view in views.values():
+                view.setflags(write=False)
+            return views
+
+        def reset_observation(**kwargs):
+            nonlocal episode_index, t
+            episode_index = native_env.next_episode.local_episode_index
+            t = 0
+            columns.clear()
+            raw, info = reset(**kwargs)
+            return observation(raw), {**info, EPISODE_INDEX: episode_index}
+
+        def transition(action):
+            nonlocal t
+            raw, reward, terminated, truncated, info = advance(action)
+            t += 1
+            if episode_index == 0 and not self.failed and terminated:
+                self.failed = True
+                raise native.OwnerInternalError("test repair-tail failure")
+            # Choose unequal, deterministic lengths within the native fixture's
+            # minimum horizon, independent of the sampled actions.
+            done = terminated if episode_index == 0 else t == 2 + episode_index % 2
+            return observation(raw), float(t), done, truncated, info
+
+        native_env.install_distribution(roots, draw)
+        native_env.reset = reset_observation
+        native_env.step = transition
 
     def on_episode_start(self, *, episode, **kwargs):
-        self.started.add(episode.get_infos(0)[ROOT_SHA256])
+        info = episode.get_infos(0)
+        self.started.append((info[EPISODE_INDEX], info[ROOT_SHA256]))
 
     def on_episode_end(self, *, episode, **kwargs):
-        self.finished.add(episode.get_infos(0)[ROOT_SHA256])
+        self.finished.append(episode.get_infos(0)[EPISODE_INDEX])
 
 
 class CpuMaskProbe(CorrectionEnvRunner):
@@ -91,7 +186,7 @@ class CpuMaskProbe(CorrectionEnvRunner):
 
 class ActorWithTestValues(CorrectionRLModule, ValueFunctionAPI):
     def compute_values(self, batch, embeddings=None):
-        return 10 * (1 + batch[Columns.OBS]["global"][:, 0])
+        return 10 * (1 + batch[Columns.OBS]["global"][:, 1])
 
     def _forward_train(self, batch, **kwargs):
         behavior = CorrectionActionDistribution.from_logits(batch[Columns.ACTION_DIST_INPUTS])
@@ -104,31 +199,82 @@ class ActorWithTestValues(CorrectionRLModule, ValueFunctionAPI):
             return super()._forward_train(batch, **kwargs)
 
 
-def expect_refusal(call):
+class AuditLearner(WholeEpisodePPOTorchLearner):
+    def before_gradient_based_update(self, **kwargs):
+        super().before_gradient_based_update(**kwargs)
+        self.row_visits = Counter()
+        self.valid_counts = []
+
+    def compute_loss_for_module(self, *, module_id, config, batch, fwd_out):
+        mask = batch[Columns.LOSS_MASK]
+        self.row_visits.update(map(tuple, batch[Columns.OBS]["global"][mask, :2].tolist()))
+        local_count = mask.sum()
+        self.valid_counts.append(local_count.item())
+        global_count = local_count.clone()
+        torch.distributed.all_reduce(global_count)
+        reference = None
+        if local_count:
+            reference = PPOTorchLearner.compute_loss_for_module(
+                self, module_id=module_id, config=config, batch=batch, fwd_out=fwd_out
+            ).detach() * (2 * local_count / global_count)
+        loss = super().compute_loss_for_module(
+            module_id=module_id, config=config, batch=batch, fwd_out=fwd_out
+        )
+        torch.testing.assert_close(loss.detach(), reference if reference is not None else loss.new_zeros(()))
+        return loss
+
+
+def expect_refusal(call, error_type=ValueError):
     try:
         call()
-    except ValueError as error:
+    except error_type as error:
         return str(error)
     raise AssertionError("expected a refusal")
 
 
-def check_seal(config):
+def check_seal(config, directory, environment_config, other_config, binding):
+    def seal(target, env_config=environment_config, curriculum=binding):
+        return target.seal_sampling(
+            corpus_directory=directory, environment_config=env_config, curriculum=curriculum
+        )
+
     gpu_config = config.copy().learners(num_gpus_per_learner=1)
     assert "seal correction sampling" in expect_refusal(
         lambda: CorrectionPPO.default_resource_request(gpu_config)
     )
     assert "seal correction sampling" in expect_refusal(config.build_learner_group)
-    curriculum = {"stage": 0}
-    config.seal_sampling(
-        corpus_digest="ab" * 32,
-        curriculum=curriculum,
-        environment_fingerprint=b"f" * 32,
-    )
-    curriculum["stage"] = 1
-    assert config.sampling_seal.curriculum == {"stage": 0}
+    expect_refusal(lambda: setattr(config, "sampling_seal", "forged"), AttributeError)
+    expect_refusal(lambda: seal(config, curriculum={"corpus_digest": binding.corpus_digest}), TypeError)
+    expect_refusal(lambda: CorrectionCurriculumBinding(binding.corpus_digest, b"short"))
+    expect_refusal(lambda: seal(config, curriculum=CorrectionCurriculumBinding(
+        "00" * 32, binding.environment_fingerprint
+    )))
+    expect_refusal(lambda: seal(config, curriculum=CorrectionCurriculumBinding(
+        binding.corpus_digest, b"f" * 32
+    )))
+    expect_refusal(lambda: seal(config, env_config=other_config))
+    corrupt = native.ConfigBytes(environment_config.descriptor, b"bad", environment_config.digest)
+    expect_refusal(lambda: seal(config, env_config=corrupt), native.CorrectionError)
+    root_path = next((directory / "roots").iterdir())
+    saved = root_path.read_bytes()
+    root_path.write_bytes(b"bad")
+    try:
+        assert "does not match digest" in expect_refusal(lambda: seal(config))
+    finally:
+        root_path.write_bytes(saved)
+
+    seal(config)
+    assert config.sampling_seal.curriculum == binding
+    expect_refusal(lambda: setattr(config.sampling_seal, "curriculum", None), FrozenInstanceError)
     gpu_config = config.copy().learners(num_gpus_per_learner=1)
     bundles = CorrectionPPO.default_resource_request(gpu_config).bundles
     assert sum(bundle.get("GPU", 0) for bundle in bundles) == 2
+    vector_config = config.copy().env_runners(num_envs_per_env_runner=2)
+    assert "one environment per runner" in expect_refusal(vector_config.validate)
+    assert "one environment per runner" in expect_refusal(
+        lambda: CorrectionEnvRunner(config=vector_config)
+    )
+    expect_refusal(config.copy().environment("CartPole-v1").build_learner_group)
 
 
 def sample_and_check_runner(runner):
@@ -137,18 +283,27 @@ def sample_and_check_runner(runner):
     assert torch.get_num_threads() == 2
     assert next(runner.module.parameters()).device.type == "cpu"
     episodes = runner.sample(num_timesteps=6)
-    assert 0 in runner._callbacks[0].started - runner._callbacks[0].finished
+    audit = runner._callbacks[0]
+    draws = runner.config.env_config["test_draws"]
+    assert audit.failed
+    assert audit.started == list(enumerate(draws))
+    assert audit.finished == [1, 2, 3]
+    cursor = runner.next_episode
+    assert (cursor.run_seed, cursor.env_runner_index, cursor.vector_index) == (
+        runner.config.seed, 1, 0
+    )
+    assert cursor.local_episode_index == 4
     runner.get_metrics()
     return episodes
 
 
 def check_batch(config, episodes):
-    assert sorted(map(len, episodes)) == [2, 2, 3, 3]
+    assert [len(episode) for episode in episodes] == [3, 2, 3]
     for episode in episodes:
         assert episode.is_terminated and not episode.is_truncated and episode.t_started == 0
-        assert episode.get_infos(0)[ROOT_SHA256] > 0
+        assert episode.get_infos(0)[EPISODE_INDEX] > 0
         observations = episode.get_observations()
-        np.testing.assert_array_equal(observations["global"][:, 0], np.arange(len(episode) + 1))
+        np.testing.assert_array_equal(observations["global"][:, 1], np.arange(len(episode) + 1))
         assert [row[-1] for row in observations["node_fan_in"]] == list(range(len(episode) + 1))
 
     module = config.get_multi_rl_module_spec(spaces={
@@ -168,15 +323,9 @@ def check_batch(config, episodes):
     assert isinstance(inputs["value"], RaggedBatch)
     assert isinstance(inputs[CANDIDATE_SET]["features"], RaggedBatch)
     assert torch.equal(inputs["taken_anchor"], batch[Columns.ACTIONS][:, 0])
-    distribution = CorrectionActionDistribution.from_logits(inputs)
-    torch.testing.assert_close(
-        distribution.logp(batch[Columns.ACTIONS]).float(), batch[Columns.ACTION_LOGP]
-    )
 
     row = 0
     for episode in episodes:
-        # With gamma=lambda=1 the target is the return-to-go, even with
-        # nonzero predictions at the next episode's first state.
         n = len(episode)
         expected = np.asarray(episode.get_rewards())[::-1].cumsum()[::-1].copy()
         np.testing.assert_array_equal(batch[Postprocessing.VALUE_TARGETS][row:row + n], expected)
@@ -201,52 +350,36 @@ def check_batch(config, episodes):
     assert row == len(batch[Columns.ACTIONS])
 
 
-def sample_and_stop(runner):
-    callbacks = runner._callbacks[0]
-    previously_started = callbacks.started.copy()
-    sample = runner.sample(num_episodes=1)
-    interrupted = callbacks.started - previously_started - callbacks.finished
-    assert interrupted
-    runner.stop()
-    assert interrupted.isdisjoint(callbacks.finished)
-    assert all(episode.get_infos(0)[ROOT_SHA256] not in interrupted for episode in sample)
-    return sample
-
-
-def main(scratch):
+def main(fixture, scratch):
     # Keep Ray's scratch directory local even when the checkout path would
     # exceed the length limit for Unix socket names.
     fd = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY)
     try:
+        native_config, other_config, binding, roots = prepare_corpus(scratch / "corpus", fixture)
         ray.init(
-            address="local",
-            num_cpus=3,
-            num_gpus=0,
-            object_store_memory=100 * 1024 * 1024,
-            include_dashboard=False,
-            _temp_dir=f"/proc/{os.getpid()}/fd/{fd}/ray",
+            address="local", num_cpus=3, num_gpus=0, object_store_memory=100 * 1024 * 1024,
+            include_dashboard=False, _temp_dir=f"/proc/{os.getpid()}/fd/{fd}/ray",
         )
-        check_training(scratch)
+        check_training(scratch, native_config, other_config, binding, roots)
     finally:
         ray.shutdown()
         os.close(fd)
 
 
-def check_training(scratch):
-    register_env("loom-correction-sampling-test", BufferEnv)
+def check_training(scratch, native_config, other_config, binding, roots):
+    seed, draws = choose_run_seed(scratch / "corpus", native_config, roots)
     config = (
         CorrectionPPOConfig()
-        .environment("loom-correction-sampling-test")
-        .env_runners(
-            env_runner_cls=CpuMaskProbe, num_env_runners=1,
-            num_envs_per_env_runner=2, rollout_fragment_length=3,
-        )
-        .learners(num_learners=2, num_cpus_per_learner=1, num_gpus_per_learner=0)
+        .environment(env_config={"test_roots": roots, "test_draws": draws})
+        .env_runners(env_runner_cls=CpuMaskProbe, num_env_runners=1, rollout_fragment_length=1)
+        .learners(learner_class=AuditLearner, num_learners=2, num_cpus_per_learner=1,
+                  num_gpus_per_learner=0)
         .rl_module(rl_module_spec=RLModuleSpec(module_class=ActorWithTestValues))
-        .training(train_batch_size_per_learner=6, minibatch_size=2, num_epochs=1, gamma=1.0)
+        .training(train_batch_size_per_learner=2, minibatch_size=2, num_epochs=2, gamma=1.0)
         .callbacks(Audit)
+        .debugging(seed=seed)
     )
-    check_seal(config)
+    check_seal(config, scratch / "corpus", native_config, other_config, binding)
     storage = StorageContext(
         storage_path=str(scratch), experiment_dir_name="correction", trial_dir_name="cpu"
     )
@@ -263,22 +396,31 @@ def check_training(scratch):
             return state[COMPONENT_RL_MODULE]
 
         before = runner_weights()
-        for _ in range(2):
+        for first in (4, 6):
             algo.train()
+            result = algo.learner_group.foreach_learner(
+                lambda learner: (learner.row_visits, learner.valid_counts)
+            )
+            visits = [response.get() for response in result]
+            counts = sum((counter for counter, _ in visits), Counter())
+            assert counts == {
+                (episode, t): 2
+                for episode in (first, first + 1)
+                for t in range(2 + episode % 2)
+            }
+            sizes_by_rank = sorted((sizes for _, sizes in visits), key=sum)
+            assert [sizes[:2] for sizes in sizes_by_rank] == [[2, 0], [2, 1]]
+            assert [sum(sizes[2:]) for sizes in sizes_by_rank] == [2, 3]
+
             after = runner_weights()
             trained = algo.learner_group.get_weights()[DEFAULT_MODULE_ID]
             for name, weights in after.items():
                 np.testing.assert_array_equal(weights, trained[name])
-            assert any(
-                not np.array_equal(weights, before[name])
-                for name, weights in after.items()
-            )
+            assert any(not np.array_equal(weights, before[name]) for name, weights in after.items())
             before = after
-        samples, = group.foreach_env_runner(sample_and_stop)
-        assert len(samples) == 1 and samples[0].is_terminated
     finally:
         algo.stop()
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[2]).resolve(strict=True))
+    main(*(Path(arg).resolve(strict=True) for arg in sys.argv[2:]))

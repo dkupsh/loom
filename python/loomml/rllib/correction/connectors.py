@@ -2,10 +2,15 @@
 
 from math import ceil
 
+import torch
+from ray.rllib.algorithms.ppo.ppo_learner import LEARNER_RESULTS_KL_KEY
+from ray.rllib.algorithms.ppo.torch.ppo_torch_learner import PPOTorchLearner
 from ray.rllib.connectors.connector_v2 import ConnectorV2
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.learner.learner_group import LearnerGroup
 from ray.rllib.core.learner.training_data import TrainingData
+from ray.rllib.utils.spaces import graph_space_utils
+from ray.rllib.utils.spaces.ragged import RaggedBatch
 
 
 def require_complete_episodes(episodes):
@@ -31,8 +36,78 @@ class WholeEpisodeLossMask(ConnectorV2):
         return batch
 
 
+class PadPPOEpoch(ConnectorV2):
+    """Give RLlib's cyclic iterator equally sized, aligned epochs."""
+
+    def __init__(self, *, minibatch_size, **kwargs):
+        super().__init__(**kwargs)
+        self.minibatch_size = minibatch_size
+
+    def __call__(self, *, batch, **kwargs):
+        if not self.minibatch_size:
+            return batch
+
+        # One trainable module per rank. Pad after GAE and any outcome
+        # connectors so synthetic rows never enter trajectory computations.
+        module_id, = batch
+        data = batch[module_id]
+        mask = data[Columns.LOSS_MASK]
+        row_count = mask.numel()
+        max_rows = mask.new_tensor(row_count, dtype=torch.int64)
+        if torch.distributed.is_initialized():
+            torch.distributed.all_reduce(max_rows, op=torch.distributed.ReduceOp.MAX)
+        padding = ceil(max_rows.item() / self.minibatch_size) * self.minibatch_size - row_count
+        if padding == 0:
+            return batch
+
+        def repeat_row(column):
+            if isinstance(column, RaggedBatch):
+                return column + RaggedBatch([column[0]] * padding)
+            if column is None:
+                return None
+            return torch.cat((column, column[:1].expand((padding,) + column.shape[1:])))
+
+        data = graph_space_utils.map_structure(repeat_row, data)
+        data[Columns.LOSS_MASK][row_count:] = False
+        batch[module_id] = data
+        return batch
+
+
+class WholeEpisodePPOTorchLearner(PPOTorchLearner):
+    """Keep padding out of PPO and reduce losses by valid rows across ranks."""
+
+    def compute_loss_for_module(self, *, module_id, config, batch, fwd_out):
+        valid_rows = batch[Columns.LOSS_MASK].sum()
+        has_rows = bool(valid_rows)
+        if not has_rows:
+            # RLlib's masked mean needs a nonzero denominator. Run one
+            # placeholder through the loss graph so every rank participates
+            # in DDP, then give that rank zero weight.
+            mask = batch[Columns.LOSS_MASK].clone()
+            mask[0] = True
+            batch = {**batch, Columns.LOSS_MASK: mask}
+        loss = super().compute_loss_for_module(
+            module_id=module_id, config=config, batch=batch, fwd_out=fwd_out
+        )
+        if not torch.distributed.is_initialized():
+            return loss
+
+        with torch.no_grad():
+            kl_key = (module_id, LEARNER_RESULTS_KL_KEY)
+            totals = loss.new_zeros(2)
+            totals[0] = valid_rows
+            if config.use_kl_loss and has_rows:
+                totals[1] = self.metrics.peek(kl_key) * valid_rows
+            torch.distributed.all_reduce(totals)
+            if config.use_kl_loss:
+                self.metrics.log_value(kl_key, totals[1] / totals[0], window=1)
+        # DDP averages gradients across ranks. Undo that division and take
+        # the mean over valid transitions instead.
+        return loss * (torch.distributed.get_world_size() * valid_rows / totals[0])
+
+
 class _WholeEpisodeTrainingData(TrainingData):
-    def shard(self, num_shards, *, minibatch_size=None, num_epochs=1, **kwargs):
+    def shard(self, num_shards, **kwargs):
         if len(self.episodes) < num_shards:
             raise ValueError("correction PPO needs at least one episode per learner")
 
@@ -45,22 +120,20 @@ class _WholeEpisodeTrainingData(TrainingData):
             shards[index].append(episode)
             lengths[index] += len(episode)
 
-        # The cyclic iterator must cover the largest shard and run the same
-        # number of optimizer iterations on every DDP rank.
-        iterations = ceil(num_epochs * max(lengths) / minibatch_size) if minibatch_size else 0
-        return [
-            (TrainingData(episodes=shard), {"num_total_minibatches": iterations})
-            for shard in shards
-        ]
+        return [(TrainingData(episodes=shard), {}) for shard in shards]
 
 
 class WholeEpisodeLearnerGroup(LearnerGroup):
     """Send intact correction trajectories through RLlib's learner pipeline."""
 
-    def update(self, *, episodes=None, **kwargs):
+    def update(self, *, episodes=None, minibatch_size=None, **kwargs):
         if episodes is None:
             raise ValueError("correction PPO updates require sampled episodes")
+        if minibatch_size is not None and minibatch_size != self.config.minibatch_size:
+            raise ValueError("correction PPO minibatches must use the configured size")
         require_complete_episodes(episodes)
         return super().update(
-            training_data=_WholeEpisodeTrainingData(episodes=episodes), **kwargs
+            training_data=_WholeEpisodeTrainingData(episodes=episodes),
+            minibatch_size=self.config.minibatch_size,
+            **kwargs,
         )

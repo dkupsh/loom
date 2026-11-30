@@ -480,7 +480,9 @@ the scheduled rate.
 Sampling is RLlib's. Env runners are CPU processes with accelerator devices
 hidden, and learners own the accelerators. `CorrectionEnvRunner` masks CUDA
 inside each Ray actor before module construction and uses the actor's
-configured CPU thread settings. The runner copies every member of each
+configured CPU thread settings. Each runner has exactly one environment,
+so the pinned sampler's complete-episode quota cannot discard a sibling
+trajectory. The runner copies every member of each
 reset and transition observation before RLlib stores it in an episode.
 
 When acting, the env runner's RLModule scores anchors, samples one, obtains
@@ -497,21 +499,31 @@ distribution checks the value logits against the recorded support before
 normalizing them. Learners read the same candidate set from the batch to
 score the taken anchor's values. Learners allocate
 accelerators only after the corpus, curriculum, and environment fingerprint
-are sealed. The driver hands the prepared curriculum, corpus digest, and
-environment fingerprint to `CorrectionPPOConfig.seal_sampling` before building
-the algorithm or requesting its Tune placement group. Curriculum callbacks
-can read the sealed curriculum through the runner's config. RLlib
+are sealed. The driver passes the corpus directory, resolved native
+environment config, and typed `CorrectionCurriculumBinding` to
+`CorrectionPPOConfig.seal_sampling`. The seal adopts the Train manifest,
+projects the actual config, and requires the curriculum's corpus digest and
+environment fingerprint to match. Both learner construction and the Tune
+placement request require this immutable seal. RLlib
 synchronizes weights to env runners after each update.
 
-Learner batches hold only complete, terminated episodes: the recipe sets
-RLlib's `batch_mode` to `complete_episodes`, so an env runner returns only
-episodes that have terminated. The runner meets the transition quota by
+Learners receive only complete, terminated episodes. The recipe sets RLlib's
+`batch_mode` to `complete_episodes`. The runner meets the transition quota by
 collecting whole episodes, and the LearnerGroup balances transition counts
 across learners without splitting episodes. The learner connector uses
 RLlib's terminal flags and GAE over the real transitions of each episode.
+After GAE, learners pad epochs to equal minibatch counts across ranks.
+Each real transition contributes once per epoch. PPO masks padding and
+weights rank-local losses by their number of valid transitions.
+
 An episode that shutdown or a tail `InternalError` discards never reaches a
-learner. Curriculum callbacks receive RLlib's reset and episode end events,
-including the root from reset info on each completed episode.
+learner. Before recreating the environment on a tail error, the runner
+reads the retiring native instance's next episode ID and starts the
+replacement at that cursor. In `on_environment_created`, curriculum
+callbacks can install the Train root distribution with
+`SealedCorrectionEnv.install_distribution` and read the runner's native
+`next_episode` cursor. They receive RLlib's reset and episode end events,
+including the root from reset info.
 
 Validation evaluation runs in a separate CPU process, through the native
 kernel, on bundles exported from checkpoints, so it never shares learner
