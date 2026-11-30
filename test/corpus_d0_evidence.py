@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
+
+from corpus_native_allocator_evidence import (
+    NativeAllocatorRuntimeEvidence,
+    parse_native_allocator_runtime,
+    read_native_evidence_json,
+)
 
 PRE_MAPPING_COUNT_FIELDS = (
     "actors",
@@ -33,22 +38,16 @@ _DATAFLOW_ROOT = re.compile(
 class D0Evidence:
     counts: dict[str, int]
     selected_root: str | None
+    native_allocator_runtime: NativeAllocatorRuntimeEvidence | None = None
 
 
 def _natural(value: object) -> bool:
     return type(value) is int and 0 <= value < 2**64
 
 
-def _unique_object(pairs: list[tuple[str, object]]) -> dict:
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate key {key!r}")
-        result[key] = value
-    return result
-
-
-def _selected_root(planning: object, actor_count: int) -> str:
+def _selected_evidence(
+    planning: object, actor_count: int,
+) -> tuple[str, NativeAllocatorRuntimeEvidence | None]:
     if (
         not isinstance(planning, dict)
         or planning.get("schema") != "loom.pre_mapping.evidence.2"
@@ -67,9 +66,11 @@ def _selected_root(planning: object, actor_count: int) -> str:
     if not isinstance(selected, list) or len(selected) != 1 or not isinstance(inventory, list):
         raise ValueError("pre-Mapping planning requires one selected candidate")
     candidate = selected[0]
-    if not isinstance(candidate, dict) or set(candidate) != {
-        "candidate_identity", "planning_record_ordinal", "preference_rank",
-    }:
+    fields = {"candidate_identity", "planning_record_ordinal", "preference_rank"}
+    runtime_field = "native_allocator_runtime"
+    if not isinstance(candidate, dict) or set(candidate) not in (
+        fields, fields | {runtime_field},
+    ):
         raise ValueError("invalid selected pre-Mapping candidate")
     identity = candidate["candidate_identity"]
     ordinal = candidate["planning_record_ordinal"]
@@ -99,13 +100,19 @@ def _selected_root(planning: object, actor_count: int) -> str:
         or projection["actor_count"] != actor_count
     ):
         raise ValueError("selected candidate lacks consistent canonical Dataflow evidence")
-    return root
+    runtime = None
+    if runtime_field in candidate:
+        funnel = planning.get("funnel")
+        replayed = funnel.get("selected_candidates_with_functional_replay") if isinstance(funnel, dict) else None
+        if not _natural(replayed) or replayed != 1:
+            raise ValueError("native allocator runtime lacks selected functional replay")
+        runtime = parse_native_allocator_runtime(candidate[runtime_field])
+    return root, runtime
 
 
 def read_d0_evidence(path: Path) -> D0Evidence:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"),
-                             object_pairs_hook=_unique_object)
+        payload = read_native_evidence_json(path)
     except OSError as exc:
         raise ValueError(f"cannot read pre-Mapping counts {path}: {exc}") from exc
     except ValueError as exc:
@@ -129,6 +136,7 @@ def read_d0_evidence(path: Path) -> D0Evidence:
             raise ValueError(f"pre-Mapping counts lack a non-negative integer {key!r}: {path}")
     counts = {key: payload[key] for key in count_fields}
     root = None
+    runtime = None
     if current:
         complete = payload["search_complete"]
         if type(complete) is not bool or (complete and counts[_INCOMPLETE_COUNT]):
@@ -137,9 +145,9 @@ def read_d0_evidence(path: Path) -> D0Evidence:
             if not (counts["central_generate_invocations"] or counts[_INCOMPLETE_COUNT]):
                 raise ValueError(f"selected pre-Mapping plan lacks Generate provenance: {path}")
             try:
-                root = _selected_root(payload["planning"], counts["actors"])
+                root, runtime = _selected_evidence(payload["planning"], counts["actors"])
             except ValueError as exc:
                 raise ValueError(f"{exc}: {path}") from exc
         elif any(counts[key] for key in count_fields if key not in {"actors", "graphs"}):
             raise ValueError(f"pre-Mapping Generate counts lack planning evidence: {path}")
-    return D0Evidence(counts, root)
+    return D0Evidence(counts, root, runtime)

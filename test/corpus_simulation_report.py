@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import re
 from dataclasses import dataclass
@@ -13,6 +12,11 @@ from artifact_root_reference import (
     artifact_root_reference_order,
     owned_schema,
     validate_artifact_root_reference,
+)
+from corpus_native_allocator_evidence import (
+    NativeAllocatorRuntimeEvidence,
+    parse_native_allocator_runtime,
+    read_native_evidence_json,
 )
 
 SIMULATION_WORKLOAD_SCHEMA = owned_schema(
@@ -117,6 +121,7 @@ class DfgSimulationMetrics:
     simulation_workload_identity: str | None = None
     simulation_runtime_input_identity: str | None = None
     execution_terminal: str | None = None
+    native_allocator_runtime: NativeAllocatorRuntimeEvidence | None = None
 
     @staticmethod
     def zero() -> "DfgSimulationMetrics":
@@ -200,10 +205,10 @@ def parse_dfg_simulation_report(
 ) -> tuple[DfgSimulationMetrics | None, str | None]:
     """Parse the exact substantive projection emitted by loom-dfg-run."""
     try:
-        payload = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        payload = read_native_evidence_json(path)
     except OSError as exc:
         return None, f"cannot read DFG simulation report {path}: {exc}"
-    except json.JSONDecodeError as exc:
+    except ValueError as exc:
         return None, f"malformed DFG simulation report {path}: {exc}"
     if not isinstance(payload, dict):
         return None, f"DFG simulation report is not a JSON object: {path}"
@@ -233,13 +238,20 @@ def parse_dfg_simulation_report(
         "wavefront_steps",
         "wavefront_steps_per_second",
     }
-    if set(payload) != expected_fields:
+    runtime_field = "native_allocator_runtime"
+    if set(payload) not in (expected_fields, expected_fields | {runtime_field}):
         return None, (
             "DFG simulation report contains missing or unexpected fields "
             f"(expected {sorted(expected_fields)}): {path}"
         )
     if payload["kind"] != "source_backed_dfg_comparison" or payload["status"] != "pass":
         return None, f"DFG simulation report has invalid kind or status: {path}"
+    runtime = None
+    if runtime_field in payload:
+        try:
+            runtime = parse_native_allocator_runtime(payload[runtime_field])
+        except ValueError as exc:
+            return None, f"DFG simulation report has {exc}: {path}"
 
     target = payload["compiler_target"]
     target_fields = {
@@ -530,6 +542,7 @@ def parse_dfg_simulation_report(
             simulation_workload_identity=artifacts["simulation_workload"],
             simulation_runtime_input_identity=artifacts["simulation_runtime_input"],
             execution_terminal=payload["execution_terminal"],
+            native_allocator_runtime=runtime,
         ),
         None,
     )

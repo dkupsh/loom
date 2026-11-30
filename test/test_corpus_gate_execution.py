@@ -22,6 +22,131 @@ from test.test_corpus_gate import (
 )
 
 import corpus_gate
+from corpus_d0_evidence import read_d0_evidence
+
+
+NATIVE_ALLOCATOR_RUNTIME = {
+    "libc_path": "/usr/lib/x86_64-linux-gnu/libc.so.6",
+    "libc_sha256": "4ebb1967c395ca547dcfeaeeab7a2819724604a331aede44e8a749a7e1a4628e",
+    "libstdcxx_path": "/archived/producer/lib/libstdc++.so.6.0.34",
+    "libstdcxx_sha256": "9581ad615b7c073423f57b69a3b148a89f8ea76fc909124211f9007909b807a6",
+    "classifier_digest": "01" * 32,
+    "projection_contract_digest": "01" * 32,
+    "malloc_debug_loaded": False,
+    "ld_preload_empty": True,
+    "ld_audit_empty": True,
+    "allocator_interposed": False,
+}
+
+
+class NativeAllocatorEvidenceTest(unittest.TestCase):
+    def test_d0_and_replay_reports_read_the_same_native_evidence(self) -> None:
+        import tempfile
+
+        from corpus_simulation_report import parse_dfg_simulation_report
+
+        root = "000000176c6f6f6d2e63616e6f6e6963616c5f64617461666c6f770000000300000000" + "02" * 32
+        selected = {
+            "candidate_identity": "03" * 32,
+            "planning_record_ordinal": 0,
+            "preference_rank": 1,
+        }
+        funnel = {"selected_candidates_with_functional_replay": 1}
+        planning = {
+            "schema": "loom.pre_mapping.evidence.2",
+            "status": "completed_selection",
+            "completeness": {"selection_complete": True, "evidence_complete": True},
+            "selected_candidates": [selected],
+            "candidate_inventory": [{
+                **selected,
+                "disposition": "retained",
+                "canonical_dataflow": root,
+                "materialized_projection": {"actor_count": 1},
+            }],
+            "funnel": funnel,
+        }
+        d0 = {
+            **dict.fromkeys(corpus_gate.PRE_MAPPING_COUNT_FIELDS, 0),
+            "actors": 1,
+            "graphs": 1,
+            "central_generate_invocations": 1,
+            "central_incomplete_generate_invocations": 0,
+            "schema": "loom.pre_mapping.cli_evidence.1",
+            "status": "completed_selection",
+            "search_complete": True,
+            "planning": planning,
+        }
+        replay = json.loads(VALID_DFG_REPORT)
+        field = "native_allocator_runtime"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "report.json"
+
+            def read_counts():
+                path.write_text(json.dumps(d0))
+                return read_d0_evidence(path)
+
+            def read_replay():
+                path.write_text(json.dumps(replay))
+                return parse_dfg_simulation_report(path)
+
+            self.assertEqual(read_counts().selected_root, root)
+            self.assertIsNone(read_counts().native_allocator_runtime)
+            self.assertIsNone(read_replay()[0].native_allocator_runtime)
+            for projected in (True, False):
+                runtime = dict(NATIVE_ALLOCATOR_RUNTIME)
+                projection = runtime["projection_contract_digest"] if projected else None
+                if not projected:
+                    del runtime["projection_contract_digest"]
+                selected[field] = replay[field] = runtime
+                proof = read_counts()
+                self.assertEqual(proof.selected_root, root)
+                self.assertEqual(proof.native_allocator_runtime.projection_contract_digest, projection)
+                self.assertEqual(read_replay()[0].native_allocator_runtime, proof.native_allocator_runtime)
+
+            for malformed in (
+                None,
+                {key: value for key, value in NATIVE_ALLOCATOR_RUNTIME.items() if key != "ld_audit_empty"},
+                {**NATIVE_ALLOCATOR_RUNTIME, "allocator_interposed": 0},
+                {**NATIVE_ALLOCATOR_RUNTIME, "malloc_debug_loaded": True},
+                {**NATIVE_ALLOCATOR_RUNTIME, "ld_audit_empty": False},
+                {**NATIVE_ALLOCATOR_RUNTIME, "classifier_digest": "AB" * 32},
+                {**NATIVE_ALLOCATOR_RUNTIME, "projection_contract_digest": None},
+                {**NATIVE_ALLOCATOR_RUNTIME, "projection_contract_digest": "05" * 32},
+                {**NATIVE_ALLOCATOR_RUNTIME, "libstdcxx_sha256": "05" * 32},
+                {**NATIVE_ALLOCATOR_RUNTIME, "libstdcxx_path": "/old/../lib/libstdc++.so"},
+                {**NATIVE_ALLOCATOR_RUNTIME, "libstdcxx_path": "relative/libstdc++.so"},
+                {**NATIVE_ALLOCATOR_RUNTIME, "libstdcxx_path": "/lib/libstdc++.so\0"},
+                {**NATIVE_ALLOCATOR_RUNTIME, "schema": "unknown"},
+            ):
+                with self.subTest(runtime=malformed):
+                    selected[field] = replay[field] = malformed
+                    with self.assertRaisesRegex(ValueError, "native allocator runtime"):
+                        read_counts()
+                    parsed, error = read_replay()
+                    self.assertIsNone(parsed)
+                    self.assertIn("native allocator runtime", error)
+
+            selected[field] = replay[field] = NATIVE_ALLOCATOR_RUNTIME
+            for replay_count in (0, True, 2):
+                funnel["selected_candidates_with_functional_replay"] = replay_count
+                with self.assertRaisesRegex(ValueError, "lacks selected functional replay"):
+                    read_counts()
+            funnel["selected_candidates_with_functional_replay"] = 1
+            selected["unexpected"] = replay["unexpected"] = False
+            with self.assertRaisesRegex(ValueError, "invalid selected"):
+                read_counts()
+            self.assertIn("unexpected fields", read_replay()[1])
+            del selected["unexpected"], replay["unexpected"]
+
+            for payload, read in ((d0, read_d0_evidence), (replay, parse_dfg_simulation_report)):
+                path.write_text(json.dumps(payload).replace(
+                    '"ld_audit_empty": true', '"ld_audit_empty": true, "ld_audit_empty": true'
+                ))
+                if read is read_d0_evidence:
+                    with self.assertRaisesRegex(ValueError, "duplicate key"):
+                        read(path)
+                else:
+                    self.assertIn("duplicate key", read(path)[1])
 
 
 class CommandConstructionTest(CorpusGateTestBase):
