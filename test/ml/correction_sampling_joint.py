@@ -1,11 +1,13 @@
 """Exercise native recovery and two CPU PPO learners on the pinned fork."""
 
 from collections import Counter
+from copy import copy, deepcopy
 from dataclasses import FrozenInstanceError
 import hashlib
 import json
 import os
 from pathlib import Path
+import pickle
 import subprocess
 import sys
 from time import monotonic, sleep
@@ -15,6 +17,12 @@ if __name__ == "__main__":
     site = str(Path(sys.argv[1]).resolve(strict=True))
     sys.path[:0] = [site, str(Path(__file__).resolve().parent)]
     os.environ["PYTHONPATH"] = os.pathsep.join(sys.path[:2])
+    # Full checkpoints use pickle for class references, including the
+    # learner and callbacks instantiated in a Ray worker.
+    from correction_sampling_joint import main
+
+    main(*(Path(arg).resolve(strict=True) for arg in sys.argv[2:]))
+    raise SystemExit(0)
 
 import numpy as np
 import ray
@@ -33,7 +41,11 @@ from ray.train._internal.storage import StorageContext
 from loomml._core import correction as native
 from loomml.env.correction import ACTION_SPACE, OBSERVATION_SPACE, ROOT_SHA256
 from loomml.rllib.correction.connectors import WholeEpisodeLearnerGroup, WholeEpisodePPOTorchLearner
-from loomml.rllib.correction.cursors import COMPONENT_EPISODE_CURSORS, CorrectionEpisodeCursors
+from loomml.rllib.correction.cursors import (
+    COMPONENT_EPISODE_CURSORS,
+    CorrectionCursorServiceError,
+    CorrectionEpisodeCursors,
+)
 from loomml.rllib.correction.distribution import CANDIDATE_SET, CorrectionActionDistribution
 from loomml.rllib.correction.module import CorrectionRLModule
 from loomml.rllib.correction.runner import CorrectionEnvRunner, CorrectionPPO, CorrectionPPOConfig
@@ -109,7 +121,7 @@ def choose_run_seed(directory, config, roots):
             view.identity, native.Split.TRAIN, roots,
             lambda stream: roots[stream.next_bounded(len(roots))],
         )
-        draws = tuple(probe.reset()[1] for _ in range(16))
+        draws = tuple(probe.reset()[1] for _ in range(20))
         if draws[0] != draws[1]:
             return seed, draws
     raise AssertionError("fixture needs distinct roots at its first two native episode IDs")
@@ -292,6 +304,41 @@ def check_seal(config, directory, environment_config, other_config, binding):
         lambda: CorrectionEnvRunner(config=vector_config)
     )
     expect_refusal(config.copy().environment("CartPole-v1").build_learner_group)
+    for evaluation in (
+        {"evaluation_num_env_runners": 1},
+        {"evaluation_interval": 1},
+        {"evaluation_config": {"offline_evaluation_interval": 1}},
+    ):
+        assert "separate Validation path" in expect_refusal(
+            config.copy().evaluation(**evaluation).validate
+        )
+    check_seal_restore(config)
+
+
+def check_seal_restore(config):
+    sealed = config.sampling_seal
+    expect_refusal(
+        lambda: sealed.__setstate__([sealed.corpus_directory, b"forged"]), TypeError
+    )
+    assert copy(sealed) == deepcopy(sealed) == pickle.loads(pickle.dumps(sealed))
+
+    # A corrupt instance can be fabricated with Python's low-level object
+    # API. Neither the copy protocol nor checkpoint deserialization adopts it.
+    forged = copy(sealed)
+    object.__setattr__(forged, "_train_manifest_bytes", b"forged")
+    for clone in (copy, deepcopy, lambda value: pickle.loads(pickle.dumps(value))):
+        assert "Train manifest differs" in expect_refusal(lambda: clone(forged))
+
+    override = config.to_dict()
+    override["_sampling_seal"] = forged
+    assert "Train manifest differs" in expect_refusal(
+        lambda: CorrectionPPO.default_resource_request(override)
+    )
+    direct = config.copy()
+    direct._sampling_seal = forged
+    assert "Train manifest differs" in expect_refusal(
+        lambda: WholeEpisodeLearnerGroup(config=direct)
+    )
 
 
 def sample_and_check_runner(runner):
@@ -451,8 +498,41 @@ def check_training(scratch, native_config, other_config, binding, roots):
             assert any(not np.array_equal(weights, before[name]) for name, weights in after.items())
             before = after
         check_restart(algo, scratch, draws)
+        cursor_state = algo.get_state(components=COMPONENT_EPISODE_CURSORS)
+        assert cursor_state[COMPONENT_EPISODE_CURSORS]["next_indices"] == [16]
+        assert COMPONENT_EPISODE_CURSORS not in algo.get_state(
+            not_components=COMPONENT_EPISODE_CURSORS
+        )
+        checkpoint = algo.save_to_path(scratch / "algorithm_checkpoint")
+        weights = algo.learner_group.get_weights()[DEFAULT_MODULE_ID]
+        iteration = algo.training_iteration
     finally:
         algo.stop()
+
+    with patch("ray.tune.trainable.trainable.DEFAULT_STORAGE_PATH", str(scratch / "resumed")):
+        resumed = CorrectionPPO.from_checkpoint(checkpoint)
+    try:
+        assert resumed.training_iteration == iteration
+        assert resumed.episode_cursors.get_state() == cursor_state[COMPONENT_EPISODE_CURSORS]
+        for name, weight in resumed.learner_group.get_weights()[DEFAULT_MODULE_ID].items():
+            np.testing.assert_array_equal(weight, weights[name])
+        resumed.train()
+        starts, = resumed.env_runner_group.foreach_env_runner(
+            lambda runner: runner._callbacks[0].started
+        )
+        assert starts == list(enumerate(draws[16:20], start=16))
+        assert resumed.episode_cursors.get_state()["next_indices"] == [20]
+
+        ray.kill(resumed.episode_cursors.handle)
+        assert resumed.env_runner_group.foreach_env_runner(
+            lambda runner: runner.sample(num_episodes=1), timeout_seconds=30
+        ) == []
+        assert "cursor service is unavailable" in expect_refusal(
+            resumed.train, CorrectionCursorServiceError
+        )
+        expect_refusal(resumed.training_step, CorrectionCursorServiceError)
+    finally:
+        resumed.stop()
 
 
 def crash_during_draw(runner):
@@ -496,7 +576,3 @@ def check_restart(algo, scratch, draws):
     episode, = group.foreach_env_runner(lambda runner: runner.sample(num_episodes=1)[0])
     assert episode.get_infos(0)[EPISODE_INDEX] == 15
     assert episode.get_infos(0)[ROOT_SHA256] == draws[15]
-
-
-if __name__ == "__main__":
-    main(*(Path(arg).resolve(strict=True) for arg in sys.argv[2:]))

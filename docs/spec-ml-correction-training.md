@@ -503,8 +503,9 @@ are sealed. The driver passes the corpus directory, resolved native
 environment config, and typed `CorrectionCurriculumBinding` to
 `CorrectionPPOConfig.seal_sampling`. The seal adopts the Train manifest,
 projects the actual config, and requires the curriculum's corpus digest and
-environment fingerprint to match. Both learner construction and the Tune
-placement request require this immutable seal. RLlib
+environment fingerprint to match. Deserializing the seal re-runs adoption.
+Learner construction and Tune placement both revalidate the manifest and
+its bindings before allocating resources. RLlib
 synchronizes weights to env runners after each update.
 
 Learners receive only complete, terminated episodes. The recipe sets RLlib's
@@ -523,17 +524,18 @@ never reaches a learner. The algorithm owns a checkpointable reservation
 service for the next local episode index of each runner slot. An environment
 reserves its ID from that service before invoking the native reset and root
 draw. A replacement uses the next unreserved ID even if a runner process
-died during the previous draw. The `correction_episode_cursors` checkpoint
-component exposes the service's run seed and next indices. In
-`on_environment_created`, curriculum
-callbacks can install the Train root distribution with
-`SealedCorrectionEnv.install_distribution` and read the runner's native
-`next_episode` cursor. They receive RLlib's reset and episode end events,
-including the root from reset info.
+died during the previous draw. A full algorithm checkpoint saves the
+service's run seed and next indices in `correction_episode_cursors`, and
+training resumes from those indices. Loss of the service raises
+`CorrectionCursorServiceError` in the algorithm. In
+`on_environment_created`, curriculum callbacks can install the Train root
+distribution with `SealedCorrectionEnv.install_distribution` and read
+the runner's native `next_episode` cursor. They receive RLlib's reset and
+episode end events, including the root from reset info.
 
-Validation evaluation runs in a separate CPU process, through the native
-kernel, on bundles exported from checkpoints, so it never shares learner
-devices.
+The correction config rejects RLlib evaluation runners. Validation runs
+in a separate CPU process through the native kernel on bundles exported
+from checkpoints, so it has its own evaluation state and devices.
 
 ## Checkpoints
 

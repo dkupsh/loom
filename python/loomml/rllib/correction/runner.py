@@ -28,6 +28,16 @@ from .module import CorrectionRLModule
 from .sampling import SealedCorrectionEnv, _ENVIRONMENT_INPUTS, _SamplingSeal, require_sampling_seal
 
 
+def _require_separate_validation(config):
+    if (
+        config.evaluation_num_env_runners
+        or config.evaluation_interval
+        or config.num_offline_eval_runners
+        or config.offline_evaluation_interval is not None
+    ):
+        raise ValueError("correction evaluation uses the separate Validation path")
+
+
 class _CopyObservations(VectorObservationWrapper):
     def observations(self, observations):
         # Copy at the Gym boundary, before RLlib inserts its reset and transition
@@ -127,6 +137,38 @@ class CorrectionPPO(PPO):
             *super().get_checkpointable_components(),
         ]
 
+    def get_state(self, components=None, *, not_components=None, **kwargs):
+        state = super().get_state(components, not_components=not_components, **kwargs)
+        if self._check_component(COMPONENT_EPISODE_CURSORS, components, not_components):
+            state[COMPONENT_EPISODE_CURSORS] = self.episode_cursors.get_state()
+        return state
+
+    def set_state(self, state):
+        if COMPONENT_EPISODE_CURSORS in state:
+            self.episode_cursors.set_state(state[COMPONENT_EPISODE_CURSORS])
+        super().set_state(state)
+
+    def restore_env_runners(self, env_runner_group):
+        if (
+            env_runner_group is not None
+            and env_runner_group.num_healthy_remote_workers()
+            != env_runner_group.num_remote_env_runners()
+        ):
+            self.episode_cursors.require_available()
+        return super().restore_env_runners(env_runner_group)
+
+    def training_step(self):
+        self.episode_cursors.require_available()
+        try:
+            super().training_step()
+        finally:
+            # RLlib can treat a runner failure during sampling as a missing
+            # batch. The shared cursor is the authority on whether to proceed.
+            self.episode_cursors.require_available()
+
+    def _before_evaluate(self):
+        raise ValueError("correction evaluation uses the separate Validation path")
+
     def cleanup(self):
         try:
             super().cleanup()
@@ -180,10 +222,14 @@ class CorrectionPPOConfig(PPOConfig):
         return WholeEpisodePPOTorchLearner
 
     def validate(self):
-        require_sampling_seal(self)
+        seal = require_sampling_seal(self)
+        _require_separate_validation(self)
+        if self.evaluation_config:
+            _require_separate_validation(self.get_evaluation_config_object())
         if self.num_envs_per_env_runner != 1:
             raise ValueError("correction sampling requires one environment per runner")
         super().validate()
+        seal.adopt_environment()
         if self.in_evaluation:
             return
         if (
@@ -219,7 +265,7 @@ class CorrectionPPOConfig(PPOConfig):
         )
 
     def build_learner(self, **kwargs):
-        require_sampling_seal(self)
+        require_sampling_seal(self).adopt_environment()
         return super().build_learner(**kwargs)
 
     def build_learner_connector(self, input_observation_space, input_action_space, device=None):

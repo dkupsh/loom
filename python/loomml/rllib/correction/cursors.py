@@ -9,6 +9,19 @@ _CURSOR_HANDLE = "_correction_episode_cursors"
 COMPONENT_EPISODE_CURSORS = "correction_episode_cursors"
 
 
+class CorrectionCursorServiceError(RuntimeError):
+    """The algorithm cannot safely allocate any more native episode IDs."""
+
+
+def call_episode_cursor(method, *args):
+    try:
+        return ray.get(method.remote(*args))
+    except ray.exceptions.RayActorError as error:
+        raise CorrectionCursorServiceError(
+            "correction episode cursor service is unavailable"
+        ) from error
+
+
 @ray.remote(num_cpus=0, max_restarts=0)
 class _CursorStore:
     def __init__(self, run_seed, num_slots):
@@ -30,6 +43,9 @@ class _CursorStore:
 
     def get_state(self):
         return {"run_seed": self._run_seed, "next_indices": list(self._next_indices)}
+
+    def ping(self):
+        return None
 
     def set_state(self, state):
         indices = state["next_indices"]
@@ -53,10 +69,13 @@ class CorrectionEpisodeCursors(Checkpointable):
         self.handle = _CursorStore.remote(run_seed, num_slots)
 
     def get_state(self, **kwargs):
-        return ray.get(self.handle.get_state.remote())
+        return call_episode_cursor(self.handle.get_state)
 
     def set_state(self, state):
-        ray.get(self.handle.set_state.remote(state))
+        call_episode_cursor(self.handle.set_state, state)
+
+    def require_available(self):
+        call_episode_cursor(self.handle.ping)
 
     def get_ctor_args_and_kwargs(self):
         return (self._run_seed, self._num_slots), {}

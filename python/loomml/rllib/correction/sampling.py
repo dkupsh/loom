@@ -1,14 +1,13 @@
 """Validated sampling inputs and the native environment that consumes them."""
 
 from dataclasses import dataclass
-from enum import Enum, auto
 from pathlib import Path
-
-import ray
 
 from loomml._core import correction as native
 from loomml.env.correction import CorrectionEnv
-from loomml.train.corpus import CorrectionCorpus, CorrectionCorpusManifest, Split
+from loomml.train.corpus import CorrectionCorpus, Split
+
+from .cursors import call_episode_cursor
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,8 +28,38 @@ class CorrectionCurriculumBinding:
             raise ValueError("invalid correction curriculum identity")
 
 
-class _SealVerification(Enum):
-    ADOPTED = auto()
+_NO_MANIFEST = object()
+
+
+def _adopt_sampling_inputs(directory, config, curriculum, *, expected_manifest=_NO_MANIFEST):
+    if type(curriculum) is not CorrectionCurriculumBinding:
+        raise TypeError("correction sampling requires a typed curriculum binding")
+    curriculum.__post_init__()
+    correction_corpus = CorrectionCorpus.open(directory)
+    manifest = correction_corpus.manifest(Split.TRAIN)
+    if expected_manifest is not _NO_MANIFEST and (
+        type(expected_manifest) is not bytes or manifest.canonical_bytes != expected_manifest
+    ):
+        raise ValueError("sealed correction Train manifest differs from the corpus")
+    view = native.EnvironmentView.project(config)
+    adopted = manifest.adopt(directory)
+    if view.identity != adopted.identity:
+        raise ValueError("correction environment config differs from the adopted corpus")
+    if (
+        curriculum.corpus_digest != correction_corpus.digest
+        or curriculum.environment_fingerprint != view.identity.fingerprint
+    ):
+        raise ValueError("correction curriculum does not match the corpus and environment")
+    return manifest, view, adopted
+
+
+def _restore_sampling_seal(directory, manifest_bytes, config_bytes, curriculum):
+    return _SamplingSeal(
+        corpus_directory=directory,
+        environment_config=native.ConfigBytes(*config_bytes),
+        curriculum=curriculum,
+        _expected_manifest=manifest_bytes,
+    )
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -39,26 +68,16 @@ class _SamplingSeal:
     _train_manifest_bytes: bytes
     curriculum: CorrectionCurriculumBinding
     _config_bytes: tuple[bytes, bytes, bytes]
-    _verification: _SealVerification
-
-    def __init__(self, *, corpus_directory, environment_config, curriculum):
-        if type(curriculum) is not CorrectionCurriculumBinding:
-            raise TypeError("correction sampling requires a typed curriculum binding")
+    def __init__(
+        self, *, corpus_directory, environment_config, curriculum, _expected_manifest=_NO_MANIFEST
+    ):
         if type(environment_config) is not native.ConfigBytes:
             raise TypeError("correction sampling requires native environment config bytes")
 
         directory = Path(corpus_directory).resolve(strict=True)
-        corpus = CorrectionCorpus.open(directory)
-        manifest = corpus.manifest(Split.TRAIN)
-        view = native.EnvironmentView.project(environment_config)
-        adopted = manifest.adopt(directory)
-        if view.identity != adopted.identity:
-            raise ValueError("correction environment config differs from the adopted corpus")
-        if (
-            curriculum.corpus_digest != corpus.digest
-            or curriculum.environment_fingerprint != view.identity.fingerprint
-        ):
-            raise ValueError("correction curriculum does not match the corpus and environment")
+        manifest, _, _ = _adopt_sampling_inputs(
+            directory, environment_config, curriculum, expected_manifest=_expected_manifest
+        )
 
         object.__setattr__(self, "corpus_directory", directory)
         object.__setattr__(self, "_train_manifest_bytes", manifest.canonical_bytes)
@@ -68,7 +87,17 @@ class _SamplingSeal:
             environment_config.canonical_bytes,
             environment_config.digest,
         ))
-        object.__setattr__(self, "_verification", _SealVerification.ADOPTED)
+
+    def __reduce__(self):
+        return _restore_sampling_seal, (
+            self.corpus_directory,
+            self._train_manifest_bytes,
+            self._config_bytes,
+            self.curriculum,
+        )
+
+    def __setstate__(self, state):
+        raise TypeError("correction sampling seals must be restored through verified adoption")
 
     @property
     def corpus_digest(self):
@@ -79,20 +108,18 @@ class _SamplingSeal:
         return self.curriculum.environment_fingerprint
 
     def adopt_environment(self):
-        view = native.EnvironmentView.project(native.ConfigBytes(*self._config_bytes))
-        manifest = CorrectionCorpusManifest(Split.TRAIN, self._train_manifest_bytes)
-        corpus = manifest.adopt(self.corpus_directory)
-        if view.identity != corpus.identity:
-            raise ValueError("correction environment config differs from the adopted corpus")
+        _, view, corpus = _adopt_sampling_inputs(
+            self.corpus_directory,
+            native.ConfigBytes(*self._config_bytes),
+            self.curriculum,
+            expected_manifest=self._train_manifest_bytes,
+        )
         return view, corpus
 
 
 def require_sampling_seal(config):
     seal = getattr(config, "sampling_seal", None)
-    if (
-        type(seal) is not _SamplingSeal
-        or getattr(seal, "_verification", None) is not _SealVerification.ADOPTED
-    ):
+    if type(seal) is not _SamplingSeal or not hasattr(seal, "_config_bytes"):
         raise ValueError("seal correction sampling before building learners")
     if config.env is not SealedCorrectionEnv:
         raise ValueError("correction sampling requires the sealed environment")
@@ -110,7 +137,7 @@ class SealedCorrectionEnv(CorrectionEnv):
         self._worker_index = context.worker_index
         self._identity = self._view.identity
         self._distribution = None
-        cursor = ray.get(self._cursors.peek.remote(self._worker_index))
+        cursor = call_episode_cursor(self._cursors.peek, self._worker_index)
         super().__init__(self._make_native(cursor))
 
     def _make_native(self, cursor):
@@ -138,7 +165,7 @@ class SealedCorrectionEnv(CorrectionEnv):
     def reset(self, *, seed=None, options=None):
         # Commit before invoking the draw. A process that dies after receiving
         # its reservation cannot replay that episode ID in its replacement.
-        cursor = ray.get(self._cursors.reserve.remote(self._worker_index))
+        cursor = call_episode_cursor(self._cursors.reserve, self._worker_index)
         if cursor[-1] != self.next_episode.local_episode_index:
             # The driver may have restored an advanced cursor after this
             # runner was constructed.

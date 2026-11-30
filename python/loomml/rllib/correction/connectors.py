@@ -16,6 +16,7 @@ from ray.rllib.utils.metrics import NUM_AGENT_STEPS_TRAINED, NUM_AGENT_STEPS_TRA
 from ray.rllib.utils.spaces import graph_space_utils
 from ray.rllib.utils.spaces.ragged import RaggedBatch
 
+from .cursors import _CURSOR_HANDLE
 from .sampling import require_sampling_seal
 
 
@@ -168,7 +169,10 @@ class WholeEpisodeLearnerGroup(LearnerGroup):
     def __init__(self, *, config, **kwargs):
         # The base destructor also runs if validation refuses construction.
         self._is_shut_down = True
-        require_sampling_seal(config)
+        require_sampling_seal(config).adopt_environment()
+        if _CURSOR_HANDLE in config.env_config:
+            config = config.copy()
+            del config.env_config[_CURSOR_HANDLE]
         super().__init__(config=config, **kwargs)
 
     def update(self, *, episodes=None, minibatch_size=None, **kwargs):
