@@ -33,7 +33,11 @@ from loomml.env.correction import (
     QUALITY_TARGET_PRESENT,
     VIOLATIONS,
 )
-from loomml.rllib.correction.gradient_channels import OUTCOME_CHANNELS, project_outcome_channels
+from loomml.rllib.correction.gradient_channels import (
+    OUTCOME_CHANNELS,
+    _PROJECTION_TOLERANCE,
+    project_outcome_channels,
+)
 from loomml.rllib.correction.learner import (
     PPO_LOSS_WEIGHTING,
     _encoder_channel,
@@ -180,6 +184,43 @@ def check_projection_boundaries():
     torch.testing.assert_close(
         final[overuse]["a"] / 1e-200, torch.tensor([0.0, 0.15], dtype=torch.float64)
     )
+
+
+def check_projection_certification():
+    overuse, other, _, _ = OUTCOME_CHANNELS
+    main = {
+        "main": torch.tensor([1e100, 1e-70, 0.0], dtype=torch.float64),
+        "higher": torch.tensor([1e100, 0.0, 0.0, 0.0], dtype=torch.float64),
+        "cancellation": torch.tensor([2.0**330, 2.0**330, 1e-70], dtype=torch.float64),
+        "mixed_sign": torch.tensor([1.0, 1.0, 0.0], dtype=torch.float64),
+        "near_optimal": torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64),
+    }
+    raw = {channel: {} for channel in OUTCOME_CHANNELS}
+    raw[overuse] = {
+        "main": torch.tensor([0.0, -1e-70, 1e100], dtype=torch.float64),
+        "higher": torch.tensor([0.0, 1e-70, 1e99, 0.0], dtype=torch.float64),
+        "cancellation": torch.tensor([2.0**327, -2.0**327, -1e-70], dtype=torch.float64),
+        "mixed_sign": torch.tensor([0.03, -0.02, 0.0], dtype=torch.float64),
+        "near_optimal": torch.tensor([0.0, 0.1, 0.0], dtype=torch.float64),
+    }
+    raw[other] = {
+        "higher": torch.tensor([0.0, -1e-70, 0.0, 1e99], dtype=torch.float64),
+        "near_optimal": torch.tensor([-1.0, 1e-16, 1e-16], dtype=torch.float64),
+    }
+    final, _ = project_outcome_channels(main, raw)
+    # Scaling by each vector's largest component used to hide the only
+    # negative product, even though the unscaled product was representable.
+    assert final[overuse]["main"].count_nonzero() == 0
+    assert final[other]["higher"].count_nonzero() == 0
+    assert final[overuse]["cancellation"].count_nonzero() == 0
+    torch.testing.assert_close(final[overuse]["higher"], raw[overuse]["higher"], rtol=0, atol=0)
+    torch.testing.assert_close(final[overuse]["mixed_sign"], raw[overuse]["mixed_sign"], rtol=0, atol=0)
+
+    result = final[other]["near_optimal"]
+    exact = torch.tensor([0.0, 1e-16, 1e-16], dtype=torch.float64)
+    assert result @ main["near_optimal"] >= 0
+    assert result @ final[overuse]["near_optimal"] >= 0
+    assert (result - exact).norm() <= _PROJECTION_TOLERANCE * raw[other]["near_optimal"].norm()
 
 
 def check_loss_values():
@@ -425,6 +466,7 @@ if __name__ == "__main__":
     torch.manual_seed(30)
     check_projection()
     check_projection_boundaries()
+    check_projection_certification()
     check_loss_values()
     check_recipe_and_update()
     torch.multiprocessing.spawn(

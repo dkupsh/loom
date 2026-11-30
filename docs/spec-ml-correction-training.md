@@ -464,9 +464,9 @@ that PPO clipping, projection, and capping.
 | unrouted | 2% |
 | quality | 1% |
 
-On every encoder tensor, in priority order, a channel's raw gradient `g` is
-replaced by its nearest gradient that has no negative inner product with the
-clipped main gradient or with any higher channel's final gradient:
+On every encoder tensor, in priority order, the learner projects a channel's
+raw gradient `g` toward the nearest gradient with no negative inner product
+with the clipped main gradient or any higher channel's final gradient:
 
 ```text
 R        = rows: clipped main gradient, then each higher channel's final
@@ -478,14 +478,16 @@ A component that agrees with the references is kept. `l` is solved as
 nonnegative least squares after a double-precision QR reduction of `R^T`,
 which avoids squaring the condition number. The solver drops zero references,
 checks each independent active set for primal feasibility and nonnegative
-multipliers, and chooses the smallest residual in a fixed order. Inner
-products and norm comparisons use scaled operands to preserve their signs
-and relative sizes at extreme magnitudes. The learner caps the projected
-channel at its budget as a fraction of the clipped main gradient, per tensor
-and globally over the encoder. It checks the
-capped tensor after rounding to its stored gradient dtype. A tensor with a
-negative inner product with the main gradient or a higher channel
-contributes nothing.
+multipliers, and chooses the smallest residual in a fixed order. The numerical
+projection is optimal to within `_PROJECTION_TOLERANCE`. Norm comparisons use
+scaled operands at extreme magnitudes. The learner caps the projected channel
+at its budget as a fraction of the clipped main gradient, per tensor and
+globally over the encoder. It certifies feasibility after rounding to the
+stored gradient dtype. It checks each dot product on the stored operands,
+using the individual product exponents and a bound on rounding and omitted
+terms.
+A tensor contributes zero if any dot product is negative or its sign cannot
+be certified as nonnegative.
 
 The outcome heads' own parameters, and the actor hardware head's
 anchor-conditioned terms (the bilinear term and `PairResidual`), each form an

@@ -1,6 +1,7 @@
 """Priority projection of correction outcome gradients on the encoder."""
 
 from itertools import combinations
+from math import frexp
 
 import numpy as np
 import torch
@@ -15,7 +16,11 @@ _CHANNEL_BUDGETS = {
     OutcomeChannel.QUALITY: 0.01,
 }
 OUTCOME_CHANNELS = tuple(_CHANNEL_BUDGETS)
-_PROJECTION_TOLERANCE = 16 * np.finfo(np.float64).eps
+_FLOAT64 = torch.finfo(torch.float64)
+_PROJECTION_TOLERANCE = 16 * _FLOAT64.eps
+# Nonzero mantissa products are at least 1/4 in magnitude. Keep terms
+# whose exponent shift still guarantees a normal binary64 product.
+_MIN_PRODUCT_SHIFT = frexp(_FLOAT64.tiny)[1] + 1
 
 
 def _nnls_residual(factor, coordinates):
@@ -119,6 +124,36 @@ def _references(main, higher_channels, ref):
     ]
 
 
+def _certifies_nonnegative_dots(vector, references):
+    """Certify the signs of the exact dots of the stored binary operands."""
+    operands = torch.stack([ref.reshape(-1).double() for ref in references], dim=1)
+    mantissa, exponent = torch.frexp(operands)
+    vector_mantissa, vector_exponent = torch.frexp(vector)
+    products = mantissa * vector_mantissa[:, None]
+    finite = torch.isfinite(products).all(dim=0)
+    # Mantissa products preserve the signs of all nonzero terms. This
+    # certifies disjoint support and other nonnegative sums, even at zero.
+    no_opposition = (products >= 0).all(dim=0)
+    error_factor = vector.numel() * _FLOAT64.eps
+    if error_factor >= 0.25:
+        return (finite & no_opposition).all()
+
+    exponents = exponent + vector_exponent[:, None]
+    # Exclude zero products when choosing a common exponent for each dot.
+    exponents = exponents.masked_fill(products == 0, torch.iinfo(exponents.dtype).min // 2)
+    shifts = exponents - exponents.amax(dim=0)
+    terms = torch.ldexp(products, shifts.clamp_min(_MIN_PRODUCT_SHIFT))
+    terms = terms.masked_fill(shifts < _MIN_PRODUCT_SHIFT, 0)
+    dot = terms.sum(dim=0)
+    # Four times n*eps bounds the rounding of products and both reductions,
+    # even with sequential summation. Each omitted exact term has magnitude
+    # below 2*tiny in these units. The absolute term also covers subnormal
+    # rounding in the signed reduction.
+    bound = (4 * error_factor) * terms.abs().sum(dim=0)
+    bound = bound + 4 * vector.numel() * _FLOAT64.tiny
+    return (finite & (no_opposition | (dot >= bound))).all()
+
+
 def project_outcome_channels(main, raw_channels):
     """Return each final encoder contribution and its gradient diagnostics.
 
@@ -182,12 +217,11 @@ def project_outcome_channels(main, raw_channels):
         final_norms = []
         for ref, gradient in per_tensor.items():
             capped = (gradient.double() * _cap_scale(norm, limit, gradient.dtype)).to(gradient.dtype)
-            directions = _references(main_vectors, final_vectors.values(), ref)
             # Test the stored result, including rounding from both caps.
             # A subnormal component can round above its tensor's budget.
-            vector, scale = _scaled(capped.double())
-            products_with_refs = torch.stack([torch.dot(d, vector) for d in directions])
-            agrees = (products_with_refs.isfinite() & (products_with_refs >= 0)).all()
+            stored = capped.double()
+            agrees = _certifies_nonnegative_dots(stored, _references(main, final_channels.values(), ref))
+            vector, scale = _scaled(stored)
             tensor_norm = torch.linalg.vector_norm(vector)
             bound, bound_scale = main_norms[ref]
             measured, allowed = _common_norms((tensor_norm, scale), (budget * bound, bound_scale))
