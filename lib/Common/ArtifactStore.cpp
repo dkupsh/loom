@@ -18,6 +18,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <fcntl.h>
+#include <limits>
 #include <string>
 #include <sys/stat.h>
 #include <system_error>
@@ -34,6 +35,7 @@ struct OpenedArtifactObject {
 };
 
 enum class ObjectKind { Stored, Temporary };
+enum class ObjectOpen { Lookup, Publication };
 
 llvm::Error storeError(llvm::StringRef code, const llvm::Twine &detail) {
   return artifactContentError(code + ": " + detail);
@@ -71,11 +73,29 @@ readOpenedObject(int file, llvm::StringRef description, ObjectKind kind) {
   if (!status)
     return status.takeError();
 
-  auto buffer = llvm::MemoryBuffer::getOpenFile(file, description,
-                                                status->getSize(), false, true);
-  if (std::error_code error = buffer.getError())
-    return storeIOError(error, "unable to read " + description);
-  const llvm::StringRef contents = (*buffer)->getBuffer();
+  if (status->getSize() > std::numeric_limits<std::size_t>::max())
+    return storeIOError(std::make_error_code(std::errc::file_too_large),
+                        "unable to read " + description);
+  auto buffer = llvm::WritableMemoryBuffer::getNewUninitMemBuffer(
+      static_cast<std::size_t>(status->getSize()), description);
+  if (!buffer)
+    return storeIOError(std::make_error_code(std::errc::not_enough_memory),
+                        "unable to allocate read buffer for " + description);
+  auto remaining = buffer->getBuffer();
+  std::uint64_t offset = 0;
+  while (!remaining.empty()) {
+    auto count = llvm::sys::fs::readNativeFileSlice(file, remaining, offset);
+    if (!count)
+      return storeIOError(llvm::errorToErrorCode(count.takeError()),
+                          "unable to read " + description);
+    if (*count == 0)
+      return storeIOError(std::make_error_code(std::errc::io_error),
+                          "premature end of " + description);
+    remaining = remaining.drop_front(*count);
+    offset += *count;
+  }
+  const llvm::StringRef contents(buffer->getBufferStart(),
+                                 buffer->getBufferSize());
   return OpenedArtifactObject{
       *status,
       std::vector<std::uint8_t>(contents.bytes_begin(), contents.bytes_end())};
@@ -135,15 +155,15 @@ auto withDescriptor(int file, llvm::StringRef description, Read read)
   }
 }
 
-llvm::Expected<int> openStoredObject(int directory,
-                                     llvm::StringRef objectName) {
+llvm::Expected<int> openStoredObject(int directory, llvm::StringRef objectName,
+                                     ObjectOpen use) {
   const std::string name = objectName.str();
   int handle;
   do {
     handle = ::openat(directory, name.c_str(), O_PATH | O_CLOEXEC | O_NOFOLLOW);
   } while (handle == -1 && errno == EINTR);
   if (handle == -1) {
-    if (errno == ENOENT)
+    if (errno == ENOENT && use == ObjectOpen::Lookup)
       return storeError("artifact_store_missing",
                         "stored object is missing: '" + objectName + "'");
     return storeErrno("unable to open stored object handle");
@@ -189,7 +209,7 @@ loadStoredObject(llvm::StringRef root, llvm::StringRef objectName) {
   return withDescriptor(
       *directory, "store directory",
       [&](int directory) -> llvm::Expected<OpenedArtifactObject> {
-        auto file = openStoredObject(directory, objectName);
+        auto file = openStoredObject(directory, objectName, ObjectOpen::Lookup);
         if (!file)
           return file.takeError();
         return withDescriptor(*file, "stored object", [](int file) {
@@ -250,7 +270,8 @@ validateExistingObject(int directory, llvm::StringRef objectName,
       return false;
     return storeErrno("unable to inspect stored object");
   }
-  auto existing = openStoredObject(directory, objectName);
+  auto existing =
+      openStoredObject(directory, objectName, ObjectOpen::Publication);
   if (!existing)
     return existing.takeError();
   return withDescriptor(
@@ -299,7 +320,8 @@ llvm::Error writeStoredObject(int file, int directory,
   const std::error_code publishError =
       publishNoReplace(file, directory, objectName);
   if (!publishError) {
-    auto published = openStoredObject(directory, objectName);
+    auto published =
+        openStoredObject(directory, objectName, ObjectOpen::Publication);
     if (!published)
       return published.takeError();
     return withDescriptor(
@@ -322,8 +344,9 @@ llvm::Error writeStoredObject(int file, int directory,
   if (!existing)
     return existing.takeError();
   if (!*existing)
-    return storeError("artifact_store_missing",
-                      "stored object is missing: '" + objectName + "'");
+    return storeIOError(
+        std::make_error_code(std::errc::no_such_file_or_directory),
+        "publication target disappeared: '" + objectName + "'");
   return llvm::Error::success();
 }
 
@@ -345,9 +368,16 @@ llvm::Error artifactContentError(const llvm::Twine &message) {
 }
 
 llvm::Error artifactContentError(llvm::Error error) {
-  if (!error || classifyArtifactError(error))
-    return error;
-  return artifactContentError(llvm::toString(std::move(error)));
+  return llvm::handleErrors(
+      std::move(error),
+      [](std::unique_ptr<ArtifactError> failure) -> llvm::Error {
+        return llvm::Error(std::move(failure));
+      },
+      [](const llvm::ErrorInfoBase &failure) -> llvm::Error {
+        return llvm::make_error<ArtifactError>(ArtifactErrorKind::Content,
+                                               failure.message(),
+                                               failure.convertToErrorCode());
+      });
 }
 
 llvm::Error addArtifactErrorContext(llvm::Error error,

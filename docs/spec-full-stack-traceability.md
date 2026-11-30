@@ -446,19 +446,20 @@ Publishing identical content deduplicates, including concurrent publication.
 Different content at an existing valid key is an identity collision; malformed
 framing or key/preimage mismatch is corruption. Publication never overwrites
 an existing object. The current ArtifactStore contract exposes no object
-mutation or deletion API;
-out-of-band removal is reported as missing and out-of-band modification as
-corruption.
+mutation or deletion API. During an exact lookup an absent object is missing.
+If publication discovers an object has disappeared after finding or linking
+it, publication reports an I/O failure.
 
 Validated reads derive the object path only from identity, reject symbolic
-links and non-regular files, verify the expected schema descriptor, recompute
-the digest, and return exactly the canonical semantic bytes. The caller
-provides an already established non-symlink store root; the store does not
-create parent directories.
+links and non-regular files, read the inspected length with positional reads,
+verify the expected schema descriptor, recompute the digest, and return
+exactly the canonical semantic bytes. Premature end of file is an I/O failure.
+The caller provides an already established non-symlink store root. The store
+expects the parent directories to exist.
 
 Failure classification is exact:
 
-* an absent identity is `artifact_store_missing`;
+* an absent identity at exact lookup is `artifact_store_missing`;
 * a present object with another schema is `artifact_schema_mismatch`;
 * malformed framing, a key/preimage mismatch, or an invalid stored object is
   `artifact_store_corruption`;

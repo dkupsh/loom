@@ -37,9 +37,9 @@ llvm::ArrayRef<std::uint8_t> descriptorBytes() {
 }
 
 llvm::Error invalid(const llvm::Twine &message) {
-  return llvm::createStringError(
-      std::make_error_code(std::errc::invalid_argument),
-      "fabric_physical_timing_invalid: " + message);
+  return llvm::make_error<ArtifactError>(
+      ArtifactErrorKind::Content, "fabric_physical_timing_invalid: " + message,
+      std::make_error_code(std::errc::invalid_argument));
 }
 
 void appendU32(std::vector<std::uint8_t> &bytes, std::uint32_t value) {
@@ -125,7 +125,7 @@ decodeProfile(llvm::ArrayRef<std::uint8_t> bytes,
     return identityBytes.takeError();
   auto fabricIdentity = ArtifactIdentity::fromBytes(*identityBytes);
   if (!fabricIdentity)
-    return fabricIdentity.takeError();
+    return artifactContentError(fabricIdentity.takeError());
   if (*fabricIdentity != fabric.identity())
     return invalid("profile is bound to another Fabric artifact");
 
@@ -181,8 +181,8 @@ decodeProfile(llvm::ArrayRef<std::uint8_t> bytes,
     auto reference =
         decodeFabricRef<FabricPhysicalTraversalRef>(*referenceBytes);
     if (!reference)
-      return llvm::joinErrors(invalid("profile traversal is malformed"),
-                              reference.takeError());
+      return invalid("profile traversal is malformed: " +
+                     llvm::toString(reference.takeError()));
     auto delay = reader.u64();
     if (!delay)
       return delay.takeError();
@@ -211,7 +211,7 @@ decodeProfile(llvm::ArrayRef<std::uint8_t> bytes,
       fabric, kind, *provider, *technology, *characterization, *requiredDelay,
       traversals);
   if (!profile)
-    return profile.takeError();
+    return artifactContentError(profile.takeError());
   if (profile->canonicalViewBytes() != bytes)
     return invalid("profile bytes are not in canonical form");
   return profile;
@@ -406,16 +406,12 @@ loom::fabric::importFabricPhysicalTimingProfile(
           fabricPhysicalTimingProfileArtifactSchema.identity ||
       reference.schemaVersion !=
           fabricPhysicalTimingProfileArtifactSchema.version)
-    return artifactContentError(
-        invalid("root reference has the wrong profile schema"));
+    return invalid("root reference has the wrong profile schema");
   auto bytes = store.get(fabricPhysicalTimingProfileArtifactSchema,
                          reference.artifact);
   if (!bytes)
     return bytes.takeError();
-  auto profile = decodeProfile(bytes->bytes(), fabric);
-  if (!profile)
-    return artifactContentError(profile.takeError());
-  return profile;
+  return decodeProfile(bytes->bytes(), fabric);
 }
 
 llvm::Expected<ArtifactIdentity>

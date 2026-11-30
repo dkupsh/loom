@@ -273,10 +273,11 @@ llvm::Error validateResidualProducer(
     const ::dataflow::CanonicalDataflowProgramView &dataflow,
     const TechMappingView &techMapping) {
   if (llvm::Error error = dataflow.validate(producer))
-    return contextual(std::move(error),
-                      "constraint producer endpoint does not resolve");
+    return artifactContentError(contextual(
+        std::move(error), "constraint producer endpoint does not resolve"));
   if (!techMapping.residualLogicalNet(producer))
-    return invalid("constraint producer has no residual logical net");
+    return artifactContentError(
+        invalid("constraint producer has no residual logical net"));
   return llvm::Error::success();
 }
 
@@ -286,18 +287,21 @@ llvm::Error validateResidualSink(
     const ::dataflow::CanonicalDataflowProgramView &dataflow,
     const TechMappingView &techMapping) {
   if (llvm::Error error = dataflow.validate(consumer))
-    return contextual(std::move(error),
-                      "constraint consumer endpoint does not resolve");
+    return artifactContentError(contextual(
+        std::move(error), "constraint consumer endpoint does not resolve"));
   auto consumers = dataflow.graphConsumers(producer);
   if (!consumers)
-    return contextual(consumers.takeError(),
-                      "constraint producer relation does not resolve");
+    return artifactContentError(
+        contextual(consumers.takeError(),
+                   "constraint producer relation does not resolve"));
   if (llvm::find(*consumers, consumer) == consumers->end())
-    return invalid("constraint transfer sink is not fed by its producer");
+    return artifactContentError(
+        invalid("constraint transfer sink is not fed by its producer"));
   const TechResidualLogicalNetView *net =
       techMapping.residualLogicalNet(producer);
   if (!net || llvm::find(net->sinks, consumer) == net->sinks.end())
-    return invalid("constraint transfer sink is realization-internal");
+    return artifactContentError(
+        invalid("constraint transfer sink is realization-internal"));
   return llvm::Error::success();
 }
 
@@ -349,7 +353,7 @@ decodeSubject(::mapping::SpatialConstraintProjection projection,
                         "constraint producer reference is malformed");
     if (llvm::Error error =
             validateResidualProducer(*producer, dataflow, techMapping))
-      return artifactContentError(std::move(error));
+      return error;
     return SpatialConstraintSubject(std::move(*producer));
   }
   case Projection::SpatialTransferAttachment: {
@@ -373,7 +377,7 @@ decodeSubject(::mapping::SpatialConstraintProjection projection,
                           "constraint transfer consumer is malformed");
       if (llvm::Error error =
               validateResidualSink(*producer, *decoded, dataflow, techMapping))
-        return artifactContentError(std::move(error));
+        return error;
       consumer = std::move(*decoded);
     }
     return SpatialConstraintSubject(SpatialConstraintTransferTerminal{
@@ -602,7 +606,7 @@ decodeNoGoodLiteral(Attribute attribute,
           producer.takeError(), "no-good net producer reference is malformed"));
     if (llvm::Error error =
             validateResidualProducer(*producer, dataflow, techMapping))
-      return artifactContentError(std::move(error));
+      return error;
     std::optional<::dataflow::CanonicalGraphConsumerEndpointRef> consumer;
     if (literal.getConsumer()) {
       auto decoded =
@@ -696,7 +700,7 @@ decodeNoGoodLiteral(Attribute attribute,
         producer.takeError(), "no-good transfer producer is malformed"));
   if (llvm::Error error =
           validateResidualProducer(*producer, dataflow, techMapping))
-    return artifactContentError(std::move(error));
+    return error;
   std::optional<::dataflow::CanonicalGraphConsumerEndpointRef> consumer;
   if (terminalAttr.getConsumer()) {
     auto decoded =
@@ -707,7 +711,7 @@ decodeNoGoodLiteral(Attribute attribute,
           decoded.takeError(), "no-good transfer consumer is malformed"));
     if (llvm::Error error =
             validateResidualSink(*producer, *decoded, dataflow, techMapping))
-      return artifactContentError(std::move(error));
+      return error;
     consumer = std::move(*decoded);
   }
   auto endpoint = decodeFabric<::loom::fabric::FabricTransportEndpointRef>(
