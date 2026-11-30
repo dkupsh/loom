@@ -43,12 +43,18 @@ from ray.train._internal.storage import StorageContext
 from loomml._core import correction as native
 from loomml.env.correction import (
     ACTION_SPACE,
+    ENDING,
     OBSERVATION_SPACE,
     QUALITY_TARGET_PRESENT,
     ROOT_SHA256,
     VIOLATIONS,
 )
 from loomml.rllib.correction.connectors import WholeEpisodeLearnerGroup, whole_episode_ppo_loss
+from loomml.rllib.correction.curriculum import CorrectionCurriculum, CurriculumBand, CurriculumStage
+from loomml.rllib.correction.curriculum_callbacks import (
+    COMPONENT_CURRICULUM,
+    EPISODE_CURRICULUM_STAGE,
+)
 from loomml.rllib.correction.cursors import (
     COMPONENT_EPISODE_CURSORS,
     CorrectionCursorServiceError,
@@ -107,6 +113,10 @@ def prepare_corpus(directory, fixture):
             "problem": problem, "root_file_sha256": digest, "source": "Empty",
             "feasibility": codec.feasibility(record.feasibility),
             "anchor_count": root.facts.anchors,
+            "net_count": root.facts.nets,
+            "start_occupied_resident_occurrence_count": root.facts.occupied_resident_occurrences,
+            "resident_occurrence_count": root.facts.resident_occurrences,
+            "start_unplaced_count": root.facts.unplaced,
             "start_violation_counts": root.facts.violations,
         })
     for split in Split:
@@ -124,43 +134,48 @@ def prepare_corpus(directory, fixture):
 
 def choose_run_seed(directory, config, roots):
     view = native.EnvironmentView.project(config)
-    corpus = CorrectionCorpus.open(directory).manifest(Split.TRAIN).adopt(directory)
-    for seed in range(32):
+    manifest = CorrectionCorpus.open(directory).manifest(Split.TRAIN)
+    corpus = manifest.adopt(directory)
+    curriculum = CorrectionCurriculum(manifest)
+    def draw_sequence(seed, stage, *, start=0, count=20):
         probe = native.Environment(
-            view, corpus, native.Split.TRAIN, native.EpisodeId(seed, 1, 0, 0), view.identity
+            view, corpus, native.Split.TRAIN, native.EpisodeId(seed, 1, 0, start), view.identity
         )
         probe.install_distribution(
             view.identity, native.Split.TRAIN, roots,
-            lambda stream: roots[stream.next_bounded(len(roots))],
+            lambda stream: curriculum.draw(stage, stream),
         )
-        draws = tuple(probe.reset()[1] for _ in range(20))
+        return tuple(probe.reset()[1] for _ in range(count))
+
+    for seed in range(32):
+        draws = draw_sequence(seed, CurriculumStage.FOUNDATION)
         if draws[0] != draws[1]:
-            return seed, draws
+            return seed, draws, draw_sequence
     raise AssertionError("fixture needs distinct roots at its first two native episode IDs")
 
 
 class Audit(RLlibCallback):
     def __init__(self):
         self.started = []
+        self.stages = []
         self.finished = []
         self.failed = False
         self.crash_on_draw = False
+        self.native_draw = None
 
-    def on_environment_created(self, *, env, env_context, **kwargs):
+    def on_environment_created(self, *, env, env_runner, **kwargs):
         # Exercise Loom's copy with Gymnasium's defensive copy disabled.
         env.copy = False
         native_env = env.envs[0].unwrapped
-        roots = tuple(
-            bytes.fromhex(root) if isinstance(root, str) else root
-            for root in env_context["test_roots"]
-        )
+        if self.native_draw is None:
+            self.native_draw = env_runner.curriculum.draw
         reset = native_env.reset
         advance = native_env.step
         columns = {}
         episode_index, t = None, None
 
-        def draw(stream):
-            root = roots[stream.next_bounded(len(roots))]
+        def draw(stage, stream):
+            root = self.native_draw(stage, stream)
             if self.crash_on_draw:
                 os._exit(87)
             return root
@@ -199,17 +214,22 @@ class Audit(RLlibCallback):
             # minimum horizon, independent of the sampled actions.
             done = terminated if episode_index == 0 else t == 2 + episode_index % 2
             if done and not terminated:
-                info = {**info, VIOLATIONS: (0,) * len(native.mapping_violation_keys()),
-                        QUALITY_TARGET_PRESENT: False}
+                info = {
+                    **info,
+                    ENDING: native.Ending.STEP_LIMIT_REACHED,
+                    VIOLATIONS: (0,) * len(native.mapping_violation_keys()),
+                    QUALITY_TARGET_PRESENT: False,
+                }
             return observation(raw), float(t), done, truncated, info
 
-        native_env.install_distribution(roots, draw)
+        env_runner.curriculum.draw = draw
         native_env.reset = reset_observation
         native_env.step = transition
 
     def on_episode_start(self, *, episode, **kwargs):
         info = episode.get_infos(0)
         self.started.append((info[EPISODE_INDEX], info[ROOT_SHA256]))
+        self.stages.append(episode.custom_data[EPISODE_CURRICULUM_STAGE])
 
     def on_episode_end(self, *, episode, **kwargs):
         self.finished.append(episode.get_infos(0)[EPISODE_INDEX])
@@ -219,6 +239,10 @@ class CpuMaskProbe(CorrectionEnvRunner):
     def __init__(self, **kwargs):
         os.environ["CUDA_VISIBLE_DEVICES"] = "invalid-device"
         super().__init__(**kwargs)
+
+
+def runner_audit(runner):
+    return next(callback for callback in runner._callbacks if isinstance(callback, Audit))
 
 
 class ActorWithTestValues(CorrectionRLModule, ValueFunctionAPI):
@@ -380,7 +404,7 @@ def sample_and_check_runner(runner):
     assert torch.get_num_threads() == 2
     assert next(runner.module.parameters()).device.type == "cpu"
     episodes = runner.sample(num_timesteps=6)
-    audit = runner._callbacks[0]
+    audit = runner_audit(runner)
     draws = runner.config.env_config["test_draws"]
     assert audit.failed
     assert audit.started == list(enumerate(draws[:4]))
@@ -472,10 +496,10 @@ def main(fixture, scratch):
 
 
 def check_training(scratch, native_config, other_config, binding, roots):
-    seed, draws = choose_run_seed(scratch / "corpus", native_config, roots)
+    seed, draws, draw_sequence = choose_run_seed(scratch / "corpus", native_config, roots)
     config = (
         CorrectionPPOConfig()
-        .environment(env_config={"test_roots": roots, "test_draws": draws})
+        .environment(env_config={"test_draws": draws})
         .env_runners(env_runner_cls=CpuMaskProbe, num_env_runners=1, rollout_fragment_length=1)
         .learners(learner_class=AuditLearner, num_learners=2, num_cpus_per_learner=1,
                   num_gpus_per_learner=0)
@@ -531,14 +555,29 @@ def check_training(scratch, native_config, other_config, binding, roots):
                 np.testing.assert_array_equal(weights, trained[name])
             assert any(not np.array_equal(weights, before[name]) for name, weights in after.items())
             before = after
+        eligible = sum(
+            cell.geometry_band is cell.burden_band is CurriculumBand.LOW
+            for cell in (algo.curriculum.root(root).cell for root in draws[4:12])
+        )
+        assert algo.curriculum_state.window == (False,) * eligible
         check_restart(algo, scratch, draws)
         cursor_state = algo.get_state(components=COMPONENT_EPISODE_CURSORS)
         assert cursor_state[COMPONENT_EPISODE_CURSORS]["next_indices"] == [16]
         assert COMPONENT_EPISODE_CURSORS not in algo.get_state(
             not_components=COMPONENT_EPISODE_CURSORS
         )
+        curriculum_state = {
+            **algo.curriculum_state.get_state(),
+            "stage": int(CurriculumStage.EXPANSION),
+            "window": [False] * 59 + [True] * 340,
+        }
+        algo.set_state({COMPONENT_CURRICULUM: curriculum_state})
+        assert algo.get_state(components=COMPONENT_CURRICULUM)[COMPONENT_CURRICULUM] == curriculum_state
         checkpoint = algo.save_to_path(scratch / "algorithm_checkpoint")
-        check_checkpoint_requires_cursor(algo, Path(checkpoint), cursor_state)
+        check_checkpoint_requires_components(algo, Path(checkpoint), {
+            COMPONENT_EPISODE_CURSORS: cursor_state[COMPONENT_EPISODE_CURSORS],
+            COMPONENT_CURRICULUM: curriculum_state,
+        })
         check_reporting(algo, scratch / "corpus", roots[0])
         weights = algo.learner_group.get_weights()[DEFAULT_MODULE_ID]
         iteration = algo.training_iteration
@@ -546,20 +585,35 @@ def check_training(scratch, native_config, other_config, binding, roots):
         algo.stop()
 
     with patch("ray.tune.trainable.trainable.DEFAULT_STORAGE_PATH", str(scratch / "resumed")), patch.object(
-        sampling, "_verified_sources", set()
+        sampling, "_verified_sources", {}
     ):
         resumed = CorrectionPPO.from_checkpoint(checkpoint)
     try:
         assert resumed.training_iteration == iteration
         assert resumed.episode_cursors.get_state() == cursor_state[COMPONENT_EPISODE_CURSORS]
+        assert resumed.curriculum_state.get_state() == curriculum_state
         for name, weight in resumed.learner_group.get_weights()[DEFAULT_MODULE_ID].items():
             np.testing.assert_array_equal(weight, weights[name])
         resumed.train()
-        starts, = resumed.env_runner_group.foreach_env_runner(
-            lambda runner: runner._callbacks[0].started
+        (starts, stages), = resumed.env_runner_group.foreach_env_runner(
+            lambda runner: (runner_audit(runner).started, runner_audit(runner).stages)
         )
-        assert starts == list(enumerate(draws[16:20], start=16))
+        expected = draw_sequence(seed, CurriculumStage.EXPANSION, start=16, count=4)
+        assert starts == list(enumerate(expected, start=16))
+        assert stages == [CurriculumStage.EXPANSION] * 4
         assert resumed.episode_cursors.get_state()["next_indices"] == [20]
+        assert resumed.curriculum_state.stage is CurriculumStage.HARD
+        assert resumed.curriculum_state.window == ()
+
+        def sample_stage(runner):
+            episode, = runner.sample(num_episodes=1)
+            return episode.custom_data[EPISODE_CURRICULUM_STAGE], episode.get_infos(0)
+
+        (stage, info), = resumed.env_runner_group.foreach_env_runner(sample_stage)
+        assert stage is CurriculumStage.HARD and info[EPISODE_INDEX] == 20
+        expected, = draw_sequence(seed, CurriculumStage.HARD, start=20, count=1)
+        assert info[ROOT_SHA256] == expected
+        assert resumed.episode_cursors.get_state()["next_indices"] == [21]
 
         ray.kill(resumed.episode_cursors.handle)
         assert resumed.env_runner_group.foreach_env_runner(
@@ -624,21 +678,18 @@ def check_evaluation_runner_refusal(algo):
         ray.kill(actor)
 
 
-def check_checkpoint_requires_cursor(algo, checkpoint, cursor_state):
-    cursor_directory = checkpoint / COMPONENT_EPISODE_CURSORS
-    moved = checkpoint / "moved_cursor"
-    cursor_directory.rename(moved)
-    try:
-        assert "requires correction_episode_cursors" in expect_refusal(
-            lambda: algo.restore_from_path(checkpoint)
-        )
-        assert "requires correction_episode_cursors" in expect_refusal(
-            lambda: CorrectionPPO.from_checkpoint(checkpoint)
-        )
-        algo.restore_from_path(moved, component=COMPONENT_EPISODE_CURSORS)
-        assert algo.episode_cursors.get_state() == cursor_state[COMPONENT_EPISODE_CURSORS]
-    finally:
-        moved.rename(cursor_directory)
+def check_checkpoint_requires_components(algo, checkpoint, states):
+    for name, state in states.items():
+        directory = checkpoint / name
+        moved = directory.with_suffix(".moved")
+        directory.rename(moved)
+        try:
+            assert f"requires {name}" in expect_refusal(lambda: algo.restore_from_path(checkpoint))
+            assert f"requires {name}" in expect_refusal(lambda: CorrectionPPO.from_checkpoint(checkpoint))
+            algo.restore_from_path(moved, component=name)
+            assert algo.get_state(components=name)[name] == state
+        finally:
+            moved.rename(directory)
 
 
 def check_reporting(algo, directory, root):
@@ -684,7 +735,7 @@ def check_partial_batch_refusal(config, storage):
 
 
 def crash_during_draw(runner):
-    runner._callbacks[0].crash_on_draw = True
+    runner_audit(runner).crash_on_draw = True
     runner.sample(num_episodes=1)
     raise AssertionError("the env runner should have exited during its native draw")
 

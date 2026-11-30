@@ -5,6 +5,8 @@ from functools import partial
 import ray
 from ray.rllib.utils.checkpoints import Checkpointable
 
+from .curriculum import CurriculumStage
+
 
 _EXHAUSTED = (1 << 64) - 1
 COMPONENT_EPISODE_CURSORS = "correction_episode_cursors"
@@ -28,6 +30,7 @@ class _CursorStore:
     def __init__(self, run_seed, num_slots):
         self._run_seed = run_seed
         self._next_indices = [0] * num_slots
+        self._curriculum_stage = CurriculumStage.FOUNDATION
 
     def peek(self, worker_index):
         if not 1 <= worker_index <= len(self._next_indices):
@@ -41,6 +44,12 @@ class _CursorStore:
             raise OverflowError("correction episode index exhausted")
         self._next_indices[worker_index - 1] = index + 1
         return cursor
+
+    def reserve_with_stage(self, worker_index):
+        return self.reserve(worker_index), self._curriculum_stage
+
+    def set_curriculum_stage(self, stage):
+        self._curriculum_stage = stage
 
     def get_state(self):
         return {"run_seed": self._run_seed, "next_indices": list(self._next_indices)}
@@ -80,6 +89,9 @@ class CorrectionEpisodeCursors(Checkpointable):
 
     def availability_check(self):
         return partial(call_episode_cursor, self.handle.ping)
+
+    def set_curriculum_stage(self, stage):
+        call_episode_cursor(self.handle.set_curriculum_stage, stage)
 
     def get_ctor_args_and_kwargs(self):
         return (self._run_seed, self._num_slots), {}

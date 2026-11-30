@@ -125,6 +125,7 @@ class WholeEpisodeLearnerGroup(LearnerGroup):
         self._is_shut_down = True
         require_sampling_source(config)
         self.check_cursor_available = None
+        self.observe_episodes = None
         super().__init__(config=config, **kwargs)
 
     def update(self, *, episodes=None, minibatch_size=None, **kwargs):
@@ -135,8 +136,11 @@ class WholeEpisodeLearnerGroup(LearnerGroup):
         if self.check_cursor_available is not None:
             self.check_cursor_available()
         require_complete_episodes(episodes)
-        return super().update(
+        result = super().update(
             training_data=_WholeEpisodeTrainingData(episodes=episodes),
             minibatch_size=self.config.minibatch_size,
             **kwargs,
         )
+        if self.observe_episodes is not None:
+            self.observe_episodes(episodes)
+        return result

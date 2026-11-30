@@ -2,6 +2,7 @@
 
 import os
 from copy import deepcopy
+from functools import partial
 from pathlib import Path
 import pickle
 
@@ -18,6 +19,8 @@ from ray.rllib.connectors.learner import (
 )
 from ray.rllib.core.rl_module.rl_module import RLModuleSpec
 from ray.rllib.env.single_agent_env_runner import SingleAgentEnvRunner
+from ray.rllib.utils import force_list
+from ray.rllib.utils.from_config import NotProvided
 from ray.tune.result import STDERR_FILE, STDOUT_FILE, TRIAL_INFO
 
 from .connectors import (
@@ -28,6 +31,12 @@ from .connectors import (
     whole_episode_ppo_loss,
 )
 from .cursors import COMPONENT_EPISODE_CURSORS, CorrectionEpisodeCursors
+from .curriculum import CorrectionCurriculum
+from .curriculum_callbacks import (
+    COMPONENT_CURRICULUM,
+    CorrectionCurriculumCallbacks,
+    CorrectionCurriculumState,
+)
 from .learner import (
     PPO_LOSS_WEIGHTING,
     _KL_COEFFICIENT_FLOOR,
@@ -46,6 +55,7 @@ from .sampling import (
     _environment_inputs,
     adopt_sampling_source,
     require_matching_sampling_identity,
+    require_sampling_curriculum,
     require_sampling_identity,
     require_sampling_source,
     sampling_identity_metadata,
@@ -63,14 +73,18 @@ def _require_separate_validation(config):
         raise ValueError("correction evaluation uses the separate Validation path")
 
 
-def _require_cursor_checkpoint(path, filesystem):
+def _require_sampling_checkpoint(path, filesystem):
     path = os.fspath(path)
     if filesystem is None:
         filesystem, path = pyarrow.fs.FileSystem.from_uri(path)
-    state = Path(path) / COMPONENT_EPISODE_CURSORS / CorrectionEpisodeCursors.STATE_FILE_NAME
-    candidates = [str(state.with_suffix(suffix)) for suffix in (".pkl", ".msgpack")]
-    if not any(info.is_file for info in filesystem.get_file_info(candidates)):
-        raise ValueError("full correction checkpoint requires correction_episode_cursors state")
+    for name, cls in (
+        (COMPONENT_EPISODE_CURSORS, CorrectionEpisodeCursors),
+        (COMPONENT_CURRICULUM, CorrectionCurriculumState),
+    ):
+        state = Path(path) / name / cls.STATE_FILE_NAME
+        candidates = [str(state.with_suffix(suffix)) for suffix in (".pkl", ".msgpack")]
+        if not any(info.is_file for info in filesystem.get_file_info(candidates)):
+            raise ValueError(f"full correction checkpoint requires {name} state")
     return path, filesystem
 
 
@@ -100,9 +114,10 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
         # actors. Set it here in the isolated process before module creation.
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
         self._episode_cursors = env_creator.cursor_handle
-        self._environment_view, self._corpus, _ = adopt_sampling_source(
+        self._environment_view, self._corpus, manifest = adopt_sampling_source(
             identity, env_creator.corpus_directory
         )
+        self.curriculum = CorrectionCurriculum(manifest)
         super().__init__(config=config.copy(), **kwargs)
 
     def make_env(self):
@@ -166,7 +181,9 @@ class CorrectionPPO(PPO):
         return super().default_resource_request(config)
 
     def setup(self, config):
-        directory = require_sampling_source(self.config)
+        self.curriculum = require_sampling_curriculum(self.config)
+        directory = self.config.sampling_corpus_directory
+        self.curriculum_state = CorrectionCurriculumState(self.config.sampling_seal)
         self.episode_cursors = CorrectionEpisodeCursors(
             self.config.seed or 0, self.config.num_env_runners
         )
@@ -176,8 +193,10 @@ class CorrectionPPO(PPO):
             self.config.sampling_seal, directory, self.episode_cursors.handle
         )
         try:
+            self.curriculum_state.connect_stage_publisher(self.episode_cursors.set_curriculum_stage)
             super().setup(config)
             self.learner_group.check_cursor_available = self.episode_cursors.availability_check()
+            self.learner_group.observe_episodes = partial(self.curriculum_state.observe, self.curriculum)
         except BaseException:
             self.episode_cursors.close()
             raise
@@ -188,12 +207,12 @@ class CorrectionPPO(PPO):
             with path.as_directory() as directory:
                 return cls.from_checkpoint(directory, **kwargs)
         if kwargs.get("component") is None:
-            path, filesystem = _require_cursor_checkpoint(path, filesystem)
+            path, filesystem = _require_sampling_checkpoint(path, filesystem)
         return super().from_checkpoint(path, filesystem=filesystem, **kwargs)
 
     def restore_from_path(self, path, *, component=None, filesystem=None, **kwargs):
         if component is None:
-            path, filesystem = _require_cursor_checkpoint(path, filesystem)
+            path, filesystem = _require_sampling_checkpoint(path, filesystem)
             ctor_file = Path(path) / self.CLASS_AND_CTOR_ARGS_FILE_NAME
             with filesystem.open_input_stream(ctor_file.as_posix()) as stream:
                 (saved_config,), _ = pickle.load(stream)["ctor_args_and_kwargs"]
@@ -206,17 +225,22 @@ class CorrectionPPO(PPO):
 
     def get_checkpointable_components(self):
         return [
+            (COMPONENT_CURRICULUM, self.curriculum_state),
             (COMPONENT_EPISODE_CURSORS, self.episode_cursors),
             *super().get_checkpointable_components(),
         ]
 
     def get_state(self, components=None, *, not_components=None, **kwargs):
         state = super().get_state(components, not_components=not_components, **kwargs)
+        if self._check_component(COMPONENT_CURRICULUM, components, not_components):
+            state[COMPONENT_CURRICULUM] = self.curriculum_state.get_state()
         if self._check_component(COMPONENT_EPISODE_CURSORS, components, not_components):
             state[COMPONENT_EPISODE_CURSORS] = self.episode_cursors.get_state()
         return state
 
     def set_state(self, state):
+        if COMPONENT_CURRICULUM in state:
+            self.curriculum_state.set_state(state[COMPONENT_CURRICULUM])
         if COMPONENT_EPISODE_CURSORS in state:
             self.episode_cursors.set_state(state[COMPONENT_EPISODE_CURSORS])
         super().set_state(state)
@@ -263,6 +287,7 @@ class CorrectionPPOConfig(PPOConfig):
         super().__init__(algo_class=algo_class or CorrectionPPO)
         self._sampling_seal = None
         self._sampling_corpus_directory = None
+        self.callbacks(CorrectionCurriculumCallbacks)
         self.training(
             gamma=1,
             lambda_=0.97,
@@ -326,6 +351,15 @@ class CorrectionPPOConfig(PPOConfig):
     def get_default_learner_class(self):
         return CorrectionPPOTorchLearner
 
+    def callbacks(self, callbacks_class=NotProvided, **kwargs):
+        if callbacks_class is not NotProvided:
+            callbacks_class = [
+                CorrectionCurriculumCallbacks,
+                *(cls for cls in force_list(callbacks_class)
+                  if cls is not CorrectionCurriculumCallbacks),
+            ]
+        return super().callbacks(callbacks_class, **kwargs)
+
     def update_from_dict(self, config_dict):
         # PPOConfig accepts arbitrary new attributes from a dict by default.
         # Restrict training settings while allowing Tune's runtime metadata.
@@ -339,6 +373,8 @@ class CorrectionPPOConfig(PPOConfig):
         validate_training_inputs(self)
         require_sampling_source(self)
         _require_separate_validation(self)
+        if CorrectionCurriculumCallbacks not in force_list(self.callbacks_class):
+            raise ValueError("correction PPO requires the curriculum callbacks")
         if self.evaluation_config:
             _require_separate_validation(self.get_evaluation_config_object())
         if self.num_envs_per_env_runner != 1:

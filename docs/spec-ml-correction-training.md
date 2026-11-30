@@ -261,13 +261,12 @@ A root's **size class** is `ceil(log2(anchor count))`.
 
 Two Train-only band axes describe each root:
 
-* **Geometry:** `log(anchors) + log(1 + nets) + start occupancy fraction`.
+* **Geometry:** `ln(anchors) + ln(1 + nets) + start occupancy fraction`.
   The occupancy fraction, derived from the manifest's two occurrence
   counts, is the fraction of resident occurrences, PEs and memory
   occurrences, that hold at least one realization; a PE holds one when any
   FU inside it does.
-* **Burden:** the start unplaced count plus the start count summed over all
-  8 violation kinds, divided by `N`.
+* **Burden:** `(start unplaced count + sum of the eight start violation counts) / N`.
 
 Each axis is cut into tertiles by rank over the Train manifest. Ties are
 ordered by the root file SHA-256. The root at zero-based rank `r` of `n` takes
@@ -278,8 +277,8 @@ tuple `(size class, source, geometry band, burden band)`.
 
 A cell's probability is the product of three normalized factors:
 
-* **Size weight.** Proportional to the median anchor count of the size
-  class, normalized over populated classes.
+* **Size weight.** Proportional to the median anchor count over the admitted
+  roots of the size class, normalized over populated classes.
 * **Source mass.** Taken within the size class from the nominal mix below,
   renormalized over the sources populated in that class. Mass never moves
   across classes.
@@ -289,6 +288,11 @@ A cell's probability is the product of three normalized factors:
 
 Within a cell, sampling is uniform over problems, then over roots. Every
 populated cell keeps positive probability at every stage.
+The sampler draws size class, source, band pair, problem, and root in that
+order from the episode's native root stream. Each choice visits its support
+in a fixed order: ascending size class, source table order, ascending
+`(geometry band, burden band)`, canonical problem JSON order, then root
+SHA-256 order.
 
 | Source | Nominal mass |
 |---|---:|
@@ -311,15 +315,16 @@ episode is **eligible** when all three hold:
 * it terminated with a `CorrectionEnding` while the current stage was in
   force;
 * both of its band indices are at or below the current stage ordinal; and
-* its root was not feasible at the start, so feasibility it hands off is
-  the policy's own.
+* its root had an unplaced realization or a violation at the start, so
+  feasibility it hands off is the policy's own.
 
 An eligible episode **succeeds** when it handed off a feasible incumbent. An
 episode that never reached a complete state has no handoff and fails.
 
-The window spans training iterations within a stage. The controller
-evaluates it after each training iteration, and clears it when the stage
-advances.
+The window spans training iterations within a stage. The driver orders
+eligible episodes across runners by their position in the incoming
+LearnerGroup batches. The controller evaluates the window after each training
+iteration and clears it when the stage advances. Hard is the last stage.
 
 The controller advances only when the window holds at least 400 eligible
 episodes and at least 85% of the 400 most recent succeeded.
@@ -537,7 +542,8 @@ are sealed. The driver passes the corpus directory, resolved native
 environment config, and typed `CorrectionCurriculumBinding` to
 `CorrectionPPOConfig.seal_sampling`. The driver adopts the Train manifest
 and verifies the corpus digest and projected environment fingerprint against
-the curriculum binding. The recipe initializes the outcome priors from that
+the curriculum binding and derives all three stage distributions from the
+admitted Train rows. The recipe initializes the outcome priors from that
 same Train manifest. The config carries the identity as a canonical hex
 string and the corpus directory as an absolute path. The directory contains
 the manifests, roots, and artifact store and must be accessible to Tune drivers
@@ -580,10 +586,18 @@ and checks the saved seal identity against the running seal before restoring
 any component. The learner group receives an availability check for the cursor
 service and calls it when accepting sampled episodes, before dispatching an update.
 Loss of the service raises `CorrectionCursorServiceError`
-in the algorithm. Curriculum callbacks can use `on_environment_created` to
-install the Train root distribution with `SealedCorrectionEnv.install_distribution`
-and read the runner's native `next_episode` cursor. They receive RLlib's reset
-and episode end events, including the root from reset info.
+in the algorithm. The curriculum callback installs the sealed Train root
+distribution at `on_environment_created` through
+`SealedCorrectionEnv.install_distribution`. The reservation service returns
+the active curriculum stage with the episode ID. A stage change takes effect
+for subsequent reservations and leaves the per-slot indices intact. The
+runner records the reserved stage on the episode at reset. The driver uses
+that stage, the root digest from reset info, and the ending and handoff from
+terminal info to evaluate eligibility and success.
+
+The `correction_curriculum` checkpoint component holds the active stage and
+the eligible handoff window. Restoring it checks the sampling seal and
+publishes the restored stage to the reservation service.
 
 The correction config and runner reject RLlib evaluation. Only the training
 runner group receives the live cursor handle. Validation runs in a separate
