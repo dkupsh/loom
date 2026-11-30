@@ -1,4 +1,5 @@
 #include "Evaluation/ModelParameter.h"
+#include "LearnedPolicy/CorrectionPolicyContract.h"
 
 #include "CanonicalSupport.h"
 
@@ -20,7 +21,12 @@ std::mutex &contractMutex() {
 }
 
 std::map<ModelParameterContractRef, ModelParameterContractForm> &contracts() {
-  static std::map<ModelParameterContractRef, ModelParameterContractForm> values;
+  static std::map<ModelParameterContractRef, ModelParameterContractForm> values =
+      [] {
+        const auto &policy = learned::correctionPolicyContract();
+        return std::map<ModelParameterContractRef, ModelParameterContractForm>{
+            {policy.reference, &policy}};
+      }();
   return values;
 }
 

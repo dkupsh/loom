@@ -1,4 +1,4 @@
-#include "LearnedPolicy/ScriptedPolicy.h"
+#include "LearnedPolicy/CorrectionPolicyContract.h"
 
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/raw_ostream.h"
@@ -12,10 +12,10 @@ int main(int argc, char **argv) {
   if (!archive)
     return 2;
   using loom::learned::ScriptedPolicyError;
-  const auto accepted = loom::learned::checkScriptedPolicyInterface(
+  const auto accepted = loom::learned::checkCorrectionPolicyInterface(
       (*archive)->getBuffer(), argv[2]);
   const auto malformed =
-      loom::learned::checkScriptedPolicyInterface("invalid archive", argv[2]);
+      loom::learned::checkCorrectionPolicyInterface("invalid archive", argv[2]);
   if (accepted != ScriptedPolicyError::None ||
       malformed != ScriptedPolicyError::TorchFailure ||
       !loom_policy_native_joint()) {

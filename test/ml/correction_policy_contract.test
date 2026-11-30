@@ -1,0 +1,2 @@
+# REQUIRES: loom-cpu-policy, torch-python
+# RUN: env CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 %python -BI %S/correction_policy_contract.py %t %loom-correction-policy-digest %loom-correction-policy-contract-test

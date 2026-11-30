@@ -8,10 +8,17 @@ set(_torch_release "${CMAKE_MATCH_1}")
 set(_torch_wheel_version "${CMAKE_MATCH_1}+${CMAKE_MATCH_2}")
 
 function(loom_add_policy_runtime target)
-  add_library(${target} STATIC ScriptedPolicy.cpp)
-  set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  add_library(${target} STATIC ScriptedPolicy.cpp ScriptedPolicyArchive.cpp
+    ScriptedPolicyArchitecture.cpp)
+  set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON
+    CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
   target_compile_options(${target} PRIVATE -fexceptions -frtti)
   target_compile_definitions(${target} PRIVATE _GLIBCXX_USE_CXX11_ABI=1)
+  target_link_libraries(${target} PRIVATE LLVMSupport)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(${target} INTERFACE
+      "LINKER:--exclude-libs,$<TARGET_FILE_NAME:${target}>")
+  endif()
 endfunction()
 
 function(loom_require_cpu_torch_path path directory)
@@ -98,6 +105,10 @@ endfunction()
 
 if(LOOM_ENABLE_LEARNED_CORRECTION)
   loom_add_cpu_policy_runtime()
+  add_executable(loom-correction-policy-digest ArchitectureDigestMain.cpp)
+  target_compile_options(loom-correction-policy-digest PRIVATE -fno-exceptions)
+  target_link_libraries(loom-correction-policy-digest PRIVATE
+    LoomScriptedPolicyCPU LLVMSupport)
 endif()
 
 if(LOOM_BUILD_PYTHON)
