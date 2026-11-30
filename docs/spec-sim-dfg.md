@@ -270,9 +270,18 @@ source module. The JIT can separately invoke module constructors before the
 wrapper and destructors after it. The allocation-base proof excludes the
 workload ABI entry from caller forwarding. Within the closed module,
 private, internal, and non-interposable `dso_local` definitions can supply
-closed direct callers. A descriptor load may supply a base through its proved
-reaching store or through the initializer of a similarly bound global whose
-address has no unproved uses or writes. The analysis projection excludes
+closed direct callers. If a pointer in a callee is already offset from its
+allocation, the native instrumentation can forward the proved base as a
+separate operand along closed direct paths in the JIT copy. Each admitted
+caller must supply its own proved base. When a
+pointer selects between proved allocation bases, the capture observes the
+same choice. A descriptor load may supply a base through its proved reaching
+store or from a field at an exact ABI byte offset in a bound read-only global
+initializer. A store in a completed direct call can prove the binding when
+the call arguments prove it executes and every remaining effect up to the
+read preserves the field. The stored pointer is resolved using the arguments
+of the invocation that wrote it. A proved global base is available by symbol
+when the descriptor holds an interior pointer. The analysis projection excludes
 observers such as block activation and workload capture. It retains callbacks
 that supply a program value or write guest memory. Native execution runs all
 callbacks.

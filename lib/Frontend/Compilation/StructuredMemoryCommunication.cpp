@@ -1130,8 +1130,6 @@ llvm::Expected<StructuredMemoryCommunicationDecisionDomain>
 enumerateStructuredMemoryCommunicationDecisions(
     const StructuredProgramCandidate &parent,
     std::uint64_t scopeExpansionLimit) {
-  if (scopeExpansionLimit == 0)
-    return invalid("scope expansion limit must be positive");
   auto view = parent.view();
   if (!view)
     return view.takeError();
@@ -1150,7 +1148,7 @@ enumerateStructuredMemoryCommunicationDecisions(
            ordinal != spatial.getMemoryInputs().size(); ++ordinal) {
         if (inspectedMemoryScopes == scopeExpansionLimit)
           return StructuredMemoryCommunicationDecisionDomain{
-              std::move(decisions), inspectedMemoryScopes};
+              std::move(decisions), inspectedMemoryScopes, true};
         ++inspectedMemoryScopes;
         if (!isStageableConstantInput(spatial, ordinal))
           continue;
@@ -1168,7 +1166,7 @@ enumerateStructuredMemoryCommunicationDecisions(
             llvm::dyn_cast_or_null<mlir::scf::ForOp>(entity.operation)) {
       if (inspectedMemoryScopes == scopeExpansionLimit)
         return StructuredMemoryCommunicationDecisionDomain{
-            std::move(decisions), inspectedMemoryScopes};
+            std::move(decisions), inspectedMemoryScopes, true};
       ++inspectedMemoryScopes;
       if (analyzePipelineLoop(loop))
         decisions.emplace_back(PipelineStagedLoopDecision{entity.reference});
@@ -1179,7 +1177,7 @@ enumerateStructuredMemoryCommunicationDecisions(
             llvm::dyn_cast_or_null<mlir::LLVM::AllocaOp>(entity.operation)) {
       if (inspectedMemoryScopes == scopeExpansionLimit)
         return StructuredMemoryCommunicationDecisionDomain{
-            std::move(decisions), inspectedMemoryScopes};
+            std::move(decisions), inspectedMemoryScopes, true};
       ++inspectedMemoryScopes;
       auto found = valueReferences.find(alloca.getRes());
       if (detail::canPromoteOrderedBufferToChannel(alloca)) {
@@ -1196,8 +1194,8 @@ enumerateStructuredMemoryCommunicationDecisions(
     if (!alloc)
       continue;
     if (inspectedMemoryScopes == scopeExpansionLimit)
-      return StructuredMemoryCommunicationDecisionDomain{std::move(decisions),
-                                                         inspectedMemoryScopes};
+      return StructuredMemoryCommunicationDecisionDomain{
+          std::move(decisions), inspectedMemoryScopes, true};
     ++inspectedMemoryScopes;
     auto order = legalLocalLayoutOrder(alloc);
     if (!order)

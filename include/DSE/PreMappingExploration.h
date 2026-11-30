@@ -1,14 +1,15 @@
 #ifndef LOOM_DSE_PREMAPPINGEXPLORATION_H
 #define LOOM_DSE_PREMAPPINGEXPLORATION_H
 
+#include "Common/ExecutionControl.h"
 #include "DSE/Plan.h"
 #include "DSE/PreMappingFrontier.h"
 #include "DSE/StructuredOwnership.h"
 #include "DSE/StructuredOwnershipInvocation.h"
 #include "Evaluation/Models/SystemRuntimeAnalytic.h"
-#include "Common/ExecutionControl.h"
 #include "Frontend/Analysis/StructuredProtocolDependencies.h"
 #include "Frontend/Compilation/PreMappingCompilation.h"
+#include "Frontend/Compilation/StructuredScop.h"
 
 #include "llvm/Support/Error.h"
 
@@ -64,6 +65,7 @@ enum class PreMappingCandidatePlanningDisposition : std::uint8_t {
   Unsupported,
   Unknown,
   CancelledOrTimeout,
+  OwnershipGenerationBudget,
 };
 
 llvm::StringRef toString(PreMappingCandidatePlanningDisposition value);
@@ -91,7 +93,10 @@ enum class PreMappingCheckpointBoundary : std::uint8_t {
   EvidencePromotion,
   DataflowPromotion,
   MappingAdmission,
+  FunctionalReplay,
 };
+
+llvm::StringRef toString(PreMappingCheckpointBoundary value);
 
 struct PreMappingProtocolRootActivity final {
   frontend::StructuredEntityRef root;
@@ -198,6 +203,8 @@ struct PreMappingCheckpoint final {
   /// snapshot of planning provenance, not a claim that the records were
   /// materialized or admitted to Mapping.
   std::vector<PreMappingCandidatePlanningRecord> candidateInventory;
+  std::optional<std::uint64_t> planNodeOrdinal = std::nullopt;
+  std::optional<ComponentViewDigest> resolvedDseConfigViewDigest = std::nullopt;
 };
 
 struct CompletedPreMappingSelection final {
@@ -243,6 +250,23 @@ struct CompletedPreMappingSelection final {
   }
 };
 
+enum class PreMappingCoordinateTerminalCondition : std::uint8_t {
+  ExactGateRejected,
+  EmptyRequiredScheduleDomain,
+  NoTypedRefusal,
+  EmptyActiveOwnershipDomain,
+};
+
+struct PreMappingCoordinateOutcome final {
+  PreMappingScheduleIntent scheduleIntent;
+  std::vector<StructuredOwnershipCandidateRejectionRecord> ownershipRefusals;
+  std::vector<frontend::StructuredScopRefusal> scheduleRefusals;
+  std::uint64_t functionalMismatches = 0;
+  std::vector<PreMappingCoordinateTerminalCondition> conditions;
+
+  bool hasTypedTerminalOutcome() const;
+};
+
 struct CompletedPreMappingNoFeasibleCandidate final {
   std::vector<ArtifactRootReference> satisfiedEvidence;
   std::vector<DsePlanGenerateInvocationRecords> planGenerateInvocations;
@@ -258,13 +282,28 @@ struct CompletedPreMappingNoFeasibleCandidate final {
   PreMappingSearchCompleteness completeness;
   std::optional<ComponentViewDigest> frontierPolicyDigest;
   std::optional<std::uint64_t> sourceHostOnlyRuntimePicoseconds;
-  /// The typed finalization refusals of the ownership coordinates, retained
-  /// when the bounded front-end kept no Dataflow candidate: they are then the
-  /// only proof of why nothing was retained, and the application decision
-  /// states an exact-Fabric refusal from them. Later no-finalist outcomes
-  /// leave it empty.
   std::vector<StructuredOwnershipFinalizationRejection> finalizationRejections;
   std::vector<StructuredOwnershipCandidateDisposition> dispositions{};
+  /// One terminal outcome per plan coordinate in canonical plan order.
+  std::vector<PreMappingCoordinateOutcome> coordinateOutcomes{};
+
+  const StructuredOwnershipCandidateRejectionRecord *
+  commonOwnershipRefusal() const {
+    if (!completeness.exactComplete() || coordinateOutcomes.empty())
+      return nullptr;
+    const StructuredOwnershipCandidateRejectionRecord *common = nullptr;
+    for (const auto &coordinate : coordinateOutcomes) {
+      if (coordinate.ownershipRefusals.size() != 1 ||
+          !coordinate.scheduleRefusals.empty() || coordinate.functionalMismatches ||
+          !coordinate.conditions.empty())
+        return nullptr;
+      const auto &refusal = coordinate.ownershipRefusals.front();
+      if (common && !(*common == refusal))
+        return nullptr;
+      common = &refusal;
+    }
+    return common;
+  }
 };
 
 struct IncompletePreMappingExploration final {
@@ -285,6 +324,12 @@ struct IncompletePreMappingExploration final {
   std::optional<ComponentViewDigest> resolvedDseConfigViewDigest =
       std::nullopt;
   std::optional<std::uint64_t> sourceHostOnlyRuntimePicoseconds = std::nullopt;
+  std::vector<StructuredOwnershipFinalizationRejection>
+      finalizationRejections{};
+  std::vector<StructuredOwnershipCandidateDisposition> dispositions{};
+  std::vector<frontend::StructuredScopRefusal> scheduleRefusals{};
+  PreMappingCheckpointBoundary boundary =
+      PreMappingCheckpointBoundary::CoordinatePlanning;
 };
 
 using PreMappingExplorationOutcome =

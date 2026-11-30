@@ -6,6 +6,7 @@
 
 #include "Common/ArtifactLocalReference.h"
 #include "Common/InvocationDiagnosticLog.h"
+#include "DSE/PreMappingEvidence.h"
 
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
@@ -455,7 +456,8 @@ encodePairDecision(const ApplicationPairDecisionRecord &decision) {
 } // namespace diagnostics_detail
 
 void emitApplicationPairDecisionDiagnostics(
-    const ApplicationPairDecisionRecord &decision) {
+    const ApplicationPairDecisionRecord &decision,
+    const dse::CompletedPreMappingNoFeasibleCandidate *noFeasible) {
   emitInvocationDiagnostic(
       DiagnosticVerbosity::Summary, InvocationDiagnosticStage::DataflowLowering,
       InvocationDiagnosticEvent::Statistics, [&] {
@@ -463,7 +465,12 @@ void emitApplicationPairDecisionDiagnostics(
         payload["schema"] = applicationPairDispositionSchemaIdentity;
         payload["version"] = applicationPairDispositionSchemaVersion;
         payload["domain"] = "application_pair_decision";
-        payload["pair_decision"] = encodePairDecision(decision);
+        auto pair = encodePairDecision(decision);
+        if (noFeasible)
+          if (auto causes = dse::serializePreMappingRefusalCauses(*noFeasible);
+              !causes.empty())
+            pair["refusal_causes"] = std::move(causes);
+        payload["pair_decision"] = std::move(pair);
         return llvm::json::Value(std::move(payload));
       });
 }

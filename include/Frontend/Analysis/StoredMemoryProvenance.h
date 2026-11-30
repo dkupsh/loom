@@ -4,6 +4,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/Value.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 
 #include <memory>
@@ -34,8 +35,17 @@ struct StoredPointerTarget final {
   bool mayBeNull = false;
 };
 
+struct ReachingPointerValue final {
+  mlir::Value value;
+  llvm::SmallVector<mlir::LLVM::CallOp> invocationPath;
+
+  bool operator==(const ReachingPointerValue &other) const {
+    return value == other.value && invocationPath == other.invocationPath;
+  }
+};
+
 using ReachingPointerValueOutcome =
-    std::variant<mlir::Value, StoredPointerRefusal>;
+    std::variant<ReachingPointerValue, StoredPointerRefusal>;
 
 using StoredPointerTargetOutcome =
     std::variant<StoredPointerTarget, StoredPointerRefusal>;
@@ -59,7 +69,8 @@ public:
 
   StoredPointerTargetOutcome projectPointerTarget(mlir::Value pointer);
 
-  /// Returns one SSA pointer equal to this read at its exact invocation.
+  /// Returns one SSA pointer, in the invocation that produced it, equal to
+  /// this read in the supplied invocation.
   /// Capture uses this stronger relation when a fixed backing view is needed;
   /// it shares the same reaching-write and alias proof as target projection.
   ReachingPointerValueOutcome projectReachingPointerValue(

@@ -537,6 +537,7 @@ llvm::Error detail::StructuredOwnershipInvocationAccess::recordGeneration(
     ArtifactRootReference generationParentReference,
     ArtifactRootReference workloadReference,
     ArtifactRootReference runtimeInputReference,
+    StructuredOwnershipActiveDomain activeDomain,
     llvm::ArrayRef<StructuredOwnershipCandidateDisposition> dispositions,
     std::vector<StructuredOwnershipCandidateState> candidates,
     const ArtifactStore &store) {
@@ -580,6 +581,7 @@ llvm::Error detail::StructuredOwnershipInvocationAccess::recordGeneration(
       return invalidOwnershipInvocation(
           "deduplicated Ownership candidate changed canonical bytes");
   }
+  impl.activeDomain = activeDomain;
   impl.dispositions.assign(dispositions.begin(), dispositions.end());
   for (const StructuredOwnershipCandidateDisposition &disposition :
        dispositions) {
@@ -610,6 +612,12 @@ llvm::Error detail::StructuredOwnershipInvocationAccess::recordGeneration(
       impl.structuredReachable.insert(reference);
   impl.generationRecorded = true;
   return llvm::Error::success();
+}
+
+StructuredOwnershipActiveDomain
+detail::StructuredOwnershipInvocationAccess::activeDomain(
+    const StructuredOwnershipInvocation &invocation) {
+  return invocation.impl_->activeDomain;
 }
 
 llvm::Expected<frontend::MaterializedStructuredOwnershipCandidate>
@@ -725,6 +733,18 @@ detail::StructuredOwnershipInvocationAccess::recordScheduleCandidate(
     return invalidOwnershipInvocation("deduplicated Schedule child changed canonical bytes");
   }
   return llvm::Error::success();
+}
+
+void detail::StructuredOwnershipInvocationAccess::recordScheduleRefusal(
+    StructuredOwnershipInvocation &invocation,
+    frontend::StructuredScopRefusal refusal) {
+  invocation.impl_->scheduleRefusals.push_back(std::move(refusal));
+}
+
+llvm::ArrayRef<frontend::StructuredScopRefusal>
+detail::StructuredOwnershipInvocationAccess::scheduleRefusals(
+    const StructuredOwnershipInvocation &invocation) {
+  return invocation.impl_->scheduleRefusals;
 }
 
 llvm::Error

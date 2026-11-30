@@ -498,6 +498,37 @@ void exactTemplateDrivesProductionAcquisition() {
       completed->resolve({0, 1}).size() != 2)
     fail("production acquisition did not select candidates with Evidence");
 
+  config.dse.planNodes.push_back(PromotePlanNodeDefinition{
+      acquisitionDescriptor.reference(),
+      {ExactPlanArtifacts{candidates}, ExactPlanArtifacts{{context}}},
+      {0x00},
+      configDigest,
+      QualityGatePolicyRef(0),
+      AllPassingSelection{},
+      PromotePurpose::CandidateSelection});
+  auto twoPromotions = take(projectResolvedDseConfigView(config));
+  struct CancellationState {
+    mutable unsigned boundaryChecks = 0;
+  } cancellation;
+  ExecutionControlView cancelBeforeSecondPromotion(
+      &cancellation, [](const void *context) {
+        return ++static_cast<const CancellationState *>(context)->boundaryChecks ==
+               2;
+      });
+  auto stopped = take(
+      executeDsePlan(twoPromotions, store, blobs, cancelBeforeSecondPromotion));
+  const auto *checkpoint = std::get_if<IncompleteDsePlanExecution>(&stopped);
+  if (!checkpoint || !checkpoint->executionStopped() ||
+      checkpoint->nodeOrdinal() != 1 ||
+      checkpoint->reason() !=
+          DsePlanIncompleteReason{
+              CandidateGeneratorIncompleteReason::CancelledOrTimeout} ||
+      checkpoint->retainedOutputCount() != 0 ||
+      checkpoint->availableExecution().outputArtifacts(
+          EvaluationEvidence::artifactSchema) !=
+          completed->resolve({0, 1}).vec())
+    fail("cancellation between promotions lost the earlier Evidence");
+
   for (const ArtifactRootReference &evidenceRef : completed->resolve({0, 1})) {
     EvaluationEvidence evidence = take(importEvaluationEvidence(
         evidenceRef, prototypeResolution, store, blobs));

@@ -525,7 +525,10 @@ int main(int argc, char **argv) {
         return reportError(std::move(error));
       const std::string location =
           incomplete->planNodeOrdinal
-              ? " at plan node " + std::to_string(*incomplete->planNodeOrdinal)
+              ? " at plan node " + std::to_string(*incomplete->planNodeOrdinal) +
+                    " (" + loom::dse::toString(incomplete->boundary).str() + ")"
+          : incomplete->checkpoint
+              ? " at " + loom::dse::toString(incomplete->boundary).str()
               : " before plan execution";
       return reportError(::llvm::createStringError(
           ::llvm::inconvertibleErrorCode(),
@@ -550,6 +553,10 @@ int main(int argc, char **argv) {
       if (::llvm::Error error =
               writeJsonEvidenceFile(countsFilename, std::move(evidence)))
         return reportError(std::move(error));
+      if (const auto *cause = noFeasible->commonOwnershipRefusal())
+        return reportError(::llvm::createStringError(
+            ::llvm::inconvertibleErrorCode(), "central DSE refused: %s",
+            cause->message.c_str()));
       return reportError(::llvm::createStringError(
           ::llvm::inconvertibleErrorCode(),
           "central DSE completed without a feasible candidate after %" PRIu64

@@ -13,6 +13,7 @@
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Error.h"
 
 #include <algorithm>
@@ -29,7 +30,7 @@ namespace loom::dse {
 namespace {
 
 constexpr llvm::StringLiteral configDescriptor =
-    "loom.structured_schedule_generator.config.3.0";
+    "loom.structured_schedule_generator.config.4.0";
 
 constexpr std::uint64_t reservedScheduleOutputs = 2;
 
@@ -115,7 +116,7 @@ llvm::Expected<DecodedConfig> decodeConfig(llvm::ArrayRef<std::uint8_t> bytes) {
   const std::uint64_t materializationLimit = readU64(8);
   const auto intent =
       static_cast<StructuredScheduleGenerationIntent>(bytes.back());
-  if (intent > StructuredScheduleGenerationIntent::ForbidLogicalThreadDomain)
+  if (intent > StructuredScheduleGenerationIntent::PreserveUnchanged)
     return invalid("config has an unknown generation intent");
   return DecodedConfig{limit,
                        materializationLimit == 0
@@ -198,7 +199,7 @@ const CandidateGeneratorOwnerLineagePayloadContract lineageContract{
 const CandidateGeneratorDescriptor descriptor{
     structuredScheduleCandidateGeneratorKind,
     "compiler.structured_schedule",
-    "loom.compiler.structured_schedule.generator.v17",
+    "loom.compiler.structured_schedule.generator.v20",
     inputSlots,
     outputSlots,
     ResolvedDseConfigViewContract{descriptorBytes(), validateConfig},
@@ -276,10 +277,11 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
     deferredUnchanged = inputBindings[StructuredProgramsInput].artifacts;
   const std::optional<std::uint64_t> maximumOutputs =
       invocationView.maximumOutputArtifacts(CandidateGeneratorOutputSlotRef(0));
+  const auto intent = config->generationIntent();
   const bool boundedLanes =
       maximumOutputs &&
-      config->generationIntent() !=
-          StructuredScheduleGenerationIntent::RequireLogicalThreadDomain;
+      intent != StructuredScheduleGenerationIntent::RequireLogicalThreadDomain &&
+      intent != StructuredScheduleGenerationIntent::PreserveUnchanged;
   const std::uint64_t scheduleSlots =
       boundedLanes && *maximumOutputs > 1
           ? std::min(reservedScheduleOutputs, *maximumOutputs - 1)
@@ -300,8 +302,10 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
       config->generationIntent() ==
           StructuredScheduleGenerationIntent::RequireLogicalThreadDomain ||
       (invocation && !deferredUnchanged.empty());
+  // With no deferred parent to protect, the remaining output grant can
+  // hold Schedule decisions. The materialization grant still bounds attempts.
   const auto generationOutputLimit =
-      boundedLanes
+      boundedLanes && !deferredUnchanged.empty()
           ? std::optional<std::uint64_t>(unchangedCount + scheduleSlots)
           : maximumOutputs;
   const auto outputGrantFull = [&] {
@@ -350,6 +354,12 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
           fields["refusal_kind_ordinal"] = static_cast<std::uint64_t>(kind);
         });
   };
+  const auto retainScheduleRefusal =
+      [&](const frontend::StructuredScopRefusal &refusal) {
+        if (invocation)
+          detail::StructuredOwnershipInvocationAccess::recordScheduleRefusal(
+              *invocation, refusal);
+      };
   const auto accountDecisionDomain =
       [&](const frontend::StructuredScheduleDecisionDomain &domain)
       -> llvm::Error {
@@ -357,8 +367,19 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
         std::numeric_limits<std::uint64_t>::max() - inspectedLoopScopes)
       return invalid("loop-scope accounting overflows u64");
     inspectedLoopScopes += domain.inspectedLoopScopes;
-    for (const frontend::StructuredScopRefusal &refusal : domain.refusals)
+    truncated |= domain.scopeDomainTruncated;
+    const bool logicalDomainRequired =
+        config->generationIntent() ==
+        StructuredScheduleGenerationIntent::RequireLogicalThreadDomain;
+    for (const frontend::StructuredScopRefusal &refusal : domain.refusals) {
       recordScopRefusal(refusal.loop, refusal.kind);
+      if (logicalDomainRequired &&
+          llvm::none_of(domain.proposals, [&](const auto &proposal) {
+            return proposal.decision().loop == refusal.loop &&
+                   producesLogicalThreadDomain(proposal.decision());
+          }))
+        retainScheduleRefusal(refusal);
+    }
     if (domain.inspectedDecisionCoordinates >
         std::numeric_limits<std::uint64_t>::max() -
             inspectedDecisionCoordinates)
@@ -411,6 +432,7 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
           [&](const frontend::StructuredScheduleProposalRefusal &error) {
             rejected = true;
             recordScopRefusal(error.loop(), error.kind());
+            retainScheduleRefusal({error.loop(), error.kind()});
           },
           [&](const frontend::SpatialOwnershipCandidateRejection &error)
               -> llvm::Error {
@@ -425,7 +447,7 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
                 ExactFabricInadmissible:
               ++exactFabricRejectedLogicalDomainCount;
               break;
-              }
+            }
             if (invocation)
               return detail::StructuredOwnershipInvocationAccess::
                   recordFinalizationRejection(
@@ -576,6 +598,7 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
               frontend::structuredScheduleProposalAvailabilityRefusal(
                   proposal)) {
         recordScopRefusal(decision.loop, *refusal);
+        retainScheduleRefusal({decision.loop, *refusal});
         continue;
       }
       if (config->generationIntent() ==
@@ -799,7 +822,7 @@ projectResolvedStructuredScheduleGeneratorConfigView(
   const std::uint64_t limit = config.dse.schedule.scopeExpansionLimit;
   if (limit == 0)
     return invalid("scope expansion limit must be positive");
-  if (intent > StructuredScheduleGenerationIntent::ForbidLogicalThreadDomain)
+  if (intent > StructuredScheduleGenerationIntent::PreserveUnchanged)
     return invalid("generation intent is unknown");
   if (maximumMaterializationAttempts && *maximumMaterializationAttempts == 0)
     return invalid("materialization attempt limit must be positive");

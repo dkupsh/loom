@@ -58,6 +58,10 @@ getExplicitFixedAddressIndexWidth(mlir::ModuleOp module);
 /// they form a proven pointer induction that must become integer loop state.
 bool requiresCanonicalAddressIndexDecision(mlir::Operation *selectedOperation);
 
+/// Whether all paths of this pointer have one capability usable by address
+/// normalization, including a proved pointer induction's invariant base.
+bool hasSinglePointerCapabilityRoot(mlir::Value pointer);
+
 /// Explains why structured control in this exact scope cannot be normalized to
 /// invariant memory capabilities plus integer state by the production address
 /// normalizer. Absence means only that this normalization boundary is

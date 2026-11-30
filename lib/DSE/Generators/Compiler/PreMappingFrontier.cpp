@@ -416,7 +416,7 @@ PreMappingFrontierPolicy::beamWidth(std::size_t expansionDepth) const {
 llvm::Expected<ComponentViewDigest> PreMappingFrontierPolicy::digest() const {
   std::vector<std::uint8_t> bytes;
   constexpr llvm::StringLiteral descriptor =
-      "loom.pre_mapping.frontier_policy.2";
+      "loom.pre_mapping.frontier_policy.3";
   bytes.insert(bytes.end(), descriptor.bytes_begin(), descriptor.bytes_end());
   const auto append = [&](std::uint64_t value) { appendU64(bytes, value); };
   append(budget.maximumSourceObservations);

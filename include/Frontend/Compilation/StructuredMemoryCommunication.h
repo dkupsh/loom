@@ -83,6 +83,7 @@ struct MaterializedStructuredMemoryCommunicationCandidate final {
 struct StructuredMemoryCommunicationDecisionDomain final {
   std::vector<StructuredMemoryCommunicationDecision> decisions;
   std::uint64_t inspectedMemoryScopes = 0;
+  bool scopeDomainTruncated = false;
 };
 
 llvm::ArrayRef<std::uint8_t> structuredMemoryCommunicationDecisionSchemaBytes();

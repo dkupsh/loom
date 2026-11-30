@@ -62,6 +62,21 @@ class StoredMemoryProvenance::Impl final {
       return {};
     }
   };
+
+  static std::optional<llvm::SmallVector<mlir::LLVM::CallOp>>
+  directCallPath(const Frame &frame) {
+    llvm::SmallVector<mlir::LLVM::CallOp> path;
+    for (const Frame *current = &frame; current->caller;
+         current = current->caller) {
+      auto call = llvm::dyn_cast<mlir::LLVM::CallOp>(current->start);
+      if (!call)
+        return std::nullopt;
+      path.push_back(call);
+    }
+    std::reverse(path.begin(), path.end());
+    return path;
+  }
+
   struct Address final {
     mlir::Value root;
     Frame *rootFrame = nullptr;
@@ -163,32 +178,20 @@ public:
     if (read.getVolatile_() ||
         read.getOrdering() != mlir::LLVM::AtomicOrdering::not_atomic)
       return StoredPointerRefusal::UnsupportedMemoryEffect;
-    auto value = forwarded(read.getResult(), Path());
-    if (value != read.getResult() &&
-        llvm::isa<mlir::LLVM::LLVMPointerType>(value.getType()))
-      return value;
-    mlir::Value reachingValue;
     for (const auto &candidate : frames_) {
       Frame &frame = *candidate;
       if (frame.callable != enclosingCallable(read.getResult()))
         continue;
-      if (invocationPath.empty() && openWriteDomain_ && frame.caller)
+      auto path = directCallPath(frame);
+      if (!path || llvm::ArrayRef(*path) != invocationPath)
         continue;
       for (Frame *ancestor = &frame; ancestor; ancestor = ancestor->caller)
         if (ancestor->hasUnretiredAsyncEffect)
           return StoredPointerRefusal::OpenInvocationDomain;
-      llvm::SmallVector<mlir::Operation *> path;
-      for (Frame *current = &frame; current->caller; current = current->caller)
-        path.push_back(current->start);
-      std::reverse(path.begin(), path.end());
-      if (!invocationPath.empty() &&
-          (path.size() > invocationPath.size() ||
-           !llvm::all_of(llvm::enumerate(path), [&](auto entry) {
-             return entry.value() ==
-                    mlir::LLVM::CallOp(invocationPath[entry.index()])
-                        .getOperation();
-           })))
-        continue;
+      auto value = forwarded(read.getResult(), Path());
+      if (value != read.getResult() &&
+          llvm::isa<mlir::LLVM::LLVMPointerType>(value.getType()))
+        return ReachingPointerValue{value, std::move(*path)};
       auto location = address(read.getAddr(), read.getType(), frame);
       auto offset = location ? constantByteOffset(*location) : std::nullopt;
       auto extent = location ? allocationExtent(location->root) : std::nullopt;
@@ -196,7 +199,7 @@ public:
         return StoredPointerRefusal::UnknownByteAddress;
       if (!withinAllocation(*location, *offset))
         return StoredPointerRefusal::OutOfBoundsAccess;
-      mlir::Value local;
+      std::optional<ReachingPointerValue> reachingValue;
       for (const auto &possible : effects_) {
         if (!possible)
           continue;
@@ -211,31 +214,22 @@ public:
         if (!destination || *offset != *destination ||
             !invocationOrdered(write, effect.frame, read, &frame))
           continue;
-        Frame *current = &frame;
-        mlir::Operation *point = read;
-        bool preserves = true;
-        while (current != effect.frame && current->caller) {
-          preserves &=
-              noInterveningWrite(nullptr, point, *current, *location, true);
-          point = current->start;
-          current = current->caller;
-        }
-        if (!preserves || current != effect.frame ||
-            !noInterveningWrite(write, point, *current, *location, true))
+        if (!preservesCallInterval(write, *effect.frame, read, frame,
+                                   *location))
           continue;
-        if (local && local != write.getValue())
+        auto writerPath = directCallPath(*effect.frame);
+        if (!writerPath)
+          return StoredPointerRefusal::OpenInvocationDomain;
+        ReachingPointerValue origin{write.getValue(), std::move(*writerPath)};
+        if (reachingValue && !(*reachingValue == origin))
           return StoredPointerRefusal::DistinctPointerOrigins;
-        local = write.getValue();
+        reachingValue = std::move(origin);
       }
-      if (!local)
+      if (!reachingValue)
         return StoredPointerRefusal::IncompleteInitialization;
-      if (reachingValue && reachingValue != local)
-        return StoredPointerRefusal::DistinctPointerOrigins;
-      reachingValue = local;
+      return std::move(*reachingValue);
     }
-    return reachingValue ? ReachingPointerValueOutcome(reachingValue)
-                         : ReachingPointerValueOutcome(
-                               StoredPointerRefusal::OpenInvocationDomain);
+    return StoredPointerRefusal::OpenInvocationDomain;
   }
 
   StoredPointerTargetOutcome
@@ -1234,6 +1228,75 @@ private:
       current = parent;
     }
     return false;
+  }
+
+  bool preservesCallInterval(mlir::Operation *write, Frame &writer,
+                             mlir::Operation *read, Frame &reader,
+                             const Address &location) {
+    llvm::SmallDenseSet<Frame *, 8> ancestors;
+    for (Frame *frame = &reader; frame; frame = frame->caller)
+      ancestors.insert(frame);
+    Frame *common = &writer;
+    while (common && !ancestors.contains(common))
+      common = common->caller;
+    if (!common)
+      return false;
+
+    for (Frame *frame = &writer; frame != common; frame = frame->caller) {
+      // A completed direct initializer may establish a field in a later
+      // sibling invocation. Prove the store executes and survives to return.
+      mlir::Operation *exit = frame->entry()->getTerminator();
+      if (frame->hasUnretiredAsyncEffect ||
+          !llvm::isa<mlir::LLVM::CallOp>(frame->start) ||
+          !llvm::isa<mlir::LLVM::ReturnOp>(exit) ||
+          !preservesWriteThroughReturn(write, exit, *frame, location))
+        return false;
+      write = frame->completion;
+    }
+    for (Frame *frame = &reader; frame != common; frame = frame->caller) {
+      if (!noInterveningWrite(nullptr, read, *frame, location, true))
+        return false;
+      read = frame->start;
+    }
+    return noInterveningWrite(write, read, *common, location, true);
+  }
+
+  bool preservesWriteThroughReturn(mlir::Operation *write,
+                                   mlir::Operation *exit, Frame &frame,
+                                   const Address &location) {
+    if (write->getBlock() != frame.entry()) {
+      Path actuals;
+      for (Frame *current = &frame; current->caller; current = current->caller)
+        for (auto [argument, operand] :
+             llvm::zip(current->entry()->getArguments(), current->actuals()))
+          actuals.aliases[argument] = operand;
+      while (write->getBlock() != frame.entry()) {
+        mlir::Operation *parent = write->getParentOp();
+        mlir::Region *executed = nullptr;
+        if (auto branch = llvm::dyn_cast<mlir::scf::IfOp>(parent)) {
+          if (auto selected = evaluate(branch.getCondition(), actuals))
+            executed = selected->isZero() ? &branch.getElseRegion()
+                                          : &branch.getThenRegion();
+        } else if (auto branch =
+                       llvm::dyn_cast<mlir::scf::IndexSwitchOp>(parent)) {
+          if (auto selected = evaluate(branch.getArg(), actuals)) {
+            executed = &branch.getDefaultRegion();
+            for (auto [ordinal, value] : llvm::enumerate(branch.getCases()))
+              if (*selected == llvm::APInt(selected->getBitWidth(), value,
+                                           /*isSigned=*/true)) {
+                executed = &branch.getCaseRegions()[ordinal];
+                break;
+              }
+          }
+        }
+        if (executed != write->getParentRegion() ||
+            !noInterveningWrite(write, write->getBlock()->getTerminator(),
+                                frame, location, true))
+          return false;
+        write = parent;
+      }
+    }
+    return noInterveningWrite(write, exit, frame, location, true);
   }
 
   void deriveReloadEquivalences(bool finiteWrites = false) {

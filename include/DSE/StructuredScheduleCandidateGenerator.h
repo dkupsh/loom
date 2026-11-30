@@ -24,6 +24,7 @@ enum class StructuredScheduleGenerationIntent : std::uint8_t {
   Balanced = 0,
   RequireLogicalThreadDomain = 1,
   ForbidLogicalThreadDomain = 2,
+  PreserveUnchanged = 3,
 };
 
 class ResolvedStructuredScheduleGeneratorConfigView final {

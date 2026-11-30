@@ -718,15 +718,25 @@ backend advice.
 The current Structured Schedule generator consumes a finite set of exact
 Structured Program references and one exact finalized Fabric. It derives one
 invocation-local proposal for every canonical atomic schedule coordinate that
-passes the cheap exact analysis gates. With a finite output demand, the
-provider reserves up to two slots for distinct materialized schedules while
-keeping room for at least one unchanged parent when the intent permits
-pass-through. These slots bound transformed publications when pass-through is
-allowed, even if some unchanged slots are vacant. When the bounded pre-Mapping
-invocation defers unchanged parents, it uses the transformed slots for
-schedules within an owned Spatial region. It fills unused slots with deferred
-unchanged parents in canonical input order. When the full output grant
-excludes a deferred unchanged parent, the provider stops inspecting parents.
+passes the cheap exact analysis gates. The canonical unconstrained pre-Mapping
+search publishes unchanged parents first and uses remaining output slots for
+distinct materialized schedules. If it retains no alternative, it can revisit
+coordinates with an Execution Shape or Schedule semantic limit using the
+shared work ledger. This search uses parent-breadth Shape order and balanced
+Schedule for unconstrained coordinates. Required logical thread domains
+continue to use the constrained Schedule intent.
+
+The balanced intent reserves up to two slots
+for distinct materialized schedules while keeping room for at least one
+unchanged parent under a finite demand. It first admits unchanged parents in
+canonical order up to the output grant minus the reservation. If every
+unchanged parent is admitted, schedules can use the remaining output grant
+within the materialization bound. When unchanged parents are deferred, the
+reservation bounds transformed publications. The bounded pre-Mapping invocation
+uses those slots for schedules within an owned Spatial region and fills unused
+slots with deferred unchanged parents in canonical input order. When the full
+output grant excludes a deferred unchanged parent, the provider stops inspecting
+parents.
 A full transformed lane still allows domain inspection until the provider
 can identify an omitted coordinate or unchanged candidate. A loop-free
 parent can fill a one-output grant and complete the search. A proof refusal
@@ -739,7 +749,7 @@ central plan remains total when an earlier generator has no candidates. Its
 resolved component view contains the positive `scope_expansion_limit` and an
 optional positive `maximum_materialization_attempts`; the latter is an
 independent grant, not an alias for the output Artifact bound. The component
-view schema is `loom.structured_schedule_generator.config.3.0`.
+view schema is `loom.structured_schedule_generator.config.4.0`.
 
 Loop scopes are `scf.for` and `affine.for` operations in the parent's canonical
 Structured operation order. The first `scope_expansion_limit` loop scopes form
@@ -1117,9 +1127,13 @@ cloned pointer address actor has no exact Fabric resource. A materialization
 refusal or a duplicate child
 discovered during materialization consumes an attempt and leaves the output
 slot available.
+An eligible decision left outside either grant produces `SemanticLimitReached`.
+Ownership, Schedule, and MemoryCommunication propagate an omitted scope as the
+same limit. Visiting the last eligible scope exactly at the grant completes
+the scope domain.
 
 The provider for this behavior has implementation semantic identity
-`loom.compiler.structured_schedule.generator.v17`. Results from an earlier
+`loom.compiler.structured_schedule.generator.v20`. Results from an earlier
 semantic identity cannot be reinterpreted as this candidate domain.
 
 ### Structured ExecutionShape Generator
@@ -1155,18 +1169,24 @@ target-code-generation choice may cross the ExecutionShape boundary.
 The `loom.structured_execution_shape_generator.config.2.0` component view
 records the search order for
 `loom.compiler.structured_execution_shape.generator.v4`. The canonical order
-offers all eligible variants of each parent in turn. When the normal
-pre-Mapping ownership search produces no feasible candidate, the coordinator
-may revisit coordinates that recorded a typed ExecutionShape search limit.
-The expansion uses the remaining frontier grants and retains the original
+offers all eligible variants of each parent in turn. Variants and unchanged
+parents share the output grant, so variants of earlier parents can exhaust
+the grant before a later parent can pass through. If the grant excludes an
+eligible output, the generator returns `SemanticLimitReached` with the
+outputs already published.
+
+When the normal pre-Mapping ownership search produces no feasible candidate,
+the coordinator may revisit coordinates that recorded a typed ExecutionShape or Schedule
+search limit. The expansion uses balanced schedule reservations and the
+remaining frontier grants, and retains the original
 Generate evidence. If ownership generation is interrupted, the checkpoint
 reports the typed cancellation after retaining the invocation records and
-settling the grants. Under its finite output demand, the provider offers each
-parent one eligible variant per pass in canonical parent order. An unchanged
-parent participates in the first pass. Worker count and cached typed
-candidates are invocation-local execution policy. A cache entry uses the
-exact Structured Artifact reference and must match its validated canonical
-bytes.
+settling the grants. Under a finite output demand, the parent-breadth order
+offers each parent one eligible variant per pass in canonical parent order.
+An unchanged parent participates in the first pass. Worker count and cached
+typed candidates are invocation-local execution policy. A cache entry uses
+the exact Structured Artifact reference and must match its validated
+canonical bytes.
 
 ### Structured SpecialMathAccuracy Generator
 
@@ -1259,10 +1279,11 @@ decision payload are rejected rather than reinterpreted.
 
 The provider for this catalog, decision schema, and component-view schema has
 implementation semantic identity
-`loom.compiler.structured_memory_communication.generator.v4`. The existing
+`loom.compiler.structured_memory_communication.generator.v5`. The existing
 `loom.compiler.structured_memory_communication.generator.v1`,
-`loom.compiler.structured_memory_communication.generator.v2`, and
-`loom.compiler.structured_memory_communication.generator.v3` identities remain
+`loom.compiler.structured_memory_communication.generator.v2`,
+`loom.compiler.structured_memory_communication.generator.v3`, and
+`loom.compiler.structured_memory_communication.generator.v4` identities remain
 bound to their incompatible historical behavior and cannot be reinterpreted.
 Registry, manifest, cache, replay, and lineage validation must therefore
 distinguish the providers without a compatibility switch.
@@ -1494,6 +1515,14 @@ functional Evidence remains an incomplete promotion and never triggers a
 refill. This staged acquisition produces the same final cost order as eager
 functional evaluation of every profitable candidate without making cache
 state, worker completion order, or wall time part of selection.
+
+For the terminal semantic-conformance gate, the planner reserves replay
+slots up to the bounded analytical exposure and the remaining replay grant.
+The terminal TopK remains the requested survivor width. A completed mismatch
+can expose the next ranked candidate inside that grant. The analytic ledger
+counts actual requests at both Promote nodes. The cached planner lookup
+reuses the evidence. When the grant leaves analytic candidates untried and no
+candidate survives, the result is incomplete.
 
 The descriptor-owned source-activity projection resolves this condition before
 ownership candidate cloning or publication. Such a scope is outside that exact
@@ -1881,7 +1910,9 @@ When a structured branch selects among distinct pointer roots, a continuation
 in the same block can be specialized under the original branch arms. Each
 arm then issues memory effects through its own exact service root. The rewrite
 preserves source block lineage, effect order, and the enclosing terminator's
-results. Continuation specialization bounds the total number of cloned
+results. Arms with one proved invariant capability share the continuation,
+including arms that carry different offsets from pointer induction.
+Continuation specialization bounds the total number of cloned
 operations per candidate and refuses a candidate that exceeds the bound.
 
 A loaded-pointer service may be completed by a source proof of its stored
@@ -1909,7 +1940,7 @@ value of a dynamically offset pointer.
 
 For a straight-line callable that returns an integer load through a loaded
 cursor and stores an advance of that cursor back to the same slot, the
-`loom.compiler.structured_ownership.generator.v4` boundary captures the
+`loom.compiler.structured_ownership.generator.v5` boundary captures the
 loaded pointer, performs the integer load and any pure zero extension in
 Spatial, and waits before the Instruction Core performs the original
 pointer calculation and writeback. This preserves the order even when the
@@ -1921,10 +1952,40 @@ Core waits for the store before it reloads the cursor, calculates the
 original pointer value, and writes it back. The reload remains necessary
 when the store overlaps the cursor slot.
 
-When pre-Mapping completes without a feasible candidate, the CLI planning
-evidence supplies `scope_dispositions` and `finalization_rejections`. Each
-records its exact scope and decision, and each refusal carries the
-classification, message and memory contract when available.
+Ownership applies its publication grant to distinct successfully materialized
+accelerator candidates. A materialization attempt that ends in an exact
+refusal consumes the attempt and leaves the publication slot available to
+another successfully materialized candidate.
+
+The pre-Mapping CLI planning evidence can include `scope_dispositions` and
+`finalization_rejections` on a no-feasible result or an incomplete search.
+Each records its exact scope and decision. Each refusal carries its
+classification, diagnostic and memory contract when available. A complete
+search records one terminal outcome per coordinate in `coordinate_outcomes`,
+including `empty_required_schedule_domain` for a completed required Schedule
+domain with no candidates and no more specific refusal. Ownership reports
+`empty_active_ownership_domain` when the observed workload activates no
+eligible ownership scope and the provider has no accelerator candidate.
+An empty search missing a typed terminal outcome remains incomplete with
+`ProofNotEstablished`. The CLI and the
+application pair decision project the distinct causes into `refusal_causes`.
+A common ownership refusal requires that every coordinate closed with that
+same refusal. Exact Fabric refusals carry the rejected operation's full
+signature or memory contract. Completed replay mismatches carry their count
+under `functional_mismatch`. Terminal Schedule refusals retain their loop
+references and typed SCoP reasons. Incomplete plans retain Evidence published
+by all executed nodes, including Promote nodes before cancellation or after
+a tolerated Generate limit.
+An empty frontier with omitted coordinate, materialization, evaluation, replay,
+or promotion work remains incomplete even before any candidate is retained.
+The frontier policy digest identifies this replay allocation rule.
+The final Structured shortlist records `SemanticLimitReached` once per
+distinct replay-verified root excluded from Dataflow promotion. Repeated
+references to an admitted root do not consume an additional candidate slot
+in this accounting. When a nested plan supplies the incomplete outcome, the
+checkpoint carries its resolved config digest, node ordinal and owning
+boundary so a generation limit is attributed to Ownership rather than
+Dataflow promotion.
 
 Sn uses two ownership carriers:
 

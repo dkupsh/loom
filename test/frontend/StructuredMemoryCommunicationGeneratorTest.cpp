@@ -421,24 +421,42 @@ void scopeExpansionLimitIsInvocationWide() {
 
   loom::ResolvedConfig resolved = loom::defaultResolvedConfig();
   resolved.dse.memoryCommunication.scopeExpansionLimit = 1;
-  auto config =
-      take(loom::dse::
-               projectResolvedStructuredMemoryCommunicationGeneratorConfigView(
-                   resolved));
   auto inputs =
       take(loom::dse::bindStructuredMemoryCommunicationCandidateGeneratorInputs(
           parents));
-  auto binding = take(
-      loom::dse::resolveStructuredMemoryCommunicationCandidateGeneratorBinding(
-          config));
-  auto outcome =
-      take(loom::dse::invokeCandidateGenerator(inputs, binding, store, blobs));
-  auto *completed = std::get_if<loom::dse::CompletedCandidateGeneratorResult>(
+  const auto invoke = [&]() {
+    auto config = take(
+        loom::dse::
+            projectResolvedStructuredMemoryCommunicationGeneratorConfigView(
+                resolved));
+    auto binding =
+        take(loom::dse::
+                 resolveStructuredMemoryCommunicationCandidateGeneratorBinding(
+                     config));
+    return take(
+        loom::dse::invokeCandidateGenerator(inputs, binding, store, blobs));
+  };
+  auto outcome = invoke();
+  auto *incomplete = std::get_if<loom::dse::IncompleteCandidateGeneratorResult>(
       &outcome.outcome);
-  if (!completed || completed->outputBindings.size() != 1 ||
-      completed->outputBindings.front().artifacts.size() != 3 ||
-      completed->lineageEdges.size() != 1)
-    fail("memory scope limit was restarted for each input parent");
+  if (!incomplete ||
+      incomplete->reason !=
+          loom::dse::CandidateGeneratorIncompleteReason::SemanticLimitReached ||
+      incomplete->retainedOutputBindings.front().artifacts.size() != 3 ||
+      incomplete->lineageEdges.size() != 1)
+    fail("memory scope budget lost its retained prefix or omitted scope");
+
+  auto domain =
+      take(loom::frontend::enumerateStructuredMemoryCommunicationDecisions(
+          first, 64));
+  resolved.dse.memoryCommunication.scopeExpansionLimit =
+      2 * domain.inspectedMemoryScopes;
+  auto exact = invoke();
+  auto *completed =
+      std::get_if<loom::dse::CompletedCandidateGeneratorResult>(&exact.outcome);
+  if (!completed || completed->outputBindings.front().artifacts.size() != 4 ||
+      completed->lineageEdges.size() != 2)
+    fail("memory scope budget reported an omission at an exact fit");
 
   std::error_code cleanup = llvm::sys::fs::remove_directories(directory);
   if (cleanup)

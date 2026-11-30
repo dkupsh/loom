@@ -1477,6 +1477,49 @@ module attributes {dlti.dl_spec = #layout} {
       !loopFreeCompleted->lineageEdges.empty())
     fail("schedule search with a single unchanged output reported an omission");
 
+  auto twoLoops = parseProgram(R"mlir(
+module {
+  func.func @kernel() {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    scf.for %i = %c0 to %c2 step %c1 {}
+    scf.for %i = %c0 to %c2 step %c1 {}
+    return
+  }
+}
+)mlir");
+  auto twoLoopsReference =
+      take(loom::frontend::publishStructuredProgram(twoLoops, store));
+  auto twoLoopsInputs =
+      take(loom::dse::bindStructuredScheduleCandidateGeneratorInputs(
+          {twoLoopsReference}, attemptFabric.reference()));
+  auto scopeConfig = loom::defaultResolvedConfig();
+  for (std::uint32_t limit : {1u, 2u}) {
+    scopeConfig.dse.schedule.scopeExpansionLimit = limit;
+    auto resolved =
+        take(loom::dse::projectResolvedStructuredScheduleGeneratorConfigView(
+            scopeConfig));
+    auto binding =
+        take(loom::dse::resolveStructuredScheduleCandidateGeneratorBinding(
+            resolved));
+    auto result = take(loom::dse::invokeCandidateGenerator(
+        twoLoopsInputs, binding, store, blobs));
+    if (limit == 1) {
+      const auto *stopped =
+          std::get_if<loom::dse::IncompleteCandidateGeneratorResult>(
+              &result.outcome);
+      if (!stopped || stopped->reason !=
+                          loom::dse::CandidateGeneratorIncompleteReason::
+                              SemanticLimitReached)
+        fail("schedule provider lost an omitted loop scope");
+    } else if (!std::holds_alternative<
+                   loom::dse::CompletedCandidateGeneratorResult>(
+                   result.outcome)) {
+      fail("schedule scope budget reported an omission at an exact fit");
+    }
+  }
+
   auto omitted = take(loom::dse::invokeCandidateGenerator(
       inputs, limitedBinding, store, blobs, unchangedOnly));
   const auto *omittedIncomplete =
@@ -1488,6 +1531,31 @@ module attributes {dlti.dl_spec = #layout} {
       omitted.workSummary[1].consumed != 0 ||
       omitted.workSummary[3].planned != 1)
     fail("schedule search did not inspect a real omission before stopping");
+
+  auto canonicalInputs = take(
+      loom::dse::bindStructuredScheduleCandidateGeneratorInputs(
+          {parentReference, loopFreeReference}, attemptFabric.reference()));
+  auto canonicalConfig =
+      take(loom::dse::projectResolvedStructuredScheduleGeneratorConfigView(
+          loom::defaultResolvedConfig(),
+          loom::dse::StructuredScheduleGenerationIntent::PreserveUnchanged));
+  auto canonicalBinding =
+      take(loom::dse::resolveStructuredScheduleCandidateGeneratorBinding(
+          canonicalConfig));
+  auto canonical = take(loom::dse::invokeCandidateGenerator(
+      canonicalInputs, canonicalBinding, store, blobs, invocation));
+  const auto *canonicalIncomplete =
+      std::get_if<loom::dse::IncompleteCandidateGeneratorResult>(
+          &canonical.outcome);
+  if (!canonicalIncomplete ||
+      canonicalIncomplete->reason !=
+          loom::dse::CandidateGeneratorIncompleteReason::SemanticLimitReached ||
+      canonicalIncomplete->retainedOutputBindings.size() != 1 ||
+      canonicalIncomplete->retainedOutputBindings.front().artifacts !=
+          canonicalInputs.front().artifacts ||
+      !canonicalIncomplete->lineageEdges.empty() ||
+      canonical.workSummary[1].consumed != 0)
+    fail("the canonical schedule search displaced an unchanged candidate");
 
   auto limited = take(loom::dse::invokeCandidateGenerator(
       inputs, limitedBinding, store, blobs, invocation));
