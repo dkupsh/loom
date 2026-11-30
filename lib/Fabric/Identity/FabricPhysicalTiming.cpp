@@ -7,11 +7,9 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Error.h"
 
-#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <map>
-#include <set>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -62,6 +60,71 @@ void appendString(std::vector<std::uint8_t> &bytes, llvm::StringRef value) {
 
 bool invalidIdentity(llvm::StringRef value) {
   return value.empty() || value.contains('\0');
+}
+
+llvm::Error validateProfileHeader(FabricPhysicalTimingProfileKind kind,
+                                  llvm::StringRef providerIdentity,
+                                  llvm::StringRef technologyIdentity,
+                                  llvm::StringRef characterizationIdentity,
+                                  std::uint64_t requiredDelay) {
+  if (kind != FabricPhysicalTimingProfileKind::NormalizedHeuristic &&
+      kind != FabricPhysicalTimingProfileKind::TargetCharacterization)
+    return invalid("profile kind is outside the closed domain");
+  if (invalidIdentity(providerIdentity))
+    return invalid("provider identity is empty or contains NUL");
+  if (invalidIdentity(technologyIdentity))
+    return invalid("technology identity is empty or contains NUL");
+  if (invalidIdentity(characterizationIdentity))
+    return invalid("characterization identity is empty or contains NUL");
+  if (requiredDelay == 0)
+    return invalid("required combinational delay is zero");
+  return llvm::Error::success();
+}
+
+llvm::Error validateTraversalTiming(const FabricTraversalPhysicalTiming &row) {
+  if (row.delayQuanta == 0)
+    return invalid("profile traversal delay is zero");
+  switch (row.boundary) {
+  case FabricPhysicalTimingBoundaryKind::Combinational:
+  case FabricPhysicalTimingBoundaryKind::RegisteredDestination:
+    return llvm::Error::success();
+  }
+  return invalid("profile boundary kind is outside the closed domain");
+}
+
+llvm::Expected<std::vector<FabricTraversalPhysicalTiming>>
+canonicalizeTraversals(
+    const FabricArtifactView &fabric,
+    llvm::ArrayRef<FabricTraversalPhysicalTiming> traversals) {
+  // Fabric import stores the physical traversal views in canonical order.
+  const auto inventory = fabric.physicalTraversals();
+  if (traversals.size() != inventory.size())
+    return invalid("profile traversal inventory is incomplete");
+
+  std::vector<const FabricTraversalPhysicalTiming *> ordered(traversals.size(),
+                                                             nullptr);
+  for (auto [ordinal, row] : llvm::enumerate(traversals)) {
+    std::size_t position = ordinal;
+    if (row.traversal != inventory[ordinal].reference) {
+      const auto *admitted = fabric.physicalTraversal(row.traversal);
+      if (!admitted)
+        return invalid("profile contains a foreign or repeated traversal");
+      position = admitted - inventory.data();
+    }
+    if (ordered[position])
+      return invalid("profile contains a foreign or repeated traversal");
+    if (llvm::Error error = validateTraversalTiming(row))
+      return std::move(error);
+    ordered[position] = &row;
+  }
+
+  // The timing rows and inventory have equal counts, and each row occupied
+  // a distinct inventory position.
+  std::vector<FabricTraversalPhysicalTiming> canonical;
+  canonical.reserve(traversals.size());
+  for (const auto *row : ordered)
+    canonical.push_back(*row);
+  return canonical;
 }
 
 class ProfileReader final {
@@ -308,39 +371,24 @@ loom::fabric::createFabricPhysicalTimingProfile(
     llvm::StringRef characterizationIdentity,
     std::uint64_t requiredCombinationalDelayQuanta,
     llvm::ArrayRef<FabricTraversalPhysicalTiming> traversals) {
-  switch (kind) {
-  case FabricPhysicalTimingProfileKind::NormalizedHeuristic:
-  case FabricPhysicalTimingProfileKind::TargetCharacterization:
-    break;
-  }
-  if (invalidIdentity(providerIdentity))
-    return invalid("provider identity is empty or contains NUL");
-  if (invalidIdentity(technologyIdentity))
-    return invalid("technology identity is empty or contains NUL");
-  if (invalidIdentity(characterizationIdentity))
-    return invalid("characterization identity is empty or contains NUL");
-
-  std::vector<FabricTraversalPhysicalTiming> canonicalTraversals(
-      traversals.begin(), traversals.end());
-  llvm::sort(canonicalTraversals, [](const FabricTraversalPhysicalTiming &lhs,
-                                     const FabricTraversalPhysicalTiming &rhs) {
-    return canonicalFabricBytes(lhs.traversal) <
-           canonicalFabricBytes(rhs.traversal);
-  });
+  if (llvm::Error error = validateProfileHeader(
+          kind, providerIdentity, technologyIdentity, characterizationIdentity,
+          requiredCombinationalDelayQuanta))
+    return std::move(error);
+  auto canonicalTraversals = canonicalizeTraversals(fabric, traversals);
+  if (!canonicalTraversals)
+    return canonicalTraversals.takeError();
   std::vector<std::uint8_t> canonical =
       encodeProfile(fabric.identity(), kind, providerIdentity,
                     technologyIdentity, characterizationIdentity,
-                    requiredCombinationalDelayQuanta, canonicalTraversals);
+                    requiredCombinationalDelayQuanta, *canonicalTraversals);
   auto digest = computeComponentViewDigest(descriptorBytes(), canonical);
   if (!digest)
     return digest.takeError();
-  FabricPhysicalTimingProfileView profile(
+  return FabricPhysicalTimingProfileView(
       fabric.identity(), kind, providerIdentity.str(), technologyIdentity.str(),
       characterizationIdentity.str(), requiredCombinationalDelayQuanta,
-      std::move(canonicalTraversals), std::move(canonical), *digest);
-  if (llvm::Error error = validateFabricPhysicalTimingProfile(fabric, profile))
-    return std::move(error);
-  return profile;
+      std::move(*canonicalTraversals), std::move(canonical), *digest);
 }
 
 llvm::Expected<FabricPhysicalTimingProfileView>
@@ -437,52 +485,27 @@ llvm::Error loom::fabric::validateFabricPhysicalTimingProfile(
     const FabricPhysicalTimingProfileView &profile) {
   if (profile.fabricIdentity() != fabric.identity())
     return invalid("profile is bound to another Fabric artifact");
-  switch (profile.kind()) {
-  case FabricPhysicalTimingProfileKind::NormalizedHeuristic:
-  case FabricPhysicalTimingProfileKind::TargetCharacterization:
-    break;
-  }
-  if (invalidIdentity(profile.providerIdentity()))
-    return invalid("profile provider identity is invalid");
-  if (invalidIdentity(profile.technologyIdentity()))
-    return invalid("profile technology identity is invalid");
-  if (invalidIdentity(profile.characterizationIdentity()))
-    return invalid("profile characterization identity is invalid");
-  if (profile.requiredCombinationalDelayQuanta() == 0)
-    return invalid("required combinational delay is zero");
+  if (llvm::Error error = validateProfileHeader(
+          profile.kind(), profile.providerIdentity(),
+          profile.technologyIdentity(), profile.characterizationIdentity(),
+          profile.requiredCombinationalDelayQuanta()))
+    return error;
   if (llvm::Error error = validateComponentViewDigest(
           profile.schemaDescriptorBytes(), profile.canonicalViewBytes(),
           profile.digest()))
     return llvm::joinErrors(invalid("profile digest is invalid"),
                             std::move(error));
-  if (profile.traversals().size() != fabric.physicalTraversals().size())
+  const auto inventory = fabric.physicalTraversals();
+  if (profile.traversals().size() != inventory.size())
     return invalid("profile traversal inventory is incomplete");
 
-  std::set<std::vector<std::uint8_t>> expected;
-  for (const FabricPhysicalTraversalView &traversal :
-       fabric.physicalTraversals())
-    expected.insert(canonicalFabricBytes(traversal.reference));
-  std::vector<std::uint8_t> previous;
-  bool first = true;
-  for (const FabricTraversalPhysicalTiming &timing : profile.traversals()) {
-    const std::vector<std::uint8_t> key =
-        canonicalFabricBytes(timing.traversal);
-    if (!first && previous >= key)
+  for (auto [timing, traversal] :
+       llvm::zip_equal(profile.traversals(), inventory)) {
+    if (timing.traversal != traversal.reference)
       return invalid("profile traversal inventory is not canonical");
-    first = false;
-    previous = key;
-    if (!expected.erase(key))
-      return invalid("profile contains a foreign or repeated traversal");
-    if (timing.delayQuanta == 0)
-      return invalid("profile traversal delay is zero");
-    switch (timing.boundary) {
-    case FabricPhysicalTimingBoundaryKind::Combinational:
-    case FabricPhysicalTimingBoundaryKind::RegisteredDestination:
-      break;
-    }
+    if (llvm::Error error = validateTraversalTiming(timing))
+      return error;
   }
-  if (!expected.empty())
-    return invalid("profile omits a Fabric traversal");
   const std::vector<std::uint8_t> expectedCanonical = encodeProfile(
       profile.fabricIdentity(), profile.kind(), profile.providerIdentity(),
       profile.technologyIdentity(), profile.characterizationIdentity(),

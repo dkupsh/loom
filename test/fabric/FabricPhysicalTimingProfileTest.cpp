@@ -2,11 +2,13 @@
 #include "Common/ArtifactStore.h"
 #include "Fabric/Artifact/FabricArtifact.h"
 #include "Fabric/Identity/FabricPhysicalTiming.h"
+#include "Fabric/Identity/FabricRefBytes.h"
 
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -93,13 +95,24 @@ void artifactRoundTrip(loom::ArtifactStore &store) {
   std::vector<loom::fabric::FabricTraversalPhysicalTiming> characterized(
       normalized.traversals().begin(), normalized.traversals().end());
   ++characterized.front().delayQuanta;
-  const auto target = take(
-      __func__,
-      loom::fabric::createFabricPhysicalTimingProfile(
-          module.view(),
-          loom::fabric::FabricPhysicalTimingProfileKind::TargetCharacterization,
-          "openroad-routed.1", "saed32-edk-08-2025", "saed32rvt-tt1p05v25c", 17,
-          characterized));
+  const auto createTarget =
+      [&](llvm::ArrayRef<loom::fabric::FabricTraversalPhysicalTiming> rows) {
+        return loom::fabric::createFabricPhysicalTimingProfile(
+            module.view(),
+            loom::fabric::FabricPhysicalTimingProfileKind::
+                TargetCharacterization,
+            "openroad-routed.1", "saed32-edk-08-2025", "saed32rvt-tt1p05v25c",
+            17, rows);
+      };
+  const auto canonicalTarget = take(__func__, createTarget(characterized));
+  std::reverse(characterized.begin(), characterized.end());
+  const auto target = take(__func__, createTarget(characterized));
+  require(__func__,
+          target.canonicalViewBytes() == canonicalTarget.canonicalViewBytes() &&
+              target.digest() == canonicalTarget.digest(),
+          "provider row order changed the timing profile");
+  characterized.back() = characterized.front();
+  expectRejected(__func__, createTarget(characterized), "repeated traversal");
   const auto targetReference =
       take(__func__,
            loom::fabric::publishFabricPhysicalTimingProfile(target, store));
@@ -118,6 +131,31 @@ void artifactRoundTrip(loom::ArtifactStore &store) {
               importedTarget.requiredCombinationalDelayQuanta() == 17 &&
               importedTarget.digest() != imported.digest(),
           "target characterization did not change the profile Artifact");
+
+  // Swapping two complete records preserves the inventory and delays, but
+  // strict import must reject the resulting Artifact's noncanonical order.
+  auto reordered = target.canonicalViewBytes().vec();
+  constexpr std::size_t headerFields = 4 + 3 * 8 + 2 * 8;
+  const std::size_t first = loom::ArtifactIdentity::byteSize + headerFields +
+                            target.providerIdentity().size() +
+                            target.technologyIdentity().size() +
+                            target.characterizationIdentity().size();
+  const auto rowSize = [](const auto &row) {
+    return 8 + loom::fabric::canonicalFabricBytes(row.traversal).size() + 8 + 4;
+  };
+  const std::size_t second = first + rowSize(target.traversals()[0]);
+  const std::size_t third = second + rowSize(target.traversals()[1]);
+  std::rotate(reordered.begin() + first, reordered.begin() + second,
+              reordered.begin() + third);
+  auto reorderedReference = targetReference;
+  reorderedReference.artifact =
+      take(__func__,
+           store.put(loom::fabric::fabricPhysicalTimingProfileArtifactSchema,
+                     loom::CanonicalSemanticBytes(std::move(reordered))));
+  expectRejected(__func__,
+                 loom::fabric::importFabricPhysicalTimingProfile(
+                     reorderedReference, module.view(), store),
+                 "profile bytes are not in canonical form");
 
   expectRejected(__func__,
                  loom::fabric::importFabricPhysicalTimingProfile(
