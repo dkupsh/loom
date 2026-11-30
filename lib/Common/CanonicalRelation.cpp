@@ -108,16 +108,10 @@ private:
     }
   }
 
-  struct RefinementNeighbor {
-    std::uint8_t direction;
-    std::uint32_t labelRank;
-    std::uint64_t color;
-  };
-
-  struct RefinementSignature {
-    std::uint64_t color;
-    llvm::SmallVector<RefinementNeighbor, 4> neighbors;
-  };
+  // The high word of the label distinguishes incoming from outgoing edges.
+  // The low word ranks labels in their length-prefixed byte order.
+  using RefinementNeighbor = std::pair<std::uint64_t, std::uint64_t>;
+  static constexpr std::uint64_t kIncoming = std::uint64_t{1} << 32;
 
   static int compareEncodedLabel(llvm::StringRef lhs, llvm::StringRef rhs) {
     if (lhs.size() != rhs.size())
@@ -125,87 +119,82 @@ private:
     return lhs.compare(rhs);
   }
 
-  static int compareNeighbor(const RefinementNeighbor &lhs,
-                             const RefinementNeighbor &rhs) {
-    if (lhs.direction != rhs.direction)
-      return lhs.direction < rhs.direction ? -1 : 1;
-    if (lhs.labelRank != rhs.labelRank)
-      return lhs.labelRank < rhs.labelRank ? -1 : 1;
-    if (lhs.color != rhs.color)
-      return lhs.color < rhs.color ? -1 : 1;
-    return 0;
-  }
-
-  static int compareSignature(const RefinementSignature &lhs,
-                              const RefinementSignature &rhs) {
-    if (lhs.color != rhs.color)
-      return lhs.color < rhs.color ? -1 : 1;
-    if (lhs.neighbors.size() != rhs.neighbors.size())
-      return lhs.neighbors.size() < rhs.neighbors.size() ? -1 : 1;
-    for (auto [left, right] : llvm::zip(lhs.neighbors, rhs.neighbors))
-      if (int order = compareNeighbor(left, right))
-        return order;
-    return 0;
+  std::size_t degree(std::uint32_t vertex) const {
+    return outgoing_[vertex].size() + incoming_[vertex].size();
   }
 
   std::vector<std::uint64_t> refine(std::vector<std::uint64_t> colors) const {
+    if (colors.empty())
+      return colors;
+
+    // Keep cells in color order and contiguous. A signature always starts
+    // with the old color, so only vertices within a cell need to be compared.
+    std::vector<std::size_t> offsets(*llvm::max_element(colors) + 1);
+    for (std::uint64_t color : colors)
+      ++offsets[color];
+    std::vector<std::size_t> cellEnds;
+    std::size_t end = 0;
+    for (std::size_t &offset : offsets) {
+      const std::size_t size = offset;
+      offset = end;
+      end += size;
+      if (size != 0)
+        cellEnds.push_back(end);
+    }
+    std::vector<std::uint32_t> order(colors.size());
+    for (std::uint32_t vertex = 0; vertex < colors.size(); ++vertex)
+      order[offsets[colors[vertex]]++] = vertex;
+
+    offsets.resize(colors.size());
+    std::vector<RefinementNeighbor> neighbors;
+    std::vector<std::size_t> refinedEnds;
+    std::vector<std::uint64_t> refined(colors.size());
     while (true) {
-      std::vector<RefinementSignature> signatures;
-      signatures.reserve(intrinsics_.size());
-      for (std::uint32_t vertex = 0; vertex < intrinsics_.size(); ++vertex) {
-        RefinementSignature signature{colors[vertex], {}};
-        signature.neighbors.reserve(outgoing_[vertex].size() +
-                                    incoming_[vertex].size());
-        for (std::uint32_t ordinal : outgoing_[vertex]) {
-          const CanonicalRelationEdge &edge = edges_[ordinal];
-          signature.neighbors.push_back(
-              {0, edgeLabelRanks_[ordinal], colors[edge.target]});
+      refinedEnds.clear();
+      std::size_t begin = 0;
+      for (std::size_t end : cellEnds) {
+        // A singleton cannot split. Only materialize keys for cells that
+        // still have a choice of order, reusing the same scratch buffer.
+        if (end - begin > 1) {
+          neighbors.clear();
+          for (std::size_t index = begin; index < end; ++index) {
+            const std::uint32_t vertex = order[index];
+            offsets[vertex] = neighbors.size();
+            for (std::uint32_t ordinal : outgoing_[vertex])
+              neighbors.push_back(
+                  {edgeLabelRanks_[ordinal], colors[edges_[ordinal].target]});
+            for (std::uint32_t ordinal : incoming_[vertex])
+              neighbors.push_back({kIncoming | edgeLabelRanks_[ordinal],
+                                   colors[edges_[ordinal].source]});
+            std::sort(neighbors.begin() + offsets[vertex], neighbors.end());
+          }
+          auto key = [&](std::uint32_t vertex) {
+            return llvm::ArrayRef(neighbors).slice(offsets[vertex],
+                                                   degree(vertex));
+          };
+          std::sort(order.begin() + begin, order.begin() + end,
+                    [&](std::uint32_t lhs, std::uint32_t rhs) {
+                      const auto left = key(lhs);
+                      const auto right = key(rhs);
+                      if (left.size() != right.size())
+                        return left.size() < right.size();
+                      return std::lexicographical_compare(
+                          left.begin(), left.end(), right.begin(), right.end());
+                    });
+          for (std::size_t index = begin + 1; index < end; ++index) {
+            refined[order[index - 1]] = refinedEnds.size();
+            if (key(order[index - 1]) != key(order[index]))
+              refinedEnds.push_back(index);
+          }
         }
-        for (std::uint32_t ordinal : incoming_[vertex]) {
-          const CanonicalRelationEdge &edge = edges_[ordinal];
-          signature.neighbors.push_back(
-              {1, edgeLabelRanks_[ordinal], colors[edge.source]});
-        }
-        llvm::sort(signature.neighbors, [](const RefinementNeighbor &lhs,
-                                           const RefinementNeighbor &rhs) {
-          return compareNeighbor(lhs, rhs) < 0;
-        });
-        signatures.push_back(std::move(signature));
+        refined[order[end - 1]] = refinedEnds.size();
+        refinedEnds.push_back(end);
+        begin = end;
       }
-
-      const std::uint64_t previousClassCount =
-          colors.empty()
-              ? 0
-              : *llvm::max_element(colors) + static_cast<std::uint64_t>(1);
-      std::vector<llvm::SmallVector<std::uint32_t>> cells(
-          static_cast<std::size_t>(previousClassCount));
-      for (std::uint32_t vertex = 0; vertex < intrinsics_.size(); ++vertex)
-        cells[colors[vertex]].push_back(vertex);
-
-      std::vector<std::uint64_t> refined(colors.size());
-      std::uint64_t rank = 0;
-      bool hasRank = false;
-      for (auto &cell : cells) {
-        if (cell.empty())
-          continue;
-        llvm::sort(cell, [&](std::uint32_t lhs, std::uint32_t rhs) {
-          return compareSignature(signatures[lhs], signatures[rhs]) < 0;
-        });
-        if (hasRank)
-          ++rank;
-        hasRank = true;
-        refined[cell.front()] = rank;
-        for (std::size_t index = 1; index < cell.size(); ++index) {
-          if (compareSignature(signatures[cell[index - 1]],
-                               signatures[cell[index]]) != 0)
-            ++rank;
-          refined[cell[index]] = rank;
-        }
-      }
-      const std::uint64_t next = hasRank ? rank + 1 : 0;
-      colors = std::move(refined);
-      if (next == previousClassCount)
-        return colors;
+      if (refinedEnds.size() == cellEnds.size())
+        return refined;
+      colors.swap(refined);
+      cellEnds.swap(refinedEnds);
     }
   }
 
@@ -295,25 +284,31 @@ private:
         colors.empty()
             ? 0
             : static_cast<std::size_t>(*llvm::max_element(colors) + 1);
-    std::vector<llvm::SmallVector<std::uint32_t>> cells(cellCount);
-    for (std::uint32_t vertex = 0; vertex < intrinsics_.size(); ++vertex)
-      cells[colors[vertex]].push_back(vertex);
-
-    const llvm::SmallVector<std::uint32_t> *target = nullptr;
-    for (const auto &cell : cells)
-      if (cell.size() > 1 && (!target || cell.size() < target->size()))
-        target = &cell;
-
-    if (!target) {
+    if (cellCount == colors.size()) {
       Leaf leaf;
       leaf.order.resize(intrinsics_.size());
       for (std::uint32_t vertex = 0; vertex < intrinsics_.size(); ++vertex)
-        leaf.order[vertex] = vertex;
-      llvm::sort(leaf.order, [&](std::uint32_t lhs, std::uint32_t rhs) {
-        return colors[lhs] < colors[rhs];
-      });
+        leaf.order[colors[vertex]] = vertex;
       leaf.bytes = serialize(leaf.order);
       return leaf;
+    }
+
+    std::vector<std::uint32_t> target;
+    {
+      std::vector<std::uint32_t> sizes(cellCount);
+      for (std::uint64_t color : colors)
+        ++sizes[color];
+      std::size_t targetColor = 0;
+      std::size_t targetSize = colors.size() + 1;
+      for (std::size_t color = 0; color < sizes.size(); ++color)
+        if (sizes[color] > 1 && sizes[color] < targetSize) {
+          targetColor = color;
+          targetSize = sizes[color];
+        }
+      target.reserve(targetSize);
+      for (std::uint32_t vertex = 0; vertex < colors.size(); ++vertex)
+        if (colors[vertex] == targetColor)
+          target.push_back(vertex);
     }
 
     std::vector<std::uint32_t> parent(intrinsics_.size());
@@ -337,12 +332,12 @@ private:
           for (std::uint32_t vertex = 0; vertex < intrinsics_.size(); ++vertex)
             unite(vertex, permutation[vertex]);
         };
-    for (std::size_t lhs = 0; lhs < target->size(); ++lhs) {
-      const std::uint32_t representative = (*target)[lhs];
+    for (std::size_t lhs = 0; lhs < target.size(); ++lhs) {
+      const std::uint32_t representative = target[lhs];
       if (find(representative) != representative)
         continue;
-      for (std::size_t rhs = lhs + 1; rhs < target->size(); ++rhs) {
-        const std::uint32_t candidate = (*target)[rhs];
+      for (std::size_t rhs = lhs + 1; rhs < target.size(); ++rhs) {
+        const std::uint32_t candidate = target[rhs];
         if (find(candidate) == find(representative))
           continue;
         if (isTranspositionAutomorphism(representative, candidate))
@@ -355,7 +350,7 @@ private:
     Leaf best;
     bool hasBest = false;
     std::vector<bool> exploredOrbits(intrinsics_.size(), false);
-    for (std::uint32_t candidate : *target) {
+    for (std::uint32_t candidate : target) {
       const std::uint32_t orbit = find(candidate);
       if (exploredOrbits[orbit])
         continue;

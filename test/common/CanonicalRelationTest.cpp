@@ -117,6 +117,20 @@ void materializedSymmetricOrderIsIdempotent() {
             "materialized symmetric canonical order was not a fixed point");
 }
 
+void refinementPreservesMaterializedOrder() {
+  const char *test = __func__;
+  const std::vector<std::string> vertices{
+      "leaf", "leaf", "leaf", "leaf", "leaf", "root", "leaf", "leaf"};
+  const std::vector<CanonicalRelationEdge> edges{
+      {0, 5, "z"}, {5, 1, "a"}, {2, 5, "aa"}, {5, 3, ""},
+      {6, 5, "z"}, {5, 7, "a"}, {7, 5, "a"}};
+
+  const auto result = canonicalize(test, vertices, edges);
+  const std::vector<std::uint32_t> expected{4, 0, 6, 2, 3, 1, 7, 5};
+  require(test, result.canonicalOrder == expected,
+          "refinement changed degree, direction, label, or orbit order");
+}
+
 } // namespace
 
 int main() {
@@ -124,6 +138,7 @@ int main() {
   semanticRelationChangeChangesCanonicalResult();
   symmetricGraphProducesACompletePermutation();
   materializedSymmetricOrderIsIdempotent();
+  refinementPreservesMaterializedOrder();
   llvm::outs() << "all canonical relation tests passed\n";
   return EXIT_SUCCESS;
 }

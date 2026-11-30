@@ -2,6 +2,7 @@
 
 #include "Fabric/Artifact/FabricModuleRootView.h"
 #include "Fabric/Artifact/FabricSystemRootView.h"
+#include "FabricTraversalValidation.h"
 
 #include "llvm/ADT/STLExtras.h"
 
@@ -427,8 +428,8 @@ llvm::Error loom::fabric::validateFabricRef(
 //===---------------------------------------------------------------------===//
 
 llvm::Error
-loom::fabric::validateFabricRef(const FabricArtifactView &view,
-                                const FabricPhysicalTraversalRef &ref) {
+loom::fabric::detail::validateTraversalStructure(
+    const FabricArtifactView &view, const FabricPhysicalTraversalRef &ref) {
   // Every traversal first resolves its own structural fields, so an
   // out-of-range ordinal is never reported as a resource-contract failure.
   switch (ref.kind()) {
@@ -504,6 +505,16 @@ loom::fabric::validateFabricRef(const FabricArtifactView &view,
     break;
   }
   }
+  return llvm::Error::success();
+}
+
+llvm::Error
+loom::fabric::validateFabricRef(const FabricArtifactView &view,
+                                const FabricPhysicalTraversalRef &ref) {
+  if (llvm::Error error = detail::validateTraversalStructure(view, ref))
+    return error;
+  if (ref.kind() == FabricPhysicalTraversalKind::PointConnection)
+    return llvm::Error::success();
   // The owning resource contract closes the remaining traversal alternatives:
   // a nonexistent switch turn, a bypass on a non-bypassable FIFO, or a
   // selector pair the PE does not expose.

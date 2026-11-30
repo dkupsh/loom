@@ -10,6 +10,7 @@
 #include "mlir/IR/SymbolTable.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 
@@ -18,6 +19,7 @@
 #include <set>
 #include <system_error>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 
 using namespace mlir;
@@ -30,13 +32,25 @@ llvm::Error invalid(const llvm::Twine &message) {
                                  "fabric_artifact_invalid: " + message);
 }
 
+struct ModuleDomainMemberHash {
+  std::size_t operator()(const NormalizedModuleDomainMember &member) const {
+    return llvm::hash_combine(member.boundary, member.direction, member.owner,
+                              member.role, member.ordinal);
+  }
+};
+
+using MemberIndex =
+    std::unordered_map<NormalizedModuleDomainMember, std::size_t,
+                       ModuleDomainMemberHash>;
+
 std::size_t findOrAddMember(NormalizedModuleDomainRelation &relation,
-                            NormalizedModuleDomainMember member) {
-  auto found = llvm::find(relation.members, member);
-  if (found != relation.members.end())
-    return static_cast<std::size_t>(found - relation.members.begin());
-  relation.members.push_back(member);
-  return relation.members.size() - 1;
+                            MemberIndex &index,
+                            const NormalizedModuleDomainMember &member) {
+  const auto [entry, inserted] =
+      index.try_emplace(member, relation.members.size());
+  if (inserted)
+    relation.members.push_back(member);
+  return entry->second;
 }
 
 llvm::Expected<std::size_t>
@@ -370,6 +384,7 @@ reconstructStoredFabricModuleDomain(::fabric::ModuleOp root) {
   }
 
   relation.assignments.reserve(assignments->size());
+  MemberIndex memberIndex;
   for (const ModuleDomainAssignment &assignment : *assignments) {
     if (assignment.slot.module != module)
       return invalid("Module domain assignment selects a foreign Module");
@@ -382,7 +397,7 @@ reconstructStoredFabricModuleDomain(::fabric::ModuleOp root) {
     if (!member)
       return member.takeError();
     relation.assignments.push_back(
-        {findOrAddMember(relation, std::move(*member)), *slot});
+        {findOrAddMember(relation, memberIndex, *member), *slot});
   }
   return relation;
 }
@@ -448,13 +463,15 @@ llvm::Expected<NormalizedModuleDomainRelation> normalizeFabricModuleDomain(
          ++ordinal)
       relation.slots.push_back({kind, ordinal});
 
+  MemberIndex memberIndex;
   const auto append = [&](NormalizedModuleDomainMember member,
                           FabricClockResetKind kind,
                           FabricOrdinal ordinal) -> llvm::Error {
     auto slot = findSlot(relation, kind, ordinal);
     if (!slot)
       return slot.takeError();
-    relation.assignments.push_back({findOrAddMember(relation, member), *slot});
+    relation.assignments.push_back(
+        {findOrAddMember(relation, memberIndex, member), *slot});
     return llvm::Error::success();
   };
   if (llvm::Error error = authoring.visitAssignments(
