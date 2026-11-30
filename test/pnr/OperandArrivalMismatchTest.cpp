@@ -3,6 +3,7 @@
 #include "CorrectionObservationTestSupport.h"
 
 #include "ADG/Builtin.h"
+#include "Common/BlobStore.h"
 #include "Config/ResolvedConfig.h"
 #include "Dataflow/IR/DataflowCanonicalArtifact.h"
 #include "Fabric/Artifact/FabricSystemRootView.h"
@@ -849,10 +850,13 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
 
 } // namespace
 
-void partialCandidateWorkflow() {
+void partialCandidateWorkflow(
+    const loom::pnr::test::CorrectionPolicyFixture *fixture) {
   using namespace loom::pnr::test::fixture;
-  TemporaryDirectory directory;
-  ArtifactStore store(directory.path());
+  std::optional<TemporaryDirectory> directory;
+  if (!fixture)
+    directory.emplace();
+  ArtifactStore store(fixture ? fixture->artifactStore : directory->path());
   auto context = makeContext();
   const auto artifact = buildLengtheningJoin(context);
   (void)take(::dataflow::publishCanonicalDataflow(artifact, store));
@@ -1222,6 +1226,23 @@ void partialCandidateWorkflow() {
                    "projection(spatial_transfer_attachment) subject(" +
                    subject + ">) admissible_domain([" + values + "])\n";
   }
+  if (fixture) {
+    search.completionGoal = ResolvedPnrCompletionGoal::ExhaustConfiguredWork;
+    auto &correction = std::get<ResolvedPnrCorrectionPolicy>(
+        std::get<ResolvedSpatialPnrSlotSearch>(search.searchMode));
+    correction.stepLimitFloor = 32;
+    correction.noProgressStepLimit = 32;
+    const auto frozen = freeze(learned, portClauses);
+    const auto timing =
+        take(loom::fabric::projectNormalizedFabricPhysicalTimingProfile(
+            fabric.view()));
+    const auto timingRef =
+        take(loom::fabric::publishFabricPhysicalTimingProfile(timing, store));
+    loom::pnr::test::checkCorrectionPolicyInference(
+        *fixture, resolved, learned, frozen,
+        loom::pnr::test::correctionProblemRef(*frozen, timingRef), store);
+    return;
+  }
   const auto learnedProblem = freeze(learned, portClauses);
   const auto selected = published->computeBinding(0);
   const auto value = learnedProblem->bindingRelations().computeChoiceOrdinal(
@@ -1413,10 +1434,11 @@ void partialCandidateWorkflow() {
   comparePartialState(unrouted.candidate(), *completeHandoff->candidate);
   requireSuccess(completeHandoff->candidate->verify());
 
-  const auto invoke =
-      [&](const FrozenSpatialPnrProblemHandle &frozen,
-          const SpatialPnrCorrectionInputs &decisions,
-          std::optional<std::uint64_t> memory) -> SpatialPnrGenerationOutcome {
+  const auto invoke = [&](const FrozenSpatialPnrProblemHandle &frozen,
+                          const SpatialPnrCorrectionInputs &decisions,
+                          std::optional<std::uint64_t> memory,
+                          SpatialPathFinderSeedHandoffHandle seed =
+                              nullptr) -> SpatialPnrGenerationOutcome {
     const auto timing =
         take(loom::fabric::projectNormalizedFabricPhysicalTimingProfile(
             fabric.view()));
@@ -1432,6 +1454,7 @@ void partialCandidateWorkflow() {
     inputs.preparedActiveProblem = frozen;
     inputs.executionBudget.memoryBytes = memory;
     inputs.correction = &decisions;
+    inputs.preparedCanonicalSeed = std::move(seed);
     return generateSpatialMappings(inputs);
   };
 
@@ -1479,23 +1502,25 @@ void partialCandidateWorkflow() {
       resolved, learned, *exhaustive, *environmentRefusal,
       *environmentUnconstrained, *environmentFixed, environmentTimingRef,
       action, store);
-  std::array<std::vector<SpatialCorrectionAction>, 4> recorded;
-  std::array<std::optional<SpatialCorrectionEnding>, 4> endings;
-  const auto decode = [&](std::uint32_t attempt, const SpatialCorrectionRun &) {
-    require(attempt < recorded.size(),
-            "correction decoder saw a foreign ordinal");
-    return llvm::Expected<SpatialCorrectionAction>(action);
-  };
-  const auto record = [&](std::uint32_t attempt,
-                          llvm::ArrayRef<SpatialCorrectionAction> decisions,
-                          std::optional<SpatialCorrectionEnding> ending) {
-    recorded[attempt].assign(decisions.begin(), decisions.end());
-    endings[attempt] = ending;
-  };
-  const SpatialPnrCorrectionInputs inference{
-      SpatialCorrectionInference{decode, 8192}, record};
-  const auto inferred = invoke(exhaustive, inference, std::nullopt);
-  const auto *generated = std::get_if<GeneratedSpatialMappings>(&inferred);
+  const std::array decisions{action};
+  std::array<std::optional<SpatialRecordedCorrectionSlot>, 4> slots;
+  slots.fill(SpatialRecordedCorrectionSlot{
+      decisions, SpatialCorrectionEnding::StepLimitReached});
+  const SpatialPnrCorrectionInputs recordedInputs{
+      std::nullopt, SpatialCorrectionReplay{slots}, {}};
+  auto bothInputs = recordedInputs;
+  const loom::BlobStore unusedBlobs("unused");
+  bothInputs.policyBundle.emplace(SpatialCorrectionPolicyInput{
+      tailConstraints.reference(), std::cref(unusedBlobs)});
+  const auto both = invoke(exhaustive, bothInputs, std::nullopt);
+  const auto *badCardinality = std::get_if<InvalidSpatialPnrGeneration>(&both);
+  require(badCardinality &&
+              badCardinality->accounting == SpatialPnrGenerationAccounting{} &&
+              llvm::StringRef(badCardinality->diagnostic)
+                  .contains("requires one policy bundle or correction trace"),
+          "learned correction admitted both inputs");
+  const auto replayed = invoke(exhaustive, recordedInputs, std::nullopt);
+  const auto *generated = std::get_if<GeneratedSpatialMappings>(&replayed);
   if (!generated) {
     std::visit(
         [](const auto &outcome) {
@@ -1506,7 +1531,7 @@ void partialCandidateWorkflow() {
                         std::is_same_v<T, UnsupportedSpatialPnrGeneration>)
             llvm::errs() << outcome.diagnostic << '\n';
         },
-        inferred);
+        replayed);
     fail("correction handoff did not publish through builtin closure");
   }
   require(generated->candidates.size() == 1 &&
@@ -1522,11 +1547,18 @@ void partialCandidateWorkflow() {
   require(finalized.view().computeBindings().size() == 1,
           "correction did not publish an independently imported Mapping");
 
-  std::array<std::optional<SpatialRecordedCorrectionSlot>, 4> slots;
-  for (std::size_t i = 0; i < slots.size(); ++i)
-    slots[i] = SpatialRecordedCorrectionSlot{recorded[i], endings[i]};
-  const SpatialPnrCorrectionInputs recordedInputs{
-      SpatialCorrectionReplay{slots}, {}};
+  const auto transferredSeed =
+      invoke(exhaustive, recordedInputs, std::nullopt,
+             std::make_shared<SpatialPathFinderSeedHandoff>());
+  const auto *rejectedSeed =
+      std::get_if<InvalidSpatialPnrGeneration>(&transferredSeed);
+  require(rejectedSeed &&
+              rejectedSeed->reason ==
+                  InvalidSpatialPnrGenerationReason::FrozenInput &&
+              rejectedSeed->accounting == SpatialPnrGenerationAccounting{} &&
+              llvm::StringRef(rejectedSeed->diagnostic)
+                  .contains("does not accept a transferred seed"),
+          "learned correction admitted a transferred seed");
   const auto reserved = invoke(exhaustive, recordedInputs, 1);
   const auto *restoredMappings =
       std::get_if<GeneratedSpatialMappings>(&reserved);
@@ -1546,7 +1578,7 @@ void partialCandidateWorkflow() {
           "recordedInputs executed an omitted restart while resolving memory");
 
   const std::array<SpatialCorrectionAction, 1> unsupportedTrace = {{{1, 0}}};
-  slots[0] = SpatialRecordedCorrectionSlot{unsupportedTrace, endings[1]};
+  slots[0] = SpatialRecordedCorrectionSlot{unsupportedTrace, slots[1]->ending};
   const auto mismatched = invoke(exhaustive, recordedInputs, std::nullopt);
   const auto *invalid = std::get_if<InvalidSpatialPnrGeneration>(&mismatched);
   require(invalid &&
@@ -1555,7 +1587,10 @@ void partialCandidateWorkflow() {
               invalid->accounting.correctionSteps == 3,
           "replay charged an unsupported recorded action");
 
-  const auto noCompletion = invoke(refusedProblem, inference, std::nullopt);
+  slots.fill(SpatialRecordedCorrectionSlot{
+      decisions, SpatialCorrectionEnding::NoProgressLimitReached});
+  const auto noCompletion =
+      invoke(refusedProblem, recordedInputs, std::nullopt);
   const auto *incomplete =
       std::get_if<IncompleteSpatialPnrGeneration>(&noCompletion);
   require(incomplete && incomplete->accounting.preparedSeeds == 0 &&

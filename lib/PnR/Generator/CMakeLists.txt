@@ -14,6 +14,9 @@ add_mlir_library(LoomPnRGenerator
   LoomPnRCpSat
   LoomFabricArtifact
   LLVMSupport
+
+  PRIVATE
+  LoomEvaluation
 )
 
 target_include_directories(LoomPnRGenerator PRIVATE

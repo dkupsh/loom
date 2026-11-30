@@ -9,7 +9,7 @@ set(_torch_wheel_version "${CMAKE_MATCH_1}+${CMAKE_MATCH_2}")
 
 function(loom_add_policy_runtime target)
   add_library(${target} STATIC ScriptedPolicy.cpp ScriptedPolicyArchive.cpp
-    ScriptedPolicyArchitecture.cpp)
+    ScriptedPolicyArchitecture.cpp ScriptedPolicyMemory.cpp)
   set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON
     CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
   target_compile_options(${target} PRIVATE -fexceptions -frtti)

@@ -1,5 +1,6 @@
 // loomml._core.correction: the correction environment's native boundary.
 
+#include "Common/BlobStore.h"
 #include "Config/ResolvedConfig.h"
 #include "Evaluation/ModelParameterBundle.h"
 #include "Fabric/Identity/FabricRefBytes.h"
@@ -12,11 +13,13 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
 #include <pthread.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -24,6 +27,8 @@
 namespace nb = nanobind;
 
 namespace loomml {
+void bindSpatialPnrOutcomes(nb::module_ &module);
+
 namespace {
 
 using namespace loom;
@@ -280,6 +285,57 @@ struct ConfigBytes final {
 
   CorrectionConfigBytes view() const { return {descriptor, bytes, digest}; }
 };
+
+SpatialPnrGenerationOutcome
+generateSpatial(const CorrectionProblemRef &problem, const ConfigBytes &config,
+                const ArtifactStore &store, const BlobStore *blobs,
+                const std::optional<ArtifactRootReference> &policyBundle,
+                std::uint32_t workers,
+                std::optional<std::uint64_t> maximumCandidatePublications,
+                std::optional<std::uint64_t> timeoutMs) {
+  SpatialPnrCorrectionInputs correction;
+  if (policyBundle) {
+    if (!blobs)
+      return InvalidSpatialPnrGeneration{
+          InvalidSpatialPnrGenerationReason::FrozenInput,
+          {},
+          "a policy bundle requires a Blob Store"};
+    correction.policyBundle.emplace(
+        SpatialCorrectionPolicyInput{*policyBundle, std::cref(*blobs)});
+  }
+
+  using Clock = std::chrono::steady_clock;
+  using Milliseconds = std::chrono::milliseconds;
+  auto deadline = Clock::time_point::max();
+  ExecutionControlView control;
+  if (timeoutMs) {
+    const auto now = Clock::now();
+    const auto maximum =
+        std::chrono::duration_cast<Milliseconds>(deadline - now).count();
+    if (*timeoutMs > static_cast<std::uint64_t>(maximum))
+      return InvalidSpatialPnrGeneration{
+          InvalidSpatialPnrGenerationReason::FrozenInput,
+          {},
+          "the Spatial timeout is unrepresentable"};
+    deadline = now + Milliseconds(*timeoutMs);
+    control = ExecutionControlView{
+        &deadline,
+        [](const void *context) {
+          return Clock::now() >=
+                 *static_cast<const Clock::time_point *>(context);
+        },
+        [](const void *context) -> std::optional<Clock::duration> {
+          return std::max(Clock::duration::zero(),
+                          *static_cast<const Clock::time_point *>(context) -
+                              Clock::now());
+        }};
+  }
+  return unlocked([&] {
+    return generateSpatialMappingsFromRefs(
+        problem, config.view(), store, policyBundle ? &correction : nullptr,
+        workers, maximumCandidatePublications, control);
+  });
+}
 
 struct RootRecipe final {
   CorrectionRootRecipe value;
@@ -1884,6 +1940,17 @@ void bindCorrection(nb::module_ &core) {
   bindValues(module);
   bindEnvironment(module);
   bindFailureTable(module);
+  bindSpatialPnrOutcomes(module);
+  nb::class_<BlobStore>(module, "BlobStore")
+      .def("__init__", [](BlobStore *self, const std::string &root) {
+        new (self) BlobStore(root);
+      });
+  core.def("generate_spatial_mappings", &generateSpatial, nb::arg("problem"),
+           nb::arg("config"), nb::arg("artifact_store"),
+           nb::arg("blob_store").none() = nb::none(),
+           nb::arg("policy_bundle").none() = nb::none(), nb::arg("workers") = 1,
+           nb::arg("maximum_candidate_publications").none() = nb::none(),
+           nb::arg("timeout_ms").none() = nb::none());
 }
 
 } // namespace loomml

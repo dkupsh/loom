@@ -1,10 +1,10 @@
-#include "SystemCandidateFixture.h"
 #include "PnR/System/SystemCandidateState.h"
 #include "ADG/Builtin.h"
 #include "Common/ArtifactLocalReference.h"
 #include "Common/ArtifactStore.h"
 #include "Common/BlobStore.h"
 #include "Config/ResolvedConfig.h"
+#include "CorrectionEnvironmentTestSupport.h"
 #include "DSE/CandidateGenerator.h"
 #include "DSE/ResourceTimeFrontier.h"
 #include "DSE/SystemCompositionCandidateGenerator.h"
@@ -35,6 +35,7 @@
 #include "PnR/System/SystemPnrGenerator.h"
 #include "PnR/System/SystemPnrProblem.h"
 #include "PnR/System/SystemPnrSearchDomain.h"
+#include "SystemCandidateFixture.h"
 #include "SystemCandidateStateTestSupport.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -71,7 +72,8 @@ using namespace loom::pnr::test::fixture;
 
 void memoryServiceWorkflow();
 void operandArrivalWorkflow();
-void partialCandidateWorkflow();
+void partialCandidateWorkflow(
+    const loom::pnr::test::CorrectionPolicyFixture *fixture = nullptr);
 
 void graphBindingWorkflow() {
   using loom::pnr::test::countOccurrences;
@@ -1737,6 +1739,12 @@ void graphBindingWorkflow() {
 }
 
 int main(int argc, char **argv) {
+  if (argc == 6 && llvm::StringRef(argv[1]) == "correction-policy-fixture") {
+    const loom::pnr::test::CorrectionPolicyFixture fixture{argv[2], argv[3],
+                                                           argv[4], argv[5]};
+    partialCandidateWorkflow(&fixture);
+    return EXIT_SUCCESS;
+  }
   if (argc != 2)
     fail("expected one workflow name");
   const llvm::StringRef workflow(argv[1]);

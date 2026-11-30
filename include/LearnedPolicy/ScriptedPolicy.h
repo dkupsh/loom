@@ -5,7 +5,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string_view>
+
+namespace loom::pnr {
+struct CorrectionCandidateSet;
+struct CorrectionObservation;
+} // namespace loom::pnr
 
 namespace loom::learned {
 
@@ -30,6 +36,56 @@ inline constexpr std::size_t maximumCorrectionPolicyPayloadBytes =
 
 using ScriptedPolicyDigest = std::array<std::uint8_t, 32>;
 class ScriptedPolicy;
+class CorrectionSamplingStream;
+
+struct CorrectionInferenceShape final {
+  std::uint64_t nodes;
+  std::uint64_t arcs;
+  std::uint64_t anchors;
+  std::uint64_t domain;
+};
+
+struct CorrectionInferenceMemory final {
+  std::uint64_t sharedBytes;
+  std::uint64_t workerBytes;
+};
+
+/// The adopted archive and loaded model are shared by all restart workers.
+/// The shape bounds both exported calls for a single worker.
+[[nodiscard]] std::optional<CorrectionInferenceMemory>
+boundCorrectionInference(const ScriptedPolicy &policy,
+                         CorrectionInferenceShape shape) noexcept;
+
+/// Obtain one invocation seed from the inference runtime's entropy source.
+[[nodiscard]] std::optional<std::uint64_t> correctionSamplingSeed() noexcept;
+
+[[nodiscard]] std::shared_ptr<CorrectionSamplingStream>
+createCorrectionSamplingStream(std::uint64_t seed) noexcept;
+
+enum class CorrectionScoringError {
+  None,
+  InvalidScoreTensor,
+  InvalidLogit,
+  TorchFailure,
+  InternalError,
+  Unsupported,
+};
+
+struct CorrectionScoringResult final {
+  CorrectionScoringError error;
+  std::int32_t anchor = 0;
+  std::int32_t value = 0;
+};
+
+using CorrectionCandidateProjection = pnr::CorrectionCandidateSet (*)(
+    const pnr::CorrectionObservation &, std::int32_t);
+
+/// Samples one action from the two exported factors in order. The projection
+/// is the native candidate-set owner and is called only for the sampled anchor.
+[[nodiscard]] CorrectionScoringResult sampleCorrectionAction(
+    const ScriptedPolicy &policy, CorrectionSamplingStream &sampling,
+    const pnr::CorrectionObservation &observation, std::int32_t anchors,
+    CorrectionCandidateProjection project) noexcept;
 
 struct ScriptedPolicyDigests {
   ScriptedPolicyDigest architecture{};

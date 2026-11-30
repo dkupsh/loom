@@ -350,6 +350,15 @@ problemJson(const ::dataflow::CanonicalDataflowArtifact &dataflowArtifact,
 
 int main(int argc, char **argv) {
   const bool corpus = argc == 3 && llvm::StringRef(argv[2]) == "--corpus";
+  if (argc == 4 && llvm::StringRef(argv[2]) == "--verify-spatial") {
+    const auto identity = take(ArtifactIdentity::fromBytes(
+        llvm::arrayRefFromStringRef(llvm::fromHex(argv[3]))));
+    const auto schema = lmapping::mappingArtifactSchema;
+    (void)take(lmapping::importSpatialMapping(
+        {schema.identity.str(), schema.version, identity},
+        ArtifactStore(argv[1])));
+    return 0;
+  }
   if (argc != 2 && !corpus)
     fail("usage: loom-correction-environment-fixture <store-directory> "
          "[--corpus]");

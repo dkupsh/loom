@@ -12,7 +12,8 @@ namespace loom::learned {
 ScriptedPolicyDigestResult
 digestArchitecture(caffe2::serialize::PyTorchStreamReader &reader,
                    const torch::jit::Module &module,
-                   ScriptedPolicyArchiveHashes hashes);
+                   ScriptedPolicyArchiveHashes hashes,
+                   std::uint64_t *moduleTensorBytes = nullptr);
 
 } // namespace loom::learned
 

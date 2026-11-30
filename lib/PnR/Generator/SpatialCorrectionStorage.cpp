@@ -1,7 +1,9 @@
 #include "SpatialCorrectionStorage.h"
 
 #include "Observation/CorrectionObservationInternal.h"
+#include "PnR/SpatialPnrStages.h"
 #include "SpatialBindingRelationModel.h"
+#include "SpatialMemoryConstraintModel.h"
 #include "SpatialProgressIndex.h"
 #include "SpatialRecurrenceTimingInternal.h"
 #include "SpatialTagAssignmentState.h"
@@ -116,29 +118,28 @@ boundObservation(const FrozenSpatialPnrProblem &problem, const Dimensions &d) {
 
   ByteBound bytes;
   bytes.add(sizeof(CorrectionObservation) + sizeof(CorrectionCandidateSet));
-  // The worker copies static columns exactly. Include a simultaneous
-  // module-input copy, even for columns omitted from that interface.
-  std::apply([&](const auto &...cols) {
-    (bytes.add(2 * columnWidth<std::decay_t<decltype(cols)>>(), {nodes}), ...);
-  }, base.nodes.columns());
+  // The worker copies static columns exactly.
+  std::apply(
+      [&](const auto &...cols) {
+        (bytes.add(columnWidth<std::decay_t<decltype(cols)>>(), {nodes}), ...);
+      },
+      base.nodes.columns());
   constexpr auto arcWidth = 2 * sizeof(CorrectionNodeIndex) +
                             sizeof(std::int8_t) + sizeof(std::int16_t);
   // A growing vector may have its old and doubled allocations live during
-  // append. Add one dense module-input copy independently.
-  bytes.add(4 * arcWidth, {arcs});
+  // append.
+  bytes.add(3 * arcWidth, {arcs});
   bytes.add(sizeof(base.global));
   bytes.add(sizeof(std::uint8_t), {base.classSupport.size()});
   bytes.add(2 * sizeof(CorrectionNodeIndex) + sizeof(CorrectionContextOrdinal),
             {exclusions});
 
   // Candidate columns are reserved once at the anchor's exact domain size.
-  // Include their module-input copy plus the two float output buffers.
   constexpr auto candidateWidth =
       sizeof(CorrectionNodeIndex) + sizeof(CorrectionContextOrdinal) +
       columnWidth<decltype(CorrectionCandidateSet::features)>() +
       sizeof(std::int8_t) + sizeof(bool);
-  bytes.add(2 * candidateWidth + sizeof(float), {domain});
-  bytes.add(sizeof(float), {d.anchors});
+  bytes.add(candidateWidth, {domain});
 
   // Both adjacency lists own one vector per node and at most one node
   // index per directed arc in each list. Bound transient allocation growth
@@ -345,7 +346,8 @@ boundCandidateCapture(const FrozenSpatialPnrProblem &p, const Dimensions &d) {
 llvm::Expected<SpatialCorrectionStorageBounds>
 boundSpatialCorrectionStorage(const FrozenSpatialPnrProblem &problem) {
   const auto d = dimensions(problem);
-  auto sharedObservation = boundSharedObservation(problem.correctionObservation());
+  const auto &layout = problem.correctionObservation();
+  auto sharedObservation = boundSharedObservation(layout);
   if (!sharedObservation)
     return sharedObservation.takeError();
   auto observation = boundObservation(problem, d);
@@ -379,8 +381,107 @@ boundSpatialCorrectionStorage(const FrozenSpatialPnrProblem &problem) {
   auto total = worker.finish();
   if (!total)
     return total.takeError();
-  return SpatialCorrectionStorageBounds{*sharedObservation, *observation,
-                                        *decisions, *snapshot, *capture, *total};
+  return SpatialCorrectionStorageBounds{*sharedObservation,
+                                        *observation,
+                                        *decisions,
+                                        *snapshot,
+                                        *capture,
+                                        *total,
+                                        {layout.base.nodes.kind.size(),
+                                         layout.maximumArcs, d.anchors,
+                                         layout.maximumDomain}};
+}
+
+llvm::Expected<std::uint64_t> boundSpatialCorrectionBuiltinScratch(
+    const FrozenSpatialPnrProblem &problem,
+    const SpatialCorrectionStorageBounds &correction) {
+  const auto d = dimensions(problem);
+  const auto &search = problem.config().policy().search;
+  const auto &routing = problem.routing();
+  const auto &relations = problem.bindingRelations().relations();
+  const auto choices = relations.decisionChoiceOffsets();
+  const auto &memory = problem.memory();
+  const auto endpointSearch = EndpointRouteSearchScratch::retainedStorageBound(
+      endpointRoutingGraphView(routing.topology()),
+      d.sinks == 0 ? 0 : search.routing.endpointExpansionLimit);
+  if (!endpointSearch)
+    return llvm::createStringError(std::errc::value_too_large,
+                                   "endpoint search storage bound overflows");
+
+  ByteBound executor;
+  executor.add(*endpointSearch);
+  // Per-owner marks, staging arrays, and journals in the candidate
+  // transaction, route-cost projection and PathFinder workspace.
+  constexpr auto indexedRowBytes = 32 * sizeof(std::uint64_t);
+  for (const auto count :
+       {d.nets, d.sinks, d.endpoints, d.traversals, d.tagDomains,
+        std::uint64_t(routing.routingArcs().size()),
+        std::uint64_t(routing.routeClaims().size()),
+        std::uint64_t(problem.resources().capacityDimensions().size()),
+        std::uint64_t(problem.bindingRelations().decisionCount()),
+        std::uint64_t(problem.constraints().resolvedNoGoodLiterals().size())})
+    executor.add(indexedRowBytes, {count});
+  executor.add(sizeof(RouteTreeTransactionScratch), {d.nets});
+  // Minimum per-net tables and copies of route, tag, progress and handshake
+  // data in transaction rollback, route-cost staging, and cold verification.
+  executor.add(4, {correction.candidateCaptureBytes});
+  // A negotiation probe can retain undo records from successive route-tree
+  // replacements before the candidate transaction closes.
+  executor.add(8, {correction.routedSnapshotBytes,
+                   search.routing.negotiationIterationLimit});
+  executor.add(indexedRowBytes, {search.routing.noProgressTrendWindow});
+  // Relation projection supports index each member's complete choice set.
+  executor.add(indexedRowBytes, {choices.back()});
+  for (const auto &relation : relations.relations()) {
+    executor.add(indexedRowBytes, {relation.valueCapacityCount});
+    for (const auto &member : relations.members(relation))
+      executor.add(indexedRowBytes,
+                   {choices[member.decision + 1] - choices[member.decision]});
+  }
+  auto actionExecutor = executor.finish();
+  if (!actionExecutor)
+    return actionExecutor.takeError();
+
+  ByteBound worker;
+  worker.add(sizeof(SpatialRestartTailScratch));
+  // Closure and correction have distinct executors. The handoff restorer
+  // can coexist with correction, but ends before the tail begins.
+  const auto &repair = search.exactRepair;
+  const bool exactRepair = repair.kind != ResolvedPnrExactRepairKind::Disabled;
+  worker.add(exactRepair ? 3 : 2, {*actionExecutor});
+  if (exactRepair) {
+    worker.add(indexedRowBytes, {d.compute + d.memory});
+    worker.add(indexedRowBytes, {choices.back()});
+    worker.add(2 * sizeof(SpatialFixedTerminalCutCertificate),
+               {repair.maxSolverCalls});
+    worker.add(2 * sizeof(SpatialFixedTerminalCutNet),
+               {repair.maxSolverCalls, d.nets});
+  }
+
+  // Local-transfer adoption retains its Action domain and option list while
+  // running closure's executor. Transport choices include source-to-sink and
+  // subtree Alternatives over the full frozen endpoint domain.
+  constexpr auto actionRowBytes =
+      4 * (sizeof(SpatialMappingAction) + sizeof(SpatialActionChoiceRange));
+  worker.add(actionRowBytes, {d.nets, d.endpoints});
+  worker.add(actionRowBytes, {d.sinks});
+  worker.add(actionRowBytes, {choices.back()});
+  worker.add(actionRowBytes, {problem.localTransfers().options().size()});
+  worker.add(actionRowBytes,
+             {problem.handshake().memoryOperationPlans().size()});
+  worker.add(actionRowBytes,
+             {memory.rootedUses().size(), memory.dispatchOptions().size()});
+  worker.add(actionRowBytes,
+             {memory.exposures().size(), memory.exposureOptions().size()});
+  for (PnrIndex binding = 0; binding < memory.logicalBindings().size();
+       ++binding) {
+    auto count =
+        problem.memoryConstraints().logicalBindingChoiceCapacity(binding);
+    if (!count)
+      return count.takeError();
+    worker.add(actionRowBytes, {*count});
+  }
+  return worker.finish();
 }
 
 } // namespace loom::pnr::detail

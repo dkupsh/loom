@@ -4,7 +4,8 @@ if(NOT EXISTS "${_nanobind}/ext/robin_map/include")
 endif()
 add_subdirectory("${_nanobind}" nanobind EXCLUDE_FROM_ALL)
 
-nanobind_add_module(_core NB_STATIC Core.cpp CoreCorrection.cpp CoreCorpus.cpp)
+nanobind_add_module(_core NB_STATIC Core.cpp CoreCorrection.cpp CoreCorpus.cpp
+  CoreSpatialPnr.cpp)
 target_compile_options(_core PRIVATE -fexceptions -frtti)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   # CXX_LINKER_LAUNCHER restricts the export table. Older CMake ignores the

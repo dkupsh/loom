@@ -88,6 +88,23 @@ under the rules of [Input Admission](spec-pnr.md#input-admission). Strict
 import follows the one bundle import rule of
 [Model Parameters and Training](spec-dse-feedback.md#model-parameters-and-training).
 
+The ordinary native invocation takes the bundle's exact Artifact reference
+and its Blob Store. It checks the root's contract before adopting the
+payload. A caller that has already imported the bundle may hand over that
+adopted handle with its exact reference. Admission checks the handle and
+reference agree. It also checks the configured step bound against the total
+realization count before freezing the problem.
+
+The Python harness exposes this invocation as
+`loomml._core.generate_spatial_mappings`. It takes the exact problem
+references, canonical Spatial config bytes, and the Artifact Store. For
+inference it also takes a Blob Store and the bundle reference. Annealing
+uses the same entry point without a bundle. The invocation returns a typed
+Spatial PnR outcome with accounting and any published Mapping references.
+Refused root content returns `Invalid(FrozenInput)` and an Artifact Store
+I/O failure returns `InternalError` with an Artifact I/O abort. An interrupted
+result includes the owner's complete interruption snapshot.
+
 The contract's observation has static checks over the frozen problem.
 `OutOfCatalog` identifies an operation absent from the operation table.
 `ObservationUnrepresentable { member }` identifies a member whose column,
@@ -351,8 +368,12 @@ that order:
 1. an anchor, the software element;
 2. then one of its choices, the hardware element.
 
-Sampling uses the inference runtime's own random source. It is not
-reproducible, and it need not be. A masked entry's score is exactly negative
+Each factor uses Gumbel-max over its supported rows. Sampling uses the
+inference runtime's own random source. An invocation
+draws a fresh seed and derives independent generator streams from that
+seed, the problem and search seed, and the restart ordinal. Worker scheduling
+does not assign or consume another restart's draws. Replaying decisions
+remains the reproducibility contract. A masked entry's score is exactly negative
 infinity, as the contract's
 [Action Distribution](spec-ml-correction-policy.md#action-distribution)
 defines, and every supported entry's score is finite. A score that breaks
@@ -399,6 +420,11 @@ classified once the prefix closes, whenever it occurred; when the prefix
 never closes, it is an `InternalError`. A failure
 the builtin keeps globally fatal, such as an accounting failure, remains an
 `InternalError` wherever it occurs.
+
+The correction transition callback supplies decisions and an ending before
+publication finalization. The invocation reducer owns slot stop
+classification after finalization and prefix closure, including
+interruption during a pending finalization.
 
 Every inference invocation that passes Input Admission publishes its slots'
 traces as one `SpatialCorrectionTrace` Artifact with its terminal outcome,
@@ -672,12 +698,19 @@ planned. A planned step's probe then follows the builtin interruption rules:
 an interrupted probe rolls back, its step stays unconsumed, and the trace does
 not record it.
 
-Worker memory admission charges the adopted policy parameters once per
-invocation, because workers share them read-only. It does not measure
-correction storage from restart zero. Each worker's correction storage is
-bounded deterministically:
+Worker memory admission charges the retained policy archive and loaded
+module once per invocation, because workers share them read-only. The
+policy runtime bounds the scoring tensors and sampling storage from the
+adopted model dimensions and the frozen node, arc, anchor, and domain bounds.
+The reservation also includes the builtin Action executor and restart tail,
+including closure and enabled exact-repair scratch. Their reservation uses the
+frozen domains and search limits. An unrepresentable reservation or an execution
+grant that cannot admit one worker's full reservation is refused before any
+restart work. Inference uses the full reservation to allocate workers without
+running a calibration restart. Each worker's correction storage is bounded
+deterministically:
 
-* the observation and inference buffers are sized by the frozen problem;
+* native observation buffers are sized by the frozen problem;
 * the decision trace holds at most the step limit decisions; and
 * the three retained incumbents are each bounded by their retained
   representation: a fully routed snapshot by frozen-problem bounds on all of
@@ -686,11 +719,10 @@ bounded deterministically:
   paths, and its tag entries; and the candidate capture by one candidate
   state.
 
-The retained-scratch estimate adds these bounds to the builtin estimate. A
-memory reservation is an execution control: it can change only the worker
-count, and the result of an uninterrupted execution never depends on it. A replay whose restart zero is not `Completed`
-therefore allocates workers without the reservation's restart-zero estimate,
-and never executes an omitted slot to obtain it.
+Replay adds these native correction bounds to the builtin retained-scratch
+estimate. The result of an uninterrupted replay never depends on the allocated
+worker count. A replay whose restart zero is not `Completed` skips restart-zero
+calibration and never executes an omitted slot to obtain an estimate.
 
 Each slot plans and consumes one `SeedAttempt` at its slot boundary. The
 start state's bindings charge only their probes' units, and

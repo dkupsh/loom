@@ -23,6 +23,14 @@ struct CorrectionProblemRef final {
   }
 };
 
+/// Resolves the ordinary Spatial invocation's exact inputs in the store.
+SpatialPnrGenerationOutcome generateSpatialMappingsFromRefs(
+    const CorrectionProblemRef &problem, CorrectionConfigBytes config,
+    const ArtifactStore &store, const SpatialPnrCorrectionInputs *correction,
+    std::uint32_t workers,
+    std::optional<std::uint64_t> maximumCandidatePublications,
+    ExecutionControlView control = {}, ExecutionResourceBudget budget = {});
+
 using CorrectionRealizationKey =
     std::variant<mapping::TechComputeRealizationRef,
                  mapping::TechMemoryRealizationRef>;

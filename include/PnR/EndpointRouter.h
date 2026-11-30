@@ -232,6 +232,10 @@ public:
   }
   std::size_t heuristicCacheRetainedBytes() const;
   std::size_t retainedStorageBytes() const;
+  /// Bounds one search workspace, including the timing labels and the cache.
+  static std::optional<std::uint64_t>
+  retainedStorageBound(EndpointRoutingGraphView graph,
+                       std::uint64_t endpointExpansionLimit);
 
 private:
   friend class SpatialNetRouterScratch;

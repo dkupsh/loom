@@ -1,0 +1,4 @@
+# REQUIRES: loom-cpu-policy, torch-python, loomml-installed
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: %loom-correction-policy-contract-test --sample-factors
+# RUN: env CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 %python -BI %S/correction_policy_inference.py %loomml_site %loom-correction-environment-fixture %loom-system-candidate-state-test %loom-correction-policy-contract-test %t

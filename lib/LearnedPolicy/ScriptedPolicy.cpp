@@ -1,10 +1,18 @@
 #include "LearnedPolicy/ScriptedPolicy.h"
-#include "ScriptedPolicyArchitecture.h"
 
+#include "CategoricalFactor.h"
+#include "PnR/CorrectionObservationData.h"
+#include "ScriptedPolicyArchitecture.h"
+#include "ScriptedPolicyMemory.h"
+
+#include <ATen/CPUGeneratorImpl.h>
 #include <torch/script.h>
 
+#include <algorithm>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
+#include <mutex>
 #include <string>
 #include <utility>
 
@@ -12,10 +20,19 @@ namespace loom::learned {
 
 class ScriptedPolicy {
 public:
-  explicit ScriptedPolicy(torch::jit::Module module)
-      : module(std::move(module)) {}
+  ScriptedPolicy(torch::jit::Module module, ScriptedPolicyMemory memory)
+      : module(std::move(module)), memory(memory) {}
 
   const torch::jit::Module module;
+  const ScriptedPolicyMemory memory;
+};
+
+class CorrectionSamplingStream {
+public:
+  explicit CorrectionSamplingStream(std::uint64_t seed)
+      : generator(at::detail::createCPUGenerator(seed)) {}
+
+  at::Generator generator;
 };
 
 namespace {
@@ -85,7 +102,149 @@ bool matchesContract(caffe2::serialize::PyTorchStreamReader &reader,
          expected;
 }
 
+using TensorDict = c10::Dict<std::string, at::Tensor>;
+
+// The scripted methods only read these CPU inputs, which outlive each call.
+template <typename T>
+at::Tensor inputTensor(const T *data, at::IntArrayRef shape) {
+  const auto options =
+      at::TensorOptions().device(cpu).dtype(c10::CppTypeToScalarType<T>::value);
+  return data ? at::from_blob(const_cast<T *>(data), shape, options)
+              : at::empty(shape, options);
+}
+
+template <typename Range> at::Tensor inputTensor(const Range &range) {
+  return inputTensor(range.data(), {static_cast<std::int64_t>(range.size())});
+}
+
+TensorDict observationInput(const pnr::CorrectionObservation &obs) {
+  TensorDict input;
+  const auto &node = obs.nodes;
+  input.insert("node.Kind", inputTensor(node.kind));
+  input.insert("node.Operation", inputTensor(node.operation));
+  input.insert("node.CoveredOperations", inputTensor(node.coveredOperations));
+  input.insert("node.BitWidth", inputTensor(node.bitWidth));
+  input.insert("node.ContextCapacity", inputTensor(node.contextCapacity));
+  input.insert("node.ContextOccupied", inputTensor(node.contextOccupied));
+  input.insert("node.Overuse", inputTensor(node.overuse));
+  input.insert("node.RoutePressure", inputTensor(node.routePressure));
+  input.insert("node.RouteHeadroom", inputTensor(node.routeHeadroom));
+  input.insert("node.DomainSize", inputTensor(node.domainSize));
+  input.insert("node.Movable", inputTensor(node.movable));
+  input.insert("node.ResidentDemand", inputTensor(node.residentDemand));
+  input.insert("node.Bound", inputTensor(node.bound));
+  input.insert("node.FanIn", inputTensor(node.fanIn));
+  input.insert("node.FanOut", inputTensor(node.fanOut));
+  input.insert("node.Sinks", inputTensor(node.sinks));
+  input.insert("node.UnroutedSinks", inputTensor(node.unroutedSinks));
+  input.insert("node.TagState", inputTensor(node.tagState));
+  input.insert("arc.source", inputTensor(obs.arcs.source));
+  input.insert("arc.target", inputTensor(obs.arcs.target));
+  input.insert("arc.kind", inputTensor(obs.arcs.kind));
+  input.insert("arc.attribute", inputTensor(obs.arcs.attribute));
+  input.insert("global", inputTensor(obs.global));
+  return input;
+}
+
+TensorDict candidateInput(const pnr::CorrectionCandidateSet &set) {
+  const auto count = static_cast<std::int64_t>(set.occurrence.size());
+  const auto width = std::tuple_size_v<decltype(set.features)::value_type>;
+  static_assert(sizeof(decltype(set.features)::value_type) ==
+                width * sizeof(float));
+  TensorDict input;
+  input.insert("occurrence", inputTensor(set.occurrence));
+  input.insert("context", inputTensor(set.context));
+  input.insert(
+      "features",
+      inputTensor(set.features.empty() ? nullptr : set.features.front().data(),
+                  {count, width}));
+  input.insert("context_state", inputTensor(set.contextState));
+  input.insert("supported", inputTensor(set.supported.get(), {count}));
+  return input;
+}
+
+struct FactorSample final {
+  CorrectionScoringError error;
+  std::int32_t ordinal = 0;
+};
+
+FactorSample sampleFactor(const c10::IValue &result, std::int64_t count,
+                          CorrectionSamplingStream &sampling,
+                          const bool *supported = nullptr) {
+  using Error = CorrectionScoringError;
+  if (!result.isTensor())
+    return {Error::InvalidScoreTensor};
+  auto logits = result.toTensor();
+  if (!logits.defined() || !logits.device().is_cpu() ||
+      logits.layout() != at::kStrided || logits.scalar_type() != at::kFloat ||
+      logits.dim() != 1 || logits.size(0) != count || count <= 0 ||
+      count > std::numeric_limits<std::int32_t>::max())
+    return {Error::InvalidScoreTensor};
+
+  logits = logits.contiguous();
+  const auto *scores = static_cast<const float *>(logits.const_data_ptr());
+  std::lock_guard<std::mutex> lock(sampling.generator.mutex());
+  auto *generator = sampling.generator.get<at::CPUGeneratorImpl>();
+  const auto ordinal = detail::sampleCategoricalFactor(
+      scores, static_cast<std::int32_t>(count), supported,
+      [&] { return generator->random64(); });
+  if (!ordinal)
+    return {Error::InvalidLogit};
+  return {Error::None, *ordinal};
+}
+
 } // namespace
+
+std::optional<CorrectionInferenceMemory>
+boundCorrectionInference(const ScriptedPolicy &policy,
+                         CorrectionInferenceShape shape) noexcept {
+  return policy.memory.bound(shape);
+}
+
+std::optional<std::uint64_t> correctionSamplingSeed() noexcept {
+  try {
+    return at::detail::createCPUGenerator().seed();
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+
+std::shared_ptr<CorrectionSamplingStream>
+createCorrectionSamplingStream(std::uint64_t seed) noexcept {
+  try {
+    return std::make_shared<CorrectionSamplingStream>(seed);
+  } catch (...) {
+    return {};
+  }
+}
+
+CorrectionScoringResult sampleCorrectionAction(
+    const ScriptedPolicy &policy, CorrectionSamplingStream &sampling,
+    const pnr::CorrectionObservation &observation, std::int32_t anchors,
+    CorrectionCandidateProjection project) noexcept {
+  using Error = CorrectionScoringError;
+  try {
+    c10::InferenceMode inference;
+    const auto input = observationInput(observation);
+    const auto anchor = sampleFactor(
+        policy.module.get_method("anchor_logits")({input}), anchors, sampling);
+    if (anchor.error != Error::None)
+      return {anchor.error};
+    const auto set = project(observation, anchor.ordinal);
+    const auto value =
+        sampleFactor(policy.module.get_method("value_logits")(
+                         {input, static_cast<std::int64_t>(anchor.ordinal),
+                          candidateInput(set)}),
+                     set.occurrence.size(), sampling, set.supported.get());
+    if (value.error != Error::None)
+      return {value.error};
+    return {Error::None, anchor.ordinal, value.ordinal};
+  } catch (const c10::Error &) {
+    return {Error::TorchFailure};
+  } catch (...) {
+    return {Error::InternalError};
+  }
+}
 
 ScriptedPolicyDigestResult
 scriptedPolicyReferenceDigests(std::string_view archive) noexcept {
@@ -125,7 +284,9 @@ adoptScriptedPolicy(std::string_view archive, std::string_view expectedContract,
     if (interface != ScriptedPolicyError::None)
       return {interface, {}};
 
-    const auto architecture = digestArchitecture(reader, module, hashes);
+    std::uint64_t moduleTensorBytes = 0;
+    const auto architecture =
+        digestArchitecture(reader, module, hashes, &moduleTensorBytes);
     if (architecture.error != ScriptedPolicyError::None)
       return {architecture.error, {}};
     if (architecture.digests.architecture != expected.architecture)
@@ -143,8 +304,10 @@ adoptScriptedPolicy(std::string_view archive, std::string_view expectedContract,
     for (const auto &parameter : module.parameters())
       if (!at::isfinite(parameter).all().item<bool>())
         return {ScriptedPolicyError::NonfiniteParameter, {}};
+    auto memory = measureScriptedPolicyMemory(module, reader, archive.size(),
+                                              moduleTensorBytes);
     return {ScriptedPolicyError::None,
-            std::make_shared<const ScriptedPolicy>(std::move(module))};
+            std::make_shared<const ScriptedPolicy>(std::move(module), memory)};
   } catch (const c10::Error &) {
     return {ScriptedPolicyError::TorchFailure, {}};
   } catch (...) {

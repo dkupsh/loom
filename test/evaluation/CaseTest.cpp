@@ -12,6 +12,7 @@
 #include "Common/BlobStore.h"
 #include "Config/ResolvedConfig.h"
 #include "ImplementationPlatform/TechnologyCorner.h"
+#include "LearnedPolicy/CorrectionPolicyContract.h"
 
 #include "llvm/ADT/SmallString.h"
 #include "llvm/Support/Error.h"
@@ -913,6 +914,18 @@ void wholeCaseMetricRequiresSignatureCycleBasis() {
       ProviderForm::InProcess};
   expectErrorContains(__func__, registerEvaluationModelDescriptor(invalidModel),
                       "requires a unique whole-case reference cycle");
+
+  const ArtifactSchemaDescriptor *const bundleSchemas[] = {
+      &modelParameterBundleSchema};
+  const ModelInputSlotDescriptor policySlots[] = {
+      {ModelInputSlotRef(0), "policy", bundleSchemas,
+       ArtifactCollectionCardinality::ExactlyOne, nullptr,
+       learned::correctionPolicyContract().reference}};
+  auto policyModel = slottedModelDescriptor;
+  policyModel.inputSlots = policySlots;
+  expectErrorContains(__func__, registerEvaluationModelDescriptor(policyModel),
+                      "Evaluation model input slot cannot consume a "
+                      "Mapping-provider-policy");
 }
 
 void requestVerifierDistinguishesLocalClockTargets() {

@@ -1,5 +1,8 @@
 #include "SpatialPnrRestart.h"
 
+#include "LearnedPolicy/ScriptedPolicy.h"
+#include "PnR/CorrectionObservation.h"
+#include "PnR/DeterministicSearchProtocol.h"
 #include "PnR/SpatialPnrStages.h"
 #include "SpatialPnrAccounting.h"
 
@@ -34,6 +37,36 @@ llvm::StringRef spelling(SpatialCorrectionHandoffKind handoff) {
   llvm_unreachable("unknown correction handoff");
 }
 
+llvm::Expected<SpatialCorrectionAction>
+decodeCorrectionAction(const learned::ScriptedPolicy &scorer,
+                       learned::CorrectionSamplingStream &sampling,
+                       const SpatialCorrectionRun &run) {
+  using Error = learned::CorrectionScoringError;
+  const auto result = learned::sampleCorrectionAction(
+      scorer, sampling, buildCorrectionObservation(run), run.anchors().size(),
+      buildCorrectionCandidateSet);
+  const auto failure = [](llvm::StringRef diagnostic) {
+    return llvm::createStringError(std::make_error_code(std::errc::io_error),
+                                   diagnostic);
+  };
+  switch (result.error) {
+  case Error::None:
+    return SpatialCorrectionAction{static_cast<PnrIndex>(result.anchor),
+                                   static_cast<PnrIndex>(result.value)};
+  case Error::InvalidScoreTensor:
+    return failure("correction policy returned an invalid score tensor");
+  case Error::InvalidLogit:
+    return failure("correction policy logits violate support or finiteness");
+  case Error::TorchFailure:
+    return failure("libtorch failed while scoring a correction action");
+  case Error::InternalError:
+    return failure("correction policy scoring failed internally");
+  case Error::Unsupported:
+    return failure("correction policy scoring runtime is unavailable");
+  }
+  llvm_unreachable("unknown correction scoring error");
+}
+
 llvm::json::Value objectiveCodes(const dse::ObjectiveVector &objective) {
   llvm::json::Array codes;
   for (auto code : objective.codes())
@@ -45,7 +78,9 @@ llvm::json::Value objectiveCodes(const dse::ObjectiveVector &objective) {
 
 SpatialRestartResult runSpatialCorrectionRestart(
     const FrozenSpatialPnrProblemHandle &problem, std::uint32_t attempt,
-    const SpatialPnrCorrectionInputs &inputs, ExecutionControlView control) {
+    const SpatialPnrCorrectionInputs &inputs,
+    const learned::ScriptedPolicy *scorer, std::uint64_t samplingSeed,
+    ExecutionControlView control) {
   using Disposition = SpatialRestartDisposition;
   using Owner = InternalSpatialPnrGenerationReason;
   using Stage = SpatialPnrInterruptionStage;
@@ -54,14 +89,13 @@ SpatialRestartResult runSpatialCorrectionRestart(
   result.internalReason = Owner::Correction;
   result.interruptionStage = Stage::SeedConstruction;
 
-  const auto *replay = std::get_if<SpatialCorrectionReplay>(&inputs.source);
   const SpatialRecordedCorrectionSlot *recorded = nullptr;
-  if (replay) {
-    if (!replay->slots[attempt]) {
+  if (inputs.replay) {
+    if (!inputs.replay->slots[attempt]) {
       result.disposition = Disposition::Omitted;
       return result;
     }
-    recorded = &*replay->slots[attempt];
+    recorded = &*inputs.replay->slots[attempt];
   }
 
   SpatialCorrectionRun correction(attempt);
@@ -124,12 +158,24 @@ SpatialRestartResult runSpatialCorrectionRestart(
 
   result.interruptionStage = Stage::Correction;
   bool exhaustedRecording = false;
+  std::shared_ptr<learned::CorrectionSamplingStream> sampling;
   if (llvm::Error error =
           correction.run([&](const SpatialCorrectionRun &run)
                              -> llvm::Expected<SpatialCorrectionAction> {
-            if (!recorded)
-              return std::get<SpatialCorrectionInference>(inputs.source)
-                  .decode(attempt, run);
+            if (!recorded) {
+              if (!sampling) {
+                auto stream = DeterministicPnrRandomStream::create(
+                    samplingSeed, attempt,
+                    PnrRandomStreamPurpose::CorrectionSampling);
+                sampling =
+                    learned::createCorrectionSamplingStream(stream.nextU64());
+                if (!sampling)
+                  return llvm::createStringError(
+                      std::errc::io_error,
+                      "cannot create correction sampling generator");
+              }
+              return decodeCorrectionAction(*scorer, *sampling, run);
+            }
             const auto ordinal = run.decisions().size();
             if (ordinal < recorded->decisions.size())
               return recorded->decisions[ordinal];

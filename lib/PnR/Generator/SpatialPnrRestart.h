@@ -4,6 +4,10 @@
 #include "PnR/SpatialCorrection.h"
 #include "PnR/SpatialPnrGenerator.h"
 
+namespace loom::learned {
+class ScriptedPolicy;
+}
+
 namespace loom::pnr::detail {
 
 enum class SpatialRestartSeedFailureKind : std::uint8_t {
@@ -73,7 +77,9 @@ runSpatialRestart(const FrozenSpatialPnrProblemHandle &problem,
 
 SpatialRestartResult runSpatialCorrectionRestart(
     const FrozenSpatialPnrProblemHandle &problem, std::uint32_t attempt,
-    const SpatialPnrCorrectionInputs &inputs, ExecutionControlView control);
+    const SpatialPnrCorrectionInputs &inputs,
+    const learned::ScriptedPolicy *scorer, std::uint64_t samplingSeed,
+    ExecutionControlView control);
 
 void emitSpatialCorrectionRestart(std::uint32_t attempt,
                                   const SpatialRestartResult &result,

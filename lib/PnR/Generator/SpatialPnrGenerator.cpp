@@ -2,6 +2,7 @@
 
 #include "Common/ArtifactLocalReference.h"
 #include "Common/MappingDebugLog.h"
+#include "LearnedPolicy/CorrectionPolicyContract.h"
 #include "Mapping/Artifact/MappingProgressAnalysis.h"
 #include "PnR/FabricTopologyQualityDiagnostic.h"
 #include "PnR/FrozenConstraintIndex.h"
@@ -18,6 +19,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/Support/CheckedArithmetic.h"
+#include "llvm/Support/Endian.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/ThreadPool.h"
 #include "llvm/Support/raw_ostream.h"
@@ -502,6 +504,64 @@ spatialPnrInterruptionStageSpelling(SpatialPnrInterruptionStage stage) {
 
 namespace {
 
+llvm::Expected<evaluation::FinalizedModelParameterBundle>
+admitSpatialCorrectionBundle(const SpatialCorrectionPolicyInput &input,
+                             const ArtifactStore &store) {
+  const auto &contract = learned::correctionPolicyContract().reference;
+  if (const auto *blobs = std::get_if<std::reference_wrapper<const BlobStore>>(
+          &input.parameters)) {
+    auto root =
+        evaluation::importModelParameterBundleRoot(input.reference, store);
+    if (!root)
+      return root.takeError();
+    if (root->parameterContract() != contract)
+      return llvm::createStringError(
+          std::errc::invalid_argument,
+          "bundle contract is incompatible with learned correction");
+    return evaluation::importModelParameterBundle(input.reference, store,
+                                                  blobs->get());
+  }
+  using Adopted =
+      std::reference_wrapper<const evaluation::FinalizedModelParameterBundle>;
+  const auto &bundle = std::get<Adopted>(input.parameters).get();
+  if (bundle.reference() != input.reference ||
+      bundle.bundle().parameterContract() != contract)
+    return llvm::createStringError(
+        std::errc::invalid_argument,
+        "adopted policy does not bind the exact correction bundle reference "
+        "and contract");
+  return bundle;
+}
+
+SpatialPnrGenerationOutcome spatialCorrectionBundleFailure(llvm::Error error) {
+  const bool artifactIO =
+      classifyArtifactError(error) == ArtifactErrorKind::StoreIO;
+  bool unsupported = false;
+  bool internal = artifactIO;
+  llvm::visitErrors(error, [&](const llvm::ErrorInfoBase &native) {
+    const auto code = native.convertToErrorCode();
+    unsupported |= code == std::errc::not_supported;
+    internal |= code == std::errc::io_error;
+  });
+  auto diagnostic = llvm::toString(std::move(error));
+  if (internal)
+    return InternalSpatialPnrGeneration{
+        InternalSpatialPnrGenerationReason::Correction,
+        {},
+        std::move(diagnostic),
+        artifactIO ? std::optional{SpatialPnrExecutionAbort::ArtifactIO}
+                   : std::nullopt};
+  if (unsupported)
+    return UnsupportedSpatialPnrGeneration{
+        UnsupportedSpatialPnrGenerationReason::SlotSearchCapability,
+        {},
+        std::move(diagnostic)};
+  return InvalidSpatialPnrGeneration{
+      InvalidSpatialPnrGenerationReason::FrozenInput,
+      {},
+      std::move(diagnostic)};
+}
+
 SpatialPnrGenerationOutcome
 generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
                             llvm::ThreadPoolInterface *invocationWorkers) {
@@ -524,21 +584,22 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
   const auto &search = inputs.config.policy().search;
   const auto *policy = search.correctionPolicy();
   const auto *correction = inputs.correction;
+  const bool hasBundle = correction && correction->policyBundle;
+  const auto *replay =
+      correction && correction->replay ? &*correction->replay : nullptr;
   const auto invalidInput = [&](std::string diagnostic) {
     return InvalidSpatialPnrGeneration{
         InvalidSpatialPnrGenerationReason::FrozenInput, accounting,
         std::move(diagnostic)};
   };
-  if (policy && !correction)
-    return UnsupportedSpatialPnrGeneration{
-        UnsupportedSpatialPnrGenerationReason::SlotSearchCapability, accounting,
-        "Spatial PnR requires adopted correction inputs"};
-  if (!policy && correction)
+  if (policy && hasBundle == (replay != nullptr))
+    return invalidInput("learned correction requires one policy bundle or "
+                        "correction trace");
+  if (!policy && (hasBundle || replay))
     return invalidInput("correction inputs require learned correction");
-  const auto *replay =
-      correction ? std::get_if<SpatialCorrectionReplay>(&correction->source)
-                 : nullptr;
   std::uint64_t sharedPolicyBytes = 0;
+  std::optional<evaluation::FinalizedModelParameterBundle> adoptedPolicy;
+  const learned::ScriptedPolicy *scorer = nullptr;
   if (policy) {
     if (inputs.preparedCanonicalSeed)
       return invalidInput("correction does not accept a transferred seed");
@@ -546,19 +607,25 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
     if (!limit)
       return invalidInput(llvm::toString(limit.takeError()));
     if (replay) {
-      if (replay->slots.size() != search.initializer.seedAttemptCount ||
-          llvm::any_of(replay->slots, [&](const auto &slot) {
+      const auto slots = replay->slots;
+      if (slots.size() != search.initializer.seedAttemptCount ||
+          llvm::any_of(slots, [&](const auto &slot) {
             return slot && slot->decisions.size() > *limit;
           }))
         return InvalidSpatialPnrGeneration{
             InvalidSpatialPnrGenerationReason::CorrectionTraceMismatch,
             accounting, "recorded slot inventory exceeds configured work"};
     } else {
-      const auto &inference =
-          std::get<SpatialCorrectionInference>(correction->source);
-      if (!inference.decode)
-        return invalidInput("correction inputs have no inference decoder");
-      sharedPolicyBytes = inference.sharedParameterBytes;
+      auto bundle =
+          admitSpatialCorrectionBundle(*correction->policyBundle, inputs.store);
+      if (!bundle)
+        return spatialCorrectionBundleFailure(bundle.takeError());
+      adoptedPolicy.emplace(std::move(*bundle));
+      const auto *parameters =
+          adoptedPolicy->parametersIf<learned::AdoptedCorrectionPolicy>();
+      if (!parameters)
+        return invalidInput("bundle has no adopted correction policy");
+      scorer = &parameters->scorer();
     }
   }
 
@@ -603,19 +670,71 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
           "problem"};
   }
   std::uint64_t correctionScratchBytes = 0;
+  std::uint64_t workerScratchReservationBytes = 0;
   std::uint64_t sharedCorrectionObservationBytes = 0;
+  std::uint64_t samplingSeed = 0;
   if (policy) {
     auto bound = detail::boundSpatialCorrectionStorage(*problem);
     if (!bound)
       return invalidInput(llvm::toString(bound.takeError()));
     correctionScratchBytes = bound->workerBytes;
     sharedCorrectionObservationBytes = bound->sharedObservationBytes;
+    if (scorer) {
+      const auto inference =
+          learned::boundCorrectionInference(*scorer, bound->inferenceShape);
+      if (!inference)
+        return invalidInput(
+            "correction inference memory reservation overflows");
+      auto workerBytes = llvm::checkedAddUnsigned(correctionScratchBytes,
+                                                  inference->workerBytes);
+      if (!workerBytes)
+        return invalidInput("correction worker memory reservation overflows");
+      correctionScratchBytes = *workerBytes;
+      sharedPolicyBytes = inference->sharedBytes;
+    }
     const auto sharedProblemBytes = llvm::checkedAddUnsigned(
         problem->statistics().context.retainedBytes,
         sharedCorrectionObservationBytes);
-    if (!sharedProblemBytes ||
-        !llvm::checkedAddUnsigned(sharedPolicyBytes, *sharedProblemBytes))
+    const auto sharedBytes =
+        sharedProblemBytes
+            ? llvm::checkedAddUnsigned(sharedPolicyBytes, *sharedProblemBytes)
+            : std::nullopt;
+    if (!sharedBytes)
       return invalidInput("shared correction memory reservation overflows");
+    workerScratchReservationBytes = correctionScratchBytes;
+    if (scorer) {
+      auto builtin =
+          detail::boundSpatialCorrectionBuiltinScratch(*problem, *bound);
+      if (!builtin)
+        return invalidInput(llvm::toString(builtin.takeError()));
+      const auto workerReservation =
+          llvm::checkedAddUnsigned(correctionScratchBytes, *builtin);
+      const auto minimum =
+          workerReservation
+              ? llvm::checkedAddUnsigned(*sharedBytes, *workerReservation)
+              : std::nullopt;
+      if (!minimum)
+        return invalidInput(
+            "correction invocation memory reservation overflows");
+      workerScratchReservationBytes = *workerReservation;
+      if (executionBudget.memoryBytes &&
+          *executionBudget.memoryBytes < *minimum)
+        return InternalSpatialPnrGeneration{
+            InternalSpatialPnrGenerationReason::Correction, accounting,
+            "execution memory budget cannot admit one correction worker",
+            SpatialPnrExecutionAbort::ResourceExhausted};
+      if (bound->inferenceShape.anchors != 0) {
+        const auto seed = learned::correctionSamplingSeed();
+        if (!seed)
+          return InternalSpatialPnrGeneration{
+              InternalSpatialPnrGenerationReason::Correction, accounting,
+              "cannot initialize the correction sampling seed"};
+        const auto problemSeed =
+            llvm::support::endian::read64be(problem->cacheKey().bytes().data());
+        samplingSeed =
+            *seed ^ inputs.config.policy().determinism.masterSeed ^ problemSeed;
+      }
+    }
   }
   const FrozenSpatialPnrProblemHandle &frozenProblem = problem;
   std::vector<SpatialRestartResult> restartResults(restartCount);
@@ -697,10 +816,11 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
                   }}
             : inputs.executionControl;
     SpatialRestartResult result =
-        correction ? runSpatialCorrectionRestart(frozenProblem, attempt,
-                                                 *correction, control)
-                   : runSpatialRestart(frozenProblem, attempt, control,
-                                       std::move(handoff));
+        policy
+            ? runSpatialCorrectionRestart(frozenProblem, attempt, *correction,
+                                          scorer, samplingSeed, control)
+            : runSpatialRestart(frozenProblem, attempt, control,
+                                std::move(handoff));
     if (!firstVerifiedCandidate && !inputs.maximumCandidatePublications) {
       finalizeRestart(result, nullptr);
       restartResults[attempt] = std::move(result);
@@ -724,10 +844,9 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
     }
   };
   const bool calibrateWorkerMemory =
-      executionBudget.memoryBytes && restartCount > 1 &&
+      !scorer && executionBudget.memoryBytes && restartCount > 1 &&
       (!replay || replay->slots.front().has_value());
   std::uint32_t firstPendingRestart = 0;
-  std::uint64_t workerScratchReservationBytes = correctionScratchBytes;
   const auto reserveWithBuiltinScratch = [&](std::uint64_t builtinBytes) {
     return correctionScratchBytes +
            std::min(builtinBytes, std::numeric_limits<std::uint64_t>::max() -
@@ -819,7 +938,7 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
     workerAllocation.maximumObservedWorkerScratchBytes =
         std::max(workerAllocation.maximumObservedWorkerScratchBytes,
                  restart.workerScratchRetainedBytes);
-  if (!executionBudget.memoryBytes)
+  if (!scorer && !executionBudget.memoryBytes)
     workerAllocation.workerScratchReservationBytes = reserveWithBuiltinScratch(
         workerAllocation.maximumObservedWorkerScratchBytes);
 
