@@ -62,6 +62,21 @@ class StoredMemoryProvenance::Impl final {
       return {};
     }
   };
+
+  static std::optional<llvm::SmallVector<mlir::LLVM::CallOp>>
+  directCallPath(const Frame &frame) {
+    llvm::SmallVector<mlir::LLVM::CallOp> path;
+    for (const Frame *current = &frame; current->caller;
+         current = current->caller) {
+      auto call = llvm::dyn_cast<mlir::LLVM::CallOp>(current->start);
+      if (!call)
+        return std::nullopt;
+      path.push_back(call);
+    }
+    std::reverse(path.begin(), path.end());
+    return path;
+  }
+
   struct Address final {
     mlir::Value root;
     Frame *rootFrame = nullptr;
@@ -163,32 +178,20 @@ public:
     if (read.getVolatile_() ||
         read.getOrdering() != mlir::LLVM::AtomicOrdering::not_atomic)
       return StoredPointerRefusal::UnsupportedMemoryEffect;
-    auto value = forwarded(read.getResult(), Path());
-    if (value != read.getResult() &&
-        llvm::isa<mlir::LLVM::LLVMPointerType>(value.getType()))
-      return value;
-    mlir::Value reachingValue;
     for (const auto &candidate : frames_) {
       Frame &frame = *candidate;
       if (frame.callable != enclosingCallable(read.getResult()))
         continue;
-      if (invocationPath.empty() && openWriteDomain_ && frame.caller)
+      auto path = directCallPath(frame);
+      if (!path || llvm::ArrayRef(*path) != invocationPath)
         continue;
       for (Frame *ancestor = &frame; ancestor; ancestor = ancestor->caller)
         if (ancestor->hasUnretiredAsyncEffect)
           return StoredPointerRefusal::OpenInvocationDomain;
-      llvm::SmallVector<mlir::Operation *> path;
-      for (Frame *current = &frame; current->caller; current = current->caller)
-        path.push_back(current->start);
-      std::reverse(path.begin(), path.end());
-      if (!invocationPath.empty() &&
-          (path.size() > invocationPath.size() ||
-           !llvm::all_of(llvm::enumerate(path), [&](auto entry) {
-             return entry.value() ==
-                    mlir::LLVM::CallOp(invocationPath[entry.index()])
-                        .getOperation();
-           })))
-        continue;
+      auto value = forwarded(read.getResult(), Path());
+      if (value != read.getResult() &&
+          llvm::isa<mlir::LLVM::LLVMPointerType>(value.getType()))
+        return ReachingPointerValue{value, std::move(*path)};
       auto location = address(read.getAddr(), read.getType(), frame);
       auto offset = location ? constantByteOffset(*location) : std::nullopt;
       auto extent = location ? allocationExtent(location->root) : std::nullopt;
@@ -196,7 +199,7 @@ public:
         return StoredPointerRefusal::UnknownByteAddress;
       if (!withinAllocation(*location, *offset))
         return StoredPointerRefusal::OutOfBoundsAccess;
-      mlir::Value local;
+      std::optional<ReachingPointerValue> reachingValue;
       for (const auto &possible : effects_) {
         if (!possible)
           continue;
@@ -214,19 +217,19 @@ public:
         if (!preservesCallInterval(write, *effect.frame, read, frame,
                                    *location))
           continue;
-        if (local && local != write.getValue())
+        auto writerPath = directCallPath(*effect.frame);
+        if (!writerPath)
+          return StoredPointerRefusal::OpenInvocationDomain;
+        ReachingPointerValue origin{write.getValue(), std::move(*writerPath)};
+        if (reachingValue && !(*reachingValue == origin))
           return StoredPointerRefusal::DistinctPointerOrigins;
-        local = write.getValue();
+        reachingValue = std::move(origin);
       }
-      if (!local)
+      if (!reachingValue)
         return StoredPointerRefusal::IncompleteInitialization;
-      if (reachingValue && reachingValue != local)
-        return StoredPointerRefusal::DistinctPointerOrigins;
-      reachingValue = local;
+      return std::move(*reachingValue);
     }
-    return reachingValue ? ReachingPointerValueOutcome(reachingValue)
-                         : ReachingPointerValueOutcome(
-                               StoredPointerRefusal::OpenInvocationDomain);
+    return StoredPointerRefusal::OpenInvocationDomain;
   }
 
   StoredPointerTargetOutcome

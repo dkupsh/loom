@@ -1,4 +1,5 @@
 #include "OwnershipTestFabric.h"
+#include "SimulationPointerCapture.h"
 #include "StructuredProgramWorkloadCapture.h"
 
 #include "ADG/Builtin.h"
@@ -787,6 +788,61 @@ module {
   });
 }
 
+void captureAllocationBaseFromWriterInvocation() {
+  mlir::MLIRContext context;
+  context.loadDialect<mlir::LLVM::LLVMDialect>();
+  context.loadDialect<mlir::scf::SCFDialect>();
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+module {
+  llvm.mlir.global internal @writer_allocation(0 : i64) : i64
+  llvm.mlir.global internal @reader_allocation(0 : i64) : i64
+  llvm.func @capture(i64, !llvm.ptr, !llvm.ptr)
+  llvm.func internal @store_or_capture(%base: !llvm.ptr,
+                                       %descriptor: !llvm.ptr, %write: i1) {
+    scf.if %write {
+      %end = llvm.getelementptr %base[8] : (!llvm.ptr) -> !llvm.ptr, i8
+      llvm.store %end, %descriptor : !llvm.ptr, !llvm.ptr
+    } else {
+      %pointer = llvm.load %descriptor : !llvm.ptr -> !llvm.ptr
+      %site = llvm.mlir.constant(0 : i64) : i64
+      %unknown = llvm.mlir.zero : !llvm.ptr
+      llvm.call @capture(%site, %pointer, %unknown) : (i64, !llvm.ptr, !llvm.ptr) -> ()
+    }
+    llvm.return
+  }
+  llvm.func @entry() {
+    %one = llvm.mlir.constant(1 : i64) : i64
+    %descriptor = llvm.alloca %one x !llvm.ptr : (i64) -> !llvm.ptr
+    %writer = llvm.mlir.addressof @writer_allocation : !llvm.ptr
+    %reader = llvm.mlir.addressof @reader_allocation : !llvm.ptr
+    %write = llvm.mlir.constant(true) : i1
+    %read = llvm.mlir.constant(false) : i1
+    llvm.call @store_or_capture(%writer, %descriptor, %write) : (!llvm.ptr, !llvm.ptr, i1) -> ()
+    llvm.call @store_or_capture(%reader, %descriptor, %read) : (!llvm.ptr, !llvm.ptr, i1) -> ()
+    llvm.return
+  }
+}
+)mlir",
+                                                        &context);
+  if (!module)
+    fail("cannot parse writer invocation fixture");
+
+  auto entry = module->lookupSymbol<mlir::LLVM::LLVMFuncOp>("entry");
+  auto callee =
+      module->lookupSymbol<mlir::LLVM::LLVMFuncOp>("store_or_capture");
+  auto reader = llvm::cast<mlir::LLVM::CallOp>(
+      entry.getBody().front().getTerminator()->getPrevNode());
+  mlir::LLVM::LoadOp descriptorLoad;
+  callee.walk([&](mlir::LLVM::LoadOp load) { descriptorLoad = load; });
+  auto base = loom::sim::capture_detail::nativeCaptureAllocationBase(
+      descriptorLoad.getResult(), "entry", {reader});
+  auto global =
+      base ? base.getDefiningOp<mlir::LLVM::AddressOfOp>()
+           : mlir::LLVM::AddressOfOp{};
+  if (!global || global.getGlobalName() != "writer_allocation")
+    fail("descriptor origin did not resolve in the writer invocation");
+}
+
 } // namespace
 
 int main() {
@@ -799,6 +855,7 @@ int main() {
   exactPointerAddressingFallback();
   adjacentMemoryRootCapture();
   captureAllocationBasesThroughCalls();
+  captureAllocationBaseFromWriterInvocation();
   llvm::outs() << "pointer service boundary anchor passed\n";
   return EXIT_SUCCESS;
 }

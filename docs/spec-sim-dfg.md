@@ -231,7 +231,8 @@ same choice. A descriptor load may supply a base through its proved reaching
 store or from a field at an exact ABI byte offset in a bound read-only global
 initializer. A store in a completed direct call can prove the binding when
 the call arguments prove it executes and every remaining effect up to the
-read preserves the field. A proved global base is available by symbol
+read preserves the field. The stored pointer is resolved using the arguments
+of the invocation that wrote it. A proved global base is available by symbol
 when the descriptor holds an interior pointer. The analysis projection excludes
 observers such as block activation and workload capture. It retains callbacks
 that supply a program value or write guest memory. Native execution runs all
