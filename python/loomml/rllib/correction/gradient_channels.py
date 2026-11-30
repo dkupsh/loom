@@ -1,7 +1,9 @@
 """Priority projection of correction outcome gradients on the encoder."""
 
+from itertools import combinations
+
+import numpy as np
 import torch
-from scipy.optimize import nnls
 
 from .outcome_targets import OutcomeChannel
 
@@ -13,6 +15,35 @@ _CHANNEL_BUDGETS = {
     OutcomeChannel.QUALITY: 0.01,
 }
 OUTCOME_CHANNELS = tuple(_CHANNEL_BUDGETS)
+_PROJECTION_TOLERANCE = 16 * np.finfo(np.float64).eps
+
+
+def _nnls_residual(factor, coordinates):
+    """Solve NNLS on the reduced system and return its projected coordinates."""
+    rows, columns = factor.shape
+    best = coordinates
+    raw_norm = np.linalg.norm(coordinates)
+    best_norm = raw_norm
+    # There are at most four references. An optimal conic combination can
+    # always be represented by an independent subset of the columns.
+    for size in range(1, min(rows, columns) + 1):
+        for subset in combinations(range(columns), size):
+            left, singular, right = np.linalg.svd(factor[:, subset])
+            if singular[-1] <= _PROJECTION_TOLERANCE * singular[0]:
+                continue
+            rotated = left.T @ coordinates
+            coefficients = -right.T @ (rotated[:size] / singular)
+            if (coefficients < 0).any():
+                continue
+            residual = rotated[size:]
+            norm = np.linalg.norm(residual)
+            if norm < best_norm:
+                best = left[:, size:] @ residual
+                best_norm = norm
+    # Clear roundoff in the projected coordinates before rounding to the
+    # parameter dtype. The coordinates outside the QR factor are untouched.
+    threshold = _PROJECTION_TOLERANCE * raw_norm
+    return np.where(np.abs(best) <= threshold, 0.0, best)
 
 
 def _project(raw, references):
@@ -25,10 +56,18 @@ def _project(raw, references):
     # matrix would square the condition number of nearly parallel columns.
     norms = torch.linalg.vector_norm(references, dim=0)
     unit = references / norms.masked_fill(norms == 0, 1)
-    q, r = torch.linalg.qr(unit)
-    reduced = torch.column_stack((r, -(q.T @ raw))).cpu().numpy()
-    coefficients, _ = nnls(reduced[:, :-1], reduced[:, -1])
-    return raw + q @ (r @ torch.as_tensor(coefficients, device=raw.device))
+    reflectors, tau = torch.geqrf(unit)
+    coordinates = torch.ormqr(reflectors, tau, raw[:, None], transpose=True)
+    size = tau.numel()
+    reduced = torch.cat((reflectors[:size].triu(), coordinates[:size]), dim=1).cpu().numpy()
+    residual = _nnls_residual(reduced[:, :-1], reduced[:, -1])
+    coordinates[:size, 0] = torch.as_tensor(residual, device=raw.device)
+    projected = torch.ormqr(reflectors, tau, coordinates).squeeze(1)
+    # Inverse rotation can leave noise where the projection canceled the
+    # input. Clear that noise before casting, as long as it preserves feasibility.
+    canceled = projected.abs() <= _PROJECTION_TOLERANCE * raw.abs()
+    cleaned = projected.masked_fill(canceled, 0)
+    return torch.where((references.T @ cleaned >= 0).all(), cleaned, projected)
 
 
 def _cap_scale(norm, limit, dtype):

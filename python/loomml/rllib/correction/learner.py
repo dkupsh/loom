@@ -16,11 +16,14 @@ _FAST_LEARNING_RATE_MULTIPLIER = 10
 _KL_COEFFICIENT_FLOOR = 0.2
 _QUALITY = OutcomeChannel.QUALITY
 _OUTCOME_METRICS = "outcome_channels"
+PPO_LOSS_WEIGHTING = "correction_ppo_loss_weighting"
 
 
 def validate_training_inputs(config):
     if config.gamma != 1:
         raise ValueError("correction training requires gamma = 1")
+    if config._torch_lr_scheduler_classes is not None:
+        raise ValueError("correction training requires the RLlib learning-rate schedule")
     if (
         config.input_ != "sampler"
         or config.input_config
@@ -29,21 +32,40 @@ def validate_training_inputs(config):
         raise ValueError("correction training requires online sampler input")
 
 
-def _outcome_loss_sums(predictions, targets, mask, quality_mask):
-    losses = {}
+def _outcome_losses(predictions, targets, loss_mask, world_size):
+    eligible = dict.fromkeys(COUNT_CHANNELS, loss_mask)
+    eligible[_QUALITY] = loss_mask & targets[QUALITY_TARGET_PRESENT]
+    counts = torch.stack([eligible[channel].sum() for channel in OUTCOME_CHANNELS])
+    if world_size > 1:
+        torch.distributed.all_reduce(counts)
+
+    loss_sums = {}
     for channel in COUNT_CHANNELS:
+        mask = eligible[channel]
         count, zero_logit = predictions[channel.value][mask].unbind(-1)
         count_target, zero_target = targets[channel.value][mask].unbind(-1)
-        losses[channel] = F.mse_loss(count, count_target, reduction="sum")
-        losses[channel] += F.binary_cross_entropy_with_logits(
+        loss_sums[channel] = F.mse_loss(count, count_target, reduction="sum")
+        loss_sums[channel] += F.binary_cross_entropy_with_logits(
             zero_logit, zero_target, reduction="sum"
         )
-    losses[_QUALITY] = F.mse_loss(
+    quality_mask = eligible[_QUALITY]
+    loss_sums[_QUALITY] = F.mse_loss(
         predictions[_QUALITY.value][quality_mask],
         targets[_QUALITY.value][quality_mask],
         reduction="sum",
     )
-    return losses
+    # DDP averages parameter gradients with equal rank weight. Undo that
+    # division and take the mean over the eligible rows for each head.
+    losses = {
+        channel: loss_sums[channel] * world_size / count
+        for channel, count in zip(OUTCOME_CHANNELS, counts.clamp_min(1).unbind(), strict=True)
+    }
+    active = {
+        channel
+        for channel, count in zip(OUTCOME_CHANNELS, counts.tolist(), strict=True)
+        if count
+    }
+    return losses, active
 
 
 def _encoder_channel(pooled, leaf, loss, parameters, world_size):
@@ -144,14 +166,6 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
         for group in optimizer.param_groups:
             group["lr"] = lr * group["lr_multiplier"]
 
-    def after_gradient_based_update(self, *, timesteps):
-        super().after_gradient_based_update(timesteps=timesteps)
-        # Torch scheduler classes can update param_groups directly.
-        if self._lr_schedulers:
-            for module_id in self.module:
-                for _, optimizer in self.get_optimizers_for_module(module_id):
-                    self._set_optimizer_lr(optimizer, self._get_optimizer_lr(optimizer))
-
     def _update_module_kl_coeff(self, *, module_id, config, kl_loss):
         super()._update_module_kl_coeff(module_id=module_id, config=config, kl_loss=kl_loss)
         coefficient = self.curr_kl_coeffs_per_module[module_id]
@@ -161,47 +175,46 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
         )
 
     def compute_loss_for_module(self, *, module_id, config, batch, fwd_out):
-        main_loss = super().compute_loss_for_module(
-            module_id=module_id, config=config, batch=batch, fwd_out=fwd_out
-        )
+        upstream_ppo_loss = super().compute_loss_for_module
+        ppo_args = dict(module_id=module_id, config=config, batch=batch, fwd_out=fwd_out)
+        weight_ppo_loss = config.learner_config_dict.get(PPO_LOSS_WEIGHTING)
+        if weight_ppo_loss is None:
+            main_loss = upstream_ppo_loss(**ppo_args)
+        else:
+            # The recipe can supply PPO row weighting around RLlib's loss.
+            # Outcome losses always see the original mask below.
+            main_loss = weight_ppo_loss(self, upstream_ppo_loss, **ppo_args)
         module = self.module[module_id].unwrapped()
-        targets = batch[OUTCOME_TARGETS]
-        mask = batch[Columns.LOSS_MASK]
-        quality_mask = mask & targets[QUALITY_TARGET_PRESENT]
         pooled = fwd_out[Columns.EMBEDDINGS]
         leaf, predictions = module.outcomes(pooled)
-        sums = _outcome_loss_sums(predictions, targets, mask, quality_mask)
-        row_counts = torch.stack((mask.sum(), quality_mask.sum()))
         world_size = torch.distributed.get_world_size() if self.distributed else 1
-        if world_size > 1:
-            torch.distributed.all_reduce(row_counts)
-        count_scale, quality_scale = world_size / row_counts.clamp_min(1)
-        losses = {channel: sums[channel] * count_scale for channel in COUNT_CHANNELS}
-        losses[_QUALITY] = sums[_QUALITY] * quality_scale
-
-        quality_absent = bool(row_counts[1] == 0)
+        losses, active = _outcome_losses(
+            predictions, batch[OUTCOME_TARGETS], batch[Columns.LOSS_MASK], world_size
+        )
         encoder = tuple(
             param for param in module.actor.core.encoder.parameters() if param.requires_grad
         )
         encoder_channels = {
             channel: _encoder_channel(pooled, leaf, losses[channel], encoder, world_size)
-            if encoder and (channel is not _QUALITY or not quality_absent) else {}
+            if encoder and channel in active else {}
             for channel in OUTCOME_CHANNELS
         }
-        self._outcome_gradients[module_id] = (encoder_channels, quality_absent)
+        self._outcome_gradients[module_id] = (encoder_channels, active)
         # The detached leaf keeps this backward confined to PPO and to each
         # head's own loss. DDP reduces those parameter gradients normally.
         return main_loss + sum(losses.values())
 
     def postprocess_gradients_for_module(self, *, module_id, config, module_gradients_dict):
         module = self.module[module_id].unwrapped()
-        raw, quality_absent = self._outcome_gradients.pop(module_id, (None, False))
+        raw, active = self._outcome_gradients.pop(module_id, (None, OUTCOME_CHANNELS))
         head_params = set(module.outcomes.parameters())
         head_grads = {
             param: grad for param, grad in module_gradients_dict.items() if param in head_params
         }
-        if quality_absent:
-            for param in module.outcomes.heads[_QUALITY.value].parameters():
+        for channel in OUTCOME_CHANNELS:
+            if channel in active:
+                continue
+            for param in module.outcomes.heads[channel.value].parameters():
                 head_grads.pop(param, None)
                 param.grad = None
 

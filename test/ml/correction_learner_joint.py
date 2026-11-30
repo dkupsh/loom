@@ -1,8 +1,10 @@
 """Check the correction recipe, gradient projection, and a CPU PPO update."""
 
 import sys
+from copy import deepcopy
+from datetime import timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(sys.argv[1]).resolve(strict=True)))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -18,6 +20,9 @@ from ray.rllib.utils.metrics import NUM_ENV_STEPS_SAMPLED_LIFETIME
 from ray.rllib.utils.numpy import convert_to_numpy
 from ray.rllib.utils.spaces.ragged import RaggedArray
 from ray.rllib.utils.spaces.space_utils import unbatch
+from torch import nn
+from torch.nn import functional as F
+from torch.nn.parallel import DistributedDataParallel
 
 from correction_actor_joint import _batch, actor_cases, correction_manifest
 from loomml._core import correction as native
@@ -29,7 +34,11 @@ from loomml.env.correction import (
     VIOLATIONS,
 )
 from loomml.rllib.correction.gradient_channels import OUTCOME_CHANNELS, project_outcome_channels
-from loomml.rllib.correction.learner import _outcome_loss_sums
+from loomml.rllib.correction.learner import (
+    PPO_LOSS_WEIGHTING,
+    _encoder_channel,
+    _outcome_losses,
+)
 from loomml.rllib.correction.outcome_targets import COUNT_CHANNELS, OutcomeChannel
 from loomml.rllib.correction.recipe import CorrectionTrainingRecipe
 from loomml.train.corpus import Split
@@ -48,16 +57,27 @@ def check_projection():
     overuse, other, unrouted, quality = OUTCOME_CHANNELS
     main = {
         "parallel": torch.tensor([1.0, 0, 0], dtype=torch.float64),
+        "collinear": torch.tensor([1.0, 1.0, 0]),
+        "near_collinear": torch.tensor([1.0, 1.0, 0]),
+        "skew": torch.tensor([1.0, 1.0, 1.0, 0]),
         "rounding": torch.tensor([1.0, 3.0]),
         "zero": torch.zeros(1),
     }
     raw = {
         overuse: {
             "parallel": torch.tensor([0.1, 1e-9, 0], dtype=torch.float64),
+            "collinear": torch.tensor([0.125, 0.125, 0]),
+            "near_collinear": torch.tensor([0.125, 0.125 + 2**-23, 0]),
+            "skew": torch.tensor([0.125, 0.125 + 2**-23, 0.125, 0]),
             "rounding": torch.tensor([-1.0, -1.0]),
             "zero": torch.ones(1),
         },
-        other: {"parallel": torch.tensor([-0.2, -1e-9, 0.01], dtype=torch.float64)},
+        other: {
+            "parallel": torch.tensor([-0.2, -1e-9, 0.01], dtype=torch.float64),
+            "collinear": torch.tensor([-1.0, -1.0, 0.01]),
+            "near_collinear": torch.tensor([-2.0, -(2.0 + 2**-20), 0.01]),
+            "skew": torch.tensor([-2.0, -(2.0 + 2**-20), -2.0, 0.01]),
+        },
         unrouted: {"parallel": torch.tensor([0.01, 0.01, -0.1], dtype=torch.float64)},
         quality: {"parallel": torch.ones(3, dtype=torch.float64)},
     }
@@ -68,6 +88,10 @@ def check_projection():
     torch.testing.assert_close(final[other]["parallel"],
                                torch.tensor([0.0, 0, 0.01], dtype=torch.float64),
                                atol=1e-15, rtol=0)
+    for geometry in ("collinear", "near_collinear", "skew"):
+        expected = torch.zeros_like(main[geometry])
+        expected[-1] = 0.01
+        torch.testing.assert_close(final[other][geometry], expected, atol=0, rtol=0)
     assert final[unrouted]["parallel"][2] == 0
     assert final[unrouted]["parallel"].norm() > 0
     assert final[quality]["parallel"].norm() > 0.009
@@ -105,13 +129,96 @@ def check_loss_values():
     }
     predictions["quality"] = torch.tensor([0.5, float("nan"), float("nan")])
     targets["quality"] = torch.tensor([0.75, float("nan"), 0.0])
-    losses = _outcome_loss_sums(predictions, targets, loss_mask, loss_mask & present)
+    targets[QUALITY_TARGET_PRESENT] = present
+    losses, active = _outcome_losses(predictions, targets, loss_mask, 1)
+    assert active == set(OUTCOME_CHANNELS)
     expected = 0.5**2 + 0.75**2 + torch.log(torch.tensor(2.0)) + torch.log1p(torch.exp(
         torch.tensor(-2.0)
     ))
     for channel in COUNT_CHANNELS:
-        torch.testing.assert_close(losses[channel], expected)
+        torch.testing.assert_close(losses[channel], expected / 2)
     torch.testing.assert_close(losses[OutcomeChannel.QUALITY], torch.tensor(0.25**2))
+
+
+class _OutcomeFixture(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.encoder = nn.Linear(4, 3)
+        self.heads = nn.ModuleDict({
+            **{channel.value: nn.Linear(3, 2) for channel in COUNT_CHANNELS},
+            OutcomeChannel.QUALITY.value: nn.Linear(3, 1),
+        })
+
+    def forward(self, rows):
+        pooled = self.encoder(rows)
+        leaf = pooled.detach().requires_grad_()
+        predictions = {name: head(leaf) for name, head in self.heads.items()}
+        predictions["quality"] = predictions["quality"].squeeze(-1)
+        return pooled, leaf, predictions
+
+
+def check_outcome_rank(rank, rendezvous):
+    world_size = 2
+    torch.distributed.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=world_size,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        torch.manual_seed(31)
+        fixture = _OutcomeFixture().double()
+        reference = deepcopy(fixture)
+        distributed = DistributedDataParallel(fixture)
+        rows = torch.arange(28, dtype=torch.float64).reshape(7, 4) / 10
+        counts = torch.arange(7, dtype=torch.float64) / 7
+        pairs = torch.column_stack((counts, (counts == 0).double()))
+        targets = {
+            channel.value: pairs.roll(index, dims=0)
+            for index, channel in enumerate(COUNT_CHANNELS)
+        }
+        targets["quality"] = counts
+        targets[QUALITY_TARGET_PRESENT] = torch.tensor(
+            [True, False, True, False, False, True, True]
+        )
+        # The ranks have three and two transitions. Only rank zero has
+        # quality targets. Padded rows deliberately carry quality values.
+        indices = torch.tensor(([0, 1, 2, 5], [3, 4, 5, 6])[rank])
+        mask = torch.tensor(([True, True, True, False], [True, True, False, False])[rank])
+        pooled, leaf, predictions = distributed(rows[indices])
+        losses, active = _outcome_losses(
+            predictions, {name: target[indices] for name, target in targets.items()},
+            mask, world_size,
+        )
+        assert active == set(OUTCOME_CHANNELS)
+        encoder = tuple(fixture.encoder.parameters())
+        raw = {
+            channel: _encoder_channel(pooled, leaf, loss, encoder, world_size)
+            for channel, loss in losses.items()
+        }
+        (sum(losses.values()) + pooled.sum() * 0).backward()
+
+        oracle_pooled, oracle_leaf, oracle_predictions = reference(rows[:5])
+        for channel in OUTCOME_CHANNELS:
+            name = channel.value
+            prediction = oracle_predictions[name]
+            if channel is OutcomeChannel.QUALITY:
+                expected = F.mse_loss(prediction[[0, 2]], targets[name][[0, 2]])
+            else:
+                expected = F.mse_loss(prediction[:, 0], targets[name][:5, 0])
+                expected = expected + F.binary_cross_entropy_with_logits(
+                    prediction[:, 1], targets[name][:5, 1]
+                )
+            seed, *head_grads = torch.autograd.grad(
+                expected, (oracle_leaf, *reference.heads[name].parameters())
+            )
+            encoder_grads = torch.autograd.grad(
+                oracle_pooled, tuple(reference.encoder.parameters()), seed, retain_graph=True
+            )
+            for parameter, gradient in zip(encoder, encoder_grads, strict=True):
+                torch.testing.assert_close(raw[channel][parameter], gradient)
+            for parameter, gradient in zip(fixture.heads[name].parameters(), head_grads, strict=True):
+                torch.testing.assert_close(parameter.grad, gradient)
+    finally:
+        torch.distributed.destroy_process_group()
 
 
 def recipe():
@@ -169,10 +276,15 @@ def check_recipe_and_update():
     require_refusal(config.copy().offline_data(input_=["offline"]).validate, "online sampler")
     for field in ("offline_objective", "demonstrations", "witness"):
         require_refusal(lambda: config.copy().update_from_dict({field: True}), field)
+    override = config.copy().experimental(
+        _torch_lr_scheduler_classes=[torch.optim.lr_scheduler.OneCycleLR]
+    )
+    require_refusal(override.build_algo, "RLlib learning-rate schedule")
     config.training(grad_clip=0.05)
 
     mid = DEFAULT_MODULE_ID
     spaces = {mid: (OBSERVATION_SPACE, ACTION_SPACE)}
+    require_refusal(lambda: override.build_learner(spaces=spaces), "RLlib learning-rate schedule")
     learner = config.build_learner(spaces=spaces)
     module = learner.module[mid].unwrapped()
     require_refusal(lambda: learner.update(batch={}), "sampled episodes")
@@ -206,9 +318,15 @@ def check_recipe_and_update():
     quality = module.outcomes.heads["quality"]
     before = [param.detach().clone() for param in quality.parameters()]
     episode = sample_episode(module, compute, [0.0, 0.75], None)
-    with patch("loomml.rllib.correction.learner.project_outcome_channels",
-               wraps=project_outcome_channels) as project:
+    weighting = learner.config.learner_config_dict
+    weight_ppo_loss = Mock(side_effect=lambda learner, upstream, **kwargs: upstream(**kwargs))
+    with (
+        patch.dict(weighting, {PPO_LOSS_WEIGHTING: weight_ppo_loss}),
+        patch("loomml.rllib.correction.learner.project_outcome_channels",
+              wraps=project_outcome_channels) as project,
+    ):
         learner.update(episodes=[episode], timesteps={NUM_ENV_STEPS_SAMPLED_LIFETIME: 100_000})
+    weight_ppo_loss.assert_called_once()
     project.assert_called_once()
     main, channels = project.call_args.args
     assert sum(grad.double().square().sum() for grad in main.values()).sqrt() <= config.grad_clip
@@ -242,3 +360,6 @@ if __name__ == "__main__":
     check_projection()
     check_loss_values()
     check_recipe_and_update()
+    torch.multiprocessing.spawn(
+        check_outcome_rank, args=(Path(sys.argv[2]).absolute().as_uri(),), nprocs=2
+    )

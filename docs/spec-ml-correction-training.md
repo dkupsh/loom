@@ -383,7 +383,8 @@ Recipe fields are RLlib PPO settings, except the one marked as an extension:
 The KL floor is applied after RLlib's own coefficient update, and only bounds
 it from below. The recipe validates `gamma` and the online sampler input
 before training. A learner update accepts sampled episodes through the
-learner connector.
+learner connector. The recipe uses RLlib's `lr` setting and rejects PyTorch
+learning-rate scheduler overrides before startup.
 
 The action distribution's `kl` is the chain-rule sum along the taken action's
 prefix: the anchor factor's KL, plus the value factor's KL given the taken
@@ -449,7 +450,9 @@ training forward exposes the original differentiable embedding, so the
 learner can propagate each loss's gradient on the leaf into the shared
 encoder separately. Each **outcome channel** has a priority and budget.
 For distributed PPO, each outcome gradient is reduced across the learner
-ranks before projection, using its global count of eligible transitions.
+ranks before projection. Each loss is normalized by the global count of
+valid transitions with a target for that head. PPO row weighting wraps
+RLlib's PPO loss independently of the outcome losses.
 RLlib clips the main channel before the learner adds the resulting encoder
 contributions. The heads receive their own loss gradients independently of
 that PPO clipping, projection, and capping.
@@ -473,9 +476,11 @@ project(g) = g + R^T l,  l = argmin over l >= 0 of |g + R^T l|
 
 A component that agrees with the references is kept. `l` is solved as
 nonnegative least squares after a double-precision QR reduction of `R^T`,
-which avoids squaring the condition number. The projected
-channel is then capped at its budget, as a fraction of the clipped main
-gradient, per tensor and globally over the encoder. The learner checks the
+which avoids squaring the condition number. The solver checks independent
+active sets in the reduced system and reconstructs the gradient from the
+residual coordinates, clearing cancellation noise before capping. The learner
+caps the projected channel at its budget, as a fraction of the clipped main
+gradient, per tensor and globally over the encoder. It checks the
 capped tensor after rounding to its stored gradient dtype. A tensor with a
 negative inner product with the main gradient or a higher channel
 contributes nothing.
