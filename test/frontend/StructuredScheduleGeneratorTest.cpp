@@ -1489,6 +1489,31 @@ module attributes {dlti.dl_spec = #layout} {
       omitted.workSummary[3].planned != 1)
     fail("schedule search did not inspect a real omission before stopping");
 
+  auto canonicalInputs = take(
+      loom::dse::bindStructuredScheduleCandidateGeneratorInputs(
+          {parentReference, loopFreeReference}, attemptFabric.reference()));
+  auto canonicalConfig =
+      take(loom::dse::projectResolvedStructuredScheduleGeneratorConfigView(
+          loom::defaultResolvedConfig(),
+          loom::dse::StructuredScheduleGenerationIntent::PreserveUnchanged));
+  auto canonicalBinding =
+      take(loom::dse::resolveStructuredScheduleCandidateGeneratorBinding(
+          canonicalConfig));
+  auto canonical = take(loom::dse::invokeCandidateGenerator(
+      canonicalInputs, canonicalBinding, store, blobs, invocation));
+  const auto *canonicalIncomplete =
+      std::get_if<loom::dse::IncompleteCandidateGeneratorResult>(
+          &canonical.outcome);
+  if (!canonicalIncomplete ||
+      canonicalIncomplete->reason !=
+          loom::dse::CandidateGeneratorIncompleteReason::SemanticLimitReached ||
+      canonicalIncomplete->retainedOutputBindings.size() != 1 ||
+      canonicalIncomplete->retainedOutputBindings.front().artifacts !=
+          canonicalInputs.front().artifacts ||
+      !canonicalIncomplete->lineageEdges.empty() ||
+      canonical.workSummary[1].consumed != 0)
+    fail("the canonical schedule search displaced an unchanged candidate");
+
   auto limited = take(loom::dse::invokeCandidateGenerator(
       inputs, limitedBinding, store, blobs, invocation));
   const auto *limitedIncomplete =

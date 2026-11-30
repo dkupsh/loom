@@ -661,16 +661,16 @@ exploreStructuredCompilationToPreMapping(
         std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
         std::nullopt, std::nullopt});
 
-  // Finish the canonical search before offering breadth. Revisit only
-  // coordinates with a bounded Shape result, using the same work ledger.
-  llvm::SmallBitVector shapeLimitedCoordinates(
+  // Finish the canonical search before reserving space for more transformed
+  // candidates. Revisit bounded coordinates using the same work ledger.
+  llvm::SmallBitVector limitedCoordinates(
       coordinatePlan->coordinates.size());
   for (auto shapeOrder : {StructuredExecutionShapeSearchOrder::Canonical,
                           StructuredExecutionShapeSearchOrder::ParentBreadth}) {
     const bool expanding =
         shapeOrder == StructuredExecutionShapeSearchOrder::ParentBreadth;
     if (expanding &&
-        (!semanticAlternatives.empty() || shapeLimitedCoordinates.none()))
+        (!semanticAlternatives.empty() || limitedCoordinates.none()))
       break;
     struct SemanticBeamState final {
       frontend::StructuredCompilation *parent = nullptr;
@@ -712,7 +712,7 @@ exploreStructuredCompilationToPreMapping(
     };
     for (const auto indexedCoordinate :
          llvm::enumerate(coordinatePlan->coordinates)) {
-      if (expanding && !shapeLimitedCoordinates.test(indexedCoordinate.index()))
+      if (expanding && !limitedCoordinates.test(indexedCoordinate.index()))
         continue;
       const PreMappingCoordinate &coordinate = indexedCoordinate.value();
       if (options.executionControl.stopRequested())
@@ -941,7 +941,9 @@ exploreStructuredCompilationToPreMapping(
                         PreMappingScheduleIntent::TemporalReuse
                   ? StructuredScheduleGenerationIntent::
                         RequireLogicalThreadDomain
-                  : StructuredScheduleGenerationIntent::Balanced;
+                  : expanding
+                        ? StructuredScheduleGenerationIntent::Balanced
+                        : StructuredScheduleGenerationIntent::PreserveUnchanged;
           const StructuredOwnershipGenerationIntent ownershipIntent =
               state.hasPreOwnershipParallelDomain
                   ? StructuredOwnershipGenerationIntent::
@@ -968,8 +970,8 @@ exploreStructuredCompilationToPreMapping(
                                        incomplete->evaluationTiming);
             mergeReferences(incomplete->retainedEvidence, satisfiedEvidence);
             if (!expanding && llvm::any_of(incomplete->planGenerateInvocations,
-                                           pre_mapping::hasExecutionShapeLimit))
-              shapeLimitedCoordinates.set(indexedCoordinate.index());
+                                           pre_mapping::hasShapeOrScheduleLimit))
+              limitedCoordinates.set(indexedCoordinate.index());
             planGenerateInvocations.insert(
                 planGenerateInvocations.end(),
                 std::make_move_iterator(
@@ -1050,9 +1052,9 @@ exploreStructuredCompilationToPreMapping(
               std::make_move_iterator(
                   completed.finalizationRejections.begin()),
               std::make_move_iterator(completed.finalizationRejections.end()));
-          if (!expanding && pre_mapping::hasExecutionShapeLimit(
+          if (!expanding && pre_mapping::hasShapeOrScheduleLimit(
                                 completed.generateInvocations))
-            shapeLimitedCoordinates.set(indexedCoordinate.index());
+            limitedCoordinates.set(indexedCoordinate.index());
           planGenerateInvocations.push_back(
               std::move(completed.generateInvocations));
           if (completed.retainedIncompleteness)

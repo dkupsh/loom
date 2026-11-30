@@ -718,12 +718,13 @@ backend advice.
 The current Structured Schedule generator consumes a finite set of exact
 Structured Program references and one exact finalized Fabric. It derives one
 invocation-local proposal for every canonical atomic schedule coordinate that
-passes the cheap exact analysis gates. With a finite output demand, the
-provider reserves up to two slots for distinct materialized schedules while
-keeping room for at least one unchanged parent when the intent permits
-pass-through. These slots bound transformed publications when pass-through is
-allowed, even if some unchanged slots are vacant. When the bounded pre-Mapping
-invocation defers unchanged parents, it uses the transformed slots for
+passes the cheap exact analysis gates. The canonical unconstrained pre-Mapping
+search publishes unchanged parents first and uses remaining output slots for
+distinct materialized schedules. The balanced intent reserves up to two slots
+for distinct materialized schedules while keeping room for at least one
+unchanged parent under a finite demand. The reserved lane bounds transformed
+publications even if some unchanged slots are vacant. When the bounded
+pre-Mapping invocation defers unchanged parents, it uses the transformed slots for
 schedules within an owned Spatial region. It fills unused slots with deferred
 unchanged parents in canonical input order. When the full output grant
 excludes a deferred unchanged parent, the provider stops inspecting parents.
@@ -739,7 +740,7 @@ central plan remains total when an earlier generator has no candidates. Its
 resolved component view contains the positive `scope_expansion_limit` and an
 optional positive `maximum_materialization_attempts`; the latter is an
 independent grant, not an alias for the output Artifact bound. The component
-view schema is `loom.structured_schedule_generator.config.3.0`.
+view schema is `loom.structured_schedule_generator.config.4.0`.
 
 Loop scopes are `scf.for` and `affine.for` operations in the parent's canonical
 Structured operation order. The first `scope_expansion_limit` loop scopes form
@@ -1119,7 +1120,7 @@ discovered during materialization consumes an attempt and leaves the output
 slot available.
 
 The provider for this behavior has implementation semantic identity
-`loom.compiler.structured_schedule.generator.v17`. Results from an earlier
+`loom.compiler.structured_schedule.generator.v18`. Results from an earlier
 semantic identity cannot be reinterpreted as this candidate domain.
 
 ### Structured ExecutionShape Generator
@@ -1157,8 +1158,9 @@ records the search order for
 `loom.compiler.structured_execution_shape.generator.v4`. The canonical order
 offers all eligible variants of each parent in turn. When the normal
 pre-Mapping ownership search produces no feasible candidate, the coordinator
-may revisit coordinates that recorded a typed ExecutionShape search limit.
-The expansion uses the remaining frontier grants and retains the original
+may revisit coordinates that recorded a typed ExecutionShape or Schedule
+search limit. The expansion uses balanced schedule reservations and the
+remaining frontier grants, and retains the original
 Generate evidence. If ownership generation is interrupted, the checkpoint
 reports the typed cancellation after retaining the invocation records and
 settling the grants. Under its finite output demand, the provider offers each

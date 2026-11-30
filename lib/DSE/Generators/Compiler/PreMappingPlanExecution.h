@@ -56,7 +56,7 @@ void emitOwnershipRejections(
 void mergeReferences(std::vector<ArtifactRootReference> &destination,
                      llvm::ArrayRef<ArtifactRootReference> source);
 
-bool hasExecutionShapeLimit(const DsePlanGenerateInvocationRecords &records);
+bool hasShapeOrScheduleLimit(const DsePlanGenerateInvocationRecords &records);
 
 llvm::Expected<OwnershipSelectionOutcome> exploreOwnershipCandidates(
     const frontend::StructuredCompilation &generationParent,
