@@ -7,6 +7,9 @@
 # GUEST: compiler_target_link_unsupported_deallocator: static guest cannot resolve 'free'
 
 #--- test.ll
+target datalayout = "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128"
+target triple = "riscv64-unknown-elf"
+
 declare ptr @malloc(i64)
 declare void @free(ptr)
 
