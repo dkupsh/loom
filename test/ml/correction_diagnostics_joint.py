@@ -193,11 +193,11 @@ def publish_warm_source(config, scratch):
         parent = origin.save_to_path(scratch / "parent")
     finally:
         origin.stop()
-    verified = require_correction_checkpoint(
+    with require_correction_checkpoint(
         parent, config=config.to_dict(), blob_store=config.checkpoint_blob_store,
-    )
-    assert len(verified.provenance.chain) == 2
-    return parent, verified.provenance
+    ) as verified:
+        assert len(verified.provenance.chain) == 2
+        return parent, verified.provenance
 
 
 def check_finished_restore(rows, path, tracker, trial, experiment):

@@ -222,10 +222,10 @@ class _TrainingRunRecordCallback(tune.Callback):
     def _verified(self, trial, checkpoint, iteration):
         from .training_state import require_correction_checkpoint
 
-        verified = require_correction_checkpoint(
+        with require_correction_checkpoint(
             checkpoint.path, checkpoint.filesystem, config=trial.config, blob_store=self.blob_store,
-        )
-        return CheckpointLineageEntry(iteration, checkpoint.path, verified.provenance)
+        ) as verified:
+            return CheckpointLineageEntry(iteration, checkpoint.path, verified.provenance)
 
     def on_trial_start(self, *, trial, **kwargs):
         record = TrainingRunRecord._read(self.path)
