@@ -1522,6 +1522,14 @@ is derived. A direct call may be specialized or inlined before closure, or
 remain in InstructionCore while independent regions on either side are
 considered. A canonical graph never contains a general call.
 
+When the exact Fabric has no resource for a scalar LLVM left rotate with
+a literal shift, ownership can materialize it with an integer left shift,
+logical right shift, and bitwise OR. The literal is reduced modulo the
+integer width. A zero residue forwards the original operand. A nonzero
+residue guarantees both emitted shifts are strictly less than the width. Both
+forms preserve the source poison behavior, and the generated actors still
+require ordinary exact Fabric admission.
+
 Ownership can retain a correctly rounded HostCore pre-pass for scalar F32 and
 F64 cosine, natural logarithm, and exponential when the exact Fabric cannot
 admit the operation. The pre-pass runs before a synchronous rank-zero thread
@@ -1831,7 +1839,11 @@ recurrence. Constant-stride means invariant for that loop; the stride may be a
 runtime value defined outside the loop. The proof identifies one finite
 counted-loop domain, one exact access element type per pointer lane, an integral
 element stride with a finite value range, and an accumulated offset that fits
-the selected signed index width. A loop-dependent advance can use the same
+the selected signed index width. An extra exit lane that forwards the
+pre-update cursor can carry its pre-update offset when the corresponding
+state is unused by the next iteration. A consumer outside the normalized
+loop reconstructs that cursor from the same base and the exported offset.
+A loop-dependent advance can use the same
 element recurrence at the native LLVM index width when all of its GEPs stay
 within the initial object and its complete displacement has an exact element
 projection. When that proof is unavailable, the exact pointer recurrence
@@ -1899,6 +1911,11 @@ Spatial, and waits before the Instruction Core performs the original
 pointer calculation and writeback. This preserves the order even when the
 packed read aliases the cursor slot. Returning the packed scalar uses the
 ordinary caller-owned result storage.
+For a straight-line packed integer store followed by a reload and advance of
+the same cursor slot, only the packed store runs in Spatial. The Instruction
+Core waits for the store before it reloads the cursor, calculates the
+original pointer value, and writes it back. The reload remains necessary
+when the store overlaps the cursor slot.
 
 When pre-Mapping completes without a feasible candidate, the CLI planning
 evidence supplies `scope_dispositions` and `finalization_rejections`. Each

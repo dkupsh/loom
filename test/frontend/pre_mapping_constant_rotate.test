@@ -1,0 +1,33 @@
+# RUN: split-file %s %t
+# RUN: mkdir -p %t/store
+# RUN: loom-pre-mapping --whole-callable-spatial=rotate \
+# RUN:   --artifact-store=%t/store --counts=%t/counts.json -o %t/owned.mlir %t/rotate.ll
+# RUN: FileCheck %s --input-file=%t/owned.mlir
+
+# CHECK-LABEL: dataflow.graph private
+# CHECK-NOT: llvm.intr.fshl
+# CHECK-DAG: arith.shli
+# CHECK-DAG: arith.shrui
+# CHECK-DAG: arith.ori
+# CHECK-DAG: dataflow.constant {{.*}}const_value = 7 : i32
+# CHECK-DAG: dataflow.constant {{.*}}const_value = 25 : i32
+# CHECK: dataflow.graph.return
+
+#--- rotate.ll
+target datalayout = "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128"
+target triple = "riscv64-unknown-unknown-elf"
+
+declare i32 @llvm.fshl.i32(i32, i32, i32)
+
+define internal i32 @rotate(i32 %value) {
+  %result = call i32 @llvm.fshl.i32(i32 %value, i32 %value, i32 39)
+  %identity = call i32 @llvm.fshl.i32(i32 %result, i32 %result, i32 32)
+  ret i32 %identity
+}
+
+define i32 @main() {
+  %result = call i32 @rotate(i32 -2147483647)
+  %matches = icmp eq i32 %result, 192
+  %status = select i1 %matches, i32 0, i32 1
+  ret i32 %status
+}

@@ -15,6 +15,8 @@ namespace loom::frontend::detail {
 using BlockReplacementObserver =
     llvm::function_ref<llvm::Error(mlir::Block *, mlir::Block *)>;
 
+mlir::IntegerAttr getAddressIndexConstant(mlir::Value value);
+
 /// An expected negative result proving that one exact address projection
 /// cannot preserve the selected program's semantics. Malformed input,
 /// transformation invariants, observer failures, and post-transform verifier

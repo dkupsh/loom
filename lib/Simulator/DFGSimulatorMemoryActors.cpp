@@ -254,13 +254,21 @@ static std::optional<std::size_t>
 resolveElementByteOffset(const MemoryView &view, const llvm::APInt &address,
                          std::size_t elementByteCount,
                          llvm::SmallVectorImpl<std::string> &diagnostics,
-                         llvm::StringRef diagnosticLabel) {
+                         llvm::StringRef diagnosticLabel,
+                         mlir::Operation *scope) {
   if (elementByteCount == 0) {
     diagnostics.push_back("memory element has zero storage size");
     return std::nullopt;
   }
-  if (view.byteOffset < 0 ||
+  // Each plain lane scales its index from the exact byte base. Atomic
+  // accesses also require an element-aligned base.
+  bool validBase = view.byteOffset >= 0;
+  if (validBase && scope &&
       static_cast<std::uint64_t>(view.byteOffset) % elementByteCount != 0) {
+    auto contract = dataflow::semantics::getMemoryActorContract(scope);
+    validBase = !contract || !contract->atomic;
+  }
+  if (!validBase) {
     diagnostics.push_back("memory view byte offset is not element-aligned");
     return std::nullopt;
   }
@@ -298,7 +306,7 @@ resolveElementByteOffset(const MemoryView &view, const llvm::APInt &address,
   }
   return resolveElementByteOffset(view, address,
                                   static_cast<std::size_t>(*elementByteCount),
-                                  state.diagnostics, diagnosticLabel);
+                                  state.diagnostics, diagnosticLabel, scope);
 }
 
 std::optional<std::size_t>
@@ -805,7 +813,7 @@ resolveActiveLaneSlots(const MemoryView &view, const Token &addr,
     }
     auto slot = resolveElementByteOffset(view, laneAddress,
                                          plan.elementLayout.byteCount,
-                                         diagnostics, diagnosticLabel);
+                                         diagnostics, diagnosticLabel, scope);
     if (!slot)
       return std::nullopt;
     slots.push_back(*slot);

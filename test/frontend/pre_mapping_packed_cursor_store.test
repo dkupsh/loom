@@ -1,0 +1,46 @@
+# RUN: split-file %s %t
+# RUN: mkdir -p %t/store
+# RUN: loom-pre-mapping --whole-callable-spatial=write_packed \
+# RUN:   --artifact-store=%t/store --counts=%t/counts.json -o %t/owned.mlir %t/store.ll
+# RUN: FileCheck %s --input-file=%t/owned.mlir
+
+# CHECK-LABEL: dataflow.graph private
+# CHECK-NOT: llvm.getelementptr
+# CHECK: dataflow.store
+# CHECK-NOT: llvm.getelementptr
+# CHECK: dataflow.graph.return
+# CHECK-LABEL: llvm.func internal @write_packed
+# CHECK: %[[CURSOR:.*]] = llvm.load
+# CHECK: dataflow.thread.launch
+# CHECK-NEXT: dataflow.thread.wait
+# CHECK: %[[RELOADED:.*]] = llvm.load
+# CHECK: %[[NEXT:.*]] = llvm.getelementptr {{.*}}%[[RELOADED]]
+# CHECK: llvm.store %[[NEXT]]
+
+#--- store.ll
+target datalayout = "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128"
+target triple = "riscv64-unknown-unknown-elf"
+
+define internal void @write_packed(ptr %slot, i32 %packed) {
+  %cursor = load ptr, ptr %slot, align 8
+  store i32 %packed, ptr %cursor, align 1
+  %reloaded = load ptr, ptr %slot, align 8
+  %next = getelementptr inbounds i8, ptr %reloaded, i64 4
+  store ptr %next, ptr %slot, align 8
+  ret void
+}
+
+define i32 @main() {
+  %object = alloca i32, align 4
+  %slot = alloca ptr, align 8
+  store ptr %object, ptr %slot, align 8
+  call void @write_packed(ptr %slot, i32 305419896)
+  %packed = load i32, ptr %object, align 4
+  %actual = load ptr, ptr %slot, align 8
+  %expected = getelementptr inbounds i8, ptr %object, i64 4
+  %matches_cursor = icmp eq ptr %actual, %expected
+  %matches_packed = icmp eq i32 %packed, 305419896
+  %matches = and i1 %matches_cursor, %matches_packed
+  %status = select i1 %matches, i32 0, i32 1
+  ret i32 %status
+}

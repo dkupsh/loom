@@ -158,6 +158,47 @@ derivePostIncrementReadSlice(mlir::LLVM::LoadOp cursor,
   return slice;
 }
 
+std::optional<CallableSpatialSlice>
+derivePostIncrementStoreSlice(mlir::LLVM::LoadOp cursor,
+                              const CallableOwnershipBoundary &boundary) {
+  if (!cursor || !boundary.outputs.empty())
+    return std::nullopt;
+
+  auto nextNonConstant = [](mlir::Operation *op) {
+    op = op->getNextNode();
+    while (op->hasTrait<mlir::OpTrait::ConstantLike>())
+      op = op->getNextNode();
+    return op;
+  };
+  auto write = llvm::dyn_cast<mlir::LLVM::StoreOp>(nextNonConstant(cursor));
+  if (!write || write.getAddr() != cursor.getResult() ||
+      !llvm::isa<mlir::IntegerType>(write.getValue().getType()) ||
+      write.getVolatile_() ||
+      write.getOrdering() != mlir::LLVM::AtomicOrdering::not_atomic)
+    return std::nullopt;
+
+  auto reload = llvm::dyn_cast<mlir::LLVM::LoadOp>(nextNonConstant(write));
+  if (!reload || reload.getAddr() != cursor.getAddr() ||
+      reload.getType() != cursor.getType())
+    return std::nullopt;
+  auto advance = llvm::dyn_cast<mlir::LLVM::GEPOp>(nextNonConstant(reload));
+  if (!advance || advance.getBase() != reload.getResult())
+    return std::nullopt;
+  auto writeback =
+      llvm::dyn_cast<mlir::LLVM::StoreOp>(nextNonConstant(advance));
+  if (!writeback || writeback.getAddr() != cursor.getAddr() ||
+      writeback.getValue() != advance.getResult() ||
+      !llvm::isa<mlir::LLVM::ReturnOp>(nextNonConstant(writeback)))
+    return std::nullopt;
+
+  // The store can alias the cursor slot. The synchronous launch leaves the
+  // reload and the original pointer arithmetic after the completed write.
+  CallableSpatialSlice slice;
+  slice.body.push_back(write);
+  slice.liveIns.append({write.getValue(), cursor.getResult()});
+  return slice;
+}
+
 bool isDefinedInSelection(
     mlir::Value value,
     const llvm::SmallPtrSetImpl<mlir::Operation *> &selected) {
@@ -527,9 +568,10 @@ deriveCallableSpatialSlice(mlir::LLVM::LLVMFuncOp function,
   CallableSpatialSlice slice;
   mlir::Block &block = function.getBody().front();
   mlir::Operation *servicePrefixEnd = lastDynamicPointerServiceSource(block);
-  if (auto postIncrement = derivePostIncrementReadSlice(
-          llvm::dyn_cast_or_null<mlir::LLVM::LoadOp>(servicePrefixEnd),
-          boundary))
+  auto cursor = llvm::dyn_cast_or_null<mlir::LLVM::LoadOp>(servicePrefixEnd);
+  if (auto postIncrement = derivePostIncrementReadSlice(cursor, boundary))
+    return std::move(*postIncrement);
+  if (auto postIncrement = derivePostIncrementStoreSlice(cursor, boundary))
     return std::move(*postIncrement);
   bool afterServicePrefix = servicePrefixEnd == nullptr;
   for (mlir::Operation &operation : block.without_terminator()) {

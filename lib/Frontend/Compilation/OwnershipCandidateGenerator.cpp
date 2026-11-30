@@ -1635,6 +1635,11 @@ materializeStructuredSpatialOwnershipDecision(
             materializePreparedOperation(*prepared, prepared->operation))
       return std::move(error);
   }
+  if (llvm::Error error = detail::materializeConstantRotates(
+          llvm::cast<loom::SpatialRegionOp>(
+              prepared->materializedSpatialRegion),
+          exactFabric))
+    return std::move(error);
   if (llvm::Error error =
           detail::stageHostSpecialMath(*prepared, exactFabric, entrySymbol))
     return std::move(error);

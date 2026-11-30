@@ -620,6 +620,7 @@ void typedDfgExecution() {
   require(test, execution->observations.memories.size() == 3,
           "typed execution did not project its selected memories");
   const DiffMemoryObservation *diff = nullptr;
+  std::size_t diffPosition = 0;
   const FullMemoryObservation *rootAState = nullptr;
   const FullMemoryObservation *rootBState = nullptr;
   for (std::size_t index = 0;
@@ -635,9 +636,11 @@ void typedDfgExecution() {
     else if (root == rootB)
       rootBState = std::get_if<FullMemoryObservation>(
           &execution->observations.memories[index]);
-    else if (root == rootC)
+    else if (root == rootC) {
       diff = std::get_if<DiffMemoryObservation>(
           &execution->observations.memories[index]);
+      diffPosition = index;
+    }
   }
   require(test,
           rootAState && rootAState->bytes.size() == 1025 * sizeof(float) &&
@@ -654,6 +657,94 @@ void typedDfgExecution() {
                   SemanticState::Defined &&
               diff->runs.front().changedBytes.front().value == 0x40,
           "typed execution emitted a non-maximal or incorrect diff run");
+
+  for (RuntimeMemoryObject &object : draft.memoryObjects)
+    object.initialBytes.insert(object.initialBytes.begin(), 2,
+                               SemanticMemoryByte{SemanticState::Defined, 0});
+  for (RuntimeMemoryBindingDraft &binding : draft.memoryRootBindings)
+    binding.byteOffset += 2;
+  auto byteBaseInput = finalizeSimulationRuntimeInput(draft, *workload, view);
+  if (!byteBaseInput)
+    fail(test, llvm::toString(byteBaseInput.takeError()));
+  auto byteBaseExecution =
+      simulateRetiredDfgWorkload(*prepared, *workload, *byteBaseInput);
+  if (!byteBaseExecution)
+    fail(test, llvm::toString(byteBaseExecution.takeError()));
+  require(test, byteBaseExecution->observations.memories.size() == 3,
+          "byte-base execution did not return the complete observations");
+  const auto *byteBaseDiff = std::get_if<DiffMemoryObservation>(
+      &byteBaseExecution->observations.memories[diffPosition]);
+  require(test,
+          byteBaseDiff && byteBaseDiff->byteCount == diff->byteCount &&
+              byteBaseDiff->runs.size() == 1 &&
+              byteBaseDiff->runs.front().byteOffset ==
+                  diff->runs.front().byteOffset &&
+              byteBaseDiff->runs.front().changedBytes.size() == 1 &&
+              byteBaseDiff->runs.front().changedBytes.front().state ==
+                  SemanticState::Defined &&
+              byteBaseDiff->runs.front().changedBytes.front().value == 0x40,
+          "plain scalar accesses did not use their exact byte bases");
+}
+
+void contiguousVectorByteBases() {
+  const char *test = "contiguousVectorByteBases";
+  auto program = finalizeProgram(test, R"mlir(
+module attributes {dlti.dl_spec = #dlti.dl_spec<
+  "dlti.endianness" = "little", index = 32 : i64
+>} {
+  dataflow.graph private @copy(%ctrl: none, %src: memref<3xi32>,
+                              %dst: memref<3xi32>) -> () attributes {
+    input_segments = array<i32: 0, 0, 2>, result_segments = array<i32: 0, 0, 0>
+  } {
+    %index = arith.constant 1 : index
+    %value, %loaded = dataflow.load %src[%index] %ctrl
+        : memref<3xi32>, vector<2xi32>
+    %done = dataflow.store %dst[%index] %value %loaded
+        : memref<3xi32>, vector<2xi32>
+    dataflow.graph.return %done : none
+  }
+  dataflow.thread private @t domain(#dataflow.thread_domain<dense>)(
+      %src: memref<3xi32>, %dst: memref<3xi32>) ctrl (%ctrl: none) {
+    %done = dataflow.graph.launch @copy deps(%ctrl) values() stream_inputs()
+        memories(%src, %dst) stream_outputs()
+        : (none, memref<3xi32>, memref<3xi32>) -> none
+    dataflow.thread.yield %done : none
+  }
+  func.func private @host(%src: memref<3xi32>, %dst: memref<3xi32>) {
+    %thread = dataflow.thread.launch @t(%src, %dst)
+        : (memref<3xi32>, memref<3xi32>) -> !dataflow.thread_token
+    return
+  }
+}
+)mlir");
+  const auto &view = program.view();
+  auto source = rootByFormal(test, view, 0);
+  auto destination = rootByFormal(test, view, 1);
+  SpatialSimulationWorkload model{onlyLaunch(test, view)};
+  model.observableContract.memories.push_back(
+      {LogicalMemoryRootOrViewRef{destination},
+       MemoryObservationForm::FullState});
+  auto workload = llvm::cantFail(finalizeSimulationWorkload(model, view));
+
+  SpatialSimulationRuntimeInputDraft draft{workload.identity()};
+  draft.memoryObjects = {byteObject(14, 0), byteObject(14, 0)};
+  for (unsigned byte = 6; byte < 14; ++byte)
+    draft.memoryObjects[0].initialBytes[byte].value = byte;
+  draft.memoryRootBindings = {{source, 0, 2}, {destination, 1, 2}};
+  auto input =
+      llvm::cantFail(finalizeSimulationRuntimeInput(draft, workload, view));
+  auto execution = simulateRetiredDfgWorkload(program, workload, input);
+  if (!execution)
+    fail(test, llvm::toString(execution.takeError()));
+  const auto &bytes =
+      std::get<FullMemoryObservation>(execution->observations.memories.at(0))
+          .bytes;
+  require(test, bytes.size() == 12, "vector copy observed an incorrect extent");
+  for (auto [ordinal, byte] : llvm::enumerate(bytes))
+    require(test,
+            byte.state == SemanticState::Defined &&
+                byte.value == (ordinal < 4 ? 0 : ordinal + 2),
+            "vector lane used an incorrect byte address");
 }
 
 void pointerValueRoundtrip() {
@@ -1722,6 +1813,7 @@ void freshExposureChain() {
 
 int main() {
   typedDfgExecution();
+  contiguousVectorByteBases();
   pointerValueRoundtrip();
   rootedLaunchOwnership();
   valueClassificationAndLanes();

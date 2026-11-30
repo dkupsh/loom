@@ -368,6 +368,12 @@ typed view over that same byte object. It does not serialize a native pointer,
 duplicate a view binding, or execute a conversion actor. Several formal views
 may therefore share one object ordinal while retaining their distinct exact
 memref element types.
+A plain root-relative access scales each active element index from the exact
+byte base, including for contiguous and indexed vector accesses. The base's
+displacement within the backing object can include a subelement component.
+Execution checks each complete addressed byte range. Root-relative atomic
+accesses require an element-aligned base.
+
 A Spatial root binding may be one past the last byte of its exact object.
 The binding preserves object identity. A memory observation of this root
 covers its complete backing object, including effects addressed relative to
