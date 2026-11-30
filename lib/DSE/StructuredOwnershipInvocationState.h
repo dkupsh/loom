@@ -167,8 +167,11 @@ public:
   std::uint64_t sourceNativeExecutionCount = 0;
   StructuredOwnershipEvaluationTiming evaluationTiming;
   bool generationRecorded = false;
+  StructuredOwnershipActiveDomain activeDomain =
+      StructuredOwnershipActiveDomain::NonEmpty;
   std::vector<StructuredOwnershipCandidateDisposition> dispositions;
   std::vector<StructuredOwnershipFinalizationRejection> finalizationRejections;
+  std::vector<frontend::StructuredScopRefusal> scheduleRefusals;
   std::map<ArtifactRootReference,
            frontend::MaterializedStructuredOwnershipCandidate,
            decltype(&artifactRootReferenceLess)>

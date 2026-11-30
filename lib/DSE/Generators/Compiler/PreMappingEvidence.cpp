@@ -83,6 +83,45 @@ llvm::json::Object serializeOwnershipRejection(
   return object;
 }
 
+void addOwnershipRefusals(
+    llvm::json::Object &object,
+    llvm::ArrayRef<StructuredOwnershipCandidateDisposition> dispositions,
+    llvm::ArrayRef<StructuredOwnershipFinalizationRejection> rejections) {
+  llvm::json::Array scopeDispositions;
+  for (const auto &entry : dispositions) {
+    auto coordinate = serializeOwnershipCoordinate(entry.coordinate);
+    if (const auto *candidate =
+            std::get_if<ArtifactRootReference>(&entry.result))
+      coordinate["candidate"] = encodeRoot(*candidate);
+    else
+      coordinate["rejection"] = serializeOwnershipRejection(
+          std::get<StructuredOwnershipCandidateRejectionRecord>(entry.result));
+    scopeDispositions.push_back(std::move(coordinate));
+  }
+  object["scope_dispositions"] = std::move(scopeDispositions);
+  llvm::json::Array finalization;
+  for (const auto &entry : rejections) {
+    auto coordinate = serializeOwnershipCoordinate(entry.coordinate);
+    coordinate["rejection"] = serializeOwnershipRejection(entry.rejection);
+    finalization.push_back(std::move(coordinate));
+  }
+  object["finalization_rejections"] = std::move(finalization);
+}
+
+void addScheduleRefusals(
+    llvm::json::Object &object,
+    llvm::ArrayRef<frontend::StructuredScopRefusal> refusals) {
+  if (refusals.empty())
+    return;
+  llvm::json::Array entries;
+  for (const auto &refusal : refusals)
+    entries.push_back(llvm::json::Object{
+        {"loop", encodeStructuredRoot(refusal.loop)},
+        {"refusal_kind",
+         frontend::structuredScopRefusalKindSpelling(refusal.kind)}});
+  object["schedule_refusals"] = std::move(entries);
+}
+
 llvm::json::Object
 serializeTemporalWitness(const PreMappingTemporalWitness &witness) {
   return llvm::json::Object{
@@ -196,6 +235,7 @@ llvm::json::Object serializePreMappingFunnelSummary(
     materialized += record.materializedProjection.has_value();
     switch (record.disposition) {
     case PreMappingCandidatePlanningDisposition::CoordinateBudget:
+    case PreMappingCandidatePlanningDisposition::OwnershipGenerationBudget:
     case PreMappingCandidatePlanningDisposition::ProgramMaterializationBudget:
     case PreMappingCandidatePlanningDisposition::AnalyticEvaluationBudget:
     case PreMappingCandidatePlanningDisposition::FunctionalReplayBudget:
@@ -473,6 +513,56 @@ llvm::json::Object serializePreMappingSelectionEvidence(
   return object;
 }
 
+static llvm::StringRef
+spelling(PreMappingCoordinateTerminalCondition condition) {
+  using Condition = PreMappingCoordinateTerminalCondition;
+  switch (condition) {
+  case Condition::ExactGateRejected:
+    return "coordinate_exact_gate_rejected";
+  case Condition::EmptyRequiredScheduleDomain:
+    return "empty_required_schedule_domain";
+  case Condition::NoTypedRefusal:
+    return "no_typed_refusal";
+  case Condition::EmptyActiveOwnershipDomain:
+    return "empty_active_ownership_domain";
+  }
+  llvm_unreachable("unknown pre-Mapping coordinate terminal condition");
+}
+
+static llvm::json::Array encodeCoordinateRefusals(
+    llvm::ArrayRef<PreMappingCoordinateOutcome> coordinates) {
+  llvm::json::Array causes;
+  const auto include = [&](llvm::json::Value cause) {
+    if (!llvm::is_contained(causes, cause))
+      causes.push_back(std::move(cause));
+  };
+  std::uint64_t mismatches = 0;
+  for (const auto &coordinate : coordinates) {
+    for (const auto &refusal : coordinate.ownershipRefusals)
+      include(serializeOwnershipRejection(refusal));
+    for (const auto &refusal : coordinate.scheduleRefusals)
+      include(llvm::json::Object{
+          {"rejection_kind", "schedule_refusal"},
+          {"refusal_kind",
+           frontend::structuredScopRefusalKindSpelling(refusal.kind)}});
+    for (const auto condition : coordinate.conditions)
+      include(llvm::json::Object{{"rejection_kind", spelling(condition)}});
+    mismatches += coordinate.functionalMismatches;
+  }
+  if (mismatches)
+    causes.push_back(llvm::json::Object{
+        {"rejection_kind", "functional_mismatch"},
+        {"rejected_candidates", mismatches}});
+  return causes;
+}
+
+llvm::json::Array serializePreMappingRefusalCauses(
+    const CompletedPreMappingNoFeasibleCandidate &outcome) {
+  if (!outcome.completeness.exactComplete())
+    return {};
+  return encodeCoordinateRefusals(outcome.coordinateOutcomes);
+}
+
 llvm::json::Object serializePreMappingNoFeasibleEvidence(
     const CompletedPreMappingNoFeasibleCandidate &outcome) {
   llvm::json::Object object{
@@ -483,25 +573,21 @@ llvm::json::Object serializePreMappingNoFeasibleEvidence(
   addOptionalRoot(object, "fabric", outcome.fabric);
   addOptionalRoot(object, "workload", outcome.workload);
   addOptionalRoot(object, "runtime_input", outcome.runtimeInput);
-  llvm::json::Array dispositions;
-  for (const auto &entry : outcome.dispositions) {
-    auto coordinate = serializeOwnershipCoordinate(entry.coordinate);
-    if (const auto *candidate =
-            std::get_if<ArtifactRootReference>(&entry.result))
-      coordinate["candidate"] = encodeRoot(*candidate);
-    else
-      coordinate["rejection"] = serializeOwnershipRejection(
-          std::get<StructuredOwnershipCandidateRejectionRecord>(entry.result));
-    dispositions.push_back(std::move(coordinate));
+  addOwnershipRefusals(object, outcome.dispositions,
+                       outcome.finalizationRejections);
+  llvm::json::Array coordinates;
+  for (auto [ordinal, coordinate] : llvm::enumerate(outcome.coordinateOutcomes)) {
+    llvm::json::Object terminal{
+        {"coordinate_ordinal", ordinal},
+        {"schedule_intent", toString(coordinate.scheduleIntent)},
+        {"causes", encodeCoordinateRefusals(coordinate)}};
+    addScheduleRefusals(terminal, coordinate.scheduleRefusals);
+    coordinates.push_back(std::move(terminal));
   }
-  object["scope_dispositions"] = std::move(dispositions);
-  llvm::json::Array finalization;
-  for (const auto &entry : outcome.finalizationRejections) {
-    auto coordinate = serializeOwnershipCoordinate(entry.coordinate);
-    coordinate["rejection"] = serializeOwnershipRejection(entry.rejection);
-    finalization.push_back(std::move(coordinate));
-  }
-  object["finalization_rejections"] = std::move(finalization);
+  if (!coordinates.empty())
+    object["coordinate_outcomes"] = std::move(coordinates);
+  if (auto causes = serializePreMappingRefusalCauses(outcome); !causes.empty())
+    object["refusal_causes"] = std::move(causes);
   return object;
 }
 
@@ -518,6 +604,11 @@ llvm::json::Object serializePreMappingIncompleteEvidence(
   object["completeness"] = serializeCompleteness(incomplete.completeness);
   object["evaluation_timing"] =
       serializePreMappingEvaluationTiming(incomplete.evaluationTiming);
+  if (!incomplete.dispositions.empty() ||
+      !incomplete.finalizationRejections.empty())
+    addOwnershipRefusals(object, incomplete.dispositions,
+                         incomplete.finalizationRejections);
+  addScheduleRefusals(object, incomplete.scheduleRefusals);
   if (incomplete.checkpoint) {
     const PreMappingCheckpoint &checkpoint = *incomplete.checkpoint;
     llvm::json::Array retained;
@@ -525,6 +616,7 @@ llvm::json::Object serializePreMappingIncompleteEvidence(
       retained.push_back(encodeRoot(candidate));
     llvm::json::Object checkpointObject{
         {"boundary", static_cast<std::uint64_t>(checkpoint.boundary)},
+        {"boundary_kind", toString(checkpoint.boundary)},
         {"reason", toString(checkpoint.reason)},
         {"source_program", encodeRoot(checkpoint.sourceProgram)},
         {"fabric", encodeRoot(checkpoint.fabric)},
@@ -542,6 +634,11 @@ llvm::json::Object serializePreMappingIncompleteEvidence(
         {"coordinate_frontier_truncated",
          checkpoint.coordinateFrontierTruncated},
         {"retained_candidates", std::move(retained)}};
+    if (checkpoint.planNodeOrdinal)
+      checkpointObject["plan_node_ordinal"] = *checkpoint.planNodeOrdinal;
+    if (checkpoint.resolvedDseConfigViewDigest)
+      checkpointObject["resolved_dse_config_view_digest"] =
+          formatComponentViewDigestHex(*checkpoint.resolvedDseConfigViewDigest);
     llvm::json::Array inventory;
     for (auto indexed : llvm::enumerate(checkpoint.candidateInventory)) {
       llvm::json::Object candidate =

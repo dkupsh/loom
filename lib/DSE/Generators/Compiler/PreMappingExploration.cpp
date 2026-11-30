@@ -41,6 +41,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <variant>
@@ -203,6 +204,8 @@ llvm::StringRef toString(PreMappingCandidatePlanningDisposition value) {
     return "heuristic_pruned";
   case PreMappingCandidatePlanningDisposition::CoordinateBudget:
     return "coordinate_budget";
+  case PreMappingCandidatePlanningDisposition::OwnershipGenerationBudget:
+    return "ownership_generation_budget";
   case PreMappingCandidatePlanningDisposition::ProgramMaterializationBudget:
     return "program_materialization_budget";
   case PreMappingCandidatePlanningDisposition::AnalyticEvaluationBudget:
@@ -223,6 +226,31 @@ llvm::StringRef toString(PreMappingCandidatePlanningDisposition value) {
     return "cancelled_or_timeout";
   }
   llvm_unreachable("unknown pre-Mapping candidate disposition");
+}
+
+llvm::StringRef toString(PreMappingCheckpointBoundary value) {
+  switch (value) {
+  case PreMappingCheckpointBoundary::CoordinatePlanning:
+    return "coordinate_planning";
+  case PreMappingCheckpointBoundary::OwnershipGeneration:
+    return "ownership_generation";
+  case PreMappingCheckpointBoundary::EvidencePromotion:
+    return "evidence_promotion";
+  case PreMappingCheckpointBoundary::DataflowPromotion:
+    return "dataflow_promotion";
+  case PreMappingCheckpointBoundary::MappingAdmission:
+    return "mapping_admission";
+  case PreMappingCheckpointBoundary::FunctionalReplay:
+    return "functional_replay";
+  }
+  llvm_unreachable("unknown pre-Mapping checkpoint boundary");
+}
+
+bool PreMappingCoordinateOutcome::hasTypedTerminalOutcome() const {
+  return !llvm::is_contained(conditions,
+                             PreMappingCoordinateTerminalCondition::NoTypedRefusal) &&
+         (!ownershipRefusals.empty() || !scheduleRefusals.empty() ||
+          functionalMismatches || !conditions.empty());
 }
 
 llvm::Expected<ComponentViewDigest> computePreMappingCandidateIdentity(
@@ -461,6 +489,7 @@ exploreStructuredCompilationToPreMapping(
       -> PreMappingExplorationOutcome {
     IncompletePreMappingExploration result;
     result.reason = std::move(reason);
+    result.boundary = boundary;
     result.completeness.domainComplete =
         !coordinatePlan->truncated && sourceProtocolRoots->size() <= 4;
     result.completeness.budgetComplete = false;
@@ -545,13 +574,27 @@ exploreStructuredCompilationToPreMapping(
   std::vector<ArtifactRootReference> satisfiedEvidence;
   std::vector<StructuredOwnershipCandidateDisposition> dispositions;
   std::vector<StructuredOwnershipFinalizationRejection> finalizationRejections;
+  std::vector<StructuredOwnershipCandidateDisposition> partialDispositions;
+  std::vector<StructuredOwnershipFinalizationRejection>
+      partialFinalizationRejections;
   std::vector<DsePlanGenerateInvocationRecords> planGenerateInvocations;
-  std::vector<RetainedDsePlanIncompleteness> retainedPlanIncompleteness;
+  std::vector<pre_mapping::NestedPlanIncompleteness> retainedPlanIncompleteness;
   StructuredOwnershipEvaluationTiming evaluationTiming;
+  std::vector<PreMappingCoordinateOutcome> coordinateOutcomes;
+  coordinateOutcomes.reserve(coordinatePlan->coordinates.size());
+  for (const auto &coordinate : coordinatePlan->coordinates)
+    coordinateOutcomes.push_back({coordinate.scheduleIntent, {}, {}, 0, {}});
+  std::vector<frontend::StructuredScopRefusal> scheduleRefusals;
   bool ownershipProviderIncomplete = false;
-  std::optional<DsePlanIncompleteReason> ownershipIncompleteReason;
+  std::optional<std::pair<PreMappingCheckpointBoundary, DsePlanIncompleteReason>>
+      unboundOwnershipStop;
   bool dataflowProviderIncomplete = false;
-  std::optional<DsePlanIncompleteReason> dataflowIncompleteReason;
+  const auto terminalOutcomesComplete = [&] {
+    return !coordinateOutcomes.empty() &&
+           llvm::all_of(coordinateOutcomes, [](const auto &coordinate) {
+             return coordinate.hasTypedTerminalOutcome();
+           });
+  };
   const auto deriveNoFeasibleCompleteness =
       [&]() -> llvm::Expected<PreMappingSearchCompleteness> {
     PreMappingSearchCompleteness completeness;
@@ -594,9 +637,13 @@ exploreStructuredCompilationToPreMapping(
     completeness.providerComplete =
         allExactGateRejected && retainedPlanIncompleteness.empty() &&
         !ownershipProviderIncomplete && !dataflowProviderIncomplete;
-    completeness.evidenceComplete = allExactGateRejected;
-    completeness.selectionComplete = allExactGateRejected;
+    completeness.evidenceComplete =
+        allExactGateRejected && terminalOutcomesComplete();
+    completeness.selectionComplete = completeness.evidenceComplete;
     return completeness;
+  };
+  const auto hasBudgetDisposition = [&]() {
+    return llvm::any_of(candidateInventory, pre_mapping::isPlanningBudgetLimit);
   };
   const auto retainedSemanticCandidates = [&]() {
     std::vector<ArtifactRootReference> retained;
@@ -609,16 +656,60 @@ exploreStructuredCompilationToPreMapping(
                    retained.end());
     return retained;
   };
-  const auto cancelledAt =
+  const auto incompleteWithOwnershipDiagnostics =
       [&](PreMappingCheckpointBoundary boundary,
-          llvm::ArrayRef<ArtifactRootReference> retained)
-      -> PreMappingExplorationOutcome {
-    return incompleteAt(
-        boundary,
-        DsePlanIncompleteReason{
-            CandidateGeneratorIncompleteReason::CancelledOrTimeout},
-        retained, std::move(satisfiedEvidence),
-        std::move(planGenerateInvocations));
+          DsePlanIncompleteReason reason,
+          std::optional<std::uint64_t> nodeOrdinal = std::nullopt,
+          std::optional<ComponentViewDigest> configDigest = std::nullopt) {
+        auto outcome = incompleteAt(
+            boundary, reason, retainedSemanticCandidates(),
+            std::move(satisfiedEvidence), std::move(planGenerateInvocations));
+        auto &result = std::get<IncompletePreMappingExploration>(outcome);
+        result.planNodeOrdinal = nodeOrdinal;
+        result.resolvedDseConfigViewDigest = configDigest;
+        result.checkpoint->planNodeOrdinal = nodeOrdinal;
+        result.checkpoint->resolvedDseConfigViewDigest = configDigest;
+        result.evaluationTiming = evaluationTiming;
+        result.scheduleRefusals = std::move(scheduleRefusals);
+        result.dispositions = std::move(dispositions);
+        result.dispositions.insert(
+            result.dispositions.end(),
+            std::make_move_iterator(partialDispositions.begin()),
+            std::make_move_iterator(partialDispositions.end()));
+        result.finalizationRejections = std::move(finalizationRejections);
+        result.finalizationRejections.insert(
+            result.finalizationRejections.end(),
+            std::make_move_iterator(partialFinalizationRejections.begin()),
+            std::make_move_iterator(partialFinalizationRejections.end()));
+        return outcome;
+      };
+  const auto incompleteAtRetainedPlan = [&] {
+    const auto &first = retainedPlanIncompleteness.front();
+    return incompleteWithOwnershipDiagnostics(
+        first.boundary, first.plan.reason, first.plan.nodeOrdinal,
+        first.plan.resolvedDseConfigViewDigest);
+  };
+  const auto completeWithoutCandidate =
+      [&](PreMappingCheckpointBoundary boundary)
+      -> llvm::Expected<PreMappingExplorationOutcome> {
+    auto completeness = deriveNoFeasibleCompleteness();
+    if (!completeness)
+      return completeness.takeError();
+    if (!terminalOutcomesComplete()) {
+      auto outcome = incompleteWithOwnershipDiagnostics(
+          boundary, CandidateGeneratorIncompleteReason::ProofNotEstablished);
+      auto &result = std::get<IncompletePreMappingExploration>(outcome);
+      result.completeness = *completeness;
+      result.checkpoint->completeness = *completeness;
+      return outcome;
+    }
+    return PreMappingExplorationOutcome{CompletedPreMappingNoFeasibleCandidate{
+        std::move(satisfiedEvidence), std::move(planGenerateInvocations),
+        *sourceReference, fabric.reference(), *workloadReference,
+        *runtimeInputReference, std::move(candidateInventory), *completeness,
+        *frontierPolicyDigest, sourceHostOnlyRuntimePicoseconds,
+        std::move(finalizationRejections), std::move(dispositions),
+        std::move(coordinateOutcomes)}};
   };
 
   const auto ownedRootsFor = [&](llvm::ArrayRef<std::size_t> ordinals) {
@@ -641,9 +732,10 @@ exploreStructuredCompilationToPreMapping(
     }
     return resolveProtocolCallableRoots(candidate, symbols);
   };
-  const auto addBudgetRecord =
+  const auto addPlanningRecord =
       [&](const PreMappingCoordinate &coordinate,
-        PreMappingCandidatePlanningDisposition disposition) {
+          PreMappingCandidatePlanningDisposition disposition,
+          std::optional<DsePlanIncompleteReason> reason = std::nullopt) {
         PreMappingCandidatePlanningRecord record{
             std::nullopt, std::nullopt,
             ownedRootsFor(coordinate.ownedProtocolOrdinals),
@@ -651,6 +743,7 @@ exploreStructuredCompilationToPreMapping(
             disposition, std::nullopt, std::nullopt, std::nullopt,
             std::nullopt, std::nullopt, std::nullopt, std::nullopt};
         record.scheduleIntent = coordinate.scheduleIntent;
+        record.incompleteReason = reason;
         candidateInventory.push_back(std::move(record));
       };
 
@@ -715,13 +808,19 @@ exploreStructuredCompilationToPreMapping(
       if (expanding && !shapeLimitedCoordinates.test(indexedCoordinate.index()))
         continue;
       const PreMappingCoordinate &coordinate = indexedCoordinate.value();
+      auto &coordinateOutcome = coordinateOutcomes[indexedCoordinate.index()];
+      coordinateOutcome = {coordinate.scheduleIntent, {}, {}, 0, {}};
       if (options.executionControl.stopRequested())
-        return cancelledAt(PreMappingCheckpointBoundary::OwnershipGeneration,
-                           retainedSemanticCandidates());
+        return incompleteWithOwnershipDiagnostics(
+            PreMappingCheckpointBoundary::OwnershipGeneration,
+            CandidateGeneratorIncompleteReason::CancelledOrTimeout);
       if (coordinate.projection.exactGate ==
           PreMappingExactGateDisposition::Rejected) {
-        addBudgetRecord(coordinate,
-                        PreMappingCandidatePlanningDisposition::ExactGateRejected);
+        coordinateOutcome.conditions.push_back(
+            PreMappingCoordinateTerminalCondition::ExactGateRejected);
+        addPlanningRecord(
+            coordinate,
+            PreMappingCandidatePlanningDisposition::ExactGateRejected);
         continue;
       }
 
@@ -753,9 +852,8 @@ exploreStructuredCompilationToPreMapping(
       if (coordinateProgramAllowance == 0 ||
           frontierAccounting.programMaterializations.planned >=
               frontierAccounting.programMaterializations.limit) {
-        addBudgetRecord(
-            coordinate,
-            PreMappingCandidatePlanningDisposition::ProgramMaterializationBudget);
+        addPlanningRecord(coordinate, PreMappingCandidatePlanningDisposition::
+                                          ProgramMaterializationBudget);
         continue;
       }
       ++frontierAccounting.programMaterializations.planned;
@@ -798,8 +896,9 @@ exploreStructuredCompilationToPreMapping(
       for (std::size_t depth = 0; depth != depthCount && !beam.empty();
            ++depth) {
         if (options.executionControl.stopRequested())
-          return cancelledAt(PreMappingCheckpointBoundary::OwnershipGeneration,
-                             retainedSemanticCandidates());
+          return incompleteWithOwnershipDiagnostics(
+              PreMappingCheckpointBoundary::OwnershipGeneration,
+              CandidateGeneratorIncompleteReason::CancelledOrTimeout);
         std::vector<SemanticBeamState> nextBeam;
         std::vector<RetainedOwnershipAlternative> terminal;
         for (SemanticBeamState &state : beam) {
@@ -814,33 +913,37 @@ exploreStructuredCompilationToPreMapping(
               hasChildMaterialization ? 6 : 5;
           // Candidate generation and survivor promotion are separate
           // boundaries.  The analytic frontier may inspect a bounded
-          // expansion, while functional replay is reserved only for the
-          // smaller beam that can reach the next transformation layer.
-          const std::uint64_t expansionLimit = std::min(
-              {desiredExpansion,
-               remaining(frontierAccounting.programMaterializations) /
-                   materializationUnitsPerExpansion,
-               remaining(frontierAccounting.analyticEvaluations) / 2,
-               coordinateProgramAllowance /
-                   materializationUnitsPerExpansion,
-               coordinateAnalyticAllowance / 2});
-          std::uint64_t beamWidth =
-              std::min(requestedBeam, expansionLimit);
-          if (requireFunctionalReplay)
-            beamWidth = std::min(
-                {beamWidth,
-                 remaining(frontierAccounting.functionalReplays),
-                 coordinateFunctionalAllowance});
+          // expansion. At the terminal layer, reserve replay for the
+          // bounded exposure so a small beam cannot hide a viable leaf.
+          const std::uint64_t availableProgram =
+              std::min(remaining(frontierAccounting.programMaterializations),
+                       coordinateProgramAllowance);
+          const std::uint64_t availableAnalytic =
+              std::min(remaining(frontierAccounting.analyticEvaluations),
+                       coordinateAnalyticAllowance);
+          const std::uint64_t expansionLimit =
+              std::min({desiredExpansion,
+                        availableProgram / materializationUnitsPerExpansion,
+                        availableAnalytic / 2});
+          const std::uint64_t functionalGrant =
+              requireFunctionalReplay
+                  ? std::min({expansionLimit,
+                              remaining(frontierAccounting.functionalReplays),
+                              coordinateFunctionalAllowance})
+                  : 0;
+          const std::uint64_t beamWidth =
+              std::min(requestedBeam, requireFunctionalReplay ? functionalGrant
+                                                              : expansionLimit);
           if (expansionLimit == 0 || beamWidth == 0) {
             PreMappingCandidatePlanningDisposition disposition =
                 PreMappingCandidatePlanningDisposition::FunctionalReplayBudget;
-            if (remaining(frontierAccounting.programMaterializations) < 5)
+            if (availableProgram < materializationUnitsPerExpansion)
               disposition = PreMappingCandidatePlanningDisposition::
                   ProgramMaterializationBudget;
-            else if (remaining(frontierAccounting.analyticEvaluations) == 0)
+            else if (availableAnalytic < 2)
               disposition = PreMappingCandidatePlanningDisposition::
                   AnalyticEvaluationBudget;
-            addBudgetRecord(coordinate, disposition);
+            addPlanningRecord(coordinate, disposition);
             break;
           }
           // Ownership decision screening is cheaper than analytic evaluation
@@ -891,8 +994,6 @@ exploreStructuredCompilationToPreMapping(
           const std::uint64_t analyticGrant = expansionLimit * 2;
           coordinateProgramAllowance -= programGrant;
           coordinateAnalyticAllowance -= analyticGrant;
-          const std::uint64_t functionalGrant =
-              requireFunctionalReplay ? beamWidth : 0;
           coordinateFunctionalAllowance -= functionalGrant;
           const std::uint64_t programConsumedBefore =
               frontierAccounting.programMaterializations.consumed;
@@ -902,8 +1003,8 @@ exploreStructuredCompilationToPreMapping(
               frontierAccounting.functionalReplays.consumed;
           frontierAccounting.programMaterializations.planned += programGrant;
           frontierAccounting.programMaterializations.reserved += programGrant;
-          // Reserve one provider acquisition and one cached planner lookup for
-          // every exposed survivor before either boundary begins.
+          // The two Promote nodes can each acquire analytic evidence. The
+          // planner reads that evidence from the cache without another call.
           frontierAccounting.analyticEvaluations.planned += analyticGrant;
           frontierAccounting.analyticEvaluations.reserved += analyticGrant;
           frontierAccounting.functionalReplays.planned += functionalGrant;
@@ -955,9 +1056,10 @@ exploreStructuredCompilationToPreMapping(
                   *runtimeInputReference, fabric, config, generationOptions,
                   ownershipIntent, shapeOrder, scheduleIntent,
                   ownershipAttemptLimit, specialMathAttemptLimit,
-                  expansionLimit, state.parentFunctionallyVerified,
-                  requireFunctionalReplay, options.executionControl,
-                  artifactStore, blobStore, &sharedEvaluation);
+                  expansionLimit, functionalGrant,
+                  state.parentFunctionallyVerified, requireFunctionalReplay,
+                  options.executionControl, artifactStore, blobStore,
+                  &sharedEvaluation);
           if (!explored)
             return explored.takeError();
           if (auto *incomplete =
@@ -966,7 +1068,18 @@ exploreStructuredCompilationToPreMapping(
                                     incomplete->evaluationTiming);
             accumulateEvaluationTiming(evaluationTiming,
                                        incomplete->evaluationTiming);
-            mergeReferences(incomplete->retainedEvidence, satisfiedEvidence);
+            mergeReferences(satisfiedEvidence, incomplete->retainedEvidence);
+            llvm::append_range(scheduleRefusals, incomplete->scheduleRefusals);
+            partialDispositions.insert(
+                partialDispositions.end(),
+                std::make_move_iterator(incomplete->dispositions.begin()),
+                std::make_move_iterator(incomplete->dispositions.end()));
+            partialFinalizationRejections.insert(
+                partialFinalizationRejections.end(),
+                std::make_move_iterator(
+                    incomplete->finalizationRejections.begin()),
+                std::make_move_iterator(
+                    incomplete->finalizationRejections.end()));
             if (!expanding && llvm::any_of(incomplete->planGenerateInvocations,
                                            pre_mapping::hasExecutionShapeLimit))
               shapeLimitedCoordinates.set(indexedCoordinate.index());
@@ -977,14 +1090,15 @@ exploreStructuredCompilationToPreMapping(
                 std::make_move_iterator(
                     incomplete->planGenerateInvocations.end()));
             ownershipProviderIncomplete = true;
-            if (!ownershipIncompleteReason)
-              ownershipIncompleteReason = incomplete->reason;
             if (incomplete->resolvedDseConfigViewDigest &&
                 incomplete->planNodeOrdinal)
-              retainedPlanIncompleteness.push_back(
-                  RetainedDsePlanIncompleteness{
-                      *incomplete->resolvedDseConfigViewDigest,
-                      *incomplete->planNodeOrdinal, incomplete->reason});
+              retainedPlanIncompleteness.push_back({
+                  incomplete->boundary,
+                  {*incomplete->resolvedDseConfigViewDigest,
+                   *incomplete->planNodeOrdinal, incomplete->reason}});
+            else if (!unboundOwnershipStop)
+              unboundOwnershipStop.emplace(incomplete->boundary,
+                                           incomplete->reason);
             frontierAccounting.programMaterializations.consumed +=
                 incomplete->programMaterializations;
             frontierAccounting.analyticEvaluations.consumed +=
@@ -1003,20 +1117,34 @@ exploreStructuredCompilationToPreMapping(
                     frontierAccounting.functionalReplays, functionalGrant,
                     functionalConsumedBefore, "compiler functional replay"))
               return std::move(error);
-            addBudgetRecord(
-                coordinate, planningDispositionForIncomplete(
-                                incomplete->reason));
+            addPlanningRecord(
+                coordinate,
+                planningDispositionForIncomplete(incomplete->reason,
+                                                 incomplete->boundary),
+                incomplete->reason);
             if (isCancellationReason(incomplete->reason))
-              return incompleteAt(
-                  PreMappingCheckpointBoundary::OwnershipGeneration,
-                  incomplete->reason, retainedSemanticCandidates(),
-                  std::move(satisfiedEvidence),
-                  std::move(planGenerateInvocations));
+              return incompleteWithOwnershipDiagnostics(
+                  incomplete->boundary, incomplete->reason,
+                  incomplete->planNodeOrdinal,
+                  incomplete->resolvedDseConfigViewDigest);
             continue;
           }
 
           auto completed =
               std::get<CompletedOwnershipSelection>(std::move(*explored));
+          llvm::append_range(
+              scheduleRefusals,
+              detail::StructuredOwnershipInvocationAccess::scheduleRefusals(
+                  *completed.invocation));
+          pre_mapping::recordCoordinateRefusals(coordinateOutcome, completed);
+          if (completed.analyticFrontierTruncated)
+            addPlanningRecord(
+                coordinate,
+                requireFunctionalReplay
+                    ? PreMappingCandidatePlanningDisposition::
+                          FunctionalReplayBudget
+                    : PreMappingCandidatePlanningDisposition::HeuristicPruned,
+                CandidateGeneratorIncompleteReason::SemanticLimitReached);
           accountEvaluationTiming(frontierAccounting,
                                   completed.evaluationTiming);
           accumulateEvaluationTiming(evaluationTiming,
@@ -1047,8 +1175,7 @@ exploreStructuredCompilationToPreMapping(
               std::make_move_iterator(completed.dispositions.end()));
           finalizationRejections.insert(
               finalizationRejections.end(),
-              std::make_move_iterator(
-                  completed.finalizationRejections.begin()),
+              std::make_move_iterator(completed.finalizationRejections.begin()),
               std::make_move_iterator(completed.finalizationRejections.end()));
           if (!expanding && pre_mapping::hasExecutionShapeLimit(
                                 completed.generateInvocations))
@@ -1079,10 +1206,6 @@ exploreStructuredCompilationToPreMapping(
                     PreMappingScheduleIntent::TemporalReuse &&
                 depth + 1 == depthCount && !cumulativeLogicalThreadDomain)
               continue;
-            if (frontierAccounting.analyticEvaluations.consumed >=
-                frontierAccounting.analyticEvaluations.limit)
-              return invalid("compiler frontier analytic budget was exceeded");
-            ++frontierAccounting.analyticEvaluations.consumed;
             auto estimate =
                 evaluation::models::lookupStructuredFabricAnalyticEstimate(
                     reference, fabric.reference(), *workloadReference,
@@ -1252,6 +1375,11 @@ exploreStructuredCompilationToPreMapping(
             rankedInputs, beamLimit, options.frontier.diversityCandidateCount);
         if (!ranked)
           return ranked.takeError();
+        if (ranked->preferenceOrder.size() < nextBeam.size())
+          addPlanningRecord(
+              coordinate,
+              PreMappingCandidatePlanningDisposition::HeuristicPruned,
+              CandidateGeneratorIncompleteReason::SemanticLimitReached);
         beam.clear();
         beam.reserve(ranked->preferenceOrder.size());
         for (const ArtifactRootReference &reference :
@@ -1276,7 +1404,7 @@ exploreStructuredCompilationToPreMapping(
                      frontend::SpatialOwnershipCandidateRejectionKind::
                          ExactFabricInadmissible;
             });
-        addBudgetRecord(
+        addPlanningRecord(
             coordinate,
             exactFabricRejected
                 ? PreMappingCandidatePlanningDisposition::ExactGateRejected
@@ -1287,31 +1415,20 @@ exploreStructuredCompilationToPreMapping(
   std::vector<RetainedOwnershipAlternative> alternatives;
   if (semanticAlternatives.empty()) {
     emitOwnershipRejections(dispositions);
-    if (!retainedPlanIncompleteness.empty()) {
-      const RetainedDsePlanIncompleteness &first =
-          retainedPlanIncompleteness.front();
-      return incompleteAt(PreMappingCheckpointBoundary::OwnershipGeneration,
-                          first.reason, retainedSemanticCandidates(),
-                          std::move(satisfiedEvidence),
-                          std::move(planGenerateInvocations));
-    }
-    if (ownershipIncompleteReason)
-      return incompleteAt(PreMappingCheckpointBoundary::OwnershipGeneration,
-                          *ownershipIncompleteReason,
-                          retainedSemanticCandidates(),
-                          std::move(satisfiedEvidence),
-                          std::move(planGenerateInvocations));
-    auto completeness = deriveNoFeasibleCompleteness();
-    if (!completeness)
-      return completeness.takeError();
-    return PreMappingExplorationOutcome{CompletedPreMappingNoFeasibleCandidate{
-        std::move(satisfiedEvidence), std::move(planGenerateInvocations),
-        *sourceReference, fabric.reference(), *workloadReference,
-        *runtimeInputReference, std::move(candidateInventory),
-        std::move(*completeness), *frontierPolicyDigest,
-        sourceHostOnlyRuntimePicoseconds, std::move(finalizationRejections),
-        std::move(dispositions)}};
+    if (!retainedPlanIncompleteness.empty())
+      return incompleteAtRetainedPlan();
+    if (unboundOwnershipStop)
+      return incompleteWithOwnershipDiagnostics(
+          unboundOwnershipStop->first, unboundOwnershipStop->second);
+    if (hasBudgetDisposition())
+      return incompleteWithOwnershipDiagnostics(
+          PreMappingCheckpointBoundary::OwnershipGeneration,
+          CandidateGeneratorIncompleteReason::SemanticLimitReached);
+    return completeWithoutCandidate(
+        PreMappingCheckpointBoundary::OwnershipGeneration);
   }
+    std::set<ArtifactRootReference, decltype(&artifactRootReferenceLess)>
+        excludedStructuredRoots(&artifactRootReferenceLess);
     std::vector<PreMappingFrontierCandidate> rankedInputs;
     rankedInputs.reserve(semanticAlternatives.size());
     for (const RetainedOwnershipAlternative &alternative :
@@ -1364,6 +1481,15 @@ exploreStructuredCompilationToPreMapping(
           preferenceRank ? PreMappingCandidatePlanningDisposition::Retained
                          : PreMappingCandidatePlanningDisposition::HeuristicPruned;
       record.preferenceRank = preferenceRank;
+      if (!preferenceRank &&
+          !llvm::is_contained(ranked->preferenceOrder,
+                              alternative.references.front()) &&
+          excludedStructuredRoots.insert(alternative.references.front()).second) {
+        record.disposition =
+            PreMappingCandidatePlanningDisposition::DataflowPromotionBudget;
+        record.incompleteReason =
+            CandidateGeneratorIncompleteReason::SemanticLimitReached;
+      }
     }
 
     alternatives.reserve(retainedCount);
@@ -1578,8 +1704,9 @@ exploreStructuredCompilationToPreMapping(
       };
   for (const RetainedOwnershipAlternative &alternative : alternatives) {
     if (options.executionControl.stopRequested())
-      return cancelledAt(PreMappingCheckpointBoundary::DataflowPromotion,
-                         retainedSemanticCandidates());
+      return incompleteWithOwnershipDiagnostics(
+          PreMappingCheckpointBoundary::DataflowPromotion,
+          CandidateGeneratorIncompleteReason::CancelledOrTimeout);
     RetainedOwnershipSelection &generation =
         generations[alternative.generationIndex];
     StructuredOwnershipInvocationScope generationScope(*generation.invocation);
@@ -1654,7 +1781,7 @@ exploreStructuredCompilationToPreMapping(
       if (auto *incomplete = std::get_if<IncompletePreMappingExploration>(
               &*dataflowSelection)) {
         const DsePlanIncompleteReason reason = incomplete->reason;
-        mergeReferences(incomplete->retainedEvidence, satisfiedEvidence);
+        mergeReferences(satisfiedEvidence, incomplete->retainedEvidence);
         planGenerateInvocations.insert(
             planGenerateInvocations.end(),
             std::make_move_iterator(
@@ -1662,17 +1789,22 @@ exploreStructuredCompilationToPreMapping(
             std::make_move_iterator(incomplete->planGenerateInvocations.end()));
         if (alternative.planningRecordIndex) {
           auto &record = candidateInventory[*alternative.planningRecordIndex];
-          record.disposition = planningDispositionForIncomplete(reason);
+          record.disposition =
+              planningDispositionForIncomplete(reason, incomplete->boundary);
           record.incompleteReason = reason;
         }
         if (isCancellationReason(reason))
-          return incompleteAt(
-              PreMappingCheckpointBoundary::DataflowPromotion, reason,
-              retainedSemanticCandidates(), std::move(satisfiedEvidence),
-              std::move(planGenerateInvocations));
+          return incompleteWithOwnershipDiagnostics(
+              incomplete->boundary, reason, incomplete->planNodeOrdinal,
+              incomplete->resolvedDseConfigViewDigest);
         dataflowProviderIncomplete = true;
-        if (!dataflowIncompleteReason)
-          dataflowIncompleteReason = reason;
+        if (!incomplete->resolvedDseConfigViewDigest ||
+            !incomplete->planNodeOrdinal)
+          return invalid("incomplete Dataflow plan lost its node provenance");
+        retainedPlanIncompleteness.push_back({
+            incomplete->boundary,
+            {*incomplete->resolvedDseConfigViewDigest,
+             *incomplete->planNodeOrdinal, reason}});
         continue;
       }
       auto &dataflowCompleted =
@@ -1745,59 +1877,20 @@ exploreStructuredCompilationToPreMapping(
       break;
   }
   selected = std::move(bounded);
-  const auto hasBudgetDisposition = llvm::any_of(
-      candidateInventory, [](const PreMappingCandidatePlanningRecord &record) {
-        switch (record.disposition) {
-        case PreMappingCandidatePlanningDisposition::CoordinateBudget:
-        case PreMappingCandidatePlanningDisposition::ProgramMaterializationBudget:
-        case PreMappingCandidatePlanningDisposition::AnalyticEvaluationBudget:
-        case PreMappingCandidatePlanningDisposition::FunctionalReplayBudget:
-        case PreMappingCandidatePlanningDisposition::DataflowPromotionBudget:
-        case PreMappingCandidatePlanningDisposition::MappingPairBudget:
-          return true;
-        case PreMappingCandidatePlanningDisposition::Retained:
-        case PreMappingCandidatePlanningDisposition::HeuristicPruned:
-        case PreMappingCandidatePlanningDisposition::ExactGateRejected:
-        case PreMappingCandidatePlanningDisposition::Unsupported:
-        case PreMappingCandidatePlanningDisposition::Unknown:
-        case PreMappingCandidatePlanningDisposition::CancelledOrTimeout:
-          return false;
-        }
-        return false;
-      });
-  if (selected.empty() && !retainedPlanIncompleteness.empty()) {
-    const RetainedDsePlanIncompleteness &first =
-        retainedPlanIncompleteness.front();
-    return incompleteAt(PreMappingCheckpointBoundary::EvidencePromotion,
-                        first.reason, retainedSemanticCandidates(),
-                        std::move(satisfiedEvidence),
-                        std::move(planGenerateInvocations));
-  }
-  if (selected.empty() && dataflowIncompleteReason)
-    return incompleteAt(PreMappingCheckpointBoundary::DataflowPromotion,
-                        *dataflowIncompleteReason,
-                        retainedSemanticCandidates(),
-                        std::move(satisfiedEvidence),
-                        std::move(planGenerateInvocations));
-  if (selected.empty() && hasBudgetDisposition)
-    return incompleteAt(
-        PreMappingCheckpointBoundary::MappingAdmission,
-        DsePlanIncompleteReason{
-            CandidateGeneratorIncompleteReason::SemanticLimitReached},
-        retainedSemanticCandidates(), std::move(satisfiedEvidence),
-        std::move(planGenerateInvocations));
-  if (selected.empty()) {
-    auto noFeasibleCompleteness = deriveNoFeasibleCompleteness();
-    if (!noFeasibleCompleteness)
-      return noFeasibleCompleteness.takeError();
-    return PreMappingExplorationOutcome{CompletedPreMappingNoFeasibleCandidate{
-        std::move(satisfiedEvidence), std::move(planGenerateInvocations),
-        *sourceReference, fabric.reference(), *workloadReference,
-        *runtimeInputReference, std::move(candidateInventory),
-        std::move(*noFeasibleCompleteness), *frontierPolicyDigest,
-        sourceHostOnlyRuntimePicoseconds, std::move(finalizationRejections),
-        std::move(dispositions)}};
-  }
+  if (selected.empty() && !retainedPlanIncompleteness.empty())
+    return incompleteAtRetainedPlan();
+  if (selected.empty() && unboundOwnershipStop)
+    return incompleteWithOwnershipDiagnostics(
+        unboundOwnershipStop->first, unboundOwnershipStop->second);
+  if (selected.empty() && hasBudgetDisposition())
+    return incompleteWithOwnershipDiagnostics(
+        excludedStructuredRoots.empty()
+            ? PreMappingCheckpointBoundary::MappingAdmission
+            : PreMappingCheckpointBoundary::DataflowPromotion,
+        CandidateGeneratorIncompleteReason::SemanticLimitReached);
+  if (selected.empty())
+    return completeWithoutCandidate(
+        PreMappingCheckpointBoundary::DataflowPromotion);
   const StructuredOwnershipSharedEvaluationStatistics sharedStatistics =
       sharedEvaluation.statistics();
   mapping_debug::emit(
@@ -1825,7 +1918,7 @@ exploreStructuredCompilationToPreMapping(
     shadowRecall = std::move(*recall);
   }
   PreMappingSearchCompleteness completeness;
-  completeness.budgetComplete = !hasBudgetDisposition;
+  completeness.budgetComplete = !hasBudgetDisposition();
   completeness.providerComplete = retainedPlanIncompleteness.empty() &&
                                   !ownershipProviderIncomplete &&
                                   !dataflowProviderIncomplete;
@@ -1844,6 +1937,7 @@ exploreStructuredCompilationToPreMapping(
           return true;
         case PreMappingCandidatePlanningDisposition::HeuristicPruned:
         case PreMappingCandidatePlanningDisposition::CoordinateBudget:
+        case PreMappingCandidatePlanningDisposition::OwnershipGenerationBudget:
         case PreMappingCandidatePlanningDisposition::ProgramMaterializationBudget:
         case PreMappingCandidatePlanningDisposition::AnalyticEvaluationBudget:
         case PreMappingCandidatePlanningDisposition::FunctionalReplayBudget:
@@ -1948,6 +2042,10 @@ exploreStructuredCompilationToPreMapping(
         fields["verified_intermediate_count"] =
             verifiedIntermediateRecordCount;
       });
+  std::vector<RetainedDsePlanIncompleteness> planStops;
+  planStops.reserve(retainedPlanIncompleteness.size());
+  for (auto &stop : retainedPlanIncompleteness)
+    planStops.push_back(std::move(stop.plan));
   return PreMappingExplorationOutcome{
       CompletedPreMappingSelection{std::move(selected),
                                    std::move(satisfiedEvidence),
@@ -1964,7 +2062,7 @@ exploreStructuredCompilationToPreMapping(
                                    evaluationTiming,
                                    evaluationCache.statistics(),
                                    std::move(planGenerateInvocations),
-                                   std::move(retainedPlanIncompleteness),
+                                   std::move(planStops),
                                    *sourceReference,
                                    fabric.reference(),
                                    *workloadReference,

@@ -203,6 +203,11 @@ struct StructuredOwnershipFinalizationRejection final {
   }
 };
 
+enum class StructuredOwnershipActiveDomain : std::uint8_t {
+  NonEmpty,
+  Empty,
+};
+
 /// Complete finite Generate result. Candidate identity remains the ordinary
 /// Structured Program Artifact identity; dispositions are invocation-local
 /// lineage used by tracing and never become a second candidate authority.
@@ -213,6 +218,8 @@ struct CompletedStructuredOwnershipGeneration final {
   std::uint64_t decisionAttemptCount = 0;
   std::uint64_t consumedDecisionAttemptCount = 0;
   bool candidateDomainTruncated = false;
+  StructuredOwnershipActiveDomain activeDomain =
+      StructuredOwnershipActiveDomain::NonEmpty;
 };
 
 struct SelectedStructuredOwnershipCandidate final {

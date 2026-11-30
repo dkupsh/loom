@@ -11,7 +11,7 @@
 #include "DSE/StructuredExecutionShapeCandidateGenerator.h"
 #include "DSE/StructuredMemoryCommunicationCandidateGenerator.h"
 #include "DSE/StructuredOwnershipCandidateGenerator.h"
-#include "DSE/StructuredOwnershipInvocation.h"
+#include "DSE/StructuredOwnershipInvocationInternal.h"
 #include "DSE/StructuredScheduleCandidateGenerator.h"
 #include "DSE/StructuredSpecialMathAccuracyCandidateGenerator.h"
 #include "Evaluation/Evidence.h"
@@ -63,15 +63,34 @@ bool isCancellationReason(const DsePlanIncompleteReason &reason) {
 }
 
 PreMappingCandidatePlanningDisposition
-planningDispositionForIncomplete(const DsePlanIncompleteReason &reason) {
+planningDispositionForIncomplete(const DsePlanIncompleteReason &reason,
+                                 PreMappingCheckpointBoundary boundary) {
+  using Boundary = PreMappingCheckpointBoundary;
+  using Disposition = PreMappingCandidatePlanningDisposition;
+  const auto semanticBudget = [boundary] {
+    switch (boundary) {
+    case Boundary::CoordinatePlanning:
+      return Disposition::CoordinateBudget;
+    case Boundary::OwnershipGeneration:
+      return Disposition::OwnershipGenerationBudget;
+    case Boundary::EvidencePromotion:
+      return Disposition::AnalyticEvaluationBudget;
+    case Boundary::DataflowPromotion:
+      return Disposition::DataflowPromotionBudget;
+    case Boundary::MappingAdmission:
+      return Disposition::MappingPairBudget;
+    case Boundary::FunctionalReplay:
+      return Disposition::FunctionalReplayBudget;
+    }
+    llvm_unreachable("unknown pre-Mapping boundary");
+  };
   return std::visit(
-      [](const auto &value) {
+      [&](const auto &value) {
         using T = std::decay_t<decltype(value)>;
         if constexpr (std::is_same_v<T, CandidateGeneratorIncompleteReason>) {
           switch (value) {
           case CandidateGeneratorIncompleteReason::SemanticLimitReached:
-            return PreMappingCandidatePlanningDisposition::
-                DataflowPromotionBudget;
+            return semanticBudget();
           case CandidateGeneratorIncompleteReason::CancelledOrTimeout:
             return PreMappingCandidatePlanningDisposition::CancelledOrTimeout;
           case CandidateGeneratorIncompleteReason::Unsupported:
@@ -85,8 +104,7 @@ planningDispositionForIncomplete(const DsePlanIncompleteReason &reason) {
                                  T, PromotionAcquisitionIncompleteReason>) {
           switch (value) {
           case PromotionAcquisitionIncompleteReason::SemanticWorkLimit:
-            return PreMappingCandidatePlanningDisposition::
-                DataflowPromotionBudget;
+            return semanticBudget();
           case PromotionAcquisitionIncompleteReason::ProviderUnavailable:
           case PromotionAcquisitionIncompleteReason::Unsupported:
             return PreMappingCandidatePlanningDisposition::Unsupported;
@@ -104,6 +122,70 @@ planningDispositionForIncomplete(const DsePlanIncompleteReason &reason) {
         llvm_unreachable("unknown pre-mapping incompleteness reason");
       },
       reason);
+}
+
+bool isPlanningBudgetLimit(const PreMappingCandidatePlanningRecord &record) {
+  switch (record.disposition) {
+  case PreMappingCandidatePlanningDisposition::CoordinateBudget:
+  case PreMappingCandidatePlanningDisposition::OwnershipGenerationBudget:
+  case PreMappingCandidatePlanningDisposition::ProgramMaterializationBudget:
+  case PreMappingCandidatePlanningDisposition::AnalyticEvaluationBudget:
+  case PreMappingCandidatePlanningDisposition::FunctionalReplayBudget:
+  case PreMappingCandidatePlanningDisposition::DataflowPromotionBudget:
+  case PreMappingCandidatePlanningDisposition::MappingPairBudget:
+    return true;
+  case PreMappingCandidatePlanningDisposition::Retained:
+  case PreMappingCandidatePlanningDisposition::ExactGateRejected:
+  case PreMappingCandidatePlanningDisposition::Unsupported:
+  case PreMappingCandidatePlanningDisposition::Unknown:
+  case PreMappingCandidatePlanningDisposition::CancelledOrTimeout:
+    return false;
+  case PreMappingCandidatePlanningDisposition::HeuristicPruned:
+    return record.incompleteReason ==
+           DsePlanIncompleteReason{
+               CandidateGeneratorIncompleteReason::SemanticLimitReached};
+  }
+  llvm_unreachable("unknown pre-Mapping candidate disposition");
+}
+
+void recordCoordinateRefusals(PreMappingCoordinateOutcome &coordinate,
+                              const CompletedOwnershipSelection &selection) {
+  bool rejected = false;
+  auto &causes = coordinate.ownershipRefusals;
+  const auto include =
+      [&](const StructuredOwnershipCandidateRejectionRecord &rejection) {
+        rejected = true;
+        if (!llvm::is_contained(causes, rejection))
+          causes.push_back(rejection);
+      };
+  for (const auto &entry : selection.dispositions)
+    if (const auto *rejection =
+            std::get_if<StructuredOwnershipCandidateRejectionRecord>(
+                &entry.result))
+      include(*rejection);
+  for (const auto &entry : selection.finalizationRejections)
+    include(entry.rejection);
+  const auto schedule =
+      detail::StructuredOwnershipInvocationAccess::scheduleRefusals(
+          *selection.invocation);
+  llvm::append_range(coordinate.scheduleRefusals, schedule);
+  coordinate.functionalMismatches += selection.functionallyRefutedCandidates;
+  const auto includeCondition = [&](PreMappingCoordinateTerminalCondition kind) {
+    if (!llvm::is_contained(coordinate.conditions, kind))
+      coordinate.conditions.push_back(kind);
+  };
+  if (selection.emptyRequiredScheduleDomain)
+    includeCondition(
+        PreMappingCoordinateTerminalCondition::EmptyRequiredScheduleDomain);
+  if (selection.emptyActiveOwnershipDomain)
+    includeCondition(
+        PreMappingCoordinateTerminalCondition::EmptyActiveOwnershipDomain);
+  if (selection.admittedStructuredCandidateWithoutRefusal ||
+      (selection.preferenceOrder.empty() && !rejected && schedule.empty() &&
+       !selection.emptyRequiredScheduleDomain &&
+       !selection.emptyActiveOwnershipDomain &&
+       !selection.functionallyRefutedCandidates))
+    includeCondition(PreMappingCoordinateTerminalCondition::NoTypedRefusal);
 }
 
 void emitOwnershipRejections(
@@ -460,25 +542,6 @@ selectedPreferenceOrder(const CompletedDsePlanExecution &execution,
   return checked;
 }
 
-std::vector<ArtifactRootReference>
-retainedEvidence(const IncompleteDsePlanExecution &incomplete,
-                 llvm::ArrayRef<ArtifactRootReference> baselineEvidence) {
-  std::vector<ArtifactRootReference> result(baselineEvidence.begin(),
-                                            baselineEvidence.end());
-  for (std::size_t ordinal = 0; ordinal < incomplete.retainedOutputCount();
-       ++ordinal)
-    for (const ArtifactRootReference &reference :
-         incomplete.retainedOutput(ordinal))
-      if (reference.schemaIdentity ==
-              evaluation::EvaluationEvidence::artifactSchema.identity &&
-          reference.schemaVersion ==
-              evaluation::EvaluationEvidence::artifactSchema.version)
-        result.push_back(reference);
-  llvm::sort(result, artifactRootReferenceLess);
-  result.erase(std::unique(result.begin(), result.end()), result.end());
-  return result;
-}
-
 llvm::StringRef spelling(StructuredScheduleGenerationIntent intent) {
   switch (intent) {
   case StructuredScheduleGenerationIntent::Balanced:
@@ -557,19 +620,24 @@ llvm::Expected<OwnershipSelectionOutcome> exploreOwnershipCandidates(
     StructuredScheduleGenerationIntent scheduleIntent,
     std::uint64_t ownershipMaterializationAttemptLimit,
     std::uint64_t specialMathMaterializationAttemptLimit,
-    std::uint64_t expansionLimit, bool generationParentFunctionallyVerified,
-    bool requireFunctionalReplay, ExecutionControlView executionControl,
-    const ArtifactStore &artifactStore, const BlobStore &blobStore,
+    std::uint64_t expansionLimit, std::uint64_t functionalReplayWidth,
+    bool generationParentFunctionallyVerified, bool requireFunctionalReplay,
+    ExecutionControlView executionControl, const ArtifactStore &artifactStore,
+    const BlobStore &blobStore,
     const StructuredOwnershipSharedEvaluation *sharedEvaluation) {
   if (ownershipMaterializationAttemptLimit == 0 ||
       specialMathMaterializationAttemptLimit == 0 || expansionLimit == 0 ||
-      options.selection.k == 0 || options.selection.k > expansionLimit)
+      options.selection.k == 0 || options.selection.k > expansionLimit ||
+      functionalReplayWidth > expansionLimit ||
+      (requireFunctionalReplay && functionalReplayWidth < options.selection.k))
     return invalid("ownership beam and expansion bounds are inconsistent");
   // Keep the producer frontier bounded by the admitted expansion, while the
   // Promote node's TopK remains the smaller survivor width in semantic mode.
   // This is what makes analytic ranking a real pre-Mapping funnel instead of
   // replaying every generated candidate.
   const std::uint64_t layerWidth = expansionLimit;
+  const std::uint64_t analyticRetention =
+      requireFunctionalReplay ? functionalReplayWidth : options.selection.k;
   auto invocation = std::make_unique<StructuredOwnershipInvocation>(
       generationParent.structuredProgram, sourceProgram, workload, runtimeInput,
       fabric, config, options.lowering, options.candidateWorkerCount,
@@ -609,8 +677,10 @@ llvm::Expected<OwnershipSelectionOutcome> exploreOwnershipCandidates(
     if (!acquired)
       return acquired.takeError();
     if (auto *incomplete =
-            std::get_if<IncompletePreMappingExploration>(&*acquired))
+            std::get_if<IncompletePreMappingExploration>(&*acquired)) {
+      incomplete->boundary = PreMappingCheckpointBoundary::EvidencePromotion;
       return OwnershipSelectionOutcome{std::move(*incomplete)};
+    }
     baseline.emplace(std::get<BaselineMetric>(std::move(*acquired)));
     baselineEvidence.push_back(baseline->evidence);
   }
@@ -711,12 +781,12 @@ llvm::Expected<OwnershipSelectionOutcome> exploreOwnershipCandidates(
           analyticAcquisitionConfig->canonicalViewBytes().vec(),
           analyticAcquisitionConfig->digest(),
           QualityGatePolicyRef(0),
-          TopKSelection{0, options.selection.k},
+          TopKSelection{0, analyticRetention},
           PromotePurpose::CandidateSelection},
       PromotePlanNodeDefinition{
           structuredEvaluationPromotionAcquisitionDescriptor().reference(),
           {BoundedPlanOutputJoin{
-               {PlanOutputRef{5, 0}}, options.selection.k, options.selection.k},
+               {PlanOutputRef{5, 0}}, analyticRetention, analyticRetention},
            ExactPlanArtifacts{{fabric.reference()}},
            ExactPlanArtifacts{{workloadReference}},
            ExactPlanArtifacts{{runtimeInputReference}}},
@@ -725,7 +795,10 @@ llvm::Expected<OwnershipSelectionOutcome> exploreOwnershipCandidates(
           QualityGatePolicyRef(1),
           TopKSelection{0, options.selection.k},
           PromotePurpose::CandidateSelection}};
-  const std::uint64_t selectionNode = requireFunctionalReplay ? 6 : 5;
+  constexpr std::uint64_t analyticPromotionNode = 5;
+  constexpr std::uint64_t functionalReplayNode = 6;
+  const std::uint64_t selectionNode =
+      requireFunctionalReplay ? functionalReplayNode : analyticPromotionNode;
   if (!requireFunctionalReplay) {
     planConfig.dse.qualityGatePolicies = {*analyticGate};
     planConfig.dse.planNodes.pop_back();
@@ -739,23 +812,24 @@ llvm::Expected<OwnershipSelectionOutcome> exploreOwnershipCandidates(
     return executed.takeError();
   const CompletedDsePlanExecution *selectionExecution =
       std::get_if<CompletedDsePlanExecution>(&*executed);
-  std::optional<RetainedDsePlanIncompleteness> retainedIncompleteness;
+  std::optional<NestedPlanIncompleteness> retainedIncompleteness;
   if (auto *incomplete = std::get_if<IncompleteDsePlanExecution>(&*executed)) {
     selectionExecution = &incomplete->availableExecution();
+    const auto nodeOrdinal = incomplete->nodeOrdinal();
+    const auto boundary =
+        nodeOrdinal < analyticPromotionNode
+            ? PreMappingCheckpointBoundary::OwnershipGeneration
+        : nodeOrdinal == analyticPromotionNode
+            ? PreMappingCheckpointBoundary::EvidencePromotion
+            : PreMappingCheckpointBoundary::FunctionalReplay;
     if (incomplete->executionStopped() ||
         !selectionExecution->hasOutput({selectionNode, 0}) ||
         selectionExecution->resolve({selectionNode, 0}).empty()) {
-      const std::uint64_t nodeOrdinal = incomplete->nodeOrdinal();
       const DsePlanIncompleteReason reason = incomplete->reason();
       auto programMaterializations =
           consumedCompilerMaterializations(*selectionExecution);
       if (!programMaterializations)
         return programMaterializations.takeError();
-      const std::uint64_t evaluationCandidateCount =
-          selectionExecution->hasOutput({4, 0})
-              ? std::min<std::uint64_t>(
-                    selectionExecution->resolve({4, 0}).size(), layerWidth)
-              : 0;
       mapping_debug::emit(
           mapping_debug::Level::Detail, mapping_debug::Stage::DataflowLowering,
           mapping_debug::Event::DerivedContext,
@@ -779,7 +853,9 @@ llvm::Expected<OwnershipSelectionOutcome> exploreOwnershipCandidates(
             fields["selected_count"] = count(selectionNode, 0);
             fields["logical_thread_domain_count"] = 0;
           });
-      auto evidence = retainedEvidence(*incomplete, baselineEvidence);
+      auto evidence = selectionExecution->outputArtifacts(
+          evaluation::EvaluationEvidence::artifactSchema);
+      mergeReferences(evidence, baselineEvidence);
       const StructuredOwnershipEvaluationTiming evaluationTiming =
           invocation->evaluationTiming();
       std::vector<DsePlanGenerateInvocationRecords> generateInvocations;
@@ -791,15 +867,26 @@ llvm::Expected<OwnershipSelectionOutcome> exploreOwnershipCandidates(
           std::move(evidence),
           std::move(generateInvocations),
           *programMaterializations,
-          (baseline ? 1 : 0) + evaluationCandidateCount,
+          (baseline ? 1 : 0) + evaluationTiming.analyticCalls,
           evaluationTiming.functionalReplayCalls,
           evaluationTiming};
       result.resolvedDseConfigViewDigest = view->digest();
+      result.boundary = boundary;
+      result.finalizationRejections.assign(
+          invocation->finalizationRejections().begin(),
+          invocation->finalizationRejections().end());
+      result.dispositions.assign(invocation->dispositions().begin(),
+                                 invocation->dispositions().end());
+      auto scheduleRefusals =
+          detail::StructuredOwnershipInvocationAccess::scheduleRefusals(
+              *invocation);
+      result.scheduleRefusals.assign(scheduleRefusals.begin(),
+                                     scheduleRefusals.end());
       return OwnershipSelectionOutcome{std::move(result)};
     }
-    retainedIncompleteness.emplace(RetainedDsePlanIncompleteness{
-        selectionExecution->resolvedDseConfigViewDigest(),
-        incomplete->nodeOrdinal(), incomplete->reason()});
+    retainedIncompleteness.emplace(NestedPlanIncompleteness{
+        boundary, {selectionExecution->resolvedDseConfigViewDigest(),
+                   nodeOrdinal, incomplete->reason()}});
   }
 
   if (!selectionExecution)
@@ -853,7 +940,11 @@ llvm::Expected<OwnershipSelectionOutcome> exploreOwnershipCandidates(
         fields["logical_thread_domain_count"] = logicalThreadDomainCount;
       });
   std::vector<ArtifactRootReference> evidence = std::move(baselineEvidence);
-  mergeReferences(evidence, selectionExecution->resolve({selectionNode, 1}));
+  if (retainedIncompleteness)
+    mergeReferences(evidence, selectionExecution->outputArtifacts(
+                                  evaluation::EvaluationEvidence::artifactSchema));
+  else
+    mergeReferences(evidence, selectionExecution->resolve({selectionNode, 1}));
   std::vector<StructuredOwnershipCandidateDisposition> dispositions(
       invocation->dispositions().begin(), invocation->dispositions().end());
   std::vector<StructuredOwnershipFinalizationRejection> finalizationRejections(
@@ -865,16 +956,48 @@ llvm::Expected<OwnershipSelectionOutcome> exploreOwnershipCandidates(
     return programMaterializations.takeError();
   const std::uint64_t evaluationCandidateCount = std::min<std::uint64_t>(
       selectionExecution->resolve({4, 0}).size(), layerWidth);
+  const std::uint64_t analyticSelectedCount =
+      selectionExecution->resolve({5, 0}).size();
+  const bool semanticConformance =
+      options.selectionMode ==
+      StructuredOwnershipSelectionMode::SemanticConformance;
+  const bool analyticFrontierTruncated =
+      semanticConformance && analyticSelectedCount < evaluationCandidateCount;
+  // A completed semantic-conformance replay gate has one finding predicate.
+  // A present mismatch is its only definite rejection, and unknown outcomes
+  // make the Plan incomplete.
+  const std::uint64_t functionallyRefutedCandidates =
+      semanticConformance && requireFunctionalReplay && selected.empty() &&
+              !retainedIncompleteness
+          ? analyticSelectedCount
+          : 0;
   const StructuredOwnershipEvaluationTiming evaluationTiming =
       invocation->evaluationTiming();
+  const bool emptyRequiredScheduleDomain =
+      !retainedIncompleteness &&
+      scheduleIntent ==
+          StructuredScheduleGenerationIntent::RequireLogicalThreadDomain &&
+      !selectionExecution->resolve({1, 0}).empty() &&
+      selectionExecution->resolve({2, 0}).empty() &&
+      finalizationRejections.empty() &&
+      detail::StructuredOwnershipInvocationAccess::scheduleRefusals(
+          *invocation).empty();
+  const bool emptyActiveOwnershipDomain =
+      selectionExecution->resolve({0, 1}).empty() &&
+      detail::StructuredOwnershipInvocationAccess::activeDomain(*invocation) ==
+          StructuredOwnershipActiveDomain::Empty;
   return OwnershipSelectionOutcome{CompletedOwnershipSelection{
       std::move(invocation), std::move(selected), std::move(*preferenceOrder),
       std::move(evidence), std::move(dispositions),
       std::move(finalizationRejections),
       takeDsePlanGenerateInvocationRecords(std::move(*executed)),
       std::move(retainedIncompleteness), *programMaterializations,
-      (baseline ? 1 : 0) + evaluationCandidateCount,
-      evaluationTiming.functionalReplayCalls, evaluationTiming}};
+      (baseline ? 1 : 0) + evaluationTiming.analyticCalls,
+      evaluationTiming.functionalReplayCalls, evaluationTiming,
+      requireFunctionalReplay &&
+          evaluationCandidateCount != functionallyRefutedCandidates,
+      analyticFrontierTruncated, functionallyRefutedCandidates,
+      emptyRequiredScheduleDomain, emptyActiveOwnershipDomain}};
 }
 
 llvm::Expected<DataflowSelectionOutcome> exploreDataflowCandidates(
@@ -978,14 +1101,15 @@ llvm::Expected<DataflowSelectionOutcome> exploreDataflowCandidates(
     return executed.takeError();
   const CompletedDsePlanExecution *selectionExecution =
       std::get_if<CompletedDsePlanExecution>(&*executed);
-  std::optional<RetainedDsePlanIncompleteness> retainedIncompleteness;
+  std::optional<NestedPlanIncompleteness> retainedIncompleteness;
   if (auto *incomplete = std::get_if<IncompleteDsePlanExecution>(&*executed)) {
     selectionExecution = &incomplete->availableExecution();
     if (incomplete->executionStopped() ||
         selectionExecution->resolve({selectionNode, 0}).empty()) {
       const std::uint64_t nodeOrdinal = incomplete->nodeOrdinal();
       const DsePlanIncompleteReason reason = incomplete->reason();
-      auto evidence = retainedEvidence(*incomplete, {});
+      auto evidence = selectionExecution->outputArtifacts(
+          evaluation::EvaluationEvidence::artifactSchema);
       std::vector<DsePlanGenerateInvocationRecords> generateInvocations;
       generateInvocations.push_back(
           takeDsePlanGenerateInvocationRecords(std::move(*executed)));
@@ -993,11 +1117,13 @@ llvm::Expected<DataflowSelectionOutcome> exploreDataflowCandidates(
                                              std::move(evidence),
                                              std::move(generateInvocations)};
       result.resolvedDseConfigViewDigest = view->digest();
+      result.boundary = PreMappingCheckpointBoundary::DataflowPromotion;
       return DataflowSelectionOutcome{std::move(result)};
     }
-    retainedIncompleteness.emplace(RetainedDsePlanIncompleteness{
-        selectionExecution->resolvedDseConfigViewDigest(),
-        incomplete->nodeOrdinal(), incomplete->reason()});
+    retainedIncompleteness.emplace(NestedPlanIncompleteness{
+        PreMappingCheckpointBoundary::DataflowPromotion,
+        {selectionExecution->resolvedDseConfigViewDigest(),
+         incomplete->nodeOrdinal(), incomplete->reason()}});
   }
   if (!selectionExecution)
     return invalid("DSE plan outcome has no available execution");
@@ -1008,7 +1134,10 @@ llvm::Expected<DataflowSelectionOutcome> exploreDataflowCandidates(
   if (!preferenceOrder)
     return preferenceOrder.takeError();
   std::vector<ArtifactRootReference> evidence =
-      selectionExecution->resolve({selectionNode, 1}).vec();
+      retainedIncompleteness
+          ? selectionExecution->outputArtifacts(
+                evaluation::EvaluationEvidence::artifactSchema)
+          : selectionExecution->resolve({selectionNode, 1}).vec();
   return DataflowSelectionOutcome{CompletedDataflowSelection{
       std::move(selected), std::move(*preferenceOrder), std::move(evidence),
       takeDsePlanGenerateInvocationRecords(std::move(*executed)),

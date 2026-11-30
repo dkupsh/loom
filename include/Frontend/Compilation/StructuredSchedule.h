@@ -162,6 +162,7 @@ struct StructuredScheduleDecisionDomain final {
   std::uint64_t inspectedLoopScopes = 0;
   std::uint64_t inspectedDecisionCoordinates = 0;
   std::uint64_t inspectedPolyhedralDependenceQueries = 0;
+  bool scopeDomainTruncated = false;
 };
 
 llvm::ArrayRef<std::uint8_t> structuredScheduleDecisionSchemaBytes();

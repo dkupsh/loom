@@ -123,7 +123,7 @@ const CandidateGeneratorOwnerLineagePayloadContract lineageContract{
 const CandidateGeneratorDescriptor descriptor{
     structuredMemoryCommunicationCandidateGeneratorKind,
     "compiler.structured_memory_communication",
-    "loom.compiler.structured_memory_communication.generator.v4",
+    "loom.compiler.structured_memory_communication.generator.v5",
     inputSlots,
     outputSlots,
     ResolvedDseConfigViewContract{descriptorBytes(), validateConfig},
@@ -177,7 +177,8 @@ invokeProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
   std::uint64_t inspectedMemoryScopes = 0;
   std::uint64_t plannedDecisionAttempts = 0;
   std::uint64_t decisionAttempts = 0;
-  while (!outputLimitReached && remainingScopes != 0 && !frontier.empty()) {
+  bool scopeDomainTruncated = false;
+  while (!outputLimitReached && !scopeDomainTruncated && !frontier.empty()) {
     FrontierEntry entry = std::move(frontier.front());
     frontier.pop_front();
     auto parent = frontend::importStructuredProgram(entry.reference, store);
@@ -194,6 +195,7 @@ invokeProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
     if (decisions->inspectedMemoryScopes > remainingScopes)
       return invalid("memory scope domain exceeded its resolved limit");
     remainingScopes -= decisions->inspectedMemoryScopes;
+    scopeDomainTruncated = decisions->scopeDomainTruncated;
     std::optional<frontend::StructuredEntityRef> trackedSpatialRegion;
     llvm::ArrayRef<frontend::StructuredOperationSourceProvenance>
         sourceProvenance;
@@ -267,7 +269,7 @@ invokeProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
        inspectedMemoryScopes},
       {CandidateGeneratorWorkUnitRef(1), plannedDecisionAttempts,
        decisionAttempts}};
-  if (outputLimitReached)
+  if (outputLimitReached || scopeDomainTruncated)
     return CandidateGeneratorProviderResult{
         IncompleteCandidateGeneratorResult{
             CandidateGeneratorIncompleteReason::SemanticLimitReached,

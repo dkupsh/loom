@@ -1294,6 +1294,7 @@ enumerateStructuredScheduleDecisions(
   std::vector<StructuredPolyhedralScopView> polyhedralScops;
   std::vector<StructuredScopRefusal> refusals;
   std::uint64_t expanded = 0;
+  bool scopeDomainTruncated = false;
   std::uint64_t inspectedCoordinates = 0;
   std::uint64_t inspectedPolyhedralDependenceQueries = 0;
   const auto recordCoordinates = [&](std::uint64_t count) -> llvm::Error {
@@ -1324,8 +1325,10 @@ enumerateStructuredScheduleDecisions(
       continue;
     if (detail::containsHostSpecialMathStagingWrites(entity.operation))
       continue;
-    if (expanded == scopeExpansionLimit)
+    if (expanded == scopeExpansionLimit) {
+      scopeDomainTruncated = true;
       break;
+    }
     ++expanded;
 
     auto analysis = analyzeExactStructuredScop(parent, entity.reference);
@@ -1575,7 +1578,8 @@ enumerateStructuredScheduleDecisions(
   return StructuredScheduleDecisionDomain{
       std::move(proposals), std::move(polyhedralScops),
       std::move(refusals),  expanded,
-      inspectedCoordinates, inspectedPolyhedralDependenceQueries};
+      inspectedCoordinates, inspectedPolyhedralDependenceQueries,
+      scopeDomainTruncated};
 }
 
 namespace {
