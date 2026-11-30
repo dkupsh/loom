@@ -5,6 +5,7 @@
 
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/MemoryBuffer.h"
 
 #include <cstdint>
 #include <list>
@@ -14,7 +15,6 @@
 #include <optional>
 #include <string>
 #include <system_error>
-#include <vector>
 
 namespace loom {
 
@@ -78,7 +78,7 @@ public:
   /// Returns the exact validated identity preimage stored under reference.
   /// This is the transport form used by content-addressed package projections;
   /// callers do not reconstruct schema framing around canonical semantic bytes.
-  llvm::Expected<std::vector<std::uint8_t>>
+  llvm::Expected<std::unique_ptr<const llvm::MemoryBuffer>>
   getStoredObject(const ArtifactRootReference &reference) const;
 
 private:
@@ -94,6 +94,7 @@ private:
     std::string schemaIdentity;
     SchemaVersion schemaVersion;
     CanonicalSemanticBytes bytes;
+    std::size_t preimageSize;
   };
   struct IdentityLess final {
     bool operator()(const ArtifactIdentity &lhs,

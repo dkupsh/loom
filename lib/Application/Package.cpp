@@ -19,6 +19,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
@@ -558,7 +559,7 @@ publishApplicationPackage(const ApplicationDeploymentArtifacts &application,
       return bytes.takeError();
     if (llvm::Error error = writeFile(
             childPath(objects, formatArtifactIdentityHex(root.artifact)),
-            *bytes))
+            llvm::arrayRefFromStringRef((*bytes)->getBuffer())))
       return error;
   }
   for (const BlobDigest &digest : closure->blobs) {

@@ -43,14 +43,25 @@ struct ArtifactSchemaDescriptor {
 
 class CanonicalSemanticBytes {
 public:
-  explicit CanonicalSemanticBytes(std::vector<std::uint8_t> bytes)
-      : bytes_(std::make_shared<const std::vector<std::uint8_t>>(
-            std::move(bytes))) {}
+  explicit CanonicalSemanticBytes(std::vector<std::uint8_t> bytes) {
+    auto storage =
+        std::make_shared<const std::vector<std::uint8_t>>(std::move(bytes));
+    size_ = storage->size();
+    const auto *data = storage->data();
+    bytes_ = std::shared_ptr<const std::uint8_t>(std::move(storage), data);
+  }
 
-  llvm::ArrayRef<std::uint8_t> bytes() const { return *bytes_; }
+  llvm::ArrayRef<std::uint8_t> bytes() const { return {bytes_.get(), size_}; }
 
 private:
-  std::shared_ptr<const std::vector<std::uint8_t>> bytes_;
+  friend class ArtifactStore;
+
+  CanonicalSemanticBytes(std::shared_ptr<const std::uint8_t> bytes,
+                         std::size_t size)
+      : bytes_(std::move(bytes)), size_(size) {}
+
+  std::shared_ptr<const std::uint8_t> bytes_;
+  std::size_t size_;
 };
 
 class ArtifactIdentity {

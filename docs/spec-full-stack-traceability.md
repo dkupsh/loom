@@ -453,7 +453,11 @@ it, publication reports an I/O failure.
 Validated reads derive the object path only from identity, reject symbolic
 links and non-regular files, read the inspected length with positional reads,
 verify the expected schema descriptor, recompute the digest, and return
-exactly the canonical semantic bytes. Premature end of file is an I/O failure.
+exactly the canonical semantic bytes as an owning view into the read buffer.
+The store allocates that buffer fallibly. Allocation failure reports
+`artifact_store_io` with `ENOMEM`, and premature end of file reports
+`artifact_store_io` with `EIO`. Publication hashes and writes the framing
+and payload in order from their existing storage.
 The caller provides an already established non-symlink store root. The store
 expects the parent directories to exist.
 
@@ -465,7 +469,8 @@ Failure classification is exact:
   `artifact_store_corruption`;
 * distinct complete preimages occupying one identity are
   `artifact_identity_collision`; and
-* filesystem, flush, or durability failures are `artifact_store_io`.
+* read-buffer allocation, filesystem, flush, or durability failures are
+  `artifact_store_io`.
 
 Artifact Store I/O errors preserve their type and system error code when
 callers add diagnostic context. Missing objects, schema mismatches, and

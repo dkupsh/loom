@@ -6,6 +6,7 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/Support/ErrorHandling.h"
 
 #include <algorithm>
 #include <cassert>
@@ -74,27 +75,22 @@ ArtifactIdentity::fromBytes(llvm::ArrayRef<std::uint8_t> bytes) {
   return ArtifactIdentity(storage);
 }
 
-std::vector<std::uint8_t> detail::buildArtifactIdentityPreimage(
+detail::ArtifactIdentityPreimage detail::buildArtifactIdentityPreimage(
     const ArtifactSchemaDescriptor &schema,
     const CanonicalSemanticBytes &canonicalBytes) {
   assert(schema.identity.size() <= std::numeric_limits<std::uint32_t>::max());
-  const std::size_t totalSize = identityDomainSize + 4 +
-                                schema.identity.size() + 4 + 4 + 8 +
-                                canonicalBytes.bytes().size();
 
-  std::vector<std::uint8_t> preimage;
-  preimage.reserve(totalSize);
-  preimage.insert(preimage.end(), identityDomain,
-                  identityDomain + identityDomainSize);
-  appendU32Be(preimage, static_cast<std::uint32_t>(schema.identity.size()));
-  preimage.insert(preimage.end(), schema.identity.bytes_begin(),
-                  schema.identity.bytes_end());
-  appendU32Be(preimage, schema.version.major);
-  appendU32Be(preimage, schema.version.minor);
-  appendU64Be(preimage, canonicalBytes.bytes().size());
-  preimage.insert(preimage.end(), canonicalBytes.bytes().begin(),
-                  canonicalBytes.bytes().end());
-  return preimage;
+  std::vector<std::uint8_t> header;
+  header.reserve(identityDomainSize + 4 + schema.identity.size() + 4 + 4 + 8);
+  header.insert(header.end(), identityDomain,
+                identityDomain + identityDomainSize);
+  appendU32Be(header, static_cast<std::uint32_t>(schema.identity.size()));
+  header.insert(header.end(), schema.identity.bytes_begin(),
+                schema.identity.bytes_end());
+  appendU32Be(header, schema.version.major);
+  appendU32Be(header, schema.version.minor);
+  appendU64Be(header, canonicalBytes.bytes().size());
+  return {std::move(header), canonicalBytes.bytes()};
 }
 
 llvm::Expected<detail::ParsedArtifactIdentityPreimage>
@@ -135,12 +131,26 @@ ArtifactIdentity detail::finalizeArtifactIdentityPreimage(
       ArtifactIdentity::fromBytes(computeBlobDigest(preimage).bytes()));
 }
 
+ArtifactIdentity detail::finalizeArtifactIdentityPreimage(
+    const ArtifactIdentityPreimage &preimage) {
+  auto builder = BlobDigestBuilder::create();
+  if (!builder)
+    llvm::report_fatal_error(llvm::Twine(llvm::toString(builder.takeError())));
+  if (llvm::Error error = builder->update(preimage.header))
+    llvm::report_fatal_error(llvm::Twine(llvm::toString(std::move(error))));
+  if (llvm::Error error = builder->update(preimage.canonicalSemanticBytes))
+    llvm::report_fatal_error(llvm::Twine(llvm::toString(std::move(error))));
+  auto digest = builder->finish();
+  if (!digest)
+    llvm::report_fatal_error(llvm::Twine(llvm::toString(digest.takeError())));
+  return llvm::cantFail(ArtifactIdentity::fromBytes(digest->bytes()));
+}
+
 ArtifactIdentity
 finalizeArtifactIdentity(const ArtifactSchemaDescriptor &schema,
                          const CanonicalSemanticBytes &canonicalBytes) {
-  const std::vector<std::uint8_t> preimage =
-      detail::buildArtifactIdentityPreimage(schema, canonicalBytes);
-  return detail::finalizeArtifactIdentityPreimage(preimage);
+  return detail::finalizeArtifactIdentityPreimage(
+      detail::buildArtifactIdentityPreimage(schema, canonicalBytes));
 }
 
 } // namespace loom

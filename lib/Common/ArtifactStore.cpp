@@ -5,6 +5,7 @@
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -24,14 +25,17 @@
 #include <system_error>
 #include <type_traits>
 #include <unistd.h>
-#include <vector>
 
 namespace loom {
 namespace {
 
 struct OpenedArtifactObject {
   llvm::sys::fs::file_status status;
-  std::vector<std::uint8_t> preimage;
+  std::unique_ptr<const llvm::MemoryBuffer> preimage;
+
+  llvm::ArrayRef<std::uint8_t> bytes() const {
+    return llvm::arrayRefFromStringRef(preimage->getBuffer());
+  }
 };
 
 enum class ObjectKind { Stored, Temporary };
@@ -94,39 +98,41 @@ readOpenedObject(int file, llvm::StringRef description, ObjectKind kind) {
     remaining = remaining.drop_front(*count);
     offset += *count;
   }
-  const llvm::StringRef contents(buffer->getBufferStart(),
-                                 buffer->getBufferSize());
-  return OpenedArtifactObject{
-      *status,
-      std::vector<std::uint8_t>(contents.bytes_begin(), contents.bytes_end())};
+  return OpenedArtifactObject{*status, std::move(buffer)};
 }
 
 llvm::Expected<detail::ParsedArtifactIdentityPreimage> validateStoredObject(
     const OpenedArtifactObject &object, llvm::StringRef description,
     const ArtifactIdentity &expectedIdentity, ObjectKind kind) {
-  auto parsed = detail::parseArtifactIdentityPreimage(object.preimage);
+  auto parsed = detail::parseArtifactIdentityPreimage(object.bytes());
   if (!parsed)
     return invalidObject(kind, description +
                                    " has an invalid identity preimage: " +
                                    llvm::toString(parsed.takeError()));
 
   const ArtifactIdentity actualIdentity =
-      detail::finalizeArtifactIdentityPreimage(object.preimage);
+      detail::finalizeArtifactIdentityPreimage(object.bytes());
   if (actualIdentity != expectedIdentity)
     return invalidObject(kind, description + " does not match its derived key");
   return *parsed;
 }
 
-llvm::Error validateStoredObjectAgainstPreimage(
-    const OpenedArtifactObject &object, llvm::StringRef description,
-    const ArtifactIdentity &identity, llvm::ArrayRef<std::uint8_t> preimage,
-    ObjectKind kind) {
+llvm::Expected<llvm::sys::fs::UniqueID> validateStoredObjectAgainstPreimage(
+    int file, llvm::StringRef description, const ArtifactIdentity &identity,
+    const detail::ArtifactIdentityPreimage &preimage, ObjectKind kind) {
+  auto object = readOpenedObject(file, description, kind);
+  if (!object)
+    return object.takeError();
+  const auto bytes = object->bytes();
   // put already constructed and hashed this complete identity preimage. Full
   // byte equality proves both its framing and key without hashing the same
   // bytes again; a different object retains the independent error distinction.
-  if (llvm::ArrayRef<std::uint8_t>(object.preimage).equals(preimage))
-    return llvm::Error::success();
-  auto parsed = validateStoredObject(object, description, identity, kind);
+  if (bytes.size() >= preimage.header.size() &&
+      bytes.take_front(preimage.header.size()).equals(preimage.header) &&
+      bytes.drop_front(preimage.header.size())
+          .equals(preimage.canonicalSemanticBytes))
+    return object->status.getUniqueID();
+  auto parsed = validateStoredObject(*object, description, identity, kind);
   if (!parsed)
     return parsed.takeError();
   return storeError("artifact_identity_collision",
@@ -256,7 +262,7 @@ llvm::Error discardTemporary(llvm::sys::fs::TempFile &temporary) {
 llvm::Expected<bool>
 validateExistingObject(int directory, llvm::StringRef objectName,
                        const ArtifactIdentity &identity,
-                       llvm::ArrayRef<std::uint8_t> preimage,
+                       const detail::ArtifactIdentityPreimage &preimage,
                        ArtifactStore::Durability durability) {
   const std::string name = objectName.str();
   struct stat status;
@@ -276,14 +282,10 @@ validateExistingObject(int directory, llvm::StringRef objectName,
     return existing.takeError();
   return withDescriptor(
       *existing, "existing object", [&](int file) -> llvm::Expected<bool> {
-        auto object =
-            readOpenedObject(file, "existing object", ObjectKind::Stored);
+        auto object = validateStoredObjectAgainstPreimage(
+            file, "existing object", identity, preimage, ObjectKind::Stored);
         if (!object)
           return object.takeError();
-        if (llvm::Error error = validateStoredObjectAgainstPreimage(
-                *object, "existing object", identity, preimage,
-                ObjectKind::Stored))
-          return std::move(error);
         if (llvm::Error error = syncFile(file, "existing object", durability))
           return std::move(error);
         return true;
@@ -293,12 +295,15 @@ validateExistingObject(int directory, llvm::StringRef objectName,
 llvm::Error writeStoredObject(int file, int directory,
                               llvm::StringRef objectName,
                               const ArtifactIdentity &identity,
-                              llvm::ArrayRef<std::uint8_t> preimage,
+                              const detail::ArtifactIdentityPreimage &preimage,
                               ArtifactStore::Durability durability) {
   {
     llvm::raw_fd_ostream output(file, false);
-    output.write(reinterpret_cast<const char *>(preimage.data()),
-                 preimage.size());
+    output.write(reinterpret_cast<const char *>(preimage.header.data()),
+                 preimage.header.size());
+    output.write(
+        reinterpret_cast<const char *>(preimage.canonicalSemanticBytes.data()),
+        preimage.canonicalSemanticBytes.size());
     output.flush();
     if (std::error_code error = output.error()) {
       output.clear_error();
@@ -308,14 +313,10 @@ llvm::Error writeStoredObject(int file, int directory,
 
   if (llvm::Error error = syncFile(file, "temporary object", durability))
     return error;
-  auto temporary =
-      readOpenedObject(file, "temporary object", ObjectKind::Temporary);
+  auto temporary = validateStoredObjectAgainstPreimage(
+      file, "temporary object", identity, preimage, ObjectKind::Temporary);
   if (!temporary)
     return temporary.takeError();
-  if (llvm::Error error = validateStoredObjectAgainstPreimage(
-          *temporary, "temporary object", identity, preimage,
-          ObjectKind::Temporary))
-    return error;
 
   const std::error_code publishError =
       publishNoReplace(file, directory, objectName);
@@ -330,7 +331,7 @@ llvm::Error writeStoredObject(int file, int directory,
                                           "published object");
           if (!status)
             return status.takeError();
-          if (status->getUniqueID() != temporary->status.getUniqueID())
+          if (status->getUniqueID() != *temporary)
             return storeError("artifact_store_corruption",
                               "published object is not the validated inode");
           return llvm::Error::success();
@@ -412,7 +413,7 @@ classifyArtifactError(const llvm::Error &error) {
 llvm::Expected<ArtifactIdentity>
 ArtifactStore::put(const ArtifactSchemaDescriptor &schema,
                    const CanonicalSemanticBytes &canonicalBytes) const {
-  const std::vector<std::uint8_t> preimage =
+  const auto preimage =
       detail::buildArtifactIdentityPreimage(schema, canonicalBytes);
   const ArtifactIdentity identity =
       detail::finalizeArtifactIdentityPreimage(preimage);
@@ -466,7 +467,7 @@ ArtifactStore::get(const ArtifactRootReference &reference) const {
                   reference.artifact);
 }
 
-llvm::Expected<std::vector<std::uint8_t>>
+llvm::Expected<std::unique_ptr<const llvm::MemoryBuffer>>
 ArtifactStore::getStoredObject(const ArtifactRootReference &reference) const {
   const std::string objectName = formatArtifactIdentityHex(reference.artifact);
   auto object = loadStoredObject(root_, objectName);
@@ -527,26 +528,30 @@ ArtifactStore::getExact(llvm::StringRef schemaIdentity,
                       "stored object schema version does not match expected "
                       "schema version");
 
-  std::vector<std::uint8_t> canonicalBytes(
-      parsed->canonicalSemanticBytes.begin(),
-      parsed->canonicalSemanticBytes.end());
-  CanonicalSemanticBytes verified(std::move(canonicalBytes));
+  // Aliasing the validated storage keeps the semantic slice and its framing
+  // alive together without allocating another payload-sized buffer.
+  const std::size_t size = object->preimage->getBufferSize();
+  std::shared_ptr<const llvm::MemoryBuffer> preimage(
+      std::move(object->preimage));
+  CanonicalSemanticBytes verified(
+      std::shared_ptr<const std::uint8_t>(
+          std::move(preimage), parsed->canonicalSemanticBytes.data()),
+      parsed->canonicalSemanticBytes.size());
   {
     VerifiedReadCache &cache = *verifiedReads_;
     std::lock_guard<std::mutex> lock(cache.mutex);
     if (!cache.entries.count(identity)) {
-      const std::size_t size = verified.bytes().size();
       if (size <= verifiedReadByteBudget) {
         while (cache.retainedBytes + size > verifiedReadByteBudget &&
                !cache.order.empty()) {
           const auto evicted = cache.entries.find(cache.order.front());
-          cache.retainedBytes -= evicted->second.bytes.bytes().size();
+          cache.retainedBytes -= evicted->second.preimageSize;
           cache.entries.erase(evicted);
           cache.order.pop_front();
         }
         cache.entries.emplace(
             identity,
-            VerifiedRead{schemaIdentity.str(), schemaVersion, verified});
+            VerifiedRead{schemaIdentity.str(), schemaVersion, verified, size});
         cache.order.push_back(identity);
         cache.retainedBytes += size;
       }
