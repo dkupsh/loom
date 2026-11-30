@@ -52,4 +52,5 @@ NB_MODULE(_core, module) {
   });
   loomml::bindCorrection(module);
   loomml::bindCorpus(module);
+  module.attr("correction").attr("BlobStore") = module.attr("BlobStore");
 }
