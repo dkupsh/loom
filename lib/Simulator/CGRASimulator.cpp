@@ -754,6 +754,10 @@ startCgraExecutionSession(const PreparedCgraWorkloadExecution &prepared,
           impl->dynamicState, graphExecution.execution, impl->context.graphOp,
           workload, runtimeInput, impl->context))
     return std::move(error);
+  if (!impl->dynamicState.pendingMemoryAliases.empty())
+    return llvm::createStringError(
+        std::errc::not_supported,
+        "CGRA memory aliases must be established at launch");
   clearCapture.release();
   impl->dynamicState.graphIngressCapture = nullptr;
 

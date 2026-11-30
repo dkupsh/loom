@@ -90,6 +90,12 @@ validateGraphRetirementBoundary(dataflow::GraphOp graph,
         std::errc::invalid_argument,
         "graph retired before stateful actor close/reset: %s",
         actor->getName().getStringRef().str().c_str());
+  for (mlir::Operation *alias : state.pendingMemoryAliases)
+    if (llvm::is_contained(execution.returnObservation.memories,
+                           alias->getResult(0)))
+      return llvm::createStringError(
+          std::errc::invalid_argument,
+          "graph retired before a returned memory alias was available");
   for (auto [index, value] :
        llvm::enumerate(execution.returnObservation.values)) {
     const std::size_t count = outputCount(state, value);

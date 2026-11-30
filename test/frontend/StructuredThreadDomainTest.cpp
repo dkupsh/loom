@@ -243,7 +243,8 @@ void requireSourceInductionDefUse(
 
 void requireThreadDomainChoice(
     const loom::frontend::StructuredProgramCandidate &source,
-    const loom::fabric::FinalizedFabricRoot &fabric) {
+    const loom::fabric::FinalizedFabricRoot &fabric,
+    const loom::ArtifactStore &store) {
   using Shape = loom::frontend::ForallOwnershipShape;
   loom::frontend::StructuredEntityRef selected = findForall(source);
   auto domain = take(loom::frontend::enumerateSpatialOwnershipDecisionDomain(
@@ -385,10 +386,22 @@ void requireThreadDomainChoice(
           {}};
       auto nonRetiringReplay = take(loom::sim::validateSourceBackedDfgReplay(
           source, nonRetiringCandidate, workload, input,
-          {10000, 1000000, 1024 * 1024}));
+          {10000, 1000000, 1024 * 1024}, nullptr,
+          [&](const loom::sim::CanonicalSimulationWorkload &replayWorkload,
+              const loom::sim::CanonicalSimulationRuntimeInput &replayInput)
+              -> llvm::Expected<loom::sim::SourceBackedDfgReplayCaseReference> {
+            return loom::sim::SourceBackedDfgReplayCaseReference{
+                take(loom::sim::publishSimulationWorkload(replayWorkload,
+                                                           store)),
+                take(loom::sim::publishSimulationRuntimeInput(replayInput,
+                                                               store))};
+          }));
       if (nonRetiringReplay.status !=
-          loom::sim::SourceBackedDfgValidationStatus::Mismatch)
-        fail("non-retiring candidate was not classified as a mismatch");
+              loom::sim::SourceBackedDfgValidationStatus::Mismatch ||
+          nonRetiringReplay.dynamicActivations != 8 ||
+          nonRetiringReplay.replayCaseOccurrences != 1 ||
+          nonRetiringReplay.replayCases.size() != 1)
+        fail("non-retiring candidate lost its first failing replay or capture count");
 
       auto withExtent = [&](std::uint64_t value) {
         auto selectedModule =
@@ -1100,7 +1113,7 @@ int main() {
   auto design = take(loom::adg::buildBuiltinTarget(
       store, loom::adg::BuiltinTargetPreset::Small));
   loom::frontend::StructuredProgramCandidate source = makeSource();
-  requireThreadDomainChoice(source, design.roots().front());
+  requireThreadDomainChoice(source, design.roots().front(), store);
   requireExplicitIndexAddressDomain();
   requireIndexWidthRejection(design.roots().front());
   requireWidenedCoordinateRecovery(design.roots().front());

@@ -2,6 +2,7 @@
 #include "../Raising/ExactStandardSpelling.h"
 #include "StructuredAddressIndexNarrowing.h"
 
+#include "Common/LLVMCallBoundary.h"
 #include "Common/SpecialMathAccuracy.h"
 #include "Dataflow/IR/DataflowOps.h"
 #include "Frontend/Analysis/CountedLoopProjection.h"
@@ -72,8 +73,7 @@ llvm::Error exceedsStagingCapacity(mlir::Operation *actor = nullptr) {
 bool hasClosedAcyclicCallers(mlir::ModuleOp module,
                             llvm::ArrayRef<mlir::LLVM::LLVMFuncOp> hosts,
                             llvm::StringRef entrySymbol) {
-  if (auto assembly = module->getAttrOfType<mlir::ArrayAttr>("llvm.module_asm");
-      assembly && !assembly.empty())
+  if (hasModuleAssembly(module))
     return false;
   const mlir::CallGraph graph(module);
   using Node = mlir::CallGraphNode;
@@ -136,9 +136,7 @@ bool hasClosedAcyclicCallers(mlir::ModuleOp module,
         reachable.insert(callee);
         return mlir::WalkResult::advance();
       }
-      auto declaration = llvm::dyn_cast_or_null<mlir::LLVM::LLVMFuncOp>(
-          call.resolveCallableInTable(&symbols));
-      return declaration && declaration.getNocallbackAttr()
+      return hasNoCallbackGuarantee(call.resolveCallableInTable(&symbols))
                  ? mlir::WalkResult::advance()
                  : mlir::WalkResult::interrupt();
     });

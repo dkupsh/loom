@@ -1,4 +1,5 @@
 #include "Frontend/Analysis/MemoryAddressProjection.h"
+#include "SimulationPointerCapture.h"
 #include "StructuredProgramNativeExecutionInternal.h"
 
 #include "Common/PointerLayout.h"
@@ -10,6 +11,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Verifier.h"
 
@@ -283,7 +285,7 @@ llvm::Expected<WorkloadCaptureCallbackNames> instrumentWorkloadBackedCapture(
   const mlir::Type lifecycleType =
       mlir::LLVM::LLVMFunctionType::get(voidType, {});
   const mlir::Type memoryRootType =
-      mlir::LLVM::LLVMFunctionType::get(voidType, {i64, pointer});
+      mlir::LLVM::LLVMFunctionType::get(voidType, {i64, pointer, pointer});
   const mlir::Type objectRegistrationType = mlir::LLVM::LLVMFunctionType::get(
       voidType, {pointer, i64, i64, i64, i64});
   const mlir::Type stackObjectEndType =
@@ -705,9 +707,10 @@ llvm::Expected<WorkloadCaptureCallbackNames> instrumentWorkloadBackedCapture(
       return invalid("memory root has no pointer-valued selected boundary");
     mlir::Value ordinalValue = mlir::LLVM::ConstantOp::create(
         before, location, i64, before.getI64IntegerAttr(ordinal));
+    mlir::Value base = mlir::LLVM::ZeroOp::create(before, location, pointer);
     mlir::LLVM::CallOp::create(
         before, location, mlir::TypeRange{}, *names.memoryRoot,
-        mlir::ValueRange{ordinalValue, root.boundaryPointer});
+        mlir::ValueRange{ordinalValue, root.boundaryPointer, base});
   }
   std::uint64_t runtimeOrdinal = 0;
   for (auto [ordinal, input] : llvm::enumerate(plan.valueInputs)) {
@@ -943,6 +946,87 @@ llvm::Expected<WorkloadCaptureCallbackNames> instrumentWorkloadBackedCapture(
   if (mlir::failed(mlir::verify(module)))
     return invalid("workload-backed capture instrumentation does not verify");
   return names;
+}
+
+static llvm::SmallVector<mlir::LLVM::CallOp>
+closedDescriptorPath(mlir::LLVM::LLVMFuncOp callable, mlir::ModuleOp module,
+                     llvm::StringRef entrySymbol) {
+  llvm::SmallVector<mlir::LLVM::CallOp> path;
+  llvm::DenseSet<mlir::Operation *> visited;
+  while (callable && callable.getBody().hasOneBlock() &&
+         callable.getSymName() != entrySymbol &&
+         (callable.getDsoLocal() ||
+          callable.getLinkage() == mlir::LLVM::Linkage::Internal ||
+          callable.getLinkage() == mlir::LLVM::Linkage::Private) &&
+         visited.insert(callable).second) {
+    auto uses = mlir::SymbolTable::getSymbolUses(callable, module);
+    if (!uses || !llvm::hasSingleElement(*uses))
+      break;
+    auto call = llvm::dyn_cast<mlir::LLVM::CallOp>(uses->begin()->getUser());
+    if (!call || !call.getCalleeAttr() ||
+        mlir::SymbolTable::lookupNearestSymbolFrom<mlir::LLVM::LLVMFuncOp>(
+            call, call.getCalleeAttr()) != callable)
+      break;
+    auto caller = call->getParentOfType<mlir::LLVM::LLVMFuncOp>();
+    if (!caller || !caller.getBody().hasOneBlock() || visited.contains(caller))
+      break;
+    path.push_back(call);
+    callable = caller;
+  }
+  std::reverse(path.begin(), path.end());
+  return path;
+}
+
+void bindWorkloadCaptureAllocationBases(
+    mlir::ModuleOp module, llvm::StringRef memoryRootCallback,
+    llvm::StringRef entrySymbol, llvm::ArrayRef<llvm::StringRef> observerNames) {
+  llvm::SmallVector<mlir::LLVM::CallOp> unresolved;
+  module.walk([&](mlir::LLVM::CallOp call) {
+    if (call.getCallee() != memoryRootCallback)
+      return;
+    mlir::Value pointer = call.getCalleeOperands()[1];
+    if (mlir::Value base = capture_detail::nativeCaptureAllocationBase(
+            pointer, call.getOperation(), entrySymbol))
+      call.getCalleeOperandsMutable().slice(2, 1).assign(base);
+    else
+      unresolved.push_back(call);
+  });
+  if (unresolved.empty())
+    return;
+
+  // Replay callbacks observe the running program. They cannot clobber its
+  // descriptors. Exclude those calls from the proof projection while keeping
+  // the native module and its memory effects intact.
+  llvm::DenseSet<llvm::StringRef> observers(observerNames.begin(),
+                                           observerNames.end());
+  mlir::IRMapping mapping;
+  mlir::OwningOpRef<mlir::ModuleOp> proof(
+      llvm::cast<mlir::ModuleOp>(module->clone(mapping)));
+  llvm::DenseMap<mlir::Value, mlir::Value> originalValues;
+  for (const auto &[original, projected] : mapping.getValueMap())
+    originalValues.try_emplace(projected, original);
+  llvm::SmallVector<mlir::Operation *> markers;
+  for (mlir::LLVM::CallOp root : unresolved) {
+    mlir::Operation *projected = mapping.lookup(root.getOperation());
+    mlir::OpBuilder builder(projected);
+    markers.push_back(mlir::LLVM::ZeroOp::create(
+        builder, projected->getLoc(), root.getCalleeOperands()[1].getType()));
+  }
+  proof->walk([&](mlir::LLVM::CallOp call) {
+    if (auto callee = call.getCallee();
+        callee && observers.contains(*callee) && call->getNumResults() == 0)
+      call.erase();
+  });
+  for (auto [root, marker] : llvm::zip_equal(unresolved, markers)) {
+    auto callable = marker->getParentOfType<mlir::LLVM::LLVMFuncOp>();
+    auto path = closedDescriptorPath(callable, *proof, entrySymbol);
+    mlir::Value pointer = mapping.lookup(root.getCalleeOperands()[1]);
+    mlir::Value projected =
+        capture_detail::nativeCaptureAllocationBase(pointer, marker,
+                                                   entrySymbol, path);
+    if (mlir::Value base = originalValues.lookup(projected))
+      root.getCalleeOperandsMutable().slice(2, 1).assign(base);
+  }
 }
 
 } // namespace loom::sim::native_detail

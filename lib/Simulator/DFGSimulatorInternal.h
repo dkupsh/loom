@@ -49,6 +49,9 @@ struct MemoryView {
   mlir::Value root;
   std::int64_t byteOffset = 0;
   mlir::Type elementType;
+  // A memref.view bounds accesses to its resolved subrange. Imported roots
+  // retain the backing object's range even when their address is one past it.
+  std::optional<std::uint64_t> byteCount = std::nullopt;
 };
 
 struct PointerValue {
@@ -770,6 +773,19 @@ struct MemoryValue {
   std::map<std::size_t, PointerValue> pointerValues;
 };
 
+inline bool containsMemoryBytes(const MemoryView &view, std::uint64_t offset,
+                                std::uint64_t count) {
+  const std::uint64_t limit = view.memory->bytes.size();
+  if (offset > limit || count > limit - offset)
+    return false;
+  if (!view.byteCount)
+    return true;
+  const auto begin = static_cast<std::uint64_t>(view.byteOffset);
+  if (offset < begin || offset - begin > *view.byteCount)
+    return false;
+  return count <= *view.byteCount - (offset - begin);
+}
+
 struct MemoryFixture {
   std::string values;
   std::int64_t byteOffset = 0;
@@ -1109,6 +1125,7 @@ struct SimulatorState {
   llvm::SmallVector<std::shared_ptr<MemoryValue>> runtimeMemoryObjects;
   llvm::DenseMap<mlir::Value, std::shared_ptr<MemoryValue>> memories;
   llvm::DenseMap<mlir::Value, MemoryView> memoryViews;
+  llvm::SmallVector<mlir::Operation *, 4> pendingMemoryAliases;
   llvm::DenseMap<mlir::Value, std::uint64_t> memoryRootIds;
   llvm::DenseMap<mlir::Value, MemoryFixture> rawMemoryFixtures;
   llvm::DenseMap<mlir::Operation *, StreamSemanticState> streamStates;
@@ -1262,6 +1279,7 @@ void emitResultTokenWithMemoryOrder(SimulatorState &state,
                                     MemoryOrderFrontierId memoryOrder);
 bool recordEvent(SimulatorState &state, dataflow::OperationSchemaId schema);
 void flushPendingTokens(SimulatorState &state);
+void scheduleActor(SimulatorState &state, unsigned ordinal);
 void initializeRunState(SimulatorState &state,
                         const PreparedGraphExecution &execution);
 llvm::Expected<std::shared_ptr<MemoryValue>>
@@ -1269,7 +1287,8 @@ materializeMemory(SimulatorState &state, mlir::Value root, llvm::StringRef raw,
                   mlir::Type elementType);
 llvm::Error initializeFreshMemoryRoots(mlir::Block &entry,
                                        SimulatorState &state);
-llvm::Error propagateMemoryAliases(mlir::Block &entry, SimulatorState &state);
+llvm::Error initializeMemoryAliases(mlir::Block &entry, SimulatorState &state);
+llvm::Error propagateMemoryAliases(SimulatorState &state);
 /// Execution-local catalog and one pending live graph-input event. Dataflow
 /// actor probes own demand; the provider-specific arrival predicate prevents
 /// requesting another event when the demanded occurrence is already in flight.

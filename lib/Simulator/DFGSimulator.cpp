@@ -233,7 +233,7 @@ bool hasInputToken(const SimulatorState &state, unsigned operandOrdinal) {
   return !inputChannelSlot(state, operandOrdinal).ready.empty();
 }
 
-static void scheduleActor(SimulatorState &state, unsigned ordinal) {
+void scheduleActor(SimulatorState &state, unsigned ordinal) {
   if (ordinal == InvalidActorOrdinal)
     return;
   state.nextActorCandidates.set(ordinal);
@@ -821,6 +821,12 @@ DfgAdvanceStop advanceDfgRun(
 
     flushPendingTokens(run.state);
     ++run.report.wavefrontSteps;
+    if (!run.state.pendingMemoryAliases.empty())
+      if (llvm::Error error = propagateMemoryAliases(run.state)) {
+        run.report.status = "invalid";
+        run.report.diagnostics.push_back(llvm::toString(std::move(error)));
+        return DfgAdvanceStop::Stopped;
+      }
     observeRetirement(run);
   }
 
@@ -1461,7 +1467,7 @@ static llvm::Expected<DFGSimulationReport> simulateDataflowGraphImpl(
 
   if (llvm::Error err = initializeFreshMemoryRoots(entry, state))
     return std::move(err);
-  if (llvm::Error err = propagateMemoryAliases(entry, state))
+  if (llvm::Error err = initializeMemoryAliases(entry, state))
     return std::move(err);
 
   DfgRun run{graph, *preparedExecution, state, report};

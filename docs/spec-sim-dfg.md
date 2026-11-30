@@ -80,6 +80,15 @@ pointer-to-memref cast event, simulator-private alias bridge, or conversion
 semantics. Residual `builtin.unrealized_conversion_cast` is invalid Canonical
 Dataflow input. Registered first-class pointer operations execute through the
 same OperationSchema transition authority as every other actor.
+An invocation-local `memref.view` resolves its byte shift and dynamic extents
+from defined exact-one launch values, unconditional integer constants, or
+emitted integer constant tokens. A view with a triggered operand becomes
+available after that token reaches the view. Its resolved byte range is
+contained in the source range, survives casts, and constrains nested views and
+addressed accesses. Index scaling and offset addition are checked against the
+backing range before conversion to host offsets. Imported one-past roots can
+address preceding bytes within their backing object. CGRA execution requires
+its memory aliases to be established at launch.
 
 DFG-sim represents a defined pointer value by the exact runtime object ordinal,
 signed byte offset within that object, address space, and exact DataLayout-owned
@@ -111,6 +120,23 @@ Static application reachability includes direct invokes. An invocation
 capture that requires a call-site continuation may use an invoke only when
 it can preserve the unwind edge and cleanup behavior. A capture owner without
 that support returns `Unsupported` for the affected path.
+Within the resolved application closure, recursion that can reach a root
+owner or execute beneath one is `Unsupported`. An unrelated recursive
+helper leaves the root's direct invocation paths unchanged. An escape of a
+relevant function address to an external call without a `nocallback`
+guarantee makes the invocation paths `Unsupported`.
+The proof follows aliases, private storage loads, global initializers and
+the direct callees of any escaped callback. Stores with unproved consumers
+and uses whose propagation cannot be traced count as escapes.
+Global constructors and destructors can run independently of the selected
+entry. A defined function used by any symbol reference other than a direct
+callee or tracked address is an additional callback entry. A callback entry
+whose direct callees reach an evaluated owner makes its invocation paths
+`Unsupported`. A module containing assembly cannot provide a closed
+invocation proof for a root owner. Inline assembly in the entry or callback
+closure also makes the paths `Unsupported`.
+The analysis assumes that an external with LLVM's `nocallback` attribute
+does not retain a pointer argument.
 For operation-owned Spatial ownership, it consumes the exact invocation-local
 ownership derivation, reimports that derivation's parent Structured Program,
 reapplies the selected typed decision without changing ownership, and observes
@@ -140,8 +166,13 @@ finite aggregate grant; the validator never resets it between activations.
 An explicit aggregate cap for either dimension overrides its derived default.
 Capture-memory and complete-invocation wall-time limits are not multiplied.
 All activation, value, stream, memory and whole-program comparisons remain
-required. The shared native profile cache may supply exact observations but
-never replace DFG replay. A zero observed domain still reaches the ordinary
+required for equivalence. A concrete graph mismatch retains the replay prefix
+through its first differing activation while native execution finishes the
+whole-program observation and counts every capture. The replay publisher
+retains the graph named by those workload roots and writes each distinct
+runtime input once per validation. The shared native profile
+cache may supply exact observations but never replace DFG replay. A zero
+observed domain still reaches the ordinary
 Inapplicable result. Diagnostics retain the exact identities, observed count,
 resolved aggregate grants and which dimensions were explicitly capped.
 
@@ -179,6 +210,24 @@ then derives that root's exact byte offset from the concrete boundary pointer
 for every dynamic invocation. A static offset may not stand in for this
 invocation-local binding, and the ephemeral pointer does not enter either
 persistent Simulation schema.
+At a one-past boundary the native provider requires the allocation base
+proved by the SSA origin and its closed direct callers. That base selects
+the live object even when the one-past address equals a different object's
+base. The recorded offset remains one past the end. At a shared address
+boundary, the provider rejects the capture when the live backing object
+cannot be proved.
+Native replay compiles the program as one closed JIT module. The generated
+wrapper calls the exact workload ABI entry with arguments from outside the
+source module. The JIT can separately invoke module constructors before the
+wrapper and destructors after it. The allocation-base proof excludes the
+workload ABI entry from caller forwarding. Within the closed module,
+private, internal, and non-interposable `dso_local` definitions can supply
+closed direct callers. A descriptor load may supply a base through its proved
+reaching store or through the initializer of a similarly bound global whose
+address has no unproved uses or writes. The analysis projection excludes
+observers such as block activation and workload capture. It retains callbacks
+that supply a program value or write guest memory. Native execution runs all
+callbacks.
 
 Source-backed capture uses one invocation-local object registry for globals,
 stack allocations, runtime allocations, descriptor-reached objects, aliases,

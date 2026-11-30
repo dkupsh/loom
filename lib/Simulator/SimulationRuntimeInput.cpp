@@ -173,7 +173,7 @@ validateRootBindings(llvm::ArrayRef<MemoryRootBindingEntry> bindings,
     if (entry.binding.objectOrdinal >= objects.size())
       return detail::invalid(
           "simulation runtime input: object ordinal out of range");
-    if (entry.binding.byteOffset >=
+    if (entry.binding.byteOffset >
         objects[entry.binding.objectOrdinal].initialBytes.size())
       return detail::invalid(
           "simulation runtime input: binding byte offset out of range");

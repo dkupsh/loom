@@ -85,7 +85,8 @@ void workloadCaptureRegisterObject(void *base, std::uint64_t extentFactor0,
                                    std::uint64_t extentFactor1,
                                    ProgramObjectCaptureKind kind,
                                    std::uint64_t allocation);
-void workloadCaptureMemoryRoot(std::uint64_t rootOrdinal, void *pointer);
+void workloadCaptureMemoryRoot(std::uint64_t rootOrdinal, void *pointer,
+                               void *allocationBase);
 void workloadCaptureCoordinate(std::uint64_t ordinal, void *base,
                                std::uint64_t byteCount);
 void workloadCaptureValue(std::uint64_t ordinal, void *base,

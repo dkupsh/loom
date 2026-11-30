@@ -260,26 +260,30 @@ resolveElementByteOffset(const MemoryView &view, const llvm::APInt &address,
     return std::nullopt;
   }
   if (view.byteOffset < 0 ||
-      view.byteOffset % static_cast<std::int64_t>(elementByteCount) != 0) {
+      static_cast<std::uint64_t>(view.byteOffset) % elementByteCount != 0) {
     diagnostics.push_back("memory view byte offset is not element-aligned");
     return std::nullopt;
   }
-  // The semantic address is signed at its own width. Convert it to an exact
-  // byte offset before any host-size projection.
-  const unsigned width = std::max(address.getBitWidth(), 64u) + 1;
-  const llvm::APInt byteOffset =
-      address.sext(width) *
-          llvm::APInt(width, static_cast<std::uint64_t>(elementByteCount)) +
-      llvm::APInt(width, static_cast<std::uint64_t>(view.byteOffset));
-  const llvm::APInt end =
-      byteOffset +
-      llvm::APInt(width, static_cast<std::uint64_t>(elementByteCount));
-  const llvm::APInt limit(width, view.memory->bytes.size());
-  if (byteOffset.isNegative() || end.ugt(limit)) {
+  // Bound the magnitude before projection or multiplication. Negating the
+  // signed minimum yields its exact unsigned magnitude at the same width.
+  const auto base = static_cast<std::uint64_t>(view.byteOffset);
+  const std::uint64_t limit = view.memory->bytes.size();
+  auto outOfRange = [&]() -> std::optional<std::size_t> {
     diagnostics.push_back((diagnosticLabel + " address is out of range").str());
     return std::nullopt;
-  }
-  return static_cast<std::size_t>(byteOffset.getZExtValue());
+  };
+  if (base > limit)
+    return outOfRange();
+  const bool negative = address.isNegative();
+  const llvm::APInt magnitude = negative ? -address : address;
+  const std::uint64_t available = negative ? base : limit - base;
+  if (magnitude.ugt(available / elementByteCount))
+    return outOfRange();
+  const std::uint64_t distance = magnitude.getZExtValue() * elementByteCount;
+  const std::uint64_t offset = negative ? base - distance : base + distance;
+  if (!containsMemoryBytes(view, offset, elementByteCount))
+    return outOfRange();
+  return static_cast<std::size_t>(offset);
 }
 
 std::optional<std::size_t>
@@ -754,8 +758,7 @@ resolveActiveLaneSlots(const MemoryView &view, const Token &addr,
         return std::nullopt;
       }
       const std::uint64_t slot = base + laneOffset;
-      if (slot > view.memory->bytes.size() ||
-          plan.elementLayout.byteCount > view.memory->bytes.size() - slot) {
+      if (!containsMemoryBytes(view, slot, plan.elementLayout.byteCount)) {
         diagnostics.push_back(
             (diagnosticLabel + " pointer address is out of range").str());
         return std::nullopt;

@@ -254,6 +254,10 @@ llvm::Expected<MemoryObservationPayload> projectMemoryObservation(
       resolveRootMemory(root, graph, state, context, program);
   if (!memory)
     return memory.takeError();
+  const MemoryRootBindingEntry *binding = bindingFor(runtimeInput, root);
+  if (binding)
+    memory->byteOffset = static_cast<std::int64_t>(observedMemoryByteOffset(
+        binding->binding.byteOffset, memory->memory->bytes.size()));
   llvm::Expected<std::vector<SemanticMemoryByte>> finalBytes =
       projectMemoryBytes(*memory);
   if (!finalBytes)
@@ -263,7 +267,6 @@ llvm::Expected<MemoryObservationPayload> projectMemoryObservation(
     return MemoryObservationPayload{
         FullMemoryObservation{std::move(*finalBytes)}};
 
-  const MemoryRootBindingEntry *binding = bindingFor(runtimeInput, root);
   if (!binding ||
       binding->binding.objectOrdinal >= runtimeInput.memoryObjects.size())
     return llvm::createStringError(
@@ -276,7 +279,8 @@ llvm::Expected<MemoryObservationPayload> projectMemoryObservation(
         std::errc::invalid_argument,
         "DFG diff observation baseline offset is out of range");
   llvm::ArrayRef<SemanticMemoryByte> baseline(object.initialBytes);
-  baseline = baseline.drop_front(binding->binding.byteOffset);
+  baseline = baseline.drop_front(observedMemoryByteOffset(
+      binding->binding.byteOffset, baseline.size()));
   llvm::Expected<DiffMemoryObservation> diff = makeDiff(*finalBytes, baseline);
   if (!diff)
     return diff.takeError();

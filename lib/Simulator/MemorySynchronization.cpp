@@ -108,35 +108,46 @@ bool hasCycle(const Graph &graph) {
 
 llvm::SmallVector<SyncEffectId>
 maximalCandidates(llvm::ArrayRef<SyncEffectId> candidates,
-                  const Graph &predecessors) {
+                  const Graph &predecessors, bool followsEffectOrder = false) {
   llvm::SmallVector<SyncEffectId> accepted(candidates);
   canonicalize(accepted);
   if (accepted.size() < 2)
     return accepted;
 
-  std::vector<bool> isCandidate(predecessors.size(), false);
-  std::vector<bool> dominated(predecessors.size(), false);
-  std::vector<bool> seen(predecessors.size(), false);
+  // When every predecessor has a smaller ID, ancestors older than every
+  // candidate cannot witness dominance. A later relation update may introduce
+  // reverse edges, in which case traversal must cover the entire domain.
+  const std::uint64_t first =
+      followsEffectOrder ? accepted.front().value() : 0;
+  const std::size_t span = accepted.back().value() - first + 1;
+  const std::size_t capacity = followsEffectOrder ? span : predecessors.size();
+  std::vector<bool> isCandidate(capacity, false);
+  std::vector<bool> dominated(capacity, false);
+  std::vector<bool> seen(capacity, false);
   llvm::SmallVector<SyncEffectId> worklist;
   for (SyncEffectId effect : accepted) {
-    isCandidate[effect.value()] = true;
-    seen[effect.value()] = true;
+    isCandidate[effect.value() - first] = true;
+    seen[effect.value() - first] = true;
     worklist.push_back(effect);
   }
   while (!worklist.empty()) {
     const SyncEffectId effect = worklist.pop_back_val();
     for (SyncEffectId predecessor : predecessors[effect.value()]) {
-      if (isCandidate[predecessor.value()])
-        dominated[predecessor.value()] = true;
-      if (seen[predecessor.value()])
+      if (predecessor.value() < first)
         continue;
-      seen[predecessor.value()] = true;
+      const std::size_t index = predecessor.value() - first;
+      if (isCandidate[index])
+        dominated[index] = true;
+      if (seen[index])
+        continue;
+      seen[index] = true;
       worklist.push_back(predecessor);
     }
   }
 
-  llvm::erase_if(
-      accepted, [&](SyncEffectId effect) { return dominated[effect.value()]; });
+  llvm::erase_if(accepted, [&](SyncEffectId effect) {
+    return dominated[effect.value() - first];
+  });
   return accepted;
 }
 
@@ -381,6 +392,13 @@ llvm::Error MemorySynchronization::commit(Facts candidate,
   Graph sequencedPredecessors = reverseGraph(candidate.sequenced);
   relation = transitivelyReduced(relation);
   Graph predecessors = reverseGraph(relation);
+  // Sequencing is a subrelation of happens-before, so ordered
+  // happens-before edges also prove ordered sequencing edges.
+  predecessorsFollowEffectOrder_ =
+      llvm::all_of(llvm::enumerate(relation), [](const auto &entry) {
+        return entry.value().empty() ||
+               entry.index() < entry.value().front().value();
+      });
   facts_ = std::move(candidate);
   sequencedPredecessors_ = std::move(sequencedPredecessors);
   relation_ = std::move(relation);
@@ -407,17 +425,23 @@ llvm::Expected<SyncEffectId> MemorySynchronization::declareEffectSequencedAfter(
     else if (reaches(facts_.sequenced, accepted[1], accepted[0]))
       accepted.pop_back();
   } else if (accepted.size() > 2)
-    accepted = maximalCandidates(accepted, sequencedPredecessors_);
+    accepted = maximalCandidates(accepted, sequencedPredecessors_,
+                                 predecessorsFollowEffectOrder_);
   llvm::SmallVector<SyncEffectId, 2> relationPredecessors(accepted);
-  if (relationPredecessors.size() == 2) {
-    if (reaches(relation_, relationPredecessors[0], relationPredecessors[1]))
-      relationPredecessors.erase(relationPredecessors.begin());
-    else if (reaches(relation_, relationPredecessors[1],
-                     relationPredecessors[0]))
-      relationPredecessors.pop_back();
-  } else if (relationPredecessors.size() > 2)
-    relationPredecessors =
-        maximalCandidates(relationPredecessors, predecessors_);
+  // A synchronization role is required to add happens-before edges beyond
+  // the sequencing relation already reduced above.
+  if (!facts_.roles.empty()) {
+    if (relationPredecessors.size() == 2) {
+      if (reaches(relation_, relationPredecessors[0], relationPredecessors[1]))
+        relationPredecessors.erase(relationPredecessors.begin());
+      else if (reaches(relation_, relationPredecessors[1],
+                       relationPredecessors[0]))
+        relationPredecessors.pop_back();
+    } else if (relationPredecessors.size() > 2) {
+      relationPredecessors = maximalCandidates(
+          relationPredecessors, predecessors_, predecessorsFollowEffectOrder_);
+    }
+  }
 
   const SyncEffectId effect(facts_.effects);
   ++facts_.effects;
@@ -711,7 +735,8 @@ MemorySynchronization::maximalHappensBeforeFrontier(
     return accepted;
   }
   if (accepted.size() > 2)
-    return maximalCandidates(accepted, predecessors_);
+    return maximalCandidates(accepted, predecessors_,
+                             predecessorsFollowEffectOrder_);
   return accepted;
 }
 

@@ -713,6 +713,48 @@ struct CallbackNames {
   std::optional<NativeChannelCallbackNames> channels;
 };
 
+enum class CaptureUse { Observation, ProgramEffect };
+
+template <typename Visitor>
+void visitMlirCaptureCallbacks(
+    const WorkloadCaptureCallbackNames *workload,
+    const std::optional<std::string> &blockActivation,
+    const std::optional<std::string> &invalidThreadExtent,
+    const std::optional<NativeChannelCallbackNames> &channels,
+    Visitor &&visit) {
+  auto observe = [&](const std::optional<std::string> &name, auto callback) {
+    if (name)
+      visit(*name, callback, CaptureUse::Observation);
+  };
+  observe(blockActivation, &nativeBlockActivation);
+  observe(invalidThreadExtent, &nativeInvalidLogicalThreadExtent);
+  if (channels) {
+    visit(channels->create, &nativeLogicalChannelCreate,
+          CaptureUse::ProgramEffect);
+    visit(channels->rate, &nativeLogicalChannelRate, CaptureUse::Observation);
+    visit(channels->send, &nativeLogicalChannelSend, CaptureUse::Observation);
+    visit(channels->receive, &nativeLogicalChannelReceive,
+          CaptureUse::ProgramEffect);
+  }
+  if (!workload)
+    return;
+  visit(workload->begin, &workloadCaptureBegin, CaptureUse::Observation);
+  visit(workload->end, &workloadCaptureEnd, CaptureUse::Observation);
+  observe(workload->registerObject, &workloadCaptureRegisterObject);
+  observe(workload->endStackObject, &workloadCaptureEndStackObject);
+  observe(workload->enterStackFrame, &workloadCaptureEnterStackFrame);
+  observe(workload->leaveStackFrame, &workloadCaptureLeaveStackFrame);
+  observe(workload->coordinate, &workloadCaptureCoordinate);
+  observe(workload->memoryRoot, &workloadCaptureMemoryRoot);
+  observe(workload->value, &workloadCaptureValue);
+  observe(workload->streamInput, &workloadCaptureStreamInput);
+  observe(workload->result, &workloadCaptureResult);
+  observe(workload->streamOutput, &workloadCaptureStreamOutput);
+  observe(workload->memoryWrite, &workloadCaptureMemoryWrite);
+  observe(workload->pointerRead, &workloadCapturePointerRead);
+  observe(workload->pointerWrite, &workloadCapturePointerWrite);
+}
+
 llvm::Expected<CallbackNames> instrumentExecution(
     llvm::Module &module, llvm::StringRef entrySymbol,
     const StructuredProgramSimulationWorkload &workload,
@@ -980,28 +1022,13 @@ llvm::Error runInstrumentedExecution(
   callbacks[jit->mangleAndIntern(names.runtimeObject)] = {
       llvm::orc::ExecutorAddr::fromPtr(&nativeRuntimeObject),
       llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
-  if (names.invalidThreadExtent)
-    callbacks[jit->mangleAndIntern(*names.invalidThreadExtent)] = {
-        llvm::orc::ExecutorAddr::fromPtr(&nativeInvalidLogicalThreadExtent),
-        llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
-  if (names.blockActivation)
-    callbacks[jit->mangleAndIntern(*names.blockActivation)] = {
-        llvm::orc::ExecutorAddr::fromPtr(&nativeBlockActivation),
-        llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
-  if (names.channels) {
-    callbacks[jit->mangleAndIntern(names.channels->create)] = {
-        llvm::orc::ExecutorAddr::fromPtr(&nativeLogicalChannelCreate),
-        llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
-    callbacks[jit->mangleAndIntern(names.channels->rate)] = {
-        llvm::orc::ExecutorAddr::fromPtr(&nativeLogicalChannelRate),
-        llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
-    callbacks[jit->mangleAndIntern(names.channels->send)] = {
-        llvm::orc::ExecutorAddr::fromPtr(&nativeLogicalChannelSend),
-        llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
-    callbacks[jit->mangleAndIntern(names.channels->receive)] = {
-        llvm::orc::ExecutorAddr::fromPtr(&nativeLogicalChannelReceive),
-        llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
-  }
+  visitMlirCaptureCallbacks(
+      workloadCaptureNames, names.blockActivation, names.invalidThreadExtent,
+      names.channels, [&](llvm::StringRef name, auto callback, CaptureUse) {
+        callbacks[jit->mangleAndIntern(name)] = {
+            llvm::orc::ExecutorAddr::fromPtr(callback),
+            llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
+      });
   if (names.returnValue)
     callbacks[jit->mangleAndIntern(*names.returnValue)] = {
         llvm::orc::ExecutorAddr::fromPtr(&nativeReturnValue),
@@ -1013,66 +1040,6 @@ llvm::Error runInstrumentedExecution(
     callbacks[jit->mangleAndIntern(*names.globalAfter)] = {
         llvm::orc::ExecutorAddr::fromPtr(&nativeGlobalAfter),
         llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
-  }
-  if (workloadCaptureNames) {
-    callbacks[jit->mangleAndIntern(workloadCaptureNames->begin)] = {
-        llvm::orc::ExecutorAddr::fromPtr(&workloadCaptureBegin),
-        llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
-    callbacks[jit->mangleAndIntern(workloadCaptureNames->end)] = {
-        llvm::orc::ExecutorAddr::fromPtr(&workloadCaptureEnd),
-        llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
-    if (workloadCaptureNames->registerObject)
-      callbacks[jit->mangleAndIntern(*workloadCaptureNames->registerObject)] = {
-          llvm::orc::ExecutorAddr::fromPtr(&workloadCaptureRegisterObject),
-          llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
-    if (workloadCaptureNames->endStackObject)
-      callbacks[jit->mangleAndIntern(*workloadCaptureNames->endStackObject)] = {
-          llvm::orc::ExecutorAddr::fromPtr(&workloadCaptureEndStackObject),
-          llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
-    if (workloadCaptureNames->enterStackFrame) {
-      callbacks[jit->mangleAndIntern(*workloadCaptureNames->enterStackFrame)] =
-          {llvm::orc::ExecutorAddr::fromPtr(&workloadCaptureEnterStackFrame),
-           llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
-      callbacks[jit->mangleAndIntern(*workloadCaptureNames->leaveStackFrame)] =
-          {llvm::orc::ExecutorAddr::fromPtr(&workloadCaptureLeaveStackFrame),
-           llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
-    }
-    if (workloadCaptureNames->coordinate)
-      callbacks[jit->mangleAndIntern(*workloadCaptureNames->coordinate)] = {
-          llvm::orc::ExecutorAddr::fromPtr(&workloadCaptureCoordinate),
-          llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
-    if (workloadCaptureNames->memoryRoot)
-      callbacks[jit->mangleAndIntern(*workloadCaptureNames->memoryRoot)] = {
-          llvm::orc::ExecutorAddr::fromPtr(&workloadCaptureMemoryRoot),
-          llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
-    if (workloadCaptureNames->value)
-      callbacks[jit->mangleAndIntern(*workloadCaptureNames->value)] = {
-          llvm::orc::ExecutorAddr::fromPtr(&workloadCaptureValue),
-          llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
-    if (workloadCaptureNames->streamInput)
-      callbacks[jit->mangleAndIntern(*workloadCaptureNames->streamInput)] = {
-          llvm::orc::ExecutorAddr::fromPtr(&workloadCaptureStreamInput),
-          llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
-    if (workloadCaptureNames->result)
-      callbacks[jit->mangleAndIntern(*workloadCaptureNames->result)] = {
-          llvm::orc::ExecutorAddr::fromPtr(&workloadCaptureResult),
-          llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
-    if (workloadCaptureNames->streamOutput)
-      callbacks[jit->mangleAndIntern(*workloadCaptureNames->streamOutput)] = {
-          llvm::orc::ExecutorAddr::fromPtr(&workloadCaptureStreamOutput),
-          llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
-    if (workloadCaptureNames->memoryWrite)
-      callbacks[jit->mangleAndIntern(*workloadCaptureNames->memoryWrite)] = {
-          llvm::orc::ExecutorAddr::fromPtr(&workloadCaptureMemoryWrite),
-          llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
-    if (workloadCaptureNames->pointerRead)
-      callbacks[jit->mangleAndIntern(*workloadCaptureNames->pointerRead)] = {
-          llvm::orc::ExecutorAddr::fromPtr(&workloadCapturePointerRead),
-          llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
-    if (workloadCaptureNames->pointerWrite)
-      callbacks[jit->mangleAndIntern(*workloadCaptureNames->pointerWrite)] = {
-          llvm::orc::ExecutorAddr::fromPtr(&workloadCapturePointerWrite),
-          llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable};
   }
   if (llvm::Error error =
           dylib.define(llvm::orc::absoluteSymbols(std::move(callbacks))))
@@ -1192,16 +1159,27 @@ llvm::Expected<NativeProgramExecutionResult> executePreparedProgramModule(
       return callback.takeError();
     blockActivation = std::move(*callback);
   }
-  std::optional<native_detail::SelectedWholeProgramProjection>
-      ownershipProjection;
+  native_detail::SelectedWholeProgramProjection ownershipProjection;
   if (projectOwnership) {
     auto projection = projectSelectedWholeProgram(*module);
     if (!projection)
       return projection.takeError();
-    ownershipProjection.emplace(std::move(*projection));
-    if (ownershipProjection->channels)
+    ownershipProjection = std::move(*projection);
+    if (ownershipProjection.channels)
       capture.logicalChannels.resize(
-          ownershipProjection->channels->lineageCount);
+          ownershipProjection.channels->lineageCount);
+  }
+  if (workloadCaptureNames && workloadCaptureNames->memoryRoot) {
+    llvm::SmallVector<llvm::StringRef> observers;
+    visitMlirCaptureCallbacks(
+        &*workloadCaptureNames, blockActivation,
+        ownershipProjection.invalidThreadExtent, ownershipProjection.channels,
+        [&](llvm::StringRef name, auto, CaptureUse use) {
+          if (use == CaptureUse::Observation)
+            observers.push_back(name);
+        });
+    native_detail::bindWorkloadCaptureAllocationBases(
+        *module, *workloadCaptureNames->memoryRoot, entry.getSymName(), observers);
   }
   auto native = detail::lowerStructuredModuleToLlvm(std::move(module));
   if (!native)
@@ -1230,11 +1208,9 @@ llvm::Expected<NativeProgramExecutionResult> executePreparedProgramModule(
         if (llvm::Error error =
                 detail::prepareDeterministicMathOracle(module, *targetJit))
           return error;
-        if (ownershipProjection) {
-          callbackNames.invalidThreadExtent =
-              std::move(ownershipProjection->invalidThreadExtent);
-          callbackNames.channels = std::move(ownershipProjection->channels);
-        }
+        callbackNames.invalidThreadExtent =
+            std::move(ownershipProjection.invalidThreadExtent);
+        callbackNames.channels = std::move(ownershipProjection.channels);
         callbackNames.blockActivation = std::move(blockActivation);
         if (capturePlan) {
           auto prepared = prepareWorkloadCaptureContext(

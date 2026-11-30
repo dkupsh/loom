@@ -11,7 +11,7 @@ The fixed schema descriptors are:
 
 ```text
 loom.simulation_workload      1.1
-loom.simulation_runtime_input 2.0
+loom.simulation_runtime_input 3.0
 loom.simulation_execution     3.1
 ```
 
@@ -152,8 +152,8 @@ SimulationRuntimeInput. Fixed or runtime value selection follows the same
 single-token rule as the spatial root. This schema does not copy Deployment
 entry or interface fields.
 
-`loom.simulation_workload 1.1` and `loom.simulation_runtime_input 2.0` remain
-unchanged when Deployment moves from 5.1 to 6.0. Their System catalog
+`loom.simulation_workload` and `loom.simulation_runtime_input` need no wire
+change when Deployment moves from 5.1 to 6.0. Their System catalog
 references encode only the contextual Deployment `ArtifactIdentity`; neither
 wire admits or parses a Deployment schema descriptor. The caller supplies an
 already strict-imported current Deployment, and catalog-owner equality rejects
@@ -349,8 +349,17 @@ with an exact signed `A(address_space)`-bit byte offset. Re-encoding the target
 through the object registry must reproduce those stored representation bits.
 Poison or undef storage cannot carry pointer provenance. The bytes remain the
 content authority; this table supplies only the object provenance that a raw
-address representation cannot recover. `loom.simulation_runtime_input 2.0`
-adds this table and is therefore incompatible with that family's 1.x schema.
+address representation cannot recover. This table first appeared in
+`loom.simulation_runtime_input 2.0`.
+
+`loom.simulation_runtime_input 3.0` permits a Spatial root binding whose byte
+offset equals the backing object's byte count. The binding preserves the
+one-past address for indexing. FullState and DiffFromRuntimeInput observations
+of that binding cover the whole backing object, including writes through
+negative relative indices. Other imported bindings observe the suffix
+starting at their binding offset. Execution validation applies the same
+projection to baseline bytes and overlap checks. Prior-version references
+require their original descriptor and are rejected by the 3.0 import path.
 
 For a launch-derived imported linear view, the runtime input still binds only
 the owning `LogicalMemoryRootRef` to an object and byte offset. The simulator
@@ -359,6 +368,11 @@ typed view over that same byte object. It does not serialize a native pointer,
 duplicate a view binding, or execute a conversion actor. Several formal views
 may therefore share one object ordinal while retaining their distinct exact
 memref element types.
+A Spatial root binding may be one past the last byte of its exact object.
+The binding preserves object identity. A memory observation of this root
+covers its complete backing object, including effects addressed relative to
+the one-past position. Every access must resolve its complete byte range
+within the object.
 
 Objects have no author-selected persistent IDs. Before serialization, roots
 that share one runtime object form an equivalence class. The canonical key for

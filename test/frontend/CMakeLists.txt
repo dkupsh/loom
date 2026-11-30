@@ -120,6 +120,10 @@ add_executable(loom-pointer-service-boundary-test
   PointerServiceBoundaryTest.cpp
 )
 
+target_include_directories(loom-pointer-service-boundary-test PRIVATE
+  ${LOOM_SOURCE_DIR}/lib/Simulator
+)
+
 target_link_libraries(loom-pointer-service-boundary-test PRIVATE
   LoomADGBuilder
   LoomCommon

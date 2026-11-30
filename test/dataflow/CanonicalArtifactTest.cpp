@@ -94,6 +94,7 @@ mlir::OwningOpRef<mlir::ModuleOp> parse(const char *test,
     fail(test, "failed to parse fixture");
   return module;
 }
+
 CanonicalDataflowArtifact finalize(const char *test, llvm::StringRef text) {
   mlir::OwningOpRef<mlir::ModuleOp> module = parse(test, text);
   llvm::Expected<CanonicalDataflowArtifact> artifact =
@@ -1359,6 +1360,137 @@ module {
   llvm.func @absent_entry() {
     llvm.return
   }
+  llvm.func @recursive_helper() {
+    llvm.call @recursive_helper() : () -> ()
+    llvm.return
+  }
+  llvm.func @sibling_entry() {
+    llvm.call @recursive_helper() : () -> ()
+    llvm.call @owner() : () -> ()
+    llvm.return
+  }
+  llvm.func @mutual_a() {
+    llvm.call @mutual_b() : () -> ()
+    llvm.return
+  }
+  llvm.func @mutual_b() {
+    llvm.call @mutual_a() : () -> ()
+    llvm.return
+  }
+  llvm.func @owner_with_recursive_descendant() {
+    %handle = dataflow.thread.launch @t() : () -> !dataflow.thread_token
+    llvm.call @mutual_a() : () -> ()
+    llvm.return
+  }
+  llvm.func @dispatch(!llvm.ptr)
+  llvm.func @inspect(!llvm.ptr) attributes {nocallback}
+  llvm.func @register_internal(%packed: !llvm.array<2 x i64>, %owner: !llvm.ptr) {
+    llvm.return
+  }
+  llvm.func @opaque_observer()
+  llvm.func @unpack_callback(%packed: !llvm.array<2 x i64>) -> !llvm.ptr {
+    %unpacked = llvm.extractvalue %packed[0] : !llvm.array<2 x i64>
+    %callee = llvm.inttoptr %unpacked : i64 to !llvm.ptr
+    llvm.return %callee : !llvm.ptr
+  }
+  llvm.func @escaping_helper() {
+    %callback = llvm.mlir.addressof @owner : !llvm.ptr
+    %bits = llvm.ptrtoint %callback : !llvm.ptr to i64
+    %empty = llvm.mlir.undef : !llvm.array<2 x i64>
+    %packed = llvm.insertvalue %bits, %empty[0] : !llvm.array<2 x i64>
+    %callee = llvm.call @unpack_callback(%packed) : (!llvm.array<2 x i64>) -> !llvm.ptr
+    llvm.call @dispatch(%callee) : (!llvm.ptr) -> ()
+    llvm.call @escaping_helper() : () -> ()
+    llvm.return
+  }
+  llvm.func @escaped_callback_entry() {
+    llvm.call @escaping_helper() : () -> ()
+    llvm.call @owner() : () -> ()
+    llvm.return
+  }
+  llvm.func @nocallback_entry() {
+    %callback = llvm.mlir.addressof @owner : !llvm.ptr
+    %bits = llvm.ptrtoint %callback : !llvm.ptr to i64
+    %empty = llvm.mlir.undef : !llvm.array<2 x i64>
+    %packed = llvm.insertvalue %bits, %empty[0] : !llvm.array<2 x i64>
+    llvm.call @register_internal(%packed, %callback) : (!llvm.array<2 x i64>, !llvm.ptr) -> ()
+    llvm.call @opaque_observer() : () -> ()
+    llvm.call @inspect(%callback) : (!llvm.ptr) -> ()
+    llvm.call @owner() : () -> ()
+    llvm.return
+  }
+  llvm.func @callback_bridge() {
+    llvm.call @owner() : () -> ()
+    llvm.return
+  }
+  llvm.func @callback_only_entry() {
+    %callback = llvm.mlir.addressof @callback_bridge : !llvm.ptr
+    llvm.call @dispatch(%callback) : (!llvm.ptr) -> ()
+    llvm.return
+  }
+  llvm.func @stored_callback_entry() {
+    %one = llvm.mlir.constant(1 : i64) : i64
+    %slot = llvm.alloca %one x !llvm.struct<(ptr)> : (i64) -> !llvm.ptr
+    %field = llvm.getelementptr %slot[0, 0]
+        : (!llvm.ptr) -> !llvm.ptr, !llvm.struct<(ptr)>
+    %callback = llvm.mlir.addressof @owner : !llvm.ptr
+    llvm.store %callback, %field : !llvm.ptr, !llvm.ptr
+    llvm.call @dispatch(%slot) : (!llvm.ptr) -> ()
+    llvm.return
+  }
+  llvm.mlir.global internal constant @callback_slot() : !llvm.ptr {
+    %callback = llvm.mlir.addressof @owner : !llvm.ptr
+    llvm.return %callback : !llvm.ptr
+  }
+  llvm.func @global_callback_entry() {
+    %slot = llvm.mlir.addressof @callback_slot : !llvm.ptr
+    %callback = llvm.load %slot : !llvm.ptr -> !llvm.ptr
+    llvm.call @dispatch(%callback) : (!llvm.ptr) -> ()
+    llvm.return
+  }
+  llvm.func @dispatch_owner() {
+    %callback = llvm.mlir.addressof @owner : !llvm.ptr
+    llvm.call @dispatch(%callback) : (!llvm.ptr) -> ()
+    llvm.return
+  }
+  llvm.func @callback_trampoline() {
+    llvm.call @dispatch_owner() : () -> ()
+    llvm.return
+  }
+  llvm.func @chained_callback_entry() {
+    %callback = llvm.mlir.addressof @callback_trampoline : !llvm.ptr
+    llvm.call @dispatch(%callback) : (!llvm.ptr) -> ()
+    llvm.return
+  }
+  llvm.func @inline_assembly_helper() {
+    %callback = llvm.mlir.addressof @owner : !llvm.ptr
+    llvm.inline_asm has_side_effects "call $0", "r" %callback : (!llvm.ptr) -> ()
+    llvm.return
+  }
+  llvm.func @inline_assembly_entry() {
+    llvm.call @inline_assembly_helper() : () -> ()
+    llvm.return
+  }
+  llvm.func @assembly_callback() {
+    llvm.inline_asm has_side_effects "call owner", "" : () -> ()
+    llvm.return
+  }
+  llvm.func @assembly_callback_entry() {
+    %callback = llvm.mlir.addressof @assembly_callback : !llvm.ptr
+    llvm.call @dispatch(%callback) : (!llvm.ptr) -> ()
+    llvm.return
+  }
+  llvm.func @private_callback_slot_entry() {
+    %one = llvm.mlir.constant(1 : i64) : i64
+    %slot = llvm.alloca %one x !llvm.ptr : (i64) -> !llvm.ptr
+    %callback = llvm.mlir.addressof @owner : !llvm.ptr
+    llvm.store %callback, %slot : !llvm.ptr, !llvm.ptr
+    %stored = llvm.load %slot : !llvm.ptr -> !llvm.ptr
+    llvm.call @inspect(%stored) : (!llvm.ptr) -> ()
+    llvm.call @opaque_observer() : () -> ()
+    llvm.call @owner() : () -> ()
+    llvm.return
+  }
 }
 )mlir";
   auto artifact = finalize(test, source);
@@ -1375,13 +1507,118 @@ module {
   auto absent = take(test,
       view.projectRootThreadLaunchesReachableFromAbiEntry("absent_entry"));
   require(test, absent.empty(), "an uncalled owner became reachable");
-  for (const char *entry : {"unknown_entry", "recursive_entry"}) {
+  auto siblingRoots = take(test,
+      view.projectRootThreadLaunchesReachableFromAbiEntry("sibling_entry"));
+  require(test, siblingRoots == roots,
+          "unrelated recursion changed the reachable root");
+  auto siblingPaths = take(test,
+      view.projectRootThreadInvocationPathsFromAbiEntry("sibling_entry",
+                                                       roots.front()));
+  require(test, siblingPaths.size() == 1 &&
+                    siblingPaths.front().calls.size() == 1,
+          "unrelated recursion changed the exact root invocation path");
+  auto nocallbackRoots = take(
+      test,
+      view.projectRootThreadLaunchesReachableFromAbiEntry("nocallback_entry"));
+  require(test, nocallbackRoots == roots,
+          "a nocallback declaration obscured the reachable root");
+  auto privateSlotRoots =
+      take(test, view.projectRootThreadLaunchesReachableFromAbiEntry(
+                     "private_callback_slot_entry"));
+  require(test, privateSlotRoots == roots,
+          "a private slot with traceable loads obscured the reachable root");
+  auto callbackPaths = view.projectRootThreadInvocationPathsFromAbiEntry(
+      "escaped_callback_entry", roots.front());
+  require(test,
+          !callbackPaths && llvm::errorToErrorCode(callbackPaths.takeError()) ==
+                                std::errc::not_supported,
+          "an escaping callback acquired a finite invocation path");
+  for (const char *entry :
+       {"unknown_entry", "recursive_entry", "owner_with_recursive_descendant",
+        "escaped_callback_entry", "callback_only_entry", "stored_callback_entry",
+        "global_callback_entry", "chained_callback_entry",
+        "inline_assembly_entry", "assembly_callback_entry"}) {
     auto unproved = view.projectRootThreadLaunchesReachableFromAbiEntry(entry);
     require(test, !unproved, "an unproved closure was admitted");
     require(test, llvm::errorToErrorCode(unproved.takeError()) ==
                       std::errc::not_supported,
             "an unproved closure lost its unsupported result");
   }
+
+  std::string moduleAssemblySource = source;
+  moduleAssemblySource.replace(
+      moduleAssemblySource.find("module {"), sizeof("module {") - 1,
+      R"mlir(module attributes {llvm.module_asm = [".globl owner"]} {)mlir");
+  auto moduleAssembly = finalize(test, moduleAssemblySource);
+  auto moduleAssemblyRoots =
+      moduleAssembly.view().projectRootThreadLaunchesReachableFromAbiEntry(
+          "direct_entry");
+  require(test, !moduleAssemblyRoots &&
+                    llvm::errorToErrorCode(moduleAssemblyRoots.takeError()) ==
+                        std::errc::not_supported,
+          "module assembly acquired a closed root invocation proof");
+
+  const std::string modulePrefix = source.substr(0, source.find_last_of('}'));
+  auto constructed = finalize(test, modulePrefix + R"mlir(
+  llvm.mlir.global internal @constructor_slot() : !llvm.ptr {
+    %null = llvm.mlir.zero : !llvm.ptr
+    llvm.return %null : !llvm.ptr
+  }
+  llvm.func @fill_constructor_slot() {
+    %slot = llvm.mlir.addressof @constructor_slot : !llvm.ptr
+    %callback = llvm.mlir.addressof @owner : !llvm.ptr
+    llvm.store %callback, %slot : !llvm.ptr, !llvm.ptr
+    llvm.return
+  }
+  llvm.func @constructor() {
+    llvm.call @fill_constructor_slot() : () -> ()
+    llvm.return
+  }
+  llvm.mlir.global_ctors ctors = [@constructor], priorities = [0 : i32],
+      data = [#llvm.zero]
+  llvm.func @constructor_slot_entry() {
+    %slot = llvm.mlir.addressof @constructor_slot : !llvm.ptr
+    %callback = llvm.load %slot : !llvm.ptr -> !llvm.ptr
+    llvm.call @dispatch(%callback) : (!llvm.ptr) -> ()
+    llvm.return
+  }
+}
+)mlir");
+  auto unproved =
+      constructed.view().projectRootThreadLaunchesReachableFromAbiEntry(
+          "constructor_slot_entry");
+  require(test, !unproved &&
+                    llvm::errorToErrorCode(unproved.takeError()) ==
+                        std::errc::not_supported,
+          "a callback stored by a constructor acquired a finite entry path");
+
+  auto destroyed = finalize(test, modulePrefix + R"mlir(
+  llvm.mlir.global_dtors dtors = [@callback_bridge], priorities = [0 : i32],
+      data = [#llvm.zero]
+}
+)mlir");
+  auto destructorPaths =
+      destroyed.view().projectRootThreadLaunchesReachableFromAbiEntry(
+          "absent_entry");
+  require(test, !destructorPaths &&
+                    llvm::errorToErrorCode(destructorPaths.takeError()) ==
+                        std::errc::not_supported,
+          "a destructor could reach an owner outside the ABI invocation");
+
+  auto equivalent = finalize(test, modulePrefix + R"mlir(
+  llvm.func @refer_to_callback() -> !llvm.ptr {
+    %callback = llvm.dso_local_equivalent @callback_bridge : !llvm.ptr
+    llvm.return %callback : !llvm.ptr
+  }
+}
+)mlir");
+  auto equivalentPaths =
+      equivalent.view().projectRootThreadLaunchesReachableFromAbiEntry(
+          "absent_entry");
+  require(test, !equivalentPaths &&
+                    llvm::errorToErrorCode(equivalentPaths.takeError()) ==
+                        std::errc::not_supported,
+          "an untracked function-symbol use acquired a finite entry path");
 
   // A shared acyclic closure below the root has one root path, regardless of
   // the number of syntactic paths through its ordinary helper functions.
