@@ -169,7 +169,7 @@ FactorSample sampleFactor(const c10::IValue &result, std::int64_t count,
     return {Error::InvalidScoreTensor};
 
   logits = logits.contiguous();
-  const auto *scores = logits.const_data_ptr<float>();
+  const auto *scores = static_cast<const float *>(logits.const_data_ptr());
   bool anySupported = false;
   for (std::int64_t i = 0; i < count; ++i) {
     if (!supported || supported[i]) {
