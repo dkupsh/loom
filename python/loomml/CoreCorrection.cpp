@@ -4,6 +4,7 @@
 #include "Config/ResolvedConfig.h"
 #include "Evaluation/ModelParameterBundle.h"
 #include "Fabric/Identity/FabricRefBytes.h"
+#include "LearnedPolicy/CorrectionPolicyContract.h"
 #include "PnR/CorrectionEnvironment.h"
 
 #include <nanobind/nanobind.h>
@@ -18,6 +19,7 @@
 
 #include <pthread.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -1038,6 +1040,77 @@ nb::object candidateSet(nb::handle observation, nb::handle anchor) {
   return candidates;
 }
 
+struct AdoptedPolicy final {
+  evaluation::OwnerValue parameters;
+};
+
+template <typename T> T takePolicy(llvm::Expected<T> value) {
+  if (!value)
+    throw nb::value_error(llvm::toString(value.takeError()).c_str());
+  return std::move(*value);
+}
+
+void bindPolicy(nb::module_ &module) {
+  using namespace loom::learned;
+  module.def("policy_contract_text",
+             [] { return correctionPolicyContractText().str(); });
+  module.def(
+      "adopt_policy",
+      [](nb::bytes archive) {
+        const auto *data = static_cast<const std::uint8_t *>(archive.data());
+        return AdoptedPolicy{takePolicy(unlocked([&] {
+          return correctionPolicyContract().adopt({data, archive.size()});
+        }))};
+      },
+      nb::arg("archive"));
+  nb::class_<AdoptedPolicy>(module, "AdoptedPolicy")
+      .def(
+          "score",
+          [](const AdoptedPolicy &adopted, nb::handle observation,
+             nb::handle anchor) {
+            auto copy = observationCopy(observation);
+            const auto ordinal = actionOrdinal(anchor);
+            if (!ordinal)
+              raisePrecondition("policy scoring requires a correction anchor");
+            checkCandidateInput(copy, *ordinal);
+            const auto index = static_cast<std::int32_t>(*ordinal);
+            const auto anchors = std::count(copy.nodes.movable.begin(),
+                                            copy.nodes.movable.end(), 1);
+            const auto &policy =
+                *adopted.parameters.getIf<AdoptedCorrectionPolicy>();
+            auto scores = takePolicy(unlocked([&] {
+              return scoreCorrectionPolicy(
+                  policy.scorer(), copy, index, anchors,
+                  buildCorrectionCandidateSet(copy, index));
+            }));
+            auto *rows = new CorrectionPolicyLogits(std::move(scores));
+            nb::capsule owner(rows, [](void *pointer) noexcept {
+              delete static_cast<CorrectionPolicyLogits *>(pointer);
+            });
+            return nb::make_tuple(
+                arrayView(rows->anchor.data(), rows->anchor.size(), owner),
+                arrayView(rows->value.data(), rows->value.size(), owner));
+          },
+          nb::arg("observation"), nb::arg("anchor"))
+      .def(
+          "publish",
+          [](const AdoptedPolicy &adopted, const ArtifactStore &artifacts,
+             const BlobStore &blobs) {
+            return takePolicy(unlocked([&] {
+                     return evaluation::finalizeModelParameterBundle(
+                         correctionPolicyContract().reference,
+                         adopted.parameters, artifacts, blobs);
+                   }))
+                .reference();
+          },
+          nb::arg("artifact_store"), nb::arg("blob_store"));
+
+  nb::enum_<CorrectionContextState>(module, "ContextState")
+      .value("MEMORY", CorrectionContextState::Memory)
+      .value("FREE", CorrectionContextState::Free)
+      .value("OCCUPIED", CorrectionContextState::Occupied);
+}
+
 //===----------------------------------------------------------------------===//
 // Root construction and corpus adoption
 //===----------------------------------------------------------------------===//
@@ -1941,10 +2014,7 @@ void bindCorrection(nb::module_ &core) {
   bindEnvironment(module);
   bindFailureTable(module);
   bindSpatialPnrOutcomes(module);
-  nb::class_<BlobStore>(module, "BlobStore")
-      .def("__init__", [](BlobStore *self, const std::string &root) {
-        new (self) BlobStore(root);
-      });
+  bindPolicy(module);
   core.def("generate_spatial_mappings", &generateSpatial, nb::arg("problem"),
            nb::arg("config"), nb::arg("artifact_store"),
            nb::arg("blob_store").none() = nb::none(),

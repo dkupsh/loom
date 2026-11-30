@@ -1,12 +1,15 @@
 #ifndef LOOM_LEARNED_POLICY_SCRIPTED_POLICY_H
 #define LOOM_LEARNED_POLICY_SCRIPTED_POLICY_H
 
+#include "llvm/Support/Error.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 namespace loom::pnr {
 struct CorrectionCandidateSet;
@@ -86,6 +89,18 @@ using CorrectionCandidateProjection = pnr::CorrectionCandidateSet (*)(
     const ScriptedPolicy &policy, CorrectionSamplingStream &sampling,
     const pnr::CorrectionObservation &observation, std::int32_t anchors,
     CorrectionCandidateProjection project) noexcept;
+
+struct CorrectionPolicyLogits final {
+  std::vector<float> anchor;
+  std::vector<float> value;
+};
+
+/// Run both factors of the adopted archive at a specified anchor.
+[[nodiscard]] llvm::Expected<CorrectionPolicyLogits>
+scoreCorrectionPolicy(const ScriptedPolicy &policy,
+                      const pnr::CorrectionObservation &observation,
+                      std::int32_t anchor, std::int64_t anchors,
+                      const pnr::CorrectionCandidateSet &candidates);
 
 struct ScriptedPolicyDigests {
   ScriptedPolicyDigest architecture{};

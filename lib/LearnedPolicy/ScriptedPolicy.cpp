@@ -163,30 +163,50 @@ TensorDict candidateInput(const pnr::CorrectionCandidateSet &set) {
   return input;
 }
 
+at::Tensor factorLogits(const c10::IValue &result, std::int64_t count) {
+  if (!result.isTensor())
+    return {};
+  const auto logits = result.toTensor();
+  if (!logits.defined() || !logits.device().is_cpu() ||
+      logits.layout() != at::kStrided || logits.scalar_type() != at::kFloat ||
+      logits.dim() != 1 || logits.size(0) != count || count <= 0 ||
+      count > std::numeric_limits<std::int32_t>::max())
+    return {};
+  return logits.contiguous();
+}
+
+at::Tensor anchorLogits(const ScriptedPolicy &policy, const TensorDict &input,
+                        std::int64_t anchors) {
+  return factorLogits(policy.module.get_method("anchor_logits")({input}),
+                      anchors);
+}
+
+at::Tensor valueLogits(const ScriptedPolicy &policy, const TensorDict &input,
+                       std::int32_t anchor,
+                       const pnr::CorrectionCandidateSet &candidates) {
+  return factorLogits(policy.module.get_method("value_logits")(
+                          {input, static_cast<std::int64_t>(anchor),
+                           candidateInput(candidates)}),
+                      candidates.occurrence.size());
+}
+
 struct FactorSample final {
   CorrectionScoringError error;
   std::int32_t ordinal = 0;
 };
 
-FactorSample sampleFactor(const c10::IValue &result, std::int64_t count,
+FactorSample sampleFactor(const at::Tensor &logits,
                           CorrectionSamplingStream &sampling,
                           const bool *supported = nullptr) {
   using Error = CorrectionScoringError;
-  if (!result.isTensor())
-    return {Error::InvalidScoreTensor};
-  auto logits = result.toTensor();
-  if (!logits.defined() || !logits.device().is_cpu() ||
-      logits.layout() != at::kStrided || logits.scalar_type() != at::kFloat ||
-      logits.dim() != 1 || logits.size(0) != count || count <= 0 ||
-      count > std::numeric_limits<std::int32_t>::max())
+  if (!logits.defined())
     return {Error::InvalidScoreTensor};
 
-  logits = logits.contiguous();
   const auto *scores = static_cast<const float *>(logits.const_data_ptr());
   std::lock_guard<std::mutex> lock(sampling.generator.mutex());
   auto *generator = sampling.generator.get<at::CPUGeneratorImpl>();
   const auto ordinal = detail::sampleCategoricalFactor(
-      scores, static_cast<std::int32_t>(count), supported,
+      scores, static_cast<std::int32_t>(logits.size(0)), supported,
       [&] { return generator->random64(); });
   if (!ordinal)
     return {Error::InvalidLogit};
@@ -226,16 +246,14 @@ CorrectionScoringResult sampleCorrectionAction(
   try {
     c10::InferenceMode inference;
     const auto input = observationInput(observation);
-    const auto anchor = sampleFactor(
-        policy.module.get_method("anchor_logits")({input}), anchors, sampling);
+    const auto anchor =
+        sampleFactor(anchorLogits(policy, input, anchors), sampling);
     if (anchor.error != Error::None)
       return {anchor.error};
     const auto set = project(observation, anchor.ordinal);
     const auto value =
-        sampleFactor(policy.module.get_method("value_logits")(
-                         {input, static_cast<std::int64_t>(anchor.ordinal),
-                          candidateInput(set)}),
-                     set.occurrence.size(), sampling, set.supported.get());
+        sampleFactor(valueLogits(policy, input, anchor.ordinal, set), sampling,
+                     set.supported.get());
     if (value.error != Error::None)
       return {value.error};
     return {Error::None, anchor.ordinal, value.ordinal};
@@ -243,6 +261,35 @@ CorrectionScoringResult sampleCorrectionAction(
     return {Error::TorchFailure};
   } catch (...) {
     return {Error::InternalError};
+  }
+}
+
+llvm::Expected<CorrectionPolicyLogits>
+scoreCorrectionPolicy(const ScriptedPolicy &policy,
+                      const pnr::CorrectionObservation &observation,
+                      std::int32_t anchor, std::int64_t anchors,
+                      const pnr::CorrectionCandidateSet &candidates) {
+  try {
+    c10::InferenceMode inference;
+    const auto input = observationInput(observation);
+    const auto anchorScores = anchorLogits(policy, input, anchors);
+    if (!anchorScores.defined())
+      return llvm::createStringError(
+          "correction policy returned invalid anchor logits");
+    const auto valueScores = valueLogits(policy, input, anchor, candidates);
+    if (!valueScores.defined())
+      return llvm::createStringError(
+          "correction policy returned invalid value logits");
+    const auto *anchorData =
+        static_cast<const float *>(anchorScores.const_data_ptr());
+    const auto *valueData =
+        static_cast<const float *>(valueScores.const_data_ptr());
+    return CorrectionPolicyLogits{
+        std::vector<float>(anchorData, anchorData + anchorScores.numel()),
+        std::vector<float>(valueData, valueData + valueScores.numel())};
+  } catch (const c10::Error &error) {
+    return llvm::createStringError("correction policy scoring failed: %s",
+                                   error.what_without_backtrace());
   }
 }
 
