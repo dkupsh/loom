@@ -10,13 +10,14 @@
 #include "Application/ProductVisualization.h"
 #include "Application/SourceAdmission.h"
 #include "Common/ArtifactStore.h"
-#include "Evaluation/ArtifactImportCache.h"
 #include "Common/ArtifactText.h"
 #include "Common/BlobStore.h"
 #include "Common/ExecutionControl.h"
 #include "Config/ResolvedConfig.h"
 #include "DSE/CandidateGenerator.h"
+#include "DSE/ProductionOwners.h"
 #include "Deployment/HardwareConfigurationImage.h"
+#include "Evaluation/ArtifactImportCache.h"
 #include "Evaluation/ModelParameterBundle.h"
 #include "Evaluation/Models/FpaParameterContract.h"
 #include "Evaluation/ProductionRegistry.h"
@@ -125,30 +126,35 @@ productMappingRemainingTime(const void *opaque) {
 }
 
 llvm::Expected<ProductMappingExecutionDeadline>
-makeProductMappingExecutionDeadline(std::uint64_t requested) {
+makeProductMappingExecutionDeadline(
+    std::uint64_t requested,
+    MonotonicClock::time_point begin = MonotonicClock::now()) {
   if (requested == 0)
     return productError("loom_mapping_execution_policy_invalid",
                         "Mapping wall-time limit must be positive");
   constexpr std::uint64_t nanosecondsPerMillisecond = 1000000;
   if (requested >
-      std::numeric_limits<std::uint64_t>::max() / nanosecondsPerMillisecond)
+      std::numeric_limits<std::int64_t>::max() / nanosecondsPerMillisecond)
     return productError("loom_mapping_execution_policy_invalid",
                         "Mapping wall-time limit overflows nanoseconds");
-  const auto elapsed = std::chrono::system_clock::now().time_since_epoch();
-  const auto signedNow =
-      std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
-  if (signedNow <= 0)
+  const auto limit = std::chrono::milliseconds(requested);
+  if (begin > MonotonicClock::time_point::max() - limit)
+    return productError("loom_mapping_execution_policy_invalid",
+                        "monotonic clock cannot represent a Mapping deadline");
+  const auto unixNow = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::system_clock::now().time_since_epoch())
+                           .count();
+  const auto elapsed = elapsedNanoseconds(begin);
+  if (unixNow <= 0 || static_cast<std::uint64_t>(unixNow) <= elapsed)
     return productError("loom_mapping_execution_policy_invalid",
                         "system clock cannot represent a Mapping deadline");
-  const std::uint64_t now = static_cast<std::uint64_t>(signedNow);
+  const std::uint64_t unixBegin = static_cast<std::uint64_t>(unixNow) - elapsed;
   const std::uint64_t duration = requested * nanosecondsPerMillisecond;
-  if (now > std::numeric_limits<std::uint64_t>::max() - duration)
+  if (unixBegin > std::numeric_limits<std::uint64_t>::max() - duration)
     return productError("loom_mapping_execution_policy_invalid",
                         "Mapping deadline overflows the system clock");
-  const auto begin = MonotonicClock::now();
-  return ProductMappingExecutionDeadline{
-      requested, now + duration, begin,
-      begin + std::chrono::milliseconds(requested)};
+  return ProductMappingExecutionDeadline{requested, unixBegin + duration, begin,
+                                         begin + limit};
 }
 
 class ProductMappingExecutionPolicyReporter final {
@@ -795,12 +801,12 @@ sim::RuntimeMemoryObject definedMemoryObject(
   return sim::RuntimeMemoryObject(std::move(memory));
 }
 
-struct PreparedPortfolioProductInvocation final {
+struct PreparedProductSourceInvocation final {
   ApplicationSourceInvocation sourceInvocation;
-  ProductOracleContract oracle;
+  std::optional<ProductOracleContract> oracle;
 };
 
-llvm::Expected<PreparedPortfolioProductInvocation>
+llvm::Expected<PreparedProductSourceInvocation>
 preparePortfolioProductInvocation(
     const PreparedProductTarget::PortfolioInput &portfolio,
     const BlobStore &blobs) {
@@ -876,24 +882,18 @@ preparePortfolioProductInvocation(
   auto expectedOutput = blobs.put(*expectedBytes);
   if (!expectedOutput)
     return expectedOutput.takeError();
-  return PreparedPortfolioProductInvocation{
+  return PreparedProductSourceInvocation{
       std::move(invocation),
-      ProductOracleContract{ProductEntryABI::CachedInputsProfileOutputV1,
-                            build.productExecution->entrySymbol,
-                            profile.warmupSamples,
-                            profile.measuredSamples,
-                            bytesPerSample,
-                            *expectedOutput,
-                            static_cast<std::uint64_t>(
-                                portfolio.selection.cachedInputs.size())}};
+      ProductOracleContract{
+          ProductEntryABI::CachedInputsProfileOutputV1,
+          build.productExecution->entrySymbol, profile.warmupSamples,
+          profile.measuredSamples, bytesPerSample, *expectedOutput,
+          static_cast<std::uint64_t>(portfolio.selection.cachedInputs.size())}};
 }
 
-llvm::Expected<PreparedApplicationBuild> prepareMappedApplication(
-    const llvm::Module &module, PreparedProductTarget &target,
-    const ProductBuildOptions &options, ExecutionControlView executionControl) {
-  constexpr std::uint64_t softwareFrontierLimit = 8;
-  constexpr std::uint64_t hardwareFrontierLimit = 8;
-  constexpr std::uint64_t spatialMappingFrontierLimit = 32;
+llvm::Expected<PreparedProductSourceInvocation>
+prepareProductSourceInvocation(const llvm::Module &module,
+                               const PreparedProductTarget &target) {
   const bool productPortfolio =
       target.portfolioInput &&
       target.portfolioInput->selection.build.productExecution.has_value();
@@ -910,13 +910,7 @@ llvm::Expected<PreparedApplicationBuild> prepareMappedApplication(
     return productError("loom_application_entry_unsupported",
                         "the product entry cannot be variadic");
 
-  ApplicationSourceInvocation sourceInvocation;
-  std::optional<ProductOracleContract> productOracle;
   if (productPortfolio) {
-    auto prepared = preparePortfolioProductInvocation(*target.portfolioInput,
-                                                      target.workspace->blobs());
-    if (!prepared)
-      return prepared.takeError();
     const std::size_t cachedInputCount =
         target.portfolioInput->selection.cachedInputs.size();
     const std::size_t expectedArguments = cachedInputCount * 2 + 4;
@@ -936,23 +930,24 @@ llvm::Expected<PreparedApplicationBuild> prepareMappedApplication(
             "loom_application_entry_unsupported",
             "product entry argument differs from its manifest-derived ABI");
     }
-    sourceInvocation = std::move(prepared->sourceInvocation);
-    productOracle = std::move(prepared->oracle);
-  } else {
-    if (!entry->arg_empty() || entry->getReturnType()->isVoidTy())
-      return productError(
-          "loom_application_entry_unsupported",
-          "the default product entry requires a nullary value-returning main");
-    sourceInvocation.entrySymbol = entrySymbol.str();
-    sourceInvocation.observeReturnValue = true;
+    return preparePortfolioProductInvocation(*target.portfolioInput,
+                                             target.workspace->blobs());
   }
+  if (!entry->arg_empty() || entry->getReturnType()->isVoidTy())
+    return productError(
+        "loom_application_entry_unsupported",
+        "the default product entry requires a nullary value-returning main");
+  ApplicationSourceInvocation sourceInvocation;
+  sourceInvocation.entrySymbol = entrySymbol.str();
+  sourceInvocation.observeReturnValue = true;
+  return PreparedProductSourceInvocation{std::move(sourceInvocation),
+                                         std::nullopt};
+}
 
-  auto jointPolicy = dse::JointDesignPolicy::get(
-      softwareFrontierLimit, hardwareFrontierLimit, softwareFrontierLimit,
-      options.mappingTechCandidateLimit, spatialMappingFrontierLimit);
-  if (!jointPolicy)
-    return jointPolicy.takeError();
-  frontend::PreMappingCompilationOptions compilationOptions;
+dse::PreMappingExplorationOptions makeProductPreMappingOptions(
+    const frontend::PreMappingCompilationOptions &compilationOptions,
+    const ProductBuildOptions &options, std::uint64_t softwareFrontierLimit,
+    ExecutionControlView executionControl) {
   dse::PreMappingExplorationOptions preMappingOptions{
       {compilationOptions.lowering,
        {evaluation::MetricRequestOrdinal(0),
@@ -965,18 +960,38 @@ llvm::Expected<PreparedApplicationBuild> prepareMappedApplication(
         *options.mappingReplayWavefrontLimit;
   preMappingOptions.frontier.stoppingPolicy = options.mappingStoppingPolicy;
   preMappingOptions.executionControl = executionControl;
+  return preMappingOptions;
+}
+
+llvm::Expected<PreparedApplicationBuild> prepareMappedApplication(
+    const llvm::Module &module, PreparedProductTarget &target,
+    const ProductBuildOptions &options, ExecutionControlView executionControl) {
+  constexpr std::uint64_t softwareFrontierLimit = 8;
+  constexpr std::uint64_t hardwareFrontierLimit = 8;
+  constexpr std::uint64_t spatialMappingFrontierLimit = 32;
+  auto invocation = prepareProductSourceInvocation(module, target);
+  if (!invocation)
+    return invocation.takeError();
+  auto jointPolicy = dse::JointDesignPolicy::get(
+      softwareFrontierLimit, hardwareFrontierLimit, softwareFrontierLimit,
+      options.mappingTechCandidateLimit, spatialMappingFrontierLimit);
+  if (!jointPolicy)
+    return jointPolicy.takeError();
+  frontend::PreMappingCompilationOptions compilationOptions;
+  auto preMappingOptions = makeProductPreMappingOptions(
+      compilationOptions, options, softwareFrontierLimit, executionControl);
   dse::ResourceTimeFrontierPolicy resourceTimePolicy;
   resourceTimePolicy.spectrumEndpoint = options.mappingSpectrumEndpoint;
   auto outcome = prepareApplicationBuild(
       module,
-      {std::move(sourceInvocation), options.operatorProtocolSymbols,
+      {std::move(invocation->sourceInvocation), options.operatorProtocolSymbols,
        target.system.reference(), target.physicalTimingProfiles, target.config,
        std::move(*jointPolicy), std::move(compilationOptions),
        std::move(preMappingOptions), std::move(resourceTimePolicy),
        target.portfolioInput ? std::optional<SelectedApplicationInput>(
                                    target.portfolioInput->selection)
                              : std::nullopt,
-       target.fpaWeight, target.fpaConditions, std::move(productOracle)},
+       target.fpaWeight, target.fpaConditions, std::move(invocation->oracle)},
       target.workspace->artifacts(), target.workspace->blobs());
   if (!outcome)
     return outcome.takeError();
@@ -1394,6 +1409,88 @@ public:
                                     localToolConfig_);
   }
 
+  llvm::Expected<ArtifactRootReference>
+  exportPreMappingFromFinalLink(llvm::StringRef finalLinkOutput,
+                                llvm::StringRef outputDirectory,
+                                MonotonicClock::time_point invocationStart) {
+    if (!target_.portfolioInput ||
+        !target_.portfolioInput->selection.build.productExecution)
+      return productError(
+          "loom_portfolio_build_invalid",
+          "pre-Mapping export requires a portfolio product ABI");
+    llvm::LLVMContext context;
+    auto finalLink = importProductFinalLink(finalLinkOutput, context);
+    if (!finalLink)
+      return productError("loom_final_link_artifact_invalid",
+                          llvm::toString(finalLink.takeError()));
+    auto invocation =
+        prepareProductSourceInvocation(*finalLink->linkedModule, target_);
+    if (!invocation)
+      return invocation.takeError();
+    if (llvm::Error error = dse::registerProductionDseOwners())
+      return std::move(error);
+
+    auto deadline = makeProductMappingExecutionDeadline(
+        options_.mappingWallTimeLimitMilliseconds, invocationStart);
+    if (!deadline)
+      return deadline.takeError();
+    const ExecutionControlView executionControl{
+        &*deadline, productMappingStopRequested, productMappingRemainingTime};
+    frontend::PreMappingCompilationOptions compilationOptions;
+    auto preMapping = build_detail::exploreApplicationPreMapping(
+        *finalLink->linkedModule, invocation->sourceInvocation,
+        options_.operatorProtocolSymbols, target_.system, target_.config,
+        compilationOptions,
+        makeProductPreMappingOptions(compilationOptions, options_,
+                                     dse::singlePreMappingSelectionLimit,
+                                     executionControl),
+        target_.workspace->artifacts(), target_.workspace->blobs(),
+        &*invocation->oracle);
+    if (!preMapping)
+      return preMapping.takeError();
+    if (const auto *incomplete =
+            std::get_if<dse::IncompletePreMappingExploration>(&*preMapping)) {
+      emitApplicationPreMappingIncompleteDiagnostics(*incomplete);
+      return productError("loom_pre_mapping_incomplete",
+                          dse::toString(incomplete->reason));
+    }
+    const auto *completed =
+        std::get_if<dse::CompletedPreMappingSelection>(&*preMapping);
+    if (!completed ||
+        completed->selected.size() != dse::singlePreMappingSelectionLimit)
+      return productError("loom_pre_mapping_no_feasible_candidate",
+                          "no verified software candidate was selected");
+    const auto &selected = completed->selected.front();
+    if (!selected.functionalReplay ||
+        selected.functionalReplay->status !=
+            sim::SourceBackedDfgValidationStatus::Equivalent ||
+        selected.functionalReplay->dynamicActivations == 0)
+      return productError("loom_pre_mapping_replay_unavailable",
+                          "selected Dataflow has no source-backed replay");
+    if (!selected.planningRecordOrdinal ||
+        *selected.planningRecordOrdinal >= completed->candidateInventory.size())
+      return productError("loom_pre_mapping_selection_invalid",
+                          "selected Dataflow has no planning record");
+
+    const std::filesystem::path output(outputDirectory.str());
+    const std::string storePath = (output / "artifact-store").string();
+    if (std::error_code error = llvm::sys::fs::create_directories(storePath))
+      return llvm::errorCodeToError(error);
+    auto reference = dataflow::publishCanonicalDataflow(
+        selected.compilation.canonicalDataflow, ArtifactStore(storePath));
+    if (!reference)
+      return reference.takeError();
+    if (*reference !=
+        completed->candidateInventory[*selected.planningRecordOrdinal]
+            .canonicalDataflow)
+      return productError("loom_pre_mapping_selection_invalid",
+                          "exported Dataflow differs from its planning root");
+    if (llvm::Error error = writeArtifactRootReferenceJsonFile(
+            (output / "dataflow.json").string(), *reference))
+      return std::move(error);
+    return std::move(*reference);
+  }
+
 private:
   ProductBuildOptions options_;
   external_tool::LocalToolConfig localToolConfig_;
@@ -1481,6 +1578,14 @@ std::vector<std::string> ProductBuildInvocation::compilerArguments() const {
 llvm::Error
 ProductBuildInvocation::buildFromFinalLink(llvm::StringRef finalLinkOutput) {
   return impl_->buildFromFinalLink(finalLinkOutput);
+}
+
+llvm::Expected<ArtifactRootReference>
+ProductBuildInvocation::exportPreMappingFromFinalLink(
+    llvm::StringRef finalLinkOutput, llvm::StringRef outputDirectory,
+    std::chrono::steady_clock::time_point invocationStart) {
+  return impl_->exportPreMappingFromFinalLink(finalLinkOutput, outputDirectory,
+                                              invocationStart);
 }
 
 } // namespace loom::application

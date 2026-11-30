@@ -66,13 +66,16 @@ from loomml.real_inventory import RealFailure  # noqa: E402
 import corpus_inventory  # noqa: E402
 import corpus_compilation_environment  # noqa: E402
 import corpus_target_profile  # noqa: E402
+from corpus_target_profile import TARGET_TRIPLE  # noqa: E402
 from corpus_d0_evidence import PRE_MAPPING_COUNT_FIELDS, read_d0_evidence  # noqa: E402
 from corpus_d0_provenance import (  # noqa: E402
     CompilerRuntimeError,
     D0Selection,
     artifact_evidence,
+    cmsis_nn_adapter_build_evidence,
     dsp_build_evidence,
 )
+from corpus_nn_protocol import uses_private_cmsis_nn_adapter  # noqa: E402
 from corpus_gate_outcome import CaseOutcome, CaseResult  # noqa: E402
 from corpus_gate_report import (  # noqa: E402
     CorpusGateReportContext,
@@ -118,7 +121,6 @@ from corpus_workload_provider import (  # noqa: E402
 # the pinned LLVM forms produced by clang for this target; the MLIR attribute
 # is the triple carried through the LLVMIR import into the Structured and
 # Canonical Dataflow modules.
-TARGET_TRIPLE = "riscv64-unknown-elf"
 TARGET_SINGLE_LETTER_EXTENSIONS = ("m", "a", "f", "d", "c")
 TARGET_MULTI_LETTER_EXTENSIONS = ("zicsr", "zifencei")
 TARGET_MARCH = (
@@ -1451,7 +1453,7 @@ def run_case(
                     "pre-Mapping selected no nonempty Spatial graph",
                 )
             if d0_selection is not None and evidence.selected_root is not None:
-                unity_evidence = {}
+                cmsis_nn_evidence = {}
                 if (
                     d0_context is not None
                     and isinstance(case.producer, corpus_inventory.CmsisNnWorkloadProducer)
@@ -1465,10 +1467,23 @@ def run_case(
                             RealFailure.FINAL_LINK_ARTIFACT,
                             f"cannot attest CMSIS-NN Unity build: {exc}",
                         )
-                    unity_evidence["unity_build_evidence"] = build_evidence
+                    cmsis_nn_evidence["unity_build_evidence"] = build_evidence
+                if uses_private_cmsis_nn_adapter(case):
+                    try:
+                        cmsis_nn_evidence["private_adapter_build_evidence"] = (
+                            cmsis_nn_adapter_build_evidence(
+                                produced.target_build_dir, case, external_root,
+                                protocol_symbols[0],
+                            )
+                        )
+                    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                        return finish(
+                            RealFailure.FINAL_LINK_ARTIFACT,
+                            f"cannot attest CMSIS-NN private adapter build: {exc}",
+                        )
                 d0_selection = {
                     **d0_selection,
-                    **unity_evidence,
+                    **cmsis_nn_evidence,
                     "operator_protocol_symbols": list(protocol_symbols),
                     "artifact_evidence": artifact_evidence(case_dir, evidence.selected_root),
                 }

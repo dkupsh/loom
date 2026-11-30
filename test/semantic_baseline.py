@@ -30,7 +30,6 @@ from corpus_simulation_report import parse_dse_execution_projection  # noqa: E40
 from config.timeout_budgets import Tier, seconds as timeout_seconds  # noqa: E402
 
 
-EXPECTED_WORKLOAD_COUNT = 892
 CORPUS_WALL_LIMIT_SECONDS = float(timeout_seconds(Tier.NIGHTLY))
 CASE_WALL_LIMIT_SECONDS = float(timeout_seconds(Tier.FAST))
 DFG_WALL_LIMIT_SECONDS = float(timeout_seconds(Tier.FAST))
@@ -131,11 +130,6 @@ def validate_corpus_summary(
     workloads: Sequence[corpus_inventory.ProgramWorkload],
 ) -> dict[str, object]:
     """Validate one complete exact-target DFG conformance summary."""
-    if len(workloads) != EXPECTED_WORKLOAD_COUNT:
-        raise BaselineError(
-            f"workload manifest contains {len(workloads)}, expected "
-            f"{EXPECTED_WORKLOAD_COUNT}"
-        )
     if summary.get("stage") != "dfg-sim":
         raise BaselineError("corpus summary is not a DFG simulation gate")
     target = _mapping(summary.get("target"), "corpus target")

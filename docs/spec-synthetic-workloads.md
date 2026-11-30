@@ -365,6 +365,14 @@ resumes from a complete ordinary `d0` gate report whose source selection,
 ordered effective operator protocol, input and compiler runtime provenance,
 and selected artifacts match the current authoritative inventory.
 
+Portfolio selections with a product execution ABI use the product source
+invocation, exact oracle, and selected pre-Mapping root export under the
+inventory's per-invocation deadline. The cooperative limit starts when the
+product CLI starts, leaving time for typed diagnostics before the subprocess
+deadline. The signature owner re-imports that root from its ArtifactStore.
+Portfolio selections with a nullary entry use the ordinary pre-Mapping
+invocation.
+
 The corpus owner uses the same explicit environment for compilation,
 provider builds, and provenance queries. It preserves tool discovery,
 temporary-storage paths, and the attested loader inputs; locale, timezone,

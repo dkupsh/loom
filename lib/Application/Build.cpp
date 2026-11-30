@@ -1,5 +1,6 @@
 #include "Application/Build.h"
 #include "Application/BuildDiagnostics.h"
+#include "Application/ProductOracleEvaluation.h"
 #include "BuildInternal.h"
 #include "ExecutionGlue.h"
 
@@ -18,6 +19,7 @@
 #include "Fabric/Identity/FabricPhysicalTiming.h"
 #include "Frontend/Compilation/OwnershipCandidateGenerator.h"
 #include "Runtime/Gem5DispatchABI.h"
+#include "Simulator/NativeSimulationOracle.h"
 #include "Simulator/SpatialInvocation.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -174,6 +176,72 @@ makeSourceSimulationInputs(const frontend::StructuredProgramCandidate &program,
   return SourceSimulationInputs{std::move(*workload), std::move(*runtimeInput)};
 }
 
+llvm::Error
+verifyProductSourceOracle(const frontend::StructuredProgramCandidate &program,
+                          const SourceSimulationInputs &inputs,
+                          const ProductOracleContract &oracle,
+                          const BlobStore &blobs) {
+  auto observed = sim::executeNativeStructuredProgram(program, inputs.workload,
+                                                      inputs.runtimeInput);
+  if (!observed)
+    return observed.takeError();
+  const auto &result = observed->returnValue;
+  auto comparison = compareProductOracle(oracle, result ? &*result : nullptr,
+                                         observed->memories, blobs);
+  if (!comparison)
+    return comparison.takeError();
+  switch (*comparison) {
+  case ProductOracleComparison::Match:
+    return llvm::Error::success();
+  case ProductOracleComparison::ReturnValueCount:
+    return invalid("product source oracle requires one return value");
+  case ProductOracleComparison::InvalidReturnValue:
+    return invalid("product source entry did not return zero");
+  case ProductOracleComparison::OutputObservationCount:
+    return invalid("product source oracle requires one output observation");
+  case ProductOracleComparison::OutputMismatch:
+    return invalid("product source output differs from the manifest oracle");
+  }
+  llvm_unreachable("unknown product oracle comparison");
+}
+
+llvm::Expected<dse::PreMappingExplorationOutcome> exploreApplicationPreMapping(
+    const llvm::Module &finalLinkedModule,
+    const ApplicationSourceInvocation &sourceInvocation,
+    llvm::ArrayRef<std::string> operatorProtocolSymbols,
+    const fabric::FinalizedFabricRoot &system, const ResolvedConfig &config,
+    const frontend::PreMappingCompilationOptions &compilationOptions,
+    dse::PreMappingExplorationOptions preMappingOptions,
+    const ArtifactStore &artifacts, const BlobStore &blobs,
+    const ProductOracleContract *sourceOracle) {
+  auto source = frontend::raiseLlvmModuleToStructured(
+      llvm::CloneModule(finalLinkedModule), system, compilationOptions.raising);
+  if (!source)
+    return source.takeError();
+  if (!operatorProtocolSymbols.empty()) {
+    if (!preMappingOptions.ownership.protocolCallableRoots.empty())
+      return invalid("operator protocol has two competing declarations");
+    llvm::SmallVector<llvm::StringRef> symbols(operatorProtocolSymbols.begin(),
+                                               operatorProtocolSymbols.end());
+    auto roots = frontend::resolveDefinedLlvmCallables(
+        source->structuredProgram, symbols);
+    if (!roots)
+      return roots.takeError();
+    preMappingOptions.ownership.protocolCallableRoots = std::move(*roots);
+  }
+  auto sourceInputs =
+      makeSourceSimulationInputs(source->structuredProgram, sourceInvocation);
+  if (!sourceInputs)
+    return sourceInputs.takeError();
+  if (sourceOracle)
+    if (llvm::Error error = verifyProductSourceOracle(
+            source->structuredProgram, *sourceInputs, *sourceOracle, blobs))
+      return std::move(error);
+  return dse::exploreStructuredCompilationToPreMapping(
+      std::move(*source), sourceInputs->workload, sourceInputs->runtimeInput,
+      system, config, preMappingOptions, artifacts, blobs);
+}
+
 llvm::Expected<std::variant<std::vector<ArtifactRootReference>,
                             UnsupportedApplicationBuild>>
 publishApplicationWorkloads(
@@ -286,7 +354,6 @@ using build_detail::findResourceTimeScheduleHint;
 using build_detail::invalid;
 using build_detail::makePreAdmissionFailurePairDecision;
 using build_detail::makePreparationPairDecision;
-using build_detail::makeSourceSimulationInputs;
 using build_detail::mapIncompleteReasonToPairDisposition;
 using build_detail::mapResourceTimeFrontierReasonToPairDisposition;
 using build_detail::MonotonicClock;
@@ -329,34 +396,10 @@ llvm::Expected<ApplicationBuildPreparationOutcome> prepareApplicationBuildImpl(
   if (!analyticClockPeriodPicoseconds)
     return analyticClockPeriodPicoseconds.takeError();
 
-  auto source = frontend::raiseLlvmModuleToStructured(
-      llvm::CloneModule(finalLinkedModule), *system,
-      request.compilationOptions.raising);
-  if (!source)
-    return source.takeError();
-  if (!request.operatorProtocolSymbols.empty()) {
-    if (!request.preMappingOptions.ownership.protocolCallableRoots.empty())
-      return invalid("operator protocol has two competing declarations");
-    llvm::SmallVector<llvm::StringRef> symbols;
-    symbols.reserve(request.operatorProtocolSymbols.size());
-    for (const std::string &symbol : request.operatorProtocolSymbols)
-      symbols.push_back(symbol);
-    auto roots = frontend::resolveDefinedLlvmCallables(
-        source->structuredProgram, symbols);
-    if (!roots)
-      return roots.takeError();
-    request.preMappingOptions.ownership.protocolCallableRoots =
-        std::move(*roots);
-  }
-  auto sourceInputs = makeSourceSimulationInputs(source->structuredProgram,
-                                                 request.sourceInvocation);
-  if (!sourceInputs)
-    return sourceInputs.takeError();
-
-  auto preMapping = dse::exploreStructuredCompilationToPreMapping(
-      std::move(*source), sourceInputs->workload, sourceInputs->runtimeInput,
-      *system, request.resolvedConfig, request.preMappingOptions, artifacts,
-      blobs);
+  auto preMapping = build_detail::exploreApplicationPreMapping(
+      finalLinkedModule, request.sourceInvocation,
+      request.operatorProtocolSymbols, *system, request.resolvedConfig,
+      request.compilationOptions, request.preMappingOptions, artifacts, blobs);
   if (!preMapping)
     return preMapping.takeError();
   const auto preMappingRunKeyFor = [&](const auto &value)

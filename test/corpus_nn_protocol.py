@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +26,20 @@ class GeneratedCmsisNnProtocol:
     protocol_symbol: str
     compiled_owner: Path | None
     inline_definition_sources: tuple[Path, ...] = ()
+    private_adapter: str | None = None
+
+
+_PRIVATE_CONVOLUTION_QUERY = "arm_convolve_s8_get_buffer_size_mve"
+_PRIVATE_CONVOLUTION_SOURCE = (
+    "externals/cmsis-nn/Source/ConvolutionFunctions/arm_convolve_get_buffer_sizes_s8.c"
+)
+_PRIVATE_CONVOLUTION_SOURCE_SHA256 = (
+    "b5c374866e86bf6a20bebc27bb4694acda13e9df1e830e2844e43ab662479ecb"
+)
+_C_COMMENTS_AND_LITERALS = re.compile(
+    r"""/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'""",
+    re.DOTALL,
+)
 
 
 def _render_in_place_activation(
@@ -440,12 +455,18 @@ def _dimension_pair_query_renderer(
     symbol: str,
     expected: int,
 ) -> Callable[[str], str]:
-    def render(_wrapper_symbol: str) -> str:
+    def render(wrapper_symbol: str) -> str:
+        private = symbol == _PRIVATE_CONVOLUTION_QUERY
+        callable_symbol = wrapper_symbol if private else symbol
+        declaration = (
+            f"int32_t {wrapper_symbol}(const cmsis_nn_dims *, const cmsis_nn_dims *);\n"
+            if private else ""
+        )
         return f"""#include <stdint.h>
 
 #include "arm_nnfunctions.h"
 #include "arm_nnsupportfunctions.h"
-
+{declaration}
 static const cmsis_nn_dims kInputDimensions = {{
     .n = 1, .h = 5, .w = 7, .c = 11,
 }};
@@ -455,7 +476,7 @@ static const cmsis_nn_dims kFilterDimensions = {{
 
 int main(void)
 {{
-    const int32_t result = {symbol}(&kInputDimensions, &kFilterDimensions);
+    const int32_t result = {callable_symbol}(&kInputDimensions, &kFilterDimensions);
     const int32_t expected = {expected};
     return result == expected ? 0 : 1;
 }}
@@ -913,100 +934,6 @@ int main(void)
 """
 
 
-def _render_convolution_shape_predicate(
-    wrapper_symbol: str,
-    symbol: str,
-) -> str:
-    if symbol == "arm_nn_is_convolve_1x1_fast":
-        vectors = """    {{.stride = {1, 1}}, expected_true},
-    {{.stride = {2, 1}}, expected_false},
-    {{.stride = {1, 2}}, expected_false},"""
-        vector_type = """typedef struct
-{
-    cmsis_nn_conv_params params;
-    int32_t expected;
-} TestVector;"""
-        wrapper_parameters = "const cmsis_nn_conv_params *params"
-        operation_arguments = "params"
-        main_arguments = "&vector->params"
-    else:
-        base = """.params = {
-            .stride = {1, 1}, .padding = {0, 0}, .dilation = {1, 1}},
-        .input = {1, %s, 8, 8},
-        .filter = {16, 1, %s, %s},"""
-        if symbol == "arm_nn_is_convolve_1x1":
-            vectors = f"""    {{{base % (4, 1, 8)}
-        .expected = expected_true}},
-    {{{base % (4, 1, 8)}
-        .params.padding = {{1, 0}}, .expected = expected_false}},
-    {{{base % (4, 3, 8)}
-        .expected = expected_false}},
-    {{{base % (4, 1, 4)}
-        .expected = expected_false}},"""
-        elif symbol == "arm_nn_is_convolve_1_x_n":
-            vectors = f"""    {{{base % (1, 5, 8)}
-        .expected = expected_true}},
-    {{{base % (2, 5, 8)}
-        .expected = expected_false}},
-    {{{base % (1, 5, 8)}
-        .params.dilation.w = 2, .expected = expected_false}},
-    {{{base % (1, 5, 6)}
-        .expected = expected_false}},"""
-        else:
-            raise ValueError(f"unsupported convolution shape predicate: {symbol}")
-        vector_type = """typedef struct
-{
-    cmsis_nn_conv_params params;
-    cmsis_nn_dims input;
-    cmsis_nn_dims filter;
-    int32_t expected;
-} TestVector;"""
-        wrapper_parameters = (
-            "const cmsis_nn_conv_params *params, const cmsis_nn_dims *input, "
-            "const cmsis_nn_dims *filter"
-        )
-        operation_arguments = "params, input, filter"
-        main_arguments = "&vector->params, &vector->input, &vector->filter"
-
-    return f"""#include <stddef.h>
-#include <stdint.h>
-
-#include "arm_nnsupportfunctions.h"
-
-#if defined(__clang__) || defined(__GNUC__)
-#define LOOM_NOINLINE __attribute__((noinline))
-#else
-#define LOOM_NOINLINE
-#endif
-
-enum {{ expected_false = 0, expected_true = 1 }};
-
-{vector_type}
-
-static const TestVector kVectors[] = {{
-{vectors}
-}};
-
-LOOM_NOINLINE bool {wrapper_symbol}({wrapper_parameters})
-{{
-    return {symbol}({operation_arguments});
-}}
-
-int main(void)
-{{
-    for (size_t index = 0; index < sizeof(kVectors) / sizeof(kVectors[0]); ++index)
-    {{
-        const TestVector *vector = &kVectors[index];
-        if ((int32_t){wrapper_symbol}({main_arguments}) != vector->expected)
-        {{
-            return 1;
-        }}
-    }}
-    return 0;
-}}
-"""
-
-
 def _softmax_renderer(
     symbol: str, unsigned_output: bool, common_s8: bool = False
 ) -> Callable[[str], str]:
@@ -1210,9 +1137,9 @@ _RENDERERS: dict[tuple[str, str], Callable[[str], str]] = {
         "kDimensions.n * sizeof(int32_t)",
     ),
     (
-        "arm_convolve_s8_get_buffer_size_mve",
+        _PRIVATE_CONVOLUTION_QUERY,
         "int32_t (const cmsis_nn_dims *, const cmsis_nn_dims *)",
-    ): _dimension_pair_query_renderer("arm_convolve_s8_get_buffer_size_mve", 704),
+    ): _dimension_pair_query_renderer(_PRIVATE_CONVOLUTION_QUERY, 704),
     (
         "arm_depthwise_conv_s8_opt_get_buffer_size_dsp",
         "int32_t (const cmsis_nn_dims *, const cmsis_nn_dims *)",
@@ -1450,24 +1377,6 @@ _RENDERERS: dict[tuple[str, str], Callable[[str], str]] = {
         "arm_check_broadcast_required",
         "int32_t (const cmsis_nn_dims *, const cmsis_nn_dims *)",
     ): _render_broadcast_required,
-    (
-        "arm_nn_is_convolve_1_x_n",
-        "bool (const cmsis_nn_conv_params *, const cmsis_nn_dims *, const cmsis_nn_dims *)",
-    ): lambda wrapper_symbol: _render_convolution_shape_predicate(
-        wrapper_symbol, "arm_nn_is_convolve_1_x_n"
-    ),
-    (
-        "arm_nn_is_convolve_1x1_fast",
-        "bool (const cmsis_nn_conv_params *)",
-    ): lambda wrapper_symbol: _render_convolution_shape_predicate(
-        wrapper_symbol, "arm_nn_is_convolve_1x1_fast"
-    ),
-    (
-        "arm_nn_is_convolve_1x1",
-        "bool (const cmsis_nn_conv_params *, const cmsis_nn_dims *, const cmsis_nn_dims *)",
-    ): lambda wrapper_symbol: _render_convolution_shape_predicate(
-        wrapper_symbol, "arm_nn_is_convolve_1x1"
-    ),
 }
 
 
@@ -1522,11 +1431,6 @@ _STRUCTURED_QUERY_PROTOCOLS = (
         "cmsis_nn_dw_conv_params",
         7440,
     ),
-    (
-        "arm_transpose_conv_s8_get_buffer_size_mve",
-        "cmsis_nn_transpose_conv_params",
-        3588,
-    ),
 )
 
 for (
@@ -1564,9 +1468,6 @@ _HEADER_ONLY_PROTOCOLS = {
     "arm_nn_write_s8x2_ia",
     "arm_nn_write_s8x4_ia",
     "arm_check_broadcast_required",
-    "arm_nn_is_convolve_1_x_n",
-    "arm_nn_is_convolve_1x1",
-    "arm_nn_is_convolve_1x1_fast",
     "arm_memcpy_s8",
     "arm_memcpy_q15",
     "arm_memset_s8",
@@ -1589,13 +1490,14 @@ def _owned_path(raw_path: str, external_root: Path) -> Path:
 
 def _validate_protocol_declarations(
     workload: corpus_inventory.ProgramWorkload,
+    definitions: tuple[str, ...],
     external_root: Path,
 ) -> None:
-    producer = workload.producer
-    if not isinstance(producer, corpus_inventory.CmsisNnGeneratedWorkloadProducer):
-        raise WorkloadProviderError(
-            f"workload is not a generated CMSIS-NN protocol: {workload.identity}"
-        )
+    owners = tuple(_owned_path(definition, external_root) for definition in definitions)
+    if len(owners) == 1:
+        return
+    # The inventory checks the declarations themselves. When it lists more
+    # than one candidate file, require one direct owner for the full protocol.
     declarations = tuple(
         re.compile(
             rf"\b{re.escape(call.symbol)}\s*\([^;{{}}]*\)\s*(?:;|{{)",
@@ -1603,27 +1505,31 @@ def _validate_protocol_declarations(
         )
         for call in workload.protocol
     )
-    owners = [
-        owner
-        for owner in (
-            _owned_path(definition, external_root)
-            for definition in producer.definitions
-        )
-        if all(
-            declaration.search(owner.read_text(encoding="utf-8"))
-            for declaration in declarations
-        )
-    ]
-    if len(owners) != 1:
+    sources = (_c_source(owner) for owner in owners)
+    if sum(all(declaration.search(source) for declaration in declarations)
+           for source in sources) != 1:
         raise WorkloadProviderError(
             "generated CMSIS-NN protocol must resolve one declaration owner: "
             f"{workload.identity}"
         )
 
 
-def _compiled_definition_owner(
+def _c_source(path: Path) -> str:
+    try:
+        source = path.read_text(encoding="utf-8").replace("\\\n", "")
+    except UnicodeError as error:
+        raise WorkloadProviderError(f"cannot inspect CMSIS-NN source: {path}") from error
+    return _C_COMMENTS_AND_LITERALS.sub(
+        lambda match: " " + "\n" * match[0].count("\n")
+        if match[0].startswith("/") else match[0],
+        source,
+    )
+
+
+def _protocol_definition_owner(
     symbol: str,
-    source_owners: tuple[Path, ...],
+    owner_paths: tuple[str, ...],
+    external_root: Path,
 ) -> Path:
     definition = re.compile(
         rf"\b{re.escape(symbol)}\s*\([^;{{}}]*\)\s*{{",
@@ -1631,44 +1537,45 @@ def _compiled_definition_owner(
     )
     owners = [
         owner
-        for owner in source_owners
-        if definition.search(owner.read_text(encoding="utf-8"))
+        for owner in (_owned_path(path, external_root) for path in owner_paths)
+        if definition.search(_c_source(owner))
     ]
     if len(owners) != 1:
         raise WorkloadProviderError(
-            "generated CMSIS-NN protocol must resolve one compiled definition: "
+            "generated CMSIS-NN protocol must resolve one definition owner: "
             f"{symbol}"
         )
     return owners[0]
 
 
-def _header_definition_owner(
-    symbol: str,
+def _private_convolution_adapter(
     workload: corpus_inventory.ProgramWorkload,
-    external_root: Path,
-) -> Path:
-    producer = workload.producer
-    if not isinstance(producer, corpus_inventory.CmsisNnGeneratedWorkloadProducer):
+    compiled_owner: Path,
+    wrapper_symbol: str,
+) -> str:
+    if workload.sources != (_PRIVATE_CONVOLUTION_SOURCE,) or (
+        hashlib.sha256(compiled_owner.read_bytes()).hexdigest()
+        != _PRIVATE_CONVOLUTION_SOURCE_SHA256
+    ):
         raise WorkloadProviderError(
-            f"workload is not a generated CMSIS-NN protocol: {workload.identity}"
+            f"private CMSIS-NN query requires its pinned translation unit: {workload.identity}"
         )
-    definition = re.compile(
-        rf"\b{re.escape(symbol)}\s*\([^;{{}}]*\)\s*{{",
-        re.DOTALL,
+    return f"""#include "{compiled_owner.as_posix()}"
+
+__attribute__((noinline))
+int32_t {wrapper_symbol}(const cmsis_nn_dims *input, const cmsis_nn_dims *filter)
+{{
+    return {_PRIVATE_CONVOLUTION_QUERY}(input, filter);
+}}
+"""
+
+
+def uses_private_cmsis_nn_adapter(workload: corpus_inventory.ProgramWorkload) -> bool:
+    return (
+        isinstance(workload.producer, corpus_inventory.CmsisNnGeneratedWorkloadProducer)
+        and len(workload.protocol) == 1
+        and workload.protocol[0].symbol == _PRIVATE_CONVOLUTION_QUERY
     )
-    owners = [
-        owner
-        for owner in (
-            _owned_path(raw_owner, external_root) for raw_owner in producer.definitions
-        )
-        if definition.search(owner.read_text(encoding="utf-8"))
-    ]
-    if len(owners) != 1:
-        raise WorkloadProviderError(
-            "generated CMSIS-NN inline protocol must resolve one definition "
-            f"owner: {workload.identity}"
-        )
-    return owners[0]
 
 
 def render_generated_cmsis_nn_protocol(
@@ -1690,13 +1597,13 @@ def render_generated_cmsis_nn_protocol(
         raise WorkloadProviderError(
             f"generated CMSIS-NN protocol has an unsupported target: {workload.identity}"
         )
+    _validate_protocol_declarations(workload, producer.definitions, external_root)
     if producer.selector_kind == "generated-protocol":
         if not workload.sources:
             raise WorkloadProviderError(
                 "generated CMSIS-NN protocol has an empty implementation closure: "
                 f"{workload.identity}"
             )
-        _validate_protocol_declarations(workload, external_root)
         return GeneratedCmsisNnProtocol(
             source=renderer(wrapper_symbol),
             protocol_symbol=wrapper_symbol,
@@ -1715,24 +1622,26 @@ def render_generated_cmsis_nn_protocol(
             "generated CMSIS-NN protocol has an empty implementation closure: "
             f"{workload.identity}"
         )
-    source_owners = tuple(
-        _owned_path(source, external_root) for source in workload.sources
+    definition_owner = _protocol_definition_owner(
+        public_symbol,
+        producer.definitions if header_only else workload.sources,
+        external_root,
     )
-    compiled_owner = (
-        None
-        if header_only
-        else _compiled_definition_owner(public_symbol, source_owners)
-    )
-    _validate_protocol_declarations(workload, external_root)
+    compiled_owner = None if header_only else definition_owner
+    inline_owners = (definition_owner,) if header_only else ()
+    private_adapter = None
+    if uses_private_cmsis_nn_adapter(workload):
+        assert compiled_owner is not None
+        private_adapter = _private_convolution_adapter(
+            workload, compiled_owner, wrapper_symbol
+        )
+        inline_owners = (compiled_owner,)
     return GeneratedCmsisNnProtocol(
         source=renderer(wrapper_symbol),
-        protocol_symbol=wrapper_symbol if header_only else public_symbol,
+        protocol_symbol=wrapper_symbol if header_only or private_adapter else public_symbol,
         compiled_owner=compiled_owner,
-        inline_definition_sources=(
-            (_header_definition_owner(public_symbol, workload, external_root),)
-            if header_only
-            else ()
-        ),
+        inline_definition_sources=inline_owners,
+        private_adapter=private_adapter,
     )
 
 

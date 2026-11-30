@@ -18,7 +18,8 @@ import corpus_gate
 import corpus_inventory
 import corpus_compilation_environment
 from corpus_d0_evidence import read_d0_evidence
-from corpus_d0_provenance import artifact_evidence
+from corpus_d0_provenance import artifact_evidence, cmsis_nn_adapter_build_evidence
+from corpus_nn_protocol import uses_private_cmsis_nn_adapter
 from corpus_workload_provider import (
     WorkloadProviderError, cmake_provider_directory, effective_protocol_symbols,
     supports_typed_cmsis_dsp_runner, verify_typed_cmsis_dsp_build,
@@ -26,6 +27,8 @@ from corpus_workload_provider import (
 from loomml.real_inventory import RealFailure
 
 PORTFOLIO = ROOT / "test" / "applications" / "manifest.json"
+INVOCATION_TIMEOUT_SECONDS = 600
+COOPERATIVE_SHUTDOWN_GRACE_SECONDS = 10
 
 
 class InvocationError(RuntimeError):
@@ -39,7 +42,8 @@ class InvocationError(RuntimeError):
 def invoke(reason: RealFailure, command: list[str], log: Path | None = None) -> str:
     try:
         run = subprocess.run(
-            command, capture_output=True, text=True, errors="replace", timeout=600,
+            command, capture_output=True, text=True, errors="replace",
+            timeout=INVOCATION_TIMEOUT_SECONDS,
             env=corpus_compilation_environment.environment(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -213,6 +217,19 @@ def corpus_outcomes(args, cases, externals: Path) -> tuple[Path, dict]:
                 ) from exc
             if not expected_protocol or recorded.get("operator_protocol_symbols") != expected_protocol:
                 raise ValueError(f"{case.identity}: d0 operator protocol selection differs")
+            uses_adapter = uses_private_cmsis_nn_adapter(case)
+            if args.corpus_report and uses_adapter:
+                build = cmake_provider_directory(root, case.suite, case.target_profile) / "target"
+                try:
+                    adapter_evidence = cmsis_nn_adapter_build_evidence(
+                        build, case, externals, expected_protocol[0]
+                    )
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    raise ValueError(f"{case.identity}: cannot attest CMSIS-NN private adapter: {exc}") from exc
+                if recorded.get("private_adapter_build_evidence") != adapter_evidence:
+                    raise ValueError(f"{case.identity}: d0 private adapter provenance differs")
+            elif "private_adapter_build_evidence" in recorded and not uses_adapter:
+                raise ValueError(f"{case.identity}: d0 outcome has unexpected private adapter evidence")
             directory = corpus_gate.case_out_dir(root, case)
             evidence = read_d0_evidence(directory / "program.counts.json")
             if (
@@ -224,7 +241,10 @@ def corpus_outcomes(args, cases, externals: Path) -> tuple[Path, dict]:
             ):
                 raise ValueError(f"{case.identity}: d0 selected artifact provenance differs")
         else:
-            if {"artifact_evidence", "operator_protocol_symbols", "unity_build_evidence"} & recorded.keys():
+            if {
+                "artifact_evidence", "operator_protocol_symbols", "unity_build_evidence",
+                "private_adapter_build_evidence",
+            } & recorded.keys():
                 raise ValueError(f"{case.identity}: failed d0 outcome carries successful selection evidence")
             if args.corpus_report:
                 result["category"] = RealFailure(result["category"])
@@ -273,18 +293,22 @@ def portfolio_row(args, binary: Path, externals: Path, selection: dict) -> dict:
     directory.mkdir(parents=True)
     tools = binary.parent
     arguments = directory / "driver-arguments"
+    product_builder = str(tools / "loom-application-build")
+    portfolio_arguments = [
+        f"--portfolio-manifest={PORTFOLIO}",
+        f"--portfolio-repository-root={ROOT}",
+        f"--portfolio-cache-root={args.cache_root or externals.parent}",
+        f"--portfolio-application={application}",
+        f"--portfolio-input={input_name}",
+    ]
     try:
         invoke(
             RealFailure.PORTFOLIO_ADMISSION,
             [
-                str(tools / "loom-application-build"),
+                product_builder,
                 f"--driver-arguments-output={arguments}",
                 f"--deployment-output={directory / 'deployment'}",
-                f"--portfolio-manifest={PORTFOLIO}",
-                f"--portfolio-repository-root={ROOT}",
-                f"--portfolio-cache-root={args.cache_root or externals.parent}",
-                f"--portfolio-application={application}",
-                f"--portfolio-input={input_name}",
+                *portfolio_arguments,
             ],
             directory / "admission.log",
         )
@@ -300,6 +324,29 @@ def portfolio_row(args, binary: Path, externals: Path, selection: dict) -> dict:
             [str(driver), *driver_args, "-save-temps=obj"],
             directory / "final-link.log",
         )
+        store = directory / "artifact-store"
+        reference = directory / "dataflow.json"
+        if selection["build"]["product_execution"] is not None:
+            planning_limit_ms = (
+                INVOCATION_TIMEOUT_SECONDS - COOPERATIVE_SHUTDOWN_GRACE_SECONDS
+            ) * 1000
+            selected = invoke(
+                RealFailure.PORTFOLIO_PRE_MAPPING,
+                [product_builder, "pre-mapping", str(directory),
+                 f"--final-link-output={final_link}",
+                 f"--mapping-wall-time-limit-ms={planning_limit_ms}",
+                 *portfolio_arguments],
+                directory / "pre-mapping.log",
+            ).strip()
+            signed = json.loads(invoke(
+                RealFailure.SIGNATURE,
+                [str(binary), "signatures-reference", str(store), str(reference)],
+                directory / "signatures.log",
+            ))
+            signed.pop("actor_count")
+            row["signatures"] = signed
+            row["dataflow"] = dataflow_selection(directory, args.output, selected)
+            return row
         bitcode = directory / "program.bc"
         invoke(
             RealFailure.PORTFOLIO_PAYLOAD,
@@ -308,11 +355,9 @@ def portfolio_row(args, binary: Path, externals: Path, selection: dict) -> dict:
             ),
             directory / "payload-import.log",
         )
-        store = directory / "artifact-store"
         store.mkdir()
         module = directory / "program.dfg.mlir"
         counts = directory / "program.counts.json"
-        reference = directory / "dataflow.json"
         command = corpus_gate.pre_mapping_command(
             SimpleNamespace(pre_mapping=str(tools / "loom-pre-mapping")),
             bitcode,

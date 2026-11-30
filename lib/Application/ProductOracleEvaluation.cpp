@@ -21,6 +21,39 @@
 #include <vector>
 
 namespace loom::application {
+
+llvm::Expected<ProductOracleComparison>
+compareProductOracle(const ProductOracleContract &contract,
+                     const sim::CanonicalValueSequence *returnValue,
+                     llvm::ArrayRef<sim::MemoryObservationPayload> memories,
+                     const BlobStore &blobs) {
+  if (!returnValue || returnValue->tokenCount != 1 ||
+      returnValue->lanes.size() != 1)
+    return ProductOracleComparison::ReturnValueCount;
+  const auto &lane = returnValue->lanes.front();
+  if (lane.state != sim::SemanticState::Defined || lane.pointerTarget ||
+      lane.bits.getBitWidth() != 32 || !lane.bits.isZero())
+    return ProductOracleComparison::InvalidReturnValue;
+  if (memories.size() != 1)
+    return ProductOracleComparison::OutputObservationCount;
+  const auto *memory =
+      std::get_if<sim::FullMemoryObservation>(&memories.front());
+  if (!memory)
+    return ProductOracleComparison::OutputMismatch;
+  auto expected = blobs.get(contract.expectedOutput);
+  if (!expected)
+    return expected.takeError();
+  if (memory->bytes.size() != expected->size() ||
+      !llvm::equal(
+          memory->bytes, *expected,
+          [](const sim::SemanticMemoryByte &actual, std::uint8_t byte) {
+            return actual.state == sim::SemanticState::Defined &&
+                   actual.value == byte;
+          }))
+    return ProductOracleComparison::OutputMismatch;
+  return ProductOracleComparison::Match;
+}
+
 namespace {
 
 constexpr evaluation::BuiltinEvaluationCase kCase =
@@ -173,45 +206,27 @@ const evaluation::EvaluationModelDescriptor kModelDescriptor{
     {},
     ProviderForm::InProcess};
 
-bool matchesProductOracle(
+bool matchesExecutionProductOracle(
     const ApplicationRuntimeManifest &manifest,
     const sim::CanonicalSimulationExecution &execution,
     const BlobStore &blobs) {
-  const ProductOracleContract &contract = *manifest.productOracle();
   if (!std::holds_alternative<sim::RetiredExecution>(execution.terminal()) ||
       !execution.system())
     return false;
   const sim::SystemFunctionalObservations &observations =
       execution.system()->functionalObservations;
-  if (observations.valueResults.size() != 1 ||
-      observations.memories.size() != 1)
+  if (observations.valueResults.size() != 1)
     return false;
   const auto *result =
       std::get_if<sim::PublishedValueResult>(&observations.valueResults.front());
-  if (!result || result->value.tokenCount != 1 ||
-      result->value.lanes.size() != 1 ||
-      result->value.lanes.front().state != sim::SemanticState::Defined ||
-      result->value.lanes.front().pointerTarget ||
-      result->value.lanes.front().bits.getBitWidth() != 32 ||
-      !result->value.lanes.front().bits.isZero())
-    return false;
-  const auto *memory =
-      std::get_if<sim::FullMemoryObservation>(&observations.memories.front());
-  if (!memory)
-    return false;
-  auto expected = blobs.get(contract.expectedOutput);
-  if (!expected) {
-    llvm::consumeError(expected.takeError());
+  auto comparison = compareProductOracle(*manifest.productOracle(),
+                                         result ? &result->value : nullptr,
+                                         observations.memories, blobs);
+  if (!comparison) {
+    llvm::consumeError(comparison.takeError());
     return false;
   }
-  if (memory->bytes.size() != expected->size())
-    return false;
-  return llvm::equal(
-      memory->bytes, *expected,
-      [](const sim::SemanticMemoryByte &actual, std::uint8_t expectedByte) {
-        return actual.state == sim::SemanticState::Defined &&
-               actual.value == expectedByte;
-      });
+  return *comparison == ProductOracleComparison::Match;
 }
 
 llvm::Expected<evaluation::EvaluationModelResult> evaluateModel(
@@ -242,7 +257,7 @@ llvm::Expected<evaluation::EvaluationModelResult> evaluateModel(
     if (finding.query().kind !=
         evaluation::standard_findings::FunctionalMismatch)
       return invalid("Request contains an unsupported finding");
-    if (matchesProductOracle(manifest->manifest(), *execution, blobs))
+    if (matchesExecutionProductOracle(manifest->manifest(), *execution, blobs))
       findings.push_back({evaluation::AbsentFinding{}});
     else
       findings.push_back({evaluation::PresentFinding{{

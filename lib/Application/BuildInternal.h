@@ -44,6 +44,16 @@ private:
 
 llvm::Error invalid(const llvm::Twine &message);
 
+llvm::Expected<dse::PreMappingExplorationOutcome> exploreApplicationPreMapping(
+    const llvm::Module &finalLinkedModule,
+    const ApplicationSourceInvocation &sourceInvocation,
+    llvm::ArrayRef<std::string> operatorProtocolSymbols,
+    const fabric::FinalizedFabricRoot &system, const ResolvedConfig &config,
+    const frontend::PreMappingCompilationOptions &compilationOptions,
+    dse::PreMappingExplorationOptions preMappingOptions,
+    const ArtifactStore &artifacts, const BlobStore &blobs,
+    const ProductOracleContract *sourceOracle = nullptr);
+
 ApplicationPairDecisionDisposition mapIncompleteReasonToPairDisposition(
     const dse::DsePlanIncompleteReason &reason);
 

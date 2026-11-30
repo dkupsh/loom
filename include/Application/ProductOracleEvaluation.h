@@ -18,6 +18,20 @@ struct PreparedProductOracleEvaluation final {
   evaluation::FindingRequestOrdinal functionalMismatchFinding;
 };
 
+enum class ProductOracleComparison {
+  Match,
+  ReturnValueCount,
+  InvalidReturnValue,
+  OutputObservationCount,
+  OutputMismatch,
+};
+
+llvm::Expected<ProductOracleComparison>
+compareProductOracle(const ProductOracleContract &contract,
+                     const sim::CanonicalValueSequence *returnValue,
+                     llvm::ArrayRef<sim::MemoryObservationPayload> memories,
+                     const BlobStore &blobs);
+
 llvm::Error registerProductOracleEvaluationModel();
 
 llvm::Expected<PreparedProductOracleEvaluation>

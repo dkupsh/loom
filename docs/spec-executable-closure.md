@@ -405,8 +405,11 @@ the sources selected by the table match the manifest. Executable artifacts
 identify the resulting linked bytes through their code blob digest.
 
 Generated runtime glue is derived only after the exact SystemMapping has
-selected executable contexts. A host callable may be replaced by Thread
-Dispatch glue only when Canonical Dataflow proves a total value-only boundary:
+selected executable contexts. When translation of selected host control
+externalizes another function, the declaration loses its COMDAT membership.
+COMDAT membership follows the defining module. A host callable may be replaced
+by Thread Dispatch glue only when Canonical Dataflow proves a total value-only
+boundary:
 one rank-zero root occurrence, one direct graph launch, dense value operand and
 result ordinals, and no residual computation between the graph result and the
 callable result. Unsupported shapes fail closed. The original source-facing

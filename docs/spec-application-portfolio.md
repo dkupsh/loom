@@ -318,6 +318,14 @@ interface, and a Blob containing the decoded expected bytes. The source oracle
 file remains the manifest-owned authority; that Blob is derived only after
 digest and exact line/order/extent validation.
 
+For a product execution ABI, `loom-application-build pre-mapping` consumes
+the manifest-projected LLD final link and prepares the same source invocation
+as the Deployment builder. It executes the source entry with the admitted
+cache bytes, warm-up and measured sample counts, and exact output extent.
+The source return value and measured bytes must satisfy the manifest oracle.
+The selected candidate must have equivalent source-backed Dataflow replay.
+The export publishes that candidate's planning root for native import.
+
 A successful decision is published inside
 `loom.application_pair_evidence` version `3.0`. That envelope is the canonical
 join of candidate and analytic-gate inventories, actual Tech/Spatial/System
