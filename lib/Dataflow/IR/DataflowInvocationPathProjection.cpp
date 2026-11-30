@@ -54,8 +54,6 @@ class CallbackEscapeProjection {
   llvm::SmallPtrSet<mlir::Operation *, 32> callbackReachable;
 
   detail::CallbackHeapStorage *getHeapStorage() {
-    if (!boundary.hasAuditedAllocator())
-      return nullptr;
     if (!heapStorage)
       heapStorage.emplace(module, entry, reachable, callbackEntries, boundary,
                           symbols);
@@ -86,8 +84,7 @@ class CallbackEscapeProjection {
           if (store.getAddr() == alias && store.getValue() != alias)
             continue;
           if (store.getValue() == alias)
-            if (auto *heap = getHeapStorage();
-                heap && heap->followStoredAddress(store, addresses))
+            if (getHeapStorage()->followStoredAddress(store, addresses))
               continue;
         }
         if (auto gep = llvm::dyn_cast<mlir::LLVM::GEPOp>(user);
@@ -102,8 +99,7 @@ class CallbackEscapeProjection {
         if (llvm::isa<mlir::LLVM::LifetimeStartOp, mlir::LLVM::LifetimeEndOp>(
                 user))
           continue;
-        if (boundary.hasAuditedAllocator() &&
-            llvm::all_of(user->getOpOperands(), [&](mlir::OpOperand &use) {
+        if (llvm::all_of(user->getOpOperands(), [&](mlir::OpOperand &use) {
               return use.get() != alias ||
                      detail::followBranchOperand(use, [&](mlir::Value target) {
                        addresses.push_back(target);
@@ -152,8 +148,8 @@ class CallbackEscapeProjection {
       if (auto global = symbols.lookupNearestSymbolFrom<mlir::LLVM::GlobalOp>(
               symbol, symbol.getGlobalNameAttr()))
         return followGlobalLoads(global, values, seen);
-    auto *heap = getHeapStorage();
-    return heap && heap->followStoredCallback(store.getAddr(), values);
+    return boundary.hasAuditedAllocator() &&
+           getHeapStorage()->followStoredCallback(store.getAddr(), values);
   }
 
   bool followReturns(mlir::LLVM::LLVMFuncOp callee,
@@ -174,9 +170,8 @@ class CallbackEscapeProjection {
 
   bool followInternalAlias(mlir::LLVM::AliasOp alias,
                            llvm::SmallVectorImpl<mlir::Value> &values) {
-    if (!boundary.hasAuditedAllocator() ||
-        (alias.getLinkage() != mlir::LLVM::Linkage::Internal &&
-         alias.getLinkage() != mlir::LLVM::Linkage::Private))
+    if (alias.getLinkage() != mlir::LLVM::Linkage::Internal &&
+        alias.getLinkage() != mlir::LLVM::Linkage::Private)
       return false;
     auto uses = mlir::SymbolTable::getSymbolUses(alias, module);
     return uses && llvm::all_of(*uses, [&](const auto &use) {

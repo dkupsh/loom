@@ -292,7 +292,8 @@ sourceObservationsFor(
     const ArtifactRootReference &source,
     const ArtifactRootReference &workloadReference,
     const ArtifactRootReference &runtimeInputReference,
-    const sim::ImportedStructuredProgramSimulationInputs &inputs) {
+    const sim::ImportedStructuredProgramSimulationInputs &inputs,
+    InvocationRuntime runtime) {
   StructuredEvaluationInvocationCache *cache =
       detail::currentStructuredEvaluationCache();
   detail::StructuredSourceObservationCacheKey key{source, workloadReference,
@@ -333,7 +334,7 @@ sourceObservationsFor(
   }
 
   auto observations = sim::executeNativeStructuredProgram(
-      inputs.structuredProgram, inputs.workload, inputs.runtimeInput);
+      runtime, inputs.structuredProgram, inputs.workload, inputs.runtimeInput);
   if (!observations)
     return observations.takeError();
   auto value = std::make_shared<const sim::NativeStructuredProgramObservations>(
@@ -390,11 +391,14 @@ evaluate(const EvaluationRequest &request, const CaseArtifactResolution &,
       frontend::structuredProgramArtifactSchema.identity.str(),
       frontend::structuredProgramArtifactSchema.version,
       inputs->structuredProgram.identity()};
+  const auto *runtimeCache = detail::currentStructuredEvaluationCache();
+  const InvocationRuntime runtime =
+      runtimeCache ? runtimeCache->runtime() : InvocationRuntime::AttributeOnly;
   bool mismatch = false;
   std::shared_ptr<const CachedReplayResult> replay;
   if (candidate->identity() == inputs->structuredProgram.identity()) {
     auto sourceObservations = sourceObservationsFor(
-        source, *request.workload(), *request.runtimeInput(), *inputs);
+        source, *request.workload(), *request.runtimeInput(), *inputs, runtime);
     if (!sourceObservations)
       return classifyNativeFailure(sourceObservations.takeError());
   } else {
@@ -447,12 +451,13 @@ evaluate(const EvaluationRequest &request, const CaseArtifactResolution &,
                     OutcomeReason::ExecutionLimitReached}};
       mismatch = replay->kind == ReplayResultKind::Mismatch;
     } else {
-      auto sourceObservations = sourceObservationsFor(
-          source, *request.workload(), *request.runtimeInput(), *inputs);
+      auto sourceObservations =
+          sourceObservationsFor(source, *request.workload(),
+                                *request.runtimeInput(), *inputs, runtime);
       if (!sourceObservations)
         return classifyNativeFailure(sourceObservations.takeError());
       auto selectedObservations = sim::executeSelectedStructuredProgram(
-          *candidate, inputs->structuredProgram, inputs->workload,
+          runtime, *candidate, inputs->structuredProgram, inputs->workload,
           inputs->runtimeInput);
       if (!selectedObservations)
         return classifyNativeFailure(selectedObservations.takeError());

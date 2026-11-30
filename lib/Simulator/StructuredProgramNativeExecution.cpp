@@ -1095,7 +1095,7 @@ struct NativeProgramExecutionResult final {
 };
 
 llvm::Expected<NativeProgramExecutionResult> executePreparedProgramModule(
-    mlir::OwningOpRef<mlir::ModuleOp> module,
+    InvocationRuntime runtime, mlir::OwningOpRef<mlir::ModuleOp> module,
     const frontend::StructuredProgramCandidate &sourceProgram,
     const CanonicalSimulationWorkload &workload,
     const CanonicalSimulationRuntimeInput &runtimeInput,
@@ -1104,7 +1104,8 @@ llvm::Expected<NativeProgramExecutionResult> executePreparedProgramModule(
     const WorkloadBackedSimulationInputCapturePlan *capturePlan = nullptr,
     WorkloadBackedSimulationInputVisitor *captureVisitor = nullptr,
     std::uint64_t maxRetainedCaptureBytes =
-        std::numeric_limits<std::uint64_t>::max()) {
+        std::numeric_limits<std::uint64_t>::max(),
+    llvm::StringRef projectionContractDigest = {}) {
   if (!module)
     return invalid("native execution has no Structured module");
   if ((selectedOperation == nullptr) != (capturePlan == nullptr))
@@ -1198,11 +1199,13 @@ llvm::Expected<NativeProgramExecutionResult> executePreparedProgramModule(
   std::optional<WorkloadCaptureContext> workloadCapture;
   llvm::Error preparation =
       native->withModuleDo([&](llvm::Module &module) -> llvm::Error {
-        auto verifiedAllocator =
-            native_detail::verifyNativeAllocatorRuntime(module);
-        if (!verifiedAllocator)
-          return verifiedAllocator.takeError();
-        allocatorRuntime = std::move(*verifiedAllocator);
+        if (runtime == InvocationRuntime::NativeJit) {
+          auto verifiedAllocator = native_detail::verifyNativeAllocatorRuntime(
+              module, projectionContractDigest);
+          if (!verifiedAllocator)
+            return verifiedAllocator.takeError();
+          allocatorRuntime = std::move(*verifiedAllocator);
+        }
         if (llvm::Error error =
                 detail::retargetStructuredOracle(module, *targetJit))
           return error;
@@ -1246,7 +1249,8 @@ llvm::Expected<NativeProgramExecutionResult> executePreparedProgramModule(
 }
 
 llvm::Expected<NativeStructuredProgramObservations>
-executeProgramModule(const frontend::StructuredProgramCandidate &program,
+executeProgramModule(InvocationRuntime runtime,
+                     const frontend::StructuredProgramCandidate &program,
                      const frontend::StructuredProgramCandidate &sourceProgram,
                      const CanonicalSimulationWorkload &workload,
                      const CanonicalSimulationRuntimeInput &runtimeInput,
@@ -1257,7 +1261,7 @@ executeProgramModule(const frontend::StructuredProgramCandidate &program,
   mlir::OwningOpRef<mlir::ModuleOp> cloned(
       llvm::cast<mlir::ModuleOp>(program.module()->clone()));
   auto result = executePreparedProgramModule(
-      std::move(cloned), sourceProgram, workload, runtimeInput,
+      runtime, std::move(cloned), sourceProgram, workload, runtimeInput,
       profileSourceBlocks ? &program : nullptr, projectOwnership);
   if (!result)
     return result.takeError();
@@ -1268,35 +1272,38 @@ executeProgramModule(const frontend::StructuredProgramCandidate &program,
 
 llvm::Expected<NativeStructuredProgramObservations>
 executeNativeStructuredProgram(
+    InvocationRuntime runtime,
     const frontend::StructuredProgramCandidate &program,
     const CanonicalSimulationWorkload &workload,
     const CanonicalSimulationRuntimeInput &runtimeInput) {
-  return executeProgramModule(program, program, workload, runtimeInput, true,
-                              false);
+  return executeProgramModule(runtime, program, program, workload, runtimeInput,
+                              true, false);
 }
 
 llvm::Expected<NativeStructuredProgramObservations>
 executeSelectedStructuredProgram(
+    InvocationRuntime runtime,
     const frontend::StructuredProgramCandidate &selectedProgram,
     const frontend::StructuredProgramCandidate &sourceProgram,
     const CanonicalSimulationWorkload &workload,
     const CanonicalSimulationRuntimeInput &runtimeInput) {
-  return executeProgramModule(selectedProgram, sourceProgram, workload,
+  return executeProgramModule(runtime, selectedProgram, sourceProgram, workload,
                               runtimeInput, false, true);
 }
 
 llvm::Expected<NativeStructuredProgramObservations>
 executeProfiledSelectedStructuredProgram(
+    InvocationRuntime runtime,
     const frontend::StructuredProgramCandidate &selectedProgram,
     const frontend::StructuredProgramCandidate &sourceProgram,
     const CanonicalSimulationWorkload &workload,
     const CanonicalSimulationRuntimeInput &runtimeInput) {
-  return executeProgramModule(selectedProgram, sourceProgram, workload,
+  return executeProgramModule(runtime, selectedProgram, sourceProgram, workload,
                               runtimeInput, true, true);
 }
 
 llvm::Error visitWorkloadBackedSimulationInputCaptures(
-    mlir::OwningOpRef<mlir::ModuleOp> preparedModule,
+    InvocationRuntime runtime, mlir::OwningOpRef<mlir::ModuleOp> preparedModule,
     mlir::Operation *selectedOperation,
     const WorkloadBackedSimulationInputCapturePlan &plan,
     const frontend::StructuredProgramCandidate &sourceProgram,
@@ -1305,8 +1312,9 @@ llvm::Error visitWorkloadBackedSimulationInputCaptures(
     std::uint64_t maxRetainedCaptureBytes,
     WorkloadBackedSimulationInputVisitor visitor) {
   auto result = executePreparedProgramModule(
-      std::move(preparedModule), sourceProgram, workload, runtimeInput, nullptr,
-      false, selectedOperation, &plan, &visitor, maxRetainedCaptureBytes);
+      runtime, std::move(preparedModule), sourceProgram, workload, runtimeInput,
+      nullptr, false, selectedOperation, &plan, &visitor,
+      maxRetainedCaptureBytes);
   if (!result)
     return result.takeError();
   return llvm::Error::success();
@@ -1316,17 +1324,19 @@ llvm::Error visitWorkloadBackedSimulationInputCaptures(
 
 llvm::Expected<loom::sim::NativeStructuredProgramObservations>
 loom::sim::native_detail::visitProjectedWorkloadBackedSimulationInputCaptures(
-    mlir::OwningOpRef<mlir::ModuleOp> selectedModule,
+    InvocationRuntime runtime, mlir::OwningOpRef<mlir::ModuleOp> selectedModule,
     mlir::Operation *selectedOperation,
     const WorkloadBackedSimulationInputCapturePlan &plan,
     const frontend::StructuredProgramCandidate &sourceProgram,
     const CanonicalSimulationWorkload &workload,
     const CanonicalSimulationRuntimeInput &runtimeInput,
     std::uint64_t maxRetainedCaptureBytes,
-    WorkloadBackedSimulationInputVisitor visitor) {
+    WorkloadBackedSimulationInputVisitor visitor,
+    llvm::StringRef projectionContractDigest) {
   auto result = executePreparedProgramModule(
-      std::move(selectedModule), sourceProgram, workload, runtimeInput, nullptr,
-      true, selectedOperation, &plan, &visitor, maxRetainedCaptureBytes);
+      runtime, std::move(selectedModule), sourceProgram, workload, runtimeInput,
+      nullptr, true, selectedOperation, &plan, &visitor,
+      maxRetainedCaptureBytes, projectionContractDigest);
   if (!result)
     return result.takeError();
   return std::move(result->observations);

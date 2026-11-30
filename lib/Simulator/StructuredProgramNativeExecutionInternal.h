@@ -147,14 +147,15 @@ void bindWorkloadCaptureAllocationBases(mlir::ModuleOp module,
 
 llvm::Expected<NativeStructuredProgramObservations>
 visitProjectedWorkloadBackedSimulationInputCaptures(
-    mlir::OwningOpRef<mlir::ModuleOp> selectedModule,
+    InvocationRuntime runtime, mlir::OwningOpRef<mlir::ModuleOp> selectedModule,
     mlir::Operation *selectedOperation,
     const WorkloadBackedSimulationInputCapturePlan &plan,
     const frontend::StructuredProgramCandidate &sourceProgram,
     const CanonicalSimulationWorkload &workload,
     const CanonicalSimulationRuntimeInput &runtimeInput,
     std::uint64_t maxRetainedCaptureBytes,
-    WorkloadBackedSimulationInputVisitor visitor);
+    WorkloadBackedSimulationInputVisitor visitor,
+    llvm::StringRef projectionContractDigest);
 
 } // namespace loom::sim::native_detail
 

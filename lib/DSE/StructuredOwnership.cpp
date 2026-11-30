@@ -283,14 +283,14 @@ generateStructuredOwnershipCandidatesImpl(
     if (!publishedRuntimeInput)
       return publishedRuntimeInput.takeError();
     auto sourceObservations = sim::executeNativeStructuredProgram(
-        sourceProgram, workload, runtimeInput);
+        options.runtime, sourceProgram, workload, runtimeInput);
     if (!sourceObservations)
       return sourceObservations.takeError();
     if (parent.identity() == sourceProgram.identity()) {
       ownedParentObservations.emplace(std::move(*sourceObservations));
     } else {
       auto observations = sim::executeProfiledSelectedStructuredProgram(
-          parent, sourceProgram, workload, runtimeInput);
+          options.runtime, parent, sourceProgram, workload, runtimeInput);
       if (!observations)
         return observations.takeError();
       ownedParentObservations.emplace(std::move(*observations));

@@ -23,14 +23,18 @@ namespace loom::sim {
 
 llvm::json::Object nativeAllocatorRuntimeEvidenceJson(
     const NativeAllocatorRuntimeEvidence &proof) {
-  return llvm::json::Object{{"libc_path", proof.libcPath},
+  llvm::json::Object result{{"libc_path", proof.libcPath},
                             {"libc_sha256", proof.libcSha256},
                             {"libstdcxx_path", proof.libstdcxxPath},
                             {"libstdcxx_sha256", proof.libstdcxxSha256},
+                            {"classifier_digest", proof.classifierDigest},
                             {"malloc_debug_loaded", false},
                             {"ld_preload_empty", true},
                             {"ld_audit_empty", true},
                             {"allocator_interposed", false}};
+  if (proof.projectionContractDigest)
+    result["projection_contract_digest"] = *proof.projectionContractDigest;
+  return result;
 }
 
 namespace native_detail {
@@ -159,21 +163,16 @@ int inspectLibrary(dl_phdr_info *info, std::size_t, void *context) {
 } // namespace
 
 llvm::Expected<std::optional<NativeAllocatorRuntimeEvidence>>
-verifyNativeAllocatorRuntime(const llvm::Module &module) {
-  if (!module.getModuleInlineAsm().empty())
+verifyNativeAllocatorRuntime(const llvm::Module &module,
+                             llvm::StringRef projectionContractDigest) {
+  const auto contract = classifyNativeAllocatorContract(module);
+  if (projectionContractDigest.empty() && !contract.requiresRuntimeCheck())
     return std::nullopt;
-  bool required = false;
-  for (const auto &symbol : nativeAllocatorSymbols) {
-    const auto *value = module.getNamedValue(symbol.name);
-    if (!value)
-      continue;
-    if (!value->isDeclaration())
-      return std::nullopt;
-    required |=
-        symbol.kind != NativeAllocatorSymbolKind::Hook && !value->use_empty();
-  }
-  if (!required)
-    return std::nullopt;
+  std::string digest = contract.digest();
+  if (!projectionContractDigest.empty() &&
+      (!contract.eligible() || digest != projectionContractDigest))
+    return refusal(
+        "native module differs from its projected allocator contract");
 
 #if defined(__linux__) && defined(__x86_64__)
   for (const char *name : {"LD_PRELOAD", "LD_AUDIT"})
@@ -206,9 +205,15 @@ verifyNativeAllocatorRuntime(const llvm::Module &module) {
       return refusal("allocator symbol has an interposing provider: " +
                      symbol.name);
   }
-  return NativeAllocatorRuntimeEvidence{libcPath.str(), libcSha256.str(),
-                                        libstdcxxPath.str(),
-                                        libstdcxxSha256.str()};
+  return NativeAllocatorRuntimeEvidence{
+      libcPath.str(),
+      libcSha256.str(),
+      libstdcxxPath.str(),
+      libstdcxxSha256.str(),
+      std::move(digest),
+      projectionContractDigest.empty()
+          ? std::nullopt
+          : std::optional<std::string>(projectionContractDigest.str())};
 #else
   return refusal("the audited allocator requires a Linux x86-64 host");
 #endif

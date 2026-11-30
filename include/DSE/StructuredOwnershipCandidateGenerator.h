@@ -25,6 +25,7 @@ inline constexpr CandidateGeneratorKind
 
 class ResolvedStructuredOwnershipGeneratorConfigView final {
 public:
+  InvocationRuntime runtime() const { return runtime_; }
   std::uint64_t scopeExpansionLimit() const { return scopeExpansionLimit_; }
   std::optional<std::uint64_t> maximumMaterializationAttempts() const {
     return maximumMaterializationAttempts_;
@@ -42,17 +43,18 @@ public:
 
 private:
   ResolvedStructuredOwnershipGeneratorConfigView(
-      std::uint64_t scopeExpansionLimit,
+      InvocationRuntime runtime, std::uint64_t scopeExpansionLimit,
       std::optional<std::uint64_t> maximumMaterializationAttempts,
       std::vector<frontend::StructuredEntityRef> protocolCallableRoots,
       StructuredOwnershipGenerationIntent generationIntent,
       std::vector<std::uint8_t> canonicalBytes, ComponentViewDigest digest)
-      : scopeExpansionLimit_(scopeExpansionLimit),
+      : runtime_(runtime), scopeExpansionLimit_(scopeExpansionLimit),
         maximumMaterializationAttempts_(maximumMaterializationAttempts),
         protocolCallableRoots_(std::move(protocolCallableRoots)),
         generationIntent_(generationIntent),
         canonicalBytes_(std::move(canonicalBytes)), digest_(digest) {}
 
+  InvocationRuntime runtime_;
   std::uint64_t scopeExpansionLimit_;
   std::optional<std::uint64_t> maximumMaterializationAttempts_;
   std::vector<frontend::StructuredEntityRef> protocolCallableRoots_;
@@ -62,7 +64,8 @@ private:
 
   friend llvm::Expected<ResolvedStructuredOwnershipGeneratorConfigView>
   projectResolvedStructuredOwnershipGeneratorConfigView(
-      const ResolvedConfig &, llvm::ArrayRef<frontend::StructuredEntityRef>,
+      const ResolvedConfig &, InvocationRuntime,
+      llvm::ArrayRef<frontend::StructuredEntityRef>,
       StructuredOwnershipGenerationIntent, std::optional<std::uint64_t>);
   friend llvm::Expected<ResolvedStructuredOwnershipGeneratorConfigView>
   adoptResolvedStructuredOwnershipGeneratorConfigView(
@@ -75,12 +78,11 @@ resolvedStructuredOwnershipGeneratorConfigSchemaBytes();
 
 llvm::Expected<ResolvedStructuredOwnershipGeneratorConfigView>
 projectResolvedStructuredOwnershipGeneratorConfigView(
-    const ResolvedConfig &config,
+    const ResolvedConfig &config, InvocationRuntime runtime,
     llvm::ArrayRef<frontend::StructuredEntityRef> protocolCallableRoots = {},
     StructuredOwnershipGenerationIntent generationIntent =
         StructuredOwnershipGenerationIntent::Balanced,
-    std::optional<std::uint64_t> maximumMaterializationAttempts =
-        std::nullopt);
+    std::optional<std::uint64_t> maximumMaterializationAttempts = std::nullopt);
 
 llvm::Expected<ResolvedStructuredOwnershipGeneratorConfigView>
 adoptResolvedStructuredOwnershipGeneratorConfigView(

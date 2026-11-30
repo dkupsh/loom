@@ -116,6 +116,8 @@ struct NativeAllocatorRuntimeEvidence final {
   std::string libcSha256;
   std::string libstdcxxPath;
   std::string libstdcxxSha256;
+  std::string classifierDigest;
+  std::optional<std::string> projectionContractDigest;
 };
 
 llvm::json::Object
@@ -191,6 +193,7 @@ struct WorkloadBackedSimulationInputCapturePlan final {
 /// before retargeting an ephemeral module clone to the host JIT.
 llvm::Expected<NativeStructuredProgramObservations>
 executeNativeStructuredProgram(
+    InvocationRuntime runtime,
     const frontend::StructuredProgramCandidate &program,
     const CanonicalSimulationWorkload &workload,
     const CanonicalSimulationRuntimeInput &runtimeInput);
@@ -202,6 +205,7 @@ executeNativeStructuredProgram(
 /// or execute the Canonical Dataflow projection in place of the candidate.
 llvm::Expected<NativeStructuredProgramObservations>
 executeSelectedStructuredProgram(
+    InvocationRuntime runtime,
     const frontend::StructuredProgramCandidate &selectedProgram,
     const frontend::StructuredProgramCandidate &sourceProgram,
     const CanonicalSimulationWorkload &workload,
@@ -213,6 +217,7 @@ executeSelectedStructuredProgram(
 /// a profile Artifact or make block counts persistent candidate state.
 llvm::Expected<NativeStructuredProgramObservations>
 executeProfiledSelectedStructuredProgram(
+    InvocationRuntime runtime,
     const frontend::StructuredProgramCandidate &selectedProgram,
     const frontend::StructuredProgramCandidate &sourceProgram,
     const CanonicalSimulationWorkload &workload,
@@ -223,7 +228,7 @@ executeProfiledSelectedStructuredProgram(
 /// nested calls; completed invocations are released immediately after the
 /// visitor returns. The source program still executes exactly once.
 llvm::Error visitWorkloadBackedSimulationInputCaptures(
-    mlir::OwningOpRef<mlir::ModuleOp> preparedModule,
+    InvocationRuntime runtime, mlir::OwningOpRef<mlir::ModuleOp> preparedModule,
     mlir::Operation *selectedOperation,
     const WorkloadBackedSimulationInputCapturePlan &plan,
     const frontend::StructuredProgramCandidate &sourceProgram,

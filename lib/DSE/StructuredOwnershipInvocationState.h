@@ -129,6 +129,7 @@ public:
         sharedEvaluation(sharedEvaluation), executionControl(executionControl),
         generationParentFunctionallyVerified(
             generationParentFunctionallyVerified),
+        localEvaluationCache(runtime),
         structuredCandidates(&artifactRootReferenceLess),
         materialized(&artifactRootReferenceLess),
         specialMathMechanicalParents(&artifactRootReferenceLess),

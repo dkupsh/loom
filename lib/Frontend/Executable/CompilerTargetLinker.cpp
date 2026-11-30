@@ -77,13 +77,21 @@ createWorkspaceFile(llvm::StringRef directory, llvm::StringRef model,
 } // namespace
 
 llvm::Error requireGuestDeallocatorProviders(const llvm::Module &module) {
-  for (const auto &symbol : nativeAllocatorSymbols) {
-    if (symbol.kind != NativeAllocatorSymbolKind::Deallocator)
+  std::bitset<std::size(nativeAllocatorSymbols)> imported, defined;
+  for (const auto &value : module.global_values()) {
+    const auto *symbol = findNativeAllocatorSymbol(value.getName());
+    if (!symbol || symbol->kind != NativeAllocatorSymbolKind::Deallocator)
       continue;
-    auto *value = module.getNamedValue(symbol.name);
-    if (value && value->isDeclaration() && !value->use_empty())
-      return llvm::make_error<CompilerTargetDeallocatorUnavailable>(symbol.name);
+    if (!value.isDeclaration())
+      defined.set(symbol - nativeAllocatorSymbols);
+    else if (!value.use_empty())
+      imported.set(symbol - nativeAllocatorSymbols);
   }
+  const auto unresolved = imported & ~defined;
+  for (auto [index, symbol] : llvm::enumerate(nativeAllocatorSymbols))
+    if (unresolved.test(index))
+      return llvm::make_error<CompilerTargetDeallocatorUnavailable>(
+          symbol.name);
   return llvm::Error::success();
 }
 
@@ -152,16 +160,8 @@ llvm::Expected<std::vector<std::uint8_t>> linkCompilerTargetExecutable(
   llvm::raw_svector_ostream stderrStream(stderrStorage);
   const lld::Result result = lld::lldMain(arguments, stdoutStream, stderrStream,
                                           {{lld::Gnu, &lld::elf::link}});
-  if (result.retCode != 0) {
-    llvm::SmallVector<llvm::StringRef> lines;
-    stderrStream.str().split(lines, '\n');
-    for (auto line : lines)
-      if (line.consume_front("ld.lld: error: undefined symbol: "))
-        if (const auto *symbol = findNativeAllocatorSymbol(line.trim());
-            symbol && symbol->kind == NativeAllocatorSymbolKind::Deallocator)
-          return llvm::make_error<CompilerTargetDeallocatorUnavailable>(symbol->name);
+  if (result.retCode != 0)
     return invalid("LLD failed: " + stderrStream.str());
-  }
   if (!result.canRunAgain)
     return invalid("LLD completed without preserving reentrant state");
 

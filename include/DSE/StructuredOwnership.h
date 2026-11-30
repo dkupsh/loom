@@ -48,6 +48,13 @@ struct StructuredOwnershipTopKSelection final {
 };
 
 struct StructuredOwnershipExplorationOptions final {
+  StructuredOwnershipExplorationOptions(
+      InvocationRuntime runtime,
+      lowering::CanonicalDataflowLoweringOptions lowering,
+      StructuredOwnershipTopKSelection selection, std::uint32_t workers = 1)
+      : runtime(runtime), lowering(lowering), selection(selection),
+        candidateWorkerCount(workers) {}
+
   InvocationRuntime runtime;
   lowering::CanonicalDataflowLoweringOptions lowering;
   StructuredOwnershipTopKSelection selection;

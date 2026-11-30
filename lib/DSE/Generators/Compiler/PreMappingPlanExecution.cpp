@@ -630,7 +630,7 @@ llvm::Expected<OwnershipSelectionOutcome> exploreOwnershipCandidates(
   if (!analyticGate)
     return analyticGate.takeError();
   auto generatorConfig = projectResolvedStructuredOwnershipGeneratorConfigView(
-      config, options.protocolCallableRoots, ownershipIntent,
+      config, options.runtime, options.protocolCallableRoots, ownershipIntent,
       ownershipMaterializationAttemptLimit);
   if (!generatorConfig)
     return generatorConfig.takeError();

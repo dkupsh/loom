@@ -1540,18 +1540,30 @@ module {
           !callbackPaths && llvm::errorToErrorCode(callbackPaths.takeError()) ==
                                 std::errc::not_supported,
           "an escaping callback acquired a finite invocation path");
-  for (const char *entry :
-       {"unknown_entry", "recursive_entry", "owner_with_recursive_descendant",
-        "escaped_callback_entry", "callback_only_entry", "stored_callback_entry",
-        "global_callback_entry", "chained_callback_entry",
-        "inline_assembly_entry", "assembly_callback_entry"}) {
-    auto unproved = view.projectRootThreadLaunchesReachableFromAbiEntry(
-        entry, loom::InvocationRuntime::AttributeOnly);
-    require(test, !unproved, "an unproved closure was admitted");
-    require(test, llvm::errorToErrorCode(unproved.takeError()) ==
-                      std::errc::not_supported,
-            "an unproved closure lost its unsupported result");
-  }
+  auto checkNegativeEntries = [&](const auto &negativeView,
+                                  loom::InvocationRuntime runtime) {
+    for (const char *entry :
+         {"unknown_entry", "recursive_entry", "owner_with_recursive_descendant",
+          "escaped_callback_entry", "callback_only_entry",
+          "stored_callback_entry", "global_callback_entry",
+          "chained_callback_entry", "inline_assembly_entry",
+          "assembly_callback_entry"}) {
+      auto unproved =
+          negativeView.projectRootThreadLaunchesReachableFromAbiEntry(entry,
+                                                                      runtime);
+      require(test, !unproved, "an unproved closure was admitted");
+      require(test,
+              llvm::errorToErrorCode(unproved.takeError()) ==
+                  std::errc::not_supported,
+              "an unproved closure lost its unsupported result");
+    }
+  };
+  checkNegativeEntries(view, loom::InvocationRuntime::AttributeOnly);
+  const auto withAllocator =
+      finalize(test, source.substr(0, source.find_last_of('}')) +
+                         "llvm.func @malloc(i64) -> !llvm.ptr }");
+  checkNegativeEntries(withAllocator.view(),
+                       loom::InvocationRuntime::NativeJit);
 
   std::string moduleAssemblySource = source;
   moduleAssemblySource.replace(
@@ -1625,6 +1637,12 @@ module {
       test,
       heapCallback + "llvm.func @free(%memory: !llvm.ptr) { llvm.return } }");
   requireHeapRefusal(replacement, loom::InvocationRuntime::NativeJit);
+  auto linkerNamedReplacement = finalize(
+      test,
+      heapCallback +
+          R"mlir(llvm.func @"\01free"(%memory: !llvm.ptr) { llvm.return } })mlir");
+  requireHeapRefusal(linkerNamedReplacement,
+                     loom::InvocationRuntime::NativeJit);
   auto hook =
       finalize(test, heapCallback +
                          "llvm.mlir.global internal @__free_hook() : !llvm.ptr "
@@ -1646,7 +1664,19 @@ module {
   auto storageLeak = finalize(test, escapedStorage + "}");
   requireHeapRefusal(storageLeak, loom::InvocationRuntime::NativeJit);
 
-  auto constructed = finalize(test, modulePrefix + R"mlir(
+  auto escapedAddress = heapCallback;
+  escapedAddress.insert(
+      escapedAddress.find("    llvm.call @_ZdlPvm(%heap"),
+      R"mlir(    %address_bits = llvm.ptrtoaddr %heap : !llvm.ptr to i64
+    %escaped = llvm.inttoptr %address_bits : i64 to !llvm.ptr
+    llvm.call @dispatch(%escaped) : (!llvm.ptr) -> ()
+)mlir");
+  auto addressLeak = finalize(test, escapedAddress + "}");
+  requireHeapRefusal(addressLeak, loom::InvocationRuntime::NativeJit);
+
+  const std::string allocatorPrefix =
+      modulePrefix + "llvm.func @malloc(i64) -> !llvm.ptr\n";
+  auto constructed = finalize(test, allocatorPrefix + R"mlir(
   llvm.mlir.global internal @constructor_slot() : !llvm.ptr {
     %null = llvm.mlir.zero : !llvm.ptr
     llvm.return %null : !llvm.ptr
@@ -1671,41 +1701,33 @@ module {
   }
 }
 )mlir");
-  auto unproved =
-      constructed.view().projectRootThreadLaunchesReachableFromAbiEntry(
-          "constructor_slot_entry", loom::InvocationRuntime::AttributeOnly);
-  require(test, !unproved &&
-                    llvm::errorToErrorCode(unproved.takeError()) ==
-                        std::errc::not_supported,
-          "a callback stored by a constructor acquired a finite entry path");
-
-  auto destroyed = finalize(test, modulePrefix + R"mlir(
+  auto destroyed = finalize(test, allocatorPrefix + R"mlir(
   llvm.mlir.global_dtors dtors = [@callback_bridge], priorities = [0 : i32],
       data = [#llvm.zero]
 }
 )mlir");
-  auto destructorPaths =
-      destroyed.view().projectRootThreadLaunchesReachableFromAbiEntry(
-          "absent_entry", loom::InvocationRuntime::AttributeOnly);
-  require(test, !destructorPaths &&
-                    llvm::errorToErrorCode(destructorPaths.takeError()) ==
-                        std::errc::not_supported,
-          "a destructor could reach an owner outside the ABI invocation");
-
-  auto equivalent = finalize(test, modulePrefix + R"mlir(
+  auto equivalent = finalize(test, allocatorPrefix + R"mlir(
   llvm.func @refer_to_callback() -> !llvm.ptr {
     %callback = llvm.dso_local_equivalent @callback_bridge : !llvm.ptr
     llvm.return %callback : !llvm.ptr
   }
 }
 )mlir");
-  auto equivalentPaths =
-      equivalent.view().projectRootThreadLaunchesReachableFromAbiEntry(
-          "absent_entry", loom::InvocationRuntime::AttributeOnly);
-  require(test, !equivalentPaths &&
-                    llvm::errorToErrorCode(equivalentPaths.takeError()) ==
-                        std::errc::not_supported,
-          "an untracked function-symbol use acquired a finite entry path");
+  for (auto runtime : {loom::InvocationRuntime::AttributeOnly,
+                       loom::InvocationRuntime::NativeJit}) {
+    for (auto [candidate, entry] :
+         {std::pair{&constructed, "constructor_slot_entry"},
+          std::pair{&destroyed, "absent_entry"},
+          std::pair{&equivalent, "absent_entry"}}) {
+      auto outcome =
+          candidate->view().projectRootThreadLaunchesReachableFromAbiEntry(
+              entry, runtime);
+      require(test,
+              !outcome && llvm::errorToErrorCode(outcome.takeError()) ==
+                              std::errc::not_supported,
+              "an untracked function-symbol use acquired a finite entry path");
+    }
+  }
 
   // A shared acyclic closure below the root has one root path, regardless of
   // the number of syntactic paths through its ordinary helper functions.

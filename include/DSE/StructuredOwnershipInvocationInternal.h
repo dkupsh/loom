@@ -80,6 +80,8 @@ public:
   static llvm::Expected<StructuredOwnershipPreparedSource>
   preparedSource(const StructuredOwnershipInvocation &invocation);
 
+  static InvocationRuntime
+  runtime(const StructuredOwnershipInvocation &invocation);
   static const ResolvedConfig &
   config(const StructuredOwnershipInvocation &invocation);
   static const lowering::CanonicalDataflowLoweringOptions &

@@ -18,7 +18,6 @@ namespace dataflow::detail {
 namespace {
 
 constexpr unsigned maxOffsetsPerObject = 12;
-constexpr unsigned maxPropagationPasses = 32;
 
 bool isPointer(mlir::Type type) {
   auto pointer = llvm::dyn_cast<mlir::LLVM::LLVMPointerType>(type);
@@ -205,7 +204,13 @@ bool CallbackHeapStorage::mergeOrigins(Origins &current,
 }
 
 bool CallbackHeapStorage::merge(mlir::Value result, const Origins &incoming) {
-  return isPointer(result.getType()) && mergeOrigins(origins[result], incoming);
+  if (!isPointer(result.getType()) || !mergeOrigins(origins[result], incoming))
+    return false;
+  if (pending)
+    for (mlir::Operation *user : result.getUsers())
+      if (auto found = operationOrder.find(user); found != operationOrder.end())
+        pending->insert(found->second);
+  return true;
 }
 
 CallbackHeapStorage::Origins
@@ -392,12 +397,15 @@ CallbackHeapStorage::CallbackHeapStorage(
       symbols(symbols), layout(module) {
   returnsToUnknown.insert(entry);
   returnsToUnknown.insert(callbackEntries.begin(), callbackEntries.end());
-  for (auto *owner : reachable) {
-    auto function = llvm::cast<mlir::LLVM::LLVMFuncOp>(owner);
-    if (returnsToUnknown.contains(owner))
+  llvm::SmallVector<mlir::Operation *> operations;
+  for (auto function : module.getOps<mlir::LLVM::LLVMFuncOp>()) {
+    if (!reachable.contains(function))
+      continue;
+    if (returnsToUnknown.contains(function))
       for (auto argument : function.getArguments())
         merge(argument, {{}, true});
     function.walk([&](mlir::Operation *op) {
+      operationOrder.try_emplace(op, operations.size());
       operations.push_back(op);
       if (auto store = llvm::dyn_cast<mlir::LLVM::StoreOp>(op))
         stores.push_back(store);
@@ -426,8 +434,16 @@ CallbackHeapStorage::CallbackHeapStorage(
         }
     });
   }
-  for (unsigned pass = 0; pass != maxPropagationPasses; ++pass) {
-    complete = true;
+  std::set<unsigned> worklist;
+  for (unsigned ordinal = 0; ordinal != operations.size(); ++ordinal)
+    worklist.insert(ordinal);
+  pending = &worklist;
+  bool memoryChanged = true;
+  // Store addresses, stored pointer values, and transfer destinations are
+  // dependencies of pointer loads and call-site accessor projections.
+  // Rebuild that index after draining scalar SSA dependencies.
+  while (memoryChanged) {
+    memoryChanged = false;
     writes.clear();
     for (auto store : stores)
       for (auto location : get(store.getAddr()).locations)
@@ -436,25 +452,45 @@ CallbackHeapStorage::CallbackHeapStorage(
     for (auto *transfer : transfers)
       for (auto location : get(transfer->getOperand(0)).locations)
         copiedObjects.insert(location.object);
-    bool changed = false;
-    for (auto *op : operations)
-      changed |= propagate(op);
-    if (changed)
-      continue;
-    for (const auto &[value, points] : origins) {
-      llvm::SmallPtrSet<mlir::Value, 4> seen;
-      for (const Location &location : points.locations)
-        if (seen.insert(location.object).second)
-          aliases[location.object].push_back(value);
+    for (auto [ordinal, op] : llvm::enumerate(operations)) {
+      auto load = llvm::dyn_cast<mlir::LLVM::LoadOp>(op);
+      if ((load && isPointer(load.getType())) ||
+          projectedAccessors.contains(op))
+        worklist.insert(ordinal);
     }
-    return;
+    while (!worklist.empty()) {
+      auto first = worklist.begin();
+      auto *op = operations[*first];
+      worklist.erase(first);
+      // Memory operations already queued at the start may also have been
+      // affected by an earlier value update during this same drain.
+      memoryChanged |= llvm::isa<mlir::LLVM::StoreOp>(op) || isTransfer(op);
+      propagate(op);
+    }
   }
-  complete = false;
+  pending = nullptr;
+  operationOrder.clear();
+
+  auto record = [&](mlir::Value value) {
+    llvm::SmallPtrSet<mlir::Value, 4> seen;
+    for (const Location &location : get(value).locations)
+      if (seen.insert(location.object).second)
+        aliases[location.object].push_back(value);
+  };
+  for (auto *op : operations) {
+    for (auto result : op->getResults())
+      record(result);
+    for (auto &region : op->getRegions())
+      for (auto &block : region)
+        for (auto argument : block.getArguments())
+          record(argument);
+  }
 }
 
 CallbackHeapStorage::~CallbackHeapStorage() = default;
 
-bool CallbackHeapStorage::isDistanceOnly(mlir::Value distance) const {
+bool CallbackHeapStorage::isDistanceOnly(mlir::Value distance,
+                                         bool address) const {
   llvm::SmallPtrSet<mlir::Value, 16> seen;
   llvm::SmallVector<mlir::Value> pending{distance};
   while (!pending.empty()) {
@@ -465,10 +501,21 @@ bool CallbackHeapStorage::isDistanceOnly(mlir::Value distance) const {
       auto *op = use.getOwner();
       if (llvm::isa<mlir::LLVM::ICmpOp, mlir::arith::CmpIOp>(op))
         continue;
+      if (address && value == distance) {
+        if (!llvm::isa<mlir::LLVM::SubOp, mlir::arith::SubIOp>(op))
+          return false;
+        auto opposite = op->getOperand(1 - use.getOperandNumber());
+        if (!opposite.getDefiningOp<mlir::LLVM::PtrToAddrOp>() &&
+            !opposite.getDefiningOp<mlir::LLVM::PtrToIntOp>())
+          return false;
+      }
       if (auto gep = llvm::dyn_cast<mlir::LLVM::GEPOp>(op))
         if (gep.getBase() != value)
           continue;
-      if (llvm::isa<mlir::LLVM::SubOp, mlir::arith::SubIOp>(op)) {
+      if (llvm::isa<mlir::LLVM::SubOp, mlir::arith::SubIOp, mlir::arith::AddIOp,
+                    mlir::arith::ShLIOp, mlir::arith::ShRSIOp,
+                    mlir::arith::ShRUIOp, mlir::arith::MaxUIOp,
+                    mlir::arith::MinUIOp, mlir::arith::SelectOp>(op)) {
         pending.push_back(op->getResult(0));
         continue;
       }
@@ -483,7 +530,12 @@ bool CallbackHeapStorage::isDistanceOnly(mlir::Value distance) const {
       if (auto call = llvm::dyn_cast<mlir::CallOpInterface>(op)) {
         auto callee = llvm::dyn_cast_or_null<mlir::LLVM::LLVMFuncOp>(
             call.resolveCallableInTable(&symbols));
-        if (boundary.isDeallocator(callee))
+        const auto arguments = call.getArgOperands();
+        if (!arguments.empty() &&
+            use.getOperandNumber() >= arguments.getBeginOperandIndex() &&
+            (boundary.isAllocator(callee) ||
+             (boundary.isDeallocator(callee) &&
+              use.getOperandNumber() != arguments.getBeginOperandIndex())))
           continue;
       }
       return false;
@@ -498,8 +550,10 @@ bool CallbackHeapStorage::isClosedAddressUse(
   auto *op = use.getOwner();
   const unsigned ordinal = use.getOperandNumber();
   if (llvm::isa<mlir::LLVM::ICmpOp, mlir::LLVM::LifetimeStartOp,
-                mlir::LLVM::LifetimeEndOp, mlir::LLVM::PtrToAddrOp>(op))
+                mlir::LLVM::LifetimeEndOp>(op))
     return true;
+  if (auto address = llvm::dyn_cast<mlir::LLVM::PtrToAddrOp>(op))
+    return isDistanceOnly(address.getResult(), /*address=*/true);
   if (auto integer = llvm::dyn_cast<mlir::LLVM::PtrToIntOp>(op))
     return llvm::all_of(integer.getResult().getUsers(), [&](mlir::Operation
                                                                 *user) {
@@ -596,8 +650,6 @@ bool CallbackHeapStorage::followContent(
 
 bool CallbackHeapStorage::followStoredCallback(
     mlir::Value address, llvm::SmallVectorImpl<mlir::Value> &values) const {
-  if (!complete)
-    return false;
   auto storage = get(address);
   if (storage.unknown || storage.locations.empty())
     return false;
@@ -640,7 +692,7 @@ bool CallbackHeapStorage::closeObjects(llvm::ArrayRef<mlir::Value> contents,
 bool CallbackHeapStorage::followStoredAddress(
     mlir::LLVM::StoreOp store,
     llvm::SmallVectorImpl<mlir::Value> &addresses) const {
-  if (!complete || !isOrdinary(store) || !isPointer(store.getValue().getType()))
+  if (!isOrdinary(store) || !isPointer(store.getValue().getType()))
     return false;
   auto destination = get(store.getAddr());
   if (destination.unknown || destination.locations.empty())

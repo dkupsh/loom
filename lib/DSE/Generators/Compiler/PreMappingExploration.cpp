@@ -360,12 +360,14 @@ exploreStructuredCompilationToPreMapping(
   // provider dispatch.
   ++frontierAccounting.sourceObservations.planned;
   ++frontierAccounting.sourceObservations.reserved;
-  evaluation::models::StructuredEvaluationInvocationCache evaluationCache;
+  evaluation::models::StructuredEvaluationInvocationCache evaluationCache(
+      options.ownership.runtime);
   auto sourceObservations =
       [&]() -> llvm::Expected<sim::NativeStructuredProgramObservations> {
     WorkTimer timer(frontierAccounting.sourceObservations);
     auto observations = sim::executeNativeStructuredProgram(
-        compilation.structuredProgram, workload, runtimeInput);
+        options.ownership.runtime, compilation.structuredProgram, workload,
+        runtimeInput);
     if (!observations)
       return observations.takeError();
     evaluation::models::StructuredEvaluationInvocationCacheScope cacheScope(

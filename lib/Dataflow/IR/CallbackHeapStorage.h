@@ -10,6 +10,7 @@
 
 #include <memory>
 #include <optional>
+#include <set>
 
 namespace dataflow::detail {
 
@@ -41,7 +42,8 @@ class CallbackHeapStorage {
   llvm::DenseMap<mlir::Operation *, llvm::SmallVector<mlir::Value>> callResults;
   llvm::SmallPtrSet<mlir::Value, 8> heapObjects;
   llvm::SmallPtrSet<mlir::Operation *, 16> returnsToUnknown;
-  llvm::SmallVector<mlir::Operation *> operations;
+  llvm::DenseMap<mlir::Operation *, unsigned> operationOrder;
+  std::set<unsigned> *pending = nullptr;
   struct StoreLocation {
     std::optional<int64_t> offset;
     mlir::LLVM::StoreOp store;
@@ -51,7 +53,6 @@ class CallbackHeapStorage {
   llvm::SmallPtrSet<mlir::Operation *, 8> projectedAccessors;
   llvm::SmallPtrSet<mlir::Value, 8> copiedObjects;
   llvm::SmallVector<mlir::Operation *> transfers;
-  bool complete = false;
 
   Origins get(mlir::Value value) const;
   static bool mergeOrigins(Origins &current, const Origins &incoming);
@@ -66,7 +67,7 @@ class CallbackHeapStorage {
   bool copiesWithinHeap(mlir::LLVM::StoreOp store) const;
   bool tracksStoredPointerLoads(mlir::LLVM::StoreOp store,
                                const Location &destination) const;
-  bool isDistanceOnly(mlir::Value distance) const;
+  bool isDistanceOnly(mlir::Value distance, bool address = false) const;
   bool isClosedAddressUse(mlir::OpOperand &use, bool containsCallback,
                           llvm::SmallVectorImpl<mlir::Value> &objects) const;
   bool closeObjects(llvm::ArrayRef<mlir::Value> contents,

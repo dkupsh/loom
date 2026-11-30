@@ -177,12 +177,13 @@ makeSourceSimulationInputs(const frontend::StructuredProgramCandidate &program,
 }
 
 llvm::Error
-verifyProductSourceOracle(const frontend::StructuredProgramCandidate &program,
+verifyProductSourceOracle(InvocationRuntime runtime,
+                          const frontend::StructuredProgramCandidate &program,
                           const SourceSimulationInputs &inputs,
                           const ProductOracleContract &oracle,
                           const BlobStore &blobs) {
-  auto observed = sim::executeNativeStructuredProgram(program, inputs.workload,
-                                                      inputs.runtimeInput);
+  auto observed = sim::executeNativeStructuredProgram(
+      runtime, program, inputs.workload, inputs.runtimeInput);
   if (!observed)
     return observed.takeError();
   const auto &result = observed->returnValue;
@@ -235,7 +236,8 @@ llvm::Expected<dse::PreMappingExplorationOutcome> exploreApplicationPreMapping(
     return sourceInputs.takeError();
   if (sourceOracle)
     if (llvm::Error error = verifyProductSourceOracle(
-            source->structuredProgram, *sourceInputs, *sourceOracle, blobs))
+            preMappingOptions.ownership.runtime, source->structuredProgram,
+            *sourceInputs, *sourceOracle, blobs))
       return std::move(error);
   return dse::exploreStructuredCompilationToPreMapping(
       std::move(*source), sourceInputs->workload, sourceInputs->runtimeInput,
@@ -368,9 +370,9 @@ llvm::Expected<ApplicationBuildPreparationOutcome> prepareApplicationBuildImpl(
     const ArtifactStore &artifacts, const BlobStore &blobs) {
   ApplicationBuildOperationTimer timer(
       ApplicationBuildOperation::ApplicationPreparation);
-  if (request.preMappingOptions.ownership.runtime !=
-      InvocationRuntime::AttributeOnly)
-    return invalid("application deployment requires the static guest runtime");
+  // The final source link owns guest allocator imports. Deployment lowering
+  // adds only dispatch glue and the fixed freestanding runtime, neither of
+  // which introduces these imports.
   if (llvm::Error error = requireGuestDeallocatorProviders(finalLinkedModule))
     return error;
   if (llvm::Error error = dse::registerProductionDseOwners())
@@ -948,10 +950,12 @@ llvm::Expected<ApplicationBuildPreparationOutcome> prepareApplicationBuildImpl(
       if (pending->compilation.functionalReplay)
         replayCases = pending->compilation.functionalReplay->replayCases;
       const std::uint64_t firstRank = mappingAlternatives.size();
-      preparedSoftware.push_back({firstRank, pending->planningRecordOrdinal,
-                                  identity, std::move(*published),
-                                  std::move(roots), std::move(replayCases),
-                                  request.preMappingOptions.ownership.functionalReplayLimits.maxRetainedCaptureBytes});
+      preparedSoftware.push_back(
+          {request.preMappingOptions.ownership.runtime, firstRank,
+           pending->planningRecordOrdinal, identity, std::move(*published),
+           std::move(roots), std::move(replayCases),
+           request.preMappingOptions.ownership.functionalReplayLimits
+               .maxRetainedCaptureBytes});
       softwareOrdinal = preparedSoftware.size() - 1;
       softwareByCandidate.emplace(identitySpelling, softwareOrdinal);
       promotedIdentities.push_back(identity);

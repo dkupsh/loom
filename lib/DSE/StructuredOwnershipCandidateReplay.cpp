@@ -681,8 +681,9 @@ llvm::Error detail::StructuredOwnershipInvocationAccess::primeFunctionalReplay(
           materialized->second.structuredProgram.canonicalBytes().bytes()))
     return invalidOwnershipInvocation("rematerialized candidate changed canonical bytes");
   auto replayLimits = planStructuredFunctionalReplayBudget(
-      impl.functionalReplayLimits, materialized->second, impl.sourceProgram,
-      impl.workload, impl.runtimeInput, impl.sharedEvaluation, impl.executionControl);
+      impl.runtime, impl.functionalReplayLimits, materialized->second,
+      impl.sourceProgram, impl.workload, impl.runtimeInput,
+      impl.sharedEvaluation, impl.executionControl);
   if (!replayLimits)
     return replayLimits.takeError();
   if (llvm::Error error =
@@ -770,8 +771,9 @@ detail::StructuredOwnershipInvocationAccess::primeDataflowFunctionalReplay(
       parentState->second.blockActivityLineage,
       parentState->second.sourceProvenance};
   auto replayLimits = planStructuredFunctionalReplayBudget(
-      impl.functionalReplayLimits, candidate, impl.sourceProgram, impl.workload,
-      impl.runtimeInput, impl.sharedEvaluation, impl.executionControl);
+      impl.runtime, impl.functionalReplayLimits, candidate, impl.sourceProgram,
+      impl.workload, impl.runtimeInput, impl.sharedEvaluation,
+      impl.executionControl);
   if (!replayLimits)
     return replayLimits.takeError();
   if (llvm::Error error =

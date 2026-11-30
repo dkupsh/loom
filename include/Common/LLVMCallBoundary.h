@@ -6,6 +6,11 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/SymbolTable.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/IR/Module.h"
+#include "llvm/Support/SHA256.h"
+
+#include <bitset>
 
 namespace loom {
 
@@ -56,6 +61,9 @@ inline constexpr NativeAllocatorSymbol nativeAllocatorSymbols[] = {
 
 inline const NativeAllocatorSymbol *
 findNativeAllocatorSymbol(llvm::StringRef name) {
+  // The audited native ELF ABI has no global prefix. LLVM's explicit
+  // linker-name marker is not part of the symbol spelling.
+  name.consume_front("\01");
   for (const auto &symbol : nativeAllocatorSymbols)
     if (symbol.name == name)
       return &symbol;
@@ -66,6 +74,88 @@ inline bool hasModuleAssembly(mlir::ModuleOp module) {
   auto assembly = module->getAttrOfType<mlir::ArrayAttr>(
       mlir::LLVM::LLVMDialect::getModuleLevelAsmAttrName());
   return assembly && !assembly.empty();
+}
+
+// Shared policy over linker symbols. The two IR adapters supply facts about
+// declarations and uses. Definitions with an ELF version suffix also block
+// the contract, while version-qualified imports receive no call guarantee.
+class NativeAllocatorContract {
+  bool assembly;
+  std::bitset<std::size(nativeAllocatorSymbols)> replacements;
+  bool allocatorDeclared = false;
+  bool auditedImportUsed = false;
+
+public:
+  explicit NativeAllocatorContract(bool assembly) : assembly(assembly) {}
+
+  void observe(llvm::StringRef name, bool declaration, bool used) {
+    const auto *symbol = findNativeAllocatorSymbol(name);
+    if (!symbol && !declaration)
+      symbol = findNativeAllocatorSymbol(name.split('@').first);
+    if (!symbol)
+      return;
+    if (!declaration) {
+      replacements.set(symbol - nativeAllocatorSymbols);
+      return;
+    }
+    allocatorDeclared |= symbol->kind == NativeAllocatorSymbolKind::Allocator;
+    auditedImportUsed |=
+        used && symbol->kind != NativeAllocatorSymbolKind::Hook;
+  }
+
+  bool eligible() const { return !assembly && replacements.none(); }
+  bool canTrackAllocation() const { return eligible() && allocatorDeclared; }
+  bool requiresRuntimeCheck() const { return eligible() && auditedImportUsed; }
+
+  std::string digest() const {
+    llvm::SHA256 hash;
+    hash.update("loom.native_allocator_contract.1");
+    hash.update(assembly ? "assembly" : "no assembly");
+    for (auto [index, symbol] : llvm::enumerate(nativeAllocatorSymbols)) {
+      hash.update(symbol.name);
+      hash.update(symbol.version);
+      const std::uint8_t signature[] = {
+          static_cast<std::uint8_t>(symbol.kind),
+          static_cast<std::uint8_t>(symbol.arguments)};
+      hash.update(signature);
+      hash.update(replacements.test(index) ? "definition" : "no definition");
+    }
+    return llvm::toHex(hash.final(), /*LowerCase=*/true);
+  }
+};
+
+inline NativeAllocatorContract
+classifyNativeAllocatorContract(mlir::ModuleOp module,
+                                bool inspectUses = false) {
+  NativeAllocatorContract contract(hasModuleAssembly(module));
+  for (auto &operation : *module.getBody()) {
+    auto name = operation.getAttrOfType<mlir::StringAttr>(
+        mlir::SymbolTable::getSymbolAttrName());
+    if (!name || !findNativeAllocatorSymbol(name.getValue().split('@').first))
+      continue;
+    bool declaration = false;
+    if (auto fn = llvm::dyn_cast<mlir::LLVM::LLVMFuncOp>(operation))
+      declaration = fn.isExternal();
+    else if (auto global = llvm::dyn_cast<mlir::LLVM::GlobalOp>(operation))
+      declaration =
+          global.getLinkage() == mlir::LLVM::Linkage::ExternWeak ||
+          (global.getLinkage() == mlir::LLVM::Linkage::External &&
+           !global.getValueOrNull() && global.getInitializerRegion().empty());
+    const bool used =
+        inspectUses && declaration &&
+        !mlir::SymbolTable::symbolKnownUseEmpty(&operation, module);
+    contract.observe(name.getValue(), declaration, used);
+  }
+  return contract;
+}
+
+inline NativeAllocatorContract
+classifyNativeAllocatorContract(const llvm::Module &module) {
+  NativeAllocatorContract contract(!module.getModuleInlineAsm().empty());
+  for (const auto &value : module.global_values())
+    contract.observe(value.getName(), value.isDeclaration(),
+                     !value.use_empty());
+  return contract;
 }
 
 class LLVMCallBoundary {
@@ -83,25 +173,11 @@ class LLVMCallBoundary {
 
 public:
   LLVMCallBoundary(mlir::ModuleOp module, InvocationRuntime runtime) {
-    if (runtime != InvocationRuntime::NativeJit || hasModuleAssembly(module))
+    if (runtime != InvocationRuntime::NativeJit)
       return;
-    mlir::SymbolTable symbols(module);
-    for (const auto &symbol : nativeAllocatorSymbols) {
-      auto *operation = symbols.lookup(symbol.name);
-      if (!operation)
-        continue;
-      if (auto fn = llvm::dyn_cast<mlir::LLVM::LLVMFuncOp>(operation);
-          fn && fn.isExternal()) {
-        mayAllocate |= symbol.kind == NativeAllocatorSymbolKind::Allocator;
-        continue;
-      }
-      if (auto global = llvm::dyn_cast<mlir::LLVM::GlobalOp>(operation);
-          global && global.getLinkage() == mlir::LLVM::Linkage::External &&
-          !global.getValueOrNull() && global.getInitializerRegion().empty())
-        continue;
-      return;
-    }
-    auditedAllocator = true;
+    const auto contract = classifyNativeAllocatorContract(module);
+    auditedAllocator = contract.eligible();
+    mayAllocate = contract.canTrackAllocation();
   }
 
   bool hasAuditedAllocator() const { return auditedAllocator && mayAllocate; }

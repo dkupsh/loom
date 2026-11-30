@@ -84,6 +84,7 @@ struct ApplicationBuildRequest final {
 };
 
 struct PreparedApplicationSoftware final {
+  InvocationRuntime runtime;
   std::uint64_t preferenceRank = 0;
   std::size_t preMappingCandidateRecordOrdinal = 0;
   ComponentViewDigest candidateIdentity;

@@ -853,6 +853,8 @@ evaluate(const EvaluationRequest &request, const CaseArtifactResolution &,
         *request.workload(), *request.runtimeInput(), artifactStore);
     if (!inputs)
       return inputs.takeError();
+    const InvocationRuntime runtime =
+        cache ? cache->runtime() : InvocationRuntime::AttributeOnly;
     bool hasSpatialOwnership = false;
     program->module().walk(
         [&](::loom::SpatialRegionOp) { hasSpatialOwnership = true; });
@@ -860,11 +862,11 @@ evaluate(const EvaluationRequest &request, const CaseArtifactResolution &,
         hasSpatialOwnership ||
                 program->identity() != inputs->structuredProgram.identity()
             ? sim::executeProfiledSelectedStructuredProgram(
-                  *program, inputs->structuredProgram, inputs->workload,
-                  inputs->runtimeInput)
-            : sim::executeNativeStructuredProgram(inputs->structuredProgram,
-                                                  inputs->workload,
-                                                  inputs->runtimeInput);
+                  runtime, *program, inputs->structuredProgram,
+                  inputs->workload, inputs->runtimeInput)
+            : sim::executeNativeStructuredProgram(
+                  runtime, inputs->structuredProgram, inputs->workload,
+                  inputs->runtimeInput);
     if (!observations) {
       std::error_code code;
       std::string message;

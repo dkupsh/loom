@@ -230,7 +230,7 @@ SourceSimulationInputs makeScheduledLoopInputs(
   auto runtimeInputReference =
       take(loom::sim::publishSimulationRuntimeInput(runtimeInput, store));
   auto observations = take(loom::sim::executeNativeStructuredProgram(
-      source, workload, runtimeInput));
+      loom::InvocationRuntime::NativeJit, source, workload, runtimeInput));
   return {std::move(workload), std::move(runtimeInput),
           std::move(workloadReference), std::move(runtimeInputReference),
           std::move(observations)};

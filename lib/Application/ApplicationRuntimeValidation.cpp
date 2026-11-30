@@ -499,9 +499,8 @@ llvm::Expected<ApplicationRuntimeValidation> validateApplicationMappingRuntime(
     return contexts.takeError();
   auto invocationPlan = deriveApplicationSpatialInvocationPlan(
       imported->dataflow->view(), prepared.sourceInvocation.entrySymbol,
-      InvocationRuntime::AttributeOnly,
-      (*software)->compilation.structuredProgram, prepared.preMappingWorkload,
-      prepared.preMappingRuntimeInput, artifacts,
+      (*software)->runtime, (*software)->compilation.structuredProgram,
+      prepared.preMappingWorkload, prepared.preMappingRuntimeInput, artifacts,
       (*software)->invocationCaptureByteLimit);
   if (!invocationPlan)
     return invocationPlan.takeError();

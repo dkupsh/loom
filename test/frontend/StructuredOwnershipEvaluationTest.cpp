@@ -240,7 +240,7 @@ SourceSimulationInputs makeSourceSimulationInputs(
   auto runtimeInputReference =
       take(loom::sim::publishSimulationRuntimeInput(runtimeInput, store));
   auto observations = take(loom::sim::executeNativeStructuredProgram(
-      source, workload, runtimeInput));
+      loom::InvocationRuntime::NativeJit, source, workload, runtimeInput));
   return {std::move(workload), std::move(runtimeInput),
           std::move(workloadReference), std::move(runtimeInputReference),
           std::move(observations)};
@@ -527,7 +527,8 @@ void replayCosineFromOwnershipLineage(const char *fixture,
 }
 
 void runEvaluationAnchor() {
-  loom::evaluation::models::StructuredEvaluationInvocationCache evaluationCache;
+  loom::evaluation::models::StructuredEvaluationInvocationCache evaluationCache(
+      loom::InvocationRuntime::NativeJit);
   loom::evaluation::models::StructuredEvaluationInvocationCacheScope
       evaluationCacheScope(evaluationCache);
   llvm::SmallString<128> directory;
@@ -745,16 +746,22 @@ void runEvaluationAnchor() {
 
   auto generatorConfig =
       take(loom::dse::projectResolvedStructuredOwnershipGeneratorConfigView(
-          loom::defaultResolvedConfig(),
+          loom::defaultResolvedConfig(), loom::InvocationRuntime::NativeJit,
           {warmScope.selection, spatialScope.selection}));
   auto reversedGeneratorConfig =
       take(loom::dse::projectResolvedStructuredOwnershipGeneratorConfigView(
-          loom::defaultResolvedConfig(),
+          loom::defaultResolvedConfig(), loom::InvocationRuntime::NativeJit,
           {spatialScope.selection, warmScope.selection}));
   if (generatorConfig.canonicalViewBytes() !=
           reversedGeneratorConfig.canonicalViewBytes() ||
       generatorConfig.digest() != reversedGeneratorConfig.digest())
     fail("ownership generator config retained protocol-root input order");
+  auto guestGeneratorConfig =
+      take(loom::dse::projectResolvedStructuredOwnershipGeneratorConfigView(
+          loom::defaultResolvedConfig(), loom::InvocationRuntime::AttributeOnly,
+          {warmScope.selection, spatialScope.selection}));
+  if (generatorConfig.digest() == guestGeneratorConfig.digest())
+    fail("ownership generator input identity ignored the invocation runtime");
   auto adoptedGeneratorConfig =
       take(loom::dse::adoptResolvedStructuredOwnershipGeneratorConfigView(
           loom::dse::resolvedStructuredOwnershipGeneratorConfigSchemaBytes(),
@@ -772,8 +779,22 @@ void runEvaluationAnchor() {
   auto generatorBinding =
       take(loom::dse::resolveStructuredOwnershipCandidateGeneratorBinding(
           generatorConfig));
-  auto generated = take(loom::dse::invokeCandidateGenerator(
-      generatorInputs, generatorBinding, store, blobs));
+  auto unbound = loom::dse::invokeCandidateGenerator(
+      generatorInputs, generatorBinding, store, blobs);
+  if (unbound ||
+      llvm::errorToErrorCode(unbound.takeError()) != std::errc::not_supported)
+    fail("ownership generator accepted an unbound runtime");
+  const auto generatorInvocationConfig = loom::defaultResolvedConfig();
+  loom::dse::StructuredOwnershipInvocation generatorInvocation(
+      loom::InvocationRuntime::NativeJit, compiled.structuredProgram,
+      compiled.structuredProgram, inputs.workload, inputs.runtimeInput,
+      design.roots().front(), generatorInvocationConfig, {}, 1,
+      {100000, 1000000, 256ULL * 1024ULL * 1024ULL}, compiled.sourceProvenance);
+  auto generated = [&] {
+    loom::dse::StructuredOwnershipInvocationScope scope(generatorInvocation);
+    return take(loom::dse::invokeCandidateGenerator(
+        generatorInputs, generatorBinding, store, blobs));
+  }();
   const auto *completedGeneration =
       std::get_if<loom::dse::CompletedCandidateGeneratorResult>(
           &generated.outcome);
@@ -803,13 +824,16 @@ void runEvaluationAnchor() {
 
   auto foreignGeneratorConfig =
       take(loom::dse::projectResolvedStructuredOwnershipGeneratorConfigView(
-          loom::defaultResolvedConfig(),
+          loom::defaultResolvedConfig(), loom::InvocationRuntime::NativeJit,
           {findCallable(incorrect.structuredProgram, "kernel")}));
   auto foreignBinding =
       take(loom::dse::resolveStructuredOwnershipCandidateGeneratorBinding(
           foreignGeneratorConfig));
-  auto foreignGeneration = loom::dse::invokeCandidateGenerator(
-      generatorInputs, foreignBinding, store, blobs);
+  auto foreignGeneration = [&] {
+    loom::dse::StructuredOwnershipInvocationScope scope(generatorInvocation);
+    return loom::dse::invokeCandidateGenerator(generatorInputs, foreignBinding,
+                                               store, blobs);
+  }();
   if (foreignGeneration)
     fail("ownership generator accepted a foreign protocol root");
   llvm::consumeError(foreignGeneration.takeError());
@@ -897,7 +921,8 @@ void runEvaluationAnchor() {
           {loom::dse::EvidenceObligationTemplateRef(0)}));
   auto functionalGeneratorConfig =
       take(loom::dse::projectResolvedStructuredOwnershipGeneratorConfigView(
-          loom::defaultResolvedConfig(), {spatialScope.selection}));
+          loom::defaultResolvedConfig(), loom::InvocationRuntime::NativeJit,
+          {spatialScope.selection}));
   auto functionalGate = take(loom::dse::QualityGatePolicy::get(
       {{{loom::dse::FindingGate{0, loom::evaluation::FindingRequestOrdinal(0),
                                 loom::dse::RequiredFindingState::Absent}}}}));
@@ -1158,8 +1183,8 @@ void runEvaluationAnchor() {
       inputs.observations};
   auto combinedObservations =
       take(loom::sim::executeProfiledSelectedStructuredProgram(
-          combined.structuredProgram, compiled.structuredProgram,
-          inputs.workload, inputs.runtimeInput));
+          loom::InvocationRuntime::NativeJit, combined.structuredProgram,
+          compiled.structuredProgram, inputs.workload, inputs.runtimeInput));
   if (llvm::Error error =
           loom::evaluation::models::primeStructuredFabricAnalyticResult(
               baselineRef,
@@ -1562,7 +1587,8 @@ void runEvaluationAnchor() {
     fail("candidate worker count changed the formal DSE result");
 
   {
-    loom::evaluation::models::StructuredEvaluationInvocationCache isolatedCache;
+    loom::evaluation::models::StructuredEvaluationInvocationCache isolatedCache(
+        loom::InvocationRuntime::NativeJit);
     loom::evaluation::models::StructuredEvaluationInvocationCacheScope
         isolatedScope(isolatedCache);
     auto leaked =
