@@ -1637,6 +1637,14 @@ module {
                  "llvm.call @dispatch(%loaded)");
   auto leak = finalize(test, leaked + "}");
   requireHeapRefusal(leak, loom::InvocationRuntime::NativeJit);
+  auto escapedStorage = heapCallback;
+  escapedStorage.insert(escapedStorage.find("    llvm.call @_ZdlPvm(%heap"),
+                        R"mlir(    %address_bits = llvm.load %slot : !llvm.ptr -> i64
+    %escaped = llvm.inttoptr %address_bits : i64 to !llvm.ptr
+    llvm.call @dispatch(%escaped) : (!llvm.ptr) -> ()
+)mlir");
+  auto storageLeak = finalize(test, escapedStorage + "}");
+  requireHeapRefusal(storageLeak, loom::InvocationRuntime::NativeJit);
 
   auto constructed = finalize(test, modulePrefix + R"mlir(
   llvm.mlir.global internal @constructor_slot() : !llvm.ptr {

@@ -64,6 +64,8 @@ class CallbackHeapStorage {
                                           mlir::LLVM::LLVMFuncOp callee,
                                           unsigned depth = 0) const;
   bool copiesWithinHeap(mlir::LLVM::StoreOp store) const;
+  bool tracksStoredPointerLoads(mlir::LLVM::StoreOp store,
+                               const Location &destination) const;
   bool isDistanceOnly(mlir::Value distance) const;
   bool isClosedAddressUse(mlir::OpOperand &use, bool containsCallback,
                           llvm::SmallVectorImpl<mlir::Value> &objects) const;

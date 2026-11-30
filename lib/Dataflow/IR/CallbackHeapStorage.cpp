@@ -93,6 +93,17 @@ bool rangesOverlap(std::optional<int64_t> first, uint64_t firstSize,
          secondSize;
 }
 
+bool canPropagatePointer(mlir::LLVM::LoadOp load, mlir::LLVM::StoreOp store,
+                         std::optional<int64_t> readOffset,
+                         std::optional<int64_t> writeOffset,
+                         uint64_t pointerBytes) {
+  return isOrdinary(load) && isOrdinary(store) && isPointer(load.getType()) &&
+         isPointer(store.getValue().getType()) &&
+         ((readOffset && readOffset == writeOffset) ||
+          (load.getAlignment().value_or(0) >= pointerBytes &&
+           store.getAlignment().value_or(0) >= pointerBytes));
+}
+
 } // namespace
 
 // Use LLVM's TBAA query on the LLVM dialect's struct-path metadata. A widened
@@ -215,11 +226,9 @@ CallbackHeapStorage::read(mlir::LLVM::LoadOp load,
         continue;
       if (aliasTags->areDisjoint(load.getTbaaAttr(), store.getTbaaAttr()))
         continue;
-      if (isOrdinary(store) && isPointer(store.getValue().getType()) &&
-          !size.isScalable() && size.getFixedValue() == pointerBytes &&
-          ((location.offset && location.offset == offset) ||
-           (load.getAlignment().value_or(0) >= pointerBytes &&
-            store.getAlignment().value_or(0) >= pointerBytes))) {
+      if (!size.isScalable() && size.getFixedValue() == pointerBytes &&
+          canPropagatePointer(load, store, location.offset, offset,
+                              pointerBytes)) {
         mergeOrigins(result, get(store.getValue()));
       } else if (!byteCopySource(store) && constantInt(store.getValue()) != 0) {
         result.unknown = true;
@@ -279,6 +288,35 @@ bool CallbackHeapStorage::copiesWithinHeap(mlir::LLVM::StoreOp store) const {
   return !from.unknown && !to.unknown && from.locations.size() == 1 &&
          from.locations == to.locations && from.locations.front().offset == 0 &&
          heapObjects.contains(from.locations.front().object);
+}
+
+bool CallbackHeapStorage::tracksStoredPointerLoads(
+    mlir::LLVM::StoreOp store, const Location &destination) const {
+  const auto pointerBytes =
+      layout.getTypeSize(store.getValue().getType()).getFixedValue();
+  auto found = aliases.find(destination.object);
+  if (found == aliases.end())
+    return false;
+  for (auto alias : found->second)
+    for (auto *user : alias.getUsers()) {
+      auto load = llvm::dyn_cast<mlir::LLVM::LoadOp>(user);
+      if (!load || load.getAddr() != alias ||
+          aliasTags->areDisjoint(load.getTbaaAttr(), store.getTbaaAttr()))
+        continue;
+      const auto size = layout.getTypeSize(load.getType());
+      for (const auto &location : get(alias).locations) {
+        if (location.object != destination.object ||
+            (!size.isScalable() &&
+             !rangesOverlap(location.offset, size.getFixedValue(),
+                            destination.offset, pointerBytes)))
+          continue;
+        if (size.isScalable() || size.getFixedValue() != pointerBytes ||
+            !canPropagatePointer(load, store, location.offset,
+                                 destination.offset, pointerBytes))
+          return false;
+      }
+    }
+  return true;
 }
 
 bool CallbackHeapStorage::propagate(mlir::Operation *operation) {
@@ -488,8 +526,11 @@ bool CallbackHeapStorage::isClosedAddressUse(
     auto destination = get(store.getAddr());
     if (destination.unknown || destination.locations.empty())
       return false;
-    for (const Location &location : destination.locations)
+    for (const Location &location : destination.locations) {
+      if (!tracksStoredPointerLoads(store, location))
+        return false;
       objects.push_back(location.object);
+    }
     return true;
   }
   if (auto set = llvm::dyn_cast<mlir::LLVM::MemsetOp>(op))
