@@ -688,15 +688,12 @@ A checkpoint is not a bundle and is never imported into the semantic stack.
 Export turns a checkpoint's actor into a bundle using the
 [canonical CPU worker](spec-ml-correction-policy.md#recipe).
 
-Call `require_correction_checkpoint` with the independently configured
-BlobStore before export. T-35 uses the returned verified weights and
-publishes a trusted export record binding the authored bundle root to the
-verified checkpoint identity. The T-40 Validation and Test claim gate
-requires a verified record from the trusted exporter. It checks that the
-record's bundle root equals the evaluated bundle root and that the record's
-checkpoint identity equals the head of the supplied `CheckpointProvenance`.
-It verifies that chain through the trusted BlobStore and requires every
-recorded corpus digest to match the claim corpus.
+Call `loomml.rllib.correction.bundle_export.export_correction_bundle` with
+the corpus directory, trusted checkpoint BlobStore location, export record
+BlobStore, and the bundle's Artifact Store and BlobStore. The exporter
+authenticates the checkpoint with `require_correction_checkpoint` and uses
+its verified learner weights. It checks the corpus digest and Validation
+environment fingerprint against the checkpoint seal.
 
 1. Call `script_actor` with the checkpoint actor and the `loom_contract`
    contents. Its fresh worker scripts an evaluation-mode copy and saves
@@ -708,12 +705,34 @@ recorded corpus digest to match the claim corpus.
    least 64 correction states drawn from Validation problems, including
    exchangeable and occupied values. Both modules must mask exactly the same
    entries, and every unmasked logit `s` of the loaded module must lie within
-   `1e-3 * (1 + |s|)` of the training module's.
+   `1e-3 * (1 + |s|)` of the training module's. The exporter replays admitted
+   Validation starts in root-file digest order and takes 64 distinct
+   observations with anchors. It checks every anchor logit and the complete
+   candidate set of one anchor per observation. The anchor ordinal cycles
+   through the state's anchors by panel position. The exporter gives priority
+   to a supported occupied value that commits an Exchange in the native
+   environment, retaining that state's anchor in the panel even if it appears
+   after the first 64 starts. The learner evaluates the panel in ragged
+   batches through `CorrectionRLModule.forward_train` using the recorded
+   native candidates. The exported module scores each state individually.
+   An insufficient panel or missing Exchange coverage refuses export.
 4. Publish the payload through the Blob Store and the
    `ModelParameterBundle` root through ordinary authoring.
 
 The panel check guards the export, not a second implementation: both sides
 run the same module. A failed check refuses export.
+
+After bundle authoring succeeds, the exporter publishes canonical JSON under
+its SHA-256 in the trusted export record BlobStore. The record's fields are
+`schema` (`loom.ml.correction_bundle_export 1.0`), `bundle_root` (the exact
+Artifact root reference), `checkpoint_identity`, and `sampling_identity`.
+The handoff carries that record's SHA-256, the bundle root, and the
+checkpoint provenance. The claim consumer obtains both trusted store
+locations independently of the handoff. `verify_correction_bundle_export`
+reads the record by digest, checks the evaluated root and the head of the
+supplied `CheckpointProvenance`, verifies the complete chain from the
+checkpoint BlobStore, and requires every link's corpus digest to match the
+claim corpus.
 
 ## Evaluation Protocol
 
