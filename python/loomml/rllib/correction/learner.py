@@ -110,6 +110,11 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
     def build(self):
         validate_training_inputs(self.config)
         super().build()
+        # A checkpoint before the first update still carries the controls
+        # that the first PPO loss will read.
+        for module_id in self.module.keys():
+            self.curr_kl_coeffs_per_module[module_id]
+            self.entropy_coeff_schedulers_per_module[module_id]
 
     def update(
         self,

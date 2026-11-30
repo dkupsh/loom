@@ -75,9 +75,11 @@ def restore_correction_tuner(
                 storage.experiment_dir_name = experiment.name
                 saved_trial.set_storage(storage)
                 checkpoint = saved_trial.checkpoint
-                require_correction_checkpoint(
-                    checkpoint.path, checkpoint.filesystem, config=config, blob_store=trusted_store,
-                )
+                with require_correction_checkpoint(
+                    checkpoint.path, checkpoint.filesystem, config=config,
+                    blob_store=trusted_store, resume=True,
+                ):
+                    pass
     except Exception as error:
         raise CorrectionTuneRestoreError(f"cannot verify correction Tune {context}: {error}") from error
 

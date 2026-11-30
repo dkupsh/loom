@@ -21,12 +21,13 @@ from ray.rllib.core.rl_module.rl_module import RLModuleSpec
 from correction_sampling_joint import (
     ActorWithTestValues,
     Audit,
-    edit_checkpoint_training_state,
+    edit_checkpoint_file,
     expect_refusal,
     prepare_corpus,
 )
 from loomml.rllib.correction import sampling
 from loomml.rllib.correction.runner import CorrectionPPO, CorrectionPPOConfig
+from loomml.rllib.correction.training_state import CHECKPOINT_MANIFEST
 from loomml.rllib.correction.tuner import CorrectionTuneRestoreError, restore_correction_tuner
 from loomml.train import _corpus_codec as codec
 
@@ -123,7 +124,10 @@ def refuse_invalid_corpus(scratch):
                 path.write_bytes(raw)
         assert snapshots() == original
         checkpoint, = experiment.glob("*/checkpoint_*")
-        with edit_checkpoint_training_state(checkpoint, checkpoint_identity="0" * 64):
+        manifest_file = checkpoint / CHECKPOINT_MANIFEST
+        manifest = codec.decode_json(manifest_file.read_bytes())
+        unanchored = codec.canonical_bytes({**manifest, "parent_checkpoint_identity": "0" * 64})
+        with edit_checkpoint_file(manifest_file, unanchored):
             assert "cannot verify correction checkpoint" in expect_refusal(
                 lambda: restore(scratch), CorrectionTuneRestoreError
             )

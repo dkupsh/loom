@@ -31,13 +31,17 @@ import torch
 from ray.rllib.algorithms.ppo.torch.ppo_torch_learner import PPOTorchLearner
 from ray.rllib.algorithms.ppo import ppo
 from ray.rllib.callbacks.callbacks import RLlibCallback
-from ray.rllib.core import COMPONENT_LEARNER_GROUP, COMPONENT_RL_MODULE, DEFAULT_MODULE_ID
+from ray.rllib.algorithms.ppo.ppo_learner import COMPONENT_PPO_CONTROL
+from ray.rllib.core import (
+    COMPONENT_LEARNER_GROUP, COMPONENT_OPTIMIZER, COMPONENT_RL_MODULE, DEFAULT_MODULE_ID,
+)
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.learner.learner_group import LearnerGroup
 from ray.rllib.core.rl_module.apis import ValueFunctionAPI
 from ray.rllib.core.rl_module.rl_module import RLModule, RLModuleSpec
 from ray.rllib.evaluation.postprocessing import Postprocessing
 from ray.rllib.utils.actor_manager import RemoteCallResults, ResultOrError
+from ray.rllib.utils.checkpoints import Checkpointable
 from ray.rllib.utils.metrics import (
     ALL_MODULES, LEARNER_RESULTS, NUM_ENV_STEPS_TRAINED_LIFETIME, WEIGHTS_SEQ_NO,
 )
@@ -71,10 +75,11 @@ from loomml.rllib.correction.runner import CorrectionEnvRunner, CorrectionPPO, C
 from loomml.rllib.correction import sampling
 from loomml.rllib.correction.sampling import CorrectionCurriculumBinding
 from loomml.rllib.correction.training_state import (
+    CHECKPOINT_MANIFEST,
     COMPONENT_TRAINING_STATE,
+    LEARNER_COMPONENT,
     MODULE_COMPONENT,
     CorrectionCheckpointError,
-    checkpoint_record,
     learner_weights_digest,
     require_correction_checkpoint,
 )
@@ -498,6 +503,7 @@ def check_batch(config, episodes):
 def main(fixture, scratch):
     # Keep Ray's scratch directory local even when the checkout path would
     # exceed the length limit for Unix socket names.
+    check_lossless_checkpoint_weights()
     fd = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY)
     try:
         native_config, other_config, binding, roots = prepare_corpus(scratch / "corpus", fixture)
@@ -598,7 +604,7 @@ def check_training(scratch, native_config, other_config, binding, roots):
             COMPONENT_CURRICULUM: curriculum_state,
             COMPONENT_TRAINING_STATE: algo.training_state.get_state(),
         })
-        check_checkpoint_refuses_invalid_training_state(algo, Path(checkpoint))
+        check_checkpoint_authentication(algo, Path(checkpoint))
         check_reporting(algo, scratch / "corpus", roots[0])
         weights = algo.learner_group.get_weights()[DEFAULT_MODULE_ID]
         iteration = algo.training_iteration
@@ -718,8 +724,8 @@ def check_checkpoint_requires_components(algo, checkpoint, states):
         moved = directory.with_suffix(".moved")
         directory.rename(moved)
         try:
-            assert f"requires {name}" in expect_refusal(lambda: algo.restore_from_path(checkpoint))
-            assert f"requires {name}" in expect_refusal(
+            assert name in expect_refusal(lambda: algo.restore_from_path(checkpoint), CorrectionCheckpointError)
+            assert name in expect_refusal(
                 lambda: CorrectionPPO.from_checkpoint(
                     checkpoint, blob_store=algo.config.checkpoint_blob_store,
                 )
@@ -737,66 +743,111 @@ def check_checkpoint_requires_components(algo, checkpoint, states):
 
 
 @contextmanager
-def edit_checkpoint_training_state(checkpoint, **changes):
-    path = checkpoint / COMPONENT_TRAINING_STATE / "state.pkl"
-    original = path.read_bytes()
-    path.write_bytes(pickle.dumps({**pickle.loads(original), **changes}))
+def edit_checkpoint_file(path, replacement):
+    original = path.read_bytes() if path.exists() else None
+    path.write_bytes(replacement)
     try:
         yield
     finally:
-        path.write_bytes(original)
+        if original is None:
+            path.unlink()
+        else:
+            path.write_bytes(original)
 
 
-def check_checkpoint_refuses_invalid_training_state(algo, checkpoint):
-    seal = algo.config.sampling_seal
-    store_path = algo.config.checkpoint_blob_store
-    binding = sampling.parse_sampling_identity(seal)
+def check_lossless_checkpoint_weights():
+    module = torch.nn.Module()
+    module.register_buffer("node_block", torch.tensor([0], dtype=torch.int64))
+    original = learner_weights_digest(module.state_dict())
+    module.node_block.fill_(2**32)
+    changed = learner_weights_digest(module.state_dict())
+    assert changed != original
+    state = CorrectionRLModule.get_state(module)
+    assert state["node_block"].dtype == np.int64
+    module.node_block.zero_()
+    module.inference_only = False
+    CorrectionRLModule.set_state(module, pickle.loads(pickle.dumps(state)))
+    assert module.node_block.item() == 2**32
+    assert learner_weights_digest(module.state_dict()) == changed
+
+
+def check_checkpoint_authentication(algo, checkpoint):
+    manifest_file = checkpoint / CHECKPOINT_MANIFEST
+    manifest = codec.decode_json(manifest_file.read_bytes())
+    binding = sampling.parse_sampling_identity(algo.config.sampling_seal)
     foreign_digest = f"{int(binding.corpus_digest[0], 16) ^ 1:x}" + binding.corpus_digest[1:]
     fingerprint = binding.environment_fingerprint
-    foreign_fingerprint = bytes([fingerprint[0] ^ 1]) + fingerprint[1:]
-    foreign_seal = sampling.encode_sampling_identity(
-        CorrectionCurriculumBinding(binding.corpus_digest, foreign_fingerprint)
-    )
-    provenance = algo.training_state.provenance
-    weights_file = checkpoint / MODULE_COMPONENT / (RLModule.STATE_FILE_NAME + ".pkl")
-    original_weights = weights_file.read_bytes()
-    weights = pickle.loads(original_weights)
-    weights_digest = learner_weights_digest(weights)
+    foreign_seal = sampling.encode_sampling_identity(CorrectionCurriculumBinding(
+        binding.corpus_digest, bytes([fingerprint[0] ^ 1]) + fingerprint[1:],
+    ))
+    store_path = algo.config.checkpoint_blob_store
     store = BlobStore(store_path)
-    foreign_parent = store.put(checkpoint_record(foreign_digest + fingerprint.hex(), weights_digest, None))
-    foreign_chain = store.put(checkpoint_record(seal, weights_digest, foreign_parent))
-    missing_chain = store.put(checkpoint_record(seal, weights_digest, foreign_digest))
-    for changes, reason in (
-        ({"sampling_identity": foreign_seal}, "differs from the running seal"),
-        ({"warm_start_corpus_digests": []}, "invalid correction checkpoint training state"),
-        ({"checkpoint_identity": None}, "requires a published identity"),
-        ({"checkpoint_identity": foreign_chain}, "lineage carries a different corpus"),
-        ({"checkpoint_identity": missing_chain}, foreign_digest),
-    ):
-        with edit_checkpoint_training_state(checkpoint, **changes), patch.object(
-            algo, "_restore_checkpoint_learners", side_effect=AssertionError("restored"),
-        ), patch.object(ppo.PPO, "restore", side_effect=AssertionError("restored")), patch.object(
-            ppo.PPO, "from_checkpoint", side_effect=AssertionError("restored"),
-        ):
-            assert reason in expect_refusal(lambda: algo.restore_from_path(checkpoint))
-            assert reason in expect_refusal(lambda: algo.restore(str(checkpoint)))
-            assert reason in expect_refusal(
-                lambda: CorrectionPPO.from_checkpoint(checkpoint, blob_store=store_path)
+    provenance = algo.training_state.provenance
+    weights_path = f"{MODULE_COMPONENT}/{RLModule.STATE_FILE_NAME}.pkl"
+    learner_path = f"{LEARNER_COMPONENT}/{Checkpointable.STATE_FILE_NAME}.pkl"
+    weights = pickle.loads((checkpoint / weights_path).read_bytes())
+    assert weights["actor.core.encoder.node_block"].dtype == np.int64
+    learner = pickle.loads((checkpoint / learner_path).read_bytes())
+    foreign_parent = store.put(codec.canonical_bytes({
+        **manifest, "sampling_identity": foreign_digest + fingerprint.hex(),
+        "corpus_digest": foreign_digest,
+    }))
+
+    def refuse_before_decode(reason):
+        with patch.object(pickle, "load", side_effect=AssertionError("decoded before authentication")) as load:
+            calls = (
+                lambda: algo.restore_from_path(checkpoint),
+                lambda: algo.restore(str(checkpoint)),
+                lambda: CorrectionPPO.from_checkpoint(
+                    checkpoint, config=algo.config, blob_store=store_path,
+                ),
+                lambda: algo.warm_start_from_checkpoint(checkpoint),
             )
-            assert reason in expect_refusal(lambda: algo.warm_start_from_checkpoint(checkpoint))
+            for call in calls:
+                message = expect_refusal(call, CorrectionCheckpointError)
+                assert reason in message, (reason, message)
+            load.assert_not_called()
         assert algo.training_state.provenance == provenance
 
-    name = next(iter(weights))
-    weights[name] = weights[name] + 1
-    weights_file.write_bytes(pickle.dumps(weights))
-    try:
-        with patch.object(algo, "_restore_checkpoint_learners", side_effect=AssertionError("restored")):
-            for restore in (algo.restore_from_path, algo.warm_start_from_checkpoint):
-                assert "learner weights differ" in expect_refusal(
-                    lambda: restore(checkpoint), CorrectionCheckpointError,
-                )
-    finally:
-        weights_file.write_bytes(original_weights)
+    for updates, publish, reason in (
+        ({"sampling_identity": foreign_seal}, False, "differs from the running seal"),
+        ({"parent_checkpoint_identity": foreign_parent}, False, "cannot verify correction checkpoint"),
+        ({"parent_checkpoint_identity": foreign_parent}, True, "lineage carries a different corpus"),
+        ({"parent_checkpoint_identity": foreign_digest}, True, foreign_digest),
+    ):
+        updated = codec.canonical_bytes({**manifest, **updates})
+        if publish:
+            store.put(updated)
+        with edit_checkpoint_file(manifest_file, updated):
+            refuse_before_decode(reason)
+
+    for relative_path in (
+        Checkpointable.CLASS_AND_CTOR_ARGS_FILE_NAME,
+        f"{COMPONENT_TRAINING_STATE}/{Checkpointable.STATE_FILE_NAME}.pkl",
+        f"{COMPONENT_CURRICULUM}/{Checkpointable.STATE_FILE_NAME}.pkl",
+        weights_path,
+        learner_path,
+        "_dict_checkpoint.pkl",
+    ):
+        with edit_checkpoint_file(checkpoint / relative_path, b"invalid pickle"):
+            refuse_before_decode(relative_path)
+
+    for replacement, reason in (
+        (b"invalid pickle", "cannot decode correction checkpoint payload"),
+        (pickle.dumps({}), "requires optimizer state"),
+        (pickle.dumps({**learner, COMPONENT_OPTIMIZER: {}}), "requires optimizer state"),
+        (pickle.dumps({key: value for key, value in learner.items() if key != COMPONENT_PPO_CONTROL}),
+         "requires PPO control state"),
+    ):
+        updated = codec.canonical_bytes({
+            **manifest,
+            "files": {**manifest["files"], learner_path: hashlib.sha256(replacement).hexdigest()},
+        })
+        store.put(updated)
+        with edit_checkpoint_file(checkpoint / learner_path, replacement), edit_checkpoint_file(
+            manifest_file, updated,
+        ), patch.object(algo, "_restore_checkpoint_learners", side_effect=AssertionError("restored")):
+            assert reason in expect_refusal(lambda: algo.restore_from_path(checkpoint), CorrectionCheckpointError)
     assert algo.training_state.provenance == provenance
 
 
@@ -859,7 +910,8 @@ def check_partial_batch_refusal(config, storage, checkpoint, weights):
         assert algo.episode_cursors.get_state() == cursor_state
         assert algo.curriculum_state.get_state() == curriculum_state
         store = config.checkpoint_blob_store
-        source = require_correction_checkpoint(checkpoint, blob_store=store).provenance
+        with require_correction_checkpoint(checkpoint, blob_store=store) as verified:
+            source = verified.provenance
         assert algo.training_state.provenance == source
         for name, weight in algo.learner_group.get_weights()[DEFAULT_MODULE_ID].items():
             np.testing.assert_array_equal(weight, weights[name])
