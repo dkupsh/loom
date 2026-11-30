@@ -41,14 +41,21 @@ from ray.rllib.utils.spaces.ragged import RaggedBatch
 from ray.train._internal.storage import StorageContext
 
 from loomml._core import correction as native
-from loomml.env.correction import ACTION_SPACE, OBSERVATION_SPACE, ROOT_SHA256
-from loomml.rllib.correction.connectors import WholeEpisodeLearnerGroup, WholeEpisodePPOTorchLearner
+from loomml.env.correction import (
+    ACTION_SPACE,
+    OBSERVATION_SPACE,
+    QUALITY_TARGET_PRESENT,
+    ROOT_SHA256,
+    VIOLATIONS,
+)
+from loomml.rllib.correction.connectors import WholeEpisodeLearnerGroup, whole_episode_ppo_loss
 from loomml.rllib.correction.cursors import (
     COMPONENT_EPISODE_CURSORS,
     CorrectionCursorServiceError,
     CorrectionEpisodeCursors,
 )
 from loomml.rllib.correction.distribution import CANDIDATE_SET, CorrectionActionDistribution
+from loomml.rllib.correction.learner import PPO_LOSS_WEIGHTING, CorrectionPPOTorchLearner
 from loomml.rllib.correction.module import CorrectionRLModule
 from loomml.rllib.correction.runner import CorrectionEnvRunner, CorrectionPPO, CorrectionPPOConfig
 from loomml.rllib.correction import sampling
@@ -99,6 +106,8 @@ def prepare_corpus(directory, fixture):
         admitted.append({
             "problem": problem, "root_file_sha256": digest, "source": "Empty",
             "feasibility": codec.feasibility(record.feasibility),
+            "anchor_count": root.facts.anchors,
+            "start_violation_counts": root.facts.violations,
         })
     for split in Split:
         rows = admitted if split is Split.TRAIN else []
@@ -189,6 +198,9 @@ class Audit(RLlibCallback):
             # Choose unequal, deterministic lengths within the native fixture's
             # minimum horizon, independent of the sampled actions.
             done = terminated if episode_index == 0 else t == 2 + episode_index % 2
+            if done and not terminated:
+                info = {**info, VIOLATIONS: (0,) * len(native.mapping_violation_keys()),
+                        QUALITY_TARGET_PRESENT: False}
             return observation(raw), float(t), done, truncated, info
 
         native_env.install_distribution(roots, draw)
@@ -211,7 +223,10 @@ class CpuMaskProbe(CorrectionEnvRunner):
 
 class ActorWithTestValues(CorrectionRLModule, ValueFunctionAPI):
     def compute_values(self, batch, embeddings=None):
-        return 10 * (1 + batch[Columns.OBS]["global"][:, 1])
+        # Include the critic parameters in DDP's backward graph while supplying
+        # values with a known terminal bootstrap for this fixture.
+        critic = super().compute_values(batch, embeddings=embeddings)
+        return 10 * (1 + batch[Columns.OBS]["global"][:, 1]) + 0 * critic
 
     def _forward_train(self, batch, **kwargs):
         behavior = CorrectionActionDistribution.from_logits(batch[Columns.ACTION_DIST_INPUTS])
@@ -224,7 +239,7 @@ class ActorWithTestValues(CorrectionRLModule, ValueFunctionAPI):
             return super()._forward_train(batch, **kwargs)
 
 
-class AuditLearner(WholeEpisodePPOTorchLearner):
+class AuditLearner(CorrectionPPOTorchLearner):
     def before_gradient_based_update(self, **kwargs):
         super().before_gradient_based_update(**kwargs)
         self.row_visits = Counter()
@@ -242,11 +257,17 @@ class AuditLearner(WholeEpisodePPOTorchLearner):
             reference = PPOTorchLearner.compute_loss_for_module(
                 self, module_id=module_id, config=config, batch=batch, fwd_out=fwd_out
             ).detach() * (2 * local_count / global_count)
-        loss = super().compute_loss_for_module(
-            module_id=module_id, config=config, batch=batch, fwd_out=fwd_out
-        )
-        torch.testing.assert_close(loss.detach(), reference if reference is not None else loss.new_zeros(()))
-        return loss
+        def audit_ppo(learner, upstream, **kwargs):
+            loss = whole_episode_ppo_loss(learner, upstream, **kwargs)
+            torch.testing.assert_close(
+                loss.detach(), reference if reference is not None else loss.new_zeros(())
+            )
+            return loss
+
+        with patch.dict(config.learner_config_dict, {PPO_LOSS_WEIGHTING: audit_ppo}):
+            return super().compute_loss_for_module(
+                module_id=module_id, config=config, batch=batch, fwd_out=fwd_out
+            )
 
 
 def expect_refusal(call, error_type=ValueError):
@@ -459,7 +480,7 @@ def check_training(scratch, native_config, other_config, binding, roots):
         .learners(learner_class=AuditLearner, num_learners=2, num_cpus_per_learner=1,
                   num_gpus_per_learner=0)
         .rl_module(rl_module_spec=RLModuleSpec(module_class=ActorWithTestValues))
-        .training(train_batch_size_per_learner=2, minibatch_size=2, num_epochs=2, gamma=1.0)
+        .training(train_batch_size_per_learner=2, minibatch_size=2, num_epochs=2, lambda_=1.0)
         .reporting(min_train_timesteps_per_iteration=11)
         .fault_tolerance(restart_failed_env_runners=True, delay_between_env_runner_restarts_s=0)
         .callbacks(Audit)

@@ -6,8 +6,9 @@ from datetime import timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-sys.path.insert(0, str(Path(sys.argv[1]).resolve(strict=True)))
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(sys.argv[1]).resolve(strict=True)))
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import numpy as np
 import torch
@@ -24,8 +25,8 @@ from torch import nn
 from torch.nn import functional as F
 from torch.nn.parallel import DistributedDataParallel
 
-from correction_actor_joint import _batch, actor_cases, correction_manifest
-from loomml._core import correction as native
+from correction_actor_joint import _batch, actor_cases
+from correction_sampling_joint import prepare_corpus
 from loomml.env.correction import (
     ACTION_SPACE,
     OBSERVATION_SPACE,
@@ -45,7 +46,6 @@ from loomml.rllib.correction.learner import (
 )
 from loomml.rllib.correction.outcome_targets import COUNT_CHANNELS, OutcomeChannel
 from loomml.rllib.correction.recipe import CorrectionTrainingRecipe
-from loomml.train.corpus import Split
 
 
 def require_refusal(call, expected):
@@ -328,38 +328,43 @@ def check_outcome_rank(rank, rendezvous):
         torch.distributed.destroy_process_group()
 
 
-def recipe():
-    keys = native.mapping_violation_keys()
-    manifest = correction_manifest(Split.TRAIN, [{
-        "anchor_count": 1,
-        "start_violation_counts": {key: int(key == "CapacityOveruse") for key in keys},
-    }])
-    return CorrectionTrainingRecipe().with_train_manifest(manifest)
+def recipe(fixture, directory):
+    environment, _, binding, _ = prepare_corpus(directory, fixture)
+    return CorrectionTrainingRecipe().seal_sampling(
+        corpus_directory=directory, environment_config=environment, curriculum=binding
+    )
 
 
-def sample_episode(module, observation, rewards, quality):
-    tensors = {key: torch.from_numpy(column) for key, column in observation.items()}
+def sample_episode(module, observation, rewards, quality, *, episode_index=None):
+    size = len(rewards)
+    observations = []
+    for t in range(size + 1):
+        row = {key: column if key == "global" else column.view(RaggedArray)
+               for key, column in observation.items()}
+        if episode_index is not None:
+            row["global"] = row["global"].copy()
+            row["global"][:2] = episode_index, t
+        observations.append(row)
+    tensors = [
+        {key: torch.from_numpy(column) for key, column in row.items()}
+        for row in observations[:-1]
+    ]
     with torch.no_grad():
-        outputs, = unbatch(convert_to_numpy(
-            module.forward_exploration(_batch([tensors])), reduce_type=False
+        outputs = unbatch(convert_to_numpy(
+            module.forward_exploration(_batch(tensors)), reduce_type=False
         ))
-    action = outputs.pop(Columns.ACTIONS)
+    actions = [row.pop(Columns.ACTIONS) for row in outputs]
     terminal = {
         VIOLATIONS: (0,) * 8 if quality is not None else (1, 2, 1, 0, 0, 0, 0, 0),
         QUALITY_TARGET: quality if quality is not None else 0.0,
         QUALITY_TARGET_PRESENT: quality is not None,
     }
-    size = len(rewards)
-    observation = {
-        key: column if key == "global" else column.view(RaggedArray)
-        for key, column in observation.items()
-    }
     return SingleAgentEpisode(
-        observations=[observation] * (size + 1),
-        actions=[action] * size,
+        observations=observations,
+        actions=actions,
         rewards=rewards,
         infos=[{}] * size + [terminal],
-        extra_model_outputs={key: [value] * size for key, value in outputs.items()},
+        extra_model_outputs={key: [row[key] for row in outputs] for key in outputs[0]},
         len_lookback_buffer=0,
         observation_space=OBSERVATION_SPACE,
         action_space=ACTION_SPACE,
@@ -367,8 +372,7 @@ def sample_episode(module, observation, rewards, quality):
     ).to_numpy()
 
 
-def check_recipe_and_update():
-    config = recipe()
+def check_recipe_and_update(config):
     assert config.gamma == 1 and config.lambda_ == 0.97
     assert (config.clip_param, config.num_epochs, config.use_kl_loss) == (0.1, 6, True)
     assert (config.kl_coeff, config.kl_target, config.entropy_coeff) == (0.2, 0.005, 0)
@@ -387,7 +391,7 @@ def check_recipe_and_update():
         _torch_lr_scheduler_classes=[torch.optim.lr_scheduler.OneCycleLR]
     )
     require_refusal(override.build_algo, "RLlib learning-rate schedule")
-    config.training(grad_clip=0.05)
+    config.training(grad_clip=0.05, minibatch_size=5)
 
     mid = DEFAULT_MODULE_ID
     spaces = {mid: (OBSERVATION_SPACE, ACTION_SPACE)}
@@ -426,7 +430,7 @@ def check_recipe_and_update():
     before = [param.detach().clone() for param in quality.parameters()]
     episode = sample_episode(module, compute, [0.0, 0.75], None)
     weighting = learner.config.learner_config_dict
-    weight_ppo_loss = Mock(side_effect=lambda learner, upstream, **kwargs: upstream(**kwargs))
+    weight_ppo_loss = Mock(wraps=weighting[PPO_LOSS_WEIGHTING])
     with (
         patch.dict(weighting, {PPO_LOSS_WEIGHTING: weight_ppo_loss}),
         patch("loomml.rllib.correction.learner.project_outcome_channels",
@@ -463,12 +467,13 @@ def check_recipe_and_update():
 
 
 if __name__ == "__main__":
+    fixture, scratch = map(Path, sys.argv[2:])
     torch.manual_seed(30)
     check_projection()
     check_projection_boundaries()
     check_projection_certification()
     check_loss_values()
-    check_recipe_and_update()
+    check_recipe_and_update(recipe(fixture, scratch / "unit-corpus"))
     torch.multiprocessing.spawn(
-        check_outcome_rank, args=(Path(sys.argv[2]).absolute().as_uri(),), nprocs=2
+        check_outcome_rank, args=((scratch / "gloo").absolute().as_uri(),), nprocs=2
     )

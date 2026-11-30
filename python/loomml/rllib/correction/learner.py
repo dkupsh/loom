@@ -1,15 +1,20 @@
 """RLlib PPO with separate correction outcome gradients."""
 
+import numpy as np
 import torch
 from ray.rllib.algorithms.ppo.ppo import LEARNER_RESULTS_CURR_KL_COEFF_KEY
 from ray.rllib.algorithms.ppo.torch.ppo_torch_learner import PPOTorchLearner
+from ray.rllib.core import DEFAULT_AGENT_ID
 from ray.rllib.core.columns import Columns
+from ray.rllib.policy.sample_batch import MultiAgentBatch, SampleBatch
+from ray.rllib.utils.metrics import NUM_AGENT_STEPS_TRAINED, NUM_AGENT_STEPS_TRAINED_LIFETIME
 from torch.nn import functional as F
 
 from loomml.env.correction import QUALITY_TARGET_PRESENT
 
 from .gradient_channels import OUTCOME_CHANNELS, project_outcome_channels
 from .outcome_targets import COUNT_CHANNELS, OUTCOME_TARGETS, OutcomeChannel
+from .sampling import require_sampling_source
 
 
 _FAST_LEARNING_RATE_MULTIPLIER = 10
@@ -97,8 +102,9 @@ def _encoder_channel(pooled, leaf, loss, parameters, world_size):
 class CorrectionPPOTorchLearner(PPOTorchLearner):
     """Use PPO for the main channel and project outcome encoder VJPs after clipping."""
 
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
+    def __init__(self, *, config, **kwargs):
+        require_sampling_source(config)
+        super().__init__(config=config, **kwargs)
         self._outcome_gradients = {}
 
     def build(self):
@@ -175,15 +181,13 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
         )
 
     def compute_loss_for_module(self, *, module_id, config, batch, fwd_out):
-        upstream_ppo_loss = super().compute_loss_for_module
-        ppo_args = dict(module_id=module_id, config=config, batch=batch, fwd_out=fwd_out)
-        weight_ppo_loss = config.learner_config_dict.get(PPO_LOSS_WEIGHTING)
-        if weight_ppo_loss is None:
-            main_loss = upstream_ppo_loss(**ppo_args)
-        else:
-            # The recipe can supply PPO row weighting around RLlib's loss.
-            # Outcome losses always see the original mask below.
-            main_loss = weight_ppo_loss(self, upstream_ppo_loss, **ppo_args)
+        weight_ppo_loss = config.learner_config_dict[PPO_LOSS_WEIGHTING]
+        # The PPO weighting can supply a temporary mask to RLlib. Outcome
+        # losses always use the original transition mask.
+        main_loss = weight_ppo_loss(
+            self, super().compute_loss_for_module,
+            module_id=module_id, config=config, batch=batch, fwd_out=fwd_out,
+        )
         module = self.module[module_id].unwrapped()
         pooled = fwd_out[Columns.EMBEDDINGS]
         leaf, predictions = module.outcomes(pooled)
@@ -240,3 +244,33 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
                     window=1,
                 )
         return {**clipped, **head_grads}
+
+    @staticmethod
+    def _trained_metric_batch(batch):
+        # RLlib reads the batch sizes here. Count real rows without copying
+        # or slicing the ragged graph data.
+        sizes = {
+            mid: data[Columns.LOSS_MASK].count_nonzero().item()
+            for mid, data in batch.policy_batches.items()
+        }
+        return MultiAgentBatch(
+            {
+                mid: SampleBatch({Columns.LOSS_MASK: np.ones(size, dtype=bool)})
+                for mid, size in sizes.items()
+            },
+            env_steps=sum(sizes.values()),
+        )
+
+    def _log_metrics(self, batch):
+        trained = self._trained_metric_batch(batch)
+        if trained.env_steps():
+            super()._log_metrics(trained)
+
+    def _log_steps_trained_metrics(self, batch):
+        trained = self._trained_metric_batch(batch)
+        super()._log_steps_trained_metrics(trained)
+        for key, reduce in (
+            (NUM_AGENT_STEPS_TRAINED, "sum"),
+            (NUM_AGENT_STEPS_TRAINED_LIFETIME, "lifetime_sum"),
+        ):
+            self.metrics.log_value((key, DEFAULT_AGENT_ID), trained.env_steps(), reduce=reduce)

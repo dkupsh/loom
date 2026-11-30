@@ -537,7 +537,8 @@ are sealed. The driver passes the corpus directory, resolved native
 environment config, and typed `CorrectionCurriculumBinding` to
 `CorrectionPPOConfig.seal_sampling`. The driver adopts the Train manifest
 and verifies the corpus digest and projected environment fingerprint against
-the curriculum binding. The config carries the identity as a canonical hex
+the curriculum binding. The recipe initializes the outcome priors from that
+same Train manifest. The config carries the identity as a canonical hex
 string and the corpus directory as an absolute path. The directory contains
 the manifests, roots, and artifact store and must be accessible to Tune drivers
 and workers. A fresh driver verifies that source before Tune placement and
@@ -558,9 +559,12 @@ Learners receive only complete, terminated episodes. The recipe sets RLlib's
 collecting whole episodes, and the LearnerGroup balances transition counts
 across learners without splitting episodes. The learner connector uses
 RLlib's terminal flags and GAE over the real transitions of each episode.
-After GAE, learners pad epochs to equal minibatch counts across ranks.
+Outcome targets are broadcast before batching. After GAE, learners pad epochs
+to equal minibatch counts across ranks.
 Each real transition contributes once per epoch. PPO masks padding and
-weights rank-local losses by their number of valid transitions. RLlib's
+weights rank-local losses by their number of valid transitions. The same
+learner uses the original mask for the outcome channels, including on a rank
+with an all-padding minibatch. RLlib's
 trained-transition counters, including the iteration stopping threshold,
 count only those valid rows.
 
