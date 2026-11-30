@@ -63,6 +63,10 @@ carry an implicit or partial relation. Every finalized Module has at least one
 Clock slot and one Reset slot; an explicitly empty inventory is not a second
 canonical case.
 
+Default authoring emits a Clock and Reset row together for each member. A
+transient member index checks uniqueness and totality using the complete
+authoring key, including the instance path.
+
 Every Module boundary face is assigned to exactly one Clock slot and exactly
 one Reset slot. Every `FabricModulePhysicalOwnerRef` is also assigned to exactly
 one Clock slot and exactly one Reset slot. These total assignments express
