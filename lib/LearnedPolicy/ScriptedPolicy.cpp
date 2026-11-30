@@ -158,7 +158,7 @@ llvm::Expected<std::vector<float>> readLogits(const c10::IValue &result,
     return llvm::createStringError(
         "correction policy returned invalid logit shape or dtype");
   logits = logits.contiguous();
-  const auto *scores = logits.const_data_ptr<float>();
+  const auto *scores = static_cast<const float *>(logits.const_data_ptr());
   return std::vector<float>(scores, scores + count);
 }
 
