@@ -1,6 +1,7 @@
 // loomml._core.correction: the correction environment's native boundary.
 
 #include "Config/ResolvedConfig.h"
+#include "Evaluation/ModelParameterBundle.h"
 #include "Fabric/Identity/FabricRefBytes.h"
 #include "PnR/CorrectionEnvironment.h"
 
@@ -1245,7 +1246,13 @@ void bindValues(nb::module_ &module) {
   nb::class_<ArtifactStore>(module, "ArtifactStore")
       .def("__init__", [](ArtifactStore *self, const std::string &root) {
         new (self) ArtifactStore(root);
-      });
+      })
+      .def("require_model_parameter_bundle_root",
+           [](const ArtifactStore &store, const ArtifactRootReference &ref) {
+             auto bundle = evaluation::importModelParameterBundleRoot(ref, store);
+             if (!bundle)
+               throw nb::value_error(llvm::toString(bundle.takeError()).c_str());
+           });
 
   nb::class_<ArtifactRootReference>(module, "ArtifactRootReference")
       .def(

@@ -805,30 +805,108 @@ file containing:
 * the checkpoint lineage; and
 * the exported bundle roots.
 
+A completed record also includes a verified tracker receipt. The receipt
+names the entity and project, identifies each surviving W&B history range
+by run ID and inclusive iteration bounds, and hashes the ordered iteration
+receipts.
+
 Bundles do not reference it, because a bundle's identity excludes provenance.
 
-Run diagnostics are delivered through Tune's experiment-tracker callback
-to the project named in the run's nonsemantic training configuration.
+Use `loomml.rllib.correction.tuner.fit_correction_run` to run one tracked
+trial. Its `CorrectionWandbCallback` names the W&B entity, project and
+descriptive run name. The driver supplies the Loom revision and pinned
+dependency revisions from its launch environment and sets an explicit
+integer seed in the training recipe. The record captures the effective
+recipe, sampling seal's environment fingerprint, three split manifest
+digests, seed, and Tune placement request.
+
+The driver writes the pending record before training, with a null
+`tracker_receipt`. Each checkpoint append retains the full, newest-first
+`CheckpointProvenance` chain, together with the saved iteration and path.
+Iterations increase along the surviving lineage. Each entry after the
+first extends its predecessor's chain by one identity. The first entry
+retains all ancestors of a warm-start checkpoint. A rollback
+trims the record to the verified restore checkpoint. An append failure
+fails the run, including when Tune catches the save callback's exception.
+The completed record is published atomically after delivery verification.
+`TrainingRunRecord.read` requires the verified receipt.
+
+After export, the caller adds the published `ArtifactRootReference` values
+to the same record and supplies the Artifact Store on write and read. The
+model-parameter bundle owner verifies each reference through its root
+import.
+
+Tune's experiment-tracker callback sends each iteration to the W&B project
+in the run's nonsemantic training configuration. Each trial attempt
+gets a fresh W&B run ID under the same project. When Tune retries or
+resumes from a checkpoint, the callback retains expectations through the
+restored iteration. Uploaded rows from superseded iterations remain in the
+earlier run's history. Tune saves the active W&B run ID with the callback
+state. Verification scans that run's complete history, including when Tune
+restores a finished trial without opening a new attempt.
+After Tune flushes the log, the callback scans the surviving ranges
+through the W&B public API, bypassing its history cache. It requires exactly
+one row per surviving iteration and compares every diagnostic value in its
+JSON wire representation, including the exact objective text.
 Diagnostics never pass through `ResolvedConfig` or `--loom-local-config`. A
-tracker delivery failure fails the run. A reported finished status is not
-evidence of delivery.
+tracker delivery failure raises `CorrectionTrackerDeliveryError`, even when
+W&B reports that the run finished.
 
-Diagnostics are reported per iteration and broken down by source, size
-class, band, and stage. Required diagnostics:
+### Diagnostics
 
-* exposure by source, size class, band, and stage;
-* sampled and trained step counts;
-* start and terminal exact objectives, and the feasible outcome rate;
-* correction endings, refused-step rate, and Exchange rate;
-* KL and clip fraction;
-* for every outcome channel: its raw, projected, and capped gradient norms,
-  the number of tensors the projection changed, and the cosine of its raw
-  gradient with the main gradient;
-* for the critic and every outcome head: explained variance and prediction
-  error;
-* for both actor factors (anchor and value): entropy and
-  top-two score margin; and
-* collection and learner wall time and memory.
+The sampling and learner callbacks report each iteration under
+`correction_diagnostics`. Episode and transition measurements include the
+overall totals, each populated source, size class, geometry band, burden
+band, and reserved stage, and each populated curriculum cell within its
+reserved stage. The outcome breakdown uses native terminal feasibility.
+An episode's labels come from the reserved stage and the admitted root named
+in reset `info`. All its real transitions retain those labels through learner
+padding, sharding, and minibatching.
+
+* Exposure counts complete, sampled episodes. Sampled transitions count
+  once per episode. Trained transitions count once per epoch, excluding
+  artificial rows.
+* Exact objectives are the paired native integer vectors from the admitted
+  root file and terminal `info`. The payload carries the pair's labels and
+  episode multiplicity as canonical JSON text to preserve codes wider than
+  binary64's exact integer range.
+* The feasible outcome rate counts episodes with a terminal quality target
+  divided by exposure. This measures the outcome after the tail. The
+  curriculum gate continues to use feasibility at handoff. Endings are
+  counted by the native correction ending. Refused steps and Exchange
+  resolutions follow the native correction run counters and each uses
+  sampled transitions as its denominator.
+* KL compares the recorded behavior distribution to the current policy
+  using the taken-prefix factorization. Clip fraction counts real PPO rows
+  whose probability ratio is outside the PPO clip interval. Both report
+  means over real transitions visited by the learner.
+* Anchor and taken-prefix value entropy use the current policy on real
+  learner transitions. Each top-two margin is the difference of the two
+  largest supported scores in that factor. A margin is undefined with fewer
+  than two supported choices and is excluded from the mean. Each factor
+  reports the number of transitions eligible for its margin.
+* Critic prediction error is squared error against the RLlib value target.
+  Outcome prediction errors use the readouts' respective loss terms,
+  including the quality-presence mask. Each readout reports the count of
+  targets and explained variance, computed as one minus the ratio of
+  residual variance to target variance. Explained variance is undefined
+  when target variance is zero and is omitted, as is prediction error when
+  there are no eligible targets.
+The following measurements are reported once per iteration for the whole
+update workload. The source, size-class, band, and stage breakdown applies
+to the per-row diagnostics above.
+
+* For every outcome gradient channel, the iteration reports the mean raw,
+  projected, and capped encoder norms, the total number of tensor
+  projections changed, and the mean raw-channel cosine with the PPO-clipped
+  encoder gradient over updates with both norms nonzero. Each optimizer
+  update contributes once after cross-rank reduction. These statistics
+  describe the complete optimizer update.
+* Collection and learner times are the sums of the corresponding RLlib
+  driver wall-clock timers for the iteration. Memory is the largest observed
+  RSS among sampling or learner workers at the ends of their calls. For GPU
+  learners the iteration also reports the largest PyTorch peak allocated
+  bytes for a single learner update. These measurements span complete calls.
 
 ## Validation Anchors
 
@@ -846,4 +924,10 @@ Retained evidence must cover:
   product with the main gradient or a higher channel on any encoder tensor,
   including with nearly parallel references;
 * curriculum normalization over populated cells, with renormalization inside a
-  size class when a source is absent.
+  size class when a source is absent;
+* complete iteration diagnostics preserve real transition counts and exact
+  objective codes through Tune delivery and W&B public history readback;
+* missing or unreachable history fails the run even if W&B reports it as
+  finished; and
+* the run record retains the sampled corpus identity, recipe, revisions,
+  resource request, checkpoint lineage, and published bundle references.

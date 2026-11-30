@@ -1,8 +1,9 @@
-"""Resume correction training only after verifying the saved trial sources."""
+"""Run a tracked correction trial and verify sealed sources before Tune restores."""
 
 import json
 import os
 from copy import copy
+from dataclasses import replace
 from pathlib import Path
 
 from ray import tune
@@ -10,13 +11,43 @@ from ray.train._internal.storage import get_fs_and_path
 from ray.tune.execution.experiment_state import _find_newest_experiment_checkpoint
 from ray.tune.experiment.trial import Trial
 
+from .run_record import TrainingRunRecord, TrainingRunRecordError, _TrainingRunRecordCallback
 from .runner import CorrectionPPO
 from .sampling import register_sampling_source
+from .tracking import CorrectionWandbCallback
 from .training_state import require_correction_checkpoint
 
 
 class CorrectionTuneRestoreError(RuntimeError):
     """The saved correction experiment could not be verified for resume."""
+
+
+def fit_correction_run(config, *, run_config, record_path, tracker,
+                       loom_source_revision, pinned_dependency_revisions):
+    """Fit one correction trial, persist its lineage, and confirm tracker history."""
+    if not isinstance(tracker, CorrectionWandbCallback):
+        raise TypeError("correction training requires a verified W&B Tune callback")
+    record_path = Path(record_path).resolve()
+    record = TrainingRunRecord.from_config(
+        config, run_name=tracker.name, tracker_project=tracker.project,
+        loom_source_revision=loom_source_revision,
+        pinned_dependency_revisions=pinned_dependency_revisions,
+    )
+    blob_store = getattr(config, "checkpoint_blob_store", None)
+    if not blob_store:
+        raise TrainingRunRecordError("tracked correction training requires a checkpoint BlobStore")
+    record_path.parent.mkdir(parents=True, exist_ok=True)
+    record.write(record_path, overwrite=False)
+    run_config = replace(run_config, callbacks=[
+        *(run_config.callbacks or ()), tracker,
+        _TrainingRunRecordCallback(record_path, tracker, blob_store),
+    ])
+    result, = tune.Tuner(
+        config.algo_class, param_space=config.to_dict(), run_config=run_config,
+    ).fit()
+    if result.error is not None:
+        raise result.error
+    return result
 
 
 def restore_correction_tuner(

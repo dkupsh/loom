@@ -1,0 +1,3 @@
+# REQUIRES: loomml-installed
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: env CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 %python -I %S/correction_diagnostics_joint.py %loomml_site %loom-correction-environment-fixture %t %if loom-cpu-policy && torch-python %{ %loom-correction-policy-contract-test %}

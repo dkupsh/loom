@@ -5,7 +5,7 @@ import torch
 import tree
 from ray.rllib.algorithms.ppo.ppo import LEARNER_RESULTS_CURR_KL_COEFF_KEY
 from ray.rllib.algorithms.ppo.torch.ppo_torch_learner import PPOTorchLearner
-from ray.rllib.core import DEFAULT_AGENT_ID
+from ray.rllib.core import DEFAULT_AGENT_ID, DEFAULT_MODULE_ID
 from ray.rllib.core.columns import Columns
 from ray.rllib.policy.sample_batch import MultiAgentBatch, SampleBatch
 from ray.rllib.utils.metrics import NUM_AGENT_STEPS_TRAINED, NUM_AGENT_STEPS_TRAINED_LIFETIME
@@ -13,7 +13,9 @@ from torch.nn import functional as F
 
 from loomml.env.correction import QUALITY_TARGET_PRESENT
 
+from .diagnostics import GRADIENT_ROWS, log_memory
 from .gradient_channels import OUTCOME_CHANNELS, project_outcome_channels
+from .learner_diagnostics import log_learner_rows
 from .outcome_targets import COUNT_CHANNELS, OUTCOME_TARGETS, OutcomeChannel
 from .sampling import require_sampling_source
 
@@ -21,7 +23,6 @@ from .sampling import require_sampling_source
 _FAST_LEARNING_RATE_MULTIPLIER = 10
 _KL_COEFFICIENT_FLOOR = 0.2
 _QUALITY = OutcomeChannel.QUALITY
-_OUTCOME_METRICS = "outcome_channels"
 PPO_LOSS_WEIGHTING = "correction_ppo_loss_weighting"
 
 
@@ -153,7 +154,10 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
             )
         if batch is not None or not has_episodes:
             raise ValueError("correction learner updates require sampled episodes")
-        return super().update(
+        device = self._device
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
+        result = super().update(
             episodes=episodes,
             episodes_refs=episodes_refs,
             training_data=training_data,
@@ -163,8 +167,13 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
             minibatch_size=minibatch_size,
             shuffle_batch_per_epoch=shuffle_batch_per_epoch,
             return_state=return_state,
-            _no_metrics_reduce=_no_metrics_reduce,
+            _no_metrics_reduce=True,
         )
+        log_memory(
+            self.metrics, key=DEFAULT_MODULE_ID,
+            gpu_bytes=torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None,
+        )
+        return result if _no_metrics_reduce else self.metrics.reduce()
 
     def configure_optimizers_for_module(self, module_id, config=None):
         validate_training_inputs(config)
@@ -210,6 +219,7 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
         module = self.module[module_id].unwrapped()
         pooled = fwd_out[Columns.EMBEDDINGS]
         leaf, predictions = module.outcomes(pooled)
+        log_learner_rows(self.metrics, module_id, module, config, batch, fwd_out, predictions)
         world_size = torch.distributed.get_world_size() if self.distributed else 1
         losses, active = _outcome_losses(
             predictions, batch[OUTCOME_TARGETS], batch[Columns.LOSS_MASK], world_size
@@ -258,10 +268,15 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
             for channel, final in contributions.items():
                 for param, gradient in final.items():
                     clipped[param] = clipped[param] + gradient
-                self.metrics.log_dict(
-                    diagnostics[channel], key=(module_id, _OUTCOME_METRICS, channel.value),
-                    window=1,
-                )
+                if not self.distributed or torch.distributed.get_rank() == 0:
+                    self.metrics.log_value(
+                        (module_id, GRADIENT_ROWS),
+                        (channel.value, {
+                            name: float(value)
+                            for name, value in diagnostics[channel].items()
+                        }),
+                        reduce="item_series",
+                    )
         return {**clipped, **head_grads}
 
     @staticmethod

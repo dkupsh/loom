@@ -246,6 +246,7 @@ def project_outcome_channels(main, raw_channels):
             "capped_norm": capped_norm * capped_scale,
             "projected_tensors": changed,
             "raw_main_cosine": torch.where(denominator > 0, product / denominator, 0),
+            "raw_main_cosine_defined": denominator > 0,
         }
 
     return final_channels, diagnostics
