@@ -341,6 +341,7 @@ Loom supplies only RLlib extension points, each adding a feature RLlib lacks:
 | Extension | RLlib extension point | Feature |
 |---|---|---|
 | environment | registered env creator | the correction environment |
+| sampling | CPU EnvRunner, connectors, and LearnerGroup | owned observations and whole trajectories |
 | policy module | Torch `RLModule` | encoder, anchor and hardware heads, critic, and outcome heads |
 | action distribution | Torch action distribution | the contract's masked autoregressive distribution |
 | PPO learner | subclass of the PPO Torch learner | outcome-head losses, gradient channels, parameter groups, and the KL coefficient floor |
@@ -489,7 +490,12 @@ the scheduled rate.
 ## Sampling
 
 Sampling is RLlib's. Env runners are CPU processes with accelerator devices
-hidden, and learners own the accelerators.
+hidden, and learners own the accelerators. `CorrectionEnvRunner` masks CUDA
+inside each Ray actor before module construction and uses the actor's
+configured CPU thread settings. Construction and recreation require exactly
+one environment per runner, so the pinned sampler's complete-episode quota
+cannot discard a sibling trajectory. The runner copies every member of each
+reset and transition observation before RLlib stores it in an episode.
 
 When acting, the env runner's RLModule scores anchors, samples one, obtains
 that anchor's candidate set from `loomml._core` on the observation copy, and
@@ -505,17 +511,58 @@ distribution checks the value logits against the recorded support before
 normalizing them. Learners read the same candidate set from the batch to
 score the taken anchor's values. Learners allocate
 accelerators only after the corpus, curriculum, and environment fingerprint
-are sealed. RLlib synchronizes weights to env runners after each update.
+are sealed. The driver passes the corpus directory, resolved native
+environment config, and typed `CorrectionCurriculumBinding` to
+`CorrectionPPOConfig.seal_sampling`. The driver adopts the Train manifest
+and verifies the corpus digest and projected environment fingerprint against
+the curriculum binding. The config carries the identity as a canonical hex
+string and the corpus directory as an absolute path. The directory contains
+the manifests, roots, and artifact store and must be accessible to Tune drivers
+and workers. A fresh driver verifies that source before Tune placement and
+caches the verified identity and location. The correction learner checks the
+seal during construction, before Torch selects its device. RLlib reports the
+identity under `correction_sampling_identity` and synchronizes weights to env
+runners after each update.
 
-Learner batches hold only complete, terminated episodes: the recipe sets
-RLlib's `batch_mode` to `complete_episodes`, so an env runner returns only
-episodes that have terminated. GAE runs over whole episodes with no
-fragment-end bootstrap, and an episode that shutdown or a tail
-`InternalError` discards never reaches a learner.
+Use `loomml.rllib.correction.tuner.restore_correction_tuner` to resume a
+correction Tune experiment. This is the supported restore entry point. It
+reads the latest experiment snapshot and re-adopts the corpus sources for
+all saved trial configs before invoking Tune. An invalid source raises
+`CorrectionTuneRestoreError` and leaves the experiment snapshot files
+unchanged. Restore access to the original sealed corpus before retrying.
 
-Validation evaluation runs in a separate CPU process, through the native
-kernel, on bundles exported from checkpoints, so it never shares learner
-devices.
+Learners receive only complete, terminated episodes. The recipe sets RLlib's
+`batch_mode` to `complete_episodes`. The runner meets the transition quota by
+collecting whole episodes, and the LearnerGroup balances transition counts
+across learners without splitting episodes. The learner connector uses
+RLlib's terminal flags and GAE over the real transitions of each episode.
+After GAE, learners pad epochs to equal minibatch counts across ranks.
+Each real transition contributes once per epoch. PPO masks padding and
+weights rank-local losses by their number of valid transitions. RLlib's
+trained-transition counters, including the iteration stopping threshold,
+count only those valid rows.
+
+An episode that shutdown, an actor crash, or a tail `InternalError` discards
+never reaches a learner. The algorithm owns a checkpointable reservation
+service for the next local episode index of each runner slot. An environment
+reserves its ID from that service before invoking the native reset and root
+draw. A replacement uses the next unreserved ID even if a runner process
+died during the previous draw. A full algorithm checkpoint saves the
+service's run seed and next indices in `correction_episode_cursors`, and
+training resumes from those indices. A full restore requires that component
+and checks the saved seal identity against the running seal before restoring
+any component. The learner group receives an availability check for the cursor
+service and calls it when accepting sampled episodes, before dispatching an update.
+Loss of the service raises `CorrectionCursorServiceError`
+in the algorithm. Curriculum callbacks can use `on_environment_created` to
+install the Train root distribution with `SealedCorrectionEnv.install_distribution`
+and read the runner's native `next_episode` cursor. They receive RLlib's reset
+and episode end events, including the root from reset info.
+
+The correction config and runner reject RLlib evaluation. Only the training
+runner group receives the live cursor handle. Validation runs in a separate
+CPU process through the native kernel on bundles exported from checkpoints,
+so it has its own evaluation state and devices.
 
 ## Checkpoints
 

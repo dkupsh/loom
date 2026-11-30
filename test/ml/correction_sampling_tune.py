@@ -1,0 +1,153 @@
+"""Exercise Tune placement and restore from independent driver processes."""
+
+import os
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+if __name__ == "__main__":
+    site = str(Path(sys.argv[1]).resolve(strict=True))
+    sys.path[:0] = [site, str(Path(__file__).resolve().parent)]
+    os.environ["PYTHONPATH"] = os.pathsep.join(sys.path[:2])
+    from correction_sampling_tune import main
+
+    main(Path(sys.argv[2]).resolve(strict=True), Path(sys.argv[3]).resolve(strict=True), sys.argv[4])
+    raise SystemExit(0)
+
+import ray
+from ray import tune
+from ray.rllib.core.rl_module.rl_module import RLModuleSpec
+
+from correction_sampling_joint import ActorWithTestValues, Audit, expect_refusal, prepare_corpus
+from loomml.rllib.correction import sampling
+from loomml.rllib.correction.runner import CorrectionPPO, CorrectionPPOConfig
+from loomml.rllib.correction.tuner import CorrectionTuneRestoreError, restore_correction_tuner
+from loomml.train import _corpus_codec as codec
+
+
+class ResumeCorrectionPPO(CorrectionPPO):
+    def step(self):
+        first_index, = self.episode_cursors.get_state()["next_indices"]
+        if self.training_iteration == 1 and Path(self.config.env_config["interrupt"]).exists():
+            raise RuntimeError("interrupt after the saved checkpoint")
+        result = super().step()
+        next_index, = self.episode_cursors.get_state()["next_indices"]
+        result.update(first_episode_index=first_index, next_episode_index=next_index)
+        return result
+
+
+def start(fixture, scratch):
+    env_config, _, binding, roots = prepare_corpus(scratch / "tune_corpus", fixture)
+    interrupt = scratch / "interrupt"
+    interrupt.touch()
+    config = (
+        CorrectionPPOConfig()
+        .environment(env_config={"test_roots": [root.hex() for root in roots],
+                                 "interrupt": str(interrupt)})
+        .env_runners(num_env_runners=1, rollout_fragment_length=1)
+        .learners(num_learners=0, num_gpus_per_learner=0)
+        .rl_module(rl_module_spec=RLModuleSpec(module_class=ActorWithTestValues))
+        .training(train_batch_size_per_learner=4, minibatch_size=2, num_epochs=1)
+        .callbacks(Audit)
+        .debugging(seed=0)
+        .seal_sampling(corpus_directory=scratch / "tune_corpus",
+                       environment_config=env_config, curriculum=binding)
+    )
+    result, = tune.Tuner(
+        ResumeCorrectionPPO,
+        param_space=config.to_dict(),
+        run_config=tune.RunConfig(
+            name="resume", storage_path=str(scratch), stop={"training_iteration": 2},
+            checkpoint_config=tune.CheckpointConfig(checkpoint_frequency=1),
+        ),
+    ).fit()
+    assert "interrupt after the saved checkpoint" in str(result.error), result.error
+    assert result.checkpoint is not None
+    assert result.metrics["first_episode_index"] == 0
+    saved_index = result.metrics["next_episode_index"]
+    assert saved_index > 0
+    (scratch / "saved_index").write_text(str(saved_index))
+    interrupt.unlink()
+    print(f"Tune checkpoint saved cursor {saved_index}", flush=True)
+
+
+def restore(scratch):
+    return restore_correction_tuner(
+        scratch / "resume", trainable=ResumeCorrectionPPO, resume_errored=True,
+    )
+
+
+def refuse_invalid_corpus(scratch):
+    directory = scratch / "tune_corpus"
+    experiment = scratch / "resume"
+
+    def snapshots():
+        return {path.name: path.read_bytes() for path in experiment.iterdir() if path.is_file()}
+
+    original = snapshots()
+    assert any(name.startswith("experiment_state-") for name in original)
+    with patch.object(tune.Tuner, "restore") as tune_restore:
+        # Populate the process cache with the intact corpus.
+        restore(scratch)
+        tune_restore.assert_called_once()
+        tune_restore.reset_mock()
+
+        moved = directory.with_suffix(".saved")
+        directory.rename(moved)
+        try:
+            assert "No such file" in expect_refusal(lambda: restore(scratch), CorrectionTuneRestoreError)
+        finally:
+            moved.rename(directory)
+        assert snapshots() == original
+
+        manifests = {path: path.read_bytes() for path in directory.glob("*.manifest.json")}
+        try:
+            for path, raw in manifests.items():
+                manifest = codec.decode_json(raw)
+                manifest["corpus_seed"] += 1
+                path.write_bytes(codec.canonical_bytes(manifest))
+            assert "differs from the sealed corpus digest" in expect_refusal(
+                lambda: restore(scratch), CorrectionTuneRestoreError
+            )
+        finally:
+            for path, raw in manifests.items():
+                path.write_bytes(raw)
+        assert snapshots() == original
+        tune_restore.assert_not_called()
+    print("Tune refused both corpus changes without modifying the snapshots", flush=True)
+
+
+def resume(scratch):
+    assert not sampling._verified_sources
+    result, = restore(scratch).fit()
+    assert result.error is None, result.error
+    assert (
+        result.config["_sampling_seal"], result.config["_sampling_corpus_directory"]
+    ) in sampling._verified_sources
+    assert result.metrics["training_iteration"] == 2
+    saved_index = int((scratch / "saved_index").read_text())
+    assert result.metrics["first_episode_index"] == saved_index
+    assert result.metrics["next_episode_index"] > saved_index
+    assert result.metrics["correction_sampling_identity"] == sampling.sampling_identity_metadata(
+        result.config["_sampling_seal"]
+    )
+    print(f"Fresh Tune driver resumed cursor {saved_index}", flush=True)
+
+
+def main(fixture, scratch, mode):
+    if mode == "refuse":
+        refuse_invalid_corpus(scratch)
+        return
+    fd = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        ray.init(address="local", num_cpus=3, num_gpus=0, object_store_memory=100 * 1024 * 1024,
+                 include_dashboard=False, _temp_dir=f"/proc/{os.getpid()}/fd/{fd}/ray-{mode}")
+        if mode == "start":
+            start(fixture, scratch)
+        elif mode == "resume":
+            resume(scratch)
+        else:
+            raise ValueError(mode)
+    finally:
+        ray.shutdown()
+        os.close(fd)
