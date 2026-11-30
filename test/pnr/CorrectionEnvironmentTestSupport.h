@@ -42,6 +42,7 @@ struct CorrectionPolicyFixture final {
 void checkCorrectionPolicyInference(const CorrectionPolicyFixture &fixture,
                                     const ResolvedConfig &annealingBase,
                                     const ResolvedConfig &learned,
+                                    const FrozenSpatialPnrProblemHandle &frozen,
                                     const CorrectionProblemRef &problem,
                                     const ArtifactStore &store);
 

@@ -1239,7 +1239,7 @@ void partialCandidateWorkflow(
     const auto timingRef =
         take(loom::fabric::publishFabricPhysicalTimingProfile(timing, store));
     loom::pnr::test::checkCorrectionPolicyInference(
-        *fixture, resolved, learned,
+        *fixture, resolved, learned, frozen,
         loom::pnr::test::correctionProblemRef(*frozen, timingRef), store);
     return;
   }

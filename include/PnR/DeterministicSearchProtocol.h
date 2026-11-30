@@ -17,6 +17,7 @@ enum class PnrRandomStreamPurpose : std::uint32_t {
   ActionProposal = 2,
   Acceptance = 3,
   ExactRepair = 4,
+  CorrectionSampling = 5,
 };
 
 /// Replay-stable Sha256SeededXoshiro256StarStar_1_0 stream.

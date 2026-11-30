@@ -9,6 +9,8 @@
 #include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <limits>
+
 int main(int argc, char **argv) {
   using namespace loom;
   using namespace loom::evaluation;
@@ -74,6 +76,23 @@ int main(int argc, char **argv) {
       !llvm::StringRef(llvm::toString(evaluationResult.takeError()))
            .contains("model parameter contract is unregistered")) {
     llvm::errs() << "Evaluation accepted the registered Mapping policy\n";
+    return 1;
+  }
+  const auto &scorer = cold.parametersIf<AdoptedCorrectionPolicy>()->scorer();
+  const auto baseline = boundCorrectionInference(scorer, {20, 80, 4, 8});
+  const auto moreArcs = boundCorrectionInference(scorer, {20, 81, 4, 8});
+  const auto moreValues = boundCorrectionInference(scorer, {20, 80, 4, 9});
+  const auto fixed = boundCorrectionInference(scorer, {20, 80, 0, 0});
+  if (!baseline || !moreArcs || !moreValues || !fixed ||
+      baseline->sharedBytes <= payload.size() ||
+      moreArcs->sharedBytes != baseline->sharedBytes ||
+      moreArcs->workerBytes < baseline->workerBytes + 128 * sizeof(float) ||
+      moreValues->workerBytes < baseline->workerBytes + 128 * sizeof(float) ||
+      fixed->workerBytes != 0 ||
+      boundCorrectionInference(
+          scorer, {std::numeric_limits<std::uint64_t>::max(), 80, 4, 8})) {
+    llvm::errs()
+        << "correction inference memory bound lost model or shape storage\n";
     return 1;
   }
   if (reportBundleRefs) {

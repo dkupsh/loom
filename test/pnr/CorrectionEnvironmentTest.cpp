@@ -3,7 +3,9 @@
 
 #include "Common/BlobStore.h"
 #include "Config/ResolvedConfig.h"
+#include "LearnedPolicy/CorrectionPolicyContract.h"
 #include "PnR/CorrectionEnvironment/CorrectionReward.h"
+#include "PnR/Generator/SpatialCorrectionStorage.h"
 #include "PnR/SpatialAnnealingSearch.h"
 #include "PnR/SpatialCanonicalSeed.h"
 #include "PnR/SpatialPnrStages.h"
@@ -561,11 +563,12 @@ void checkCorrectionEnvironmentTail(const ResolvedConfig &annealingBase,
 
 void checkCorrectionPolicyInference(const CorrectionPolicyFixture &fixture,
                                     const ResolvedConfig &annealingBase,
-                                    const ResolvedConfig &learned,
+                                    const ResolvedConfig &learnedConfig,
+                                    const FrozenSpatialPnrProblemHandle &frozen,
                                     const CorrectionProblemRef &problem,
                                     const ArtifactStore &store) {
-  const auto config = take(projectResolvedSpatialPnrConfigView(learned));
-  const auto counterpart = counterpartFor(annealingBase, learned);
+  const auto config = take(projectResolvedSpatialPnrConfigView(learnedConfig));
+  const auto counterpart = counterpartFor(annealingBase, learnedConfig);
   const BlobStore blobs(fixture.blobStore);
   const auto schema = evaluation::modelParameterBundleSchema;
   const ArtifactRootReference bundle{
@@ -583,12 +586,59 @@ void checkCorrectionPolicyInference(const CorrectionPolicyFixture &fixture,
     decisions.assign(taken.begin(), taken.end());
     slots[ordinal] = SpatialRecordedCorrectionSlot{decisions, ending};
   };
-  const auto invoke = [&](const SpatialPnrCorrectionInputs &correction) {
-    return take(generateSpatialMappingsFromRefs(
-        problem, configBytes(config), store, &correction, 2, std::nullopt));
+  const auto invoke = [&](const SpatialPnrCorrectionInputs &correction,
+                          ExecutionResourceBudget budget = {}) {
+    return generateSpatialMappingsFromRefs(problem, configBytes(config), store,
+                                           &correction, 2, std::nullopt, {},
+                                           budget);
   };
-  const auto scored = invoke(
-      {SpatialCorrectionPolicyInput{bundle, std::cref(blobs)}, {}, record});
+  const SpatialPnrCorrectionInputs inference{
+      SpatialCorrectionPolicyInput{bundle, std::cref(blobs)}, {}, record};
+  const auto adopted =
+      take(evaluation::importModelParameterBundle(bundle, store, blobs));
+  const auto *parameters =
+      adopted.parametersIf<learned::AdoptedCorrectionPolicy>();
+  require(parameters != nullptr, "fixture bundle lost the adopted policy");
+  const auto native = take(detail::boundSpatialCorrectionStorage(*frozen));
+  const auto runtime = learned::boundCorrectionInference(parameters->scorer(),
+                                                         native.inferenceShape);
+  require(runtime && runtime->workerBytes > 0,
+          "fixture requires nonempty inference scratch");
+  ExecutionResourceBudget insufficient;
+  insufficient.memoryBytes = frozen->statistics().context.retainedBytes +
+                             native.sharedObservationBytes +
+                             native.workerBytes + runtime->sharedBytes +
+                             runtime->workerBytes - 1;
+  const auto refused = invoke(inference, insufficient);
+  const auto *abort = std::get_if<InternalSpatialPnrGeneration>(&refused);
+  require(abort &&
+              abort->abort == SpatialPnrExecutionAbort::ResourceExhausted &&
+              abort->accounting == SpatialPnrGenerationAccounting{},
+          "inference exceeded the memory grant before admission");
+
+  SpatialCorrectionRun run(0);
+  require(take(run.start(frozen, {})) == SpatialCorrectionStartKind::Ready,
+          "cannot project the fixture's scoring input");
+  const auto observation = buildCorrectionObservation(run);
+  auto a = learned::createCorrectionSamplingStream(17);
+  auto b = learned::createCorrectionSamplingStream(29);
+  auto sameSeed = learned::createCorrectionSamplingStream(17);
+  require(a && b && sameSeed, "cannot initialize fixture sampling streams");
+  const auto draw = [&](learned::CorrectionSamplingStream &sampling) {
+    const auto result = learned::sampleCorrectionAction(
+        parameters->scorer(), sampling, observation, run.anchors().size(),
+        buildCorrectionCandidateSet);
+    require(result.error == learned::CorrectionScoringError::None,
+            "fixture scoring failed");
+    return std::pair{result.anchor, result.value};
+  };
+  for (int drawIndex = 0; drawIndex != 16; ++drawIndex) {
+    auto expected = draw(*a);
+    (void)draw(*b);
+    require(expected == draw(*sameSeed),
+            "interleaving changed a correction generator's draws");
+  }
+  const auto scored = invoke(inference);
   if (const auto *incomplete =
           std::get_if<IncompleteSpatialPnrGeneration>(&scored))
     fixture::fail(incomplete->diagnostic);

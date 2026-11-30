@@ -1,7 +1,9 @@
 #include "LearnedPolicy/ScriptedPolicy.h"
 #include "PnR/CorrectionObservationData.h"
 #include "ScriptedPolicyArchitecture.h"
+#include "ScriptedPolicyMemory.h"
 
+#include <ATen/CPUGeneratorImpl.h>
 #include <torch/script.h>
 
 #include <algorithm>
@@ -9,7 +11,6 @@
 #include <cstring>
 #include <initializer_list>
 #include <limits>
-#include <numeric>
 #include <string>
 #include <utility>
 
@@ -17,10 +18,19 @@ namespace loom::learned {
 
 class ScriptedPolicy {
 public:
-  explicit ScriptedPolicy(torch::jit::Module module)
-      : module(std::move(module)) {}
+  ScriptedPolicy(torch::jit::Module module, ScriptedPolicyMemory memory)
+      : module(std::move(module)), memory(memory) {}
 
   const torch::jit::Module module;
+  const ScriptedPolicyMemory memory;
+};
+
+class CorrectionSamplingStream {
+public:
+  explicit CorrectionSamplingStream(std::uint64_t seed)
+      : generator(at::detail::createCPUGenerator(seed)) {}
+
+  at::Generator generator;
 };
 
 namespace {
@@ -157,6 +167,7 @@ struct FactorSample final {
 };
 
 FactorSample sampleFactor(const c10::IValue &result, std::int64_t count,
+                          CorrectionSamplingStream &sampling,
                           const bool *supported = nullptr) {
   using Error = CorrectionScoringError;
   if (!result.isTensor())
@@ -185,13 +196,10 @@ FactorSample sampleFactor(const c10::IValue &result, std::int64_t count,
 
   // Preserve the probabilities of each factor without overflowing while
   // normalizing any pair of finite float32 logits.
-  auto probabilities = at::softmax(logits, 0, at::kDouble);
-  auto *cdf = probabilities.data_ptr<double>();
-  std::partial_sum(cdf, cdf + count, cdf);
-  const double total = cdf[count - 1];
-  const double uniform = at::rand({}, probabilities.options()).item<double>();
-  const double draw = std::min(uniform * total, std::nextafter(total, 0.0));
-  const auto ordinal = std::upper_bound(cdf, cdf + count, draw) - cdf;
+  const auto probabilities = at::softmax(logits, 0, at::kDouble);
+  const auto ordinal = at::multinomial(probabilities, 1, /*replacement=*/false,
+                                       sampling.generator)
+                           .item<std::int64_t>();
   if (ordinal < 0 || ordinal >= count || (supported && !supported[ordinal]))
     return {Error::InternalError};
   return {Error::None, static_cast<std::int32_t>(ordinal)};
@@ -199,15 +207,39 @@ FactorSample sampleFactor(const c10::IValue &result, std::int64_t count,
 
 } // namespace
 
+std::optional<CorrectionInferenceMemory>
+boundCorrectionInference(const ScriptedPolicy &policy,
+                         CorrectionInferenceShape shape) noexcept {
+  return policy.memory.bound(shape);
+}
+
+std::optional<std::uint64_t> correctionSamplingSeed() noexcept {
+  try {
+    return at::detail::createCPUGenerator().seed();
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+
+std::shared_ptr<CorrectionSamplingStream>
+createCorrectionSamplingStream(std::uint64_t seed) noexcept {
+  try {
+    return std::make_shared<CorrectionSamplingStream>(seed);
+  } catch (...) {
+    return {};
+  }
+}
+
 CorrectionScoringResult sampleCorrectionAction(
-    const ScriptedPolicy &policy, const pnr::CorrectionObservation &observation,
-    std::int32_t anchors, CorrectionCandidateProjection project) noexcept {
+    const ScriptedPolicy &policy, CorrectionSamplingStream &sampling,
+    const pnr::CorrectionObservation &observation, std::int32_t anchors,
+    CorrectionCandidateProjection project) noexcept {
   using Error = CorrectionScoringError;
   try {
     c10::InferenceMode inference;
     const auto input = observationInput(observation);
     const auto anchor = sampleFactor(
-        policy.module.get_method("anchor_logits")({input}), anchors);
+        policy.module.get_method("anchor_logits")({input}), anchors, sampling);
     if (anchor.error != Error::None)
       return {anchor.error};
     const auto set = project(observation, anchor.ordinal);
@@ -215,7 +247,7 @@ CorrectionScoringResult sampleCorrectionAction(
         sampleFactor(policy.module.get_method("value_logits")(
                          {input, static_cast<std::int64_t>(anchor.ordinal),
                           candidateInput(set)}),
-                     set.occurrence.size(), set.supported.get());
+                     set.occurrence.size(), sampling, set.supported.get());
     if (value.error != Error::None)
       return {value.error};
     return {Error::None, anchor.ordinal, value.ordinal};
@@ -264,7 +296,9 @@ adoptScriptedPolicy(std::string_view archive, std::string_view expectedContract,
     if (interface != ScriptedPolicyError::None)
       return {interface, {}};
 
-    const auto architecture = digestArchitecture(reader, module, hashes);
+    std::uint64_t moduleTensorBytes = 0;
+    const auto architecture =
+        digestArchitecture(reader, module, hashes, &moduleTensorBytes);
     if (architecture.error != ScriptedPolicyError::None)
       return {architecture.error, {}};
     if (architecture.digests.architecture != expected.architecture)
@@ -282,8 +316,10 @@ adoptScriptedPolicy(std::string_view archive, std::string_view expectedContract,
     for (const auto &parameter : module.parameters())
       if (!at::isfinite(parameter).all().item<bool>())
         return {ScriptedPolicyError::NonfiniteParameter, {}};
+    auto memory = measureScriptedPolicyMemory(module, reader, archive.size(),
+                                              moduleTensorBytes);
     return {ScriptedPolicyError::None,
-            std::make_shared<const ScriptedPolicy>(std::move(module))};
+            std::make_shared<const ScriptedPolicy>(std::move(module), memory)};
   } catch (const c10::Error &) {
     return {ScriptedPolicyError::TorchFailure, {}};
   } catch (...) {

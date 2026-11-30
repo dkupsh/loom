@@ -4,6 +4,7 @@
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/bit.h"
+#include "llvm/Support/CheckedArithmetic.h"
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/SHA256.h"
 
@@ -80,6 +81,7 @@ public:
   void module(Bytes &bytes, const c10::IValue &value);
   void tensor(Bytes &bytes, const at::Tensor &tensor, bool parameter);
   ScriptedPolicyError error() const { return error_; }
+  std::uint64_t tensorStorageBytes() const { return tensorStorageBytes_; }
 
 private:
   void attribute(Bytes &bytes, const c10::IValue &value);
@@ -87,6 +89,7 @@ private:
 
   llvm::SmallPtrSet<const void *, 16> active_;
   ScriptedPolicyError error_ = ScriptedPolicyError::None;
+  std::uint64_t tensorStorageBytes_ = 0;
 };
 
 void AttributeEncoder::tensor(Bytes &bytes, const at::Tensor &tensor,
@@ -97,6 +100,18 @@ void AttributeEncoder::tensor(Bytes &bytes, const at::Tensor &tensor,
     error_ = ScriptedPolicyError::InvalidTensorLayout;
     return;
   }
+  const auto storageBytes = llvm::checkedAddUnsigned<std::uint64_t>(
+      tensor.storage().nbytes(),
+      sizeof(c10::TensorImpl) + sizeof(c10::StorageImpl));
+  const auto total =
+      storageBytes
+          ? llvm::checkedAddUnsigned(tensorStorageBytes_, *storageBytes)
+          : std::nullopt;
+  if (!total) {
+    error_ = ScriptedPolicyError::PayloadTooLarge;
+    return;
+  }
+  tensorStorageBytes_ = *total;
   appendString(bytes, c10::toString(tensor.scalar_type()));
   appendU64(bytes, tensor.dim());
   for (const auto size : tensor.sizes())
@@ -205,10 +220,9 @@ void AttributeEncoder::attribute(Bytes &bytes, const c10::IValue &value) {
 
 } // namespace
 
-ScriptedPolicyDigestResult
-digestArchitecture(PyTorchStreamReader &reader,
-                   const torch::jit::Module &module,
-                   ScriptedPolicyArchiveHashes hashes) {
+ScriptedPolicyDigestResult digestArchitecture(
+    PyTorchStreamReader &reader, const torch::jit::Module &module,
+    ScriptedPolicyArchiveHashes hashes, std::uint64_t *moduleTensorBytes) {
   AttributeEncoder encoder;
   Bytes attributes;
   encoder.module(attributes, module._ivalue());
@@ -231,6 +245,8 @@ digestArchitecture(PyTorchStreamReader &reader,
   hashes.architecture.update(attributes);
   hashPolicyLength(hashes.architecture, tensors.size());
   hashes.architecture.update(tensors);
+  if (moduleTensorBytes)
+    *moduleTensorBytes = encoder.tensorStorageBytes();
   return {ScriptedPolicyError::None,
           {hashes.architecture.final(), hashes.loadRecords}};
 }

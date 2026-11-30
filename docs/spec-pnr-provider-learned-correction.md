@@ -101,6 +101,9 @@ references, canonical Spatial config bytes, and the Artifact Store. For
 inference it also takes a Blob Store and the bundle reference. Annealing
 uses the same entry point without a bundle. The invocation returns a typed
 Spatial PnR outcome with accounting and any published Mapping references.
+Refused root content returns `Invalid(FrozenInput)` and an Artifact Store
+I/O failure returns `InternalError` with an Artifact I/O abort. An interrupted
+result includes the owner's complete interruption snapshot.
 
 The contract's observation has static checks over the frozen problem.
 `OutOfCatalog` identifies an operation absent from the operation table.
@@ -365,8 +368,11 @@ that order:
 1. an anchor, the software element;
 2. then one of its choices, the hardware element.
 
-Sampling uses the inference runtime's own random source. It is not
-reproducible, and it need not be. A masked entry's score is exactly negative
+Sampling uses the inference runtime's own random source. An invocation
+draws a fresh seed and derives independent generator streams from that
+seed, the problem and search seed, and the restart ordinal. Worker scheduling
+does not assign or consume another restart's draws. Replaying decisions
+remains the reproducibility contract. A masked entry's score is exactly negative
 infinity, as the contract's
 [Action Distribution](spec-ml-correction-policy.md#action-distribution)
 defines, and every supported entry's score is finite. A score that breaks
@@ -413,6 +419,11 @@ classified once the prefix closes, whenever it occurred; when the prefix
 never closes, it is an `InternalError`. A failure
 the builtin keeps globally fatal, such as an accounting failure, remains an
 `InternalError` wherever it occurs.
+
+The correction transition callback supplies decisions and an ending before
+publication finalization. The invocation reducer owns slot stop
+classification after finalization and prefix closure, including
+interruption during a pending finalization.
 
 Every inference invocation that passes Input Admission publishes its slots'
 traces as one `SpatialCorrectionTrace` Artifact with its terminal outcome,
@@ -686,12 +697,16 @@ planned. A planned step's probe then follows the builtin interruption rules:
 an interrupted probe rolls back, its step stays unconsumed, and the trace does
 not record it.
 
-Worker memory admission charges the adopted policy parameters once per
-invocation, because workers share them read-only. It does not measure
+Worker memory admission charges the retained policy archive and loaded
+module once per invocation, because workers share them read-only. The
+policy runtime bounds the scoring tensors and sampling storage from the
+adopted model dimensions and the frozen node, arc, anchor, and domain bounds.
+An unrepresentable reservation or an execution grant that cannot admit one
+inference worker is refused before any restart work. Admission does not measure
 correction storage from restart zero. Each worker's correction storage is
 bounded deterministically:
 
-* the observation and inference buffers are sized by the frozen problem;
+* native observation buffers are sized by the frozen problem;
 * the decision trace holds at most the step limit decisions; and
 * the three retained incumbents are each bounded by their retained
   representation: a fully routed snapshot by frozen-problem bounds on all of
@@ -700,9 +715,10 @@ bounded deterministically:
   paths, and its tag entries; and the candidate capture by one candidate
   state.
 
-The retained-scratch estimate adds these bounds to the builtin estimate. A
-memory reservation is an execution control: it can change only the worker
-count, and the result of an uninterrupted execution never depends on it. A replay whose restart zero is not `Completed`
+The retained-scratch estimate adds these bounds to the builtin estimate.
+After admission a reservation can change the worker count. The result of
+an uninterrupted replay never depends on that count. A replay whose restart
+zero is not `Completed`
 therefore allocates workers without the reservation's restart-zero estimate,
 and never executes an omitted slot to obtain it.
 

@@ -19,6 +19,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/Support/CheckedArithmetic.h"
+#include "llvm/Support/Endian.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/ThreadPool.h"
 #include "llvm/Support/raw_ostream.h"
@@ -625,7 +626,6 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
       if (!parameters)
         return invalidInput("bundle has no adopted correction policy");
       scorer = &parameters->scorer();
-      sharedPolicyBytes = parameters->archiveBytes();
     }
   }
 
@@ -671,18 +671,59 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
   }
   std::uint64_t correctionScratchBytes = 0;
   std::uint64_t sharedCorrectionObservationBytes = 0;
+  std::uint64_t samplingSeed = 0;
   if (policy) {
     auto bound = detail::boundSpatialCorrectionStorage(*problem);
     if (!bound)
       return invalidInput(llvm::toString(bound.takeError()));
     correctionScratchBytes = bound->workerBytes;
     sharedCorrectionObservationBytes = bound->sharedObservationBytes;
+    if (scorer) {
+      const auto inference =
+          learned::boundCorrectionInference(*scorer, bound->inferenceShape);
+      if (!inference)
+        return invalidInput(
+            "correction inference memory reservation overflows");
+      auto workerBytes = llvm::checkedAddUnsigned(correctionScratchBytes,
+                                                  inference->workerBytes);
+      if (!workerBytes)
+        return invalidInput("correction worker memory reservation overflows");
+      correctionScratchBytes = *workerBytes;
+      sharedPolicyBytes = inference->sharedBytes;
+    }
     const auto sharedProblemBytes = llvm::checkedAddUnsigned(
         problem->statistics().context.retainedBytes,
         sharedCorrectionObservationBytes);
-    if (!sharedProblemBytes ||
-        !llvm::checkedAddUnsigned(sharedPolicyBytes, *sharedProblemBytes))
+    const auto sharedBytes =
+        sharedProblemBytes
+            ? llvm::checkedAddUnsigned(sharedPolicyBytes, *sharedProblemBytes)
+            : std::nullopt;
+    if (!sharedBytes)
       return invalidInput("shared correction memory reservation overflows");
+    if (scorer) {
+      const auto minimum =
+          llvm::checkedAddUnsigned(*sharedBytes, correctionScratchBytes);
+      if (!minimum)
+        return invalidInput(
+            "correction invocation memory reservation overflows");
+      if (executionBudget.memoryBytes &&
+          *executionBudget.memoryBytes < *minimum)
+        return InternalSpatialPnrGeneration{
+            InternalSpatialPnrGenerationReason::Correction, accounting,
+            "execution memory budget cannot admit one correction worker",
+            SpatialPnrExecutionAbort::ResourceExhausted};
+      if (bound->inferenceShape.anchors != 0) {
+        const auto seed = learned::correctionSamplingSeed();
+        if (!seed)
+          return InternalSpatialPnrGeneration{
+              InternalSpatialPnrGenerationReason::Correction, accounting,
+              "cannot initialize the correction sampling seed"};
+        const auto problemSeed =
+            llvm::support::endian::read64be(problem->cacheKey().bytes().data());
+        samplingSeed =
+            *seed ^ inputs.config.policy().determinism.masterSeed ^ problemSeed;
+      }
+    }
   }
   const FrozenSpatialPnrProblemHandle &frozenProblem = problem;
   std::vector<SpatialRestartResult> restartResults(restartCount);
@@ -764,10 +805,11 @@ generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
                   }}
             : inputs.executionControl;
     SpatialRestartResult result =
-        policy ? runSpatialCorrectionRestart(frozenProblem, attempt,
-                                             *correction, scorer, control)
-               : runSpatialRestart(frozenProblem, attempt, control,
-                                   std::move(handoff));
+        policy
+            ? runSpatialCorrectionRestart(frozenProblem, attempt, *correction,
+                                          scorer, samplingSeed, control)
+            : runSpatialRestart(frozenProblem, attempt, control,
+                                std::move(handoff));
     if (!firstVerifiedCandidate && !inputs.maximumCandidatePublications) {
       finalizeRestart(result, nullptr);
       restartResults[attempt] = std::move(result);

@@ -343,12 +343,12 @@ constructCandidate(const FrozenSpatialPnrProblemHandle &problem,
 
 } // namespace
 
-llvm::Expected<SpatialPnrGenerationOutcome> generateSpatialMappingsFromRefs(
+SpatialPnrGenerationOutcome generateSpatialMappingsFromRefs(
     const CorrectionProblemRef &problem, CorrectionConfigBytes config,
     const ArtifactStore &store, const SpatialPnrCorrectionInputs *correction,
     std::uint32_t workers,
     std::optional<std::uint64_t> maximumCandidatePublications,
-    ExecutionControlView control) {
+    ExecutionControlView control, ExecutionResourceBudget budget) {
   auto view = adoptResolvedSpatialPnrConfigView(config.descriptor, config.bytes,
                                                 config.digest);
   if (!view)
@@ -356,16 +356,30 @@ llvm::Expected<SpatialPnrGenerationOutcome> generateSpatialMappingsFromRefs(
         InvalidSpatialPnrGenerationReason::FrozenInput,
         {},
         llvm::toString(view.takeError())}};
-  return withProblemInputs(problem, store, *view,
-                           [&](SpatialPnrGenerationInputs inputs)
-                               -> llvm::Expected<SpatialPnrGenerationOutcome> {
-                             inputs.correction = correction;
-                             inputs.candidateWorkerCount = workers;
-                             inputs.maximumCandidatePublications =
-                                 maximumCandidatePublications;
-                             inputs.executionControl = control;
-                             return generateSpatialMappings(inputs);
-                           });
+  auto outcome =
+      withProblemInputs(problem, store, *view,
+                        [&](SpatialPnrGenerationInputs inputs)
+                            -> llvm::Expected<SpatialPnrGenerationOutcome> {
+                          inputs.correction = correction;
+                          inputs.candidateWorkerCount = workers;
+                          inputs.maximumCandidatePublications =
+                              maximumCandidatePublications;
+                          inputs.executionControl = control;
+                          inputs.executionBudget = budget;
+                          return generateSpatialMappings(inputs);
+                        });
+  if (outcome)
+    return std::move(*outcome);
+  auto failure = CachedError::take(outcome.takeError());
+  if (failure.kind == Failure::ArtifactIO)
+    return InternalSpatialPnrGeneration{Owner::FrozenModelConstruction,
+                                        {},
+                                        std::move(failure.diagnostic),
+                                        SpatialPnrExecutionAbort::ArtifactIO};
+  return InvalidSpatialPnrGeneration{
+      InvalidSpatialPnrGenerationReason::FrozenInput,
+      {},
+      std::move(failure.diagnostic)};
 }
 
 std::uint32_t

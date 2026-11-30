@@ -23,7 +23,6 @@ checkCorrectionPolicyInterface(std::string_view archive,
 class AdoptedCorrectionPolicy final {
 public:
   const ScriptedPolicy &scorer() const { return *scorer_; }
-  std::uint64_t archiveBytes() const { return archive_.size(); }
 
 private:
   AdoptedCorrectionPolicy(std::shared_ptr<const ScriptedPolicy> scorer,

@@ -329,11 +329,11 @@ generateSpatial(const CorrectionProblemRef &problem, const ConfigBytes &config,
                               Clock::now());
         }};
   }
-  return take(unlocked([&] {
+  return unlocked([&] {
     return generateSpatialMappingsFromRefs(
         problem, config.view(), store, policyBundle ? &correction : nullptr,
         workers, maximumCandidatePublications, control);
-  }));
+  });
 }
 
 struct RootRecipe final {

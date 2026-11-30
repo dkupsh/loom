@@ -116,29 +116,28 @@ boundObservation(const FrozenSpatialPnrProblem &problem, const Dimensions &d) {
 
   ByteBound bytes;
   bytes.add(sizeof(CorrectionObservation) + sizeof(CorrectionCandidateSet));
-  // The worker copies static columns exactly. Include a simultaneous
-  // module-input copy, even for columns omitted from that interface.
-  std::apply([&](const auto &...cols) {
-    (bytes.add(2 * columnWidth<std::decay_t<decltype(cols)>>(), {nodes}), ...);
-  }, base.nodes.columns());
+  // The worker copies static columns exactly.
+  std::apply(
+      [&](const auto &...cols) {
+        (bytes.add(columnWidth<std::decay_t<decltype(cols)>>(), {nodes}), ...);
+      },
+      base.nodes.columns());
   constexpr auto arcWidth = 2 * sizeof(CorrectionNodeIndex) +
                             sizeof(std::int8_t) + sizeof(std::int16_t);
   // A growing vector may have its old and doubled allocations live during
-  // append. Add one dense module-input copy independently.
-  bytes.add(4 * arcWidth, {arcs});
+  // append.
+  bytes.add(3 * arcWidth, {arcs});
   bytes.add(sizeof(base.global));
   bytes.add(sizeof(std::uint8_t), {base.classSupport.size()});
   bytes.add(2 * sizeof(CorrectionNodeIndex) + sizeof(CorrectionContextOrdinal),
             {exclusions});
 
   // Candidate columns are reserved once at the anchor's exact domain size.
-  // Include their module-input copy, logits, and the sampling buffer.
   constexpr auto candidateWidth =
       sizeof(CorrectionNodeIndex) + sizeof(CorrectionContextOrdinal) +
       columnWidth<decltype(CorrectionCandidateSet::features)>() +
       sizeof(std::int8_t) + sizeof(bool);
-  bytes.add(2 * candidateWidth + sizeof(float) + sizeof(double), {domain});
-  bytes.add(sizeof(float) + sizeof(double), {d.anchors});
+  bytes.add(candidateWidth, {domain});
 
   // Both adjacency lists own one vector per node and at most one node
   // index per directed arc in each list. Bound transient allocation growth
@@ -345,7 +344,8 @@ boundCandidateCapture(const FrozenSpatialPnrProblem &p, const Dimensions &d) {
 llvm::Expected<SpatialCorrectionStorageBounds>
 boundSpatialCorrectionStorage(const FrozenSpatialPnrProblem &problem) {
   const auto d = dimensions(problem);
-  auto sharedObservation = boundSharedObservation(problem.correctionObservation());
+  const auto &layout = problem.correctionObservation();
+  auto sharedObservation = boundSharedObservation(layout);
   if (!sharedObservation)
     return sharedObservation.takeError();
   auto observation = boundObservation(problem, d);
@@ -379,8 +379,15 @@ boundSpatialCorrectionStorage(const FrozenSpatialPnrProblem &problem) {
   auto total = worker.finish();
   if (!total)
     return total.takeError();
-  return SpatialCorrectionStorageBounds{*sharedObservation, *observation,
-                                        *decisions, *snapshot, *capture, *total};
+  return SpatialCorrectionStorageBounds{*sharedObservation,
+                                        *observation,
+                                        *decisions,
+                                        *snapshot,
+                                        *capture,
+                                        *total,
+                                        {layout.base.nodes.kind.size(),
+                                         layout.maximumArcs, d.anchors,
+                                         layout.maximumDomain}};
 }
 
 } // namespace loom::pnr::detail

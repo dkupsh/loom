@@ -78,7 +78,8 @@ runSpatialRestart(const FrozenSpatialPnrProblemHandle &problem,
 SpatialRestartResult runSpatialCorrectionRestart(
     const FrozenSpatialPnrProblemHandle &problem, std::uint32_t attempt,
     const SpatialPnrCorrectionInputs &inputs,
-    const learned::ScriptedPolicy *scorer, ExecutionControlView control);
+    const learned::ScriptedPolicy *scorer, std::uint64_t samplingSeed,
+    ExecutionControlView control);
 
 void emitSpatialCorrectionRestart(std::uint32_t attempt,
                                   const SpatialRestartResult &result,

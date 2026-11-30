@@ -48,9 +48,10 @@ def run_worker(site, fixture, mapping_fixture, work):
             "loom.model_parameter_bundle", (1, 0), bytes.fromhex(identity),
         )
 
-    def invoke(policy=None, *, cfg="config", root="problem", rows=info, **options):
+    def invoke(policy=None, *, cfg="config", root="problem", rows=info,
+               artifact_store=artifacts, **options):
         return _core.generate_spatial_mappings(
-            problem(rows[root]), config(rows[cfg]), artifacts, blobs,
+            problem(rows[root]), config(rows[cfg]), artifact_store, blobs,
             None if policy is None else bundle(policy), **options,
         )
 
@@ -66,9 +67,40 @@ def run_worker(site, fixture, mapping_fixture, work):
     invalid(invoke(wrong), "parameter contract is unregistered")
     invalid(invoke(valid, cfg="counterpart"), "require learned correction")
     invalid(invoke(valid, cfg="overflow_config", root="small_crossbar"), "overflows")
+    exact = info["problem"]
+    missing_dataflow = dict(exact["dataflow"], artifact="00" * 32)
+    invalid(invoke(valid, rows=dict(info, problem=dict(exact, dataflow=missing_dataflow))),
+            "missing")
+    wrong_timing = dict(exact, physical_timing_digest="00" * 32)
+    invalid(invoke(valid, rows=dict(info, problem=wrong_timing)),
+            "physical timing profile digest mismatch")
+    io_failure = invoke(valid, artifact_store=core.ArtifactStore(str(work / "policy.pt")))
+    assert isinstance(io_failure, core.SpatialPnrInternalError), type(io_failure)
+    assert io_failure.reason == core.OwnerReason.FROZEN_MODEL_CONSTRUCTION
+    assert io_failure.abort == core.SpatialPnrExecutionAbort.ArtifactIO
+    assert io_failure.accounting.seed_attempt_slots == 0
+
     interrupted = invoke(valid, timeout_ms=0)
     assert isinstance(interrupted, core.SpatialPnrInterrupted)
     assert interrupted.accounting.planned_correction_steps == 0
+    snapshot = interrupted.snapshot
+    assert snapshot.stage == core.SpatialPnrInterruptionStage.InputAdmission
+    assert snapshot.frontier.restart_ordinal is None
+    assert snapshot.frontier.seed_attempt_slots == snapshot.frontier.correction_steps == 0
+    assert snapshot.best_selected_rank is None
+    assert snapshot.closure_residual.retained_candidates == 0
+    assert snapshot.closure_residual.violation_values is None
+    assert snapshot.resources.active_wall_time_ns >= 0
+    assert snapshot.resources.allocated_memory_bytes >= 0
+    assert snapshot.resources.current_resident_memory_bytes is None or (
+        snapshot.resources.current_resident_memory_bytes > 0
+    )
+    assert snapshot.resources.peak_resident_memory_bytes is None or (
+        snapshot.resources.peak_resident_memory_bytes > 0
+    )
+    assert snapshot.resources.process_cpu_time_delta_ns is None or (
+        snapshot.resources.process_cpu_time_delta_ns >= 0
+    )
 
     failure = invoke(bad_scores)
     assert isinstance(failure, core.SpatialPnrInternalError), type(failure)
