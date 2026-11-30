@@ -5,7 +5,6 @@ from ray.rllib.utils.checkpoints import Checkpointable
 
 
 _EXHAUSTED = (1 << 64) - 1
-_CURSOR_HANDLE = "_correction_episode_cursors"
 COMPONENT_EPISODE_CURSORS = "correction_episode_cursors"
 
 

@@ -2,7 +2,9 @@
 
 import os
 from copy import deepcopy
+from pathlib import Path
 
+import pyarrow.fs
 import ray
 from gymnasium.vector import VectorObservationWrapper
 from ray.rllib.algorithms.ppo import PPO, PPOConfig
@@ -23,9 +25,18 @@ from .connectors import (
     WholeEpisodePPOTorchLearner,
     require_complete_episodes,
 )
-from .cursors import COMPONENT_EPISODE_CURSORS, _CURSOR_HANDLE, CorrectionEpisodeCursors
+from .cursors import COMPONENT_EPISODE_CURSORS, CorrectionEpisodeCursors
 from .module import CorrectionRLModule
-from .sampling import SealedCorrectionEnv, _ENVIRONMENT_INPUTS, _SamplingSeal, require_sampling_seal
+from .sampling import (
+    SealedCorrectionEnv,
+    TrainRunnerInputs,
+    _environment_inputs,
+    publish_sampling_source,
+    register_sampling_source,
+    require_sampling_identity,
+    require_sampling_source,
+    seal_sampling,
+)
 
 
 def _require_separate_validation(config):
@@ -38,6 +49,17 @@ def _require_separate_validation(config):
         raise ValueError("correction evaluation uses the separate Validation path")
 
 
+def _require_cursor_checkpoint(path, filesystem):
+    path = os.fspath(path)
+    if filesystem is None:
+        filesystem, path = pyarrow.fs.FileSystem.from_uri(path)
+    state = Path(path) / COMPONENT_EPISODE_CURSORS / CorrectionEpisodeCursors.STATE_FILE_NAME
+    candidates = [str(state.with_suffix(suffix)) for suffix in (".pkl", ".msgpack")]
+    if not any(info.is_file for info in filesystem.get_file_info(candidates)):
+        raise ValueError("full correction checkpoint requires correction_episode_cursors state")
+    return path, filesystem
+
+
 class _CopyObservations(VectorObservationWrapper):
     def observations(self, observations):
         # Copy at the Gym boundary, before RLlib inserts its reset and transition
@@ -48,10 +70,14 @@ class _CopyObservations(VectorObservationWrapper):
 class CorrectionEnvRunner(SingleAgentEnvRunner):
     """Sample correction trajectories in a CPU-only Ray actor."""
 
-    def __init__(self, *, config, **kwargs):
+    def __init__(self, *, config, env_creator=None, **kwargs):
+        if config.in_evaluation:
+            raise ValueError("correction evaluation uses the separate Validation path")
         if config.num_envs_per_env_runner != 1:
             raise ValueError("correction sampling requires one environment per runner")
-        seal = require_sampling_seal(config)
+        identity = require_sampling_identity(config)
+        if type(env_creator) is not TrainRunnerInputs or env_creator.identity != identity:
+            raise ValueError("correction sampling requires verified Train runner inputs")
         if not ray.is_initialized() or ray.get_runtime_context().get_actor_id() is None:
             raise ValueError("correction sampling requires a separate Ray actor")
         if config.num_gpus_per_env_runner != 0:
@@ -59,20 +85,21 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
         # The fork can leave inherited visibility unchanged for zero-device
         # actors. Set it here in the isolated process before module creation.
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
-        self._episode_cursors = config.env_config[_CURSOR_HANDLE]
-        self._environment_view, self._corpus = seal.adopt_environment()
+        self._episode_cursors = env_creator.cursor_handle
+        self._environment_view, self._corpus = env_creator.source.adopt_environment(identity)
         super().__init__(config=config.copy(), **kwargs)
 
     def make_env(self):
         if self.config.num_envs_per_env_runner != 1:
             raise ValueError("correction sampling requires one environment per runner")
-        self.config.env_config[_ENVIRONMENT_INPUTS] = (
+        # Gym constructs the sole synchronous environment in this call.
+        token = _environment_inputs.set((
             self._environment_view, self._corpus, self._episode_cursors
-        )
+        ))
         try:
             super().make_env()
         finally:
-            del self.config.env_config[_ENVIRONMENT_INPUTS]
+            _environment_inputs.reset(token)
         self.env = _CopyObservations(self.env)
 
     @property
@@ -112,24 +139,59 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
 
 
 class CorrectionPPO(PPO):
+    def __init__(self, config=None, env=None, *, sampling_source=None, **kwargs):
+        if sampling_source is not None:
+            register_sampling_source(config.get("_sampling_seal"), sampling_source)
+        super().__init__(config=config, env=env, **kwargs)
+
     @classmethod
     def get_default_config(cls):
         return CorrectionPPOConfig(algo_class=cls)
 
+    @classmethod
+    def default_resource_request(cls, config):
+        config = cls.get_default_config().update_from_dict(config)
+        require_sampling_source(config)
+        resources = super().default_resource_request(config)
+        publish_sampling_source(config)
+        return resources
+
     def setup(self, config):
+        self._sampling_source = require_sampling_source(self.config)
         self.episode_cursors = CorrectionEpisodeCursors(
             self.config.seed or 0, self.config.num_env_runners
         )
-        # RLlib captures this config in the EnvRunnerGroup's constructor
-        # arguments. Keep the handle out of the algorithm checkpoint config.
-        self.config.env_config[_CURSOR_HANDLE] = self.episode_cursors.handle
+        # RLlib passes the creator only to the training runner group. The
+        # runtime handle and corpus source never enter the config.
+        self.env_creator = TrainRunnerInputs(
+            self.config.sampling_seal, self._sampling_source, self.episode_cursors.handle
+        )
         try:
             super().setup(config)
+            self.learner_group.episode_cursors = self.episode_cursors
         except BaseException:
             self.episode_cursors.close()
             raise
-        finally:
-            del self.config.env_config[_CURSOR_HANDLE]
+
+    def get_ctor_args_and_kwargs(self):
+        args, kwargs = super().get_ctor_args_and_kwargs()
+        return args, {**kwargs, "sampling_source": self._sampling_source}
+
+    @classmethod
+    def from_checkpoint(cls, path, filesystem=None, **kwargs):
+        if not isinstance(path, (str, os.PathLike)):
+            with path.as_directory() as directory:
+                return cls.from_checkpoint(directory, **kwargs)
+        if kwargs.get("component") is None:
+            path, filesystem = _require_cursor_checkpoint(path, filesystem)
+        return super().from_checkpoint(path, filesystem=filesystem, **kwargs)
+
+    def restore_from_path(self, path, *, component=None, filesystem=None, **kwargs):
+        if component is None:
+            path, filesystem = _require_cursor_checkpoint(path, filesystem)
+        else:
+            kwargs["component"] = component
+        return super().restore_from_path(path, filesystem=filesystem, **kwargs)
 
     def get_checkpointable_components(self):
         return [
@@ -168,6 +230,11 @@ class CorrectionPPO(PPO):
 
     def _before_evaluate(self):
         raise ValueError("correction evaluation uses the separate Validation path")
+
+    def get_auto_filled_metrics(self, *args, **kwargs):
+        result = super().get_auto_filled_metrics(*args, **kwargs)
+        result["correction_sampling_identity"] = self.config.sampling_seal.metadata()
+        return result
 
     def cleanup(self):
         try:
@@ -211,25 +278,20 @@ class CorrectionPPOConfig(PPOConfig):
         """Adopt the corpus and bind the prepared curriculum before requesting resources."""
         if self.sampling_seal is not None:
             raise ValueError("correction sampling inputs are already sealed")
-        self._sampling_seal = _SamplingSeal(
-            corpus_directory=corpus_directory,
-            environment_config=environment_config,
-            curriculum=curriculum,
-        )
+        self._sampling_seal = seal_sampling(corpus_directory, environment_config, curriculum)
         return self
 
     def get_default_learner_class(self):
         return WholeEpisodePPOTorchLearner
 
     def validate(self):
-        seal = require_sampling_seal(self)
+        require_sampling_source(self)
         _require_separate_validation(self)
         if self.evaluation_config:
             _require_separate_validation(self.get_evaluation_config_object())
         if self.num_envs_per_env_runner != 1:
             raise ValueError("correction sampling requires one environment per runner")
         super().validate()
-        seal.adopt_environment()
         if self.in_evaluation:
             return
         if (
@@ -257,7 +319,7 @@ class CorrectionPPOConfig(PPOConfig):
     def build_learner_group(
         self, *, env=None, spaces=None, rl_module_spec=None, placement_group=None
     ):
-        require_sampling_seal(self)
+        require_sampling_source(self)
         if rl_module_spec is None:
             rl_module_spec = self.get_multi_rl_module_spec(env=env, spaces=spaces)
         return WholeEpisodeLearnerGroup(
@@ -265,7 +327,7 @@ class CorrectionPPOConfig(PPOConfig):
         )
 
     def build_learner(self, **kwargs):
-        require_sampling_seal(self).adopt_environment()
+        require_sampling_source(self)
         return super().build_learner(**kwargs)
 
     def build_learner_connector(self, input_observation_space, input_action_space, device=None):

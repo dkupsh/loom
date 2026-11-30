@@ -2,7 +2,6 @@
 
 from collections import Counter
 from copy import copy, deepcopy
-from dataclasses import FrozenInstanceError
 import hashlib
 import json
 import os
@@ -28,9 +27,11 @@ import numpy as np
 import ray
 import torch
 from ray.rllib.algorithms.ppo.torch.ppo_torch_learner import PPOTorchLearner
+from ray.rllib.algorithms.ppo import ppo
 from ray.rllib.callbacks.callbacks import RLlibCallback
 from ray.rllib.core import COMPONENT_RL_MODULE, DEFAULT_MODULE_ID
 from ray.rllib.core.columns import Columns
+from ray.rllib.core.learner.learner_group import LearnerGroup
 from ray.rllib.core.rl_module.apis import ValueFunctionAPI
 from ray.rllib.core.rl_module.rl_module import RLModuleSpec
 from ray.rllib.evaluation.postprocessing import Postprocessing
@@ -49,9 +50,10 @@ from loomml.rllib.correction.cursors import (
 from loomml.rllib.correction.distribution import CANDIDATE_SET, CorrectionActionDistribution
 from loomml.rllib.correction.module import CorrectionRLModule
 from loomml.rllib.correction.runner import CorrectionEnvRunner, CorrectionPPO, CorrectionPPOConfig
-from loomml.rllib.correction.sampling import CorrectionCurriculumBinding
+from loomml.rllib.correction import sampling
+from loomml.rllib.correction.sampling import CorrectionCurriculumBinding, CorrectionSamplingIdentity
 from loomml.train import _corpus_codec as codec
-from loomml.train.corpus import CorrectionCorpus, Split
+from loomml.train.corpus import CorrectionCorpus, CorrectionCorpusManifest, Split
 
 
 EPISODE_INDEX = "episode_index"
@@ -290,11 +292,11 @@ def check_seal(config, directory, environment_config, other_config, binding):
     expect_refusal(lambda: vars(config.sampling_seal).clear(), TypeError)
     expect_refusal(lambda: vars(config.sampling_seal.curriculum).clear(), TypeError)
     override = config.to_dict()
-    override["_sampling_seal"] = object.__new__(type(config.sampling_seal))
+    override["_sampling_seal"] = tuple.__new__(type(config.sampling_seal))
     assert "seal correction sampling" in expect_refusal(
         lambda: CorrectionPPO.default_resource_request(override)
     )
-    expect_refusal(lambda: setattr(config.sampling_seal, "curriculum", None), FrozenInstanceError)
+    expect_refusal(lambda: setattr(config.sampling_seal, "curriculum", None), AttributeError)
     gpu_config = config.copy().learners(num_gpus_per_learner=1)
     bundles = CorrectionPPO.default_resource_request(gpu_config).bundles
     assert sum(bundle.get("GPU", 0) for bundle in bundles) == 2
@@ -317,28 +319,30 @@ def check_seal(config, directory, environment_config, other_config, binding):
 
 def check_seal_restore(config):
     sealed = config.sampling_seal
-    expect_refusal(
-        lambda: sealed.__setstate__([sealed.corpus_directory, b"forged"]), TypeError
-    )
-    assert copy(sealed) == deepcopy(sealed) == pickle.loads(pickle.dumps(sealed))
+    expect_refusal(lambda: sealed.__setstate__([b"forged"]), AttributeError)
+    assert copy(sealed) == deepcopy(sealed)
+    for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+        assert pickle.loads(pickle.dumps(sealed, protocol)) == sealed
 
-    # A corrupt instance can be fabricated with Python's low-level object
-    # API. Neither the copy protocol nor checkpoint deserialization adopts it.
-    forged = copy(sealed)
-    object.__setattr__(forged, "_train_manifest_bytes", b"forged")
-    for clone in (copy, deepcopy, lambda value: pickle.loads(pickle.dumps(value))):
-        assert "Train manifest differs" in expect_refusal(lambda: clone(forged))
-
+    forged = CorrectionSamplingIdentity(CorrectionCurriculumBinding(
+        "0" * 64, sealed.environment_fingerprint
+    ))
     override = config.to_dict()
-    override["_sampling_seal"] = forged
-    assert "Train manifest differs" in expect_refusal(
+    override["_sampling_seal"] = pickle.loads(pickle.dumps(forged))
+    assert "no verified driver entry" in expect_refusal(
         lambda: CorrectionPPO.default_resource_request(override)
     )
     direct = config.copy()
-    direct._sampling_seal = forged
-    assert "Train manifest differs" in expect_refusal(
+    direct._sampling_seal = deepcopy(forged)
+    assert "no verified driver entry" in expect_refusal(
         lambda: WholeEpisodeLearnerGroup(config=direct)
     )
+
+    @ray.remote(num_cpus=0)
+    def lookup_in_trial(config):
+        return sampling.require_sampling_source(config).directory
+
+    assert ray.get(lookup_in_trial.remote(config)) == sampling.require_sampling_source(config).directory
 
 
 def sample_and_check_runner(runner):
@@ -459,6 +463,7 @@ def check_training(scratch, native_config, other_config, binding, roots):
     )
     algo = CorrectionPPO(config=config, storage=storage)
     try:
+        check_evaluation_runner_refusal(algo)
         group = algo.env_runner_group
         episodes, = group.foreach_env_runner(sample_and_check_runner)
         check_batch(config, episodes)
@@ -504,12 +509,16 @@ def check_training(scratch, native_config, other_config, binding, roots):
             not_components=COMPONENT_EPISODE_CURSORS
         )
         checkpoint = algo.save_to_path(scratch / "algorithm_checkpoint")
+        check_checkpoint_requires_cursor(algo, Path(checkpoint), cursor_state)
+        check_reporting(algo, scratch / "corpus", roots[0])
         weights = algo.learner_group.get_weights()[DEFAULT_MODULE_ID]
         iteration = algo.training_iteration
     finally:
         algo.stop()
 
-    with patch("ray.tune.trainable.trainable.DEFAULT_STORAGE_PATH", str(scratch / "resumed")):
+    with patch("ray.tune.trainable.trainable.DEFAULT_STORAGE_PATH", str(scratch / "resumed")), patch.dict(
+        sampling._verified_sources, clear=True
+    ):
         resumed = CorrectionPPO.from_checkpoint(checkpoint)
     try:
         assert resumed.training_iteration == iteration
@@ -533,6 +542,85 @@ def check_training(scratch, native_config, other_config, binding, roots):
         expect_refusal(resumed.training_step, CorrectionCursorServiceError)
     finally:
         resumed.stop()
+
+    check_partial_batch_refusal(config, storage)
+
+
+def check_evaluation_runner_refusal(algo):
+    evaluation = algo.evaluation_config
+    assert evaluation.in_evaluation
+    assert evaluation.sampling_seal == algo.config.sampling_seal
+    assert evaluation.env is sampling.SealedCorrectionEnv
+    assert evaluation.env_config == algo.config.env_config
+    cursor_state = algo.episode_cursors.get_state()
+    actor = ray.remote(num_cpus=0)(CorrectionEnvRunner).remote(
+        config=evaluation, worker_index=1, num_workers=1
+    )
+    try:
+        assert "separate Validation path" in expect_refusal(
+            lambda: ray.get(actor.sample.remote(num_episodes=1), timeout=30),
+            ray.exceptions.RayActorError,
+        )
+        assert algo.episode_cursors.get_state() == cursor_state
+    finally:
+        ray.kill(actor)
+
+
+def check_checkpoint_requires_cursor(algo, checkpoint, cursor_state):
+    cursor_directory = checkpoint / COMPONENT_EPISODE_CURSORS
+    moved = checkpoint / "moved_cursor"
+    cursor_directory.rename(moved)
+    try:
+        assert "requires correction_episode_cursors" in expect_refusal(
+            lambda: algo.restore_from_path(checkpoint)
+        )
+        assert "requires correction_episode_cursors" in expect_refusal(
+            lambda: CorrectionPPO.from_checkpoint(checkpoint)
+        )
+        algo.restore_from_path(moved, component=COMPONENT_EPISODE_CURSORS)
+        assert algo.episode_cursors.get_state() == cursor_state[COMPONENT_EPISODE_CURSORS]
+    finally:
+        moved.rename(cursor_directory)
+
+
+def check_reporting(algo, directory, root):
+    path = directory / "roots" / root.hex()
+    moved = path.with_suffix(".hidden")
+    path.rename(moved)
+    try:
+        with patch.object(CorrectionCorpusManifest, "adopt", side_effect=AssertionError("re-adopted")):
+            result = deepcopy(algo.get_auto_filled_metrics())
+            assert result["correction_sampling_identity"] == algo.config.sampling_seal.metadata()
+            assert pickle.loads(pickle.dumps(result["config"]))["_sampling_seal"] == algo.config.sampling_seal
+    finally:
+        moved.rename(path)
+
+
+def check_partial_batch_refusal(config, storage):
+    algo = CorrectionPPO(
+        config=config.copy().env_runners(num_env_runners=2).learners(num_learners=0),
+        storage=storage,
+    )
+    try:
+        algo.episode_cursors.set_state({"run_seed": config.seed, "next_indices": [1, 1]})
+
+        def sample_then_lose_cursor(*, worker_set, **kwargs):
+            def sample(worker):
+                return worker.sample(num_episodes=1), worker.get_metrics()
+
+            (episodes, metrics), = worker_set.foreach_env_runner(sample, remote_worker_ids=[1])
+            assert len(episodes) == 1 and episodes[0].is_terminated
+            ray.kill(algo.episode_cursors.handle)
+            assert worker_set.foreach_env_runner(sample, remote_worker_ids=[2]) == []
+            return episodes, [metrics]
+
+        with patch.object(ppo, "synchronous_parallel_sample", sample_then_lose_cursor), patch.object(
+            LearnerGroup, "update", autospec=True
+        ) as update:
+            expect_refusal(algo.training_step, CorrectionCursorServiceError)
+            update.assert_not_called()
+    finally:
+        algo.stop()
 
 
 def crash_during_draw(runner):

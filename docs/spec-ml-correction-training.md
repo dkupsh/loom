@@ -501,12 +501,13 @@ score the taken anchor's values. Learners allocate
 accelerators only after the corpus, curriculum, and environment fingerprint
 are sealed. The driver passes the corpus directory, resolved native
 environment config, and typed `CorrectionCurriculumBinding` to
-`CorrectionPPOConfig.seal_sampling`. The seal adopts the Train manifest,
-projects the actual config, and requires the curriculum's corpus digest and
-environment fingerprint to match. Deserializing the seal re-runs adoption.
-Learner construction and Tune placement both revalidate the manifest and
-its bindings before allocating resources. RLlib
-synchronizes weights to env runners after each update.
+`CorrectionPPOConfig.seal_sampling`. The driver adopts the Train manifest
+and verifies the corpus digest and projected environment fingerprint against
+the curriculum binding. The config carries the immutable identity and RLlib
+reports it under `correction_sampling_identity`. Learner construction and
+Tune placement require a matching verified driver entry. A fresh driver
+restoring a checkpoint verifies its stored corpus source before allocating
+resources. RLlib synchronizes weights to env runners after each update.
 
 Learners receive only complete, terminated episodes. The recipe sets RLlib's
 `batch_mode` to `complete_episodes`. The runner meets the transition quota by
@@ -526,16 +527,18 @@ reserves its ID from that service before invoking the native reset and root
 draw. A replacement uses the next unreserved ID even if a runner process
 died during the previous draw. A full algorithm checkpoint saves the
 service's run seed and next indices in `correction_episode_cursors`, and
-training resumes from those indices. Loss of the service raises
-`CorrectionCursorServiceError` in the algorithm. In
-`on_environment_created`, curriculum callbacks can install the Train root
-distribution with `SealedCorrectionEnv.install_distribution` and read
-the runner's native `next_episode` cursor. They receive RLlib's reset and
-episode end events, including the root from reset info.
+training resumes from those indices. A full restore requires that component.
+The learner group checks the service when accepting sampled episodes, before
+dispatching an update. Loss of the service raises `CorrectionCursorServiceError`
+in the algorithm. Curriculum callbacks can use `on_environment_created` to
+install the Train root distribution with `SealedCorrectionEnv.install_distribution`
+and read the runner's native `next_episode` cursor. They receive RLlib's reset
+and episode end events, including the root from reset info.
 
-The correction config rejects RLlib evaluation runners. Validation runs
-in a separate CPU process through the native kernel on bundles exported
-from checkpoints, so it has its own evaluation state and devices.
+The correction config and runner reject RLlib evaluation. Only the training
+runner group receives the live cursor handle. Validation runs in a separate
+CPU process through the native kernel on bundles exported from checkpoints,
+so it has its own evaluation state and devices.
 
 ## Checkpoints
 
