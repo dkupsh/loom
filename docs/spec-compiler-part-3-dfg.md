@@ -1607,7 +1607,9 @@ whose value stream has already been normalized.
 Equal counted stream recurrences can establish ordered token alignment.
 Each stream owns its carry and invariant activation proof. In particular, a
 later stream with the same bounds can depend on the earlier stream's exit for
-its initial memory frontier.
+its initial memory frontier. An invariant can align across distinct streams
+with identical schedules when their shared stream inputs and the invariant
+init are all exact-one at graph scope.
 
 The verifier can prove a guarded child gate close aligned with every parent
 firing, including the parent's closing firing. It requires the child stream's

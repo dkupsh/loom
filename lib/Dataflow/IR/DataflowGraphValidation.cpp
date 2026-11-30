@@ -1421,12 +1421,23 @@ private:
       if (auto stream = llvm::dyn_cast<dataflow::StreamOp>(def))
         return truePhaseOnly && value == stream.getIv() &&
                haveEquivalentPhaseCardinality(phase, stream.getPhase());
-      // Equal stream schedules do not establish that another stream's state
-      // has a fresh initial token for this activation.
-      if (auto invariant = llvm::dyn_cast<dataflow::InvariantOp>(def))
-        return !truePhaseOnly && value == invariant.getOutput() &&
-               haveEquivalentCorrespondence(invariant.getCond(), phase) &&
-               isExactOne(invariant.getInit());
+      if (auto invariant = llvm::dyn_cast<dataflow::InvariantOp>(def)) {
+        if (truePhaseOnly || value != invariant.getOutput())
+          return false;
+        if (haveEquivalentCorrespondence(invariant.getCond(), phase))
+          return isExactOne(invariant.getInit());
+        if (!haveEquivalentPhaseCardinality(invariant.getCond(), phase))
+          return false;
+        // Distinct streams with identical inputs can share a fixed value
+        // only when their inputs and the invariant init arrive once per graph
+        // invocation. A nested activation's assumptions cannot prove this.
+        GraphCardinalityAnalysis invocation(graph, sharedState,
+                                            causalDependencies);
+        return invocation.isOneClosePhase(phase) &&
+               invocation.isExactOne(invariant.getInit());
+      }
+      // Equal schedules do not prove that another stream's carry belongs
+      // to this recurrence.
       if (auto carry = llvm::dyn_cast<dataflow::CarryOp>(def)) {
         if (truePhaseOnly || value != carry.getOutput() ||
             !haveEquivalentCorrespondence(carry.getCond(), phase) ||
