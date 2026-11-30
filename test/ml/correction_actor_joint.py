@@ -117,9 +117,13 @@ def check_actor():
     assert actor.training
     assert all(not module.training for module in scripted.modules())
     assert set(scripted._c._method_names()) == {"anchor_logits", "value_logits"}
+    empty = actor_input(
+        {key: torch.from_numpy(col) for key, col in observation([], []).items()}
+    )
+    assert scripted.anchor_logits(empty).numel() == 0
 
     # The batch crosses projection panel boundaries with both graph sizes.
-    raw = actor_cases() * 4
+    raw = actor_cases() * 6
     observations = [
         {key: torch.from_numpy(col) for key, col in row.items()} for row in raw
     ]

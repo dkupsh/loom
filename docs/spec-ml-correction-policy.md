@@ -380,11 +380,13 @@ exchange reduces only within a graph and node block. Absent blocks have
 zero mean, maximum, log-count, and presence. Both exported methods are
 single-graph calls into this same actor core.
 
-On CPU, dense projections use fixed-size matrix panels and scalar readouts
-use row reductions, so their accumulation order is independent of the
-number of batched rows. The added panel rows are internal to the projection.
-The scripted single-graph and batched learner paths yield identical CPU
-logit bits for the same inputs and weights.
+Exact equality compares the scripted single-graph methods and the batched
+core on the same device and dtype. CPU is the verified export path. Each
+CPU matrix panel uses the same GEMM shape, scalar readouts reduce each row,
+and segments reduce in original local arc or node order. The added panel
+rows are internal to the projection. The CUDA learner uses `F.linear` and
+`index_add_` for its forward computation. Cross-device agreement follows
+the [bundle export tolerance](spec-ml-correction-training.md#bundle-export).
 
 The operation embedding's size comes from the canonical operation table
 passed to the actor constructor. The installed RLModule passes the packaged

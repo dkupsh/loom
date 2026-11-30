@@ -14,7 +14,7 @@ from torch.nn import functional as F
 OPERATION_TABLE_FILENAME = "correction-policy-operations.1.0.json"
 _WIDTH = 64
 _HEADS = 4
-_CPU_PROJECTION_ROWS = 32
+_CPU_PROJECTION_ROWS = 64
 
 # Node Kind's four contiguous blocks, in contract order.
 _NODE_BLOCK_SIZES = (7, 1, 2, 1)
@@ -31,6 +31,36 @@ class GraphUnion(NamedTuple):
 class GraphEncoding(NamedTuple):
     nodes: Tensor
     context: Tensor
+
+
+class _Groups(NamedTuple):
+    index: Tensor
+    size: int
+    lengths: Tensor
+
+
+def _groups(index: Tensor, size: int) -> _Groups:
+    lengths = (
+        torch.bincount(index, minlength=size)
+        if index.device.type == "cpu"
+        else index.new_empty(0)
+    )
+    return _Groups(index, size, lengths)
+
+
+def _group_sum(rows: Tensor, groups: _Groups) -> Tensor:
+    if rows.device.type == "cpu":
+        return torch.segment_reduce(rows, "sum", lengths=groups.lengths, unsafe=True)
+    return rows.new_zeros((groups.size, rows.size(1))).index_add_(0, groups.index, rows)
+
+
+def _group_max(rows: Tensor, groups: _Groups) -> Tensor:
+    if rows.device.type == "cpu":
+        return torch.segment_reduce(rows, "max", lengths=groups.lengths, unsafe=True)
+    maxima = rows.new_full((groups.size, rows.size(1)), float("-inf"))
+    return maxima.scatter_reduce_(
+        0, groups.index[:, None].expand_as(rows), rows, "amax", include_self=True
+    )
 
 
 def _offsets(counts: Tensor) -> Tensor:
@@ -94,24 +124,20 @@ class _RowLinear(nn.Linear):
         self.panel_rows = _CPU_PROJECTION_ROWS
 
     def forward(self, input: Tensor) -> Tensor:
-        if input.device.type != "cpu":
+        rows = input.size(0)
+        if input.device.type != "cpu" or rows == 0:
             return F.linear(input, self.weight, self.bias)
         if self.out_features == 1:
             output = (input * self.weight).sum(dim=-1, keepdim=True)
             bias = self.bias
             return output if bias is None else output + bias
 
-        # Uniform GEMM shapes keep CPU kernel selection consistent across
-        # panels. The added rows exist only in the projection.
-        rows = input.size(0)
+        # Each panel uses its own GEMM with the same shape, including a
+        # partial final panel. Batch size cannot select a batched GEMM.
         extra = (-rows) % self.panel_rows
-        panels = F.pad(input, [0, 0, 0, extra]).reshape(
-            -1, self.panel_rows, self.in_features
-        )
-        weight = self.weight.t().expand(panels.size(0), -1, -1)
-        output = torch.bmm(panels, weight).reshape(-1, self.out_features)[:rows]
-        bias = self.bias
-        return output if bias is None else output + bias
+        panels = F.pad(input, [0, 0, 0, extra]).split(self.panel_rows)
+        projected = [F.linear(panel, self.weight, self.bias) for panel in panels]
+        return torch.cat(projected)[:rows]
 
 
 class _NodeEmbedding(nn.Module):
@@ -170,8 +196,14 @@ class _GraphAttention(nn.Module):
         )
 
     def forward(
-        self, nodes: Tensor, source: Tensor, target: Tensor, kind: Tensor, attribute: Tensor
+        self,
+        nodes: Tensor,
+        source: Tensor,
+        incoming: _Groups,
+        kind: Tensor,
+        attribute: Tensor,
     ) -> Tensor:
+        target = incoming.index
         q, k, v = self.qkv(self.attention_norm(nodes)).chunk(3, dim=-1)
         edge_key, edge_value = (self.arc_kind(kind) + self.arc_attribute(attribute)).chunk(
             2, dim=-1
@@ -182,31 +214,28 @@ class _GraphAttention(nn.Module):
         scores = (queries * keys).sum(-1) * self.attention_scale
 
         # A stable softmax over incoming arcs for each destination and head.
-        destinations = target[:, None].expand_as(scores)
-        maxima = scores.new_full((nodes.size(0), self.heads), float("-inf"))
-        maxima.scatter_reduce_(
-            0, destinations, scores.detach(), "amax", include_self=True
-        )
+        maxima = _group_max(scores.detach(), incoming)
         weights = (scores - maxima[target]).exp()
-        totals = torch.zeros_like(maxima).index_add_(0, target, weights)
+        totals = _group_sum(weights, incoming)
         weights = weights / totals[target]
 
         messages = (values * weights.unsqueeze(-1)).reshape(-1, self.width)
-        aggregate = torch.zeros_like(nodes).index_add_(0, target, messages)
+        aggregate = _group_sum(messages, incoming)
         nodes = nodes + self.update(aggregate)
         return nodes + self.ffn(self.ffn_norm(nodes))
 
 
-def _typed_pool(nodes: Tensor, groups: Tensor, group_count: int) -> Tensor:
-    counts = nodes.new_zeros(group_count).index_add_(
-        0, groups, torch.ones_like(groups, dtype=nodes.dtype)
-    )
-    totals = nodes.new_zeros((group_count, nodes.size(1))).index_add_(0, groups, nodes)
+def _typed_pool(nodes: Tensor, groups: _Groups, order: Tensor) -> Tensor:
+    if nodes.device.type == "cpu":
+        nodes = nodes[order]
+        counts = groups.lengths.to(dtype=nodes.dtype)
+    else:
+        counts = nodes.new_zeros(groups.size).index_add_(
+            0, groups.index, torch.ones_like(groups.index, dtype=nodes.dtype)
+        )
+    totals = _group_sum(nodes, groups)
     means = totals / counts.clamp_min(1).unsqueeze(1)
-    maxima = torch.full_like(totals, float("-inf"))
-    maxima.scatter_reduce_(
-        0, groups[:, None].expand_as(nodes), nodes, "amax", include_self=True
-    )
+    maxima = _group_max(nodes, groups)
     present = counts > 0
     maxima = maxima.masked_fill(~present[:, None], 0.0)
     return torch.cat(
@@ -255,22 +284,30 @@ class _GraphEncoder(nn.Module):
         graph_count = obs["global"].size(0)
         blocks = self.node_block[obs["node.Kind"].long()]
         groups = graphs.node_graph * self.block_count + blocks
-        group_count = graph_count * self.block_count
+        pool_groups = _groups(groups, graph_count * self.block_count)
+        pool_order = groups.new_empty(0)
+        if nodes.device.type == "cpu":
+            # Each segment reduces in the original local arc or node order.
+            arc_order = torch.argsort(target, stable=True)
+            source, target = source[arc_order], target[arc_order]
+            kind, attribute = kind[arc_order], attribute[arc_order]
+            pool_order = torch.argsort(groups, stable=True)
+        incoming = _groups(target, nodes.size(0))
 
         for index, block in enumerate(self.blocks):
-            nodes = block(nodes, source, target, kind, attribute)
+            nodes = block(nodes, source, incoming, kind, attribute)
             if index == 1:
-                pooled = _typed_pool(nodes, groups, group_count).reshape(
+                pooled = _typed_pool(nodes, pool_groups, pool_order).reshape(
                     graph_count, self.pool_width
                 )
                 nodes = self.exchange_after_two(nodes, pooled, groups)
             if index == 3:
-                pooled = _typed_pool(nodes, groups, group_count).reshape(
+                pooled = _typed_pool(nodes, pool_groups, pool_order).reshape(
                     graph_count, self.pool_width
                 )
                 nodes = self.exchange_after_four(nodes, pooled, groups)
 
-        pooled = _typed_pool(nodes, groups, group_count).reshape(
+        pooled = _typed_pool(nodes, pool_groups, pool_order).reshape(
             graph_count, self.pool_width
         )
         context = torch.cat([pooled, self.global_projection(obs["global"])], dim=-1)
@@ -292,9 +329,9 @@ class _HardwareCompatibility(nn.Module):
         nn.init.zeros_(self.pair_residual[-1].bias)
 
     def forward(
-        self, anchors: Tensor, values: Tensor, candidate_graph: Tensor, features: Tensor
+        self, anchors: Tensor, values: Tensor, query_rows: Tensor, features: Tensor
     ) -> Tensor:
-        q = self.query(anchors)[candidate_graph]
+        q = self.query(anchors)[query_rows]
         k = self.key(values)
         product = q * k
         bilinear = product.sum(-1) * self.bilinear_scale
@@ -335,12 +372,20 @@ class CorrectionActorCore(nn.Module):
         candidates: Dict[str, Tensor],
         candidate_graph: Tensor,
     ) -> Tensor:
-        anchor_nodes = graphs.anchor_nodes[graphs.anchor_offsets[:-1] + anchors]
+        queries = encoding.nodes[:0]
+        if graphs.anchor_nodes.numel() > 0:
+            # Graphs without anchors own no candidate rows. Their query is
+            # unused, so give them a valid index even at the end of the batch.
+            starts = graphs.anchor_offsets[:-1]
+            selected = (starts + anchors).masked_fill(
+                starts == graphs.anchor_offsets[1:], 0
+            )
+            queries = encoding.nodes[graphs.anchor_nodes[selected]]
         occurrences = graphs.node_offsets[candidate_graph] + candidates["occurrence"].long()
         context = self.context_state(candidates["context_state"].long())
         values = encoding.nodes[occurrences] + context
         scores = self.hardware_head(values).squeeze(-1) + self.hardware_compatibility(
-            encoding.nodes[anchor_nodes], values, candidate_graph, candidates["features"]
+            queries, values, candidate_graph, candidates["features"]
         )
         return (scores * self.score_scale()).masked_fill(
             ~candidates["supported"], float("-inf")
