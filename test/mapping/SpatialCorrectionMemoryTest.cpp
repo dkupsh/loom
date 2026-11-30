@@ -163,10 +163,9 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
   return take(::fabric::UnsignedDomain::fromCanonical({{value, value}}));
 }
 
-loom::fabric::FinalizedFabricRoot buildMemoryFabric(ArtifactStore &store,
-                                                    bool temporal,
-                                                    unsigned engineCount,
-                                                    unsigned capacity) {
+loom::fabric::FinalizedFabricRoot
+buildMemoryFabric(ArtifactStore &store, bool temporal, unsigned engineCount,
+                  unsigned capacity, bool managerOnly) {
   adg::LocalMemoryParameters parameters;
   parameters.capacityBytes = 4096;
   parameters.interface = {
@@ -174,7 +173,10 @@ loom::fabric::FinalizedFabricRoot buildMemoryFabric(ArtifactStore &store,
   parameters.managerEndpoint = false;
   if (temporal)
     parameters.temporal = adg::TemporalMemoryParameters{4, capacity};
-  const auto memory = take(adg::makeGeneral64LocalMemory(parameters));
+  const auto memory =
+      take(managerOnly ? adg::makeGeneral64ManagerMemory(
+                             {parameters.interface, parameters.temporal})
+                       : adg::makeGeneral64LocalMemory(parameters));
   std::vector<adg::PortType> inputs;
   std::vector<adg::PortType> outputs;
   for (unsigned i = 0; i != engineCount; ++i) {
@@ -358,7 +360,106 @@ void checkPartialEnvironmentEnding(
                << " reward " << result.reward << '\n';
 }
 
-void checkResidentClaims(bool temporal, bool thirdOwner, bool episode = false) {
+void checkManagerDispatchRelocation(
+    const pnr::FrozenSpatialPnrProblemHandle &problem) {
+  using namespace pnr;
+  using Outcome = SpatialCorrectionProbeOutcome;
+  using Resolution = SpatialCorrectionResolution;
+  SpatialCorrectionRun run(0);
+  if (take(run.start(problem, {})) != SpatialCorrectionStartKind::Ready ||
+      run.anchors().size() != 2 || run.domainSize(run.anchors()[0]) != 3)
+    fail("manager dispatch fixture did not start with the expected anchors");
+
+  const auto step = [&](SpatialCorrectionAction action) {
+    const auto result = take(run.step(action));
+    if (result.resolution != Resolution::Move ||
+        result.outcome != Outcome::Committed)
+      fail("manager dispatch fixture did not commit a move");
+    requireSuccess(run.candidate().verify());
+  };
+  step({0, 0});
+  step({1, 1});
+
+  const auto &memory = problem->memory();
+  const auto moving = run.anchors()[0].realization;
+  const auto stationary = run.anchors()[1].realization;
+  const PnrIndex actor =
+      problem->realizations().memoryRealizations()[moving].actorOffset;
+  const PnrIndex use = memory.actorUseOffsets()[actor];
+  const PnrIndex binding = *memory.rootedUses()[use].logicalBinding;
+  const auto &before = run.candidate();
+  const auto oldBinding = before.logicalMemoryBinding(binding);
+  const PnrIndex oldPlacement = before.memoryBinding(moving).placement;
+  const PnrIndex newPlacement =
+      problem->bindingRelations().memoryChoices(moving)[2].placement;
+  const PnrIndex oldDispatch = before.memoryUseDispatch(use);
+  const auto &newDomain =
+      memory.dispatchDomains()
+          [memory.memoryPlacementDomainOffsets()[newPlacement]];
+  const PnrIndex newDispatch = newDomain.optionOffset;
+  if (newDomain.actor != actor || newDomain.optionCount != 1 ||
+      oldDispatch == newDispatch ||
+      !std::holds_alternative<FrozenSpatialMemoryBoundaryProxy>(
+          memory.bindingTargets()[oldBinding.target].target) ||
+      !std::holds_alternative<loom::fabric::ManagerEndpointRef>(
+          memory.dispatchOptions()[oldDispatch].target) ||
+      !std::holds_alternative<loom::fabric::ManagerEndpointRef>(
+          memory.dispatchOptions()[newDispatch].target))
+    fail("manager dispatch fixture lacks distinct domains for one proxy");
+
+  const PnrIndex stationaryActor =
+      problem->realizations().memoryRealizations()[stationary].actorOffset;
+  const PnrIndex stationaryUse = memory.actorUseOffsets()[stationaryActor];
+  const PnrIndex stationaryDispatch = before.memoryUseDispatch(stationaryUse);
+  const auto checkDispatches = [&](const SpatialCandidateState &candidate,
+                                   PnrIndex placement, PnrIndex dispatch) {
+    const auto currentBinding = candidate.logicalMemoryBinding(binding);
+    if (candidate.memoryBinding(moving).placement != placement ||
+        candidate.memoryUseDispatch(use) != dispatch ||
+        candidate.memoryUseDispatch(stationaryUse) != stationaryDispatch ||
+        currentBinding.target != oldBinding.target ||
+        currentBinding.physicalOffsetBytes != oldBinding.physicalOffsetBytes)
+      fail("manager dispatch relocation changed the wrong selection");
+  };
+
+  SpatialActionExecutorScratch executor;
+  auto tentative =
+      take(executor.restoreCandidate(take(run.captureCandidate())));
+  const auto oldObjective = executor.currentObjective();
+  step({0, 2});
+  checkDispatches(run.candidate(), newPlacement, newDispatch);
+
+  const SpatialMappingAction move = SpatialRealizationBindingAction{
+      SpatialMemoryBindingAction{moving, newPlacement}};
+  auto probe = take(executor.probe(*tentative, move));
+  checkDispatches(*tentative, newPlacement, newDispatch);
+  requireSuccess(probe.discard());
+  checkDispatches(*tentative, oldPlacement, oldDispatch);
+  requireSuccess(tentative->verify());
+  requireSuccess(executor.verifyCandidateProjection());
+  if (executor.currentObjective().codes() != oldObjective.codes())
+    fail("manager dispatch rollback changed the objective");
+
+  auto restored = take(executor.restoreCandidate(take(run.captureCandidate())));
+  checkDispatches(*restored, newPlacement, newDispatch);
+  requireSuccess(restored->verify());
+  SpatialCandidateScratch scratch;
+  requireSuccess(scratch.prepare(*problem));
+  auto invalid = take(restored->beginMove(scratch));
+  auto error = invalid.setMemoryUseDispatch(use, oldDispatch);
+  if (!error)
+    fail("candidate accepted an explicit foreign dispatch ordinal");
+  const auto diagnostic = llvm::toString(std::move(error));
+  if (!llvm::StringRef(diagnostic)
+           .contains("new memory dispatch is outside its domain"))
+    fail(diagnostic);
+  invalid.rollback();
+  checkDispatches(*restored, newPlacement, newDispatch);
+  requireSuccess(restored->verify());
+}
+
+void checkResidentClaims(bool temporal, bool thirdOwner, bool episode = false,
+                         bool managerOnly = false) {
   using namespace loom;
   using namespace loom::pnr;
   TemporaryDirectory directory;
@@ -367,7 +468,8 @@ void checkResidentClaims(bool temporal, bool thirdOwner, bool episode = false) {
   const auto dataflow = buildMemoryDataflow(context, thirdOwner);
   take(::dataflow::publishCanonicalDataflow(dataflow, store));
   const auto fabric = buildMemoryFabric(
-      store, temporal, thirdOwner || episode ? 3 : 2, thirdOwner ? 2 : 1);
+      store, temporal, thirdOwner || episode || managerOnly ? 3 : 2,
+      thirdOwner ? 2 : 1, managerOnly);
   auto resolved = episode ? defaultResolvedConfig()
                           : loom::test::buildSpatialPnrTestResolvedConfig();
   resolved.dse.spatialPnr.temporaryViolations.admitted = {
@@ -428,6 +530,10 @@ void checkResidentClaims(bool temporal, bool thirdOwner, bool episode = false) {
   };
 
   const auto native = freeze("");
+  if (managerOnly) {
+    checkManagerDispatchRelocation(native);
+    return;
+  }
   const auto occurrenceOf = [&](PnrIndex owner, PnrIndex value) {
     const auto choice = native->bindingRelations().memoryChoices(owner)[value];
     return native->realizations().memoryPlacements()[choice.placement].memory;
@@ -659,6 +765,7 @@ void checkSpatialCorrectionMemoryClaims() {
   checkResidentClaims(false, false);
   checkResidentClaims(true, true);
   checkResidentClaims(false, false, true);
+  checkResidentClaims(false, false, false, true);
 }
 
 } // namespace loom::test

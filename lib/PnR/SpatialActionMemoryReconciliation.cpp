@@ -270,11 +270,12 @@ llvm::Error SpatialActionExecutorScratch::reconcileLogicalMemoryBinding(
     }
     return std::optional<PnrIndex>{};
   };
-  const auto selectionMatches = [&](PnrIndex use, PnrIndex option) {
-    return option != getInvalidPnrIndex() &&
-           detail::memoryDispatchMatchesTarget(
-               memory, memory.dispatchOptions()[option], target);
-  };
+  const auto selectionMatches =
+      [&](const FrozenSpatialMemoryDispatchDomain &domain, PnrIndex option) {
+        return rangeContains(domain.optionOffset, domain.optionCount, option) &&
+               detail::memoryDispatchMatchesTarget(
+                   memory, memory.dispatchOptions()[option], target);
+      };
 
   const auto bindingUses =
       memory.bindingUses().slice(memory.bindingUseOffsets()[binding],
@@ -283,8 +284,11 @@ llvm::Error SpatialActionExecutorScratch::reconcileLogicalMemoryBinding(
   for (PnrIndex use : bindingUses) {
     const PnrIndex group = memory.rootedUseServiceGroups()[use];
     if (group == getInvalidPnrIndex()) {
+      auto domain = candidate.memoryDispatchDomain(use);
+      if (!domain)
+        return domain.takeError();
       const PnrIndex current = candidate.memoryUseDispatch(use);
-      if (selectionMatches(use, current))
+      if (selectionMatches(**domain, current))
         continue;
       auto replacement = matchingOption(use, std::nullopt);
       if (!replacement)
@@ -305,28 +309,27 @@ llvm::Error SpatialActionExecutorScratch::reconcileLogicalMemoryBinding(
     if (groupUses.empty() || groupUses.front() != use)
       continue;
 
-    const PnrIndex firstSelection =
-        candidate.memoryUseDispatch(groupUses.front());
-    const PnrIndex currentPattern = firstSelection == getInvalidPnrIndex()
-                                        ? firstSelection
-                                        : patterns[firstSelection];
+    auto firstDomain = candidate.memoryDispatchDomain(use);
+    if (!firstDomain)
+      return firstDomain.takeError();
+    // The group is keyed by actor and logical binding, so every member
+    // shares the actor's dispatch domain at the current placement.
+    const PnrIndex firstSelection = candidate.memoryUseDispatch(use);
     const bool currentCompatible =
-        llvm::all_of(groupUses, [&](PnrIndex member) {
+        selectionMatches(**firstDomain, firstSelection) &&
+        llvm::all_of(groupUses.drop_front(), [&](PnrIndex member) {
           const PnrIndex option = candidate.memoryUseDispatch(member);
-          return selectionMatches(member, option) &&
-                 patterns[option] == currentPattern;
+          return selectionMatches(**firstDomain, option) &&
+                 patterns[option] == patterns[firstSelection];
         });
     if (currentCompatible)
       continue;
 
-    auto firstDomain = candidate.memoryDispatchDomain(groupUses.front());
-    if (!firstDomain)
-      return firstDomain.takeError();
     std::optional<PnrIndex> selectedPattern;
     for (PnrIndex option = (*firstDomain)->optionOffset;
          option < (*firstDomain)->optionOffset + (*firstDomain)->optionCount;
          ++option) {
-      if (!selectionMatches(groupUses.front(), option))
+      if (!selectionMatches(**firstDomain, option))
         continue;
       const PnrIndex pattern = patterns[option];
       bool common = true;
