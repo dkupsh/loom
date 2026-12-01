@@ -376,12 +376,13 @@ The code-generation diagnostic reports total, IR optimization, and object
 emission durations from this one invocation.
 
 HostCore executable linking binds unconstrained scalar binary32 and binary64
-`llvm.cos`, `llvm.log`, and `llvm.exp` calls without `afn` to one
-freestanding special-math runtime. The same binding covers staged code and
-the host-only comparison image. Approximate intrinsics, constrained
-intrinsics, and ordinary source-library calls retain their existing lowering.
-The runtime evaluates in round-to-nearest ties-to-even, restores the caller's
-floating-point control and exception flags, and has no `errno` effects.
+`llvm.cos`, `llvm.log`, and `llvm.exp` calls and binary32 `llvm.pow` calls
+without `afn` to one freestanding special-math runtime. The same binding
+covers staged code and the host-only comparison image. Binary64 power,
+approximate intrinsics, constrained intrinsics, and ordinary source-library
+calls retain their existing lowering. The runtime evaluates in
+round-to-nearest ties-to-even, restores the caller's floating-point control
+and exception flags, and has no `errno` effects.
 
 Structured and LLVM native replay use MPFR with the same result format,
 rounding mode, and strict HostCore NaN rule. All NaN results use the positive
@@ -389,20 +390,31 @@ canonical quiet NaN. Cosine returns it for infinite inputs and logarithm
 returns it for negative nonzero inputs. Logarithm maps either zero to negative
 infinity and positive infinity to positive infinity. Exponential maps
 negative infinity to positive zero and positive infinity to positive
-infinity. Fabric operations retain the NaN behavior declared by their Fabric
-capability.
+infinity. Power follows the C special cases. A base of positive one or a zero
+exponent gives one even when the other operand is a NaN. A base of negative
+one with an infinite exponent gives one. A negative finite base with a finite
+non-integer exponent gives NaN. A zero or infinite base keeps its sign only
+for an odd integer exponent. An infinite exponent gives zero or infinity
+according to whether the base magnitude is below one. Signaling NaN operands
+follow the quiet NaN rules because MPFR has no signaling NaN. Fabric
+operations retain the NaN behavior declared by their Fabric capability.
 
-The CORE-MATH revision, source and vendored hashes, and adaptation patch are
-recorded in `lib/Application/FreestandingMath/core-math.json`. The vendored
-files retain their MIT license notices. The freestanding adaptations use
-canonical quiet NaNs, remove host library and `errno` dependencies, preserve
-nearest-even reduction helpers, and trap on the upstream internal cosine
-rounding-test failure. The offline build checks the vendored hashes and
-reverses the recorded adaptation patch to recover and verify the upstream
-bytes. The HostCore operation table defines the intrinsic and dialect
-operation names and the freestanding entry symbols. The build checks that
-the sources selected by the table match the manifest. Executable artifacts
-identify the resulting linked bytes through their code blob digest.
+The CORE-MATH revisions, source and vendored hashes, and adaptation patch are
+recorded in `lib/Application/FreestandingMath/core-math.json`. Each upstream
+source records its own revision. Binary32 power uses a later revision than
+the other functions because the earlier power had known fast-path rounding
+and special-case defects. The vendored files retain their MIT license
+notices. The freestanding adaptations use canonical quiet NaNs, remove host
+library and `errno` dependencies, replace floor and rounding library calls
+with RISC-V conversions in an explicit rounding mode, preserve nearest-even
+reduction helpers, and trap on the upstream internal cosine rounding-test
+failure. The offline build checks the vendored hashes and reverses the
+recorded adaptation patch to recover and verify the upstream bytes. The
+HostCore operation table defines the intrinsic and dialect operation names,
+the operand count, the provided binary formats, and the freestanding entry
+symbols. The build checks that the sources selected by the table match the
+manifest. Executable artifacts identify the resulting linked bytes through
+their code blob digest.
 
 Generated runtime glue is derived only after the exact SystemMapping has
 selected executable contexts. When translation of selected host control

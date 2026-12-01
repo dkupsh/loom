@@ -674,15 +674,16 @@ llvm::Error stageHostSpecialMath(PreparedSpatialOwnershipSelection &prepared,
   auto exact = builder.getStringAttr(stringifySpecialMathAccuracyTier(
       SpecialMathAccuracyTier::CorrectlyRounded));
   spatial.walk([&](mlir::Operation *actor) {
-    auto mnemonic = actor->getName().getStringRef();
-    if (!mnemonic.consume_front("math.") ||
-        !lookupHostSpecialMathMnemonic(mnemonic) ||
-        actor->getBlock() == spatialEntry)
+    auto fastMath = llvm::dyn_cast<mlir::arith::ArithFastMathInterface>(actor);
+    const auto *operation =
+        fastMath
+            ? lookupHostSpecialMathOperation(actor->getName().getStringRef())
+            : nullptr;
+    if (!operation || actor->getBlock() == spatialEntry)
       return mlir::WalkResult::advance();
     auto type = actor->getResult(0).getType();
-    auto flags = llvm::cast<mlir::arith::ArithFastMathInterface>(actor)
-                     .getFastMathFlagsAttr();
-    if ((!type.isF32() && !type.isF64()) ||
+    auto flags = fastMath.getFastMathFlagsAttr();
+    if ((!type.isF32() && !(type.isF64() && operation->providesBinary64())) ||
         (flags && mlir::arith::bitEnumContainsAny(
                       flags.getValue(), mlir::arith::FastMathFlags::afn)))
       return mlir::WalkResult::advance();
@@ -832,12 +833,12 @@ llvm::Error stageHostSpecialMath(PreparedSpatialOwnershipSelection &prepared,
   mapping.map(domain->induction, domain->induction);
   llvm::SetVector<mlir::Operation *> slice;
   for (auto *actor : stagedActors) {
-    if (!collectStagingSlice(actor->getOperand(0), mapping, dominance, loop,
-                             body, StagingSliceKind::Argument, slice,
-                             inductions))
-      return refuse(
-          "special-math argument depends on work outside the host slice",
-          actor);
+    for (mlir::Value operand : actor->getOperands())
+      if (!collectStagingSlice(operand, mapping, dominance, loop, body,
+                               StagingSliceKind::Argument, slice, inductions))
+        return refuse(
+            "special-math argument depends on work outside the host slice",
+            actor);
     slice.insert(actor);
   }
   auto *independentEntry =

@@ -83,8 +83,7 @@ Bits deterministicUnaryMathBits(const llvm::fltSemantics &semantics,
                                              static_cast<std::uint64_t>(bits)));
   llvm::APFloat result = llvm::cantFail(evaluateDeterministicUnaryMath(
       static_cast<dataflow::OperationSchemaId>(schemaOrdinal), input,
-      canonicalNaN ? UnaryMathNaNPolicy::Canonical
-                   : UnaryMathNaNPolicy::PreservePayload));
+      canonicalNaN ? MathNaNPolicy::Canonical : MathNaNPolicy::Operation));
   return static_cast<Bits>(result.bitcastToAPInt().getZExtValue());
 }
 
@@ -119,7 +118,7 @@ std::uint64_t deterministicUnaryMathF64(std::uint32_t schema,
 template <typename Bits>
 Bits deterministicBinaryMathBits(const llvm::fltSemantics &semantics,
                                  std::uint32_t schemaOrdinal, Bits lhsBits,
-                                 Bits rhsBits) {
+                                 Bits rhsBits, std::uint32_t canonicalNaN) {
   llvm::APFloat lhs(
       semantics,
       llvm::APInt(sizeof(Bits) * 8, static_cast<std::uint64_t>(lhsBits)));
@@ -127,32 +126,37 @@ Bits deterministicBinaryMathBits(const llvm::fltSemantics &semantics,
       semantics,
       llvm::APInt(sizeof(Bits) * 8, static_cast<std::uint64_t>(rhsBits)));
   llvm::APFloat result = llvm::cantFail(evaluateDeterministicBinaryMath(
-      static_cast<dataflow::OperationSchemaId>(schemaOrdinal), lhs, rhs));
+      static_cast<dataflow::OperationSchemaId>(schemaOrdinal), lhs, rhs,
+      canonicalNaN ? MathNaNPolicy::Canonical : MathNaNPolicy::Operation));
   return static_cast<Bits>(result.bitcastToAPInt().getZExtValue());
 }
 
 std::uint16_t deterministicBinaryMathF16(std::uint32_t schema,
-                                         std::uint16_t lhs, std::uint16_t rhs) {
+                                         std::uint16_t lhs, std::uint16_t rhs,
+                                         std::uint32_t canonicalNaN) {
   return deterministicBinaryMathBits(llvm::APFloat::IEEEhalf(), schema, lhs,
-                                     rhs);
+                                     rhs, canonicalNaN);
 }
 
 std::uint16_t deterministicBinaryMathBF16(std::uint32_t schema,
-                                          std::uint16_t lhs,
-                                          std::uint16_t rhs) {
-  return deterministicBinaryMathBits(llvm::APFloat::BFloat(), schema, lhs, rhs);
+                                          std::uint16_t lhs, std::uint16_t rhs,
+                                          std::uint32_t canonicalNaN) {
+  return deterministicBinaryMathBits(llvm::APFloat::BFloat(), schema, lhs, rhs,
+                                     canonicalNaN);
 }
 
 std::uint32_t deterministicBinaryMathF32(std::uint32_t schema,
-                                         std::uint32_t lhs, std::uint32_t rhs) {
+                                         std::uint32_t lhs, std::uint32_t rhs,
+                                         std::uint32_t canonicalNaN) {
   return deterministicBinaryMathBits(llvm::APFloat::IEEEsingle(), schema, lhs,
-                                     rhs);
+                                     rhs, canonicalNaN);
 }
 
 std::uint64_t deterministicBinaryMathF64(std::uint32_t schema,
-                                         std::uint64_t lhs, std::uint64_t rhs) {
+                                         std::uint64_t lhs, std::uint64_t rhs,
+                                         std::uint32_t canonicalNaN) {
   return deterministicBinaryMathBits(llvm::APFloat::IEEEdouble(), schema, lhs,
-                                     rhs);
+                                     rhs, canonicalNaN);
 }
 
 struct DeterministicMathCallback final {
@@ -454,15 +458,11 @@ void preserveFabricSpecialMathOwnership(mlir::ModuleOp module) {
         !op->getParentOfType<loom::SpatialRegionOp>())
       return;
     const HostSpecialMathOperation *operation = nullptr;
-    if (auto call = llvm::dyn_cast<mlir::LLVM::CallIntrinsicOp>(op)) {
+    if (auto call = llvm::dyn_cast<mlir::LLVM::CallIntrinsicOp>(op))
       operation = lookupHostSpecialMathIntrinsic(
           llvm::Intrinsic::lookupIntrinsicID(call.getIntrin()));
-    } else {
-      auto mnemonic = op->getName().getStringRef();
-      if (mnemonic.consume_front("math.") ||
-          mnemonic.consume_front("llvm.intr."))
-        operation = lookupHostSpecialMathMnemonic(mnemonic);
-    }
+    else
+      operation = lookupHostSpecialMathOperation(op->getName().getStringRef());
     if (operation)
       operations.emplace_back(op, operation->intrinsic);
   });
@@ -619,10 +619,9 @@ llvm::Error prepareDeterministicMathOracle(llvm::Module &module,
     llvm::IntegerType *bits =
         llvm::IntegerType::get(module.getContext(), callback.bitWidth);
     llvm::IntegerType *schema = llvm::Type::getInt32Ty(module.getContext());
-    llvm::SmallVector<llvm::Type *, 3> arguments = {schema};
+    llvm::SmallVector<llvm::Type *, 4> arguments = {schema};
     arguments.append(callback.operandCount, bits);
-    if (callback.operandCount == 1)
-      arguments.push_back(schema);
+    arguments.push_back(schema);
     llvm::FunctionCallee declaration = module.getOrInsertFunction(
         symbol, llvm::FunctionType::get(bits, arguments, false));
     declarations.try_emplace(symbol, declaration);
@@ -643,14 +642,13 @@ llvm::Error prepareDeterministicMathOracle(llvm::Module &module,
     auto evaluateScalar = [&](llvm::ArrayRef<llvm::Value *> values) {
       llvm::IntegerType *bits =
           llvm::IntegerType::get(module.getContext(), callback.bitWidth);
-      llvm::SmallVector<llvm::Value *, 3> arguments;
+      llvm::SmallVector<llvm::Value *, 4> arguments;
       llvm::Value *schemaOrdinal = llvm::ConstantInt::get(
           llvm::Type::getInt32Ty(module.getContext()), schemaValue);
       arguments.push_back(schemaOrdinal);
       for (llvm::Value *value : values)
         arguments.push_back(builder.CreateBitCast(value, bits));
-      if (operandCount == 1)
-        arguments.push_back(builder.getInt32(canonicalNaN));
+      arguments.push_back(builder.getInt32(canonicalNaN));
       llvm::Value *resultBits = builder.CreateCall(declaration, arguments);
       return builder.CreateBitCast(resultBits, values.front()->getType());
     };

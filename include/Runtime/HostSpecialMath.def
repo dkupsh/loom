@@ -1,4 +1,7 @@
-// The mnemonic matches the LLVM intrinsic and the MLIR operation suffix.
-LOOM_HOST_SPECIAL_MATH(cos)
-LOOM_HOST_SPECIAL_MATH(log)
-LOOM_HOST_SPECIAL_MATH(exp)
+// Each row names the LLVM intrinsic, the MLIR math operation, the operand
+// count, and the provided binary formats. The intrinsic name is also the
+// stem of the CORE-MATH function and the freestanding runtime entry.
+LOOM_HOST_SPECIAL_MATH(cos, cos, 1, Binary32AndBinary64)
+LOOM_HOST_SPECIAL_MATH(log, log, 1, Binary32AndBinary64)
+LOOM_HOST_SPECIAL_MATH(exp, exp, 1, Binary32AndBinary64)
+LOOM_HOST_SPECIAL_MATH(pow, powf, 2, Binary32)

@@ -116,14 +116,20 @@ foreach(row IN LISTS special_math_rows)
   if(row STREQUAL "" OR row MATCHES "^//")
     continue()
   endif()
-  if(NOT row MATCHES "^LOOM_HOST_SPECIAL_MATH[(]([a-z][a-z0-9]*)[)]$")
+  if(NOT row MATCHES "^LOOM_HOST_SPECIAL_MATH[(]([a-z][a-z0-9]*), [a-z][a-z0-9]*, ([12]), (Binary32|Binary32AndBinary64)[)]$")
     message(FATAL_ERROR "Invalid HostCore special-math table entry: ${row}")
   endif()
   set(name "${CMAKE_MATCH_1}")
+  set(arity "${CMAKE_MATCH_2}")
   string(SUBSTRING "${name}" 0 1 initial)
   string(TOUPPER "${initial}" initial)
   string(SUBSTRING "${name}" 1 -1 suffix)
-  list(APPEND special_math_operations "${initial}${suffix}" "${initial}${suffix}f")
+  list(APPEND special_math_operations "${initial}${suffix}f")
+  set(special_math_arity_${initial}${suffix}f "${arity}")
+  if(CMAKE_MATCH_3 STREQUAL "Binary32AndBinary64")
+    list(APPEND special_math_operations "${initial}${suffix}")
+    set(special_math_arity_${initial}${suffix} "${arity}")
+  endif()
 endforeach()
 list(SORT special_math_operations)
 set(special_math_vendored_files)
@@ -159,6 +165,7 @@ foreach(operation IN LISTS special_math_operations)
       ${LOOM_FREESTANDING_TARGET_OPTIONS} -std=c17 -ffp-contract=off -fno-math-errno
       "-DLOOM_CORE_MATH_SOURCE=\"CoreMath${operation}.inc\""
       "-DLOOM_CORE_MATH_OPERATION=${function}" "-DLOOM_FLOAT_TYPE=${format}"
+      "-DLOOM_CORE_MATH_ARITY=${special_math_arity_${operation}}"
       -c "${special_math_sources}/SpecialMath.c" -o "${part}"
     DEPENDS "${special_math_provenance}"
     VERBATIM

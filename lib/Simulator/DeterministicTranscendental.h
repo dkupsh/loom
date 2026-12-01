@@ -8,16 +8,19 @@
 
 namespace loom::sim::detail {
 
-enum class UnaryMathNaNPolicy { PreservePayload, Canonical };
+/// `Operation` keeps the evaluator's own NaN result: a unary NaN operand is
+/// quieted, and every other NaN result is the MPFR NaN. `Canonical` returns
+/// the positive canonical quiet NaN of strict HostCore special math.
+enum class MathNaNPolicy { Operation, Canonical };
 
 llvm::Expected<llvm::APFloat> evaluateDeterministicUnaryMath(
     dataflow::OperationSchemaId schema, const llvm::APFloat &operand,
-    UnaryMathNaNPolicy nanPolicy = UnaryMathNaNPolicy::PreservePayload);
+    MathNaNPolicy nanPolicy = MathNaNPolicy::Operation);
 
-llvm::Expected<llvm::APFloat>
-evaluateDeterministicBinaryMath(dataflow::OperationSchemaId schema,
-                                const llvm::APFloat &lhs,
-                                const llvm::APFloat &rhs);
+llvm::Expected<llvm::APFloat> evaluateDeterministicBinaryMath(
+    dataflow::OperationSchemaId schema, const llvm::APFloat &lhs,
+    const llvm::APFloat &rhs,
+    MathNaNPolicy nanPolicy = MathNaNPolicy::Operation);
 
 } // namespace loom::sim::detail
 

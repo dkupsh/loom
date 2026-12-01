@@ -12,6 +12,7 @@ target triple = "riscv64-unknown-elf"
 define internal void @transform(ptr %input, ptr %output, i32 %size) {
 entry:
   %empty = icmp eq i32 %size, 0
+  %exponent = sitofp i32 %size to float
   br i1 %empty, label %done, label %loop
 
 loop:
@@ -26,7 +27,9 @@ loop:
   %dest = getelementptr inbounds float, ptr %output, i32 %ordinal
   %ordered = fcmp ord float %log, %log
   %result = select i1 %ordered, float %out, float 0.0
-  store float %result, ptr %dest, align 4
+  %power = call float @llvm.pow.f32(float %value, float %exponent)
+  %scaled = fmul float %result, %power
+  store float %scaled, ptr %dest, align 4
   %next = add i32 %remaining, -1
   %more = icmp ne i32 %next, 0
   br i1 %more, label %loop, label %done
@@ -43,11 +46,12 @@ entry:
   %size = and i32 %actual, 15
   call void @transform(ptr @samples, ptr %output, i32 %size)
   %first = load float, ptr %output, align 4
-  %match = fcmp oeq float %first, 4.0
+  %match = fcmp oeq float %first, 256.0
   %failure = select i1 %match, i32 0, i32 1
   ret i32 %failure
 }
 
 declare float @llvm.log.f32(float)
 declare double @llvm.exp.f64(double)
+declare float @llvm.pow.f32(float, float)
 declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)

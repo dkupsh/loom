@@ -1,21 +1,24 @@
-# RUN: loom-runtime-special-math-staging-test %S/Inputs/host-log-exp-staging.ll
+# RUN: loom-runtime-special-math-staging-test %S/Inputs/host-special-math-staging.ll
 # RUN: mkdir -p %t.store
 # RUN: loom-pre-mapping --operator-protocol-symbol=transform --candidate-jobs=1 \
 # RUN:   --artifact-store=%t.store --counts=%t.json -o %t.mlir \
-# RUN:   %S/Inputs/host-log-exp-staging.ll
+# RUN:   %S/Inputs/host-special-math-staging.ll
 # RUN: FileCheck %s --input-file=%t.mlir
 # RUN: FileCheck %s --check-prefix=REPLAY --input-file=%t.json
 
 # CHECK-LABEL: dataflow.graph private
 # CHECK-NOT: math.log
 # CHECK-NOT: math.exp
+# CHECK-NOT: math.powf
 # CHECK: dataflow.graph.return
 # CHECK-LABEL: llvm.func internal @transform
 # CHECK: llvm.alloca {{.*}} x f32
 # CHECK: llvm.alloca {{.*}} x f64
+# CHECK: llvm.alloca {{.*}} x f32
 # CHECK: scf.for
 # CHECK: math.log {{.*}} {loom.special_math_accuracy = "CorrectlyRounded"} : f32
 # CHECK: math.exp {{.*}} {loom.special_math_accuracy = "CorrectlyRounded"} : f64
+# CHECK: math.powf {{.*}} {loom.special_math_accuracy = "CorrectlyRounded"} : f32
 # CHECK: dataflow.thread.launch
 # CHECK-NEXT: dataflow.thread.wait
 

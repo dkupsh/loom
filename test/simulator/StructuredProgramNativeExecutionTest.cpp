@@ -4,6 +4,7 @@
 #include "Frontend/IR/StructuredProgramArtifact.h"
 #include "NativeAllocatorRuntime.h"
 #include "Runtime/OrderedChannelABI.h"
+#include "Runtime/StrictHostSpecialMath.h"
 #include "Simulator/NativeSimulationOracle.h"
 #include "Simulator/SimulationArtifacts.h"
 
@@ -357,6 +358,7 @@ void typedSpecialMathUsesCanonicalNativeSemantics() {
     llvm::StringLiteral type;
     MathForm form;
     llvm::APInt expected;
+    llvm::StringLiteral exponent = "";
   } cases[] = {
       {Schema::MathCos, "0x3E3D4952", "f32", MathForm::Math,
        llvm::APInt(32, 0x3f7ba384)},
@@ -376,6 +378,10 @@ void typedSpecialMathUsesCanonicalNativeSemantics() {
        llvm::APInt(64, 0)},
       {Schema::MathExp, "0xFFC0002A", "f32", MathForm::Math,
        llvm::APInt(32, 0x7fc00000)},
+      {Schema::MathPowF, "0xFFC0002A", "f32", MathForm::Math,
+       llvm::APInt(32, 0x7fc00000), "2.0"},
+      {Schema::MathPowF, "1.0", "f32", MathForm::LlvmIntrinsic,
+       llvm::APInt(32, 0x3f800000), "0xFFC0002A"},
   };
   for (const auto &entry : cases) {
     llvm::StringRef operation =
@@ -412,23 +418,35 @@ module {
       source.replace(source.find("math.cos"),
                      std::string_view("math.cos").size(), operation);
     } else {
+      const bool binary = !entry.exponent.empty();
+      std::string operands = binary ? "%input, %exponent" : "%input";
       std::string computation;
       if (entry.form == MathForm::LlvmIntrinsic) {
-        computation = (llvm::Twine(" %result = llvm.intr.") +
-                       operation.drop_front(std::string_view("math.").size()) +
-                       "(%input) : (" + entry.type + ") -> " + entry.type)
-                          .str();
+        std::string types = entry.type.str();
+        if (binary)
+          types += (", " + entry.type).str();
+        computation =
+            (llvm::Twine(" %result = llvm.intr.") +
+             loom::lookupHostSpecialMathOperation(operation)->mnemonic + "(" +
+             operands + ") : (" + types + ") -> " + entry.type)
+                .str();
       } else {
         llvm::StringRef flags =
             entry.form == MathForm::Approximate ? " fastmath<afn>" : "";
-        computation = (llvm::Twine(" %result = ") + operation + " %input" +
+        computation = (llvm::Twine(" %result = ") + operation + " " + operands +
                        flags + " : " + entry.type)
                           .str();
       }
-      source =
-          (llvm::Twine("module { llvm.func @kernel() -> ") + entry.type +
-           " { %input = arith.constant " + entry.input + " : " + entry.type +
-           computation + " llvm.return %result : " + entry.type + " } }").str();
+      std::string exponent =
+          binary ? (llvm::Twine(" %exponent = arith.constant ") +
+                    entry.exponent + " : " + entry.type)
+                       .str()
+                 : "";
+      source = (llvm::Twine("module { llvm.func @kernel() -> ") + entry.type +
+                " { %input = arith.constant " + entry.input + " : " +
+                entry.type + exponent + computation +
+                " llvm.return %result : " + entry.type + " } }")
+                   .str();
     }
     auto module = mlir::parseSourceString<mlir::ModuleOp>(source, &context());
     if (!module)
