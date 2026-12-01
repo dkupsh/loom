@@ -7,6 +7,7 @@
 //     loom-normalize-lifted-scf-exit
 //     loom-deduplicate-scf-while-state
 //     loom-scf-while-to-for
+//     loom-define-lifted-placeholders
 //     cse
 //
 // Every pass walks callable regions in place. An imported llvm.func stays
@@ -20,6 +21,8 @@
 //   * arith-to-arith runs after structuring so that CFG recovery decisions
 //     are not confused by spurious arith.* ops in the comparison and
 //     induction position.
+//   * lifted placeholders are defined only after exit normalization and
+//     loop uplift, which recognize them by their exceptional spelling.
 //   * CSE runs after loop recovery so equivalent pure bounds and address
 //     factors retain one SSA owner before ownership boundaries isolate them.
 //
@@ -42,6 +45,7 @@ void registerLLVMArithToArithPass();
 void registerNormalizeLiftedSCFExitPass();
 void registerDeduplicateSCFWhileStatePass();
 void registerSCFWhileToForPass();
+void registerDefineLiftedPlaceholdersPass();
 void registerSCFForToForallPass();
 void registerMaterializeFMulAddPass();
 
@@ -52,6 +56,7 @@ void registerRaisingPasses() {
   registerNormalizeLiftedSCFExitPass();
   registerDeduplicateSCFWhileStatePass();
   registerSCFWhileToForPass();
+  registerDefineLiftedPlaceholdersPass();
   registerSCFForToForallPass();
   registerMaterializeFMulAddPass();
 }
@@ -64,6 +69,7 @@ void buildRaisingPipeline(::mlir::PassManager &pm) {
   pm.addPass(createNormalizeLiftedSCFExitPass());
   pm.addPass(createDeduplicateSCFWhileStatePass());
   pm.addPass(createSCFWhileToForPass());
+  pm.addPass(createDefineLiftedPlaceholdersPass());
   pm.addPass(::mlir::createCSEPass());
 }
 

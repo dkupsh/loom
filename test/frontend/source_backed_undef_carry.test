@@ -1,9 +1,15 @@
-# The singular-pivot return leaves undef loop carries that reach a selected
-# loop-control region through its thread launch. Replay must record the
-# input bits that region consumes, so its equivalent candidate is selected.
+# The singular-pivot return leaves CFG-to-SCF placeholder carries that reach
+# a selected loop-control region through its thread launch. Raising defines
+# those placeholders, so the published graph launch, native execution and
+# replay capture all see one defined value and the equivalent candidate is
+# selected. No exceptional literal may reach the published program.
 # RUN: %loom-riscv64-cc -emit-llvm -S -O1 -gline-tables-only %S/Inputs/source_backed_undef_carry.c -o %t.ll
 # RUN: rm -rf %t.store && mkdir -p %t.store
 # RUN: loom-pre-mapping --artifact-store=%t.store --candidate-jobs=4 \
 # RUN:   --operator-protocol-symbol=solve_upper --counts=%t.counts.json \
 # RUN:   --root-reference=%t.root.json %t.ll -o %t.mlir
 # RUN: %python -c "import json; c=json.load(open(r'%t.counts.json')); assert c['status'] == 'completed_selection', c['status']; assert c['planning']['funnel']['selected_candidates_with_functional_replay'] == 1"
+# RUN: FileCheck %s --input-file=%t.mlir --implicit-check-not=llvm.mlir.undef --implicit-check-not=llvm.mlir.poison
+
+# CHECK: dataflow.graph.launch
+# CHECK: dataflow.thread.launch

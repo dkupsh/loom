@@ -255,15 +255,20 @@ observations and do not change the execution budgets or Artifact identities.
 
 Graph value inputs are classified totally as `Fixed` or `Runtime`. Fixed
 inputs preserve defined, poison, or undef state; runtime inputs are captured in
-graph ABI order. A captured runtime input must be the value the selected
-execution consumes. Native code may resolve each use of an undef or poison
-value independently, so capture freezes each bit-valued runtime input once and
-routes every selected use through the frozen value. A literal undef or poison
-actual, whether it is the boundary value itself or the selected thread's
-launch operand for that boundary formal, is first refined to zero; this
-refines the selected program and keeps code generation from resolving the
-frozen literal separately per block. Pointer runtime inputs keep their SSA
-identity, which binds them to captured backing objects. Memory roots are projected onto finite byte-addressed backing
+graph ABI order. A boundary value that is itself a literal undef or poison
+is Fixed with that exceptional state. Capture never substitutes a value: the
+published graph, the native selected execution and the capture all read the
+same Structured program, and the replay verdict covers exactly the runtime
+bits captured for each activation. Placeholders that CFG-to-SCF structuring
+creates for values no source path reads are defined by raising (see the SCF
+compiler spec), so they reach a launch as ordinary defined runtime values.
+A source undef or poison that reaches a runtime formal through a launch is
+not normalized. Native code may resolve each use of such a value
+independently, so its captured bits need not be the bits the native selection
+consumed; the resulting divergence is refused as a mismatch, never certified.
+A runtime input that is poison at run time is captured as the bits the native
+execution holds, and the verdict makes no claim for any other resolution of
+that poison. Memory roots are projected onto finite byte-addressed backing
 objects, and roots that share one object ordinal preserve aliasing. A graph
 stream port may be captured only when its selected Structured boundary traces
 to one unique typed logical-channel endpoint. For each dynamic selected-region

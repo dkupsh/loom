@@ -290,7 +290,17 @@ cannot carry the poison-on-zero contract.
 ### Exceptional Values And Floating Semantics
 
 Mechanical raising preserves defined values, poison, undef, and `freeze`
-without replacing them with ordinary constants or diagnostics. Exact integers
+without replacing them with ordinary constants or diagnostics.
+CFG-to-SCF structuring additionally creates placeholders for values on created
+paths that never read them: `llvm.mlir.undef` in an imported callable and
+`ub.poison` in a native one, each marked by the lift. They are not source
+values. Loop-exit normalization and loop uplift recognize them by that
+exceptional spelling; afterwards raising replaces every remaining integer,
+index, or floating placeholder with a zero constant and drops every marker.
+No source execution reads a placeholder, so this changes no source
+observation, and every consumer of the Structured program sees one defined
+value. A placeholder of another type keeps its exceptional spelling, and an
+unmarked source undef or poison is never replaced. Exact integers
 and supported floating values use arbitrary-precision semantic
 representations; host `int64_t` and `double` are not semantic authorities.
 Fixed vectors may carry exceptional state per lane. A normalization is legal

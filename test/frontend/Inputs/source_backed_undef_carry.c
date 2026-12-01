@@ -1,4 +1,4 @@
-/* Back substitution whose singular-pivot return leaves undef loop carries. */
+/* Back substitution whose singular-pivot return leaves placeholder loop carries. */
 typedef struct {
   unsigned short rows;
   unsigned short cols;

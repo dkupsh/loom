@@ -2,6 +2,7 @@ add_mlir_library(LoomFrontendRaising
   CandidateHints.cpp
   ConstantCallbackSpecialization.cpp
   DeduplicateSCFWhileStatePass.cpp
+  DefineLiftedPlaceholdersPass.cpp
   LiftCFToSCFPass.cpp
   LLVMArithToArithPass.cpp
   LLVMCfToCfPass.cpp

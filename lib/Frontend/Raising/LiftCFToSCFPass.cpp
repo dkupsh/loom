@@ -506,15 +506,22 @@ public:
   // undefined behavior. Acceptance proved every value type of an imported
   // callable region is LLVM-spellable, so this never falls back there. A
   // genuinely native callable keeps the upstream spelling, which is its own
-  // semantics.
+  // semantics. Each placeholder is marked so the raising pipeline can define
+  // it once the passes that recognize its exceptional spelling have run.
   ::mlir::Value getUndefValue(::mlir::Location loc, ::mlir::OpBuilder &builder,
                               ::mlir::Type type) override {
+    ::mlir::Value placeholder;
     if (importedLLVMCallable) {
       assert(::mlir::LLVM::isCompatibleType(type) &&
              "accepted imported callable holds only LLVM-spellable values");
-      return ::mlir::LLVM::UndefOp::create(builder, loc, type);
+      placeholder = ::mlir::LLVM::UndefOp::create(builder, loc, type);
+    } else {
+      placeholder =
+          ControlFlowToSCFTransformation::getUndefValue(loc, builder, type);
     }
-    return ControlFlowToSCFTransformation::getUndefValue(loc, builder, type);
+    placeholder.getDefiningOp()->setAttr(
+        loom::raising::liftedPlaceholderAttrName(), builder.getUnitAttr());
+    return placeholder;
   }
 
   // A loop without an exit edge never reaches its continuation. Inside an

@@ -17,7 +17,6 @@
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Verifier.h"
 
-#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
@@ -209,38 +208,6 @@ pointerRootHint(mlir::Value value,
                 const WorkloadBackedSimulationInputCapturePlan &plan) {
   llvm::DenseSet<mlir::Value> visited;
   return pointerRootHint(value, plan, visited);
-}
-
-bool isLiteralUndefOrPoison(mlir::Value value) {
-  return value.getDefiningOp<mlir::LLVM::UndefOp>() ||
-         value.getDefiningOp<mlir::LLVM::PoisonOp>();
-}
-
-/// Refines every literal undef or poison actual bound to a thread formal to
-/// zero at its launch. Replacing undef or poison by any value refines the
-/// program, and the projected selection then consumes defined bits.
-void refineUndefOrPoisonThreadActuals(mlir::ModuleOp module,
-                                      mlir::Value boundary) {
-  auto formal = llvm::dyn_cast<mlir::BlockArgument>(boundary);
-  if (!formal)
-    return;
-  auto thread =
-      llvm::dyn_cast<dataflow::ThreadOp>(formal.getOwner()->getParentOp());
-  if (!thread || formal.getOwner() != &thread.getBody().front() ||
-      formal.getArgNumber() >= thread.getFunctionType().getNumInputs())
-    return;
-  module.walk([&](dataflow::ThreadLaunchOp launch) {
-    if (mlir::SymbolTable::lookupNearestSymbolFrom<dataflow::ThreadOp>(
-            launch, launch.getCalleeAttr()) != thread)
-      return;
-    mlir::OpOperand &actual =
-        launch.getBodyOperandsMutable()[formal.getArgNumber()];
-    if (!isLiteralUndefOrPoison(actual.get()))
-      return;
-    mlir::OpBuilder builder(launch);
-    actual.set(mlir::LLVM::ZeroOp::create(builder, launch.getLoc(),
-                                          actual.get().getType()));
-  });
 }
 
 } // namespace
@@ -749,52 +716,17 @@ llvm::Expected<WorkloadCaptureCallbackNames> instrumentWorkloadBackedCapture(
         before, location, mlir::TypeRange{}, *names.memoryRoot,
         mlir::ValueRange{ordinalValue, root.boundaryPointer, base});
   }
-  // An undef or poison input may resolve to different bits at each use, so
-  // the recorded input could differ from the one the selection consumes.
-  // Freeze each bit-valued runtime input once and route every selected use
-  // through it: the capture then records exactly the bits the selection
-  // computes with. Code generation may still resolve a frozen literal undef
-  // independently per block, so a literal undef or poison input, directly or
-  // through the selected thread's launch, is first refined to zero. Pointer
-  // inputs keep their SSA identity, which binds them to captured objects.
-  llvm::SmallDenseMap<mlir::Value, mlir::Value, 8> capturedInputs;
-  mlir::DominanceInfo dominance;
   std::uint64_t runtimeOrdinal = 0;
   for (auto [ordinal, input] : llvm::enumerate(plan.valueInputs)) {
     if (input.fixedValue)
       continue;
     if (!names.value || !input.boundaryValue || input.byteCount == 0)
       return invalid("runtime graph input has no finite selected boundary");
-    mlir::Value boundary = input.boundaryValue;
-    const bool bitValued =
-        !llvm::isa<mlir::LLVM::LLVMPointerType>(boundary.getType());
-    mlir::Value &captured = capturedInputs[boundary];
-    if (!captured) {
-      mlir::Value source = boundary;
-      if (bitValued && isLiteralUndefOrPoison(source))
-        source =
-            mlir::LLVM::ZeroOp::create(before, location, source.getType());
-      else if (bitValued)
-        refineUndefOrPoisonThreadActuals(module, source);
-      auto storageValue =
-          valueForStorage(before, source, inputStorageTypes[ordinal]);
-      if (!storageValue)
-        return storageValue.takeError();
-      captured = *storageValue;
-      if (bitValued) {
-        captured = mlir::LLVM::FreezeOp::create(before, location, captured);
-        mlir::Value consumed = captured;
-        if (boundary.getType().isIndex())
-          consumed = mlir::arith::IndexCastOp::create(
-              before, location, boundary.getType(), captured);
-        mlir::Operation *definition = consumed.getDefiningOp();
-        boundary.replaceUsesWithIf(consumed, [&](mlir::OpOperand &use) {
-          return selectedOperation->isAncestor(use.getOwner()) &&
-                 dominance.properlyDominates(definition, use.getOwner());
-        });
-      }
-    }
-    mlir::LLVM::StoreOp::create(before, location, captured,
+    auto storageValue = valueForStorage(before, input.boundaryValue,
+                                        inputStorageTypes[ordinal]);
+    if (!storageValue)
+      return storageValue.takeError();
+    mlir::LLVM::StoreOp::create(before, location, *storageValue,
                                 inputSlots[ordinal]);
     mlir::Value ordinalValue = mlir::LLVM::ConstantOp::create(
         before, location, i64, before.getI64IntegerAttr(runtimeOrdinal));
