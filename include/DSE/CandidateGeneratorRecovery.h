@@ -26,16 +26,19 @@ inline constexpr SchemaVersion
 
 /// Publishes the immutable owner record for one already validated terminal
 /// in-process Generate result. The returned digest is nonsemantic recovery
-/// material and never identifies a candidate or formal selection.
+/// material and never identifies a candidate or formal selection. It reuses
+/// the inputs the generator boundary adopted for the invocation.
 llvm::Expected<BlobDigest> publishCandidateGeneratorFinalizedWorkRecord(
     const DseRunKey &runKey, const WorkUnitKey &workUnit,
     llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
     const ResolvedCandidateGeneratorBinding &binding,
+    const CandidateGeneratorAdoptedInputs &adopted,
     const CandidateGeneratorProviderResult &result,
     const ArtifactStore &artifactStore, const BlobStore &blobStore);
 
 /// Strictly imports one owner record against the complete expected invocation
-/// closure and revalidates all referenced output material.
+/// closure and revalidates all referenced output material. Contracted inputs
+/// are adopted again through their Artifact-family importer.
 llvm::Expected<CandidateGeneratorProviderResult>
 importCandidateGeneratorFinalizedWorkRecord(
     SchemaVersion recordVersion, const BlobDigest &recordDigest,

@@ -5,6 +5,12 @@ if(LOOM_ENABLE_LEARNED_CORRECTION)
   target_link_libraries(loom-policy-runtime-probe PRIVATE
     LoomEvaluation LoomPnRCpSat MLIRArithDialect MLIRFuncDialect
     MLIRParser MLIRTransforms)
+
+  add_executable(loom-correction-policy-dse-test CorrectionPolicyDseTest.cpp)
+  llvm_update_compile_flags(loom-correction-policy-dse-test)
+  target_link_libraries(loom-correction-policy-dse-test PRIVATE
+    LoomDSE LoomDSEMappingGenerator LoomEvaluation LoomPnRGenerator
+    LLVMSupport)
 endif()
 
 add_executable(loom-correction-policy-contract-test CorrectionPolicyContractTest.cpp)

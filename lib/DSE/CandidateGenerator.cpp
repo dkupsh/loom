@@ -11,12 +11,14 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/Threading.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace loom::dse {
@@ -378,28 +380,6 @@ llvm::Error canonicalizeOutputBindings(
   return llvm::Error::success();
 }
 
-llvm::Error validateContractedInputArtifacts(
-    const CandidateGeneratorDescriptor &descriptor,
-    llvm::ArrayRef<CandidateGeneratorInputBinding> bindings,
-    const ArtifactStore &store, const BlobStore &blobs) {
-  for (std::size_t index = 0; index < bindings.size(); ++index) {
-    const CandidateGeneratorInputSlotDescriptor &slot =
-        descriptor.inputSlots[index];
-    if (!slot.modelParameterContract)
-      continue;
-    for (const ArtifactRootReference &artifact : bindings[index].artifacts) {
-      auto bundle =
-          evaluation::importModelParameterBundle(artifact, store, blobs);
-      if (!bundle)
-        return bundle.takeError();
-      if (bundle->bundle().parameterContract() != *slot.modelParameterContract)
-        return invalid("input slot '" + slot.semanticRole +
-                       "' received a bundle for another parameter contract");
-    }
-  }
-  return llvm::Error::success();
-}
-
 llvm::Error validateContractedOutputArtifacts(
     const CandidateGeneratorDescriptor &descriptor,
     llvm::ArrayRef<CandidateGeneratorOutputBinding> bindings,
@@ -474,7 +454,8 @@ llvm::Error validateDescriptor(const CandidateGeneratorDescriptor &descriptor) {
       return invalid("input slot must declare one parameter contract iff it "
                      "accepts ModelParameterBundle");
     if (slot.modelParameterContract &&
-        !evaluation::findModelParameterContract(*slot.modelParameterContract))
+        !evaluation::resolveModelParameterContract(
+            *slot.modelParameterContract))
       return invalid("input slot references an unregistered model parameter "
                      "contract");
     const bool isEvidence =
@@ -532,17 +513,29 @@ llvm::Error validateDescriptor(const CandidateGeneratorDescriptor &descriptor) {
     if (unit.unit.ordinal() != index || !isCanonicalAscii(unit.spelling))
       return invalid("work units must be dense canonical records");
   }
+  if (static_cast<std::uint32_t>(descriptor.registry) >
+      static_cast<std::uint32_t>(CandidateGeneratorRegistry::Staged))
+    return invalid("descriptor names an unknown registry");
   return llvm::Error::success();
+}
+
+bool descriptorRefLess(const CandidateGeneratorDescriptorRef &lhs,
+                       const CandidateGeneratorDescriptorRef &rhs) {
+  const SchemaVersion &left = lhs.descriptorSchema().version;
+  const SchemaVersion &right = rhs.descriptorSchema().version;
+  return std::make_tuple(left.major, left.minor, lhs.kind()) <
+         std::make_tuple(right.major, right.minor, rhs.kind());
 }
 
 std::optional<CandidateGeneratorProviderImplementation>
 lookupProviderImplementation(CandidateGeneratorDescriptorRef descriptorRef) {
   std::shared_lock<std::shared_mutex> lock(providerMutex());
-  auto found = llvm::lower_bound(providers(), descriptorRef.kind(),
-                                 [](const CandidateGeneratorProvider &candidate,
-                                    CandidateGeneratorKind kind) {
-                                   return candidate.descriptor.kind() < kind;
-                                 });
+  auto found = llvm::lower_bound(
+      providers(), descriptorRef,
+      [](const CandidateGeneratorProvider &candidate,
+         const CandidateGeneratorDescriptorRef &requested) {
+        return descriptorRefLess(candidate.descriptor, requested);
+      });
   if (found != providers().end() && found->descriptor == descriptorRef)
     return found->implementation;
   return std::nullopt;
@@ -631,26 +624,135 @@ llvm::Error validateProviderResult(
 
 } // namespace
 
+const ArtifactSchemaDescriptor &
+candidateGeneratorRegistrySchema(CandidateGeneratorRegistry registry) {
+  switch (registry) {
+  case CandidateGeneratorRegistry::Public:
+    return candidateGeneratorDescriptorSchema;
+  case CandidateGeneratorRegistry::Staged:
+    return stagedCandidateGeneratorDescriptorSchema;
+  }
+  llvm_unreachable("unknown candidate-generator registry");
+}
+
+std::optional<CandidateGeneratorRegistry>
+findCandidateGeneratorRegistry(const ArtifactSchemaDescriptor &schema) {
+  for (const CandidateGeneratorRegistry registry :
+       {CandidateGeneratorRegistry::Public, CandidateGeneratorRegistry::Staged})
+    if (schema == candidateGeneratorRegistrySchema(registry))
+      return registry;
+  return std::nullopt;
+}
+
 llvm::Expected<CandidateGeneratorDescriptorRef>
 CandidateGeneratorDescriptorRef::get(
     const ArtifactSchemaDescriptor &descriptorSchema,
     CandidateGeneratorKind kind) {
-  if (descriptorSchema != candidateGeneratorDescriptorSchema)
+  const std::optional<CandidateGeneratorRegistry> registry =
+      findCandidateGeneratorRegistry(descriptorSchema);
+  if (!registry)
     return invalid("candidate generator descriptor schema is unsupported");
-  return CandidateGeneratorDescriptorRef(descriptorSchema, kind);
+  return CandidateGeneratorDescriptorRef(
+      candidateGeneratorRegistrySchema(*registry), kind);
 }
 
 const CandidateGeneratorDescriptor *
 CandidateGeneratorDescriptorRef::descriptor() const {
-  if (descriptorSchema_ != candidateGeneratorDescriptorSchema)
+  const std::optional<CandidateGeneratorRegistry> registry =
+      findCandidateGeneratorRegistry(descriptorSchema_);
+  if (!registry)
     return nullptr;
-  return findCandidateGeneratorDescriptor(kind_);
+  return findCandidateGeneratorDescriptor(kind_, *registry);
 }
 
 CandidateGeneratorDescriptorRef
 CandidateGeneratorDescriptor::reference() const {
   return llvm::cantFail(CandidateGeneratorDescriptorRef::get(
-      candidateGeneratorDescriptorSchema, kind));
+      candidateGeneratorRegistrySchema(registry), kind));
+}
+
+llvm::ArrayRef<evaluation::FinalizedModelParameterBundle>
+CandidateGeneratorAdoptedInputs::bundles(
+    CandidateGeneratorInputSlotRef slot) const {
+  if (slot.ordinal() >= slots_.size())
+    return {};
+  return slots_[slot.ordinal()];
+}
+
+char CandidateGeneratorInvalidInput::ID = 0;
+
+void CandidateGeneratorInvalidInput::log(llvm::raw_ostream &stream) const {
+  stream << "candidate_generator_invalid_input: slot " << slot_.ordinal()
+         << ": " << message_;
+}
+
+std::error_code CandidateGeneratorInvalidInput::convertToErrorCode() const {
+  return llvm::inconvertibleErrorCode();
+}
+
+llvm::Error CandidateGeneratorAdoptedInputs::validateBinds(
+    const ResolvedCandidateGeneratorBinding &binding,
+    llvm::ArrayRef<CandidateGeneratorInputBinding> inputs) const {
+  const auto foreign = [] {
+    return invalid("adopted inputs belong to another input closure");
+  };
+  const CandidateGeneratorDescriptor *descriptor =
+      binding.descriptorRef().descriptor();
+  if (!descriptor || descriptor_ != binding.descriptorRef() ||
+      slots_.size() != descriptor->inputSlots.size() ||
+      inputs.size() != slots_.size())
+    return foreign();
+  for (std::size_t index = 0; index != slots_.size(); ++index) {
+    const evaluation::ModelParameterContractRef *contract =
+        descriptor->inputSlots[index].modelParameterContract;
+    const auto &adopted = slots_[index];
+    const auto &bound = inputs[index].artifacts;
+    if (!contract) {
+      if (!adopted.empty())
+        return foreign();
+      continue;
+    }
+    if (adopted.size() != bound.size())
+      return foreign();
+    for (const auto [handle, reference] : llvm::zip_equal(adopted, bound))
+      if (handle.reference() != reference ||
+          handle.bundle().parameterContract() != *contract)
+        return foreign();
+  }
+  return llvm::Error::success();
+}
+
+llvm::Expected<CandidateGeneratorAdoptedInputs> adoptCandidateGeneratorInputs(
+    llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
+    const ResolvedCandidateGeneratorBinding &binding,
+    const ArtifactStore &store, const BlobStore &blobs) {
+  const CandidateGeneratorDescriptor *descriptor =
+      binding.descriptorRef().descriptor();
+  if (!descriptor)
+    return invalid("binding references an unregistered descriptor");
+  if (llvm::Error error = validateCandidateGeneratorInputBindings(
+          binding.descriptorRef(), inputs))
+    return std::move(error);
+  std::vector<std::vector<evaluation::FinalizedModelParameterBundle>> slots(
+      inputs.size());
+  for (std::size_t index = 0; index < inputs.size(); ++index) {
+    const CandidateGeneratorInputSlotDescriptor &slot =
+        descriptor->inputSlots[index];
+    if (!slot.modelParameterContract)
+      continue;
+    for (const ArtifactRootReference &artifact : inputs[index].artifacts) {
+      auto bundle =
+          evaluation::importModelParameterBundle(artifact, store, blobs);
+      if (!bundle)
+        return bundle.takeError();
+      if (bundle->bundle().parameterContract() != *slot.modelParameterContract)
+        return invalid("input slot '" + slot.semanticRole +
+                       "' received a bundle for another parameter contract");
+      slots[index].push_back(std::move(*bundle));
+    }
+  }
+  return CandidateGeneratorAdoptedInputs(binding.descriptorRef(),
+                                         std::move(slots));
 }
 
 std::vector<std::uint8_t> canonicalCandidateGeneratorDescriptorReferenceBytes(
@@ -814,6 +916,8 @@ llvm::Error registerCandidateGeneratorDescriptor(
   for (const CandidateGeneratorDescriptor *existing : descriptors()) {
     if (existing == &descriptor)
       return llvm::Error::success();
+    if (existing->registry != descriptor.registry)
+      continue;
     if (existing->kind == descriptor.kind)
       return invalid("conflicting registration for candidate generator kind " +
                      std::to_string(descriptor.kind.ordinal()));
@@ -825,21 +929,25 @@ llvm::Error registerCandidateGeneratorDescriptor(
   std::sort(descriptors().begin(), descriptors().end(),
             [](const CandidateGeneratorDescriptor *lhs,
                const CandidateGeneratorDescriptor *rhs) {
-              return lhs->kind < rhs->kind;
+              return std::tie(lhs->registry, lhs->kind) <
+                     std::tie(rhs->registry, rhs->kind);
             });
   return llvm::Error::success();
 }
 
 const CandidateGeneratorDescriptor *
-findCandidateGeneratorDescriptor(CandidateGeneratorKind kind) {
+findCandidateGeneratorDescriptor(CandidateGeneratorKind kind,
+                                 CandidateGeneratorRegistry registry) {
   std::shared_lock<std::shared_mutex> lock(descriptorMutex());
-  auto found =
-      std::lower_bound(descriptors().begin(), descriptors().end(), kind,
-                       [](const CandidateGeneratorDescriptor *descriptor,
-                          CandidateGeneratorKind requested) {
-                         return descriptor->kind < requested;
-                       });
-  if (found == descriptors().end() || (*found)->kind != kind)
+  auto found = std::lower_bound(
+      descriptors().begin(), descriptors().end(), std::tie(registry, kind),
+      [](const CandidateGeneratorDescriptor *descriptor,
+         const std::tuple<CandidateGeneratorRegistry &,
+                          CandidateGeneratorKind &> &requested) {
+        return std::tie(descriptor->registry, descriptor->kind) < requested;
+      });
+  if (found == descriptors().end() || (*found)->registry != registry ||
+      (*found)->kind != kind)
     return nullptr;
   return *found;
 }
@@ -919,11 +1027,28 @@ llvm::Error validateCandidateGeneratorProviderResult(
       binding.descriptorRef().descriptor();
   if (!descriptor)
     return invalid("provider result references an unregistered descriptor");
+  auto adopted = adoptCandidateGeneratorInputs(inputs, binding, store, blobs);
+  if (!adopted)
+    return adopted.takeError();
+  return validateProviderResult(*descriptor, binding, inputs, result, store,
+                                blobs, fabricImportSession);
+}
+
+llvm::Error validateCandidateGeneratorProviderResult(
+    llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
+    const ResolvedCandidateGeneratorBinding &binding,
+    const CandidateGeneratorAdoptedInputs &adopted,
+    CandidateGeneratorProviderResult &result, const ArtifactStore &store,
+    const BlobStore &blobs) {
+  fabric::FabricArtifactImportSession fabricImportSession;
+  const CandidateGeneratorDescriptor *descriptor =
+      binding.descriptorRef().descriptor();
+  if (!descriptor)
+    return invalid("provider result references an unregistered descriptor");
   if (llvm::Error error = validateCandidateGeneratorInputBindings(
           binding.descriptorRef(), inputs))
     return error;
-  if (llvm::Error error =
-          validateContractedInputArtifacts(*descriptor, inputs, store, blobs))
+  if (llvm::Error error = adopted.validateBinds(binding, inputs))
     return error;
   return validateProviderResult(*descriptor, binding, inputs, result, store,
                                 blobs, fabricImportSession);
@@ -962,7 +1087,7 @@ registerCandidateGeneratorProvider(const CandidateGeneratorProvider &provider) {
   providers().push_back(provider);
   llvm::sort(providers(), [](const CandidateGeneratorProvider &lhs,
                              const CandidateGeneratorProvider &rhs) {
-    return lhs.descriptor.kind() < rhs.descriptor.kind();
+    return descriptorRefLess(lhs.descriptor, rhs.descriptor);
   });
   return llvm::Error::success();
 }
@@ -990,6 +1115,27 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeCandidateGenerator(
     const ResolvedCandidateGeneratorBinding &binding,
     const ArtifactStore &store, const BlobStore &blobs,
     const CandidateGeneratorInvocationView &invocation) {
+  // The descriptor form rules before input adoption.
+  const CandidateGeneratorDescriptor *descriptor =
+      binding.descriptorRef().descriptor();
+  if (!descriptor)
+    return invalid("binding references an unregistered descriptor");
+  if (descriptor->providerForm != ProviderForm::InProcess)
+    return invalid(
+        "external prepare/import provider cannot be invoked in-process");
+  auto adopted =
+      adoptCandidateGeneratorInputs(inputBindings, binding, store, blobs);
+  if (!adopted)
+    return adopted.takeError();
+  return invokeCandidateGenerator(inputBindings, binding, *adopted, store,
+                                  blobs, invocation);
+}
+
+llvm::Expected<CandidateGeneratorProviderResult> invokeCandidateGenerator(
+    llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
+    const ResolvedCandidateGeneratorBinding &binding,
+    const CandidateGeneratorAdoptedInputs &adopted, const ArtifactStore &store,
+    const BlobStore &blobs, const CandidateGeneratorInvocationView &invocation) {
   // Keep provider work and its complete result/lineage validation in one
   // bounded import transaction, including callers without a surrounding plan.
   fabric::FabricArtifactImportSession fabricImportSession;
@@ -1005,8 +1151,7 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeCandidateGenerator(
   if (llvm::Error error = validateCandidateGeneratorInputBindings(
           binding.descriptorRef(), inputBindings))
     return std::move(error);
-  if (llvm::Error error = validateContractedInputArtifacts(
-          *descriptor, inputBindings, store, blobs))
+  if (llvm::Error error = adopted.validateBinds(binding, inputBindings))
     return std::move(error);
   const llvm::ArrayRef<CandidateGeneratorOutputDemand> outputDemands =
       invocation.outputDemands();
@@ -1048,7 +1193,8 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeCandidateGenerator(
         std::move(workSummary)};
   }
 
-  auto result = invoke(inputBindings, binding, store, blobs, invocation);
+  auto result = invoke(inputBindings, binding, store, blobs,
+                       invocation.withAdoptedInputs(adopted));
   if (!result)
     return result.takeError();
   if (llvm::Error error = validateProviderResult(
@@ -1094,12 +1240,10 @@ prepareCandidateGeneratorInvocation(
   // The descriptor form rules before any provider lookup.
   if (descriptor->providerForm != ProviderForm::ExternalPrepareImport)
     return invalid("in-process provider cannot prepare an external invocation");
-  if (llvm::Error error = validateCandidateGeneratorInputBindings(
-          binding.descriptorRef(), inputBindings))
-    return std::move(error);
-  if (llvm::Error error = validateContractedInputArtifacts(
-          *descriptor, inputBindings, store, blobs))
-    return std::move(error);
+  if (auto adopted =
+          adoptCandidateGeneratorInputs(inputBindings, binding, store, blobs);
+      !adopted)
+    return adopted.takeError();
   std::optional<CandidateGeneratorProviderImplementation> implementation =
       lookupProviderImplementation(binding.descriptorRef());
   if (!implementation)
@@ -1123,12 +1267,10 @@ importCandidateGeneratorInvocationImpl(
     return invalid("binding references an unregistered descriptor");
   if (descriptor->providerForm != ProviderForm::ExternalPrepareImport)
     return invalid("in-process provider cannot import an external invocation");
-  if (llvm::Error error = validateCandidateGeneratorInputBindings(
-          binding.descriptorRef(), inputBindings))
-    return std::move(error);
-  if (llvm::Error error = validateContractedInputArtifacts(
-          *descriptor, inputBindings, store, blobs))
-    return std::move(error);
+  if (auto adopted =
+          adoptCandidateGeneratorInputs(inputBindings, binding, store, blobs);
+      !adopted)
+    return adopted.takeError();
   std::optional<CandidateGeneratorProviderImplementation> implementation =
       lookupProviderImplementation(binding.descriptorRef());
   if (!implementation)
