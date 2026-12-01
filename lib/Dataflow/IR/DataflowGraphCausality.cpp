@@ -4,11 +4,16 @@
 #include "Dataflow/IR/DataflowOps.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 
 #include <cstdint>
+#include <deque>
 #include <limits>
+#include <map>
 #include <memory>
+#include <optional>
 #include <tuple>
 
 namespace {
@@ -70,54 +75,51 @@ struct CausalMemoKeyInfo {
   }
 };
 
-class CausalDependencyAnalysis {
+// Lane assignments of one event's searches. A state is a sorted set of
+// (selector, lane) choices; equal sets share one ordinal.
+class LaneAssignments {
 public:
-  explicit CausalDependencyAnalysis(mlir::Value event) : event(event) {
-    constraintStates.emplace_back();
-    constraintStatesByHash[hashConstraintState(constraintStates.front())]
-        .push_back(0);
+  LaneAssignments() {
+    states.emplace_back();
+    statesByHash[hash(states.front())].push_back(0);
   }
 
-  bool dependsOn(mlir::Value prerequisite) {
-    if (queryReaches(prerequisite, 0))
-      return true;
+  // The state that also chooses lane on selector, or nothing when the state
+  // already chose another lane for it.
+  std::optional<unsigned> constrain(unsigned state, mlir::Value selector,
+                                    unsigned lane) {
+    unsigned selectorId =
+        selectorIds.try_emplace(selector, selectorIds.size()).first->second;
+    std::uint64_t assignment =
+        (static_cast<std::uint64_t>(selectorId) << 32) | lane;
+    const auto &current = states[state];
+    unsigned position = 0;
+    while (position != current.size() && (current[position] >> 32) < selectorId)
+      ++position;
+    if (position != current.size() && (current[position] >> 32) == selectorId)
+      return current[position] == assignment ? std::optional<unsigned>(state)
+                                             : std::nullopt;
 
-    auto result = llvm::dyn_cast<mlir::OpResult>(prerequisite);
-    if (!result)
-      return false;
-    mlir::Operation *owner = result.getOwner();
-    if (llvm::isa<dataflow::SyncOp>(owner) && queryReachesAnyResult(owner, 0))
-      return true;
-    mlir::Value done = dataflow::semantics::getMemoryActorDone(owner);
-    return done && prerequisite != done && queryReaches(done, 0);
+    CausalConstraintTransition transition{state, selector, lane};
+    auto known = transitions.find(transition);
+    if (known != transitions.end())
+      return known->second;
+    llvm::SmallVector<std::uint64_t, 4> next(current);
+    next.insert(next.begin() + position, assignment);
+    unsigned ordinal = intern(std::move(next));
+    transitions.try_emplace(transition, ordinal);
+    return ordinal;
   }
 
 private:
-  enum class MemoState : uint8_t {
-    Visiting,
-    ProvisionalFalse,
-    StableFalse,
-    True
-  };
-  struct MemoEntry {
-    std::uint64_t generation;
-    MemoState state;
-  };
-
-  mlir::Value event;
-  std::uint64_t generation = 0;
   llvm::DenseMap<mlir::Value, unsigned> selectorIds;
-  llvm::SmallVector<llvm::SmallVector<std::uint64_t, 4>, 8> constraintStates;
-  llvm::DenseMap<std::uint64_t, llvm::SmallVector<unsigned, 1>>
-      constraintStatesByHash;
+  llvm::SmallVector<llvm::SmallVector<std::uint64_t, 4>, 8> states;
+  llvm::DenseMap<std::uint64_t, llvm::SmallVector<unsigned, 1>> statesByHash;
   llvm::DenseMap<CausalConstraintTransition, unsigned,
                  CausalConstraintTransitionInfo>
-      constraintTransitions;
-  llvm::DenseMap<CausalMemoKey, MemoEntry, CausalMemoKeyInfo> memo;
-  llvm::SmallVector<CausalMemoKey, 64> queryKeys;
+      transitions;
 
-  static std::uint64_t
-  hashConstraintState(llvm::ArrayRef<std::uint64_t> assignments) {
+  static std::uint64_t hash(llvm::ArrayRef<std::uint64_t> assignments) {
     std::uint64_t hash = 1469598103934665603ULL;
     for (std::uint64_t assignment : assignments) {
       hash ^= assignment;
@@ -128,55 +130,271 @@ private:
     return hash;
   }
 
-  unsigned
-  internConstraintState(llvm::SmallVector<std::uint64_t, 4> assignments) {
-    std::uint64_t hash = hashConstraintState(assignments);
-    auto &bucket = constraintStatesByHash[hash];
+  unsigned intern(llvm::SmallVector<std::uint64_t, 4> assignments) {
+    auto &bucket = statesByHash[hash(assignments)];
     for (unsigned candidate : bucket)
-      if (constraintStates[candidate] == assignments)
+      if (states[candidate] == assignments)
         return candidate;
-    unsigned next = constraintStates.size();
-    constraintStates.push_back(std::move(assignments));
+    unsigned next = states.size();
+    states.push_back(std::move(assignments));
     bucket.push_back(next);
     return next;
   }
+};
 
-  std::optional<unsigned> constrain(unsigned state, mlir::Value selector,
-                                    unsigned lane) {
-    auto selectorIt =
-        selectorIds.try_emplace(selector, selectorIds.size()).first;
-    unsigned selectorId = selectorIt->second;
-    std::uint64_t assignment =
-        (static_cast<std::uint64_t>(selectorId) << 32) | lane;
-    const auto &current = constraintStates[state];
-    unsigned position = 0;
-    while (position != current.size() && (current[position] >> 32) < selectorId)
-      ++position;
-    if (position != current.size() && (current[position] >> 32) == selectorId)
-      return current[position] == assignment ? std::optional<unsigned>(state)
-                                             : std::nullopt;
-
-    CausalConstraintTransition transition{state, selector, lane};
-    auto known = constraintTransitions.find(transition);
-    if (known != constraintTransitions.end())
-      return known->second;
-    llvm::SmallVector<std::uint64_t, 4> nextState(current);
-    nextState.insert(nextState.begin() + position, assignment);
-    unsigned next = internConstraintState(std::move(nextState));
-    constraintTransitions.try_emplace(transition, next);
-    return next;
+// Shortest route lengths to one event, ignoring lanes. The reverse cone is
+// built one operand at a time, so its construction is work of the search
+// that consults it. Breadth-first order reaches an operation's closest
+// result first, so each defining operation is scanned once.
+class EventDistance {
+public:
+  explicit EventDistance(mlir::Value event) : queue{event} {
+    distance.try_emplace(event, 0);
   }
 
-  bool queryReaches(mlir::Value value, unsigned state) {
+  bool complete() const { return queue.empty() && !owner; }
+
+  // Records one operand of the value at the queue front.
+  void advance() {
+    if (!owner) {
+      mlir::Value value = queue.front();
+      queue.pop_front();
+      owner = value.getDefiningOp();
+      operand = 0;
+      next = distance.lookup(value) + 1;
+      if (!owner || !scanned.insert(owner).second)
+        owner = nullptr;
+      return;
+    }
+    if (operand != owner->getNumOperands()) {
+      mlir::Value value = owner->getOperand(operand++);
+      if (distance.try_emplace(value, next).second)
+        queue.push_back(value);
+      return;
+    }
+    owner = nullptr;
+  }
+
+  std::optional<unsigned> lookup(mlir::Value value) const {
+    auto it = distance.find(value);
+    if (it == distance.end())
+      return std::nullopt;
+    return it->second;
+  }
+
+private:
+  llvm::DenseMap<mlir::Value, unsigned> distance;
+  llvm::DenseSet<mlir::Operation *> scanned;
+  std::deque<mlir::Value> queue;
+  mlir::Operation *owner = nullptr;
+  unsigned operand = 0;
+  unsigned next = 0;
+};
+
+// One resumable depth-first search over (value, lane assignment) states. A
+// path reaches the event only if every Demux result and Mux data lane on it
+// agrees with the lanes chosen earlier on the same path. The memo outlives a
+// query: a reached state stays reached, and a failed query proves its whole
+// explored closure unreachable.
+//
+// Without a distance, the search follows use-list order and walks each
+// state's uses lazily. With a distance, it first completes the event's
+// reverse cone, never enters a value outside it, and visits each state's
+// successors closest to the event first. It gathers those successors into
+// buckets keyed by distance, expanding each user operation once per edge
+// lane state, since repeated uses of one operation reach the same results.
+// Every step does bounded work.
+class LaneConsistentSearch {
+public:
+  LaneConsistentSearch(mlir::Value event, LaneAssignments &lanes,
+                       EventDistance *distance)
+      : event(event), lanes(lanes), distance(distance) {}
+
+  void begin(mlir::Value value) {
     if (++generation == 0) {
       memo.clear();
       generation = 1;
     }
     queryKeys.clear();
-    bool result = reaches(value, state);
-    // A failed root query proves its entire explored closure unreachable. A
-    // successful query only proves the positive path: provisional failures
-    // may have observed an ancestor before that ancestor reached the event.
+    frames.clear();
+    decided.reset();
+    root = value;
+    if (!distance || distance->complete())
+      start();
+  }
+
+  // Performs one unit of work. Returns the query's answer once it is
+  // decided.
+  std::optional<bool> step() {
+    if (decided)
+      return decided;
+    if (root) {
+      distance->advance();
+      if (distance->complete())
+        start();
+      return decided;
+    }
+    Frame &frame = frames.back();
+    if (frame.use != frame.uses) {
+      advanceUse(frame);
+      return decided;
+    }
+    if (auto bucket = frame.buckets.lower_bound(frame.nextDistance);
+        bucket != frame.buckets.end()) {
+      if (frame.next == bucket->second.size()) {
+        frame.nextDistance = bucket->first + 1;
+        frame.next = 0;
+        return decided;
+      }
+      Successor successor = bucket->second[frame.next++];
+      visit(successor.value, successor.state);
+      return decided;
+    }
+    memo[frame.key] = MemoEntry{generation, MemoState::ProvisionalFalse};
+    frames.pop_back();
+    if (frames.empty())
+      finish(false);
+    return decided;
+  }
+
+private:
+  enum class MemoState : std::uint8_t {
+    Visiting,
+    ProvisionalFalse,
+    StableFalse,
+    True
+  };
+  struct MemoEntry {
+    std::uint64_t generation;
+    MemoState state;
+  };
+  struct Successor {
+    mlir::Value value;
+    unsigned state;
+  };
+  // A state whose uses are walked one result at a time. A use-list search
+  // enters each result as it is reached; an event-directed search gathers
+  // the results into distance buckets first and then visits the buckets in
+  // increasing distance.
+  struct Frame {
+    CausalMemoKey key;
+    mlir::Value::use_iterator use;
+    mlir::Value::use_iterator uses;
+    std::optional<unsigned> edge;
+    unsigned result = 0;
+    bool edgeKnown = false;
+    llvm::DenseSet<std::pair<mlir::Operation *, unsigned>> expanded;
+    std::map<unsigned, llvm::SmallVector<Successor, 2>> buckets;
+    unsigned nextDistance = 0;
+    unsigned next = 0;
+  };
+  enum class Entry { Found, Skipped, Pushed };
+
+  mlir::Value event;
+  LaneAssignments &lanes;
+  EventDistance *distance;
+  std::uint64_t generation = 0;
+  llvm::DenseMap<CausalMemoKey, MemoEntry, CausalMemoKeyInfo> memo;
+  llvm::SmallVector<CausalMemoKey, 64> queryKeys;
+  llvm::SmallVector<Frame, 16> frames;
+  mlir::Value root;
+  std::optional<bool> decided;
+
+  void start() {
+    mlir::Value value = root;
+    root = {};
+    switch (enter(value, 0)) {
+    case Entry::Found:
+      finish(true);
+      break;
+    case Entry::Skipped:
+      finish(false);
+      break;
+    case Entry::Pushed:
+      break;
+    }
+  }
+
+  void visit(mlir::Value value, unsigned state) {
+    if (enter(value, state) == Entry::Found)
+      finish(true);
+  }
+
+  void advanceUse(Frame &frame) {
+    mlir::OpOperand &use = *frame.use;
+    mlir::Operation *user = use.getOwner();
+    if (!frame.edgeKnown) {
+      frame.edgeKnown = true;
+      frame.result = 0;
+      frame.edge = frame.key.constraints;
+      if (auto mux = llvm::dyn_cast<dataflow::MuxOp>(user);
+          mux && use.getOperandNumber() != 0)
+        frame.edge = lanes.constrain(frame.key.constraints, mux.getSel(),
+                                     use.getOperandNumber() - 1);
+      if (distance && frame.edge &&
+          !frame.expanded.insert({user, *frame.edge}).second)
+        frame.edge.reset();
+      return;
+    }
+    if (!frame.edge || frame.result == user->getNumResults()) {
+      ++frame.use;
+      frame.edgeKnown = false;
+      return;
+    }
+    mlir::Value next = user->getResult(frame.result++);
+    const unsigned state = *frame.edge;
+    if (!distance) {
+      // Entering may grow the frame stack and invalidate the frame.
+      visit(next, state);
+      return;
+    }
+    if (std::optional<unsigned> length = distance->lookup(next))
+      frame.buckets[*length].push_back({next, state});
+  }
+
+  Entry enter(mlir::Value value, unsigned state) {
+    if (!value || (distance && !distance->lookup(value)))
+      return Entry::Skipped;
+    if (auto result = llvm::dyn_cast<mlir::OpResult>(value)) {
+      if (auto demux = llvm::dyn_cast<dataflow::DemuxOp>(result.getOwner())) {
+        auto constrained =
+            lanes.constrain(state, demux.getSel(), result.getResultNumber());
+        if (!constrained)
+          return Entry::Skipped;
+        state = *constrained;
+      }
+    }
+
+    CausalMemoKey key{value, state};
+    auto known = memo.find(key);
+    if (known != memo.end()) {
+      if (known->second.state == MemoState::True)
+        return Entry::Found;
+      if (known->second.state == MemoState::StableFalse ||
+          known->second.generation == generation)
+        return Entry::Skipped;
+    }
+    queryKeys.push_back(key);
+    if (value == event) {
+      memo[key] = MemoEntry{generation, MemoState::True};
+      return Entry::Found;
+    }
+    memo[key] = MemoEntry{generation, MemoState::Visiting};
+    Frame frame;
+    frame.key = key;
+    frame.use = value.use_begin();
+    frame.uses = value.use_end();
+    frames.push_back(std::move(frame));
+    return Entry::Pushed;
+  }
+
+  void finish(bool result) {
+    if (result)
+      for (const Frame &frame : frames)
+        memo[frame.key] = MemoEntry{generation, MemoState::True};
+    // A successful query proves only its positive path: a provisional
+    // failure may have observed an ancestor before that ancestor reached the
+    // event.
     for (const CausalMemoKey &key : queryKeys) {
       auto known = memo.find(key);
       if (known == memo.end() || known->second.generation != generation ||
@@ -187,73 +405,59 @@ private:
       else
         known->second.state = MemoState::StableFalse;
     }
-    return result;
+    frames.clear();
+    root = {};
+    decided = result;
   }
+};
 
-  bool queryReachesAnyResult(mlir::Operation *operation, unsigned state) {
-    return llvm::any_of(operation->getResults(), [&](mlir::Value result) {
-      return queryReaches(result, state);
-    });
-  }
+// Decides whether a value causally precedes one event. Two exact searches of
+// the same lane-consistent state space advance in lockstep, one unit of work
+// each: one follows use-list order, and one first builds the event's reverse
+// cone and follows the uses closest to the event. The first to decide
+// answers, so neither order's worst case costs more than about twice the
+// other's.
+class CausalDependencyAnalysis {
+public:
+  explicit CausalDependencyAnalysis(mlir::Value event)
+      : distance(event), useList(event, lanes, nullptr),
+        towardEvent(event, lanes, &distance) {}
 
-  bool reaches(mlir::Value value, unsigned state) {
-    if (!value)
-      return false;
-    if (auto result = llvm::dyn_cast<mlir::OpResult>(value)) {
-      if (auto demux = llvm::dyn_cast<dataflow::DemuxOp>(result.getOwner())) {
-        auto constrained =
-            constrain(state, demux.getSel(), result.getResultNumber());
-        if (!constrained)
-          return false;
-        state = *constrained;
-      }
-    }
-
-    CausalMemoKey key{value, state};
-    auto known = memo.find(key);
-    if (known != memo.end()) {
-      if (known->second.state == MemoState::True)
-        return true;
-      if (known->second.state == MemoState::StableFalse ||
-          known->second.generation == generation)
-        return false;
-    }
-    memo[key] = MemoEntry{generation, MemoState::Visiting};
-    queryKeys.push_back(key);
-    bool result = compute(value, state);
-    memo[key] = MemoEntry{generation, result ? MemoState::True
-                                             : MemoState::ProvisionalFalse};
-    return result;
-  }
-
-  bool reachesAnyResult(mlir::Operation *operation, unsigned state) {
-    return llvm::any_of(operation->getResults(), [&](mlir::Value result) {
-      return reaches(result, state);
-    });
-  }
-
-  bool compute(mlir::Value value, unsigned state) {
-    if (value == event)
+  bool dependsOn(mlir::Value prerequisite) {
+    if (reaches(prerequisite))
       return true;
 
-    for (mlir::OpOperand &use : value.getUses()) {
-      mlir::Operation *user = use.getOwner();
-      if (auto mux = llvm::dyn_cast<dataflow::MuxOp>(user)) {
-        if (use.getOperandNumber() == 0) {
-          if (reachesAnyResult(user, state))
-            return true;
-          continue;
-        }
-        const unsigned lane = use.getOperandNumber() - 1;
-        auto constrained = constrain(state, mux.getSel(), lane);
-        if (constrained && reachesAnyResult(user, *constrained))
-          return true;
-        continue;
-      }
-      if (reachesAnyResult(user, state))
-        return true;
-    }
-    return false;
+    auto result = llvm::dyn_cast<mlir::OpResult>(prerequisite);
+    if (!result)
+      return false;
+    mlir::Operation *owner = result.getOwner();
+    if (llvm::isa<dataflow::SyncOp>(owner) &&
+        llvm::any_of(owner->getResults(),
+                     [&](mlir::Value value) { return reaches(value); }))
+      return true;
+    mlir::Value done = dataflow::semantics::getMemoryActorDone(owner);
+    return done && prerequisite != done && reaches(done);
+  }
+
+private:
+  EventDistance distance;
+  LaneAssignments lanes;
+  LaneConsistentSearch useList;
+  LaneConsistentSearch towardEvent;
+  llvm::DenseMap<mlir::Value, bool> answers;
+
+  bool reaches(mlir::Value start) {
+    if (!start)
+      return false;
+    if (auto known = answers.find(start); known != answers.end())
+      return known->second;
+    useList.begin(start);
+    towardEvent.begin(start);
+    std::optional<bool> answer;
+    while (!answer && !(answer = useList.step()))
+      answer = towardEvent.step();
+    answers.try_emplace(start, *answer);
+    return *answer;
   }
 };
 
