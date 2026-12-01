@@ -28,6 +28,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <functional>
 #include <optional>
@@ -256,9 +257,10 @@ withSlot(CandidateGeneratorProviderResult result,
   return result;
 }
 
-/// The same record, interrupted.
+/// The same record, stopped with `reason`.
 CandidateGeneratorProviderResult
-interruptedRecord(const CandidateGeneratorProviderResult &result) {
+stoppedRecord(const CandidateGeneratorProviderResult &result,
+              CandidateGeneratorIncompleteReason reason) {
   std::vector<CandidateGeneratorOutputBinding> outputs;
   std::vector<CandidateGeneratorLineageEdge> lineage;
   std::visit(
@@ -273,9 +275,8 @@ interruptedRecord(const CandidateGeneratorProviderResult &result) {
           lineage = outcome.lineageEdges;
       },
       result.outcome);
-  return {IncompleteCandidateGeneratorResult{
-              CandidateGeneratorIncompleteReason::CancelledOrTimeout,
-              std::move(outputs), std::move(lineage)},
+  return {IncompleteCandidateGeneratorResult{reason, std::move(outputs),
+                                             std::move(lineage)},
           result.workSummary};
 }
 
@@ -331,6 +332,18 @@ void requireReplayFailure(ReplayResult value, ReplayFailure expected,
 }
 
 bool stopped(const void *) { return true; }
+
+/// An execution control that stops once it has been queried `limit` times.
+struct CountedStop final {
+  std::uint64_t limit;
+  mutable std::atomic<std::uint64_t> queries{0};
+
+  static bool query(const void *context) {
+    const auto &stop = *static_cast<const CountedStop *>(context);
+    return stop.queries.fetch_add(1, std::memory_order_relaxed) >= stop.limit;
+  }
+  ExecutionControlView view() const { return {this, query}; }
+};
 
 struct StagedInvocation final {
   std::vector<CandidateGeneratorInputBinding> inputs;
@@ -401,10 +414,17 @@ void checkReplay(const Fixture &fixture, const StagedInvocation &invocation,
   const std::vector<ArtifactRootReference> traced =
       slotOutputs(recorded, spatialCorrectionTraceOutputSlot);
   require(!traced.empty(), context + " recorded no trace");
-  requireReplayFailure(
-      replay(withSlot(recorded, spatialCorrectionTraceOutputSlot, {})),
-      ReplayFailure::CorrectionTraceMismatch,
-      context + " record without its traces");
+  // Without its traces a record that still holds a SpatialMapping replays
+  // and is a mismatch; one that holds nothing is recovered cold.
+  const CandidateGeneratorProviderResult untraced =
+      withSlot(recorded, spatialCorrectionTraceOutputSlot, {});
+  if (slotOutputs(recorded, CandidateGeneratorOutputSlotRef(0)).empty())
+    require(!take(replay(untraced)).has_value(),
+            context + " record holding nothing was replayed");
+  else
+    requireReplayFailure(replay(untraced),
+                         ReplayFailure::CorrectionTraceMismatch,
+                         context + " record without its traces");
 
   // One recorded decision repeated past the recorded ending.
   for (const ArtifactRootReference &root : traced) {
@@ -443,6 +463,13 @@ void checkReplay(const Fixture &fixture, const StagedInvocation &invocation,
         ReplayFailure::Internal,
         context + " record with another SpatialMapping set");
   }
+
+  // A record relabelled ExecutionFailed still holds its traces, so it
+  // replays, and the replayed outcome refuses the label.
+  requireReplayFailure(
+      replay(stoppedRecord(recorded,
+                           CandidateGeneratorIncompleteReason::ExecutionFailed)),
+      ReplayFailure::Internal, context + " record relabelled ExecutionFailed");
 
   // The record's outputs with one lineage edge dropped.
   CandidateGeneratorProviderResult dropped = recorded;
@@ -483,7 +510,10 @@ void checkInterruptedTraversal(const Fixture &fixture,
   std::size_t replayedCount = 0;
   for (const ArtifactRootReference &kept : traced) {
     CandidateGeneratorProviderResult prefix =
-        withSlot(interruptedRecord(recorded), spatialCorrectionTraceOutputSlot,
+        withSlot(stoppedRecord(recorded,
+                               CandidateGeneratorIncompleteReason::
+                                   CancelledOrTimeout),
+                 spatialCorrectionTraceOutputSlot,
                  {kept});
     prefix = withSlot(std::move(prefix), CandidateGeneratorOutputSlotRef(0),
                       {});
@@ -709,6 +739,74 @@ void checkLearnedRanking(const Fixture &fixture) {
                             "exhaustive kind 7");
   checkInterruptedTraversal(fixture, firstVerified(fixture.learned),
                             firstVerifiedResult, true, "first-verified kind 7");
+}
+
+/// An interruption is never an execution failure. A stop observed at any
+/// point of an exhaustive kind 7 invocation, including while it builds its
+/// ranking seeds, is CancelledOrTimeout under learned correction and under
+/// the public Annealing shape. A kind 0 stop observed during Spatial Input
+/// Admission holds neither a trace nor an output, so its record is recovered
+/// cold rather than replayed.
+void checkInterruptions(const Fixture &fixture) {
+  const ExecutionResourceBudget serial{1, std::nullopt};
+  bool rankingInterrupted = false;
+  for (const bool learned : {true, false}) {
+    const auto inputs =
+        learned ? take(bindRootCompleteSpatialPnrCandidateGeneratorInputs(
+                      fixture.pairTechMappings, fixture.pairFabric,
+                      fixture.pairTiming, fixture.bundle,
+                      CandidateGeneratorRegistry::Staged))
+                : take(bindRootCompleteSpatialPnrCandidateGeneratorInputs(
+                      fixture.pairTechMappings, fixture.pairFabric,
+                      fixture.pairTiming));
+    const auto binding =
+        learned ? take(resolveRootCompleteSpatialPnrCandidateGeneratorBinding(
+                      fixture.learned, CandidateGeneratorRegistry::Staged))
+                : take(resolveRootCompleteSpatialPnrCandidateGeneratorBinding(
+                      fixture.annealing));
+    for (std::uint64_t limit = 0; limit != 48; ++limit) {
+      const CountedStop stop{limit};
+      const auto result = take(invokeCandidateGenerator(
+          inputs, binding, fixture.store, fixture.blobs,
+          CandidateGeneratorInvocationView(stop.view(), {}, serial)));
+      const auto *incomplete =
+          std::get_if<IncompleteCandidateGeneratorResult>(&result.outcome);
+      require(!incomplete ||
+                  incomplete->reason !=
+                      CandidateGeneratorIncompleteReason::ExecutionFailed,
+              "an interrupted kind 7 invocation was an execution failure");
+      const auto &seeds = result.workSummary[seedAttemptUnit];
+      if (seeds.planned != seeds.consumed) {
+        require(incomplete &&
+                    incomplete->reason ==
+                        CandidateGeneratorIncompleteReason::CancelledOrTimeout,
+                "an interrupted ranking seed was not CancelledOrTimeout");
+        rankingInterrupted = true;
+      }
+    }
+  }
+  require(rankingInterrupted, "no stop point interrupted a ranking seed");
+
+  const StagedInvocation direct =
+      directShape(fixture)(fixture.routedLearned, fixture.bundle);
+  const ExecutionControlView stop(nullptr, stopped);
+  const auto admission = take(invokeCandidateGenerator(
+      direct.inputs, direct.binding, fixture.store, fixture.blobs,
+      CandidateGeneratorInvocationView(stop, {})));
+  const auto *incomplete =
+      std::get_if<IncompleteCandidateGeneratorResult>(&admission.outcome);
+  require(incomplete &&
+              incomplete->reason ==
+                  CandidateGeneratorIncompleteReason::CancelledOrTimeout &&
+              slotOutputs(admission, spatialCorrectionTraceOutputSlot).empty() &&
+              slotOutputs(admission, CandidateGeneratorOutputSlotRef(0))
+                  .empty(),
+          "a kind 0 stop at Input Admission held a trace or an output");
+  require(!take(replayCandidateGeneratorInvocation(direct.inputs,
+                                                   direct.binding, admission,
+                                                   fixture.store, fixture.blobs))
+               .has_value(),
+          "a record without traces or outputs was replayed");
 }
 
 /// A frozen problem that fails the policy contract's static observation
@@ -1144,6 +1242,7 @@ int main(int argc, char **argv) {
                             firstVerified(fixture.learned),
                             fixture.pairTechMappings, 0, "kind-7");
   checkLearnedRanking(fixture);
+  checkInterruptions(fixture);
   checkStaticObservationChecks(fixture);
   checkPlanExecution(fixture);
   llvm::outs() << "staged Spatial generators passed bundle handoff, traces, "

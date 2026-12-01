@@ -1262,7 +1262,7 @@ replayCandidateGeneratorInvocation(
           fabricImportSession))
     return std::move(error);
   // The replayed lineage is validated, so equality validates the record's.
-  const auto lineage = [](const CandidateGeneratorProviderResult &result)
+  const auto lineage = [](const CandidateGeneratorProviderResult &provided)
       -> llvm::ArrayRef<CandidateGeneratorLineageEdge> {
     return std::visit(
         [](const auto &outcome) -> llvm::ArrayRef<CandidateGeneratorLineageEdge> {
@@ -1273,7 +1273,7 @@ replayCandidateGeneratorInvocation(
           else
             return outcome.lineageEdges;
         },
-        result.outcome);
+        provided.outcome);
   };
   if (lineage(replayed) != lineage(recorded))
     return invalid("replayed lineage differs from the recorded lineage");

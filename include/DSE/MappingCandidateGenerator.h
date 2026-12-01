@@ -110,12 +110,15 @@ llvm::Error spatialCorrectionTraceMismatch(std::string diagnostic);
 struct RecordedSpatialCorrectionTraces final {
   std::vector<std::pair<ArtifactRootReference, ArtifactRootReference>>
       byTechMapping;
-  /// The record is interrupted; a Spatial invocation it holds no trace for
-  /// was never executed and is not executed by replay.
+  /// The record is interrupted: a Spatial invocation without a trace was
+  /// interrupted before its trace existed.
   bool interrupted = false;
-  /// Replay reproduces the recorded work exactly when the record is not
-  /// interrupted and every recorded slot is `Completed`: Interrupted and
-  /// SuffixFailed slots are not executed again.
+  /// The record is ExecutionFailed: the first Spatial invocation without a
+  /// trace ended in an InternalError, which publishes no trace.
+  bool failed = false;
+  /// Replay reproduces the recorded work exactly when the record is neither
+  /// interrupted nor failed and every recorded slot is `Completed`: an
+  /// InternalError, Interrupted, or SuffixFailed slot is not executed again.
   bool reproducesWork = false;
 
   std::optional<ArtifactRootReference>
@@ -131,10 +134,11 @@ importRecordedSpatialCorrectionTraces(
     const CandidateGeneratorProviderResult &recorded,
     const ArtifactRootReference &policyBundle, const ArtifactStore &store);
 
-/// Whether a staged Spatial record carries replayable decisions: the view
-/// selects LearnedCorrection and the record is not ExecutionFailed, whose
-/// Spatial InternalError published no trace. Other records are recovered
-/// cold.
+/// Whether a staged Spatial record carries replayable decisions, decided by
+/// what it holds: the view selects LearnedCorrection and the record holds a
+/// trace or an output. A record holding neither, such as an InternalError or
+/// an interruption during Spatial Input Admission, and every Annealing
+/// record, is recovered cold.
 bool replayableSpatialRecord(const ::loom::pnr::ResolvedPnrConfigView &config,
                              const CandidateGeneratorProviderResult &recorded);
 

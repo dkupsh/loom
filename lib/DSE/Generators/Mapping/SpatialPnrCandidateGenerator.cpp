@@ -529,10 +529,12 @@ importRecordedSpatialCorrectionTraces(
     return spatialCorrectionTraceMismatch(
         "the record has no correction trace output");
   RecordedSpatialCorrectionTraces traces;
+  const std::optional<CandidateGeneratorIncompleteReason> reason =
+      incompleteReasonOf(recorded);
   traces.interrupted =
-      incompleteReasonOf(recorded) ==
-      CandidateGeneratorIncompleteReason::CancelledOrTimeout;
-  traces.reproducesWork = !traces.interrupted;
+      reason == CandidateGeneratorIncompleteReason::CancelledOrTimeout;
+  traces.failed = reason == CandidateGeneratorIncompleteReason::ExecutionFailed;
+  traces.reproducesWork = !traces.interrupted && !traces.failed;
   for (const ArtifactRootReference &root :
        outputs[spatialCorrectionTraceOutputSlot.ordinal()].artifacts) {
     auto trace = ::loom::pnr::importSpatialCorrectionTrace(root, store);
@@ -568,8 +570,9 @@ importRecordedSpatialCorrectionTraces(
 bool replayableSpatialRecord(const ::loom::pnr::ResolvedPnrConfigView &config,
                              const CandidateGeneratorProviderResult &recorded) {
   return config.policy().search.correctionPolicy() != nullptr &&
-         incompleteReasonOf(recorded) !=
-             CandidateGeneratorIncompleteReason::ExecutionFailed;
+         llvm::any_of(outputBindingsOf(recorded), [](const auto &binding) {
+           return !binding.artifacts.empty();
+         });
 }
 
 llvm::Error requireSpatialReplayReproducesRecord(

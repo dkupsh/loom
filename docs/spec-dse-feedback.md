@@ -2024,7 +2024,7 @@ the ordinary TechMapping owner explicitly.
 
 The built-in root-complete Spatial PnR generator composes the next boundary in
 the same typed plan. Its implementation semantic identity is
-`loom.mapping.root_complete_spatial_pnr.generator.v32`; the direct constrained
+`loom.mapping.root_complete_spatial_pnr.generator.v35`; the direct constrained
 Spatial provider uses `loom.mapping.spatial_pnr.generator.v23`. It consumes the
 finite TechMapping output and the same exact Fabric Artifact. Each `T` already
 binds one unique Canonical Dataflow identity, so the descriptor strictly
@@ -2081,16 +2081,20 @@ which are deterministic, so nested invocations replay in the recorded order.
 The replayed outcome class, incomplete reason, every output slot, and the
 lineage must equal the record's; the replayed result is validated like a
 live one, so lineage equality also validates the record's lineage. So must
-the work summary, unless the record is interrupted or holds an
-`Interrupted` or `SuffixFailed` slot, whose work replay does not execute
-again.
+the work summary, unless the record is interrupted or `ExecutionFailed` or
+holds an `Interrupted` or `SuffixFailed` slot, whose work replay does not
+execute again.
 
-In an interrupted record, a Spatial invocation without a trace was
-interrupted before its trace existed. The completion goal owns what replay
-does next, as it owns the live traversal after an interruption. The
-exhaustive traversal invokes every prepared `T` whether it runs in parallel
-or serially, so replay skips that invocation and continues. The
-first-verified traversal stops at the interruption, so replay stops at that
+A Spatial invocation without a trace is a mismatch unless the record
+stopped. In an interrupted record, it was interrupted before its trace
+existed. In an `ExecutionFailed` record, the first such invocation is the
+Spatial `InternalError` that ended the record, since an `InternalError`
+publishes no trace; replay ends the record there as `ExecutionFailed` with
+the outputs reduced before it. The completion goal owns what replay does
+next, as it owns the live traversal. The exhaustive traversal invokes every
+prepared `T` whether it runs in parallel or serially, so replay skips that
+invocation and replays every later trace, reducing no result past a
+failure. The first-verified traversal stops there, so replay stops at that
 invocation, and a recorded trace of any later invocation is a mismatch.
 
 Failures reuse the Spatial owner's replay classes:
@@ -2106,9 +2110,12 @@ Failures reuse the Spatial owner's replay classes:
   record is then unverified; the replay never reports success.
 
 A record whose lineage differs from the replayed lineage is refused as
-invalid. A record that carries no replayable decisions yields no replay:
-one under an Annealing view, and an `ExecutionFailed` record, whose Spatial
-`InternalError` published no trace.
+invalid. Whether a record carries replayable decisions is decided by what it
+holds, never by its status: a record under `LearnedCorrection` that holds a
+trace or an output is replayed, so relabelling a record cannot exempt it.
+A record that holds neither yields no replay, and neither does any record
+under an Annealing view. A kind 0 `InternalError` and a stop observed during
+Spatial Input Admission are such records.
 
 `replayCandidateGeneratorFinalizedWorkRecord` replays one finalized-work
 record: it decodes the record without adopting contracted inputs and
@@ -2205,7 +2212,9 @@ truncate exhaustive work or create unexecuted planned slots. An interruption
 does not end the exhaustive traversal either: every prepared `T` is still
 invoked and observes the interruption at its own boundary, whether the
 traversal runs in parallel or serially, so the scheduling never decides
-which invocations a record holds. Under
+which invocations a record holds. An interruption is never an execution failure: a ranking seed whose
+construction the execution control interrupted leaves its seed attempt
+planned and unconsumed, and the invocation is `CancelledOrTimeout`. Under
 `FirstVerifiedCandidate`, candidate quality outside the verified prefix is not
 part of the requested result. The adapter therefore performs no speculative
 routing for ordering. The delegated Spatial restart owner may execute bounded
@@ -2973,7 +2982,7 @@ public and staged paths cannot drift apart.
 
 The staged kind 0 (implementation semantic identity
 `loom.mapping.spatial_pnr.generator.v24`) and kind 7
-(`loom.mapping.root_complete_spatial_pnr.generator.v34`) add the
+(`loom.mapping.root_complete_spatial_pnr.generator.v36`) add the
 `policy_bundle` slot as their last input slot and a `correction_trace` output
 in slot 1: `ZeroOrOne` for kind 0, and `FiniteSet` for kind 7, which holds the
 trace of every Spatial invocation it runs. The trace output is `Complete`:
