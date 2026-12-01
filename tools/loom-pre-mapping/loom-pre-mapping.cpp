@@ -590,11 +590,10 @@ int main(int argc, char **argv) {
     explicitInput.emplace(std::move(*mechanical));
   }
 
-  if (!wholeCallableSpatial.empty()) {
-    auto callable =
-        resolveCallable(explicitInput->structuredProgram, wholeCallableSpatial);
-    if (!callable)
-      return reportError(callable.takeError());
+  // One explicit Spatial selection: an ownership decision, its required
+  // fmuladd execution shape, and finalization against the exact Fabric.
+  auto materializeExplicitSelection = [&](const auto &selection)
+      -> ::llvm::Expected<loom::frontend::MaterializedOwnershipCandidate> {
     loom::frontend::SpatialOwnershipOptions ownershipOptions;
     ownershipOptions.lowering = compilationOptions.lowering;
     if (canonicalIndexWidth != 0)
@@ -608,38 +607,47 @@ int main(int argc, char **argv) {
         ownershipOptions.forallOwnershipShape,
         ownershipOptions.directCallSpecializationShape};
     auto owned = loom::frontend::materializeStructuredSpatialOwnershipDecision(
-        invocationRuntime, explicitInput->structuredProgram, {*callable},
+        invocationRuntime, explicitInput->structuredProgram, {selection},
         ownershipDecision, design->roots().front(), applicationEntry);
     if (!owned)
-      return reportError(owned.takeError());
+      return owned.takeError();
+    auto candidate = std::move(*owned);
     auto executionShapes =
         loom::frontend::enumerateStructuredExecutionShapeDecisions(
-            owned->structuredProgram);
+            candidate.structuredProgram);
     if (!executionShapes)
-      return reportError(executionShapes.takeError());
+      return executionShapes.takeError();
     if (executionShapes->empty() &&
         fmuladdShape != FMulAddShapeOption::Unspecified)
-      return reportError(::llvm::createStringError(
+      return ::llvm::createStringError(
           ::llvm::inconvertibleErrorCode(),
           "fmuladd shape was supplied for a selection with no unresolved "
-          "fmuladd"));
+          "fmuladd");
     if (!executionShapes->empty()) {
       if (fmuladdShape == FMulAddShapeOption::Unspecified)
-        return reportError(::llvm::createStringError(
+        return ::llvm::createStringError(
             ::llvm::inconvertibleErrorCode(),
-            "selected Spatial region requires --fmuladd-shape"));
+            "selected Spatial region requires --fmuladd-shape");
       const loom::raising::FMulAddExecutionShape shape =
           fmuladdShape == FMulAddShapeOption::Fused
               ? loom::raising::FMulAddExecutionShape::Fused
               : loom::raising::FMulAddExecutionShape::Split;
       auto shaped = loom::frontend::materializeStructuredExecutionShapeDecision(
-          std::move(*owned), {shape});
+          std::move(candidate), {shape});
       if (!shaped)
-        return reportError(shaped.takeError());
-      owned = std::move(*shaped);
+        return shaped.takeError();
+      candidate = std::move(*shaped);
     }
-    auto materialized = loom::frontend::finalizeSpatialOwnershipCandidate(
-        std::move(*owned), design->roots().front(), ownershipOptions.lowering);
+    return loom::frontend::finalizeSpatialOwnershipCandidate(
+        std::move(candidate), design->roots().front(),
+        ownershipOptions.lowering);
+  };
+  if (!wholeCallableSpatial.empty()) {
+    auto callable =
+        resolveCallable(explicitInput->structuredProgram, wholeCallableSpatial);
+    if (!callable)
+      return reportError(callable.takeError());
+    auto materialized = materializeExplicitSelection(*callable);
     if (!materialized)
       return reportError(materialized.takeError());
     selected.emplace(std::move(*materialized));
@@ -651,51 +659,7 @@ int main(int argc, char **argv) {
         explicitInput->structuredProgram, operationSpatial, scopeIndex);
     if (!operation)
       return reportError(operation.takeError());
-    loom::frontend::SpatialOwnershipOptions ownershipOptions;
-    ownershipOptions.lowering = compilationOptions.lowering;
-    if (canonicalIndexWidth != 0)
-      ownershipOptions.addressProjection =
-          loom::frontend::RootRelativeAddressProjection{canonicalIndexWidth};
-    else if (pointerAddressed)
-      ownershipOptions.addressProjection =
-          loom::frontend::PointerAddressedAddressProjection{};
-    loom::frontend::SpatialOwnershipDecisionPoint ownershipDecision{
-        ownershipOptions.addressProjection,
-        ownershipOptions.forallOwnershipShape,
-        ownershipOptions.directCallSpecializationShape};
-    auto owned = loom::frontend::materializeStructuredSpatialOwnershipDecision(
-        invocationRuntime, explicitInput->structuredProgram, {*operation},
-        ownershipDecision, design->roots().front(), applicationEntry);
-    if (!owned)
-      return reportError(owned.takeError());
-    auto executionShapes =
-        loom::frontend::enumerateStructuredExecutionShapeDecisions(
-            owned->structuredProgram);
-    if (!executionShapes)
-      return reportError(executionShapes.takeError());
-    if (executionShapes->empty() &&
-        fmuladdShape != FMulAddShapeOption::Unspecified)
-      return reportError(::llvm::createStringError(
-          ::llvm::inconvertibleErrorCode(),
-          "fmuladd shape was supplied for a selection with no unresolved "
-          "fmuladd"));
-    if (!executionShapes->empty()) {
-      if (fmuladdShape == FMulAddShapeOption::Unspecified)
-        return reportError(::llvm::createStringError(
-            ::llvm::inconvertibleErrorCode(),
-            "selected Spatial region requires --fmuladd-shape"));
-      const loom::raising::FMulAddExecutionShape shape =
-          fmuladdShape == FMulAddShapeOption::Fused
-              ? loom::raising::FMulAddExecutionShape::Fused
-              : loom::raising::FMulAddExecutionShape::Split;
-      auto shaped = loom::frontend::materializeStructuredExecutionShapeDecision(
-          std::move(*owned), {shape});
-      if (!shaped)
-        return reportError(shaped.takeError());
-      owned = std::move(*shaped);
-    }
-    auto materialized = loom::frontend::finalizeSpatialOwnershipCandidate(
-        std::move(*owned), design->roots().front(), ownershipOptions.lowering);
+    auto materialized = materializeExplicitSelection(*operation);
     if (!materialized)
       return reportError(materialized.takeError());
     selected.emplace(std::move(*materialized));
