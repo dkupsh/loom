@@ -102,7 +102,8 @@ private:
 /// one schema. finalizeArtifact is the only constructor, so the identity is a
 /// proof over exactly these bytes rather than a caller's claim, and
 /// ArtifactStore publishes it without hashing the bytes again. Copies share
-/// the immutable bytes; there is no state that separates bytes from identity.
+/// the same const bytes, and assignment replaces bytes and identity together,
+/// so bytes and identity are never separable.
 class FinalizedArtifact {
 public:
   FinalizedArtifact(const FinalizedArtifact &) = default;

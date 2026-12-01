@@ -240,8 +240,11 @@ cancellation is exact evidence for a later request on the same candidate,
 workload and runtime input whenever its aggregate wavefronts, actor firings and
 peak live capture bytes fit that request's limits; the functional owner then
 reuses it instead of executing and publishing the same replay again. Bytes
-compared are an outcome, not a retention bound, and never decide reuse. The shared native profile
-cache may supply exact observations but never replace DFG replay. A zero
+compared are an outcome, not a retention bound, and never decide reuse.
+Simulation wall time never decides reuse either: a completed cached replay is
+reused even when the later request's execution control has already stopped.
+The shared native profile cache may supply exact observations but never
+replace DFG replay. A zero
 observed domain still reaches the ordinary
 Inapplicable result. Diagnostics retain the exact identities, observed count,
 resolved aggregate grants and which dimensions were explicitly capped.
