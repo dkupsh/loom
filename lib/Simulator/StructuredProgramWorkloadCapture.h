@@ -67,6 +67,7 @@ struct WorkloadCaptureContext final {
   std::vector<WorkloadCaptureActiveCall> activeCalls;
   std::uint64_t rootCount = 0;
   std::uint64_t retainedBytes = 0;
+  std::uint64_t peakRetainedBytes = 0;
   std::uint64_t maxRetainedBytes = 0;
   WorkloadBackedSimulationInputVisitor *visitor = nullptr;
   bool littleEndian = true;

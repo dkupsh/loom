@@ -59,6 +59,7 @@ using native_detail::instrumentWorkloadBackedCapture;
 using native_detail::MemoryTargetPlan;
 using native_detail::NativeChannelCallbackNames;
 using native_detail::NativeExecutionContext;
+using native_detail::NativeProgramExecutionResult;
 using native_detail::projectSelectedWholeProgram;
 using native_detail::uniqueMlirSymbolName;
 using native_detail::TrackedPointerPayload;
@@ -1090,10 +1091,6 @@ llvm::Error runInstrumentedExecution(
   return finishLogicalChannelExecution(capture);
 }
 
-struct NativeProgramExecutionResult final {
-  NativeStructuredProgramObservations observations;
-};
-
 llvm::Expected<NativeProgramExecutionResult> executePreparedProgramModule(
     InvocationRuntime runtime, mlir::OwningOpRef<mlir::ModuleOp> module,
     const frontend::StructuredProgramCandidate &sourceProgram,
@@ -1245,7 +1242,9 @@ llvm::Expected<NativeProgramExecutionResult> executePreparedProgramModule(
   if (!observations)
     return observations.takeError();
   observations->allocatorRuntime = std::move(allocatorRuntime);
-  return NativeProgramExecutionResult{std::move(*observations)};
+  return NativeProgramExecutionResult{
+      std::move(*observations),
+      workloadCapture ? workloadCapture->peakRetainedBytes : 0};
 }
 
 llvm::Expected<NativeStructuredProgramObservations>
@@ -1322,7 +1321,7 @@ llvm::Error visitWorkloadBackedSimulationInputCaptures(
 
 } // namespace loom::sim
 
-llvm::Expected<loom::sim::NativeStructuredProgramObservations>
+llvm::Expected<loom::sim::native_detail::NativeProgramExecutionResult>
 loom::sim::native_detail::visitProjectedWorkloadBackedSimulationInputCaptures(
     InvocationRuntime runtime, mlir::OwningOpRef<mlir::ModuleOp> selectedModule,
     mlir::Operation *selectedOperation,
@@ -1333,11 +1332,8 @@ loom::sim::native_detail::visitProjectedWorkloadBackedSimulationInputCaptures(
     std::uint64_t maxRetainedCaptureBytes,
     WorkloadBackedSimulationInputVisitor visitor,
     llvm::StringRef projectionContractDigest) {
-  auto result = executePreparedProgramModule(
+  return executePreparedProgramModule(
       runtime, std::move(selectedModule), sourceProgram, workload, runtimeInput,
       nullptr, true, selectedOperation, &plan, &visitor,
       maxRetainedCaptureBytes, projectionContractDigest);
-  if (!result)
-    return result.takeError();
-  return std::move(result->observations);
 }

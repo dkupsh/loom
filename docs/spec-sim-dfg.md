@@ -233,7 +233,14 @@ required for equivalence. A concrete graph mismatch retains the replay prefix
 through its first differing activation while native execution finishes the
 whole-program observation and counts every capture. The replay publisher
 retains the graph named by those workload roots and writes each distinct
-runtime input once per validation. The shared native profile
+runtime input once per validation. The replay result also records the
+largest live native capture footprint any selected-region execution reached.
+Capture retention is deterministic, so a replay that completed without
+cancellation is exact evidence for a later request on the same candidate,
+workload and runtime input whenever its aggregate wavefronts, actor firings and
+peak live capture bytes fit that request's limits; the functional owner then
+reuses it instead of executing and publishing the same replay again. Bytes
+compared are an outcome, not a retention bound, and never decide reuse. The shared native profile
 cache may supply exact observations but never replace DFG replay. A zero
 observed domain still reaches the ordinary
 Inapplicable result. Diagnostics retain the exact identities, observed count,

@@ -5,6 +5,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -44,6 +45,8 @@ static bool reserveWorkloadCaptureBytes(WorkloadCaptureContext &context,
   }
   active.retainedBytes += byteCount;
   context.retainedBytes += byteCount;
+  context.peakRetainedBytes =
+      std::max(context.peakRetainedBytes, context.retainedBytes);
   return true;
 }
 

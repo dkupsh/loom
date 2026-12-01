@@ -178,17 +178,6 @@ replayCacheKey(const ArtifactRootReference &candidate,
   return {candidate, structuredParent, workload, runtimeInput};
 }
 
-bool cachedReplayMeetsLimits(
-    const CachedReplayResult &cached,
-    const sim::SourceBackedDfgValidationLimits &limits) {
-  if (!cached.replay ||
-      cached.kind == ReplayResultKind::CancelledOrTimeout)
-    return false;
-  return cached.replay->wavefrontSteps <= limits.maxWavefrontSteps &&
-         cached.replay->eventCount <= limits.maxEventCount &&
-         cached.replay->memoryBytesCompared <= limits.maxRetainedCaptureBytes;
-}
-
 llvm::Expected<std::shared_ptr<const CachedReplayResult>>
 cachedReplay(const ArtifactRootReference &candidate,
              const ArtifactRootReference &structuredParent,
@@ -429,7 +418,7 @@ llvm::Error primeCanonicalDataflowFunctionalReplay(
     while (true) {
       if (auto found = cacheImpl.dataflowFunctionalResults.find(key);
           found != cacheImpl.dataflowFunctionalResults.end()) {
-        if (cachedReplayMeetsLimits(*found->second, invocation.limits))
+        if (detail::replayMeetsLimits(*found->second, invocation.limits))
           return llvm::Error::success();
         cacheImpl.dataflowFunctionalResults.erase(found);
       }

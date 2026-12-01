@@ -104,11 +104,24 @@ bool loom::evaluation::models::detail::operator==(
          left.dynamicActivations == right.dynamicActivations &&
          left.valueLanesCompared == right.valueLanesCompared &&
          left.memoryBytesCompared == right.memoryBytesCompared &&
+         left.peakRetainedCaptureBytes == right.peakRetainedCaptureBytes &&
          left.wavefrontSteps == right.wavefrontSteps &&
          left.eventCount == right.eventCount &&
          left.operationFireCounts == right.operationFireCounts &&
          left.replayCaseOccurrences == right.replayCaseOccurrences &&
          left.replayCases == right.replayCases;
+}
+
+bool loom::evaluation::models::detail::replayMeetsLimits(
+    const StructuredCachedReplayResult &cached,
+    const sim::SourceBackedDfgValidationLimits &limits) {
+  if (!cached.replay ||
+      cached.kind == StructuredReplayResultKind::CancelledOrTimeout)
+    return false;
+  return cached.replay->wavefrontSteps <= limits.maxWavefrontSteps &&
+         cached.replay->eventCount <= limits.maxEventCount &&
+         cached.replay->peakRetainedCaptureBytes <=
+             limits.maxRetainedCaptureBytes;
 }
 
 StructuredEvaluationInvocationCache::StructuredEvaluationInvocationCache(
