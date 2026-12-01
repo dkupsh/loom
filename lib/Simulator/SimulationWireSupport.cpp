@@ -558,6 +558,16 @@ decodeStreamSequence(WireReader &reader, const LaneShape &shape) {
   return sequence;
 }
 
+std::vector<SemanticMemoryByte>
+definedSemanticMemoryBytes(llvm::ArrayRef<std::uint8_t> bytes) {
+  // Sized once and filled by index so the conversion has no per-byte
+  // capacity check; captured snapshots convert every byte of every object.
+  std::vector<SemanticMemoryByte> semantic(bytes.size());
+  for (std::size_t index = 0; index < bytes.size(); ++index)
+    semantic[index] = {SemanticState::Defined, bytes[index]};
+  return semantic;
+}
+
 llvm::Error
 validateSemanticMemoryBytes(llvm::ArrayRef<SemanticMemoryByte> bytes,
                             const llvm::Twine &what) {

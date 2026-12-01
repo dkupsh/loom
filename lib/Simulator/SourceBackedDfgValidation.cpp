@@ -488,9 +488,7 @@ RuntimeMemoryObject
 capturedMemoryObject(llvm::ArrayRef<std::uint8_t> bytes,
                      llvm::ArrayRef<RuntimeMemoryPointer> pointers) {
   RuntimeMemoryObject object;
-  object.initialBytes.reserve(bytes.size());
-  for (std::uint8_t byte : bytes)
-    object.initialBytes.push_back({SemanticState::Defined, byte});
+  object.initialBytes = detail::definedSemanticMemoryBytes(bytes);
   object.pointerValues.assign(pointers.begin(), pointers.end());
   return object;
 }
@@ -544,9 +542,7 @@ llvm::Expected<std::vector<RuntimeMemoryObject>> canonicalizeNativeFinalObjects(
       return executionFailed("native objects collapse to one canonical slot");
     assigned[canonical] = true;
     RuntimeMemoryObject &object = objects[canonical];
-    object.initialBytes.reserve(native.finalBytes.size());
-    for (std::uint8_t byte : native.finalBytes)
-      object.initialBytes.push_back({SemanticState::Defined, byte});
+    object.initialBytes = detail::definedSemanticMemoryBytes(native.finalBytes);
     object.pointerValues = native.finalPointers;
     for (RuntimeMemoryPointer &pointer : object.pointerValues) {
       if (pointer.target.objectOrdinal >= canonicalOrdinal.size())

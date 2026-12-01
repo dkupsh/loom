@@ -49,8 +49,10 @@ enum class SimulationWorkloadKind : std::uint32_t {
 //===----------------------------------------------------------------------===//
 
 /// The closed semantic state shared by value lanes and memory bytes. Wire
-/// discriminants are the zero-based declaration order.
-enum class SemanticState : std::uint32_t { Defined = 0, Poison = 1, Undef = 2 };
+/// discriminants are the zero-based declaration order and are encoded as
+/// explicit 32-bit tags; the in-memory width only keeps a semantic memory
+/// byte at two bytes.
+enum class SemanticState : std::uint8_t { Defined = 0, Poison = 1, Undef = 2 };
 
 /// Object-relative provenance accompanying one defined first-class LLVM
 /// pointer lane. The offset is the exact signed two's-complement A(AS)-bit
