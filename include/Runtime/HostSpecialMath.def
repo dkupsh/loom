@@ -4,3 +4,4 @@
 LOOM_HOST_SPECIAL_MATH(cos, cos, 1, Binary32AndBinary64)
 LOOM_HOST_SPECIAL_MATH(log, log, 1, Binary32AndBinary64)
 LOOM_HOST_SPECIAL_MATH(exp, exp, 1, Binary32AndBinary64)
+LOOM_HOST_SPECIAL_MATH(pow, powf, 2, Binary32)

@@ -1569,8 +1569,8 @@ forms preserve the source poison behavior, and the generated actors still
 require ordinary exact Fabric admission.
 
 Ownership can retain a correctly rounded HostCore pre-pass for scalar F32 and
-F64 cosine, natural logarithm, and exponential when the exact Fabric cannot
-admit the operation. The pre-pass runs before a synchronous rank-zero thread
+F64 cosine, natural logarithm, and exponential, and for scalar F32 power, when
+the exact Fabric cannot admit the operation. The pre-pass runs before a synchronous rank-zero thread
 launch with no Spatial stream ports. The launch must be the thread's sole
 use. The loop that writes the caller's staging allocation stays outside
 the Structured schedule domain. Operations marked `afn` or carrying a
@@ -1596,8 +1596,8 @@ provides no capacity proof. A missing loop domain, an unproved capacity, or
 a capacity exceeding the module budget receives a typed
 `ExactFabricInadmissible` refusal.
 
-The ordered argument slice may use boundary values, the induction, constants,
-and effect-free arithmetic. It may also use ordinary LLVM loads whose
+The ordered argument slice covers every operand of a staged operation. It may
+use boundary values, the induction, constants, and effect-free arithmetic. It may also use ordinary LLVM loads whose
 addresses project to boundary objects. Existing address analysis must prove
 that every graph write refers to an object distinct from each such read.
 Volatile, atomic, or opaque effects prevent moving those reads. A zero-based
