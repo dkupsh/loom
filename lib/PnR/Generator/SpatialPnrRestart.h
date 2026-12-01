@@ -55,6 +55,11 @@ struct SpatialCorrectionRestartTransitions final {
   std::optional<SpatialCorrectionEnding> ending;
 };
 
+struct SpatialRecordedCorrectionSlot final {
+  std::vector<SpatialCorrectionAction> decisions;
+  std::optional<SpatialCorrectionEnding> ending;
+};
+
 struct SpatialRestartResult final {
   SpatialRestartDisposition disposition = SpatialRestartDisposition::Internal;
   SpatialPnrGenerationAccounting accounting;
@@ -85,8 +90,20 @@ runSpatialRestart(const FrozenSpatialPnrProblemHandle &problem,
 SpatialRestartResult runSpatialCorrectionRestart(
     const FrozenSpatialPnrProblemHandle &problem, std::uint32_t attempt,
     const SpatialPnrCorrectionInputs &inputs,
+    const SpatialRecordedCorrectionSlot *recorded,
     const learned::ScriptedPolicy *scorer, std::uint64_t samplingSeed,
     ExecutionControlView control);
+
+llvm::Expected<SpatialCorrectionTrace>
+admitSpatialCorrectionReplay(const ArtifactRootReference &reference,
+                             const SpatialPnrGenerationInputs &inputs);
+
+/// Resolves every recorded decision in the frozen domains. Only Completed
+/// slots supply executable decisions, indexed by configured restart ordinal.
+llvm::Expected<std::vector<std::optional<SpatialRecordedCorrectionSlot>>>
+resolveSpatialCorrectionReplay(const SpatialCorrectionTrace &trace,
+                               const FrozenSpatialPnrProblem &problem,
+                               std::uint64_t inputStepLimit);
 
 std::size_t maximumSpatialCorrectionTraceDecisionWireBytes();
 

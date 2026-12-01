@@ -218,20 +218,10 @@ struct SpatialCorrectionPolicyInput final {
       parameters;
 };
 
-struct SpatialRecordedCorrectionSlot final {
-  llvm::ArrayRef<SpatialCorrectionAction> decisions;
-  std::optional<SpatialCorrectionEnding> ending;
-};
-
-struct SpatialCorrectionReplay final {
-  /// Absent entries are omitted slots. This list is indexed by restart ordinal.
-  llvm::ArrayRef<std::optional<SpatialRecordedCorrectionSlot>> slots;
-};
-
 struct SpatialPnrCorrectionInputs final {
   std::optional<SpatialCorrectionPolicyInput> policyBundle;
-  /// Slot inventory from the trace-adoption owner.
-  std::optional<SpatialCorrectionReplay> replay;
+  /// Exact SpatialCorrectionTrace input, mutually exclusive with policyBundle.
+  std::optional<ArtifactRootReference> replay;
   /// Called with completed transitions even when this slot was interrupted.
   /// This observer runs before the reducer determines the slot's stop class.
   /// Durable trace publication belongs to the invocation.

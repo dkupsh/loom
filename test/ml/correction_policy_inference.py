@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import shutil
 import struct
 import subprocess
 import sys
@@ -44,6 +45,16 @@ def run_worker(site, fixture, mapping_fixture, work):
         assert hashlib.sha256(stored).digest() == reference.artifact
         return stored
 
+    def frame_trace(semantic):
+        return (identity_domain + struct.pack(">I", len(trace_schema)) + trace_schema.encode()
+                + struct.pack(">IIQ", 1, 0, len(semantic)) + semantic)
+
+    def write_trace(semantic):
+        framed = frame_trace(semantic)
+        identity = hashlib.sha256(framed).digest()
+        (artifact_dir / identity.hex()).write_bytes(framed)
+        return core.ArtifactRootReference(trace_schema, (1, 0), identity)
+
     def zero_slot_trace(result, root, outcome_bytes):
         trace = result.correction_trace
         assert trace.schema_identity == trace_schema
@@ -76,9 +87,8 @@ def run_worker(site, fixture, mapping_fixture, work):
         semantic += descriptor("loom.mapping.pnr.objective", 3, 5)
         semantic += descriptor("loom.spatial_pnr.correction", 2, 3)
         semantic += b"\x00" + outcome_bytes + struct.pack(">QQ", 0, 0)
-        expected = (identity_domain + struct.pack(">I", len(trace_schema)) + trace_schema.encode()
-                    + struct.pack(">IIQ", 1, 0, len(semantic)) + semantic)
-        assert object_bytes(trace) == expected
+        assert object_bytes(trace) == frame_trace(semantic)
+        return semantic[:-(len(outcome_bytes) + 16)]
 
     def ref(row):
         return core.ArtifactRootReference(
@@ -182,15 +192,35 @@ def run_worker(site, fixture, mapping_fixture, work):
     )
     assert static.reason == core.UnsupportedProblem.ObservationUnrepresentable
     assert static.accounting.seed_attempt_slots == 0
-    zero_slot_trace(static, pre_restart["wide"], b"\x04")
+    wide_trace_invocation = zero_slot_trace(static, pre_restart["wide"], b"\x04")
     proof = invoke(valid, root="proof", rows=pre_restart)
     assert isinstance(proof, core.SpatialPnrProvenInfeasible), getattr(
         proof, "diagnostic", type(proof)
     )
     assert proof.proof_kind == core.InfeasibilityProof.FrozenActiveProblem
     assert proof.accounting.seed_attempt_slots == 0
-    zero_slot_trace(proof, pre_restart["proof"], b"\x01\x01")
+    proof_trace_invocation = zero_slot_trace(proof, pre_restart["proof"], b"\x01\x01")
     assert len(trace_names() - before) == 2
+    for root, inferred, header in (("wide", static, wide_trace_invocation),
+                                   ("proof", proof, proof_trace_invocation)):
+        replayed = invoke(root=root, rows=pre_restart,
+                          correction_trace=inferred.correction_trace)
+        assert type(replayed) is type(inferred), getattr(replayed, "diagnostic", None)
+        assert replayed.accounting.seed_attempt_slots == 0
+        if root == "proof":
+            assert replayed.proof_kind == inferred.proof_kind
+        recorded_stop = write_trace(header + b"\x03" + struct.pack(">QQ", 0, 0))
+        stopped_replay = invoke(root=root, rows=pre_restart, correction_trace=recorded_stop)
+        assert isinstance(stopped_replay, core.SpatialPnrInterrupted)
+        assert stopped_replay.accounting.seed_attempt_slots == 0
+        assert stopped_replay.candidates == []
+        impossible_slot = write_trace(
+            header + b"\x03" + struct.pack(">QQQQBB", 0, 1, 0, 0, 0, 1)
+        )
+        refused_replay = invoke(root=root, rows=pre_restart, correction_trace=impossible_slot)
+        assert isinstance(refused_replay, core.SpatialPnrInvalid)
+        assert refused_replay.reason == core.InvalidProblem.CorrectionTraceMismatch
+        assert "did not reach restart processing" in refused_replay.diagnostic
 
     incomplete = invoke(valid, root="crossbar", workers=2)
     assert isinstance(incomplete, core.SpatialPnrIncomplete), type(incomplete)
@@ -216,6 +246,35 @@ def run_worker(site, fixture, mapping_fixture, work):
     assert learned.accounting.finalized_restarts >= len(learned.candidates) > 0
     assert learned.correction_trace.schema_identity == trace_schema
     assert learned.correction_trace.artifact.hex() in trace_names()
+    replay_dir = work / "replay-without-bundle"
+    replay_dir.mkdir()
+    candidate_ids = {row.artifact.hex() for row in learned.candidates}
+    for path in artifact_dir.iterdir():
+        if path.is_file() and path.name not in {valid, wrong, bad_scores} | candidate_ids:
+            shutil.copyfile(path, replay_dir / path.name)
+    assert not any((replay_dir / identity).exists() for identity in candidate_ids | {valid})
+    replay_store = core.ArtifactStore(str(replay_dir))
+    for workers in (1, 2, 4):
+        replayed = _core.generate_spatial_mappings(
+            problem(native["problem"]), config(native["config"]), replay_store,
+            workers=workers, correction_trace=learned.correction_trace,
+        )
+        assert isinstance(replayed, core.SpatialPnrGenerated), getattr(replayed, "diagnostic", None)
+        assert {row.artifact.hex() for row in replayed.candidates} == candidate_ids
+        assert replayed.termination == learned.termination
+        work_fields = [name for name in dir(learned.accounting) if not name.startswith("_")]
+        assert work_fields and all(
+            getattr(replayed.accounting, name) == getattr(learned.accounting, name)
+            for name in work_fields
+        )
+    assert not (replay_dir / valid).exists()
+    invalid(invoke(valid, rows=native, correction_trace=learned.correction_trace),
+            "requires one policy bundle or correction trace")
+    invalid(invoke(rows=native, correction_trace=learned.correction_trace,
+                   maximum_candidate_publications=1), "invocation differs")
+    stopped_replay = invoke(rows=native, correction_trace=learned.correction_trace, timeout_ms=0)
+    assert isinstance(stopped_replay, core.SpatialPnrInterrupted)
+    assert stopped_replay.snapshot.stage == core.SpatialPnrInterruptionStage.InputAdmission
     annealed = invoke(cfg="counterpart", rows=native)
     assert isinstance(annealed, core.SpatialPnrGenerated), getattr(
         annealed, "diagnostic", type(annealed)
@@ -232,6 +291,21 @@ def run_worker(site, fixture, mapping_fixture, work):
     invalid(invoke(valid), "blob")
     blob.write_bytes(b"corrupt")
     invalid(invoke(valid), "blob")
+    (work / "published-replay.json").write_text(json.dumps({
+        "trace": learned.correction_trace.artifact.hex(),
+        "problem": native["problem"],
+        "config": native["config"],
+        "bundle": valid,
+        "candidates": sorted(candidate_ids),
+        "work": {name: getattr(learned.accounting, name) for name in work_fields},
+        "other_published_traces": [
+            {"trace": row.correction_trace.artifact.hex(), "problem": roots[name], "config": roots["config"]}
+            for row, roots, name in (
+                (static, pre_restart, "wide"), (proof, pre_restart, "proof"),
+                (incomplete, info, "crossbar"),
+            )
+        ],
+    }, indent=2) + "\n")
     print("learned Spatial PnR passed trace publication, admission, and cold verification")
 
 

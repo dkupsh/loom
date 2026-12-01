@@ -46,7 +46,7 @@ FreezeFailure classifyFreezeFailure(llvm::Error error) {
 } // namespace
 
 SpatialPnrPreRestartResult
-prepareSpatialPnrRestarts(const SpatialPnrGenerationInputs &inputs) {
+freezeSpatialPnrRestarts(const SpatialPnrGenerationInputs &inputs) {
   const SpatialPnrGenerationAccounting accounting;
   std::optional<FabricDerivedContextBundle> ownedContexts;
   const FabricDerivedContextBundle *derivedContexts = inputs.derivedContexts;
@@ -130,10 +130,16 @@ prepareSpatialPnrRestarts(const SpatialPnrGenerationInputs &inputs) {
   if (inputs.executionControl.stopRequested())
     return SpatialPnrInterruptionStage::FrozenModelConstruction;
 
-  // Freeze has resolved whole-domain proofs. Both learned invocation forms
-  // check the static observation here before the builtin pre-restart checks.
+  return SpatialPnrPreparedProblem{std::move(*problem),
+                                   std::move(ownedContexts)};
+}
+
+std::optional<SpatialPnrGenerationOutcome>
+checkSpatialPnrPreRestart(const FrozenSpatialPnrProblem &problem,
+                          const SpatialPnrGenerationInputs &inputs) {
+  const SpatialPnrGenerationAccounting accounting;
   if (inputs.config.policy().search.correctionPolicy())
-    if (const auto &failure = correctionObservationAdmission(**problem))
+    if (const auto &failure = correctionObservationAdmission(problem))
       return SpatialPnrGenerationOutcome{UnsupportedSpatialPnrGeneration{
           std::holds_alternative<CorrectionOutOfCatalog>(*failure)
               ? UnsupportedSpatialPnrGenerationReason::OutOfCatalog
@@ -141,18 +147,18 @@ prepareSpatialPnrRestarts(const SpatialPnrGenerationInputs &inputs) {
           accounting, describeCorrectionObservationFailure(*failure)}};
 
   if (std::optional<std::string> unsupported =
-          unsupportedSpatialExactRepairDomain(**problem))
+          unsupportedSpatialExactRepairDomain(problem))
     return SpatialPnrGenerationOutcome{UnsupportedSpatialPnrGeneration{
         UnsupportedSpatialPnrGenerationReason::ExactRepairCapability,
         accounting, std::move(*unsupported)}};
 
-  switch ((*problem)->progressBasis().kind) {
+  switch (problem.progressBasis().kind) {
   case ::loom::mapping::MappingDataflowProgressBasisKind::Acyclic:
   case ::loom::mapping::MappingDataflowProgressBasisKind::InitializedFeedback:
     break;
   case ::loom::mapping::MappingDataflowProgressBasisKind::Cyclic:
     ::loom::mapping::emitMappingDataflowProgressBasisDiagnostic(
-        (*problem)->progressBasis(), inputs.dataflow,
+        problem.progressBasis(), inputs.dataflow,
         mapping_debug::Stage::SpatialPnr);
     return SpatialPnrGenerationOutcome{IncompleteSpatialPnrGeneration{
         IncompleteSpatialPnrGenerationReason::ProofNotEstablished, accounting,
@@ -160,8 +166,16 @@ prepareSpatialPnrRestarts(const SpatialPnrGenerationInputs &inputs) {
         "progress breaker"}};
   }
 
-  return SpatialPnrPreparedProblem{std::move(*problem),
-                                   std::move(ownedContexts)};
+  return std::nullopt;
+}
+
+SpatialPnrPreRestartResult
+prepareSpatialPnrRestarts(const SpatialPnrGenerationInputs &inputs) {
+  auto frozen = freezeSpatialPnrRestarts(inputs);
+  if (const auto *prepared = std::get_if<SpatialPnrPreparedProblem>(&frozen))
+    if (auto failed = checkSpatialPnrPreRestart(*prepared->problem, inputs))
+      return std::move(*failed);
+  return frozen;
 }
 
 } // namespace loom::pnr

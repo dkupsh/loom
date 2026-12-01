@@ -122,15 +122,7 @@ llvm::Error SpatialCorrectionRun::begin() {
     return correctionError("slot search does not select learned correction");
 
   const auto &model = candidate().problem().bindingRelations();
-  const auto addAnchors = [&](SpatialRealizationKind kind, PnrIndex count) {
-    for (PnrIndex realization = 0; realization < count; ++realization) {
-      const SpatialCorrectionAnchor anchor{kind, realization};
-      if (domainSize(anchor) > 1)
-        anchors_.push_back(anchor);
-    }
-  };
-  addAnchors(SpatialRealizationKind::Compute, model.computeDecisionCount());
-  addAnchors(SpatialRealizationKind::Memory, model.memoryDecisionCount());
+  anchors_ = detail::spatialCorrectionAnchors(candidate().problem());
 
   auto limit = spatialCorrectionStepLimit(*policy, anchors_.size());
   if (!limit)

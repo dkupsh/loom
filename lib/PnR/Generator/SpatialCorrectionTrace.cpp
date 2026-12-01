@@ -4,7 +4,10 @@
 #include "Evaluation/ModelParameterBundle.h"
 #include "Fabric/Artifact/FabricArtifactLocalReference.h"
 #include "Mapping/IR/MappingSchema.h"
+#include "SpatialBindingRelationModel.h"
+#include "SpatialCorrectionInternal.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/Endian.h"
@@ -598,6 +601,111 @@ importSpatialCorrectionTrace(const ArtifactRootReference &reference,
   if (auto error = resolveProblemRoots(trace->invocation.roots, store))
     return std::move(error);
   return trace;
+}
+
+llvm::Expected<SpatialCorrectionTrace>
+detail::admitSpatialCorrectionReplay(const ArtifactRootReference &reference,
+                                     const SpatialPnrGenerationInputs &inputs) {
+  auto trace = importSpatialCorrectionTrace(reference, inputs.store);
+  if (!trace)
+    return trace.takeError();
+  if (!(trace->invocation == describeSpatialCorrectionTraceInvocation(inputs)))
+    return invalid("recorded invocation differs from the current inputs");
+
+  const auto &search = inputs.config.policy().search;
+  const auto restartCount = search.initializer.seedAttemptCount;
+  const bool interrupted =
+      std::holds_alternative<SpatialCorrectionTraceInterrupted>(trace->outcome);
+  const bool firstVerified = search.completionGoal ==
+                             ResolvedPnrCompletionGoal::FirstVerifiedCandidate;
+  for (const auto &slot : trace->slots) {
+    if (slot.restartOrdinal >= restartCount)
+      return invalid("restart ordinal exceeds configured work");
+    if (slot.stop == SpatialCorrectionSlotStop::Interrupted && !interrupted &&
+        !firstVerified)
+      return invalid("interrupted slot in uninterrupted exhaustive replay");
+    if (slot.stop == SpatialCorrectionSlotStop::SuffixFailed && !firstVerified)
+      return invalid("suffix failure requires FirstVerifiedCandidate");
+  }
+  if (!interrupted && !firstVerified && !trace->slots.empty() &&
+      trace->slots.size() != restartCount)
+    return invalid("exhaustive replay requires every configured restart");
+  return trace;
+}
+
+llvm::Expected<
+    std::vector<std::optional<detail::SpatialRecordedCorrectionSlot>>>
+detail::resolveSpatialCorrectionReplay(const SpatialCorrectionTrace &trace,
+                                       const FrozenSpatialPnrProblem &problem,
+                                       std::uint64_t inputStepLimit) {
+  const auto &index = problem.realizations();
+  const auto &model = problem.bindingRelations();
+  const auto anchors = spatialCorrectionAnchors(problem);
+  llvm::DenseMap<std::uint64_t, PnrIndex> computeAnchors, memoryAnchors;
+  for (const auto &[ordinal, anchor] : llvm::enumerate(anchors)) {
+    if (anchor.kind == SpatialRealizationKind::Compute)
+      computeAnchors.try_emplace(
+          index.computeRealizations()[anchor.realization].reference.entity,
+          ordinal);
+    else
+      memoryAnchors.try_emplace(
+          index.memoryRealizations()[anchor.realization].reference.entity,
+          ordinal);
+  }
+  const auto resolve = [&](const SpatialCorrectionTraceDecision &decision)
+      -> llvm::Expected<SpatialCorrectionAction> {
+    if (const auto *compute =
+            std::get_if<mapping::TechComputeRealizationRef>(&decision.anchor)) {
+      const auto anchor = computeAnchors.find(compute->entity);
+      if (anchor == computeAnchors.end())
+        return invalid("recorded compute realization is not a frozen anchor");
+      const auto &value =
+          std::get<SpatialCorrectionTraceComputeValue>(decision.value);
+      for (const auto &[ordinal, choice] : llvm::enumerate(
+               model.computeChoices(anchors[anchor->second].realization)))
+        if (index.computePlacements()[choice.placement].fu ==
+                value.occurrence &&
+            index.computeInstructionContexts()[choice.instructionContext] ==
+                value.context)
+          return SpatialCorrectionAction{anchor->second,
+                                         static_cast<PnrIndex>(ordinal)};
+    } else {
+      const auto &memory =
+          std::get<mapping::TechMemoryRealizationRef>(decision.anchor);
+      const auto anchor = memoryAnchors.find(memory.entity);
+      if (anchor == memoryAnchors.end())
+        return invalid("recorded memory realization is not a frozen anchor");
+      const auto &value =
+          std::get<fabric::FabricMemoryOccurrenceRef>(decision.value);
+      for (const auto &[ordinal, choice] : llvm::enumerate(
+               model.memoryChoices(anchors[anchor->second].realization)))
+        if (index.memoryPlacements()[choice.placement].memory == value)
+          return SpatialCorrectionAction{anchor->second,
+                                         static_cast<PnrIndex>(ordinal)};
+    }
+    return invalid("recorded value is outside the frozen anchor domain");
+  };
+
+  std::vector<std::optional<SpatialRecordedCorrectionSlot>> slots(
+      problem.config().policy().search.initializer.seedAttemptCount);
+  for (const auto &slot : trace.slots) {
+    if (slot.decisions.size() > inputStepLimit)
+      return invalid("recorded decisions exceed configured work");
+    auto &ready = slots[slot.restartOrdinal];
+    if (slot.stop == SpatialCorrectionSlotStop::Completed) {
+      ready.emplace();
+      ready->ending = slot.ending;
+      ready->decisions.reserve(slot.decisions.size());
+    }
+    for (const auto &decision : slot.decisions) {
+      auto action = resolve(decision);
+      if (!action)
+        return action.takeError();
+      if (ready)
+        ready->decisions.push_back(*action);
+    }
+  }
+  return slots;
 }
 
 } // namespace loom::pnr
