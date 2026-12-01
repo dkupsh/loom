@@ -2043,17 +2043,29 @@ declare one static input slot,
 the exact Mapping-provider-policy contract
 `("loom.pnr.correction_policy", 1.0, 0)`.
 
-Every plan that binds one of these generators binds `policy_bundle`
-explicitly: the empty binding under `Annealing`, and one bundle under
-`LearnedCorrection`.
+These slots exist only in the staged registry 3.5 descriptors of kinds 0
+and 7. The public registry remains 3.4, whose descriptors have no
+`policy_bundle` slot and no trace output. Every existing plan builder and
+caller, including the joint-application and FU reverse-synthesis builders,
+still emits public 3.4 nodes and binds no bundle. A staged plan binds the
+slot explicitly: the empty binding under `Annealing`, and one bundle under
+`LearnedCorrection`. A `LearnedCorrection` view that receives the empty
+binding is `Invalid` under the cardinality rule below.
 
-Under `LearnedCorrection`, each generator's output also contains the
-`SpatialCorrectionTrace` of every Spatial invocation it ran. Lineage
-validation and journal replay re-run those invocations with their recorded
-traces, so replayed outputs equal the recorded ones without repeating policy
-inference. This includes plans emitted by the joint-application and
-FU reverse-synthesis builders. A `LearnedCorrection` view that receives the
-empty binding is `Invalid` under the cardinality rule below.
+Under `LearnedCorrection`, a staged generator's output also contains the
+`SpatialCorrectionTrace` of every Spatial invocation it ran. The trace output
+slot is `Complete`: plan admission refuses any bounded consumer of it.
+
+The following behavior is not yet available. It arrives when registry 3.5
+becomes public for every kind:
+
+* Every plan builder and caller binds `policy_bundle` explicitly, including
+  the joint-application and FU reverse-synthesis builders.
+* Lineage validation and journal replay re-run recorded invocations with
+  their traces, so replayed outputs equal the recorded ones without repeating
+  policy inference.
+* The root-complete adapter's learned ranking path and the pre-ranking
+  observation checks described below.
 
 Two other paths reach these generators indirectly:
 
@@ -2064,8 +2076,10 @@ Two other paths reach these generators indirectly:
   `policy_bundle` slot is defined together with its implementation. Until
   then, joint and FU reverse-synthesis plans reach Spatial PnR through
   ordinary kind 7 nodes, and each node is its own generator boundary.
-* **`buildFuReverseSynthesisCandidateWorkflow`** takes an optional exact
-  bundle reference and binds it to every kind 7 node it emits.
+* **`buildFuReverseSynthesisCandidateWorkflow`** will take an optional exact
+  bundle reference and bind it to every kind 7 node it emits once registry
+  3.5 is public. Its current signature has no bundle parameter, and it emits
+  public 3.4 kind 7 nodes.
 
 Plan admission treats this slot like any other, validating only that it is
 ready and total. Validation of the bound bundle follows the existing split of
@@ -2108,7 +2122,8 @@ under any other slot search, as the typed
 `Invalid`.
 
 Before it prepares any ranking seed, the root-complete adapter completes
-those checks. Under `LearnedCorrection`, it also completes both static
+those checks. Once its learned ranking path exists, under
+`LearnedCorrection` it also completes both static
 observation checks of the policy contract on every frozen problem. Either
 `OutOfCatalog` or `ObservationUnrepresentable { member }` makes the whole
 adapter invocation `Unsupported` before ranking or search.
