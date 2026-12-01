@@ -10,6 +10,8 @@
 #include "PnR/SpatialCorrectionTrace.h"
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/raw_ostream.h"
 #include "llvm/Support/ErrorHandling.h"
 
 #include <algorithm>
@@ -144,12 +146,13 @@ adoptConfig(const ResolvedCandidateGeneratorBinding &binding) {
 
 /// Strictly imports one exact D/T/F/C/K binding of either registry shape and
 /// invokes the Spatial PnR owner. An admitted policy reaches the Spatial
-/// invocation as the adopted handle, never as a reference to import.
+/// invocation as the adopted handle, never as a reference to import; a
+/// replay passes the recorded trace instead.
 ::loom::pnr::SpatialPnrGenerationOutcome invokeSpatial(
     llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
     const ResolvedCandidateGeneratorBinding &binding,
     const ::loom::pnr::ResolvedPnrConfigView &config,
-    const std::optional<::loom::pnr::SpatialCorrectionPolicyInput> &policy,
+    const ::loom::pnr::SpatialPnrCorrectionInputs *correction,
     const ArtifactStore &store, std::uint32_t candidateWorkerCount,
     const ExecutionControlView &executionControl,
     std::optional<std::uint64_t> maximumCandidatePublications,
@@ -157,10 +160,6 @@ adoptConfig(const ResolvedCandidateGeneratorBinding &binding) {
   if (llvm::Error error = validateCandidateGeneratorInputBindings(
           binding.descriptorRef(), inputBindings))
     return invalidOutcome(llvm::toString(std::move(error)));
-  std::optional<::loom::pnr::SpatialPnrCorrectionInputs> correction;
-  if (policy)
-    correction.emplace(
-        ::loom::pnr::SpatialPnrCorrectionInputs{*policy, std::nullopt, {}});
 
   auto dataflowArtifact = ::dataflow::importCanonicalDataflow(
       singleInput(inputBindings, DataflowInput), store);
@@ -209,7 +208,7 @@ adoptConfig(const ResolvedCandidateGeneratorBinding &binding) {
       true,
       maximumCandidatePublications,
       executionBudget};
-  generationInputs.correction = correction ? &*correction : nullptr;
+  generationInputs.correction = correction;
   return ::loom::pnr::generateSpatialMappings(generationInputs);
 }
 
@@ -225,39 +224,12 @@ CandidateGeneratorIncompleteReason adaptUnverifiedInfeasibility(
   llvm_unreachable("unknown Spatial PnR infeasibility kind");
 }
 
-llvm::Expected<CandidateGeneratorProviderResult>
-invokeSpatialProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
-                      const ResolvedCandidateGeneratorBinding &binding,
-                      const ArtifactStore &store, const BlobStore &,
-                      const CandidateGeneratorInvocationView &invocation) {
-  const bool staged = binding.descriptorRef() == stagedDescriptor.reference();
-  auto config = adoptConfig(binding);
-  if (!config)
-    return llvm::createStringError(llvm::inconvertibleErrorCode(),
-                                   "spatial_pnr_generator_invalid: " +
-                                       llvm::toString(config.takeError()));
-  std::optional<::loom::pnr::SpatialCorrectionPolicyInput> policy;
-  if (staged) {
-    constexpr CandidateGeneratorInputSlotRef slot(PolicyBundleInput);
-    auto admitted = admitSpatialPolicyBundle(
-        *config, invocation.adoptedBundles(slot), slot);
-    if (!admitted)
-      return admitted.takeError();
-    policy = std::move(*admitted);
-  }
-  ::loom::pnr::SpatialPnrGenerationOutcome outcome = invokeSpatial(
-      inputs, binding, *config, policy, store,
-      defaultCandidateWorkerCount(invocation.executionBudget()),
-      invocation.executionControl(),
-      invocation.maximumOutputArtifacts(CandidateGeneratorOutputSlotRef(0)),
-      invocation.executionBudget());
-  if (const auto *invalid =
-          std::get_if<::loom::pnr::InvalidSpatialPnrGeneration>(&outcome))
-    return llvm::createStringError(llvm::inconvertibleErrorCode(),
-                                   "spatial_pnr_generator_invalid: " +
-                                       invalid->diagnostic);
-  const std::optional<ArtifactRootReference> trace =
-      spatialCorrectionTraceOf(outcome);
+/// Maps one Spatial outcome to the provider result of either registry shape;
+/// the staged shape binds `trace` on its trace output. Invalid is the
+/// caller's to classify.
+CandidateGeneratorProviderResult
+providerResult(::loom::pnr::SpatialPnrGenerationOutcome outcome, bool staged,
+               const std::optional<ArtifactRootReference> &trace) {
   const auto result =
       [&](std::optional<CandidateGeneratorIncompleteReason> reason,
           std::vector<ArtifactRootReference> candidates,
@@ -318,13 +290,135 @@ invokeSpatialProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
       std::get<::loom::pnr::InternalSpatialPnrGeneration>(outcome).accounting);
 }
 
+llvm::Error invalidGeneratorError(llvm::Error error) {
+  return llvm::createStringError(llvm::inconvertibleErrorCode(),
+                                 "spatial_pnr_generator_invalid: " +
+                                     llvm::toString(std::move(error)));
+}
+
+llvm::Expected<CandidateGeneratorProviderResult>
+invokeSpatialProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
+                      const ResolvedCandidateGeneratorBinding &binding,
+                      const ArtifactStore &store, const BlobStore &,
+                      const CandidateGeneratorInvocationView &invocation) {
+  const bool staged = binding.descriptorRef() == stagedDescriptor.reference();
+  auto config = adoptConfig(binding);
+  if (!config)
+    return invalidGeneratorError(config.takeError());
+  std::optional<::loom::pnr::SpatialPnrCorrectionInputs> correction;
+  if (staged) {
+    constexpr CandidateGeneratorInputSlotRef slot(PolicyBundleInput);
+    auto admitted = admitSpatialPolicyBundle(
+        *config, invocation.adoptedBundles(slot), slot);
+    if (!admitted)
+      return admitted.takeError();
+    if (*admitted)
+      correction.emplace(::loom::pnr::SpatialPnrCorrectionInputs{
+          std::move(**admitted), std::nullopt, {}});
+  }
+  ::loom::pnr::SpatialPnrGenerationOutcome outcome = invokeSpatial(
+      inputs, binding, *config, correction ? &*correction : nullptr, store,
+      defaultCandidateWorkerCount(invocation.executionBudget()),
+      invocation.executionControl(),
+      invocation.maximumOutputArtifacts(CandidateGeneratorOutputSlotRef(0)),
+      invocation.executionBudget());
+  if (const auto *invalid =
+          std::get_if<::loom::pnr::InvalidSpatialPnrGeneration>(&outcome))
+    return llvm::createStringError(llvm::inconvertibleErrorCode(),
+                                   "spatial_pnr_generator_invalid: " +
+                                       invalid->diagnostic);
+  const std::optional<ArtifactRootReference> trace =
+      spatialCorrectionTraceOf(outcome);
+  return providerResult(std::move(outcome), staged, trace);
+}
+
+/// Lineage replay of one staged kind 0 invocation under LearnedCorrection:
+/// its one Spatial invocation replays the recorded trace without adopting
+/// the bundle.
+llvm::Expected<CandidateGeneratorProviderResult>
+replaySpatialProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
+                      const ResolvedCandidateGeneratorBinding &binding,
+                      const CandidateGeneratorProviderResult &recorded,
+                      const ArtifactStore &store, const BlobStore &,
+                      const CandidateGeneratorInvocationView &invocation) {
+  auto config = adoptConfig(binding);
+  if (!config)
+    return invalidGeneratorError(config.takeError());
+  constexpr CandidateGeneratorInputSlotRef slot(PolicyBundleInput);
+  if (llvm::Error error = checkSpatialPolicyBundleCardinality(
+          *config, inputs[PolicyBundleInput].artifacts.size(), slot))
+    return std::move(error);
+  if (!config->policy().search.correctionPolicy())
+    return invalidGeneratorError(llvm::createStringError(
+        llvm::inconvertibleErrorCode(),
+        "lineage replay requires learned correction"));
+  auto traces = importRecordedSpatialCorrectionTraces(
+      recorded, inputs[PolicyBundleInput].artifacts.front(), store);
+  if (!traces)
+    return traces.takeError();
+  const ArtifactRootReference &techMapping =
+      singleInput(inputs, TechMappingInput);
+  const std::optional<ArtifactRootReference> trace = traces->find(techMapping);
+  if (!trace || traces->byTechMapping.size() != 1)
+    return spatialCorrectionTraceMismatch(
+        "the record holds no trace of exactly its one Spatial invocation");
+  const ::loom::pnr::SpatialPnrCorrectionInputs correction{std::nullopt,
+                                                           *trace, {}};
+  ::loom::pnr::SpatialPnrGenerationOutcome outcome = invokeSpatial(
+      inputs, binding, *config, &correction, store,
+      defaultCandidateWorkerCount(invocation.executionBudget()),
+      invocation.executionControl(),
+      invocation.maximumOutputArtifacts(CandidateGeneratorOutputSlotRef(0)),
+      invocation.executionBudget());
+  if (auto *invalid =
+          std::get_if<::loom::pnr::InvalidSpatialPnrGeneration>(&outcome))
+    return llvm::make_error<SpatialCorrectionReplayFailure>(
+        std::move(*invalid));
+  if (auto *internal =
+          std::get_if<::loom::pnr::InternalSpatialPnrGeneration>(&outcome))
+    return llvm::make_error<SpatialCorrectionReplayFailure>(
+        std::move(*internal));
+  // A replay publishes no trace; its record's trace is the replayed one.
+  CandidateGeneratorProviderResult replayed =
+      providerResult(std::move(outcome), true, trace);
+  if (invocation.stopRequested())
+    return replayed;
+  if (llvm::Error error =
+          requireSpatialReplayReproducesRecord(replayed, recorded, *traces))
+    return std::move(error);
+  return replayed;
+}
+
 const CandidateGeneratorProvider provider{
     descriptor.reference(),
     CandidateGeneratorInProcessProvider{invokeSpatialProvider}};
 
 const CandidateGeneratorProvider stagedProvider{
     stagedDescriptor.reference(),
-    CandidateGeneratorInProcessProvider{invokeSpatialProvider}};
+    CandidateGeneratorInProcessProvider{invokeSpatialProvider,
+                                        replaySpatialProvider}};
+
+const std::vector<CandidateGeneratorOutputBinding> &
+outputBindingsOf(const CandidateGeneratorProviderResult &result) {
+  return std::visit(
+      [](const auto &outcome)
+          -> const std::vector<CandidateGeneratorOutputBinding> & {
+        using T = std::decay_t<decltype(outcome)>;
+        if constexpr (std::is_same_v<T, IncompleteCandidateGeneratorResult>)
+          return outcome.retainedOutputBindings;
+        else
+          return outcome.outputBindings;
+      },
+      result.outcome);
+}
+
+std::optional<CandidateGeneratorIncompleteReason>
+incompleteReasonOf(const CandidateGeneratorProviderResult &result) {
+  if (const auto *incomplete =
+          std::get_if<IncompleteCandidateGeneratorResult>(&result.outcome))
+    return incomplete->reason;
+  return std::nullopt;
+}
 
 } // namespace
 
@@ -355,22 +449,169 @@ spatialCorrectionTraceOutputSlotDescriptor(PlanValueCardinality cardinality) {
           CandidateGeneratorOutputBound::Complete};
 }
 
+llvm::Error checkSpatialPolicyBundleCardinality(
+    const ::loom::pnr::ResolvedPnrConfigView &config, std::size_t boundCount,
+    CandidateGeneratorInputSlotRef slot) {
+  const bool learned = config.policy().search.correctionPolicy() != nullptr;
+  if (learned && boundCount != 1)
+    return llvm::make_error<CandidateGeneratorInvalidInput>(
+        slot, "learned correction requires exactly one policy bundle");
+  if (!learned && boundCount != 0)
+    return llvm::make_error<CandidateGeneratorInvalidInput>(
+        slot, "a policy bundle requires learned correction");
+  return llvm::Error::success();
+}
+
 llvm::Expected<std::optional<::loom::pnr::SpatialCorrectionPolicyInput>>
 admitSpatialPolicyBundle(
     const ::loom::pnr::ResolvedPnrConfigView &config,
     llvm::ArrayRef<evaluation::FinalizedModelParameterBundle> adopted,
     CandidateGeneratorInputSlotRef slot) {
-  const bool learned = config.policy().search.correctionPolicy() != nullptr;
-  if (learned && adopted.size() != 1)
-    return llvm::make_error<CandidateGeneratorInvalidInput>(
-        slot, "learned correction requires exactly one policy bundle");
-  if (!learned && !adopted.empty())
-    return llvm::make_error<CandidateGeneratorInvalidInput>(
-        slot, "a policy bundle requires learned correction");
-  if (!learned)
+  if (llvm::Error error =
+          checkSpatialPolicyBundleCardinality(config, adopted.size(), slot))
+    return std::move(error);
+  if (adopted.empty())
     return std::nullopt;
   return ::loom::pnr::SpatialCorrectionPolicyInput{adopted.front().reference(),
                                                    std::cref(adopted.front())};
+}
+
+char SpatialCorrectionReplayFailure::ID = 0;
+
+void SpatialCorrectionReplayFailure::log(llvm::raw_ostream &stream) const {
+  if (const auto *invalid =
+          std::get_if<::loom::pnr::InvalidSpatialPnrGeneration>(&outcome_)) {
+    stream << (invalid->reason == ::loom::pnr::InvalidSpatialPnrGenerationReason::
+                                      CorrectionTraceMismatch
+                   ? "spatial_correction_replay_invalid: "
+                     "correction_trace_mismatch: "
+                   : "spatial_correction_replay_invalid: frozen_input: ")
+           << invalid->diagnostic;
+    return;
+  }
+  stream << "spatial_correction_replay_internal: "
+         << std::get<::loom::pnr::InternalSpatialPnrGeneration>(outcome_)
+                .diagnostic;
+}
+
+std::error_code SpatialCorrectionReplayFailure::convertToErrorCode() const {
+  return llvm::inconvertibleErrorCode();
+}
+
+llvm::Error spatialCorrectionTraceMismatch(std::string diagnostic) {
+  return llvm::make_error<SpatialCorrectionReplayFailure>(
+      ::loom::pnr::InvalidSpatialPnrGeneration{
+          ::loom::pnr::InvalidSpatialPnrGenerationReason::
+              CorrectionTraceMismatch,
+          {},
+          std::move(diagnostic)});
+}
+
+std::optional<ArtifactRootReference> RecordedSpatialCorrectionTraces::find(
+    const ArtifactRootReference &techMapping) const {
+  auto found = llvm::lower_bound(
+      byTechMapping, techMapping, [](const auto &entry, const auto &key) {
+        return artifactRootReferenceLess(entry.first, key);
+      });
+  if (found == byTechMapping.end() || found->first != techMapping)
+    return std::nullopt;
+  return found->second;
+}
+
+llvm::Expected<RecordedSpatialCorrectionTraces>
+importRecordedSpatialCorrectionTraces(
+    const CandidateGeneratorProviderResult &recorded,
+    const ArtifactRootReference &policyBundle, const ArtifactStore &store) {
+  const auto &outputs = outputBindingsOf(recorded);
+  if (outputs.size() <= spatialCorrectionTraceOutputSlot.ordinal())
+    return spatialCorrectionTraceMismatch(
+        "the record has no correction trace output");
+  RecordedSpatialCorrectionTraces traces;
+  traces.interrupted =
+      incompleteReasonOf(recorded) ==
+      CandidateGeneratorIncompleteReason::CancelledOrTimeout;
+  traces.reproducesWork = !traces.interrupted;
+  for (const ArtifactRootReference &root :
+       outputs[spatialCorrectionTraceOutputSlot.ordinal()].artifacts) {
+    auto trace = ::loom::pnr::importSpatialCorrectionTrace(root, store);
+    if (!trace)
+      return llvm::make_error<SpatialCorrectionReplayFailure>(
+          ::loom::pnr::InvalidSpatialPnrGeneration{
+              ::loom::pnr::InvalidSpatialPnrGenerationReason::FrozenInput,
+              {},
+              llvm::toString(trace.takeError())});
+    if (trace->policyBundle != policyBundle)
+      return spatialCorrectionTraceMismatch(
+          "a recorded trace names another policy bundle");
+    traces.reproducesWork &=
+        !std::holds_alternative<::loom::pnr::SpatialCorrectionTraceInterrupted>(
+            trace->outcome) &&
+        llvm::all_of(trace->slots, [](const auto &slot) {
+          return slot.stop == ::loom::pnr::SpatialCorrectionSlotStop::Completed;
+        });
+    traces.byTechMapping.emplace_back(trace->invocation.roots.techMapping,
+                                      root);
+  }
+  llvm::sort(traces.byTechMapping, [](const auto &lhs, const auto &rhs) {
+    return artifactRootReferenceLess(lhs.first, rhs.first);
+  });
+  for (std::size_t index = 1; index < traces.byTechMapping.size(); ++index)
+    if (traces.byTechMapping[index - 1].first ==
+        traces.byTechMapping[index].first)
+      return spatialCorrectionTraceMismatch(
+          "two recorded traces ran one TechMapping");
+  return traces;
+}
+
+llvm::Error requireSpatialReplayReproducesRecord(
+    const CandidateGeneratorProviderResult &replayed,
+    const CandidateGeneratorProviderResult &recorded,
+    const RecordedSpatialCorrectionTraces &traces) {
+  const auto internal = [](llvm::StringRef what) {
+    return llvm::make_error<SpatialCorrectionReplayFailure>(
+        ::loom::pnr::InternalSpatialPnrGeneration{
+            ::loom::pnr::InternalSpatialPnrGenerationReason::Correction,
+            {},
+            ("replayed decisions reproduced the record but its " + what +
+             " differs")
+                .str()});
+  };
+  const auto &replayedOutputs = outputBindingsOf(replayed);
+  const auto &recordedOutputs = outputBindingsOf(recorded);
+  const auto traceSlot = [](const auto &outputs) {
+    return outputs.size() > spatialCorrectionTraceOutputSlot.ordinal()
+               ? llvm::ArrayRef(
+                     outputs[spatialCorrectionTraceOutputSlot.ordinal()]
+                         .artifacts)
+               : llvm::ArrayRef<ArtifactRootReference>();
+  };
+  if (traceSlot(replayedOutputs) != traceSlot(recordedOutputs))
+    return spatialCorrectionTraceMismatch(
+        "the record holds a trace of a Spatial invocation the replay did not "
+        "run");
+  if (replayed.outcome.index() != recorded.outcome.index() ||
+      incompleteReasonOf(replayed) != incompleteReasonOf(recorded))
+    return internal("outcome");
+  if (replayedOutputs.size() != recordedOutputs.size() ||
+      !llvm::all_of(llvm::zip_equal(replayedOutputs, recordedOutputs),
+                    [](const auto &pair) {
+                      const auto &[lhs, rhs] = pair;
+                      return lhs.slot == rhs.slot &&
+                             lhs.artifacts == rhs.artifacts;
+                    }))
+    return internal("output set");
+  if (traces.reproducesWork &&
+      (replayed.workSummary.size() != recorded.workSummary.size() ||
+       !llvm::all_of(llvm::zip_equal(replayed.workSummary,
+                                     recorded.workSummary),
+                     [](const auto &pair) {
+                       const auto &[lhs, rhs] = pair;
+                       return lhs.unit == rhs.unit &&
+                              lhs.planned == rhs.planned &&
+                              lhs.consumed == rhs.consumed;
+                     })))
+    return internal("work summary");
+  return llvm::Error::success();
 }
 
 std::optional<ArtifactRootReference> spatialCorrectionTraceOf(
@@ -523,7 +764,7 @@ resolveSpatialPnrCandidateGeneratorBinding(
   auto config = adoptConfig(binding);
   if (!config)
     return invalidOutcome(llvm::toString(config.takeError()));
-  return invokeSpatial(inputBindings, binding, *config, std::nullopt, store,
+  return invokeSpatial(inputBindings, binding, *config, nullptr, store,
                        candidateWorkerCount, executionControl,
                        maximumCandidatePublications, executionBudget);
 }

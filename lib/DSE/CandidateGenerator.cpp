@@ -1227,6 +1227,52 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeCandidateGenerator(
   return result;
 }
 
+bool candidateGeneratorReplaysRecords(
+    CandidateGeneratorDescriptorRef descriptor) {
+  std::optional<CandidateGeneratorProviderImplementation> implementation =
+      lookupProviderImplementation(descriptor);
+  const auto *inProcess =
+      implementation
+          ? std::get_if<CandidateGeneratorInProcessProvider>(&*implementation)
+          : nullptr;
+  return inProcess && inProcess->replay;
+}
+
+llvm::Expected<CandidateGeneratorProviderResult>
+replayCandidateGeneratorInvocation(
+    llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
+    const ResolvedCandidateGeneratorBinding &binding,
+    const CandidateGeneratorProviderResult &recorded,
+    const ArtifactStore &store, const BlobStore &blobs,
+    const CandidateGeneratorInvocationView &invocation) {
+  fabric::FabricArtifactImportSession fabricImportSession;
+  const CandidateGeneratorDescriptor *descriptor =
+      binding.descriptorRef().descriptor();
+  if (!descriptor)
+    return invalid("binding references an unregistered descriptor");
+  if (llvm::Error error = validateCandidateGeneratorInputBindings(
+          binding.descriptorRef(), inputBindings))
+    return std::move(error);
+  std::optional<CandidateGeneratorProviderImplementation> implementation =
+      lookupProviderImplementation(binding.descriptorRef());
+  const auto *inProcess =
+      implementation
+          ? std::get_if<CandidateGeneratorInProcessProvider>(&*implementation)
+          : nullptr;
+  if (!inProcess || !inProcess->replay)
+    return invalid("candidate generator provider declares no lineage replay");
+  auto result = inProcess->replay(inputBindings, binding, recorded, store,
+                                  blobs, invocation);
+  if (!result)
+    return result.takeError();
+  if (llvm::Error error = validateProviderResult(
+          *descriptor, binding, inputBindings, *result, store, blobs,
+          fabricImportSession))
+    return std::move(error);
+  result->dispatched = true;
+  return result;
+}
+
 llvm::Expected<external_tool::PreparedExternalToolInvocation>
 prepareCandidateGeneratorInvocation(
     llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,

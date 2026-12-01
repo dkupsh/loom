@@ -496,19 +496,34 @@ importCandidateGeneratorFinalizedWorkRecord(
     llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
     const ResolvedCandidateGeneratorBinding &binding,
     const ArtifactStore &artifactStore, const BlobStore &blobStore) {
+  auto result = readCandidateGeneratorFinalizedWorkRecord(
+      recordVersion, recordDigest, runKey, workUnit, inputs, binding,
+      blobStore);
+  if (!result)
+    return result.takeError();
+  if (llvm::Error error = validateCandidateGeneratorProviderResult(
+          inputs, binding, *result, artifactStore, blobStore))
+    return std::move(error);
+  return result;
+}
+
+llvm::Expected<CandidateGeneratorProviderResult>
+readCandidateGeneratorFinalizedWorkRecord(
+    SchemaVersion recordVersion, const BlobDigest &recordDigest,
+    const DseRunKey &runKey, const WorkUnitKey &workUnit,
+    llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
+    const ResolvedCandidateGeneratorBinding &binding,
+    const BlobStore &blobStore) {
+  if (recordVersion !=
+          candidateGeneratorLegacyFinalizedWorkRecordSchemaVersion &&
+      recordVersion != candidateGeneratorFinalizedWorkRecordSchemaVersion)
+    return invalid("recovery record reference has an unsupported version");
   auto bytes = blobStore.get(recordDigest);
   if (!bytes)
     return bytes.takeError();
   auto result = decodeRecord(*bytes, runKey, workUnit, inputs, binding);
   if (!result)
     return result.takeError();
-  if (llvm::Error error = validateCandidateGeneratorProviderResult(
-          inputs, binding, *result, artifactStore, blobStore))
-    return std::move(error);
-  if (recordVersion !=
-          candidateGeneratorLegacyFinalizedWorkRecordSchemaVersion &&
-      recordVersion != candidateGeneratorFinalizedWorkRecordSchemaVersion)
-    return invalid("recovery record reference has an unsupported version");
   if (recordVersion ==
           candidateGeneratorLegacyFinalizedWorkRecordSchemaVersion &&
       std::holds_alternative<ProvenInfeasibleCandidateGeneratorResult>(
