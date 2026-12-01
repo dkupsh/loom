@@ -1162,6 +1162,60 @@ module attributes {dlti.dl_spec = #layout} {
         fail("typed symbolic schedule lost its exact parameter space");
 }
 
+void affineProjectionPreservesConstantGepOperand() {
+  auto parent = parseProgram(R"mlir(
+module {
+  func.func @kernel(%base: !llvm.ptr, %value: i8) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c8 = arith.constant 8 : index
+    %offset = arith.constant 8 : i64
+    scf.for %i = %c0 to %c8 step %c1 {
+      %ptr = llvm.getelementptr inbounds|nuw %base[%offset]
+          : (!llvm.ptr, i64) -> !llvm.ptr, i8
+      llvm.store %value, %ptr : i8, !llvm.ptr
+    }
+    return
+  }
+}
+)mlir");
+  mlir::LLVM::GEPOp sourceGep;
+  parent.module().walk([&](mlir::LLVM::GEPOp gep) { sourceGep = gep; });
+  if (!sourceGep || sourceGep.getDynamicIndices().size() != 1)
+    fail("fixture lost the GEP's constant SSA index");
+  const auto original =
+      take(dataflow::projectRegisteredActorSchemaProjection(sourceGep));
+
+  mlir::OwningOpRef<mlir::ModuleOp> clone(
+      llvm::cast<mlir::ModuleOp>(parent.module()->clone()));
+  mlir::scf::ForOp loop;
+  clone->walk([&](mlir::scf::ForOp candidate) { loop = candidate; });
+  auto projected =
+      take(loom::frontend::projectExactStructuredScopToAffine(loop));
+  auto gep = llvm::dyn_cast<mlir::LLVM::GEPOp>(projected.getBody()->front());
+  if (!gep ||
+      take(dataflow::projectRegisteredActorSchemaProjection(gep)) != original ||
+      gep.getDynamicIndices().size() != 1 ||
+      mlir::getConstantIntValue(gep.getDynamicIndices().front()) != 8)
+    fail("Affine projection folded the GEP's constant SSA index");
+  auto store = llvm::dyn_cast_or_null<mlir::LLVM::StoreOp>(gep->getNextNode());
+  auto tripCount = projected.getStaticTripCount();
+  if (!store || store.getAddr() != gep.getResult() ||
+      store->getNextNode() != projected.getBody()->getTerminator() ||
+      !tripCount || tripCount->getLimitedValue() != 8)
+    fail("Affine projection changed the body wiring or trip count");
+
+  const auto reference = structuredLoopReference(parent, "kernel");
+  auto analysis =
+      take(loom::frontend::analyzeExactStructuredScop(parent, reference));
+  const auto *refusal =
+      std::get_if<loom::frontend::StructuredScopRefusal>(&analysis);
+  if (!refusal ||
+      refusal->kind !=
+          loom::frontend::StructuredScopRefusalKind::UnsupportedOperation)
+    fail("the GEP's captured base lost its typed SCoP refusal");
+}
+
 void exactScopRefusalsAreLocalAndTyped() {
   auto unregisteredSupport = parseProgram(R"mlir(
 #identity = affine_map<(d0) -> (d0)>
@@ -2091,6 +2145,7 @@ int main() {
   transformationsAreTypedCapacityBoundAndDependenceChecked();
   exactScopVectorCoordinateIsCanonicalAndVerified();
   symbolicScopUsesExactParameterIdentity();
+  affineProjectionPreservesConstantGepOperand();
   exactScopRefusalsAreLocalAndTyped();
   reassociatedReductionOwnsItsMaskedTail();
   nestedImperfectScopFreezesExactRelations();

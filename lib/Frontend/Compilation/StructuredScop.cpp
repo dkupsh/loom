@@ -30,6 +30,7 @@
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Error.h"
 
@@ -328,6 +329,23 @@ findProjectedLoop(mlir::Block *block, mlir::Operation *predecessor,
     return invalid("SCF provider produced no affine loop root");
   return result;
 }
+
+struct AffineProjectionSupport final : mlir::RewriterBase::Listener {
+  explicit AffineProjectionSupport(mlir::Region &scope) : scope(scope) {}
+
+  void notifyOperationInserted(mlir::Operation *operation,
+                               mlir::OpBuilder::InsertPoint previous) override {
+    if (!previous.isSet() && scope.findAncestorOpInRegion(*operation))
+      operations.insert(operation);
+  }
+
+  void notifyOperationErased(mlir::Operation *operation) override {
+    operations.remove(operation);
+  }
+
+  mlir::Region &scope;
+  llvm::SmallSetVector<mlir::Operation *, 8> operations;
+};
 
 bool establishSignedUnitStepDomain(
     mlir::Operation *source, mlir::affine::AffineForOp loop,
@@ -764,16 +782,27 @@ projectExactStructuredScopToAffine(mlir::Operation *operation) {
     mlir::Operation *successor = loop->getNextNode();
     mlir::RewritePatternSet patterns(loop.getContext());
     mlir::populateSCFToAffineConversionPatterns(patterns);
+    llvm::SmallVector<mlir::Operation *> sourceLoops;
+    loop.walk<mlir::WalkOrder::PostOrder>(
+        [&](mlir::scf::ForOp source) { sourceLoops.push_back(source); });
+    AffineProjectionSupport support(*loop->getParentRegion());
     mlir::GreedyRewriteConfig config;
-    config.setScope(loop->getParentRegion())
-        .setStrictness(mlir::GreedyRewriteStrictness::ExistingAndNewOps)
+    config.setScope(&support.scope)
+        .setStrictness(mlir::GreedyRewriteStrictness::ExistingOps)
         .setRegionSimplificationLevel(
             mlir::GreedySimplifyRegionLevel::Disabled);
     mlir::FrozenRewritePatternSet frozenPatterns(std::move(patterns));
+    // The conversion moves the source body. The greedy driver treats moved ops
+    // as insertions, which would fold or erase source actors in the worklist.
     if (mlir::failed(mlir::applyOpPatternsGreedily(
-            llvm::ArrayRef<mlir::Operation *>{loop.getOperation()},
-            frozenPatterns, config)))
+            sourceLoops, frozenPatterns, config.setListener(&support))))
       return invalid("SCF provider rejected the selected loop");
+    // Normalize only the new Affine bounds and IV support before proving the
+    // domain and comparing the original statements.
+    if (mlir::failed(mlir::applyOpPatternsGreedily(
+            support.operations.getArrayRef(), mlir::FrozenRewritePatternSet{},
+            config.setListener(nullptr))))
+      return invalid("SCF provider could not normalize its Affine projection");
     auto converted = findProjectedLoop(block, predecessor, successor);
     if (!converted)
       return converted.takeError();
