@@ -7,6 +7,7 @@ add_executable(loom-frontend-payload-framing-test
 
 target_link_libraries(loom-frontend-payload-framing-test PRIVATE
   LoomCommon
+  LoomConfig
   LoomFrontendPayload
 )
 
@@ -16,6 +17,7 @@ add_executable(loom-relocatable-payload-test
 
 target_link_libraries(loom-relocatable-payload-test PRIVATE
   LoomCommon
+  LoomConfig
   LoomFrontendPayload
 )
 
@@ -33,6 +35,7 @@ add_executable(loom-accelerator-final-link-test
 
 target_link_libraries(loom-accelerator-final-link-test PRIVATE
   LoomCommon
+  LoomConfig
   LoomFrontendPayload
 )
 

@@ -1,4 +1,3 @@
-#include "Config/ResolvedConfig.h"
 #include "Frontend/Payload/FrontendConfigView.h"
 #include "Frontend/Payload/PayloadCarrier.h"
 #include "Frontend/Payload/RelocatableAcceleratorPayload.h"
@@ -39,8 +38,7 @@ public:
         reinterpret_cast<const std::uint8_t *>(bitcode.data()), bitcode.size());
     llvm::Expected<loom::RelocatableAcceleratorPayload> payload =
         loom::RelocatableAcceleratorPayload::create(
-            bytes, loom::projectResolvedFrontendConfigView(
-                       loom::defaultResolvedConfig()));
+            bytes, loom::defaultResolvedFrontendConfigView());
     if (!payload) {
       module.getContext().emitError(
           "cannot create relocatable accelerator payload: " +

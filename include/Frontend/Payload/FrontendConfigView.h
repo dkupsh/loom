@@ -21,8 +21,9 @@ struct ResolvedConfig;
 /// changes this view schema version and this projector together.
 ///
 /// Every 1.0 value is therefore the same value. A view can only be obtained by
-/// projecting a ResolvedConfig or by adopting decoded fields that were checked
-/// against this closed contract.
+/// projecting a ResolvedConfig, by adopting decoded fields that were checked
+/// against this closed contract, or as the view of the default
+/// ResolvedConfig.
 class ResolvedFrontendConfigView {
 public:
   /// Exact ASCII schema descriptor bytes, without a trailing zero byte.
@@ -39,6 +40,7 @@ private:
 
   friend ResolvedFrontendConfigView
   projectResolvedFrontendConfigView(const ResolvedConfig &config);
+  friend ResolvedFrontendConfigView defaultResolvedFrontendConfigView();
   friend llvm::Expected<ResolvedFrontendConfigView>
   adoptResolvedFrontendConfigView(
       llvm::ArrayRef<std::uint8_t> schemaDescriptorBytes,
@@ -50,6 +52,11 @@ private:
 /// consumes no field, so no config value can reach the projected view.
 ResolvedFrontendConfigView
 projectResolvedFrontendConfigView(const ResolvedConfig &config);
+
+/// The projection of the default ResolvedConfig, for a producer that holds
+/// no ResolvedConfig, such as the LLVM pass that embeds the relocatable
+/// payload. It changes together with the projector above.
+ResolvedFrontendConfigView defaultResolvedFrontendConfigView();
 
 /// Adopts decoded view fields after checking them against the closed 1.0
 /// contract: the exact schema descriptor, empty canonical bytes, and the Common

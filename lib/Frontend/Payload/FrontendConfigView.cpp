@@ -47,6 +47,12 @@ projectResolvedFrontendConfigView(const ResolvedConfig &) {
   return ResolvedFrontendConfigView();
 }
 
+ResolvedFrontendConfigView defaultResolvedFrontendConfigView() {
+  // Version 1.0 reads no field, so the default ResolvedConfig projects to the
+  // only 1.0 value.
+  return ResolvedFrontendConfigView();
+}
+
 llvm::Expected<ResolvedFrontendConfigView> adoptResolvedFrontendConfigView(
     llvm::ArrayRef<std::uint8_t> schemaDescriptorBytes,
     llvm::ArrayRef<std::uint8_t> canonicalViewBytes,
