@@ -168,7 +168,22 @@ potentially stored callback values reenter the callback-value analysis. An
 address-only integer may feed comparisons or a difference of address
 projections whose uses remain within the distance calculation. This includes
 integer width changes and returns from private helpers with only resolved
-direct callers, provided every followed result remains a distance use. The
+direct callers, provided every followed result remains a distance use. Such
+an integer may also select control flow as a branch or selection condition.
+Address bits keep their restricted uses through width changes and selection
+between values. A distance may index only from a base whose storage is
+covered by the completed closure of the same proof, so the indexed pointer is
+an alias whose uses are checked. An index from any other base, including a
+null base, could rebuild the measured address and is refused. Only an address
+projection that yields a single pointer is followed; a vector of pointers
+carries no tracked origins and is refused.
+The proof follows explicit data flow. Because it admits comparisons and
+control conditions on address bits, a reconstruction through implicit flow,
+such as a loop that compares a counter against those bits, is outside the
+proof.
+An ordinary integer read that overlaps a tracked pointer in a closed stack or
+heap slot observes only such address bits. It is admitted beside the exact
+pointer loads of that slot. The
 `ptrtoint` exception requires subtraction from a corresponding same-heap
 `ptrtoaddr` and distance-only consumers such as vector sizing and indexing.
 Integer-to-pointer reconstruction, unknown destinations, untracked consumers

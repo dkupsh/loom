@@ -71,6 +71,7 @@ mlir_target_link_libraries(MLIRDataflow PUBLIC
   MLIRRegisterAllDialects
   MLIRCallInterfaces
   MLIRArithDialect
+  MLIRControlFlowDialect
   MLIRControlFlowInterfaces
   MLIRFunctionInterfaces
   MLIRIR

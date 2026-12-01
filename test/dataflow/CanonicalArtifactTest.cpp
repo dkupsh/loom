@@ -1487,8 +1487,23 @@ module {
     llvm.store %callback, %slot : !llvm.ptr, !llvm.ptr
     %stored = llvm.load %slot : !llvm.ptr -> !llvm.ptr
     llvm.call @inspect(%stored) : (!llvm.ptr) -> ()
+    %bits = llvm.load %slot : !llvm.ptr -> i64
+    %null = llvm.mlir.constant(0 : i64) : i64
+    %present = llvm.icmp "ne" %bits, %null : i64
     llvm.call @opaque_observer() : () -> ()
     llvm.call @owner() : () -> ()
+    llvm.return
+  }
+  llvm.func @reconstituted_slot_entry() {
+    %one = llvm.mlir.constant(1 : i64) : i64
+    %slot = llvm.alloca %one x !llvm.ptr : (i64) -> !llvm.ptr
+    %callback = llvm.mlir.addressof @owner : !llvm.ptr
+    llvm.store %callback, %slot : !llvm.ptr, !llvm.ptr
+    %bits = llvm.load %slot : !llvm.ptr -> i64
+    %null = llvm.mlir.constant(0 : i64) : i64
+    %present = llvm.icmp "ne" %bits, %null : i64
+    %callee = llvm.inttoptr %bits : i64 to !llvm.ptr
+    llvm.call @dispatch(%callee) : (!llvm.ptr) -> ()
     llvm.return
   }
 }
@@ -1547,7 +1562,7 @@ module {
           "escaped_callback_entry", "callback_only_entry",
           "stored_callback_entry", "global_callback_entry",
           "chained_callback_entry", "inline_assembly_entry",
-          "assembly_callback_entry"}) {
+          "assembly_callback_entry", "reconstituted_slot_entry"}) {
       auto unproved =
           negativeView.projectRootThreadLaunchesReachableFromAbiEntry(entry,
                                                                       runtime);
@@ -1617,6 +1632,17 @@ module {
         : (!llvm.ptr, !llvm.ptr, i64) -> ()
     %loaded = llvm.load %relocated : !llvm.ptr -> !llvm.ptr
     llvm.call @inspect(%loaded) : (!llvm.ptr) -> ()
+    %slot_bits = llvm.load %slot : !llvm.ptr -> i64
+    %null_bits = llvm.mlir.constant(0 : i64) : i64
+    %present = llvm.icmp "ne" %slot_bits, %null_bits : i64
+    %low_bits = llvm.load %slot : !llvm.ptr -> i8
+    %flag = llvm.trunc %low_bits : i8 to i1
+    %chosen = llvm.select %flag, %one, %eight : i1, i64
+    %heap_bits = llvm.ptrtoaddr %heap : !llvm.ptr to i64
+    %end_bits = llvm.ptrtoaddr %end : !llvm.ptr to i64
+    %span = llvm.sub %end_bits, %heap_bits : i64
+    %inner = llvm.getelementptr %heap[%span] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+    %inner_value = llvm.load %inner : !llvm.ptr -> !llvm.ptr
     llvm.call @_ZdlPvm(%heap, %eight) : (!llvm.ptr, i64) -> ()
     llvm.call @_ZdlPvm(%relocated, %eight) : (!llvm.ptr, i64) -> ()
     llvm.call @owner() : () -> ()
@@ -1666,14 +1692,54 @@ module {
                  "llvm.call @dispatch(%loaded)");
   auto leak = finalize(test, leaked + "}");
   requireHeapRefusal(leak, loom::InvocationRuntime::NativeJit);
-  auto escapedStorage = heapCallback;
-  escapedStorage.insert(escapedStorage.find("    llvm.call @_ZdlPvm(%heap"),
-                        R"mlir(    %address_bits = llvm.load %slot : !llvm.ptr -> i64
-    %escaped = llvm.inttoptr %address_bits : i64 to !llvm.ptr
+  // Address bits read from the descriptor must not reach a callable pointer,
+  // either directly or as an index from a base outside the closed storage.
+  // A vector of pointers into the storage must not carry it out untracked.
+  for (const char *leak : {
+           R"mlir(    %lanes = llvm.mlir.constant(dense<[0, 0]> : vector<2xi64>)
+        : vector<2xi64>
+    %pointers = llvm.getelementptr %relocated[%lanes]
+        : (!llvm.ptr, vector<2xi64>) -> vector<2x!llvm.ptr>, i8
+    %lane = llvm.mlir.constant(0 : i32) : i32
+    %element = llvm.extractelement %pointers[%lane : i32] : vector<2x!llvm.ptr>
+    %escaped = llvm.load %element : !llvm.ptr -> !llvm.ptr
     llvm.call @dispatch(%escaped) : (!llvm.ptr) -> ()
-)mlir");
-  auto storageLeak = finalize(test, escapedStorage + "}");
-  requireHeapRefusal(storageLeak, loom::InvocationRuntime::NativeJit);
+)mlir",
+           R"mlir(    %escaped = llvm.inttoptr %slot_bits : i64 to !llvm.ptr
+    llvm.call @dispatch(%escaped) : (!llvm.ptr) -> ()
+)mlir",
+           R"mlir(    %wide_flag = llvm.zext %flag : i1 to i64
+    %escaped = llvm.inttoptr %wide_flag : i64 to !llvm.ptr
+    llvm.call @dispatch(%escaped) : (!llvm.ptr) -> ()
+)mlir",
+           R"mlir(    %outside = llvm.alloca %eight x i8 : (i64) -> !llvm.ptr
+    %outside_bits = llvm.ptrtoint %outside : !llvm.ptr to i64
+    %outside_delta = llvm.sub %slot_bits, %outside_bits : i64
+    %escaped = llvm.getelementptr %outside[%outside_delta]
+        : (!llvm.ptr, i64) -> !llvm.ptr, i8
+    llvm.call @dispatch(%escaped) : (!llvm.ptr) -> ()
+)mlir",
+           R"mlir(    %outside = llvm.alloca %eight x i8 : (i64) -> !llvm.ptr
+    %outside_bits = llvm.ptrtoint %outside : !llvm.ptr to i64
+    %outside_delta = llvm.sub %slot_bits, %outside_bits : i64
+    %restored = llvm.add %outside_delta, %outside_bits : i64
+    %null = llvm.mlir.zero : !llvm.ptr
+    %escaped = llvm.getelementptr %null[%restored]
+        : (!llvm.ptr, i64) -> !llvm.ptr, i8
+    llvm.call @dispatch(%escaped) : (!llvm.ptr) -> ()
+)mlir",
+           R"mlir(    %outside = llvm.alloca %eight x i8 : (i64) -> !llvm.ptr
+    %outside_bits = llvm.ptrtoaddr %outside : !llvm.ptr to i64
+    %outside_delta = llvm.sub %end_bits, %outside_bits : i64
+    %escaped = llvm.getelementptr %outside[%outside_delta]
+        : (!llvm.ptr, i64) -> !llvm.ptr, i8
+    llvm.call @dispatch(%escaped) : (!llvm.ptr) -> ()
+)mlir"}) {
+    auto escaped = heapCallback;
+    escaped.insert(escaped.find("    llvm.call @_ZdlPvm(%heap"), leak);
+    requireHeapRefusal(finalize(test, escaped + "}"),
+                       loom::InvocationRuntime::NativeJit);
+  }
 
   auto escapedAddress = heapCallback;
   escapedAddress.insert(
