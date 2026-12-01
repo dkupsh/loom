@@ -909,7 +909,12 @@ The exact vector SCoP domain is deliberately closed. Its root is one `scf.for`
 or `affine.for` with zero lower bound, unit stride, and a static trip count. A
 selected SCF loop is projected on a private clone through the pinned upstream
 SCF-to-Affine conversion; that Affine spelling is transient provider input, not
-a second Structured representation. The body is a flat, multi-statement
+a second Structured representation. The projection preserves every source
+actor it moves into the Affine body. Only loop and induction-variable support
+operations that the projection itself creates are canonicalized. A moved source
+operation, such as an `llvm.getelementptr` whose index is a constant SSA value,
+keeps its operands and payload, because folding that index into an immediate
+would change the actor that the exact actor comparison checks. The body is a flat, multi-statement
 sequence of registered pure scalar compute and direct rank-one, unit-physical-
 stride, zero-offset loads or stores indexed only by the induction variable.
 Every access relation and iteration domain must be constructed by MLIR
@@ -1133,7 +1138,7 @@ same limit. Visiting the last eligible scope exactly at the grant completes
 the scope domain.
 
 The provider for this behavior has implementation semantic identity
-`loom.compiler.structured_schedule.generator.v20`. Results from an earlier
+`loom.compiler.structured_schedule.generator.v21`. Results from an earlier
 semantic identity cannot be reinterpreted as this candidate domain.
 
 ### Structured ExecutionShape Generator
