@@ -372,11 +372,11 @@ replaySpatialProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
     return std::move(error);
   if (!config->policy().search.correctionPolicy())
     return std::nullopt;
-  // An honest record holds no trace exactly when its Spatial invocation ended
-  // before Input Admission published one: an InternalError, a stop during
-  // admission, or an Unsupported admission. That record holds nothing and is
-  // recovered cold; any other record without a trace is not a record of this
-  // invocation.
+  // A Spatial invocation publishes its trace when it ends after passing Input
+  // Admission. An honest record holds no trace exactly after an InternalError
+  // at any point, a stop observed during Input Admission, or an Unsupported
+  // bundle admission. That record holds nothing and is recovered cold; any
+  // other record without a trace is not a record of this invocation.
   if (llvm::none_of(outputBindingsOf(recorded), [](const auto &binding) {
         return !binding.artifacts.empty();
       })) {

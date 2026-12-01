@@ -2125,15 +2125,19 @@ invalid. A record under an Annealing view yields no replay. Under
 `LearnedCorrection`, every kind 7 record replays, whether or not it holds a
 trace: its freeze, checks, ranking, and traversal are deterministic, and a
 record without traces is a stopped or failed one that the rules above
-cover. A kind 0 record holds no trace exactly when its Spatial invocation
-ended before Input Admission published one: an `InternalError`, a stop
-during admission, or an `Unsupported` admission. Such a record, holding
-nothing and reporting `ExecutionFailed`, `CancelledOrTimeout`, or
-`Unsupported`, yields no replay; a kind 0 record holding nothing with any
-other status is a `CorrectionTraceMismatch`. One residual remains for both
-kinds: a record emptied of its traces and results and relabelled
-`CancelledOrTimeout` cannot be told from an honest one, because a stop can
-occur anywhere.
+cover. A Spatial invocation publishes its trace when it ends after passing
+Input Admission, and publishes none on an `InternalError` at any point, on
+a stop observed during Input Admission, or on an `Unsupported` bundle
+admission. A kind 0 record therefore holds no trace exactly in those three
+cases. Such a record, holding nothing and reporting `ExecutionFailed`,
+`CancelledOrTimeout`, or `Unsupported`, yields no replay; a kind 0 record
+holding nothing with any other status is a `CorrectionTraceMismatch`.
+
+One residual remains. A kind 0 record emptied of its traces and results
+and relabelled with any of those three statuses cannot be told from an
+honest one, and neither can a kind 7 record emptied and relabelled
+`CancelledOrTimeout`, because a stop can occur anywhere. The kind 7
+`ExecutionFailed` case is covered by the failure-point rule above.
 
 `replayCandidateGeneratorFinalizedWorkRecord` replays one finalized-work
 record: it decodes the record without adopting contracted inputs and
