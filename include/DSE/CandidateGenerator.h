@@ -611,14 +611,28 @@ using CandidateGeneratorImportWithExecutionFunction =
         const external_tool::ExternalToolInvocationExecutionObservation &,
         const ArtifactStore &, const BlobStore &);
 
+/// Re-executes one recorded in-process invocation from the decisions its
+/// recorded outputs carry, without adopting the contracted inputs, and
+/// returns the replayed result only when it reproduces the record. A record
+/// that carries no replayable decisions yields no result. The provider owns
+/// which records it can replay and the typed failure classes.
+using CandidateGeneratorReplayFunction =
+    llvm::Expected<std::optional<CandidateGeneratorProviderResult>> (*)(
+        llvm::ArrayRef<CandidateGeneratorInputBinding>,
+        const ResolvedCandidateGeneratorBinding &,
+        const CandidateGeneratorProviderResult &, const ArtifactStore &,
+        const BlobStore &, const CandidateGeneratorInvocationView &);
+
 /// The closed provider implementation forms. The registered form must match
-/// the descriptor's provider form exactly.
+/// the descriptor's provider form exactly. An in-process provider may also
+/// replay its recorded invocations.
 struct CandidateGeneratorInProcessProvider final {
   CandidateGeneratorProviderFunction invoke;
+  CandidateGeneratorReplayFunction replay = nullptr;
 
   friend bool operator==(const CandidateGeneratorInProcessProvider &lhs,
                          const CandidateGeneratorInProcessProvider &rhs) {
-    return lhs.invoke == rhs.invoke;
+    return lhs.invoke == rhs.invoke && lhs.replay == rhs.replay;
   }
 };
 
@@ -675,6 +689,22 @@ invokeCandidateGenerator(llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
                          const ResolvedCandidateGeneratorBinding &binding,
                          const ArtifactStore &store, const BlobStore &blobs,
                          const CandidateGeneratorInvocationView &invocation);
+
+/// Lineage replay of one recorded in-process invocation: validates the input
+/// bindings without adopting contracted inputs, re-executes the registered
+/// provider's replay from the decisions the record carries, validates the
+/// replayed result like a live one, and requires the record's lineage to
+/// equal the replayed lineage. The provider requires the record's status,
+/// outputs, and work as its replay contract defines; a mismatch is its typed
+/// failure. No result means the provider declares no replay or the record
+/// carries no replayable decisions.
+llvm::Expected<std::optional<CandidateGeneratorProviderResult>>
+replayCandidateGeneratorInvocation(
+    llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
+    const ResolvedCandidateGeneratorBinding &binding,
+    const CandidateGeneratorProviderResult &recorded,
+    const ArtifactStore &store, const BlobStore &blobs,
+    const CandidateGeneratorInvocationView &invocation = {});
 
 llvm::Error validateCandidateGeneratorWorkSummary(
     CandidateGeneratorDescriptorRef descriptor,

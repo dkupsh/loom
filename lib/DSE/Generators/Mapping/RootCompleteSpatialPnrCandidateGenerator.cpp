@@ -12,6 +12,7 @@
 #include "Mapping/Artifact/MappingArtifact.h"
 #include "Mapping/Artifact/MappingConstraintSet.h"
 #include "Mapping/Artifact/SpatialMappingHardwareDemand.h"
+#include "PnR/CorrectionObservation.h"
 #include "PnR/FabricTopologyQualityDiagnostic.h"
 #include "PnR/MappingObjective.h"
 #include "PnR/PnrDerivedContext.h"
@@ -118,16 +119,10 @@ const CandidateGeneratorOwnerFeedbackPayloadContract feedbackContract{
     ::loom::mapping::spatialGraphBoundaryEndpointHallFeedbackSchemaBytes(),
     validateGraphBoundaryFeedback};
 
-llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
-    llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
-    const ResolvedCandidateGeneratorBinding &binding,
-    const ArtifactStore &store, const BlobStore &blobs,
-    const CandidateGeneratorInvocationView &invocation);
-
 const CandidateGeneratorDescriptor descriptor{
     rootCompleteSpatialPnrCandidateGeneratorKind,
     "mapping.root_complete_spatial_pnr",
-    "loom.mapping.root_complete_spatial_pnr.generator.v32",
+    "loom.mapping.root_complete_spatial_pnr.generator.v35",
     inputSlots,
     outputSlots,
     ResolvedDseConfigViewContract{
@@ -143,7 +138,7 @@ const CandidateGeneratorDescriptor descriptor{
 const CandidateGeneratorDescriptor stagedDescriptor{
     rootCompleteSpatialPnrCandidateGeneratorKind,
     "mapping.root_complete_spatial_pnr",
-    "loom.mapping.root_complete_spatial_pnr.generator.v33",
+    "loom.mapping.root_complete_spatial_pnr.generator.v36",
     stagedInputSlots,
     stagedOutputSlots,
     ResolvedDseConfigViewContract{
@@ -213,6 +208,9 @@ struct PreparedTechCandidate final {
   std::optional<::loom::pnr::SpatialCandidateInitializerPreference> preference;
   std::optional<ActiveRouteRank> routeRank;
   ::loom::pnr::SpatialPathFinderSeedHandoffHandle canonicalSeed;
+  /// Under lineage replay, the recorded trace of this candidate's Spatial
+  /// invocation, if the record holds one.
+  std::optional<ArtifactRootReference> recordedTrace;
   /// Derived once per first-verified invocation; see
   /// TechPhysicalOccurrenceDemand.
   std::uint64_t physicalOccurrenceDemand = 0;
@@ -628,10 +626,14 @@ accumulateWorkSummary(llvm::ArrayRef<CandidateGeneratorWorkUnitSummary> source,
   return llvm::Error::success();
 }
 
+/// Charges a ranking seed the formal owner did not consume. A seed whose
+/// construction the execution control interrupted leaves its attempt planned
+/// and unconsumed; that is an interruption, never an execution failure.
 llvm::Error accountUnconsumedSeedHandoff(
     const ::loom::pnr::SpatialPathFinderSeedHandoffHandle &handoff,
     std::vector<CandidateGeneratorWorkUnitSummary> &workSummary,
-    ActiveProblemCacheStatistics &statistics, bool &executionFailed) {
+    ActiveProblemCacheStatistics &statistics, bool &executionFailed,
+    bool &interrupted) {
   if (!handoff || handoff->consumed)
     return llvm::Error::success();
   if (handoff->seed.has_value() == handoff->failure.has_value())
@@ -655,54 +657,56 @@ llvm::Error accountUnconsumedSeedHandoff(
       handoff->workSummary.plannedNegotiationIterations;
   const std::vector<CandidateGeneratorWorkUnitSummary> handoffSummary =
       spatialPnrCandidateGeneratorWorkSummary(accounting);
-  executionFailed |=
-      (handoff->failure && handoff->workSummary.seedAttempts == 0) ||
+  bool interruptedSeed = false;
+  if (handoff->failure) {
+    llvm::Error rest = llvm::handleErrors(
+        std::move(*handoff->failure),
+        [&](const ::loom::pnr::SpatialPathFinderClosureFailure &failure) {
+          interruptedSeed =
+              failure.kind() ==
+              ::loom::pnr::SpatialPathFinderClosureFailure::Kind::Interrupted;
+        });
+    llvm::consumeError(std::move(rest));
+    handoff->failure.reset();
+  }
+  const bool unfinished =
+      (!handoff->seed && handoff->workSummary.seedAttempts == 0) ||
       llvm::any_of(handoffSummary, [](const auto &unit) {
         return unit.planned != unit.consumed;
       });
-  if (handoff->failure) {
-    llvm::consumeError(std::move(*handoff->failure));
-    handoff->failure.reset();
-  }
+  if (interruptedSeed)
+    interrupted = true;
+  else
+    executionFailed |= unfinished;
   handoff->seed.reset();
   handoff->consumed = true;
   ++statistics.rankSeedHandoffConsumedCount;
   return accumulateWorkSummary(handoffSummary, workSummary);
 }
 
-llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
-    llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
-    const ResolvedCandidateGeneratorBinding &binding,
-    const ArtifactStore &store, const BlobStore &blobs,
-    const CandidateGeneratorInvocationView &invocation) {
-  auto config = ::loom::pnr::adoptResolvedSpatialPnrConfigView(
-      ::loom::pnr::resolvedSpatialPnrConfigSchemaDescriptorBytes(),
-      binding.canonicalConfigBytes(), binding.configDigest());
-  if (!config)
-    return config.takeError();
+/// The correction input of the Spatial invocations of one kind 7
+/// invocation: the adopted policy for inference, or the recorded traces for
+/// lineage replay. Neither is set under Annealing.
+struct RootCompleteCorrection final {
+  std::optional<::loom::pnr::SpatialPnrCorrectionInputs> policy;
+  const RecordedSpatialCorrectionTraces *replay = nullptr;
+};
 
-  const bool staged = binding.descriptorRef() == stagedDescriptor.reference();
+llvm::Expected<CandidateGeneratorProviderResult> runRootCompleteProvider(
+    llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
+    const ::loom::pnr::ResolvedPnrConfigView &config, bool staged,
+    const ArtifactStore &store,
+    const CandidateGeneratorInvocationView &invocation,
+    const RootCompleteCorrection &correction) {
   CorrectionTraceOutputs traces;
-  std::optional<::loom::pnr::SpatialPnrCorrectionInputs> correction;
-  if (staged) {
+  if (staged)
     traces.emplace();
-    constexpr CandidateGeneratorInputSlotRef slot(PolicyBundleInput);
-    auto policy = admitSpatialPolicyBundle(
-        *config, invocation.adoptedBundles(slot), slot);
-    if (!policy)
-      return policy.takeError();
-    if (*policy)
-      correction.emplace(::loom::pnr::SpatialPnrCorrectionInputs{
-          std::move(**policy), std::nullopt, {}});
-  }
+  const bool learned = config.policy().search.correctionPolicy() != nullptr;
   const bool firstVerifiedCandidate =
-      config->policy().search.completionGoal ==
+      config.policy().search.completionGoal ==
       ResolvedPnrCompletionGoal::FirstVerifiedCandidate;
-  // Learned correction accepts no transferred ranking seed. Only the
-  // first-verified order, which routes nothing speculatively, admits it;
-  // the exhaustive goal needs the learned ranking path.
-  if (config->policy().search.correctionPolicy() &&
-      (!correction || !firstVerifiedCandidate))
+  // The public registry shape has no policy input for learned correction.
+  if (learned && !correction.policy && !correction.replay)
     return CandidateGeneratorProviderResult{
         incomplete(CandidateGeneratorIncompleteReason::Unsupported, {}, traces),
         spatialPnrCandidateGeneratorWorkSummary({})};
@@ -775,6 +779,7 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
   std::vector<CandidateGeneratorWorkUnitSummary> workSummary =
       spatialPnrCandidateGeneratorWorkSummary({});
   bool rankExecutionFailed = false;
+  bool rankInterrupted = false;
   const std::optional<std::uint64_t> maximumOutputs =
       invocation.maximumOutputArtifacts(CandidateGeneratorOutputSlotRef(0));
   const auto applyOutputDemand = [&] {
@@ -792,7 +797,8 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
     for (PreparedTechCandidate &candidate : preparedCandidates)
       if (llvm::Error error = accountUnconsumedSeedHandoff(
               candidate.canonicalSeed, workSummary,
-              activeProblemCacheStatistics, rankExecutionFailed))
+              activeProblemCacheStatistics, rankExecutionFailed,
+              rankInterrupted))
         return error;
     return llvm::Error::success();
   };
@@ -810,7 +816,10 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
   // deterministic.
   struct CandidatePreparationOutcome final {
     bool cancelled = false;
+    /// The candidate holds its frozen problem after this unit.
     bool frozen = false;
+    /// This unit froze the problem, rather than an earlier preparation.
+    bool froze = false;
     bool freezeRejected = false;
     bool rankFailed = false;
     bool rankProjected = false;
@@ -829,7 +838,7 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
     const auto activeProblemBegin = std::chrono::steady_clock::now();
     auto activeProblem = ::loom::pnr::freezeSpatialPnrProblem(
         candidate.dataflow->view(), candidate.tech.view(), fabric->view(),
-        *physicalTiming, *config, candidate.constraints.view(),
+        *physicalTiming, config, candidate.constraints.view(),
         &*derivedContexts);
     outcome.constructionNanoseconds = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -907,11 +916,18 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
                   outcome.deterministicWork);
     return true;
   };
-  const auto prepareRankedCandidate =
+  // Freezes a not yet frozen candidate and, when `rank`, builds its
+  // ordinal-zero builtin seed and ranks it through the selected objective.
+  const auto prepareCandidate =
       [&](PreparedTechCandidate &candidate,
-          CandidatePreparationOutcome &outcome) {
-        freezeCandidate(candidate, outcome);
-        if (!outcome.frozen)
+          CandidatePreparationOutcome &outcome, bool rank) {
+        if (candidate.activeProblem) {
+          outcome.frozen = true;
+        } else {
+          freezeCandidate(candidate, outcome);
+          outcome.froze = outcome.frozen;
+        }
+        if (!outcome.frozen || !rank)
           return;
 
         ::loom::pnr::SpatialPathFinderSeedWorkSummary rankWork;
@@ -1037,10 +1053,13 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
                                                        {},
                                                        std::nullopt,
                                                        std::nullopt,
-                                                       nullptr});
+                                                       nullptr,
+                                                       std::nullopt});
   }
 
-  if (!firstVerifiedCandidate && !preparedCandidates.empty()) {
+  // Prepares every candidate on a bounded pool and drops the candidates
+  // whose problem did not freeze.
+  const auto prepareCandidates = [&](bool rank) -> llvm::Error {
     std::vector<CandidatePreparationOutcome> outcomes(
         preparedCandidates.size());
     const auto runUnit = [&](std::size_t ordinal) {
@@ -1048,7 +1067,7 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
         outcomes[ordinal].cancelled = true;
         return;
       }
-      prepareRankedCandidate(preparedCandidates[ordinal], outcomes[ordinal]);
+      prepareCandidate(preparedCandidates[ordinal], outcomes[ordinal], rank);
     };
     const std::uint32_t workerCount = std::max<std::uint32_t>(
         1, std::min<std::uint32_t>(
@@ -1094,20 +1113,24 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
             CandidateGeneratorIncompleteReason::CancelledOrTimeout);
         continue;
       }
-      ++activeProblemCacheStatistics.requests;
-      ++activeProblemCacheStatistics.misses;
-      saturatingAdd(activeProblemCacheStatistics.constructionNanoseconds,
-                    outcome.constructionNanoseconds);
+      if (outcome.froze || outcome.freezeRejected) {
+        ++activeProblemCacheStatistics.requests;
+        ++activeProblemCacheStatistics.misses;
+        saturatingAdd(activeProblemCacheStatistics.constructionNanoseconds,
+                      outcome.constructionNanoseconds);
+      }
       if (outcome.freezeRejected) {
         emitFreezeRejection(candidate, outcome.freezeDiagnostic);
         rememberIncomplete(
             CandidateGeneratorIncompleteReason::ProofNotEstablished);
         continue;
       }
-      saturatingAdd(activeProblemCacheStatistics.retainedBytes,
-                    outcome.retainedBytes);
-      saturatingAdd(activeProblemCacheStatistics.deterministicWork,
-                    outcome.deterministicWork);
+      if (outcome.froze) {
+        saturatingAdd(activeProblemCacheStatistics.retainedBytes,
+                      outcome.retainedBytes);
+        saturatingAdd(activeProblemCacheStatistics.deterministicWork,
+                      outcome.deterministicWork);
+      }
       if (outcome.rankProjected) {
         ++activeProblemCacheStatistics.rankProjectionCount;
         saturatingAdd(activeProblemCacheStatistics.rankProjectionNanoseconds,
@@ -1151,7 +1174,42 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
     }
     preparedCandidates.erase(preparedCandidates.begin() + retained,
                              preparedCandidates.end());
+    return llvm::Error::success();
+  };
+  // Under learned correction every candidate is frozen before ranking or
+  // search, so the policy contract's static observation checks cover every
+  // frozen problem: a failure in any one makes the invocation Unsupported.
+  if (learned && !preparedCandidates.empty()) {
+    if (llvm::Error error = prepareCandidates(false))
+      return std::move(error);
+    for (const PreparedTechCandidate &candidate : preparedCandidates) {
+      const auto &failure =
+          ::loom::pnr::correctionObservationAdmission(*candidate.activeProblem);
+      if (!failure)
+        continue;
+      ::loom::mapping_debug::emit(
+          ::loom::mapping_debug::Level::Summary,
+          ::loom::mapping_debug::Stage::SpatialPnr,
+          ::loom::mapping_debug::Event::MappingFailure,
+          [&](llvm::json::Object &fields) {
+            fields["failure_scope"] = "correction_observation_admission";
+            fields["closure_status"] = "unsupported";
+            fields["tech_mapping_input_ordinal"] =
+                static_cast<std::uint64_t>(candidate.inputOrdinal);
+            fields["tech_mapping"] =
+                formatArtifactIdentityHex(candidate.reference.artifact);
+            fields["diagnostic"] =
+                ::loom::pnr::describeCorrectionObservationFailure(*failure);
+          });
+      return CandidateGeneratorProviderResult{
+          incomplete(CandidateGeneratorIncompleteReason::Unsupported, {},
+                     traces),
+          std::move(workSummary)};
+    }
   }
+  if (!firstVerifiedCandidate && !preparedCandidates.empty())
+    if (llvm::Error error = prepareCandidates(true))
+      return std::move(error);
 
   if (rankExecutionFailed) {
     if (llvm::Error error = settleUnconsumedSeeds())
@@ -1287,7 +1345,7 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
         prepared.tech.view(),
         fabric->view(),
         *physicalTiming,
-        *config,
+        config,
         prepared.constraints.view(),
         store,
         invocationWorkerCount,
@@ -1298,8 +1356,17 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
         false,
         std::nullopt,
         invocation.executionBudget()};
-    generationInputs.preparedCanonicalSeed = prepared.canonicalSeed;
-    generationInputs.correction = correction ? &*correction : nullptr;
+    // Learned restart zero starts empty: the ranking seed stays with the
+    // adapter and is charged as ranking work when its handoff is settled.
+    if (!learned)
+      generationInputs.preparedCanonicalSeed = prepared.canonicalSeed;
+    std::optional<::loom::pnr::SpatialPnrCorrectionInputs> replayInputs;
+    if (correction.replay)
+      replayInputs.emplace(::loom::pnr::SpatialPnrCorrectionInputs{
+          std::nullopt, *prepared.recordedTrace, {}});
+    generationInputs.correction =
+        replayInputs ? &*replayInputs
+                     : (correction.policy ? &*correction.policy : nullptr);
     if (workers)
       return ::loom::pnr::generateSpatialMappings(generationInputs, *workers);
     return ::loom::pnr::generateSpatialMappings(generationInputs);
@@ -1311,8 +1378,10 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
     ++attemptedTechMappings;
     ++activeProblemCacheStatistics.requests;
     ++activeProblemCacheStatistics.hits;
+    // A replay publishes no trace; the recorded one is the replayed trace.
     if (const std::optional<ArtifactRootReference> trace =
-            spatialCorrectionTraceOf(outcome);
+            correction.replay ? prepared.recordedTrace
+                              : spatialCorrectionTraceOf(outcome);
         trace && traces)
       traces->push_back(*trace);
     if (prepared.canonicalSeed && prepared.canonicalSeed->consumed)
@@ -1326,7 +1395,7 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
         accumulateWorkSummary(invocationWorkSummary, workSummary);
     llvm::Error handoffError = accountUnconsumedSeedHandoff(
         prepared.canonicalSeed, workSummary, activeProblemCacheStatistics,
-        rankExecutionFailed);
+        rankExecutionFailed, rankInterrupted);
     return llvm::joinErrors(std::move(invocationError),
                             std::move(handoffError));
   };
@@ -1337,10 +1406,50 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
   const bool parallelFrontiers =
       !firstVerifiedCandidate && !(memoryBudget && *memoryBudget != 0) &&
       invocationWorkerCount > 1 && preparedCandidates.size() > 1;
+  // Under lineage replay every Spatial invocation the adapter runs replays
+  // its recorded trace. A candidate without a trace is a mismatch unless the
+  // record stopped. In an interrupted record it was interrupted before its
+  // trace existed; in an ExecutionFailed record the first such candidate is
+  // the InternalError that ended the record, and its result is the failure.
+  // The completion goal owns what follows, as it owns the live traversal:
+  // the exhaustive traversal invokes every candidate, so replay skips that
+  // one and replays every later trace, while the first-verified traversal
+  // stopped there, so replay stops and any later recorded trace is left
+  // unreplayed. Past a failure no result is reduced.
+  enum class ReplayStep : std::uint8_t { Execute, Skip, Stop };
+  std::optional<std::size_t> replayFailure;
+  const auto replayStep =
+      [&](PreparedTechCandidate &prepared,
+          std::size_t ordinal) -> llvm::Expected<ReplayStep> {
+    if (!correction.replay)
+      return ReplayStep::Execute;
+    prepared.recordedTrace = correction.replay->find(prepared.reference);
+    if (prepared.recordedTrace)
+      return ReplayStep::Execute;
+    if (correction.replay->failed) {
+      if (!replayFailure)
+        replayFailure = ordinal;
+    } else if (correction.replay->interrupted) {
+      rememberIncomplete(
+          CandidateGeneratorIncompleteReason::CancelledOrTimeout);
+    } else {
+      return spatialCorrectionTraceMismatch(
+          "the replay ran a Spatial invocation the record holds no trace of");
+    }
+    return firstVerifiedCandidate ? ReplayStep::Stop : ReplayStep::Skip;
+  };
   std::vector<std::optional<::loom::pnr::SpatialPnrGenerationOutcome>>
       frontierOutcomes;
   std::uint32_t sharedPoolWorkerCount = 0;
   if (parallelFrontiers) {
+    std::vector<std::uint8_t> executes(preparedCandidates.size(), 1);
+    for (std::size_t ordinal = 0; ordinal != preparedCandidates.size();
+         ++ordinal) {
+      auto step = replayStep(preparedCandidates[ordinal], ordinal);
+      if (!step)
+        return step.takeError();
+      executes[ordinal] = *step == ReplayStep::Execute;
+    }
     frontierOutcomes.resize(preparedCandidates.size());
     llvm::DefaultThreadPool workers(llvm::heavyweight_hardware_concurrency(
         static_cast<unsigned>(invocationWorkerCount)));
@@ -1359,8 +1468,9 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
               nextFrontier.fetch_add(1, std::memory_order_relaxed);
           if (ordinal >= preparedCandidates.size())
             break;
-          frontierOutcomes[ordinal] =
-              generatePreparedCandidate(preparedCandidates[ordinal], &workers);
+          if (executes[ordinal])
+            frontierOutcomes[ordinal] = generatePreparedCandidate(
+                preparedCandidates[ordinal], &workers);
         }
       });
     frontiers.wait();
@@ -1369,6 +1479,8 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
     llvm::Error accountingErrors = llvm::Error::success();
     for (std::size_t ordinal = 0; ordinal != preparedCandidates.size();
          ++ordinal) {
+      if (!frontierOutcomes[ordinal])
+        continue;
       llvm::Error error = accountGeneratedCandidate(preparedCandidates[ordinal],
                                                     *frontierOutcomes[ordinal]);
       accountingErrors =
@@ -1393,7 +1505,7 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
       ++skippedCoveredTechMappings;
       if (llvm::Error error = accountUnconsumedSeedHandoff(
               prepared.canonicalSeed, workSummary, activeProblemCacheStatistics,
-              rankExecutionFailed))
+              rankExecutionFailed, rankInterrupted))
         return std::move(error);
       continue;
     }
@@ -1412,12 +1524,36 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
           CandidateGeneratorIncompleteReason::SemanticLimitReached);
       break;
     }
+    if (parallelFrontiers && !frontierOutcomes[techOrdinal])
+      continue;
+    if (!parallelFrontiers) {
+      auto step = replayStep(prepared, techOrdinal);
+      if (!step)
+        return step.takeError();
+      if (*step == ReplayStep::Stop)
+        break;
+      if (*step == ReplayStep::Skip)
+        continue;
+    }
     ::loom::pnr::SpatialPnrGenerationOutcome outcome =
         parallelFrontiers ? std::move(*frontierOutcomes[techOrdinal])
                           : generatePreparedCandidate(prepared, nullptr);
     if (!parallelFrontiers)
       if (llvm::Error error = accountGeneratedCandidate(prepared, outcome))
         return std::move(error);
+    // A nested replay failure is the Spatial owner's typed classification.
+    if (correction.replay) {
+      if (auto *invalid =
+              std::get_if<::loom::pnr::InvalidSpatialPnrGeneration>(&outcome))
+        return llvm::make_error<SpatialCorrectionReplayFailure>(
+            std::move(*invalid));
+      if (auto *internal =
+              std::get_if<::loom::pnr::InternalSpatialPnrGeneration>(&outcome))
+        return llvm::make_error<SpatialCorrectionReplayFailure>(
+            std::move(*internal));
+      if (replayFailure && techOrdinal > *replayFailure)
+        continue;
+    }
     if (auto *generated =
             std::get_if<::loom::pnr::GeneratedSpatialMappings>(&outcome)) {
       if (auto reason = pnrGenerationIncompleteReason(generated->termination))
@@ -1526,7 +1662,10 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
                      std::make_move_iterator(interrupted->candidates.end()));
       rememberIncomplete(
           CandidateGeneratorIncompleteReason::CancelledOrTimeout);
-      if (!parallelFrontiers)
+      // The completion goal owns the traversal after an interruption: the
+      // first-verified order stops, and the exhaustive traversal invokes
+      // every prepared candidate whether it runs in parallel or serially.
+      if (firstVerifiedCandidate)
         break;
       continue;
     }
@@ -1562,7 +1701,7 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
 
   if (llvm::Error error = settleUnconsumedSeeds())
     return std::move(error);
-  if (rankExecutionFailed)
+  if (rankExecutionFailed || replayFailure)
     return executionFailedResult();
 
   applyOutputDemand();
@@ -1588,6 +1727,8 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
         fields["spatial_mapping_publication_count"] = outputs.size();
       });
 
+  if (rankInterrupted)
+    rememberIncomplete(CandidateGeneratorIncompleteReason::CancelledOrTimeout);
   if (incompleteReason)
     return CandidateGeneratorProviderResult{
         incomplete(*incompleteReason, std::move(outputs), traces),
@@ -1597,13 +1738,84 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
       encodeFeedback(graphBoundaryFeedback)};
 }
 
+llvm::Expected<::loom::pnr::ResolvedPnrConfigView>
+adoptConfig(const ResolvedCandidateGeneratorBinding &binding) {
+  return ::loom::pnr::adoptResolvedSpatialPnrConfigView(
+      ::loom::pnr::resolvedSpatialPnrConfigSchemaDescriptorBytes(),
+      binding.canonicalConfigBytes(), binding.configDigest());
+}
+
+llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
+    llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
+    const ResolvedCandidateGeneratorBinding &binding,
+    const ArtifactStore &store, const BlobStore &,
+    const CandidateGeneratorInvocationView &invocation) {
+  auto config = adoptConfig(binding);
+  if (!config)
+    return config.takeError();
+  const bool staged = binding.descriptorRef() == stagedDescriptor.reference();
+  RootCompleteCorrection correction;
+  if (staged) {
+    constexpr CandidateGeneratorInputSlotRef slot(PolicyBundleInput);
+    auto policy = admitSpatialPolicyBundle(
+        *config, invocation.adoptedBundles(slot), slot);
+    if (!policy)
+      return policy.takeError();
+    if (*policy)
+      correction.policy.emplace(::loom::pnr::SpatialPnrCorrectionInputs{
+          std::move(**policy), std::nullopt, {}});
+  }
+  return runRootCompleteProvider(inputBindings, *config, staged, store,
+                                 invocation, correction);
+}
+
+/// Lineage replay of one staged kind 7 invocation under LearnedCorrection.
+/// The adapter's freeze, static checks, ranking, and traversal are
+/// deterministic, and each nested Spatial invocation replays the recorded
+/// trace of its TechMapping without adopting the bundle.
+llvm::Expected<std::optional<CandidateGeneratorProviderResult>>
+replayRootCompleteProvider(
+    llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
+    const ResolvedCandidateGeneratorBinding &binding,
+    const CandidateGeneratorProviderResult &recorded,
+    const ArtifactStore &store, const BlobStore &,
+    const CandidateGeneratorInvocationView &invocation) {
+  auto config = adoptConfig(binding);
+  if (!config)
+    return config.takeError();
+  constexpr CandidateGeneratorInputSlotRef slot(PolicyBundleInput);
+  if (llvm::Error error = checkSpatialPolicyBundleCardinality(
+          *config, inputBindings[PolicyBundleInput].artifacts.size(), slot))
+    return std::move(error);
+  // Every learned kind 7 record replays: its freeze, checks, ranking, and
+  // traversal are deterministic, and a record without traces is a stopped or
+  // failed one whose replay follows the traversal rule.
+  if (!config->policy().search.correctionPolicy())
+    return std::nullopt;
+  auto traces = importRecordedSpatialCorrectionTraces(
+      recorded, inputBindings[PolicyBundleInput].artifacts.front(), store);
+  if (!traces)
+    return traces.takeError();
+  RootCompleteCorrection correction;
+  correction.replay = &*traces;
+  auto replayed = runRootCompleteProvider(inputBindings, *config, true, store,
+                                          invocation, correction);
+  if (!replayed)
+    return replayed.takeError();
+  if (llvm::Error error = requireSpatialReplayReproducesRecord(
+          *replayed, recorded, *traces, invocation))
+    return std::move(error);
+  return std::move(*replayed);
+}
+
 const CandidateGeneratorProvider provider{
     descriptor.reference(),
     CandidateGeneratorInProcessProvider{invokeRootCompleteProvider}};
 
 const CandidateGeneratorProvider stagedProvider{
     stagedDescriptor.reference(),
-    CandidateGeneratorInProcessProvider{invokeRootCompleteProvider}};
+    CandidateGeneratorInProcessProvider{invokeRootCompleteProvider,
+                                        replayRootCompleteProvider}};
 
 } // namespace
 

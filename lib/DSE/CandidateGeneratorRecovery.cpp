@@ -468,6 +468,37 @@ decodeRecord(llvm::ArrayRef<std::uint8_t> bytes, const DseRunKey &runKey,
       std::move(*workSummary)};
 }
 
+/// Decodes one owner record against the complete expected invocation closure
+/// and requires canonical bytes. It adopts no input and imports no output.
+llvm::Expected<CandidateGeneratorProviderResult>
+readRecord(
+    SchemaVersion recordVersion, const BlobDigest &recordDigest,
+    const DseRunKey &runKey, const WorkUnitKey &workUnit,
+    llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
+    const ResolvedCandidateGeneratorBinding &binding,
+    const BlobStore &blobStore) {
+  if (recordVersion !=
+          candidateGeneratorLegacyFinalizedWorkRecordSchemaVersion &&
+      recordVersion != candidateGeneratorFinalizedWorkRecordSchemaVersion)
+    return invalid("recovery record reference has an unsupported version");
+  auto bytes = blobStore.get(recordDigest);
+  if (!bytes)
+    return bytes.takeError();
+  auto result = decodeRecord(*bytes, runKey, workUnit, inputs, binding);
+  if (!result)
+    return result.takeError();
+  if (recordVersion ==
+          candidateGeneratorLegacyFinalizedWorkRecordSchemaVersion &&
+      std::holds_alternative<ProvenInfeasibleCandidateGeneratorResult>(
+          result->outcome))
+    return invalid(
+        "legacy recovery record reference cannot carry an infeasibility proof");
+  if (encodeRecord(runKey, workUnit, inputs, binding, *result, recordVersion) !=
+      *bytes)
+    return invalid("recovery record bytes are not canonical");
+  return result;
+}
+
 } // namespace
 
 llvm::Expected<BlobDigest> publishCandidateGeneratorFinalizedWorkRecord(
@@ -496,29 +527,37 @@ importCandidateGeneratorFinalizedWorkRecord(
     llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
     const ResolvedCandidateGeneratorBinding &binding,
     const ArtifactStore &artifactStore, const BlobStore &blobStore) {
-  auto bytes = blobStore.get(recordDigest);
-  if (!bytes)
-    return bytes.takeError();
-  auto result = decodeRecord(*bytes, runKey, workUnit, inputs, binding);
+  auto result = readRecord(recordVersion, recordDigest, runKey, workUnit,
+                          inputs, binding, blobStore);
   if (!result)
     return result.takeError();
   if (llvm::Error error = validateCandidateGeneratorProviderResult(
           inputs, binding, *result, artifactStore, blobStore))
     return std::move(error);
-  if (recordVersion !=
-          candidateGeneratorLegacyFinalizedWorkRecordSchemaVersion &&
-      recordVersion != candidateGeneratorFinalizedWorkRecordSchemaVersion)
-    return invalid("recovery record reference has an unsupported version");
-  if (recordVersion ==
-          candidateGeneratorLegacyFinalizedWorkRecordSchemaVersion &&
-      std::holds_alternative<ProvenInfeasibleCandidateGeneratorResult>(
-          result->outcome))
-    return invalid(
-        "legacy recovery record reference cannot carry an infeasibility proof");
-  if (encodeRecord(runKey, workUnit, inputs, binding, *result, recordVersion) !=
-      *bytes)
-    return invalid("recovery record bytes are not canonical");
   return result;
+}
+
+llvm::Expected<CandidateGeneratorProviderResult>
+replayCandidateGeneratorFinalizedWorkRecord(
+    SchemaVersion recordVersion, const BlobDigest &recordDigest,
+    const DseRunKey &runKey, const WorkUnitKey &workUnit,
+    llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
+    const ResolvedCandidateGeneratorBinding &binding,
+    const ArtifactStore &artifactStore, const BlobStore &blobStore,
+    const CandidateGeneratorInvocationView &invocation) {
+  auto recorded = readRecord(recordVersion, recordDigest, runKey, workUnit,
+                             inputs, binding, blobStore);
+  if (!recorded)
+    return recorded.takeError();
+  auto replayed = replayCandidateGeneratorInvocation(
+      inputs, binding, *recorded, artifactStore, blobStore, invocation);
+  if (!replayed)
+    return replayed.takeError();
+  if (*replayed)
+    return std::move(**replayed);
+  return importCandidateGeneratorFinalizedWorkRecord(
+      recordVersion, recordDigest, runKey, workUnit, inputs, binding,
+      artifactStore, blobStore);
 }
 
 } // namespace loom::dse

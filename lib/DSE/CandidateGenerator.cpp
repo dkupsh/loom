@@ -1227,6 +1227,60 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeCandidateGenerator(
   return result;
 }
 
+llvm::Expected<std::optional<CandidateGeneratorProviderResult>>
+replayCandidateGeneratorInvocation(
+    llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
+    const ResolvedCandidateGeneratorBinding &binding,
+    const CandidateGeneratorProviderResult &recorded,
+    const ArtifactStore &store, const BlobStore &blobs,
+    const CandidateGeneratorInvocationView &invocation) {
+  fabric::FabricArtifactImportSession fabricImportSession;
+  const CandidateGeneratorDescriptor *descriptor =
+      binding.descriptorRef().descriptor();
+  if (!descriptor)
+    return invalid("binding references an unregistered descriptor");
+  if (llvm::Error error = validateCandidateGeneratorInputBindings(
+          binding.descriptorRef(), inputBindings))
+    return std::move(error);
+  std::optional<CandidateGeneratorProviderImplementation> implementation =
+      lookupProviderImplementation(binding.descriptorRef());
+  const auto *inProcess =
+      implementation
+          ? std::get_if<CandidateGeneratorInProcessProvider>(&*implementation)
+          : nullptr;
+  if (!inProcess || !inProcess->replay)
+    return std::nullopt;
+  auto result = inProcess->replay(inputBindings, binding, recorded, store,
+                                  blobs, invocation);
+  if (!result)
+    return result.takeError();
+  if (!*result)
+    return std::nullopt;
+  CandidateGeneratorProviderResult &replayed = **result;
+  if (llvm::Error error = validateProviderResult(
+          *descriptor, binding, inputBindings, replayed, store, blobs,
+          fabricImportSession))
+    return std::move(error);
+  // The replayed lineage is validated, so equality validates the record's.
+  const auto lineage = [](const CandidateGeneratorProviderResult &provided)
+      -> llvm::ArrayRef<CandidateGeneratorLineageEdge> {
+    return std::visit(
+        [](const auto &outcome) -> llvm::ArrayRef<CandidateGeneratorLineageEdge> {
+          using T = std::decay_t<decltype(outcome)>;
+          if constexpr (std::is_same_v<T,
+                                       ProvenInfeasibleCandidateGeneratorResult>)
+            return {};
+          else
+            return outcome.lineageEdges;
+        },
+        provided.outcome);
+  };
+  if (lineage(replayed) != lineage(recorded))
+    return invalid("replayed lineage differs from the recorded lineage");
+  replayed.dispatched = true;
+  return result;
+}
+
 llvm::Expected<external_tool::PreparedExternalToolInvocation>
 prepareCandidateGeneratorInvocation(
     llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,

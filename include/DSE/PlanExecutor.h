@@ -111,6 +111,17 @@ resumeDsePlan(const ResolvedDseConfigView &view, const DseRunClosure &closure,
               const BlobStore &blobs,
               InvocationManifestRetention manifestRetention);
 
+/// Lineage replay of a recorded run's Generate work from its journal. Every
+/// Generate node needs a terminal in-process record. A record that carries
+/// replayable decisions is re-executed without adopting contracted inputs
+/// and must be reproduced; any other record is recovered cold. The journal
+/// is not modified. A plan with Promote nodes is refused.
+llvm::Expected<DsePlanExecutionResult>
+replayDsePlanJournal(const ResolvedDseConfigView &view,
+                     const DseRunClosure &closure,
+                     const ExecutionJournal &journal,
+                     const ArtifactStore &store, const BlobStore &blobs);
+
 namespace detail {
 
 struct DseGenerateExecutionTask final {

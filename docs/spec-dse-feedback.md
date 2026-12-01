@@ -2024,7 +2024,7 @@ the ordinary TechMapping owner explicitly.
 
 The built-in root-complete Spatial PnR generator composes the next boundary in
 the same typed plan. Its implementation semantic identity is
-`loom.mapping.root_complete_spatial_pnr.generator.v32`; the direct constrained
+`loom.mapping.root_complete_spatial_pnr.generator.v35`; the direct constrained
 Spatial provider uses `loom.mapping.spatial_pnr.generator.v23`. It consumes the
 finite TechMapping output and the same exact Fabric Artifact. Each `T` already
 binds one unique Canonical Dataflow identity, so the descriptor strictly
@@ -2056,16 +2056,96 @@ Under `LearnedCorrection`, a staged generator's output also contains the
 `SpatialCorrectionTrace` of every Spatial invocation it ran. The trace output
 slot is `Complete`: plan admission refuses any bounded consumer of it.
 
-The following behavior is not yet available. It arrives when registry 3.5
-becomes public for every kind:
+The staged descriptors of kinds 0 and 7 already carry the root-complete
+adapter's learned ranking path, its pre-ranking observation checks, and
+lineage replay from recorded traces, all described below. The following
+behavior is not yet available. It arrives when registry 3.5 becomes public
+for every kind:
 
 * Every plan builder and caller binds `policy_bundle` explicitly, including
   the joint-application and FU reverse-synthesis builders.
-* Lineage validation and journal replay re-run recorded invocations with
-  their traces, so replayed outputs equal the recorded ones without repeating
-  policy inference.
-* The root-complete adapter's learned ranking path and the pre-ranking
-  observation checks described below.
+* Kind 20 and its nested replay, together with its implementation.
+
+**Lineage replay.** A staged kind 0 or kind 7 invocation under
+`LearnedCorrection` can be replayed from its record through
+`replayCandidateGeneratorInvocation`, without policy inference. Replay is a
+separate entry for lineage validation; cold recovery and journal resume are
+unchanged. Replay does not adopt `policy_bundle`: it applies the bundle
+cardinality rule to the bound reference only, so it needs no policy runtime
+and no bundle payload. Each Spatial invocation the replay runs takes the
+recorded `SpatialCorrectionTrace` whose `tech_mapping` root is that
+invocation's TechMapping, and replays it under
+[Decision Trace](spec-pnr-provider-learned-correction.md#decision-trace).
+Kind 7 recomputes its freeze, observation checks, ranking, and traversal,
+which are deterministic, so nested invocations replay in the recorded order.
+The replayed outcome class, incomplete reason, every output slot, and the
+lineage must equal the record's; the replayed result is validated like a
+live one, so lineage equality also validates the record's lineage. So must
+the work summary, unless the record is interrupted or `ExecutionFailed` or
+holds an `Interrupted` or `SuffixFailed` slot, whose work replay does not
+execute again.
+
+A Spatial invocation without a trace is a mismatch unless the record
+stopped. In an interrupted record, it was interrupted before its trace
+existed. In an `ExecutionFailed` record, the first such invocation is the
+Spatial `InternalError` that ended the record, since an `InternalError`
+publishes no trace; replay ends the record there as `ExecutionFailed` with
+the outputs reduced before it. The completion goal owns what replay does
+next, as it owns the live traversal. The exhaustive traversal invokes every
+prepared `T` whether it runs in parallel or serially, so replay skips that
+invocation and replays every later trace, reducing no result past a
+failure. The first-verified traversal stops there, so replay stops at that
+invocation, and a recorded trace of any later invocation is a mismatch.
+
+The record does not name the invocation that failed, so replay accepts the
+failure point it finds without reproducing the `InternalError`. Two
+consequences follow. A record from which every trace and result past some
+invocation was removed and that was then relabelled `ExecutionFailed`
+replays as that failure. And an honest exhaustive record in which a stop
+during one invocation's Spatial Input Admission preceded another
+invocation's `InternalError` has two invocations without a trace: replay
+takes the interrupted one as the failure point, so when an invocation
+between them reduced a result, replay refuses the honest record as an
+`InternalError`.
+
+Failures reuse the Spatial owner's replay classes:
+
+* `Invalid` with reason `CorrectionTraceMismatch` when the recorded traces
+  are not a record of the invocation: a nested replay mismatch, a trace
+  naming another bundle, two traces for one TechMapping, a Spatial invocation
+  the record holds no trace of, or a trace the replay never ran. A trace that
+  fails import is `Invalid` at trace admission.
+* `InternalError` when every nested replay matches but the invocation yields
+  another result, and for a nested replay `InternalError`.
+* `Interrupted` when the replay's own execution control stops it. The
+  record is then unverified; the replay never reports success.
+
+A record whose lineage differs from the replayed lineage is refused as
+invalid. A record under an Annealing view yields no replay. Under
+`LearnedCorrection`, every kind 7 record replays, whether or not it holds a
+trace: its freeze, checks, ranking, and traversal are deterministic, and a
+record without traces is a stopped or failed one that the rules above
+cover. A Spatial invocation publishes its trace when it ends after passing
+Input Admission, and publishes none on an `InternalError` at any point, on
+a stop observed during Input Admission, or on an `Unsupported` bundle
+admission. A kind 0 record therefore holds no trace exactly in those three
+cases. Such a record, holding nothing and reporting `ExecutionFailed`,
+`CancelledOrTimeout`, or `Unsupported`, yields no replay; a kind 0 record
+holding nothing with any other status is a `CorrectionTraceMismatch`.
+
+One residual remains. A kind 0 record emptied of its traces and results
+and relabelled with any of those three statuses cannot be told from an
+honest one, and neither can a kind 7 record emptied and relabelled
+`CancelledOrTimeout`, because a stop can occur anywhere. The kind 7
+`ExecutionFailed` case is covered by the failure-point rule above.
+
+`replayCandidateGeneratorFinalizedWorkRecord` replays one finalized-work
+record: it decodes the record without adopting contracted inputs and
+replays it, and recovers a record without replayable decisions through the
+strict importer, as cold recovery does. `replayDsePlanJournal` replays a
+recorded run's Generate work from its journal through that entry. Every
+replayed result must also match the journal's status and output roots. The
+journal is only read, and a plan with Promote nodes is refused.
 
 Two other paths reach these generators indirectly:
 
@@ -2122,21 +2202,41 @@ under any other slot search, as the typed
 `Invalid`.
 
 Before it prepares any ranking seed, the root-complete adapter completes
-those checks. Once its learned ranking path exists, under
-`LearnedCorrection` it also completes both static
-observation checks of the policy contract on every frozen problem. Either
-`OutOfCatalog` or `ObservationUnrepresentable { member }` makes the whole
-adapter invocation `Unsupported` before ranking or search.
+those checks. Under `LearnedCorrection`, under either completion goal, it
+then freezes every prepared `T` and completes both static observation checks
+of the policy contract on every frozen problem. Either `OutOfCatalog` or
+`ObservationUnrepresentable { member }` makes the whole adapter invocation
+`Unsupported` before ranking or search, with no work and no trace. Because
+every `T` is frozen first, a freeze rejection under `FirstVerifiedCandidate`
+counts even for a `T` the traversal would have skipped once its graphs were
+covered: it makes an otherwise completed result
+`Incomplete(ProofNotEstablished)`. Annealing keeps the lazy first-verified
+freeze.
 
 The bundle is an ordinary exact Artifact plan input.
 
 The root-complete adapter preserves the resolved completion goal. Under
 `ExhaustConfiguredWork`, it may construct an initial routed candidate for each
 prepared `T`, rank those candidates through the selected Spatial objective,
-and traverse the resulting complete quality order. Every prepared `T` executes
+and traverse the resulting complete quality order. Under `LearnedCorrection`
+this is the **learned ranking path**:
+
+* the adapter builds the ordinal-zero builtin seed for each prepared `T`;
+* it ranks the prepared `T` by that seed's selected Spatial objective;
+* it never transfers the seed, so learned restart zero starts empty; and
+* it charges the seed as executed ranking work, as for any seed it does not
+  hand off.
+
+Every prepared `T` executes
 its configured restart sequence even when an earlier candidate already
 covers the same graph references. Graph coverage and output retention do not
-truncate exhaustive work or create unexecuted planned slots. Under
+truncate exhaustive work or create unexecuted planned slots. An interruption
+does not end the exhaustive traversal either: every prepared `T` is still
+invoked and observes the interruption at its own boundary, whether the
+traversal runs in parallel or serially, so the scheduling never decides
+which invocations a record holds. An interruption is never an execution failure: a ranking seed whose
+construction the execution control interrupted leaves its seed attempt
+planned and unconsumed, and the invocation is `CancelledOrTimeout`. Under
 `FirstVerifiedCandidate`, candidate quality outside the verified prefix is not
 part of the requested result. The adapter therefore performs no speculative
 routing for ordering. The delegated Spatial restart owner may execute bounded
@@ -2904,18 +3004,19 @@ public and staged paths cannot drift apart.
 
 The staged kind 0 (implementation semantic identity
 `loom.mapping.spatial_pnr.generator.v24`) and kind 7
-(`loom.mapping.root_complete_spatial_pnr.generator.v33`) add the
+(`loom.mapping.root_complete_spatial_pnr.generator.v36`) add the
 `policy_bundle` slot as their last input slot and a `correction_trace` output
 in slot 1: `ZeroOrOne` for kind 0, and `FiniteSet` for kind 7, which holds the
 trace of every Spatial invocation it runs. The trace output is `Complete`:
 plan admission refuses a bounded join over it, and a downstream selection
-bounds what a plan consumes. The staged descriptors still declare the public
-nine-row Spatial work catalog. The correction-step work row, trace-based
-journal replay, and the learned ranking path are not part of the staged
-shapes: under the staged kind 7, learned correction is admitted only with the
-`FirstVerifiedCandidate` completion goal, which transfers no ranking seed, and
-under `ExhaustConfiguredWork` the invocation is `Unsupported`. One change
-promotes 3.5 to public for every kind, removes the 3.4 shapes and the staged
+bounds what a plan consumes. The staged kind 7 admits learned correction
+under both completion goals through its learned ranking path and
+pre-ranking observation checks, and both staged kinds declare lineage
+replay from their recorded traces. The staged descriptors still declare the
+public nine-row Spatial work catalog. The correction-step work row is not
+part of the staged shapes: a replayed slot's correction steps already follow
+from its recorded decisions. One change promotes 3.5 to public for every
+kind, adds the correction-step row, removes the 3.4 shapes and the staged
 namespace, and binds `policy_bundle` explicitly in every plan builder.
 The registry version
 fixes the entire descriptor, including its implementation semantic identity;

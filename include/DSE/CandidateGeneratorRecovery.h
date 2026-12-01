@@ -48,6 +48,20 @@ importCandidateGeneratorFinalizedWorkRecord(
     const ResolvedCandidateGeneratorBinding &binding,
     const ArtifactStore &artifactStore, const BlobStore &blobStore);
 
+/// Lineage replay of one owner record. The record is decoded against the
+/// complete expected invocation closure without adopting contracted inputs,
+/// and replayCandidateGeneratorInvocation re-executes it, so replay needs no
+/// policy runtime and no bundle payload. A record that carries no replayable
+/// decisions is recovered by importCandidateGeneratorFinalizedWorkRecord.
+llvm::Expected<CandidateGeneratorProviderResult>
+replayCandidateGeneratorFinalizedWorkRecord(
+    SchemaVersion recordVersion, const BlobDigest &recordDigest,
+    const DseRunKey &runKey, const WorkUnitKey &workUnit,
+    llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
+    const ResolvedCandidateGeneratorBinding &binding,
+    const ArtifactStore &artifactStore, const BlobStore &blobStore,
+    const CandidateGeneratorInvocationView &invocation = {});
+
 } // namespace loom::dse
 
 #endif // LOOM_DSE_CANDIDATEGENERATORRECOVERY_H

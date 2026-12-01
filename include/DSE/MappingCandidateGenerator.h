@@ -7,6 +7,11 @@
 
 #include <array>
 #include <optional>
+#include <string>
+#include <system_error>
+#include <utility>
+#include <variant>
+#include <vector>
 
 namespace loom::dse {
 
@@ -45,11 +50,17 @@ inline constexpr CandidateGeneratorOutputSlotRef
 CandidateGeneratorOutputSlotDescriptor
 spatialCorrectionTraceOutputSlotDescriptor(PlanValueCardinality cardinality);
 
-/// The descriptor callback's check of the adopted `policy_bundle`: the
-/// bundle cardinality rule of Spatial Input Admission against the resolved
-/// Spatial PnR config view. Returns the adopted bundle that every Spatial
-/// invocation receives, or none under Annealing.
-/// A violation is CandidateGeneratorInvalidInput naming that slot.
+/// The bundle cardinality rule of Spatial Input Admission against the
+/// resolved Spatial PnR config view, over the bound `policy_bundle` count:
+/// exactly one under LearnedCorrection and none otherwise. A violation is
+/// CandidateGeneratorInvalidInput naming that slot.
+llvm::Error checkSpatialPolicyBundleCardinality(
+    const ::loom::pnr::ResolvedPnrConfigView &config, std::size_t boundCount,
+    CandidateGeneratorInputSlotRef slot);
+
+/// The descriptor callback's check of the adopted `policy_bundle` under
+/// checkSpatialPolicyBundleCardinality. Returns the adopted bundle that every
+/// Spatial invocation receives, or none under Annealing.
 llvm::Expected<std::optional<::loom::pnr::SpatialCorrectionPolicyInput>>
 admitSpatialPolicyBundle(
     const ::loom::pnr::ResolvedPnrConfigView &config,
@@ -65,6 +76,75 @@ void bindSpatialCorrectionTraceOutput(
     std::vector<ArtifactRootReference> traces,
     std::vector<CandidateGeneratorOutputBinding> &outputs,
     std::vector<CandidateGeneratorLineageEdge> &lineage);
+
+/// A staged Spatial generator's lineage replay ended in the Spatial owner's
+/// replay classification: Invalid, with reason `CorrectionTraceMismatch` when
+/// the recorded traces are not a record of the replayed invocation;
+/// InternalError when matching decisions yield another result; or
+/// Interrupted when the replay's own execution control stopped it, which
+/// leaves the record unverified.
+class SpatialCorrectionReplayFailure final
+    : public llvm::ErrorInfo<SpatialCorrectionReplayFailure> {
+public:
+  static char ID;
+  using Outcome = std::variant<::loom::pnr::InvalidSpatialPnrGeneration,
+                               ::loom::pnr::InternalSpatialPnrGeneration,
+                               ::loom::pnr::InterruptedSpatialPnrGeneration>;
+
+  explicit SpatialCorrectionReplayFailure(Outcome outcome)
+      : outcome_(std::move(outcome)) {}
+
+  const Outcome &outcome() const { return outcome_; }
+  void log(llvm::raw_ostream &stream) const override;
+  std::error_code convertToErrorCode() const override;
+
+private:
+  Outcome outcome_;
+};
+
+/// The `CorrectionTraceMismatch` replay failure.
+llvm::Error spatialCorrectionTraceMismatch(std::string diagnostic);
+
+/// The recorded SpatialCorrectionTraces of one staged invocation, indexed by
+/// the TechMapping root each recorded Spatial invocation ran.
+struct RecordedSpatialCorrectionTraces final {
+  std::vector<std::pair<ArtifactRootReference, ArtifactRootReference>>
+      byTechMapping;
+  /// The record is interrupted: a Spatial invocation without a trace was
+  /// interrupted before its trace existed.
+  bool interrupted = false;
+  /// The record is ExecutionFailed: the first Spatial invocation without a
+  /// trace ended in an InternalError, which publishes no trace.
+  bool failed = false;
+  /// Replay reproduces the recorded work exactly when the record is neither
+  /// interrupted nor failed and every recorded slot is `Completed`: an
+  /// InternalError, Interrupted, or SuffixFailed slot is not executed again.
+  bool reproducesWork = false;
+
+  std::optional<ArtifactRootReference>
+  find(const ArtifactRootReference &techMapping) const;
+};
+
+/// Strictly imports the recorded trace output of a staged invocation bound to
+/// `policyBundle`. A trace that fails import is the Spatial owner's Invalid
+/// trace admission; a trace naming another bundle, or two traces for one
+/// TechMapping, is `CorrectionTraceMismatch`.
+llvm::Expected<RecordedSpatialCorrectionTraces>
+importRecordedSpatialCorrectionTraces(
+    const CandidateGeneratorProviderResult &recorded,
+    const ArtifactRootReference &policyBundle, const ArtifactStore &store);
+
+/// Requires a replayed staged Spatial result to reproduce its record. A
+/// replay its own execution control stopped is the Interrupted failure. The
+/// replay must have run exactly the recorded traces, or the record is a
+/// `CorrectionTraceMismatch`. The outcome class and incomplete reason, every
+/// output slot, and, when `traces.reproducesWork`, the work summary must
+/// match, or the replay is an InternalError.
+llvm::Error requireSpatialReplayReproducesRecord(
+    const CandidateGeneratorProviderResult &replayed,
+    const CandidateGeneratorProviderResult &recorded,
+    const RecordedSpatialCorrectionTraces &traces,
+    const CandidateGeneratorInvocationView &invocation);
 
 /// Binds the input slots of the selected registry shape. A policy bundle
 /// needs a shape that declares `policy_bundle`.

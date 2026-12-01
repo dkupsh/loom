@@ -16,6 +16,9 @@ def main(site, fixture, mapping_fixture, author, dse_test, work):
     report = json.loads(
         subprocess.check_output([fixture, artifacts, "--corpus"], text=True))
     report["bundles"] = {"valid": valid, "wrong": wrong, "other": other}
+    # A problem whose frozen observation is unrepresentable.
+    report["wide"] = json.loads(
+        subprocess.check_output([fixture, artifacts, "--trace"], text=True))["wide"]
     routed = work / "routed.json"
     subprocess.run(
         [mapping_fixture, "correction-policy-fixture", artifacts, work / "blobs",

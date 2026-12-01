@@ -1,7 +1,9 @@
 // The staged registry 3.5 Spatial generators (kinds 0 and 7) with a learned
 // correction policy bundle: the generator-boundary import and its handoff,
-// trace outputs, resolved plan identity, the plan executor, and cold
-// recovery.
+// trace outputs, the root-complete learned ranking path and static
+// observation checks, resolved plan identity, the plan executor, cold
+// recovery, and lineage replay from recorded traces. The `replay` mode
+// replays a journal another process recorded, without a policy runtime.
 
 #include "Common/ArtifactStore.h"
 #include "Common/BlobStore.h"
@@ -26,6 +28,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <functional>
 #include <optional>
@@ -164,6 +167,7 @@ struct Fixture final {
   ArtifactRootReference bundle;
   ArtifactRootReference otherBundle;
   ArtifactRootReference wrongContract;
+  Problem wide;
 };
 
 constexpr CandidateGeneratorInputSlotRef directPolicySlot(5);
@@ -224,6 +228,123 @@ void requireBundleTraces(llvm::ArrayRef<ArtifactRootReference> traces,
           context + " did not publish one trace per Spatial invocation");
 }
 
+/// One result with the Artifacts of one output slot replaced; the lineage
+/// keeps exactly the edges of the remaining outputs.
+CandidateGeneratorProviderResult
+withSlot(CandidateGeneratorProviderResult result,
+         CandidateGeneratorOutputSlotRef slot,
+         std::vector<ArtifactRootReference> artifacts) {
+  std::visit(
+      [&](auto &outcome) {
+        using T = std::decay_t<decltype(outcome)>;
+        if constexpr (!std::is_same_v<T,
+                                      ProvenInfeasibleCandidateGeneratorResult>) {
+          auto &bindings =
+              [&]() -> std::vector<CandidateGeneratorOutputBinding> & {
+            if constexpr (std::is_same_v<T, IncompleteCandidateGeneratorResult>)
+              return outcome.retainedOutputBindings;
+            else
+              return outcome.outputBindings;
+          }();
+          bindings[slot.ordinal()].artifacts = artifacts;
+          llvm::erase_if(outcome.lineageEdges, [&](const auto &edge) {
+            return edge.outputSlot == slot &&
+                   !llvm::is_contained(artifacts, edge.output);
+          });
+        }
+      },
+      result.outcome);
+  return result;
+}
+
+/// The same record, stopped with `reason`.
+CandidateGeneratorProviderResult
+stoppedRecord(const CandidateGeneratorProviderResult &result,
+              CandidateGeneratorIncompleteReason reason) {
+  std::vector<CandidateGeneratorOutputBinding> outputs;
+  std::vector<CandidateGeneratorLineageEdge> lineage;
+  std::visit(
+      [&](const auto &outcome) {
+        using T = std::decay_t<decltype(outcome)>;
+        if constexpr (std::is_same_v<T, IncompleteCandidateGeneratorResult>)
+          outputs = outcome.retainedOutputBindings;
+        else if constexpr (std::is_same_v<T, CompletedCandidateGeneratorResult>)
+          outputs = outcome.outputBindings;
+        if constexpr (!std::is_same_v<T,
+                                      ProvenInfeasibleCandidateGeneratorResult>)
+          lineage = outcome.lineageEdges;
+      },
+      result.outcome);
+  return {IncompleteCandidateGeneratorResult{reason, std::move(outputs),
+                                             std::move(lineage)},
+          result.workSummary};
+}
+
+using ReplayResult =
+    llvm::Expected<std::optional<CandidateGeneratorProviderResult>>;
+
+/// The replay reproduced its record.
+CandidateGeneratorProviderResult replayedResult(ReplayResult value,
+                                                const llvm::Twine &context) {
+  std::optional<CandidateGeneratorProviderResult> replayed =
+      take(std::move(value));
+  require(replayed.has_value(), context + " was not replayed");
+  return std::move(*replayed);
+}
+
+enum class ReplayFailure : std::uint8_t {
+  CorrectionTraceMismatch,
+  Internal,
+  Interrupted,
+};
+
+/// The replay failed with the Spatial owner's typed classification.
+void requireReplayFailure(ReplayResult value, ReplayFailure expected,
+                          const llvm::Twine &context) {
+  require(!value, context + " was replayed");
+  bool typed = false;
+  std::string observed;
+  llvm::Error rest = llvm::handleErrors(
+      value.takeError(), [&](const SpatialCorrectionReplayFailure &failure) {
+        observed = failure.message();
+        const auto &outcome = failure.outcome();
+        switch (expected) {
+        case ReplayFailure::CorrectionTraceMismatch: {
+          const auto *invalid =
+              std::get_if<pnr::InvalidSpatialPnrGeneration>(&outcome);
+          typed = invalid && invalid->reason ==
+                                 pnr::InvalidSpatialPnrGenerationReason::
+                                     CorrectionTraceMismatch;
+          break;
+        }
+        case ReplayFailure::Internal:
+          typed =
+              std::holds_alternative<pnr::InternalSpatialPnrGeneration>(outcome);
+          break;
+        case ReplayFailure::Interrupted:
+          typed = std::holds_alternative<pnr::InterruptedSpatialPnrGeneration>(
+              outcome);
+          break;
+        }
+      });
+  require(typed && !rest, context + " lost its typed replay classification: " +
+                              observed + llvm::toString(std::move(rest)));
+}
+
+bool stopped(const void *) { return true; }
+
+/// An execution control that stops once it has been queried `limit` times.
+struct CountedStop final {
+  std::uint64_t limit;
+  mutable std::atomic<std::uint64_t> queries{0};
+
+  static bool query(const void *context) {
+    const auto &stop = *static_cast<const CountedStop *>(context);
+    return stop.queries.fetch_add(1, std::memory_order_relaxed) >= stop.limit;
+  }
+  ExecutionControlView view() const { return {this, query}; }
+};
+
 struct StagedInvocation final {
   std::vector<CandidateGeneratorInputBinding> inputs;
   ResolvedCandidateGeneratorBinding binding;
@@ -258,17 +379,170 @@ InvocationShape rootCompleteShape(const Fixture &fixture) {
   };
 }
 
+/// Lineage replay re-executes the recorded invocation from its traces
+/// against a BlobStore without the bundle payload and reproduces it, work
+/// included whenever the record's slots all completed. A trace the replay
+/// cannot reproduce is CorrectionTraceMismatch; matching decisions with
+/// another recorded result are InternalError; recorded lineage must equal
+/// the replayed lineage; and a replay stopped by its own control is
+/// Interrupted, never a verified record.
+void checkReplay(const Fixture &fixture, const StagedInvocation &invocation,
+                 const CandidateGeneratorProviderResult &recorded,
+                 const BlobStore &payloadFree, llvm::StringRef context) {
+  const auto replay = [&](const CandidateGeneratorProviderResult &record,
+                          const CandidateGeneratorInvocationView &view =
+                              CandidateGeneratorInvocationView{}) {
+    return replayCandidateGeneratorInvocation(invocation.inputs,
+                                              invocation.binding, record,
+                                              fixture.store, payloadFree, view);
+  };
+  const CandidateGeneratorProviderResult replayed =
+      replayedResult(replay(recorded), context);
+  for (const CandidateGeneratorOutputSlotRef slot :
+       {CandidateGeneratorOutputSlotRef(0), spatialCorrectionTraceOutputSlot})
+    require(slotOutputs(replayed, slot) == slotOutputs(recorded, slot),
+            context + " replay changed an output slot");
+  require(replayed.outcome.index() == recorded.outcome.index(),
+          context + " replay changed the outcome class");
+  const RecordedSpatialCorrectionTraces traces = take(
+      importRecordedSpatialCorrectionTraces(recorded, fixture.bundle,
+                                            fixture.store));
+  require(!traces.reproducesWork ||
+              replayed.workSummary == recorded.workSummary,
+          context + " replay changed the reproducible work");
+
+  const std::vector<ArtifactRootReference> traced =
+      slotOutputs(recorded, spatialCorrectionTraceOutputSlot);
+  require(!traced.empty(), context + " recorded no trace");
+  // A record emptied of its traces and SpatialMappings that keeps its status
+  // is not a record of this invocation.
+  requireReplayFailure(
+      replay(withSlot(withSlot(recorded, spatialCorrectionTraceOutputSlot, {}),
+                      CandidateGeneratorOutputSlotRef(0), {})),
+      ReplayFailure::CorrectionTraceMismatch,
+      context + " record emptied of its traces");
+
+  // One recorded decision repeated past the recorded ending.
+  for (const ArtifactRootReference &root : traced) {
+    pnr::SpatialCorrectionTrace trace =
+        take(pnr::importSpatialCorrectionTrace(root, fixture.store));
+    auto slot = llvm::find_if(trace.slots, [](const auto &slot) {
+      return slot.stop == pnr::SpatialCorrectionSlotStop::Completed &&
+             !slot.decisions.empty();
+    });
+    if (slot == trace.slots.end())
+      continue;
+    slot->decisions.push_back(slot->decisions.back());
+    const auto bytes = take(pnr::encodeSpatialCorrectionTrace(trace));
+    const ArtifactRootReference changed{
+        pnr::spatialCorrectionTraceSchema.identity.str(),
+        pnr::spatialCorrectionTraceSchema.version,
+        take(fixture.store.put(pnr::spatialCorrectionTraceSchema, bytes))};
+    std::vector<ArtifactRootReference> tampered = traced;
+    *llvm::find(tampered, root) = changed;
+    llvm::sort(tampered, artifactRootReferenceLess);
+    requireReplayFailure(
+        replay(withSlot(recorded, spatialCorrectionTraceOutputSlot, tampered)),
+        ReplayFailure::CorrectionTraceMismatch,
+        context + " trace with an extra decision");
+    break;
+  }
+
+  // The same traces with a SpatialMapping the record never published.
+  std::vector<ArtifactRootReference> mappings =
+      slotOutputs(recorded, CandidateGeneratorOutputSlotRef(0));
+  if (!mappings.empty()) {
+    mappings.pop_back();
+    requireReplayFailure(
+        replay(withSlot(recorded, CandidateGeneratorOutputSlotRef(0),
+                        mappings)),
+        ReplayFailure::Internal,
+        context + " record with another SpatialMapping set");
+  }
+
+  // A record relabelled ExecutionFailed still holds its traces, so it
+  // replays, and the replayed outcome refuses the label.
+  requireReplayFailure(
+      replay(stoppedRecord(recorded,
+                           CandidateGeneratorIncompleteReason::ExecutionFailed)),
+      ReplayFailure::Internal, context + " record relabelled ExecutionFailed");
+
+  // The record's outputs with one lineage edge dropped.
+  CandidateGeneratorProviderResult dropped = recorded;
+  std::visit(
+      [](auto &outcome) {
+        using T = std::decay_t<decltype(outcome)>;
+        if constexpr (!std::is_same_v<T,
+                                      ProvenInfeasibleCandidateGeneratorResult>)
+          outcome.lineageEdges.pop_back();
+      },
+      dropped.outcome);
+  requireFailure(replay(dropped), "replayed lineage differs",
+                 context + " record with a dropped lineage edge");
+
+  const ExecutionControlView stop(nullptr, stopped);
+  requireReplayFailure(replay(recorded, CandidateGeneratorInvocationView(
+                                            stop, {})),
+                       ReplayFailure::Interrupted,
+                       context + " replay stopped by its own control");
+}
+
+/// An interrupted first-verified kind 7 record holds a trace for an ordered
+/// prefix of its traversal: replay stops at the first candidate without a
+/// trace, so exactly one of the two single-trace records replays and the
+/// other is CorrectionTraceMismatch. The exhaustive traversal invokes every
+/// candidate, so both of its single-trace records replay.
+void checkInterruptedTraversal(const Fixture &fixture,
+                               const pnr::ResolvedPnrConfigView &view,
+                               const CandidateGeneratorProviderResult &recorded,
+                               bool firstVerifiedOrder,
+                               llvm::StringRef context) {
+  const StagedInvocation invocation =
+      rootCompleteShape(fixture)(view, fixture.bundle);
+  const std::vector<ArtifactRootReference> traced =
+      slotOutputs(recorded, spatialCorrectionTraceOutputSlot);
+  require(traced.size() == fixture.pairTechMappings.size(),
+          context + " did not trace every TechMapping");
+  std::size_t replayedCount = 0;
+  for (const ArtifactRootReference &kept : traced) {
+    CandidateGeneratorProviderResult prefix =
+        withSlot(stoppedRecord(recorded,
+                               CandidateGeneratorIncompleteReason::
+                                   CancelledOrTimeout),
+                 spatialCorrectionTraceOutputSlot,
+                 {kept});
+    prefix = withSlot(std::move(prefix), CandidateGeneratorOutputSlotRef(0),
+                      {});
+    ReplayResult replayed = replayCandidateGeneratorInvocation(
+        invocation.inputs, invocation.binding, prefix, fixture.store,
+        fixture.blobs);
+    if (replayed) {
+      require(replayed->has_value(), context + " record was not replayed");
+      ++replayedCount;
+      continue;
+    }
+    if (!firstVerifiedOrder)
+      fail(context + " refused an interrupted record of its traversal: " +
+           llvm::toString(replayed.takeError()));
+    requireReplayFailure(std::move(replayed),
+                         ReplayFailure::CorrectionTraceMismatch,
+                         context + " trace beyond the interrupted prefix");
+  }
+  require(replayedCount == (firstVerifiedOrder ? 1 : traced.size()),
+          context + " did not follow its traversal under interruption");
+}
+
 /// The boundary strict-imports the bundle once. The provider, every Spatial
 /// invocation, and finalized-work publication run against an empty
 /// BlobStore, so any further import of the payload would fail. Handles
 /// adopted for another closure, including an empty policy binding, are
 /// refused.
-void checkSingleBoundaryImport(const Fixture &fixture,
-                               const InvocationShape &shape,
-                               const pnr::ResolvedPnrConfigView &learned,
-                               llvm::ArrayRef<ArtifactRootReference> traced,
-                               std::size_t minimumMappings,
-                               llvm::StringRef context) {
+CandidateGeneratorProviderResult
+checkSingleBoundaryImport(const Fixture &fixture, const InvocationShape &shape,
+                          const pnr::ResolvedPnrConfigView &learned,
+                          llvm::ArrayRef<ArtifactRootReference> traced,
+                          std::size_t minimumMappings,
+                          llvm::StringRef context) {
   const StagedInvocation invocation = shape(learned, fixture.bundle);
   const CandidateGeneratorAdoptedInputs adopted = take(
       adoptCandidateGeneratorInputs(invocation.inputs, invocation.binding,
@@ -315,6 +589,7 @@ void checkSingleBoundaryImport(const Fixture &fixture,
   require(slotOutputs(recovered, spatialCorrectionTraceOutputSlot) ==
               slotOutputs(result, spatialCorrectionTraceOutputSlot),
           context + " cold recovery changed the trace outputs");
+  checkReplay(fixture, invocation, result, payloadFree, context);
 
   // Annealing adopts an empty policy slot; those handles cannot stand in
   // for a bound bundle at the provider or at publication.
@@ -341,6 +616,7 @@ void checkSingleBoundaryImport(const Fixture &fixture,
                                           CandidateGeneratorInvocationView{}),
                  "another input closure",
                  context + " handles adopted for another bundle");
+  return result;
 }
 
 /// A BlobStore whose copy of the bundle payload is corrupt.
@@ -390,25 +666,18 @@ void checkBoundaryRefusals(const Fixture &fixture) {
                    kind + " corrupt bundle payload");
   }
 
-  // Under the public registry kind 7 refuses learned correction, and the
-  // staged kind 7 refuses it without the first-verified order.
+  // The public registry kind 7 has no policy input for learned correction.
   const auto publicResult = take(invokeCandidateGenerator(
       take(bindRootCompleteSpatialPnrCandidateGeneratorInputs(
           fixture.pairTechMappings, fixture.pairFabric, fixture.pairTiming)),
       take(resolveRootCompleteSpatialPnrCandidateGeneratorBinding(
           fixture.learned)),
       fixture.store, fixture.blobs));
-  const StagedInvocation staged =
-      rootCompleteShape(fixture)(fixture.learned, fixture.bundle);
-  const auto exhaustive = take(invokeCandidateGenerator(
-      staged.inputs, staged.binding, fixture.store, fixture.blobs));
-  for (const auto *result : {&publicResult, &exhaustive}) {
-    const auto *incomplete =
-        std::get_if<IncompleteCandidateGeneratorResult>(&result->outcome);
-    require(incomplete && incomplete->reason ==
-                              CandidateGeneratorIncompleteReason::Unsupported,
-            "kind 7 ran learned correction without its learned ranking path");
-  }
+  const auto *refused =
+      std::get_if<IncompleteCandidateGeneratorResult>(&publicResult.outcome);
+  require(refused &&
+              refused->reason == CandidateGeneratorIncompleteReason::Unsupported,
+          "public kind 7 ran learned correction without a policy input");
   requireFailure(bindSpatialPnrCandidateGeneratorInputs(
                      fixture.routed.dataflow, fixture.routed.techMapping,
                      fixture.routed.fabric, fixture.routed.timing,
@@ -417,9 +686,172 @@ void checkBoundaryRefusals(const Fixture &fixture) {
                  "public kind 0 shape with a bundle");
 }
 
-GeneratePlanNodeDefinition directNode(const Fixture &fixture,
-                                      const ArtifactRootReference &bundle) {
+std::uint64_t consumed(const CandidateGeneratorProviderResult &result,
+                       std::uint32_t unit) {
+  const CandidateGeneratorWorkUnitSummary &summary = result.workSummary[unit];
+  require(summary.planned == summary.consumed,
+          "an uninterrupted invocation left planned work unconsumed");
+  return summary.consumed;
+}
+
+constexpr std::uint32_t seedAttemptUnit = 0;
+constexpr std::uint32_t assignmentAttemptUnit = 1;
+
+/// Under the exhaustive goal the staged kind 7 ranks each TechMapping by its
+/// ordinal-zero builtin seed and never transfers it: each learned restart
+/// charges one seed attempt and no assignment attempt, so the only builtin
+/// assignment work is the ranking seeds', one seed attempt per TechMapping.
+/// The first-verified order builds no ranking seed.
+void checkLearnedRanking(const Fixture &fixture) {
+  const auto run = [&](const pnr::ResolvedPnrConfigView &view) {
+    const StagedInvocation staged =
+        rootCompleteShape(fixture)(view, fixture.bundle);
+    const auto result = take(invokeCandidateGenerator(
+        staged.inputs, staged.binding, fixture.store, fixture.blobs));
+    const auto *incomplete =
+        std::get_if<IncompleteCandidateGeneratorResult>(&result.outcome);
+    require(!incomplete ||
+                incomplete->reason !=
+                    CandidateGeneratorIncompleteReason::Unsupported,
+            "staged kind 7 refused learned correction");
+    return result;
+  };
+  const std::uint64_t techMappings = fixture.pairTechMappings.size();
+  const std::uint64_t restarts =
+      fixture.learned.policy().search.initializer.seedAttemptCount;
+  const auto exhaustive = run(fixture.learned);
+  requireBundleTraces(slotOutputs(exhaustive, spatialCorrectionTraceOutputSlot),
+                      slotOutputs(exhaustive, CandidateGeneratorOutputSlotRef(0)),
+                      fixture, fixture.pairTechMappings, "exhaustive kind 7");
+  require(consumed(exhaustive, seedAttemptUnit) ==
+              techMappings * (restarts + 1),
+          "exhaustive kind 7 did not charge one ranking seed per TechMapping "
+          "beside its learned restarts");
+  require(consumed(exhaustive, assignmentAttemptUnit) > 0,
+          "the ranking seeds charged no builtin assignment work");
+  const auto firstVerifiedResult = run(firstVerified(fixture.learned));
+  require(firstVerifiedResult.workSummary[assignmentAttemptUnit].consumed == 0,
+          "the first-verified order built a ranking seed");
+  checkInterruptedTraversal(fixture, fixture.learned, exhaustive, false,
+                            "exhaustive kind 7");
+  checkInterruptedTraversal(fixture, firstVerified(fixture.learned),
+                            firstVerifiedResult, true, "first-verified kind 7");
+}
+
+/// An interruption is never an execution failure. A stop observed at any
+/// point of an exhaustive kind 7 invocation, including while it builds its
+/// ranking seeds, is CancelledOrTimeout under learned correction and under
+/// the public Annealing shape. A kind 0 stop observed during Spatial Input
+/// Admission holds neither a trace nor an output, so its record is recovered
+/// cold rather than replayed.
+void checkInterruptions(const Fixture &fixture) {
+  const ExecutionResourceBudget serial{1, std::nullopt};
+  bool rankingInterrupted = false;
+  for (const bool learned : {true, false}) {
+    const auto inputs =
+        learned ? take(bindRootCompleteSpatialPnrCandidateGeneratorInputs(
+                      fixture.pairTechMappings, fixture.pairFabric,
+                      fixture.pairTiming, fixture.bundle,
+                      CandidateGeneratorRegistry::Staged))
+                : take(bindRootCompleteSpatialPnrCandidateGeneratorInputs(
+                      fixture.pairTechMappings, fixture.pairFabric,
+                      fixture.pairTiming));
+    const auto binding =
+        learned ? take(resolveRootCompleteSpatialPnrCandidateGeneratorBinding(
+                      fixture.learned, CandidateGeneratorRegistry::Staged))
+                : take(resolveRootCompleteSpatialPnrCandidateGeneratorBinding(
+                      fixture.annealing));
+    for (std::uint64_t limit = 0; limit != 48; ++limit) {
+      const CountedStop stop{limit};
+      const auto result = take(invokeCandidateGenerator(
+          inputs, binding, fixture.store, fixture.blobs,
+          CandidateGeneratorInvocationView(stop.view(), {}, serial)));
+      const auto *incomplete =
+          std::get_if<IncompleteCandidateGeneratorResult>(&result.outcome);
+      require(!incomplete ||
+                  incomplete->reason !=
+                      CandidateGeneratorIncompleteReason::ExecutionFailed,
+              "an interrupted kind 7 invocation was an execution failure");
+      // Every learned kind 7 record replays, traces or not.
+      if (learned)
+        (void)replayedResult(
+            replayCandidateGeneratorInvocation(inputs, binding, result,
+                                               fixture.store, fixture.blobs),
+            "an interrupted learned kind 7 record");
+      const auto &seeds = result.workSummary[seedAttemptUnit];
+      if (seeds.planned != seeds.consumed) {
+        require(incomplete &&
+                    incomplete->reason ==
+                        CandidateGeneratorIncompleteReason::CancelledOrTimeout,
+                "an interrupted ranking seed was not CancelledOrTimeout");
+        rankingInterrupted = true;
+      }
+    }
+  }
+  require(rankingInterrupted, "no stop point interrupted a ranking seed");
+
+  const StagedInvocation direct =
+      directShape(fixture)(fixture.routedLearned, fixture.bundle);
+  const ExecutionControlView stop(nullptr, stopped);
+  const auto admission = take(invokeCandidateGenerator(
+      direct.inputs, direct.binding, fixture.store, fixture.blobs,
+      CandidateGeneratorInvocationView(stop, {})));
+  const auto *incomplete =
+      std::get_if<IncompleteCandidateGeneratorResult>(&admission.outcome);
+  require(incomplete &&
+              incomplete->reason ==
+                  CandidateGeneratorIncompleteReason::CancelledOrTimeout &&
+              slotOutputs(admission, spatialCorrectionTraceOutputSlot).empty() &&
+              slotOutputs(admission, CandidateGeneratorOutputSlotRef(0))
+                  .empty(),
+          "a kind 0 stop at Input Admission held a trace or an output");
+  require(!take(replayCandidateGeneratorInvocation(direct.inputs,
+                                                   direct.binding, admission,
+                                                   fixture.store, fixture.blobs))
+               .has_value(),
+          "a record without traces or outputs was replayed");
+}
+
+/// A frozen problem that fails the policy contract's static observation
+/// checks makes the whole kind 7 invocation Unsupported before ranking or
+/// search under either completion goal: no work and no trace.
+void checkStaticObservationChecks(const Fixture &fixture) {
+  for (const pnr::ResolvedPnrConfigView &view :
+       {fixture.learned, firstVerified(fixture.learned)}) {
+    const auto inputs = take(bindRootCompleteSpatialPnrCandidateGeneratorInputs(
+        {fixture.wide.techMapping}, fixture.wide.fabric, fixture.wide.timing,
+        fixture.bundle, CandidateGeneratorRegistry::Staged));
+    const auto binding =
+        take(resolveRootCompleteSpatialPnrCandidateGeneratorBinding(
+            view, CandidateGeneratorRegistry::Staged));
+    const auto result = take(
+        invokeCandidateGenerator(inputs, binding, fixture.store, fixture.blobs));
+    (void)replayedResult(
+        replayCandidateGeneratorInvocation(inputs, binding, result,
+                                           fixture.store, fixture.blobs),
+        "a kind 7 record refused by its static observation checks");
+    const auto *incomplete =
+        std::get_if<IncompleteCandidateGeneratorResult>(&result.outcome);
+    require(incomplete && incomplete->reason ==
+                              CandidateGeneratorIncompleteReason::Unsupported,
+            "an unrepresentable observation did not make kind 7 Unsupported");
+    require(llvm::all_of(result.workSummary,
+                         [](const auto &unit) {
+                           return unit.planned == 0 && unit.consumed == 0;
+                         }) &&
+                slotOutputs(result, spatialCorrectionTraceOutputSlot).empty(),
+            "kind 7 ranked or searched before its static observation checks");
+  }
+}
+
+/// A staged kind 0 node on the routed problem: learned correction with the
+/// bundle, or Annealing with the empty policy binding.
+GeneratePlanNodeDefinition
+directNode(const Fixture &fixture, const ArtifactRootReference &bundle,
+           bool learned = true) {
   const Problem &routed = fixture.routed;
+  const pnr::ResolvedPnrConfigView &view =
+      learned ? fixture.routedLearned : fixture.annealing;
   return {spatialPnrCandidateGeneratorDescriptor(
               CandidateGeneratorRegistry::Staged)
               .reference(),
@@ -428,14 +860,15 @@ GeneratePlanNodeDefinition directNode(const Fixture &fixture,
            ExactPlanArtifacts{{routed.fabric}},
            ExactPlanArtifacts{{routed.timing}},
            ExactPlanArtifacts{{routed.constraints}},
-           ExactPlanArtifacts{{bundle}}},
-          fixture.routedLearned.canonicalViewBytes().vec(),
-          fixture.routedLearned.digest()};
+           ExactPlanArtifacts{learned ? std::vector{bundle}
+                                      : std::vector<ArtifactRootReference>{}}},
+          view.canonicalViewBytes().vec(),
+          view.digest()};
 }
 
-GeneratePlanNodeDefinition rootCompleteNode(const Fixture &fixture,
-                                            const ArtifactRootReference &bundle) {
-  const pnr::ResolvedPnrConfigView view = firstVerified(fixture.learned);
+GeneratePlanNodeDefinition
+rootCompleteNode(const Fixture &fixture, const ArtifactRootReference &bundle,
+                 const pnr::ResolvedPnrConfigView &view) {
   return {rootCompleteSpatialPnrCandidateGeneratorDescriptor(
               CandidateGeneratorRegistry::Staged)
               .reference(),
@@ -474,12 +907,90 @@ PlanRun stagedPlan(const Fixture &fixture,
   return {std::move(resolved), std::move(view), std::move(closure)};
 }
 
+/// Kind 0, kind 7 under the first-verified and the exhaustive goals, and an
+/// Annealing kind 0, whose record carries no replayable decisions.
 PlanRun bothStagedKinds(const Fixture &fixture,
                         const ArtifactRootReference &bundle) {
-  return stagedPlan(fixture,
-                    {directNode(fixture, bundle),
-                     rootCompleteNode(fixture, bundle)},
-                    bundle);
+  return stagedPlan(
+      fixture,
+      {directNode(fixture, bundle),
+       rootCompleteNode(fixture, bundle, firstVerified(fixture.learned)),
+       rootCompleteNode(fixture, bundle, fixture.learned),
+       directNode(fixture, bundle, false)},
+      bundle);
+}
+
+constexpr std::size_t stagedPlanNodeCount = 4;
+constexpr std::uint64_t annealingPlanNode = 3;
+
+/// Every Generate record of one plan result in plan-node order, with its
+/// work summary.
+std::vector<std::pair<GenerateInvocationRecord, GenerateInvocationWorkSummary>>
+planRecords(const DsePlanExecutionResult &result) {
+  const auto records = projectDsePlanGenerateInvocationRecords(result);
+  std::vector<std::pair<GenerateInvocationRecord, GenerateInvocationWorkSummary>>
+      rows;
+  for (const auto [record, work] : llvm::zip_equal(
+           records.completed(), records.completedWorkSummaries()))
+    rows.emplace_back(record, work);
+  for (const auto [record, work] : llvm::zip_equal(
+           records.incomplete(), records.incompleteWorkSummaries()))
+    rows.emplace_back(record, work);
+  llvm::sort(rows, [](const auto &lhs, const auto &rhs) {
+    return lhs.first.planNodeOrdinal < rhs.first.planNodeOrdinal;
+  });
+  return rows;
+}
+
+/// The plan's records as JSON: outcome, every output slot, and work.
+llvm::json::Array recordsJson(const DsePlanExecutionResult &result) {
+  llvm::json::Array rows;
+  for (const auto &[record, work] : planRecords(result)) {
+    llvm::json::Array slots;
+    for (const CandidateGeneratorOutputBinding &binding : record.outputBindings) {
+      llvm::json::Array artifacts;
+      for (const ArtifactRootReference &artifact : binding.artifacts)
+        artifacts.push_back(llvm::toHex(artifact.artifact.bytes(), true));
+      slots.push_back(std::move(artifacts));
+    }
+    llvm::json::Array units;
+    for (const CandidateGeneratorWorkUnitSummary &unit : work.units)
+      units.push_back(llvm::json::Array{unit.planned, unit.consumed});
+    rows.push_back(llvm::json::Object{
+        {"plan_node", record.planNodeOrdinal},
+        {"incomplete_reason",
+         record.incompleteReason
+             ? llvm::json::Value(candidateGeneratorIncompleteReasonSpelling(
+                                     *record.incompleteReason)
+                                     .str())
+             : llvm::json::Value(nullptr)},
+        {"outputs", std::move(slots)},
+        {"work", std::move(units)}});
+  }
+  return rows;
+}
+
+/// Lineage replay of the recorded journal: every staged invocation replays
+/// from its recorded traces against `blobs`.
+llvm::json::Array replayJournal(const Fixture &fixture, const PlanRun &run,
+                                llvm::StringRef journalRoot,
+                                const BlobStore &blobs) {
+  const ExecutionJournal journal =
+      take(openExecutionJournal(journalRoot, run.closure, run.view));
+  return recordsJson(take(
+      replayDsePlanJournal(run.view, run.closure, journal, fixture.store, blobs)));
+}
+
+std::string journalDirectory(const Fixture &fixture) {
+  llvm::SmallString<256> path(fixture.work);
+  llvm::sys::path::append(path, "journal");
+  return path.str().str();
+}
+
+std::string liveRecordsPath(const Fixture &fixture) {
+  llvm::SmallString<256> path(fixture.work);
+  llvm::sys::path::append(path, "live-records.json");
+  return path.str().str();
 }
 
 /// Plan identity records the bound bundle; the executor publishes each
@@ -497,7 +1008,8 @@ void checkPlanExecution(const Fixture &fixture) {
               run.view.digest(),
           "resolved plan identity is not deterministic");
 
-  const std::string journalRoot = makeDirectory(fixture.work, "journal");
+  const std::string journalRoot = journalDirectory(fixture);
+  (void)makeDirectory(fixture.work, "journal");
   auto scheduler =
       take(SiteScheduler::create(take(SiteCapacity::get(2, 0, 0))));
   const auto policy = take(
@@ -512,11 +1024,13 @@ void checkPlanExecution(const Fixture &fixture) {
                                                     records.completed().end());
   invocations.insert(invocations.end(), records.incomplete().begin(),
                      records.incomplete().end());
-  require(invocations.size() == 2,
-          "plan did not execute both staged Spatial generators");
-  require(records.completed().size() == 1 &&
-              records.completed().front().planNodeOrdinal == 0 &&
-              !records.completed().front().outputBindings[0].artifacts.empty(),
+  require(invocations.size() == stagedPlanNodeCount,
+          "plan did not execute every staged Spatial generator node");
+  require(llvm::any_of(records.completed(),
+                       [](const GenerateInvocationRecord &record) {
+                         return record.planNodeOrdinal == 0 &&
+                                !record.outputBindings[0].artifacts.empty();
+                       }),
           "kind 0 plan node finalized no SpatialMapping");
   for (const GenerateInvocationRecord &invocation : invocations) {
     require(invocation.generatorBinding.descriptorRef().descriptorSchema() ==
@@ -524,6 +1038,11 @@ void checkPlanExecution(const Fixture &fixture) {
             "plan executed a public descriptor shape");
     require(invocation.outputBindings.size() == 2,
             "staged invocation lacks its trace output slot");
+    if (invocation.planNodeOrdinal == annealingPlanNode) {
+      require(invocation.outputBindings[1].artifacts.empty(),
+              "the Annealing plan node published a correction trace");
+      continue;
+    }
     const std::vector<ArtifactRootReference> traced =
         invocation.planNodeOrdinal == 0
             ? std::vector{fixture.routed.techMapping}
@@ -534,7 +1053,7 @@ void checkPlanExecution(const Fixture &fixture) {
                             std::to_string(invocation.planNodeOrdinal));
   }
   const auto terminal = take(journal.workUnits());
-  require(terminal.size() == 2 &&
+  require(terminal.size() == stagedPlanNodeCount &&
               llvm::all_of(terminal,
                            [](const auto &record) {
                              return record.finalizedWorkRecord.has_value() &&
@@ -548,6 +1067,22 @@ void checkPlanExecution(const Fixture &fixture) {
                                             .version;
                            }),
           "journal work keys lost the staged descriptor version or record");
+
+  // Lineage replay of the journal needs only the finalized-work records:
+  // without the bundle payload, it reproduces every record, work included.
+  const BlobStore recordsOnly(makeDirectory(fixture.work, "replay-blobs"));
+  for (const auto &record : terminal)
+    (void)take(recordsOnly.put(
+        take(fixture.blobs.get(record.finalizedWorkRecord->payloadDigest))));
+  const llvm::json::Array liveRecords = recordsJson(live);
+  require(replayJournal(fixture, run, journalRoot, recordsOnly) == liveRecords,
+          "journal replay did not reproduce the recorded plan");
+  {
+    std::error_code error;
+    llvm::raw_fd_ostream stream(liveRecordsPath(fixture), error);
+    require(!error, "cannot write the live records");
+    stream << llvm::json::Value(llvm::json::Array(liveRecords)) << '\n';
+  }
 
   ExecutionJournal reopened =
       take(openExecutionJournal(journalRoot, run.closure, run.view));
@@ -620,8 +1155,9 @@ void checkPlanExecution(const Fixture &fixture) {
   GeneratePlanNodeDefinition consumer = directNode(fixture, fixture.bundle);
   consumer.inputBindings[0] = BoundedPlanOutputJoin{{PlanOutputRef{0, 1}}, 1};
   ResolvedConfig bounded = defaultResolvedConfig();
-  bounded.dse.planNodes = {rootCompleteNode(fixture, fixture.bundle),
-                           consumer};
+  bounded.dse.planNodes = {
+      rootCompleteNode(fixture, fixture.bundle, firstVerified(fixture.learned)),
+      consumer};
   auto refused = projectResolvedDseConfigView(bounded);
   require(!refused, "plan admission accepted a bounded trace output");
   bool typed = false;
@@ -636,10 +1172,14 @@ void checkPlanExecution(const Fixture &fixture) {
 } // namespace
 
 int main(int argc, char **argv) {
-  if (argc != 5)
-    fail("usage: loom-correction-policy-dse-test <artifact-store> "
+  // `replay` replays the journal a learned run recorded in <work>, with no
+  // policy runtime, and compares it with that run's records.
+  const bool replayMode = argc == 6 && llvm::StringRef(argv[1]) == "replay";
+  if (argc != 5 && !replayMode)
+    fail("usage: loom-correction-policy-dse-test [replay] <artifact-store> "
          "<blob-store> <fixture.json> <work>");
-  auto buffer = llvm::MemoryBuffer::getFile(argv[3]);
+  char **args = argv + (replayMode ? 2 : 1);
+  auto buffer = llvm::MemoryBuffer::getFile(args[2]);
   require(static_cast<bool>(buffer), "cannot read the fixture report");
   llvm::json::Value report = take(llvm::json::parse((*buffer)->getBuffer()));
   const llvm::json::Object *object = report.getAsObject();
@@ -660,9 +1200,9 @@ int main(int argc, char **argv) {
               crossbar.techMapping != smallCrossbar.techMapping,
           "the crossbar rows do not share one Fabric");
   Fixture fixture{
-      ArtifactStore(argv[1]),
-      BlobStore(argv[2]),
-      argv[4],
+      ArtifactStore(args[0]),
+      BlobStore(args[1]),
+      args[3],
       problem(member(routed, "problem")),
       config(member(routed, "config")),
       canonical({crossbar.techMapping, smallCrossbar.techMapping}),
@@ -673,9 +1213,25 @@ int main(int argc, char **argv) {
       bundleReference(text(bundles, "valid")),
       bundleReference(text(bundles, "other")),
       bundleReference(text(bundles, "wrong")),
+      problem(member(*object, "wide")),
   };
   requireSuccess(registerSpatialPnrCandidateGenerator());
   requireSuccess(registerRootCompleteSpatialPnrCandidateGenerator());
+  if (replayMode) {
+    auto recorded = llvm::MemoryBuffer::getFile(liveRecordsPath(fixture));
+    require(static_cast<bool>(recorded), "cannot read the live records");
+    const llvm::json::Value live =
+        take(llvm::json::parse((*recorded)->getBuffer()));
+    const llvm::json::Array replayed =
+        replayJournal(fixture, bothStagedKinds(fixture, fixture.bundle),
+                      journalDirectory(fixture), fixture.blobs);
+    llvm::outs() << llvm::json::Value(llvm::json::Array(replayed)) << '\n';
+    require(llvm::json::Value(llvm::json::Array(replayed)) == live,
+            "offline journal replay did not reproduce the recorded plan");
+    llvm::outs() << "offline journal replay reproduced "
+                 << replayed.size() << " staged invocations\n";
+    return EXIT_SUCCESS;
+  }
   require(findCandidateGeneratorDescriptor(spatialPnrCandidateGeneratorKind) ==
                   &spatialPnrCandidateGeneratorDescriptor() &&
               findCandidateGeneratorDescriptor(
@@ -686,14 +1242,35 @@ int main(int argc, char **argv) {
           "registry lookup is not keyed by version and kind");
 
   checkBoundaryRefusals(fixture);
-  checkSingleBoundaryImport(fixture, directShape(fixture),
-                            fixture.routedLearned, {fixture.routed.techMapping},
-                            1, "kind-0");
-  checkSingleBoundaryImport(fixture, rootCompleteShape(fixture),
-                            firstVerified(fixture.learned),
-                            fixture.pairTechMappings, 0, "kind-7");
+  const CandidateGeneratorProviderResult direct = checkSingleBoundaryImport(
+      fixture, directShape(fixture), fixture.routedLearned,
+      {fixture.routed.techMapping}, 1, "kind-0");
+  const CandidateGeneratorProviderResult rootComplete =
+      checkSingleBoundaryImport(fixture, rootCompleteShape(fixture),
+                                firstVerified(fixture.learned),
+                                fixture.pairTechMappings, 0, "kind-7");
+  // A kind 7 record holding a SpatialMapping its traces never produced.
+  {
+    const StagedInvocation invocation = rootCompleteShape(fixture)(
+        firstVerified(fixture.learned), fixture.bundle);
+    std::vector<ArtifactRootReference> foreign =
+        slotOutputs(rootComplete, CandidateGeneratorOutputSlotRef(0));
+    foreign.push_back(
+        slotOutputs(direct, CandidateGeneratorOutputSlotRef(0)).front());
+    llvm::sort(foreign, artifactRootReferenceLess);
+    requireReplayFailure(
+        replayCandidateGeneratorInvocation(
+            invocation.inputs, invocation.binding,
+            withSlot(rootComplete, CandidateGeneratorOutputSlotRef(0), foreign),
+            fixture.store, fixture.blobs),
+        ReplayFailure::Internal, "kind 7 record with a foreign SpatialMapping");
+  }
+  checkLearnedRanking(fixture);
+  checkInterruptions(fixture);
+  checkStaticObservationChecks(fixture);
   checkPlanExecution(fixture);
   llvm::outs() << "staged Spatial generators passed bundle handoff, traces, "
-                  "plan identity, and cold recovery\n";
+                  "learned ranking, static checks, plan identity, cold "
+                  "recovery, and lineage replay\n";
   return EXIT_SUCCESS;
 }

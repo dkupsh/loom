@@ -392,6 +392,18 @@ tryImportPreparedEvidence(
   return std::optional<evaluation::EvaluationEvidence>{};
 }
 
+/// The journal key of one Generate plan node's work unit.
+llvm::Expected<WorkUnitKey>
+generateWorkUnitKey(std::uint64_t planNodeOrdinal,
+                    CandidateGeneratorDescriptorRef descriptor) {
+  auto owner = WorkUnitDescriptorRef::get(
+      descriptor.descriptorSchema().identity,
+      descriptor.descriptorSchema().version, descriptor.kind().ordinal());
+  if (!owner)
+    return owner.takeError();
+  return WorkUnitKey::get(planNodeOrdinal, std::move(*owner), 0);
+}
+
 class RecoverablePlanWorkExecutor final : public detail::DsePlanWorkExecutor {
 public:
   RecoverablePlanWorkExecutor(ExecutionJournal &journal,
@@ -514,12 +526,7 @@ bool RecoverablePlanWorkExecutor::reserveDispatch() {
 llvm::Expected<WorkUnitKey> RecoverablePlanWorkExecutor::generateKey(
     std::uint64_t planNodeOrdinal,
     CandidateGeneratorDescriptorRef descriptor) const {
-  auto owner = WorkUnitDescriptorRef::get(
-      descriptor.descriptorSchema().identity,
-      descriptor.descriptorSchema().version, descriptor.kind().ordinal());
-  if (!owner)
-    return owner.takeError();
-  return WorkUnitKey::get(planNodeOrdinal, std::move(*owner), 0);
+  return generateWorkUnitKey(planNodeOrdinal, descriptor);
 }
 
 llvm::Expected<WorkUnitKey> RecoverablePlanWorkExecutor::evidenceKey(
@@ -1482,6 +1489,91 @@ RecoverablePlanWorkExecutor::execute(
   return ordered;
 }
 
+/// Lineage replay of one recorded plan run. Each Generate node replays its
+/// terminal in-process record through
+/// replayCandidateGeneratorFinalizedWorkRecord: a record that carries
+/// replayable decisions is re-executed and must be reproduced, and any other
+/// record is recovered cold as on resume. The journal is only read.
+class JournalReplayWorkExecutor final : public detail::DsePlanWorkExecutor {
+public:
+  explicit JournalReplayWorkExecutor(const ExecutionJournal &journal)
+      : journal_(journal) {}
+
+  bool shouldStopBeforeDispatch() const override { return false; }
+
+  llvm::Expected<CandidateGeneratorProviderResult>
+  executeGenerate(std::uint64_t planNodeOrdinal,
+                  llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
+                  llvm::ArrayRef<CandidateGeneratorOutputDemand> outputDemands,
+                  const ResolvedCandidateGeneratorBinding &binding,
+                  const ArtifactStore &store, const BlobStore &blobs) override {
+    auto key = generateWorkUnitKey(planNodeOrdinal, binding.descriptorRef());
+    if (!key)
+      return key.takeError();
+    auto record = journal_.find(*key);
+    if (!record)
+      return record.takeError();
+    if (!*record)
+      return invalid("journal replay found no record for a Generate node");
+    const JournalWorkUnitRecord &recorded = **record;
+    if (recorded.status != JournalWorkUnitStatus::Completed &&
+        recorded.status != JournalWorkUnitStatus::Failed &&
+        recorded.status != JournalWorkUnitStatus::TimedOut &&
+        recorded.status != JournalWorkUnitStatus::Unsupported)
+      return invalid("journal replay requires a terminal Generate record");
+    if (recorded.preparedInvocation || !recorded.finalizedWorkRecord)
+      return invalid("journal replay requires an in-process recovery record");
+    const OwnerFinalizedWorkRecordRef &reference =
+        *recorded.finalizedWorkRecord;
+    if (reference.schemaIdentity !=
+        candidateGeneratorFinalizedWorkRecordSchemaIdentity)
+      return invalid("journal replay found a foreign recovery owner");
+    auto result = replayCandidateGeneratorFinalizedWorkRecord(
+        reference.schemaVersion, reference.payloadDigest, journal_.runKey(),
+        *key, inputs, binding, store, blobs,
+        CandidateGeneratorInvocationView({}, outputDemands));
+    if (!result)
+      return result.takeError();
+    if (candidateJournalStatus(*result) != recorded.status ||
+        candidateResultRoots(*result) != recorded.finalizedOutputs)
+      return invalid("replayed Generate result differs from the Journal");
+    return result;
+  }
+
+  llvm::Expected<std::vector<CandidateGeneratorProviderResult>>
+  executeGenerateBatch(llvm::ArrayRef<detail::DseGenerateExecutionTask> tasks,
+                       const ArtifactStore &store,
+                       const BlobStore &blobs) override {
+    std::vector<CandidateGeneratorProviderResult> results;
+    results.reserve(tasks.size());
+    for (const detail::DseGenerateExecutionTask &task : tasks) {
+      auto result =
+          executeGenerate(task.planNodeOrdinal, task.inputs, task.outputDemands,
+                          task.binding, store, blobs);
+      if (!result)
+        return result.takeError();
+      results.push_back(std::move(*result));
+    }
+    return results;
+  }
+
+  llvm::Error beginPromotion(std::uint64_t,
+                             llvm::ArrayRef<ArtifactRootReference>,
+                             llvm::ArrayRef<EvidenceObligationTemplateRef>)
+      override {
+    return invalid("journal replay covers Generate work only");
+  }
+
+  llvm::Expected<std::vector<PromotionEvidenceExecutionResult>>
+  execute(llvm::ArrayRef<PromotionEvidenceExecutionTask>, const ArtifactStore &,
+          const BlobStore &) override {
+    return invalid("journal replay covers Generate work only");
+  }
+
+private:
+  const ExecutionJournal &journal_;
+};
+
 } // namespace
 
 llvm::Expected<PlanExecutionPolicy> PlanExecutionPolicy::get(
@@ -1557,6 +1649,20 @@ resumeDsePlan(const ResolvedDseConfigView &view, const DseRunClosure &closure,
       return std::move(releaseError);
   }
   return execution;
+}
+
+llvm::Expected<DsePlanExecutionResult>
+replayDsePlanJournal(const ResolvedDseConfigView &view,
+                     const DseRunClosure &closure,
+                     const ExecutionJournal &journal,
+                     const ArtifactStore &store, const BlobStore &blobs) {
+  if (journal.runKey() != closure.runKey())
+    return invalid("ExecutionJournal belongs to another run closure");
+  if (journal.resolvedDseConfigViewDigest() != view.digest())
+    return invalid("ExecutionJournal belongs to another resolved DSE plan");
+  JournalReplayWorkExecutor executor(journal);
+  return detail::executeDsePlanWithWorkExecutor(view, store, blobs, &executor,
+                                                {});
 }
 
 } // namespace loom::dse
