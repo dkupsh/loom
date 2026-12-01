@@ -1787,7 +1787,10 @@ replayRootCompleteProvider(
   if (llvm::Error error = checkSpatialPolicyBundleCardinality(
           *config, inputBindings[PolicyBundleInput].artifacts.size(), slot))
     return std::move(error);
-  if (!replayableSpatialRecord(*config, recorded))
+  // Every learned kind 7 record replays: its freeze, checks, ranking, and
+  // traversal are deterministic, and a record without traces is a stopped or
+  // failed one whose replay follows the traversal rule.
+  if (!config->policy().search.correctionPolicy())
     return std::nullopt;
   auto traces = importRecordedSpatialCorrectionTraces(
       recorded, inputBindings[PolicyBundleInput].artifacts.front(), store);

@@ -134,14 +134,6 @@ importRecordedSpatialCorrectionTraces(
     const CandidateGeneratorProviderResult &recorded,
     const ArtifactRootReference &policyBundle, const ArtifactStore &store);
 
-/// Whether a staged Spatial record carries replayable decisions, decided by
-/// what it holds: the view selects LearnedCorrection and the record holds a
-/// trace or an output. A record holding neither, such as an InternalError or
-/// an interruption during Spatial Input Admission, and every Annealing
-/// record, is recovered cold.
-bool replayableSpatialRecord(const ::loom::pnr::ResolvedPnrConfigView &config,
-                             const CandidateGeneratorProviderResult &recorded);
-
 /// Requires a replayed staged Spatial result to reproduce its record. A
 /// replay its own execution control stopped is the Interrupted failure. The
 /// replay must have run exactly the recorded traces, or the record is a

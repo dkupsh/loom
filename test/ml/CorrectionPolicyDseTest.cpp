@@ -414,17 +414,13 @@ void checkReplay(const Fixture &fixture, const StagedInvocation &invocation,
   const std::vector<ArtifactRootReference> traced =
       slotOutputs(recorded, spatialCorrectionTraceOutputSlot);
   require(!traced.empty(), context + " recorded no trace");
-  // Without its traces a record that still holds a SpatialMapping replays
-  // and is a mismatch; one that holds nothing is recovered cold.
-  const CandidateGeneratorProviderResult untraced =
-      withSlot(recorded, spatialCorrectionTraceOutputSlot, {});
-  if (slotOutputs(recorded, CandidateGeneratorOutputSlotRef(0)).empty())
-    require(!take(replay(untraced)).has_value(),
-            context + " record holding nothing was replayed");
-  else
-    requireReplayFailure(replay(untraced),
-                         ReplayFailure::CorrectionTraceMismatch,
-                         context + " record without its traces");
+  // A record emptied of its traces and SpatialMappings that keeps its status
+  // is not a record of this invocation.
+  requireReplayFailure(
+      replay(withSlot(withSlot(recorded, spatialCorrectionTraceOutputSlot, {}),
+                      CandidateGeneratorOutputSlotRef(0), {})),
+      ReplayFailure::CorrectionTraceMismatch,
+      context + " record emptied of its traces");
 
   // One recorded decision repeated past the recorded ending.
   for (const ArtifactRootReference &root : traced) {
@@ -541,12 +537,12 @@ void checkInterruptedTraversal(const Fixture &fixture,
 /// BlobStore, so any further import of the payload would fail. Handles
 /// adopted for another closure, including an empty policy binding, are
 /// refused.
-void checkSingleBoundaryImport(const Fixture &fixture,
-                               const InvocationShape &shape,
-                               const pnr::ResolvedPnrConfigView &learned,
-                               llvm::ArrayRef<ArtifactRootReference> traced,
-                               std::size_t minimumMappings,
-                               llvm::StringRef context) {
+CandidateGeneratorProviderResult
+checkSingleBoundaryImport(const Fixture &fixture, const InvocationShape &shape,
+                          const pnr::ResolvedPnrConfigView &learned,
+                          llvm::ArrayRef<ArtifactRootReference> traced,
+                          std::size_t minimumMappings,
+                          llvm::StringRef context) {
   const StagedInvocation invocation = shape(learned, fixture.bundle);
   const CandidateGeneratorAdoptedInputs adopted = take(
       adoptCandidateGeneratorInputs(invocation.inputs, invocation.binding,
@@ -620,6 +616,7 @@ void checkSingleBoundaryImport(const Fixture &fixture,
                                           CandidateGeneratorInvocationView{}),
                  "another input closure",
                  context + " handles adopted for another bundle");
+  return result;
 }
 
 /// A BlobStore whose copy of the bundle payload is corrupt.
@@ -775,6 +772,12 @@ void checkInterruptions(const Fixture &fixture) {
                   incomplete->reason !=
                       CandidateGeneratorIncompleteReason::ExecutionFailed,
               "an interrupted kind 7 invocation was an execution failure");
+      // Every learned kind 7 record replays, traces or not.
+      if (learned)
+        (void)replayedResult(
+            replayCandidateGeneratorInvocation(inputs, binding, result,
+                                               fixture.store, fixture.blobs),
+            "an interrupted learned kind 7 record");
       const auto &seeds = result.workSummary[seedAttemptUnit];
       if (seeds.planned != seeds.consumed) {
         require(incomplete &&
@@ -815,14 +818,18 @@ void checkInterruptions(const Fixture &fixture) {
 void checkStaticObservationChecks(const Fixture &fixture) {
   for (const pnr::ResolvedPnrConfigView &view :
        {fixture.learned, firstVerified(fixture.learned)}) {
-    const auto result = take(invokeCandidateGenerator(
-        take(bindRootCompleteSpatialPnrCandidateGeneratorInputs(
-            {fixture.wide.techMapping}, fixture.wide.fabric,
-            fixture.wide.timing, fixture.bundle,
-            CandidateGeneratorRegistry::Staged)),
+    const auto inputs = take(bindRootCompleteSpatialPnrCandidateGeneratorInputs(
+        {fixture.wide.techMapping}, fixture.wide.fabric, fixture.wide.timing,
+        fixture.bundle, CandidateGeneratorRegistry::Staged));
+    const auto binding =
         take(resolveRootCompleteSpatialPnrCandidateGeneratorBinding(
-            view, CandidateGeneratorRegistry::Staged)),
-        fixture.store, fixture.blobs));
+            view, CandidateGeneratorRegistry::Staged));
+    const auto result = take(
+        invokeCandidateGenerator(inputs, binding, fixture.store, fixture.blobs));
+    (void)replayedResult(
+        replayCandidateGeneratorInvocation(inputs, binding, result,
+                                           fixture.store, fixture.blobs),
+        "a kind 7 record refused by its static observation checks");
     const auto *incomplete =
         std::get_if<IncompleteCandidateGeneratorResult>(&result.outcome);
     require(incomplete && incomplete->reason ==
@@ -1235,12 +1242,29 @@ int main(int argc, char **argv) {
           "registry lookup is not keyed by version and kind");
 
   checkBoundaryRefusals(fixture);
-  checkSingleBoundaryImport(fixture, directShape(fixture),
-                            fixture.routedLearned, {fixture.routed.techMapping},
-                            1, "kind-0");
-  checkSingleBoundaryImport(fixture, rootCompleteShape(fixture),
-                            firstVerified(fixture.learned),
-                            fixture.pairTechMappings, 0, "kind-7");
+  const CandidateGeneratorProviderResult direct = checkSingleBoundaryImport(
+      fixture, directShape(fixture), fixture.routedLearned,
+      {fixture.routed.techMapping}, 1, "kind-0");
+  const CandidateGeneratorProviderResult rootComplete =
+      checkSingleBoundaryImport(fixture, rootCompleteShape(fixture),
+                                firstVerified(fixture.learned),
+                                fixture.pairTechMappings, 0, "kind-7");
+  // A kind 7 record holding a SpatialMapping its traces never produced.
+  {
+    const StagedInvocation invocation = rootCompleteShape(fixture)(
+        firstVerified(fixture.learned), fixture.bundle);
+    std::vector<ArtifactRootReference> foreign =
+        slotOutputs(rootComplete, CandidateGeneratorOutputSlotRef(0));
+    foreign.push_back(
+        slotOutputs(direct, CandidateGeneratorOutputSlotRef(0)).front());
+    llvm::sort(foreign, artifactRootReferenceLess);
+    requireReplayFailure(
+        replayCandidateGeneratorInvocation(
+            invocation.inputs, invocation.binding,
+            withSlot(rootComplete, CandidateGeneratorOutputSlotRef(0), foreign),
+            fixture.store, fixture.blobs),
+        ReplayFailure::Internal, "kind 7 record with a foreign SpatialMapping");
+  }
   checkLearnedRanking(fixture);
   checkInterruptions(fixture);
   checkStaticObservationChecks(fixture);

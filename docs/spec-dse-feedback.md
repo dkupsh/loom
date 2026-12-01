@@ -2097,6 +2097,17 @@ invocation and replays every later trace, reducing no result past a
 failure. The first-verified traversal stops there, so replay stops at that
 invocation, and a recorded trace of any later invocation is a mismatch.
 
+The record does not name the invocation that failed, so replay accepts the
+failure point it finds without reproducing the `InternalError`. Two
+consequences follow. A record from which every trace and result past some
+invocation was removed and that was then relabelled `ExecutionFailed`
+replays as that failure. And an honest exhaustive record in which a stop
+during one invocation's Spatial Input Admission preceded another
+invocation's `InternalError` has two invocations without a trace: replay
+takes the interrupted one as the failure point, so when an invocation
+between them reduced a result, replay refuses the honest record as an
+`InternalError`.
+
 Failures reuse the Spatial owner's replay classes:
 
 * `Invalid` with reason `CorrectionTraceMismatch` when the recorded traces
@@ -2110,12 +2121,19 @@ Failures reuse the Spatial owner's replay classes:
   record is then unverified; the replay never reports success.
 
 A record whose lineage differs from the replayed lineage is refused as
-invalid. Whether a record carries replayable decisions is decided by what it
-holds, never by its status: a record under `LearnedCorrection` that holds a
-trace or an output is replayed, so relabelling a record cannot exempt it.
-A record that holds neither yields no replay, and neither does any record
-under an Annealing view. A kind 0 `InternalError` and a stop observed during
-Spatial Input Admission are such records.
+invalid. A record under an Annealing view yields no replay. Under
+`LearnedCorrection`, every kind 7 record replays, whether or not it holds a
+trace: its freeze, checks, ranking, and traversal are deterministic, and a
+record without traces is a stopped or failed one that the rules above
+cover. A kind 0 record holds no trace exactly when its Spatial invocation
+ended before Input Admission published one: an `InternalError`, a stop
+during admission, or an `Unsupported` admission. Such a record, holding
+nothing and reporting `ExecutionFailed`, `CancelledOrTimeout`, or
+`Unsupported`, yields no replay; a kind 0 record holding nothing with any
+other status is a `CorrectionTraceMismatch`. One residual remains for both
+kinds: a record emptied of its traces and results and relabelled
+`CancelledOrTimeout` cannot be told from an honest one, because a stop can
+occur anywhere.
 
 `replayCandidateGeneratorFinalizedWorkRecord` replays one finalized-work
 record: it decodes the record without adopting contracted inputs and

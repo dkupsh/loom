@@ -224,6 +224,28 @@ CandidateGeneratorIncompleteReason adaptUnverifiedInfeasibility(
   llvm_unreachable("unknown Spatial PnR infeasibility kind");
 }
 
+const std::vector<CandidateGeneratorOutputBinding> &
+outputBindingsOf(const CandidateGeneratorProviderResult &result) {
+  return std::visit(
+      [](const auto &outcome)
+          -> const std::vector<CandidateGeneratorOutputBinding> & {
+        using T = std::decay_t<decltype(outcome)>;
+        if constexpr (std::is_same_v<T, IncompleteCandidateGeneratorResult>)
+          return outcome.retainedOutputBindings;
+        else
+          return outcome.outputBindings;
+      },
+      result.outcome);
+}
+
+std::optional<CandidateGeneratorIncompleteReason>
+incompleteReasonOf(const CandidateGeneratorProviderResult &result) {
+  if (const auto *incomplete =
+          std::get_if<IncompleteCandidateGeneratorResult>(&result.outcome))
+    return incomplete->reason;
+  return std::nullopt;
+}
+
 /// Maps one Spatial outcome to the provider result of either registry shape;
 /// the staged shape binds `trace` on its trace output. Invalid is the
 /// caller's to classify.
@@ -348,8 +370,25 @@ replaySpatialProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
   if (llvm::Error error = checkSpatialPolicyBundleCardinality(
           *config, inputs[PolicyBundleInput].artifacts.size(), slot))
     return std::move(error);
-  if (!replayableSpatialRecord(*config, recorded))
+  if (!config->policy().search.correctionPolicy())
     return std::nullopt;
+  // An honest record holds no trace exactly when its Spatial invocation ended
+  // before Input Admission published one: an InternalError, a stop during
+  // admission, or an Unsupported admission. That record holds nothing and is
+  // recovered cold; any other record without a trace is not a record of this
+  // invocation.
+  if (llvm::none_of(outputBindingsOf(recorded), [](const auto &binding) {
+        return !binding.artifacts.empty();
+      })) {
+    const std::optional<CandidateGeneratorIncompleteReason> reason =
+        incompleteReasonOf(recorded);
+    if (reason == CandidateGeneratorIncompleteReason::ExecutionFailed ||
+        reason == CandidateGeneratorIncompleteReason::CancelledOrTimeout ||
+        reason == CandidateGeneratorIncompleteReason::Unsupported)
+      return std::nullopt;
+    return spatialCorrectionTraceMismatch(
+        "the record holds no trace of its Spatial invocation");
+  }
   auto traces = importRecordedSpatialCorrectionTraces(
       recorded, inputs[PolicyBundleInput].artifacts.front(), store);
   if (!traces)
@@ -394,27 +433,6 @@ const CandidateGeneratorProvider stagedProvider{
     CandidateGeneratorInProcessProvider{invokeSpatialProvider,
                                         replaySpatialProvider}};
 
-const std::vector<CandidateGeneratorOutputBinding> &
-outputBindingsOf(const CandidateGeneratorProviderResult &result) {
-  return std::visit(
-      [](const auto &outcome)
-          -> const std::vector<CandidateGeneratorOutputBinding> & {
-        using T = std::decay_t<decltype(outcome)>;
-        if constexpr (std::is_same_v<T, IncompleteCandidateGeneratorResult>)
-          return outcome.retainedOutputBindings;
-        else
-          return outcome.outputBindings;
-      },
-      result.outcome);
-}
-
-std::optional<CandidateGeneratorIncompleteReason>
-incompleteReasonOf(const CandidateGeneratorProviderResult &result) {
-  if (const auto *incomplete =
-          std::get_if<IncompleteCandidateGeneratorResult>(&result.outcome))
-    return incomplete->reason;
-  return std::nullopt;
-}
 
 } // namespace
 
@@ -565,14 +583,6 @@ importRecordedSpatialCorrectionTraces(
       return spatialCorrectionTraceMismatch(
           "two recorded traces ran one TechMapping");
   return traces;
-}
-
-bool replayableSpatialRecord(const ::loom::pnr::ResolvedPnrConfigView &config,
-                             const CandidateGeneratorProviderResult &recorded) {
-  return config.policy().search.correctionPolicy() != nullptr &&
-         llvm::any_of(outputBindingsOf(recorded), [](const auto &binding) {
-           return !binding.artifacts.empty();
-         });
 }
 
 llvm::Error requireSpatialReplayReproducesRecord(
