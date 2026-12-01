@@ -1081,6 +1081,14 @@ struct LiftCFToSCFPass
   }
 
   void runOnOperation() final {
+    // The lift is the sole producer of the placeholder marker. A marker the
+    // input already spells has no lift provenance, so it is dropped before
+    // structuring creates any placeholder.
+    const ::llvm::StringRef marker = loom::raising::liftedPlaceholderAttrName();
+    getOperation()->walk([&](::mlir::Operation *operation) {
+      operation->removeAttr(marker);
+    });
+
     // One plan per callable region. A completely admissible region carries its
     // resolved annotations for the whole-region fast path; every other region
     // is revisited for local SESE extraction when its turn is reached.

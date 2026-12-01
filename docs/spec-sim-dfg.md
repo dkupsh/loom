@@ -256,19 +256,24 @@ observations and do not change the execution budgets or Artifact identities.
 Graph value inputs are classified totally as `Fixed` or `Runtime`. Fixed
 inputs preserve defined, poison, or undef state; runtime inputs are captured in
 graph ABI order. A boundary value that is itself a literal undef or poison
-is Fixed with that exceptional state. Capture never substitutes a value: the
+is Fixed with that exceptional state. Capture records the bytes the native
+selected execution holds at the boundary and never substitutes a value; it
+does not track whether those bytes came from an exceptional value. The
 published graph, the native selected execution and the capture all read the
-same Structured program, and the replay verdict covers exactly the runtime
-bits captured for each activation. Placeholders that CFG-to-SCF structuring
-creates for values no source path reads are defined by raising (see the SCF
-compiler spec), so they reach a launch as ordinary defined runtime values.
+same Structured program. Placeholders that CFG-to-SCF structuring creates for
+values no source path reads are defined by raising (see the SCF compiler
+spec), so they reach a launch as ordinary defined runtime values.
+
 A source undef or poison that reaches a runtime formal through a launch is
-not normalized. Native code may resolve each use of such a value
-independently, so its captured bits need not be the bits the native selection
-consumed; the resulting divergence is refused as a mismatch, never certified.
-A runtime input that is poison at run time is captured as the bits the native
-execution holds, and the verdict makes no claim for any other resolution of
-that poison. Memory roots are projected onto finite byte-addressed backing
+not normalized, and the two differ. Undef may resolve to different bits at
+each use, so the captured bytes need not be the bits the native selection
+consumed. Poison propagates through dependent operations and makes certain
+uses undefined behavior, and native code generation may exploit that. In
+either case a resulting divergence is refused as a mismatch. The replay
+verdict covers exactly the observed comparisons: the selected graph run on
+the captured bytes against the native selected execution's observed results
+for each activation. It makes no claim for any other resolution of an
+exceptional input. Memory roots are projected onto finite byte-addressed backing
 objects, and roots that share one object ordinal preserve aliasing. A graph
 stream port may be captured only when its selected Structured boundary traces
 to one unique typed logical-channel endpoint. For each dynamic selected-region

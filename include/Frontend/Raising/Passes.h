@@ -92,13 +92,16 @@ std::unique_ptr<::mlir::Pass> createDeduplicateSCFWhileStatePass();
 std::unique_ptr<::mlir::Pass> createSCFWhileToForPass();
 
 // The discardable attribute CFG-to-SCF structuring sets on each placeholder it
-// creates for a value on a path that never reads it.
+// creates for a value on a path that never reads it. The lift removes any
+// marker its input already spells, so the marker always has lift provenance.
 ::llvm::StringRef liftedPlaceholderAttrName();
 
-// Replace each marked integer, index, or floating placeholder with a zero
-// constant and drop every marker. Runs after loop-exit normalization and loop
-// uplift, which recognize placeholders by their exceptional spelling. Source
-// undef and poison are unmarked and keep their meaning.
+// Replace each marked llvm.mlir.undef or ub.poison whose type arith.constant
+// represents (a signless integer, index, or floating scalar, or a fixed vector
+// of those) with a zero constant, and drop every marker. Runs after loop-exit
+// normalization and loop uplift, which recognize placeholders by their
+// exceptional spelling. Source undef and poison are unmarked and keep their
+// meaning.
 std::unique_ptr<::mlir::Pass> createDefineLiftedPlaceholdersPass();
 
 // The closed set of execution shapes an `llvm.intr.fmuladd` can be
