@@ -1283,7 +1283,8 @@ llvm::Error linkFreestandingRuntimeModule(llvm::Module &module,
 llvm::Error linkFreestandingRuntime(llvm::Module &module) {
   for (const auto &operation : hostSpecialMathOperations)
     for (bool binary32 : {false, true})
-      if (module.getNamedValue(
+      if ((binary32 || operation.providesBinary64()) &&
+          module.getNamedValue(
               freestandingSpecialMathEntry(operation, binary32)))
         return invalid(
             "final-linked module defines a reserved math runtime entry");
