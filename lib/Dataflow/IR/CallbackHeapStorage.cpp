@@ -2,6 +2,7 @@
 
 #include "InvocationValueForwarding.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 
 #include "mlir/IR/Matchers.h"
@@ -55,6 +56,16 @@ std::optional<int64_t> constantByteOffset(mlir::LLVM::GEPOp gep,
       llvm::MulOverflow(*index, static_cast<int64_t>(stride), offset))
     return std::nullopt;
   return offset;
+}
+
+// A branch or selection condition chooses control flow. It forwards none of
+// its bits into a value.
+bool isCondition(mlir::OpOperand &use) {
+  return use.getOperandNumber() == 0 &&
+         llvm::isa<mlir::cf::CondBranchOp, mlir::LLVM::CondBrOp,
+                   mlir::scf::IfOp, mlir::scf::ConditionOp,
+                   mlir::arith::SelectOp, mlir::LLVM::SelectOp>(
+             use.getOwner());
 }
 
 bool isTransfer(mlir::Operation *op) {
@@ -296,7 +307,8 @@ bool CallbackHeapStorage::copiesWithinHeap(mlir::LLVM::StoreOp store) const {
 }
 
 bool CallbackHeapStorage::tracksStoredPointerLoads(
-    mlir::LLVM::StoreOp store, const Location &destination) const {
+    mlir::LLVM::StoreOp store, const Location &destination,
+    llvm::SmallVectorImpl<mlir::Value> &bases) const {
   const auto pointerBytes =
       layout.getTypeSize(store.getValue().getType()).getFixedValue();
   auto found = aliases.find(destination.object);
@@ -324,6 +336,8 @@ bool CallbackHeapStorage::tracksStoredPointerLoads(
               return copy && use.getOperandNumber() == 0 &&
                      copiesWithinHeap(copy);
             }))
+          continue;
+        if (readsAddressOnly(load, bases))
           continue;
         if (size.isScalable() || size.getFixedValue() != pointerBytes ||
             !canPropagatePointer(load, store, location.offset,
@@ -489,9 +503,15 @@ CallbackHeapStorage::CallbackHeapStorage(
 
 CallbackHeapStorage::~CallbackHeapStorage() = default;
 
-bool CallbackHeapStorage::isDistanceOnly(mlir::Value distance,
-                                         bool address) const {
+bool CallbackHeapStorage::isDistanceOnly(
+    mlir::Value distance, llvm::SmallVectorImpl<mlir::Value> &bases,
+    bool address) const {
+  // Bases are reported only for an accepted distance.
+  llvm::SmallVector<mlir::Value> indexed;
   llvm::SmallPtrSet<mlir::Value, 16> seen;
+  llvm::SmallPtrSet<mlir::Value, 4> addresses;
+  if (address)
+    addresses.insert(distance);
   llvm::SmallVector<mlir::Value> pending{distance};
   while (!pending.empty()) {
     auto value = pending.pop_back_val();
@@ -499,9 +519,22 @@ bool CallbackHeapStorage::isDistanceOnly(mlir::Value distance,
       continue;
     for (auto &use : value.getUses()) {
       auto *op = use.getOwner();
-      if (llvm::isa<mlir::LLVM::ICmpOp, mlir::arith::CmpIOp>(op))
+      if (llvm::isa<mlir::LLVM::ICmpOp, mlir::arith::CmpIOp>(op) ||
+          isCondition(use))
         continue;
-      if (address && value == distance) {
+      if (addresses.contains(value)) {
+        // Address bits keep their restricted uses through width changes and
+        // selection between values. A result first reached as a distance is
+        // checked again under the address restriction.
+        if (llvm::isa<mlir::arith::TruncIOp, mlir::arith::ExtUIOp,
+                      mlir::arith::ExtSIOp, mlir::arith::SelectOp,
+                      mlir::LLVM::TruncOp, mlir::LLVM::ZExtOp,
+                      mlir::LLVM::SExtOp, mlir::LLVM::SelectOp>(op)) {
+          if (addresses.insert(op->getResult(0)).second)
+            seen.erase(op->getResult(0));
+          pending.push_back(op->getResult(0));
+          continue;
+        }
         if (!llvm::isa<mlir::LLVM::SubOp, mlir::arith::SubIOp>(op))
           return false;
         auto opposite = op->getOperand(1 - use.getOperandNumber());
@@ -509,16 +542,24 @@ bool CallbackHeapStorage::isDistanceOnly(mlir::Value distance,
             !opposite.getDefiningOp<mlir::LLVM::PtrToIntOp>())
           return false;
       }
-      if (auto gep = llvm::dyn_cast<mlir::LLVM::GEPOp>(op))
-        if (gep.getBase() != value)
-          continue;
+      // An index can rebuild any address from its base. The result stays
+      // inside the proof only when the base addresses objects that the same
+      // proof closes, which closeObjects checks once its closure is complete.
+      if (auto gep = llvm::dyn_cast<mlir::LLVM::GEPOp>(op)) {
+        const Origins base = get(gep.getBase());
+        if (!isPointer(gep.getType()) || base.unknown ||
+            base.locations.empty())
+          return false;
+        indexed.push_back(gep.getBase());
+        continue;
+      }
       if (llvm::isa<
               mlir::LLVM::SubOp, mlir::arith::SubIOp, mlir::arith::AddIOp,
               mlir::arith::ShLIOp, mlir::arith::ShRSIOp, mlir::arith::ShRUIOp,
               mlir::arith::MaxUIOp, mlir::arith::MinUIOp, mlir::arith::SelectOp,
               mlir::arith::TruncIOp, mlir::arith::ExtUIOp, mlir::arith::ExtSIOp,
-              mlir::LLVM::TruncOp, mlir::LLVM::ZExtOp, mlir::LLVM::SExtOp>(
-              op)) {
+              mlir::LLVM::TruncOp, mlir::LLVM::ZExtOp, mlir::LLVM::SExtOp,
+              mlir::LLVM::SelectOp>(op)) {
         pending.push_back(op->getResult(0));
         continue;
       }
@@ -560,11 +601,21 @@ bool CallbackHeapStorage::isDistanceOnly(mlir::Value distance,
       return false;
     }
   }
+  llvm::append_range(bases, indexed);
   return true;
+}
+
+// An integer read of a pointer slot observes only address bits. They cannot
+// reach the pointee unless they are reconstituted into a pointer.
+bool CallbackHeapStorage::readsAddressOnly(
+    mlir::LLVM::LoadOp load, llvm::SmallVectorImpl<mlir::Value> &bases) const {
+  return isOrdinary(load) && llvm::isa<mlir::IntegerType>(load.getType()) &&
+         isDistanceOnly(load.getResult(), bases, /*address=*/true);
 }
 
 bool CallbackHeapStorage::isClosedAddressUse(
     mlir::OpOperand &use, bool containsCallback,
+    llvm::SmallVectorImpl<mlir::Value> &bases,
     llvm::SmallVectorImpl<mlir::Value> &objects) const {
   auto *op = use.getOwner();
   const unsigned ordinal = use.getOperandNumber();
@@ -572,7 +623,7 @@ bool CallbackHeapStorage::isClosedAddressUse(
                 mlir::LLVM::LifetimeEndOp>(op))
     return true;
   if (auto address = llvm::dyn_cast<mlir::LLVM::PtrToAddrOp>(op))
-    return isDistanceOnly(address.getResult(), /*address=*/true);
+    return isDistanceOnly(address.getResult(), bases, /*address=*/true);
   if (auto integer = llvm::dyn_cast<mlir::LLVM::PtrToIntOp>(op))
     return llvm::all_of(integer.getResult().getUsers(), [&](mlir::Operation
                                                                 *user) {
@@ -591,10 +642,11 @@ bool CallbackHeapStorage::isClosedAddressUse(
                llvm::any_of(right, [&](const Location &other) {
                  return other.object == location.object;
                });
-      }) && isDistanceOnly(user->getResult(0));
+      }) && isDistanceOnly(user->getResult(0), bases);
     });
+  // A vector of pointers would carry the address without tracked origins.
   if (auto gep = llvm::dyn_cast<mlir::LLVM::GEPOp>(op))
-    return gep.getBase() == use.get();
+    return gep.getBase() == use.get() && isPointer(gep.getType());
   if (llvm::isa<mlir::LLVM::BitcastOp, mlir::LLVM::SelectOp>(op))
     return true;
   if (followBranchOperand(use, [](mlir::Value) {}))
@@ -610,7 +662,7 @@ bool CallbackHeapStorage::isClosedAddressUse(
     if (destination.unknown || destination.locations.empty())
       return false;
     for (const Location &location : destination.locations) {
-      if (!tracksStoredPointerLoads(store, location))
+      if (!tracksStoredPointerLoads(store, location, bases))
         return false;
       objects.push_back(location.object);
     }
@@ -687,8 +739,10 @@ bool CallbackHeapStorage::followStoredCallback(
   return closeObjects(content.getArrayRef(), /*followTransfers=*/true);
 }
 
-bool CallbackHeapStorage::closeObjects(llvm::ArrayRef<mlir::Value> contents,
-                                       bool followTransfers) const {
+bool CallbackHeapStorage::closeObjects(
+    llvm::ArrayRef<mlir::Value> contents, bool followTransfers,
+    llvm::ArrayRef<mlir::Value> indexedBases) const {
+  llvm::SmallVector<mlir::Value> bases(indexedBases);
   llvm::SetVector<mlir::Value> closed;
   closed.insert(contents.begin(), contents.end());
   for (unsigned i = 0; i != closed.size(); ++i) {
@@ -700,12 +754,18 @@ bool CallbackHeapStorage::closeObjects(llvm::ArrayRef<mlir::Value> contents,
         llvm::SmallVector<mlir::Value> destinations;
         if (!isClosedAddressUse(
                 use, followTransfers && llvm::is_contained(contents, closed[i]),
-                destinations))
+                bases, destinations))
           return false;
         closed.insert(destinations.begin(), destinations.end());
       }
   }
-  return true;
+  // A distance may index only from storage closed by this proof, so the
+  // indexed pointer is an alias whose uses were checked above.
+  return llvm::all_of(bases, [&](mlir::Value base) {
+    return llvm::all_of(get(base).locations, [&](const Location &location) {
+      return closed.contains(location.object);
+    });
+  });
 }
 
 bool CallbackHeapStorage::followStoredAddress(
@@ -719,6 +779,7 @@ bool CallbackHeapStorage::followStoredAddress(
   const auto pointerBytes =
       layout.getTypeSize(store.getValue().getType()).getFixedValue();
   llvm::SmallVector<mlir::Value> objects;
+  llvm::SmallVector<mlir::Value> bases;
   for (const Location &location : destination.locations) {
     if (!location.offset ||
         !location.object.getDefiningOp<mlir::LLVM::AllocaOp>())
@@ -738,6 +799,8 @@ bool CallbackHeapStorage::followStoredAddress(
                !rangesOverlap(read.offset, size.getFixedValue(),
                               location.offset, pointerBytes)))
             continue;
+          if (readsAddressOnly(load, bases))
+            continue;
           if (!isOrdinary(load) || !isPointer(load.getType()) ||
               read.offset != location.offset)
             return false;
@@ -745,7 +808,7 @@ bool CallbackHeapStorage::followStoredAddress(
         }
       }
   }
-  return closeObjects(objects, /*followTransfers=*/false);
+  return closeObjects(objects, /*followTransfers=*/false, bases);
 }
 
 } // namespace dataflow::detail

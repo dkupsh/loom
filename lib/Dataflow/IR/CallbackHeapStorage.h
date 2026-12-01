@@ -65,13 +65,22 @@ class CallbackHeapStorage {
                                           mlir::LLVM::LLVMFuncOp callee,
                                           unsigned depth = 0) const;
   bool copiesWithinHeap(mlir::LLVM::StoreOp store) const;
+  // Each check below records the bases from which an address distance
+  // indexes. closeObjects admits them only when its finished closure covers
+  // their storage, so the indexed pointers are aliases with checked uses.
   bool tracksStoredPointerLoads(mlir::LLVM::StoreOp store,
-                               const Location &destination) const;
-  bool isDistanceOnly(mlir::Value distance, bool address = false) const;
+                               const Location &destination,
+                               llvm::SmallVectorImpl<mlir::Value> &bases) const;
+  bool isDistanceOnly(mlir::Value distance,
+                      llvm::SmallVectorImpl<mlir::Value> &bases,
+                      bool address = false) const;
+  bool readsAddressOnly(mlir::LLVM::LoadOp load,
+                        llvm::SmallVectorImpl<mlir::Value> &bases) const;
   bool isClosedAddressUse(mlir::OpOperand &use, bool containsCallback,
+                          llvm::SmallVectorImpl<mlir::Value> &bases,
                           llvm::SmallVectorImpl<mlir::Value> &objects) const;
-  bool closeObjects(llvm::ArrayRef<mlir::Value> contents,
-                    bool followTransfers) const;
+  bool closeObjects(llvm::ArrayRef<mlir::Value> contents, bool followTransfers,
+                    llvm::ArrayRef<mlir::Value> indexedBases = {}) const;
   bool followContent(mlir::Value object,
                      llvm::SmallVectorImpl<mlir::Value> &objects,
                      llvm::SmallVectorImpl<mlir::Value> &values) const;
