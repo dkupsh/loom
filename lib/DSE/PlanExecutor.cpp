@@ -1489,10 +1489,10 @@ RecoverablePlanWorkExecutor::execute(
   return ordered;
 }
 
-/// Lineage replay of one recorded plan run. Each Generate node reads its
-/// terminal in-process record without adopting contracted inputs. A provider
-/// that declares lineage replay re-executes the invocation from the decisions
-/// its record carries and must reproduce the record; every other provider's
+/// Lineage replay of one recorded plan run. Each Generate node replays its
+/// terminal in-process record through
+/// replayCandidateGeneratorFinalizedWorkRecord: a record that carries
+/// replayable decisions is re-executed and must be reproduced, and any other
 /// record is recovered cold as on resume. The journal is only read.
 class JournalReplayWorkExecutor final : public detail::DsePlanWorkExecutor {
 public:
@@ -1528,21 +1528,10 @@ public:
     if (reference.schemaIdentity !=
         candidateGeneratorFinalizedWorkRecordSchemaIdentity)
       return invalid("journal replay found a foreign recovery owner");
-    llvm::Expected<CandidateGeneratorProviderResult> result =
-        [&]() -> llvm::Expected<CandidateGeneratorProviderResult> {
-      if (!candidateGeneratorReplaysRecords(binding.descriptorRef()))
-        return importCandidateGeneratorFinalizedWorkRecord(
-            reference.schemaVersion, reference.payloadDigest,
-            journal_.runKey(), *key, inputs, binding, store, blobs);
-      auto read = readCandidateGeneratorFinalizedWorkRecord(
-          reference.schemaVersion, reference.payloadDigest, journal_.runKey(),
-          *key, inputs, binding, blobs);
-      if (!read)
-        return read.takeError();
-      return replayCandidateGeneratorInvocation(
-          inputs, binding, *read, store, blobs,
-          CandidateGeneratorInvocationView({}, outputDemands));
-    }();
+    auto result = replayCandidateGeneratorFinalizedWorkRecord(
+        reference.schemaVersion, reference.payloadDigest, journal_.runKey(),
+        *key, inputs, binding, store, blobs,
+        CandidateGeneratorInvocationView({}, outputDemands));
     if (!result)
       return result.takeError();
     if (candidateJournalStatus(*result) != recorded.status ||

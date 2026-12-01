@@ -335,7 +335,7 @@ invokeSpatialProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
 /// Lineage replay of one staged kind 0 invocation under LearnedCorrection:
 /// its one Spatial invocation replays the recorded trace without adopting
 /// the bundle.
-llvm::Expected<CandidateGeneratorProviderResult>
+llvm::Expected<std::optional<CandidateGeneratorProviderResult>>
 replaySpatialProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
                       const ResolvedCandidateGeneratorBinding &binding,
                       const CandidateGeneratorProviderResult &recorded,
@@ -348,10 +348,8 @@ replaySpatialProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
   if (llvm::Error error = checkSpatialPolicyBundleCardinality(
           *config, inputs[PolicyBundleInput].artifacts.size(), slot))
     return std::move(error);
-  if (!config->policy().search.correctionPolicy())
-    return invalidGeneratorError(llvm::createStringError(
-        llvm::inconvertibleErrorCode(),
-        "lineage replay requires learned correction"));
+  if (!replayableSpatialRecord(*config, recorded))
+    return std::nullopt;
   auto traces = importRecordedSpatialCorrectionTraces(
       recorded, inputs[PolicyBundleInput].artifacts.front(), store);
   if (!traces)
@@ -381,10 +379,8 @@ replaySpatialProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
   // A replay publishes no trace; its record's trace is the replayed one.
   CandidateGeneratorProviderResult replayed =
       providerResult(std::move(outcome), true, trace);
-  if (invocation.stopRequested())
-    return replayed;
-  if (llvm::Error error =
-          requireSpatialReplayReproducesRecord(replayed, recorded, *traces))
+  if (llvm::Error error = requireSpatialReplayReproducesRecord(
+          replayed, recorded, *traces, invocation))
     return std::move(error);
   return replayed;
 }
@@ -489,6 +485,12 @@ void SpatialCorrectionReplayFailure::log(llvm::raw_ostream &stream) const {
            << invalid->diagnostic;
     return;
   }
+  if (std::holds_alternative<::loom::pnr::InterruptedSpatialPnrGeneration>(
+          outcome_)) {
+    stream << "spatial_correction_replay_interrupted: the replay's execution "
+              "control stopped it before it reproduced the record";
+    return;
+  }
   stream << "spatial_correction_replay_internal: "
          << std::get<::loom::pnr::InternalSpatialPnrGeneration>(outcome_)
                 .diagnostic;
@@ -563,10 +565,26 @@ importRecordedSpatialCorrectionTraces(
   return traces;
 }
 
+bool replayableSpatialRecord(const ::loom::pnr::ResolvedPnrConfigView &config,
+                             const CandidateGeneratorProviderResult &recorded) {
+  return config.policy().search.correctionPolicy() != nullptr &&
+         incompleteReasonOf(recorded) !=
+             CandidateGeneratorIncompleteReason::ExecutionFailed;
+}
+
 llvm::Error requireSpatialReplayReproducesRecord(
     const CandidateGeneratorProviderResult &replayed,
     const CandidateGeneratorProviderResult &recorded,
-    const RecordedSpatialCorrectionTraces &traces) {
+    const RecordedSpatialCorrectionTraces &traces,
+    const CandidateGeneratorInvocationView &invocation) {
+  if (invocation.stopRequested()) {
+    ::loom::pnr::InterruptedSpatialPnrGeneration interrupted;
+    interrupted.candidates =
+        outputBindingsOf(replayed)[CandidateGeneratorOutputSlotRef(0).ordinal()]
+            .artifacts;
+    return llvm::make_error<SpatialCorrectionReplayFailure>(
+        std::move(interrupted));
+  }
   const auto internal = [](llvm::StringRef what) {
     return llvm::make_error<SpatialCorrectionReplayFailure>(
         ::loom::pnr::InternalSpatialPnrGeneration{
@@ -600,16 +618,7 @@ llvm::Error requireSpatialReplayReproducesRecord(
                              lhs.artifacts == rhs.artifacts;
                     }))
     return internal("output set");
-  if (traces.reproducesWork &&
-      (replayed.workSummary.size() != recorded.workSummary.size() ||
-       !llvm::all_of(llvm::zip_equal(replayed.workSummary,
-                                     recorded.workSummary),
-                     [](const auto &pair) {
-                       const auto &[lhs, rhs] = pair;
-                       return lhs.unit == rhs.unit &&
-                              lhs.planned == rhs.planned &&
-                              lhs.consumed == rhs.consumed;
-                     })))
+  if (traces.reproducesWork && replayed.workSummary != recorded.workSummary)
     return internal("work summary");
   return llvm::Error::success();
 }

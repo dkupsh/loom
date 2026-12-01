@@ -2078,11 +2078,21 @@ invocation's TechMapping, and replays it under
 [Decision Trace](spec-pnr-provider-learned-correction.md#decision-trace).
 Kind 7 recomputes its freeze, observation checks, ranking, and traversal,
 which are deterministic, so nested invocations replay in the recorded order.
-The replayed outcome class, incomplete reason, and every output slot must
-equal the record's. So must the work summary, unless the record is
-interrupted or holds an `Interrupted` or `SuffixFailed` slot, whose work
-replay does not execute again. When the record is interrupted, a Spatial
-invocation it holds no trace for was never executed and is not executed.
+The replayed outcome class, incomplete reason, every output slot, and the
+lineage must equal the record's; the replayed result is validated like a
+live one, so lineage equality also validates the record's lineage. So must
+the work summary, unless the record is interrupted or holds an
+`Interrupted` or `SuffixFailed` slot, whose work replay does not execute
+again.
+
+In an interrupted record, a Spatial invocation without a trace was
+interrupted before its trace existed. The completion goal owns what replay
+does next, as it owns the live traversal after an interruption. The
+exhaustive traversal invokes every prepared `T` whether it runs in parallel
+or serially, so replay skips that invocation and continues. The
+first-verified traversal stops at the interruption, so replay stops at that
+invocation, and a recorded trace of any later invocation is a mismatch.
+
 Failures reuse the Spatial owner's replay classes:
 
 * `Invalid` with reason `CorrectionTraceMismatch` when the recorded traces
@@ -2092,19 +2102,21 @@ Failures reuse the Spatial owner's replay classes:
   fails import is `Invalid` at trace admission.
 * `InternalError` when every nested replay matches but the invocation yields
   another result, and for a nested replay `InternalError`.
+* `Interrupted` when the replay's own execution control stops it. The
+  record is then unverified; the replay never reports success.
 
-The replay's own interruption returns its interrupted result without
-comparison. Replay of an Annealing view is refused. A record without traces,
-such as one whose Spatial invocation ended in `InternalError`, cannot be
-replayed.
+A record whose lineage differs from the replayed lineage is refused as
+invalid. A record that carries no replayable decisions yields no replay:
+one under an Annealing view, and an `ExecutionFailed` record, whose Spatial
+`InternalError` published no trace.
 
-`replayDsePlanJournal` replays a recorded run's Generate work from its
-journal. Each Generate node reads its terminal in-process finalized-work
-record without adopting contracted inputs. A provider that declares lineage
-replay replays that record; any other record is recovered cold, as on
-resume. Every replayed result must also match the journal's status and
-output roots. The journal is only read, and a plan with Promote nodes is
-refused.
+`replayCandidateGeneratorFinalizedWorkRecord` replays one finalized-work
+record: it decodes the record without adopting contracted inputs and
+replays it, and recovers a record without replayable decisions through the
+strict importer, as cold recovery does. `replayDsePlanJournal` replays a
+recorded run's Generate work from its journal through that entry. Every
+replayed result must also match the journal's status and output roots. The
+journal is only read, and a plan with Promote nodes is refused.
 
 Two other paths reach these generators indirectly:
 
@@ -2165,7 +2177,12 @@ those checks. Under `LearnedCorrection`, under either completion goal, it
 then freezes every prepared `T` and completes both static observation checks
 of the policy contract on every frozen problem. Either `OutOfCatalog` or
 `ObservationUnrepresentable { member }` makes the whole adapter invocation
-`Unsupported` before ranking or search, with no work and no trace.
+`Unsupported` before ranking or search, with no work and no trace. Because
+every `T` is frozen first, a freeze rejection under `FirstVerifiedCandidate`
+counts even for a `T` the traversal would have skipped once its graphs were
+covered: it makes an otherwise completed result
+`Incomplete(ProofNotEstablished)`. Annealing keeps the lazy first-verified
+freeze.
 
 The bundle is an ordinary exact Artifact plan input.
 
@@ -2184,7 +2201,11 @@ this is the **learned ranking path**:
 Every prepared `T` executes
 its configured restart sequence even when an earlier candidate already
 covers the same graph references. Graph coverage and output retention do not
-truncate exhaustive work or create unexecuted planned slots. Under
+truncate exhaustive work or create unexecuted planned slots. An interruption
+does not end the exhaustive traversal either: every prepared `T` is still
+invoked and observes the interruption at its own boundary, whether the
+traversal runs in parallel or serially, so the scheduling never decides
+which invocations a record holds. Under
 `FirstVerifiedCandidate`, candidate quality outside the verified prefix is not
 part of the requested result. The adapter therefore performs no speculative
 routing for ordering. The delegated Spatial restart owner may execute bounded

@@ -1035,7 +1035,8 @@ llvm::Expected<CandidateGeneratorProviderResult> runRootCompleteProvider(
                                                        {},
                                                        std::nullopt,
                                                        std::nullopt,
-                                                       nullptr});
+                                                       nullptr,
+                                                       std::nullopt});
   }
 
   // Prepares every candidate on a bounded pool and drops the candidates
@@ -1388,21 +1389,25 @@ llvm::Expected<CandidateGeneratorProviderResult> runRootCompleteProvider(
       !firstVerifiedCandidate && !(memoryBudget && *memoryBudget != 0) &&
       invocationWorkerCount > 1 && preparedCandidates.size() > 1;
   // Under lineage replay every Spatial invocation the adapter runs replays
-  // its recorded trace. A candidate the record holds no trace of was never
-  // executed when the record is interrupted; otherwise the record is not a
-  // record of this invocation.
-  const auto replaysCandidate =
-      [&](PreparedTechCandidate &prepared) -> llvm::Expected<bool> {
+  // its recorded trace. In an interrupted record, a candidate without a trace
+  // was interrupted before its trace existed. The completion goal owns what
+  // follows: the exhaustive traversal invokes every candidate, so replay
+  // skips that one, while the first-verified traversal stopped there, so
+  // replay stops too and any later recorded trace is left unreplayed. In a
+  // record that is not interrupted, a missing trace is a mismatch.
+  enum class ReplayStep : std::uint8_t { Execute, Skip, Stop };
+  const auto replayStep =
+      [&](PreparedTechCandidate &prepared) -> llvm::Expected<ReplayStep> {
     if (!correction.replay)
-      return true;
+      return ReplayStep::Execute;
     prepared.recordedTrace = correction.replay->find(prepared.reference);
     if (prepared.recordedTrace)
-      return true;
+      return ReplayStep::Execute;
     if (!correction.replay->interrupted)
       return spatialCorrectionTraceMismatch(
           "the replay ran a Spatial invocation the record holds no trace of");
     rememberIncomplete(CandidateGeneratorIncompleteReason::CancelledOrTimeout);
-    return false;
+    return firstVerifiedCandidate ? ReplayStep::Stop : ReplayStep::Skip;
   };
   std::vector<std::optional<::loom::pnr::SpatialPnrGenerationOutcome>>
       frontierOutcomes;
@@ -1411,10 +1416,10 @@ llvm::Expected<CandidateGeneratorProviderResult> runRootCompleteProvider(
     std::vector<std::uint8_t> executes(preparedCandidates.size(), 1);
     for (std::size_t ordinal = 0; ordinal != preparedCandidates.size();
          ++ordinal) {
-      auto replays = replaysCandidate(preparedCandidates[ordinal]);
-      if (!replays)
-        return replays.takeError();
-      executes[ordinal] = *replays;
+      auto step = replayStep(preparedCandidates[ordinal]);
+      if (!step)
+        return step.takeError();
+      executes[ordinal] = *step == ReplayStep::Execute;
     }
     frontierOutcomes.resize(preparedCandidates.size());
     llvm::DefaultThreadPool workers(llvm::heavyweight_hardware_concurrency(
@@ -1493,10 +1498,12 @@ llvm::Expected<CandidateGeneratorProviderResult> runRootCompleteProvider(
     if (parallelFrontiers && !frontierOutcomes[techOrdinal])
       continue;
     if (!parallelFrontiers) {
-      auto replays = replaysCandidate(prepared);
-      if (!replays)
-        return replays.takeError();
-      if (!*replays)
+      auto step = replayStep(prepared);
+      if (!step)
+        return step.takeError();
+      if (*step == ReplayStep::Stop)
+        break;
+      if (*step == ReplayStep::Skip)
         continue;
     }
     ::loom::pnr::SpatialPnrGenerationOutcome outcome =
@@ -1624,7 +1631,10 @@ llvm::Expected<CandidateGeneratorProviderResult> runRootCompleteProvider(
                      std::make_move_iterator(interrupted->candidates.end()));
       rememberIncomplete(
           CandidateGeneratorIncompleteReason::CancelledOrTimeout);
-      if (!parallelFrontiers)
+      // The completion goal owns the traversal after an interruption: the
+      // first-verified order stops, and the exhaustive traversal invokes
+      // every prepared candidate whether it runs in parallel or serially.
+      if (firstVerifiedCandidate)
         break;
       continue;
     }
@@ -1730,7 +1740,8 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
 /// The adapter's freeze, static checks, ranking, and traversal are
 /// deterministic, and each nested Spatial invocation replays the recorded
 /// trace of its TechMapping without adopting the bundle.
-llvm::Expected<CandidateGeneratorProviderResult> replayRootCompleteProvider(
+llvm::Expected<std::optional<CandidateGeneratorProviderResult>>
+replayRootCompleteProvider(
     llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
     const ResolvedCandidateGeneratorBinding &binding,
     const CandidateGeneratorProviderResult &recorded,
@@ -1743,11 +1754,8 @@ llvm::Expected<CandidateGeneratorProviderResult> replayRootCompleteProvider(
   if (llvm::Error error = checkSpatialPolicyBundleCardinality(
           *config, inputBindings[PolicyBundleInput].artifacts.size(), slot))
     return std::move(error);
-  if (!config->policy().search.correctionPolicy())
-    return llvm::createStringError(
-        llvm::inconvertibleErrorCode(),
-        "root_complete_spatial_pnr_generator_invalid: lineage replay "
-        "requires learned correction");
+  if (!replayableSpatialRecord(*config, recorded))
+    return std::nullopt;
   auto traces = importRecordedSpatialCorrectionTraces(
       recorded, inputBindings[PolicyBundleInput].artifacts.front(), store);
   if (!traces)
@@ -1758,12 +1766,10 @@ llvm::Expected<CandidateGeneratorProviderResult> replayRootCompleteProvider(
                                           invocation, correction);
   if (!replayed)
     return replayed.takeError();
-  if (invocation.stopRequested())
-    return replayed;
-  if (llvm::Error error =
-          requireSpatialReplayReproducesRecord(*replayed, recorded, *traces))
+  if (llvm::Error error = requireSpatialReplayReproducesRecord(
+          *replayed, recorded, *traces, invocation))
     return std::move(error);
-  return replayed;
+  return std::move(*replayed);
 }
 
 const CandidateGeneratorProvider provider{

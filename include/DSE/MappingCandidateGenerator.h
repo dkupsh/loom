@@ -79,14 +79,17 @@ void bindSpatialCorrectionTraceOutput(
 
 /// A staged Spatial generator's lineage replay ended in the Spatial owner's
 /// replay classification: Invalid, with reason `CorrectionTraceMismatch` when
-/// the recorded traces are not a record of the replayed invocation, or
-/// InternalError when matching decisions yield another result.
+/// the recorded traces are not a record of the replayed invocation;
+/// InternalError when matching decisions yield another result; or
+/// Interrupted when the replay's own execution control stopped it, which
+/// leaves the record unverified.
 class SpatialCorrectionReplayFailure final
     : public llvm::ErrorInfo<SpatialCorrectionReplayFailure> {
 public:
   static char ID;
   using Outcome = std::variant<::loom::pnr::InvalidSpatialPnrGeneration,
-                               ::loom::pnr::InternalSpatialPnrGeneration>;
+                               ::loom::pnr::InternalSpatialPnrGeneration,
+                               ::loom::pnr::InterruptedSpatialPnrGeneration>;
 
   explicit SpatialCorrectionReplayFailure(Outcome outcome)
       : outcome_(std::move(outcome)) {}
@@ -128,7 +131,15 @@ importRecordedSpatialCorrectionTraces(
     const CandidateGeneratorProviderResult &recorded,
     const ArtifactRootReference &policyBundle, const ArtifactStore &store);
 
-/// Requires a replayed staged Spatial result to reproduce its record. The
+/// Whether a staged Spatial record carries replayable decisions: the view
+/// selects LearnedCorrection and the record is not ExecutionFailed, whose
+/// Spatial InternalError published no trace. Other records are recovered
+/// cold.
+bool replayableSpatialRecord(const ::loom::pnr::ResolvedPnrConfigView &config,
+                             const CandidateGeneratorProviderResult &recorded);
+
+/// Requires a replayed staged Spatial result to reproduce its record. A
+/// replay its own execution control stopped is the Interrupted failure. The
 /// replay must have run exactly the recorded traces, or the record is a
 /// `CorrectionTraceMismatch`. The outcome class and incomplete reason, every
 /// output slot, and, when `traces.reproducesWork`, the work summary must
@@ -136,7 +147,8 @@ importRecordedSpatialCorrectionTraces(
 llvm::Error requireSpatialReplayReproducesRecord(
     const CandidateGeneratorProviderResult &replayed,
     const CandidateGeneratorProviderResult &recorded,
-    const RecordedSpatialCorrectionTraces &traces);
+    const RecordedSpatialCorrectionTraces &traces,
+    const CandidateGeneratorInvocationView &invocation);
 
 /// Binds the input slots of the selected registry shape. A policy bundle
 /// needs a shape that declares `policy_bundle`.

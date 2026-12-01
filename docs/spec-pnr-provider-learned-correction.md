@@ -136,7 +136,7 @@ exact repair's restart-keyed stream. Restart zero accepts no transferred
 builtin seed, because learned correction has no relation-initialization
 seed. The root-complete DSE adapter's learned ranking path therefore keeps
 the builtin seed it ranks by, as
-[Candidate Generators](spec-dse-feedback.md#candidate-generators) defines.
+[Resolved DSE Policy](spec-dse-feedback.md#resolved-dse-policy) defines.
 
 The policy's sampling need not be deterministic. Reproducibility comes from
 the slot's recorded decisions instead, as

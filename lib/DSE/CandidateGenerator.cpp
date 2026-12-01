@@ -1227,18 +1227,7 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeCandidateGenerator(
   return result;
 }
 
-bool candidateGeneratorReplaysRecords(
-    CandidateGeneratorDescriptorRef descriptor) {
-  std::optional<CandidateGeneratorProviderImplementation> implementation =
-      lookupProviderImplementation(descriptor);
-  const auto *inProcess =
-      implementation
-          ? std::get_if<CandidateGeneratorInProcessProvider>(&*implementation)
-          : nullptr;
-  return inProcess && inProcess->replay;
-}
-
-llvm::Expected<CandidateGeneratorProviderResult>
+llvm::Expected<std::optional<CandidateGeneratorProviderResult>>
 replayCandidateGeneratorInvocation(
     llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
     const ResolvedCandidateGeneratorBinding &binding,
@@ -1260,16 +1249,35 @@ replayCandidateGeneratorInvocation(
           ? std::get_if<CandidateGeneratorInProcessProvider>(&*implementation)
           : nullptr;
   if (!inProcess || !inProcess->replay)
-    return invalid("candidate generator provider declares no lineage replay");
+    return std::nullopt;
   auto result = inProcess->replay(inputBindings, binding, recorded, store,
                                   blobs, invocation);
   if (!result)
     return result.takeError();
+  if (!*result)
+    return std::nullopt;
+  CandidateGeneratorProviderResult &replayed = **result;
   if (llvm::Error error = validateProviderResult(
-          *descriptor, binding, inputBindings, *result, store, blobs,
+          *descriptor, binding, inputBindings, replayed, store, blobs,
           fabricImportSession))
     return std::move(error);
-  result->dispatched = true;
+  // The replayed lineage is validated, so equality validates the record's.
+  const auto lineage = [](const CandidateGeneratorProviderResult &result)
+      -> llvm::ArrayRef<CandidateGeneratorLineageEdge> {
+    return std::visit(
+        [](const auto &outcome) -> llvm::ArrayRef<CandidateGeneratorLineageEdge> {
+          using T = std::decay_t<decltype(outcome)>;
+          if constexpr (std::is_same_v<T,
+                                       ProvenInfeasibleCandidateGeneratorResult>)
+            return {};
+          else
+            return outcome.lineageEdges;
+        },
+        result.outcome);
+  };
+  if (lineage(replayed) != lineage(recorded))
+    return invalid("replayed lineage differs from the recorded lineage");
+  replayed.dispatched = true;
   return result;
 }
 
