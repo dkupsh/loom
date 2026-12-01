@@ -321,7 +321,8 @@ if(LOOM_HAVE_CIRCT)
 endif()
 
 if(LOOM_ENABLE_LEARNED_CORRECTION)
-  list(APPEND LOOM_TEST_DEPENDS loom-correction-policy-digest)
+  list(APPEND LOOM_TEST_DEPENDS loom-correction-policy-digest
+    loom-correction-policy-dse-test)
 endif()
 list(APPEND LOOM_TEST_DEPENDS loom-correction-policy-contract-test)
 

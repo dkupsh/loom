@@ -2,6 +2,7 @@
 #define LOOM_DSE_MAPPINGCANDIDATEGENERATOR_H
 
 #include "DSE/CandidateGenerator.h"
+#include "PnR/SpatialCorrection.h"
 #include "PnR/SpatialPnrGenerator.h"
 
 #include <array>
@@ -25,7 +26,44 @@ inline constexpr std::array<CandidateGeneratorWorkUnitDescriptor, 9>
     }};
 
 const CandidateGeneratorDescriptor &spatialPnrCandidateGeneratorDescriptor();
+/// The staged registry shape of kind 0: the public slots plus
+/// `policy_bundle`, and a `SpatialCorrectionTrace` output.
+const CandidateGeneratorDescriptor &
+stagedSpatialPnrCandidateGeneratorDescriptor();
+/// Registers both registry shapes of kind 0.
 llvm::Error registerSpatialPnrCandidateGenerator();
+
+/// The `policy_bundle: ZeroOrOne loom.model_parameter_bundle 1.0` input slot
+/// of the staged Spatial generators, contracted to the Mapping-provider
+/// policy of learned correction.
+CandidateGeneratorInputSlotDescriptor
+spatialPolicyBundleInputSlot(CandidateGeneratorInputSlotRef slot);
+
+/// The staged Spatial generators publish every SpatialCorrectionTrace of
+/// their Spatial invocations on this output slot.
+inline constexpr CandidateGeneratorOutputSlotRef
+    spatialCorrectionTraceOutputSlot(1);
+CandidateGeneratorOutputSlotDescriptor
+spatialCorrectionTraceOutputSlotDescriptor(PlanValueCardinality cardinality);
+
+/// The descriptor callback's check of the adopted `policy_bundle`: the
+/// bundle cardinality rule of Spatial Input Admission against the resolved
+/// Spatial PnR config view. Returns the adopted bundle that every Spatial
+/// invocation receives, or none under Annealing.
+llvm::Expected<std::optional<::loom::pnr::SpatialCorrectionPolicyInput>>
+admitSpatialPolicyBundle(
+    const ::loom::pnr::ResolvedPnrConfigView &config,
+    llvm::ArrayRef<evaluation::FinalizedModelParameterBundle> adopted);
+
+/// The correction trace one Spatial invocation published, if any.
+std::optional<ArtifactRootReference> spatialCorrectionTraceOf(
+    const ::loom::pnr::SpatialPnrGenerationOutcome &outcome);
+
+/// Binds the trace output slot and the mechanical lineage of each trace.
+void bindSpatialCorrectionTraceOutput(
+    std::vector<ArtifactRootReference> traces,
+    std::vector<CandidateGeneratorOutputBinding> &outputs,
+    std::vector<CandidateGeneratorLineageEdge> &lineage);
 
 llvm::Expected<std::vector<CandidateGeneratorInputBinding>>
 bindSpatialPnrCandidateGeneratorInputs(
@@ -37,6 +75,19 @@ bindSpatialPnrCandidateGeneratorInputs(
 
 llvm::Expected<ResolvedCandidateGeneratorBinding>
 resolveSpatialPnrCandidateGeneratorBinding(
+    const ::loom::pnr::ResolvedPnrConfigView &config);
+
+llvm::Expected<std::vector<CandidateGeneratorInputBinding>>
+bindStagedSpatialPnrCandidateGeneratorInputs(
+    const ArtifactRootReference &dataflow,
+    const ArtifactRootReference &techMapping,
+    const ArtifactRootReference &fabric,
+    const ArtifactRootReference &physicalTimingProfile,
+    const ArtifactRootReference &constraints,
+    const std::optional<ArtifactRootReference> &policyBundle);
+
+llvm::Expected<ResolvedCandidateGeneratorBinding>
+resolveStagedSpatialPnrCandidateGeneratorBinding(
     const ::loom::pnr::ResolvedPnrConfigView &config);
 
 std::vector<CandidateGeneratorWorkUnitSummary>

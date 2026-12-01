@@ -2060,7 +2060,10 @@ Two other paths reach these generators indirectly:
 * **Kind 20 `joint_mapping_frontier`** invokes root-complete Spatial PnR
   internally. It declares the same `policy_bundle: ZeroOrOne` slot, validated
   the same way, and forwards the adopted bundle unchanged to every nested
-  Spatial invocation.
+  Spatial invocation. Kind 20 is specified but not yet registered; its
+  `policy_bundle` slot is defined together with its implementation. Until
+  then, joint and FU reverse-synthesis plans reach Spatial PnR through
+  ordinary kind 7 nodes, and each node is its own generator boundary.
 * **`buildFuReverseSynthesisCandidateWorkflow`** takes an optional exact
   bundle reference and binds it to every kind 7 node it emits.
 
@@ -2083,6 +2086,15 @@ identity, and finalized-work record publication. Cold recovery revalidates
 the bundle through the same Artifact-family importer. A direct Spatial
 invocation, outside DSE, imports `P` from its reference at Spatial Input
 Admission.
+
+The generator boundary owns this handoff for every contracted input slot,
+not only `policy_bundle`. It validates the input bindings and strict-imports
+each bound `ModelParameterBundle` once, producing the invocation's adopted
+inputs. The provider callback reads them from its invocation view. The plan
+executor passes the same adopted inputs to finalized-work record
+publication, which checks that they adopt exactly the bound references
+instead of importing them. Importing a finalized-work record during cold
+recovery adopts the contracted inputs again through the importer.
 
 Before it prepares any ranking seed, the root-complete adapter completes
 those checks. Under `LearnedCorrection`, it also completes both static
@@ -2853,6 +2865,23 @@ full retained capacity, which may reduce the admitted worker count. Registry
 3.5 adds the Spatial `policy_bundle` slot to kinds 0, 7, and 20, the
 `SpatialCorrectionTrace` output of those kinds under learned correction, and
 the PnR correction-step work row. Earlier registry references are unsupported.
+
+Registry 3.5 is staged. Every plan builder and recorded binding still names
+the public registry 3.4. The build also admits 3.5 references, but only for
+the kinds whose 3.5 shape is implemented: kind 0 (implementation semantic
+identity `loom.mapping.spatial_pnr.generator.v24`) and kind 7
+(`loom.mapping.root_complete_spatial_pnr.generator.v33`). Each has the
+`policy_bundle` slot as its last input slot and a `correction_trace` output
+in slot 1: `ZeroOrOne` for kind 0, and `FiniteSet` for kind 7, which holds
+the trace of every Spatial invocation it runs. Descriptor and provider
+registration and lookup are keyed by registry version and kind, and
+`CandidateGeneratorRegistry` is the only owner of the admitted version set.
+Under the staged kind 7, learned correction is admitted only with the
+`FirstVerifiedCandidate` completion goal, which transfers no ranking seed.
+Under `ExhaustConfiguredWork` the invocation is `Unsupported` until the
+learned ranking path exists. One change promotes 3.5 to public for every
+kind, removes the 3.4 shapes and the staged namespace, and binds
+`policy_bundle` explicitly in every plan builder.
 The registry version
 fixes the entire descriptor, including its implementation semantic identity;
 changing that identity alone cannot version a binding or invocation.

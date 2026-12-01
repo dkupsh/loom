@@ -4,6 +4,8 @@
 #include "DSE/CandidateGenerator.h"
 #include "PnR/PnrConfig.h"
 
+#include <optional>
+
 namespace loom::dse {
 
 inline constexpr CandidateGeneratorKind
@@ -11,6 +13,12 @@ inline constexpr CandidateGeneratorKind
 
 const CandidateGeneratorDescriptor &
 rootCompleteSpatialPnrCandidateGeneratorDescriptor();
+/// The staged registry shape of kind 7: the public slots plus
+/// `policy_bundle`, and the `SpatialCorrectionTrace` output of every Spatial
+/// invocation it runs.
+const CandidateGeneratorDescriptor &
+stagedRootCompleteSpatialPnrCandidateGeneratorDescriptor();
+/// Registers both registry shapes of kind 7.
 llvm::Error registerRootCompleteSpatialPnrCandidateGenerator();
 
 llvm::Expected<std::vector<CandidateGeneratorInputBinding>>
@@ -21,6 +29,17 @@ bindRootCompleteSpatialPnrCandidateGeneratorInputs(
 
 llvm::Expected<ResolvedCandidateGeneratorBinding>
 resolveRootCompleteSpatialPnrCandidateGeneratorBinding(
+    const ::loom::pnr::ResolvedPnrConfigView &config);
+
+llvm::Expected<std::vector<CandidateGeneratorInputBinding>>
+bindStagedRootCompleteSpatialPnrCandidateGeneratorInputs(
+    llvm::ArrayRef<ArtifactRootReference> techMappingCandidates,
+    const ArtifactRootReference &fabric,
+    const ArtifactRootReference &physicalTimingProfile,
+    const std::optional<ArtifactRootReference> &policyBundle);
+
+llvm::Expected<ResolvedCandidateGeneratorBinding>
+resolveStagedRootCompleteSpatialPnrCandidateGeneratorBinding(
     const ::loom::pnr::ResolvedPnrConfigView &config);
 
 } // namespace loom::dse
