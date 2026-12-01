@@ -4,12 +4,14 @@
 #include "Dataflow/IR/DataflowOps.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <tuple>
@@ -142,7 +144,8 @@ private:
 
 // Shortest route lengths to one event, ignoring lanes. The reverse cone is
 // built one operand at a time, so its construction is work of the search
-// that consults it.
+// that consults it. Breadth-first order reaches an operation's closest
+// result first, so each defining operation is scanned once.
 class EventDistance {
 public:
   explicit EventDistance(mlir::Value event) : queue{event} {
@@ -159,8 +162,9 @@ public:
       owner = value.getDefiningOp();
       operand = 0;
       next = distance.lookup(value) + 1;
-      if (!owner)
-        return;
+      if (!owner || !scanned.insert(owner).second)
+        owner = nullptr;
+      return;
     }
     if (operand != owner->getNumOperands()) {
       mlir::Value value = owner->getOperand(operand++);
@@ -180,6 +184,7 @@ public:
 
 private:
   llvm::DenseMap<mlir::Value, unsigned> distance;
+  llvm::DenseSet<mlir::Operation *> scanned;
   std::deque<mlir::Value> queue;
   mlir::Operation *owner = nullptr;
   unsigned operand = 0;
@@ -195,8 +200,10 @@ private:
 // Without a distance, the search follows use-list order and walks each
 // state's uses lazily. With a distance, it first completes the event's
 // reverse cone, never enters a value outside it, and visits each state's
-// successors closest to the event first. Every step does bounded work apart
-// from the one sort of a gathered successor list.
+// successors closest to the event first. It gathers those successors into
+// buckets keyed by distance, expanding each user operation once per edge
+// lane state, since repeated uses of one operation reach the same results.
+// Every step does bounded work.
 class LaneConsistentSearch {
 public:
   LaneConsistentSearch(mlir::Value event, LaneAssignments &lanes,
@@ -232,17 +239,14 @@ public:
       advanceUse(frame);
       return decided;
     }
-    if (distance && !frame.sorted) {
-      frame.sorted = true;
-      llvm::stable_sort(frame.gathered,
-                        [&](const Successor &lhs, const Successor &rhs) {
-                          return *distance->lookup(lhs.value) <
-                                 *distance->lookup(rhs.value);
-                        });
-      return decided;
-    }
-    if (frame.next != frame.gathered.size()) {
-      Successor successor = frame.gathered[frame.next++];
+    if (auto bucket = frame.buckets.lower_bound(frame.nextDistance);
+        bucket != frame.buckets.end()) {
+      if (frame.next == bucket->second.size()) {
+        frame.nextDistance = bucket->first + 1;
+        frame.next = 0;
+        return decided;
+      }
+      Successor successor = bucket->second[frame.next++];
       visit(successor.value, successor.state);
       return decided;
     }
@@ -270,7 +274,8 @@ private:
   };
   // A state whose uses are walked one result at a time. A use-list search
   // enters each result as it is reached; an event-directed search gathers
-  // the results first and sorts them once.
+  // the results into distance buckets first and then visits the buckets in
+  // increasing distance.
   struct Frame {
     CausalMemoKey key;
     mlir::Value::use_iterator use;
@@ -278,9 +283,10 @@ private:
     std::optional<unsigned> edge;
     unsigned result = 0;
     bool edgeKnown = false;
-    llvm::SmallVector<Successor, 4> gathered;
+    llvm::DenseSet<std::pair<mlir::Operation *, unsigned>> expanded;
+    std::map<unsigned, llvm::SmallVector<Successor, 2>> buckets;
+    unsigned nextDistance = 0;
     unsigned next = 0;
-    bool sorted = false;
   };
   enum class Entry { Found, Skipped, Pushed };
 
@@ -325,6 +331,9 @@ private:
           mux && use.getOperandNumber() != 0)
         frame.edge = lanes.constrain(frame.key.constraints, mux.getSel(),
                                      use.getOperandNumber() - 1);
+      if (distance && frame.edge &&
+          !frame.expanded.insert({user, *frame.edge}).second)
+        frame.edge.reset();
       return;
     }
     if (!frame.edge || frame.result == user->getNumResults()) {
@@ -339,8 +348,8 @@ private:
       visit(next, state);
       return;
     }
-    if (distance->lookup(next))
-      frame.gathered.push_back({next, state});
+    if (std::optional<unsigned> length = distance->lookup(next))
+      frame.buckets[*length].push_back({next, state});
   }
 
   Entry enter(mlir::Value value, unsigned state) {
