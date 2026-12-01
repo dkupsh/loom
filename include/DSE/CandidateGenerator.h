@@ -33,8 +33,28 @@ class ResolvedCandidateGeneratorBinding;
 std::uint32_t
 defaultCandidateWorkerCount(ExecutionResourceBudget executionBudget = {});
 
+/// The registry namespaces this build admits; this enum and the two schema
+/// constants below are the only owner of the set. Every plan builder and
+/// recorded binding names `Public`. `Staged` holds the next registry
+/// version's descriptor shapes for the kinds that already implement it (the
+/// Spatial `policy_bundle` slot and `SpatialCorrectionTrace` output of kinds 0
+/// and 7). Promotion makes the staged version public for every kind and
+/// removes the superseded public shapes in one change.
+enum class CandidateGeneratorRegistry : std::uint8_t {
+  Public,
+  Staged,
+};
+
 inline constexpr ArtifactSchemaDescriptor candidateGeneratorDescriptorSchema{
     "loom.candidate_generator_descriptor", SchemaVersion{3, 4}};
+inline constexpr ArtifactSchemaDescriptor
+    stagedCandidateGeneratorDescriptorSchema{
+        "loom.candidate_generator_descriptor", SchemaVersion{3, 5}};
+
+const ArtifactSchemaDescriptor &
+candidateGeneratorRegistrySchema(CandidateGeneratorRegistry registry);
+std::optional<CandidateGeneratorRegistry>
+findCandidateGeneratorRegistry(const ArtifactSchemaDescriptor &schema);
 
 class CandidateGeneratorKind final {
 public:
@@ -125,11 +145,51 @@ struct CandidateGeneratorOutputDemand final {
   std::optional<std::uint64_t> maximumArtifacts;
 };
 
+/// The strict imports of every Artifact bound to a contracted input slot of
+/// one invocation, produced once at the generator boundary by
+/// adoptCandidateGeneratorInputs. The provider callback and finalized-work
+/// publication consume these handles; neither imports the bundle again.
+class CandidateGeneratorAdoptedInputs final {
+public:
+  /// The adopted bundles of one input slot in canonical binding order; empty
+  /// for a slot without a parameter contract.
+  llvm::ArrayRef<evaluation::FinalizedModelParameterBundle>
+  bundles(CandidateGeneratorInputSlotRef slot) const;
+
+  /// Requires these handles to adopt exactly the contracted Artifacts bound
+  /// in inputs.
+  llvm::Error
+  validateBinds(llvm::ArrayRef<CandidateGeneratorInputBinding> inputs) const;
+
+private:
+  explicit CandidateGeneratorAdoptedInputs(
+      std::vector<std::vector<evaluation::FinalizedModelParameterBundle>>
+          slots)
+      : slots_(std::move(slots)) {}
+
+  std::vector<std::vector<evaluation::FinalizedModelParameterBundle>> slots_;
+
+  friend llvm::Expected<CandidateGeneratorAdoptedInputs>
+  adoptCandidateGeneratorInputs(
+      llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
+      const ResolvedCandidateGeneratorBinding &binding,
+      const ArtifactStore &store, const BlobStore &blobs);
+};
+
+/// Validates the input bindings and strict-imports every contracted input
+/// through its Artifact-family importer, checking the slot's exact parameter
+/// contract.
+llvm::Expected<CandidateGeneratorAdoptedInputs> adoptCandidateGeneratorInputs(
+    llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
+    const ResolvedCandidateGeneratorBinding &binding,
+    const ArtifactStore &store, const BlobStore &blobs);
+
 /// Immutable invocation policy derived from the resolved plan. Output demand
 /// is semantic visibility policy owned by that plan and bounds provider work
 /// only when the provider contract explicitly permits it. Interruption and
 /// resource budgets remain transient execution policy. None is mutable
-/// candidate state.
+/// candidate state. The generator boundary attaches the adopted contracted
+/// inputs before it calls the provider.
 class CandidateGeneratorInvocationView final {
 public:
   constexpr CandidateGeneratorInvocationView() = default;
@@ -148,11 +208,25 @@ public:
     return outputDemands_;
   }
   ExecutionResourceBudget executionBudget() const { return executionBudget_; }
+  /// The bundles the generator boundary adopted for one contracted slot.
+  llvm::ArrayRef<evaluation::FinalizedModelParameterBundle>
+  adoptedBundles(CandidateGeneratorInputSlotRef slot) const {
+    return adoptedInputs_ ? adoptedInputs_->bundles(slot)
+                          : llvm::ArrayRef<
+                                evaluation::FinalizedModelParameterBundle>();
+  }
+  CandidateGeneratorInvocationView
+  withAdoptedInputs(const CandidateGeneratorAdoptedInputs &adopted) const {
+    CandidateGeneratorInvocationView view = *this;
+    view.adoptedInputs_ = &adopted;
+    return view;
+  }
 
 private:
   ExecutionControlView executionControl_;
   llvm::ArrayRef<CandidateGeneratorOutputDemand> outputDemands_;
   ExecutionResourceBudget executionBudget_;
+  const CandidateGeneratorAdoptedInputs *adoptedInputs_ = nullptr;
 };
 
 struct CandidateGeneratorInputSlotDescriptor final {
@@ -320,6 +394,7 @@ struct CandidateGeneratorDescriptor final {
   const CandidateGeneratorOwnerOutcomeContract *ownerOutcome = nullptr;
   const CandidateGeneratorOwnerInfeasibilityProofContract
       *ownerInfeasibilityProof = nullptr;
+  CandidateGeneratorRegistry registry = CandidateGeneratorRegistry::Public;
 
   CandidateGeneratorDescriptorRef reference() const;
   const CandidateGeneratorInputSlotDescriptor *
@@ -330,8 +405,9 @@ struct CandidateGeneratorDescriptor final {
 
 llvm::Error registerCandidateGeneratorDescriptor(
     const CandidateGeneratorDescriptor &descriptor);
-const CandidateGeneratorDescriptor *
-findCandidateGeneratorDescriptor(CandidateGeneratorKind kind);
+const CandidateGeneratorDescriptor *findCandidateGeneratorDescriptor(
+    CandidateGeneratorKind kind,
+    CandidateGeneratorRegistry registry = CandidateGeneratorRegistry::Public);
 
 llvm::Error validateCandidateGeneratorInputBindings(
     CandidateGeneratorDescriptorRef descriptor,
@@ -536,7 +612,15 @@ registerCandidateGeneratorProvider(const CandidateGeneratorProvider &provider);
 /// Invokes the exact registered in-process provider and canonicalizes every
 /// typed output set. Missing implementation is a typed Incomplete outcome
 /// with the mechanically derived all-zero work summary; an
-/// ExternalPrepareImport provider is never invoked through this facade.
+/// ExternalPrepareImport provider is never invoked through this facade. The
+/// overloads without adopted inputs adopt them at this boundary first.
+llvm::Expected<CandidateGeneratorProviderResult>
+invokeCandidateGenerator(llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
+                         const ResolvedCandidateGeneratorBinding &binding,
+                         const CandidateGeneratorAdoptedInputs &adopted,
+                         const ArtifactStore &store, const BlobStore &blobs,
+                         const CandidateGeneratorInvocationView &invocation);
+
 llvm::Expected<CandidateGeneratorProviderResult>
 invokeCandidateGenerator(llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
                          const ResolvedCandidateGeneratorBinding &binding,
@@ -560,10 +644,18 @@ llvm::Error validateCandidateGeneratorWorkSummary(
 
 /// Revalidates a complete provider report at an owner-controlled persistence
 /// boundary. Canonical set ordering is restored in-place before the caller
-/// compares or publishes the result.
+/// compares or publishes the result. The overload without adopted inputs is
+/// cold revalidation: it adopts the contracted inputs through their importer.
 llvm::Error validateCandidateGeneratorProviderResult(
     llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
     const ResolvedCandidateGeneratorBinding &binding,
+    CandidateGeneratorProviderResult &result, const ArtifactStore &store,
+    const BlobStore &blobs);
+
+llvm::Error validateCandidateGeneratorProviderResult(
+    llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
+    const ResolvedCandidateGeneratorBinding &binding,
+    const CandidateGeneratorAdoptedInputs &adopted,
     CandidateGeneratorProviderResult &result, const ArtifactStore &store,
     const BlobStore &blobs);
 

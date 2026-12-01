@@ -515,8 +515,8 @@ llvm::Expected<WorkUnitKey> RecoverablePlanWorkExecutor::generateKey(
     std::uint64_t planNodeOrdinal,
     CandidateGeneratorDescriptorRef descriptor) const {
   auto owner = WorkUnitDescriptorRef::get(
-      candidateGeneratorDescriptorSchema.identity,
-      candidateGeneratorDescriptorSchema.version, descriptor.kind().ordinal());
+      descriptor.descriptorSchema().identity,
+      descriptor.descriptorSchema().version, descriptor.kind().ordinal());
   if (!owner)
     return owner.takeError();
   return WorkUnitKey::get(planNodeOrdinal, std::move(*owner), 0);
@@ -926,8 +926,15 @@ RecoverablePlanWorkExecutor::executeGenerate(
             : std::optional<std::uint64_t>(lease.claim().memoryBytes())};
     const CandidateGeneratorInvocationView invocation(
         executionControl, outputDemands, executionBudget);
-    auto generated =
-        invokeCandidateGenerator(inputs, binding, store, blobs, invocation);
+    // One strict import at the generator boundary serves the provider and
+    // the finalized-work record.
+    auto adopted = adoptCandidateGeneratorInputs(inputs, binding, store, blobs);
+    if (!adopted) {
+      llvm::Error reset = journal_.queue(*key);
+      return llvm::joinErrors(adopted.takeError(), std::move(reset));
+    }
+    auto generated = invokeCandidateGenerator(inputs, binding, *adopted, store,
+                                              blobs, invocation);
     if (!generated) {
       llvm::Error reset = journal_.queue(*key);
       return llvm::joinErrors(generated.takeError(), std::move(reset));
@@ -940,7 +947,8 @@ RecoverablePlanWorkExecutor::executeGenerate(
       return terminalTime.takeError();
     std::vector<ArtifactRootReference> roots = candidateResultRoots(*generated);
     auto recovery = publishCandidateGeneratorFinalizedWorkRecord(
-        journal_.runKey(), *key, inputs, binding, *generated, store, blobs);
+        journal_.runKey(), *key, inputs, binding, *adopted, *generated, store,
+        blobs);
     if (!recovery) {
       llvm::Error reset = journal_.queue(*key);
       return llvm::joinErrors(recovery.takeError(), std::move(reset));

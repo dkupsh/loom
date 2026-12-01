@@ -474,11 +474,12 @@ llvm::Expected<BlobDigest> publishCandidateGeneratorFinalizedWorkRecord(
     const DseRunKey &runKey, const WorkUnitKey &workUnit,
     llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
     const ResolvedCandidateGeneratorBinding &binding,
+    const CandidateGeneratorAdoptedInputs &adopted,
     const CandidateGeneratorProviderResult &result,
     const ArtifactStore &artifactStore, const BlobStore &blobStore) {
   CandidateGeneratorProviderResult canonical = result;
   if (llvm::Error error = validateCandidateGeneratorProviderResult(
-          inputs, binding, canonical, artifactStore, blobStore))
+          inputs, binding, adopted, canonical, artifactStore, blobStore))
     return std::move(error);
   const std::vector<std::uint8_t> bytes =
       encodeRecord(runKey, workUnit, inputs, binding, canonical);
