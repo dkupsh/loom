@@ -282,6 +282,9 @@ void encodeStreamSequence(WireWriter &writer,
 llvm::Expected<CanonicalStreamSequence>
 decodeStreamSequence(WireReader &reader, const LaneShape &shape);
 
+/// Concrete bytes observed from native memory, each as a Defined byte.
+std::vector<SemanticMemoryByte>
+definedSemanticMemoryBytes(llvm::ArrayRef<std::uint8_t> bytes);
 llvm::Error
 validateSemanticMemoryBytes(llvm::ArrayRef<SemanticMemoryByte> bytes,
                             const llvm::Twine &what);

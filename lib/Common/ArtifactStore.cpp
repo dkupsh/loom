@@ -1,6 +1,7 @@
 #include "Common/ArtifactStore.h"
 
 #include "ArtifactFinalizerInternal.h"
+#include "Common/ArtifactFinalizer.h"
 #include "Common/ArtifactText.h"
 
 #include "llvm/ADT/ArrayRef.h"
@@ -124,9 +125,9 @@ llvm::Expected<llvm::sys::fs::UniqueID> validateStoredObjectAgainstPreimage(
   if (!object)
     return object.takeError();
   const auto bytes = object->bytes();
-  // put already constructed and hashed this complete identity preimage. Full
-  // byte equality proves both its framing and key without hashing the same
-  // bytes again; a different object retains the independent error distinction.
+  // put holds the finalized identity of this complete preimage. Full byte
+  // equality proves both its framing and key without hashing the same bytes
+  // again; a different object retains the independent error distinction.
   if (bytes.size() >= preimage.header.size() &&
       bytes.take_front(preimage.header.size()).equals(preimage.header) &&
       bytes.drop_front(preimage.header.size())
@@ -413,10 +414,14 @@ classifyArtifactError(const llvm::Error &error) {
 llvm::Expected<ArtifactIdentity>
 ArtifactStore::put(const ArtifactSchemaDescriptor &schema,
                    const CanonicalSemanticBytes &canonicalBytes) const {
-  const auto preimage =
-      detail::buildArtifactIdentityPreimage(schema, canonicalBytes);
-  const ArtifactIdentity identity =
-      detail::finalizeArtifactIdentityPreimage(preimage);
+  return put(finalizeArtifact(schema, canonicalBytes));
+}
+
+llvm::Expected<ArtifactIdentity>
+ArtifactStore::put(const FinalizedArtifact &artifact) const {
+  const auto preimage = detail::buildArtifactIdentityPreimage(
+      artifact.schema(), artifact.canonicalBytes());
+  const ArtifactIdentity &identity = artifact.identity();
   const std::string objectName = formatArtifactIdentityHex(identity);
 
   auto directoryOrError = openStoreDirectory(root_);

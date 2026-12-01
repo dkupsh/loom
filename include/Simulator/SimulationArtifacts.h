@@ -49,8 +49,10 @@ enum class SimulationWorkloadKind : std::uint32_t {
 //===----------------------------------------------------------------------===//
 
 /// The closed semantic state shared by value lanes and memory bytes. Wire
-/// discriminants are the zero-based declaration order.
-enum class SemanticState : std::uint32_t { Defined = 0, Poison = 1, Undef = 2 };
+/// discriminants are the zero-based declaration order and are encoded as
+/// explicit 32-bit tags; the in-memory width only keeps a semantic memory
+/// byte at two bytes.
+enum class SemanticState : std::uint8_t { Defined = 0, Poison = 1, Undef = 2 };
 
 /// Object-relative provenance accompanying one defined first-class LLVM
 /// pointer lane. The offset is the exact signed two's-complement A(AS)-bit
@@ -591,7 +593,9 @@ public:
   CanonicalSimulationRuntimeInput &
   operator=(CanonicalSimulationRuntimeInput &&) = default;
 
-  const ::loom::ArtifactIdentity &identity() const { return identity_; }
+  const ::loom::ArtifactIdentity &identity() const {
+    return artifact_.identity();
+  }
   SimulationWorkloadKind kind() const {
     if (std::holds_alternative<SpatialSimulationRuntimeInput>(model_))
       return SimulationWorkloadKind::Spatial;
@@ -610,19 +614,17 @@ public:
     return std::get_if<StructuredProgramSimulationRuntimeInput>(&model_);
   }
   const ::loom::CanonicalSemanticBytes &canonicalBytes() const {
-    return bytes_;
+    return artifact_.canonicalBytes();
   }
+  const ::loom::FinalizedArtifact &artifact() const { return artifact_; }
 
 private:
-  CanonicalSimulationRuntimeInput(::loom::ArtifactIdentity identity,
-                                  SimulationRuntimeInputModel model,
-                                  ::loom::CanonicalSemanticBytes bytes)
-      : identity_(identity), model_(std::move(model)),
-        bytes_(std::move(bytes)) {}
+  CanonicalSimulationRuntimeInput(::loom::FinalizedArtifact artifact,
+                                  SimulationRuntimeInputModel model)
+      : artifact_(std::move(artifact)), model_(std::move(model)) {}
 
-  ::loom::ArtifactIdentity identity_;
+  ::loom::FinalizedArtifact artifact_;
   SimulationRuntimeInputModel model_;
-  ::loom::CanonicalSemanticBytes bytes_;
 
   friend llvm::Expected<CanonicalSimulationRuntimeInput>
   finalizeSimulationRuntimeInput(

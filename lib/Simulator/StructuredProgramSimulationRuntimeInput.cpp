@@ -320,13 +320,12 @@ llvm::Expected<CanonicalSimulationRuntimeInput> finalizeSimulationRuntimeInput(
   if (llvm::Error error = validateStructuredRuntimeInput(
           *input, *structured, workload.identity(), *context))
     return std::move(error);
-  ::loom::CanonicalSemanticBytes bytes(
-      encodeStructuredRuntimeInput(*input, *context));
-  ::loom::ArtifactIdentity identity =
-      ::loom::finalizeArtifactIdentity(simulationRuntimeInputSchema, bytes);
+  ::loom::FinalizedArtifact artifact = ::loom::finalizeArtifact(
+      simulationRuntimeInputSchema,
+      ::loom::CanonicalSemanticBytes(
+          encodeStructuredRuntimeInput(*input, *context)));
   return CanonicalSimulationRuntimeInput(
-      identity, SimulationRuntimeInputModel{std::move(*input)},
-      std::move(bytes));
+      std::move(artifact), SimulationRuntimeInputModel{std::move(*input)});
 }
 
 llvm::Expected<CanonicalSimulationRuntimeInput> importSimulationRuntimeInput(
@@ -351,16 +350,16 @@ llvm::Expected<CanonicalSimulationRuntimeInput> importSimulationRuntimeInput(
   if (!llvm::ArrayRef<std::uint8_t>(reencoded).equals(canonicalBytes))
     return detail::invalid("simulation runtime input: noncanonical bytes do "
                            "not re-encode exactly");
-  ::loom::CanonicalSemanticBytes bytes(
-      std::vector<std::uint8_t>(canonicalBytes.begin(), canonicalBytes.end()));
-  ::loom::ArtifactIdentity identity =
-      ::loom::finalizeArtifactIdentity(simulationRuntimeInputSchema, bytes);
-  if (identity != expectedIdentity)
+  ::loom::FinalizedArtifact artifact = ::loom::finalizeArtifact(
+      simulationRuntimeInputSchema,
+      ::loom::CanonicalSemanticBytes(std::vector<std::uint8_t>(
+          canonicalBytes.begin(), canonicalBytes.end())));
+  if (artifact.identity() != expectedIdentity)
     return detail::invalid("simulation runtime input: identity does not match "
                            "the expected artifact");
   return CanonicalSimulationRuntimeInput(
-      identity, SimulationRuntimeInputModel{std::move(decoded->input)},
-      std::move(bytes));
+      std::move(artifact),
+      SimulationRuntimeInputModel{std::move(decoded->input)});
 }
 
 } // namespace loom::sim

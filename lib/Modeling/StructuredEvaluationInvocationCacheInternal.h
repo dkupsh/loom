@@ -92,6 +92,13 @@ struct StructuredCachedReplayResult final {
                          const StructuredCachedReplayResult &rhs);
 };
 
+/// A cached replay is exact evidence for a request when a fresh replay under
+/// the requested limits would retain the same result: it completed without
+/// cancellation, and its aggregate wavefronts, events and peak live capture
+/// bytes fit the requested limits.
+bool replayMeetsLimits(const StructuredCachedReplayResult &cached,
+                       const sim::SourceBackedDfgValidationLimits &limits);
+
 llvm::Expected<StructuredCachedReplayResult> classifySourceBackedReplay(
     llvm::Expected<sim::SourceBackedDfgValidationResult> replay,
     llvm::StringRef failureScope);

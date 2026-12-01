@@ -411,7 +411,13 @@ no crash-recovery contract. Roots used for recovery remain `Durable`. This
 operational choice does not change canonical bytes, schemas, or identities.
 
 The store keys objects by full `ArtifactIdentity` and retains enough framing to
-validate the exact schema and preimage. In a `Durable` store, when the identity
+validate the exact schema and preimage. A `put` either finalizes schema and
+canonical bytes itself or receives a `FinalizedArtifact`. Only the Common
+finalizer constructs a `FinalizedArtifact`, by deriving the identity from
+exactly the bytes and schema it seals, and the value is immutable. Its
+identity is therefore a proof over those bytes, not a caller claim, and the
+store derives the object name from it without hashing the preimage again. No
+interface accepts bytes together with a separately supplied identity. In a `Durable` store, when the identity
 is absent, `put`
 writes and validates the complete identity preimage in a temporary object on
 the same filesystem,

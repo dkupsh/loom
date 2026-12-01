@@ -47,15 +47,6 @@ llvm::Error executionFailed(const llvm::Twine &message) {
       llvm::Twine("native_structured_program_execution_failed: ") + message);
 }
 
-std::vector<SemanticMemoryByte>
-definedSemanticBytes(llvm::ArrayRef<std::uint8_t> bytes) {
-  std::vector<SemanticMemoryByte> result;
-  result.reserve(bytes.size());
-  for (std::uint8_t byte : bytes)
-    result.push_back({SemanticState::Defined, byte});
-  return result;
-}
-
 bool sameMemoryByte(const SemanticMemoryByte &lhs,
                     const SemanticMemoryByte &rhs) {
   return lhs.state == rhs.state &&
@@ -66,7 +57,8 @@ MemoryObservationPayload
 makeMemoryObservation(MemoryObservationForm form,
                       llvm::ArrayRef<SemanticMemoryByte> baseline,
                       llvm::ArrayRef<std::uint8_t> finalBytes) {
-  std::vector<SemanticMemoryByte> final = definedSemanticBytes(finalBytes);
+  std::vector<SemanticMemoryByte> final =
+      detail::definedSemanticMemoryBytes(finalBytes);
   if (form == MemoryObservationForm::FullState)
     return FullMemoryObservation{std::move(final)};
 
@@ -250,7 +242,7 @@ buildObservations(const StructuredProgramSimulationWorkload &workload,
     if (!capture.sawGlobalBefore[ordinal] || !capture.sawGlobalAfter[ordinal])
       return executionFailed("selected global observation was not captured");
     std::vector<SemanticMemoryByte> baseline =
-        definedSemanticBytes(capture.globalBefore[ordinal]);
+        detail::definedSemanticMemoryBytes(capture.globalBefore[ordinal]);
     result.memories.push_back(makeMemoryObservation(
         plan.form, baseline, capture.globalAfter[ordinal]));
   }

@@ -145,7 +145,15 @@ void bindWorkloadCaptureAllocationBases(mlir::ModuleOp module,
                                         llvm::StringRef entrySymbol,
                                         llvm::ArrayRef<llvm::StringRef> observers);
 
-llvm::Expected<NativeStructuredProgramObservations>
+/// One native execution of a selected program. A workload-backed capture also
+/// reports the largest live snapshot footprint it reached; under any retained
+/// capture limit at least that large the same execution retains every capture.
+struct NativeProgramExecutionResult final {
+  NativeStructuredProgramObservations observations;
+  std::uint64_t peakRetainedCaptureBytes = 0;
+};
+
+llvm::Expected<NativeProgramExecutionResult>
 visitProjectedWorkloadBackedSimulationInputCaptures(
     InvocationRuntime runtime, mlir::OwningOpRef<mlir::ModuleOp> selectedModule,
     mlir::Operation *selectedOperation,

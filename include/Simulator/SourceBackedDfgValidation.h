@@ -86,6 +86,10 @@ struct SourceBackedDfgValidationResult final {
   std::uint64_t dynamicActivations = 0;
   std::uint64_t valueLanesCompared = 0;
   std::uint64_t memoryBytesCompared = 0;
+  /// Largest live native capture footprint any selected-region execution
+  /// reached. Capture retention is deterministic, so the same replay succeeds
+  /// under every retained-capture limit at least this large.
+  std::uint64_t peakRetainedCaptureBytes = 0;
   std::uint64_t wavefrontSteps = 0;
   std::uint64_t eventCount = 0;
   double simulationSeconds = 0.0;

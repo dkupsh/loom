@@ -546,12 +546,12 @@ llvm::Expected<CanonicalSimulationRuntimeInput> finalizeSimulationRuntimeInput(
   if (llvm::Error error = detail::validateSpatialRuntimeInput(
           *input, *spatialWorkload, workload.identity(), *context, view))
     return std::move(error);
-  ::loom::CanonicalSemanticBytes bytes(
-      encodeSpatialRuntimeInput(*input, *context));
-  ::loom::ArtifactIdentity identity =
-      ::loom::finalizeArtifactIdentity(simulationRuntimeInputSchema, bytes);
-  return CanonicalSimulationRuntimeInput(identity, std::move(*input),
-                                         std::move(bytes));
+  ::loom::FinalizedArtifact artifact = ::loom::finalizeArtifact(
+      simulationRuntimeInputSchema,
+      ::loom::CanonicalSemanticBytes(
+          encodeSpatialRuntimeInput(*input, *context)));
+  return CanonicalSimulationRuntimeInput(std::move(artifact),
+                                         std::move(*input));
 }
 
 llvm::Expected<CanonicalSimulationRuntimeInput>
@@ -577,15 +577,15 @@ importSimulationRuntimeInput(llvm::ArrayRef<std::uint8_t> canonicalBytes,
     return detail::invalid(
         "simulation runtime input: noncanonical bytes do not re-encode "
         "exactly");
-  ::loom::CanonicalSemanticBytes bytes(
-      std::vector<std::uint8_t>(canonicalBytes.begin(), canonicalBytes.end()));
-  ::loom::ArtifactIdentity identity =
-      ::loom::finalizeArtifactIdentity(simulationRuntimeInputSchema, bytes);
-  if (identity != expectedIdentity)
+  ::loom::FinalizedArtifact artifact = ::loom::finalizeArtifact(
+      simulationRuntimeInputSchema,
+      ::loom::CanonicalSemanticBytes(std::vector<std::uint8_t>(
+          canonicalBytes.begin(), canonicalBytes.end())));
+  if (artifact.identity() != expectedIdentity)
     return detail::invalid("simulation runtime input: identity does not "
                            "match the expected artifact");
-  return CanonicalSimulationRuntimeInput(identity, std::move(decoded->input),
-                                         std::move(bytes));
+  return CanonicalSimulationRuntimeInput(std::move(artifact),
+                                         std::move(decoded->input));
 }
 
 } // namespace loom::sim

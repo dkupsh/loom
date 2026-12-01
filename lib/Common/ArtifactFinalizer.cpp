@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <utility>
 #include <vector>
 
 namespace loom {
@@ -151,6 +152,13 @@ finalizeArtifactIdentity(const ArtifactSchemaDescriptor &schema,
                          const CanonicalSemanticBytes &canonicalBytes) {
   return detail::finalizeArtifactIdentityPreimage(
       detail::buildArtifactIdentityPreimage(schema, canonicalBytes));
+}
+
+FinalizedArtifact finalizeArtifact(const ArtifactSchemaDescriptor &schema,
+                                   CanonicalSemanticBytes canonicalBytes) {
+  const ArtifactIdentity identity =
+      finalizeArtifactIdentity(schema, canonicalBytes);
+  return FinalizedArtifact(schema, identity, std::move(canonicalBytes));
 }
 
 } // namespace loom

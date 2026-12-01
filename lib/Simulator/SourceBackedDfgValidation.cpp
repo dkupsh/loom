@@ -26,6 +26,7 @@
 #include "llvm/Support/Error.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <limits>
@@ -487,9 +488,7 @@ RuntimeMemoryObject
 capturedMemoryObject(llvm::ArrayRef<std::uint8_t> bytes,
                      llvm::ArrayRef<RuntimeMemoryPointer> pointers) {
   RuntimeMemoryObject object;
-  object.initialBytes.reserve(bytes.size());
-  for (std::uint8_t byte : bytes)
-    object.initialBytes.push_back({SemanticState::Defined, byte});
+  object.initialBytes = detail::definedSemanticMemoryBytes(bytes);
   object.pointerValues.assign(pointers.begin(), pointers.end());
   return object;
 }
@@ -543,9 +542,7 @@ llvm::Expected<std::vector<RuntimeMemoryObject>> canonicalizeNativeFinalObjects(
       return executionFailed("native objects collapse to one canonical slot");
     assigned[canonical] = true;
     RuntimeMemoryObject &object = objects[canonical];
-    object.initialBytes.reserve(native.finalBytes.size());
-    for (std::uint8_t byte : native.finalBytes)
-      object.initialBytes.push_back({SemanticState::Defined, byte});
+    object.initialBytes = detail::definedSemanticMemoryBytes(native.finalBytes);
     object.pointerValues = native.finalPointers;
     for (RuntimeMemoryPointer &pointer : object.pointerValues) {
       if (pointer.target.objectOrdinal >= canonicalOrdinal.size())
@@ -966,18 +963,23 @@ llvm::Expected<SourceBackedDfgValidationResult> validateSourceBackedDfgReplay(
         deferredReplayFailure.emplace(std::move(error));
       return llvm::Error::success();
     };
-    auto selectedObservations =
+    auto selectedExecution =
         native_detail::visitProjectedWorkloadBackedSimulationInputCaptures(
             runtime, std::move(selected->module), selected->spatial,
             selected->plan, sourceProgram, workload, runtimeInput,
             limits.maxRetainedCaptureBytes, captureAndReplay,
             allocatorContract);
-    if (!selectedObservations) {
+    if (!selectedExecution) {
       if (deferredReplayFailure)
-        return llvm::joinErrors(selectedObservations.takeError(),
+        return llvm::joinErrors(selectedExecution.takeError(),
                                 std::move(*deferredReplayFailure));
-      return selectedObservations.takeError();
+      return selectedExecution.takeError();
     }
+    result.peakRetainedCaptureBytes =
+        std::max(result.peakRetainedCaptureBytes,
+                 selectedExecution->peakRetainedCaptureBytes);
+    NativeStructuredProgramObservations &selectedObservations =
+        selectedExecution->observations;
     mapping_debug::emit(
         mapping_debug::Level::Detail, mapping_debug::Stage::DataflowLowering,
         mapping_debug::Event::Statistics, [&](llvm::json::Object &fields) {
@@ -990,12 +992,12 @@ llvm::Expected<SourceBackedDfgValidationResult> validateSourceBackedDfgReplay(
           fields["graph_mismatch"] =
               result.status == SourceBackedDfgValidationStatus::Mismatch;
         });
-    if (selectedObservations->allocatorRuntime)
+    if (selectedObservations.allocatorRuntime)
       result.allocatorRuntime =
-          std::move(selectedObservations->allocatorRuntime);
+          std::move(selectedObservations.allocatorRuntime);
     const bool wholeProgramMismatch =
         sourceObservations && !haveEquivalentFunctionalObservations(
-                                  *sourceObservations, *selectedObservations);
+                                  *sourceObservations, selectedObservations);
     if (wholeProgramMismatch ||
         result.status == SourceBackedDfgValidationStatus::Mismatch) {
       if (deferredReplayFailure)

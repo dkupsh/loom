@@ -206,17 +206,6 @@ replayCacheKey(const ArtifactRootReference &candidate,
   return {candidate, workload, runtimeInput};
 }
 
-bool cachedReplayMeetsLimits(
-    const CachedReplayResult &cached,
-    const sim::SourceBackedDfgValidationLimits &limits) {
-  if (!cached.replay ||
-      cached.kind == ReplayResultKind::CancelledOrTimeout)
-    return false;
-  return cached.replay->wavefrontSteps <= limits.maxWavefrontSteps &&
-         cached.replay->eventCount <= limits.maxEventCount &&
-         cached.replay->memoryBytesCompared <= limits.maxRetainedCaptureBytes;
-}
-
 llvm::ArrayRef<std::uint8_t> configSchemaBytes() {
   static constexpr llvm::StringLiteral descriptor =
       "loom.structured_functional.config.1.0";
@@ -629,7 +618,7 @@ llvm::Error primeStructuredProgramFunctionalReplay(
     while (true) {
       if (auto found = cacheImpl.functionalResults.find(key);
           found != cacheImpl.functionalResults.end()) {
-        if (cachedReplayMeetsLimits(*found->second, invocation.limits))
+        if (detail::replayMeetsLimits(*found->second, invocation.limits))
           return llvm::Error::success();
         cacheImpl.functionalResults.erase(found);
       }
