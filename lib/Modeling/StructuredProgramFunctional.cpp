@@ -252,7 +252,7 @@ const ResolvedModelConfigViewContract kConfigView{
 const EvaluationModelDescriptor kModelDescriptor{
     builtinEvaluationModelKind(kModel),
     "structured_program_functional",
-    "loom.structured_program.functional.v6",
+    "loom.structured_program.functional.v7",
     caseSignatureRef(),
     {},
     {},
