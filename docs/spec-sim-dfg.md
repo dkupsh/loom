@@ -245,6 +245,9 @@ remaining aggregate wavefront allowance and elapsed simulation time, and the
 DFG terminal retirement, wavefront, event, and operation-firing counters. The
 region summary distinguishes all captured activations from completed replays
 when a deferred failure stops replay before native capture finishes.
+A refused comparison records its first diverging value result, stream token,
+or memory byte with the expected and replayed lanes and the activation's
+runtime value inputs.
 Terminal counters are projected before a non-retired report becomes a typed
 failure, so a work-limit refusal preserves the evidence needed to distinguish
 unfinished finite work from incorrect progress. These diagnostics are derived
@@ -252,7 +255,15 @@ observations and do not change the execution budgets or Artifact identities.
 
 Graph value inputs are classified totally as `Fixed` or `Runtime`. Fixed
 inputs preserve defined, poison, or undef state; runtime inputs are captured in
-graph ABI order. Memory roots are projected onto finite byte-addressed backing
+graph ABI order. A captured runtime input must be the value the selected
+execution consumes. Native code may resolve each use of an undef or poison
+value independently, so capture freezes each bit-valued runtime input once and
+routes every selected use through the frozen value. A literal undef or poison
+actual, whether it is the boundary value itself or the selected thread's
+launch operand for that boundary formal, is first refined to zero; this
+refines the selected program and keeps code generation from resolving the
+frozen literal separately per block. Pointer runtime inputs keep their SSA
+identity, which binds them to captured backing objects. Memory roots are projected onto finite byte-addressed backing
 objects, and roots that share one object ordinal preserve aliasing. A graph
 stream port may be captured only when its selected Structured boundary traces
 to one unique typed logical-channel endpoint. For each dynamic selected-region
