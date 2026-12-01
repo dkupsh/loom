@@ -1,0 +1,10 @@
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: %loom-cc -x ir %S/Inputs/host-power-target-link.ll -o %t/source.elf \
+# RUN:   --loom-operator-protocol-symbol=window \
+# RUN:   --loom-mapping-wall-time-limit-ms=%loom-timeout-medium-ms \
+# RUN:   --loom-deploy-output=%t/deployment
+# RUN: %python -c "from pathlib import Path; import subprocess, sys; blobs = Path(sys.argv[1]).iterdir(); images = [str(p) for p in blobs if p.read_bytes()[:4] == bytes((127, 69, 76, 70))]; subprocess.run(['llvm-objdump', '-d', '--disassemble-symbols=__loom_selected_callable_0', *images], check=True)" %t/deployment/blobs | FileCheck %s
+
+# The HostCore pre-pass in the staged image calls the binary32 power entry.
+# CHECK: <__loom_selected_callable_0>:
+# CHECK: jalr {{.*}}<__loom_freestanding_powf>

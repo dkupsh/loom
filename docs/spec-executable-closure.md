@@ -408,8 +408,10 @@ notices. The freestanding adaptations use canonical quiet NaNs, remove host
 library and `errno` dependencies, replace floor and rounding library calls
 with RISC-V conversions in an explicit rounding mode, preserve nearest-even
 reduction helpers, and trap on the upstream internal cosine rounding-test
-failure. The offline build checks the vendored hashes and reverses the
-recorded adaptation patch to recover and verify the upstream bytes. The
+failure. The offline build checks the vendored hashes, requires a full
+commit hash for each recorded revision, and reverses the recorded adaptation
+patch to recover and verify the upstream bytes. A vendor refresh also checks
+each recorded revision and upstream path against an upstream checkout. The
 HostCore operation table defines the intrinsic and dialect operation names,
 the operand count, the provided binary formats, and the freestanding entry
 symbols. The build checks that the sources selected by the table match the
