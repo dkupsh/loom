@@ -630,12 +630,11 @@ llvm::Expected<CanonicalSimulationRuntimeInput> finalizeSimulationRuntimeInput(
   if (llvm::Error error = detail::validateSystemRuntimeInput(
           *input, *system, workload.identity(), *context))
     return std::move(error);
-  CanonicalSemanticBytes bytes(encodeSystemRuntimeInput(*input, *context));
-  ArtifactIdentity identity =
-      finalizeArtifactIdentity(simulationRuntimeInputSchema, bytes);
+  FinalizedArtifact artifact = finalizeArtifact(
+      simulationRuntimeInputSchema,
+      CanonicalSemanticBytes(encodeSystemRuntimeInput(*input, *context)));
   return CanonicalSimulationRuntimeInput(
-      identity, SimulationRuntimeInputModel{std::move(*input)},
-      std::move(bytes));
+      std::move(artifact), SimulationRuntimeInputModel{std::move(*input)});
 }
 
 llvm::Expected<CanonicalSimulationRuntimeInput>
@@ -660,16 +659,16 @@ importSimulationRuntimeInput(llvm::ArrayRef<std::uint8_t> canonicalBytes,
   if (!llvm::ArrayRef<std::uint8_t>(reencoded).equals(canonicalBytes))
     return detail::invalid("simulation runtime input: noncanonical System "
                            "bytes do not re-encode exactly");
-  CanonicalSemanticBytes bytes(
-      std::vector<std::uint8_t>(canonicalBytes.begin(), canonicalBytes.end()));
-  ArtifactIdentity identity =
-      finalizeArtifactIdentity(simulationRuntimeInputSchema, bytes);
-  if (identity != expectedIdentity)
+  FinalizedArtifact artifact =
+      finalizeArtifact(simulationRuntimeInputSchema,
+                       CanonicalSemanticBytes(std::vector<std::uint8_t>(
+                           canonicalBytes.begin(), canonicalBytes.end())));
+  if (artifact.identity() != expectedIdentity)
     return detail::invalid("simulation runtime input: identity does not match "
                            "the expected artifact");
   return CanonicalSimulationRuntimeInput(
-      identity, SimulationRuntimeInputModel{std::move(decoded->input)},
-      std::move(bytes));
+      std::move(artifact),
+      SimulationRuntimeInputModel{std::move(decoded->input)});
 }
 
 } // namespace loom::sim

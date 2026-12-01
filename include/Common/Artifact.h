@@ -98,6 +98,35 @@ private:
   Storage bytes_;
 };
 
+/// Canonical semantic bytes sealed with the identity derived from them under
+/// one schema. finalizeArtifact is the only constructor, so the identity is a
+/// proof over exactly these bytes rather than a caller's claim, and
+/// ArtifactStore publishes it without hashing the bytes again. Copies share
+/// the immutable bytes; there is no state that separates bytes from identity.
+class FinalizedArtifact {
+public:
+  FinalizedArtifact(const FinalizedArtifact &) = default;
+  FinalizedArtifact &operator=(const FinalizedArtifact &) = default;
+
+  const ArtifactSchemaDescriptor &schema() const { return schema_; }
+  const ArtifactIdentity &identity() const { return identity_; }
+  const CanonicalSemanticBytes &canonicalBytes() const { return bytes_; }
+
+private:
+  FinalizedArtifact(const ArtifactSchemaDescriptor &schema,
+                    const ArtifactIdentity &identity,
+                    CanonicalSemanticBytes bytes)
+      : schema_(schema), identity_(identity), bytes_(std::move(bytes)) {}
+
+  friend FinalizedArtifact
+  finalizeArtifact(const ArtifactSchemaDescriptor &schema,
+                   CanonicalSemanticBytes canonicalBytes);
+
+  ArtifactSchemaDescriptor schema_;
+  ArtifactIdentity identity_;
+  CanonicalSemanticBytes bytes_;
+};
+
 struct ArtifactRootReference {
   std::string schemaIdentity;
   SchemaVersion schemaVersion;

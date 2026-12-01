@@ -58,14 +58,12 @@ publishSimulationWorkload(const CanonicalSimulationWorkload &workload,
 llvm::Expected<ArtifactRootReference> publishSimulationRuntimeInput(
     const CanonicalSimulationRuntimeInput &runtimeInput,
     const ArtifactStore &store) {
-  llvm::Expected<ArtifactIdentity> stored =
-      store.put(simulationRuntimeInputSchema, runtimeInput.canonicalBytes());
+  const FinalizedArtifact &artifact = runtimeInput.artifact();
+  llvm::Expected<ArtifactIdentity> stored = store.put(artifact);
   if (!stored)
     return stored.takeError();
-  if (*stored != runtimeInput.identity())
-    return invalid("ArtifactStore returned a different runtime-input identity");
-  return ArtifactRootReference{simulationRuntimeInputSchema.identity.str(),
-                               simulationRuntimeInputSchema.version, *stored};
+  return ArtifactRootReference{artifact.schema().identity.str(),
+                               artifact.schema().version, *stored};
 }
 
 llvm::Expected<ImportedSpatialSimulationInputs> importSpatialSimulationInputs(

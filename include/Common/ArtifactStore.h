@@ -63,6 +63,10 @@ public:
       : root_(root.str()), durability_(durability),
         verifiedReads_(std::make_shared<VerifiedReadCache>()) {}
 
+  /// Publishes an already finalized Artifact. Its identity is a proof over
+  /// its bytes, so publication derives the object name without rehashing.
+  llvm::Expected<ArtifactIdentity> put(const FinalizedArtifact &artifact) const;
+
   llvm::Expected<ArtifactIdentity>
   put(const ArtifactSchemaDescriptor &schema,
       const CanonicalSemanticBytes &canonicalBytes) const;

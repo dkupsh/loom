@@ -591,7 +591,9 @@ public:
   CanonicalSimulationRuntimeInput &
   operator=(CanonicalSimulationRuntimeInput &&) = default;
 
-  const ::loom::ArtifactIdentity &identity() const { return identity_; }
+  const ::loom::ArtifactIdentity &identity() const {
+    return artifact_.identity();
+  }
   SimulationWorkloadKind kind() const {
     if (std::holds_alternative<SpatialSimulationRuntimeInput>(model_))
       return SimulationWorkloadKind::Spatial;
@@ -610,19 +612,17 @@ public:
     return std::get_if<StructuredProgramSimulationRuntimeInput>(&model_);
   }
   const ::loom::CanonicalSemanticBytes &canonicalBytes() const {
-    return bytes_;
+    return artifact_.canonicalBytes();
   }
+  const ::loom::FinalizedArtifact &artifact() const { return artifact_; }
 
 private:
-  CanonicalSimulationRuntimeInput(::loom::ArtifactIdentity identity,
-                                  SimulationRuntimeInputModel model,
-                                  ::loom::CanonicalSemanticBytes bytes)
-      : identity_(identity), model_(std::move(model)),
-        bytes_(std::move(bytes)) {}
+  CanonicalSimulationRuntimeInput(::loom::FinalizedArtifact artifact,
+                                  SimulationRuntimeInputModel model)
+      : artifact_(std::move(artifact)), model_(std::move(model)) {}
 
-  ::loom::ArtifactIdentity identity_;
+  ::loom::FinalizedArtifact artifact_;
   SimulationRuntimeInputModel model_;
-  ::loom::CanonicalSemanticBytes bytes_;
 
   friend llvm::Expected<CanonicalSimulationRuntimeInput>
   finalizeSimulationRuntimeInput(
