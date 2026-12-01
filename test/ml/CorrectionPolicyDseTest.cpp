@@ -8,6 +8,7 @@
 #include "Config/ResolvedConfig.h"
 #include "DSE/CandidateGeneratorRecovery.h"
 #include "DSE/InvocationManifest.h"
+#include "DSE/Plan.h"
 #include "DSE/MappingCandidateGenerator.h"
 #include "DSE/PlanExecutor.h"
 #include "DSE/ResolvedConfigView.h"
@@ -24,7 +25,9 @@
 #include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <algorithm>
 #include <cstdlib>
+#include <functional>
 #include <optional>
 #include <string>
 #include <utility>
@@ -57,13 +60,34 @@ void requireSuccess(llvm::Error error) {
     fail(llvm::toString(std::move(error)));
 }
 
+void requireFailure(llvm::Error error, llvm::StringRef needle,
+                    const llvm::Twine &context) {
+  require(static_cast<bool>(error), context + " was accepted");
+  const std::string message = llvm::toString(std::move(error));
+  require(llvm::StringRef(message).contains(needle),
+          context + " lost its diagnostic: " + message);
+}
+
 template <typename T>
 void requireFailure(llvm::Expected<T> value, llvm::StringRef needle,
                     const llvm::Twine &context) {
   require(!value, context + " was accepted");
-  const std::string message = llvm::toString(value.takeError());
-  require(llvm::StringRef(message).contains(needle),
-          context + " lost its diagnostic: " + message);
+  requireFailure(value.takeError(), needle, context);
+}
+
+/// The descriptor callback classified the invocation Invalid on one slot.
+template <typename T>
+void requireInvalidInput(llvm::Expected<T> value,
+                         CandidateGeneratorInputSlotRef slot,
+                         const llvm::Twine &context) {
+  require(!value, context + " was accepted");
+  bool typed = false;
+  llvm::Error rest = llvm::handleErrors(
+      value.takeError(), [&](const CandidateGeneratorInvalidInput &invalid) {
+        typed = invalid.slot() == slot;
+      });
+  require(typed && !rest, context + " lost its typed Invalid classification: " +
+                              llvm::toString(std::move(rest)));
 }
 
 std::vector<std::uint8_t> hexBytes(llvm::StringRef hex) {
@@ -123,21 +147,27 @@ struct Problem final {
   ArtifactRootReference timing;
 };
 
-/// `routed` is a problem on which learned correction finalizes Mappings;
-/// `problem` exercises kind 7 on a whole-graph TechMapping root.
+/// `routed` is a problem on which learned correction finalizes Mappings. The
+/// two `pair` TechMappings share one Fabric, so one kind 7 invocation runs a
+/// Spatial invocation for each.
 struct Fixture final {
   ArtifactStore store;
   BlobStore blobs;
   std::string work;
   Problem routed;
   pnr::ResolvedPnrConfigView routedLearned;
-  Problem problem;
+  std::vector<ArtifactRootReference> pairTechMappings;
+  ArtifactRootReference pairFabric;
+  ArtifactRootReference pairTiming;
   pnr::ResolvedPnrConfigView learned;
   pnr::ResolvedPnrConfigView annealing;
   ArtifactRootReference bundle;
   ArtifactRootReference otherBundle;
   ArtifactRootReference wrongContract;
 };
+
+constexpr CandidateGeneratorInputSlotRef directPolicySlot(5);
+constexpr CandidateGeneratorInputSlotRef rootCompletePolicySlot(3);
 
 std::string makeDirectory(llvm::StringRef parent, llvm::StringRef name) {
   llvm::SmallString<256> path(parent);
@@ -147,7 +177,7 @@ std::string makeDirectory(llvm::StringRef parent, llvm::StringRef name) {
   return path.str().str();
 }
 
-/// Every Artifact one invocation returned on each output slot.
+/// Every Artifact one invocation returned on one output slot.
 std::vector<ArtifactRootReference>
 slotOutputs(const CandidateGeneratorProviderResult &result,
             CandidateGeneratorOutputSlotRef slot) {
@@ -165,23 +195,33 @@ slotOutputs(const CandidateGeneratorProviderResult &result,
   return bindings[slot.ordinal()].artifacts;
 }
 
-/// Every trace names the adopted bundle and the candidates its invocation
-/// finalized, all of which the generator returned.
+std::vector<ArtifactRootReference>
+canonical(std::vector<ArtifactRootReference> references) {
+  llvm::sort(references, artifactRootReferenceLess);
+  return references;
+}
+
+/// One trace per Spatial invocation: each names the adopted bundle, the
+/// traces cover exactly the expected TechMappings, and every traced candidate
+/// is among the generator's outputs.
 void requireBundleTraces(llvm::ArrayRef<ArtifactRootReference> traces,
                          llvm::ArrayRef<ArtifactRootReference> mappings,
-                         const Fixture &fixture, std::size_t minimum,
-                         llvm::StringRef context) {
-  require(traces.size() >= minimum,
-          context + " did not publish a trace for its Spatial invocations");
+                         const Fixture &fixture,
+                         llvm::ArrayRef<ArtifactRootReference> techMappings,
+                         const llvm::Twine &context) {
+  std::vector<ArtifactRootReference> traced;
   for (const ArtifactRootReference &root : traces) {
     const pnr::SpatialCorrectionTrace trace =
         take(pnr::importSpatialCorrectionTrace(root, fixture.store));
     require(trace.policyBundle == fixture.bundle,
             context + " ran a Spatial invocation without the adopted bundle");
+    traced.push_back(trace.invocation.roots.techMapping);
     for (const ArtifactRootReference &candidate : trace.candidates)
       require(llvm::is_contained(mappings, candidate),
               context + " dropped a traced SpatialMapping");
   }
+  require(canonical(std::move(traced)) == canonical(techMappings.vec()),
+          context + " did not publish one trace per Spatial invocation");
 }
 
 struct StagedInvocation final {
@@ -189,38 +229,52 @@ struct StagedInvocation final {
   ResolvedCandidateGeneratorBinding binding;
 };
 
-StagedInvocation directInvocation(const Fixture &fixture,
-                                  const pnr::ResolvedPnrConfigView &view,
-                                  std::optional<ArtifactRootReference> bundle) {
-  const Problem &problem = fixture.routed;
-  return {take(bindStagedSpatialPnrCandidateGeneratorInputs(
-              problem.dataflow, problem.techMapping, problem.fabric,
-              problem.timing, problem.constraints, bundle)),
-          take(resolveStagedSpatialPnrCandidateGeneratorBinding(view))};
+using InvocationShape = std::function<StagedInvocation(
+    const pnr::ResolvedPnrConfigView &, std::optional<ArtifactRootReference>)>;
+
+InvocationShape directShape(const Fixture &fixture) {
+  return [&fixture](const pnr::ResolvedPnrConfigView &view,
+                    std::optional<ArtifactRootReference> bundle) {
+    const Problem &problem = fixture.routed;
+    return StagedInvocation{
+        take(bindSpatialPnrCandidateGeneratorInputs(
+            problem.dataflow, problem.techMapping, problem.fabric,
+            problem.timing, problem.constraints, bundle,
+            CandidateGeneratorRegistry::Staged)),
+        take(resolveSpatialPnrCandidateGeneratorBinding(
+            view, CandidateGeneratorRegistry::Staged))};
+  };
 }
 
-StagedInvocation rootCompleteInvocation(
-    const Fixture &fixture, const pnr::ResolvedPnrConfigView &view,
-    std::optional<ArtifactRootReference> bundle) {
-  const Problem &problem = fixture.problem;
-  return {take(bindStagedRootCompleteSpatialPnrCandidateGeneratorInputs(
-              {problem.techMapping}, problem.fabric, problem.timing, bundle)),
-          take(resolveStagedRootCompleteSpatialPnrCandidateGeneratorBinding(
-              view))};
+InvocationShape rootCompleteShape(const Fixture &fixture) {
+  return [&fixture](const pnr::ResolvedPnrConfigView &view,
+                    std::optional<ArtifactRootReference> bundle) {
+    return StagedInvocation{
+        take(bindRootCompleteSpatialPnrCandidateGeneratorInputs(
+            fixture.pairTechMappings, fixture.pairFabric, fixture.pairTiming,
+            bundle, CandidateGeneratorRegistry::Staged)),
+        take(resolveRootCompleteSpatialPnrCandidateGeneratorBinding(
+            view, CandidateGeneratorRegistry::Staged))};
+  };
 }
 
 /// The boundary strict-imports the bundle once. The provider, every Spatial
 /// invocation, and finalized-work publication run against an empty
-/// BlobStore, so any further import of the payload would fail.
+/// BlobStore, so any further import of the payload would fail. Handles
+/// adopted for another closure, including an empty policy binding, are
+/// refused.
 void checkSingleBoundaryImport(const Fixture &fixture,
-                               const StagedInvocation &invocation,
+                               const InvocationShape &shape,
+                               const pnr::ResolvedPnrConfigView &learned,
+                               llvm::ArrayRef<ArtifactRootReference> traced,
                                std::size_t minimumMappings,
                                llvm::StringRef context) {
+  const StagedInvocation invocation = shape(learned, fixture.bundle);
   const CandidateGeneratorAdoptedInputs adopted = take(
       adoptCandidateGeneratorInputs(invocation.inputs, invocation.binding,
                                     fixture.store, fixture.blobs));
-  const BlobStore payloadFree(makeDirectory(fixture.work, context.str() +
-                                                              "-payload-free"));
+  const BlobStore payloadFree(
+      makeDirectory(fixture.work, context.str() + "-payload-free"));
   CandidateGeneratorProviderResult result = take(invokeCandidateGenerator(
       invocation.inputs, invocation.binding, adopted, fixture.store,
       payloadFree, CandidateGeneratorInvocationView{}));
@@ -229,7 +283,7 @@ void checkSingleBoundaryImport(const Fixture &fixture,
           context + " finalized no SpatialMapping");
   requireBundleTraces(slotOutputs(result, spatialCorrectionTraceOutputSlot),
                       slotOutputs(result, CandidateGeneratorOutputSlotRef(0)),
-                      fixture, 1, context);
+                      fixture, traced, context);
 
   const auto runKey =
       take(DseRunKey::fromBytes(std::vector<std::uint8_t>(32, 7)));
@@ -248,10 +302,10 @@ void checkSingleBoundaryImport(const Fixture &fixture,
           candidateGeneratorFinalizedWorkRecordSchemaVersion, record, runKey,
           workUnit, invocation.inputs, invocation.binding, fixture.store,
           payloadFree),
-      "blob_store_missing", context + " cold recovery without the bundle payload");
+      "blob_store_missing",
+      context + " cold recovery without the bundle payload");
   // Cold recovery adopts the bundle again through its importer.
-  const auto recordBytes = take(payloadFree.get(record));
-  require(take(fixture.blobs.put(recordBytes)) == record,
+  require(take(fixture.blobs.put(take(payloadFree.get(record)))) == record,
           "finalized-work record changed its digest");
   const CandidateGeneratorProviderResult recovered =
       take(importCandidateGeneratorFinalizedWorkRecord(
@@ -262,63 +316,92 @@ void checkSingleBoundaryImport(const Fixture &fixture,
               slotOutputs(result, spatialCorrectionTraceOutputSlot),
           context + " cold recovery changed the trace outputs");
 
+  // Annealing adopts an empty policy slot; those handles cannot stand in
+  // for a bound bundle at the provider or at publication.
+  const StagedInvocation annealing = shape(fixture.annealing, std::nullopt);
+  const CandidateGeneratorAdoptedInputs empty =
+      take(adoptCandidateGeneratorInputs(annealing.inputs, annealing.binding,
+                                         fixture.store, fixture.blobs));
+  requireFailure(invokeCandidateGenerator(invocation.inputs, invocation.binding,
+                                          empty, fixture.store, fixture.blobs,
+                                          CandidateGeneratorInvocationView{}),
+                 "another input closure",
+                 context + " empty policy handles for a bound bundle");
+  requireFailure(publishCandidateGeneratorFinalizedWorkRecord(
+                     runKey, workUnit, invocation.inputs, invocation.binding,
+                     empty, result, fixture.store, fixture.blobs),
+                 "another input closure",
+                 context + " publication with empty policy handles");
   const CandidateGeneratorAdoptedInputs other =
       take(adoptCandidateGeneratorInputs(
-          rootCompleteInvocation(fixture, fixture.learned, fixture.otherBundle)
-              .inputs,
-          take(resolveStagedRootCompleteSpatialPnrCandidateGeneratorBinding(
-              fixture.learned)),
+          shape(learned, fixture.otherBundle).inputs, invocation.binding,
           fixture.store, fixture.blobs));
   requireFailure(invokeCandidateGenerator(invocation.inputs, invocation.binding,
                                           other, fixture.store, fixture.blobs,
                                           CandidateGeneratorInvocationView{}),
                  "another input closure",
-                 context + " handles adopted for another closure");
+                 context + " handles adopted for another bundle");
+}
+
+/// A BlobStore whose copy of the bundle payload is corrupt.
+BlobStore corruptPayload(const Fixture &fixture) {
+  const evaluation::ModelParameterBundle root = take(
+      evaluation::importModelParameterBundleRoot(fixture.bundle, fixture.store));
+  const std::string directory = makeDirectory(fixture.work, "corrupt-blobs");
+  llvm::SmallString<256> path(directory);
+  llvm::sys::path::append(path,
+                          llvm::toHex(root.payloadDigest().bytes(), true));
+  std::error_code error;
+  llvm::raw_fd_ostream stream(path, error);
+  require(!error, "cannot write the corrupt payload");
+  stream << "corrupt";
+  return BlobStore(directory);
 }
 
 void checkBoundaryRefusals(const Fixture &fixture) {
+  const BlobStore corrupt = corruptPayload(fixture);
   for (const bool rootComplete : {false, true}) {
-    const auto invocation = [&](const pnr::ResolvedPnrConfigView &view,
-                                std::optional<ArtifactRootReference> bundle) {
-      return rootComplete ? rootCompleteInvocation(fixture, view, bundle)
-                          : directInvocation(fixture, view, bundle);
-    };
-    const auto invoke = [&](const StagedInvocation &staged) {
+    const InvocationShape shape =
+        rootComplete ? rootCompleteShape(fixture) : directShape(fixture);
+    const CandidateGeneratorInputSlotRef slot =
+        rootComplete ? rootCompletePolicySlot : directPolicySlot;
+    const auto invoke = [&](const StagedInvocation &staged,
+                            const BlobStore &blobs) {
       return invokeCandidateGenerator(staged.inputs, staged.binding,
-                                      fixture.store, fixture.blobs);
+                                      fixture.store, blobs);
     };
     const std::string kind = rootComplete ? "kind 7" : "kind 0";
     const pnr::ResolvedPnrConfigView &learned =
         rootComplete ? fixture.learned : fixture.routedLearned;
-    requireFailure(invoke(invocation(learned, std::nullopt)),
-                   "requires exactly one policy bundle",
-                   kind + " learned view with the empty binding");
-    requireFailure(invoke(invocation(fixture.annealing, fixture.bundle)),
-                   "requires learned correction",
-                   kind + " annealing view with a bundle");
-    requireFailure(invoke(invocation(learned, fixture.wrongContract)),
-                   "parameter contract",
-                   kind + " bundle for another contract");
+    requireInvalidInput(invoke(shape(learned, std::nullopt), fixture.blobs),
+                        slot, kind + " learned view with the empty binding");
+    requireInvalidInput(
+        invoke(shape(fixture.annealing, fixture.bundle), fixture.blobs), slot,
+        kind + " annealing view with a bundle");
+    requireFailure(
+        invoke(shape(learned, fixture.wrongContract), fixture.blobs),
+        "parameter contract", kind + " bundle for another contract");
     ArtifactRootReference missing = fixture.bundle;
     missing.artifact = take(
         ArtifactIdentity::fromBytes(std::vector<std::uint8_t>(32, 0)));
-    requireFailure(invoke(invocation(learned, missing)),
+    requireFailure(invoke(shape(learned, missing), fixture.blobs),
                    "stored object is missing", kind + " missing bundle");
+    requireFailure(invoke(shape(learned, fixture.bundle), corrupt), "blob",
+                   kind + " corrupt bundle payload");
   }
 
   // Under the public registry kind 7 refuses learned correction, and the
   // staged kind 7 refuses it without the first-verified order.
-  const Problem &problem = fixture.problem;
   const auto publicResult = take(invokeCandidateGenerator(
       take(bindRootCompleteSpatialPnrCandidateGeneratorInputs(
-          {problem.techMapping}, problem.fabric, problem.timing)),
+          fixture.pairTechMappings, fixture.pairFabric, fixture.pairTiming)),
       take(resolveRootCompleteSpatialPnrCandidateGeneratorBinding(
           fixture.learned)),
       fixture.store, fixture.blobs));
+  const StagedInvocation staged =
+      rootCompleteShape(fixture)(fixture.learned, fixture.bundle);
   const auto exhaustive = take(invokeCandidateGenerator(
-      rootCompleteInvocation(fixture, fixture.learned, fixture.bundle).inputs,
-      rootCompleteInvocation(fixture, fixture.learned, fixture.bundle).binding,
-      fixture.store, fixture.blobs));
+      staged.inputs, staged.binding, fixture.store, fixture.blobs));
   for (const auto *result : {&publicResult, &exhaustive}) {
     const auto *incomplete =
         std::get_if<IncompleteCandidateGeneratorResult>(&result->outcome);
@@ -326,6 +409,42 @@ void checkBoundaryRefusals(const Fixture &fixture) {
                               CandidateGeneratorIncompleteReason::Unsupported,
             "kind 7 ran learned correction without its learned ranking path");
   }
+  requireFailure(bindSpatialPnrCandidateGeneratorInputs(
+                     fixture.routed.dataflow, fixture.routed.techMapping,
+                     fixture.routed.fabric, fixture.routed.timing,
+                     fixture.routed.constraints, fixture.bundle),
+                 "no policy_bundle slot",
+                 "public kind 0 shape with a bundle");
+}
+
+GeneratePlanNodeDefinition directNode(const Fixture &fixture,
+                                      const ArtifactRootReference &bundle) {
+  const Problem &routed = fixture.routed;
+  return {spatialPnrCandidateGeneratorDescriptor(
+              CandidateGeneratorRegistry::Staged)
+              .reference(),
+          {ExactPlanArtifacts{{routed.dataflow}},
+           ExactPlanArtifacts{{routed.techMapping}},
+           ExactPlanArtifacts{{routed.fabric}},
+           ExactPlanArtifacts{{routed.timing}},
+           ExactPlanArtifacts{{routed.constraints}},
+           ExactPlanArtifacts{{bundle}}},
+          fixture.routedLearned.canonicalViewBytes().vec(),
+          fixture.routedLearned.digest()};
+}
+
+GeneratePlanNodeDefinition rootCompleteNode(const Fixture &fixture,
+                                            const ArtifactRootReference &bundle) {
+  const pnr::ResolvedPnrConfigView view = firstVerified(fixture.learned);
+  return {rootCompleteSpatialPnrCandidateGeneratorDescriptor(
+              CandidateGeneratorRegistry::Staged)
+              .reference(),
+          {ExactPlanArtifacts{fixture.pairTechMappings},
+           ExactPlanArtifacts{{fixture.pairFabric}},
+           ExactPlanArtifacts{{fixture.pairTiming}},
+           ExactPlanArtifacts{{bundle}}},
+          view.canonicalViewBytes().vec(),
+          view.digest()};
 }
 
 struct PlanRun final {
@@ -334,56 +453,48 @@ struct PlanRun final {
   DseRunClosure closure;
 };
 
-PlanRun stagedPlan(const Fixture &fixture, const ArtifactRootReference &bundle) {
-  const Problem &routed = fixture.routed;
-  const Problem &problem = fixture.problem;
-  const pnr::ResolvedPnrConfigView rootComplete =
-      firstVerified(fixture.learned);
+PlanRun stagedPlan(const Fixture &fixture,
+                   std::vector<DsePlanNodeDefinition> nodes,
+                   const ArtifactRootReference &bundle) {
   ResolvedConfig resolved = defaultResolvedConfig();
-  resolved.dse.planNodes = {
-      GeneratePlanNodeDefinition{
-          stagedSpatialPnrCandidateGeneratorDescriptor().reference(),
-          {ExactPlanArtifacts{{routed.dataflow}},
-           ExactPlanArtifacts{{routed.techMapping}},
-           ExactPlanArtifacts{{routed.fabric}},
-           ExactPlanArtifacts{{routed.timing}},
-           ExactPlanArtifacts{{routed.constraints}},
-           ExactPlanArtifacts{{bundle}}},
-          fixture.routedLearned.canonicalViewBytes().vec(),
-          fixture.routedLearned.digest()},
-      GeneratePlanNodeDefinition{
-          stagedRootCompleteSpatialPnrCandidateGeneratorDescriptor()
-              .reference(),
-          {ExactPlanArtifacts{{problem.techMapping}},
-           ExactPlanArtifacts{{problem.fabric}},
-           ExactPlanArtifacts{{problem.timing}},
-           ExactPlanArtifacts{{bundle}}},
-          rootComplete.canonicalViewBytes().vec(),
-          rootComplete.digest()},
-  };
+  resolved.dse.planNodes = std::move(nodes);
   (void)take(fixture.store.put(ResolvedConfig::artifactSchema,
                                canonicalResolvedConfigBytes(resolved)));
   ResolvedDseConfigView view = take(projectResolvedDseConfigView(resolved));
+  const Problem &routed = fixture.routed;
+  std::vector<ArtifactRootReference> inputs = {
+      routed.dataflow, routed.techMapping, routed.fabric, routed.timing,
+      routed.constraints, fixture.pairFabric, fixture.pairTiming, bundle};
+  inputs.insert(inputs.end(), fixture.pairTechMappings.begin(),
+                fixture.pairTechMappings.end());
   DseRunClosure closure = take(DseRunClosure::get(
       take(DseProducerSemanticBuildIdentity::get(
           "loom.test.correction_policy_dse.v1")),
-      {routed.dataflow, routed.techMapping, routed.fabric, routed.timing,
-       routed.constraints, problem.techMapping, problem.fabric, problem.timing,
-       bundle},
-      resolved, {}, fixture.store));
+      inputs, resolved, {}, fixture.store));
   return {std::move(resolved), std::move(view), std::move(closure)};
 }
 
+PlanRun bothStagedKinds(const Fixture &fixture,
+                        const ArtifactRootReference &bundle) {
+  return stagedPlan(fixture,
+                    {directNode(fixture, bundle),
+                     rootCompleteNode(fixture, bundle)},
+                    bundle);
+}
+
 /// Plan identity records the bound bundle; the executor publishes each
-/// node's traces and recovers them cold from its finalized-work records.
+/// node's traces under exact 3.5 work keys and recovers them cold from its
+/// finalized-work records; a Manifest round-trips the staged records; and
+/// plan admission refuses a bound on a Complete trace output.
 void checkPlanExecution(const Fixture &fixture) {
-  const PlanRun run = stagedPlan(fixture, fixture.bundle);
-  const PlanRun other = stagedPlan(fixture, fixture.otherBundle);
+  const PlanRun run = bothStagedKinds(fixture, fixture.bundle);
+  const PlanRun other = bothStagedKinds(fixture, fixture.otherBundle);
   require(run.view.digest() != other.view.digest() &&
               resolvedConfigIdentity(run.resolved) !=
                   resolvedConfigIdentity(other.resolved),
           "resolved plan identity does not record the bound bundle");
-  require(stagedPlan(fixture, fixture.bundle).view.digest() == run.view.digest(),
+  require(bothStagedKinds(fixture, fixture.bundle).view.digest() ==
+              run.view.digest(),
           "resolved plan identity is not deterministic");
 
   const std::string journalRoot = makeDirectory(fixture.work, "journal");
@@ -413,8 +524,12 @@ void checkPlanExecution(const Fixture &fixture) {
             "plan executed a public descriptor shape");
     require(invocation.outputBindings.size() == 2,
             "staged invocation lacks its trace output slot");
+    const std::vector<ArtifactRootReference> traced =
+        invocation.planNodeOrdinal == 0
+            ? std::vector{fixture.routed.techMapping}
+            : fixture.pairTechMappings;
     requireBundleTraces(invocation.outputBindings[1].artifacts,
-                        invocation.outputBindings[0].artifacts, fixture, 1,
+                        invocation.outputBindings[0].artifacts, fixture, traced,
                         "plan node " +
                             std::to_string(invocation.planNodeOrdinal));
   }
@@ -422,9 +537,17 @@ void checkPlanExecution(const Fixture &fixture) {
   require(terminal.size() == 2 &&
               llvm::all_of(terminal,
                            [](const auto &record) {
-                             return record.finalizedWorkRecord.has_value();
+                             return record.finalizedWorkRecord.has_value() &&
+                                    record.key.descriptor()
+                                            .ownerRegistryIdentity() ==
+                                        stagedCandidateGeneratorDescriptorSchema
+                                            .identity &&
+                                    record.key.descriptor()
+                                            .ownerRegistryVersion() ==
+                                        stagedCandidateGeneratorDescriptorSchema
+                                            .version;
                            }),
-          "plan executor did not publish finalized-work records");
+          "journal work keys lost the staged descriptor version or record");
 
   ExecutionJournal reopened =
       take(openExecutionJournal(journalRoot, run.closure, run.view));
@@ -450,11 +573,9 @@ void checkPlanExecution(const Fixture &fixture) {
 
   // Without the payload, cold recovery fails at the bundle importer.
   const BlobStore payloadFree(makeDirectory(fixture.work, "recovery-blobs"));
-  for (const auto &record : terminal) {
-    const auto bytes = take(fixture.blobs.get(
-        record.finalizedWorkRecord->payloadDigest));
-    (void)take(payloadFree.put(bytes));
-  }
+  for (const auto &record : terminal)
+    (void)take(payloadFree.put(
+        take(fixture.blobs.get(record.finalizedWorkRecord->payloadDigest))));
   ExecutionJournal withoutPayload =
       take(openExecutionJournal(journalRoot, run.closure, run.view));
   requireFailure(resumeDsePlan(run.view, run.closure, withoutPayload,
@@ -462,6 +583,54 @@ void checkPlanExecution(const Fixture &fixture) {
                                InvocationManifestRetention::Release),
                  "blob_store_missing",
                  "cold recovery without the bundle payload");
+
+  // A staged Manifest adopts back with its exact 3.5 records.
+  const PlanRun single =
+      stagedPlan(fixture, {directNode(fixture, fixture.bundle)}, fixture.bundle);
+  DsePlanExecutionOutcome completed =
+      take(executeDsePlan(single.view, fixture.store, fixture.blobs));
+  const auto *closed = std::get_if<CompletedDsePlanExecution>(&completed);
+  require(closed != nullptr, "single staged kind 0 plan did not complete");
+  const std::vector<ArtifactRootReference> selected =
+      closed->resolve(PlanOutputRef{0, 0}).vec();
+  const auto manifestRecords =
+      takeDsePlanGenerateInvocationRecords(std::move(completed));
+  const InvocationManifest manifest = take(InvocationManifest::get(
+      single.closure, 0, std::nullopt, single.resolved, manifestRecords,
+      InvocationCompletedSelection{selected, {}}, fixture.store,
+      fixture.blobs));
+  const InvocationManifest adopted = take(adoptInvocationManifest(
+      manifest.canonicalBytes(), single.resolved, fixture.store, fixture.blobs));
+  require(adopted.canonicalBytes() == manifest.canonicalBytes() &&
+              adopted.generateRecords().size() == 1 &&
+              adopted.generateRecords()
+                      .front()
+                      .invocation.generatorBinding.descriptorRef()
+                      .descriptorSchema() ==
+                  stagedCandidateGeneratorDescriptorSchema &&
+              adopted.generateRecords()
+                      .front()
+                      .invocation.outputBindings[1]
+                      .artifacts ==
+                  manifestRecords.completed().front().outputBindings[1]
+                      .artifacts,
+          "staged Manifest did not round-trip its exact records");
+
+  // A bounded join over the Complete trace output is refused at admission.
+  GeneratePlanNodeDefinition consumer = directNode(fixture, fixture.bundle);
+  consumer.inputBindings[0] = BoundedPlanOutputJoin{{PlanOutputRef{0, 1}}, 1};
+  ResolvedConfig bounded = defaultResolvedConfig();
+  bounded.dse.planNodes = {rootCompleteNode(fixture, fixture.bundle),
+                           consumer};
+  auto refused = projectResolvedDseConfigView(bounded);
+  require(!refused, "plan admission accepted a bounded trace output");
+  bool typed = false;
+  llvm::Error rest = llvm::handleErrors(
+      refused.takeError(), [&](const DsePlanCompleteOutputBounded &error) {
+        typed = error.output() == PlanOutputRef{0, 1};
+      });
+  require(typed && !rest, "bounded trace output lost its typed refusal: " +
+                              llvm::toString(std::move(rest)));
 }
 
 } // namespace
@@ -484,13 +653,21 @@ int main(int argc, char **argv) {
                    reference(member(row, "constraints")),
                    reference(member(row, "physical_timing_profile"))};
   };
+  const Problem crossbar = problem(member(*object, "crossbar"));
+  const Problem smallCrossbar = problem(member(*object, "small_crossbar"));
+  require(crossbar.fabric == smallCrossbar.fabric &&
+              crossbar.timing == smallCrossbar.timing &&
+              crossbar.techMapping != smallCrossbar.techMapping,
+          "the crossbar rows do not share one Fabric");
   Fixture fixture{
       ArtifactStore(argv[1]),
       BlobStore(argv[2]),
       argv[4],
       problem(member(routed, "problem")),
       config(member(routed, "config")),
-      problem(member(*object, "problem")),
+      canonical({crossbar.techMapping, smallCrossbar.techMapping}),
+      crossbar.fabric,
+      crossbar.timing,
       config(member(*object, "config")),
       config(member(*object, "counterpart")),
       bundleReference(text(bundles, "valid")),
@@ -504,18 +681,17 @@ int main(int argc, char **argv) {
               findCandidateGeneratorDescriptor(
                   spatialPnrCandidateGeneratorKind,
                   CandidateGeneratorRegistry::Staged) ==
-                  &stagedSpatialPnrCandidateGeneratorDescriptor(),
+                  &spatialPnrCandidateGeneratorDescriptor(
+                      CandidateGeneratorRegistry::Staged),
           "registry lookup is not keyed by version and kind");
 
   checkBoundaryRefusals(fixture);
-  checkSingleBoundaryImport(
-      fixture, directInvocation(fixture, fixture.routedLearned, fixture.bundle),
-      1, "kind-0");
-  checkSingleBoundaryImport(
-      fixture,
-      rootCompleteInvocation(fixture, firstVerified(fixture.learned),
-                             fixture.bundle),
-      0, "kind-7");
+  checkSingleBoundaryImport(fixture, directShape(fixture),
+                            fixture.routedLearned, {fixture.routed.techMapping},
+                            1, "kind-0");
+  checkSingleBoundaryImport(fixture, rootCompleteShape(fixture),
+                            firstVerified(fixture.learned),
+                            fixture.pairTechMappings, 0, "kind-7");
   checkPlanExecution(fixture);
   llvm::outs() << "staged Spatial generators passed bundle handoff, traces, "
                   "plan identity, and cold recovery\n";

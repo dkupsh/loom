@@ -2090,11 +2090,22 @@ Admission.
 The generator boundary owns this handoff for every contracted input slot,
 not only `policy_bundle`. It validates the input bindings and strict-imports
 each bound `ModelParameterBundle` once, producing the invocation's adopted
-inputs. The provider callback reads them from its invocation view. The plan
-executor passes the same adopted inputs to finalized-work record
-publication, which checks that they adopt exactly the bound references
+inputs for that exact descriptor. The provider callback reads them from its
+invocation view. The plan executor passes the same adopted inputs to
+finalized-work record publication. Both the callback boundary and
+publication check, for every contracted slot including an empty one, that
+the handles hold exactly the bound references under the slot's contract,
 instead of importing them. Importing a finalized-work record during cold
-recovery adopts the contracted inputs again through the importer.
+recovery adopts the contracted inputs again through the importer. The
+single import holds for the Spatial generators. The model-parameter training
+generators still re-import their prior bundles inside their callbacks from
+the bound references.
+
+The descriptor callback reports a binding its resolved config view does not
+admit, such as an empty `policy_bundle` under `LearnedCorrection` or a bundle
+under any other slot search, as the typed
+`CandidateGeneratorInvalidInput` naming the slot. The invocation is then
+`Invalid`.
 
 Before it prepares any ranking seed, the root-complete adapter completes
 those checks. Under `LearnedCorrection`, it also completes both static
@@ -2851,10 +2862,11 @@ Candidate generation preserves domain semantics while using one central plan.
 Generator capability is registered through a static typed descriptor rather
 than a persistent Artifact:
 
-Candidate-generator descriptor registry schema 3.5 is the exact current
-registry namespace. Its descriptor reference uses the shared owner-local
-registry framing with `loom.candidate_generator_descriptor`, version 3.5, and
-the generator kind. Registry 3.2 admitted exact occurrence-scoped
+Candidate-generator descriptor registry schema 3.4 is the public, default
+registry namespace; 3.5 is staged for kinds 0 and 7, as described below. A
+descriptor reference uses the shared owner-local registry framing with
+`loom.candidate_generator_descriptor`, its exact registry version, and the
+generator kind. Registry 3.2 admitted exact occurrence-scoped
 HardwareImplementation 4.1 slots, assigns kind 16 to the per-SpatialCore
 portable RTL generator, and binds the current Mapping search and feedback
 semantics. Registry 3.3 binds ordered canonical restart completion and exact
@@ -2864,24 +2876,32 @@ RouteTreeTransactionScratch. Positive memory grants admit workers using that
 full retained capacity, which may reduce the admitted worker count. Registry
 3.5 adds the Spatial `policy_bundle` slot to kinds 0, 7, and 20, the
 `SpatialCorrectionTrace` output of those kinds under learned correction, and
-the PnR correction-step work row. Earlier registry references are unsupported.
+the PnR correction-step work row. Registry references earlier than 3.4 are
+unsupported.
 
-Registry 3.5 is staged. Every plan builder and recorded binding still names
-the public registry 3.4. The build also admits 3.5 references, but only for
-the kinds whose 3.5 shape is implemented: kind 0 (implementation semantic
-identity `loom.mapping.spatial_pnr.generator.v24`) and kind 7
-(`loom.mapping.root_complete_spatial_pnr.generator.v33`). Each has the
-`policy_bundle` slot as its last input slot and a `correction_trace` output
-in slot 1: `ZeroOrOne` for kind 0, and `FiniteSet` for kind 7, which holds
-the trace of every Spatial invocation it runs. Descriptor and provider
-registration and lookup are keyed by registry version and kind, and
-`CandidateGeneratorRegistry` is the only owner of the admitted version set.
-Under the staged kind 7, learned correction is admitted only with the
-`FirstVerifiedCandidate` completion goal, which transfers no ranking seed.
-Under `ExhaustConfiguredWork` the invocation is `Unsupported` until the
-learned ranking path exists. One change promotes 3.5 to public for every
-kind, removes the 3.4 shapes and the staged namespace, and binds
-`policy_bundle` explicitly in every plan builder.
+What ships today is the public registry 3.4, which every plan builder and
+recorded binding names by default, and a staged 3.5 namespace that holds only
+kinds 0 and 7. `CandidateGeneratorRegistry` is the only owner of the admitted
+version set, and descriptor and provider registration and lookup are keyed by
+registry version and kind. Each of the two kinds has one binder and one config
+resolver; the selected registry's descriptor supplies the slot shape, so the
+public and staged paths cannot drift apart.
+
+The staged kind 0 (implementation semantic identity
+`loom.mapping.spatial_pnr.generator.v24`) and kind 7
+(`loom.mapping.root_complete_spatial_pnr.generator.v33`) add the
+`policy_bundle` slot as their last input slot and a `correction_trace` output
+in slot 1: `ZeroOrOne` for kind 0, and `FiniteSet` for kind 7, which holds the
+trace of every Spatial invocation it runs. The trace output is `Complete`:
+plan admission refuses a bounded join over it, and a downstream selection
+bounds what a plan consumes. The staged descriptors still declare the public
+nine-row Spatial work catalog. The correction-step work row, trace-based
+journal replay, and the learned ranking path are not part of the staged
+shapes: under the staged kind 7, learned correction is admitted only with the
+`FirstVerifiedCandidate` completion goal, which transfers no ranking seed, and
+under `ExhaustConfiguredWork` the invocation is `Unsupported`. One change
+promotes 3.5 to public for every kind, removes the 3.4 shapes and the staged
+namespace, and binds `policy_bundle` explicitly in every plan builder.
 The registry version
 fixes the entire descriptor, including its implementation semantic identity;
 changing that identity alone cannot version a binding or invocation.

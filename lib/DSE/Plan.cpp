@@ -4,6 +4,7 @@
 #include "DSE/PlanExecutor.h"
 #include "DSE/ResolvedConfigView.h"
 
+#include "llvm/Support/raw_ostream.h"
 #include "llvm/ADT/STLExtras.h"
 
 #include <algorithm>
@@ -115,6 +116,22 @@ resolvePriorOutput(PlanOutputRef output, std::size_t nodeIndex,
   return &outputs[begin + output.outputSlotOrdinal];
 }
 
+/// A resolved prior output whose Generate descriptor publishes it Complete.
+bool isCompleteGeneratorOutput(PlanOutputRef output,
+                               llvm::ArrayRef<ResolvedDsePlanNode> nodes) {
+  const auto *generate =
+      std::get_if<ResolvedGeneratePlanNode>(&nodes[output.producerNodeOrdinal]);
+  if (!generate)
+    return false;
+  const CandidateGeneratorDescriptor *descriptor =
+      generate->descriptorRef().descriptor();
+  const CandidateGeneratorOutputSlotDescriptor *slot =
+      descriptor ? descriptor->findOutputSlot(
+                       CandidateGeneratorOutputSlotRef(output.outputSlotOrdinal))
+                 : nullptr;
+  return slot && slot->bound == CandidateGeneratorOutputBound::Complete;
+}
+
 llvm::Expected<std::optional<CalibrationPartitionRole>>
 evidencePartitionRole(const ResolvedPromotionAcquisitionBinding &binding,
                       llvm::ArrayRef<EvidenceObligationTemplate> templates) {
@@ -198,6 +215,8 @@ llvm::Error resolveInputBindings(std::vector<PlanInputBinding> &bindings,
           resolvePriorOutput(output, nodeIndex, nodes, outputOffsets, outputs);
       if (!descriptor)
         return descriptor.takeError();
+      if (isCompleteGeneratorOutput(output, nodes))
+        return llvm::make_error<DsePlanCompleteOutputBounded>(output);
       guaranteesArtifact |=
           planCardinalityBounds((*descriptor)->cardinality).minimum != 0;
       if (!joined) {
@@ -716,6 +735,19 @@ deriveOutputDemands(const ResolvedDsePlan &plan,
 }
 
 } // namespace
+
+char DsePlanCompleteOutputBounded::ID = 0;
+
+void DsePlanCompleteOutputBounded::log(llvm::raw_ostream &stream) const {
+  stream << "dse_plan_invalid: bounded output join over the complete output "
+         << output_.outputSlotOrdinal << " of plan node "
+         << output_.producerNodeOrdinal
+         << "; bound its consumption with a downstream selection";
+}
+
+std::error_code DsePlanCompleteOutputBounded::convertToErrorCode() const {
+  return llvm::inconvertibleErrorCode();
+}
 
 class DsePlanExecutionBuilder final {
 public:

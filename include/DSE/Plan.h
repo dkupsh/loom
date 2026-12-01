@@ -123,6 +123,25 @@ private:
 using ResolvedDsePlanNode =
     std::variant<ResolvedGeneratePlanNode, ResolvedPromotePlanNode>;
 
+/// Plan admission refuses a bounded join over a Complete generator output:
+/// the producer always publishes every Artifact on that slot, so only a
+/// downstream selection may bound what the plan consumes.
+class DsePlanCompleteOutputBounded final
+    : public llvm::ErrorInfo<DsePlanCompleteOutputBounded> {
+public:
+  static char ID;
+
+  explicit DsePlanCompleteOutputBounded(PlanOutputRef output)
+      : output_(output) {}
+
+  PlanOutputRef output() const { return output_; }
+  void log(llvm::raw_ostream &stream) const override;
+  std::error_code convertToErrorCode() const override;
+
+private:
+  PlanOutputRef output_;
+};
+
 /// Immutable typed use-def resolution for one ordered Generate/Promote block.
 class ResolvedDsePlan final {
 public:

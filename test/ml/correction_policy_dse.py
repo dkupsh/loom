@@ -13,7 +13,8 @@ def main(site, fixture, mapping_fixture, author, dse_test, work):
     publish_fixture_bundles(site, author, work)
     valid, wrong, other = (work / "bundle-refs").read_text().splitlines()
     artifacts = work / "artifacts"
-    report = json.loads(subprocess.check_output([fixture, artifacts], text=True))
+    report = json.loads(
+        subprocess.check_output([fixture, artifacts, "--corpus"], text=True))
     report["bundles"] = {"valid": valid, "wrong": wrong, "other": other}
     routed = work / "routed.json"
     subprocess.run(

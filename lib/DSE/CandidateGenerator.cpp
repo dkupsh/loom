@@ -11,6 +11,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/Threading.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
 #include <mutex>
@@ -678,20 +679,45 @@ CandidateGeneratorAdoptedInputs::bundles(
   return slots_[slot.ordinal()];
 }
 
+char CandidateGeneratorInvalidInput::ID = 0;
+
+void CandidateGeneratorInvalidInput::log(llvm::raw_ostream &stream) const {
+  stream << "candidate_generator_invalid_input: slot " << slot_.ordinal()
+         << ": " << message_;
+}
+
+std::error_code CandidateGeneratorInvalidInput::convertToErrorCode() const {
+  return llvm::inconvertibleErrorCode();
+}
+
 llvm::Error CandidateGeneratorAdoptedInputs::validateBinds(
+    const ResolvedCandidateGeneratorBinding &binding,
     llvm::ArrayRef<CandidateGeneratorInputBinding> inputs) const {
-  if (inputs.size() != slots_.size())
+  const auto foreign = [] {
     return invalid("adopted inputs belong to another input closure");
-  for (const auto [input, adopted] : llvm::zip_equal(inputs, slots_)) {
-    if (adopted.empty())
+  };
+  const CandidateGeneratorDescriptor *descriptor =
+      binding.descriptorRef().descriptor();
+  if (!descriptor || descriptor_ != binding.descriptorRef() ||
+      slots_.size() != descriptor->inputSlots.size() ||
+      inputs.size() != slots_.size())
+    return foreign();
+  for (std::size_t index = 0; index != slots_.size(); ++index) {
+    const evaluation::ModelParameterContractRef *contract =
+        descriptor->inputSlots[index].modelParameterContract;
+    const auto &adopted = slots_[index];
+    const auto &bound = inputs[index].artifacts;
+    if (!contract) {
+      if (!adopted.empty())
+        return foreign();
       continue;
-    if (adopted.size() != input.artifacts.size() ||
-        !llvm::all_of(llvm::zip_equal(adopted, input.artifacts),
-                      [](const auto &pair) {
-                        return std::get<0>(pair).reference() ==
-                               std::get<1>(pair);
-                      }))
-      return invalid("adopted inputs belong to another input closure");
+    }
+    if (adopted.size() != bound.size())
+      return foreign();
+    for (const auto [handle, reference] : llvm::zip_equal(adopted, bound))
+      if (handle.reference() != reference ||
+          handle.bundle().parameterContract() != *contract)
+        return foreign();
   }
   return llvm::Error::success();
 }
@@ -725,7 +751,8 @@ llvm::Expected<CandidateGeneratorAdoptedInputs> adoptCandidateGeneratorInputs(
       slots[index].push_back(std::move(*bundle));
     }
   }
-  return CandidateGeneratorAdoptedInputs(std::move(slots));
+  return CandidateGeneratorAdoptedInputs(binding.descriptorRef(),
+                                         std::move(slots));
 }
 
 std::vector<std::uint8_t> canonicalCandidateGeneratorDescriptorReferenceBytes(
@@ -1021,7 +1048,7 @@ llvm::Error validateCandidateGeneratorProviderResult(
   if (llvm::Error error = validateCandidateGeneratorInputBindings(
           binding.descriptorRef(), inputs))
     return error;
-  if (llvm::Error error = adopted.validateBinds(inputs))
+  if (llvm::Error error = adopted.validateBinds(binding, inputs))
     return error;
   return validateProviderResult(*descriptor, binding, inputs, result, store,
                                 blobs, fabricImportSession);
@@ -1124,7 +1151,7 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeCandidateGenerator(
   if (llvm::Error error = validateCandidateGeneratorInputBindings(
           binding.descriptorRef(), inputBindings))
     return std::move(error);
-  if (llvm::Error error = adopted.validateBinds(inputBindings))
+  if (llvm::Error error = adopted.validateBinds(binding, inputBindings))
     return std::move(error);
   const llvm::ArrayRef<CandidateGeneratorOutputDemand> outputDemands =
       invocation.outputDemands();
