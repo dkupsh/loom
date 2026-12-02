@@ -77,6 +77,7 @@ from .sampling import (
     require_sampling_curriculum,
     require_sampling_identity,
     require_sampling_source,
+    require_verified_sampling_source,
     sampling_identity_metadata,
     seal_sampling,
 )
@@ -219,7 +220,9 @@ class CorrectionPPO(PPO):
     @classmethod
     def default_resource_request(cls, config):
         config = cls.get_default_config().update_from_dict(config)
-        require_sampling_source(config)
+        # A driver that did not seal this source adopts it before Tune
+        # places the trial.
+        require_verified_sampling_source(config)
         return super().default_resource_request(config)
 
     def setup(self, config):

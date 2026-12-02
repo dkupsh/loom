@@ -674,7 +674,13 @@ same Train manifest. The config carries the identity as a canonical hex
 string and the corpus directory as an absolute path. The directory contains
 the manifests, roots, and artifact store and must be accessible to Tune drivers
 and workers. A fresh driver verifies that source before Tune placement and
-caches the verified identity and location. The correction learner checks the
+caches the verified identity and location. Each env runner adopts the Train
+manifest itself before it constructs its environment, so every sampled
+episode starts from a root replayed and checked in its own process. Every
+other process that receives the sealed config, which includes the trial's
+algorithm and its learners, checks the corpus digest and environment
+fingerprint against the manifests and derives the curriculum from the Train
+manifest without replaying roots. The correction learner checks the
 seal during construction, before Torch selects its device. RLlib reports the
 identity under `correction_sampling_identity` and synchronizes weights to env
 runners after each update.

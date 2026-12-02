@@ -611,6 +611,7 @@ def check_training(scratch, native_config, other_config, binding, roots):
         })
         check_checkpoint_authentication(algo, Path(checkpoint))
         check_reporting(algo, scratch / "corpus", roots[0])
+        check_source_verification(config, scratch / "corpus", roots[0])
         weights = algo.learner_group.get_weights()[DEFAULT_MODULE_ID]
         iteration = algo.training_iteration
         check_failed_learner_restore(algo, checkpoint, learner_weights_digest(weights))
@@ -618,8 +619,8 @@ def check_training(scratch, native_config, other_config, binding, roots):
         algo.stop()
 
     with patch("ray.tune.trainable.trainable.DEFAULT_STORAGE_PATH", str(scratch / "resumed")), patch.object(
-        sampling, "_verified_sources", {}
-    ):
+        sampling, "_sealed_curricula", {}
+    ), patch.object(sampling, "_verified_sources", set()):
         resumed = CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store)
     try:
         assert resumed.training_iteration == iteration
@@ -925,6 +926,27 @@ def check_reporting(algo, directory, root):
             assert pickle.loads(pickle.dumps(result["config"]))["_sampling_seal"] == algo.config.sampling_seal
     finally:
         moved.rename(path)
+
+
+def check_source_verification(config, directory, root):
+    """Only a process that restores starts, or places a Tune trial, replays roots."""
+    path = directory / "roots" / root.hex()
+    original = path.read_bytes()
+    path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+    try:
+        with patch.object(sampling, "_sealed_curricula", {}), patch.object(
+            sampling, "_verified_sources", set()
+        ):
+            with patch.object(CorrectionCorpusManifest, "adopt", side_effect=AssertionError("re-adopted")):
+                assert sampling.require_sampling_source(config) == config.sampling_corpus_directory
+            assert "does not match digest" in expect_refusal(
+                lambda: CorrectionPPO.default_resource_request(config.to_dict())
+            )
+            assert "does not match digest" in expect_refusal(
+                lambda: sampling.adopt_sampling_source(config.sampling_seal, config.sampling_corpus_directory)
+            )
+    finally:
+        path.write_bytes(original)
 
 
 def check_partial_batch_refusal(config, storage, checkpoint, weights):

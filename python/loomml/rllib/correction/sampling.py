@@ -63,8 +63,11 @@ def require_matching_sampling_identity(expected, saved):
         raise ValueError("checkpoint sampling seal differs from the running seal")
 
 
-def adopt_sampling_source(identity, directory):
+def _open_sealed_manifest(identity, directory):
+    """Check a corpus's manifests against the seal and project its Train config."""
     binding = parse_sampling_identity(identity)
+    if type(directory) is not str or not Path(directory).is_absolute():
+        raise ValueError("correction sampling requires an absolute corpus directory")
     corpus = CorrectionCorpus.open(directory)
     if corpus.digest != binding.corpus_digest:
         raise ValueError("correction sampling source differs from the sealed corpus digest")
@@ -74,23 +77,29 @@ def adopt_sampling_source(identity, directory):
     ))
     if view.identity.fingerprint != binding.environment_fingerprint:
         raise ValueError("correction sampling source differs from the sealed environment fingerprint")
+    return view, manifest
+
+
+def adopt_sampling_source(identity, directory):
+    view, manifest = _open_sealed_manifest(identity, directory)
     adopted = manifest.adopt(directory)
     if view.identity != adopted.identity:
         raise ValueError("correction environment config differs from the adopted corpus")
     return view, adopted, manifest
 
 
-# Each driver verifies source bytes before caching the derived curriculum.
-_verified_sources = {}
+# Each process caches the curriculum of a source whose manifests match the
+# seal. A source is verified only in a process that adopted it.
+_sealed_curricula = {}
+_verified_sources = set()
 
 
 def register_sampling_source(identity, directory, *, environment_identity=None):
-    if type(directory) is not str or not Path(directory).is_absolute():
-        raise ValueError("correction sampling requires an absolute corpus directory")
     view, _, manifest = adopt_sampling_source(identity, directory)
     if environment_identity is not None and environment_identity != view.identity:
         raise ValueError("correction environment config differs from the adopted corpus")
-    _verified_sources[identity, directory] = CorrectionCurriculum(manifest)
+    _sealed_curricula[identity, directory] = CorrectionCurriculum(manifest)
+    _verified_sources.add((identity, directory))
     return manifest
 
 
@@ -115,6 +124,21 @@ def require_sampling_identity(config):
 
 
 def require_sampling_source(config):
+    """Check the seal against the source's manifests.
+
+    Env runners adopt the source before they sample, so a process that only
+    reads the Train manifest does not replay its roots.
+    """
+    identity = require_sampling_identity(config)
+    directory = config.sampling_corpus_directory
+    if type(directory) is not str or (identity, directory) not in _sealed_curricula:
+        _, manifest = _open_sealed_manifest(identity, directory)
+        _sealed_curricula[identity, directory] = CorrectionCurriculum(manifest)
+    return directory
+
+
+def require_verified_sampling_source(config):
+    """Adopt the source in this process unless it already has."""
     identity = require_sampling_identity(config)
     directory = config.sampling_corpus_directory
     if type(directory) is not str or (identity, directory) not in _verified_sources:
@@ -124,7 +148,7 @@ def require_sampling_source(config):
 
 def require_sampling_curriculum(config):
     directory = require_sampling_source(config)
-    return _verified_sources[config.sampling_seal, directory]
+    return _sealed_curricula[config.sampling_seal, directory]
 
 
 @dataclass(frozen=True, slots=True)
