@@ -228,16 +228,18 @@ class _GraphAttention(nn.Module):
         edge_key, edge_value = (self.arc_kind(kind) + self.arc_attribute(attribute)).chunk(
             2, dim=-1
         )
-        queries = q[target].reshape(-1, self.heads, self.head_width)
-        keys = (k[source] + edge_key).reshape(-1, self.heads, self.head_width)
-        values = (v[source] + edge_value).reshape(-1, self.heads, self.head_width)
+        queries = q.index_select(0, target).reshape(-1, self.heads, self.head_width)
+        keys = (k.index_select(0, source) + edge_key).reshape(-1, self.heads, self.head_width)
+        values = (v.index_select(0, source) + edge_value).reshape(
+            -1, self.heads, self.head_width
+        )
         scores = (queries * keys).sum(-1) * self.attention_scale
 
         # A stable softmax over incoming arcs for each destination and head.
         maxima = _group_max(scores.detach(), incoming)
-        weights = (scores - maxima[target]).exp()
+        weights = (scores - maxima.index_select(0, target)).exp()
         totals = _group_sum(weights, incoming)
-        weights = weights / totals[target]
+        weights = weights / totals.index_select(0, target)
 
         messages = (values * weights.unsqueeze(-1)).reshape(-1, self.width)
         aggregate = _group_sum(messages, incoming)
@@ -274,7 +276,7 @@ class _TypedExchange(nn.Module):
 
     def forward(self, nodes: Tensor, pooled: Tensor, groups: Tensor) -> Tensor:
         updates = self.projection(pooled).reshape(pooled.size(0), -1, self.width)
-        return nodes + (updates * self.gate).reshape(-1, self.width)[groups]
+        return nodes + (updates * self.gate).reshape(-1, self.width).index_select(0, groups)
 
 
 class _GraphEncoder(nn.Module):
@@ -351,7 +353,7 @@ class _HardwareCompatibility(nn.Module):
     def forward(
         self, anchors: Tensor, values: Tensor, query_rows: Tensor, features: Tensor
     ) -> Tensor:
-        q = self.query(anchors)[query_rows]
+        q = self.query(anchors).index_select(0, query_rows)
         k = self.key(values)
         product = q * k
         bilinear = product.sum(-1) * self.bilinear_scale
@@ -380,7 +382,11 @@ class CorrectionActorCore(nn.Module):
     def score_anchors(self, graphs: GraphUnion, encoding: GraphEncoding) -> Tensor:
         anchors = graphs.anchor_nodes
         features = torch.cat(
-            [encoding.nodes[anchors], encoding.context[graphs.node_graph[anchors]]], dim=-1
+            [
+                encoding.nodes.index_select(0, anchors),
+                encoding.context.index_select(0, graphs.node_graph[anchors]),
+            ],
+            dim=-1,
         )
         return self.anchor_head(features).squeeze(-1) * self.score_scale()
 
@@ -400,10 +406,10 @@ class CorrectionActorCore(nn.Module):
             selected = (starts + anchors).masked_fill(
                 starts == graphs.anchor_offsets[1:], 0
             )
-            queries = encoding.nodes[graphs.anchor_nodes[selected]]
+            queries = encoding.nodes.index_select(0, graphs.anchor_nodes[selected])
         occurrences = graphs.node_offsets[candidate_graph] + candidates["occurrence"].long()
         context = self.context_state(candidates["context_state"].long())
-        values = encoding.nodes[occurrences] + context
+        values = encoding.nodes.index_select(0, occurrences) + context
         scores = self.hardware_head(values).squeeze(-1) + self.hardware_compatibility(
             queries, values, candidate_graph, candidates["features"]
         )
