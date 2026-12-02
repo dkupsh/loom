@@ -15,7 +15,7 @@
 // llvm.mlir.undef or ub.poison is replaced. Source undef and poison keep their
 // meaning, and a placeholder of any other type keeps its exceptional spelling.
 
-#include "Frontend/Raising/Passes.h"
+#include "LiftedPlaceholders.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -23,7 +23,6 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Pass/Pass.h"
-#include "mlir/Pass/PassRegistry.h"
 #include "llvm/ADT/SmallVector.h"
 
 namespace {
@@ -91,14 +90,6 @@ namespace raising {
 
 std::unique_ptr<::mlir::Pass> createDefineLiftedPlaceholdersPass() {
   return std::make_unique<DefineLiftedPlaceholdersPass>();
-}
-
-void registerDefineLiftedPlaceholdersPass() {
-  static bool once = []() {
-    ::mlir::PassRegistration<DefineLiftedPlaceholdersPass>();
-    return true;
-  }();
-  (void)once;
 }
 
 } // namespace raising

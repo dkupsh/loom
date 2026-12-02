@@ -7,7 +7,7 @@
 //     loom-normalize-lifted-scf-exit
 //     loom-deduplicate-scf-while-state
 //     loom-scf-while-to-for
-//     loom-define-lifted-placeholders
+//     definition of lifted placeholders (not a registered pass)
 //     cse
 //
 // Every pass walks callable regions in place. An imported llvm.func stays
@@ -31,6 +31,7 @@
 // a mechanical disposition.
 
 #include "Frontend/Raising/Passes.h"
+#include "LiftedPlaceholders.h"
 
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Pass/PassRegistry.h"
@@ -45,7 +46,6 @@ void registerLLVMArithToArithPass();
 void registerNormalizeLiftedSCFExitPass();
 void registerDeduplicateSCFWhileStatePass();
 void registerSCFWhileToForPass();
-void registerDefineLiftedPlaceholdersPass();
 void registerSCFForToForallPass();
 void registerMaterializeFMulAddPass();
 
@@ -56,12 +56,18 @@ void registerRaisingPasses() {
   registerNormalizeLiftedSCFExitPass();
   registerDeduplicateSCFWhileStatePass();
   registerSCFWhileToForPass();
-  registerDefineLiftedPlaceholdersPass();
   registerSCFForToForallPass();
   registerMaterializeFMulAddPass();
+  static bool pipelineRegistered = [] {
+    ::mlir::PassPipelineRegistration<>(
+        "loom-raise-pipeline", "Run the standard Loom raising pipeline",
+        [](::mlir::OpPassManager &pm) { buildRaisingPipeline(pm); });
+    return true;
+  }();
+  (void)pipelineRegistered;
 }
 
-void buildRaisingPipeline(::mlir::PassManager &pm) {
+void buildRaisingPipeline(::mlir::OpPassManager &pm) {
   pm.addPass(createLLVMCfToCfPass());
   pm.addPass(createLiftCFToSCFPass());
   pm.addPass(createLLVMArithToArithPass());

@@ -295,7 +295,9 @@ CFG-to-SCF structuring additionally creates placeholders for values on created
 paths that never read them: `llvm.mlir.undef` in an imported callable and
 `ub.poison` in a native one, each marked by the lift. They are not source
 values. The lift is the sole producer of the marker and removes any marker its
-input already spells. Loop-exit normalization and loop uplift recognize
+input already spells. The definition below runs only inside the raising
+pipeline after the lift; it is not a registered standalone pass, so no driver
+entry point can apply it to a marker the input forged. Loop-exit normalization and loop uplift recognize
 placeholders by their exceptional spelling; afterwards raising replaces every
 remaining marked `llvm.mlir.undef` or `ub.poison` with an `arith.constant`
 zero when its type is one of:

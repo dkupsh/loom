@@ -87,6 +87,7 @@
 // form as the sole ABI envelope of its body.
 
 #include "Frontend/Raising/Passes.h"
+#include "LiftedPlaceholders.h"
 
 #include "Frontend/Analysis/CallableRegions.h"
 #include "PreservedHints.h"

@@ -1,6 +1,14 @@
 // RUN: split-file %s %t
-// RUN: loom-raise-opt --loom-lift-cf-to-scf --loom-define-lifted-placeholders %t/source-marker.mlir | FileCheck %s --check-prefix=SOURCE --implicit-check-not=loom.lifted_placeholder
-// RUN: loom-raise-opt --loom-lift-cf-to-scf --loom-define-lifted-placeholders %t/signed-carry.mlir | FileCheck %s --check-prefix=SIGNED --implicit-check-not=loom.lifted_placeholder
+// RUN: loom-raise-opt --loom-raise-pipeline %t/source-marker.mlir | FileCheck %s --check-prefix=SOURCE --implicit-check-not=loom.lifted_placeholder
+// RUN: loom-raise-opt --loom-raise-pipeline %t/signed-carry.mlir | FileCheck %s --check-prefix=SIGNED --implicit-check-not=loom.lifted_placeholder
+// RUN: not loom-raise-opt --loom-define-lifted-placeholders %t/source-marker.mlir 2>&1 | FileCheck %s --check-prefix=STANDALONE
+// RUN: not loom-raise-opt --pass-pipeline='builtin.module(loom-define-lifted-placeholders)' %t/source-marker.mlir 2>&1 | FileCheck %s --check-prefix=TEXTUAL
+
+// The definition runs only inside the raising pipeline, after the lift has
+// removed every marker its input spelled. No driver entry point reaches it
+// directly, so a forged marker cannot select a value for replacement.
+// STANDALONE: Unknown command line argument '--loom-define-lifted-placeholders'
+// TEXTUAL: 'loom-define-lifted-placeholders' does not refer to a registered pass
 
 // The lift alone gives a placeholder its marker. A marker the input already
 // spells has no lift provenance, so neither a defined source value nor a
@@ -10,7 +18,7 @@
 // SOURCE: return %[[SUM]] : i32
 // SOURCE-LABEL: llvm.func @source_undef
 // SOURCE: %[[UNDEF:.*]] = llvm.mlir.undef : i32
-// SOURCE: llvm.select %arg0, %[[UNDEF]], %arg1 : i1, i32
+// SOURCE: arith.select %arg0, %[[UNDEF]], %arg1 : i32
 
 // A native callable spells its placeholders ub.poison. The signless i32
 // discriminator placeholder becomes zero; arith.constant cannot spell a

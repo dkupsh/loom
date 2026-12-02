@@ -4,14 +4,13 @@
 #include "mlir/Pass/Pass.h"
 
 #include "llvm/ADT/ArrayRef.h"
-#include "llvm/ADT/StringRef.h"
 
 #include <cstdint>
 #include <memory>
 
 namespace mlir {
 class Operation;
-class PassManager;
+class OpPassManager;
 namespace scf {
 class ForOp;
 }
@@ -91,19 +90,6 @@ std::unique_ptr<::mlir::Pass> createDeduplicateSCFWhileStatePass();
 // existing operation is offered the transform once.
 std::unique_ptr<::mlir::Pass> createSCFWhileToForPass();
 
-// The discardable attribute CFG-to-SCF structuring sets on each placeholder it
-// creates for a value on a path that never reads it. The lift removes any
-// marker its input already spells, so the marker always has lift provenance.
-::llvm::StringRef liftedPlaceholderAttrName();
-
-// Replace each marked llvm.mlir.undef or ub.poison whose type arith.constant
-// represents (a signless integer, index, or floating scalar, or a fixed vector
-// of those) with a zero constant, and drop every marker. Runs after loop-exit
-// normalization and loop uplift, which recognize placeholders by their
-// exceptional spelling. Source undef and poison are unmarked and keep their
-// meaning.
-std::unique_ptr<::mlir::Pass> createDefineLiftedPlaceholdersPass();
-
 // The closed set of execution shapes an `llvm.intr.fmuladd` can be
 // materialized as. The intrinsic states a target choice rather than a
 // computation, and the two shapes round differently, so the shape is a typed
@@ -164,7 +150,8 @@ materializeIndependentLoopAsForall(::mlir::scf::ForOp loop);
 
 // Register all raising passes with the global pass registry. Lets
 // `mlir-opt` style drivers expose them via --loom-llvm-cf-to-cf,
-// --loom-lift-cf-to-scf, --loom-llvm-arith-to-arith.
+// --loom-lift-cf-to-scf, --loom-llvm-arith-to-arith, and the complete
+// pipeline below as --loom-raise-pipeline.
 void registerRaisingPasses();
 
 // Append the standard Loom raising pipeline to the given pass manager:
@@ -174,8 +161,12 @@ void registerRaisingPasses();
 //   loom-normalize-lifted-scf-exit
 //   loom-deduplicate-scf-while-state
 //   loom-scf-while-to-for
-// Selected SCF optimization decisions are outside this pipeline.
-void buildRaisingPipeline(::mlir::PassManager &pm);
+//   definition of lifted placeholders
+//   cse
+// Selected SCF optimization decisions are outside this pipeline. The lift is
+// the sole producer of placeholder markers, so their definition is reachable
+// only here, after the lift; it is not a registered standalone pass.
+void buildRaisingPipeline(::mlir::OpPassManager &pm);
 
 } // namespace raising
 } // namespace loom
