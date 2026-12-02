@@ -17,7 +17,7 @@ namespace loom::dse {
 
 inline constexpr CandidateGeneratorKind spatialPnrCandidateGeneratorKind(0);
 
-inline constexpr std::array<CandidateGeneratorWorkUnitDescriptor, 9>
+inline constexpr std::array<CandidateGeneratorWorkUnitDescriptor, 10>
     pnrCandidateGeneratorWorkUnits = {{
         {CandidateGeneratorWorkUnitRef(0), "seed_attempt"},
         {CandidateGeneratorWorkUnitRef(1), "assignment_attempt_per_seed"},
@@ -28,23 +28,26 @@ inline constexpr std::array<CandidateGeneratorWorkUnitDescriptor, 9>
         {CandidateGeneratorWorkUnitRef(6), "proposal_per_movable_decision"},
         {CandidateGeneratorWorkUnitRef(7), "exact_repair_region_decision"},
         {CandidateGeneratorWorkUnitRef(8), "exact_repair_solver_call"},
+        {CandidateGeneratorWorkUnitRef(9), "correction_step"},
     }};
 
-/// The kind 0 descriptor of one registry. The staged shape adds the
-/// `policy_bundle` slot and a `SpatialCorrectionTrace` output.
-const CandidateGeneratorDescriptor &spatialPnrCandidateGeneratorDescriptor(
-    CandidateGeneratorRegistry registry = CandidateGeneratorRegistry::Public);
-/// Registers both registry shapes of kind 0.
+const CandidateGeneratorDescriptor &spatialPnrCandidateGeneratorDescriptor();
 llvm::Error registerSpatialPnrCandidateGenerator();
 
 /// The `policy_bundle: ZeroOrOne loom.model_parameter_bundle 1.0` input slot
-/// of the staged Spatial generators, contracted to the Mapping-provider
-/// policy of learned correction.
+/// of the Spatial generators, contracted to the Mapping-provider policy of
+/// learned correction.
 CandidateGeneratorInputSlotDescriptor
 spatialPolicyBundleInputSlot(CandidateGeneratorInputSlotRef slot);
 
-/// The staged Spatial generators publish every SpatialCorrectionTrace of
-/// their Spatial invocations on this Complete output slot.
+/// The plan input a builder binds to the `policy_bundle` slot of a kind 0 or
+/// kind 7 node: empty under Annealing, the one exact bundle under
+/// LearnedCorrection.
+ExactPlanArtifacts spatialPolicyBundlePlanInput(
+    const std::optional<ArtifactRootReference> &bundle);
+
+/// The Spatial generators publish every SpatialCorrectionTrace of their
+/// Spatial invocations on this Complete output slot.
 inline constexpr CandidateGeneratorOutputSlotRef
     spatialCorrectionTraceOutputSlot(1);
 CandidateGeneratorOutputSlotDescriptor
@@ -77,7 +80,7 @@ void bindSpatialCorrectionTraceOutput(
     std::vector<CandidateGeneratorOutputBinding> &outputs,
     std::vector<CandidateGeneratorLineageEdge> &lineage);
 
-/// A staged Spatial generator's lineage replay ended in the Spatial owner's
+/// A Spatial generator's lineage replay ended in the Spatial owner's
 /// replay classification: Invalid, with reason `CorrectionTraceMismatch` when
 /// the recorded traces are not a record of the replayed invocation;
 /// InternalError when matching decisions yield another result; or
@@ -105,7 +108,7 @@ private:
 /// The `CorrectionTraceMismatch` replay failure.
 llvm::Error spatialCorrectionTraceMismatch(std::string diagnostic);
 
-/// The recorded SpatialCorrectionTraces of one staged invocation, indexed by
+/// The recorded SpatialCorrectionTraces of one invocation, indexed by
 /// the TechMapping root each recorded Spatial invocation ran.
 struct RecordedSpatialCorrectionTraces final {
   std::vector<std::pair<ArtifactRootReference, ArtifactRootReference>>
@@ -125,7 +128,7 @@ struct RecordedSpatialCorrectionTraces final {
   find(const ArtifactRootReference &techMapping) const;
 };
 
-/// Strictly imports the recorded trace output of a staged invocation bound to
+/// Strictly imports the recorded trace output of an invocation bound to
 /// `policyBundle`. A trace that fails import is the Spatial owner's Invalid
 /// trace admission; a trace naming another bundle, or two traces for one
 /// TechMapping, is `CorrectionTraceMismatch`.
@@ -134,7 +137,7 @@ importRecordedSpatialCorrectionTraces(
     const CandidateGeneratorProviderResult &recorded,
     const ArtifactRootReference &policyBundle, const ArtifactStore &store);
 
-/// Requires a replayed staged Spatial result to reproduce its record. A
+/// Requires a replayed Spatial result to reproduce its record. A
 /// replay its own execution control stopped is the Interrupted failure. The
 /// replay must have run exactly the recorded traces, or the record is a
 /// `CorrectionTraceMismatch`. The outcome class and incomplete reason, every
@@ -146,8 +149,8 @@ llvm::Error requireSpatialReplayReproducesRecord(
     const RecordedSpatialCorrectionTraces &traces,
     const CandidateGeneratorInvocationView &invocation);
 
-/// Binds the input slots of the selected registry shape. A policy bundle
-/// needs a shape that declares `policy_bundle`.
+/// Binds every input slot. The caller binds `policy_bundle` explicitly: no
+/// bundle under Annealing, and the one exact bundle under LearnedCorrection.
 llvm::Expected<std::vector<CandidateGeneratorInputBinding>>
 bindSpatialPnrCandidateGeneratorInputs(
     const ArtifactRootReference &dataflow,
@@ -155,13 +158,11 @@ bindSpatialPnrCandidateGeneratorInputs(
     const ArtifactRootReference &fabric,
     const ArtifactRootReference &physicalTimingProfile,
     const ArtifactRootReference &constraints,
-    const std::optional<ArtifactRootReference> &policyBundle = std::nullopt,
-    CandidateGeneratorRegistry registry = CandidateGeneratorRegistry::Public);
+    const std::optional<ArtifactRootReference> &policyBundle);
 
 llvm::Expected<ResolvedCandidateGeneratorBinding>
 resolveSpatialPnrCandidateGeneratorBinding(
-    const ::loom::pnr::ResolvedPnrConfigView &config,
-    CandidateGeneratorRegistry registry = CandidateGeneratorRegistry::Public);
+    const ::loom::pnr::ResolvedPnrConfigView &config);
 
 std::vector<CandidateGeneratorWorkUnitSummary>
 spatialPnrCandidateGeneratorWorkSummary(
@@ -173,9 +174,10 @@ spatialPnrCandidateGeneratorWorkSummary(
 std::optional<CandidateGeneratorIncompleteReason> pnrGenerationIncompleteReason(
     ::loom::pnr::PnrGenerationTermination termination);
 
-/// Strictly imports one exact D/T/F/C/K binding of the public registry shape
-/// and invokes the Spatial PnR owner. Import or coupling failures are returned through the owner's Invalid
-/// outcome; no partial candidate set is exposed.
+/// Strictly imports one exact D/T/F/C/K binding and invokes the Spatial PnR
+/// owner without a correction policy. Import or coupling failures are
+/// returned through the owner's Invalid outcome; no partial candidate set is
+/// exposed.
 ::loom::pnr::SpatialPnrGenerationOutcome invokeSpatialPnrCandidateGenerator(
     llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
     const ResolvedCandidateGeneratorBinding &binding,

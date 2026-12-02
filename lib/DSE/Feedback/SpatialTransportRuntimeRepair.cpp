@@ -264,8 +264,8 @@ executeSpatialTransportRuntimeRepair(
   seed.spatialMappings.push_back(childSpatial);
   auto plan = buildJointDesignExplorationPlan(
       {{parentPair->software.workloads}, {parentPair->system}}, *timing,
-      *repairPolicy, config, artifacts, &seed,
-      parentPlan.systemBindingPartitions);
+      *repairPolicy, config, parentPlan.correctionPolicyBundle, artifacts,
+      &seed, parentPlan.systemBindingPartitions);
   if (!plan)
     return plan.takeError();
   result.preparedSeedHandoff = true;

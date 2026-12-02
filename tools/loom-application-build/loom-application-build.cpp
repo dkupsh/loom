@@ -119,6 +119,53 @@ llvm::cl::opt<std::string>
     fpaConditions("fpa-conditions",
                   llvm::cl::desc("Canonical FPA operating conditions"),
                   llvm::cl::value_desc("path"));
+llvm::cl::opt<std::string> mappingCorrectionPolicy(
+    "mapping-correction-policy",
+    llvm::cl::desc("Spatial correction policy ModelParameterBundle root, "
+                   "required under the learned_correction slot search"),
+    llvm::cl::value_desc("path"));
+llvm::cl::opt<std::string> mappingCorrectionPolicyArtifactStore(
+    "mapping-correction-policy-artifact-store",
+    llvm::cl::desc("Spatial correction policy ArtifactStore root"),
+    llvm::cl::value_desc("path"));
+llvm::cl::opt<std::string> mappingCorrectionPolicyBlobStore(
+    "mapping-correction-policy-blob-store",
+    llvm::cl::desc("Spatial correction policy BlobStore root"),
+    llvm::cl::value_desc("path"));
+
+/// Every given path, selector, or policy option needs a nonempty value; an
+/// empty one is an error, never an absent option.
+llvm::Error requireNonemptyGivenOptions() {
+  const llvm::cl::opt<std::string> *options[] = {
+      &driverArgumentsOutput,
+      &finalLinkOutput,
+      &deploymentOutput,
+      &accelerationProfile,
+      &hardwarePath,
+      &visualizationPath,
+      &localToolConfigPath,
+      &mappingStoppingPolicy,
+      &mappingSpectrumEndpoint,
+      &portfolioManifest,
+      &portfolioRepositoryRoot,
+      &portfolioCacheRoot,
+      &portfolioApplication,
+      &portfolioInput,
+      &fpaWeightRoot,
+      &fpaArtifactStore,
+      &fpaBlobStore,
+      &fpaConditions,
+      &mappingCorrectionPolicy,
+      &mappingCorrectionPolicyArtifactStore,
+      &mappingCorrectionPolicyBlobStore};
+  for (const llvm::cl::opt<std::string> *option : options)
+    if (option->getNumOccurrences() && option->getValue().empty())
+      return llvm::createStringError(llvm::inconvertibleErrorCode(),
+                                     "loom_driver_option_invalid: --" +
+                                         option->ArgStr.str() +
+                                         " requires a nonempty value");
+  return llvm::Error::success();
+}
 
 llvm::Expected<loom::application::ProductBuildOptions> productOptions() {
   auto stoppingPolicy = loom::application::parseProductMappingStoppingPolicy(
@@ -133,31 +180,20 @@ llvm::Expected<loom::application::ProductBuildOptions> productOptions() {
   return loom::application::ProductBuildOptions{
       preMapping ? preMappingOutput.getValue() + "/deployment"
                  : deploymentOutput.getValue(),
-      accelerationProfile,
-      hardwarePath,
-      visualizationPath,
-      localToolConfigPath,
+      accelerationProfile, hardwarePath, visualizationPath, localToolConfigPath,
       std::vector<std::string>(operatorProtocolSymbols.begin(),
                                operatorProtocolSymbols.end()),
-      mappingTechCandidateLimit,
-      mappingWallTimeLimitMilliseconds,
+      mappingTechCandidateLimit, mappingWallTimeLimitMilliseconds,
       mappingReplayWavefrontLimit.getNumOccurrences()
           ? std::optional<std::uint64_t>(mappingReplayWavefrontLimit.getValue())
           : std::nullopt,
       // The Mapping-repair admission keeps the joint repair owner's default;
       // this driver exposes no option for it.
-      std::nullopt,
-      *stoppingPolicy,
-      *spectrumEndpoint,
-      portfolioManifest,
-      portfolioRepositoryRoot,
-      portfolioCacheRoot,
-      portfolioApplication,
-      portfolioInput,
-      fpaWeightRoot,
-      fpaArtifactStore,
-      fpaBlobStore,
-      fpaConditions};
+      std::nullopt, *stoppingPolicy, *spectrumEndpoint, portfolioManifest,
+      portfolioRepositoryRoot, portfolioCacheRoot, portfolioApplication,
+      portfolioInput, fpaWeightRoot, fpaArtifactStore, fpaBlobStore,
+      fpaConditions, mappingCorrectionPolicy,
+      mappingCorrectionPolicyArtifactStore, mappingCorrectionPolicyBlobStore};
 }
 
 llvm::Error writeDriverArguments(llvm::ArrayRef<std::string> arguments) {
@@ -195,6 +231,8 @@ int main(int argc, char **argv) {
   llvm::InitializeAllAsmPrinters();
   llvm::cl::ParseCommandLineOptions(argc, argv,
                                     "Loom application build helper\n");
+  if (llvm::Error error = requireNonemptyGivenOptions())
+    return reportError(std::move(error));
   const bool projectsArguments = !driverArgumentsOutput.empty();
   const bool consumesFinalLink = !finalLinkOutput.empty();
   if (projectsArguments == consumesFinalLink) {

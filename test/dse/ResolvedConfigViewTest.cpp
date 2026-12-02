@@ -199,7 +199,7 @@ void malformedAndForeignReferencesFailClosed() {
   const std::array<std::uint8_t, 20> expectedGeneratePrefix = {
       0, 0, 0, 0, 0, 0, 0, 1, // one node
       0, 0, 0, 0,             // Generate
-      0, 0, 0, 3, 0, 0, 0, 4 // exact registry 3.4
+      0, 0, 0, 3, 0, 0, 0, 5  // exact registry 3.5
   };
   auto generateBytes = canonicalDsePlanNodeBytes(generate);
   if (generateBytes.size() < expectedGeneratePrefix.size() ||

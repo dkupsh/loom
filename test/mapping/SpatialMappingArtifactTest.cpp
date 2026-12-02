@@ -568,7 +568,7 @@ void completeCandidateRoundTrip(
         take(loom::dse::bindSpatialPnrCandidateGeneratorInputs(
             dataflowReference, candidates->candidates.front(),
             fabric.reference(), physicalTimingReference,
-            constraints.reference()));
+            constraints.reference(), std::nullopt));
     const auto generatorBinding = take(
         loom::dse::resolveSpatialPnrCandidateGeneratorBinding(generatorConfig));
     const loom::pnr::SpatialPnrGenerationInputs generatorInputs{
@@ -593,7 +593,7 @@ void completeCandidateRoundTrip(
     const auto *genericCompleted =
         std::get_if<loom::dse::CompletedCandidateGeneratorResult>(
             &genericSpatial.outcome);
-    if (!genericCompleted || genericCompleted->outputBindings.size() != 1 ||
+    if (!genericCompleted || genericCompleted->outputBindings.size() != 2 ||
         genericCompleted->outputBindings.front().artifacts !=
             generated->candidates)
       fail("typed Generate provider diverged from its Spatial PnR owner");

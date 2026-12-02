@@ -34,28 +34,8 @@ class ResolvedCandidateGeneratorBinding;
 std::uint32_t
 defaultCandidateWorkerCount(ExecutionResourceBudget executionBudget = {});
 
-/// The registry namespaces this build admits; this enum and the two schema
-/// constants below are the only owner of the set. Every plan builder and
-/// recorded binding names `Public`. `Staged` holds the next registry
-/// version's descriptor shapes for the kinds that already implement it (the
-/// Spatial `policy_bundle` slot and `SpatialCorrectionTrace` output of kinds 0
-/// and 7). Promotion makes the staged version public for every kind and
-/// removes the superseded public shapes in one change.
-enum class CandidateGeneratorRegistry : std::uint8_t {
-  Public,
-  Staged,
-};
-
 inline constexpr ArtifactSchemaDescriptor candidateGeneratorDescriptorSchema{
-    "loom.candidate_generator_descriptor", SchemaVersion{3, 4}};
-inline constexpr ArtifactSchemaDescriptor
-    stagedCandidateGeneratorDescriptorSchema{
-        "loom.candidate_generator_descriptor", SchemaVersion{3, 5}};
-
-const ArtifactSchemaDescriptor &
-candidateGeneratorRegistrySchema(CandidateGeneratorRegistry registry);
-std::optional<CandidateGeneratorRegistry>
-findCandidateGeneratorRegistry(const ArtifactSchemaDescriptor &schema);
+    "loom.candidate_generator_descriptor", SchemaVersion{3, 5}};
 
 class CandidateGeneratorKind final {
 public:
@@ -322,7 +302,6 @@ struct CandidateGeneratorDescriptor final {
   const CandidateGeneratorOwnerOutcomeContract *ownerOutcome = nullptr;
   const CandidateGeneratorOwnerInfeasibilityProofContract
       *ownerInfeasibilityProof = nullptr;
-  CandidateGeneratorRegistry registry = CandidateGeneratorRegistry::Public;
 
   CandidateGeneratorDescriptorRef reference() const;
   const CandidateGeneratorInputSlotDescriptor *
@@ -333,9 +312,8 @@ struct CandidateGeneratorDescriptor final {
 
 llvm::Error registerCandidateGeneratorDescriptor(
     const CandidateGeneratorDescriptor &descriptor);
-const CandidateGeneratorDescriptor *findCandidateGeneratorDescriptor(
-    CandidateGeneratorKind kind,
-    CandidateGeneratorRegistry registry = CandidateGeneratorRegistry::Public);
+const CandidateGeneratorDescriptor *
+findCandidateGeneratorDescriptor(CandidateGeneratorKind kind);
 
 llvm::Error validateCandidateGeneratorInputBindings(
     CandidateGeneratorDescriptorRef descriptor,

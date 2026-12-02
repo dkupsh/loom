@@ -110,6 +110,9 @@ struct LoomDriverOptions final {
   std::string fpaArtifactStorePath;
   std::string fpaBlobStorePath;
   std::string fpaConditionsPath;
+  std::string mappingCorrectionPolicyRootPath;
+  std::string mappingCorrectionPolicyArtifactStorePath;
+  std::string mappingCorrectionPolicyBlobStorePath;
   std::vector<std::string> operatorProtocolSymbols;
 
   bool requestsProductFlow() const {
@@ -125,7 +128,11 @@ struct LoomDriverOptions final {
            !portfolioApplicationIdentity.empty() ||
            !portfolioInputName.empty() || !fpaWeightRootPath.empty() ||
            !fpaArtifactStorePath.empty() || !fpaBlobStorePath.empty() ||
-           !fpaConditionsPath.empty() || !operatorProtocolSymbols.empty();
+           !fpaConditionsPath.empty() ||
+           !mappingCorrectionPolicyRootPath.empty() ||
+           !mappingCorrectionPolicyArtifactStorePath.empty() ||
+           !mappingCorrectionPolicyBlobStorePath.empty() ||
+           !operatorProtocolSymbols.empty();
   }
 };
 
@@ -305,6 +312,27 @@ extractLoomDriverOptions(llvm::SmallVectorImpl<const char *> &arguments) {
       return fpaConditions.takeError();
     if (*fpaConditions)
       continue;
+    auto correctionPolicy = consumeLoomOption(
+        argument, "--loom-mapping-correction-policy", index, arguments, seen,
+        options.mappingCorrectionPolicyRootPath);
+    if (!correctionPolicy)
+      return correctionPolicy.takeError();
+    if (*correctionPolicy)
+      continue;
+    auto correctionPolicyArtifacts = consumeLoomOption(
+        argument, "--loom-mapping-correction-policy-artifact-store", index,
+        arguments, seen, options.mappingCorrectionPolicyArtifactStorePath);
+    if (!correctionPolicyArtifacts)
+      return correctionPolicyArtifacts.takeError();
+    if (*correctionPolicyArtifacts)
+      continue;
+    auto correctionPolicyBlobs = consumeLoomOption(
+        argument, "--loom-mapping-correction-policy-blob-store", index,
+        arguments, seen, options.mappingCorrectionPolicyBlobStorePath);
+    if (!correctionPolicyBlobs)
+      return correctionPolicyBlobs.takeError();
+    if (*correctionPolicyBlobs)
+      continue;
     std::string protocolSymbol;
     std::set<std::string> protocolOptionSeen;
     auto protocol =
@@ -423,7 +451,10 @@ makeProductBuildOptions(const LoomDriverOptions &options) {
       options.fpaWeightRootPath,
       options.fpaArtifactStorePath,
       options.fpaBlobStorePath,
-      options.fpaConditionsPath};
+      options.fpaConditionsPath,
+      options.mappingCorrectionPolicyRootPath,
+      options.mappingCorrectionPolicyArtifactStorePath,
+      options.mappingCorrectionPolicyBlobStorePath};
 }
 
 llvm::StringRef projectedValue(llvm::ArrayRef<std::string> projection,

@@ -92,7 +92,8 @@ exploreFinalizedMappingHardwareSpectrum(
       return timing.takeError();
     auto childPlan = buildJointDesignExplorationPlan(
         {{software.workloads}, {child->reference}}, *timing, *reopenPolicy,
-        child->config, artifacts, nullptr, plan.systemBindingPartitions);
+        child->config, plan.correctionPolicyBundle, artifacts, nullptr,
+        plan.systemBindingPartitions);
     if (!childPlan)
       return childPlan.takeError();
     if (llvm::Error error = bindImmutableSpatialMappingFrontier(

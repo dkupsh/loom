@@ -2024,8 +2024,8 @@ the ordinary TechMapping owner explicitly.
 
 The built-in root-complete Spatial PnR generator composes the next boundary in
 the same typed plan. Its implementation semantic identity is
-`loom.mapping.root_complete_spatial_pnr.generator.v35`; the direct constrained
-Spatial provider uses `loom.mapping.spatial_pnr.generator.v23`. It consumes the
+`loom.mapping.root_complete_spatial_pnr.generator.v36`; the direct constrained
+Spatial provider uses `loom.mapping.spatial_pnr.generator.v24`. It consumes the
 finite TechMapping output and the same exact Fabric Artifact. Each `T` already
 binds one unique Canonical Dataflow identity, so the descriptor strictly
 recovers `D` from `T` instead of accepting a second `D` slot. It mechanically
@@ -2043,30 +2043,18 @@ declare one static input slot,
 the exact Mapping-provider-policy contract
 `("loom.pnr.correction_policy", 1.0, 0)`.
 
-These slots exist only in the staged registry 3.5 descriptors of kinds 0
-and 7. The public registry remains 3.4, whose descriptors have no
-`policy_bundle` slot and no trace output. Every existing plan builder and
-caller, including the joint-application and FU reverse-synthesis builders,
-still emits public 3.4 nodes and binds no bundle. A staged plan binds the
-slot explicitly: the empty binding under `Annealing`, and one bundle under
-`LearnedCorrection`. A `LearnedCorrection` view that receives the empty
-binding is `Invalid` under the cardinality rule below.
+Every plan builder and caller binds the slot explicitly: the empty binding
+under `Annealing`, and one bundle under `LearnedCorrection`. That includes
+the joint-application builder, which binds one bundle to every kind 0 and
+kind 7 node of its plan and of every plan derived from it, and the FU
+reverse-synthesis builder below. A `LearnedCorrection` view that receives the
+empty binding is `Invalid` under the cardinality rule below.
 
-Under `LearnedCorrection`, a staged generator's output also contains the
+Under `LearnedCorrection`, the generator's output also contains the
 `SpatialCorrectionTrace` of every Spatial invocation it ran. The trace output
 slot is `Complete`: plan admission refuses any bounded consumer of it.
 
-The staged descriptors of kinds 0 and 7 already carry the root-complete
-adapter's learned ranking path, its pre-ranking observation checks, and
-lineage replay from recorded traces, all described below. The following
-behavior is not yet available. It arrives when registry 3.5 becomes public
-for every kind:
-
-* Every plan builder and caller binds `policy_bundle` explicitly, including
-  the joint-application and FU reverse-synthesis builders.
-* Kind 20 and its nested replay, together with its implementation.
-
-**Lineage replay.** A staged kind 0 or kind 7 invocation under
+**Lineage replay.** A kind 0 or kind 7 invocation under
 `LearnedCorrection` can be replayed from its record through
 `replayCandidateGeneratorInvocation`, without policy inference. Replay is a
 separate entry for lineage validation; cold recovery and journal resume are
@@ -2142,7 +2130,10 @@ honest one, and neither can a kind 7 record emptied and relabelled
 `replayCandidateGeneratorFinalizedWorkRecord` replays one finalized-work
 record: it decodes the record without adopting contracted inputs and
 replays it, and recovers a record without replayable decisions through the
-strict importer, as cold recovery does. `replayDsePlanJournal` replays a
+strict importer, as cold recovery does. Both the replay entry and the strict
+importer refuse a record whose work summary does not match its descriptor's
+work catalog, such as one recorded before the correction-step row, as an
+invalid record before anything is replayed. `replayDsePlanJournal` replays a
 recorded run's Generate work from its journal through that entry. Every
 replayed result must also match the journal's status and output roots. The
 journal is only read, and a plan with Promote nodes is refused.
@@ -2152,14 +2143,12 @@ Two other paths reach these generators indirectly:
 * **Kind 20 `joint_mapping_frontier`** invokes root-complete Spatial PnR
   internally. It declares the same `policy_bundle: ZeroOrOne` slot, validated
   the same way, and forwards the adopted bundle unchanged to every nested
-  Spatial invocation. Kind 20 is specified but not yet registered; its
-  `policy_bundle` slot is defined together with its implementation. Until
-  then, joint and FU reverse-synthesis plans reach Spatial PnR through
-  ordinary kind 7 nodes, and each node is its own generator boundary.
-* **`buildFuReverseSynthesisCandidateWorkflow`** will take an optional exact
-  bundle reference and bind it to every kind 7 node it emits once registry
-  3.5 is public. Its current signature has no bundle parameter, and it emits
-  public 3.4 kind 7 nodes.
+  Spatial invocation. Kind 20 is not registered; its `policy_bundle` slot is
+  defined together with its implementation. Joint and FU reverse-synthesis
+  plans reach Spatial PnR through ordinary kind 7 nodes, and each node is its
+  own generator boundary.
+* **`buildFuReverseSynthesisCandidateWorkflow`** takes an optional exact
+  bundle reference and binds it to every kind 7 node it emits.
 
 Plan admission treats this slot like any other, validating only that it is
 ready and total. Validation of the bound bundle follows the existing split of
@@ -2977,8 +2966,8 @@ Candidate generation preserves domain semantics while using one central plan.
 Generator capability is registered through a static typed descriptor rather
 than a persistent Artifact:
 
-Candidate-generator descriptor registry schema 3.4 is the public, default
-registry namespace; 3.5 is staged for kinds 0 and 7, as described below. A
+Candidate-generator descriptor registry schema 3.5 is the public, default
+registry namespace. A
 descriptor reference uses the shared owner-local registry framing with
 `loom.candidate_generator_descriptor`, its exact registry version, and the
 generator kind. Registry 3.2 admitted exact occurrence-scoped
@@ -2989,36 +2978,26 @@ first-verified frontier stopping. Registry 3.4 binds geometric capacity growth
 in RouteTree mutation preflight and complete retained storage accounting for
 RouteTreeTransactionScratch. Positive memory grants admit workers using that
 full retained capacity, which may reduce the admitted worker count. Registry
-3.5 adds the Spatial `policy_bundle` slot to kinds 0, 7, and 20, the
+3.5 adds the Spatial `policy_bundle` slot to kinds 0 and 7, the
 `SpatialCorrectionTrace` output of those kinds under learned correction, and
-the PnR correction-step work row. Registry references earlier than 3.4 are
+the PnR correction-step work row. Kind 20 declares the same slot and trace
+output when it is registered. Registry references earlier than 3.5 are
 unsupported.
 
-What ships today is the public registry 3.4, which every plan builder and
-recorded binding names by default, and a staged 3.5 namespace that holds only
-kinds 0 and 7. `CandidateGeneratorRegistry` is the only owner of the admitted
-version set, and descriptor and provider registration and lookup are keyed by
-registry version and kind. Each of the two kinds has one binder and one config
-resolver; the selected registry's descriptor supplies the slot shape, so the
-public and staged paths cannot drift apart.
-
-The staged kind 0 (implementation semantic identity
+Kind 0 (implementation semantic identity
 `loom.mapping.spatial_pnr.generator.v24`) and kind 7
-(`loom.mapping.root_complete_spatial_pnr.generator.v36`) add the
+(`loom.mapping.root_complete_spatial_pnr.generator.v36`) declare the
 `policy_bundle` slot as their last input slot and a `correction_trace` output
 in slot 1: `ZeroOrOne` for kind 0, and `FiniteSet` for kind 7, which holds the
 trace of every Spatial invocation it runs. The trace output is `Complete`:
 plan admission refuses a bounded join over it, and a downstream selection
-bounds what a plan consumes. The staged kind 7 admits learned correction
-under both completion goals through its learned ranking path and
-pre-ranking observation checks, and both staged kinds declare lineage
-replay from their recorded traces. The staged descriptors still declare the
-public nine-row Spatial work catalog. The correction-step work row is not
-part of the staged shapes: a replayed slot's correction steps already follow
-from its recorded decisions. One change promotes 3.5 to public for every
-kind, adds the correction-step row, removes the 3.4 shapes and the staged
-namespace, and binds `policy_bundle` explicitly in every plan builder.
-The registry version
+bounds what a plan consumes. Kind 7 admits learned correction under both
+completion goals through its learned ranking path and pre-ranking
+observation checks, and both kinds declare lineage replay from their
+recorded traces. The PnR work catalog of the Spatial and System generators
+holds the correction-step row at ordinal 9; Annealing and System PnR report
+it as zero, and a replayed slot's correction steps follow from its recorded
+decisions. The registry version
 fixes the entire descriptor, including its implementation semantic identity;
 changing that identity alone cannot version a binding or invocation.
 

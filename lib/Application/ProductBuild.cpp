@@ -31,6 +31,7 @@
 #include "Frontend/Executable/CompilerTargetBinding.h"
 #include "Frontend/Payload/AcceleratorFinalLink.h"
 #include "Hardware/Configuration/ConfigurationABI.h"
+#include "LearnedPolicy/CorrectionPolicyContract.h"
 #include "Mapping/Artifact/SystemMappingArtifact.h"
 
 #include "llvm/ADT/APInt.h"
@@ -277,7 +278,38 @@ struct PreparedProductTarget final {
   std::optional<PortfolioInput> portfolioInput;
   std::optional<ArtifactRootReference> fpaWeight;
   std::vector<evaluation::EvaluationCondition> fpaConditions;
+  std::optional<ArtifactRootReference> correctionPolicyBundle;
 };
+
+/// Copies one ModelParameterBundle root and its payload, bounded by
+/// `maximumPayloadBytes`, from source stores into the product workspace. It
+/// transports the bundle only; its consumer imports and adopts it.
+llvm::Expected<evaluation::ModelParameterBundle> transportModelParameterBundle(
+    const ArtifactRootReference &reference,
+    const ArtifactStore &sourceArtifacts, const BlobStore &sourceBlobs,
+    std::uint64_t maximumPayloadBytes, const ProductWorkspace &workspace) {
+  auto bundle =
+      evaluation::importModelParameterBundleRoot(reference, sourceArtifacts);
+  if (!bundle)
+    return bundle.takeError();
+  auto canonical = sourceArtifacts.get(evaluation::modelParameterBundleSchema,
+                                       reference.artifact);
+  if (!canonical)
+    return canonical.takeError();
+  auto copiedRoot = workspace.artifacts().put(
+      evaluation::modelParameterBundleSchema, *canonical);
+  if (!copiedRoot)
+    return copiedRoot.takeError();
+  if (*copiedRoot != reference.artifact)
+    return llvm::createStringError(
+        llvm::inconvertibleErrorCode(),
+        "bundle root identity changed during import");
+  auto copiedBytes = workspace.blobs().importVerified(
+      bundle->payloadDigest(), sourceBlobs, maximumPayloadBytes);
+  if (!copiedBytes)
+    return copiedBytes.takeError();
+  return std::move(*bundle);
+}
 
 struct PreparedProductFpaInputs final {
   std::optional<ArtifactRootReference> weight;
@@ -296,10 +328,10 @@ prepareProductFpaInputs(const ProductBuildOptions &options,
   if (!reference)
     return productError("loom_fpa_weight_invalid",
                         llvm::toString(reference.takeError()));
-  const ArtifactStore sourceArtifacts(options.fpaArtifactStorePath);
-  const BlobStore sourceBlobs(options.fpaBlobStorePath);
-  auto bundle =
-      evaluation::importModelParameterBundleRoot(*reference, sourceArtifacts);
+  auto bundle = transportModelParameterBundle(
+      *reference, ArtifactStore(options.fpaArtifactStorePath),
+      BlobStore(options.fpaBlobStorePath),
+      evaluation::models::maximumFpaModelParameterPayloadBytes, workspace);
   if (!bundle)
     return productError("loom_fpa_weight_invalid",
                         llvm::toString(bundle.takeError()));
@@ -323,30 +355,48 @@ prepareProductFpaInputs(const ProductBuildOptions &options,
     conditions = std::move(*parsed);
   }
 
-  auto canonical = sourceArtifacts.get(evaluation::modelParameterBundleSchema,
-                                       reference->artifact);
-  if (!canonical)
-    return productError("loom_fpa_weight_invalid",
-                        llvm::toString(canonical.takeError()));
-  auto copiedRoot = workspace.artifacts().put(
-      evaluation::modelParameterBundleSchema, *canonical);
-  if (!copiedRoot)
-    return copiedRoot.takeError();
-  if (*copiedRoot != reference->artifact)
-    return productError("loom_fpa_weight_invalid",
-                        "bundle root identity changed during import");
-  auto copiedBytes = workspace.blobs().importVerified(
-      bundle->payloadDigest(), sourceBlobs,
-      evaluation::models::maximumFpaModelParameterPayloadBytes);
-  if (!copiedBytes)
-    return productError("loom_fpa_weight_invalid",
-                        llvm::toString(copiedBytes.takeError()));
   auto weight = evaluation::models::importEdaPredictionModelWeight(
       *reference, workspace.artifacts(), workspace.blobs());
   if (!weight)
     return productError("loom_fpa_weight_invalid",
                         llvm::toString(weight.takeError()));
   return PreparedProductFpaInputs{weight->reference(), std::move(conditions)};
+}
+
+/// The Spatial correction policy bundle the product binds to every Mapping
+/// plan. It is required exactly when the resolved Spatial slot search is
+/// `learned_correction` and rejected otherwise, before any plan is built.
+llvm::Expected<std::optional<ArtifactRootReference>>
+prepareProductCorrectionPolicy(const ProductBuildOptions &options,
+                               const ResolvedConfig &config,
+                               const ProductWorkspace &workspace) {
+  const bool learned =
+      config.dse.spatialPnr.search.correctionPolicy() != nullptr;
+  if (options.mappingCorrectionPolicyRootPath.empty()) {
+    if (learned)
+      return productError("loom_product_option_invalid",
+                          "the learned_correction Spatial slot search requires "
+                          "a Mapping correction policy bundle");
+    return std::nullopt;
+  }
+  if (!learned)
+    return productError("loom_product_option_invalid",
+                        "a Mapping correction policy bundle requires the "
+                        "learned_correction Spatial slot search");
+  auto reference = loadArtifactRootReferenceJsonFile(
+      options.mappingCorrectionPolicyRootPath);
+  if (!reference)
+    return productError("loom_correction_policy_invalid",
+                        llvm::toString(reference.takeError()));
+  auto bundle = transportModelParameterBundle(
+      *reference,
+      ArtifactStore(options.mappingCorrectionPolicyArtifactStorePath),
+      BlobStore(options.mappingCorrectionPolicyBlobStorePath),
+      learned::correctionPolicyContract().maximumPayloadBytes, workspace);
+  if (!bundle)
+    return productError("loom_correction_policy_invalid",
+                        llvm::toString(bundle.takeError()));
+  return std::optional<ArtifactRootReference>(std::move(*reference));
 }
 
 llvm::Error validatePortfolioBuildOptions(const BuildSelection &build) {
@@ -541,6 +591,10 @@ prepareProductTarget(const ProductBuildOptions &options) {
     return productError("loom_product_target_invalid",
                         "resolved configuration publication changed its "
                         "identity");
+  auto correctionPolicy =
+      prepareProductCorrectionPolicy(options, config, **workspace);
+  if (!correctionPolicy)
+    return correctionPolicy.takeError();
 
   llvm::Expected<fabric::FinalizedFabricRoot> system =
       options.externalHardwarePath.empty()
@@ -608,11 +662,12 @@ prepareProductTarget(const ProductBuildOptions &options) {
           "target cohort");
   }
   return PreparedProductTarget{
-      std::move(*workspace),     std::move(config),
-      std::move(*system),        std::move(timingReferences),
-      std::move(compilerPolicy), hostCompilerTarget,
-      std::move(*commandLine),   std::move(*portfolioInput),
-      std::move(fpa->weight),    std::move(fpa->conditions)};
+      std::move(*workspace),       std::move(config),
+      std::move(*system),          std::move(timingReferences),
+      std::move(compilerPolicy),   hostCompilerTarget,
+      std::move(*commandLine),     std::move(*portfolioInput),
+      std::move(fpa->weight),      std::move(fpa->conditions),
+      std::move(*correctionPolicy)};
 }
 
 std::vector<std::string> projectDriverArguments(
@@ -990,8 +1045,9 @@ llvm::Expected<PreparedApplicationBuild> prepareMappedApplication(
       module, target.hostCompilerTarget,
       {std::move(invocation->sourceInvocation), options.operatorProtocolSymbols,
        target.system.reference(), target.physicalTimingProfiles, target.config,
-       std::move(*jointPolicy), std::move(compilationOptions),
-       std::move(preMappingOptions), std::move(resourceTimePolicy),
+       target.correctionPolicyBundle, std::move(*jointPolicy),
+       std::move(compilationOptions), std::move(preMappingOptions),
+       std::move(resourceTimePolicy),
        target.portfolioInput ? std::optional<SelectedApplicationInput>(
                                    target.portfolioInput->selection)
                              : std::nullopt,
@@ -1351,6 +1407,17 @@ llvm::Error validateProductOptions(const ProductBuildOptions &options) {
   if (!options.fpaConditionsPath.empty() && fpaStorageCount != 3)
     return productError("loom_product_option_invalid",
                         "FPA conditions require a frozen model weight");
+  const unsigned correctionPolicySelectorCount =
+      static_cast<unsigned>(!options.mappingCorrectionPolicyRootPath.empty()) +
+      static_cast<unsigned>(
+          !options.mappingCorrectionPolicyArtifactStorePath.empty()) +
+      static_cast<unsigned>(
+          !options.mappingCorrectionPolicyBlobStorePath.empty());
+  if (correctionPolicySelectorCount != 0 && correctionPolicySelectorCount != 3)
+    return productError(
+        "loom_product_option_invalid",
+        "Mapping correction policy root, ArtifactStore, and BlobStore must be "
+        "selected together");
   if (fpaStorageCount == 3 &&
       options.mappingStoppingPolicy !=
           dse::JointDesignStoppingPolicy::BoundedQuality)

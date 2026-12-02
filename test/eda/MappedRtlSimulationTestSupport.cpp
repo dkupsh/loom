@@ -837,7 +837,7 @@ invokeRootCompleteSpatialPnr(
   if (!physicalTimingReference)
     return physicalTimingReference.takeError();
   auto inputs = dse::bindRootCompleteSpatialPnrCandidateGeneratorInputs(
-      techMappings, fabric, *physicalTimingReference);
+      techMappings, fabric, *physicalTimingReference, std::nullopt);
   if (!inputs)
     return inputs.takeError();
   auto binding = dse::resolveRootCompleteSpatialPnrCandidateGeneratorBinding(
@@ -861,7 +861,7 @@ generateSpatialMapping(llvm::StringRef test, mlir::MLIRContext &context,
                                 executionControl, artifacts, blobs));
   const auto *completed =
       std::get_if<dse::CompletedCandidateGeneratorResult>(&outcome.outcome);
-  if (!completed || completed->outputBindings.size() != 1 ||
+  if (!completed || completed->outputBindings.size() != 2 ||
       completed->outputBindings.front().artifacts.empty()) {
     std::string diagnostic =
         completed ? "completed_without_candidate" : "incomplete";
@@ -1057,7 +1057,8 @@ generateSpatialMapping(llvm::StringRef test, mlir::MLIRContext &context,
       auto constrainedInputs =
           take(test, dse::bindSpatialPnrCandidateGeneratorInputs(
                          dataflowReference, techMapping, fabric,
-                         physicalTimingReference, constraints.reference()));
+                         physicalTimingReference, constraints.reference(),
+                         std::nullopt));
       auto constrainedBinding = take(
           test,
           dse::resolveSpatialPnrCandidateGeneratorBinding(spatialPnrConfig));
@@ -1068,7 +1069,7 @@ generateSpatialMapping(llvm::StringRef test, mlir::MLIRContext &context,
       const auto *constrained =
           std::get_if<dse::CompletedCandidateGeneratorResult>(
               &constrainedOutcome.outcome);
-      if (!constrained || constrained->outputBindings.size() != 1)
+      if (!constrained || constrained->outputBindings.size() != 2)
         continue;
       for (const ArtifactRootReference &reference :
            constrained->outputBindings.front().artifacts) {
@@ -1369,7 +1370,7 @@ rerouteMappedSpatialMappingFixture(
       take(test,
            dse::bindSpatialPnrCandidateGeneratorInputs(
                dataflowReference, parent.techMapping, parent.module.reference(),
-               physicalTimingReference, constraints.reference()));
+               physicalTimingReference, constraints.reference(), std::nullopt));
   auto binding = take(
       test, dse::resolveSpatialPnrCandidateGeneratorBinding(spatialPnrConfig));
   auto outcome =
@@ -1377,7 +1378,7 @@ rerouteMappedSpatialMappingFixture(
                                                blobs, executionControl));
   const auto *completed =
       std::get_if<dse::CompletedCandidateGeneratorResult>(&outcome.outcome);
-  if (!completed || completed->outputBindings.size() != 1 ||
+  if (!completed || completed->outputBindings.size() != 2 ||
       completed->outputBindings.front().artifacts.size() != 1)
     return MappedSpatialMappingRepairFixture{std::nullopt,
                                              constraints.reference(),

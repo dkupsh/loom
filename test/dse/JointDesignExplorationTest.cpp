@@ -10,6 +10,7 @@
 #include "DSE/JointHardwareReopen.h"
 #include "DSE/JointMappingMigration.h"
 #include "DSE/ResolvedConfigView.h"
+#include "DSE/RootCompleteSpatialPnrCandidateGenerator.h"
 #include "DSE/RootCompleteTechMappingCandidateGenerator.h"
 #include "Dataflow/IR/DataflowCanonicalArtifact.h"
 #include "Deployment/Package.h"
@@ -136,7 +137,7 @@ void exerciseJointExploration(bool runFifoHardwareRepair,
   config.dse.techMapping.candidatePublicationLimit = 4;
   auto plan = take(loom::dse::buildJointDesignExplorationPlan(
       {{{firstWorkload}, {secondWorkload}}, {system}}, timingProfileRoots,
-      policy, config, store));
+      policy, config, std::nullopt, store));
   if (plan.frontier.eligiblePairCount != 2 || !plan.frontier.truncated ||
       plan.frontier.pairs.size() != 1 || plan.pairOutputs.size() != 1)
     fail("bounded pair frontier did not declare deterministic truncation");
@@ -171,6 +172,44 @@ void exerciseJointExploration(bool runFifoHardwareRepair,
             .reference())
       fail("joint Mapping plan used a whole-program TechMapping cover");
   }
+
+  // A correction policy bundle is bound to every Spatial PnR node and enters
+  // the resolved plan identity; Annealing binds none.
+  const loom::ArtifactRootReference bundle{
+      loom::evaluation::modelParameterBundleSchema.identity.str(),
+      loom::evaluation::modelParameterBundleSchema.version,
+      take(
+          loom::ArtifactIdentity::fromBytes(std::vector<std::uint8_t>(32, 3)))};
+  const auto boundPlan = take(loom::dse::buildJointDesignExplorationPlan(
+      {{{firstWorkload}, {secondWorkload}}, {system}}, timingProfileRoots,
+      policy, config, bundle, store));
+  std::size_t boundSpatialNodes = 0;
+  for (const auto &[annealingNode, boundNode] :
+       llvm::zip_equal(plan.resolvedConfig.dse.planNodes,
+                       boundPlan.resolvedConfig.dse.planNodes)) {
+    const auto &generate =
+        std::get<loom::dse::GeneratePlanNodeDefinition>(boundNode);
+    if (generate.descriptor !=
+        loom::dse::rootCompleteSpatialPnrCandidateGeneratorDescriptor()
+            .reference())
+      continue;
+    const auto *bound = std::get_if<loom::dse::ExactPlanArtifacts>(
+        &generate.inputBindings.back());
+    const auto *empty = std::get_if<loom::dse::ExactPlanArtifacts>(
+        &std::get<loom::dse::GeneratePlanNodeDefinition>(annealingNode)
+             .inputBindings.back());
+    if (!bound || bound->artifacts != std::vector{bundle} || !empty ||
+        !empty->artifacts.empty())
+      fail("joint Mapping plan did not bind its correction policy explicitly");
+    ++boundSpatialNodes;
+  }
+  if (boundSpatialNodes == 0 || boundPlan.correctionPolicyBundle != bundle ||
+      plan.correctionPolicyBundle ||
+      loom::resolvedConfigIdentity(boundPlan.resolvedConfig) ==
+          loom::resolvedConfigIdentity(plan.resolvedConfig) ||
+      !llvm::is_contained(
+          loom::dse::projectJointDesignSemanticInputs(boundPlan), bundle))
+    fail("resolved joint plan identity does not record its correction policy");
 
   auto view =
       take(loom::dse::projectResolvedDseConfigView(plan.resolvedConfig));
@@ -304,10 +343,10 @@ void exerciseJointExploration(bool runFifoHardwareRepair,
         take(loom::dse::JointDesignPolicy::get(2, 2, 1, 2, 32));
     auto firstPlan = take(loom::dse::buildJointDesignExplorationPlan(
         {{{firstWorkload}}, {system}}, timingProfileRoots, promotionPolicy,
-        config, store));
+        config, std::nullopt, store));
     auto secondPlan = take(loom::dse::buildJointDesignExplorationPlan(
         {{{secondWorkload}}, {system}}, timingProfileRoots, promotionPolicy,
-        config, store));
+        config, std::nullopt, store));
     const std::array promotionPlans = {&firstPlan, &secondPlan};
 
     auto alternateRoot =
@@ -323,7 +362,7 @@ void exerciseJointExploration(bool runFifoHardwareRepair,
           loom::fabric::publishFabricPhysicalTimingProfile(profile, store)));
     auto alternatePlan = take(loom::dse::buildJointDesignExplorationPlan(
         {{{secondWorkload}}, {alternateSystem}}, alternateTimingRoots,
-        promotionPolicy, config, store));
+        promotionPolicy, config, std::nullopt, store));
     auto outside = take(loom::adg::buildBuiltinTarget(
         store, loom::adg::BuiltinTargetPreset::Large));
     if (outside.roots().size() != 1)
@@ -343,7 +382,7 @@ void exerciseJointExploration(bool runFifoHardwareRepair,
           loom::fabric::publishFabricPhysicalTimingProfile(profile, store)));
     auto outsidePlan = take(loom::dse::buildJointDesignExplorationPlan(
         {{{secondWorkload}}, {outsideSystem}}, outsideTimingRoots,
-        promotionPolicy, config, store));
+        promotionPolicy, config, std::nullopt, store));
 
     const auto firstFeatures = joint_fixture::projectFpaFeatures(
         firstPlan.frontier.softwareFrontier.front().dataflow, system, config,

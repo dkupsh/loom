@@ -197,12 +197,13 @@ void typedDynamicWorkGatesRemainDistinct(mlir::MLIRContext &context) {
 
 const std::vector<loom::ArtifactRootReference> &
 usableOutputs(llvm::StringRef test,
-              const loom::dse::CandidateGeneratorProviderResult &outcome) {
+              const loom::dse::CandidateGeneratorProviderResult &outcome,
+              std::size_t outputSlots) {
   if (const auto *completed =
           std::get_if<loom::dse::CompletedCandidateGeneratorResult>(
               &outcome.outcome)) {
     loom::deployment::test::require(
-        test, completed->outputBindings.size() == 1,
+        test, completed->outputBindings.size() == outputSlots,
         "candidate generator returned an unexpected output shape");
     return completed->outputBindings.front().artifacts;
   }
@@ -214,7 +215,7 @@ usableOutputs(llvm::StringRef test,
       incomplete &&
           incomplete->reason == loom::dse::CandidateGeneratorIncompleteReason::
                                     SemanticLimitReached &&
-          incomplete->retainedOutputBindings.size() == 1,
+          incomplete->retainedOutputBindings.size() == outputSlots,
       "candidate generator did not retain a verified output prefix");
   return incomplete->retainedOutputBindings.front().artifacts;
 }
@@ -235,7 +236,7 @@ loom::ArtifactRootReference generateTechMapping(
                 config));
   auto outcome = take(test, loom::dse::invokeCandidateGenerator(
                                 inputs, binding, artifacts, blobs));
-  const auto &outputs = usableOutputs(test, outcome);
+  const auto &outputs = usableOutputs(test, outcome, 1);
   loom::deployment::test::require(
       test, outputs.size() == 1,
       "Tech Mapping did not produce one verified candidate");
@@ -269,13 +270,14 @@ loom::ArtifactRootReference generateSpatialMapping(
       take(test, loom::pnr::projectResolvedSpatialPnrConfigView(resolved));
   auto inputs =
       take(test, loom::dse::bindRootCompleteSpatialPnrCandidateGeneratorInputs(
-                     {techMapping}, fabric.reference(), timingReference));
+                     {techMapping}, fabric.reference(), timingReference,
+                     std::nullopt));
   auto binding = take(
       test, loom::dse::resolveRootCompleteSpatialPnrCandidateGeneratorBinding(
                 config));
   auto outcome = take(test, loom::dse::invokeCandidateGenerator(
                                 inputs, binding, artifacts, blobs));
-  const auto &outputs = usableOutputs(test, outcome);
+  const auto &outputs = usableOutputs(test, outcome, 2);
   loom::deployment::test::require(
       test, outputs.size() == 1,
       "Spatial PnR did not produce one verified candidate");

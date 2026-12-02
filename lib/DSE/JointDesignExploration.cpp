@@ -541,6 +541,7 @@ llvm::Expected<JointDesignExplorationPlan> buildJointDesignExplorationPlan(
     JointDesignInputs inputs,
     llvm::ArrayRef<ArtifactRootReference> physicalTimingProfiles,
     const JointDesignPolicy &policy, const ResolvedConfig &baseConfig,
+    const std::optional<ArtifactRootReference> &correctionPolicyBundle,
     const ArtifactStore &artifactStore,
     const JointDesignMappingSeed *mappingSeed,
     llvm::ArrayRef<pnr::SystemBindingPartitionIntent> systemBindingPartitions) {
@@ -740,7 +741,8 @@ llvm::Expected<JointDesignExplorationPlan> buildJointDesignExplorationPlan(
              ExactPlanArtifacts{{repairConstraint->techMapping}},
              ExactPlanArtifacts{{module}},
              ExactPlanArtifacts{{moduleTimingProfiles[moduleIndex]}},
-             ExactPlanArtifacts{{repairConstraint->constraintSet}}},
+             ExactPlanArtifacts{{repairConstraint->constraintSet}},
+             spatialPolicyBundlePlanInput(correctionPolicyBundle)},
             spatialConfig->canonicalViewBytes().vec(),
             spatialConfig->digest()});
         spatialOutputs.push_back(PlanOutputRef{spatialNode, 0});
@@ -768,7 +770,8 @@ llvm::Expected<JointDesignExplorationPlan> buildJointDesignExplorationPlan(
       planConfig.dse.planNodes.push_back(GeneratePlanNodeDefinition{
           rootCompleteSpatialPnrCandidateGeneratorDescriptor().reference(),
           {std::move(spatialTechInput), ExactPlanArtifacts{{module}},
-           ExactPlanArtifacts{{moduleTimingProfiles[moduleIndex]}}},
+           ExactPlanArtifacts{{moduleTimingProfiles[moduleIndex]}},
+           spatialPolicyBundlePlanInput(correctionPolicyBundle)},
           spatialConfig->canonicalViewBytes().vec(),
           spatialConfig->digest()});
       spatialOutputs.push_back(PlanOutputRef{spatialNode, 0});
@@ -815,7 +818,7 @@ llvm::Expected<JointDesignExplorationPlan> buildJointDesignExplorationPlan(
     return admitted.takeError();
   return JointDesignExplorationPlan{
       std::move(planConfig), std::move(*frontier), std::move(outputs),
-      systemConfig.systemBindingPartitions().vec()};
+      systemConfig.systemBindingPartitions().vec(), correctionPolicyBundle};
 }
 
 std::vector<ArtifactRootReference>

@@ -69,8 +69,9 @@ void exerciseFifoDisciplineHardwareFeedback(
     timingRoots.push_back(
         take(fabric::publishFabricPhysicalTimingProfile(profile, store)));
   const auto policy = take(JointDesignPolicy::get(1, 1, 1, 1, 8));
-  const auto plan = take(buildJointDesignExplorationPlan(
-      {{{workload}}, {system}}, timingRoots, policy, config, store));
+  const auto plan = take(
+      buildJointDesignExplorationPlan({{{workload}}, {system}}, timingRoots,
+                                      policy, config, std::nullopt, store));
   auto execution = take(executeDsePlan(
       take(projectResolvedDseConfigView(plan.resolvedConfig)), store, blobs));
   const auto *completed = std::get_if<CompletedDsePlanExecution>(&execution);

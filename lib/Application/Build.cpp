@@ -1002,7 +1002,8 @@ llvm::Expected<ApplicationBuildPreparationOutcome> prepareApplicationBuildImpl(
     auto mappingPlan = dse::buildJointDesignExplorationPlan(
         {{software.workloads}, {request.system}},
         request.physicalTimingProfiles, *alternativePolicy,
-        request.resolvedConfig, artifacts, nullptr, **partitions);
+        request.resolvedConfig, request.correctionPolicyBundle, artifacts,
+        nullptr, **partitions);
     if (!mappingPlan)
       return mappingPlan.takeError();
     ++resourceTimeFunnel->accounting.mappingPlanCandidates;

@@ -73,6 +73,9 @@ struct ApplicationBuildRequest final {
   ArtifactRootReference system;
   std::vector<ArtifactRootReference> physicalTimingProfiles;
   ResolvedConfig resolvedConfig;
+  /// The Spatial correction policy bundle every Mapping plan binds: present
+  /// exactly when the resolved Spatial slot search is `learned_correction`.
+  std::optional<ArtifactRootReference> correctionPolicyBundle;
   dse::JointDesignPolicy jointPolicy;
   frontend::PreMappingCompilationOptions compilationOptions;
   dse::PreMappingExplorationOptions preMappingOptions;

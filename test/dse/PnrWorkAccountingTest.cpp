@@ -51,8 +51,8 @@ int main() {
       loom::dse::rootCompleteSystemPnrCandidateGeneratorWorkSummary(accounting);
   if (summary.size() != loom::dse::pnrCandidateGeneratorWorkUnits.size())
     fail("System work summary changed width");
-  const std::uint64_t planned[] = {3, 11, 29, 7, 5, 13, 17, 0, 0};
-  const std::uint64_t consumed[] = {2, 9, 23, 6, 4, 12, 16, 0, 0};
+  const std::uint64_t planned[] = {3, 11, 29, 7, 5, 13, 17, 0, 0, 0};
+  const std::uint64_t consumed[] = {2, 9, 23, 6, 4, 12, 16, 0, 0, 0};
   for (std::size_t ordinal = 0; ordinal != summary.size(); ++ordinal)
     if (!(summary[ordinal].unit ==
           loom::dse::CandidateGeneratorWorkUnitRef(ordinal)) ||

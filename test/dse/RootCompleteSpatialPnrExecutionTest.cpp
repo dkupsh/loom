@@ -1,6 +1,7 @@
 #include "RootCompleteSpatialPnrExecutionTest.h"
 #include "Common/ArtifactStore.h"
 #include "Common/BlobStore.h"
+#include "DSE/MappingCandidateGenerator.h"
 #include "DSE/RootCompleteSpatialPnrCandidateGenerator.h"
 #include "Mapping/Artifact/MappingArtifact.h"
 #include "PnR/SpatialPnrGenerator.h"
@@ -178,7 +179,7 @@ void sharedFrontierWorkersPreserveFormalResult() {
 
   auto inputs =
       take(loom::dse::bindRootCompleteSpatialPnrCandidateGeneratorInputs(
-          techMappings, fabric.reference(), physicalTiming));
+          techMappings, fabric.reference(), physicalTiming, std::nullopt));
   loom::ResolvedConfig resolved = buildSpatialResolvedConfig();
   resolved.dse.spatialPnr.search.initializer.seedAttemptCount = 4;
   const auto config =
@@ -202,7 +203,7 @@ void sharedFrontierWorkersPreserveFormalResult() {
     const auto *value =
         std::get_if<loom::dse::CompletedCandidateGeneratorResult>(
             &result.outcome);
-    if (!value || value->outputBindings.size() != 1 ||
+    if (!value || value->outputBindings.size() != 2 ||
         value->outputBindings.front().artifacts.empty() || !result.dispatched)
       fail("frontier resource guard did not execute a complete real provider");
     requireSpatialWorkSummary(result.workSummary, true);
@@ -225,8 +226,9 @@ void sharedFrontierWorkersPreserveFormalResult() {
       fail("shared frontier pool changed canonical outputs, lineage, or full "
            "work");
   }
-  const std::array<loom::dse::CandidateGeneratorOutputDemand, 1> demand{
-      {{loom::dse::CandidateGeneratorOutputSlotRef(0), 1}}};
+  const std::array<loom::dse::CandidateGeneratorOutputDemand, 2> demand{
+      {{loom::dse::CandidateGeneratorOutputSlotRef(0), 1},
+       {loom::dse::spatialCorrectionTraceOutputSlot, std::nullopt}}};
   const auto limited = run({3, std::nullopt}, demand);
   const auto &limitedCompleted = requireCompleted(limited);
   if (limited.workSummary != serial.workSummary ||

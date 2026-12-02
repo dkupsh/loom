@@ -1049,7 +1049,8 @@ rootCompleteSystemPnrCandidateGeneratorWorkSummary(
                  accounting.plannedAnnealingBaseProposalSlots,
                  accounting.plannedAnnealingMovableProposalSlots,
                  accounting.plannedExactRepairRegionDecisions,
-                 accounting.plannedExactRepairSolverCalls},
+                 accounting.plannedExactRepairSolverCalls,
+                 accounting.plannedCorrectionSteps},
       consumed = {accounting.seedAttemptSlots,
                   accounting.initializerAssignmentAttempts,
                   accounting.endpointExpansionSlots,
@@ -1058,7 +1059,8 @@ rootCompleteSystemPnrCandidateGeneratorWorkSummary(
                   accounting.annealingBaseProposalSlots,
                   accounting.annealingMovableProposalSlots,
                   accounting.exactRepairRegionDecisions,
-                  accounting.exactRepairSolverCalls};
+                  accounting.exactRepairSolverCalls,
+                  accounting.correctionSteps};
   std::vector<CandidateGeneratorWorkUnitSummary> result;
   result.reserve(consumed.size());
   for (std::size_t ordinal = 0; ordinal != consumed.size(); ++ordinal)

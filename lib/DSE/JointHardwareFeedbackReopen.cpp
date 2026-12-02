@@ -289,8 +289,8 @@ tryHardwareFeedbackReopen(
     const auto planBuildStart = std::chrono::steady_clock::now();
     auto reopenPlanResult = dse::buildJointDesignExplorationPlan(
         {{software.workloads}, {system->reference}}, *timing, *reopenPolicy,
-        system->config, artifacts, mappingSeed,
-        currentPlan->systemBindingPartitions);
+        system->config, currentPlan->correctionPolicyBundle, artifacts,
+        mappingSeed, currentPlan->systemBindingPartitions);
     const std::uint64_t planBuildNanoseconds = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - planBuildStart)
@@ -409,8 +409,8 @@ tryHardwareFeedbackReopen(
       const auto gatedPlanStart = std::chrono::steady_clock::now();
       auto gatedPlanResult = dse::buildJointDesignExplorationPlan(
           {{software.workloads}, {system->reference}}, *timing, *reopenPolicy,
-          system->config, artifacts, &gateSeed,
-          currentPlan->systemBindingPartitions);
+          system->config, currentPlan->correctionPolicyBundle, artifacts,
+          &gateSeed, currentPlan->systemBindingPartitions);
       const std::uint64_t gatedPlanNanoseconds = static_cast<std::uint64_t>(
           std::chrono::duration_cast<std::chrono::nanoseconds>(
               std::chrono::steady_clock::now() - gatedPlanStart)

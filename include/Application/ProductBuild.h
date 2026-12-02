@@ -51,6 +51,12 @@ struct ProductBuildOptions final {
   std::string fpaArtifactStorePath;
   std::string fpaBlobStorePath;
   std::string fpaConditionsPath;
+  /// The exact Spatial correction policy bundle: a root-reference file and
+  /// the ArtifactStore and BlobStore that hold it. Required exactly when the
+  /// resolved Spatial slot search is `learned_correction`.
+  std::string mappingCorrectionPolicyRootPath;
+  std::string mappingCorrectionPolicyArtifactStorePath;
+  std::string mappingCorrectionPolicyBlobStorePath;
 };
 
 llvm::Expected<dse::JointDesignStoppingPolicy>
