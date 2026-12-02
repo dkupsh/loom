@@ -423,9 +423,10 @@ public:
   constexpr CandidateGeneratorInvocationView(
       ExecutionControlView executionControl,
       llvm::ArrayRef<CandidateGeneratorOutputDemand> outputDemands,
-      ExecutionResourceBudget executionBudget = {})
+      ExecutionResourceBudget executionBudget = {},
+      llvm::ArrayRef<CandidateGeneratorInputBinding> allocationOrder = {})
       : executionControl_(executionControl), outputDemands_(outputDemands),
-        executionBudget_(executionBudget) {}
+        executionBudget_(executionBudget), allocationOrder_(allocationOrder) {}
 
   ExecutionControlView executionControl() const { return executionControl_; }
   bool stopRequested() const { return executionControl_.stopRequested(); }
@@ -435,6 +436,14 @@ public:
     return outputDemands_;
   }
   ExecutionResourceBudget executionBudget() const { return executionBudget_; }
+  /// The canonical input set of one slot in the plan's content order (see
+  /// CompletedDsePlanExecution::contentOrder). A provider that allocates a
+  /// finite output grant across several inputs visits them in this order. An
+  /// invocation outside a plan has no derivation lineage, so the content
+  /// order is the canonical identity order of `inputs`.
+  llvm::ArrayRef<ArtifactRootReference>
+  allocationOrder(llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
+                  CandidateGeneratorInputSlotRef slot) const;
   /// The bundles the generator boundary adopted for one contracted slot.
   llvm::ArrayRef<evaluation::FinalizedModelParameterBundle>
   adoptedBundles(CandidateGeneratorInputSlotRef slot) const {
@@ -453,6 +462,7 @@ private:
   ExecutionControlView executionControl_;
   llvm::ArrayRef<CandidateGeneratorOutputDemand> outputDemands_;
   ExecutionResourceBudget executionBudget_;
+  llvm::ArrayRef<CandidateGeneratorInputBinding> allocationOrder_;
   const CandidateGeneratorAdoptedInputs *adoptedInputs_ = nullptr;
 };
 
@@ -472,12 +482,19 @@ struct CandidateGeneratorLineageEdge final {
   ArtifactRootReference output;
   std::vector<ArtifactRootReference> parents;
   std::vector<std::uint8_t> ownerPayload;
+  /// The generator-declared content rank of this derivation: its position in
+  /// the generator's own search order, lower first. The generator is the sole
+  /// owner of this order; bounded plan cuts read it through
+  /// CompletedDsePlanExecution::contentOrder. It is carried data and never
+  /// orders edges canonically. A generator without a content order declares
+  /// every rank zero.
+  std::uint64_t rank = 0;
 
   friend bool operator==(const CandidateGeneratorLineageEdge &lhs,
                          const CandidateGeneratorLineageEdge &rhs) {
     return lhs.kind == rhs.kind && lhs.outputSlot == rhs.outputSlot &&
            lhs.output == rhs.output && lhs.parents == rhs.parents &&
-           lhs.ownerPayload == rhs.ownerPayload;
+           lhs.ownerPayload == rhs.ownerPayload && lhs.rank == rhs.rank;
   }
 };
 

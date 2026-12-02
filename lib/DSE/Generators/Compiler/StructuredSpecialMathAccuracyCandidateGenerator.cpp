@@ -131,7 +131,7 @@ const CandidateGeneratorOwnerLineagePayloadContract lineageContract{
 const CandidateGeneratorDescriptor descriptor{
     structuredSpecialMathAccuracyCandidateGeneratorKind,
     "compiler.structured_special_math_accuracy",
-    "loom.compiler.structured_special_math_accuracy.generator.v2",
+    "loom.compiler.structured_special_math_accuracy.generator.v3",
     inputSlots,
     outputSlots,
     ResolvedDseConfigViewContract{descriptorBytes(), validateConfig},
@@ -436,8 +436,9 @@ invokeProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
     return llvm::Error::success();
   };
 
-  for (const ArtifactRootReference &reference :
-       inputBindings[StructuredProgramsInput].artifacts) {
+  for (const ArtifactRootReference &reference : invocationView.allocationOrder(
+           inputBindings,
+           CandidateGeneratorInputSlotRef(StructuredProgramsInput))) {
     if (outputLimitReached)
       break;
     generatorInput = &reference;
@@ -484,7 +485,8 @@ invokeProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
             CandidateGeneratorOutputSlotRef(0),
             step.child,
             {},
-            {}});
+            {},
+            lineageEdges.size()});
         continue;
       }
       if (invocation)
@@ -502,7 +504,8 @@ invokeProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
           CandidateGeneratorOutputSlotRef(0),
           step.child,
           {step.parent},
-          std::move(*ownerPayload)});
+          std::move(*ownerPayload),
+          lineageEdges.size()});
     }
     if (invocation)
       if (llvm::Error error = detail::StructuredOwnershipInvocationAccess::

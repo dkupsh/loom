@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <optional>
 #include <system_error>
 #include <utility>
@@ -251,7 +252,7 @@ const CandidateGeneratorOwnerLineagePayloadContract lineageContract{
 const CandidateGeneratorDescriptor descriptor{
     structuredOwnershipCandidateGeneratorKind,
     "compiler.structured_ownership",
-    "loom.compiler.structured_ownership.generator.v5",
+    "loom.compiler.structured_ownership.generator.v6",
     inputSlots,
     outputSlots,
     ResolvedDseConfigViewContract{descriptorBytes(), validateConfig},
@@ -365,6 +366,13 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeOwnershipProvider(
       (preservedLogicalParent && acceleratorCandidates.size() !=
        allCandidates.size()))
     return invalid("generated candidate set lost its exact source input");
+  // Each child's rank is its position in the generator's publication order.
+  std::map<ArtifactRootReference, std::uint64_t,
+           decltype(&artifactRootReferenceLess)>
+      publicationRanks(&artifactRootReferenceLess);
+  for (const auto [rank, reference] :
+       llvm::enumerate(generated->publicationOrder))
+    publicationRanks.emplace(reference, rank);
   std::vector<CandidateGeneratorLineageEdge> lineageEdges;
   for (const StructuredOwnershipCandidateDisposition &disposition :
        generated->dispositions) {
@@ -382,18 +390,21 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeOwnershipProvider(
                                            *disposition.coordinate.decision});
     if (!payload)
       return payload.takeError();
+    const std::uint64_t rank = publicationRanks.at(*child);
     lineageEdges.push_back(CandidateGeneratorLineageEdge{
         CandidateGeneratorLineageEdgeKind::CandidateDecision,
         CandidateGeneratorOutputSlotRef(0),
         *child,
         {structured},
-        *payload});
+        *payload,
+        rank});
     lineageEdges.push_back(CandidateGeneratorLineageEdge{
         CandidateGeneratorLineageEdgeKind::CandidateDecision,
         CandidateGeneratorOutputSlotRef(1),
         *child,
         {structured},
-        std::move(*payload)});
+        std::move(*payload),
+        rank});
   }
   std::vector<CandidateGeneratorOutputBinding> outputs = {
       {CandidateGeneratorOutputSlotRef(0), std::move(allCandidates)},

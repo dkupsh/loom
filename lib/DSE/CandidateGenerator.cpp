@@ -113,8 +113,20 @@ bool containsReference(llvm::ArrayRef<ArtifactRootReference> references,
                             artifactRootReferenceLess);
 }
 
+/// Canonical edge order by derivation content. The generator-declared rank
+/// is carried data: it only orders two declarations of the same derivation,
+/// of which the canonical record keeps the lowest.
+bool sameDerivation(const CandidateGeneratorLineageEdge &lhs,
+                    const CandidateGeneratorLineageEdge &rhs) {
+  return lhs.kind == rhs.kind && lhs.outputSlot == rhs.outputSlot &&
+         lhs.output == rhs.output && lhs.parents == rhs.parents &&
+         lhs.ownerPayload == rhs.ownerPayload;
+}
+
 bool lineageEdgeLess(const CandidateGeneratorLineageEdge &lhs,
                      const CandidateGeneratorLineageEdge &rhs) {
+  if (sameDerivation(lhs, rhs))
+    return lhs.rank < rhs.rank;
   if (lhs.kind != rhs.kind)
     return lhs.kind < rhs.kind;
   if (lhs.outputSlot != rhs.outputSlot)
@@ -241,7 +253,8 @@ llvm::Error canonicalizeLineageEdges(
   }
 
   llvm::sort(edges, lineageEdgeLess);
-  edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+  edges.erase(std::unique(edges.begin(), edges.end(), sameDerivation),
+              edges.end());
 
   std::vector<LineageTargetKey> lineageTargets;
   lineageTargets.reserve(edges.size());
@@ -867,6 +880,15 @@ CandidateGeneratorInvocationView::maximumOutputArtifacts(
   if (demand.slot != slot)
     return std::nullopt;
   return demand.maximumArtifacts;
+}
+
+llvm::ArrayRef<ArtifactRootReference>
+CandidateGeneratorInvocationView::allocationOrder(
+    llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
+    CandidateGeneratorInputSlotRef slot) const {
+  const std::size_t ordinal = slot.ordinal();
+  return ordinal < allocationOrder_.size() ? allocationOrder_[ordinal].artifacts
+                                           : inputs[ordinal].artifacts;
 }
 
 llvm::Error registerCandidateGeneratorDescriptor(

@@ -1,6 +1,7 @@
 #ifndef LOOM_DSE_PLAN_H
 #define LOOM_DSE_PLAN_H
 
+#include "Common/ArtifactLocalReference.h"
 #include "DSE/CandidateGenerator.h"
 #include "DSE/PlanValue.h"
 #include "DSE/PromotionAcquisition.h"
@@ -10,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <utility>
 #include <variant>
@@ -207,6 +209,36 @@ struct GenerateInvocationFeedback final {
   std::vector<std::uint8_t> canonicalPayload;
 };
 
+/// One typed derivation step of a plan candidate: the Generate node that
+/// produced it, the rank its generator declared for the derivation, and the
+/// canonical owner payload of the decision recorded on its lineage edge. The
+/// generator-declared rank is the search order of the generator that owns it;
+/// the payload, a fixed-width big-endian typed decision encoding, separates
+/// derivations of equal rank.
+struct CandidateLineageStep final {
+  std::uint64_t planNodeOrdinal = 0;
+  std::uint64_t rank = 0;
+  std::vector<std::uint8_t> decision;
+
+  friend bool operator==(const CandidateLineageStep &lhs,
+                         const CandidateLineageStep &rhs) {
+    return lhs.planNodeOrdinal == rhs.planNodeOrdinal &&
+           lhs.rank == rhs.rank && lhs.decision == rhs.decision;
+  }
+  friend bool operator<(const CandidateLineageStep &lhs,
+                        const CandidateLineageStep &rhs) {
+    if (lhs.planNodeOrdinal != rhs.planNodeOrdinal)
+      return lhs.planNodeOrdinal < rhs.planNodeOrdinal;
+    if (lhs.rank != rhs.rank)
+      return lhs.rank < rhs.rank;
+    return lhs.decision < rhs.decision;
+  }
+};
+
+/// The derivation of a candidate from the plan's exact inputs. An exact input
+/// has the empty lineage, and a parent orders before each of its children.
+using CandidateLineage = std::vector<CandidateLineageStep>;
+
 class CompletedDsePlanExecution final {
 public:
   CompletedDsePlanExecution(CompletedDsePlanExecution &&) = default;
@@ -242,6 +274,12 @@ public:
   llvm::ArrayRef<GenerateInvocationFeedback> generateFeedback() const {
     return generateFeedback_;
   }
+  /// The plan's content order of a candidate set: lexicographic derivation
+  /// lineage, then artifact identity between candidates with equal lineage.
+  /// Bounded joins, generator output grants, and objective ties consume this
+  /// one order, so a change of artifact identity alone cannot move a cut.
+  std::vector<ArtifactRootReference>
+  contentOrder(llvm::ArrayRef<ArtifactRootReference> candidates) const;
 
 private:
   struct GenerateNodeOutputs final {
@@ -264,12 +302,17 @@ private:
   void
   appendPromote(std::vector<std::vector<ArtifactRootReference>> outputBindings,
                 std::vector<ArtifactRootReference> preferenceOrder = {});
+  void recordLineage(const GenerateInvocationRecord &invocation);
+  const CandidateLineage &lineage(const ArtifactRootReference &artifact) const;
 
   std::vector<NodeOutputs> nodeOutputs_;
   std::vector<GenerateInvocationRecord> generateInvocations_;
   std::vector<GenerateInvocationWorkSummary> generateWorkSummaries_;
   std::vector<GenerateInvocationFeedback> generateFeedback_;
   std::vector<bool> generateDispatched_;
+  std::map<ArtifactRootReference, CandidateLineage,
+           decltype(&artifactRootReferenceLess)>
+      lineages_{&artifactRootReferenceLess};
   ComponentViewDigest resolvedDseConfigViewDigest_;
 
   friend class DsePlanExecutionBuilder;

@@ -633,6 +633,12 @@ generateStructuredOwnershipCandidatesImpl(
   }
   if (publishedRepresentatives.size() < successfulRepresentatives.size())
     candidateDomainTruncated = true;
+  std::vector<ArtifactRootReference> publicationOrder;
+  publicationOrder.reserve(publishedRepresentatives.size());
+  for (std::size_t representative : publishedRepresentatives)
+    publicationOrder.push_back(std::get<MaterializedOwnershipWorkItem>(
+                                   *results[representative].attempt)
+                                   .reference);
 
   mapping_debug::emit(
       mapping_debug::Level::Summary, mapping_debug::Stage::DataflowLowering,
@@ -711,7 +717,8 @@ generateStructuredOwnershipCandidatesImpl(
 
   return OwnershipGenerationState{
       CompletedStructuredOwnershipGeneration{
-          std::move(*candidateSet), std::move(dispositions),
+          std::move(*candidateSet), std::move(publicationOrder),
+          std::move(dispositions),
           plannedScopeOrdinals.size(), plannedDecisionAttemptCount,
           workItems.size(), candidateDomainTruncated,
           rootScopes.empty() ? StructuredOwnershipActiveDomain::Empty

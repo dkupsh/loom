@@ -735,6 +735,40 @@ consume only the typed Evidence projections declared by the central plan; they
 do not scan an Artifact Store, choose the latest result, or accept free-form
 backend advice.
 
+### Bounded Candidate Order
+
+Every bounded cut in the pre-Mapping plan allocates its budget in one content
+order, owned by the central plan's candidate lineage
+([Candidate Content Order](spec-dse-feedback.md#candidate-content-order)). A
+candidate's order key is its derivation from the plan's exact inputs: for each
+Generate node on that path, the node ordinal, the rank its generator declared
+on the lineage edge, and the typed decision recorded on that edge. Structured
+Ownership (`loom.compiler.structured_ownership.generator.v6`) declares as rank
+the position at which `selectOwnershipWorkItems` admitted each published
+candidate, so its scope activity priority survives every later cut.
+Execution-shape, schedule, memory-communication, and special-math generators
+declare the order in which they emit each derivation; between equal ranks the
+typed decision values decide. A parent orders before each of its children, so an
+unchanged parent precedes every candidate derived from it. Artifact identity is
+only the last tie-break between candidates with identical lineage.
+
+The cuts that consume this order are the bounded joins between Generate nodes,
+each generator's output grant (ExecutionShape, Schedule, MemoryCommunication,
+SpecialMathAccuracy, and Dataflow rewrite visit their inputs in it), objective
+ties in the analytic and functional Promote TopK nodes, and objective ties and
+duplicate representatives in the semantic beam and the final Structured
+shortlist. The shortlist and beam extend the key with the planning coordinate
+ordinal and the candidate's preference rank at each beam depth. Ownership
+publication orders its own work items by scope activity and the canonical
+decision domain, which is already content order, and publishes that order as
+its declared ranks.
+
+Changing only artifact identities, for example by defining a placeholder,
+merging constants in a different order, or renaming values, therefore cannot
+move a cut. Source scope ordinals may shift when operations are added or
+removed elsewhere, but their relative order is preserved, so the selected set
+does not change. Published candidate bytes and identities are unaffected.
+
 ### Structured Schedule Generator
 
 The current Structured Schedule generator consumes a finite set of exact
@@ -751,12 +785,12 @@ continue to use the constrained Schedule intent.
 The balanced intent reserves up to two slots
 for distinct materialized schedules while keeping room for at least one
 unchanged parent under a finite demand. It first admits unchanged parents in
-canonical order up to the output grant minus the reservation. If every
+content order up to the output grant minus the reservation. If every
 unchanged parent is admitted, schedules can use the remaining output grant
 within the materialization bound. When unchanged parents are deferred, the
 reservation bounds transformed publications. The bounded pre-Mapping invocation
 uses those slots for schedules within an owned Spatial region and fills unused
-slots with deferred unchanged parents in canonical input order. When the full
+slots with deferred unchanged parents in content order. When the full
 output grant excludes a deferred unchanged parent, the provider stops inspecting
 parents.
 A full transformed lane still allows domain inspection until the provider
@@ -1160,7 +1194,7 @@ same limit. Visiting the last eligible scope exactly at the grant completes
 the scope domain.
 
 The provider for this behavior has implementation semantic identity
-`loom.compiler.structured_schedule.generator.v21`. Results from an earlier
+`loom.compiler.structured_schedule.generator.v22`. Results from an earlier
 semantic identity cannot be reinterpreted as this candidate domain.
 
 ### Structured ExecutionShape Generator
@@ -1195,10 +1229,11 @@ target-code-generation choice may cross the ExecutionShape boundary.
 
 The `loom.structured_execution_shape_generator.config.2.0` component view
 records the search order for
-`loom.compiler.structured_execution_shape.generator.v4`. The canonical order
-offers all eligible variants of each parent in turn. Variants and unchanged
-parents share the output grant, so variants of earlier parents can exhaust
-the grant before a later parent can pass through. If the grant excludes an
+`loom.compiler.structured_execution_shape.generator.v5`. The canonical order
+offers all eligible variants of each parent in turn, visiting parents in
+content order. Variants and unchanged parents share the output grant, so
+variants of earlier parents can exhaust the grant before a later parent can
+pass through. If the grant excludes an
 eligible output, the generator returns `SemanticLimitReached` with the
 outputs already published.
 
@@ -1255,6 +1290,11 @@ maximum. A missing selection, malformed tier, non-`CorrectlyRounded` tier
 without `afn`, or absence of an admitted concrete capability makes that
 selected-Spatial candidate non-finalizable.
 
+The generator visits its input candidates in content order and allocates its
+output grant and materialization bound in that order. Its implementation
+semantic identity is
+`loom.compiler.structured_special_math_accuracy.generator.v3`.
+
 SpecialMathAccuracy is not an ExecutionShape choice. It does not replace an
 actor with a different operation graph, and it cannot be delayed to a
 Dataflow-to-Dataflow rewrite or backend recipe. The D0-to-D* lineage preserves
@@ -1306,17 +1346,15 @@ decision payload are rejected rather than reinterpreted.
 
 The provider for this catalog, decision schema, and component-view schema has
 implementation semantic identity
-`loom.compiler.structured_memory_communication.generator.v5`. The existing
-`loom.compiler.structured_memory_communication.generator.v1`,
-`loom.compiler.structured_memory_communication.generator.v2`,
-`loom.compiler.structured_memory_communication.generator.v3`, and
-`loom.compiler.structured_memory_communication.generator.v4` identities remain
+`loom.compiler.structured_memory_communication.generator.v6`. The existing
+`loom.compiler.structured_memory_communication.generator.v1` through
+`loom.compiler.structured_memory_communication.generator.v5` identities remain
 bound to their incompatible historical behavior and cannot be reinterpreted.
 Registry, manifest, cache, replay, and lineage validation must therefore
 distinguish the providers without a compatibility switch.
 
 Memory-relevant structural scopes are visited in canonical Structured entity
-order. Initial parents are visited in canonical input order. Admitted channel
+order. Initial parents are visited in content order. Admitted channel
 children are appended to a FIFO frontier in canonical decision order and are
 deduplicated by Structured Program Artifact identity before expansion. The
 first `scope_expansion_limit` scopes across that complete ordered traversal are
@@ -1967,7 +2005,7 @@ value of a dynamically offset pointer.
 
 For a straight-line callable that returns an integer load through a loaded
 cursor and stores an advance of that cursor back to the same slot, the
-`loom.compiler.structured_ownership.generator.v5` boundary captures the
+`loom.compiler.structured_ownership.generator.v6` boundary captures the
 loaded pointer, performs the integer load and any pure zero extension in
 Spatial, and waits before the Instruction Core performs the original
 pointer calculation and writeback. This preserves the order even when the

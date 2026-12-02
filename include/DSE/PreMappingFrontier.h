@@ -399,6 +399,11 @@ struct PreMappingFrontierCandidate final {
   /// Set only by a verified SystemMapping schedule. Planning hints and
   /// logical-domain facts deliberately do not populate this field.
   std::optional<PreMappingSpectrumClass> verifiedSpectrum;
+  /// Content position of the candidate's derivation: its planning
+  /// coordinate's ordinal, then its rank in the preference order of each beam
+  /// depth's plan. Objective ties and duplicate representatives are resolved
+  /// in this order before artifact identity.
+  std::vector<std::uint64_t> contentKey = {};
 };
 
 struct PreMappingFrontierSelection final {

@@ -539,6 +539,8 @@ llvm::Expected<PreMappingFrontierSelection> selectPreMappingFrontier(
     if (lhs.scheduleIntent != rhs.scheduleIntent)
       return static_cast<std::uint8_t>(lhs.scheduleIntent) <
              static_cast<std::uint8_t>(rhs.scheduleIntent);
+    if (lhs.contentKey != rhs.contentKey)
+      return lhs.contentKey < rhs.contentKey;
     return lhs.projection.identity.bytes() < rhs.projection.identity.bytes();
   };
   std::map<ArtifactRootReference, const PreMappingFrontierCandidate *,
@@ -595,6 +597,20 @@ llvm::Expected<PreMappingFrontierSelection> selectPreMappingFrontier(
   if (!program)
     return program.takeError();
 
+  std::vector<const PreMappingFrontierCandidate *> contentOrder;
+  contentOrder.reserve(unique.size());
+  for (const auto &[root, candidate] : unique)
+    contentOrder.push_back(candidate);
+  llvm::stable_sort(contentOrder, [](const PreMappingFrontierCandidate *lhs,
+                                     const PreMappingFrontierCandidate *rhs) {
+    return lhs->contentKey < rhs->contentKey;
+  });
+  std::map<ArtifactRootReference, std::uint64_t,
+           decltype(&artifactRootReferenceLess)>
+      contentRanks(&artifactRootReferenceLess);
+  for (auto indexed : llvm::enumerate(contentOrder))
+    contentRanks.emplace(indexed.value()->candidate, indexed.index());
+
   std::vector<ArtifactRootReference> roots;
   std::vector<CandidateObjectiveVector> objectives;
   roots.reserve(unique.size());
@@ -607,7 +623,7 @@ llvm::Expected<PreMappingFrontierSelection> selectPreMappingFrontier(
             program->evaluateCandidateMeasures(measures, vector))
       return std::move(error);
     roots.push_back(root);
-    objectives.push_back({root, std::move(vector)});
+    objectives.push_back({root, std::move(vector), contentRanks.at(root)});
   }
   auto candidateSet = CandidateSet::get(
       frontend::structuredProgramArtifactSchema, roots);

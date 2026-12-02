@@ -126,7 +126,7 @@ llvm::Error validateDecisionPayload(
 const CandidateGeneratorDescriptor descriptor{
     dataflowRewriteCandidateGeneratorKind,
     "compiler.dataflow_rewrite",
-    "loom.compiler.dataflow_rewrite.generator.v5",
+    "loom.compiler.dataflow_rewrite.generator.v6",
     inputSlots,
     outputSlots,
     ResolvedDseConfigViewContract{descriptorBytes(), validateConfig},
@@ -259,14 +259,14 @@ invokeProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
         CandidateGeneratorOutputSlotRef(0),
         *published,
         {parent},
-        std::move(*ownerPayload)});
+        std::move(*ownerPayload),
+        generatedLineageEdges.size()});
     return classify(std::move(*published), std::move(child.artifact));
   };
 
-  std::vector<ArtifactRootReference> orderedInputs =
-      inputBindings[CanonicalDataflowProgramsInput].artifacts;
-  llvm::sort(orderedInputs, artifactRootReferenceLess);
-  for (const ArtifactRootReference &reference : orderedInputs) {
+  for (const ArtifactRootReference &reference : invocationView.allocationOrder(
+           inputBindings,
+           CandidateGeneratorInputSlotRef(CanonicalDataflowProgramsInput))) {
     auto parent = dataflow::importCanonicalDataflow(reference, store);
     if (!parent)
       return parent.takeError();

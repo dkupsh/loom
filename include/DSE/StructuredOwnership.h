@@ -225,6 +225,10 @@ enum class StructuredOwnershipActiveDomain : std::uint8_t {
 /// lineage used by tracing and never become a second candidate authority.
 struct CompletedStructuredOwnershipGeneration final {
   CandidateSet candidates;
+  /// The published candidates in the order selectOwnershipWorkItems admitted
+  /// them: dynamic scope activity, then the canonical decision domain. Each
+  /// candidate's position is the generator-declared rank of its derivation.
+  std::vector<ArtifactRootReference> publicationOrder;
   std::vector<StructuredOwnershipCandidateDisposition> dispositions;
   std::uint64_t plannedScopeCount = 0;
   std::uint64_t decisionAttemptCount = 0;

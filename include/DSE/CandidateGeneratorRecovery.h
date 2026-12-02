@@ -19,10 +19,10 @@ namespace loom::dse {
 inline constexpr llvm::StringLiteral
     candidateGeneratorFinalizedWorkRecordSchemaIdentity =
         "loom.dse.candidate_generator_finalized_work";
+/// Version 1.2 carries each lineage edge's generator-declared rank. Records
+/// of earlier versions predate those ranks and are refused at admission.
 inline constexpr SchemaVersion
-    candidateGeneratorLegacyFinalizedWorkRecordSchemaVersion{1, 0};
-inline constexpr SchemaVersion
-    candidateGeneratorFinalizedWorkRecordSchemaVersion{1, 1};
+    candidateGeneratorFinalizedWorkRecordSchemaVersion{1, 2};
 
 /// Publishes the immutable owner record for one already validated terminal
 /// in-process Generate result. The returned digest is nonsemantic recovery

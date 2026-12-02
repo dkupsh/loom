@@ -2,6 +2,7 @@
 #define LOOM_DSE_PROMOTION_H
 
 #include "Common/Artifact.h"
+#include "Common/ArtifactLocalReference.h"
 #include "DSE/Objective.h"
 #include "Evaluation/Evidence.h"
 
@@ -11,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <utility>
 #include <variant>
@@ -140,7 +142,18 @@ using CandidateSelectionPolicy =
 struct CandidateObjectiveVector final {
   ArtifactRootReference candidate;
   ObjectiveVector objective;
+  /// The candidate's position in its producer's content order. A TopK total
+  /// ordering compares it after every objective level and before the
+  /// canonical reference, so equal objectives are cut by content rather than
+  /// by artifact identity. Equal ranks fall back to the canonical reference.
+  std::uint64_t contentRank = 0;
 };
+
+/// Content ranks of a candidate set: each candidate's position in
+/// `contentOrder`, or zero when the order is empty (identity order).
+std::map<ArtifactRootReference, std::uint64_t,
+         decltype(&artifactRootReferenceLess)>
+contentRanks(llvm::ArrayRef<ArtifactRootReference> contentOrder);
 
 /// Applies one resolved selection policy to the already gate-qualified subset.
 /// Objective vectors are required exactly for TopK and Pareto.
@@ -208,7 +221,8 @@ llvm::Expected<CandidateObjectiveRankingOutcome> rankCandidatesByObjective(
     llvm::ArrayRef<PromotionEvidence> evidence,
     llvm::ArrayRef<std::uint32_t> objectiveObligationTemplates,
     std::uint32_t totalOrdering, const ObjectiveProgram &objectiveProgram,
-    const ArtifactStore &artifactStore);
+    const ArtifactStore &artifactStore,
+    llvm::ArrayRef<ArtifactRootReference> contentOrder = {});
 
 using PromotionOutcome =
     std::variant<CompletedSelection, CompletedNoFeasibleCandidate,
@@ -224,7 +238,8 @@ promoteCandidates(const CandidateSet &candidateSet,
                   const QualityGatePolicy &qualityGate,
                   const CandidateSelectionPolicy &selection,
                   const ObjectiveProgram *objectiveProgram,
-                  const ArtifactStore &artifactStore);
+                  const ArtifactStore &artifactStore,
+                  llvm::ArrayRef<ArtifactRootReference> contentOrder = {});
 
 } // namespace loom::dse
 

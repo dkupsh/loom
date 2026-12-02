@@ -677,9 +677,185 @@ void exerciseOrderedTypedUseDef() {
   requireErrorContains(rejectedForeign.takeError(), "artifact schema");
 }
 
+// Content-order invariance: children differ only in a salt byte that changes
+// every artifact identity but no typed decision. The generator declares ranks
+// opposite to its decision bytes. The bounded join and the consumer's
+// allocation order must follow the declared rank, never the payload bytes or
+// the identity order the salt happens to produce.
+constexpr std::array<std::uint8_t, 4> decisionPayloadSchema = {0x44, 0x45,
+                                                               0x43, 0x31};
+constexpr std::array<std::uint8_t, 2> decisionPayloads = {0x01, 0x02};
+std::uint8_t decisionSalt = 0;
+std::vector<ArtifactRootReference> observedAllocationOrder;
+
+llvm::Error validateDecisionPayload(llvm::ArrayRef<std::uint8_t> payload,
+                                    const ArtifactRootReference &,
+                                    llvm::ArrayRef<ArtifactRootReference>,
+                                    const ArtifactStore &) {
+  if (payload.size() != 1)
+    return llvm::createStringError(llvm::inconvertibleErrorCode(),
+                                   "decision payload is not one byte");
+  return llvm::Error::success();
+}
+
+const CandidateGeneratorOwnerLineagePayloadContract decisionLineage{
+    decisionPayloadSchema, validateDecisionPayload};
+
+const CandidateGeneratorDescriptor decisionGenerator{
+    CandidateGeneratorKind(0x7fff1004),
+    "test.plan.decision",
+    "loom.test.plan.decision.v1",
+    sourceInputs,
+    outputs,
+    ResolvedDseConfigViewContract{configSchema, validateConfig},
+    CandidateGeneratorDeterminism::Deterministic,
+    sourceWorkUnits,
+    &decisionLineage,
+    ProviderForm::InProcess};
+
+const CandidateGeneratorDescriptor allocationObserver{
+    CandidateGeneratorKind(0x7fff1005),
+    "test.plan.allocation_observer",
+    "loom.test.plan.allocation_observer.v1",
+    candidateInputs,
+    outputs,
+    ResolvedDseConfigViewContract{configSchema, validateConfig},
+    CandidateGeneratorDeterminism::Deterministic,
+    sourceWorkUnits,
+    {},
+    ProviderForm::InProcess};
+
+ArtifactRootReference decisionChild(const ArtifactStore &store,
+                                    std::uint8_t payload) {
+  const ArtifactIdentity identity = take(store.put(
+      candidateSchema, CanonicalSemanticBytes(
+                           std::vector<std::uint8_t>{decisionSalt, payload})));
+  return ArtifactRootReference{candidateSchema.identity.str(),
+                               candidateSchema.version, identity};
+}
+
+llvm::Expected<CandidateGeneratorProviderResult>
+generateDecisions(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
+                  const ResolvedCandidateGeneratorBinding &,
+                  const ArtifactStore &store, const BlobStore &,
+                  const CandidateGeneratorInvocationView &) {
+  const ArtifactRootReference &parent = inputBindings.front().artifacts.front();
+  std::vector<ArtifactRootReference> children;
+  std::vector<CandidateGeneratorLineageEdge> lineageEdges;
+  for (std::size_t index = 0; index < decisionPayloads.size(); ++index) {
+    const std::uint8_t payload = decisionPayloads[index];
+    children.push_back(decisionChild(store, payload));
+    lineageEdges.push_back(
+        {CandidateGeneratorLineageEdgeKind::CandidateDecision,
+         CandidateGeneratorOutputSlotRef(0),
+         children.back(),
+         {parent},
+         {payload},
+         decisionPayloads.size() - 1 - index});
+  }
+  llvm::sort(children, artifactRootReferenceLess);
+  return CandidateGeneratorProviderResult{
+      CompletedCandidateGeneratorResult{
+          {{CandidateGeneratorOutputSlotRef(0), std::move(children)}},
+          std::move(lineageEdges)},
+      {{CandidateGeneratorWorkUnitRef(0), 2, 2}}};
+}
+
+llvm::Expected<CandidateGeneratorProviderResult>
+observeAllocationOrder(
+    llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
+    const ResolvedCandidateGeneratorBinding &, const ArtifactStore &,
+    const BlobStore &, const CandidateGeneratorInvocationView &invocation) {
+  observedAllocationOrder =
+      invocation
+          .allocationOrder(inputBindings, CandidateGeneratorInputSlotRef(0))
+          .vec();
+  return CandidateGeneratorProviderResult{
+      CompletedCandidateGeneratorResult{
+          {{CandidateGeneratorOutputSlotRef(0), {}}}, {}},
+      {{CandidateGeneratorWorkUnitRef(0), 1, 1}}};
+}
+
+void exerciseContentOrderInvariance() {
+  for (const CandidateGeneratorDescriptor *descriptor :
+       {&decisionGenerator, &allocationObserver})
+    if (llvm::Error error = registerCandidateGeneratorDescriptor(*descriptor))
+      fail(llvm::toString(std::move(error)));
+  if (llvm::Error error = registerCandidateGeneratorProvider(
+          {decisionGenerator.reference(),
+           CandidateGeneratorInProcessProvider{generateDecisions}}))
+    fail(llvm::toString(std::move(error)));
+  if (llvm::Error error = registerCandidateGeneratorProvider(
+          {allocationObserver.reference(),
+           CandidateGeneratorInProcessProvider{observeAllocationOrder}}))
+    fail(llvm::toString(std::move(error)));
+
+  const ComponentViewDigest digest = take(computeComponentViewDigest(
+      configSchema, std::array<std::uint8_t, 1>{0x01}));
+  const ResolvedObjectiveCatalogs objectiveCatalogs{};
+  const std::vector<QualityGatePolicy> qualityGates = {
+      take(QualityGatePolicy::get({}))};
+  llvm::SmallString<128> storePath;
+  if (std::error_code error = llvm::sys::fs::createUniqueDirectory(
+          "loom-dse-content-order", storePath))
+    fail("cannot create content-order ArtifactStore: " + error.message());
+  ArtifactStore store(storePath);
+  llvm::SmallString<128> blobPath(storePath);
+  llvm::sys::path::append(blobPath, "blobs");
+  if (std::error_code error = llvm::sys::fs::create_directories(blobPath))
+    fail("cannot create BlobStore directory: " + error.message());
+  const BlobStore blobs(blobPath);
+  const ArtifactRootReference source =
+      publishReference(store, sourceSchema, 0x11);
+
+  const std::vector<DsePlanNodeDefinition> joinedNodes = {
+      makeNode(decisionGenerator.reference(), {ExactPlanArtifacts{{source}}},
+               digest),
+      makeNode(allocationObserver.reference(),
+               {BoundedPlanOutputJoin{{PlanOutputRef{0, 0}}, 1, 2}}, digest)};
+  const std::vector<DsePlanNodeDefinition> directNodes = {
+      makeNode(decisionGenerator.reference(), {ExactPlanArtifacts{{source}}},
+               digest),
+      makeNode(allocationObserver.reference(), {PlanOutputRef{0, 0}},
+               digest)};
+  const ResolvedDseConfigView joinedView =
+      resolveView(joinedNodes, objectiveCatalogs, qualityGates);
+  const ResolvedDseConfigView directView =
+      resolveView(directNodes, objectiveCatalogs, qualityGates);
+
+  bool identityOrderDisagreed = false;
+  for (unsigned salt = 0; salt < 8; ++salt) {
+    decisionSalt = static_cast<std::uint8_t>(salt);
+    const ArtifactRootReference first =
+        decisionChild(store, decisionPayloads.back());
+    const ArtifactRootReference second =
+        decisionChild(store, decisionPayloads.front());
+    identityOrderDisagreed |= artifactRootReferenceLess(second, first);
+
+    DsePlanExecutionOutcome joined =
+        take(executeDsePlan(joinedView, store, blobs));
+    if (!std::holds_alternative<CompletedDsePlanExecution>(joined) ||
+        observedAllocationOrder != std::vector<ArtifactRootReference>{first})
+      fail("bounded join kept a candidate by identity or bytes, not rank");
+
+    DsePlanExecutionOutcome direct =
+        take(executeDsePlan(directView, store, blobs));
+    const auto *completed = std::get_if<CompletedDsePlanExecution>(&direct);
+    if (!completed ||
+        observedAllocationOrder !=
+            std::vector<ArtifactRootReference>{first, second} ||
+        completed->contentOrder({second, first}) != observedAllocationOrder)
+      fail("allocation order followed identity or bytes, not rank");
+  }
+  if (!identityOrderDisagreed)
+    fail("no salt reversed the identity order of the decision children");
+  llvm::sys::fs::remove_directories(storePath);
+}
+
 } // namespace
 
 int main() {
   exerciseOrderedTypedUseDef();
+  exerciseContentOrderInvariance();
   return 0;
 }

@@ -123,7 +123,7 @@ const CandidateGeneratorOwnerLineagePayloadContract lineageContract{
 const CandidateGeneratorDescriptor descriptor{
     structuredMemoryCommunicationCandidateGeneratorKind,
     "compiler.structured_memory_communication",
-    "loom.compiler.structured_memory_communication.generator.v5",
+    "loom.compiler.structured_memory_communication.generator.v6",
     inputSlots,
     outputSlots,
     ResolvedDseConfigViewContract{descriptorBytes(), validateConfig},
@@ -152,8 +152,10 @@ invokeProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
   };
 
   std::vector<ArtifactRootReference> orderedInputs =
-      inputBindings[StructuredProgramsInput].artifacts;
-  llvm::sort(orderedInputs, artifactRootReferenceLess);
+      invocationView
+          .allocationOrder(inputBindings,
+                           CandidateGeneratorInputSlotRef(StructuredProgramsInput))
+          .vec();
   const std::optional<std::uint64_t> maximumOutputs =
       invocationView.maximumOutputArtifacts(CandidateGeneratorOutputSlotRef(0));
   bool outputLimitReached = false;
@@ -254,7 +256,8 @@ invokeProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
           CandidateGeneratorOutputSlotRef(0),
           *published,
           {entry.reference},
-          std::move(*ownerPayload)});
+          std::move(*ownerPayload),
+          lineageEdges.size()});
       if (seen.insert(*published).second) {
         outputs.push_back(*published);
         if (channelDecision)

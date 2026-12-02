@@ -570,6 +570,8 @@ exploreStructuredCompilationToPreMapping(
     bool derivationsIncluded = false;
     std::optional<std::uint64_t> hostDynamicLeafExecutions = std::nullopt;
     std::vector<evaluation::models::AnalyticLaunchEstimate> launchEstimates;
+    /// PreMappingFrontierCandidate::contentKey of this alternative.
+    std::vector<std::uint64_t> contentKey;
   };
   std::vector<RetainedOwnershipSelection> generations;
   std::vector<RetainedOwnershipAlternative> semanticAlternatives;
@@ -779,6 +781,8 @@ exploreStructuredCompilationToPreMapping(
       std::vector<StructuredSpecialMathAccuracyDerivation> specialMathPrefix;
       std::vector<StructuredScheduleDerivation> schedulePrefix;
       std::vector<StructuredMemoryCommunicationDerivation> memoryPrefix;
+      /// PreMappingFrontierCandidate::contentKey of this beam state.
+      std::vector<std::uint64_t> contentKey;
     };
 
     const auto remaining = [](const PreMappingWorkCounter &counter) {
@@ -891,7 +895,8 @@ exploreStructuredCompilationToPreMapping(
                                          {},
                                          {},
                                          {},
-                                         {}});
+                                         {},
+                                         {indexedCoordinate.index()}});
       bool coordinateCompleted = false;
       const std::size_t coordinateRejectionsBegin =
           finalizationRejections.size();
@@ -1195,8 +1200,10 @@ exploreStructuredCompilationToPreMapping(
           const std::size_t generationIndex = generations.size() - 1;
           RetainedOwnershipSelection &generation = generations.back();
 
-          for (const ArtifactRootReference &reference :
-               generation.preferenceOrder) {
+          for (const auto [preferenceRank, reference] :
+               llvm::enumerate(generation.preferenceOrder)) {
+            std::vector<std::uint64_t> contentKey = state.contentKey;
+            contentKey.push_back(preferenceRank);
             auto logicalThreadDomain = generation.invocation
                                            ->selectedCandidateHasLogicalThreadDomain(
                                                reference);
@@ -1241,6 +1248,7 @@ exploreStructuredCompilationToPreMapping(
                           : std::nullopt};
             if (*estimate)
               alternative.launchEstimates = (**estimate).launches;
+            alternative.contentKey = contentKey;
             if (depth + 1 == depthCount) {
               terminal.push_back(std::move(alternative));
               continue;
@@ -1272,7 +1280,8 @@ exploreStructuredCompilationToPreMapping(
                                     state.executionShapePrefix,
                                     state.specialMathPrefix,
                                     state.schedulePrefix,
-                                    state.memoryPrefix};
+                                    state.memoryPrefix,
+                                    std::move(contentKey)};
             child.ownershipPrefix.insert(
                 child.ownershipPrefix.end(), selected->derivations.begin(),
                 selected->derivations.end());
@@ -1355,10 +1364,14 @@ exploreStructuredCompilationToPreMapping(
           coordinateCompleted = !terminal.empty();
           break;
         }
+        // One beam state per Structured Artifact: the one whose derivation
+        // is first in content order.
         llvm::sort(nextBeam, [](const SemanticBeamState &lhs,
                                const SemanticBeamState &rhs) {
-          return artifactRootReferenceLess(lhs.rankReference,
-                                           rhs.rankReference);
+          if (lhs.rankReference != rhs.rankReference)
+            return artifactRootReferenceLess(lhs.rankReference,
+                                             rhs.rankReference);
+          return lhs.contentKey < rhs.contentKey;
         });
         nextBeam.erase(
             std::unique(nextBeam.begin(), nextBeam.end(),
@@ -1374,7 +1387,8 @@ exploreStructuredCompilationToPreMapping(
           rankedInputs.push_back({state.rankReference, coordinate.projection,
                                   state.estimatedRuntimePicoseconds,
                                   coordinate.scheduleIntent,
-                                  coordinate.seedKinds, std::nullopt});
+                                  coordinate.seedKinds, std::nullopt,
+                                  state.contentKey});
         auto ranked = selectPreMappingFrontier(
             rankedInputs, beamLimit, options.frontier.diversityCandidateCount);
         if (!ranked)
@@ -1445,7 +1459,8 @@ exploreStructuredCompilationToPreMapping(
                               alternative.scheduleIntent.value_or(
                                   PreMappingScheduleIntent::Unconstrained),
                               alternative.seedKinds,
-                              std::nullopt});
+                              std::nullopt,
+                              alternative.contentKey});
     }
     auto ranked = selectPreMappingFrontier(
         rankedInputs, options.ownership.selection.k,

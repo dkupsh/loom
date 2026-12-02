@@ -247,6 +247,7 @@ void encodeLineage(Encoder &encoder,
     encoder.root(edge.output);
     encodeRoots(encoder, edge.parents);
     encoder.bytes(edge.ownerPayload);
+    encoder.u64(edge.rank);
   }
 }
 
@@ -255,7 +256,7 @@ decodeLineage(Decoder &decoder) {
   constexpr std::size_t minimumRootWidth =
       3 * sizeof(std::uint32_t) + ArtifactIdentity::byteSize;
   constexpr std::size_t minimumLineageEdgeWidth =
-      2 * sizeof(std::uint32_t) + minimumRootWidth + 2 * sizeof(std::uint64_t);
+      2 * sizeof(std::uint32_t) + minimumRootWidth + 3 * sizeof(std::uint64_t);
   auto count = decoder.count("lineage edge count", minimumLineageEdgeWidth);
   if (!count)
     return count.takeError();
@@ -280,9 +281,12 @@ decodeLineage(Decoder &decoder) {
     auto payload = decoder.bytes("lineage edge owner payload");
     if (!payload)
       return payload.takeError();
+    auto rank = decoder.u64("lineage edge rank");
+    if (!rank)
+      return rank.takeError();
     edges.push_back({static_cast<CandidateGeneratorLineageEdgeKind>(*kind),
                      CandidateGeneratorOutputSlotRef(*slot), std::move(*output),
-                     std::move(*parents), std::move(*payload)});
+                     std::move(*parents), std::move(*payload), *rank});
   }
   return edges;
 }
@@ -323,17 +327,29 @@ decodeWorkSummary(Decoder &decoder) {
   return summary;
 }
 
+/// Admits only the current record version. A 1.x record before it predates
+/// generator-declared lineage ranks and is refused before anything replays.
+llvm::Error admitRecordVersion(SchemaVersion version) {
+  if (version == candidateGeneratorFinalizedWorkRecordSchemaVersion)
+    return llvm::Error::success();
+  if (version.major ==
+          candidateGeneratorFinalizedWorkRecordSchemaVersion.major &&
+      version.minor <
+          candidateGeneratorFinalizedWorkRecordSchemaVersion.minor)
+    return invalid("recovery record predates generator-declared lineage "
+                   "ranks");
+  return invalid("recovery record schema version is unsupported");
+}
+
 std::vector<std::uint8_t>
 encodeRecord(const DseRunKey &runKey, const WorkUnitKey &workUnit,
              llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
              const ResolvedCandidateGeneratorBinding &binding,
-             const CandidateGeneratorProviderResult &result,
-             SchemaVersion schemaVersion =
-                 candidateGeneratorFinalizedWorkRecordSchemaVersion) {
+             const CandidateGeneratorProviderResult &result) {
   Encoder encoder;
   encoder.text(candidateGeneratorFinalizedWorkRecordSchemaIdentity);
-  encoder.u32(schemaVersion.major);
-  encoder.u32(schemaVersion.minor);
+  encoder.u32(candidateGeneratorFinalizedWorkRecordSchemaVersion.major);
+  encoder.u32(candidateGeneratorFinalizedWorkRecordSchemaVersion.minor);
   encoder.fixed(runKey.bytes());
   encodeWorkUnit(encoder, workUnit);
   encoder.bytes(detail::encodeCanonicalCandidateGeneratorInputBindings(inputs));
@@ -348,8 +364,6 @@ encodeRecord(const DseRunKey &runKey, const WorkUnitKey &workUnit,
           encodeLineage(encoder, outcome.lineageEdges);
         } else if constexpr (std::is_same_v<
                                  T, ProvenInfeasibleCandidateGeneratorResult>) {
-          assert(schemaVersion ==
-                 candidateGeneratorFinalizedWorkRecordSchemaVersion);
           encoder.u32(2);
           encoder.u32(outcome.proof.kind.ordinal());
           encoder.bytes(outcome.proof.witness);
@@ -384,12 +398,10 @@ decodeRecord(llvm::ArrayRef<std::uint8_t> bytes, const DseRunKey &runKey,
   auto minor = decoder.u32("recovery record minor version");
   if (!minor)
     return minor.takeError();
-  const SchemaVersion sourceVersion{*major, *minor};
-  if (*schema != candidateGeneratorFinalizedWorkRecordSchemaIdentity ||
-      (sourceVersion !=
-           candidateGeneratorLegacyFinalizedWorkRecordSchemaVersion &&
-       sourceVersion != candidateGeneratorFinalizedWorkRecordSchemaVersion))
+  if (*schema != candidateGeneratorFinalizedWorkRecordSchemaIdentity)
     return invalid("recovery record schema is unsupported");
+  if (llvm::Error error = admitRecordVersion(SchemaVersion{*major, *minor}))
+    return error;
   auto storedRunKey = decoder.fixed(DseRunKey::byteSize, "run key");
   if (!storedRunKey)
     return storedRunKey.takeError();
@@ -415,10 +427,7 @@ decodeRecord(llvm::ArrayRef<std::uint8_t> bytes, const DseRunKey &runKey,
   auto outcomeKind = decoder.u32("provider outcome kind");
   if (!outcomeKind)
     return outcomeKind.takeError();
-  if (*outcomeKind >
-      (sourceVersion == candidateGeneratorLegacyFinalizedWorkRecordSchemaVersion
-           ? 1U
-           : 2U))
+  if (*outcomeKind > 2)
     return invalid("provider outcome kind is unknown");
   std::optional<CandidateGeneratorIncompleteReason> incompleteReason;
   std::optional<CandidateGeneratorInfeasibilityProof> infeasibilityProof;
@@ -478,10 +487,8 @@ readRecord(
     llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
     const ResolvedCandidateGeneratorBinding &binding,
     const BlobStore &blobStore) {
-  if (recordVersion !=
-          candidateGeneratorLegacyFinalizedWorkRecordSchemaVersion &&
-      recordVersion != candidateGeneratorFinalizedWorkRecordSchemaVersion)
-    return invalid("recovery record reference has an unsupported version");
+  if (llvm::Error error = admitRecordVersion(recordVersion))
+    return error;
   auto bytes = blobStore.get(recordDigest);
   if (!bytes)
     return bytes.takeError();
@@ -495,14 +502,7 @@ readRecord(
     return invalid("recovery record work summary does not match its "
                    "descriptor's work catalog: " +
                    llvm::toString(std::move(error)));
-  if (recordVersion ==
-          candidateGeneratorLegacyFinalizedWorkRecordSchemaVersion &&
-      std::holds_alternative<ProvenInfeasibleCandidateGeneratorResult>(
-          result->outcome))
-    return invalid(
-        "legacy recovery record reference cannot carry an infeasibility proof");
-  if (encodeRecord(runKey, workUnit, inputs, binding, *result, recordVersion) !=
-      *bytes)
+  if (encodeRecord(runKey, workUnit, inputs, binding, *result) != *bytes)
     return invalid("recovery record bytes are not canonical");
   return result;
 }

@@ -129,6 +129,9 @@ struct DseGenerateExecutionTask final {
   std::vector<CandidateGeneratorInputBinding> inputs;
   std::vector<CandidateGeneratorOutputDemand> outputDemands;
   ResolvedCandidateGeneratorBinding binding;
+  /// The inputs in the plan's content order; see
+  /// CandidateGeneratorInvocationView::allocationOrder.
+  std::vector<CandidateGeneratorInputBinding> allocationOrder;
 };
 
 class DsePlanWorkExecutor : public PromotionEvidenceExecutor {
@@ -137,11 +140,13 @@ public:
 
   virtual bool shouldStopBeforeDispatch() const = 0;
   virtual llvm::Expected<CandidateGeneratorProviderResult>
-  executeGenerate(std::uint64_t planNodeOrdinal,
-                  llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
-                  llvm::ArrayRef<CandidateGeneratorOutputDemand> outputDemands,
-                  const ResolvedCandidateGeneratorBinding &binding,
-                  const ArtifactStore &store, const BlobStore &blobs) = 0;
+  executeGenerate(
+      std::uint64_t planNodeOrdinal,
+      llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
+      llvm::ArrayRef<CandidateGeneratorOutputDemand> outputDemands,
+      llvm::ArrayRef<CandidateGeneratorInputBinding> allocationOrder,
+      const ResolvedCandidateGeneratorBinding &binding,
+      const ArtifactStore &store, const BlobStore &blobs) = 0;
   virtual llvm::Expected<std::vector<CandidateGeneratorProviderResult>>
   executeGenerateBatch(llvm::ArrayRef<DseGenerateExecutionTask> tasks,
                        const ArtifactStore &store, const BlobStore &blobs) = 0;
