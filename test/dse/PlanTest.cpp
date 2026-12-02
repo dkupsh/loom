@@ -1,4 +1,5 @@
 #include "DSE/Plan.h"
+#include "DSE/PlanExecutor.h"
 
 #include "Common/ArtifactStore.h"
 #include "Common/BlobStore.h"
@@ -891,6 +892,53 @@ generateModule(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
       {{CandidateGeneratorWorkUnitRef(0), 2, 2}}};
 }
 
+/// Runs every Generate batch inline, so a plan executes through the batching
+/// path with the same providers as direct execution.
+class InlineBatchExecutor final : public detail::DsePlanWorkExecutor {
+public:
+  bool shouldStopBeforeDispatch() const override { return false; }
+
+  llvm::Expected<CandidateGeneratorProviderResult>
+  executeGenerate(std::uint64_t,
+                  llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
+                  llvm::ArrayRef<CandidateGeneratorOutputDemand> demands,
+                  llvm::ArrayRef<CandidateGeneratorInputBinding> order,
+                  const ResolvedCandidateGeneratorBinding &binding,
+                  const ArtifactStore &store, const BlobStore &blobs) override {
+    return invokeCandidateGenerator(
+        inputs, binding, store, blobs,
+        CandidateGeneratorInvocationView({}, demands, {}, order));
+  }
+
+  llvm::Expected<std::vector<CandidateGeneratorProviderResult>>
+  executeGenerateBatch(llvm::ArrayRef<detail::DseGenerateExecutionTask> tasks,
+                       const ArtifactStore &store,
+                       const BlobStore &blobs) override {
+    std::vector<CandidateGeneratorProviderResult> results;
+    for (const detail::DseGenerateExecutionTask &task : tasks) {
+      auto result =
+          executeGenerate(task.planNodeOrdinal, task.inputs, task.outputDemands,
+                          task.allocationOrder, task.binding, store, blobs);
+      if (!result)
+        return result.takeError();
+      results.push_back(std::move(*result));
+    }
+    return results;
+  }
+
+  llvm::Error
+  beginPromotion(std::uint64_t, llvm::ArrayRef<ArtifactRootReference>,
+                 llvm::ArrayRef<EvidenceObligationTemplateRef>) override {
+    return llvm::createStringError("inline batch executor has no Promote");
+  }
+
+  llvm::Expected<std::vector<PromotionEvidenceExecutionResult>>
+  execute(llvm::ArrayRef<PromotionEvidenceExecutionTask>, const ArtifactStore &,
+          const BlobStore &) override {
+    return llvm::createStringError("inline batch executor has no Promote");
+  }
+};
+
 void exerciseContentOrderInvariance() {
   for (const CandidateGeneratorDescriptor *descriptor :
        {&decisionGenerator, &allocationObserver, &closureGenerator,
@@ -967,7 +1015,8 @@ void exerciseContentOrderInvariance() {
     if (!completed ||
         observedAllocationOrder !=
             std::vector<ArtifactRootReference>{first, second} ||
-        completed->contentOrder({second, first}) != observedAllocationOrder)
+        completed->contentOrder(PlanOutputRef{0, 0}, {second, first}) !=
+            observedAllocationOrder)
       fail("allocation order followed identity or bytes, not rank");
   }
   if (!identityOrderDisagreed)
@@ -997,13 +1046,61 @@ void exerciseContentOrderInvariance() {
         take(executeDsePlan(closureView, store, blobs));
     const auto *completed = std::get_if<CompletedDsePlanExecution>(&closures);
     if (!completed ||
-        completed->contentOrder({mechanical, refined, unchanged}) !=
+        completed->contentOrder(PlanOutputRef{1, 0},
+                                {mechanical, refined, unchanged}) !=
             std::vector<ArtifactRootReference>{unchanged, refined,
                                                mechanical} ||
         observedAllocationOrder !=
             std::vector<ArtifactRootReference>{unchanged, refined})
       fail("mechanical closure inherited lineage from an unrelated input");
   }
+
+  // A candidate's lineage belongs to the binding that delivers it. An exact
+  // input that an earlier ranked node also publishes keeps the empty lineage,
+  // so direct execution and batched execution, which records that producer
+  // only after binding the exact input, keep the same survivors.
+  bool exactInputDisagreed = false;
+  for (unsigned salt = 0; salt < 8; ++salt) {
+    decisionSalt = static_cast<std::uint8_t>(salt);
+    const ArtifactRootReference first =
+        decisionChild(store, decisionPayloads.back());
+    const ArtifactRootReference second =
+        decisionChild(store, decisionPayloads.front());
+    exactInputDisagreed |= artifactRootReferenceLess(second, first);
+    std::vector<ArtifactRootReference> identityOrder = {first, second};
+    llvm::sort(identityOrder, artifactRootReferenceLess);
+    for (const CandidateGeneratorDescriptor *consumer :
+         {&allocationObserver, &closureGenerator}) {
+      const ResolvedDseConfigView exactView =
+          resolveView({makeNode(decisionGenerator.reference(),
+                                {ExactPlanArtifacts{{source}}}, digest),
+                       makeNode(consumer->reference(),
+                                {ExactPlanArtifacts{identityOrder}}, digest)},
+                      objectiveCatalogs, qualityGates);
+      DsePlanExecutionOutcome direct =
+          take(executeDsePlan(exactView, store, blobs));
+      const std::vector<ArtifactRootReference> directOrder =
+          observedAllocationOrder;
+      InlineBatchExecutor executor;
+      DsePlanExecutionOutcome batched =
+          take(detail::executeDsePlanWithWorkExecutor(exactView, store, blobs,
+                                                      &executor));
+      const auto *directCompleted =
+          std::get_if<CompletedDsePlanExecution>(&direct);
+      const auto *batchedCompleted =
+          std::get_if<CompletedDsePlanExecution>(&batched);
+      if (!directCompleted || !batchedCompleted ||
+          directCompleted->resolve(PlanOutputRef{1, 0}) !=
+              batchedCompleted->resolve(PlanOutputRef{1, 0}))
+        fail("batched execution kept different survivors than direct");
+      if (consumer == &allocationObserver &&
+          (directOrder != observedAllocationOrder ||
+           directOrder != identityOrder))
+        fail("an exact input took a producer's lineage");
+    }
+  }
+  if (!exactInputDisagreed)
+    fail("no salt reversed the identity order of the exact inputs");
 
   // Generators without a declared content order keep identity order. Two
   // module producers overfilling one join keep the identity-order prefix of

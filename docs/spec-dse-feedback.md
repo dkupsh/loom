@@ -1675,7 +1675,10 @@ outcome, output cardinality, ordinary completion, or a Promote result.
 A Pre-Mapping bound that keeps a prefix of a candidate set orders that set by
 content, never by artifact identity alone. One owner,
 `CompletedDsePlanExecution::contentOrder`, derives the order from the
-invocation records it already holds. Only a generator whose owner lineage
+invocation records it already holds. Lineage belongs to the input binding
+that delivers a candidate, not to the artifact: each plan node records the
+lineage of the candidates it publishes, and a consumer reads it through its
+own binding. Only a generator whose owner lineage
 payload contract declares `CandidateLineageContentOrder::GeneratorRanked`
 contributes lineage steps; the Pre-Mapping generators (Structured Ownership,
 Execution Shape, Schedule, Memory Communication, Special Math Accuracy, and
@@ -1688,15 +1691,24 @@ CandidateLineageStep = (plan_node_ordinal: uint64, rank: uint64,
                         decision: owner_payload bytes)
 CandidateLineage     = sequence<CandidateLineageStep>
 
-lineage(exact plan input)        = empty
-lineage(output of an unranked    = empty
-        generator)
-lineage(output of a ranked       = min over the output's lineage edges of
-        generator)                   concat(sorted lineage(parent) for each
+carried(c, ExactPlanArtifacts)   = empty
+carried(c, PlanOutputRef n)      = recorded(n, c)
+carried(c, BoundedPlanOutputJoin)= empty if c is one of the join's exact
+                                   artifacts, else min over the joined
+                                   outputs n that publish c of recorded(n, c)
+input(c) of a Generate node      = min over its input bindings that deliver c
+                                   of carried(c, binding)
+
+recorded(n, c), n an unranked    = empty
+                generator
+recorded(n, c), n a ranked       = input(c) if c is an input of n, else
+                generator          min over c's lineage edges of
+                                     concat(sorted input(parent) for each
                                             parent of the edge)
-                                     ++ (producing plan node, edge rank,
-                                         edge owner_payload)
-content order                    = (lineage lexicographic,
+                                     ++ (n, edge rank, edge owner_payload)
+recorded(n, c), n a Promote node = carried(c, n's candidate input binding)
+
+content order through binding b  = (carried(c, b) lexicographic,
                                     ArtifactRootReference)
 ```
 
@@ -1713,15 +1725,24 @@ ranks byte order is the decision's typed order. A parent's lineage is a
 proper prefix of each of its children's, so an unchanged parent precedes every
 derived child. A `MechanicalDerivation` edge contributes its plan node with an
 empty payload and descends from the parents it names; one that names no parent
-descends from every invocation input. An artifact keeps the lineage of its
-first derivation; a later node that republishes it does not move it.
+descends from every invocation input. A node that republishes one of its
+inputs keeps the lineage that input's binding carried. Every producer a
+binding names is recorded before its consumer is invoked, so a candidate's
+lineage does not depend on whether the executor runs nodes one at a time or in
+batches: an exact input keeps the empty lineage even when an earlier ranked
+node, recorded later in a batch, also publishes the same artifact.
 
 ArtifactRootReference decides only between candidates with identical lineage.
 The invariance therefore holds between candidates whose derivations differ:
 an identity-only change, such as a semantics-preserving rewrite of a parent
-program's bytes, cannot change which of them survive a bound. Distinct exact
-inputs all have the equal empty lineage and still tie-break by identity, as do
-outputs of unranked generators.
+program's bytes, cannot change which of them survive a bound, provided the
+upstream allocation order and the ranks generators declare stay stable.
+Distinct exact inputs all have the equal empty lineage and still tie-break by
+identity, as do outputs of unranked generators. Because a ranked generator
+visits its inputs in content order and declares ranks in emission order, two
+exact inputs whose identity order swaps can change the ranks the generator
+assigns to their children, and through them which descendants survive a later
+cut.
 
 Decision payloads may embed parent-local references, such as the parent
 identity that prefixes a `StructuredEntityRef`. Siblings share that prefix, so

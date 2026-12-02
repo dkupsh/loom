@@ -763,12 +763,25 @@ publication orders its own work items by scope activity and the canonical
 decision domain, which is already content order, and publishes that order as
 its declared ranks.
 
+Because a parent's whole lineage precedes its children's, the Execution Shape
+output grant spends itself on the highest-ranked Ownership candidates and can
+stop after a few parents. Ownership's address-class representatives and its
+per-scope round robin can give one high-activity scope several of those first
+ranks, so a lower-activity scope whose candidate would estimate faster may
+receive no Execution Shape derivation. Admitting one candidate from each
+eligible scope before a second candidate from any scope is a candidate
+follow-up to the Ownership ranking policy; it is a separate policy change and
+is not part of the content order defined here.
+
 Changing only artifact identities, for example by defining a placeholder,
 merging constants in a different order, or renaming values, therefore cannot
-move a cut between candidates whose derivations differ. Distinct exact plan
-inputs have the equal empty lineage and still tie-break by identity. Source scope ordinals may shift when operations are added or
-removed elsewhere, but their relative order is preserved, so the selected set
-does not change. Published candidate bytes and identities are unaffected.
+move a cut between candidates whose derivations differ, provided the upstream
+allocation order and the ranks generators declare stay stable. Distinct exact
+plan inputs have the equal empty lineage and still tie-break by identity, and
+two exact inputs whose identity order swaps can change the ranks a ranked
+generator assigns to their children. Source scope ordinals may shift when
+operations are added or removed elsewhere, but their relative order is
+preserved, so the selected set does not change. Published candidate bytes and identities are unaffected.
 
 ### Structured Schedule Generator
 

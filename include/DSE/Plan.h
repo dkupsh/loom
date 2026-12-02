@@ -238,6 +238,11 @@ struct CandidateLineageStep final {
 /// The derivation of a candidate from the plan's exact inputs. An exact input
 /// has the empty lineage, and a parent orders before each of its children.
 using CandidateLineage = std::vector<CandidateLineageStep>;
+/// Lineage of the candidates one plan node publishes or one input binding
+/// carries. A candidate absent from the map has the empty lineage of an
+/// exact plan input.
+using CandidateLineages = std::map<ArtifactRootReference, CandidateLineage,
+                                   decltype(&artifactRootReferenceLess)>;
 
 class CompletedDsePlanExecution final {
 public:
@@ -274,21 +279,41 @@ public:
   llvm::ArrayRef<GenerateInvocationFeedback> generateFeedback() const {
     return generateFeedback_;
   }
-  /// The plan's content order of a candidate set: lexicographic derivation
-  /// lineage, then artifact identity between candidates with equal lineage.
-  /// Bounded joins, generator output grants, and objective ties consume this
-  /// one order, so a change of artifact identity alone cannot move a cut.
+  /// The plan's content order of candidates bound through `input`:
+  /// lexicographic derivation lineage, then artifact identity between
+  /// candidates with equal lineage. A candidate's lineage is a property of
+  /// the binding that delivers it: an exact input has the empty lineage and a
+  /// produced input has the lineage its producer recorded, whatever order the
+  /// executor recorded the nodes in. Bounded joins, generator output grants,
+  /// and objective ties consume this one order.
   std::vector<ArtifactRootReference>
-  contentOrder(llvm::ArrayRef<ArtifactRootReference> candidates) const;
+  contentOrder(const PlanInputBinding &input,
+               llvm::ArrayRef<ArtifactRootReference> candidates) const;
+  /// The lineage each candidate carries through `input`.
+  CandidateLineages inputLineages(const PlanInputBinding &input) const;
+  /// The lineage each Generate input carries through its own binding, the
+  /// least over the bindings that deliver it. Every producer a binding names
+  /// is recorded before the node is invoked, so the result does not depend on
+  /// how the executor batches nodes.
+  CandidateLineages
+  inputLineages(llvm::ArrayRef<PlanInputBinding> bindings,
+                llvm::ArrayRef<CandidateGeneratorInputBinding> inputs) const;
+  /// Candidates in lineage order, then artifact identity between equal
+  /// lineages. A candidate absent from `lineages` has the empty lineage.
+  static std::vector<ArtifactRootReference>
+  orderByLineage(const CandidateLineages &lineages,
+                 llvm::ArrayRef<ArtifactRootReference> candidates);
 
 private:
   struct GenerateNodeOutputs final {
     std::size_t invocationOrdinal;
+    CandidateLineages lineages;
   };
 
   struct PromoteNodeOutputs final {
     std::vector<std::vector<ArtifactRootReference>> outputBindings;
     std::vector<ArtifactRootReference> preferenceOrder;
+    CandidateLineages lineages;
   };
 
   using NodeOutputs = std::variant<GenerateNodeOutputs, PromoteNodeOutputs>;
@@ -298,21 +323,21 @@ private:
   llvm::Error appendGenerate(GenerateInvocationRecord invocation,
                              GenerateInvocationWorkSummary workSummary,
                              std::optional<std::vector<std::uint8_t>> feedback,
-                             bool dispatched);
+                             bool dispatched, CandidateLineages inputLineages);
   void
   appendPromote(std::vector<std::vector<ArtifactRootReference>> outputBindings,
+                CandidateLineages candidateLineages,
                 std::vector<ArtifactRootReference> preferenceOrder = {});
-  void recordLineage(const GenerateInvocationRecord &invocation);
-  const CandidateLineage &lineage(const ArtifactRootReference &artifact) const;
+  static CandidateLineages
+  deriveLineages(const GenerateInvocationRecord &invocation,
+                 const CandidateLineages &inputLineages);
+  const CandidateLineages &nodeLineages(std::uint64_t nodeOrdinal) const;
 
   std::vector<NodeOutputs> nodeOutputs_;
   std::vector<GenerateInvocationRecord> generateInvocations_;
   std::vector<GenerateInvocationWorkSummary> generateWorkSummaries_;
   std::vector<GenerateInvocationFeedback> generateFeedback_;
   std::vector<bool> generateDispatched_;
-  std::map<ArtifactRootReference, CandidateLineage,
-           decltype(&artifactRootReferenceLess)>
-      lineages_{&artifactRootReferenceLess};
   ComponentViewDigest resolvedDseConfigViewDigest_;
 
   friend class DsePlanExecutionBuilder;

@@ -1,13 +1,10 @@
 #include "DSE/Plan.h"
 
 #include "Common/ArtifactLocalReference.h"
-#include "Common/ArtifactText.h"
-#include "Common/MappingDebugLog.h"
 #include "DSE/PlanExecutor.h"
 #include "DSE/ResolvedConfigView.h"
 
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
@@ -688,7 +685,7 @@ resolveRuntimeInput(const PlanInputBinding &input,
   artifacts.erase(std::unique(artifacts.begin(), artifacts.end()),
                   artifacts.end());
   if (artifacts.size() > join.maximumArtifacts) {
-    artifacts = completed.contentOrder(artifacts);
+    artifacts = completed.contentOrder(input, artifacts);
     artifacts.erase(artifacts.begin() +
                         static_cast<std::ptrdiff_t>(join.maximumArtifacts),
                     artifacts.end());
@@ -701,11 +698,13 @@ resolveRuntimeInput(const PlanInputBinding &input,
 /// allocate their output grants in this order.
 std::vector<CandidateGeneratorInputBinding>
 contentOrderedInputs(llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
+                     llvm::ArrayRef<PlanInputBinding> bindings,
                      const CompletedDsePlanExecution &completed) {
   std::vector<CandidateGeneratorInputBinding> ordered;
   ordered.reserve(inputs.size());
-  for (const CandidateGeneratorInputBinding &input : inputs)
-    ordered.push_back({input.slot, completed.contentOrder(input.artifacts)});
+  for (const auto &[input, binding] : llvm::zip_equal(inputs, bindings))
+    ordered.push_back(
+        {input.slot, completed.contentOrder(binding, input.artifacts)});
   return ordered;
 }
 
@@ -778,20 +777,24 @@ public:
     return CompletedDsePlanExecution(digest);
   }
 
-  static llvm::Error appendGenerate(
-      CompletedDsePlanExecution &completed, GenerateInvocationRecord invocation,
-      GenerateInvocationWorkSummary workSummary,
-      std::optional<std::vector<std::uint8_t>> feedback, bool dispatched) {
+  static llvm::Error
+  appendGenerate(CompletedDsePlanExecution &completed,
+                 GenerateInvocationRecord invocation,
+                 GenerateInvocationWorkSummary workSummary,
+                 std::optional<std::vector<std::uint8_t>> feedback,
+                 bool dispatched, CandidateLineages inputLineages) {
     return completed.appendGenerate(std::move(invocation),
                                     std::move(workSummary), std::move(feedback),
-                                    dispatched);
+                                    dispatched, std::move(inputLineages));
   }
 
   static void
   appendPromote(CompletedDsePlanExecution &completed,
                 std::vector<std::vector<ArtifactRootReference>> outputBindings,
+                CandidateLineages candidateLineages,
                 std::vector<ArtifactRootReference> preferenceOrder = {}) {
     completed.appendPromote(std::move(outputBindings),
+                            std::move(candidateLineages),
                             std::move(preferenceOrder));
   }
 
@@ -817,9 +820,11 @@ public:
       std::uint64_t nodeOrdinal, DsePlanIncompleteReason reason,
       CompletedDsePlanExecution availableExecution,
       std::vector<std::vector<ArtifactRootReference>> outputBindings,
+      CandidateLineages candidateLineages,
       std::vector<ArtifactRootReference> preferenceOrder = {},
       bool executionStopped = true) {
     availableExecution.appendPromote(std::move(outputBindings),
+                                     std::move(candidateLineages),
                                      std::move(preferenceOrder));
     return IncompleteDsePlanExecution(nodeOrdinal, std::move(reason),
                                       std::move(availableExecution), false,
@@ -1130,7 +1135,8 @@ bool CompletedDsePlanExecution::generateInvocationWasDispatched(
 llvm::Error CompletedDsePlanExecution::appendGenerate(
     GenerateInvocationRecord invocation,
     GenerateInvocationWorkSummary workSummary,
-    std::optional<std::vector<std::uint8_t>> feedback, bool dispatched) {
+    std::optional<std::vector<std::uint8_t>> feedback, bool dispatched,
+    CandidateLineages inputLineages) {
   if (invocation.planNodeOrdinal != nodeOutputs_.size())
     return invalid("Generate invocation ordinal does not follow plan order");
   if (invocation.incompleteReason && invocation.infeasibilityProof)
@@ -1143,157 +1149,26 @@ llvm::Error CompletedDsePlanExecution::appendGenerate(
     return error;
   const std::size_t invocationOrdinal = generateInvocations_.size();
   const std::uint64_t planNodeOrdinal = invocation.planNodeOrdinal;
-  recordLineage(invocation);
+  CandidateLineages lineages = deriveLineages(invocation, inputLineages);
   generateInvocations_.push_back(std::move(invocation));
   generateWorkSummaries_.push_back(std::move(workSummary));
   generateDispatched_.push_back(dispatched);
   if (feedback)
     generateFeedback_.push_back({planNodeOrdinal, std::move(*feedback)});
-  nodeOutputs_.push_back(GenerateNodeOutputs{invocationOrdinal});
+  nodeOutputs_.push_back(
+      GenerateNodeOutputs{invocationOrdinal, std::move(lineages)});
   return llvm::Error::success();
-}
-
-const CandidateLineage &
-CompletedDsePlanExecution::lineage(const ArtifactRootReference &artifact) const {
-  static const CandidateLineage exactInput;
-  const auto found = lineages_.find(artifact);
-  return found == lineages_.end() ? exactInput : found->second;
-}
-
-void CompletedDsePlanExecution::recordLineage(
-    const GenerateInvocationRecord &invocation) {
-  // Only a generator whose lineage declares a content order contributes a
-  // content key; outputs of every other generator keep the empty lineage and
-  // their cuts stay in artifact identity order.
-  const CandidateGeneratorDescriptor *descriptor =
-      invocation.generatorBinding.descriptorRef().descriptor();
-  if (!descriptor || !descriptor->ownerLineagePayload ||
-      descriptor->ownerLineagePayload->contentOrder !=
-          CandidateLineageContentOrder::GeneratorRanked)
-    return;
-  std::vector<ArtifactRootReference> inputs;
-  for (const CandidateGeneratorInputBinding &binding :
-       invocation.inputBindings)
-    inputs.insert(inputs.end(), binding.artifacts.begin(),
-                  binding.artifacts.end());
-  llvm::sort(inputs, artifactRootReferenceLess);
-  std::multimap<ArtifactRootReference, const CandidateGeneratorLineageEdge *,
-                decltype(&artifactRootReferenceLess)>
-      producers(&artifactRootReferenceLess);
-  for (const CandidateGeneratorLineageEdge &edge : invocation.lineageEdges)
-    producers.emplace(edge.output, &edge);
-  std::map<ArtifactRootReference, CandidateLineage,
-           decltype(&artifactRootReferenceLess)>
-      derived(&artifactRootReferenceLess);
-  // Lineage edges are validated acyclic and rooted in the invocation inputs.
-  // An artifact keeps the first lineage it was assigned, so an invocation
-  // input or an artifact republished by a later node stays where its first
-  // derivation placed it; among several derivations the least one wins.
-  std::function<CandidateLineage(const ArtifactRootReference &)> resolve =
-      [&](const ArtifactRootReference &artifact) -> CandidateLineage {
-    if (lineages_.count(artifact) ||
-        std::binary_search(inputs.begin(), inputs.end(), artifact,
-                           artifactRootReferenceLess))
-      return lineage(artifact);
-    if (auto found = derived.find(artifact); found != derived.end())
-      return found->second;
-    std::optional<CandidateLineage> least;
-    const auto [begin, end] = producers.equal_range(artifact);
-    for (auto entry = begin; entry != end; ++entry) {
-      const CandidateGeneratorLineageEdge &edge = *entry->second;
-      // A mechanical derivation that names no parent descends from every
-      // invocation input.
-      const llvm::ArrayRef<ArtifactRootReference> edgeParents =
-          edge.parents.empty()
-              ? llvm::ArrayRef<ArtifactRootReference>(inputs)
-              : llvm::ArrayRef<ArtifactRootReference>(edge.parents);
-      std::vector<CandidateLineage> parents;
-      parents.reserve(edgeParents.size());
-      for (const ArtifactRootReference &parent : edgeParents)
-        parents.push_back(resolve(parent));
-      llvm::sort(parents);
-      CandidateLineage candidate;
-      for (CandidateLineage &parent : parents)
-        candidate.insert(candidate.end(),
-                         std::make_move_iterator(parent.begin()),
-                         std::make_move_iterator(parent.end()));
-      candidate.push_back(
-          {invocation.planNodeOrdinal, edge.rank, edge.ownerPayload});
-      if (!least || candidate < *least)
-        least = std::move(candidate);
-    }
-    CandidateLineage resolved = least ? std::move(*least) : CandidateLineage{};
-    derived.emplace(artifact, resolved);
-    return resolved;
-  };
-  for (const CandidateGeneratorOutputBinding &binding :
-       invocation.outputBindings)
-    for (const ArtifactRootReference &output : binding.artifacts) {
-      if (lineages_.count(output))
-        continue;
-      CandidateLineage resolved = resolve(output);
-      if (!resolved.empty())
-        lineages_.emplace(output, std::move(resolved));
-    }
-
-  // Each content-ordered cut is traceable: the node's inputs and outputs in
-  // content order with the lineage that orders them.
-  mapping_debug::emit(
-      mapping_debug::Level::Detail, mapping_debug::Stage::DataflowLowering,
-      mapping_debug::Event::DerivedContext, [&](llvm::json::Object &fields) {
-        const auto describe =
-            [&](llvm::ArrayRef<ArtifactRootReference> artifacts) {
-              llvm::json::Array described;
-              for (const ArtifactRootReference &artifact :
-                   contentOrder(artifacts)) {
-                llvm::json::Array steps;
-                for (const CandidateLineageStep &step : lineage(artifact))
-                  steps.push_back(
-                      llvm::json::Array{step.planNodeOrdinal, step.rank,
-                                        llvm::toHex(step.decision, true)});
-                described.push_back(llvm::json::Object{
-                    {"artifact", formatArtifactIdentityHex(artifact.artifact)},
-                    {"lineage", std::move(steps)}});
-              }
-              return described;
-            };
-        std::vector<ArtifactRootReference> outputs;
-        for (const CandidateGeneratorOutputBinding &binding :
-             invocation.outputBindings)
-          outputs.insert(outputs.end(), binding.artifacts.begin(),
-                         binding.artifacts.end());
-        fields["context_kind"] = "dse_content_ordered_generate";
-        fields["plan_node"] = invocation.planNodeOrdinal;
-        fields["generator"] = descriptor->spelling.str();
-        fields["inputs"] = describe(inputs);
-        fields["outputs"] = describe(outputs);
-      });
-}
-
-std::vector<ArtifactRootReference> CompletedDsePlanExecution::contentOrder(
-    llvm::ArrayRef<ArtifactRootReference> candidates) const {
-  std::vector<std::pair<const CandidateLineage *, ArtifactRootReference>>
-      keyed;
-  keyed.reserve(candidates.size());
-  for (const ArtifactRootReference &candidate : candidates)
-    keyed.emplace_back(&lineage(candidate), candidate);
-  llvm::sort(keyed, [](const auto &lhs, const auto &rhs) {
-    if (*lhs.first != *rhs.first)
-      return *lhs.first < *rhs.first;
-    return artifactRootReferenceLess(lhs.second, rhs.second);
-  });
-  std::vector<ArtifactRootReference> ordered;
-  ordered.reserve(keyed.size());
-  for (auto &entry : keyed)
-    ordered.push_back(std::move(entry.second));
-  return ordered;
 }
 
 void CompletedDsePlanExecution::appendPromote(
     std::vector<std::vector<ArtifactRootReference>> outputBindings,
+    CandidateLineages candidateLineages,
     std::vector<ArtifactRootReference> preferenceOrder) {
+  // A Promote node selects among its candidates without deriving new ones, so
+  // each selected candidate keeps the lineage its candidate input carried.
   nodeOutputs_.push_back(PromoteNodeOutputs{std::move(outputBindings),
-                                            std::move(preferenceOrder)});
+                                            std::move(preferenceOrder),
+                                            std::move(candidateLineages)});
 }
 
 std::size_t IncompleteDsePlanExecution::retainedOutputCount() const {
@@ -1531,6 +1406,7 @@ llvm::Expected<DsePlanExecutionOutcome> detail::executeDsePlanWithWorkExecutor(
     const ResolvedDsePlanNode &node = plan.nodes()[nodeIndex];
     if (executor && std::holds_alternative<ResolvedGeneratePlanNode>(node)) {
       std::vector<detail::DseGenerateExecutionTask> tasks;
+      std::vector<CandidateLineages> taskInputLineages;
       for (std::size_t candidateIndex = nodeIndex;
            candidateIndex < plan.nodes().size(); ++candidateIndex) {
         const auto *candidate = std::get_if<ResolvedGeneratePlanNode>(
@@ -1572,7 +1448,9 @@ llvm::Expected<DsePlanExecutionOutcome> detail::executeDsePlanWithWorkExecutor(
         if (!descriptor)
           return invalid("Generate frontier lost its descriptor");
         std::vector<CandidateGeneratorInputBinding> allocationOrder =
-            contentOrderedInputs(inputs, completed);
+            contentOrderedInputs(inputs, candidate->inputBindings(), completed);
+        taskInputLineages.push_back(
+            completed.inputLineages(candidate->inputBindings(), inputs));
         tasks.push_back({static_cast<std::uint64_t>(candidateIndex),
                          std::move(inputs),
                          deriveOutputDemands(plan, candidateIndex, *descriptor),
@@ -1605,7 +1483,7 @@ llvm::Expected<DsePlanExecutionOutcome> detail::executeDsePlanWithWorkExecutor(
           if (llvm::Error error = DsePlanExecutionBuilder::appendGenerate(
                   completed, std::move(invocationRecord),
                   std::move(workSummary), std::move(result.ownerFeedback),
-                  result.dispatched))
+                  result.dispatched, std::move(taskInputLineages[taskIndex])))
             return std::move(error);
           if (canContinue(incomplete->reason)) {
             if (!retainedIncompleteness)
@@ -1634,7 +1512,7 @@ llvm::Expected<DsePlanExecutionOutcome> detail::executeDsePlanWithWorkExecutor(
           if (llvm::Error error = DsePlanExecutionBuilder::appendGenerate(
                   completed, std::move(invocationRecord),
                   std::move(workSummary), std::move(result.ownerFeedback),
-                  result.dispatched))
+                  result.dispatched, std::move(taskInputLineages[taskIndex])))
             return std::move(error);
           continue;
         }
@@ -1651,7 +1529,8 @@ llvm::Expected<DsePlanExecutionOutcome> detail::executeDsePlanWithWorkExecutor(
             task.planNodeOrdinal, std::move(result.workSummary)};
         if (llvm::Error error = DsePlanExecutionBuilder::appendGenerate(
                 completed, std::move(invocationRecord), std::move(workSummary),
-                std::move(result.ownerFeedback), result.dispatched))
+                std::move(result.ownerFeedback), result.dispatched,
+                std::move(taskInputLineages[taskIndex])))
           return std::move(error);
       }
       if (blockingIncompleteness)
@@ -1687,7 +1566,9 @@ llvm::Expected<DsePlanExecutionOutcome> detail::executeDsePlanWithWorkExecutor(
       std::vector<CandidateGeneratorOutputDemand> outputDemands =
           deriveOutputDemands(plan, nodeIndex, *descriptor);
       const std::vector<CandidateGeneratorInputBinding> allocationOrder =
-          contentOrderedInputs(inputs, completed);
+          contentOrderedInputs(inputs, generate->inputBindings(), completed);
+      CandidateLineages inputLineages =
+          completed.inputLineages(generate->inputBindings(), inputs);
       auto result =
           executor
               ? executor->executeGenerate(static_cast<std::uint64_t>(nodeIndex),
@@ -1714,7 +1595,8 @@ llvm::Expected<DsePlanExecutionOutcome> detail::executeDsePlanWithWorkExecutor(
             std::move(result->workSummary)};
         if (llvm::Error error = DsePlanExecutionBuilder::appendGenerate(
                 completed, std::move(invocationRecord), std::move(workSummary),
-                std::move(result->ownerFeedback), result->dispatched))
+                std::move(result->ownerFeedback), result->dispatched,
+                std::move(inputLineages)))
           return std::move(error);
         if (canContinue(incomplete->reason)) {
           if (!retainedIncompleteness)
@@ -1743,9 +1625,9 @@ llvm::Expected<DsePlanExecutionOutcome> detail::executeDsePlanWithWorkExecutor(
             static_cast<std::uint64_t>(nodeIndex),
             std::move(result->workSummary)};
         if (llvm::Error error = DsePlanExecutionBuilder::appendGenerate(
-                completed, std::move(invocationRecord),
-                std::move(workSummary), std::move(result->ownerFeedback),
-                result->dispatched))
+                completed, std::move(invocationRecord), std::move(workSummary),
+                std::move(result->ownerFeedback), result->dispatched,
+                std::move(inputLineages)))
           return std::move(error);
         continue;
       }
@@ -1763,7 +1645,8 @@ llvm::Expected<DsePlanExecutionOutcome> detail::executeDsePlanWithWorkExecutor(
           std::move(result->workSummary)};
       if (llvm::Error error = DsePlanExecutionBuilder::appendGenerate(
               completed, std::move(invocationRecord), std::move(workSummary),
-              std::move(result->ownerFeedback), result->dispatched))
+              std::move(result->ownerFeedback), result->dispatched,
+              std::move(inputLineages)))
         return std::move(error);
       continue;
     }
@@ -1793,6 +1676,8 @@ llvm::Expected<DsePlanExecutionOutcome> detail::executeDsePlanWithWorkExecutor(
         descriptor->findInputSlot(descriptor->candidateInputSlot);
     if (!candidateInput || !candidateSlot || !candidateSlot->schema)
       return invalid("Promote candidate input is unavailable");
+    const CandidateLineages candidateLineages = completed.inputLineages(
+        promote.inputBindings()[descriptor->candidateInputSlot.ordinal()]);
     auto candidateSet =
         CandidateSet::get(*candidateSlot->schema, candidateInput->artifacts);
     if (!candidateSet)
@@ -1811,19 +1696,20 @@ llvm::Expected<DsePlanExecutionOutcome> detail::executeDsePlanWithWorkExecutor(
             DsePlanExecutionBuilder::incompletePromote(
                 static_cast<std::uint64_t>(nodeIndex),
                 IncompleteSelectionReason::MissingEvidence,
-                std::move(completed), {{}, {}})};
+                std::move(completed), {{}, {}}, candidateLineages)};
     }
 
     if (const auto *topK = std::get_if<TopKSelection>(&promote.selection());
         topK && !promote.objectiveObligations().empty()) {
       if (!plan.objectiveProgram())
         return invalid("resolved TopK node lost its ObjectiveProgram");
-      auto staged = executeStagedTopK(
-          promote, *descriptor, inputs, *candidateSet,
-          view.evidenceObligationTemplates(), *qualityGate,
-          *plan.objectiveProgram(), *topK,
-          completed.contentOrder(candidateSet->candidates()), store, blobs,
-          executor);
+      auto staged =
+          executeStagedTopK(promote, *descriptor, inputs, *candidateSet,
+                            view.evidenceObligationTemplates(), *qualityGate,
+                            *plan.objectiveProgram(), *topK,
+                            CompletedDsePlanExecution::orderByLineage(
+                                candidateLineages, candidateSet->candidates()),
+                            store, blobs, executor);
       if (!staged)
         return staged.takeError();
       if (auto *incomplete = std::get_if<IncompleteStagedTopK>(&*staged)) {
@@ -1834,11 +1720,12 @@ llvm::Expected<DsePlanExecutionOutcome> detail::executeDsePlanWithWorkExecutor(
                   std::move(completed),
                   {std::move(incomplete->selected),
                    std::move(incomplete->evidence)},
-                  std::move(incomplete->preferenceOrder), true)};
+                  candidateLineages, std::move(incomplete->preferenceOrder),
+                  true)};
         DsePlanExecutionBuilder::appendPromote(
             completed,
             {std::move(incomplete->selected), std::move(incomplete->evidence)},
-            std::move(incomplete->preferenceOrder));
+            candidateLineages, std::move(incomplete->preferenceOrder));
         if (!retainedIncompleteness)
           retainedIncompleteness = std::pair{
               static_cast<std::uint64_t>(nodeIndex), incomplete->reason};
@@ -1849,7 +1736,7 @@ llvm::Expected<DsePlanExecutionOutcome> detail::executeDsePlanWithWorkExecutor(
           completed,
           {std::move(stagedCompleted.selected),
            std::move(stagedCompleted.evidence)},
-          std::move(stagedCompleted.preferenceOrder));
+          candidateLineages, std::move(stagedCompleted.preferenceOrder));
       continue;
     }
 
@@ -1868,28 +1755,32 @@ llvm::Expected<DsePlanExecutionOutcome> detail::executeDsePlanWithWorkExecutor(
         return retained.takeError();
       return DsePlanExecutionOutcome{DsePlanExecutionBuilder::incompletePromote(
           static_cast<std::uint64_t>(nodeIndex), incomplete->reason,
-          std::move(completed), {{}, std::move(*retained)})};
+          std::move(completed), {{}, std::move(*retained)}, candidateLineages)};
     }
 
     auto &acquired = std::get<CompletedPromotionAcquisition>(*acquisition);
     auto promotion = promoteCandidates(
         *candidateSet, descriptor->candidateRole, acquired.evidence,
         *qualityGate, promote.selection(), plan.objectiveProgram(), store,
-        completed.contentOrder(candidateSet->candidates()));
+        CompletedDsePlanExecution::orderByLineage(candidateLineages,
+                                                  candidateSet->candidates()));
     if (!promotion)
       return promotion.takeError();
     if (auto *incomplete = std::get_if<IncompleteSelection>(&*promotion))
       return DsePlanExecutionOutcome{DsePlanExecutionBuilder::incompletePromote(
           static_cast<std::uint64_t>(nodeIndex), incomplete->reason,
-          std::move(completed), {{}, std::move(incomplete->retainedEvidence)})};
+          std::move(completed), {{}, std::move(incomplete->retainedEvidence)},
+          candidateLineages)};
     if (auto *none = std::get_if<CompletedNoFeasibleCandidate>(&*promotion)) {
       DsePlanExecutionBuilder::appendPromote(
-          completed, {{}, std::move(none->satisfiedEvidence)});
+          completed, {{}, std::move(none->satisfiedEvidence)},
+          candidateLineages);
     } else {
       auto &selected = std::get<CompletedSelection>(*promotion);
       DsePlanExecutionBuilder::appendPromote(
-          completed, {std::move(selected.selected),
-                      std::move(selected.satisfiedEvidence)});
+          completed,
+          {std::move(selected.selected), std::move(selected.satisfiedEvidence)},
+          candidateLineages);
     }
   }
   if (retainedIncompleteness) {

@@ -34,6 +34,7 @@ add_library(LoomDSEPolicy
   ../ExecutionJournal.cpp
   ../ExternalToolWorkLedger.cpp
   ../Plan.cpp
+  ../PlanContentOrder.cpp
   ../PlanExecutor.cpp
   ../OperationalProjection.cpp
   ../Promotion.cpp
