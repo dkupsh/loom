@@ -48,6 +48,7 @@ from loomml.train.corpus import CorrectionCorpus
 _ENTITY = "fixture"
 _PROJECT = "correction"
 _NAME = "Reduced correction fixture"
+_TIME_BUDGET_S = 1800
 _API_KEY = "a" * 40
 _RATE = f"{DIAGNOSTICS}/overall/refused_step_rate"
 
@@ -291,14 +292,15 @@ def main(fixture, scratch, bundle_tool=None):
                 error = expect_refusal(
                     lambda: fit_correction_run(
                         config.copy().debugging(seed=None), run_config=run_config,
-                        record_path=path, tracker=tracker, loom_source_revision="fixture-source",
+                        time_budget_s=_TIME_BUDGET_S, record_path=path, tracker=tracker, loom_source_revision="fixture-source",
                         pinned_dependency_revisions=pins,
                     ),
                     TrainingRunRecordError,
                 )
                 assert "explicit integer seed" in error and not path.exists()
                 result = fit_correction_run(
-                    config, run_config=run_config, record_path=path, tracker=tracker,
+                    config, run_config=run_config, time_budget_s=_TIME_BUDGET_S,
+                    record_path=path, tracker=tracker,
                     loom_source_revision="fixture-source", pinned_dependency_revisions=pins,
                 )
                 initial, surviving = tracker.receipt.history

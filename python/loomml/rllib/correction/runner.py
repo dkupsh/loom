@@ -14,7 +14,6 @@ from ray.rllib.connectors.learner import (
     AddColumnsFromEpisodesToTrainBatch,
     AddObservationsFromEpisodesToBatch,
     BatchIndividualItems,
-    GeneralAdvantageEstimation,
     NumpyToTensor,
 )
 from ray.rllib.core import (
@@ -42,6 +41,7 @@ from ray.tune import Checkpoint
 from ray.tune.result import STDERR_FILE, STDOUT_FILE, TRIAL_INFO
 
 from .connectors import (
+    BudgetedAdvantageEstimation,
     PadPPOEpoch,
     WholeEpisodeLearnerGroup,
     WholeEpisodeLossMask,
@@ -381,7 +381,7 @@ class CorrectionPPO(PPO):
                 module.set_state(weights)
                 return learner_weights_digest(module.state_dict())
             except Exception as error:
-                # Ray marks actors unhealthy on application errors. Report the
+                # A raised learner error would end the learner group. Report the
                 # refusal to the driver so a valid full restore can still recover.
                 return CorrectionCheckpointError(str(error))
 
@@ -399,7 +399,7 @@ class CorrectionPPO(PPO):
         digests = set()
         for result in results:
             response = result.get()
-            if not result.ok or isinstance(response, CorrectionCheckpointError):
+            if isinstance(response, CorrectionCheckpointError):
                 raise response
             digests.add(response)
         return digests
@@ -715,9 +715,13 @@ class CorrectionPPOConfig(PPOConfig):
         pipeline.append(AddObservationsFromEpisodesToBatch(as_learner_connector=True))
         pipeline.append(AddColumnsFromEpisodesToTrainBatch())
         pipeline.append(BatchIndividualItems(multi_agent=False))
-        pipeline.append(NumpyToTensor(as_learner_connector=True, device=device))
+        # The learner batch stays on the host. GAE's value passes and the
+        # learner's micro-batches copy the rows they need to the device.
+        pipeline.append(NumpyToTensor(as_learner_connector=True))
         # The fork's terminal flag gates both the bootstrap and the recurrence.
         # A real terminal transition needs no extra row for either calculation.
-        pipeline.append(GeneralAdvantageEstimation(gamma=self.gamma, lambda_=self.lambda_))
+        pipeline.append(BudgetedAdvantageEstimation(
+            gamma=self.gamma, lambda_=self.lambda_, device=device
+        ))
         pipeline.append(PadPPOEpoch(minibatch_size=self.minibatch_size))
         return pipeline

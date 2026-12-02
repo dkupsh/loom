@@ -1,9 +1,14 @@
 """RLlib PPO with separate correction outcome gradients."""
 
+from typing import NamedTuple
+
 import numpy as np
 import torch
 import tree
-from ray.rllib.algorithms.ppo.ppo import LEARNER_RESULTS_CURR_KL_COEFF_KEY
+from ray.rllib.algorithms.ppo.ppo import (
+    LEARNER_RESULTS_CURR_KL_COEFF_KEY,
+    LEARNER_RESULTS_KL_KEY,
+)
 from ray.rllib.algorithms.ppo.torch.ppo_torch_learner import PPOTorchLearner
 from ray.rllib.core import DEFAULT_AGENT_ID, DEFAULT_MODULE_ID
 from ray.rllib.core.columns import Columns
@@ -13,9 +18,19 @@ from torch.nn import functional as F
 
 from loomml.env.correction import QUALITY_TARGET_PRESENT
 
+from .connectors import PadPPOEpoch
 from .diagnostics import GRADIENT_ROWS, log_memory
 from .gradient_channels import OUTCOME_CHANNELS, project_outcome_channels
 from .learner_diagnostics import log_learner_rows
+from .memory import (
+    LEARNER_MEMORY,
+    LearnerMemoryError,
+    NODE_COLUMN,
+    LearnerPass,
+    configure_learner_allocator,
+    graph_size,
+    select_rows,
+)
 from .outcome_targets import COUNT_CHANNELS, OUTCOME_TARGETS, OutcomeChannel
 from .sampling import require_sampling_source
 
@@ -39,13 +54,43 @@ def validate_training_inputs(config):
         raise ValueError("correction training requires online sampler input")
 
 
-def _outcome_losses(predictions, targets, loss_mask, world_size):
+class MinibatchScale(NamedTuple):
+    """Loss normalization of one rank's minibatch, shared by its micro-batches."""
+
+    world_size: int
+    rows: int
+    global_rows: int
+    eligible: dict
+
+    @property
+    def active(self):
+        return frozenset(channel for channel, count in self.eligible.items() if count)
+
+    @property
+    def ppo(self):
+        """Weight RLlib's mean PPO loss by this rank's share of real transitions."""
+        return self.world_size * self.rows / max(self.global_rows, 1)
+
+
+def minibatch_counts(batch, device):
+    """This rank's real and quality-target rows, to be summed across ranks."""
+    mask = batch[Columns.LOSS_MASK]
+    quality = mask & batch[OUTCOME_TARGETS][QUALITY_TARGET_PRESENT]
+    return torch.tensor([int(mask.sum()), int(quality.sum())], dtype=torch.int64, device=device)
+
+
+def minibatch_scale(rows, counts, world_size):
+    """The normalization of a minibatch from its counts summed across ranks."""
+    global_rows, quality_rows = counts.tolist()
+    eligible = dict.fromkeys(COUNT_CHANNELS, global_rows)
+    eligible[_QUALITY] = quality_rows
+    return MinibatchScale(world_size, rows, global_rows, eligible)
+
+
+def _outcome_losses(predictions, targets, loss_mask, scale):
+    """Return each head's loss share for these rows of the minibatch."""
     eligible = dict.fromkeys(COUNT_CHANNELS, loss_mask)
     eligible[_QUALITY] = loss_mask & targets[QUALITY_TARGET_PRESENT]
-    counts = torch.stack([eligible[channel].sum() for channel in OUTCOME_CHANNELS])
-    if world_size > 1:
-        torch.distributed.all_reduce(counts)
-
     loss_sums = {}
     for channel in COUNT_CHANNELS:
         mask = eligible[channel]
@@ -62,38 +107,19 @@ def _outcome_losses(predictions, targets, loss_mask, world_size):
         reduction="sum",
     )
     # DDP averages parameter gradients with equal rank weight. Undo that
-    # division and take the mean over the eligible rows for each head.
-    losses = {
-        channel: loss_sums[channel] * world_size / count
-        for channel, count in zip(OUTCOME_CHANNELS, counts.clamp_min(1).unbind(), strict=True)
+    # division and take the mean over the minibatch's eligible rows of all
+    # ranks for each head. The shares of a minibatch's rows sum to its loss.
+    return {
+        channel: loss_sums[channel] * scale.world_size / max(scale.eligible[channel], 1)
+        for channel in OUTCOME_CHANNELS
     }
-    active = {
-        channel
-        for channel, count in zip(OUTCOME_CHANNELS, counts.tolist(), strict=True)
-        if count
-    }
-    return losses, active
 
 
-def _encoder_channel(pooled, leaf, loss, parameters, world_size):
+def _encoder_channel(pooled, leaf, loss, parameters):
     seed, = torch.autograd.grad(loss, leaf, retain_graph=True)
     gradients = torch.autograd.grad(
         pooled, parameters, grad_outputs=seed, retain_graph=True, allow_unused=True
     )
-    if world_size > 1:
-        # autograd.grad does not run the DDP reducer. Every rank must project
-        # the same raw channels against the DDP-reduced PPO gradient.
-        sizes = [parameter.numel() for parameter in parameters]
-        flat = torch.cat([
-            gradient.reshape(-1) if gradient is not None else parameter.new_zeros(size)
-            for parameter, gradient, size in zip(parameters, gradients, sizes, strict=True)
-        ])
-        torch.distributed.all_reduce(flat)
-        flat.div_(world_size)
-        gradients = [
-            values.view_as(parameter)
-            for parameter, values in zip(parameters, flat.split(sizes), strict=True)
-        ]
     return {
         parameter: gradient
         for parameter, gradient in zip(parameters, gradients, strict=True)
@@ -101,17 +127,56 @@ def _encoder_channel(pooled, leaf, loss, parameters, world_size):
     }
 
 
+def _accumulate_channel(total, gradients):
+    for parameter, gradient in gradients.items():
+        total[parameter] = total[parameter] + gradient if parameter in total else gradient
+
+
+def flatten_channels(channels, active, parameters):
+    """Replace each active channel's gradients by views into one flat tensor.
+
+    autograd.grad does not run the DDP reducer. RLlib sums the flat tensors
+    across ranks in place, so every rank projects the same raw channels
+    against the reduced PPO gradient.
+    """
+    if not parameters:
+        return []
+    sizes = [parameter.numel() for parameter in parameters]
+    flats = []
+    for channel in OUTCOME_CHANNELS:
+        if channel not in active:
+            continue
+        gradients = channels[channel]
+        flat = torch.cat([
+            gradients[parameter].reshape(-1) if parameter in gradients
+            else parameter.new_zeros(size)
+            for parameter, size in zip(parameters, sizes, strict=True)
+        ])
+        channels[channel] = {
+            parameter: values.view_as(parameter)
+            for parameter, values in zip(parameters, flat.split(sizes), strict=True)
+        }
+        flats.append(flat)
+    return flats
+
+
 class CorrectionPPOTorchLearner(PPOTorchLearner):
     """Use PPO for the main channel and project outcome encoder VJPs after clipping."""
 
     def __init__(self, *, config, **kwargs):
         require_sampling_source(config)
+        configure_learner_allocator()
         super().__init__(config=config, **kwargs)
         self._outcome_gradients = {}
+        self._minibatch_rows = 0
+        self._minibatch_counts = None
+        self._minibatch_scale = None
+        self._summed = {}
 
     def build(self):
         validate_training_inputs(self.config)
         super().build()
+        LEARNER_MEMORY.reserve(self._device)
         # A checkpoint before the first update still carries the controls
         # that the first PPO loss will read.
         for module_id in self.module.keys():
@@ -144,8 +209,13 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
         minibatch_size=None,
         shuffle_batch_per_epoch=False,
         return_state=False,
+        padded_rows=None,
         _no_metrics_reduce=False,
     ):
+        # The learner group sends every remote learner the same padded row
+        # count, so their epochs hold equal numbers of minibatches.
+        (padding,) = self._learner_connector[PadPPOEpoch]
+        padding.padded_rows = padded_rows
         if training_data is None:
             has_episodes = episodes is not None or episodes_refs is not None
         else:
@@ -174,6 +244,75 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
             gpu_bytes=torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None,
         )
         return result if _no_metrics_reduce else self.metrics.reduce()
+
+    @property
+    def minibatch_scale(self):
+        """The loss normalization of the minibatch being computed."""
+        if self._minibatch_scale is None:
+            world_size = torch.distributed.get_world_size() if self.distributed else 1
+            self._minibatch_scale = minibatch_scale(
+                self._minibatch_rows, self._minibatch_counts, world_size
+            )
+        return self._minibatch_scale
+
+    @classmethod
+    def accumulates_gradients(cls):
+        return True
+
+    def micro_batches(self, batch):
+        # The minibatch stays on the host. Split its real transitions into
+        # micro-batches that fit the learner device; RLlib copies each one
+        # there just before computing it.
+        (module_id, data), = batch.items()
+        # A rank with only padding still runs one masked row, so that it
+        # reduces its gradients with the other ranks.
+        rows = data[Columns.LOSS_MASK].nonzero().flatten().tolist() or [0]
+        # RLlib raises a refusal on every learner before its next collective.
+        parts = LEARNER_MEMORY.partition(
+            data[Columns.OBS], rows, LearnerPass.TRAINING, self._device
+        )
+        self._minibatch_rows = int(data[Columns.LOSS_MASK].sum())
+        self._minibatch_counts = minibatch_counts(data, self._device)
+        self._minibatch_scale = None
+        self._outcome_gradients.pop(module_id, None)
+        return [{module_id: select_rows(data, part, None)} for part in parts]
+
+    def minibatch_sums(self):
+        return [self._minibatch_counts]
+
+    def accumulated_sums(self):
+        # Each rank's KL and outcome-channel encoder gradients, summed across
+        # ranks by RLlib after the failure exchange.
+        sums = []
+        for module_id, (channels, active) in self._outcome_gradients.items():
+            module = self.module[module_id].unwrapped()
+            encoder = tuple(
+                param for param in module.actor.core.encoder.parameters() if param.requires_grad
+            )
+            flats = flatten_channels(channels, active, encoder)
+            kl = None
+            if self.distributed and self.config.get_config_for_module(module_id).use_kl_loss:
+                rows = self.minibatch_scale.rows
+                kl = torch.zeros(2, dtype=torch.float64, device=self._device)
+                kl[0] = rows
+                if rows:
+                    with torch.no_grad():
+                        kl[1] = self.metrics.peek((module_id, LEARNER_RESULTS_KL_KEY)) * rows
+                sums.append(kl)
+            self._summed[module_id] = (flats, kl)
+            sums.extend(flats)
+        return sums
+
+    def micro_batch_error(self, error, micro_batch):
+        # RLlib raises this on every learner. Name the pass and its graphs.
+        if isinstance(error, torch.OutOfMemoryError):
+            (observations,) = (data[Columns.OBS] for data in micro_batch.values())
+            rows = range(len(observations[NODE_COLUMN]))
+            return LearnerMemoryError(
+                f"a training pass over {graph_size(observations, rows)} "
+                "ran out of device memory"
+            )
+        return super().micro_batch_error(error, micro_batch)
 
     def configure_optimizers_for_module(self, module_id, config=None):
         validate_training_inputs(config)
@@ -220,24 +359,43 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
         pooled = fwd_out[Columns.EMBEDDINGS]
         leaf, predictions = module.outcomes(pooled)
         log_learner_rows(self.metrics, module_id, module, config, batch, fwd_out, predictions)
-        world_size = torch.distributed.get_world_size() if self.distributed else 1
-        losses, active = _outcome_losses(
-            predictions, batch[OUTCOME_TARGETS], batch[Columns.LOSS_MASK], world_size
+        scale = self.minibatch_scale
+        losses = _outcome_losses(
+            predictions, batch[OUTCOME_TARGETS], batch[Columns.LOSS_MASK], scale
         )
         encoder = tuple(
             param for param in module.actor.core.encoder.parameters() if param.requires_grad
         )
-        encoder_channels = {
-            channel: _encoder_channel(pooled, leaf, losses[channel], encoder, world_size)
-            if encoder and channel in active else {}
-            for channel in OUTCOME_CHANNELS
-        }
-        self._outcome_gradients[module_id] = (encoder_channels, active)
+        # Keep each channel's encoder gradient separate, summed over the
+        # micro-batches, until its projection.
+        channels, active = self._outcome_gradients.setdefault(
+            module_id, ({channel: {} for channel in OUTCOME_CHANNELS}, scale.active)
+        )
+        if encoder:
+            for channel in active:
+                _accumulate_channel(
+                    channels[channel], _encoder_channel(pooled, leaf, losses[channel], encoder)
+                )
         # The detached leaf keeps this backward confined to PPO and to each
         # head's own loss. DDP reduces those parameter gradients normally.
-        return main_loss + sum(losses.values())
+        # RLlib weights the returned loss by this micro-batch's share of the
+        # minibatch, and the outcome losses are already those shares.
+        return main_loss + sum(losses.values()) / self.micro_batch_weights[module_id]
 
     def postprocess_gradients_for_module(self, *, module_id, config, module_gradients_dict):
+        flats, kl = self._summed.pop(module_id, ((), None))
+        if kl is not None:
+            # Each rank logged the mean KL over its own real transitions. Log
+            # the mean over all ranks' transitions for RLlib's coefficient
+            # update.
+            self.metrics.log_value(
+                (module_id, LEARNER_RESULTS_KL_KEY), (kl[1] / kl[0].clamp_min(1)).item(), window=1
+            )
+        # The channels are views into the summed flat tensors. Average them as
+        # DDP averages the PPO gradient.
+        world_size = torch.distributed.get_world_size() if self.distributed else 1
+        for flat in flats:
+            flat.div_(world_size)
         module = self.module[module_id].unwrapped()
         raw, active = self._outcome_gradients.pop(module_id, (None, OUTCOME_CHANNELS))
         head_params = set(module.outcomes.parameters())

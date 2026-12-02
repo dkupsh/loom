@@ -1,16 +1,25 @@
 """Correction's learner-side episode and batch boundary."""
 
+from dataclasses import dataclass
 from math import ceil
 
 import torch
-from ray.rllib.algorithms.ppo.ppo_learner import LEARNER_RESULTS_KL_KEY
 from ray.rllib.connectors.connector_v2 import ConnectorV2
+from ray.rllib.connectors.learner import GeneralAdvantageEstimation
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.learner.learner_group import LearnerGroup
 from ray.rllib.core.learner.training_data import TrainingData
 from ray.rllib.utils.spaces import graph_space_utils
 from ray.rllib.utils.spaces.ragged import RaggedBatch
 
+from .memory import (
+    LEARNER_HOST_MEMORY,
+    LEARNER_MEMORY,
+    LearnerMemoryError,
+    ValueBatches,
+    collective_timeout_s,
+    episode_work,
+)
 from .sampling import require_sampling_source
 
 
@@ -38,11 +47,17 @@ class WholeEpisodeLossMask(ConnectorV2):
 
 
 class PadPPOEpoch(ConnectorV2):
-    """Give RLlib's cyclic iterator equally sized, aligned epochs."""
+    """Give RLlib's cyclic iterator equally sized, aligned epochs.
+
+    Every remote learner pads its batch to the row count that the learner
+    group sets for the update, a multiple of the minibatch size that holds
+    the largest shard. A local learner pads to its own next multiple.
+    """
 
     def __init__(self, *, minibatch_size, **kwargs):
         super().__init__(**kwargs)
         self.minibatch_size = minibatch_size
+        self.padded_rows = None
 
     def __call__(self, *, batch, **kwargs):
         if not self.minibatch_size:
@@ -52,12 +67,11 @@ class PadPPOEpoch(ConnectorV2):
         # connectors so synthetic rows never enter trajectory computations.
         module_id, = batch
         data = batch[module_id]
-        mask = data[Columns.LOSS_MASK]
-        row_count = mask.numel()
-        max_rows = mask.new_tensor(row_count, dtype=torch.int64)
-        if torch.distributed.is_initialized():
-            torch.distributed.all_reduce(max_rows, op=torch.distributed.ReduceOp.MAX)
-        padding = ceil(max_rows.item() / self.minibatch_size) * self.minibatch_size - row_count
+        row_count = data[Columns.LOSS_MASK].numel()
+        rows = row_count if self.padded_rows is None else self.padded_rows
+        if rows < row_count:
+            raise ValueError("correction PPO padding is below the learner's row count")
+        padding = epoch_rows(rows, self.minibatch_size) - row_count
         if padding == 0:
             return batch
 
@@ -76,45 +90,83 @@ class PadPPOEpoch(ConnectorV2):
 
 def whole_episode_ppo_loss(learner, upstream, *, module_id, config, batch, fwd_out):
     """Weight RLlib's PPO loss by each rank's number of real transitions."""
-    valid_rows = batch[Columns.LOSS_MASK].sum()
-    has_rows = bool(valid_rows)
-    if not has_rows:
+    if not batch[Columns.LOSS_MASK].any():
         # Keep the PPO graph alive for DDP on a rank that has only padding.
         mask = batch[Columns.LOSS_MASK].clone()
         mask[0] = True
         batch = {**batch, Columns.LOSS_MASK: mask}
+        return upstream(module_id=module_id, config=config, batch=batch, fwd_out=fwd_out) * 0
     loss = upstream(module_id=module_id, config=config, batch=batch, fwd_out=fwd_out)
-    if not learner.distributed:
-        return loss if has_rows else loss * 0
-
-    with torch.no_grad():
-        kl_key = (module_id, LEARNER_RESULTS_KL_KEY)
-        totals = loss.new_zeros(2)
-        totals[0] = valid_rows
-        if config.use_kl_loss and has_rows:
-            totals[1] = learner.metrics.peek(kl_key) * valid_rows
-        torch.distributed.all_reduce(totals)
-        denominator = totals[0].clamp_min(1)
-        if config.use_kl_loss:
-            learner.metrics.log_value(kl_key, totals[1] / denominator, window=1)
-    return loss * (torch.distributed.get_world_size() * valid_rows / denominator)
+    # The learner reduces the logged KL across ranks once per minibatch.
+    return loss * learner.minibatch_scale.ppo
 
 
+class BudgetedAdvantageEstimation(ConnectorV2):
+    """Run GAE's value passes within the learner memory budget on every rank.
+
+    The batch's rows are admitted for both learner passes before any value
+    pass. RLlib raises a refusal or a failed value pass on every learner
+    before its next collective.
+    """
+
+    def __init__(self, *, gamma, lambda_, device, **kwargs):
+        super().__init__(**kwargs)
+        self.device = device
+        self.value_batches = ValueBatches(device)
+        self.estimation = GeneralAdvantageEstimation(
+            gamma=gamma, lambda_=lambda_, value_batches=self.value_batches
+        )
+
+    def __call__(self, *, batch, **kwargs):
+        try:
+            for data in batch.values():
+                LEARNER_MEMORY.admit(data[Columns.OBS], self.device)
+            batch = self.estimation(batch=batch, **kwargs)
+        except torch.OutOfMemoryError as error:
+            raise LearnerMemoryError(
+                f"a value pass over {self.value_batches.current} ran out of device memory"
+            ) from error
+        return batch
+
+
+def balanced_shards(episodes, num_shards):
+    """Shard whole episodes, balancing their modeled training work.
+
+    RLlib's default sharder slices episodes at exact transition counts. This
+    keeps each trajectory on one learner and balances the work, so no learner
+    waits long for its peers.
+    """
+    if len(episodes) < num_shards:
+        raise ValueError("correction PPO needs at least one episode per learner")
+    shards = [[] for _ in range(num_shards)]
+    work = [0.0] * num_shards
+    for episode, cost in sorted(
+        ((episode, episode_work(episode)) for episode in episodes),
+        key=lambda item: item[1], reverse=True,
+    ):
+        index = work.index(min(work))
+        shards[index].append(episode)
+        work[index] += cost
+    return shards
+
+
+def epoch_rows(rows, minibatch_size):
+    """The next multiple of the minibatch size that holds `rows` rows."""
+    return ceil(rows / minibatch_size) * minibatch_size if minibatch_size else rows
+
+
+@dataclass
 class _WholeEpisodeTrainingData(TrainingData):
+    shards: tuple = ()
+    padded_rows: int = 0
+
     def shard(self, num_shards, **kwargs):
-        if len(self.episodes) < num_shards:
-            raise ValueError("correction PPO needs at least one episode per learner")
-
-        # RLlib's default sharder slices episodes at exact transition counts.
-        # Balance the row counts while keeping each trajectory on one learner.
-        shards = [[] for _ in range(num_shards)]
-        lengths = [0] * num_shards
-        for episode in sorted(self.episodes, key=len, reverse=True):
-            index = lengths.index(min(lengths))
-            shards[index].append(episode)
-            lengths[index] += len(episode)
-
-        return [(TrainingData(episodes=shard), {}) for shard in shards]
+        if len(self.shards) != num_shards:
+            raise ValueError("correction PPO shards must match the remote learners")
+        return [
+            (TrainingData(episodes=shard), {"padded_rows": self.padded_rows})
+            for shard in self.shards
+        ]
 
 
 class WholeEpisodeLearnerGroup(LearnerGroup):
@@ -125,6 +177,9 @@ class WholeEpisodeLearnerGroup(LearnerGroup):
         self._is_shut_down = True
         require_sampling_source(config)
         self.check_cursor_available = None
+        config = config.copy(copy_frozen=False).learners(
+            learner_collective_timeout_s=collective_timeout_s(config.minibatch_size)
+        )
         super().__init__(config=config, **kwargs)
 
     def update(self, *, episodes=None, minibatch_size=None, **kwargs):
@@ -135,8 +190,17 @@ class WholeEpisodeLearnerGroup(LearnerGroup):
         if self.check_cursor_available is not None:
             self.check_cursor_available()
         require_complete_episodes(episodes)
+        shards = () if self.is_local else tuple(balanced_shards(episodes, len(self)))
+        # Refuse before any shard is serialized, so that no learner starts.
+        LEARNER_HOST_MEMORY.check(episodes, shards)
+        padded_rows = max(
+            (epoch_rows(sum(map(len, shard)), self.config.minibatch_size) for shard in shards),
+            default=0,
+        )
         return super().update(
-            training_data=_WholeEpisodeTrainingData(episodes=episodes),
+            training_data=_WholeEpisodeTrainingData(
+                episodes=episodes, shards=shards, padded_rows=padded_rows
+            ),
             minibatch_size=self.config.minibatch_size,
             **kwargs,
         )

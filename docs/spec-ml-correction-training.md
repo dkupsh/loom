@@ -362,7 +362,7 @@ Loom supplies only RLlib extension points, each adding a feature RLlib lacks:
 | sampling | CPU EnvRunner, connectors, and LearnerGroup | owned observations and whole trajectories |
 | policy module | Torch `RLModule` | encoder, anchor and hardware heads, critic, and outcome heads |
 | action distribution | Torch action distribution | the contract's masked autoregressive distribution |
-| PPO learner | subclass of the PPO Torch learner | outcome-head losses, gradient channels, parameter groups, and the KL coefficient floor |
+| PPO learner | subclass of the PPO Torch learner | outcome-head losses, gradient channels, parameter groups, the KL coefficient floor, and the learner memory budget |
 | curriculum | callbacks | root distribution installation and the stage gate |
 | diagnostics | callbacks and the metrics logger | the required diagnostics of the run record |
 
@@ -513,6 +513,119 @@ optimizer parameter group at 10 times the scheduled learning rate. At the
 base rate they stay near their initialization. Every other parameter uses
 the scheduled rate. The learner applies the multipliers when RLlib sets the
 initial rate and when its schedule advances.
+
+### Learner Memory
+
+A recipe minibatch of the largest Train graphs does not fit a learner
+device at once, so the learner declares that it accumulates gradients and
+computes the minibatch in micro-batches through the fork's gradient
+accumulation and chunked value computation. The learner
+batch stays in host memory. Only the rows of one pass are on the device.
+
+The learner memory budget, `LEARNER_MEMORY`, owns the device plan. It holds
+a measured linear model of the peak device bytes that one row adds to each
+pass, per graph node and per graph arc, the fraction of device memory a pass
+plans to use, and the fraction the learner's CUDA allocator may reserve.
+Beyond that limit the allocator releases its cached segments before it
+reserves more, which keeps fragmentation from growing the reserve across
+passes. The passes are:
+
+* **Value pass.** GAE computes the critic's values over consecutive parts of
+  the batch, without gradients, and concatenates them.
+* **Training pass.** One micro-batch's forward pass, outcome-channel
+  vector-Jacobian products, and PPO backward pass.
+
+The budget splits rows in order into parts whose modeled bytes fit the
+planned fraction, less what the learner already holds. Small rows share a
+part. A row above the plan runs alone. A row whose modeled bytes exceed the
+allocator's limit, less what the learner holds, is a `LearnerMemoryError`.
+The learner admits every row of its batch for both passes before the first
+value pass, and checks each minibatch's partition before its first
+micro-batch. A learner without a CUDA device computes a minibatch at once.
+Micro-batches hold only real transitions; padding rows contribute no loss
+and are never computed, except one masked row on a rank that holds only
+padding, so that its distributed gradient reduction still runs.
+
+The learner's own steps run no collectives: the connectors, including the
+value passes and the epoch padding, and the micro-batch, loss, and
+postprocessing hooks are rank-local. The minibatch counts, the KL, and the
+outcome-channel gradients are summed by the fork's sum hooks. The learner
+group sends every remote learner the same padded row count, so their
+epochs hold equal numbers of minibatches.
+
+A failed learner ends the learner group. The fork's learner group
+supervises every synchronous call to its remote learners: startup and the
+process-group setup, the build, the update, state and weight transfers,
+module changes, and checkpoint saves and restores. On the first failure it
+kills every learner, so no peer waits in a collective, and raises the
+failing learner's error: a refused admission or partition, a failed value
+or training pass, or any other error. A runtime device out-of-memory error
+in a pass becomes a `LearnerMemoryError` that names its pass and the rows,
+graph nodes, and arcs it held. The failure is terminal for the learner
+group and fails the training run. The run resumes from its last checkpoint
+through `restore_correction_tuner`, as in [Checkpoints](#checkpoints); each
+restored learner owns its optimizer state. The correction learner refuses
+asynchronous updates and learner calls with a timeout or returning object
+references, which the group does not supervise, and any call while a
+learner is out of service. A learner that fails to start, in its
+constructor or the process-group setup, ends the group with its original
+error.
+
+The collective timeout bounds how long a learner waits in a collective for
+a peer that stalls without failing. A stall in which no learner fails and
+none waits in a collective is bounded only by Tune's wall-clock budget,
+`TuneConfig.time_budget_s`. Without it, such a stall can wait
+indefinitely, so `fit_correction_run` requires the budget.
+
+The host memory budget, `LEARNER_HOST_MEMORY`, guards the host memory of a
+learner batch. Before any shard is serialized, the driver projects the
+batch's observation bytes: once for each allocation the driver holds and,
+with remote learners, twice for each shard's serialized bytes, held by the
+object store and by the learner that deserializes it. Ray serializes the ragged
+observation rows in-band, once per shard that holds an array and once per
+distinct view of a buffer, and the projection counts them the same way. A
+projection above a fixed fraction of the host memory available to the
+batch, what is free plus what the driver already holds, is a
+`LearnerMemoryError` with a host memory reason. The refusal comes before any
+learner receives work, so every learner refuses together. Episodes from the
+environment share no observation buffers, so a batch of largest Train graphs
+costs about 42 MB per row in each copy, and a recipe batch drawn only from
+them is refused on a 503 GiB host. The host residency of the real curriculum
+mix is measured together with its training throughput, before the training
+run is sized.
+
+The learner group shards each batch by whole episodes, balancing the
+modeled training bytes of their rows rather than their row counts, so the
+learners reach each collective at nearly the same time. The collective
+timeout of the learner process group is twice the measured time of a
+minibatch drawn entirely from the largest Train graphs, the longest any
+learner computes between two collectives.
+
+Accumulation leaves every quantity that enters the projection at its
+undivided value, up to floating-point summation order:
+
+* RLlib weights each micro-batch's PPO loss by its share of the rank's real
+  transitions, and combines PPO's row-mean metrics, including the KL that its
+  coefficient adaptation reads, with the same weights. It logs the
+  minibatch's value-function explained variance from the summed value-fit
+  moments of its loss rows. Other single-item metrics keep their last
+  micro-batch's value.
+* The learner counts the minibatch's real transitions and target rows across
+  ranks once, before its first micro-batch. Each outcome loss is a
+  micro-batch's share of the head's minibatch mean.
+* Each outcome channel's encoder gradient is summed separately over the
+  micro-batches, reduced across ranks once, and then projected and capped
+  once per minibatch, as above.
+* Distributed learners broadcast module buffers and reduce the summed
+  parameter gradients once per minibatch, in module order.
+
+The projection's sign certificate on a tangent encoder tensor can resolve
+differently under a different summation order.
+
+The learner process sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`
+before CUDA initializes, and refuses to start if CUDA already initialized
+without it. One training pass over a largest Train graph leaves too little
+device memory for the fragmentation of fixed-size allocator segments.
 
 ### Initialization
 
@@ -833,7 +946,8 @@ Bundles do not reference it, because a bundle's identity excludes provenance.
 
 Use `loomml.rllib.correction.tuner.fit_correction_run` to run one tracked
 trial. Its `CorrectionWandbCallback` names the W&B entity, project and
-descriptive run name. The driver supplies the Loom revision and pinned
+descriptive run name. Its required `time_budget_s`, a finite positive
+number of seconds, sets Tune's wall-clock budget, `TuneConfig.time_budget_s`, as in [Learner Memory](#learner-memory). The driver supplies the Loom revision and pinned
 dependency revisions from its launch environment and sets an explicit
 integer seed in the training recipe. The record captures the effective
 recipe, sampling seal's environment fingerprint, three split manifest
