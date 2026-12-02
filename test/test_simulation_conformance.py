@@ -285,6 +285,7 @@ class PairedSimulationBudgetTest(unittest.TestCase):
             "proposal_per_movable_decision",
             "exact_repair_region_decision",
             "exact_repair_solver_call",
+            "correction_step",
         )
         work_ledger = {
             "completion_goal": "exhaust_configured_work",

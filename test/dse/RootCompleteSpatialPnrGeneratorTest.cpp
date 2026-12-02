@@ -226,7 +226,8 @@ void rootCompleteAdapterPublishesPhysicalMapping() {
               .reference(),
           {loom::dse::PlanOutputRef{0, 0},
            loom::dse::ExactPlanArtifacts{{fixture.fabric.reference()}},
-           loom::dse::ExactPlanArtifacts{{fixture.physicalTimingProfile}}},
+           loom::dse::ExactPlanArtifacts{{fixture.physicalTimingProfile}},
+           loom::dse::ExactPlanArtifacts{}},
           spatialConfig.canonicalViewBytes().vec(),
           spatialConfig.digest()},
   };
@@ -267,7 +268,8 @@ void rootCompleteAdapterPublishesPhysicalMapping() {
   auto wrongProfileInputs =
       take(loom::dse::bindRootCompleteSpatialPnrCandidateGeneratorInputs(
           {completed.resolve(loom::dse::PlanOutputRef{1, 0}).front()},
-          fixture.fabric.reference(), fixture.physicalTimingProfile));
+          fixture.fabric.reference(), fixture.physicalTimingProfile,
+          std::nullopt));
   auto spatialBinding =
       take(loom::dse::resolveRootCompleteSpatialPnrCandidateGeneratorBinding(
           spatialConfig));
@@ -372,8 +374,8 @@ void descriptorAndEmptySetAreClosed() {
           loom::dse::rootCompleteSpatialPnrCandidateGeneratorKind ||
       descriptor.determinism !=
           loom::dse::CandidateGeneratorDeterminism::Deterministic ||
-      descriptor.inputSlots.size() != 3 || descriptor.outputSlots.size() != 1 ||
-      descriptor.workUnits.size() != 9 ||
+      descriptor.inputSlots.size() != 4 || descriptor.outputSlots.size() != 2 ||
+      descriptor.workUnits.size() != 10 ||
       descriptor.inputSlots[0].semanticRole != "tech_mapping" ||
       descriptor.inputSlots[0].cardinality !=
           loom::dse::PlanValueCardinality::FiniteSet ||
@@ -385,6 +387,9 @@ void descriptorAndEmptySetAreClosed() {
           &loom::fabric::fabricPhysicalTimingProfileArtifactSchema ||
       descriptor.inputSlots[2].cardinality !=
           loom::dse::PlanValueCardinality::ExactlyOne ||
+      descriptor.inputSlots[3].semanticRole != "policy_bundle" ||
+      descriptor.inputSlots[3].cardinality !=
+          loom::dse::PlanValueCardinality::ZeroOrOne ||
       descriptor.resolvedConfigView.schemaDescriptorBytes !=
           config.schemaDescriptorBytes())
     fail("root-complete Spatial descriptor is not closed over exact T/F/P");
@@ -411,7 +416,7 @@ void descriptorAndEmptySetAreClosed() {
       normalizedTimingProfile(fabric.reference(), store);
   auto inputs =
       take(loom::dse::bindRootCompleteSpatialPnrCandidateGeneratorInputs(
-          {}, fabric.reference(), physicalTiming));
+          {}, fabric.reference(), physicalTiming, std::nullopt));
   auto binding =
       take(loom::dse::resolveRootCompleteSpatialPnrCandidateGeneratorBinding(
           config));
@@ -420,7 +425,7 @@ void descriptorAndEmptySetAreClosed() {
   const auto *completed =
       std::get_if<loom::dse::CompletedCandidateGeneratorResult>(
           &outcome.outcome);
-  if (!completed || completed->outputBindings.size() != 1 ||
+  if (!completed || completed->outputBindings.size() != 2 ||
       !completed->outputBindings.front().artifacts.empty() ||
       !completed->lineageEdges.empty())
     fail("empty TechMapping set did not propagate as completed empty");
@@ -452,7 +457,7 @@ void finiteSetTraversesEveryCanonicalTechMapping() {
   auto inputs =
       take(loom::dse::bindRootCompleteSpatialPnrCandidateGeneratorInputs(
           techMappings, fixture.fabric.reference(),
-          fixture.physicalTimingProfile));
+          fixture.physicalTimingProfile, std::nullopt));
   auto binding =
       take(loom::dse::resolveRootCompleteSpatialPnrCandidateGeneratorBinding(
           buildSingleCandidateSpatialConfig()));
@@ -461,7 +466,7 @@ void finiteSetTraversesEveryCanonicalTechMapping() {
   const auto *completed =
       std::get_if<loom::dse::CompletedCandidateGeneratorResult>(
           &outcome.outcome);
-  if (!completed || completed->outputBindings.size() != 1 ||
+  if (!completed || completed->outputBindings.size() != 2 ||
       completed->outputBindings.front().artifacts.size() != 2 ||
       completed->lineageEdges.size() != 2)
     fail("finite TechMapping set did not produce one Spatial set");
@@ -481,8 +486,9 @@ void finiteSetTraversesEveryCanonicalTechMapping() {
   if (!foundFirst || !foundSecond)
     fail("finite traversal skipped a canonical TechMapping input");
 
-  const std::array<loom::dse::CandidateGeneratorOutputDemand, 1> outputDemands =
-      {{{loom::dse::CandidateGeneratorOutputSlotRef(0), 1}}};
+  const std::array<loom::dse::CandidateGeneratorOutputDemand, 2> outputDemands =
+      {{{loom::dse::CandidateGeneratorOutputSlotRef(0), 1},
+        {loom::dse::spatialCorrectionTraceOutputSlot, std::nullopt}}};
   const loom::dse::CandidateGeneratorInvocationView limitedInvocation(
       {}, outputDemands);
   auto limitedOutcome = take(loom::dse::invokeCandidateGenerator(
@@ -490,7 +496,7 @@ void finiteSetTraversesEveryCanonicalTechMapping() {
   const auto *limitedCompleted =
       std::get_if<loom::dse::CompletedCandidateGeneratorResult>(
           &limitedOutcome.outcome);
-  if (!limitedCompleted || limitedCompleted->outputBindings.size() != 1 ||
+  if (!limitedCompleted || limitedCompleted->outputBindings.size() != 2 ||
       limitedCompleted->outputBindings.front().artifacts.size() != 1 ||
       limitedCompleted->lineageEdges.size() != 1 ||
       limitedOutcome.workSummary != outcome.workSummary)
@@ -520,7 +526,7 @@ void rootCompleteCompletionGoalPreservesEveryTechAlternative() {
 
   auto inputs =
       take(loom::dse::bindRootCompleteSpatialPnrCandidateGeneratorInputs(
-          techMappings, fabric.reference(), physicalTiming));
+          techMappings, fabric.reference(), physicalTiming, std::nullopt));
   loom::ResolvedConfig resolved = buildSpatialResolvedConfig();
   resolved.dse.spatialPnr.search.initializer.seedAttemptCount = 2;
   const auto exhaustiveConfig =
@@ -533,7 +539,7 @@ void rootCompleteCompletionGoalPreservesEveryTechAlternative() {
   const auto *completed =
       std::get_if<loom::dse::CompletedCandidateGeneratorResult>(
           &exhaustive.outcome);
-  if (!completed || completed->outputBindings.size() != 1)
+  if (!completed || completed->outputBindings.size() != 2)
     fail("exhaustive root adapter did not finish its Tech alternatives");
   requireSpatialWorkSummary(exhaustive.workSummary, true);
   if (exhaustive.workSummary.front().consumed !=
@@ -566,7 +572,7 @@ void rootCompleteCompletionGoalPreservesEveryTechAlternative() {
   if (!incomplete ||
       incomplete->reason !=
           loom::dse::CandidateGeneratorIncompleteReason::SemanticLimitReached ||
-      incomplete->retainedOutputBindings.size() != 1 ||
+      incomplete->retainedOutputBindings.size() != 2 ||
       incomplete->retainedOutputBindings.front().artifacts.size() != 1 ||
       outcome.workSummary.size() !=
           loom::dse::pnrCandidateGeneratorWorkUnits.size() ||
@@ -816,7 +822,7 @@ void interruptionReturnsTypedSpatialSnapshot() {
   auto inputs =
       take(loom::dse::bindRootCompleteSpatialPnrCandidateGeneratorInputs(
           {fixture.techMappingReference}, fixture.fabric.reference(),
-          fixture.physicalTimingProfile));
+          fixture.physicalTimingProfile, std::nullopt));
   auto binding =
       take(loom::dse::resolveRootCompleteSpatialPnrCandidateGeneratorBinding(
           buildSpatialConfig()));
@@ -932,7 +938,7 @@ void initializerSemanticLimitIsTypedIncomplete() {
   auto inputs =
       take(loom::dse::bindRootCompleteSpatialPnrCandidateGeneratorInputs(
           {fixture.techMappingReference}, fixture.fabric.reference(),
-          fixture.physicalTimingProfile));
+          fixture.physicalTimingProfile, std::nullopt));
   auto binding =
       take(loom::dse::resolveRootCompleteSpatialPnrCandidateGeneratorBinding(
           config));
@@ -945,7 +951,7 @@ void initializerSemanticLimitIsTypedIncomplete() {
     fail("one initializer assignment unexpectedly completed Spatial PnR");
   if (incomplete->reason !=
           loom::dse::CandidateGeneratorIncompleteReason::SemanticLimitReached ||
-      incomplete->retainedOutputBindings.size() != 1 ||
+      incomplete->retainedOutputBindings.size() != 2 ||
       !incomplete->retainedOutputBindings.front().artifacts.empty() ||
       !incomplete->lineageEdges.empty() ||
       outcome.workSummary.size() !=
@@ -977,7 +983,7 @@ void foreignFabricIsRejectedBeforeSearch() {
   auto inputs =
       take(loom::dse::bindRootCompleteSpatialPnrCandidateGeneratorInputs(
           {fixture.techMappingReference}, foreignFabric.reference(),
-          foreignTiming));
+          foreignTiming, std::nullopt));
   auto binding =
       take(loom::dse::resolveRootCompleteSpatialPnrCandidateGeneratorBinding(
           buildSpatialConfig()));
@@ -1090,7 +1096,8 @@ void spatialMappingPromotionExecutesExactCgraCase() {
               .reference(),
           {loom::dse::PlanOutputRef{0, 0},
            loom::dse::ExactPlanArtifacts{{fixture.fabric.reference()}},
-           loom::dse::ExactPlanArtifacts{{fixture.physicalTimingProfile}}},
+           loom::dse::ExactPlanArtifacts{{fixture.physicalTimingProfile}},
+           loom::dse::ExactPlanArtifacts{}},
           spatialConfig.canonicalViewBytes().vec(),
           spatialConfig.digest()},
       loom::dse::PromotePlanNodeDefinition{

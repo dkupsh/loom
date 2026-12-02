@@ -11,29 +11,22 @@ namespace loom::dse {
 inline constexpr CandidateGeneratorKind
     rootCompleteSpatialPnrCandidateGeneratorKind(7);
 
-/// The kind 7 descriptor of one registry. The staged shape adds the
-/// `policy_bundle` slot and the `SpatialCorrectionTrace` output of every
-/// Spatial invocation it runs.
 const CandidateGeneratorDescriptor &
-rootCompleteSpatialPnrCandidateGeneratorDescriptor(
-    CandidateGeneratorRegistry registry = CandidateGeneratorRegistry::Public);
-/// Registers both registry shapes of kind 7.
+rootCompleteSpatialPnrCandidateGeneratorDescriptor();
 llvm::Error registerRootCompleteSpatialPnrCandidateGenerator();
 
-/// Binds the input slots of the selected registry shape. A policy bundle
-/// needs a shape that declares `policy_bundle`.
+/// Binds every input slot. The caller binds `policy_bundle` explicitly: no
+/// bundle under Annealing, and the one exact bundle under LearnedCorrection.
 llvm::Expected<std::vector<CandidateGeneratorInputBinding>>
 bindRootCompleteSpatialPnrCandidateGeneratorInputs(
     llvm::ArrayRef<ArtifactRootReference> techMappingCandidates,
     const ArtifactRootReference &fabric,
     const ArtifactRootReference &physicalTimingProfile,
-    const std::optional<ArtifactRootReference> &policyBundle = std::nullopt,
-    CandidateGeneratorRegistry registry = CandidateGeneratorRegistry::Public);
+    const std::optional<ArtifactRootReference> &policyBundle);
 
 llvm::Expected<ResolvedCandidateGeneratorBinding>
 resolveRootCompleteSpatialPnrCandidateGeneratorBinding(
-    const ::loom::pnr::ResolvedPnrConfigView &config,
-    CandidateGeneratorRegistry registry = CandidateGeneratorRegistry::Public);
+    const ::loom::pnr::ResolvedPnrConfigView &config);
 
 } // namespace loom::dse
 

@@ -55,15 +55,21 @@ struct JointDesignExplorationPlan final {
   BoundedJointFrontier frontier;
   std::vector<JointDesignPlanPair> pairOutputs;
   std::vector<pnr::SystemBindingPartitionIntent> systemBindingPartitions;
+  /// The policy bundle bound to every Spatial PnR node of the plan; a plan
+  /// derived from this one binds the same bundle.
+  std::optional<ArtifactRootReference> correctionPolicyBundle;
 };
 
 /// Builds one ordinary finite Generate plan. Each explicit application/System
 /// pair traverses application-scoped TechMapping, SpatialMapping, and
-/// SystemMapping under one exact System MappingConstraintSet.
+/// SystemMapping under one exact System MappingConstraintSet. Every Spatial
+/// PnR node binds `correctionPolicyBundle` to its `policy_bundle` slot: none
+/// under Annealing, the one exact bundle under LearnedCorrection.
 llvm::Expected<JointDesignExplorationPlan> buildJointDesignExplorationPlan(
     JointDesignInputs inputs,
     llvm::ArrayRef<ArtifactRootReference> physicalTimingProfiles,
     const JointDesignPolicy &policy, const ResolvedConfig &baseConfig,
+    const std::optional<ArtifactRootReference> &correctionPolicyBundle,
     const ArtifactStore &artifactStore,
     const JointDesignMappingSeed *mappingSeed = nullptr,
     llvm::ArrayRef<pnr::SystemBindingPartitionIntent> systemBindingPartitions =

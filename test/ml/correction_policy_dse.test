@@ -1,4 +1,5 @@
 # REQUIRES: loom-cpu-policy, torch-python, loomml-installed
 # RUN: rm -rf %t && mkdir -p %t
-# RUN: env CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 %python -BI %S/correction_policy_dse.py %loomml_site %loom-correction-environment-fixture %loom-system-candidate-state-test %loom-correction-policy-contract-test %loom-correction-policy-dse-test %t | FileCheck %s
-# CHECK: staged Spatial generators passed bundle handoff, traces, learned ranking, static checks, plan identity, cold recovery, and lineage replay
+# RUN: env CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 %python -BI %S/correction_policy_dse.py %loomml_site %loom-correction-environment-fixture %loom-system-candidate-state-test %loom-correction-policy-contract-test %loom-correction-policy-dse-test %loom-application-build loom-config-test %t | FileCheck %s
+# CHECK: registry 3.5 Spatial generators passed bundle handoff, traces, learned ranking, static checks, plan identity, cold recovery, and lineage replay
+# CHECK: product driver correction policy options passed

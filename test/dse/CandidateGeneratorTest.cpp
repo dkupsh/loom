@@ -447,7 +447,7 @@ void externalProviderFormAdmission() {
 
   // A preceding registry descriptor reference is not reinterpreted.
   auto legacy = CandidateGeneratorDescriptorRef::get(
-      {"loom.candidate_generator_descriptor", SchemaVersion{3, 3}},
+      {"loom.candidate_generator_descriptor", SchemaVersion{3, 4}},
       descriptor.kind);
   if (legacy)
     fail("a preceding registry descriptor reference was reinterpreted");
@@ -576,7 +576,7 @@ void externalProviderFormAdmission() {
               .bytes())
     fail("external semantic contract changed resolved binding ownership");
   if (semanticContract.resultImporterIdentity !=
-      "1bb3d35578a824a59e8b751f5a3c0530f5dccba06182e73ea571f000d9ba496c")
+      "351c65b72a9dbe1792d751833375ffcf9957e320507cf5e4e9817a22d1dc920e")
     fail("external semantic contract changed the generator importer identity");
   auto inProcessContract =
       deriveExternalToolSemanticContract(inputs, inProcessBinding);
@@ -877,7 +877,7 @@ void bindingIdentityDerivationUsesExactFraming() {
       0x6d, 0x2e, 0x63, 0x61, 0x6e, 0x64, 0x69, 0x64, 0x61, 0x74, 0x65,
       0x5f, 0x67, 0x65, 0x6e, 0x65, 0x72, 0x61, 0x74, 0x6f, 0x72, 0x5f,
       0x64, 0x65, 0x73, 0x63, 0x72, 0x69, 0x70, 0x74, 0x6f, 0x72, 0x00,
-      0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x09};
+      0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x09};
   const std::vector<std::uint8_t> referenceBytes =
       canonicalCandidateGeneratorDescriptorReferenceBytes(reference);
   if (referenceBytes != expectedReference)
@@ -887,7 +887,7 @@ void bindingIdentityDerivationUsesExactFraming() {
   const loom::BlobDigest identity =
       deriveCandidateGeneratorBindingIdentity(reference, config);
   if (loom::formatBlobDigestHex(identity) !=
-      "4f8a664d4e47618c413437868b34431e740674e2131f123a9c6e6e69582f91e2")
+      "c3c0a455a8cf91dc4e946fafc402c614e6331ea0cf4f355c6d100b784afd82c2")
     fail("binding identity derivation framing changed");
 
   auto zeroReference = take(CandidateGeneratorDescriptorRef::get(
@@ -895,7 +895,7 @@ void bindingIdentityDerivationUsesExactFraming() {
   const loom::BlobDigest emptyIdentity =
       deriveCandidateGeneratorBindingIdentity(zeroReference, {});
   if (loom::formatBlobDigestHex(emptyIdentity) !=
-      "1e97c819b59b9eff5118043132788f20d22f0000bf14862ee11e3201d9b9d8e8")
+      "07803efa892e6f608d1640adba61d83e40c82695cf9c68330758d9a896a50984")
     fail("empty-config binding identity derivation framing changed");
 }
 

@@ -242,7 +242,8 @@ generateSpatialMapping(const loom::ArtifactRootReference &techMapping,
                        const loom::BlobStore &blobs) {
   auto inputs =
       take(loom::dse::bindRootCompleteSpatialPnrCandidateGeneratorInputs(
-          {techMapping}, fabric, normalizedTimingProfile(fabric, store)));
+          {techMapping}, fabric, normalizedTimingProfile(fabric, store),
+          std::nullopt));
   auto binding =
       take(loom::dse::resolveRootCompleteSpatialPnrCandidateGeneratorBinding(
           buildSingleCandidateSpatialConfig()));
@@ -251,7 +252,7 @@ generateSpatialMapping(const loom::ArtifactRootReference &techMapping,
   const auto *completed =
       std::get_if<loom::dse::CompletedCandidateGeneratorResult>(
           &outcome.outcome);
-  if (!completed || completed->outputBindings.size() != 1 ||
+  if (!completed || completed->outputBindings.size() != 2 ||
       completed->outputBindings.front().artifacts.size() != 1)
     fail("SpatialMapping fixture did not publish one candidate");
   return completed->outputBindings.front().artifacts.front();
@@ -270,7 +271,8 @@ std::vector<loom::ArtifactRootReference> generateSpatialMappingSet(
   auto config = take(loom::pnr::projectResolvedSpatialPnrConfigView(resolved));
   auto inputs =
       take(loom::dse::bindRootCompleteSpatialPnrCandidateGeneratorInputs(
-          techMappings, fabric, normalizedTimingProfile(fabric, store)));
+          techMappings, fabric, normalizedTimingProfile(fabric, store),
+          std::nullopt));
   auto binding =
       take(loom::dse::resolveRootCompleteSpatialPnrCandidateGeneratorBinding(
           config));
@@ -281,7 +283,7 @@ std::vector<loom::ArtifactRootReference> generateSpatialMappingSet(
           &outcome.outcome);
   if (!completed)
     fail("SpatialMapping fixture did not complete one output binding");
-  if (completed->outputBindings.size() != 1)
+  if (completed->outputBindings.size() != 2)
     fail("SpatialMapping fixture completed with the wrong output width");
   if (completed->outputBindings.front().artifacts.size() < 2)
     fail("SpatialMapping fixture published " +

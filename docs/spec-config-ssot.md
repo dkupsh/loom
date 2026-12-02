@@ -68,16 +68,24 @@ not part of a candidate Artifact identity.
 exact policy bundle `P` of
 [Spatial PnR](spec-pnr.md#spatial-pnr). The driver requires it exactly when
 the resolved Spatial slot search is `learned_correction`, and rejects it
-otherwise, before any plan is built. It forwards the root to the joint-plan
-owner, which binds that one exact bundle to every Spatial PnR invocation of
-the plan, so the resolved plan identity records it. Like `C`, it never enters
-ResolvedConfig, candidate identity, or Mapping bytes. Each such invocation
+otherwise, before any plan is built. Like `--loom-fpa-weight-root`, the
+option names a root-reference file;
+`--loom-mapping-correction-policy-artifact-store` and
+`--loom-mapping-correction-policy-blob-store` name the ArtifactStore and
+BlobStore that hold the bundle, and the three are selected together. The
+driver copies the bundle root and its payload into the invocation workspace
+without adopting it; the generator boundary strict-imports it once. The
+driver forwards the root to the joint-plan owner, which binds that one exact
+bundle to every Spatial PnR invocation of the plan and of every plan derived
+from it, so the resolved plan identity records it. Like `C`, the bundle never
+enters ResolvedConfig, candidate identity, or Mapping bytes. Each such invocation
 publishes its `SpatialCorrectionTrace` whenever its outcome publishes one,
 and the plan's invocation lineage records each published trace; replaying a built application replays that lineage, as
 [Invocation and Recovery Records](spec-dse-feedback.md#invocation-and-recovery-records)
 owns, never this option. The direct
-`loom-application-build` driver exposes the same option as
-`--mapping-correction-policy`.
+`loom-application-build` driver exposes the same options as
+`--mapping-correction-policy`, `--mapping-correction-policy-artifact-store`,
+and `--mapping-correction-policy-blob-store`.
 
 The initial EDA-style builtin presets are:
 

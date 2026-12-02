@@ -400,7 +400,7 @@ executeResourceTimeAdjacentMappingRepair(
           : ResolvedPnrCompletionGoal::FirstVerifiedCandidate;
   auto childPlan = buildJointDesignExplorationPlan(
       {{software.workloads}, {system}}, *timing, *repairPolicy, childConfig,
-      artifacts, nullptr, childPartitions);
+      parentPlan.correctionPolicyBundle, artifacts, nullptr, childPartitions);
   if (!childPlan)
     return childPlan.takeError();
   JointDesignExplorationPlan coldPlan = *childPlan;
@@ -1236,7 +1236,8 @@ llvm::Expected<JointHardwareMutationRepair> executeJointHardwareMutationRepair(
       ResolvedPnrCompletionGoal::FirstVerifiedCandidate;
   auto coldPlan = buildJointDesignExplorationPlan(
       {{parentPair.software.workloads}, {child.system}}, *timing, *repairPolicy,
-      child.config, artifacts, nullptr, parentPlan.systemBindingPartitions);
+      child.config, parentPlan.correctionPolicyBundle, artifacts, nullptr,
+      parentPlan.systemBindingPartitions);
   if (!coldPlan)
     return coldPlan.takeError();
   const JointDesignMappingSeed *mappingSeed =
@@ -1246,7 +1247,8 @@ llvm::Expected<JointHardwareMutationRepair> executeJointHardwareMutationRepair(
           : &rebased->seed;
   auto incrementalPlan = buildJointDesignExplorationPlan(
       {{parentPair.software.workloads}, {child.system}}, *timing, *repairPolicy,
-      child.config, artifacts, mappingSeed, parentPlan.systemBindingPartitions);
+      child.config, parentPlan.correctionPolicyBundle, artifacts, mappingSeed,
+      parentPlan.systemBindingPartitions);
   if (!incrementalPlan)
     return incrementalPlan.takeError();
   const bool systemImpactReopened =

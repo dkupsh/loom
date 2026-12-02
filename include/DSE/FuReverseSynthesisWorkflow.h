@@ -7,6 +7,7 @@
 
 #include "llvm/Support/Error.h"
 
+#include <optional>
 #include <vector>
 
 namespace loom {
@@ -68,9 +69,9 @@ private:
   PlanOutputRef portableRtlImplementations_;
 
   friend llvm::Expected<FuReverseSynthesisCandidateWorkflow>
-  buildFuReverseSynthesisCandidateWorkflow(const ArtifactRootReference &,
-                                           const ResolvedConfig &,
-                                           const ArtifactStore &);
+  buildFuReverseSynthesisCandidateWorkflow(
+      const ArtifactRootReference &, const ResolvedConfig &,
+      const std::optional<ArtifactRootReference> &, const ArtifactStore &);
 };
 
 struct FuReverseSynthesisWorkflowArtifacts final {
@@ -95,10 +96,13 @@ enum class FuReverseSynthesisWorkflowDisposition : std::uint8_t {
 /// Requires every admitted graph to be reachable from at least one root
 /// thread, then composes the existing reverse synthesis, Spatial PnR, System
 /// PnR, and portable RTL candidate generators into one resolved DSE Plan.
+/// `policyBundle` is bound to the `policy_bundle` slot of every Spatial PnR
+/// node: none under Annealing, the one exact bundle under LearnedCorrection.
 llvm::Expected<FuReverseSynthesisCandidateWorkflow>
-buildFuReverseSynthesisCandidateWorkflow(const ArtifactRootReference &dataflow,
-                                         const ResolvedConfig &baseConfig,
-                                         const ArtifactStore &store);
+buildFuReverseSynthesisCandidateWorkflow(
+    const ArtifactRootReference &dataflow, const ResolvedConfig &baseConfig,
+    const std::optional<ArtifactRootReference> &policyBundle,
+    const ArtifactStore &store);
 
 /// Classifies completion against this workflow's required product. A generic
 /// DSE Plan can complete with independent terminal outputs even when one

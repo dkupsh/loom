@@ -18,7 +18,6 @@
 #include <shared_mutex>
 #include <string>
 #include <thread>
-#include <tuple>
 #include <vector>
 
 namespace loom::dse {
@@ -513,29 +512,17 @@ llvm::Error validateDescriptor(const CandidateGeneratorDescriptor &descriptor) {
     if (unit.unit.ordinal() != index || !isCanonicalAscii(unit.spelling))
       return invalid("work units must be dense canonical records");
   }
-  if (static_cast<std::uint32_t>(descriptor.registry) >
-      static_cast<std::uint32_t>(CandidateGeneratorRegistry::Staged))
-    return invalid("descriptor names an unknown registry");
   return llvm::Error::success();
-}
-
-bool descriptorRefLess(const CandidateGeneratorDescriptorRef &lhs,
-                       const CandidateGeneratorDescriptorRef &rhs) {
-  const SchemaVersion &left = lhs.descriptorSchema().version;
-  const SchemaVersion &right = rhs.descriptorSchema().version;
-  return std::make_tuple(left.major, left.minor, lhs.kind()) <
-         std::make_tuple(right.major, right.minor, rhs.kind());
 }
 
 std::optional<CandidateGeneratorProviderImplementation>
 lookupProviderImplementation(CandidateGeneratorDescriptorRef descriptorRef) {
   std::shared_lock<std::shared_mutex> lock(providerMutex());
-  auto found = llvm::lower_bound(
-      providers(), descriptorRef,
-      [](const CandidateGeneratorProvider &candidate,
-         const CandidateGeneratorDescriptorRef &requested) {
-        return descriptorRefLess(candidate.descriptor, requested);
-      });
+  auto found = llvm::lower_bound(providers(), descriptorRef.kind(),
+                                 [](const CandidateGeneratorProvider &candidate,
+                                    CandidateGeneratorKind kind) {
+                                   return candidate.descriptor.kind() < kind;
+                                 });
   if (found != providers().end() && found->descriptor == descriptorRef)
     return found->implementation;
   return std::nullopt;
@@ -624,51 +611,26 @@ llvm::Error validateProviderResult(
 
 } // namespace
 
-const ArtifactSchemaDescriptor &
-candidateGeneratorRegistrySchema(CandidateGeneratorRegistry registry) {
-  switch (registry) {
-  case CandidateGeneratorRegistry::Public:
-    return candidateGeneratorDescriptorSchema;
-  case CandidateGeneratorRegistry::Staged:
-    return stagedCandidateGeneratorDescriptorSchema;
-  }
-  llvm_unreachable("unknown candidate-generator registry");
-}
-
-std::optional<CandidateGeneratorRegistry>
-findCandidateGeneratorRegistry(const ArtifactSchemaDescriptor &schema) {
-  for (const CandidateGeneratorRegistry registry :
-       {CandidateGeneratorRegistry::Public, CandidateGeneratorRegistry::Staged})
-    if (schema == candidateGeneratorRegistrySchema(registry))
-      return registry;
-  return std::nullopt;
-}
-
 llvm::Expected<CandidateGeneratorDescriptorRef>
 CandidateGeneratorDescriptorRef::get(
     const ArtifactSchemaDescriptor &descriptorSchema,
     CandidateGeneratorKind kind) {
-  const std::optional<CandidateGeneratorRegistry> registry =
-      findCandidateGeneratorRegistry(descriptorSchema);
-  if (!registry)
+  if (descriptorSchema != candidateGeneratorDescriptorSchema)
     return invalid("candidate generator descriptor schema is unsupported");
-  return CandidateGeneratorDescriptorRef(
-      candidateGeneratorRegistrySchema(*registry), kind);
+  return CandidateGeneratorDescriptorRef(descriptorSchema, kind);
 }
 
 const CandidateGeneratorDescriptor *
 CandidateGeneratorDescriptorRef::descriptor() const {
-  const std::optional<CandidateGeneratorRegistry> registry =
-      findCandidateGeneratorRegistry(descriptorSchema_);
-  if (!registry)
+  if (descriptorSchema_ != candidateGeneratorDescriptorSchema)
     return nullptr;
-  return findCandidateGeneratorDescriptor(kind_, *registry);
+  return findCandidateGeneratorDescriptor(kind_);
 }
 
 CandidateGeneratorDescriptorRef
 CandidateGeneratorDescriptor::reference() const {
   return llvm::cantFail(CandidateGeneratorDescriptorRef::get(
-      candidateGeneratorRegistrySchema(registry), kind));
+      candidateGeneratorDescriptorSchema, kind));
 }
 
 llvm::ArrayRef<evaluation::FinalizedModelParameterBundle>
@@ -916,8 +878,6 @@ llvm::Error registerCandidateGeneratorDescriptor(
   for (const CandidateGeneratorDescriptor *existing : descriptors()) {
     if (existing == &descriptor)
       return llvm::Error::success();
-    if (existing->registry != descriptor.registry)
-      continue;
     if (existing->kind == descriptor.kind)
       return invalid("conflicting registration for candidate generator kind " +
                      std::to_string(descriptor.kind.ordinal()));
@@ -929,25 +889,21 @@ llvm::Error registerCandidateGeneratorDescriptor(
   std::sort(descriptors().begin(), descriptors().end(),
             [](const CandidateGeneratorDescriptor *lhs,
                const CandidateGeneratorDescriptor *rhs) {
-              return std::tie(lhs->registry, lhs->kind) <
-                     std::tie(rhs->registry, rhs->kind);
+              return lhs->kind < rhs->kind;
             });
   return llvm::Error::success();
 }
 
 const CandidateGeneratorDescriptor *
-findCandidateGeneratorDescriptor(CandidateGeneratorKind kind,
-                                 CandidateGeneratorRegistry registry) {
+findCandidateGeneratorDescriptor(CandidateGeneratorKind kind) {
   std::shared_lock<std::shared_mutex> lock(descriptorMutex());
-  auto found = std::lower_bound(
-      descriptors().begin(), descriptors().end(), std::tie(registry, kind),
-      [](const CandidateGeneratorDescriptor *descriptor,
-         const std::tuple<CandidateGeneratorRegistry &,
-                          CandidateGeneratorKind &> &requested) {
-        return std::tie(descriptor->registry, descriptor->kind) < requested;
-      });
-  if (found == descriptors().end() || (*found)->registry != registry ||
-      (*found)->kind != kind)
+  auto found =
+      std::lower_bound(descriptors().begin(), descriptors().end(), kind,
+                       [](const CandidateGeneratorDescriptor *descriptor,
+                          CandidateGeneratorKind requested) {
+                         return descriptor->kind < requested;
+                       });
+  if (found == descriptors().end() || (*found)->kind != kind)
     return nullptr;
   return *found;
 }
@@ -1087,7 +1043,7 @@ registerCandidateGeneratorProvider(const CandidateGeneratorProvider &provider) {
   providers().push_back(provider);
   llvm::sort(providers(), [](const CandidateGeneratorProvider &lhs,
                              const CandidateGeneratorProvider &rhs) {
-    return descriptorRefLess(lhs.descriptor, rhs.descriptor);
+    return lhs.descriptor.kind() < rhs.descriptor.kind();
   });
   return llvm::Error::success();
 }

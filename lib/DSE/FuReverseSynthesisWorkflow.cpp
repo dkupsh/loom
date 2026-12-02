@@ -3,6 +3,7 @@
 #include "Common/ArtifactStore.h"
 #include "Common/BlobStore.h"
 #include "DSE/FuReverseSynthesis.h"
+#include "DSE/MappingCandidateGenerator.h"
 #include "DSE/PortableSpatialCoreRtlCandidateGenerator.h"
 #include "DSE/ResolvedConfigView.h"
 #include "DSE/RootCompleteSpatialPnrCandidateGenerator.h"
@@ -127,9 +128,10 @@ llvm::Error verifyGraphBindingTarget(
 } // namespace
 
 llvm::Expected<FuReverseSynthesisCandidateWorkflow>
-buildFuReverseSynthesisCandidateWorkflow(const ArtifactRootReference &dataflow,
-                                         const ResolvedConfig &baseConfig,
-                                         const ArtifactStore &store) {
+buildFuReverseSynthesisCandidateWorkflow(
+    const ArtifactRootReference &dataflow, const ResolvedConfig &baseConfig,
+    const std::optional<ArtifactRootReference> &policyBundle,
+    const ArtifactStore &store) {
   if (!baseConfig.dse.planNodes.empty())
     return invalid("base ResolvedConfig already owns a DSE invocation plan");
   if (llvm::Error error = registerFuReverseSynthesisCandidateGenerator())
@@ -204,12 +206,14 @@ buildFuReverseSynthesisCandidateWorkflow(const ArtifactRootReference &dataflow,
           techConfig->digest()},
       GeneratePlanNodeDefinition{
           rootCompleteSpatialPnrCandidateGeneratorDescriptor().reference(),
-          {techMappings, module, timing},
+          {techMappings, module, timing,
+           spatialPolicyBundlePlanInput(policyBundle)},
           spatialConfig->canonicalViewBytes().vec(),
           spatialConfig->digest()},
       GeneratePlanNodeDefinition{
           rootCompleteSpatialPnrCandidateGeneratorDescriptor().reference(),
-          {jointTechMapping, module, timing},
+          {jointTechMapping, module, timing,
+           spatialPolicyBundlePlanInput(policyBundle)},
           spatialConfig->canonicalViewBytes().vec(),
           spatialConfig->digest()},
       GeneratePlanNodeDefinition{

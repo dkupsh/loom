@@ -50,12 +50,11 @@ enum InputSlot : std::uint32_t {
   TechMappingCandidatesInput,
   FabricInput,
   PhysicalTimingProfileInput,
+  PolicyBundleInput,
   InputSlotCount,
-  PolicyBundleInput = InputSlotCount,
-  StagedInputSlotCount,
 };
 
-constexpr std::array<CandidateGeneratorInputSlotDescriptor, InputSlotCount>
+const std::array<CandidateGeneratorInputSlotDescriptor, InputSlotCount>
     inputSlots = {{
         {CandidateGeneratorInputSlotRef(TechMappingCandidatesInput),
          "tech_mapping", PlanValueRole::CandidateSet,
@@ -68,23 +67,16 @@ constexpr std::array<CandidateGeneratorInputSlotDescriptor, InputSlotCount>
          "physical_timing_profile", PlanValueRole::CandidateSet,
          &::loom::fabric::fabricPhysicalTimingProfileArtifactSchema,
          PlanValueCardinality::ExactlyOne},
+        spatialPolicyBundleInputSlot(
+            CandidateGeneratorInputSlotRef(PolicyBundleInput)),
     }};
 
-constexpr std::array<CandidateGeneratorOutputSlotDescriptor, 1> outputSlots = {
+const std::array<CandidateGeneratorOutputSlotDescriptor, 2> outputSlots = {
     {{CandidateGeneratorOutputSlotRef(0), "spatial_mapping",
       PlanValueRole::CandidateSet, &::loom::mapping::mappingArtifactSchema,
-      PlanValueCardinality::FiniteSet}}};
-
-const std::array<CandidateGeneratorInputSlotDescriptor, StagedInputSlotCount>
-    stagedInputSlots = {inputSlots[TechMappingCandidatesInput],
-                        inputSlots[FabricInput],
-                        inputSlots[PhysicalTimingProfileInput],
-                        spatialPolicyBundleInputSlot(
-                            CandidateGeneratorInputSlotRef(PolicyBundleInput))};
-
-const std::array<CandidateGeneratorOutputSlotDescriptor, 2> stagedOutputSlots =
-    {outputSlots[0], spatialCorrectionTraceOutputSlotDescriptor(
-                         PlanValueCardinality::FiniteSet)};
+      PlanValueCardinality::FiniteSet},
+     spatialCorrectionTraceOutputSlotDescriptor(
+         PlanValueCardinality::FiniteSet)}};
 
 llvm::Error validateConfig(llvm::ArrayRef<std::uint8_t> bytes,
                            const ComponentViewDigest &digest) {
@@ -100,8 +92,7 @@ llvm::Error validateGraphBoundaryFeedback(
     llvm::ArrayRef<std::uint8_t> bytes,
     llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
     const ArtifactStore &store) {
-  if ((inputs.size() != InputSlotCount &&
-       inputs.size() != StagedInputSlotCount) ||
+  if (inputs.size() != InputSlotCount ||
       inputs[FabricInput].artifacts.size() != 1)
     return llvm::createStringError(
         llvm::inconvertibleErrorCode(),
@@ -122,7 +113,7 @@ const CandidateGeneratorOwnerFeedbackPayloadContract feedbackContract{
 const CandidateGeneratorDescriptor descriptor{
     rootCompleteSpatialPnrCandidateGeneratorKind,
     "mapping.root_complete_spatial_pnr",
-    "loom.mapping.root_complete_spatial_pnr.generator.v35",
+    "loom.mapping.root_complete_spatial_pnr.generator.v36",
     inputSlots,
     outputSlots,
     ResolvedDseConfigViewContract{
@@ -133,25 +124,6 @@ const CandidateGeneratorDescriptor descriptor{
     nullptr,
     ProviderForm::InProcess,
     &feedbackContract,
-};
-
-const CandidateGeneratorDescriptor stagedDescriptor{
-    rootCompleteSpatialPnrCandidateGeneratorKind,
-    "mapping.root_complete_spatial_pnr",
-    "loom.mapping.root_complete_spatial_pnr.generator.v36",
-    stagedInputSlots,
-    stagedOutputSlots,
-    ResolvedDseConfigViewContract{
-        ::loom::pnr::resolvedSpatialPnrConfigSchemaDescriptorBytes(),
-        validateConfig},
-    CandidateGeneratorDeterminism::Deterministic,
-    pnrCandidateGeneratorWorkUnits,
-    nullptr,
-    ProviderForm::InProcess,
-    &feedbackContract,
-    nullptr,
-    nullptr,
-    CandidateGeneratorRegistry::Staged,
 };
 
 CandidateGeneratorIncompleteReason adaptUnverifiedInfeasibility(
@@ -551,9 +523,8 @@ std::size_t selectCandidateForFirstVerified(
   return selected;
 }
 
-/// The SpatialCorrectionTrace roots of every Spatial invocation; engaged
-/// exactly when the binding selects the staged descriptor shape.
-using CorrectionTraceOutputs = std::optional<std::vector<ArtifactRootReference>>;
+/// The SpatialCorrectionTrace roots of every Spatial invocation.
+using CorrectionTraceOutputs = std::vector<ArtifactRootReference>;
 
 void bindOutputs(std::vector<ArtifactRootReference> outputs,
                  const CorrectionTraceOutputs &traces,
@@ -569,8 +540,7 @@ void bindOutputs(std::vector<ArtifactRootReference> outputs,
         {},
         {}});
   bindings.push_back({CandidateGeneratorOutputSlotRef(0), std::move(outputs)});
-  if (traces)
-    bindSpatialCorrectionTraceOutput(*traces, bindings, lineage);
+  bindSpatialCorrectionTraceOutput(traces, bindings, lineage);
 }
 
 CompletedCandidateGeneratorResult
@@ -694,22 +664,15 @@ struct RootCompleteCorrection final {
 
 llvm::Expected<CandidateGeneratorProviderResult> runRootCompleteProvider(
     llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
-    const ::loom::pnr::ResolvedPnrConfigView &config, bool staged,
+    const ::loom::pnr::ResolvedPnrConfigView &config,
     const ArtifactStore &store,
     const CandidateGeneratorInvocationView &invocation,
     const RootCompleteCorrection &correction) {
   CorrectionTraceOutputs traces;
-  if (staged)
-    traces.emplace();
   const bool learned = config.policy().search.correctionPolicy() != nullptr;
   const bool firstVerifiedCandidate =
       config.policy().search.completionGoal ==
       ResolvedPnrCompletionGoal::FirstVerifiedCandidate;
-  // The public registry shape has no policy input for learned correction.
-  if (learned && !correction.policy && !correction.replay)
-    return CandidateGeneratorProviderResult{
-        incomplete(CandidateGeneratorIncompleteReason::Unsupported, {}, traces),
-        spatialPnrCandidateGeneratorWorkSummary({})};
 
   auto fabric = ::loom::fabric::importEntireFabricRoot(
       inputBindings[FabricInput].artifacts.front(), store);
@@ -1382,8 +1345,8 @@ llvm::Expected<CandidateGeneratorProviderResult> runRootCompleteProvider(
     if (const std::optional<ArtifactRootReference> trace =
             correction.replay ? prepared.recordedTrace
                               : spatialCorrectionTraceOf(outcome);
-        trace && traces)
-      traces->push_back(*trace);
+        trace)
+      traces.push_back(*trace);
     if (prepared.canonicalSeed && prepared.canonicalSeed->consumed)
       ++activeProblemCacheStatistics.rankSeedHandoffConsumedCount;
     const auto invocationWorkSummary = std::visit(
@@ -1753,23 +1716,20 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(
   auto config = adoptConfig(binding);
   if (!config)
     return config.takeError();
-  const bool staged = binding.descriptorRef() == stagedDescriptor.reference();
   RootCompleteCorrection correction;
-  if (staged) {
-    constexpr CandidateGeneratorInputSlotRef slot(PolicyBundleInput);
-    auto policy = admitSpatialPolicyBundle(
-        *config, invocation.adoptedBundles(slot), slot);
-    if (!policy)
-      return policy.takeError();
-    if (*policy)
-      correction.policy.emplace(::loom::pnr::SpatialPnrCorrectionInputs{
-          std::move(**policy), std::nullopt, {}});
-  }
-  return runRootCompleteProvider(inputBindings, *config, staged, store,
-                                 invocation, correction);
+  constexpr CandidateGeneratorInputSlotRef slot(PolicyBundleInput);
+  auto policy =
+      admitSpatialPolicyBundle(*config, invocation.adoptedBundles(slot), slot);
+  if (!policy)
+    return policy.takeError();
+  if (*policy)
+    correction.policy.emplace(::loom::pnr::SpatialPnrCorrectionInputs{
+        std::move(**policy), std::nullopt, {}});
+  return runRootCompleteProvider(inputBindings, *config, store, invocation,
+                                 correction);
 }
 
-/// Lineage replay of one staged kind 7 invocation under LearnedCorrection.
+/// Lineage replay of one kind 7 invocation under LearnedCorrection.
 /// The adapter's freeze, static checks, ranking, and traversal are
 /// deterministic, and each nested Spatial invocation replays the recorded
 /// trace of its TechMapping without adopting the bundle.
@@ -1798,7 +1758,7 @@ replayRootCompleteProvider(
     return traces.takeError();
   RootCompleteCorrection correction;
   correction.replay = &*traces;
-  auto replayed = runRootCompleteProvider(inputBindings, *config, true, store,
+  auto replayed = runRootCompleteProvider(inputBindings, *config, store,
                                           invocation, correction);
   if (!replayed)
     return replayed.takeError();
@@ -1810,32 +1770,20 @@ replayRootCompleteProvider(
 
 const CandidateGeneratorProvider provider{
     descriptor.reference(),
-    CandidateGeneratorInProcessProvider{invokeRootCompleteProvider}};
-
-const CandidateGeneratorProvider stagedProvider{
-    stagedDescriptor.reference(),
     CandidateGeneratorInProcessProvider{invokeRootCompleteProvider,
                                         replayRootCompleteProvider}};
 
 } // namespace
 
 const CandidateGeneratorDescriptor &
-rootCompleteSpatialPnrCandidateGeneratorDescriptor(
-    CandidateGeneratorRegistry registry) {
-  return registry == CandidateGeneratorRegistry::Staged ? stagedDescriptor
-                                                        : descriptor;
+rootCompleteSpatialPnrCandidateGeneratorDescriptor() {
+  return descriptor;
 }
 
 llvm::Error registerRootCompleteSpatialPnrCandidateGenerator() {
-  for (const auto &[registered, implementation] :
-       {std::pair(&descriptor, &provider),
-        std::pair(&stagedDescriptor, &stagedProvider)}) {
-    if (llvm::Error error = registerCandidateGeneratorDescriptor(*registered))
-      return error;
-    if (llvm::Error error = registerCandidateGeneratorProvider(*implementation))
-      return error;
-  }
-  return llvm::Error::success();
+  if (llvm::Error error = registerCandidateGeneratorDescriptor(descriptor))
+    return error;
+  return registerCandidateGeneratorProvider(provider);
 }
 
 llvm::Expected<std::vector<CandidateGeneratorInputBinding>>
@@ -1843,43 +1791,32 @@ bindRootCompleteSpatialPnrCandidateGeneratorInputs(
     llvm::ArrayRef<ArtifactRootReference> techMappingCandidates,
     const ArtifactRootReference &fabric,
     const ArtifactRootReference &physicalTimingProfile,
-    const std::optional<ArtifactRootReference> &policyBundle,
-    CandidateGeneratorRegistry registry) {
+    const std::optional<ArtifactRootReference> &policyBundle) {
   if (llvm::Error error = registerRootCompleteSpatialPnrCandidateGenerator())
     return std::move(error);
-  const CandidateGeneratorDescriptor &selected =
-      rootCompleteSpatialPnrCandidateGeneratorDescriptor(registry);
   std::vector<CandidateGeneratorInputBinding> bindings = {
       {CandidateGeneratorInputSlotRef(TechMappingCandidatesInput),
        techMappingCandidates.vec()},
       {CandidateGeneratorInputSlotRef(FabricInput), {fabric}},
       {CandidateGeneratorInputSlotRef(PhysicalTimingProfileInput),
        {physicalTimingProfile}},
+      {CandidateGeneratorInputSlotRef(PolicyBundleInput),
+       policyBundle ? std::vector{*policyBundle}
+                    : std::vector<ArtifactRootReference>{}},
   };
-  if (selected.findInputSlot(CandidateGeneratorInputSlotRef(PolicyBundleInput)))
-    bindings.push_back({CandidateGeneratorInputSlotRef(PolicyBundleInput),
-                        policyBundle ? std::vector{*policyBundle}
-                                     : std::vector<ArtifactRootReference>{}});
-  else if (policyBundle)
-    return llvm::createStringError(
-        llvm::inconvertibleErrorCode(),
-        "root_complete_spatial_pnr_generator_invalid: the selected registry "
-        "shape has no policy_bundle slot");
   if (llvm::Error error = validateCandidateGeneratorInputBindings(
-          selected.reference(), bindings))
+          descriptor.reference(), bindings))
     return std::move(error);
   return bindings;
 }
 
 llvm::Expected<ResolvedCandidateGeneratorBinding>
 resolveRootCompleteSpatialPnrCandidateGeneratorBinding(
-    const ::loom::pnr::ResolvedPnrConfigView &config,
-    CandidateGeneratorRegistry registry) {
+    const ::loom::pnr::ResolvedPnrConfigView &config) {
   if (llvm::Error error = registerRootCompleteSpatialPnrCandidateGenerator())
     return std::move(error);
   return ResolvedCandidateGeneratorBinding::get(
-      rootCompleteSpatialPnrCandidateGeneratorDescriptor(registry).reference(),
-      config.canonicalViewBytes(), config.digest());
+      descriptor.reference(), config.canonicalViewBytes(), config.digest());
 }
 
 } // namespace loom::dse

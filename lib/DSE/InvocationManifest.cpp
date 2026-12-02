@@ -606,12 +606,9 @@ decodeGeneratorBinding(Decoder &decoder) {
   auto minor = decoder.u32("generator descriptor schema minor");
   if (!minor)
     return minor.takeError();
-  const std::optional<CandidateGeneratorRegistry> registry =
-      *schema == candidateGeneratorDescriptorSchema.identity
-          ? findCandidateGeneratorRegistry(
-                {candidateGeneratorDescriptorSchema.identity, {*major, *minor}})
-          : std::nullopt;
-  if (!registry)
+  if (*schema != candidateGeneratorDescriptorSchema.identity ||
+      SchemaVersion{*major, *minor} !=
+          candidateGeneratorDescriptorSchema.version)
     return invalid("unsupported candidate-generator descriptor schema");
   auto kind = decoder.u32("generator descriptor kind");
   if (!kind)
@@ -623,7 +620,7 @@ decodeGeneratorBinding(Decoder &decoder) {
   if (!digest)
     return digest.takeError();
   auto reference = CandidateGeneratorDescriptorRef::get(
-      candidateGeneratorRegistrySchema(*registry), CandidateGeneratorKind(*kind));
+      candidateGeneratorDescriptorSchema, CandidateGeneratorKind(*kind));
   if (!reference)
     return reference.takeError();
   return ResolvedCandidateGeneratorBinding::get(*reference, *config, *digest);

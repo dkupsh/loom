@@ -1233,8 +1233,8 @@ llvm::Expected<int> run() {
         fuReverseSynthesisDataflow, artifacts);
     if (!dataflow)
       return dataflow.takeError();
-    auto workflow =
-        buildFuReverseSynthesisCandidateWorkflow(*dataflow, *config, artifacts);
+    auto workflow = buildFuReverseSynthesisCandidateWorkflow(
+        *dataflow, *config, std::nullopt, artifacts);
     if (!workflow) {
       std::optional<FuReverseSynthesisFailure> failure;
       std::string diagnostic;
@@ -1303,7 +1303,7 @@ llvm::Expected<int> run() {
       return policy.takeError();
     auto plan = buildJointDesignExplorationPlan(
         {std::move(applicationScopes), std::move(*systems)}, *timingProfiles,
-        *policy, *config, artifacts);
+        *policy, *config, std::nullopt, artifacts);
     if (!plan)
       return plan.takeError();
     std::vector<ArtifactRootReference> jointInputs =

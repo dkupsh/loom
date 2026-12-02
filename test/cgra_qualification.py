@@ -264,6 +264,7 @@ _SPATIAL_PNR_WORK_UNITS = (
     "proposal_per_movable_decision",
     "exact_repair_region_decision",
     "exact_repair_solver_call",
+    "correction_step",
 )
 
 

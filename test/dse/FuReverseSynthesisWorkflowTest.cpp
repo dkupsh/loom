@@ -281,19 +281,19 @@ int main(int argc, char **argv) {
       take(dataflow::publishCanonicalDataflow(rootless, store));
   requireTypedReachabilityRejection(
       loom::dse::buildFuReverseSynthesisCandidateWorkflow(
-          rootlessReference, workflowConfig(), store));
+          rootlessReference, workflowConfig(), std::nullopt, store));
   auto partiallyRooted = partiallyRootedAddSubProgram(context);
   const auto partiallyRootedReference =
       take(dataflow::publishCanonicalDataflow(partiallyRooted, store));
   requireTypedReachabilityRejection(
       loom::dse::buildFuReverseSynthesisCandidateWorkflow(
-          partiallyRootedReference, workflowConfig(), store));
+          partiallyRootedReference, workflowConfig(), std::nullopt, store));
 
   auto program = loadDataflow(context, argv[1]);
   const auto programReference =
       take(dataflow::publishCanonicalDataflow(program, store));
   auto workflow = take(loom::dse::buildFuReverseSynthesisCandidateWorkflow(
-      programReference, workflowConfig(), store));
+      programReference, workflowConfig(), std::nullopt, store));
   auto configView =
       take(loom::dse::projectResolvedDseConfigView(workflow.resolvedConfig()));
   const auto storedConfig = take(
