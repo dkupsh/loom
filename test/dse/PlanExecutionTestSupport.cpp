@@ -239,7 +239,8 @@ generate(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
             CandidateGeneratorOutputSlotRef(0),
             candidate,
             {},
-            {}}}},
+            {},
+            planExecutionLineageRank}}},
       {{CandidateGeneratorWorkUnitRef(0), 1, 1}}};
 }
 

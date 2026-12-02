@@ -194,7 +194,8 @@ llvm::Error validateDecisionPayload(
 }
 
 const CandidateGeneratorOwnerLineagePayloadContract lineageContract{
-    frontend::structuredScheduleDecisionSchemaBytes(), validateDecisionPayload};
+    frontend::structuredScheduleDecisionSchemaBytes(), validateDecisionPayload,
+    CandidateLineageContentOrder::GeneratorRanked};
 
 const CandidateGeneratorDescriptor descriptor{
     structuredScheduleCandidateGeneratorKind,

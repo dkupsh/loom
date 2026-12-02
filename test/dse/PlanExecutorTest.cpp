@@ -139,6 +139,34 @@ void testParallelExecutionAndTerminalReplay(const ArtifactStore &store,
   const auto recoveredRecords = take(reopened.workUnits());
   if (recoveredRecords.size() != records.size())
     fail("reopen renumbered or duplicated stable work keys");
+  for (const GenerateInvocationRecord &invocation :
+       std::get<CompletedDsePlanExecution>(recovered).generateInvocations())
+    for (const CandidateGeneratorLineageEdge &edge : invocation.lineageEdges)
+      if (edge.rank != planExecutionLineageRank)
+        fail("finalized-work recovery lost a generator-declared lineage rank");
+
+  // A record version from before generator-declared lineage ranks is refused
+  // with the typed version error before its bytes are read.
+  const GenerateInvocationRecord &firstInvocation =
+      completed->generateInvocations().front();
+  auto unranked = importCandidateGeneratorFinalizedWorkRecord(
+      SchemaVersion{candidateGeneratorFinalizedWorkRecordSchemaVersion.major,
+                    candidateGeneratorFinalizedWorkRecordSchemaVersion.minor -
+                        1},
+      records.front().finalizedWorkRecord->payloadDigest, reopened.runKey(),
+      records.front().key, firstInvocation.inputBindings,
+      firstInvocation.generatorBinding, store, blobs);
+  if (unranked)
+    fail("recovery importer admitted a record without lineage ranks");
+  bool typedRefusal = false;
+  llvm::handleAllErrors(
+      unranked.takeError(),
+      [&](const LineageRecordVersionError &error) {
+        typedRefusal = error.predatesLineageRanks();
+      },
+      [](const llvm::ErrorInfoBase &) {});
+  if (!typedRefusal)
+    fail("recovery importer did not refuse an unranked record by version");
   for (std::size_t index = 0; index != records.size(); ++index)
     if (!(recoveredRecords[index].key == records[index].key) ||
         recoveredRecords[index].finalizedOutputs !=

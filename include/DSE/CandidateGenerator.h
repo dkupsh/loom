@@ -185,12 +185,24 @@ struct CandidateGeneratorWorkUnitSummary final {
   }
 };
 
+/// Whether a generator's lineage edges define the plan's content order for
+/// bounded cuts. A generator whose declared ranks and typed decisions express
+/// its own search order declares `GeneratorRanked`; every other generator's
+/// outputs carry no content key, so cuts over them stay in artifact identity
+/// order.
+enum class CandidateLineageContentOrder : std::uint8_t {
+  Unordered,
+  GeneratorRanked,
+};
+
 struct CandidateGeneratorOwnerLineagePayloadContract final {
   llvm::ArrayRef<std::uint8_t> schemaDescriptorBytes;
   llvm::Error (*validateCanonical)(
       llvm::ArrayRef<std::uint8_t>, const ArtifactRootReference &output,
       llvm::ArrayRef<ArtifactRootReference> canonicalParents,
       const ArtifactStore &store);
+  CandidateLineageContentOrder contentOrder =
+      CandidateLineageContentOrder::Unordered;
 };
 
 /// Descriptor-owned validation for one invocation-local hardware-demand or
@@ -497,6 +509,42 @@ struct CandidateGeneratorLineageEdge final {
            lhs.ownerPayload == rhs.ownerPayload && lhs.rank == rhs.rank;
   }
 };
+
+/// Refusal of a persisted record that carries lineage edges, such as an
+/// InvocationManifest or a finalized-work recovery record, whose schema
+/// version is not the current one. An earlier minor version of the current
+/// major predates generator-declared lineage ranks: its ranks cannot be
+/// reconstructed without rerunning the generator, so it is never imported.
+class LineageRecordVersionError final
+    : public llvm::ErrorInfo<LineageRecordVersionError> {
+public:
+  static char ID;
+
+  LineageRecordVersionError(std::string schemaIdentity, SchemaVersion found,
+                            SchemaVersion current)
+      : schemaIdentity_(std::move(schemaIdentity)), found_(found),
+        current_(current) {}
+
+  llvm::StringRef schemaIdentity() const { return schemaIdentity_; }
+  SchemaVersion found() const { return found_; }
+  SchemaVersion current() const { return current_; }
+  bool predatesLineageRanks() const {
+    return found_.major == current_.major && found_.minor < current_.minor;
+  }
+
+  void log(llvm::raw_ostream &os) const override;
+  std::error_code convertToErrorCode() const override;
+
+private:
+  std::string schemaIdentity_;
+  SchemaVersion found_;
+  SchemaVersion current_;
+};
+
+/// Admits exactly the current version of one lineage-carrying record schema.
+llvm::Error admitLineageRecordVersion(llvm::StringRef schemaIdentity,
+                                      SchemaVersion found,
+                                      SchemaVersion current);
 
 /// Descriptor-owned closure across all canonical output slots and lineage
 /// edges. Per-slot cardinality and per-edge payload validation remain generic;

@@ -92,7 +92,7 @@ llvm::Error validateDecisionPayload(
 
 const CandidateGeneratorOwnerLineagePayloadContract lineageContract{
     frontend::structuredExecutionShapeDecisionSchemaBytes(),
-    validateDecisionPayload};
+    validateDecisionPayload, CandidateLineageContentOrder::GeneratorRanked};
 
 const CandidateGeneratorDescriptor descriptor{
     structuredExecutionShapeCandidateGeneratorKind,

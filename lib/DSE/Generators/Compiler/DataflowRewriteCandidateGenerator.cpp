@@ -422,7 +422,8 @@ dataflowRewriteCandidateGeneratorDescriptor() {
 const CandidateGeneratorOwnerLineagePayloadContract &
 dataflowRewriteCandidateLineagePayloadContract() {
   static const CandidateGeneratorOwnerLineagePayloadContract contract{
-      dataflow::dataflowRewriteDecisionSchemaBytes(), validateDecisionPayload};
+      dataflow::dataflowRewriteDecisionSchemaBytes(), validateDecisionPayload,
+      CandidateLineageContentOrder::GeneratorRanked};
   return contract;
 }
 

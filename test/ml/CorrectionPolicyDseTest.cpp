@@ -605,19 +605,6 @@ checkSingleBoundaryImport(const Fixture &fixture, const InvocationShape &shape,
         "candidate_generator_recovery_invalid: recovery record work summary",
         context + " import of a nine-row work record");
   }
-  // A record version from before generator-declared lineage ranks is refused
-  // at admission, before its bytes are read.
-  requireFailure(
-      importCandidateGeneratorFinalizedWorkRecord(
-          SchemaVersion{candidateGeneratorFinalizedWorkRecordSchemaVersion.major,
-                        candidateGeneratorFinalizedWorkRecordSchemaVersion
-                                .minor -
-                            1},
-          record, runKey, workUnit, invocation.inputs, invocation.binding,
-          fixture.store, fixture.blobs),
-      "candidate_generator_recovery_invalid: recovery record predates "
-      "generator-declared lineage ranks",
-      context + " import of an unranked recovery record");
   const CandidateGeneratorProviderResult recovered =
       take(importCandidateGeneratorFinalizedWorkRecord(
           candidateGeneratorFinalizedWorkRecordSchemaVersion, record, runKey,

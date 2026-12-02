@@ -765,7 +765,8 @@ its declared ranks.
 
 Changing only artifact identities, for example by defining a placeholder,
 merging constants in a different order, or renaming values, therefore cannot
-move a cut. Source scope ordinals may shift when operations are added or
+move a cut between candidates whose derivations differ. Distinct exact plan
+inputs have the equal empty lineage and still tie-break by identity. Source scope ordinals may shift when operations are added or
 removed elsewhere, but their relative order is preserved, so the selected set
 does not change. Published candidate bytes and identities are unaffected.
 
@@ -1291,9 +1292,11 @@ without `afn`, or absence of an admitted concrete capability makes that
 selected-Spatial candidate non-finalizable.
 
 The generator visits its input candidates in content order and allocates its
-output grant and materialization bound in that order. Its implementation
-semantic identity is
-`loom.compiler.structured_special_math_accuracy.generator.v3`.
+output grant and materialization bound in that order. A mechanical closure of
+one input is a `MechanicalDerivation` that names that input as its one parent,
+so the closure orders with its own parent and never inherits another input's
+lineage. Its implementation semantic identity is
+`loom.compiler.structured_special_math_accuracy.generator.v4`.
 
 SpecialMathAccuracy is not an ExecutionShape choice. It does not replace an
 actor with a different operation graph, and it cannot be delayed to a

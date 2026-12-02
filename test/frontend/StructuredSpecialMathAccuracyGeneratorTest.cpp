@@ -688,9 +688,10 @@ void strictClosureIsMechanical() {
   const auto &edge = completed->lineageEdges.front();
   if (edge.kind !=
           loom::dse::CandidateGeneratorLineageEdgeKind::MechanicalDerivation ||
-      !edge.parents.empty() || !edge.ownerPayload.empty() ||
+      edge.parents != std::vector<loom::ArtifactRootReference>{parentReference} ||
+      !edge.ownerPayload.empty() ||
       edge.output != completed->outputBindings.front().artifacts.front())
-    fail("strict closure did not use mechanical lineage");
+    fail("strict closure did not name its Structured parent");
 
   auto child = take(loom::frontend::importStructuredProgram(
       completed->outputBindings.front().artifacts.front(), store));

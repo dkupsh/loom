@@ -195,6 +195,9 @@ ArtifactRootReference publish(const ArtifactStore &store,
   return {schema.identity.str(), schema.version, identity};
 }
 
+/// A nonzero generator-declared rank the manifest must carry unchanged.
+constexpr std::uint64_t fixtureLineageRank = 3;
+
 llvm::Expected<CandidateGeneratorProviderResult>
 generate(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
          const ResolvedCandidateGeneratorBinding &, const ArtifactStore &store,
@@ -209,7 +212,8 @@ generate(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
               CandidateGeneratorOutputSlotRef(0),
               candidate,
               {},
-              {}}}},
+              {},
+              fixtureLineageRank}}},
         {{CandidateGeneratorWorkUnitRef(0), 4, 1}}};
   return CandidateGeneratorProviderResult{
       CompletedCandidateGeneratorResult{
@@ -218,7 +222,8 @@ generate(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
             CandidateGeneratorOutputSlotRef(0),
             candidate,
             {},
-            {}}}},
+            {},
+            fixtureLineageRank}}},
       {{CandidateGeneratorWorkUnitRef(0), inputBindings.size(), 1}}};
 }
 
@@ -606,6 +611,11 @@ void testOperationalObservationCompatibility(const ArtifactStore &store,
       adoptedAbsent.canonicalBytes() != absent.canonicalBytes() ||
       adoptedAbsent.operationalObservations())
     fail("schema 1.1 operational observations did not round-trip exactly");
+  for (const auto &record : adoptedPresent.generateRecords())
+    for (const CandidateGeneratorLineageEdge &edge :
+         record.invocation.lineageEdges)
+      if (edge.rank != fixtureLineageRank)
+        fail("manifest import lost a generator-declared lineage rank");
 
   const auto *absentSelection =
       std::get_if<InvocationCompletedSelection>(&absent.outcome());
@@ -630,8 +640,15 @@ void testOperationalObservationCompatibility(const ArtifactStore &store,
       adoptInvocationManifest(unranked, fixture.config, store, blobs);
   if (refusedUnranked)
     fail("manifest importer admitted a manifest without lineage ranks");
-  requireErrorContains(refusedUnranked.takeError(),
-                       "predates generator-declared lineage ranks");
+  bool typedRefusal = false;
+  llvm::handleAllErrors(
+      refusedUnranked.takeError(),
+      [&](const LineageRecordVersionError &error) {
+        typedRefusal = error.predatesLineageRanks();
+      },
+      [](const llvm::ErrorInfoBase &) {});
+  if (!typedRefusal)
+    fail("manifest importer did not refuse an unranked manifest by version");
 
   InvocationManifest resumedAbsent = take(InvocationManifest::get(
       makeClosure(fixture, store, {fixture.source}), 9,

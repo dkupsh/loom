@@ -327,18 +327,13 @@ decodeWorkSummary(Decoder &decoder) {
   return summary;
 }
 
-/// Admits only the current record version. A 1.x record before it predates
-/// generator-declared lineage ranks and is refused before anything replays.
+/// Admits only the current record version; any other, including a record
+/// from before generator-declared lineage ranks, is refused before anything
+/// replays.
 llvm::Error admitRecordVersion(SchemaVersion version) {
-  if (version == candidateGeneratorFinalizedWorkRecordSchemaVersion)
-    return llvm::Error::success();
-  if (version.major ==
-          candidateGeneratorFinalizedWorkRecordSchemaVersion.major &&
-      version.minor <
-          candidateGeneratorFinalizedWorkRecordSchemaVersion.minor)
-    return invalid("recovery record predates generator-declared lineage "
-                   "ranks");
-  return invalid("recovery record schema version is unsupported");
+  return admitLineageRecordVersion(
+      candidateGeneratorFinalizedWorkRecordSchemaIdentity, version,
+      candidateGeneratorFinalizedWorkRecordSchemaVersion);
 }
 
 std::vector<std::uint8_t>

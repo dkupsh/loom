@@ -118,7 +118,7 @@ llvm::Error validateDecisionPayload(
 
 const CandidateGeneratorOwnerLineagePayloadContract lineageContract{
     frontend::structuredMemoryCommunicationDecisionSchemaBytes(),
-    validateDecisionPayload};
+    validateDecisionPayload, CandidateLineageContentOrder::GeneratorRanked};
 
 const CandidateGeneratorDescriptor descriptor{
     structuredMemoryCommunicationCandidateGeneratorKind,

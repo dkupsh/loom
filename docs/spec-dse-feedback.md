@@ -1472,6 +1472,7 @@ CandidateGeneratorLineageContribution =
     MechanicalDerivation {
       output_slot
       output: ArtifactRootReference
+      parents: canonical set<ArtifactRootReference>  // may be empty
       rank: uint64
     }
   | CandidateDecision {
@@ -1483,8 +1484,11 @@ CandidateGeneratorLineageContribution =
     }
 ```
 
-`MechanicalDerivation` derives its one output from the enclosing exact inputs
-and resolved producer binding. `CandidateDecision` derives its one child from
+`MechanicalDerivation` derives its one output without a typed decision. With
+an empty parent set it derives from the enclosing exact inputs and resolved
+producer binding; a nonempty parent set names the inputs or targets it
+actually derives from, such as the one Structured program a Special Math
+closure normalizes. `CandidateDecision` derives its one child from
 its canonical parent set and the exact descriptor-owned typed decision bytes.
 `rank` is the generator-declared content rank of the derivation: its position
 in the generator's own search order. The generator that computes a rank is its
@@ -1547,9 +1551,10 @@ Every lineage edge names its exact descriptor output slot. Its target must
 match that slot's exact schema, be independently and durably published, and
 either occur in that slot's output binding or be a parent of another lineage
 edge in the same invocation. Every CandidateDecision parent must be an exact
-invocation input or another edge target. The resulting dependency graph is
-acyclic; every edge is rooted in the exact invocation inputs or a
-MechanicalDerivation, and every internal target reaches a returned output.
+invocation input or another edge target, and so must every parent a
+MechanicalDerivation names. The resulting dependency graph is acyclic; every
+edge is rooted in the exact invocation inputs, directly or through its
+parents, and every internal target reaches a returned output.
 Every finalized output member that is not an exact retained input requires at
 least one rooted lineage edge, including a member retained by an incomplete
 invocation. Completely identical edges are deduplicated.
@@ -1562,7 +1567,8 @@ Generate records are ordered by `PlanNodeRef` rather than completion time and
 duplicate refs are invalid. Artifact sets use Common's canonical root-reference
 order. Lineage edges use edge-kind, output-slot, output-reference, canonical
 parent-reference set, and canonical owner-payload bytes in that order; the
-parent and payload fields are empty for MechanicalDerivation. Descriptor role,
+payload field is empty for MechanicalDerivation, whose parent set may be
+empty. Descriptor role,
 schema, and cardinality fields are recovered from the exact descriptor and are
 not copied into the manifest.
 
@@ -1666,24 +1672,32 @@ outcome, output cardinality, ordinary completion, or a Promote result.
 
 ### Candidate Content Order
 
-Every bound that keeps a prefix of a candidate set orders that set by content,
-never by artifact identity alone. An identity-only change, such as a
-semantics-preserving rewrite of a parent program's bytes, therefore cannot
-change which candidates survive a bound. One owner,
+A Pre-Mapping bound that keeps a prefix of a candidate set orders that set by
+content, never by artifact identity alone. One owner,
 `CompletedDsePlanExecution::contentOrder`, derives the order from the
-invocation records it already holds:
+invocation records it already holds. Only a generator whose owner lineage
+payload contract declares `CandidateLineageContentOrder::GeneratorRanked`
+contributes lineage steps; the Pre-Mapping generators (Structured Ownership,
+Execution Shape, Schedule, Memory Communication, Special Math Accuracy, and
+Dataflow Rewrite) declare it. Outputs of every other generator keep the empty
+lineage, so cuts over Mapping and Fabric candidates, including the System
+join over several module producers, stay in artifact identity order.
 
 ```text
 CandidateLineageStep = (plan_node_ordinal: uint64, rank: uint64,
                         decision: owner_payload bytes)
 CandidateLineage     = sequence<CandidateLineageStep>
 
-lineage(exact plan input)  = empty
-lineage(generated output)  = min over the output's lineage edges of
-                               concat(sorted lineage(parent) for each parent)
-                               ++ (producing plan node, edge rank,
-                                   edge owner_payload)
-content order              = (lineage lexicographic, ArtifactRootReference)
+lineage(exact plan input)        = empty
+lineage(output of an unranked    = empty
+        generator)
+lineage(output of a ranked       = min over the output's lineage edges of
+        generator)                   concat(sorted lineage(parent) for each
+                                            parent of the edge)
+                                     ++ (producing plan node, edge rank,
+                                         edge owner_payload)
+content order                    = (lineage lexicographic,
+                                    ArtifactRootReference)
 ```
 
 A step compares by plan node ordinal, then by the generator-declared rank, then
@@ -1697,10 +1711,17 @@ emitted each derivation while visiting their inputs in content order. Every
 typed decision payload is a fixed-width big-endian encoding, so between equal
 ranks byte order is the decision's typed order. A parent's lineage is a
 proper prefix of each of its children's, so an unchanged parent precedes every
-derived child. A `MechanicalDerivation` edge takes every invocation input as
-its parents and contributes its plan node with an empty payload. An artifact keeps the lineage of its first derivation; a later
-node that republishes it does not move it. ArtifactRootReference decides only
-between candidates with identical lineage.
+derived child. A `MechanicalDerivation` edge contributes its plan node with an
+empty payload and descends from the parents it names; one that names no parent
+descends from every invocation input. An artifact keeps the lineage of its
+first derivation; a later node that republishes it does not move it.
+
+ArtifactRootReference decides only between candidates with identical lineage.
+The invariance therefore holds between candidates whose derivations differ:
+an identity-only change, such as a semantics-preserving rewrite of a parent
+program's bytes, cannot change which of them survive a bound. Distinct exact
+inputs all have the equal empty lineage and still tie-break by identity, as do
+outputs of unranked generators.
 
 Decision payloads may embed parent-local references, such as the parent
 identity that prefixes a `StructuredEntityRef`. Siblings share that prefix, so
@@ -1721,16 +1742,29 @@ published bytes, invocation bindings, or lineage:
 - A `TopK` Promote ranks ties through the TotalOrdering candidate key, whose
   leading field is the candidate's content rank.
 
+At diagnostic level 3 each ranked Generate node emits a
+`dse_content_ordered_generate` derived-context event listing its inputs and
+outputs in content order with their lineage steps, so the first cut whose
+survivor set changed can be located from two runs.
+
 The Pre-Mapping exploration level applies the same rule to its own frontier:
 each semantic beam state carries its coordinate ordinal followed by the
 preference rank chosen at every depth, and both beam deduplication and final
 shortlist ties compare that key before any projection or artifact identity.
+The beam and shortlist selectors (`selectPreMappingBeam` and
+`selectPreMappingShortlist`) name each survivor by its index among the
+alternatives they were given, so when two derivations converge on one
+Structured Artifact and projection, exploration continues and materializes
+exactly the derivation that was chosen, with its own lineage and planning
+record.
 
-The Mapping and Fabric levels still cut by artifact identity. Their candidates
-do not yet carry typed decisions on lineage edges, so they have no content key;
-each receives one once its candidates carry typed decisions. Known identity
+The Mapping and Fabric levels still cut by artifact identity. Their generators
+declare no content order, so their candidates have no content key; each
+receives one once its candidates carry typed, ranked decisions. Known identity
 cuts are:
 
+- The System PnR input join in `JointDesignExploration`, which bounds the
+  union of every module's SpatialMapping producers.
 - `RootCompleteSpatialPnrCandidateGenerator` `applyOutputDemand`, which keeps
   an identity-ordered prefix of placed candidates.
 - `RootCompleteTechMappingCandidateGenerator` `invokeProvider`, which bounds
@@ -2808,9 +2842,10 @@ table. Its tags preserve ordinary `Completed`, `Incomplete` with its exact
 reason, and `ProvenInfeasible` with its owner proof kind and canonical witness.
 Version 1.7 adds the generator-declared rank to every Generate lineage edge.
 Earlier versions recorded no rank, and a rank cannot be reconstructed without
-re-running the generator, so admission refuses every version before 1.7 with a
-typed "predates generator-declared lineage ranks" error rather than importing
-it with fabricated ranks.
+re-running the generator, so admission refuses every version other than 1.7
+with the typed `LineageRecordVersionError`, whose `predatesLineageRanks`
+distinguishes an earlier 1.x manifest, rather than importing it with
+fabricated ranks.
 
 ```text
 PromotionAcquisitionIncompleteReason =
@@ -2922,8 +2957,9 @@ Generate recovery-record schema. It preserves ordinary `Completed`, typed
 `ProvenInfeasible` with its owner kind and canonical witness, and `Incomplete`
 without collapsing them to output cardinality, and it records each lineage
 edge's generator-declared rank. Admission refuses versions 1.0 and 1.1, which
-predate lineage ranks, with a typed error; a refused record is not recovered
-and its work is not treated as finalized. Strict import re-encodes the record
+predate lineage ranks, and every other version with the typed
+`LineageRecordVersionError`; a refused record is not recovered and its work is
+not treated as finalized. Strict import re-encodes the record
 before accepting the bytes. It then revalidates a current proof through the
 exact descriptor-owned proof contract and resolved invocation closure.
 
@@ -3366,7 +3402,8 @@ report carries the mechanically derived all-zero dense summary.
 Each lineage contribution is the closed single-child edge shape defined by
 `Candidate Lineage and Evaluation DAG`. Its target must occur in the named
 output binding; the enclosing typed inputs and resolved generator binding are
-not repeated. `MechanicalDerivation` has no parent or owner-payload field, and
+not repeated. `MechanicalDerivation` has no owner payload and names its parents
+only when it derives from a subset of the inputs, and
 `CandidateDecision` is legal only when the exact descriptor supplies the
 corresponding owner lineage payload contract.
 

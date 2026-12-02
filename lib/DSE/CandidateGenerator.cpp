@@ -231,8 +231,14 @@ llvm::Error canonicalizeLineageEdges(
     }
 
     if (edge.kind == CandidateGeneratorLineageEdgeKind::MechanicalDerivation) {
-      if (!edge.parents.empty() || !edge.ownerPayload.empty())
-        return invalid("mechanical lineage edge has decision fields");
+      if (!edge.ownerPayload.empty())
+        return invalid("mechanical lineage edge has a decision payload");
+      for (const ArtifactRootReference &parent : edge.parents) {
+        auto stored = store.get(parent);
+        if (!stored)
+          return stored.takeError();
+        releaseFinishedImport(parent, ordinal);
+      }
       releaseFinishedImport(edge.output, ordinal);
       continue;
     }
@@ -324,15 +330,14 @@ llvm::Error canonicalizeLineageEdges(
   for (const std::size_t ordinal : topologicalOrder) {
     for (const std::size_t edgeOrdinal : producers[ordinal]) {
       const CandidateGeneratorLineageEdge &edge = edges[edgeOrdinal];
-      bool edgeIsRooted =
-          edge.kind == CandidateGeneratorLineageEdgeKind::MechanicalDerivation;
-      if (edge.kind == CandidateGeneratorLineageEdgeKind::CandidateDecision)
-        edgeIsRooted = llvm::all_of(
-            edge.parents, [&](const ArtifactRootReference &parent) {
-              if (containsReference(invocationInputs, parent))
-                return true;
-              return static_cast<bool>(rooted[producedOrdinal(parent)]);
-            });
+      // A mechanical derivation without named parents is rooted in the
+      // enclosing exact inputs; any other edge is rooted through its parents.
+      const bool edgeIsRooted =
+          llvm::all_of(edge.parents, [&](const ArtifactRootReference &parent) {
+            if (containsReference(invocationInputs, parent))
+              return true;
+            return static_cast<bool>(rooted[producedOrdinal(parent)]);
+          });
       rooted[ordinal] = rooted[ordinal] || edgeIsRooted;
     }
   }
@@ -880,6 +885,31 @@ CandidateGeneratorInvocationView::maximumOutputArtifacts(
   if (demand.slot != slot)
     return std::nullopt;
   return demand.maximumArtifacts;
+}
+
+char LineageRecordVersionError::ID;
+
+void LineageRecordVersionError::log(llvm::raw_ostream &os) const {
+  os << "lineage_record_version_refused: " << schemaIdentity_ << ' '
+     << found_.major << '.' << found_.minor;
+  if (predatesLineageRanks())
+    os << " predates generator-declared lineage ranks";
+  else
+    os << " is unsupported";
+  os << " (current " << current_.major << '.' << current_.minor << ')';
+}
+
+std::error_code LineageRecordVersionError::convertToErrorCode() const {
+  return llvm::inconvertibleErrorCode();
+}
+
+llvm::Error admitLineageRecordVersion(llvm::StringRef schemaIdentity,
+                                      SchemaVersion found,
+                                      SchemaVersion current) {
+  if (found == current)
+    return llvm::Error::success();
+  return llvm::make_error<LineageRecordVersionError>(schemaIdentity.str(),
+                                                     found, current);
 }
 
 llvm::ArrayRef<ArtifactRootReference>

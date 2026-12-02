@@ -247,7 +247,8 @@ llvm::Error validateDecisionPayload(
 }
 
 const CandidateGeneratorOwnerLineagePayloadContract lineageContract{
-    frontend::spatialOwnershipDecisionSchemaBytes(), validateDecisionPayload};
+    frontend::spatialOwnershipDecisionSchemaBytes(), validateDecisionPayload,
+    CandidateLineageContentOrder::GeneratorRanked};
 
 const CandidateGeneratorDescriptor descriptor{
     structuredOwnershipCandidateGeneratorKind,

@@ -18,6 +18,10 @@ class ArtifactStore;
 
 namespace loom::dse::test_support {
 
+/// The nonzero generator-declared rank on the fixture generator's lineage
+/// edge, so every persisted round trip carries a rank it must preserve.
+inline constexpr std::uint64_t planExecutionLineageRank = 5;
+
 struct PlanExecutionFixture final {
   ResolvedConfig config;
   ResolvedDseConfigView view;

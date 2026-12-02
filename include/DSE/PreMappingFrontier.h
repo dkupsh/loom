@@ -408,12 +408,12 @@ struct PreMappingFrontierCandidate final {
 
 struct PreMappingFrontierSelection final {
   std::vector<ArtifactRootReference> paretoFrontier;
-  std::vector<ArtifactRootReference> preferenceOrder;
-  /// Projection identities paired with `preferenceOrder`. A final Structured
-  /// Artifact may be reached by more than one planning coordinate; the
-  /// central selector keeps one objective-best representative and callers
-  /// must use this identity when recovering its lineage.
-  std::vector<ComponentViewDigest> preferenceProjectionIdentities;
+  /// Indices into the selector's input candidates, in preference order. A
+  /// final Structured Artifact may be reached by more than one derivation;
+  /// the selector keeps one representative per Artifact, and the index names
+  /// exactly that representative so callers never recover a different
+  /// derivation of the same Artifact.
+  std::vector<std::size_t> preferenceInputs;
 };
 
 /// Applies the central Objective/Pareto/TopK owners to one already bounded

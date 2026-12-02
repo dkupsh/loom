@@ -1,11 +1,14 @@
 #include "DSE/Plan.h"
 
 #include "Common/ArtifactLocalReference.h"
+#include "Common/ArtifactText.h"
+#include "Common/MappingDebugLog.h"
 #include "DSE/PlanExecutor.h"
 #include "DSE/ResolvedConfigView.h"
 
-#include "llvm/Support/raw_ostream.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
 #include <array>
@@ -1159,6 +1162,15 @@ CompletedDsePlanExecution::lineage(const ArtifactRootReference &artifact) const 
 
 void CompletedDsePlanExecution::recordLineage(
     const GenerateInvocationRecord &invocation) {
+  // Only a generator whose lineage declares a content order contributes a
+  // content key; outputs of every other generator keep the empty lineage and
+  // their cuts stay in artifact identity order.
+  const CandidateGeneratorDescriptor *descriptor =
+      invocation.generatorBinding.descriptorRef().descriptor();
+  if (!descriptor || !descriptor->ownerLineagePayload ||
+      descriptor->ownerLineagePayload->contentOrder !=
+          CandidateLineageContentOrder::GeneratorRanked)
+    return;
   std::vector<ArtifactRootReference> inputs;
   for (const CandidateGeneratorInputBinding &binding :
        invocation.inputBindings)
@@ -1189,9 +1201,10 @@ void CompletedDsePlanExecution::recordLineage(
     const auto [begin, end] = producers.equal_range(artifact);
     for (auto entry = begin; entry != end; ++entry) {
       const CandidateGeneratorLineageEdge &edge = *entry->second;
-      // A mechanical derivation descends from every invocation input.
+      // A mechanical derivation that names no parent descends from every
+      // invocation input.
       const llvm::ArrayRef<ArtifactRootReference> edgeParents =
-          edge.kind == CandidateGeneratorLineageEdgeKind::MechanicalDerivation
+          edge.parents.empty()
               ? llvm::ArrayRef<ArtifactRootReference>(inputs)
               : llvm::ArrayRef<ArtifactRootReference>(edge.parents);
       std::vector<CandidateLineage> parents;
@@ -1222,6 +1235,39 @@ void CompletedDsePlanExecution::recordLineage(
       if (!resolved.empty())
         lineages_.emplace(output, std::move(resolved));
     }
+
+  // Each content-ordered cut is traceable: the node's inputs and outputs in
+  // content order with the lineage that orders them.
+  mapping_debug::emit(
+      mapping_debug::Level::Detail, mapping_debug::Stage::DataflowLowering,
+      mapping_debug::Event::DerivedContext, [&](llvm::json::Object &fields) {
+        const auto describe =
+            [&](llvm::ArrayRef<ArtifactRootReference> artifacts) {
+              llvm::json::Array described;
+              for (const ArtifactRootReference &artifact :
+                   contentOrder(artifacts)) {
+                llvm::json::Array steps;
+                for (const CandidateLineageStep &step : lineage(artifact))
+                  steps.push_back(
+                      llvm::json::Array{step.planNodeOrdinal, step.rank,
+                                        llvm::toHex(step.decision, true)});
+                described.push_back(llvm::json::Object{
+                    {"artifact", formatArtifactIdentityHex(artifact.artifact)},
+                    {"lineage", std::move(steps)}});
+              }
+              return described;
+            };
+        std::vector<ArtifactRootReference> outputs;
+        for (const CandidateGeneratorOutputBinding &binding :
+             invocation.outputBindings)
+          outputs.insert(outputs.end(), binding.artifacts.begin(),
+                         binding.artifacts.end());
+        fields["context_kind"] = "dse_content_ordered_generate";
+        fields["plan_node"] = invocation.planNodeOrdinal;
+        fields["generator"] = descriptor->spelling.str();
+        fields["inputs"] = describe(inputs);
+        fields["outputs"] = describe(outputs);
+      });
 }
 
 std::vector<ArtifactRootReference> CompletedDsePlanExecution::contentOrder(

@@ -1417,14 +1417,12 @@ adoptInvocationManifest(llvm::ArrayRef<std::uint8_t> canonicalBytes,
     return minor.takeError();
   if (*schema != InvocationManifest::schemaIdentity)
     return invalid("unsupported InvocationManifest schema");
-  // A 1.x manifest before the current version predates generator-declared
-  // lineage ranks and is refused before any of its records is admitted.
-  if (*major == InvocationManifest::schemaVersion.major &&
-      *minor < InvocationManifest::schemaVersion.minor)
-    return invalid("InvocationManifest predates generator-declared lineage "
-                   "ranks");
-  if (SchemaVersion{*major, *minor} != InvocationManifest::schemaVersion)
-    return invalid("unsupported InvocationManifest schema");
+  // Any other version, including a manifest from before generator-declared
+  // lineage ranks, is refused before any of its records is admitted.
+  if (llvm::Error error = admitLineageRecordVersion(
+          InvocationManifest::schemaIdentity, SchemaVersion{*major, *minor},
+          InvocationManifest::schemaVersion))
+    return error;
 
   auto producerSpelling = decoder.text("producer semantic/build identity");
   if (!producerSpelling)
