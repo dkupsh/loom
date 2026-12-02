@@ -1,4 +1,9 @@
-"""Exercise Tune placement and restore from independent driver processes."""
+"""Exercise Tune placement and restore from independent driver processes.
+
+The trial trains on two learners. A learner fails after the first saved
+checkpoint, which ends the trial; a fresh driver resumes it from that
+checkpoint, and the resumed learners update and save matching weights.
+"""
 
 import os
 from pathlib import Path
@@ -32,11 +37,24 @@ from loomml.rllib.correction.tuner import CorrectionTuneRestoreError, restore_co
 from loomml.train import _corpus_codec as codec
 
 
+LEARNER_FAILURE = "learner failed after the saved checkpoint"
+
+
+def fail_first_learner(learner):
+    import torch
+
+    if torch.distributed.get_rank() == 0:
+        def fail(*args, **kwargs):
+            raise RuntimeError(LEARNER_FAILURE)
+
+        learner.before_gradient_based_update = fail
+
+
 class ResumeCorrectionPPO(CorrectionPPO):
     def step(self):
         first_index, = self.episode_cursors.get_state()["next_indices"]
         if self.training_iteration == 1 and Path(self.config.env_config["interrupt"]).exists():
-            raise RuntimeError("interrupt after the saved checkpoint")
+            self.learner_group.foreach_learner(fail_first_learner)
         result = super().step()
         next_index, = self.episode_cursors.get_state()["next_indices"]
         result.update(first_episode_index=first_index, next_episode_index=next_index)
@@ -53,7 +71,7 @@ def start(fixture, scratch):
         CorrectionPPOConfig()
         .environment(env_config={"interrupt": str(interrupt)})
         .env_runners(num_env_runners=1, rollout_fragment_length=1)
-        .learners(num_learners=0, num_gpus_per_learner=0)
+        .learners(num_learners=2, num_cpus_per_learner=1, num_gpus_per_learner=0)
         .rl_module(rl_module_spec=RLModuleSpec(module_class=ActorWithTestValues))
         .training(train_batch_size_per_learner=4, minibatch_size=2, num_epochs=1)
         .callbacks(Audit)
@@ -70,7 +88,7 @@ def start(fixture, scratch):
             checkpoint_config=tune.CheckpointConfig(checkpoint_frequency=1),
         ),
     ).fit()
-    assert "interrupt after the saved checkpoint" in str(result.error), result.error
+    assert LEARNER_FAILURE in str(result.error), result.error
     assert result.checkpoint is not None
     assert result.metrics["first_episode_index"] == 0
     saved_index = result.metrics["next_episode_index"]
@@ -139,6 +157,8 @@ def refuse_invalid_corpus(scratch):
 def resume(scratch):
     assert not sampling._verified_sources
     result, = restore(scratch).fit()
+    # The resumed trial checkpoints after its update, which refuses learners
+    # whose weights differ.
     assert result.error is None, result.error
     assert (
         result.config["_sampling_seal"], result.config["_sampling_corpus_directory"]
@@ -159,7 +179,7 @@ def main(fixture, scratch, mode):
         return
     fd = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        ray.init(address="local", num_cpus=3, num_gpus=0, object_store_memory=100 * 1024 * 1024,
+        ray.init(address="local", num_cpus=5, num_gpus=0, object_store_memory=100 * 1024 * 1024,
                  include_dashboard=False, _temp_dir=f"/proc/{os.getpid()}/fd/{fd}/ray-{mode}")
         if mode == "start":
             start(fixture, scratch)

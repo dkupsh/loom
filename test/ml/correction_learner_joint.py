@@ -12,7 +12,10 @@ if __name__ == "__main__":
 
 import numpy as np
 import torch
-from ray.rllib.algorithms.ppo.ppo import LEARNER_RESULTS_CURR_KL_COEFF_KEY
+from ray.rllib.algorithms.ppo.ppo import (
+    LEARNER_RESULTS_CURR_KL_COEFF_KEY,
+    LEARNER_RESULTS_VF_EXPLAINED_VAR_KEY,
+)
 from ray.rllib.core import DEFAULT_MODULE_ID
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.learner.training_data import TrainingData
@@ -51,8 +54,12 @@ from loomml.rllib.correction.learner import (
     PPO_LOSS_WEIGHTING,
     _encoder_channel,
     _outcome_losses,
+    flatten_channels,
+    minibatch_counts,
+    minibatch_scale,
 )
-from loomml.rllib.correction.outcome_targets import COUNT_CHANNELS, OutcomeChannel
+from loomml.rllib.correction.memory import LEARNER_MEMORY, LearnerPass
+from loomml.rllib.correction.outcome_targets import COUNT_CHANNELS, OUTCOME_TARGETS, OutcomeChannel
 from loomml.rllib.correction.recipe import CorrectionTrainingRecipe
 
 
@@ -245,8 +252,10 @@ def check_loss_values():
     predictions["quality"] = torch.tensor([0.5, float("nan"), float("nan")])
     targets["quality"] = torch.tensor([0.75, float("nan"), 0.0])
     targets[QUALITY_TARGET_PRESENT] = present
-    losses, active = _outcome_losses(predictions, targets, loss_mask, 1)
-    assert active == set(OUTCOME_CHANNELS)
+    counts = minibatch_counts({Columns.LOSS_MASK: loss_mask, OUTCOME_TARGETS: targets}, None)
+    scale = minibatch_scale(int(loss_mask.sum()), counts, 1)
+    assert scale.active == set(OUTCOME_CHANNELS)
+    losses = _outcome_losses(predictions, targets, loss_mask, scale)
     expected = 0.5**2 + 0.75**2 + torch.log(torch.tensor(2.0)) + torch.log1p(torch.exp(
         torch.tensor(-2.0)
     ))
@@ -299,16 +308,21 @@ def check_outcome_rank(rank, rendezvous):
         indices = torch.tensor(([0, 1, 2, 5], [3, 4, 5, 6])[rank])
         mask = torch.tensor(([True, True, True, False], [True, True, False, False])[rank])
         pooled, leaf, predictions = distributed(rows[indices])
-        losses, active = _outcome_losses(
-            predictions, {name: target[indices] for name, target in targets.items()},
-            mask, world_size,
-        )
-        assert active == set(OUTCOME_CHANNELS)
+        rank_targets = {name: target[indices] for name, target in targets.items()}
+        # The learner's minibatch and accumulated sums, reduced as RLlib does.
+        counts = minibatch_counts({Columns.LOSS_MASK: mask, OUTCOME_TARGETS: rank_targets}, None)
+        torch.distributed.all_reduce(counts)
+        scale = minibatch_scale(int(mask.sum()), counts, world_size)
+        assert scale.active == set(OUTCOME_CHANNELS)
+        losses = _outcome_losses(predictions, rank_targets, mask, scale)
         encoder = tuple(fixture.encoder.parameters())
         raw = {
-            channel: _encoder_channel(pooled, leaf, loss, encoder, world_size)
+            channel: _encoder_channel(pooled, leaf, loss, encoder)
             for channel, loss in losses.items()
         }
+        for flat in flatten_channels(raw, scale.active, encoder):
+            torch.distributed.all_reduce(flat)
+            flat.div_(world_size)
         (sum(losses.values()) + pooled.sum() * 0).backward()
 
         oracle_pooled, oracle_leaf, oracle_predictions = reference(rows[:5])
@@ -486,6 +500,112 @@ def check_recipe_and_update(config):
     check_rates(3e-5, restored.get_optimizer(mid).param_groups)
 
 
+def _updated(learner, episodes, capacity):
+    """Run one update and record what the learner computed and applied."""
+    module = learner.module[DEFAULT_MODULE_ID].unwrapped()
+    with (
+        patch("loomml.rllib.correction.memory._device_capacity", return_value=capacity),
+        patch.object(module, "forward_train", wraps=module.forward_train) as forward,
+        patch.object(learner, "apply_gradients", wraps=learner.apply_gradients) as apply,
+        patch("loomml.rllib.correction.learner.project_outcome_channels",
+              wraps=project_outcome_channels) as project,
+        patch.object(learner, "_update_module_kl_coeff",
+                     wraps=learner._update_module_kl_coeff) as adapt_kl,
+        patch.object(learner.metrics, "log_value", wraps=learner.metrics.log_value) as log,
+    ):
+        learner.update(episodes=deepcopy(episodes),
+                       timesteps={NUM_ENV_STEPS_SAMPLED_LIFETIME: 50_000})
+    names = {param: name for name, param in module.named_parameters()}
+    project.assert_called_once()
+    main, channels = project.call_args.args
+    applied, = apply.call_args.args
+    encoder = set(module.actor.core.encoder.parameters())
+    return {
+        "micro_batches": forward.call_count,
+        "rows": [len(call.args[0][Columns.LOSS_MASK]) for call in forward.call_args_list],
+        "main": {names[param]: grad for param, grad in main.items()},
+        "channels": {
+            channel: {names[param]: grad for param, grad in grads.items()}
+            for channel, grads in channels.items()
+        },
+        # The projection certifies signs of dot products that can be exactly
+        # zero, so a tangent channel's rounding decides its contribution.
+        # Compare the projected encoder only through the projection inputs.
+        "applied": {
+            names[learner._params[ref]]: grad for ref, grad in applied.items()
+            if learner._params[ref] not in encoder
+        },
+        # The minibatch KL that RLlib's coefficient adaptation reads.
+        "kl": adapt_kl.call_args.kwargs["kl_loss"],
+        "explained_variance": [
+            arguments["value"] for arguments in (
+                {**dict(zip(("key", "value"), call.args)), **call.kwargs}
+                for call in log.call_args_list
+            )
+            if arguments["key"] == (DEFAULT_MODULE_ID, LEARNER_RESULTS_VF_EXPLAINED_VAR_KEY)
+        ],
+    }
+
+
+def check_accumulation_equivalence(config):
+    """Size-aware micro-batches accumulate to the undivided minibatch update."""
+    mid = DEFAULT_MODULE_ID
+    spaces = {mid: (OBSERVATION_SPACE, ACTION_SPACE)}
+    memory, compute = actor_cases()
+    reference = config.build_learner(spaces=spaces)
+    module = reference.module[mid].unwrapped()
+    with torch.no_grad():
+        # Zero readouts would make every outcome channel's encoder gradient zero.
+        for head in module.outcomes.heads.values():
+            weight = head[-1].weight
+            weight.copy_(torch.linspace(-0.1, 0.1, weight.numel()).reshape_as(weight))
+    episodes = [
+        sample_episode(module, compute, [0.2, -0.6, 1.5], None, episode_index=0),
+        sample_episode(module, memory, [0.8, -0.2], 0.75, episode_index=1),
+        sample_episode(module, compute, [0.1, 0.4], 0.5, episode_index=2),
+    ]
+    rows = sum(len(episode) for episode in episodes)
+    with torch.no_grad():
+        # Move the policy off the behavior logits so the KL term is nonzero.
+        for param in module.actor.parameters():
+            param.add_(torch.randn_like(param) * 0.05)
+    # One minibatch holds every row, so both runs take the same single step.
+    config = config.copy(copy_frozen=False).training(minibatch_size=rows)
+    reference = config.build_learner(spaces=spaces)
+    reference.module[mid].unwrapped().load_state_dict(module.state_dict())
+    accumulated = config.build_learner(spaces=spaces)
+    accumulated.set_state(reference.get_state())
+
+    whole = _updated(reference, episodes, None)
+    # A device that plans for about one and a half of the larger rows. The
+    # small rows share micro-batches and each large row runs alone.
+    budget = LEARNER_MEMORY.rows[LearnerPass.TRAINING]
+    large = budget.row_bytes(len(compute["node_kind"]), len(compute["arc_source"]))
+    split = _updated(accumulated, episodes, (1.5 * large / LEARNER_MEMORY.planned_fraction, 0))
+    assert whole["micro_batches"] == 1 and whole["rows"] == [rows]
+    assert split["micro_batches"] > 2 and sum(split["rows"]) == rows
+    assert max(split["rows"]) > 1
+
+    def close(actual, expected):
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-7)
+
+    close(split["main"], whole["main"])
+    assert split["channels"].keys() == whole["channels"].keys() == set(OUTCOME_CHANNELS)
+    for channel in OUTCOME_CHANNELS:
+        assert any(grad.count_nonzero() for grad in whole["channels"][channel].values()), channel
+        close(split["channels"][channel], whole["channels"][channel])
+    close(split["applied"], whole["applied"])
+    assert any(name.startswith("outcomes.") for name in whole["applied"])
+    assert whole["kl"] > 0
+    close(torch.as_tensor(split["kl"]), torch.as_tensor(whole["kl"]))
+    # Explained variance is not a row mean. Rows that run alone still give the
+    # minibatch's value, which matches RLlib's direct computation.
+    assert 1 in split["rows"]
+    (whole_variance,), (split_variance,) = whole["explained_variance"], split["explained_variance"]
+    assert torch.isfinite(whole_variance)
+    close(split_variance, whole_variance)
+
+
 if __name__ == "__main__":
     fixture, scratch = map(Path, sys.argv[2:])
     torch.manual_seed(30)
@@ -493,7 +613,9 @@ if __name__ == "__main__":
     check_projection_boundaries()
     check_projection_certification()
     check_loss_values()
-    check_recipe_and_update(recipe(fixture, scratch / "unit-corpus"))
+    config = recipe(fixture, scratch / "unit-corpus")
+    check_recipe_and_update(config)
+    check_accumulation_equivalence(config)
     torch.multiprocessing.spawn(
         check_outcome_rank, args=((scratch / "gloo").absolute().as_uri(),), nprocs=2
     )

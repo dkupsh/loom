@@ -1,6 +1,7 @@
 """Run a tracked correction trial and verify sealed sources before Tune restores."""
 
 import json
+import math
 import os
 from copy import copy
 from dataclasses import replace
@@ -22,11 +23,18 @@ class CorrectionTuneRestoreError(RuntimeError):
     """The saved correction experiment could not be verified for resume."""
 
 
-def fit_correction_run(config, *, run_config, record_path, tracker,
+def fit_correction_run(config, *, run_config, time_budget_s, record_path, tracker,
                        loom_source_revision, pinned_dependency_revisions):
-    """Fit one correction trial, persist its lineage, and confirm tracker history."""
+    """Fit one correction trial, persist its lineage, and confirm tracker history.
+
+    `time_budget_s` is Tune's wall-clock bound on the run. A learner that
+    stalls without failing and outside any collective ends only at this bound.
+    """
     if not isinstance(tracker, CorrectionWandbCallback):
         raise TypeError("correction training requires a verified W&B Tune callback")
+    if (isinstance(time_budget_s, bool) or not isinstance(time_budget_s, (int, float))
+            or not math.isfinite(time_budget_s) or time_budget_s <= 0):
+        raise ValueError("correction training requires a finite, positive wall-clock time budget")
     record_path = Path(record_path).resolve()
     record = TrainingRunRecord.from_config(
         config, run_name=tracker.name, tracker_project=tracker.project,
@@ -44,6 +52,7 @@ def fit_correction_run(config, *, run_config, record_path, tracker,
     ])
     result, = tune.Tuner(
         config.algo_class, param_space=config.to_dict(), run_config=run_config,
+        tune_config=tune.TuneConfig(time_budget_s=time_budget_s),
     ).fit()
     if result.error is not None:
         raise result.error

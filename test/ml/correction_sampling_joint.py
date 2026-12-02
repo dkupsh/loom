@@ -896,15 +896,16 @@ def check_checkpoint_authentication(algo, checkpoint):
 
 def check_failed_learner_restore(algo, checkpoint, digest):
     provenance = algo.training_state.provenance
-    for second_result, restore, reason in (
-        (ResultOrError(error=ValueError("state shape mismatch")), algo.warm_start_from_checkpoint,
+    differing = RemoteCallResults()
+    differing.add_result(1, ResultOrError(result=digest), None)
+    differing.add_result(2, ResultOrError(result="0" * 64), None)
+    # A learner group raises a learner's error and returns only results.
+    for learners_call, restore, reason in (
+        ({"side_effect": ValueError("state shape mismatch")}, algo.warm_start_from_checkpoint,
          "state shape mismatch"),
-        (ResultOrError(result="0" * 64), algo.restore_from_path, "restored learner weights differ"),
+        ({"return_value": differing}, algo.restore_from_path, "restored learner weights differ"),
     ):
-        results = RemoteCallResults()
-        results.add_result(1, ResultOrError(result=digest), None)
-        results.add_result(2, second_result, None)
-        with patch.object(algo.learner_group, "foreach_learner", return_value=results) as learners:
+        with patch.object(algo.learner_group, "foreach_learner", **learners_call) as learners:
             assert reason in expect_refusal(lambda: restore(checkpoint), CorrectionCheckpointError)
             assert learners.call_args.kwargs == {"healthy_only": False}
         assert algo.training_state.provenance == provenance

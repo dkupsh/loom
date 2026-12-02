@@ -2,8 +2,11 @@
 
 from collections import Counter
 import os
+import time
 from pathlib import Path
 import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 if __name__ == "__main__":
     sys.path[:0] = [str(Path(sys.argv[1]).resolve()), str(Path(__file__).resolve().parent)]
@@ -13,6 +16,7 @@ if __name__ == "__main__":
     main(*(Path(arg).resolve(strict=True) for arg in sys.argv[2:]))
     raise SystemExit(0)
 
+import psutil
 import ray
 import torch
 from ray.rllib.algorithms.ppo.torch.ppo_torch_learner import PPOTorchLearner
@@ -26,7 +30,11 @@ from correction_actor_joint import actor_cases
 from correction_learner_joint import recipe, sample_episode
 from loomml.env.correction import ACTION_SPACE, OBSERVATION_SPACE, QUALITY_TARGET_PRESENT
 from loomml.rllib.correction.gradient_channels import OUTCOME_CHANNELS
-from loomml.rllib.correction.learner import CorrectionPPOTorchLearner, PPO_LOSS_WEIGHTING
+from loomml.rllib.correction.memory import HostMemoryBudget, LearnerMemoryError
+from loomml.rllib.correction.learner import (
+    PPO_LOSS_WEIGHTING,
+    CorrectionPPOTorchLearner,
+)
 from loomml.rllib.correction.outcome_targets import OUTCOME_TARGETS, OutcomeChannel
 
 
@@ -194,6 +202,12 @@ class _LearnerAudit:
         for parameter, oracle in zip(actual.parameters(), reference.parameters(), strict=True):
             _check_gradient(module_gradients_dict.get(parameter), self.gradients[oracle], parameter)
         encoder = tuple(actual.actor.core.encoder.parameters())
+        # The channels are the ranks' sums; postprocessing averages them.
+        world_size = torch.distributed.get_world_size()
+        channels = {
+            channel: {param: grad / world_size for param, grad in grads.items()}
+            for channel, grads in channels.items()
+        }
         for channel in OUTCOME_CHANNELS:
             if channel not in active:
                 assert not channels[channel]
@@ -254,6 +268,19 @@ def check_update(config):
         )):
             episodes.append(sample_episode(module, obs, rewards, quality, episode_index=index))
 
+        # A batch above the host memory budget is refused before any shard is
+        # built, so neither learner computes anything.
+        with patch("loomml.rllib.correction.connectors.LEARNER_HOST_MEMORY",
+                   HostMemoryBudget(held_fraction=1e-9)):
+            try:
+                group.update(episodes=episodes, num_epochs=2, shuffle_batch_per_epoch=False)
+            except LearnerMemoryError as error:
+                assert "host memory budget" in str(error), error
+            else:
+                raise AssertionError("the host memory budget did not refuse the batch")
+        assert all(not visits for visits, _, _ in
+                   (result.get() for result in group.foreach_learner(_receipt)))
+
         group.update(episodes=episodes, num_epochs=2, shuffle_batch_per_epoch=False)
         receipts = [result.get() for result in group.foreach_learner(_receipt)]
         assert sorted([len(rows) for rows in visits] for visits, _, _ in receipts) == [
@@ -266,8 +293,61 @@ def check_update(config):
                 tuple(row) for visits, _, _ in receipts for mini in visits[start:start + 2] for row in mini
             ) == {(index, t): 1 for index, episode in enumerate(episodes) for t in range(len(episode))}
         print("Two CPU ranks matched unpadded losses and gradients across both epochs", flush=True)
+        return episodes
     finally:
         group.shutdown()
+
+
+_INJECTED = "injected on rank 0"
+
+
+def _inject(learner, *, where):
+    """Fail rank 0 at one rank-local step of the correction update."""
+    import loomml.rllib.correction.learner as learner_module
+
+    if torch.distributed.get_rank() == 0:
+        def oom(*args, **kwargs):
+            raise torch.OutOfMemoryError(_INJECTED)
+
+        if where == "value":
+            learner.module[DEFAULT_MODULE_ID].unwrapped().compute_values = oom
+        elif where == "channels":
+            learner_module.flatten_channels = oom
+        else:
+            def refuse(*args, **kwargs):
+                raise LearnerMemoryError(_INJECTED)
+
+            learner_module.LEARNER_MEMORY = SimpleNamespace(partition=refuse)
+    return os.getpid()
+
+
+def check_failures_end_the_learner_group(config, episodes):
+    """A failure in one rank's value pass, outcome-channel buffers, or partition
+    ends the learner group: the driver raises it promptly and no learner survives."""
+    expected = {
+        "value": (LearnerMemoryError, "a value pass over"),
+        "channels": (torch.OutOfMemoryError, _INJECTED),
+        "partition": (LearnerMemoryError, _INJECTED),
+    }
+    for where, (kind, message) in expected.items():
+        group = config.build_learner_group(spaces=_SPACES)
+        try:
+            pids = [result.get() for result in group.foreach_learner(_inject, where=where)]
+            started = time.monotonic()
+            try:
+                group.update(episodes=episodes)
+            except kind as error:
+                assert message in str(error), error
+            else:
+                raise AssertionError(f"{where}: the update did not fail")
+            assert time.monotonic() - started < 120
+            deadline = time.monotonic() + 60
+            while any(psutil.pid_exists(pid) for pid in pids) and time.monotonic() < deadline:
+                time.sleep(0.5)
+            assert not any(psutil.pid_exists(pid) for pid in pids), pids
+        finally:
+            group.shutdown()
+    print("A failure on one rank ended the learner group", flush=True)
 
 
 def main(fixture, scratch):
@@ -284,7 +364,8 @@ def main(fixture, scratch):
             address="local", num_cpus=2, num_gpus=0, object_store_memory=100 * 1024 * 1024,
             include_dashboard=False, _temp_dir=f"/proc/{os.getpid()}/fd/{fd}/ray",
         )
-        check_update(config)
+        episodes = check_update(config)
+        check_failures_end_the_learner_group(config, episodes)
     finally:
         ray.shutdown()
         os.close(fd)
