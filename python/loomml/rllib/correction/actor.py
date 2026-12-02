@@ -98,11 +98,11 @@ def disjoint_union(observations: List[Dict[str, Tensor]]) -> GraphUnion:
     node_offsets = _offsets(node_counts)
     node_graph = _row_owners(node_counts, union["node.Kind"].numel())
     arc_graph = _row_owners(arc_counts, union["arc.source"].numel())
-    arc_offsets = node_offsets[arc_graph]
+    arc_offsets = node_offsets.index_select(0, arc_graph)
     union["arc.source"] = union["arc.source"].long() + arc_offsets
     union["arc.target"] = union["arc.target"].long() + arc_offsets
     anchor_nodes = torch.nonzero(union["node.Movable"] == 1).flatten()
-    anchor_graph = node_graph[anchor_nodes]
+    anchor_graph = node_graph.index_select(0, anchor_nodes)
     anchor_counts = torch.zeros_like(node_counts).index_add_(
         0, anchor_graph, torch.ones_like(anchor_graph)
     )
@@ -249,7 +249,7 @@ class _GraphAttention(nn.Module):
 
 def _typed_pool(nodes: Tensor, groups: _Groups, order: Tensor) -> Tensor:
     if nodes.device.type == "cpu":
-        nodes = nodes[order]
+        nodes = nodes.index_select(0, order)
         counts = groups.lengths.to(dtype=nodes.dtype)
     else:
         counts = nodes.new_zeros(groups.size).index_add_(
@@ -311,8 +311,8 @@ class _GraphEncoder(nn.Module):
         if nodes.device.type == "cpu":
             # Each segment reduces in the original local arc or node order.
             arc_order = torch.argsort(target, stable=True)
-            source, target = source[arc_order], target[arc_order]
-            kind, attribute = kind[arc_order], attribute[arc_order]
+            source, target = source.index_select(0, arc_order), target.index_select(0, arc_order)
+            kind, attribute = kind.index_select(0, arc_order), attribute.index_select(0, arc_order)
             pool_order = torch.argsort(groups, stable=True)
         incoming = _groups(target, nodes.size(0))
 
@@ -384,7 +384,7 @@ class CorrectionActorCore(nn.Module):
         features = torch.cat(
             [
                 encoding.nodes.index_select(0, anchors),
-                encoding.context.index_select(0, graphs.node_graph[anchors]),
+                encoding.context.index_select(0, graphs.node_graph.index_select(0, anchors)),
             ],
             dim=-1,
         )
@@ -406,8 +406,10 @@ class CorrectionActorCore(nn.Module):
             selected = (starts + anchors).masked_fill(
                 starts == graphs.anchor_offsets[1:], 0
             )
-            queries = encoding.nodes.index_select(0, graphs.anchor_nodes[selected])
-        occurrences = graphs.node_offsets[candidate_graph] + candidates["occurrence"].long()
+            queries = encoding.nodes.index_select(0, graphs.anchor_nodes.index_select(0, selected))
+        occurrences = (
+            graphs.node_offsets.index_select(0, candidate_graph) + candidates["occurrence"].long()
+        )
         context = self.context_state(candidates["context_state"].long())
         values = encoding.nodes.index_select(0, occurrences) + context
         scores = self.hardware_head(values).squeeze(-1) + self.hardware_compatibility(
