@@ -87,6 +87,7 @@
 // form as the sole ABI envelope of its body.
 
 #include "Frontend/Raising/Passes.h"
+#include "LiftedPlaceholders.h"
 
 #include "Frontend/Analysis/CallableRegions.h"
 #include "PreservedHints.h"
@@ -506,15 +507,22 @@ public:
   // undefined behavior. Acceptance proved every value type of an imported
   // callable region is LLVM-spellable, so this never falls back there. A
   // genuinely native callable keeps the upstream spelling, which is its own
-  // semantics.
+  // semantics. Each placeholder is marked so the raising pipeline can define
+  // it once the passes that recognize its exceptional spelling have run.
   ::mlir::Value getUndefValue(::mlir::Location loc, ::mlir::OpBuilder &builder,
                               ::mlir::Type type) override {
+    ::mlir::Value placeholder;
     if (importedLLVMCallable) {
       assert(::mlir::LLVM::isCompatibleType(type) &&
              "accepted imported callable holds only LLVM-spellable values");
-      return ::mlir::LLVM::UndefOp::create(builder, loc, type);
+      placeholder = ::mlir::LLVM::UndefOp::create(builder, loc, type);
+    } else {
+      placeholder =
+          ControlFlowToSCFTransformation::getUndefValue(loc, builder, type);
     }
-    return ControlFlowToSCFTransformation::getUndefValue(loc, builder, type);
+    placeholder.getDefiningOp()->setAttr(
+        loom::raising::liftedPlaceholderAttrName(), builder.getUnitAttr());
+    return placeholder;
   }
 
   // A loop without an exit edge never reaches its continuation. Inside an
@@ -1074,6 +1082,14 @@ struct LiftCFToSCFPass
   }
 
   void runOnOperation() final {
+    // The lift is the sole producer of the placeholder marker. A marker the
+    // input already spells has no lift provenance, so it is dropped before
+    // structuring creates any placeholder.
+    const ::llvm::StringRef marker = loom::raising::liftedPlaceholderAttrName();
+    getOperation()->walk([&](::mlir::Operation *operation) {
+      operation->removeAttr(marker);
+    });
+
     // One plan per callable region. A completely admissible region carries its
     // resolved annotations for the whole-region fast path; every other region
     // is revisited for local SESE extraction when its turn is reached.

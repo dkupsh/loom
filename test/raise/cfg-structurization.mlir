@@ -35,11 +35,18 @@
 // SPIN-NOT: llvm.return
 
 // Structuring an irreducible cycle creates paths on which a value is never
-// defined. Inside an imported callable that value is LLVM's own undef; poison
-// would deepen it into deferred undefined behavior the source never stated.
+// defined. Inside an imported callable lifting spells that placeholder as
+// LLVM's own undef; poison would deepen it into deferred undefined behavior
+// the source never stated. No source path reads the placeholder, so once loop
+// recovery has run the pipeline defines it as zero. A source undef carried by
+// a phi is not a placeholder and keeps its meaning.
 // UNDEF-LABEL: llvm.func @irreducible
-// UNDEF: llvm.mlir.undef : i32
+// UNDEF-NOT: llvm.mlir.undef
 // UNDEF: scf.while
+// UNDEF-LABEL: llvm.func @source_undef_carry
+// UNDEF: %[[SOURCE:.*]] = llvm.mlir.undef : i32
+// UNDEF: scf.if
+// UNDEF: scf.yield %[[SOURCE]] : i32
 
 // The structured switch reads its selector through index and its cases through
 // 64-bit storage, so a selector wider than the target's index would silently
@@ -221,6 +228,18 @@ right:
 exit:
   %res = phi i32 [ %l, %left ], [ %rn, %right ]
   ret i32 %res
+}
+
+define i32 @source_undef_carry(i1 %take, i32 %value) {
+entry:
+  br i1 %take, label %then, label %join
+
+then:
+  br label %join
+
+join:
+  %carried = phi i32 [ undef, %entry ], [ %value, %then ]
+  ret i32 %carried
 }
 
 //--- switch-carrier.mlir

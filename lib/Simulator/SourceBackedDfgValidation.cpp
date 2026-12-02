@@ -23,6 +23,7 @@
 #include "mlir/IR/IRMapping.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -578,6 +579,53 @@ findMemoryRoot(const WorkloadBackedSimulationInputCapturePlan &plan,
   return std::nullopt;
 }
 
+std::string describeLane(const SemanticLane &lane) {
+  switch (lane.state) {
+  case SemanticState::Defined: {
+    std::string text = "0x" + llvm::toString(lane.bits, 16, false);
+    if (lane.pointerTarget)
+      text += "@object" + std::to_string(lane.pointerTarget->objectOrdinal) +
+              "+" + llvm::toString(lane.pointerTarget->byteOffset, 10, true);
+    return text;
+  }
+  case SemanticState::Poison:
+    return "poison";
+  case SemanticState::Undef:
+    return "undef";
+  }
+  llvm_unreachable("unknown semantic state");
+}
+
+llvm::json::Array describeValue(const CanonicalValueSequence &value) {
+  llvm::json::Array lanes;
+  for (const SemanticLane &lane : value.lanes)
+    lanes.push_back(describeLane(lane));
+  return lanes;
+}
+
+/// Records the first observation where the replayed graph departs from the
+/// native execution of the selected structured program, together with the
+/// activation's runtime value inputs.
+void emitReplayDivergence(
+    llvm::StringRef observation, std::uint64_t position,
+    const NativeSimulationCallCapture &native,
+    llvm::function_ref<void(llvm::json::Object &)> describe) {
+  mapping_debug::emit(
+      mapping_debug::Level::Detail, mapping_debug::Stage::DataflowLowering,
+      mapping_debug::Event::DerivedContext, [&](llvm::json::Object &fields) {
+        fields["context_kind"] = "source_backed_replay_divergence";
+        fields["observation"] = observation;
+        fields["position"] = position;
+        llvm::json::Array inputs;
+        for (const RuntimeValueEntry &entry : native.runtimeValues)
+          inputs.push_back(llvm::json::Object{
+              {"value_input_ordinal", entry.valueInputOrdinal},
+              {"lanes", describeValue(entry.value)}});
+        fields["runtime_value_inputs"] = std::move(inputs);
+        describe(fields);
+      });
+}
+
 llvm::Expected<bool>
 compareObservations(const SpatialSimulationWorkload &workload,
                     const SpatialFunctionalObservations &observations,
@@ -594,10 +642,22 @@ compareObservations(const SpatialSimulationWorkload &workload,
   for (auto [position, expected] : llvm::enumerate(native.valueResults)) {
     const auto *published =
         std::get_if<PublishedValueResult>(&observations.valueResults[position]);
-    if (!published)
+    if (!published) {
+      emitReplayDivergence("value_result", position, native,
+                           [&](llvm::json::Object &fields) {
+                             fields["expected"] = describeValue(expected);
+                             fields["actual"] = "unpublished";
+                           });
       return false;
-    if (!sameValue(published->value, expected))
+    }
+    if (!sameValue(published->value, expected)) {
+      emitReplayDivergence("value_result", position, native,
+                           [&](llvm::json::Object &fields) {
+                             fields["expected"] = describeValue(expected);
+                             fields["actual"] = describeValue(published->value);
+                           });
       return false;
+    }
     result.valueLanesCompared += published->value.lanes.size();
   }
 
@@ -606,11 +666,20 @@ compareObservations(const SpatialSimulationWorkload &workload,
       observations.streamOutputs.size() != plan.streamOutputs.size() ||
       native.streamOutputs.size() != plan.streamOutputs.size())
     return executionFailed("DFG stream-output projection is not total");
-  for (auto [actual, expected] :
-       llvm::zip_equal(observations.streamOutputs, native.streamOutputs)) {
+  for (auto [position, pair] : llvm::enumerate(
+           llvm::zip_equal(observations.streamOutputs, native.streamOutputs))) {
+    auto &[actual, expected] = pair;
     if (actual.termination != expected.termination ||
-        !sameValue(actual.values, expected.values))
+        !sameValue(actual.values, expected.values)) {
+      emitReplayDivergence(
+          "stream_output", position, native, [&](llvm::json::Object &fields) {
+            fields["expected"] = describeValue(expected.values);
+            fields["actual"] = describeValue(actual.values);
+            fields["termination_matches"] =
+                actual.termination == expected.termination;
+          });
       return false;
+    }
     result.valueLanesCompared += actual.values.lanes.size();
   }
 
@@ -643,11 +712,29 @@ compareObservations(const SpatialSimulationWorkload &workload,
         full->bytes.size() != expected.size() - byteOffset)
       return executionFailed("DFG memory observation has a different extent");
     expected = expected.slice(byteOffset, full->bytes.size());
-    for (auto [actual, byte] : llvm::zip_equal(full->bytes, expected)) {
+    for (auto [offset, pair] :
+         llvm::enumerate(llvm::zip_equal(full->bytes, expected))) {
+      auto &[actual, byte] = pair;
       if (actual.state != byte.state ||
           (actual.state == SemanticState::Defined &&
-           actual.value != byte.value))
+           actual.value != byte.value)) {
+        emitReplayDivergence(
+            "memory_root", *rootOrdinal, native,
+            [&](llvm::json::Object &fields) {
+              fields["byte_offset"] = offset;
+              auto describeByte = [](const SemanticMemoryByte &value) {
+                return value.state == SemanticState::Defined
+                           ? llvm::json::Value(value.value)
+                           : llvm::json::Value(value.state ==
+                                                       SemanticState::Poison
+                                                   ? "poison"
+                                                   : "undef");
+              };
+              fields["expected"] = describeByte(byte);
+              fields["actual"] = describeByte(actual);
+            });
         return false;
+      }
     }
     result.memoryBytesCompared += full->bytes.size();
   }

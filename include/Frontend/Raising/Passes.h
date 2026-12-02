@@ -10,7 +10,7 @@
 
 namespace mlir {
 class Operation;
-class PassManager;
+class OpPassManager;
 namespace scf {
 class ForOp;
 }
@@ -150,7 +150,8 @@ materializeIndependentLoopAsForall(::mlir::scf::ForOp loop);
 
 // Register all raising passes with the global pass registry. Lets
 // `mlir-opt` style drivers expose them via --loom-llvm-cf-to-cf,
-// --loom-lift-cf-to-scf, --loom-llvm-arith-to-arith.
+// --loom-lift-cf-to-scf, --loom-llvm-arith-to-arith, and the complete
+// pipeline below as --loom-raise-pipeline.
 void registerRaisingPasses();
 
 // Append the standard Loom raising pipeline to the given pass manager:
@@ -160,8 +161,12 @@ void registerRaisingPasses();
 //   loom-normalize-lifted-scf-exit
 //   loom-deduplicate-scf-while-state
 //   loom-scf-while-to-for
-// Selected SCF optimization decisions are outside this pipeline.
-void buildRaisingPipeline(::mlir::PassManager &pm);
+//   definition of lifted placeholders
+//   cse
+// Selected SCF optimization decisions are outside this pipeline. The lift is
+// the sole producer of placeholder markers, so their definition is reachable
+// only here, after the lift; it is not a registered standalone pass.
+void buildRaisingPipeline(::mlir::OpPassManager &pm);
 
 } // namespace raising
 } // namespace loom
