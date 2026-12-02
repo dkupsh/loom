@@ -426,6 +426,7 @@ public:
   executeGenerate(std::uint64_t planNodeOrdinal,
                   llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
                   llvm::ArrayRef<CandidateGeneratorOutputDemand> outputDemands,
+                  llvm::ArrayRef<CandidateGeneratorInputBinding> allocationOrder,
                   const ResolvedCandidateGeneratorBinding &binding,
                   const ArtifactStore &store, const BlobStore &blobs) override;
 
@@ -738,6 +739,7 @@ RecoverablePlanWorkExecutor::executeGenerate(
     std::uint64_t planNodeOrdinal,
     llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
     llvm::ArrayRef<CandidateGeneratorOutputDemand> outputDemands,
+    llvm::ArrayRef<CandidateGeneratorInputBinding> allocationOrder,
     const ResolvedCandidateGeneratorBinding &binding,
     const ArtifactStore &store, const BlobStore &blobs) {
   const CandidateGeneratorDescriptor *descriptor =
@@ -835,11 +837,7 @@ RecoverablePlanWorkExecutor::executeGenerate(
       const OwnerFinalizedWorkRecordRef &reference =
           *(*record)->finalizedWorkRecord;
       if (reference.schemaIdentity !=
-              candidateGeneratorFinalizedWorkRecordSchemaIdentity ||
-          (reference.schemaVersion !=
-               candidateGeneratorFinalizedWorkRecordSchemaVersion &&
-           reference.schemaVersion !=
-               candidateGeneratorLegacyFinalizedWorkRecordSchemaVersion))
+          candidateGeneratorFinalizedWorkRecordSchemaIdentity)
         return invalid(
             "terminal in-process Generate work has a foreign recovery owner");
       auto recovered = importCandidateGeneratorFinalizedWorkRecord(
@@ -932,7 +930,7 @@ RecoverablePlanWorkExecutor::executeGenerate(
             ? std::nullopt
             : std::optional<std::uint64_t>(lease.claim().memoryBytes())};
     const CandidateGeneratorInvocationView invocation(
-        executionControl, outputDemands, executionBudget);
+        executionControl, outputDemands, executionBudget, allocationOrder);
     // One strict import at the generator boundary serves the provider and
     // the finalized-work record.
     auto adopted = adoptCandidateGeneratorInputs(inputs, binding, store, blobs);
@@ -1056,7 +1054,7 @@ RecoverablePlanWorkExecutor::executeGenerateBatch(
     for (const detail::DseGenerateExecutionTask &task : tasks) {
       auto result =
           executeGenerate(task.planNodeOrdinal, task.inputs, task.outputDemands,
-                          task.binding, store, blobs);
+                          task.allocationOrder, task.binding, store, blobs);
       if (!result)
         return result.takeError();
       results.push_back(std::move(*result));
@@ -1086,7 +1084,8 @@ RecoverablePlanWorkExecutor::executeGenerateBatch(
         const detail::DseGenerateExecutionTask &task = tasks[index];
         results[index] = std::make_unique<WorkResult>(
             executeGenerate(task.planNodeOrdinal, task.inputs,
-                            task.outputDemands, task.binding, store, blobs));
+                            task.outputDemands, task.allocationOrder,
+                            task.binding, store, blobs));
       }
     });
   pool.wait();
@@ -1505,6 +1504,7 @@ public:
   executeGenerate(std::uint64_t planNodeOrdinal,
                   llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
                   llvm::ArrayRef<CandidateGeneratorOutputDemand> outputDemands,
+                  llvm::ArrayRef<CandidateGeneratorInputBinding> allocationOrder,
                   const ResolvedCandidateGeneratorBinding &binding,
                   const ArtifactStore &store, const BlobStore &blobs) override {
     auto key = generateWorkUnitKey(planNodeOrdinal, binding.descriptorRef());
@@ -1531,7 +1531,8 @@ public:
     auto result = replayCandidateGeneratorFinalizedWorkRecord(
         reference.schemaVersion, reference.payloadDigest, journal_.runKey(),
         *key, inputs, binding, store, blobs,
-        CandidateGeneratorInvocationView({}, outputDemands));
+        CandidateGeneratorInvocationView({}, outputDemands, {},
+                                         allocationOrder));
     if (!result)
       return result.takeError();
     if (candidateJournalStatus(*result) != recorded.status ||
@@ -1549,7 +1550,7 @@ public:
     for (const detail::DseGenerateExecutionTask &task : tasks) {
       auto result =
           executeGenerate(task.planNodeOrdinal, task.inputs, task.outputDemands,
-                          task.binding, store, blobs);
+                          task.allocationOrder, task.binding, store, blobs);
       if (!result)
         return result.takeError();
       results.push_back(std::move(*result));

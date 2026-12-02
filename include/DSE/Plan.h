@@ -1,6 +1,7 @@
 #ifndef LOOM_DSE_PLAN_H
 #define LOOM_DSE_PLAN_H
 
+#include "Common/ArtifactLocalReference.h"
 #include "DSE/CandidateGenerator.h"
 #include "DSE/PlanValue.h"
 #include "DSE/PromotionAcquisition.h"
@@ -10,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <utility>
 #include <variant>
@@ -207,6 +209,41 @@ struct GenerateInvocationFeedback final {
   std::vector<std::uint8_t> canonicalPayload;
 };
 
+/// One typed derivation step of a plan candidate: the Generate node that
+/// produced it, the rank its generator declared for the derivation, and the
+/// canonical owner payload of the decision recorded on its lineage edge. The
+/// generator-declared rank is the search order of the generator that owns it;
+/// the payload, a fixed-width big-endian typed decision encoding, separates
+/// derivations of equal rank.
+struct CandidateLineageStep final {
+  std::uint64_t planNodeOrdinal = 0;
+  std::uint64_t rank = 0;
+  std::vector<std::uint8_t> decision;
+
+  friend bool operator==(const CandidateLineageStep &lhs,
+                         const CandidateLineageStep &rhs) {
+    return lhs.planNodeOrdinal == rhs.planNodeOrdinal &&
+           lhs.rank == rhs.rank && lhs.decision == rhs.decision;
+  }
+  friend bool operator<(const CandidateLineageStep &lhs,
+                        const CandidateLineageStep &rhs) {
+    if (lhs.planNodeOrdinal != rhs.planNodeOrdinal)
+      return lhs.planNodeOrdinal < rhs.planNodeOrdinal;
+    if (lhs.rank != rhs.rank)
+      return lhs.rank < rhs.rank;
+    return lhs.decision < rhs.decision;
+  }
+};
+
+/// The derivation of a candidate from the plan's exact inputs. An exact input
+/// has the empty lineage, and a parent orders before each of its children.
+using CandidateLineage = std::vector<CandidateLineageStep>;
+/// Lineage of the candidates one plan node publishes or one input binding
+/// carries. A candidate absent from the map has the empty lineage of an
+/// exact plan input.
+using CandidateLineages = std::map<ArtifactRootReference, CandidateLineage,
+                                   decltype(&artifactRootReferenceLess)>;
+
 class CompletedDsePlanExecution final {
 public:
   CompletedDsePlanExecution(CompletedDsePlanExecution &&) = default;
@@ -242,15 +279,41 @@ public:
   llvm::ArrayRef<GenerateInvocationFeedback> generateFeedback() const {
     return generateFeedback_;
   }
+  /// The plan's content order of candidates bound through `input`:
+  /// lexicographic derivation lineage, then artifact identity between
+  /// candidates with equal lineage. A candidate's lineage is a property of
+  /// the binding that delivers it: an exact input has the empty lineage and a
+  /// produced input has the lineage its producer recorded, whatever order the
+  /// executor recorded the nodes in. Bounded joins, generator output grants,
+  /// and objective ties consume this one order.
+  std::vector<ArtifactRootReference>
+  contentOrder(const PlanInputBinding &input,
+               llvm::ArrayRef<ArtifactRootReference> candidates) const;
+  /// The lineage each candidate carries through `input`.
+  CandidateLineages inputLineages(const PlanInputBinding &input) const;
+  /// The lineage each Generate input carries through its own binding, the
+  /// least over the bindings that deliver it. Every producer a binding names
+  /// is recorded before the node is invoked, so the result does not depend on
+  /// how the executor batches nodes.
+  CandidateLineages
+  inputLineages(llvm::ArrayRef<PlanInputBinding> bindings,
+                llvm::ArrayRef<CandidateGeneratorInputBinding> inputs) const;
+  /// Candidates in lineage order, then artifact identity between equal
+  /// lineages. A candidate absent from `lineages` has the empty lineage.
+  static std::vector<ArtifactRootReference>
+  orderByLineage(const CandidateLineages &lineages,
+                 llvm::ArrayRef<ArtifactRootReference> candidates);
 
 private:
   struct GenerateNodeOutputs final {
     std::size_t invocationOrdinal;
+    CandidateLineages lineages;
   };
 
   struct PromoteNodeOutputs final {
     std::vector<std::vector<ArtifactRootReference>> outputBindings;
     std::vector<ArtifactRootReference> preferenceOrder;
+    CandidateLineages lineages;
   };
 
   using NodeOutputs = std::variant<GenerateNodeOutputs, PromoteNodeOutputs>;
@@ -260,10 +323,15 @@ private:
   llvm::Error appendGenerate(GenerateInvocationRecord invocation,
                              GenerateInvocationWorkSummary workSummary,
                              std::optional<std::vector<std::uint8_t>> feedback,
-                             bool dispatched);
+                             bool dispatched, CandidateLineages inputLineages);
   void
   appendPromote(std::vector<std::vector<ArtifactRootReference>> outputBindings,
+                CandidateLineages candidateLineages,
                 std::vector<ArtifactRootReference> preferenceOrder = {});
+  static CandidateLineages
+  deriveLineages(const GenerateInvocationRecord &invocation,
+                 const CandidateLineages &inputLineages);
+  const CandidateLineages &nodeLineages(std::uint64_t nodeOrdinal) const;
 
   std::vector<NodeOutputs> nodeOutputs_;
   std::vector<GenerateInvocationRecord> generateInvocations_;

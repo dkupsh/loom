@@ -499,6 +499,33 @@ CandidateSet::get(const ArtifactSchemaDescriptor &schema,
   return CandidateSet(schema, std::move(canonical));
 }
 
+std::map<ArtifactRootReference, std::uint64_t,
+         decltype(&artifactRootReferenceLess)>
+contentRanks(llvm::ArrayRef<ArtifactRootReference> contentOrder) {
+  std::map<ArtifactRootReference, std::uint64_t,
+           decltype(&artifactRootReferenceLess)>
+      ranks(&artifactRootReferenceLess);
+  for (auto indexed : llvm::enumerate(contentOrder))
+    ranks.emplace(indexed.value(), indexed.index());
+  return ranks;
+}
+
+namespace {
+
+/// The candidate component of a TopK total ordering: content rank, then the
+/// canonical reference.
+std::vector<std::uint8_t> totalOrderingCandidateKey(
+    const ArtifactRootReference &candidate, std::uint64_t contentRank) {
+  std::vector<std::uint8_t> key;
+  for (int shift = 56; shift >= 0; shift -= 8)
+    key.push_back(static_cast<std::uint8_t>(contentRank >> shift));
+  std::vector<std::uint8_t> reference = encodeArtifactRootReference(candidate);
+  key.insert(key.end(), reference.begin(), reference.end());
+  return key;
+}
+
+} // namespace
+
 llvm::Expected<std::vector<ArtifactRootReference>> applyCandidateSelection(
     const CandidateSet &candidateSet,
     llvm::ArrayRef<ArtifactRootReference> gateQualifiedCandidates,
@@ -540,8 +567,10 @@ llvm::Expected<std::vector<ArtifactRootReference>> applyCandidateSelection(
     const auto objective = objectiveByCandidate.find(candidate);
     if (objective == objectiveByCandidate.end())
       return invalid("gate-qualified candidate has no objective vector");
-    records.push_back({candidate, &objective->second->objective,
-                       encodeArtifactRootReference(candidate)});
+    records.push_back(
+        {candidate, &objective->second->objective,
+         totalOrderingCandidateKey(candidate,
+                                   objective->second->contentRank)});
   }
 
   if (const auto *topK = std::get_if<TopKSelection>(&selection)) {
@@ -618,7 +647,8 @@ llvm::Expected<CandidateObjectiveRankingOutcome> rankCandidatesByObjective(
     llvm::ArrayRef<PromotionEvidence> evidence,
     llvm::ArrayRef<std::uint32_t> objectiveObligationTemplates,
     std::uint32_t totalOrdering, const ObjectiveProgram &objectiveProgram,
-    const ArtifactStore &artifactStore) {
+    const ArtifactStore &artifactStore,
+    llvm::ArrayRef<ArtifactRootReference> contentOrder) {
   if (objectiveObligationTemplates.empty())
     return invalid("objective ranking requires an Evidence obligation");
   if (!llvm::is_sorted(objectiveObligationTemplates) ||
@@ -643,6 +673,7 @@ llvm::Expected<CandidateObjectiveRankingOutcome> rankCandidatesByObjective(
   };
   std::vector<RankingRecord> ranking;
   ranking.reserve(candidateSet.candidates().size());
+  const auto ranks = contentRanks(contentOrder);
   for (const ArtifactRootReference &candidate : candidateSet.candidates()) {
     for (std::uint32_t obligation : objectiveObligationTemplates) {
       const auto found = indexed->find(EvidenceKey{candidate, obligation});
@@ -675,8 +706,11 @@ llvm::Expected<CandidateObjectiveRankingOutcome> rankCandidatesByObjective(
                                 candidate, std::move(*retained)}};
       llvm_unreachable("handled objective error had no classification");
     }
-    ranking.push_back({candidate, std::move(*objective),
-                       encodeArtifactRootReference(candidate)});
+    const auto rank = ranks.find(candidate);
+    ranking.push_back(
+        {candidate, std::move(*objective),
+         totalOrderingCandidateKey(
+             candidate, rank == ranks.end() ? 0 : rank->second)});
   }
 
   for (const RankingRecord &record : ranking) {
@@ -707,7 +741,8 @@ promoteCandidates(const CandidateSet &candidateSet,
                   const QualityGatePolicy &qualityGate,
                   const CandidateSelectionPolicy &selection,
                   const ObjectiveProgram *objectiveProgram,
-                  const ArtifactStore &artifactStore) {
+                  const ArtifactStore &artifactStore,
+                  llvm::ArrayRef<ArtifactRootReference> contentOrder) {
   if (candidateSet.candidates().empty())
     return PromotionOutcome{CompletedNoFeasibleCandidate{}};
   if (!std::holds_alternative<AllPassingSelection>(selection) &&
@@ -801,6 +836,7 @@ promoteCandidates(const CandidateSet &candidateSet,
   std::vector<CandidateObjectiveVector> objectives;
   if (!std::holds_alternative<AllPassingSelection>(selection)) {
     objectives.reserve(gateQualified.size());
+    const auto ranks = contentRanks(contentOrder);
     for (const ArtifactRootReference &candidate : gateQualified) {
       auto vector =
           deriveObjectiveVector(candidate, records, *objectiveProgram);
@@ -820,7 +856,9 @@ promoteCandidates(const CandidateSet &candidateSet,
               std::move(retainedEvidence)}};
         llvm_unreachable("handled objective error had no classification");
       }
-      objectives.push_back({candidate, std::move(*vector)});
+      const auto rank = ranks.find(candidate);
+      objectives.push_back({candidate, std::move(*vector),
+                            rank == ranks.end() ? 0 : rank->second});
     }
   }
 

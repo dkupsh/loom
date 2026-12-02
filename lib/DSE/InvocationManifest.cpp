@@ -31,12 +31,6 @@ namespace loom::dse {
 namespace {
 
 constexpr char runKeyDomain[] = "loom.dse.run_key.1.0\0";
-constexpr SchemaVersion legacyInvocationManifestSchemaVersion{1, 0};
-constexpr SchemaVersion operationalInvocationManifestSchemaVersion{1, 1};
-constexpr SchemaVersion typedRunClosureManifestSchemaVersion{1, 2};
-constexpr SchemaVersion preExternalToolWorkManifestSchemaVersion{1, 3};
-constexpr SchemaVersion preCampaignAdmissionManifestSchemaVersion{1, 4};
-constexpr SchemaVersion preInfeasibilityProofManifestSchemaVersion{1, 5};
 
 llvm::Error invalid(const llvm::Twine &message) {
   return llvm::createStringError(llvm::inconvertibleErrorCode(),
@@ -364,8 +358,7 @@ llvm::Error validateCampaignAdmissionFailure(
 llvm::Error validateGenerateRecord(const InvocationGenerateRecord &record,
                                    const ResolvedGeneratePlanNode &planNode,
                                    const ArtifactStore &store,
-                                   const BlobStore &blobs,
-                                   bool requireTypedOutcome) {
+                                   const BlobStore &blobs) {
   if (record.invocation.planNodeOrdinal != record.workSummary.planNodeOrdinal)
     return invalid("Generate record and work summary name different plan "
                    "nodes");
@@ -388,8 +381,7 @@ llvm::Error validateGenerateRecord(const InvocationGenerateRecord &record,
   if (!record.completed && record.invocation.infeasibilityProof)
     return invalid("incomplete Generate record carries an infeasibility "
                    "proof");
-  if (requireTypedOutcome && !record.completed &&
-      !record.invocation.incompleteReason)
+  if (!record.completed && !record.invocation.incompleteReason)
     return invalid("incomplete Generate record lacks its typed reason");
   return validateCanonicalCandidateGeneratorInvocation(
       record.invocation.inputBindings, binding,
@@ -401,8 +393,7 @@ llvm::Error
 validateGenerateSequence(llvm::ArrayRef<InvocationGenerateRecord> records,
                          const ResolvedDseConfigView &view,
                          const InvocationControllerOutcome &outcome,
-                         const ArtifactStore &store, const BlobStore &blobs,
-                         bool requireTypedOutcome) {
+                         const ArtifactStore &store, const BlobStore &blobs) {
   const auto *incomplete = std::get_if<InvocationIncomplete>(&outcome);
   if (incomplete && incomplete->planNodeOrdinal >= view.plan().nodes().size())
     return invalid("Incomplete outcome references an unknown plan node");
@@ -439,8 +430,8 @@ validateGenerateSequence(llvm::ArrayRef<InvocationGenerateRecord> records,
     const InvocationGenerateRecord &record = records[recordOrdinal++];
     if (record.invocation.planNodeOrdinal != nodeOrdinal)
       return invalid("Generate records do not follow exact PlanNodeRef order");
-    if (llvm::Error error = validateGenerateRecord(record, *generate, store,
-                                                   blobs, requireTypedOutcome))
+    if (llvm::Error error =
+            validateGenerateRecord(record, *generate, store, blobs))
       return error;
   }
   if (recordOrdinal != records.size())
@@ -691,6 +682,7 @@ void encodeLineageEdges(Encoder &encoder,
     encoder.root(edge.output);
     encodeRoots(encoder, edge.parents);
     encoder.bytes(edge.ownerPayload);
+    encoder.u64(edge.rank);
   }
 }
 
@@ -720,9 +712,12 @@ decodeLineageEdges(Decoder &decoder) {
     auto payload = decoder.bytes("generator owner lineage payload");
     if (!payload)
       return payload.takeError();
+    auto rank = decoder.u64("generator lineage rank");
+    if (!rank)
+      return rank.takeError();
     edges.push_back({static_cast<CandidateGeneratorLineageEdgeKind>(*kind),
                      CandidateGeneratorOutputSlotRef(*slot), std::move(*output),
-                     std::move(*parents), std::move(*payload)});
+                     std::move(*parents), std::move(*payload), *rank});
   }
   return edges;
 }
@@ -969,12 +964,11 @@ encodeManifest(const InvocationOccurrenceRef &occurrence,
                    &operationalObservations,
                const InvocationExternalToolWorkLedger &externalToolWork,
                const std::optional<CampaignAdmissionFailureReason>
-                   &campaignAdmissionFailure,
-               SchemaVersion schemaVersion) {
+                   &campaignAdmissionFailure) {
   Encoder encoder;
   encoder.text(InvocationManifest::schemaIdentity);
-  encoder.u32(schemaVersion.major);
-  encoder.u32(schemaVersion.minor);
+  encoder.u32(InvocationManifest::schemaVersion.major);
+  encoder.u32(InvocationManifest::schemaVersion.minor);
   encoder.text(closure.producer().spelling());
   encodeRoots(encoder, closure.semanticInputs());
   encoder.fixed(closure.resolvedConfigIdentity().bytes());
@@ -992,46 +986,36 @@ encodeManifest(const InvocationOccurrenceRef &occurrence,
   for (const InvocationGenerateRecord &record : generateRecords)
     encodeGenerateRecord(encoder, record);
   encodeOutcome(encoder, outcome);
-  if (schemaVersion != legacyInvocationManifestSchemaVersion) {
-    encoder.u32(operationalObservations ? 1 : 0);
-    if (operationalObservations) {
-      encoder.u64(operationalObservations->totalActiveWallTimeNanoseconds);
-      encoder.u64(operationalObservations->totalProcessCpuTimeNanoseconds);
-      encoder.u64(operationalObservations->peakResidentBytes);
-      encoder.u64(operationalObservations->requestedWorkerCount);
-      encoder.u64(operationalObservations->availableLogicalCpuCount);
-      encoder.u64(operationalObservations->planNodes.size());
-      for (const PlanNodeOperationalObservation &node :
-           operationalObservations->planNodes) {
-        encoder.u64(node.planNodeOrdinal);
-        encoder.u64(node.activeWallTimeNanoseconds);
-        encoder.u64(node.processCpuTimeNanoseconds);
-      }
-    }
-  }
-  if (schemaVersion == preCampaignAdmissionManifestSchemaVersion ||
-      schemaVersion == preInfeasibilityProofManifestSchemaVersion ||
-      schemaVersion == InvocationManifest::schemaVersion) {
-    auto encodeWork = [&](const ExternalToolWorkLedger &work) {
-      for (std::uint64_t value : externalToolWorkLedgerCounters(work))
-        encoder.u64(value);
-    };
-    encodeWork(externalToolWork.total());
-    encoder.u64(externalToolWork.planNodes().size());
-    for (const PlanNodeExternalToolWorkLedger &node :
-         externalToolWork.planNodes()) {
+  encoder.u32(operationalObservations ? 1 : 0);
+  if (operationalObservations) {
+    encoder.u64(operationalObservations->totalActiveWallTimeNanoseconds);
+    encoder.u64(operationalObservations->totalProcessCpuTimeNanoseconds);
+    encoder.u64(operationalObservations->peakResidentBytes);
+    encoder.u64(operationalObservations->requestedWorkerCount);
+    encoder.u64(operationalObservations->availableLogicalCpuCount);
+    encoder.u64(operationalObservations->planNodes.size());
+    for (const PlanNodeOperationalObservation &node :
+         operationalObservations->planNodes) {
       encoder.u64(node.planNodeOrdinal);
-      encodeWork(node.work);
+      encoder.u64(node.activeWallTimeNanoseconds);
+      encoder.u64(node.processCpuTimeNanoseconds);
     }
   }
-  if (schemaVersion == preInfeasibilityProofManifestSchemaVersion ||
-      schemaVersion == InvocationManifest::schemaVersion) {
-    encoder.u32(campaignAdmissionFailure ? 1 : 0);
-    if (campaignAdmissionFailure)
-      encoder.u32(static_cast<std::uint32_t>(*campaignAdmissionFailure));
+  auto encodeWork = [&](const ExternalToolWorkLedger &work) {
+    for (std::uint64_t value : externalToolWorkLedgerCounters(work))
+      encoder.u64(value);
+  };
+  encodeWork(externalToolWork.total());
+  encoder.u64(externalToolWork.planNodes().size());
+  for (const PlanNodeExternalToolWorkLedger &node :
+       externalToolWork.planNodes()) {
+    encoder.u64(node.planNodeOrdinal);
+    encodeWork(node.work);
   }
-  if (schemaVersion == InvocationManifest::schemaVersion)
-    encodeGenerateOutcomes(encoder, generateRecords);
+  encoder.u32(campaignAdmissionFailure ? 1 : 0);
+  if (campaignAdmissionFailure)
+    encoder.u32(static_cast<std::uint32_t>(*campaignAdmissionFailure));
+  encodeGenerateOutcomes(encoder, generateRecords);
   return encoder.take();
 }
 
@@ -1189,7 +1173,7 @@ validateManifest(const InvocationOccurrenceRef &occurrence,
                  const std::optional<CampaignAdmissionFailureReason>
                      &campaignAdmissionFailure,
                  const ResolvedDseConfigView &view, const ArtifactStore &store,
-                 const BlobStore &blobs, bool requireTypedGenerateOutcomes) {
+                 const BlobStore &blobs) {
   if (occurrence.runKey != closure.runKey())
     return invalid("occurrence run key disagrees with its semantic closure");
   if (resumedFrom &&
@@ -1202,8 +1186,7 @@ validateManifest(const InvocationOccurrenceRef &occurrence,
     return invalid("resolved DSE component view verification record does not "
                    "match the exact ResolvedConfig");
   if (llvm::Error error =
-          validateGenerateSequence(generateRecords, view, outcome, store, blobs,
-                                   requireTypedGenerateOutcomes))
+          validateGenerateSequence(generateRecords, view, outcome, store, blobs))
     return error;
   if (llvm::Error error =
           validateOutcome(outcome, generateRecords, closure, view, store))
@@ -1403,12 +1386,12 @@ llvm::Expected<InvocationManifest> InvocationManifest::get(
           occurrence, closure, resumedFrom, view->schemaDescriptorBytes(),
           view->digest(), *flattened, outcome, operationalObservations,
           *externalToolWork, campaignAdmissionFailure, *view, artifactStore,
-          blobStore, true))
+          blobStore))
     return std::move(error);
   std::vector<std::uint8_t> canonical = encodeManifest(
       occurrence, closure, resumedFrom, view->schemaDescriptorBytes(),
       view->digest(), *flattened, outcome, operationalObservations,
-      *externalToolWork, campaignAdmissionFailure, schemaVersion);
+      *externalToolWork, campaignAdmissionFailure);
   return InvocationManifest(
       std::move(occurrence), std::move(closure), std::move(resumedFrom),
       view->schemaDescriptorBytes().vec(), view->digest(),
@@ -1432,16 +1415,14 @@ adoptInvocationManifest(llvm::ArrayRef<std::uint8_t> canonicalBytes,
   auto minor = decoder.u32("InvocationManifest schema minor");
   if (!minor)
     return minor.takeError();
-  const SchemaVersion sourceSchemaVersion{*major, *minor};
-  if (*schema != InvocationManifest::schemaIdentity ||
-      (sourceSchemaVersion != legacyInvocationManifestSchemaVersion &&
-       sourceSchemaVersion != operationalInvocationManifestSchemaVersion &&
-       sourceSchemaVersion != typedRunClosureManifestSchemaVersion &&
-       sourceSchemaVersion != preExternalToolWorkManifestSchemaVersion &&
-       sourceSchemaVersion != preCampaignAdmissionManifestSchemaVersion &&
-       sourceSchemaVersion != preInfeasibilityProofManifestSchemaVersion &&
-       sourceSchemaVersion != InvocationManifest::schemaVersion))
+  if (*schema != InvocationManifest::schemaIdentity)
     return invalid("unsupported InvocationManifest schema");
+  // Any other version, including a manifest from before generator-declared
+  // lineage ranks, is refused before any of its records is admitted.
+  if (llvm::Error error = admitLineageRecordVersion(
+          InvocationManifest::schemaIdentity, SchemaVersion{*major, *minor},
+          InvocationManifest::schemaVersion))
+    return error;
 
   auto producerSpelling = decoder.text("producer semantic/build identity");
   if (!producerSpelling)
@@ -1500,39 +1481,17 @@ adoptInvocationManifest(llvm::ArrayRef<std::uint8_t> canonicalBytes,
   auto outcome = decodeOutcome(decoder);
   if (!outcome)
     return outcome.takeError();
-  std::optional<InvocationOperationalObservations> operationalObservations;
-  if (sourceSchemaVersion != legacyInvocationManifestSchemaVersion) {
-    auto decodedObservations = decodeOperationalObservations(decoder);
-    if (!decodedObservations)
-      return decodedObservations.takeError();
-    operationalObservations = std::move(*decodedObservations);
-  }
-  auto emptyExternalToolWork = InvocationExternalToolWorkLedger::get({});
-  if (!emptyExternalToolWork)
-    return emptyExternalToolWork.takeError();
-  InvocationExternalToolWorkLedger externalToolWork =
-      std::move(*emptyExternalToolWork);
-  if (sourceSchemaVersion == preCampaignAdmissionManifestSchemaVersion ||
-      sourceSchemaVersion == preInfeasibilityProofManifestSchemaVersion ||
-      sourceSchemaVersion == InvocationManifest::schemaVersion) {
-    auto decodedExternalToolWork =
-        decodeInvocationExternalToolWorkLedger(decoder);
-    if (!decodedExternalToolWork)
-      return decodedExternalToolWork.takeError();
-    externalToolWork = std::move(*decodedExternalToolWork);
-  }
-  std::optional<CampaignAdmissionFailureReason> campaignAdmissionFailure;
-  if (sourceSchemaVersion == preInfeasibilityProofManifestSchemaVersion ||
-      sourceSchemaVersion == InvocationManifest::schemaVersion) {
-    auto decodedCampaignAdmissionFailure =
-        decodeCampaignAdmissionFailure(decoder);
-    if (!decodedCampaignAdmissionFailure)
-      return decodedCampaignAdmissionFailure.takeError();
-    campaignAdmissionFailure = std::move(*decodedCampaignAdmissionFailure);
-  }
-  if (sourceSchemaVersion == InvocationManifest::schemaVersion)
-    if (llvm::Error error = decodeGenerateOutcomes(decoder, records))
-      return std::move(error);
+  auto operationalObservations = decodeOperationalObservations(decoder);
+  if (!operationalObservations)
+    return operationalObservations.takeError();
+  auto externalToolWork = decodeInvocationExternalToolWorkLedger(decoder);
+  if (!externalToolWork)
+    return externalToolWork.takeError();
+  auto campaignAdmissionFailure = decodeCampaignAdmissionFailure(decoder);
+  if (!campaignAdmissionFailure)
+    return campaignAdmissionFailure.takeError();
+  if (llvm::Error error = decodeGenerateOutcomes(decoder, records))
+    return std::move(error);
   if (!decoder.atEnd())
     return invalid("canonical InvocationManifest has trailing bytes");
 
@@ -1554,36 +1513,21 @@ adoptInvocationManifest(llvm::ArrayRef<std::uint8_t> canonicalBytes,
   InvocationOccurrenceRef occurrence{closure->runKey(), *occurrenceOrdinal};
   if (llvm::Error error = validateManifest(
           occurrence, *closure, resumedFrom, *dseViewDescriptor, *dseViewDigest,
-          records, *outcome, operationalObservations, externalToolWork,
-          campaignAdmissionFailure, *view, artifactStore, blobStore,
-          sourceSchemaVersion == InvocationManifest::schemaVersion))
+          records, *outcome, *operationalObservations, *externalToolWork,
+          *campaignAdmissionFailure, *view, artifactStore, blobStore))
     return std::move(error);
-  std::vector<std::uint8_t> sourceCanonical = encodeManifest(
+  std::vector<std::uint8_t> canonical = encodeManifest(
       occurrence, *closure, resumedFrom, *dseViewDescriptor, *dseViewDigest,
-      records, *outcome, operationalObservations, externalToolWork,
-      campaignAdmissionFailure, sourceSchemaVersion);
-  if (llvm::ArrayRef<std::uint8_t>(sourceCanonical) != canonicalBytes)
+      records, *outcome, *operationalObservations, *externalToolWork,
+      *campaignAdmissionFailure);
+  if (llvm::ArrayRef<std::uint8_t>(canonical) != canonicalBytes)
     return invalid("InvocationManifest bytes are not canonical");
-  const bool hasLegacyUntypedIncomplete =
-      sourceSchemaVersion != InvocationManifest::schemaVersion &&
-      llvm::any_of(records, [](const InvocationGenerateRecord &record) {
-        return !record.completed && !record.invocation.incompleteReason;
-      });
-  std::vector<std::uint8_t> currentCanonical =
-      sourceSchemaVersion == InvocationManifest::schemaVersion ||
-              hasLegacyUntypedIncomplete
-          ? std::move(sourceCanonical)
-          : encodeManifest(occurrence, *closure, resumedFrom,
-                           *dseViewDescriptor, *dseViewDigest, records,
-                           *outcome, operationalObservations, externalToolWork,
-                           campaignAdmissionFailure,
-                           InvocationManifest::schemaVersion);
   return InvocationManifest(
       std::move(occurrence), std::move(*closure), std::move(resumedFrom),
       std::move(*dseViewDescriptor), std::move(*dseViewDigest),
       std::move(records), std::move(*outcome),
-      std::move(operationalObservations), std::move(externalToolWork),
-      campaignAdmissionFailure, std::move(currentCanonical));
+      std::move(*operationalObservations), std::move(*externalToolWork),
+      *campaignAdmissionFailure, std::move(canonical));
 }
 
 llvm::Expected<InvocationManifestReference> InvocationManifestReference::get(

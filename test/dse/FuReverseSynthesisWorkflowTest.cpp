@@ -209,6 +209,7 @@ public:
   executeGenerate(std::uint64_t planNodeOrdinal,
                   llvm::ArrayRef<loom::dse::CandidateGeneratorInputBinding>,
                   llvm::ArrayRef<loom::dse::CandidateGeneratorOutputDemand>,
+                  llvm::ArrayRef<loom::dse::CandidateGeneratorInputBinding>,
                   const loom::dse::ResolvedCandidateGeneratorBinding &,
                   const loom::ArtifactStore &,
                   const loom::BlobStore &) override {

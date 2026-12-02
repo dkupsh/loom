@@ -3,7 +3,9 @@ add_library(LoomDSECompilerGenerator
   PreMappingEvidence.cpp
   PreMappingExploration.cpp
   PreMappingPlanExecution.cpp
+  PreMappingPlanningRecord.cpp
   PreMappingFrontier.cpp
+  PreMappingShortlist.cpp
   StructuredExecutionShapeCandidateGenerator.cpp
   StructuredSpecialMathAccuracyCandidateGenerator.cpp
   StructuredMemoryCommunicationCandidateGenerator.cpp

@@ -194,12 +194,13 @@ llvm::Error validateDecisionPayload(
 }
 
 const CandidateGeneratorOwnerLineagePayloadContract lineageContract{
-    frontend::structuredScheduleDecisionSchemaBytes(), validateDecisionPayload};
+    frontend::structuredScheduleDecisionSchemaBytes(), validateDecisionPayload,
+    CandidateLineageContentOrder::GeneratorRanked};
 
 const CandidateGeneratorDescriptor descriptor{
     structuredScheduleCandidateGeneratorKind,
     "compiler.structured_schedule",
-    "loom.compiler.structured_schedule.generator.v21",
+    "loom.compiler.structured_schedule.generator.v22",
     inputSlots,
     outputSlots,
     ResolvedDseConfigViewContract{descriptorBytes(), validateConfig},
@@ -271,10 +272,13 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
     exactFabric = &*importedFabric;
   }
   std::vector<ArtifactRootReference> outputs;
+  const llvm::ArrayRef<ArtifactRootReference> parents =
+      invocationView.allocationOrder(
+          inputBindings, CandidateGeneratorInputSlotRef(StructuredProgramsInput));
   llvm::ArrayRef<ArtifactRootReference> deferredUnchanged;
   if (config->generationIntent() !=
       StructuredScheduleGenerationIntent::RequireLogicalThreadDomain)
-    deferredUnchanged = inputBindings[StructuredProgramsInput].artifacts;
+    deferredUnchanged = parents;
   const std::optional<std::uint64_t> maximumOutputs =
       invocationView.maximumOutputArtifacts(CandidateGeneratorOutputSlotRef(0));
   const auto intent = config->generationIntent();
@@ -512,11 +516,11 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeScheduleProvider(
         CandidateGeneratorOutputSlotRef(0),
         *published,
         {parentReference, exactFabric->reference()},
-        std::move(*ownerPayload)});
+        std::move(*ownerPayload),
+        lineageEdges.size()});
     return *published;
   };
-  for (const ArtifactRootReference &reference :
-       inputBindings[StructuredProgramsInput].artifacts) {
+  for (const ArtifactRootReference &reference : parents) {
     if (stopGeneration)
       break;
     if (invocationView.stopRequested()) {

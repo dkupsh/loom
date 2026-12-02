@@ -1,4 +1,5 @@
 #include "DSE/PreMappingExploration.h"
+#include "DSE/PreMappingShortlist.h"
 
 #include "PreMappingPlanExecution.h"
 
@@ -119,34 +120,6 @@ void accumulateEvaluationTiming(StructuredOwnershipEvaluationTiming &total,
       part.functionalReplayElapsedNanoseconds);
 }
 
-constexpr llvm::StringLiteral candidateIdentityDescriptor{
-    "loom.dse.pre_mapping_candidate_identity.2"};
-
-void appendIdentityU64(std::vector<std::uint8_t> &bytes,
-                       std::uint64_t value) {
-  for (unsigned index = 0; index != 8; ++index)
-    bytes.push_back(static_cast<std::uint8_t>(value >> (index * 8)));
-}
-
-void appendIdentityBytes(std::vector<std::uint8_t> &bytes,
-                         llvm::ArrayRef<std::uint8_t> value) {
-  appendIdentityU64(bytes, value.size());
-  bytes.insert(bytes.end(), value.begin(), value.end());
-}
-
-void appendIdentityRoot(std::vector<std::uint8_t> &bytes,
-                        const ArtifactRootReference &reference) {
-  appendIdentityBytes(bytes, encodeArtifactRootReference(reference));
-}
-
-void appendIdentityOptionalRoot(
-    std::vector<std::uint8_t> &bytes,
-    const std::optional<ArtifactRootReference> &reference) {
-  bytes.push_back(reference ? 1 : 0);
-  if (reference)
-    appendIdentityRoot(bytes, *reference);
-}
-
 llvm::Expected<std::vector<std::string>>
 protocolCallableSymbols(const frontend::StructuredProgramCandidate &source,
                         llvm::ArrayRef<frontend::StructuredEntityRef> roots) {
@@ -195,102 +168,6 @@ resolveProtocolCallableRoots(const frontend::StructuredProgramCandidate &parent,
 }
 
 } // namespace
-
-llvm::StringRef toString(PreMappingCandidatePlanningDisposition value) {
-  switch (value) {
-  case PreMappingCandidatePlanningDisposition::Retained:
-    return "retained";
-  case PreMappingCandidatePlanningDisposition::HeuristicPruned:
-    return "heuristic_pruned";
-  case PreMappingCandidatePlanningDisposition::CoordinateBudget:
-    return "coordinate_budget";
-  case PreMappingCandidatePlanningDisposition::OwnershipGenerationBudget:
-    return "ownership_generation_budget";
-  case PreMappingCandidatePlanningDisposition::ProgramMaterializationBudget:
-    return "program_materialization_budget";
-  case PreMappingCandidatePlanningDisposition::AnalyticEvaluationBudget:
-    return "analytic_evaluation_budget";
-  case PreMappingCandidatePlanningDisposition::FunctionalReplayBudget:
-    return "functional_replay_budget";
-  case PreMappingCandidatePlanningDisposition::DataflowPromotionBudget:
-    return "dataflow_promotion_budget";
-  case PreMappingCandidatePlanningDisposition::MappingPairBudget:
-    return "mapping_pair_budget";
-  case PreMappingCandidatePlanningDisposition::ExactGateRejected:
-    return "exact_gate_rejected";
-  case PreMappingCandidatePlanningDisposition::Unsupported:
-    return "unsupported";
-  case PreMappingCandidatePlanningDisposition::Unknown:
-    return "unknown";
-  case PreMappingCandidatePlanningDisposition::CancelledOrTimeout:
-    return "cancelled_or_timeout";
-  }
-  llvm_unreachable("unknown pre-Mapping candidate disposition");
-}
-
-llvm::StringRef toString(PreMappingCheckpointBoundary value) {
-  switch (value) {
-  case PreMappingCheckpointBoundary::CoordinatePlanning:
-    return "coordinate_planning";
-  case PreMappingCheckpointBoundary::OwnershipGeneration:
-    return "ownership_generation";
-  case PreMappingCheckpointBoundary::EvidencePromotion:
-    return "evidence_promotion";
-  case PreMappingCheckpointBoundary::DataflowPromotion:
-    return "dataflow_promotion";
-  case PreMappingCheckpointBoundary::MappingAdmission:
-    return "mapping_admission";
-  case PreMappingCheckpointBoundary::FunctionalReplay:
-    return "functional_replay";
-  }
-  llvm_unreachable("unknown pre-Mapping checkpoint boundary");
-}
-
-bool PreMappingCoordinateOutcome::hasTypedTerminalOutcome() const {
-  return !llvm::is_contained(conditions,
-                             PreMappingCoordinateTerminalCondition::NoTypedRefusal) &&
-         (!ownershipRefusals.empty() || !scheduleRefusals.empty() ||
-          functionalMismatches || !conditions.empty());
-}
-
-llvm::Expected<ComponentViewDigest> computePreMappingCandidateIdentity(
-    const PreMappingCandidatePlanningRecord &record,
-    const ArtifactRootReference &sourceProgram,
-    const ArtifactRootReference &fabric,
-    const ArtifactRootReference &workload,
-    const ArtifactRootReference &runtimeInput,
-    const ComponentViewDigest &frontierPolicyDigest) {
-  // Invocation roots and policy are provenance context, not candidate
-  // identity. Keep the parameters at this API boundary so callers can still
-  // validate the exact invocation tuple around the semantic join.
-  (void)sourceProgram;
-  (void)fabric;
-  (void)workload;
-  (void)runtimeInput;
-  (void)frontierPolicyDigest;
-  std::vector<std::uint8_t> bytes;
-  appendIdentityOptionalRoot(bytes, record.structuredProgram);
-  appendIdentityOptionalRoot(bytes, record.canonicalDataflow);
-
-  std::vector<std::vector<std::uint8_t>> roots;
-  roots.reserve(record.ownedProtocolRoots.size());
-  for (const frontend::StructuredEntityRef &root : record.ownedProtocolRoots)
-    roots.push_back(frontend::encodeStructuredEntityRef(root));
-  llvm::sort(roots);
-  appendIdentityU64(bytes, roots.size());
-  for (const std::vector<std::uint8_t> &root : roots)
-    appendIdentityBytes(bytes, root);
-
-  bytes.push_back(record.projection ? 1 : 0);
-  if (record.projection)
-    appendIdentityBytes(bytes, record.projection->identity.bytes());
-  // Logical-domain facts and verified spectrum classifications are evaluation
-  // evidence. They deliberately do not alter the stable candidate identity.
-  return computeComponentViewDigest(
-      {reinterpret_cast<const std::uint8_t *>(candidateIdentityDescriptor.data()),
-       candidateIdentityDescriptor.size()},
-      bytes);
-}
 
 llvm::Expected<PreMappingExplorationOutcome>
 exploreStructuredCompilationToPreMapping(
@@ -570,6 +447,8 @@ exploreStructuredCompilationToPreMapping(
     bool derivationsIncluded = false;
     std::optional<std::uint64_t> hostDynamicLeafExecutions = std::nullopt;
     std::vector<evaluation::models::AnalyticLaunchEstimate> launchEstimates;
+    /// PreMappingFrontierCandidate::contentKey of this alternative.
+    std::vector<std::uint64_t> contentKey;
   };
   std::vector<RetainedOwnershipSelection> generations;
   std::vector<RetainedOwnershipAlternative> semanticAlternatives;
@@ -779,6 +658,8 @@ exploreStructuredCompilationToPreMapping(
       std::vector<StructuredSpecialMathAccuracyDerivation> specialMathPrefix;
       std::vector<StructuredScheduleDerivation> schedulePrefix;
       std::vector<StructuredMemoryCommunicationDerivation> memoryPrefix;
+      /// PreMappingFrontierCandidate::contentKey of this beam state.
+      std::vector<std::uint64_t> contentKey;
     };
 
     const auto remaining = [](const PreMappingWorkCounter &counter) {
@@ -891,7 +772,8 @@ exploreStructuredCompilationToPreMapping(
                                          {},
                                          {},
                                          {},
-                                         {}});
+                                         {},
+                                         {indexedCoordinate.index()}});
       bool coordinateCompleted = false;
       const std::size_t coordinateRejectionsBegin =
           finalizationRejections.size();
@@ -1195,8 +1077,10 @@ exploreStructuredCompilationToPreMapping(
           const std::size_t generationIndex = generations.size() - 1;
           RetainedOwnershipSelection &generation = generations.back();
 
-          for (const ArtifactRootReference &reference :
-               generation.preferenceOrder) {
+          for (const auto [preferenceRank, reference] :
+               llvm::enumerate(generation.preferenceOrder)) {
+            std::vector<std::uint64_t> contentKey = state.contentKey;
+            contentKey.push_back(preferenceRank);
             auto logicalThreadDomain = generation.invocation
                                            ->selectedCandidateHasLogicalThreadDomain(
                                                reference);
@@ -1241,6 +1125,7 @@ exploreStructuredCompilationToPreMapping(
                           : std::nullopt};
             if (*estimate)
               alternative.launchEstimates = (**estimate).launches;
+            alternative.contentKey = contentKey;
             if (depth + 1 == depthCount) {
               terminal.push_back(std::move(alternative));
               continue;
@@ -1272,7 +1157,8 @@ exploreStructuredCompilationToPreMapping(
                                     state.executionShapePrefix,
                                     state.specialMathPrefix,
                                     state.schedulePrefix,
-                                    state.memoryPrefix};
+                                    state.memoryPrefix,
+                                    std::move(contentKey)};
             child.ownershipPrefix.insert(
                 child.ownershipPrefix.end(), selected->derivations.begin(),
                 selected->derivations.end());
@@ -1355,47 +1241,27 @@ exploreStructuredCompilationToPreMapping(
           coordinateCompleted = !terminal.empty();
           break;
         }
-        llvm::sort(nextBeam, [](const SemanticBeamState &lhs,
-                               const SemanticBeamState &rhs) {
-          return artifactRootReferenceLess(lhs.rankReference,
-                                           rhs.rankReference);
-        });
-        nextBeam.erase(
-            std::unique(nextBeam.begin(), nextBeam.end(),
-                        [](const SemanticBeamState &lhs,
-                           const SemanticBeamState &rhs) {
-                          return lhs.rankReference == rhs.rankReference;
-                        }),
-            nextBeam.end());
-        const std::uint64_t beamLimit = options.frontier.beamWidth(depth);
-        std::vector<PreMappingFrontierCandidate> rankedInputs;
-        rankedInputs.reserve(nextBeam.size());
+        std::vector<PreMappingFrontierCandidate> beamInputs;
+        beamInputs.reserve(nextBeam.size());
         for (const SemanticBeamState &state : nextBeam)
-          rankedInputs.push_back({state.rankReference, coordinate.projection,
-                                  state.estimatedRuntimePicoseconds,
-                                  coordinate.scheduleIntent,
-                                  coordinate.seedKinds, std::nullopt});
-        auto ranked = selectPreMappingFrontier(
-            rankedInputs, beamLimit, options.frontier.diversityCandidateCount);
+          beamInputs.push_back({state.rankReference, coordinate.projection,
+                                state.estimatedRuntimePicoseconds,
+                                coordinate.scheduleIntent, coordinate.seedKinds,
+                                std::nullopt, state.contentKey});
+        auto ranked =
+            selectPreMappingBeam(beamInputs, options.frontier.beamWidth(depth),
+                                 options.frontier.diversityCandidateCount);
         if (!ranked)
           return ranked.takeError();
-        if (ranked->preferenceOrder.size() < nextBeam.size())
+        if (ranked->pruned)
           addPlanningRecord(
               coordinate,
               PreMappingCandidatePlanningDisposition::HeuristicPruned,
               CandidateGeneratorIncompleteReason::SemanticLimitReached);
         beam.clear();
-        beam.reserve(ranked->preferenceOrder.size());
-        for (const ArtifactRootReference &reference :
-             ranked->preferenceOrder) {
-          auto found = llvm::find_if(nextBeam, [&](const auto &state) {
-            return state.rankReference == reference;
-          });
-          if (found == nextBeam.end())
-            return invalid("central frontier selection returned a foreign "
-                           "beam candidate");
-          beam.push_back(std::move(*found));
-        }
+        beam.reserve(ranked->retained.size());
+        for (std::size_t index : ranked->retained)
+          beam.push_back(std::move(nextBeam[index]));
       }
       if (!coordinateCompleted) {
         // The exact Fabric is the immutable exact gate applied at candidate
@@ -1431,85 +1297,44 @@ exploreStructuredCompilationToPreMapping(
     return completeWithoutCandidate(
         PreMappingCheckpointBoundary::OwnershipGeneration);
   }
-    std::set<ArtifactRootReference, decltype(&artifactRootReferenceLess)>
-        excludedStructuredRoots(&artifactRootReferenceLess);
-    std::vector<PreMappingFrontierCandidate> rankedInputs;
-    rankedInputs.reserve(semanticAlternatives.size());
-    for (const RetainedOwnershipAlternative &alternative :
-         semanticAlternatives) {
-      if (alternative.references.size() != 1 || !alternative.projection)
-        return invalid("semantic candidate has no exact frontier projection");
-      rankedInputs.push_back({alternative.references.front(),
-                              *alternative.projection,
-                              alternative.estimatedRuntimePicoseconds,
-                              alternative.scheduleIntent.value_or(
-                                  PreMappingScheduleIntent::Unconstrained),
-                              alternative.seedKinds,
-                              std::nullopt});
+  std::vector<PreMappingFrontierCandidate> shortlistInputs;
+  shortlistInputs.reserve(semanticAlternatives.size());
+  for (const RetainedOwnershipAlternative &alternative : semanticAlternatives) {
+    if (alternative.references.size() != 1 || !alternative.projection)
+      return invalid("semantic candidate has no exact frontier projection");
+    shortlistInputs.push_back(
+        {alternative.references.front(), *alternative.projection,
+         alternative.estimatedRuntimePicoseconds,
+         alternative.scheduleIntent.value_or(
+             PreMappingScheduleIntent::Unconstrained),
+         alternative.seedKinds, std::nullopt, alternative.contentKey});
     }
-    auto ranked = selectPreMappingFrontier(
-        rankedInputs, options.ownership.selection.k,
+    auto shortlist = selectPreMappingShortlist(
+        shortlistInputs, options.ownership.selection.k,
         options.frontier.diversityCandidateCount,
         options.frontier.spectrumEndpoint);
-    if (!ranked)
-      return ranked.takeError();
-    if (ranked->preferenceOrder.size() !=
-        ranked->preferenceProjectionIdentities.size())
-      return invalid("central frontier selection lost coordinate identity");
-    const std::size_t retainedCount = ranked->preferenceOrder.size();
-    std::vector<std::pair<ArtifactRootReference, ComponentViewDigest>>
-        retainedRepresentatives;
-    for (RetainedOwnershipAlternative &alternative : semanticAlternatives) {
-      std::optional<std::uint64_t> preferenceRank;
-      for (std::size_t rank = 0; rank != retainedCount; ++rank)
-        if (ranked->preferenceOrder[rank] ==
-                alternative.references.front() &&
-            ranked->preferenceProjectionIdentities[rank] ==
-                alternative.projection->identity &&
-            llvm::find_if(
-                retainedRepresentatives, [&](const auto &representative) {
-                  return representative.first == alternative.references.front() &&
-                         representative.second == alternative.projection->identity;
-                }) == retainedRepresentatives.end()) {
-          retainedRepresentatives.push_back(
-              {alternative.references.front(), alternative.projection->identity});
-          preferenceRank = rank;
-          break;
-        }
+    if (!shortlist)
+      return shortlist.takeError();
+    const bool shortlistExcludedRoots =
+        llvm::any_of(shortlist->outcomes, [](const auto &outcome) {
+          return outcome.disposition == PreMappingCandidatePlanningDisposition::
+                                            DataflowPromotionBudget;
+        });
+    for (auto [alternative, outcome] :
+         llvm::zip_equal(semanticAlternatives, shortlist->outcomes)) {
       if (!alternative.planningRecordIndex ||
           *alternative.planningRecordIndex >= candidateInventory.size())
         return invalid("semantic candidate lost its planning record");
       PreMappingCandidatePlanningRecord &record =
           candidateInventory[*alternative.planningRecordIndex];
-      record.disposition =
-          preferenceRank ? PreMappingCandidatePlanningDisposition::Retained
-                         : PreMappingCandidatePlanningDisposition::HeuristicPruned;
-      record.preferenceRank = preferenceRank;
-      if (!preferenceRank &&
-          !llvm::is_contained(ranked->preferenceOrder,
-                              alternative.references.front()) &&
-          excludedStructuredRoots.insert(alternative.references.front()).second) {
-        record.disposition =
-            PreMappingCandidatePlanningDisposition::DataflowPromotionBudget;
-        record.incompleteReason =
-            CandidateGeneratorIncompleteReason::SemanticLimitReached;
-      }
+      record.disposition = outcome.disposition;
+      record.preferenceRank = outcome.preferenceRank;
+      if (outcome.incompleteReason)
+        record.incompleteReason = outcome.incompleteReason;
     }
-
-    alternatives.reserve(retainedCount);
-    for (std::size_t rank = 0; rank != retainedCount; ++rank) {
-      auto found = llvm::find_if(
-          semanticAlternatives, [&](const auto &alternative) {
-            return alternative.references.size() == 1 &&
-                   alternative.references.front() ==
-                       ranked->preferenceOrder[rank] &&
-                   alternative.projection &&
-                   alternative.projection->identity ==
-                       ranked->preferenceProjectionIdentities[rank];
-          });
-      if (found == semanticAlternatives.end())
-        return invalid("central frontier selection returned a foreign "
-                       "semantic candidate");
+    alternatives.reserve(shortlist->retained.size());
+    for (auto [rank, index] : llvm::enumerate(shortlist->retained)) {
+      RetainedOwnershipAlternative *found = &semanticAlternatives[index];
       mapping_debug::emit(
           mapping_debug::Level::Detail, mapping_debug::Stage::DataflowLowering,
           mapping_debug::Event::Candidate, [&](llvm::json::Object &fields) {
@@ -1888,7 +1713,7 @@ exploreStructuredCompilationToPreMapping(
         unboundOwnershipStop->first, unboundOwnershipStop->second);
   if (selected.empty() && hasBudgetDisposition())
     return incompleteWithOwnershipDiagnostics(
-        excludedStructuredRoots.empty()
+        !shortlistExcludedRoots
             ? PreMappingCheckpointBoundary::MappingAdmission
             : PreMappingCheckpointBoundary::DataflowPromotion,
         CandidateGeneratorIncompleteReason::SemanticLimitReached);

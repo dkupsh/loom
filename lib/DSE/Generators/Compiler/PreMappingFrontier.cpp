@@ -539,6 +539,8 @@ llvm::Expected<PreMappingFrontierSelection> selectPreMappingFrontier(
     if (lhs.scheduleIntent != rhs.scheduleIntent)
       return static_cast<std::uint8_t>(lhs.scheduleIntent) <
              static_cast<std::uint8_t>(rhs.scheduleIntent);
+    if (lhs.contentKey != rhs.contentKey)
+      return lhs.contentKey < rhs.contentKey;
     return lhs.projection.identity.bytes() < rhs.projection.identity.bytes();
   };
   std::map<ArtifactRootReference, const PreMappingFrontierCandidate *,
@@ -595,6 +597,20 @@ llvm::Expected<PreMappingFrontierSelection> selectPreMappingFrontier(
   if (!program)
     return program.takeError();
 
+  std::vector<const PreMappingFrontierCandidate *> contentOrder;
+  contentOrder.reserve(unique.size());
+  for (const auto &[root, candidate] : unique)
+    contentOrder.push_back(candidate);
+  llvm::stable_sort(contentOrder, [](const PreMappingFrontierCandidate *lhs,
+                                     const PreMappingFrontierCandidate *rhs) {
+    return lhs->contentKey < rhs->contentKey;
+  });
+  std::map<ArtifactRootReference, std::uint64_t,
+           decltype(&artifactRootReferenceLess)>
+      contentRanks(&artifactRootReferenceLess);
+  for (auto indexed : llvm::enumerate(contentOrder))
+    contentRanks.emplace(indexed.value()->candidate, indexed.index());
+
   std::vector<ArtifactRootReference> roots;
   std::vector<CandidateObjectiveVector> objectives;
   roots.reserve(unique.size());
@@ -607,7 +623,7 @@ llvm::Expected<PreMappingFrontierSelection> selectPreMappingFrontier(
             program->evaluateCandidateMeasures(measures, vector))
       return std::move(error);
     roots.push_back(root);
-    objectives.push_back({root, std::move(vector)});
+    objectives.push_back({root, std::move(vector), contentRanks.at(root)});
   }
   auto candidateSet = CandidateSet::get(
       frontend::structuredProgramArtifactSchema, roots);
@@ -646,35 +662,24 @@ llvm::Expected<PreMappingFrontierSelection> selectPreMappingFrontier(
   if (!maximumOwnership)
     return maximumOwnership.takeError();
 
-  PreMappingFrontierSelection result{std::move(*pareto), {}, {}};
-  result.preferenceOrder.reserve(static_cast<std::size_t>(
+  PreMappingFrontierSelection result{std::move(*pareto), {}};
+  result.preferenceInputs.reserve(static_cast<std::size_t>(
       std::min<std::uint64_t>(maximumRetained, roots.size())));
-  result.preferenceProjectionIdentities.reserve(result.preferenceOrder.capacity());
-  const auto projectionIdentityFor = [&](const ArtifactRootReference &root) {
-    auto found = unique.find(root);
-    if (found == unique.end())
-      return std::optional<ComponentViewDigest>{};
-    return std::optional<ComponentViewDigest>{found->second->projection.identity};
-  };
-  const auto append = [&](const ArtifactRootReference &root) {
-    if (result.preferenceOrder.size() == maximumRetained ||
-        llvm::is_contained(result.preferenceOrder, root))
-      return;
-    auto projectionIdentity = projectionIdentityFor(root);
-    if (!projectionIdentity)
-      return;
-    result.preferenceOrder.push_back(root);
-    result.preferenceProjectionIdentities.push_back(*projectionIdentity);
-  };
-  const auto appendEndpointCandidate =
+  std::set<ArtifactRootReference, decltype(&artifactRootReferenceLess)>
+      retainedRoots(&artifactRootReferenceLess);
+  const auto appendCandidate =
       [&](const PreMappingFrontierCandidate &candidate) {
-        if (result.preferenceOrder.size() == maximumRetained ||
-            llvm::is_contained(result.preferenceOrder, candidate.candidate))
+        if (result.preferenceInputs.size() == maximumRetained ||
+            !retainedRoots.insert(candidate.candidate).second)
           return;
-        result.preferenceOrder.push_back(candidate.candidate);
-        result.preferenceProjectionIdentities.push_back(
-            candidate.projection.identity);
+        result.preferenceInputs.push_back(
+            static_cast<std::size_t>(&candidate - candidates.data()));
       };
+  const auto append = [&](const ArtifactRootReference &root) {
+    auto found = unique.find(root);
+    if (found != unique.end())
+      appendCandidate(*found->second);
+  };
   const auto endpointCandidate = [&]()
       -> const PreMappingFrontierCandidate * {
     const PreMappingFrontierCandidate *best = nullptr;
@@ -708,11 +713,11 @@ llvm::Expected<PreMappingFrontierSelection> selectPreMappingFrontier(
           std::make_error_code(std::errc::not_supported),
           "pre_mapping_spectrum_endpoint_unsupported: requested endpoint "
           "requires a verified SystemMapping schedule");
-    appendEndpointCandidate(*selected);
+    appendCandidate(*selected);
   } else if (!objectiveOrder->empty()) {
     append(objectiveOrder->front());
   }
-  std::uint64_t diversityRetained = result.preferenceOrder.size();
+  std::uint64_t diversityRetained = result.preferenceInputs.size();
   const auto appendBestTemporal = [&]() {
     const PreMappingFrontierCandidate *best = nullptr;
     for (const auto &[root, candidate] : unique) {
@@ -724,9 +729,9 @@ llvm::Expected<PreMappingFrontierSelection> selectPreMappingFrontier(
     }
     if (!best)
       return false;
-    const std::size_t before = result.preferenceOrder.size();
+    const std::size_t before = result.preferenceInputs.size();
     append(best->candidate);
-    return result.preferenceOrder.size() != before;
+    return result.preferenceInputs.size() != before;
   };
   const auto appendBestTemporalHint = [&]() {
     const PreMappingFrontierCandidate *best = nullptr;
@@ -740,9 +745,9 @@ llvm::Expected<PreMappingFrontierSelection> selectPreMappingFrontier(
     }
     if (!best)
       return false;
-    const std::size_t before = result.preferenceOrder.size();
+    const std::size_t before = result.preferenceInputs.size();
     append(best->candidate);
-    return result.preferenceOrder.size() != before;
+    return result.preferenceInputs.size() != before;
   };
   if (endpoint == PreMappingSpectrumEndpoint::Automatic &&
       diversityRetained < diversityCandidateCount) {
@@ -753,9 +758,9 @@ llvm::Expected<PreMappingFrontierSelection> selectPreMappingFrontier(
   }
   if (diversityRetained < diversityCandidateCount &&
       !minimumOwnership->empty()) {
-    const std::size_t before = result.preferenceOrder.size();
+    const std::size_t before = result.preferenceInputs.size();
     append(minimumOwnership->front());
-    diversityRetained += result.preferenceOrder.size() != before;
+    diversityRetained += result.preferenceInputs.size() != before;
   }
   if (diversityRetained < diversityCandidateCount &&
       !maximumOwnership->empty())

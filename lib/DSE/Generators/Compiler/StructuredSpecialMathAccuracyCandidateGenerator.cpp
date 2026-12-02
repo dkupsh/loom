@@ -126,12 +126,12 @@ llvm::Error validateDecisionPayload(
 
 const CandidateGeneratorOwnerLineagePayloadContract lineageContract{
     frontend::structuredSpecialMathAccuracyDecisionSchemaBytes(),
-    validateDecisionPayload};
+    validateDecisionPayload, CandidateLineageContentOrder::GeneratorRanked};
 
 const CandidateGeneratorDescriptor descriptor{
     structuredSpecialMathAccuracyCandidateGeneratorKind,
     "compiler.structured_special_math_accuracy",
-    "loom.compiler.structured_special_math_accuracy.generator.v2",
+    "loom.compiler.structured_special_math_accuracy.generator.v4",
     inputSlots,
     outputSlots,
     ResolvedDseConfigViewContract{descriptorBytes(), validateConfig},
@@ -436,8 +436,9 @@ invokeProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
     return llvm::Error::success();
   };
 
-  for (const ArtifactRootReference &reference :
-       inputBindings[StructuredProgramsInput].artifacts) {
+  for (const ArtifactRootReference &reference : invocationView.allocationOrder(
+           inputBindings,
+           CandidateGeneratorInputSlotRef(StructuredProgramsInput))) {
     if (outputLimitReached)
       break;
     generatorInput = &reference;
@@ -479,12 +480,15 @@ invokeProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
                   recordSpecialMathAccuracyMechanicalCandidate(
                       *invocation, step.parent, step.child, store))
             return std::move(error);
+        // The closure derives from its one Structured parent, not from every
+        // input of the invocation.
         lineageEdges.push_back(CandidateGeneratorLineageEdge{
             CandidateGeneratorLineageEdgeKind::MechanicalDerivation,
             CandidateGeneratorOutputSlotRef(0),
             step.child,
+            {step.parent},
             {},
-            {}});
+            lineageEdges.size()});
         continue;
       }
       if (invocation)
@@ -502,7 +506,8 @@ invokeProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
           CandidateGeneratorOutputSlotRef(0),
           step.child,
           {step.parent},
-          std::move(*ownerPayload)});
+          std::move(*ownerPayload),
+          lineageEdges.size()});
     }
     if (invocation)
       if (llvm::Error error = detail::StructuredOwnershipInvocationAccess::

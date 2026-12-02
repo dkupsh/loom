@@ -113,8 +113,20 @@ bool containsReference(llvm::ArrayRef<ArtifactRootReference> references,
                             artifactRootReferenceLess);
 }
 
+/// Canonical edge order by derivation content. The generator-declared rank
+/// is carried data: it only orders two declarations of the same derivation,
+/// of which the canonical record keeps the lowest.
+bool sameDerivation(const CandidateGeneratorLineageEdge &lhs,
+                    const CandidateGeneratorLineageEdge &rhs) {
+  return lhs.kind == rhs.kind && lhs.outputSlot == rhs.outputSlot &&
+         lhs.output == rhs.output && lhs.parents == rhs.parents &&
+         lhs.ownerPayload == rhs.ownerPayload;
+}
+
 bool lineageEdgeLess(const CandidateGeneratorLineageEdge &lhs,
                      const CandidateGeneratorLineageEdge &rhs) {
+  if (sameDerivation(lhs, rhs))
+    return lhs.rank < rhs.rank;
   if (lhs.kind != rhs.kind)
     return lhs.kind < rhs.kind;
   if (lhs.outputSlot != rhs.outputSlot)
@@ -219,8 +231,14 @@ llvm::Error canonicalizeLineageEdges(
     }
 
     if (edge.kind == CandidateGeneratorLineageEdgeKind::MechanicalDerivation) {
-      if (!edge.parents.empty() || !edge.ownerPayload.empty())
-        return invalid("mechanical lineage edge has decision fields");
+      if (!edge.ownerPayload.empty())
+        return invalid("mechanical lineage edge has a decision payload");
+      for (const ArtifactRootReference &parent : edge.parents) {
+        auto stored = store.get(parent);
+        if (!stored)
+          return stored.takeError();
+        releaseFinishedImport(parent, ordinal);
+      }
       releaseFinishedImport(edge.output, ordinal);
       continue;
     }
@@ -241,7 +259,8 @@ llvm::Error canonicalizeLineageEdges(
   }
 
   llvm::sort(edges, lineageEdgeLess);
-  edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+  edges.erase(std::unique(edges.begin(), edges.end(), sameDerivation),
+              edges.end());
 
   std::vector<LineageTargetKey> lineageTargets;
   lineageTargets.reserve(edges.size());
@@ -311,15 +330,14 @@ llvm::Error canonicalizeLineageEdges(
   for (const std::size_t ordinal : topologicalOrder) {
     for (const std::size_t edgeOrdinal : producers[ordinal]) {
       const CandidateGeneratorLineageEdge &edge = edges[edgeOrdinal];
-      bool edgeIsRooted =
-          edge.kind == CandidateGeneratorLineageEdgeKind::MechanicalDerivation;
-      if (edge.kind == CandidateGeneratorLineageEdgeKind::CandidateDecision)
-        edgeIsRooted = llvm::all_of(
-            edge.parents, [&](const ArtifactRootReference &parent) {
-              if (containsReference(invocationInputs, parent))
-                return true;
-              return static_cast<bool>(rooted[producedOrdinal(parent)]);
-            });
+      // A mechanical derivation without named parents is rooted in the
+      // enclosing exact inputs; any other edge is rooted through its parents.
+      const bool edgeIsRooted =
+          llvm::all_of(edge.parents, [&](const ArtifactRootReference &parent) {
+            if (containsReference(invocationInputs, parent))
+              return true;
+            return static_cast<bool>(rooted[producedOrdinal(parent)]);
+          });
       rooted[ordinal] = rooted[ordinal] || edgeIsRooted;
     }
   }
@@ -867,6 +885,40 @@ CandidateGeneratorInvocationView::maximumOutputArtifacts(
   if (demand.slot != slot)
     return std::nullopt;
   return demand.maximumArtifacts;
+}
+
+char LineageRecordVersionError::ID;
+
+void LineageRecordVersionError::log(llvm::raw_ostream &os) const {
+  os << "lineage_record_version_refused: " << schemaIdentity_ << ' '
+     << found_.major << '.' << found_.minor;
+  if (predatesLineageRanks())
+    os << " predates generator-declared lineage ranks";
+  else
+    os << " is unsupported";
+  os << " (current " << current_.major << '.' << current_.minor << ')';
+}
+
+std::error_code LineageRecordVersionError::convertToErrorCode() const {
+  return llvm::inconvertibleErrorCode();
+}
+
+llvm::Error admitLineageRecordVersion(llvm::StringRef schemaIdentity,
+                                      SchemaVersion found,
+                                      SchemaVersion current) {
+  if (found == current)
+    return llvm::Error::success();
+  return llvm::make_error<LineageRecordVersionError>(schemaIdentity.str(),
+                                                     found, current);
+}
+
+llvm::ArrayRef<ArtifactRootReference>
+CandidateGeneratorInvocationView::allocationOrder(
+    llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
+    CandidateGeneratorInputSlotRef slot) const {
+  const std::size_t ordinal = slot.ordinal();
+  return ordinal < allocationOrder_.size() ? allocationOrder_[ordinal].artifacts
+                                           : inputs[ordinal].artifacts;
 }
 
 llvm::Error registerCandidateGeneratorDescriptor(

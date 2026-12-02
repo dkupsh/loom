@@ -195,6 +195,9 @@ ArtifactRootReference publish(const ArtifactStore &store,
   return {schema.identity.str(), schema.version, identity};
 }
 
+/// A nonzero generator-declared rank the manifest must carry unchanged.
+constexpr std::uint64_t fixtureLineageRank = 3;
+
 llvm::Expected<CandidateGeneratorProviderResult>
 generate(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
          const ResolvedCandidateGeneratorBinding &, const ArtifactStore &store,
@@ -209,7 +212,8 @@ generate(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
               CandidateGeneratorOutputSlotRef(0),
               candidate,
               {},
-              {}}}},
+              {},
+              fixtureLineageRank}}},
         {{CandidateGeneratorWorkUnitRef(0), 4, 1}}};
   return CandidateGeneratorProviderResult{
       CompletedCandidateGeneratorResult{
@@ -218,7 +222,8 @@ generate(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
             CandidateGeneratorOutputSlotRef(0),
             candidate,
             {},
-            {}}}},
+            {},
+            fixtureLineageRank}}},
       {{CandidateGeneratorWorkUnitRef(0), inputBindings.size(), 1}}};
 }
 
@@ -606,6 +611,11 @@ void testOperationalObservationCompatibility(const ArtifactStore &store,
       adoptedAbsent.canonicalBytes() != absent.canonicalBytes() ||
       adoptedAbsent.operationalObservations())
     fail("schema 1.1 operational observations did not round-trip exactly");
+  for (const auto &record : adoptedPresent.generateRecords())
+    for (const CandidateGeneratorLineageEdge &edge :
+         record.invocation.lineageEdges)
+      if (edge.rank != fixtureLineageRank)
+        fail("manifest import lost a generator-declared lineage rank");
 
   const auto *absentSelection =
       std::get_if<InvocationCompletedSelection>(&absent.outcome());
@@ -619,61 +629,26 @@ void testOperationalObservationCompatibility(const ArtifactStore &store,
       absentSelection->satisfiedEvidence != presentSelection->satisfiedEvidence)
     fail("operational observations changed formal invocation semantics");
 
+  // A manifest from before generator-declared lineage ranks is refused at
+  // admission rather than imported with ranks it never recorded.
   const std::size_t minorOffset =
       8 + InvocationManifest::schemaIdentity.size() + 4;
-  std::vector<std::uint8_t> preInfeasibilityProof(
-      absent.canonicalBytes().begin(), absent.canonicalBytes().end());
-  const std::size_t outcomeWidth =
-      encodedCompletedGenerateOutcomeWidth(fixture.records);
-  if (preInfeasibilityProof.size() < outcomeWidth)
-    fail("current absent manifest lacks its Generate outcome table");
-  preInfeasibilityProof.resize(preInfeasibilityProof.size() - outcomeWidth);
-  writeU32(preInfeasibilityProof, minorOffset, 5);
-  InvocationManifest adoptedPreInfeasibilityProof =
-      take(adoptInvocationManifest(preInfeasibilityProof, fixture.config, store,
-                                   blobs));
-  if (adoptedPreInfeasibilityProof.canonicalBytes() !=
-          absent.canonicalBytes() ||
-      llvm::any_of(adoptedPreInfeasibilityProof.generateRecords(),
-                   [](const InvocationGenerateRecord &record) {
-                     return record.invocation.infeasibilityProof.has_value();
-                   }))
-    fail("schema 1.5 import did not derive absent infeasibility proofs");
-  std::vector<std::uint8_t> preCampaignAdmission(preInfeasibilityProof.begin(),
-                                                 preInfeasibilityProof.end());
-  if (preCampaignAdmission.size() < encodedAbsentCampaignAdmissionWidth)
-    fail("current absent manifest lacks its campaign disposition field");
-  preCampaignAdmission.resize(preCampaignAdmission.size() -
-                              encodedAbsentCampaignAdmissionWidth);
-  writeU32(preCampaignAdmission, minorOffset, 4);
-  InvocationManifest adoptedPreCampaignAdmission = take(adoptInvocationManifest(
-      preCampaignAdmission, fixture.config, store, blobs));
-  if (adoptedPreCampaignAdmission.canonicalBytes() != absent.canonicalBytes() ||
-      adoptedPreCampaignAdmission.campaignAdmissionFailure())
-    fail("schema 1.4 import did not derive an absent campaign disposition");
-
-  std::vector<std::uint8_t> preExternalToolWork = preCampaignAdmission;
-  if (preExternalToolWork.size() < encodedEmptyExternalToolWorkWidth)
-    fail("current absent manifest is unexpectedly short");
-  preExternalToolWork.resize(preExternalToolWork.size() -
-                             encodedEmptyExternalToolWorkWidth);
-  writeU32(preExternalToolWork, minorOffset, 3);
-  InvocationManifest adoptedPreExternalToolWork = take(adoptInvocationManifest(
-      preExternalToolWork, fixture.config, store, blobs));
-  if (adoptedPreExternalToolWork.canonicalBytes() != absent.canonicalBytes() ||
-      !adoptedPreExternalToolWork.externalToolWork().planNodes().empty())
-    fail("schema 1.3 import did not derive an empty external-tool ledger");
-
-  std::vector<std::uint8_t> legacy = preExternalToolWork;
-  if (legacy.size() < 4)
-    fail("schema 1.3 absent manifest is unexpectedly short");
-  legacy.resize(legacy.size() - 4);
-  writeU32(legacy, minorOffset, 0);
-  InvocationManifest adoptedLegacy =
-      take(adoptInvocationManifest(legacy, fixture.config, store, blobs));
-  if (adoptedLegacy.canonicalBytes() != absent.canonicalBytes() ||
-      adoptedLegacy.operationalObservations())
-    fail("schema 1.0 import did not produce the current canonical output");
+  std::vector<std::uint8_t> unranked(absent.canonicalBytes().begin(),
+                                     absent.canonicalBytes().end());
+  writeU32(unranked, minorOffset, InvocationManifest::schemaVersion.minor - 1);
+  auto refusedUnranked =
+      adoptInvocationManifest(unranked, fixture.config, store, blobs);
+  if (refusedUnranked)
+    fail("manifest importer admitted a manifest without lineage ranks");
+  bool typedRefusal = false;
+  llvm::handleAllErrors(
+      refusedUnranked.takeError(),
+      [&](const LineageRecordVersionError &error) {
+        typedRefusal = error.predatesLineageRanks();
+      },
+      [](const llvm::ErrorInfoBase &) {});
+  if (!typedRefusal)
+    fail("manifest importer did not refuse an unranked manifest by version");
 
   InvocationManifest resumedAbsent = take(InvocationManifest::get(
       makeClosure(fixture, store, {fixture.source}), 9,
@@ -838,16 +813,6 @@ void testOperationalObservationRejections(const ArtifactStore &store,
   writeU64(overflowing, suffix + 44, std::numeric_limits<std::uint64_t>::max());
   expectRejected(std::move(overflowing), "remaining wire");
 
-  std::vector<std::uint8_t> partial(valid.canonicalBytes().begin(),
-                                    valid.canonicalBytes().end());
-  partial.resize(partial.size() - proofWidth -
-                 encodedAbsentCampaignAdmissionWidth -
-                 encodedEmptyExternalToolWorkWidth);
-  const std::size_t minorOffset =
-      8 + InvocationManifest::schemaIdentity.size() + 4;
-  writeU32(partial, minorOffset, 3);
-  partial.resize(partial.size() - 8);
-  expectRejected(std::move(partial), "remaining wire");
 }
 
 void testStrictFailures(const ArtifactStore &store, const BlobStore &blobs) {

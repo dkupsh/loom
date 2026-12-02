@@ -92,12 +92,12 @@ llvm::Error validateDecisionPayload(
 
 const CandidateGeneratorOwnerLineagePayloadContract lineageContract{
     frontend::structuredExecutionShapeDecisionSchemaBytes(),
-    validateDecisionPayload};
+    validateDecisionPayload, CandidateLineageContentOrder::GeneratorRanked};
 
 const CandidateGeneratorDescriptor descriptor{
     structuredExecutionShapeCandidateGeneratorKind,
     "compiler.structured_execution_shape",
-    "loom.compiler.structured_execution_shape.generator.v4",
+    "loom.compiler.structured_execution_shape.generator.v5",
     inputSlots,
     outputSlots,
     ResolvedDseConfigViewContract{descriptorBytes(), validateConfig},
@@ -189,7 +189,8 @@ invokeProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
         CandidateGeneratorOutputSlotRef(0),
         *published,
         {reference},
-        std::move(*ownerPayload)});
+        std::move(*ownerPayload),
+        lineageEdges.size()});
     outputs.push_back(std::move(*published));
     ++consumedDecisionAttempts;
     return llvm::Error::success();
@@ -200,8 +201,9 @@ invokeProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
     std::vector<frontend::StructuredExecutionShapeDecision> decisions;
   };
   std::vector<ParentDecisions> deferred;
-  for (const ArtifactRootReference &reference :
-       inputBindings[StructuredProgramsInput].artifacts) {
+  for (const ArtifactRootReference &reference : invocationView.allocationOrder(
+           inputBindings,
+           CandidateGeneratorInputSlotRef(StructuredProgramsInput))) {
     auto parent = cloneParentState(invocation, reference, store);
     if (!parent)
       return parent.takeError();

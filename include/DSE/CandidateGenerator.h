@@ -185,12 +185,24 @@ struct CandidateGeneratorWorkUnitSummary final {
   }
 };
 
+/// Whether a generator's lineage edges define the plan's content order for
+/// bounded cuts. A generator whose declared ranks and typed decisions express
+/// its own search order declares `GeneratorRanked`; every other generator's
+/// outputs carry no content key, so cuts over them stay in artifact identity
+/// order.
+enum class CandidateLineageContentOrder : std::uint8_t {
+  Unordered,
+  GeneratorRanked,
+};
+
 struct CandidateGeneratorOwnerLineagePayloadContract final {
   llvm::ArrayRef<std::uint8_t> schemaDescriptorBytes;
   llvm::Error (*validateCanonical)(
       llvm::ArrayRef<std::uint8_t>, const ArtifactRootReference &output,
       llvm::ArrayRef<ArtifactRootReference> canonicalParents,
       const ArtifactStore &store);
+  CandidateLineageContentOrder contentOrder =
+      CandidateLineageContentOrder::Unordered;
 };
 
 /// Descriptor-owned validation for one invocation-local hardware-demand or
@@ -423,9 +435,10 @@ public:
   constexpr CandidateGeneratorInvocationView(
       ExecutionControlView executionControl,
       llvm::ArrayRef<CandidateGeneratorOutputDemand> outputDemands,
-      ExecutionResourceBudget executionBudget = {})
+      ExecutionResourceBudget executionBudget = {},
+      llvm::ArrayRef<CandidateGeneratorInputBinding> allocationOrder = {})
       : executionControl_(executionControl), outputDemands_(outputDemands),
-        executionBudget_(executionBudget) {}
+        executionBudget_(executionBudget), allocationOrder_(allocationOrder) {}
 
   ExecutionControlView executionControl() const { return executionControl_; }
   bool stopRequested() const { return executionControl_.stopRequested(); }
@@ -435,6 +448,14 @@ public:
     return outputDemands_;
   }
   ExecutionResourceBudget executionBudget() const { return executionBudget_; }
+  /// The canonical input set of one slot in the plan's content order (see
+  /// CompletedDsePlanExecution::contentOrder). A provider that allocates a
+  /// finite output grant across several inputs visits them in this order. An
+  /// invocation outside a plan has no derivation lineage, so the content
+  /// order is the canonical identity order of `inputs`.
+  llvm::ArrayRef<ArtifactRootReference>
+  allocationOrder(llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
+                  CandidateGeneratorInputSlotRef slot) const;
   /// The bundles the generator boundary adopted for one contracted slot.
   llvm::ArrayRef<evaluation::FinalizedModelParameterBundle>
   adoptedBundles(CandidateGeneratorInputSlotRef slot) const {
@@ -453,6 +474,7 @@ private:
   ExecutionControlView executionControl_;
   llvm::ArrayRef<CandidateGeneratorOutputDemand> outputDemands_;
   ExecutionResourceBudget executionBudget_;
+  llvm::ArrayRef<CandidateGeneratorInputBinding> allocationOrder_;
   const CandidateGeneratorAdoptedInputs *adoptedInputs_ = nullptr;
 };
 
@@ -472,14 +494,57 @@ struct CandidateGeneratorLineageEdge final {
   ArtifactRootReference output;
   std::vector<ArtifactRootReference> parents;
   std::vector<std::uint8_t> ownerPayload;
+  /// The generator-declared content rank of this derivation: its position in
+  /// the generator's own search order, lower first. The generator is the sole
+  /// owner of this order; bounded plan cuts read it through
+  /// CompletedDsePlanExecution::contentOrder. It is carried data and never
+  /// orders edges canonically. A generator without a content order declares
+  /// every rank zero.
+  std::uint64_t rank = 0;
 
   friend bool operator==(const CandidateGeneratorLineageEdge &lhs,
                          const CandidateGeneratorLineageEdge &rhs) {
     return lhs.kind == rhs.kind && lhs.outputSlot == rhs.outputSlot &&
            lhs.output == rhs.output && lhs.parents == rhs.parents &&
-           lhs.ownerPayload == rhs.ownerPayload;
+           lhs.ownerPayload == rhs.ownerPayload && lhs.rank == rhs.rank;
   }
 };
+
+/// Refusal of a persisted record that carries lineage edges, such as an
+/// InvocationManifest or a finalized-work recovery record, whose schema
+/// version is not the current one. An earlier minor version of the current
+/// major predates generator-declared lineage ranks: its ranks cannot be
+/// reconstructed without rerunning the generator, so it is never imported.
+class LineageRecordVersionError final
+    : public llvm::ErrorInfo<LineageRecordVersionError> {
+public:
+  static char ID;
+
+  LineageRecordVersionError(std::string schemaIdentity, SchemaVersion found,
+                            SchemaVersion current)
+      : schemaIdentity_(std::move(schemaIdentity)), found_(found),
+        current_(current) {}
+
+  llvm::StringRef schemaIdentity() const { return schemaIdentity_; }
+  SchemaVersion found() const { return found_; }
+  SchemaVersion current() const { return current_; }
+  bool predatesLineageRanks() const {
+    return found_.major == current_.major && found_.minor < current_.minor;
+  }
+
+  void log(llvm::raw_ostream &os) const override;
+  std::error_code convertToErrorCode() const override;
+
+private:
+  std::string schemaIdentity_;
+  SchemaVersion found_;
+  SchemaVersion current_;
+};
+
+/// Admits exactly the current version of one lineage-carrying record schema.
+llvm::Error admitLineageRecordVersion(llvm::StringRef schemaIdentity,
+                                      SchemaVersion found,
+                                      SchemaVersion current);
 
 /// Descriptor-owned closure across all canonical output slots and lineage
 /// edges. Per-slot cardinality and per-edge payload validation remain generic;

@@ -7,6 +7,7 @@
 #include "DSE/DataflowEvaluationAcquisition.h"
 #include "DSE/PreMappingExploration.h"
 #include "DSE/PreMappingFrontier.h"
+#include "DSE/PreMappingShortlist.h"
 #include "DSE/Promotion.h"
 #include "DSE/ResolvedConfigView.h"
 #include "DSE/StructuredEvaluationAcquisition.h"
@@ -692,11 +693,41 @@ void runEvaluationAnchor() {
               std::nullopt}};
   auto convergedSelection = take(loom::dse::selectPreMappingFrontier(
       convergedCoordinates, 2, 1));
-  if (convergedSelection.preferenceOrder !=
-          std::vector<loom::ArtifactRootReference>{spatialRef} ||
-      convergedSelection.preferenceProjectionIdentities !=
-          std::vector<loom::ComponentViewDigest>{strongerProjection.identity})
+  if (convergedSelection.preferenceInputs != std::vector<std::size_t>{1})
     fail("central frontier did not canonicalize converged coordinates");
+
+  // Two derivations converge on one Artifact and projection. Both selectors
+  // must name the derivation first in content order, whatever its position,
+  // so exploration continues that derivation's lineage and planning record.
+  const std::array<loom::dse::PreMappingFrontierCandidate, 2>
+      convergedDerivations = {
+          loom::dse::PreMappingFrontierCandidate{
+              spatialRef,
+              strongerProjection,
+              1,
+              loom::dse::PreMappingScheduleIntent::Unconstrained,
+              {},
+              std::nullopt,
+              {0, 1}},
+          loom::dse::PreMappingFrontierCandidate{
+              spatialRef,
+              strongerProjection,
+              1,
+              loom::dse::PreMappingScheduleIntent::Unconstrained,
+              {},
+              std::nullopt,
+              {0, 0}}};
+  auto convergedBeam =
+      take(loom::dse::selectPreMappingBeam(convergedDerivations, 2, 1));
+  auto convergedShortlist = take(loom::dse::selectPreMappingShortlist(
+      convergedDerivations, 2, 1,
+      loom::dse::PreMappingSpectrumEndpoint::Automatic));
+  if (convergedBeam.retained != std::vector<std::size_t>{1} ||
+      convergedShortlist.retained != std::vector<std::size_t>{1} ||
+      convergedShortlist.outcomes[1].preferenceRank != 0u ||
+      convergedShortlist.outcomes[0].disposition !=
+          loom::dse::PreMappingCandidatePlanningDisposition::HeuristicPruned)
+    fail("Pre-Mapping selection did not name the chosen converged derivation");
 
   std::array<std::uint8_t, loom::ComponentViewDigest::byteSize>
       broaderProjectionBytes{};
@@ -721,8 +752,7 @@ void runEvaluationAnchor() {
               std::nullopt}};
   auto ownershipSelection = take(loom::dse::selectPreMappingFrontier(
       convergedOwnershipCoordinates, 1, 1));
-  if (ownershipSelection.preferenceProjectionIdentities !=
-      std::vector<loom::ComponentViewDigest>{strongerProjection.identity})
+  if (ownershipSelection.preferenceInputs != std::vector<std::size_t>{1})
     fail("central frontier representative ranking omitted ownership size");
 
   std::array<std::uint8_t, loom::ComponentViewDigest::byteSize>
@@ -747,7 +777,7 @@ void runEvaluationAnchor() {
               loom::dse::PreMappingSpectrumClass::MaxTemporal}};
   auto spectrumSelection = take(loom::dse::selectPreMappingFrontier(
       spectrumCoordinates, 2, 2));
-  if (!llvm::is_contained(spectrumSelection.preferenceOrder, coldRef))
+  if (!llvm::is_contained(spectrumSelection.preferenceInputs, 2u))
     fail("frontier diversity dropped the verified temporal spectrum point");
   auto unverifiedEndpoint = loom::dse::selectPreMappingFrontier(
       spectrumCoordinates, 2, 2,
