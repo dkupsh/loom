@@ -2130,7 +2130,10 @@ honest one, and neither can a kind 7 record emptied and relabelled
 `replayCandidateGeneratorFinalizedWorkRecord` replays one finalized-work
 record: it decodes the record without adopting contracted inputs and
 replays it, and recovers a record without replayable decisions through the
-strict importer, as cold recovery does. `replayDsePlanJournal` replays a
+strict importer, as cold recovery does. Both the replay entry and the strict
+importer refuse a record whose work summary does not match its descriptor's
+work catalog, such as one recorded before the correction-step row, as an
+invalid record before anything is replayed. `replayDsePlanJournal` replays a
 recorded run's Generate work from its journal through that entry. Every
 replayed result must also match the journal's status and output roots. The
 journal is only read, and a plan with Promote nodes is refused.

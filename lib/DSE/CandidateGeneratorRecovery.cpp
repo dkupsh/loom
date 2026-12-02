@@ -469,7 +469,8 @@ decodeRecord(llvm::ArrayRef<std::uint8_t> bytes, const DseRunKey &runKey,
 }
 
 /// Decodes one owner record against the complete expected invocation closure
-/// and requires canonical bytes. It adopts no input and imports no output.
+/// and its descriptor's work catalog, and requires canonical bytes. It adopts
+/// no input and imports no output.
 llvm::Expected<CandidateGeneratorProviderResult>
 readRecord(
     SchemaVersion recordVersion, const BlobDigest &recordDigest,
@@ -487,6 +488,13 @@ readRecord(
   auto result = decodeRecord(*bytes, runKey, workUnit, inputs, binding);
   if (!result)
     return result.takeError();
+  // A record must report the exact work catalog of its descriptor; one from
+  // another catalog is refused here, before any replay re-executes it.
+  if (llvm::Error error = validateCandidateGeneratorWorkSummary(
+          binding.descriptorRef(), result->workSummary))
+    return invalid("recovery record work summary does not match its "
+                   "descriptor's work catalog: " +
+                   llvm::toString(std::move(error)));
   if (recordVersion ==
           candidateGeneratorLegacyFinalizedWorkRecordSchemaVersion &&
       std::holds_alternative<ProvenInfeasibleCandidateGeneratorResult>(

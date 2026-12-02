@@ -578,6 +578,33 @@ checkSingleBoundaryImport(const Fixture &fixture, const InvocationShape &shape,
   // Cold recovery adopts the bundle again through its importer.
   require(take(fixture.blobs.put(take(payloadFree.get(record)))) == record,
           "finalized-work record changed its digest");
+  // A record from before the correction-step row, with the nine-row work
+  // catalog, is refused when it is admitted and never replayed.
+  {
+    std::vector<std::uint8_t> stale(take(fixture.blobs.get(record)));
+    constexpr std::size_t unitBytes = 4 + 8 + 8;
+    const std::size_t countOffset =
+        stale.size() - 8 - pnrCandidateGeneratorWorkUnits.size() * unitBytes;
+    for (std::size_t index = 0; index != 8; ++index)
+      stale[countOffset + index] = static_cast<std::uint8_t>(
+          (pnrCandidateGeneratorWorkUnits.size() - 1) >> (56 - 8 * index));
+    stale.resize(stale.size() - unitBytes);
+    const BlobDigest staleRecord = take(fixture.blobs.put(stale));
+    requireFailure(
+        replayCandidateGeneratorFinalizedWorkRecord(
+            candidateGeneratorFinalizedWorkRecordSchemaVersion, staleRecord,
+            runKey, workUnit, invocation.inputs, invocation.binding,
+            fixture.store, fixture.blobs),
+        "candidate_generator_recovery_invalid: recovery record work summary",
+        context + " replay of a nine-row work record");
+    requireFailure(
+        importCandidateGeneratorFinalizedWorkRecord(
+            candidateGeneratorFinalizedWorkRecordSchemaVersion, staleRecord,
+            runKey, workUnit, invocation.inputs, invocation.binding,
+            fixture.store, fixture.blobs),
+        "candidate_generator_recovery_invalid: recovery record work summary",
+        context + " import of a nine-row work record");
+  }
   const CandidateGeneratorProviderResult recovered =
       take(importCandidateGeneratorFinalizedWorkRecord(
           candidateGeneratorFinalizedWorkRecordSchemaVersion, record, runKey,
