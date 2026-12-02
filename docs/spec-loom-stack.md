@@ -984,8 +984,49 @@ pinned dependencies:
   * preservation of distinct and wide integer types across NumPy and Torch
     conversion;
   * ragged anchor and value logits and candidate-set columns through the
-    module-to-env and learner connectors; and
-  * multi-GPU learner batches and PPO loss over those columns.
+    module-to-env and learner connectors;
+  * multi-GPU learner batches and PPO loss over those columns;
+  * gradient accumulation over micro-batches of one minibatch: a learner
+    that declares that it accumulates gradients computes every minibatch
+    through its micro-batch hook, and one that overrides the hook without
+    that declaration fails to build. The hook counts as overridden when a
+    class other than the base learner defines it first in the learner's
+    class order, skipping the subclass Ray creates for an actor, which
+    rebinds every inherited method to a tracing wrapper. The check trusts
+    Ray's private actor-class marker, so a class that defines that marker
+    itself bypasses the check, and a class derived from one built by Ray's
+    private actor-class helper is refused; both misuse Ray internals.
+    Each micro-batch is copied to the learner device just before its forward
+    and backward passes, and each module's loss is weighted by the
+    micro-batch's share of the minibatch's loss rows. Distributed learners may
+    split their minibatches differently: the learner broadcasts module
+    buffers and reduces the summed gradients itself, once per minibatch and in
+    module order. It skips what DDP ignores, honors DDP's buffer broadcast
+    setting, and refuses DDP communication hooks. Learner hooks run no
+    collectives; values to sum across learners go through two sum hooks.
+    Distributed learners agree on their minibatch count before each update.
+    Row-mean metrics, including PPO's KL, combine with the micro-batch
+    weights, and PPO's explained variance comes from the summed value-fit
+    moments of the minibatch's loss rows;
+  * a fail-fast learner group: it owns its backend before the process
+    group starts and waits on every synchronous call to its remote learners
+    as the calls finish, including startup, state transfers, and checkpoint
+    calls. On the first failure it kills every learner, which ends any
+    collective a peer waits in, and raises the failing learner's error, or a
+    typed `LearnerFailure` with the full error text when the driver cannot
+    rebuild it. A learner failure is terminal for the group. An
+    accumulating learner refuses asynchronous updates, calls with a timeout
+    or returning object references, and any call while a learner is out of
+    service. A learner that fails to start ends the group with its original
+    error, and restored optimizer state is private to each learner. A
+    stall in which no learner fails and none waits in a collective ends
+    only at Tune's wall-clock budget, `TuneConfig.time_budget_s`, which
+    correction training requires; without it, the stall can wait
+    indefinitely;
+  * chunked value computation, in which GAE computes the value function over
+    consecutive parts of the batch that a connector argument supplies,
+    without gradients; and
+  * a configured timeout for the collectives between remote learners.
 
   The fork gitlink is the sole version owner for Ray. Install the release
   wheel for Ray core at the version declared in
