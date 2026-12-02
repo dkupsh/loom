@@ -754,6 +754,19 @@ const CandidateGeneratorDescriptor moduleGenerator{
     {},
     ProviderForm::InProcess};
 
+// An unranked node that republishes its inputs unchanged.
+const CandidateGeneratorDescriptor forwardGenerator{
+    CandidateGeneratorKind(0x7fff1008),
+    "test.plan.forward",
+    "loom.test.plan.forward.v1",
+    candidateInputs,
+    outputs,
+    ResolvedDseConfigViewContract{configSchema, validateConfig},
+    CandidateGeneratorDeterminism::Deterministic,
+    sourceWorkUnits,
+    {},
+    ProviderForm::InProcess};
+
 ArtifactRootReference decisionChild(const ArtifactStore &store,
                                     std::uint8_t payload) {
   const ArtifactIdentity identity = take(store.put(
@@ -892,6 +905,18 @@ generateModule(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
       {{CandidateGeneratorWorkUnitRef(0), 2, 2}}};
 }
 
+llvm::Expected<CandidateGeneratorProviderResult>
+forwardCandidates(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
+                  const ResolvedCandidateGeneratorBinding &,
+                  const ArtifactStore &, const BlobStore &,
+                  const CandidateGeneratorInvocationView &) {
+  return CandidateGeneratorProviderResult{
+      CompletedCandidateGeneratorResult{{{CandidateGeneratorOutputSlotRef(0),
+                                          inputBindings.front().artifacts}},
+                                        {}},
+      {{CandidateGeneratorWorkUnitRef(0), 1, 1}}};
+}
+
 /// Runs every Generate batch inline, so a plan executes through the batching
 /// path with the same providers as direct execution.
 class InlineBatchExecutor final : public detail::DsePlanWorkExecutor {
@@ -942,12 +967,13 @@ public:
 void exerciseContentOrderInvariance() {
   for (const CandidateGeneratorDescriptor *descriptor :
        {&decisionGenerator, &allocationObserver, &closureGenerator,
-        &moduleGenerator})
+        &moduleGenerator, &forwardGenerator})
     if (llvm::Error error = registerCandidateGeneratorDescriptor(*descriptor))
       fail(llvm::toString(std::move(error)));
   for (const auto &[descriptor, generate] :
        {std::pair{&closureGenerator, &generateClosures},
-        std::pair{&moduleGenerator, &generateModule}})
+        std::pair{&moduleGenerator, &generateModule},
+        std::pair{&forwardGenerator, &forwardCandidates}})
     if (llvm::Error error = registerCandidateGeneratorProvider(
             {descriptor->reference(),
              CandidateGeneratorInProcessProvider{generate}}))
@@ -1053,6 +1079,26 @@ void exerciseContentOrderInvariance() {
         observedAllocationOrder !=
             std::vector<ArtifactRootReference>{unchanged, refined})
       fail("mechanical closure inherited lineage from an unrelated input");
+  }
+
+  // An unranked node that forwards candidates unchanged keeps their lineage,
+  // so a width-one join after it still keeps the rank-first candidate.
+  const ResolvedDseConfigView forwardView = resolveView(
+      {makeNode(decisionGenerator.reference(), {ExactPlanArtifacts{{source}}},
+                digest),
+       makeNode(forwardGenerator.reference(), {PlanOutputRef{0, 0}}, digest),
+       makeNode(allocationObserver.reference(),
+                {BoundedPlanOutputJoin{{PlanOutputRef{1, 0}}, 1, 2}}, digest)},
+      objectiveCatalogs, qualityGates);
+  for (unsigned salt = 0; salt < 8; ++salt) {
+    decisionSalt = static_cast<std::uint8_t>(salt);
+    const ArtifactRootReference first =
+        decisionChild(store, decisionPayloads.back());
+    DsePlanExecutionOutcome forwarded =
+        take(executeDsePlan(forwardView, store, blobs));
+    if (!std::holds_alternative<CompletedDsePlanExecution>(forwarded) ||
+        observedAllocationOrder != std::vector<ArtifactRootReference>{first})
+      fail("an unranked forwarder dropped its inputs' lineage");
   }
 
   // A candidate's lineage belongs to the binding that delivers it. An exact

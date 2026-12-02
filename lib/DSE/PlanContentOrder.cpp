@@ -118,16 +118,16 @@ CompletedDsePlanExecution::inputLineages(const PlanInputBinding &input) const {
 CandidateLineages CompletedDsePlanExecution::deriveLineages(
     const GenerateInvocationRecord &invocation,
     const CandidateLineages &inputLineages) {
-  // Only a generator whose lineage declares a content order contributes a
-  // content key; outputs of every other generator keep the empty lineage and
-  // their cuts stay in artifact identity order.
+  // Every node forwards the lineage of an input it republishes unchanged.
+  // Only a generator whose lineage declares a content order adds steps for
+  // the candidates it derives; derived outputs of every other generator keep
+  // the empty lineage and their cuts stay in artifact identity order.
   CandidateLineages lineages(&artifactRootReferenceLess);
   const CandidateGeneratorDescriptor *descriptor =
       invocation.generatorBinding.descriptorRef().descriptor();
-  if (!descriptor || !descriptor->ownerLineagePayload ||
-      descriptor->ownerLineagePayload->contentOrder !=
-          CandidateLineageContentOrder::GeneratorRanked)
-    return lineages;
+  const bool ranked = descriptor && descriptor->ownerLineagePayload &&
+                      descriptor->ownerLineagePayload->contentOrder ==
+                          CandidateLineageContentOrder::GeneratorRanked;
   const auto carried =
       [&](const ArtifactRootReference &artifact) -> CandidateLineage {
     const auto found = inputLineages.find(artifact);
@@ -154,6 +154,8 @@ CandidateLineages CompletedDsePlanExecution::deriveLineages(
     if (std::binary_search(inputs.begin(), inputs.end(), artifact,
                            artifactRootReferenceLess))
       return carried(artifact);
+    if (!ranked)
+      return {};
     if (auto found = derived.find(artifact); found != derived.end())
       return found->second;
     std::optional<CandidateLineage> least;
@@ -194,6 +196,8 @@ CandidateLineages CompletedDsePlanExecution::deriveLineages(
       if (!resolved.empty())
         lineages.emplace(output, std::move(resolved));
     }
+  if (!ranked)
+    return lineages;
 
   // Each content-ordered cut is traceable: the node's inputs and outputs in
   // content order with the lineage that orders them.

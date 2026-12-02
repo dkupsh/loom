@@ -1682,8 +1682,8 @@ own binding. Only a generator whose owner lineage
 payload contract declares `CandidateLineageContentOrder::GeneratorRanked`
 contributes lineage steps; the Pre-Mapping generators (Structured Ownership,
 Execution Shape, Schedule, Memory Communication, Special Math Accuracy, and
-Dataflow Rewrite) declare it. Outputs of every other generator keep the empty
-lineage, so cuts over Mapping and Fabric candidates, including the System
+Dataflow Rewrite) declare it. Candidates every other generator derives have
+the empty lineage, so cuts over Mapping and Fabric candidates, including the System
 join over several module producers, stay in artifact identity order.
 
 ```text
@@ -1699,11 +1699,11 @@ carried(c, BoundedPlanOutputJoin)= empty if c is one of the join's exact
 input(c) of a Generate node      = min over its input bindings that deliver c
                                    of carried(c, binding)
 
-recorded(n, c), n an unranked    = empty
-                generator
-recorded(n, c), n a ranked       = input(c) if c is an input of n, else
-                generator          min over c's lineage edges of
-                                     concat(sorted input(parent) for each
+recorded(n, c), c an input of n  = input(c), whether or not n is ranked
+recorded(n, c), c derived by an  = empty
+                unranked n
+recorded(n, c), c derived by a   = min over c's lineage edges of
+                ranked n             concat(sorted input(parent) for each
                                             parent of the edge)
                                      ++ (n, edge rank, edge owner_payload)
 recorded(n, c), n a Promote node = carried(c, n's candidate input binding)
@@ -1726,7 +1726,7 @@ proper prefix of each of its children's, so an unchanged parent precedes every
 derived child. A `MechanicalDerivation` edge contributes its plan node with an
 empty payload and descends from the parents it names; one that names no parent
 descends from every invocation input. A node that republishes one of its
-inputs keeps the lineage that input's binding carried. Every producer a
+inputs, ranked or not, keeps the lineage that input's binding carried. Every producer a
 binding names is recorded before its consumer is invoked, so a candidate's
 lineage does not depend on whether the executor runs nodes one at a time or in
 batches: an exact input keeps the empty lineage even when an earlier ranked
@@ -5199,10 +5199,12 @@ Only these stable semantic anchors belong at this boundary:
   canonically, rejects unknown outcome tags, proof kinds, enum values,
   plan-node references, duplicate or unsorted rows, zero context counts, and
   arithmetic overflow, and never changes formal selection or Evidence.
-- Candidate-generator finalized-work 1.0 remains importable without an
-  infeasibility proof; 1.1 preserves the exact terminal outcome, proof kind,
-  canonical witness, binding, and work summary across recovery without
-  redispatching the provider.
+- Candidate-generator finalized-work recovery requires record 1.2, which
+  preserves the exact terminal outcome, proof kind, canonical witness,
+  binding, work summary, and each lineage edge's generator-declared rank
+  across recovery without redispatching the provider. Versions 1.0 and 1.1
+  predate lineage ranks and are refused with the typed
+  `LineageRecordVersionError`.
 - Ordinary `Completed(empty)` and proof-bearing `ProvenInfeasible` Generate
   results remain distinct through persistence and replay. Either may contribute
   to an outer completed plan with an empty final selection; that outer outcome
