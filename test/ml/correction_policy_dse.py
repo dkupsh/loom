@@ -193,8 +193,12 @@ def compact_learned_profile(config_tool, work):
         "interconnect_fifo_reserved_channels": 0,
         "cross_schedule_boundary_lanes_per_temporal_pe": 5,
         "gateway_count": 2, "memory_capacity_bytes": 65536})
+    # The assertion needs only the published plan, so the smallest
+    # correction budget keeps the product run short.
     profile["dse"]["spatial_pnr"]["search_policy"]["slot_search"] = {
-        "kind": "learned_correction"}
+        "kind": "learned_correction",
+        "correction": {"step_limit_floor": 1, "steps_per_anchor": 0,
+                       "no_progress_step_limit": 1}}
     path = work / "compact-learned-profile.json"
     path.write_text(json.dumps(profile))
     return path
@@ -221,7 +225,8 @@ def check_product_plan(loom_cc, config_tool, work, valid):
             f"the learned product run retained no workspace: {result.stderr}")
     spatial = [node for node in published_plan_nodes(workspaces[0])
                if node[1] in SPATIAL_KINDS]
-    require(spatial, "the learned product published no Spatial plan node: "
+    require(any(node[1] == 7 for node in spatial),
+            "the learned product published no kind 7 plan node: "
             + result.stderr)
     bundle = [(BUNDLE_SCHEMA, (1, 0), valid)]
     for registry, kind, inputs in spatial:
