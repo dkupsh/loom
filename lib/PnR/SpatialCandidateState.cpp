@@ -354,11 +354,6 @@ SpatialCandidateState::createImpl(FrozenSpatialPnrProblemHandle problem,
   if (!physicalTiming)
     return physicalTiming.takeError();
 
-  auto operandIngressPressure = detail::measureSpatialOperandIngressPressure(
-      *problem, portAttachments, registerFifoTransfers);
-  if (!operandIngressPressure)
-    return operandIngressPressure.takeError();
-
   auto candidate = SpatialCandidateStateHandle(new SpatialCandidateState(
       std::move(problem), std::move(computeBindings), std::move(memoryBindings),
       std::move(bindingRelationChoices), std::move(portAttachments),
@@ -366,22 +361,22 @@ SpatialCandidateState::createImpl(FrozenSpatialPnrProblemHandle problem,
       std::move(logicalMemoryBindings), std::move(memoryUseDispatches),
       std::move(memoryExposureSelections), std::move(registerFifoTransfers),
       std::move(routeTrees), std::move(*handshake), std::move(*routeResources),
-      std::move(*tagAssignments), unroutedObligationCount, 0, 0,
-      *operandIngressPressure, std::move(logicalNetWorstArrivalDelayQuanta),
+      std::move(*tagAssignments), unroutedObligationCount, 0, 0, 0,
+      std::move(logicalNetWorstArrivalDelayQuanta),
       std::move(logicalNetNegativeSlackQuanta),
       physicalTiming->worstArrivalDelayQuanta,
       physicalTiming->totalNegativeSlackQuanta));
   candidate->supportsUnbinding_ = supportsUnbinding;
-  if (supportsUnbinding) {
-    // A partial candidate counts only obligations and operand ingress whose
-    // terminals are ready, as every committed move maintains them.
+  // A partial candidate counts only obligations and operand ingress whose
+  // terminals are ready, as every committed move maintains them. A complete
+  // candidate's terminals are all ready.
+  if (supportsUnbinding)
     candidate->unroutedObligationCount_ =
         candidate->countReadyUnroutedObligations();
-    auto readyPressure = candidate->measureReadyOperandIngressPressure();
-    if (!readyPressure)
-      return readyPressure.takeError();
-    candidate->sharedOperandIngressPressure_ = *readyPressure;
-  }
+  auto operandIngressPressure = candidate->measureReadyOperandIngressPressure();
+  if (!operandIngressPressure)
+    return operandIngressPressure.takeError();
+  candidate->sharedOperandIngressPressure_ = *operandIngressPressure;
   for (PnrIndex index = 0; index < candidate->computeBindings_.size(); ++index)
     if (llvm::Error error = candidate->validateComputeBinding(index))
       return std::move(error);
