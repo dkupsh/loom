@@ -7,8 +7,10 @@ from it is a `ColumnDelta`; a column equal to it is the first observation's
 array itself. The fixed-width `global` column stays whole.
 
 The episodes keep this form from the env runner through the driver to the
-learners. Full rows exist only for the rows of one pass, which
-`materialize_row` builds where the learner selects them.
+learners. A row is whole only while one learner pass computes it: the
+learner materializes a training micro-batch's rows as it copies them to its
+device, and GAE's value passes materialize each part's rows with
+`materialize_row`.
 """
 
 import numpy as np
@@ -36,6 +38,11 @@ class ColumnDelta(DeferredRow):
     def __len__(self):
         return self.length
 
+    @property
+    def nbytes(self):
+        """The size of the materialized row."""
+        return self.length * self.base.itemsize
+
     def materialize(self):
         row = np.empty(self.length, dtype=self.base.dtype)
         shared = min(self.length, len(self.base))
@@ -55,11 +62,16 @@ def column_delta(base, row):
 
 
 def encode_episode_observations(episode):
-    """Store a complete episode's later observations as deltas, in place."""
+    """Store a complete episode's later observations as deltas, in place.
+
+    The first observation's ragged arrays become read-only, because its
+    later rows read them.
+    """
     data = episode.observations.data
     for name, column in data.items():
         if isinstance(column, RaggedBatch):
             base, *rows = column
+            base.setflags(write=False)
             data[name] = RaggedBatch([base, *(column_delta(base, row) for row in rows)])
     # The episode's cache of its last added observation shares that row's
     # arrays only while the row is stored whole. A complete episode adds no

@@ -19,6 +19,7 @@ from .memory import (
     ValueBatches,
     collective_timeout_s,
     episode_work,
+    rebuilt_pass_rows,
 )
 from .sampling import require_sampling_source
 
@@ -109,10 +110,10 @@ class BudgetedAdvantageEstimation(ConnectorV2):
     before its next collective.
     """
 
-    def __init__(self, *, gamma, lambda_, device, **kwargs):
+    def __init__(self, *, gamma, lambda_, device, host_rows, **kwargs):
         super().__init__(**kwargs)
         self.device = device
-        self.value_batches = ValueBatches(device)
+        self.value_batches = ValueBatches(device, host_rows)
         self.estimation = GeneralAdvantageEstimation(
             gamma=gamma, lambda_=lambda_, value_batches=self.value_batches
         )
@@ -192,7 +193,7 @@ class WholeEpisodeLearnerGroup(LearnerGroup):
         require_complete_episodes(episodes)
         shards = () if self.is_local else tuple(balanced_shards(episodes, len(self)))
         # Refuse before any shard is serialized, so that no learner starts.
-        LEARNER_HOST_MEMORY.check(episodes, shards)
+        LEARNER_HOST_MEMORY.check(episodes, shards, rebuilt_pass_rows(self.config))
         padded_rows = max(
             (epoch_rows(sum(map(len, shard)), self.config.minibatch_size) for shard in shards),
             default=0,

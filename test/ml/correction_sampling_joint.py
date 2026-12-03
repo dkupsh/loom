@@ -460,19 +460,33 @@ def sample_and_check_runner(runner):
 
 
 def check_stored_observations(episode, emitted):
-    """The runner's stored deltas restore every observation's emitted bytes."""
+    """The runner's stored deltas restore every observation's emitted bytes.
+
+    A later ragged column equal to the first observation's is that stored
+    array itself, and only a column that differs is a delta.
+    """
     index = episode.get_infos(0)[EPISODE_INDEX]
+    columns = episode.observations.data
+    rows = {key: list(column) for key, column in columns.items()}
     deltas = 0
     for t in range(len(episode) + 1):
-        stored = episode.get_observations(t)
-        assert stored.keys() == emitted[index, t].keys()
+        assert rows.keys() == emitted[index, t].keys()
         for key, expected in emitted[index, t].items():
-            deltas += isinstance(stored[key], ColumnDelta)
-            actual = np.asarray(materialize_row(stored[key]))
+            stored = rows[key][t]
+            actual = np.asarray(materialize_row(stored))
             assert actual.dtype == expected.dtype and actual.shape == expected.shape, key
             assert actual.tobytes() == expected.tobytes(), key
+            if t and isinstance(columns[key], RaggedBatch):
+                initial = emitted[index, 0][key]
+                if expected.shape == initial.shape and expected.tobytes() == initial.tobytes():
+                    assert stored is rows[key][0], (key, t)
+                else:
+                    assert isinstance(stored, ColumnDelta), (key, t)
+                    deltas += 1
     # The fixture's audit changes a node column at every step.
     assert deltas >= len(episode)
+    # The cache of the last observation would carry a whole copy of it.
+    assert episode._last_added_observation is None
 
 
 def check_batch(config, episodes):
@@ -497,7 +511,7 @@ def check_batch(config, episodes):
     with patch.object(native, "candidate_set", side_effect=AssertionError("learner rebuilt support")):
         batch = connector(rl_module=module, batch={}, episodes=episodes)[DEFAULT_MODULE_ID]
         module[DEFAULT_MODULE_ID].forward_train(
-            select_rows(batch, range(len(batch[Columns.LOSS_MASK])), None)
+            select_rows(batch, range(len(batch[Columns.LOSS_MASK])), "cpu")
         )
     assert all(batch[Columns.LOSS_MASK])
     inputs = batch[Columns.ACTION_DIST_INPUTS]

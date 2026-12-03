@@ -541,7 +541,8 @@ part. A row above the plan runs alone. A row whose modeled bytes exceed the
 allocator's limit, less what the learner holds, is a `LearnerMemoryError`.
 The learner admits every row of its batch for both passes before the first
 value pass, and checks each minibatch's partition before its first
-micro-batch. A learner without a CUDA device computes a minibatch at once.
+micro-batch. A learner without a CUDA device computes a minibatch at once,
+and its value passes hold at most one minibatch's rows each.
 Micro-batches hold only real transitions; padding rows contribute no loss
 and are never computed, except one masked row on a rank that holds only
 padding, so that its distributed gradient reduction still runs.
@@ -590,11 +591,13 @@ batch, what is free plus what the driver already holds, is a
 learner receives work, so every learner refuses together. Episodes store
 their later observations as deltas against their first, as in
 [Sampling](#sampling), so an episode's first observation counts once in each
-copy and each later observation adds only its delta arrays. The full rows
-that a pass materializes are not counted: a pass holds no more rows than fit
-the learner device, and their host bytes are a small fraction of their
-device bytes. A learner without a CUDA device materializes a whole minibatch.
-A largest Train graph observation is about 42 MB, and its episodes average
+copy and each later observation adds only its delta arrays. Each learner
+also holds the rebuilt rows of one pass at a time, and the projection adds,
+for each learner, the rebuilt bytes of its largest rows that one pass can
+hold: one row for a CUDA learner, which rebuilds each row on the host just
+before copying it to the device, and one minibatch for a learner without a
+CUDA device, whose pass computes the rebuilt rows themselves. A local
+learner works in the driver over the whole batch. A largest Train graph observation is about 42 MB, and its episodes average
 about 3.7 transitions, so a batch drawn only from them costs about 11.5 MB
 per row in each copy instead of 42 MB. A recipe batch for two learners drawn
 only from them still projects above the budget of a 503 GiB host, because
@@ -674,13 +677,18 @@ last added observation, which shares no arrays with a stored delta and
 would otherwise carry a full copy.
 
 Episodes keep this form from the runner through the driver and the object
-store to the learners. A learner materializes full rows only for the rows of
-one pass: GAE's value parts and the training micro-batches select their rows
-and materialize them, before copying them to the device. The fork's ragged
-batch carries an encoded row as a `DeferredRow`, which batching, slicing, and
-tensor conversion pass through unchanged. Row sizes for the memory plans and
-the work-balanced shards come from the stored lengths without materializing
-a row.
+store to the learners. A row is whole only while one learner pass computes
+it. The training micro-batches keep their rows encoded, and the fork's
+learner materializes one micro-batch's rows as it copies them to the device,
+just before computing it. Each GAE value part materializes its rows as it
+copies them to the device. The fork's ragged batch carries an encoded row as
+a `DeferredRow`, which batching, slicing, and tensor conversion pass through
+unchanged; tensor conversion refuses a deferred row outside a ragged batch.
+Row sizes for the memory plans and the work-balanced shards come from the
+stored lengths without materializing a row. The first observation's ragged
+arrays become read-only when the runner encodes the episode, since its later
+rows read them. Correction PPO refuses `episodes_to_numpy=False` and custom
+learner connectors, which would see the encoded observations.
 
 When acting, the env runner's RLModule scores anchors, samples one, obtains
 that anchor's candidate set from `loomml._core` on the observation copy, and

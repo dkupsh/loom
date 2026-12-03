@@ -687,6 +687,16 @@ class CorrectionPPOConfig(PPOConfig):
             or not self.restart_failed_sub_environments
         ):
             raise ValueError("correction PPO requires complete-episode CPU env runners")
+        if not self.episodes_to_numpy:
+            raise ValueError(
+                "correction env runners store each complete episode's observations as "
+                "NumPy deltas, so they require episodes_to_numpy"
+            )
+        if self._learner_connector is not None:
+            raise ValueError(
+                "correction PPO refuses custom learner connectors: only its own "
+                "learner pipeline reads the delta-stored episode observations"
+            )
         if (
             not self.enable_rl_module_and_learner
             or not self.enable_env_runner_and_connector_v2
@@ -729,7 +739,8 @@ class CorrectionPPOConfig(PPOConfig):
         # The fork's terminal flag gates both the bootstrap and the recurrence.
         # A real terminal transition needs no extra row for either calculation.
         pipeline.append(BudgetedAdvantageEstimation(
-            gamma=self.gamma, lambda_=self.lambda_, device=device
+            gamma=self.gamma, lambda_=self.lambda_, device=device,
+            host_rows=self.minibatch_size,
         ))
         pipeline.append(PadPPOEpoch(minibatch_size=self.minibatch_size))
         return pipeline

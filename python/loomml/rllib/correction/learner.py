@@ -261,21 +261,23 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
 
     def micro_batches(self, batch):
         # The minibatch stays on the host. Split its real transitions into
-        # micro-batches that fit the learner device; RLlib copies each one
-        # there just before computing it.
+        # micro-batches that fit the learner device; RLlib materializes each
+        # one's observation rows and copies them there just before computing
+        # it.
         (module_id, data), = batch.items()
         # A rank with only padding still runs one masked row, so that it
         # reduces its gradients with the other ranks.
         rows = data[Columns.LOSS_MASK].nonzero().flatten().tolist() or [0]
         # RLlib raises a refusal on every learner before its next collective.
         parts = LEARNER_MEMORY.partition(
-            data[Columns.OBS], rows, LearnerPass.TRAINING, self._device
+            data[Columns.OBS], rows, LearnerPass.TRAINING, self._device,
+            self.config.minibatch_size,
         )
         self._minibatch_rows = int(data[Columns.LOSS_MASK].sum())
         self._minibatch_counts = minibatch_counts(data, self._device)
         self._minibatch_scale = None
         self._outcome_gradients.pop(module_id, None)
-        return [{module_id: select_rows(data, part, None)} for part in parts]
+        return [{module_id: select_rows(data, part)} for part in parts]
 
     def minibatch_sums(self):
         return [self._minibatch_counts]

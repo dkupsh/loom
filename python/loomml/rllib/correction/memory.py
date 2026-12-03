@@ -60,6 +60,8 @@ class LearnerMemoryBudget:
     reserves more. A pass plans for `planned_fraction` of the device, less
     what the learner already holds. A row above that plan runs alone if it
     fits the allocator's limit. A row that does not is a `LearnerMemoryError`.
+    On a device without a memory bound, the host, a pass holds at most
+    `host_rows` rows.
     """
 
     rows: MappingProxyType
@@ -80,12 +82,12 @@ class LearnerMemoryBudget:
         for learner_pass in LearnerPass:
             self._check(observations, rows, learner_pass, capacity)
 
-    def partition(self, observations, rows, learner_pass, device):
+    def partition(self, observations, rows, learner_pass, device, host_rows):
         """Split `rows`, in order, into consecutive parts for one pass each."""
         rows = list(rows)
         capacity = _device_capacity(device)
         if capacity is None:
-            return [rows]
+            return [rows[start:start + host_rows] for start in range(0, len(rows), host_rows)]
         sizes = self._check(observations, rows, learner_pass, capacity)
         total, held = capacity
         planned = self.planned_fraction * total - held
@@ -163,24 +165,29 @@ class HostMemoryBudget:
 
     Episodes store their later observations as deltas against their first,
     so an episode's first observation counts once in each copy, and each
-    later row adds only its delta. The full rows that one pass materializes
-    are not part of the batch: a pass holds no more rows than fit the
-    learner device, and its host rows are a small fraction of their device
-    bytes. A learner without a device materializes a whole minibatch.
+    later row adds only its delta. Each learner also holds the rebuilt rows
+    of one pass at a time, `pass_rows` of them at most; the projection adds
+    the rebuilt bytes of each learner's largest such rows. A local learner
+    works in the driver, over the whole batch.
     """
 
     held_fraction: float
 
-    def check(self, episodes, shards):
+    def check(self, episodes, shards, pass_rows):
         driver = resident_observation_bytes(episodes)
         serialized = sum(serialized_observation_bytes(shard) for shard in shards)
-        projected = driver + _REMOTE_SHARD_COPIES * serialized
+        rebuilt = sum(
+            rebuilt_pass_bytes(learner_episodes, pass_rows)
+            for learner_episodes in (shards or (episodes,))
+        )
+        projected = driver + _REMOTE_SHARD_COPIES * serialized + rebuilt
         limit = self.held_fraction * (psutil.virtual_memory().available + driver)
         if projected > limit:
             raise LearnerMemoryError(
                 f"the learner batch would hold {projected:.0f} host bytes "
-                f"({driver:.0f} observation bytes in the driver and {serialized:.0f} "
-                f"serialized for {len(shards)} remote learners, held twice), "
+                f"({driver:.0f} observation bytes in the driver, {serialized:.0f} "
+                f"serialized for {len(shards)} remote learners and held twice, and "
+                f"{rebuilt:.0f} rebuilt for one pass of each learner), "
                 f"above the host memory budget of {limit:.0f} bytes"
             )
 
@@ -190,6 +197,33 @@ class HostMemoryBudget:
 _REMOTE_SHARD_COPIES = 2
 
 LEARNER_HOST_MEMORY = HostMemoryBudget(held_fraction=0.8)
+
+
+def rebuilt_pass_rows(config):
+    """The most rows whose observations one learner pass holds rebuilt on the host.
+
+    A CUDA learner rebuilds each row just before copying it to the device.
+    On a CPU learner, a pass computes the rebuilt rows themselves, and its
+    passes hold at most one minibatch.
+    """
+    return 1 if config.num_gpus_per_learner else config.minibatch_size
+
+
+def rebuilt_row_bytes(episode):
+    """The bytes of each of an episode's observations, rebuilt whole."""
+    sizes = np.zeros(len(episode.observations), dtype=np.int64)
+    for column in episode.observations.data.values():
+        if isinstance(column, RaggedBatch):
+            sizes += [row.nbytes for row in column]
+        else:
+            sizes += column[0].nbytes
+    return sizes
+
+
+def rebuilt_pass_bytes(episodes, pass_rows):
+    """The rebuilt bytes of the `pass_rows` largest observations of the episodes."""
+    sizes = np.concatenate([rebuilt_row_bytes(episode) for episode in episodes])
+    return int(np.sort(sizes)[::-1][:pass_rows].sum())
 
 
 def _stored_observation_arrays(episode):
@@ -279,22 +313,24 @@ def configure_learner_allocator():
     os.environ[ALLOCATOR_ENVIRONMENT] = ALLOCATOR_SETTING
 
 
-def select_rows(batch, rows, device):
-    """Copy the given rows of a column batch to `device`, if one is given.
+def select_rows(batch, rows, device=None):
+    """Select the given rows of a column batch.
 
-    This is where a pass materializes the full observation rows it uses.
+    Given a device, materialize each selected observation row and copy the
+    rows there. Without one, the observation rows keep their stored form.
     """
     index = torch.as_tensor(rows, dtype=torch.long)
-
-    def place(tensor):
-        return tensor if device is None else tensor.to(device)
 
     def select(column):
         if column is None:
             return None
         if isinstance(column, RaggedBatch):
-            return column[rows].map(lambda row: place(materialize_row(row)))
-        return place(column[index.to(column.device)])
+            selected = column[rows]
+            if device is None:
+                return selected
+            return selected.map(lambda row: materialize_row(row).to(device))
+        selected = column[index.to(column.device)]
+        return selected if device is None else selected.to(device)
 
     return {key: graph_space_utils.map_structure(select, value) for key, value in batch.items()}
 
@@ -302,14 +338,18 @@ def select_rows(batch, rows, device):
 class ValueBatches:
     """Split GAE's value computation into passes that fit the learner device."""
 
-    def __init__(self, device, budget=LEARNER_MEMORY):
+    def __init__(self, device, host_rows, budget=LEARNER_MEMORY):
         self.device = device
+        self.host_rows = host_rows
         self.budget = budget
         self.current = None
 
     def __call__(self, batch):
         observations = batch[Columns.OBS]
         rows = range(len(observations[NODE_COLUMN]))
-        for part in self.budget.partition(observations, rows, LearnerPass.VALUE, self.device):
+        parts = self.budget.partition(
+            observations, rows, LearnerPass.VALUE, self.device, self.host_rows
+        )
+        for part in parts:
             self.current = graph_size(observations, part)
             yield select_rows({Columns.OBS: observations}, part, self.device)
