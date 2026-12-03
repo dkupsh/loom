@@ -59,7 +59,7 @@ from loomml.env.correction import (
     VIOLATIONS,
 )
 from loomml.rllib.correction.connectors import (
-    StaleEpisodesError,
+    EpisodeShortageError,
     WholeEpisodeLearnerGroup,
     whole_episode_ppo_loss,
 )
@@ -651,7 +651,7 @@ def check_training(scratch, native_config, other_config, binding, roots):
         check_reporting(algo, scratch / "corpus", roots[0])
         weights = algo.learner_group.get_weights()[DEFAULT_MODULE_ID]
         iteration = algo.training_iteration
-        check_failed_learner_restore(algo, checkpoint, learner_weights_digest(weights))
+        check_failed_learner_restore(algo, checkpoint)
     finally:
         algo.stop()
 
@@ -932,12 +932,15 @@ def check_checkpoint_authentication(algo, checkpoint):
     assert algo.training_state.provenance == provenance
 
 
-def check_failed_learner_restore(algo, checkpoint, digest):
+def check_failed_learner_restore(algo, checkpoint):
     provenance = algo.training_state.provenance
     differing = RemoteCallResults()
-    differing.add_result(1, ResultOrError(result=digest), None)
-    differing.add_result(2, ResultOrError(result="0" * 64), None)
-    # A learner group raises a learner's error and returns only results.
+    differing.add_result(1, ResultOrError(result=True), None)
+    differing.add_result(2, ResultOrError(result=CorrectionCheckpointError(
+        "restored learner weights differ from the checkpoint"
+    )), None)
+    # A learner group raises a learner's error. A learner returns its own
+    # refusal, so that a valid full restore can still recover the group.
     for learners_call, restore, reason in (
         ({"side_effect": ValueError("state shape mismatch")}, algo.warm_start_from_checkpoint,
          "state shape mismatch"),
@@ -1036,10 +1039,46 @@ def check_partial_batch_refusal(config, storage, checkpoint, weights):
         assert result[SKIPPED_UPDATES] == 1 and result[STALE_EPISODES] > 0
         trained, previous = algo.metrics.peek(trained_metric), trained
         assert trained > previous
-        algo.env_runner_group.foreach_env_runner(restarted)
-        with patch.object(algo.env_runner_group, "sync_weights") as sync:
-            assert f"after {STALE_SAMPLE_RETRIES} weight syncs" in expect_refusal(
-                algo.train, StaleEpisodesError
+        # A restarted runner can also hold the failure of a call from before
+        # its restart. The retry's sync collects it and takes the runner out
+        # of service. Runners still restarting miss the first retry's health
+        # probe, so PPO samples nothing and would return without an update;
+        # that is a shortage too, and the next retry's restoration brings the
+        # runners back with the learners' state.
+        runners = algo.env_runner_group
+        sync_weights = runners.sync_weights
+        probe = runners.probe_unhealthy_env_runners
+        collected, missed = [], []
+
+        def sync_and_collect_failures(**kwargs):
+            sync_weights(**kwargs)
+            if not collected:
+                collected.extend(runners._worker_manager.healthy_actor_ids())
+                for index in collected:
+                    runners._worker_manager.set_actor_state(index, healthy=False)
+
+        def probe_after_restart(**kwargs):
+            if collected and not missed:
+                missed.append(None)
+                return []
+            return probe(**kwargs)
+
+        restorations = algo._counters["total_num_restored_workers"]
+        runners.foreach_env_runner(restarted)
+        with (
+            patch.object(runners, "sync_weights", side_effect=sync_and_collect_failures),
+            patch.object(runners, "probe_unhealthy_env_runners", side_effect=probe_after_restart),
+        ):
+            result = algo.train()
+        assert len(collected) == 2 and missed
+        assert algo._counters["total_num_restored_workers"] == restorations + 2
+        assert result[SKIPPED_UPDATES] == 2
+        trained, previous = algo.metrics.peek(trained_metric), trained
+        assert trained > previous
+        runners.foreach_env_runner(restarted)
+        with patch.object(runners, "sync_weights") as sync:
+            assert f"after {STALE_SAMPLE_RETRIES} runner restorations" in expect_refusal(
+                algo.train, EpisodeShortageError
             )
         assert sync.call_count == STALE_SAMPLE_RETRIES
         assert algo.metrics.peek(SKIPPED_UPDATES) == STALE_SAMPLE_RETRIES + 1
@@ -1061,6 +1100,16 @@ def check_partial_batch_refusal(config, storage, checkpoint, weights):
             lambda: algo.save_to_path(refused), PartialUpdateError
         )
         assert not refused.exists()
+        # A warm start keeps the partial update's optimizer state, so it
+        # refuses before installing any weights.
+        def module_digest(learner):
+            return learner_weights_digest(learner.module[DEFAULT_MODULE_ID].unwrapped().state_dict())
+
+        held = [result.get() for result in algo.learner_group.foreach_learner(module_digest)]
+        assert "partial update" in expect_refusal(
+            lambda: algo.warm_start_from_checkpoint(restored_checkpoint), CorrectionCheckpointError
+        )
+        assert [result.get() for result in algo.learner_group.foreach_learner(module_digest)] == held
         algo.restore_from_path(restored_checkpoint)
         assert algo.training_state.provenance.chain == chain
 

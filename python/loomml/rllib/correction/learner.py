@@ -10,7 +10,7 @@ from ray.rllib.algorithms.ppo.ppo import (
     LEARNER_RESULTS_KL_KEY,
 )
 from ray.rllib.algorithms.ppo.torch.ppo_torch_learner import PPOTorchLearner
-from ray.rllib.core import DEFAULT_AGENT_ID, DEFAULT_MODULE_ID
+from ray.rllib.core import COMPONENT_OPTIMIZER, DEFAULT_AGENT_ID, DEFAULT_MODULE_ID
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.learner.training_data import TrainingData
 from ray.rllib.policy.sample_batch import MultiAgentBatch, SampleBatch
@@ -19,7 +19,7 @@ from torch.nn import functional as F
 
 from loomml.env.correction import QUALITY_TARGET_PRESENT
 
-from .connectors import PadPPOEpoch
+from .connectors import PadPPOEpoch, require_weights_sequence
 from .diagnostics import GRADIENT_ROWS, log_memory
 from .gradient_channels import OUTCOME_CHANNELS, project_outcome_channels
 from .learner_diagnostics import log_learner_rows
@@ -33,6 +33,11 @@ from .memory import (
 )
 from .outcome_targets import COUNT_CHANNELS, OUTCOME_TARGETS, OutcomeChannel
 from .sampling import require_sampling_source
+from .training_state import (
+    CorrectionCheckpointError,
+    learner_weights_digest,
+    optimizer_state_digest,
+)
 
 
 _FAST_LEARNING_RATE_MULTIPLIER = 10
@@ -204,6 +209,49 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
         # A checkpoint of a partial update would resume from it.
         self._require_complete_update()
         return super().get_state(*args, **kwargs)
+
+    def set_state(self, state):
+        require_weights_sequence(state, self._weights_seq_no)
+        super().set_state(state)
+
+    def install_checkpoint(self, state, weights, weights_digest):
+        """Install verified checkpoint weights, with the learner state of a full restore.
+
+        These are the only installs that need not advance the weights sequence
+        number: a full restore adopts the checkpoint's number and a warm start
+        keeps the learner's, and the algorithm then installs the weights with
+        that number on every runner. A warm start keeps the optimizer state of
+        a partial update, so it refuses one before changing anything. A full
+        restore replaces a partial update once every check has passed.
+        """
+        if state is None:
+            self._require_complete_update()
+        else:
+            saved = state[COMPONENT_OPTIMIZER]
+            if saved.keys() != self._named_optimizers.keys():
+                raise CorrectionCheckpointError("checkpoint optimizer names differ from the live learner")
+            for name, entry in saved.items():
+                if entry["module_id"] != self._optimizer_name_to_module.get(name):
+                    raise CorrectionCheckpointError(f"checkpoint optimizer {name!r} has a different module")
+            expected = {name: optimizer_state_digest(entry["state"]) for name, entry in saved.items()}
+            registrations = {
+                module_id: tuple(names) for module_id, names in self._module_optimizers.items()
+            }
+            # RLlib's own rule, which keeps the module of a state whose
+            # weights sequence number is not above the learner's.
+            super().set_state(state)
+            if registrations != {
+                module_id: tuple(names) for module_id, names in self._module_optimizers.items()
+            }:
+                raise CorrectionCheckpointError("restoring optimizer state changed learner registrations")
+            for name, digest in expected.items():
+                if optimizer_state_digest(self._named_optimizers[name].state_dict()) != digest:
+                    raise CorrectionCheckpointError(f"restored optimizer {name!r} differs from the checkpoint")
+        module = self.module[DEFAULT_MODULE_ID].unwrapped()
+        module.set_state(weights)
+        if learner_weights_digest(module.state_dict()) != weights_digest:
+            raise CorrectionCheckpointError("restored learner weights differ from the checkpoint")
+        self._partial_update = None
 
     def _get_optimizer_state(self):
         # Keep the dtype and shape of every buffer, including Adam's scalar step tensor.

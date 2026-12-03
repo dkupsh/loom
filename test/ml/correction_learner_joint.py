@@ -16,7 +16,7 @@ from ray.rllib.algorithms.ppo.ppo import (
     LEARNER_RESULTS_CURR_KL_COEFF_KEY,
     LEARNER_RESULTS_VF_EXPLAINED_VAR_KEY,
 )
-from ray.rllib.core import DEFAULT_MODULE_ID
+from ray.rllib.core import COMPONENT_RL_MODULE, DEFAULT_MODULE_ID
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.learner.training_data import TrainingData
 from ray.rllib.env.single_agent_episode import SingleAgentEpisode
@@ -43,6 +43,7 @@ from loomml.rllib.correction.gradient_channels import (
     _PROJECTION_TOLERANCE,
     project_outcome_channels,
 )
+from loomml.rllib.correction.connectors import WeightsSequenceError
 from loomml.rllib.correction.curriculum import CurriculumBand, CurriculumCell, CurriculumStage
 from loomml.rllib.correction.curriculum_callbacks import CorrectionCurriculumCallbacks
 from loomml.rllib.correction.diagnostics import (
@@ -585,6 +586,23 @@ def check_accumulation_equivalence(config):
     initial = deepcopy(accumulated.module[mid].unwrapped().state_dict())
     assert any(not torch.equal(weight, initial[name]) for name, weight in module.state_dict().items())
     accumulated.set_state(reference.get_state())
+    # RLlib forces a module without a sequence number, as `set_weights` sends
+    # it, and adopts a lower number. Either would let episodes recorded with
+    # one set of weights train another, so the learner refuses both.
+    weights = reference.get_state()[COMPONENT_RL_MODULE]
+    for state in (
+        {COMPONENT_RL_MODULE: weights},
+        {COMPONENT_RL_MODULE: weights, WEIGHTS_SEQ_NO: INITIAL_WEIGHTS_SEQ_NO + 1},
+    ):
+        if WEIGHTS_SEQ_NO in state:
+            accumulated._weights_seq_no = INITIAL_WEIGHTS_SEQ_NO + 2
+        try:
+            accumulated.set_state(state)
+        except WeightsSequenceError:
+            pass
+        else:
+            raise AssertionError(f"the learner accepted a module at {state.get(WEIGHTS_SEQ_NO)}")
+    accumulated._weights_seq_no = INITIAL_WEIGHTS_SEQ_NO
     for name, weight in accumulated.module[mid].unwrapped().state_dict().items():
         assert torch.equal(weight, initial[name]), name
     accumulated.module[mid].unwrapped().load_state_dict(module.state_dict())

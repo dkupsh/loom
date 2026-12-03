@@ -6,6 +6,7 @@ from math import ceil
 import numpy as np
 import torch
 from ray.rllib.connectors.connector_v2 import ConnectorV2
+from ray.rllib.core import COMPONENT_LEARNER, COMPONENT_RL_MODULE
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.learner.learner_group import LearnerGroup
 from ray.rllib.core.learner.training_data import TrainingData
@@ -101,10 +102,9 @@ def balanced_shards(episodes, num_shards):
 
     RLlib's default sharder slices episodes at exact transition counts. This
     keeps each trajectory on one learner and balances the work, so no learner
-    waits long for its peers.
+    waits long for its peers. The learner group supplies at least one
+    episode per shard.
     """
-    if len(episodes) < num_shards:
-        raise ValueError("correction PPO needs at least one episode per learner")
     shards = [[] for _ in range(num_shards)]
     work = [0.0] * num_shards
     for episode, cost in sorted(
@@ -136,8 +136,29 @@ class _WholeEpisodeTrainingData(TrainingData):
         ]
 
 
-class StaleEpisodesError(ValueError):
-    """Too few sampled episodes were acted with the learners' current weights."""
+class EpisodeShortageError(ValueError):
+    """Fewer sampled episodes were acted with the learners' weights than there are learners."""
+
+
+class WeightsSequenceError(ValueError):
+    """A state would change the learner module without advancing its weights sequence number."""
+
+
+def require_weights_sequence(state, weights_seq_no):
+    """Refuse a learner state that would rename the weights at `weights_seq_no`.
+
+    Runners record the sequence number of the weights they act with, and the
+    learner group trains only on episodes recorded with its own. So a number
+    names one set of weights. RLlib installs a state's module only above the
+    learner's number, except that it forces a module without a number, as
+    `LearnerGroup.set_weights` sends it, and it adopts a lower number.
+    """
+    incoming = state.get(WEIGHTS_SEQ_NO, 0)
+    if (COMPONENT_RL_MODULE in state and not incoming) or 0 < incoming < weights_seq_no:
+        raise WeightsSequenceError(
+            f"a state with weights sequence number {incoming} would change the module of "
+            f"a learner at {weights_seq_no}; use the verified checkpoint restore or warm start"
+        )
 
 
 def acted_with(episode, weights_seq_no):
@@ -183,24 +204,43 @@ class WholeEpisodeLearnerGroup(LearnerGroup):
             **kwargs,
         )
 
+    def set_state(self, state):
+        # Refuse here, before a learner raises and so ends the group.
+        if COMPONENT_LEARNER in state:
+            require_weights_sequence(state[COMPONENT_LEARNER], self.weights_seq_no())
+        super().set_state(state)
+
+    def add_module(self, **kwargs):
+        # The torch learner replaces an existing module without advancing the
+        # weights sequence number.
+        raise WeightsSequenceError("correction training has one fixed learner module")
+
+    def remove_module(self, module_id, **kwargs):
+        raise WeightsSequenceError("correction training has one fixed learner module")
+
+    def weights_seq_no(self):
+        """The sequence number of the weights that every learner holds."""
+        (current,) = {
+            result.get() for result in self.foreach_learner(lambda learner: learner._weights_seq_no)
+        }
+        return current
+
     def _current_episodes(self, episodes):
         """Keep the episodes acted with the learners' weights and count the rest.
 
         A runner records the weights sequence number of each step. One that
         Ray restarted after a weight sync acts with its constructor weights
         until the next sync, and its episodes would bring their critic values
-        into GAE. Dropping them may leave fewer episodes than learners, which
-        is a `StaleEpisodesError` before any learner starts.
+        into GAE. Fewer current episodes than learners, at least one with a
+        local learner, is an `EpisodeShortageError` before any learner starts,
+        whether stale episodes were dropped or the batch was already short.
         """
-        # Every learner holds the same weights.
-        (current,) = {
-            result.get() for result in self.foreach_learner(lambda learner: learner._weights_seq_no)
-        }
+        current = self.weights_seq_no()
         accepted = [episode for episode in episodes if acted_with(episode, current)]
         if self.metrics is not None:
             self.metrics.log_value(STALE_EPISODES, len(episodes) - len(accepted), reduce="sum")
-        if len(accepted) < max(1, len(self)) <= len(episodes):
-            raise StaleEpisodesError(
+        if len(accepted) < max(1, len(self)):
+            raise EpisodeShortageError(
                 f"{len(accepted)} of {len(episodes)} sampled episodes were acted with the "
                 f"learners' weights {current}, fewer than one per learner"
             )

@@ -30,7 +30,7 @@ from torch.nn import functional as F
 from correction_actor_joint import actor_cases
 from correction_learner_joint import recipe, sample_episode
 from loomml.env.correction import ACTION_SPACE, OBSERVATION_SPACE, QUALITY_TARGET_PRESENT
-from loomml.rllib.correction.connectors import StaleEpisodesError
+from loomml.rllib.correction.connectors import EpisodeShortageError, WeightsSequenceError
 from loomml.rllib.correction.diagnostics import STALE_EPISODES
 from loomml.rllib.correction.gradient_channels import OUTCOME_CHANNELS
 from loomml.rllib.correction.memory import HostMemoryBudget, LearnerMemoryError
@@ -285,21 +285,32 @@ def check_update(config):
                    (result.get() for result in group.foreach_learner(_receipt)))
 
         # A runner that Ray restarted after the weight sync acts with its
-        # constructor weights, sequence 0. Its episodes never reach GAE, and
-        # one current episode cannot fill both learners' shards.
+        # constructor weights, sequence 0. Its episodes never reach GAE. Fewer
+        # current episodes than learners is one shortage, whether dropping
+        # stale episodes leaves them or the sampled batch was already short.
         stale = sample_episode(module, actor_cases()[0], [0.4, 0.1], 0.5, episode_index=2,
                                weights_seq_no=0)
         group.metrics = MetricsLogger()
-        try:
-            group.update(episodes=[episodes[0], stale], num_epochs=2, shuffle_batch_per_epoch=False)
-        except StaleEpisodesError as error:
-            assert "1 of 2 sampled episodes" in str(error), error
-        else:
-            raise AssertionError("the learner group trained without one current episode per learner")
+        for short, accepted in (([episodes[0], stale], "1 of 2"), ([stale], "0 of 1")):
+            try:
+                group.update(episodes=short, num_epochs=2, shuffle_batch_per_epoch=False)
+            except EpisodeShortageError as error:
+                assert f"{accepted} sampled episodes" in str(error), error
+            else:
+                raise AssertionError("the learner group trained without one current episode per learner")
         assert all(not visits for visits, _, _ in
                    (result.get() for result in group.foreach_learner(_receipt)))
+        # `set_weights` sends a module without a sequence number, which would
+        # let these episodes train weights other than those that acted them.
+        # The group refuses it before any learner sees it, so they live on.
+        try:
+            group.set_weights(group.get_weights())
+        except WeightsSequenceError:
+            pass
+        else:
+            raise AssertionError("the learner group installed weights without a new number")
         group.update(episodes=episodes + [stale], num_epochs=2, shuffle_batch_per_epoch=False)
-        assert group.metrics.peek(STALE_EPISODES) == 2
+        assert group.metrics.peek(STALE_EPISODES) == 3
         receipts = [result.get() for result in group.foreach_learner(_receipt)]
         assert sorted([len(rows) for rows in visits] for visits, _, _ in receipts) == [
             [2, 0, 2, 0], [2, 1, 2, 1],

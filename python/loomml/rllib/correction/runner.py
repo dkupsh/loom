@@ -21,7 +21,6 @@ from ray.rllib.core import (
     COMPONENT_LEARNER,
     COMPONENT_LEARNER_GROUP,
     COMPONENT_METRICS_LOGGER,
-    COMPONENT_OPTIMIZER,
     COMPONENT_RL_MODULE,
     DEFAULT_MODULE_ID,
 )
@@ -44,7 +43,7 @@ from ray.tune.result import STDERR_FILE, STDOUT_FILE, TRIAL_INFO
 
 from .connectors import (
     PadPPOEpoch,
-    StaleEpisodesError,
+    EpisodeShortageError,
     WholeEpisodeLearnerGroup,
     WholeEpisodeLossMask,
     require_complete_episodes,
@@ -99,7 +98,6 @@ from .training_state import (
     checkpoint_payload_digests,
     checkpoint_record,
     learner_weights_digest,
-    optimizer_state_digest,
     read_saved_learner_weights,
     require_correction_checkpoint,
     require_empty_checkpoint_directory,
@@ -109,8 +107,12 @@ from .training_state import (
 
 
 _WARM_START_REQUIRED = "use warm_start_from_checkpoint to restore correction module weights"
-# Weight syncs and resamples after a training step skips its update for
-# stale episodes, before the step raises the shortage.
+# Runner restorations and resamples after a training step skips its update
+# for an episode shortage, before the step raises it. The first retry brings
+# back a runner that Ray restarted after the last weight sync. The second
+# covers one that was still restarting at the first retry's health probe, or
+# that failed during its resample. A shortage that outlasts both is persistent,
+# and the run resumes from its last checkpoint.
 STALE_SAMPLE_RETRIES = 2
 
 
@@ -366,52 +368,24 @@ class CorrectionPPO(PPO):
             self._checkpoint_restore_failed = False
 
     def _restore_checkpoint_learners(self, verified, learner_state):
-        payload = ray.put((learner_state, verified.weights))
+        payload = ray.put((learner_state, verified.weights, verified.weights_digest))
 
         def restore_learner(learner):
-            state, weights = ray.get(payload)
             try:
-                if state is not None:
-                    saved = state[COMPONENT_OPTIMIZER]
-                    if saved.keys() != learner._named_optimizers.keys():
-                        raise CorrectionCheckpointError("checkpoint optimizer names differ from the live learner")
-                    for name, entry in saved.items():
-                        if entry["module_id"] != learner._optimizer_name_to_module.get(name):
-                            raise CorrectionCheckpointError(f"checkpoint optimizer {name!r} has a different module")
-                    expected = {name: optimizer_state_digest(entry["state"]) for name, entry in saved.items()}
-                    registrations = {
-                        module_id: tuple(names) for module_id, names in learner._module_optimizers.items()
-                    }
-                    learner.set_state(state)
-                    if registrations != {
-                        module_id: tuple(names) for module_id, names in learner._module_optimizers.items()
-                    }:
-                        raise CorrectionCheckpointError("restoring optimizer state changed learner registrations")
-                    for name, digest in expected.items():
-                        if optimizer_state_digest(learner._named_optimizers[name].state_dict()) != digest:
-                            raise CorrectionCheckpointError(f"restored optimizer {name!r} differs from the checkpoint")
-                # RLlib keeps the module of a state whose weights sequence
-                # number is not above the learner's.
-                module = learner.module[DEFAULT_MODULE_ID].unwrapped()
-                module.set_state(weights)
-                if state is not None:
-                    # The verified learner state replaces a partial update.
-                    learner._partial_update = None
-                return learner_weights_digest(module.state_dict())
+                learner.install_checkpoint(*ray.get(payload))
             except Exception as error:
                 # A raised learner error would end the learner group. Report the
                 # refusal to the driver so a valid full restore can still recover.
                 return CorrectionCheckpointError(str(error))
+            return True
 
         try:
-            digests = self._collect_learner_checkpoint_digests(restore_learner)
-            if digests != {verified.weights_digest}:
-                raise CorrectionCheckpointError("restored learner weights differ from the checkpoint")
+            self._collect_learner_results(restore_learner)
         except Exception as error:
             raise CorrectionCheckpointError(f"correction learner checkpoint restore failed: {error}") from error
 
-    def _collect_learner_checkpoint_digests(self, read_digest):
-        results = list(self.learner_group.foreach_learner(read_digest, healthy_only=False))
+    def _collect_learner_results(self, call):
+        results = list(self.learner_group.foreach_learner(call, healthy_only=False))
         if len(results) != max(1, len(self.learner_group)):
             raise CorrectionCheckpointError("checkpoint requires a result from every learner")
         digests = set()
@@ -457,7 +431,7 @@ class CorrectionPPO(PPO):
         prior = self.training_state.provenance
         parent = prior.checkpoint_identity if prior is not None else None
         parents = verify_checkpoint_chain(store, parent, seal).chain if parent is not None else ()
-        digests = self._collect_learner_checkpoint_digests(
+        digests = self._collect_learner_results(
             lambda learner: learner_weights_digest(learner.module[DEFAULT_MODULE_ID].unwrapped().state_dict())
         )
         if len(digests) != 1:
@@ -541,25 +515,50 @@ class CorrectionPPO(PPO):
         self.episode_cursors.require_available()
         try:
             for retry in range(STALE_SAMPLE_RETRIES + 1):
+                if retry:
+                    self._restore_sampling_runners()
                 try:
-                    super().training_step()
+                    self._train_on_current_episodes()
                     return
-                except StaleEpisodesError as shortage:
+                except EpisodeShortageError as error:
                     # No learner started, so the step skips its update.
                     self.metrics.log_value(SKIPPED_UPDATES, 1, reduce="sum")
-                    if retry == STALE_SAMPLE_RETRIES:
-                        raise StaleEpisodesError(
-                            f"{shortage}, after {STALE_SAMPLE_RETRIES} weight syncs and resamples"
-                        ) from shortage
-                # A runner that Ray restarted after the last sync acts with its
-                # constructor weights until the learners' weights reach it.
-                self.env_runner_group.sync_weights(
-                    from_worker_or_learner_group=self.learner_group, inference_only=True,
-                )
+                    shortage = error
+            raise EpisodeShortageError(
+                f"{shortage}, after {STALE_SAMPLE_RETRIES} runner restorations and resamples"
+            ) from shortage
         finally:
             # RLlib can treat a runner failure during sampling as a missing
             # batch. The shared cursor is the authority on whether to proceed.
             self.episode_cursors.require_available()
+
+    def _train_on_current_episodes(self):
+        before = self.learner_group.weights_seq_no()
+        super().training_step()
+        if self.learner_group.weights_seq_no() == before:
+            # PPO returns without an update when no runner returned an
+            # episode, which a lost cursor explains before any runner does.
+            self.episode_cursors.require_available()
+            raise EpisodeShortageError("no healthy runner returned an episode")
+
+    def _restore_sampling_runners(self):
+        # A runner that Ray restarted acts with its constructor weights until
+        # the learners' weights reach it. Waiting for this sync collects the
+        # failures of earlier asynchronous calls too, so RLlib's restoration,
+        # which runs before every training step, then brings each failed runner
+        # back with the learners' state.
+        self.env_runner_group.sync_weights(
+            from_worker_or_learner_group=self.learner_group,
+            inference_only=True,
+            timeout_seconds=self.config.env_runner_restore_timeout_s,
+        )
+        restored = self.restore_env_runners(self.env_runner_group)
+        if restored:
+            self._make_on_env_runners_recreated_callbacks(
+                config=self.config,
+                env_runner_group=self.env_runner_group,
+                restored_env_runner_indices=restored,
+            )
 
     def _before_evaluate(self):
         raise ValueError("correction evaluation uses the separate Validation path")
