@@ -580,25 +580,33 @@ indefinitely, so `fit_correction_run` requires the budget.
 
 The budget bounds when Tune starts shutdown, not when `fit` returns. Tune
 checks the budget on each controller step, independent of trial results,
-and once it expires requests a stop for every running trial. The stop runs
-on the trial actor after its current call, so a stalled iteration never
-reaches it. Tune force-kills a trial actor that has not stopped 10 seconds
-after the request, and waits at most that long in its final cleanup. A
-budget stop does not report trial completion to callbacks, so the W&B
-callback never signals its logging actor to finish. Its experiment end
-waits the tracker's full `timeout` for that actor and then kills it without
-finishing the W&B run. History confirmation then takes up to another
-`timeout`. A budget stop therefore returns within roughly the budget, plus
-10 seconds, plus twice the tracker timeout.
+and once it expires requests a stop for every running trial. The budget
+does not distinguish a stall from healthy work that is slower than the
+budget; both are interrupted. Tune then performs a blocking final sync of
+the experiment state and result files to storage before it cleans up trial
+actors. The stop runs on the trial actor after its current call, so a
+stalled iteration never reaches it. Tune force-kills a trial actor that has
+not stopped 10 seconds after the request, and waits at most that long in
+its final cleanup. A budget stop does not report trial completion to
+callbacks, so the W&B callback never signals its logging actor to finish.
+Its experiment end waits the tracker's full `timeout` for that actor and
+then kills it without finishing the W&B run. History confirmation then
+takes up to another `timeout`. A budget stop therefore returns within
+roughly the budget, plus the final storage sync, plus 10 seconds, plus twice
+the tracker timeout.
 
 The budget is only a stall safeguard. The run's `RunConfig` `stop`
 criterion, such as a training iteration count, must end it before the
-budget expires. A budget stop means a stall and fails the run. The tracker
-receipt certifies only that the iteration history reached W&B, not that the
-run met its `stop` criterion. After a budget stop, the tracker's experiment
-end usually raises `CorrectionTrackerDeliveryError`, because the trial
-reported no iteration or the history of the unfinished W&B run cannot be
-confirmed; if W&B already holds every row, a receipt can still be written.
+budget expires. A budget stop means a stall and fails the run without a
+tracker receipt. The tracker receipt certifies only that the iteration
+history reached W&B; completion is Tune's own distinction. A trial that
+meets its `stop` criterion is reported complete to callbacks, and a budget
+stop ends it as terminated without that report. The run record callback
+writes the receipt only for a trial reported complete. Otherwise it raises
+`TrainingRunBudgetStopError`, naming the last reported training iteration.
+In practice the tracker usually fails first with
+`CorrectionTrackerDeliveryError`: W&B commits a row at the next step or at
+finish, so the unfinished W&B run lacks the last reported iteration.
 
 The host memory budget, `LEARNER_HOST_MEMORY`, guards the host memory of a
 learner batch. Before any shard is serialized, the driver projects the

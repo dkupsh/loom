@@ -28,6 +28,10 @@ class TrainingRunRecordError(ValueError):
     """The run record or its checkpoint lineage could not be published."""
 
 
+class TrainingRunBudgetStopError(TrainingRunRecordError):
+    """Tune's time budget stopped the run before its stop criterion ended it."""
+
+
 @dataclass(frozen=True, slots=True)
 class CheckpointLineageEntry:
     training_iteration: int
@@ -218,6 +222,9 @@ class _TrainingRunRecordCallback(tune.Callback):
         self.tracker = tracker
         self.blob_store = blob_store
         self._checkpoint_failure = None
+        # Tune reports completion only when a result meets the stop criterion.
+        # Its time budget and experiment stops end trials without it.
+        self._completed = False
 
     def _verified(self, trial, checkpoint, iteration):
         from .training_state import require_correction_checkpoint
@@ -256,10 +263,19 @@ class _TrainingRunRecordCallback(tune.Callback):
             self._checkpoint_failure = str(error)
             raise
 
+    def on_trial_complete(self, *, trial, **kwargs):
+        self._completed = True
+
     def on_experiment_end(self, *, trials, **kwargs):
         if self._checkpoint_failure is not None:
             raise TrainingRunRecordError(f"checkpoint append failed: {self._checkpoint_failure}")
         if len(trials) == 1 and trials[0].status == Trial.TERMINATED:
+            if not self._completed:
+                iteration = trials[0].last_result.get(TRAINING_ITERATION, 0)
+                raise TrainingRunBudgetStopError(
+                    "Tune's time budget stopped the run before its stop criterion, after "
+                    f"training iteration {iteration}; a budget stop means a stall and fails the run"
+                )
             receipt = self.tracker.receipt
             if receipt is None:
                 raise TrainingRunRecordError("run record has no verified tracker receipt")
@@ -267,7 +283,8 @@ class _TrainingRunRecordCallback(tune.Callback):
             replace(record, tracker_receipt=receipt).write(self.path)
 
     def get_state(self):
-        return {"checkpoint_failure": self._checkpoint_failure}
+        return {"checkpoint_failure": self._checkpoint_failure, "completed": self._completed}
 
     def set_state(self, state):
         self._checkpoint_failure = state["checkpoint_failure"]
+        self._completed = state["completed"]

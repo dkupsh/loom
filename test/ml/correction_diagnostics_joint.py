@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 from threading import Thread
+from time import sleep
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -34,6 +35,7 @@ from loomml.rllib.correction.distribution import CorrectionActionDistribution, a
 from loomml.rllib.correction.gradient_channels import OUTCOME_CHANNELS
 from loomml.rllib.correction.runner import CorrectionPPO, CorrectionPPOConfig
 from loomml.rllib.correction.run_record import (
+    TrainingRunBudgetStopError,
     TrainingRunRecord,
     TrainingRunRecordError,
     _TrainingRunRecordCallback,
@@ -64,6 +66,22 @@ class RollbackPPO(CorrectionPPO):
             marker.touch()
             raise RuntimeError("restore the previous checkpoint after reporting iteration three")
         return super().step()
+
+
+class StallingRun(tune.Trainable):
+    """Report recorded diagnostics once, then stall until Tune's time budget expires."""
+
+    @classmethod
+    def default_resource_request(cls, config):
+        return tune.PlacementGroupFactory([{"CPU": 1}])
+
+    def setup(self, config):
+        self.diagnostics = config["env_config"]["diagnostics"]
+
+    def step(self):
+        if self.iteration == 1:
+            sleep(3600)
+        return {DIAGNOSTICS: self.diagnostics}
 
 
 class TrackerHandler(BaseHTTPRequestHandler):
@@ -220,6 +238,36 @@ def check_finished_restore(rows, path, tracker, trial, experiment):
     assert TrainingRunRecord.read(path) == record
 
 
+def check_budget_stop(config, diagnostics, server, scratch, pins):
+    # Tune's time budget ends a stalled trial as TERMINATED, without an error.
+    # W&B commits a stepped row only at the next step or at finish, which a
+    # budget stop skips, so the loopback server never holds the last row.
+    # Model a W&B that holds every row: the run must still fail.
+    tracker = CorrectionWandbCallback(
+        entity=_ENTITY, project=_PROJECT, name="Budget-stopped fixture", timeout=10,
+        settings=wandb.Settings(base_url=server.url, mode="online", console="off",
+                                init_timeout=10, x_disable_stats=True, x_disable_meta=True),
+    )
+    stalled = config.copy().environment(env_config={"diagnostics": diagnostics})
+    stalled.algo_class = StallingRun
+    path = scratch / "budget-stopped-run.json"
+    with patch.object(CorrectionWandbCallback, "_confirm_history"):
+        error = expect_refusal(
+            lambda: fit_correction_run(
+                stalled, run_config=tune.RunConfig(
+                    name="budget-stop", storage_path=str(scratch),
+                    stop={"training_iteration": 10}, verbose=0,
+                ),
+                time_budget_s=20, record_path=path, tracker=tracker,
+                loom_source_revision="fixture-source", pinned_dependency_revisions=pins,
+            ),
+            TrainingRunBudgetStopError,
+        )
+    assert "after training iteration 1" in error, error
+    assert tracker.history_rows == 1
+    assert TrainingRunRecord._read(path).tracker_receipt is None
+
+
 def check_bundle(record, path, scratch, bundle_tool):
     directory = scratch / "bundle"
     for name in ("artifacts", "blobs"):
@@ -314,6 +362,7 @@ def main(fixture, scratch, bundle_tool=None):
                 trial = SimpleNamespace(trial_id=result.metrics["trial_id"])
                 receipt = tracker.receipt
                 check_finished_restore(rows, path, tracker, trial, scratch / _NAME)
+                check_budget_stop(config, result.metrics[DIAGNOSTICS], server, scratch, pins)
                 server.alter_rate = True
                 error = expect_refusal(lambda: tracker.on_experiment_end([trial]), CorrectionTrackerDeliveryError)
                 assert "diagnostics differ for training iteration 4" in error, error
@@ -359,6 +408,7 @@ def main(fixture, scratch, bundle_tool=None):
         lambda: TrainingRunRecord.read(pending), TrainingRunRecordError,
     )
     callback = _TrainingRunRecordCallback(pending, tracker, blobs)
+    callback.on_trial_complete(trial=SimpleNamespace(status="TERMINATED"))
     assert "no verified tracker receipt" in expect_refusal(
         lambda: callback.on_experiment_end(trials=[SimpleNamespace(status="TERMINATED")]),
         TrainingRunRecordError,

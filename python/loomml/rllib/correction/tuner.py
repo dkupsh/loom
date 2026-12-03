@@ -34,8 +34,9 @@ def fit_correction_run(config, *, run_config, time_budget_s, record_path, tracke
     The `stop` criterion in `run_config` must end the run before
     `time_budget_s`, which is only a stall safeguard: when it expires, Tune
     starts stopping the run. A learner or runner that stalls without failing
-    and outside any collective ends only through it. A budget stop fails the
-    run; a tracker receipt certifies history delivery, not completion.
+    and outside any collective ends only through it. A budget stop raises
+    `TrainingRunBudgetStopError` unless the tracker fails first, and the run
+    record gets no tracker receipt.
     """
     if not isinstance(tracker, CorrectionWandbCallback):
         raise TypeError("correction training requires a verified W&B Tune callback")
