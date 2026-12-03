@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from ray import tune
 from ray.tune.experiment import Trial
 from ray.tune.result import DONE, TRAINING_ITERATION
+from ray.tune.utils import flatten_dict
 
 from loomml._core.correction import ArtifactRootReference, ArtifactStore
 from loomml.train import _corpus_codec as codec
@@ -33,7 +34,7 @@ class TrainingRunStopCriterionError(TrainingRunRecordError):
 
 
 class TrainingRunBudgetStopError(TrainingRunRecordError):
-    """The run ended, usually at Tune's time budget, without Tune stopping it on a result."""
+    """The run ended, usually at Tune's time budget, before its stop criterion stopped it."""
 
 
 def require_stop_criterion(stop):
@@ -48,12 +49,47 @@ def require_stop_criterion(stop):
         )
 
 
-def require_record_callback_state(callback_states):
-    """Refuse saved Tune callback states whose run record state predates result stops."""
-    if any(type(state) is dict and "checkpoint_failure" in state and "result_stops" not in state
-           for state in callback_states.values()):
+# Trial attribute that holds the criterion stop of the trial's current
+# attempt. Tune saves it with the trial's status and last result.
+_CRITERION_STOP = "correction_criterion_stop"
+
+
+def _criterion_met(stop, result):
+    # Tune stops a trial when any threshold is reached in its flattened result.
+    flat = flatten_dict(result)
+    return any(key in flat and flat[key] >= value for key, value in stop.items())
+
+
+class _CriterionStopCapture(tune.Callback):
+    """Mark a trial attempt that Tune stopped on a result meeting its stop criterion.
+
+    It must be the first callback: Tune decides on a result before any
+    callback sees it, and later callbacks may rewrite the result.
+    """
+
+    def _set(self, trial, stopped):
+        setattr(trial, _CRITERION_STOP, stopped)
+        trial.invalidate_json_state()
+
+    def on_trial_result(self, *, trial, result, **kwargs):
+        if result[DONE] and _criterion_met(trial.stopping_criterion, result):
+            self._set(trial, True)
+
+    def on_trial_start(self, *, trial, **kwargs):
+        # A new attempt, including a restored one, must earn its own mark.
+        self._set(trial, False)
+
+    on_trial_error = on_trial_recover = on_trial_start
+
+
+def require_criterion_stop_capture(callbacks):
+    """Refuse a saved tracked run whose callbacks predate the criterion stop capture."""
+    callbacks = list(callbacks or ())
+    if any(isinstance(callback, _TrainingRunRecordCallback) for callback in callbacks) and not (
+        callbacks and isinstance(callbacks[0], _CriterionStopCapture)
+    ):
         raise TrainingRunRecordError(
-            "the saved correction run predates recorded result stops; start a new run"
+            "the saved correction run predates its criterion stop capture; start a new run"
         )
 
 
@@ -247,9 +283,6 @@ class _TrainingRunRecordCallback(tune.Callback):
         self.tracker = tracker
         self.blob_store = blob_store
         self._checkpoint_failure = None
-        # Trials Tune stopped on a reported result in their current attempt,
-        # by ID. A trial restored from a snapshot maps to None.
-        self._result_stops = {}
 
     def _verified(self, trial, checkpoint, iteration):
         from .training_state import require_correction_checkpoint
@@ -277,18 +310,6 @@ class _TrainingRunRecordCallback(tune.Callback):
         if surviving != record.checkpoint_lineage:
             replace(record, checkpoint_lineage=surviving).write(self.path)
 
-    def on_trial_result(self, *, trial, result, **kwargs):
-        # Tune marks the result it stops a trial on as done before callbacks
-        # see it. Its time budget stops trials without a result.
-        if result[DONE]:
-            self._result_stops[trial.trial_id] = trial
-
-    def on_trial_error(self, *, trial, **kwargs):
-        # A failed attempt's stop does not carry over to its retry.
-        self._result_stops.pop(trial.trial_id, None)
-
-    on_trial_recover = on_trial_error
-
     def on_checkpoint(self, *, trial, checkpoint, **kwargs):
         try:
             record = TrainingRunRecord._read(self.path)
@@ -305,7 +326,7 @@ class _TrainingRunRecordCallback(tune.Callback):
             raise TrainingRunRecordError(f"checkpoint append failed: {self._checkpoint_failure}")
         if len(trials) == 1 and trials[0].status == Trial.TERMINATED:
             trial, = trials
-            if trial.trial_id not in self._result_stops:
+            if not getattr(trial, _CRITERION_STOP, False):
                 iteration = trial.last_result.get(TRAINING_ITERATION, 0)
                 raise TrainingRunBudgetStopError(
                     f"the run ended after training iteration {iteration} before its stop criterion "
@@ -319,14 +340,7 @@ class _TrainingRunRecordCallback(tune.Callback):
             replace(record, tracker_receipt=receipt).write(self.path)
 
     def get_state(self):
-        # Tune reruns every restored trial that is not terminated, so a
-        # snapshot keeps only the stops of terminated trials.
-        return {
-            "checkpoint_failure": self._checkpoint_failure,
-            "result_stops": [trial_id for trial_id, trial in self._result_stops.items()
-                             if trial is None or trial.status == Trial.TERMINATED],
-        }
+        return {"checkpoint_failure": self._checkpoint_failure}
 
     def set_state(self, state):
         self._checkpoint_failure = state["checkpoint_failure"]
-        self._result_stops = dict.fromkeys(state["result_stops"])

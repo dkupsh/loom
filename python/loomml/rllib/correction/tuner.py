@@ -1,6 +1,5 @@
 """Run a tracked correction trial and verify sealed sources before Tune restores."""
 
-import fnmatch
 import json
 import math
 import os
@@ -9,17 +8,18 @@ from dataclasses import replace
 from pathlib import Path
 
 from ray import cloudpickle, tune
-from ray.train._internal.storage import _list_at_fs_path, get_fs_and_path
-from ray.tune.callback import CallbackList
+from ray.train._internal.storage import get_fs_and_path
 from ray.tune.error import TuneError
 from ray.tune.execution.experiment_state import _find_newest_experiment_checkpoint
 from ray.tune.experiment.trial import Trial
+from ray.tune.impl.tuner_internal import _TUNER_PKL
 
 from .run_record import (
     TrainingRunRecord,
     TrainingRunRecordError,
+    _CriterionStopCapture,
     _TrainingRunRecordCallback,
-    require_record_callback_state,
+    require_criterion_stop_capture,
     require_stop_criterion,
 )
 from .runner import CorrectionPPO
@@ -44,7 +44,7 @@ def fit_correction_run(config, *, run_config, time_budget_s, record_path, tracke
     `time_budget_s`, which is a stall safeguard: when it expires, Tune starts
     stopping the run, stalled or not. A learner or runner that stalls without
     failing and outside any collective ends only through it. A run that Tune
-    did not stop on a reported result in its final attempt raises
+    did not stop on a result meeting the criterion in its final attempt raises
     `TrainingRunBudgetStopError` unless the tracker fails first, and its
     record gets no tracker receipt.
     """
@@ -66,7 +66,7 @@ def fit_correction_run(config, *, run_config, time_budget_s, record_path, tracke
     record_path.parent.mkdir(parents=True, exist_ok=True)
     record.write(record_path, overwrite=False)
     run_config = replace(run_config, callbacks=[
-        *(run_config.callbacks or ()), tracker,
+        _CriterionStopCapture(), *(run_config.callbacks or ()), tracker,
         _TrainingRunRecordCallback(record_path, tracker, blob_store),
     ])
     result, = tune.Tuner(
@@ -104,14 +104,9 @@ def restore_correction_tuner(
             trials = json.load(stream)["trial_data"]
         if not isinstance(trials, list) or not trials:
             raise ValueError("experiment snapshot contains no saved trials")
-        # Tune restarts the experiment when a callback cannot restore its state.
-        callback_states = fnmatch.filter(
-            _list_at_fs_path(filesystem, fs_path), CallbackList.CKPT_FILE_TMPL.format("*"),
-        )
-        if callback_states:
-            newest = Path(fs_path, max(callback_states)).as_posix()
-            with filesystem.open_input_stream(newest) as stream:
-                require_record_callback_state(cloudpickle.loads(stream.readall()))
+        # Tune.restore restores the callbacks saved here with the run config.
+        with filesystem.open_input_stream(Path(fs_path, _TUNER_PKL).as_posix()) as stream:
+            require_criterion_stop_capture(cloudpickle.loads(stream.readall())["_run_config"].callbacks)
 
         verified = set()
         for trial_json, runtime_metadata in trials:

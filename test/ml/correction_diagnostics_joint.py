@@ -24,6 +24,8 @@ if __name__ == "__main__":
 import ray
 from ray import tune
 from ray.tune.constants import RAY_TUNE_CALLBACKS_ENV_VAR
+from ray.tune.error import TuneError
+from ray.tune.result import DONE
 from ray.train._internal.storage import StorageContext
 import torch
 import wandb
@@ -39,11 +41,12 @@ from loomml.rllib.correction.run_record import (
     TrainingRunBudgetStopError,
     TrainingRunRecord,
     TrainingRunRecordError,
+    _CRITERION_STOP,
     _TrainingRunRecordCallback,
 )
 from loomml.rllib.correction.tracking import CorrectionTrackerDeliveryError, CorrectionWandbCallback
 from loomml.rllib.correction.training_state import require_correction_checkpoint
-from loomml.rllib.correction.tuner import fit_correction_run
+from loomml.rllib.correction.tuner import fit_correction_run, restore_correction_tuner
 from loomml.train import _corpus_codec as codec
 from loomml.train.corpus import CorrectionCorpus
 
@@ -73,7 +76,10 @@ _SCORE = "score"
 
 
 class StallingRun(tune.Trainable):
-    """Replay recorded diagnostics and score the iteration; a retry stalls in its second."""
+    """Replay recorded diagnostics and score the iteration; a retry stalls in its second.
+
+    With `report_done`, the trainable reports every result as done.
+    """
 
     @classmethod
     def default_resource_request(cls, config):
@@ -82,18 +88,19 @@ class StallingRun(tune.Trainable):
     def setup(self, config):
         self.diagnostics = config["env_config"]["diagnostics"]
         self.failed_completion = Path(config["env_config"]["failed_completion"])
+        self.report_done = config["env_config"]["report_done"]
 
     def step(self):
         if self.iteration == 1 and self.failed_completion.exists():
             sleep(3600)
-        return {DIAGNOSTICS: self.diagnostics, _SCORE: self.iteration}
+        return {DIAGNOSTICS: self.diagnostics, _SCORE: self.iteration, DONE: self.report_done}
 
 
 class Rescore(tune.Callback):
-    """Rewrite each result after Tune's stop decision so it meets the criterion."""
+    """Rewrite each result after Tune's decision as done and meeting the criterion."""
 
     def on_trial_result(self, *, result, **kwargs):
-        result[_SCORE] = 1
+        result.update({_SCORE: 1, DONE: True})
 
 
 class FailingCompletion(tune.Callback):
@@ -259,39 +266,53 @@ def check_finished_restore(rows, path, tracker, trial, experiment):
 
 
 def check_budget_stop(config, diagnostics, server, scratch, pins):
-    # Tune stops the first attempt on its second result, then a completion
-    # callback fails it. The retry reports a result that Tune continues, but
-    # an earlier callback rewrites it to meet the criterion, and then stalls
-    # until Tune's time budget ends it as TERMINATED, without an error. W&B
-    # commits a stepped row only at the next step or at finish, which a
+    # W&B commits a stepped row only at the next step or at finish, which a
     # budget stop skips, so model a W&B that holds every row.
-    tracker = CorrectionWandbCallback(
-        entity=_ENTITY, project=_PROJECT, name="Budget-stopped fixture", timeout=10,
-        settings=wandb.Settings(base_url=server.url, mode="online", console="off",
-                                init_timeout=10, x_disable_stats=True, x_disable_meta=True),
-    )
-    marker = scratch / "failed-completion"
-    stalled = config.copy().environment(
-        env_config={"diagnostics": diagnostics, "failed_completion": str(marker)},
-    )
-    stalled.algo_class = StallingRun
-    path = scratch / "budget-stopped-run.json"
-    with patch.object(CorrectionWandbCallback, "_confirm_history"), patch.dict(
-        os.environ, {RAY_TUNE_CALLBACKS_ENV_VAR: f"{__name__}.{FailingCompletion.__name__}"},
-    ):
-        error = expect_refusal(lambda: fit_correction_run(
+    def fit(name, *, report_done, callbacks=()):
+        tracker = CorrectionWandbCallback(
+            entity=_ENTITY, project=_PROJECT, name=name, timeout=10,
+            settings=wandb.Settings(base_url=server.url, mode="online", console="off",
+                                    init_timeout=10, x_disable_stats=True, x_disable_meta=True),
+        )
+        stalled = config.copy().environment(env_config={
+            "diagnostics": diagnostics, "failed_completion": str(scratch / f"{name}-failed"),
+            "report_done": report_done,
+        })
+        stalled.algo_class = StallingRun
+        path = scratch / f"{name}.json"
+        fit_correction_run(
             stalled, run_config=tune.RunConfig(
-                name="budget-stop", storage_path=str(scratch), stop={_SCORE: 1},
-                callbacks=[Rescore()], verbose=0,
-                failure_config=tune.FailureConfig(max_failures=1),
+                name=name, storage_path=str(scratch), stop={_SCORE: 1},
+                callbacks=list(callbacks), verbose=0,
                 checkpoint_config=tune.CheckpointConfig(checkpoint_at_end=False),
             ),
+            # A restored experiment keeps the budget that remained when it was saved.
             time_budget_s=45, record_path=path, tracker=tracker,
             loom_source_revision="fixture-source", pinned_dependency_revisions=pins,
-        ), TrainingRunBudgetStopError)
-    assert "after training iteration 1" in error and marker.exists(), error
-    assert tracker.history_rows == 1
-    assert TrainingRunRecord._read(path).tracker_receipt is None
+        )
+
+    with patch.object(CorrectionWandbCallback, "_confirm_history"):
+        # Tune stops a trainable that reports done, criterion or not.
+        error = expect_refusal(lambda: fit("reported-done", report_done=True), TrainingRunBudgetStopError)
+        assert "after training iteration 1" in error, error
+        assert TrainingRunRecord._read(scratch / "reported-done.json").tracker_receipt is None
+
+        # Tune stops the first attempt on its criterion, then a completion
+        # callback fails it. The restored retry reports a result that Tune
+        # continues and a caller callback rewrites as a met criterion, then
+        # stalls until Tune's time budget ends it as TERMINATED.
+        with patch.dict(os.environ, {RAY_TUNE_CALLBACKS_ENV_VAR: f"{__name__}.{FailingCompletion.__name__}"}):
+            error = expect_refusal(lambda: fit("budget-stop", report_done=False, callbacks=[Rescore()]), TuneError)
+            assert "completion callback failed" in error, error
+            error = expect_refusal(
+                lambda: restore_correction_tuner(
+                    scratch / "budget-stop", blob_store=config.checkpoint_blob_store,
+                    trainable=StallingRun, resume_errored=True,
+                ).fit(),
+                TrainingRunBudgetStopError,
+            )
+    assert "after training iteration 1" in error and (scratch / "budget-stop-failed").exists(), error
+    assert TrainingRunRecord._read(scratch / "budget-stop.json").tracker_receipt is None
 
 
 def check_bundle(record, path, scratch, bundle_tool):
@@ -434,8 +455,7 @@ def main(fixture, scratch, bundle_tool=None):
         lambda: TrainingRunRecord.read(pending), TrainingRunRecordError,
     )
     callback = _TrainingRunRecordCallback(pending, tracker, blobs)
-    complete = SimpleNamespace(trial_id="complete", status="TERMINATED")
-    callback.on_trial_result(trial=complete, result={"done": True})
+    complete = SimpleNamespace(status="TERMINATED", **{_CRITERION_STOP: True})
     assert "no verified tracker receipt" in expect_refusal(
         lambda: callback.on_experiment_end(trials=[complete]),
         TrainingRunRecordError,

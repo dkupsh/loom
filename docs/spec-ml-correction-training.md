@@ -605,30 +605,33 @@ training iteration count, and raises `TrainingRunStopCriterionError` for a
 before the budget expires. With Tune's dict semantics, the criterion is met
 when any threshold is reached, `result[metric] >= threshold`, in the
 flattened result. `restore_correction_tuner` refuses an experiment saved
-with any other stop, which Tune records as an empty criterion, and one
-whose run record callback state predates recorded result stops; start a
-new run instead. Tune itself would restart rather than refuse an
-experiment whose callback state cannot be restored.
+with any other stop, which Tune records as an empty criterion, and a
+tracked experiment whose saved callbacks predate the criterion stop
+capture; start a new run instead.
 
-Tune owns the stop decision. When a reported result meets the criterion,
-or the trainable reports itself done, Tune marks that result done before
-any callback sees it and stops the trial. The run record callback records
-that mark for the trial's current attempt. It reads the mark after the
-caller's callbacks and the tracker, which may rewrite a result's metrics
-but must not rewrite `done`. A failed attempt drops its mark, so its retry has one only if the
-retry itself reports a result Tune stops on; a retry that the budget stops
-before it reports has none, whatever its restore had reached. An
-experiment snapshot keeps the marks of terminated trials only, because
-Tune reruns every other restored trial. The tracker receipt certifies that
-Tune stopped the trial's final attempt on a reported result and that the
-iteration history reached W&B. A terminated trial without a mark, such as
-one stopped by the budget, fails with `TrainingRunBudgetStopError`, which
-names the last training iteration and the criterion, and gets no receipt.
-The budget never marks a result, but a budget stop that comes after the
-mark, for instance while Tune completes the final save, counts as
-complete. After a budget stop the tracker usually fails first with
-`CorrectionTrackerDeliveryError`: W&B commits a row at the next step or at
-finish, so the unfinished W&B run lacks the last reported iteration.
+Tune owns the stop decision: it decides on each result before any callback
+sees it, and marks the result done when it stops the trial. Tune also
+stops a trial on a result that the trainable or an RLlib callback reports
+as done, whether or not the criterion is met. `fit_correction_run` places a
+criterion stop capture before every other callback. It marks the trial's
+current attempt when Tune stopped it on a result that meets the criterion,
+as that result reached Tune, so later callbacks that rewrite the result
+cannot create or erase the mark. The capture clears the mark when an
+attempt starts, including a restored one, and when an attempt fails, so a
+retry has a mark only if it reports a result of its own that Tune stops on
+by the criterion. The mark is an attribute of Tune's trial, which Tune
+saves in the same experiment state as the trial's status and last result.
+The tracker receipt certifies that Tune stopped the trial's final attempt
+on a result meeting the criterion and that the iteration history reached
+W&B. A terminated trial without a mark, such as one stopped by the budget
+or by a done result below the criterion, fails with
+`TrainingRunBudgetStopError`, which names the last training iteration and
+the criterion, and gets no receipt. The budget never marks a result, but a
+budget stop that comes after the mark, for instance while Tune completes
+the final save, counts as complete. After a budget stop the tracker usually
+fails first with `CorrectionTrackerDeliveryError`: W&B commits a row at the
+next step or at finish, so the unfinished W&B run lacks the last reported
+iteration.
 
 The host memory budget, `LEARNER_HOST_MEMORY`, guards the host memory of a
 learner batch. Before any shard is serialized, the driver projects the
