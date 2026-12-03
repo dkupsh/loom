@@ -195,15 +195,20 @@ using SelectorLanes = llvm::DenseMap<mlir::Value, unsigned>;
 using SelectorCorrespondenceCache =
     llvm::DenseMap<std::pair<mlir::Value, mlir::Value>, bool>;
 
-SelectorLanes::iterator
-findEquivalentSelector(SelectorLanes &lanes, mlir::Value selector,
-                       SelectorCorrespondenceCache &correspondence) {
-  // Insertion already excludes equivalent selectors, so a direct hit is
-  // unique within the active path.
+enum class SelectorLaneMatch { Uncommitted, Compatible, Conflict };
+
+SelectorLaneMatch
+matchSelectorLane(const SelectorLanes &lanes, mlir::Value selector,
+                  unsigned lane, SelectorCorrespondenceCache &correspondence) {
   if (auto exact = lanes.find(selector); exact != lanes.end())
-    return exact;
-  return llvm::find_if(lanes, [&](const auto &entry) {
-    auto pair = std::make_pair(entry.first, selector);
+    return exact->second == lane ? SelectorLaneMatch::Compatible
+                                 : SelectorLaneMatch::Conflict;
+
+  // Correspondence need not be transitive. A route must agree with every
+  // corresponding selector already committed on this path.
+  auto match = SelectorLaneMatch::Uncommitted;
+  for (auto [committed, committedLane] : lanes) {
+    auto pair = std::make_pair(committed, selector);
     if (std::less<const void *>{}(pair.second.getAsOpaquePointer(),
                                   pair.first.getAsOpaquePointer()))
       std::swap(pair.first, pair.second);
@@ -211,8 +216,13 @@ findEquivalentSelector(SelectorLanes &lanes, mlir::Value selector,
     if (inserted)
       known->second =
           haveEquivalentSelectorCorrespondence(pair.first, pair.second);
-    return known->second;
-  });
+    if (known->second) {
+      if (committedLane != lane)
+        return SelectorLaneMatch::Conflict;
+      match = SelectorLaneMatch::Compatible;
+    }
+  }
+  return match;
 }
 
 /// A canonical memory actor publishes its remaining results together with
@@ -274,13 +284,13 @@ private:
     if (auto result = llvm::dyn_cast<mlir::OpResult>(witness)) {
       if (auto demux = llvm::dyn_cast<dataflow::DemuxOp>(result.getOwner())) {
         ++pathSensitiveChecks;
-        auto it =
-            findEquivalentSelector(selectorLanes, demux.getSel(), correspondence);
-        if (it != selectorLanes.end()) {
-          if (it->second != result.getResultNumber())
-            return false;
-        } else {
-          selectorLanes.try_emplace(demux.getSel(), result.getResultNumber());
+        unsigned lane = result.getResultNumber();
+        auto match = matchSelectorLane(selectorLanes, demux.getSel(), lane,
+                                       correspondence);
+        if (match == SelectorLaneMatch::Conflict)
+          return false;
+        if (match == SelectorLaneMatch::Uncommitted) {
+          selectorLanes.try_emplace(demux.getSel(), lane);
           insertedSelector = demux.getSel();
         }
       }
@@ -304,14 +314,13 @@ private:
     };
     auto coversInLane = [&](mlir::Value value, mlir::Value selector,
                             unsigned lane) {
-      auto it = findEquivalentSelector(selectorLanes, selector, correspondence);
-      bool inserted = it == selectorLanes.end();
-      if (!inserted) {
-        if (it->second != lane)
-          return false;
-      } else {
+      auto match = matchSelectorLane(selectorLanes, selector, lane,
+                                     correspondence);
+      if (match == SelectorLaneMatch::Conflict)
+        return false;
+      bool inserted = match == SelectorLaneMatch::Uncommitted;
+      if (inserted)
         selectorLanes.try_emplace(selector, lane);
-      }
       llvm::scope_exit cleanup([&] {
         if (inserted)
           selectorLanes.erase(selector);

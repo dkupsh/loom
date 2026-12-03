@@ -1,11 +1,15 @@
-// RUN: loom-dfg-sim %s --graph proof --arg 0=0 --arg 1=0 --arg 2=1 --output %t.json
-// RUN: FileCheck %s < %t.json
+// RUN: split-file %s %t
+// RUN: loom-dfg-sim %t/reconvergent.mlir --graph proof --arg 0=0 --arg 1=0 --arg 2=1 --output %t/pass.json
+// RUN: FileCheck --check-prefix=COVERED %s < %t/pass.json
+// RUN: not loom-dfg-sim %t/ambiguous.mlir --graph proof --arg 0=0 --arg 1=0 --arg 2=1 --output %t/fail.json 2>&1 | FileCheck --check-prefix=CONFLICT %s
 
 // A failed selector-free cone reconverges through a chain of syncs. The
 // separate close route uses a synchronized copy and a duplicate compare.
 // Both correspond to %a, but the close route commits them independently.
-// CHECK: "status": "pass"
+// COVERED: "status": "pass"
+// CONFLICT: retirement frontier does not cover close/reset of 'dataflow.stream'
 
+//--- reconvergent.mlir
 module {
   dataflow.graph private @proof(
       %start: none, %lb: i16, %ub: i16, %step: i16) -> ()
@@ -61,5 +65,28 @@ module {
     %root:3 = dataflow.sync %diamond11#0, %outer, %dead
         : (none, none, none) -> (none, none, none)
     dataflow.graph.return values() streams() memories() complete(%root#0 : none)
+  }
+}
+
+//--- ambiguous.mlir
+// The candidate route commits %b to lane 0 and %c to lane 1. The lookup
+// of %a corresponds to both and must reject the inconsistent route.
+module {
+  dataflow.graph private @proof(
+      %start: none, %lb: i16, %ub: i16, %step: i16) -> ()
+      attributes {input_segments = array<i32: 3, 0, 0>,
+                  result_segments = array<i32: 0, 0, 0>} {
+    %iv, %phase = dataflow.stream %lb, %ub, %step step add while slt : i16
+    %held = dataflow.invariant %phase, %start : none
+    %close:2 = dataflow.demux %phase, %held : (i1, none) -> (none, none)
+
+    %a = arith.cmpi slt, %lb, %ub : i16
+    %b:2 = dataflow.sync %a, %start : (i1, none) -> (i1, none)
+    %c = arith.cmpi slt, %lb, %ub : i16
+
+    %a_check = dataflow.mux %a, %close#0, %start : (i1, none, none) -> none
+    %inner = dataflow.mux %c, %start, %a_check : (i1, none, none) -> none
+    %outer = dataflow.mux %b#0, %inner, %start : (i1, none, none) -> none
+    dataflow.graph.return values() streams() memories() complete(%outer : none)
   }
 }

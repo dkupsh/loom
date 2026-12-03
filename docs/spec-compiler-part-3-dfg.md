@@ -565,6 +565,9 @@ each rule lands in IR.
    Each value result and each completion witness must have exactly one token
    per invocation. The verifier also checks that the completion frontier
    covers actor retirement under the selectors along each dependency path.
+   A route must agree with the lane already committed for its exact SSA
+   selector. If that selector has no exact commitment, the route must agree
+   with every corresponding selector already committed on the path.
    Retirement-close validation shares a fixed budget of witness expansions
    across the close queries for one graph. Reusing a cached result consumes no
    expansion. Exhausting the budget before the search can finish produces the
