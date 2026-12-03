@@ -74,7 +74,9 @@ class CheckpointProvenance:
 class VerifiedCorrectionCheckpoint:
     """An authenticated snapshot and the exact weights to be restored or exported.
 
-    `saved_class` is the algorithm class the checkpoint was saved by.
+    `saved_class` and `saved_kwargs` are the algorithm class the checkpoint
+    was saved by and the keyword arguments it was constructed with; its one
+    positional argument was `saved_config`.
     `resume_source` is the sealed source a resume verification checked, and
     None for any other verification. Only a snapshot verified for resume
     may feed a full restore.
@@ -87,6 +89,7 @@ class VerifiedCorrectionCheckpoint:
     saved_config: dict
     learner_state: dict
     saved_class: type
+    saved_kwargs: dict
     resume_source: tuple | None
 
     @property
@@ -396,7 +399,7 @@ def _verify_checkpoint_states(root, files, seal, config, weights_digest, *, resu
         raise CorrectionCheckpointError("checkpoint learner weights differ from the published identity")
     learner_state = decoded[learner]
     if not resume:
-        return saved_config, weights, learner_state, saved_class, None
+        return saved_config, weights, learner_state, saved_class, ctor_kwargs, None
     _require_resume_state(learner_state)
     # A resume continues the saved run, so the saved config must record its
     # start directory whichever config names the source.
@@ -408,7 +411,7 @@ def _verify_checkpoint_states(root, files, seal, config, weights_digest, *, resu
         check_run_source(*source)
         if checked_sources is not None:
             checked_sources.add(source)
-    return saved_config, weights, learner_state, saved_class, source
+    return saved_config, weights, learner_state, saved_class, ctor_kwargs, source
 
 
 def require_correction_checkpoint(path, filesystem=None, *, config=None, blob_store=None, resume=False,
@@ -441,13 +444,14 @@ def require_correction_checkpoint(path, filesystem=None, *, config=None, blob_st
             snapshot = Path(directory.name)
             _copy_authenticated_payload(path, filesystem, snapshot, files)
             (snapshot / CHECKPOINT_MANIFEST).write_bytes(raw)
-            saved_config, weights, learner_state, saved_class, resume_source = _verify_checkpoint_states(
+            (saved_config, weights, learner_state, saved_class, saved_kwargs,
+             resume_source) = _verify_checkpoint_states(
                 snapshot, files, seal, config, weights_digest, resume=resume,
                 checked_sources=checked_sources,
             )
             return VerifiedCorrectionCheckpoint(
                 directory, provenance, weights, weights_digest, saved_config, learner_state,
-                saved_class, resume_source,
+                saved_class, saved_kwargs, resume_source,
             )
         except BaseException:
             directory.cleanup()

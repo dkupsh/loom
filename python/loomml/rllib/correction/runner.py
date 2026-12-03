@@ -3,6 +3,7 @@
 import os
 from copy import deepcopy
 from hashlib import sha256
+from inspect import Parameter, signature
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 
@@ -264,19 +265,27 @@ class CorrectionPPO(PPO):
         with require_correction_checkpoint(
             path, filesystem, config=config, blob_store=blob_store, resume=True,
         ) as verified:
-            if config is None:
-                config = verified.saved_config
             if blob_store is not None:
-                config = {**config, "_checkpoint_blob_store": os.fspath(blob_store)}
-            kwargs.pop("config", None)
+                config = {**(verified.saved_config if config is None else config),
+                          "_checkpoint_blob_store": os.fspath(blob_store)}
+            if config is not None:
+                kwargs["config"] = config
             # Like RLlib's from_checkpoint, construct the class the checkpoint
-            # was saved by, and only a subclass of this one; construct it only
-            # after its source verified.
+            # was saved by, and only a subclass of this one, from the arguments
+            # it was saved with, which the caller's keywords override; and
+            # construct it only after its source verified.
             algorithm_class = verified.saved_class
             if not issubclass(algorithm_class, cls):
                 raise CorrectionCheckpointError(
                     f"checkpoint algorithm {algorithm_class.__qualname__} is not a {cls.__qualname__}")
-            algorithm = algorithm_class(config=config)
+            args, ctor_kwargs = [verified.saved_config], dict(verified.saved_kwargs)
+            for index, (name, parameter) in enumerate(signature(algorithm_class).parameters.items()):
+                if name in kwargs:
+                    if parameter.kind is Parameter.POSITIONAL_OR_KEYWORD and index < len(args):
+                        args[index] = kwargs.pop(name)
+                    else:
+                        ctor_kwargs[name] = kwargs.pop(name)
+            algorithm = algorithm_class(*args, **ctor_kwargs)
             algorithm._resume_verified(verified, lambda: algorithm.restore_from_path(
                 verified.path, **kwargs))
             return algorithm

@@ -331,6 +331,22 @@ class AuditLearner(CorrectionPPOTorchLearner):
             )
 
 
+class KeywordCorrectionPPO(CorrectionPPO):
+    """An algorithm whose checkpoint records a constructor keyword."""
+
+    def __init__(self, config=None, *, variant="default", **kwargs):
+        self.variant = variant
+        super().__init__(config=config, **kwargs)
+
+    def get_ctor_args_and_kwargs(self):
+        args, kwargs = super().get_ctor_args_and_kwargs()
+        return args, {**kwargs, "variant": self.variant}
+
+
+class SiblingCorrectionPPO(CorrectionPPO):
+    pass
+
+
 def expect_refusal(call, error_type=ValueError):
     try:
         call()
@@ -561,7 +577,7 @@ def check_training(scratch, native_config, other_config, binding, roots):
     storage = StorageContext(
         storage_path=str(scratch), experiment_dir_name="correction", trial_dir_name="cpu"
     )
-    algo = CorrectionPPO(config=config, storage=storage)
+    algo = KeywordCorrectionPPO(config=config, storage=storage, variant="saved")
     try:
         check_evaluation_runner_refusal(algo)
         group = algo.env_runner_group
@@ -660,8 +676,16 @@ def check_training(scratch, native_config, other_config, binding, roots):
                           side_effect=AssertionError("constructed before its source check")):
             check_resume_receipts(scratch / "corpus", lambda: CorrectionPPO.from_checkpoint(
                 checkpoint, blob_store=blob_store))
+            # Like RLlib, it constructs only a subclass of the class it is
+            # called on.
+            assert "KeywordCorrectionPPO is not a SiblingCorrectionPPO" in expect_refusal(
+                lambda: SiblingCorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store),
+                CorrectionCheckpointError,
+            )
         resumed = checked_once(lambda: CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store))
     try:
+        # It constructs the saved class with the saved constructor arguments.
+        assert type(resumed) is KeywordCorrectionPPO and resumed.variant == "saved"
         assert resumed.training_iteration == iteration
         assert resumed.episode_cursors.get_state() == cursor_state[COMPONENT_EPISODE_CURSORS]
         assert resumed.curriculum_state.get_state() == curriculum_state
