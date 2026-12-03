@@ -63,6 +63,7 @@ from .learner import (
     validate_training_inputs,
 )
 from .module import CorrectionRLModule
+from .observation_deltas import encode_episode_observations
 from .outcome_targets import (
     OUTCOME_PRIORS,
     AddCorrectionOutcomeTargets,
@@ -130,6 +131,15 @@ class _CopyObservations(VectorObservationWrapper):
         return deepcopy(observations)
 
 
+def _stored_episodes(episodes):
+    # Complete episodes leave the runner with their later observations stored
+    # as deltas against their first.
+    require_complete_episodes(episodes)
+    for episode in episodes:
+        encode_episode_observations(episode)
+    return episodes
+
+
 class CorrectionEnvRunner(SingleAgentEnvRunner):
     """Sample correction trajectories in a CPU-only Ray actor."""
 
@@ -193,8 +203,7 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
             raise ValueError("correction sampling requires policy actions and one sampling quota")
         if num_episodes is not None:
             episodes = super().sample(num_episodes=num_episodes, explore=explore)
-            require_complete_episodes(episodes)
-            return episodes
+            return _stored_episodes(episodes)
 
         minimum = (
             num_timesteps
@@ -205,8 +214,7 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
         episodes, rows = [], 0
         while rows < minimum:
             complete = super().sample(explore=explore, force_reset=force_reset)
-            require_complete_episodes(complete)
-            episodes.extend(complete)
+            episodes.extend(_stored_episodes(complete))
             rows += sum(map(len, complete))
         return episodes
 

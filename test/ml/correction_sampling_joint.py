@@ -71,7 +71,9 @@ from loomml.rllib.correction.cursors import (
 )
 from loomml.rllib.correction.distribution import CANDIDATE_SET, CorrectionActionDistribution
 from loomml.rllib.correction.learner import PPO_LOSS_WEIGHTING, CorrectionPPOTorchLearner
+from loomml.rllib.correction.memory import select_rows
 from loomml.rllib.correction.module import CorrectionRLModule
+from loomml.rllib.correction.observation_deltas import ColumnDelta, materialize_row
 from loomml.rllib.correction.runner import CorrectionEnvRunner, CorrectionPPO, CorrectionPPOConfig
 from loomml.rllib.correction import sampling
 from loomml.rllib.correction.sampling import CorrectionCurriculumBinding
@@ -180,6 +182,8 @@ class Audit(RLlibCallback):
         self.failed = False
         self.crash_on_draw = False
         self.native_draw = None
+        # Each observation's bytes as the environment emitted it.
+        self.emitted = {}
 
     def on_environment_created(self, *, env, env_runner, **kwargs):
         # Exercise Loom's copy with Gymnasium's defensive copy disabled.
@@ -208,6 +212,7 @@ class Audit(RLlibCallback):
                     columns[key] = array.copy()
             columns["global"][:2] = (episode_index, t)
             columns["node_fan_in"][-1] = t
+            self.emitted[episode_index, t] = {key: array.copy() for key, array in columns.items()}
             views = {key: array.view() for key, array in columns.items()}
             for view in views.values():
                 view.setflags(write=False)
@@ -435,6 +440,8 @@ def sample_and_check_runner(runner):
     assert audit.failed
     assert audit.started == list(enumerate(draws[:4]))
     assert audit.finished == [1, 2, 3]
+    for episode in episodes:
+        check_stored_observations(episode, audit.emitted)
     cursor = runner.next_episode
     assert (cursor.run_seed, cursor.env_runner_index, cursor.vector_index) == (
         runner.config.seed, 1, 0
@@ -452,6 +459,22 @@ def sample_and_check_runner(runner):
     return episodes
 
 
+def check_stored_observations(episode, emitted):
+    """The runner's stored deltas restore every observation's emitted bytes."""
+    index = episode.get_infos(0)[EPISODE_INDEX]
+    deltas = 0
+    for t in range(len(episode) + 1):
+        stored = episode.get_observations(t)
+        assert stored.keys() == emitted[index, t].keys()
+        for key, expected in emitted[index, t].items():
+            deltas += isinstance(stored[key], ColumnDelta)
+            actual = np.asarray(materialize_row(stored[key]))
+            assert actual.dtype == expected.dtype and actual.shape == expected.shape, key
+            assert actual.tobytes() == expected.tobytes(), key
+    # The fixture's audit changes a node column at every step.
+    assert deltas >= len(episode)
+
+
 def check_batch(config, episodes):
     assert [len(episode) for episode in episodes] == [3, 2, 3]
     for episode in episodes:
@@ -459,7 +482,9 @@ def check_batch(config, episodes):
         assert episode.get_infos(0)[EPISODE_INDEX] > 0
         observations = episode.get_observations()
         np.testing.assert_array_equal(observations["global"][:, 1], np.arange(len(episode) + 1))
-        assert [row[-1] for row in observations["node_fan_in"]] == list(range(len(episode) + 1))
+        assert [
+            np.asarray(materialize_row(row))[-1] for row in observations["node_fan_in"]
+        ] == list(range(len(episode) + 1))
 
     module = config.get_multi_rl_module_spec(spaces={
         DEFAULT_MODULE_ID: (OBSERVATION_SPACE, ACTION_SPACE)
@@ -471,7 +496,9 @@ def check_batch(config, episodes):
 
     with patch.object(native, "candidate_set", side_effect=AssertionError("learner rebuilt support")):
         batch = connector(rl_module=module, batch={}, episodes=episodes)[DEFAULT_MODULE_ID]
-        module[DEFAULT_MODULE_ID].forward_train(batch)
+        module[DEFAULT_MODULE_ID].forward_train(
+            select_rows(batch, range(len(batch[Columns.LOSS_MASK])), None)
+        )
     assert all(batch[Columns.LOSS_MASK])
     inputs = batch[Columns.ACTION_DIST_INPUTS]
     assert isinstance(inputs["anchor"], RaggedBatch)
@@ -489,10 +516,10 @@ def check_batch(config, episodes):
         for t in range(n):
             anchor, value = batch[Columns.ACTIONS][row].tolist()
             recorded = episode.get_extra_model_outputs(Columns.ACTION_DIST_INPUTS, t)
-            raw = {key: np.asarray(column[t]) for key, column in obs.items()}
+            raw = {key: np.asarray(materialize_row(column[t])) for key, column in obs.items()}
             expected = native.candidate_set(raw, anchor)
             assert inputs["anchor"][row].dtype == inputs["value"][row].dtype == torch.float32
-            assert inputs["anchor"][row].numel() == np.count_nonzero(obs["node_movable"][t] == 1)
+            assert inputs["anchor"][row].numel() == np.count_nonzero(raw["node_movable"] == 1)
             for factor in ("anchor", "value"):
                 np.testing.assert_array_equal(inputs[factor][row], recorded[factor])
             for key, column in inputs[CANDIDATE_SET].items():

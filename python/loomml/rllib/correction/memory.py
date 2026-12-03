@@ -14,6 +14,8 @@ from ray.rllib.core.columns import Columns
 from ray.rllib.utils.spaces import graph_space_utils
 from ray.rllib.utils.spaces.ragged import RaggedBatch
 
+from .observation_deltas import ColumnDelta, materialize_row
+
 
 # The learner process allocates CUDA memory in expandable segments. A
 # training pass over one of the largest graphs leaves too little device
@@ -158,6 +160,13 @@ class HostMemoryBudget:
     whole, however many views of it the observations hold. The projection
     may use at most `held_fraction` of the host memory available to the
     batch: what is free now plus what the driver already holds.
+
+    Episodes store their later observations as deltas against their first,
+    so an episode's first observation counts once in each copy, and each
+    later row adds only its delta. The full rows that one pass materializes
+    are not part of the batch: a pass holds no more rows than fit the
+    learner device, and its host rows are a small fraction of their device
+    bytes. A learner without a device materializes a whole minibatch.
     """
 
     held_fraction: float
@@ -190,6 +199,8 @@ def _stored_observation_arrays(episode):
         value = pending.pop()
         if isinstance(value, np.ndarray):
             yield value
+        elif isinstance(value, ColumnDelta):
+            pending.extend((value.base, value.positions, value.values))
         elif isinstance(value, Mapping):
             pending.extend(value.values())
         elif isinstance(value, (list, tuple, RaggedBatch)):
@@ -269,7 +280,10 @@ def configure_learner_allocator():
 
 
 def select_rows(batch, rows, device):
-    """Copy the given rows of a column batch to `device`, if one is given."""
+    """Copy the given rows of a column batch to `device`, if one is given.
+
+    This is where a pass materializes the full observation rows it uses.
+    """
     index = torch.as_tensor(rows, dtype=torch.long)
 
     def place(tensor):
@@ -279,7 +293,7 @@ def select_rows(batch, rows, device):
         if column is None:
             return None
         if isinstance(column, RaggedBatch):
-            return column[rows].map(place)
+            return column[rows].map(lambda row: place(materialize_row(row)))
         return place(column[index.to(column.device)])
 
     return {key: graph_space_utils.map_structure(select, value) for key, value in batch.items()}

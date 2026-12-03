@@ -587,12 +587,20 @@ distinct view of a buffer, and the projection counts them the same way. A
 projection above a fixed fraction of the host memory available to the
 batch, what is free plus what the driver already holds, is a
 `LearnerMemoryError` with a host memory reason. The refusal comes before any
-learner receives work, so every learner refuses together. Episodes from the
-environment share no observation buffers, so a batch of largest Train graphs
-costs about 42 MB per row in each copy, and a recipe batch drawn only from
-them is refused on a 503 GiB host. The host residency of the real curriculum
-mix is measured together with its training throughput, before the training
-run is sized.
+learner receives work, so every learner refuses together. Episodes store
+their later observations as deltas against their first, as in
+[Sampling](#sampling), so an episode's first observation counts once in each
+copy and each later observation adds only its delta arrays. The full rows
+that a pass materializes are not counted: a pass holds no more rows than fit
+the learner device, and their host bytes are a small fraction of their
+device bytes. A learner without a CUDA device materializes a whole minibatch.
+A largest Train graph observation is about 42 MB, and its episodes average
+about 3.7 transitions, so a batch drawn only from them costs about 11.5 MB
+per row in each copy instead of 42 MB. A recipe batch for two learners drawn
+only from them still projects above the budget of a 503 GiB host, because
+the driver, the object store, and the learners each hold a copy. The
+smoke curriculum's rows, about 7.5 MB each in episodes of 64 to 106
+transitions, cost about 0.19 MB per row in each copy.
 
 The learner group shards each batch by whole episodes, balancing the
 modeled training bytes of their rows rather than their row counts, so the
@@ -649,6 +657,30 @@ configured CPU thread settings. Construction and recreation require exactly
 one environment per runner, so the pinned sampler's complete-episode quota
 cannot discard a sibling trajectory. The runner copies every member of each
 reset and transition observation before RLlib stores it in an episode.
+
+Sampling owns the stored form of an episode's observations. When an episode
+completes, the runner stores each later observation against the episode's
+first. A ragged column equal to the first observation's column is that same
+array. A column that differs is a `ColumnDelta`: its length, the positions
+whose values differ within the shorter of the two lengths together with
+every position past the end of the first observation's column, and the
+values at those positions. Ragged observation columns hold integers, so
+equality is bitwise and a materialized row is byte-identical to the copy
+the runner took. The fixed-width `global` column stays whole. Consecutive
+observations differ in a few node-state entries and in the placement arcs
+at the end of the arc columns, so a later observation adds kilobytes
+rather than a full copy. The runner also drops the episode's cache of its
+last added observation, which shares no arrays with a stored delta and
+would otherwise carry a full copy.
+
+Episodes keep this form from the runner through the driver and the object
+store to the learners. A learner materializes full rows only for the rows of
+one pass: GAE's value parts and the training micro-batches select their rows
+and materialize them, before copying them to the device. The fork's ragged
+batch carries an encoded row as a `DeferredRow`, which batching, slicing, and
+tensor conversion pass through unchanged. Row sizes for the memory plans and
+the work-balanced shards come from the stored lengths without materializing
+a row.
 
 When acting, the env runner's RLModule scores anchors, samples one, obtains
 that anchor's candidate set from `loomml._core` on the observation copy, and
