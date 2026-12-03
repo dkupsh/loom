@@ -89,10 +89,9 @@ def fit_correction_run(config, *, run_config, time_budget_s, record_path, tracke
         raise TrainingRunRecordError("tracked correction training requires a checkpoint BlobStore")
     record_path.parent.mkdir(parents=True, exist_ok=True)
     record.write(record_path, overwrite=False)
-    capture = _CriterionStopCapture()
     run_config = replace(run_config, callbacks=[
-        capture, *(run_config.callbacks or ()), tracker,
-        _TrainingRunRecordCallback(record_path, tracker, blob_store, capture),
+        _CriterionStopCapture(), *(run_config.callbacks or ()), tracker,
+        _TrainingRunRecordCallback(record_path, tracker, blob_store),
     ])
     result, = tune.Tuner(
         config.algo_class, param_space=config.to_dict(), run_config=run_config,

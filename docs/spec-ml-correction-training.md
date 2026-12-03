@@ -621,8 +621,8 @@ last result. The capture uses Tune's threshold comparison on the
 available metrics. A missing metric or one reported as `None` leaves its
 threshold unmet, and any other satisfied threshold still counts. The
 capture sets the attribute to `None` when an attempt starts or fails, so
-a retry must satisfy the criterion again. The attribute also identifies
-a tracked trial before it reaches its criterion.
+a retry must satisfy the criterion again. The attribute identifies a
+tracked trial as soon as its first attempt starts.
 
 The tracker receipt certifies that Tune stopped the trial's final attempt
 on its criterion at the stopping iteration, that the W&B history ends
@@ -646,10 +646,10 @@ stopping iteration.
 
 Before Tune reads any resume flag or budget, `restore_correction_tuner`
 treats a saved run as tracked when its saved callbacks include the run
-record callback or any saved trial carries the attribute. A tracked run must
-restore the capture as the first callback and a run record callback
-paired with that capture. Preflight refuses a restore after a run of the
-same name and path overwrote the callbacks.
+record callback or a previously started trial carries the attribute. A
+tracked run must restore the capture as the first callback and exactly
+one run record callback. After a trial starts, its attribute lets
+preflight detect callbacks overwritten by a run of the same name and path.
 
 After a budget stop the tracker usually fails first with
 `CorrectionTrackerDeliveryError`: W&B commits a row at the next step or at

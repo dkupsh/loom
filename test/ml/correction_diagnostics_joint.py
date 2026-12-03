@@ -567,7 +567,7 @@ def main(fixture, scratch, bundle_tool=None):
     assert "no verified tracker receipt" in expect_refusal(
         lambda: TrainingRunRecord.read(pending), TrainingRunRecordError,
     )
-    callback = _TrainingRunRecordCallback(pending, tracker, blobs, _CriterionStopCapture())
+    callback = _TrainingRunRecordCallback(pending, tracker, blobs)
     complete = SimpleNamespace(trial_id="complete", status=Trial.TERMINATED, **{_CRITERION_STOP: 4})
     assert "no verified tracker receipt" in expect_refusal(
         lambda: callback.on_experiment_end(trials=[complete]),

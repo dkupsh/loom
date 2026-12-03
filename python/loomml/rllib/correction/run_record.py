@@ -83,17 +83,17 @@ class _CriterionStopCapture(tune.Callback):
         setattr(trial, _CRITERION_STOP, iteration)
         trial.invalidate_json_state()
 
+
 def require_tracked_restore(callbacks, saved_trials):
     """Require the saved capture and recorder when restoring a tracked run.
 
     `saved_trials` are the decoded trial states of the experiment snapshot.
     """
     callbacks = list(callbacks or ())
-    recorders = [callback for callback in callbacks if isinstance(callback, _TrainingRunRecordCallback)]
-    if not recorders and not any(_CRITERION_STOP in trial for trial in saved_trials):
+    recorder_count = sum(isinstance(callback, _TrainingRunRecordCallback) for callback in callbacks)
+    if not recorder_count and not any(_CRITERION_STOP in trial for trial in saved_trials):
         return
-    if (len(recorders) != 1 or not isinstance(callbacks[0], _CriterionStopCapture)
-            or getattr(recorders[0], "capture", None) is not callbacks[0]):
+    if recorder_count != 1 or not isinstance(callbacks[0], _CriterionStopCapture):
         raise TrainingRunRecordError(
             "the saved tracked correction run lacks its criterion stop capture and run "
             "record callbacks; start a new run"
@@ -285,11 +285,10 @@ class TrainingRunRecord:
 
 
 class _TrainingRunRecordCallback(tune.Callback):
-    def __init__(self, path, tracker, blob_store, capture):
+    def __init__(self, path, tracker, blob_store):
         self.path = path
         self.tracker = tracker
         self.blob_store = blob_store
-        self.capture = capture
         self._checkpoint_failure = None
 
     def _verified(self, trial, checkpoint, iteration):
@@ -342,8 +341,6 @@ class _TrainingRunRecordCallback(tune.Callback):
                     f"{trial.stopping_criterion} stopped it, as when the time budget stops a "
                     "stalled or slow run"
                 )
-            if type(stop) is not int or stop <= 0:
-                raise TrainingRunRecordError("run record has an invalid criterion stopping iteration")
             receipt = self.tracker.receipt
             if receipt is None:
                 raise TrainingRunRecordError("run record has no verified tracker receipt")
@@ -358,7 +355,7 @@ class _TrainingRunRecordCallback(tune.Callback):
             saved = checkpoint.metrics[TRAINING_ITERATION] if checkpoint is not None else None
             lineage = record.checkpoint_lineage
             recorded = lineage[-1].training_iteration if lineage else None
-            if recorded != saved or (recorded is not None and recorded > stop):
+            if recorded != saved:
                 raise TrainingRunRecordError(
                     f"the recorded checkpoint iteration {recorded} does not match Tune's "
                     f"checkpoint lineage at the stopping iteration {stop} (latest checkpoint: {saved})"
