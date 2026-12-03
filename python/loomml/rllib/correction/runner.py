@@ -65,6 +65,7 @@ from .learner import (
     CorrectionPPOTorchLearner,
     validate_training_inputs,
 )
+from .memory import RUNNER_MEMORY
 from .module import CorrectionRLModule
 from .outcome_targets import (
     OUTCOME_PRIORS,
@@ -667,11 +668,16 @@ class CorrectionPPOConfig(PPOConfig):
         """Adopt the corpus and bind the prepared curriculum before requesting resources."""
         if self.sampling_seal is not None:
             raise ValueError("correction sampling inputs are already sealed")
-        identity, directory, manifest = seal_sampling(
+        identity, directory, manifest, nodes = seal_sampling(
             corpus_directory, environment_config, curriculum
         )
         priors = outcome_priors_from_manifest(manifest)
         self.rl_module(model_config={**self.model_config, OUTCOME_PRIORS: priors})
+        # Placement and every recreated runner reserve this memory, sized for
+        # the rollout fragment configured before sealing.
+        self.env_runners(memory_per_env_runner=RUNNER_MEMORY.reservation(
+            nodes, self.get_rollout_fragment_length()
+        ))
         self._sampling_seal = identity
         self._sampling_corpus_directory = directory
         return self

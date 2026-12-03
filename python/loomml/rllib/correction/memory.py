@@ -1,4 +1,4 @@
-"""Learner device memory for graph rows of different sizes."""
+"""Learner and env runner memory for graph rows of different sizes."""
 
 import os
 from collections.abc import Mapping
@@ -299,3 +299,28 @@ class ValueBatches:
         for part in self.budget.partition(observations, rows, LearnerPass.VALUE, self.device):
             self.current = graph_size(observations, part)
             yield select_rows({Columns.OBS: observations}, part, self.device)
+
+
+@dataclass(frozen=True)
+class RunnerMemory:
+    """Host memory that one CPU env runner holds, linear in its largest graph.
+
+    A runner keeps its largest policy forward's pages between steps, and it
+    holds a sample's observations until it returns them, each row at most the
+    largest graph.
+    """
+
+    node_bytes: float
+    sample_node_bytes: float
+
+    def reservation(self, nodes, rows):
+        """Ray `memory` bytes for a runner whose samples hold `rows` rows of
+        graphs of at most `nodes` nodes."""
+        return ceil(nodes * (self.node_bytes + self.sample_node_bytes * rows))
+
+
+# Least-squares fits of the peak resident bytes of a real two-thread env
+# runner process over 104k to 427k graph nodes, with retained heap pages, at
+# 8 and 64 sample rows, scaled up so that no measured runner exceeds its
+# model. Complete episodes carry a sample a few rows past its fragment.
+RUNNER_MEMORY = RunnerMemory(node_bytes=32000.0, sample_node_bytes=240.0)

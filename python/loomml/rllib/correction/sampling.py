@@ -87,11 +87,29 @@ _verified_sources = {}
 def register_sampling_source(identity, directory, *, environment_identity=None):
     if type(directory) is not str or not Path(directory).is_absolute():
         raise ValueError("correction sampling requires an absolute corpus directory")
-    view, _, manifest = adopt_sampling_source(identity, directory)
+    view, corpus, manifest = adopt_sampling_source(identity, directory)
     if environment_identity is not None and environment_identity != view.identity:
         raise ValueError("correction environment config differs from the adopted corpus")
     _verified_sources[identity, directory] = CorrectionCurriculum(manifest)
-    return manifest
+    return view, corpus, manifest
+
+
+def largest_root_nodes(view, corpus, manifest):
+    """Graph nodes of the largest Train problem's initial observation.
+
+    Roots of one problem share its graph up to the traversal nodes of their
+    routes, so one root per problem, the first by digest, measures it.
+    """
+    roots = {}
+    for row in sorted(codec.decode_json(manifest.canonical_bytes)["admitted"],
+                      key=lambda row: row["root_file_sha256"]):
+        roots.setdefault(codec.canonical_bytes(row["problem"]), row["root_file_sha256"])
+    environment = native.Environment(
+        view, corpus, native.Split.TRAIN, native.EpisodeId(0, 0, 0, 0), view.identity
+    )
+    return max(
+        len(environment.reset(codec.hex_digest(root))[0]["node_kind"]) for root in roots.values()
+    )
 
 
 def seal_sampling(corpus_directory, environment_config, curriculum):
@@ -100,8 +118,10 @@ def seal_sampling(corpus_directory, environment_config, curriculum):
     identity = encode_sampling_identity(curriculum)
     environment_identity = native.EnvironmentView.project(environment_config).identity
     directory = str(Path(corpus_directory).resolve(strict=True))
-    manifest = register_sampling_source(identity, directory, environment_identity=environment_identity)
-    return identity, directory, manifest
+    view, corpus, manifest = register_sampling_source(
+        identity, directory, environment_identity=environment_identity
+    )
+    return identity, directory, manifest, largest_root_nodes(view, corpus, manifest)
 
 
 def require_sampling_identity(config):

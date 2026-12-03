@@ -661,6 +661,16 @@ complete-episode quota cannot discard a sibling trajectory. The runner
 copies every member of each reset and transition observation before RLlib
 stores it in an episode.
 
+Each runner reserves Ray `memory` for what it holds. When it seals
+sampling, the driver resets one root of each Train problem, the first by
+root digest, and takes the largest initial observation's node count.
+`RUNNER_MEMORY` owns the measured bytes per node of the retained forward
+and per node of each sample row. With the rollout fragment length
+configured when sampling is sealed, they turn this count into the
+reservation, which `seal_sampling` sets as `memory_per_env_runner`. Placement bundles and every created or recreated
+runner actor carry it, so the number of runners that one node holds is
+bounded by its Ray memory as well as by its CPUs.
+
 When acting, the env runner's RLModule scores anchors, samples one, obtains
 that anchor's candidate set from `loomml._core` on the observation copy, and
 samples its value, as the contract's
