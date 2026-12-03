@@ -43,7 +43,8 @@ from ray.rllib.evaluation.postprocessing import Postprocessing
 from ray.rllib.utils.actor_manager import RemoteCallResults, ResultOrError
 from ray.rllib.utils.checkpoints import Checkpointable
 from ray.rllib.utils.metrics import (
-    ALL_MODULES, LEARNER_RESULTS, NUM_ENV_STEPS_TRAINED_LIFETIME, WEIGHTS_SEQ_NO,
+    ALL_MODULES, EPISODE_LEN_MEAN, LEARNER_RESULTS, NUM_ENV_STEPS_TRAINED_LIFETIME,
+    WEIGHTS_SEQ_NO,
 )
 from ray.rllib.utils.spaces.ragged import RaggedBatch
 from ray.train._internal.storage import StorageContext
@@ -257,14 +258,7 @@ class Audit(RLlibCallback):
 
     def on_episode_step(self, *, env_runner, rl_module, **kwargs):
         # A callback gets the sampler's module but not its rollout kernels.
-        choices = []
-        choose = correction_actor._rollout_cpu
-
-        def record(rows):
-            choices.append(choose(rows))
-            return choices[-1]
-
-        with patch.object(correction_actor, "_rollout_cpu", record), torch.random.fork_rng():
+        with kernel_choices() as choices, torch.random.fork_rng():
             rl_module.forward_inference(env_runner._cached_to_module)
         self.callback_kernel_choices.append(choices)
 
@@ -282,11 +276,21 @@ def runner_audit(runner):
     return next(callback for callback in runner._callbacks if isinstance(callback, Audit))
 
 
-def sample_drained(runner, **quota):
-    """One direct sample call, drained as PPO's remote call drains it."""
-    episodes = runner.sample(**quota)
-    runner.get_metrics()
-    return episodes
+_ROLLOUT_CPU = correction_actor._rollout_cpu
+
+
+@contextmanager
+def kernel_choices():
+    """The actor's rollout-kernel choices made in this context and outside any
+    nested one."""
+    choices = []
+
+    def record(rows):
+        choices.append(_ROLLOUT_CPU(rows))
+        return choices[-1]
+
+    with patch.object(correction_actor, "_rollout_cpu", record):
+        yield choices
 
 
 def runner_reservations(algo, state):
@@ -469,13 +473,21 @@ def sample_and_check_runner(runner):
     assert os.environ["CUDA_VISIBLE_DEVICES"] == ""
     assert torch.get_num_threads() == 2
     assert next(runner.module.parameters()).device.type == "cpu"
-    # The runner's reservation covers one call at its one-step fragment.
+    # Ray sized the runner for one call at its one-step fragment.
     assert "reservation covers" in expect_refusal(lambda: runner.sample(num_timesteps=6))
-    episodes = runner.sample()
-    assert "get_metrics" in expect_refusal(runner.sample)
-    runner.get_metrics()
-    episodes += sample_drained(runner) + sample_drained(runner)
+    assert "non-negative int" in expect_refusal(lambda: runner.sample(num_episodes=1.5))
+    runner.config.env_runners(rollout_fragment_length=6)
+    try:
+        assert "reservation covers" in expect_refusal(runner.sample)
+    finally:
+        runner.config.env_runners(rollout_fragment_length=1)
+    with kernel_choices() as sampler_choices:
+        episodes = runner.sample() + runner.sample() + runner.sample()
+    # The runner keeps no returned episode, only its metrics.
+    assert not runner._done_episodes_for_metrics
+    assert abs(runner.get_metrics()[EPISODE_LEN_MEAN] - 8 / 3) < 1e-12
     audit = runner_audit(runner)
+    assert sampler_choices and all(sampler_choices)
     assert audit.callback_kernel_choices and all(audit.callback_kernel_choices)
     assert not any(map(any, audit.callback_kernel_choices))
     draws = runner.config.env_config["test_draws"]
@@ -691,7 +703,7 @@ def check_training(scratch, native_config, other_config, binding, roots):
         assert resumed.curriculum_state.window == (False,) * 3
 
         def sample_stage(runner):
-            episode, = sample_drained(runner, num_episodes=1)
+            episode, = runner.sample(num_episodes=1)
             return episode.custom_data[EPISODE_CURRICULUM_STAGE], episode.get_infos(0)
 
         (stage, info), = resumed.env_runner_group.foreach_env_runner(sample_stage)
@@ -1034,7 +1046,7 @@ def check_partial_batch_refusal(config, storage, checkpoint, weights):
         assert algo.training_state.provenance.chain == chain
 
         def first_episode_index(runner):
-            episode, = sample_drained(runner, num_episodes=1)
+            episode, = runner.sample(num_episodes=1)
             return runner.worker_index, episode.get_infos(0)[EPISODE_INDEX]
 
         started = algo.env_runner_group.foreach_env_runner(first_episode_index)
@@ -1079,7 +1091,7 @@ def check_restart(algo, scratch, draws):
 
     def sample_in_replacement(runner):
         assert runner.next_episode.local_episode_index == 13
-        episode, = sample_drained(runner, num_episodes=1)
+        episode, = runner.sample(num_episodes=1)
         return os.getpid(), episode.get_infos(0)
 
     (replacement_pid, info), = group.foreach_env_runner(sample_in_replacement)
@@ -1097,6 +1109,6 @@ def check_restart(algo, scratch, draws):
         restored.close()
 
     cursor.set_state({**state, "next_indices": [15]})
-    episode, = group.foreach_env_runner(lambda runner: sample_drained(runner, num_episodes=1)[0])
+    episode, = group.foreach_env_runner(lambda runner: runner.sample(num_episodes=1)[0])
     assert episode.get_infos(0)[EPISODE_INDEX] == 15
     assert episode.get_infos(0)[ROOT_SHA256] == draws[15]

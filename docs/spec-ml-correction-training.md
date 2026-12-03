@@ -689,15 +689,16 @@ recreated, or restored runner actor carry the same reservation; a
 configured value is refused. The number of runners that one node holds is
 then bounded by its Ray memory as well as by its CPUs.
 
-The runner refuses a sample call that the reservation does not cover. An
-explicit `num_timesteps` or `num_episodes` quota whose bound exceeds that
-of the reserved fragment is refused; PPO passes no quota, with or without
-continuous sampling. RLlib keeps a call's episodes in its metrics cache
-until `get_metrics()`, which PPO calls in the same remote call as
-`sample()`. A sample call before that drain is refused, and a failed call
-drops its episodes from the cache. Counting one more call's episodes
-instead would nearly double the observation term of every runner's
-reservation for direct callers that PPO never makes.
+The runner refuses a sample call that its reservation does not cover. It
+fixes the observations it may hold when it is constructed, from the
+fragment of the config that Ray sized it with, and refuses a quota that
+is not a non-negative integer or whose bound exceeds them, including the
+default quota after a change to its live rollout fragment. PPO passes no
+quota, with or without continuous sampling. RLlib's sampler keeps each
+completed episode for `get_metrics()`; at the end of every sample call the
+runner logs those episodes' metrics and releases them, so it holds no
+returned observation after the call and `get_metrics()` reports the same
+metrics.
 
 The bound counts observations, each sized by the largest initial
 observation; route changes within an episode change an observation's

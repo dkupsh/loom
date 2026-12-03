@@ -211,6 +211,11 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
         )
         self.curriculum = CorrectionCurriculum(manifest)
         self._episode_steps = episode_steps(self._environment_view, manifest)
+        # Ray sized this actor from the fragment of the config it was created
+        # with; a later change to the live config does not resize it.
+        self._reserved_observations = self._episode_steps.held_observations(
+            timesteps=reserved_fragment(config)
+        )
         super().__init__(config=config.copy(), **kwargs)
 
     def make_env(self):
@@ -255,21 +260,18 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
     ):
         if random_actions or (num_timesteps is not None and num_episodes is not None):
             raise ValueError("correction sampling requires policy actions and one sampling quota")
-        # The memory reservation covers the episodes of one call at the
-        # reserved fragment. RLlib's metrics cache keeps them until
-        # `get_metrics()`, which PPO calls in the same remote call.
-        if self._done_episodes_for_metrics:
-            raise ValueError("drain the previous sample's episodes with get_metrics() first")
         if num_timesteps is None and num_episodes is None:
             num_timesteps = self.config.get_rollout_fragment_length(self.worker_index)
+        quota = num_timesteps if num_episodes is None else num_episodes
+        if type(quota) is not int or quota < 0:
+            raise ValueError("a correction sampling quota must be a non-negative int")
         held = self._episode_steps.held_observations(
             timesteps=num_timesteps, episodes=num_episodes
         )
-        covered = self._episode_steps.held_observations(timesteps=reserved_fragment(self.config))
-        if held > covered:
+        if held > self._reserved_observations:
             raise ValueError(
                 f"a sample call can hold {held} observations, but the runner's memory "
-                f"reservation covers {covered}"
+                f"reservation covers {self._reserved_observations}"
             )
         try:
             if num_episodes is not None:
@@ -284,10 +286,10 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
                 episodes.extend(complete)
                 rows += sum(map(len, complete))
             return episodes
-        except BaseException:
-            # A failed call's episodes never reach a learner.
-            self._done_episodes_for_metrics.clear()
-            raise
+        finally:
+            # Keep only the metrics of the returned episodes, so the runner
+            # holds no observation past this call.
+            self._log_done_episodes()
 
 
 class CorrectionPPO(PPO):
