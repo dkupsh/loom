@@ -282,7 +282,9 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
 
         Acting requests run concurrently with each other and never with a
         learner group call, so each runs whole under one set of weights,
-        including a request whose runner has died. Each reads the module's
+        including a request whose runner has died. It is never called from
+        inside a learner group call, which holds the learner's state; such a
+        call fails with `LearnerStateReentryError`. Each reads the module's
         weights under no-grad with its own generator. It runs under the
         learner's allocator limit and frees what it allocates.
         """

@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import copy, deepcopy
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 from time import monotonic, sleep
 from unittest.mock import patch
 
@@ -65,7 +67,11 @@ from loomml.env.correction import (
     VIOLATIONS,
 )
 from loomml.rllib.correction.acting import (
-    ACTING_GROUP, SamplingForward, SamplingForwardError, observation_arrays,
+    ACTING_GROUP,
+    LearnerStateReentryError,
+    SamplingForward,
+    SamplingForwardError,
+    observation_arrays,
 )
 from loomml.rllib.correction.actor import OPERATION_TABLE_FILENAME, CorrectionActor
 from loomml.rllib.correction.connectors import WholeEpisodeLearnerGroup, whole_episode_ppo_loss
@@ -81,6 +87,7 @@ from loomml.rllib.correction.cursors import (
 )
 from loomml.rllib.correction.distribution import CANDIDATE_SET, CorrectionActionDistribution
 from loomml.rllib.correction.learner import PPO_LOSS_WEIGHTING, CorrectionPPOTorchLearner
+from loomml.rllib.correction import learner as correction_learner
 from loomml.rllib.correction import module as correction_module
 from loomml.rllib.correction.module import CorrectionRLModule
 from loomml.rllib.correction.runner import CorrectionEnvRunner, CorrectionPPO, CorrectionPPOConfig
@@ -693,12 +700,21 @@ def check_learner_acting(scratch, native_config, binding, roots):
     seed, _, _ = choose_run_seed(scratch / "corpus", native_config, roots)
     blob_store = scratch / "acting_blobs"
     blob_store.mkdir()
+    dies_when_bound = scratch / "acting_dies_when_bound"
+
+    class RestoredRunner(CorrectionEnvRunner):
+        def bind_acting_learner(self, learner):
+            # A runner that dies again while the algorithm restores it.
+            if dies_when_bound.exists():
+                os._exit(3)
+            return super().bind_acting_learner(learner)
+
     config = (
         CorrectionPPOConfig()
         # Two runners, one per learner, so that every update has an episode
         # for each learner.
-        .env_runners(num_env_runners=2, num_cpus_per_env_runner=0.5, rollout_fragment_length=1,
-                     sample_timeout_s=None)
+        .env_runners(env_runner_cls=RestoredRunner, num_env_runners=2, num_cpus_per_env_runner=0.5,
+                     rollout_fragment_length=1, sample_timeout_s=None)
         .learners(learner_class=ServingLearner, num_learners=2, num_cpus_per_learner=1,
                   num_gpus_per_learner=0)
         .training(train_batch_size_per_learner=2, minibatch_size=2, num_epochs=1)
@@ -715,13 +731,13 @@ def check_learner_acting(scratch, native_config, binding, roots):
         config.copy().env_runners(sample_timeout_s=60.0).validate
     )
     # Dict ingestion and saved state set the attribute without the setter.
+    # Validation and learner construction both refuse it.
     as_string = {"_sampling_forward": SamplingForward.LEARNER.value}
-    assert "must be a SamplingForward" in expect_refusal(
-        config.copy(copy_frozen=False).update_from_dict(as_string).validate
-    )
-    assert "must be a SamplingForward" in expect_refusal(
-        CorrectionPPOConfig.from_state({**config.get_state(), **as_string}).validate
-    )
+    from_dict = config.copy(copy_frozen=False).update_from_dict(as_string)
+    from_state = CorrectionPPOConfig.from_state({**config.get_state(), **as_string})
+    for refused in (from_dict.validate, from_state.validate, from_dict.build_learner_group,
+                    from_state.build_learner):
+        assert "must be a SamplingForward" in expect_refusal(refused)
     storage = StorageContext(
         storage_path=str(scratch), experiment_dir_name="correction", trial_dir_name="acting"
     )
@@ -760,14 +776,23 @@ def check_learner_acting(scratch, native_config, binding, roots):
         algo.train()
 
         # Ray restarts a crashed runner without its learner. It refuses to act
-        # until the algorithm restores it.
+        # until the algorithm restores it. A runner that dies again while it is
+        # restored stays out of service until a later restore.
+        def restore_runner_2():
+            deadline = monotonic() + 45
+            while algo.restore_env_runners(group) != [2]:
+                assert monotonic() < deadline, "Ray did not restart the crashed runner"
+                sleep(0.1)
+
         assert group.foreach_env_runner(
             lambda runner: os._exit(3), remote_worker_ids=[2], timeout_seconds=30
         ) == []
-        deadline = monotonic() + 45
-        while algo.restore_env_runners(group) != [2]:
-            assert monotonic() < deadline, "Ray did not restart the crashed runner"
-            sleep(0.1)
+        dies_when_bound.touch()
+        restore_runner_2()
+        assert group.num_healthy_remote_workers() == 1
+        dies_when_bound.unlink()
+        restore_runner_2()
+        assert group.num_healthy_remote_workers() == 2
         before = served()
         episode, = group.foreach_env_runner(
             lambda runner: runner.sample(num_episodes=1)[0], remote_worker_ids=[2]
@@ -791,6 +816,16 @@ def check_learner_acting(scratch, native_config, binding, roots):
             remote_worker_ids=[1],
         )
         assert actions.shape == (1, 2) and served() == before
+
+        # Acting is never called from inside a learner group call, which
+        # reaches a learner through its `apply`. It fails instead of waiting
+        # for the call that holds the learner.
+        arrays = observation_arrays(observations)
+        for learner in algo.learner_group.foreach_learner(
+            lambda learner: ray.get_runtime_context().current_actor
+        ):
+            call = learner.get().apply.remote(lambda learner: learner.act(arrays, 5))
+            expect_refusal(lambda: ray.get(call, timeout=60), LearnerStateReentryError)
     finally:
         algo.stop()
 
@@ -798,31 +833,49 @@ def check_learner_acting(scratch, native_config, binding, roots):
 def check_acting_exclusion(scratch, native_config, binding, roots):
     """Two runners act inside one learner at once, and an update waits for both.
 
-    The learner holds every acting request inside its native candidate query
-    until the driver releases it. Both runners' requests must be held at
-    once. One runner is then killed with its request still held, and the
-    update issued next must start only after both requests finish.
+    While the driver holds them, the learner keeps each acting request
+    inside its native candidate query until the driver releases that
+    request. Both runners' requests must be held at once. One runner is then
+    killed with its request still held, and an update is issued. Once the
+    update reaches the learner's lock, the driver releases the requests one
+    at a time. The update must begin only after the end of both protected
+    forwards, and not while one of them is still held.
     """
     directory = scratch / "acting_barrier"
     directory.mkdir()
-    release = directory / "release"
-    release.touch()
+    hold, armed = directory / "hold", directory / "armed"
 
     class BarrierLearner(CorrectionPPOTorchLearner):
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
             query = correction_module._native_candidates
+            forward = correction_learner.act
+            requests = itertools.count()
+            held = threading.local()
 
-            def held(*args):
-                name = f"{os.getpid()}-{monotonic()}"
-                if not release.exists():
-                    (directory / f"inside-{name}").touch()
-                    while not release.exists():
+            def held_query(*args):
+                if hold.exists():
+                    held.request = next(requests)
+                    (directory / f"inside-{held.request}").touch()
+                    while not (directory / f"release-{held.request}").exists():
                         sleep(0.01)
-                    (directory / f"done-{name}").touch()
                 return query(*args)
 
-            correction_module._native_candidates = held
+            def protected_forward(*args, **kwargs):
+                result = forward(*args, **kwargs)
+                request = getattr(held, "request", None)
+                if request is not None:
+                    del held.request
+                    (directory / f"done-{request}").touch()
+                return result
+
+            correction_module._native_candidates = held_query
+            correction_learner.act = protected_forward
+
+        def apply(self, func, *args, **kwargs):
+            if armed.exists():
+                (directory / "reached-lock").touch()
+            return super().apply(func, *args, **kwargs)
 
         def update(self, **kwargs):
             inside = len(list(directory.glob("inside-*")))
@@ -859,30 +912,47 @@ def check_acting_exclusion(scratch, native_config, binding, roots):
         )
         episodes = sample(1) + sample(2)
         pids = group.foreach_env_runner(lambda runner: os.getpid())
-        release.unlink()
+        update_markers = lambda: sorted(path.name for path in directory.glob("update-*"))
+
+        def wait_for(name, refusal):
+            deadline = monotonic() + 60
+            while not (directory / name).exists():
+                assert monotonic() < deadline, refusal
+                sleep(0.01)
+
+        hold.touch()
         with ThreadPoolExecutor(3) as pool:
             try:
                 sampling = [pool.submit(sample, worker) for worker in (1, 2)]
-                deadline = monotonic() + 60
-                while len(list(directory.glob("inside-*"))) < 2:
-                    assert monotonic() < deadline, "the runners' requests were not inside act at once"
-                    sleep(0.05)
+                for request in (0, 1):
+                    wait_for(f"inside-{request}", "the runners' requests were not inside act at once")
+                # Later requests run without being held.
+                hold.unlink()
                 os.kill(pids[1], signal.SIGKILL)
+                armed.touch()
                 update = pool.submit(
                     algo.learner_group.update, episodes=episodes,
                     timesteps={NUM_ENV_STEPS_SAMPLED_LIFETIME: 0}, num_epochs=1,
                 )
-                sleep(3)
-                assert not update.done(), "the update ran while acting requests were inside act"
+                wait_for("reached-lock", "the update did not reach the learner")
+                for request in (0, 1):
+                    assert update_markers() == [], (
+                        f"the update ran while acting requests were inside act: {update_markers()}"
+                    )
+                    (directory / f"release-{request}").touch()
+                    wait_for(f"done-{request}", "a released acting request did not finish")
             finally:
                 # Held requests would otherwise keep the pool from shutting down.
-                release.touch()
+                hold.unlink(missing_ok=True)
+                for request in (0, 1):
+                    (directory / f"release-{request}").touch()
             update.result(timeout=120)
             sampling[0].result(timeout=120)
             sampling[1].result(timeout=120)
         # update-{requests inside act}-{requests done} when the update began
-        markers = [path.name for path in directory.glob("update-*")]
-        assert markers == ["update-2-2"], f"the update ran while acting requests were inside act: {markers}"
+        assert update_markers() == ["update-2-2"], (
+            f"the update ran while acting requests were inside act: {update_markers()}"
+        )
     finally:
         algo.stop()
 

@@ -26,6 +26,21 @@ class SamplingForwardError(RuntimeError):
     """An env runner that acts on a learner has no learner to act on."""
 
 
+class LearnerStateReentryError(RuntimeError):
+    """A learner call that holds the learner's state entered it again.
+
+    Acting is never called from inside a learner group call: that call holds
+    the learner's state, so the request would wait for it forever.
+    """
+
+
+def require_sampling_forward(forward):
+    """The one check that a sampling forward setting is a `SamplingForward`."""
+    if type(forward) is not SamplingForward:
+        raise ValueError("the correction sampling forward must be a SamplingForward")
+    return forward
+
+
 # The Ray concurrency group of a learner's acting requests.
 ACTING_GROUP = "acting"
 
@@ -46,19 +61,28 @@ class LearnerStateExclusion:
     Acting requests read the learner's weights and run concurrently with
     each other. Every other call changes or reads the learner's state as a
     whole and runs alone: it waits for the admitted acting requests to
-    finish, and no acting request is admitted while it waits or runs.
+    finish, and no acting request is admitted while it waits or runs. The
+    thread that holds the state cannot enter again; it fails with
+    `LearnerStateReentryError` instead of waiting on itself.
     """
 
     def __init__(self):
         self._condition = threading.Condition()
         self._acting = 0
         self._waiting_writers = 0
-        self._writing = False
+        self._writer = None
+
+    def _refuse_reentry(self):
+        if self._writer == threading.get_ident():
+            raise LearnerStateReentryError(
+                "acting and learner state changes cannot run inside a learner group call"
+            )
 
     @contextmanager
     def acting(self):
         with self._condition:
-            self._condition.wait_for(lambda: not (self._writing or self._waiting_writers))
+            self._refuse_reentry()
+            self._condition.wait_for(lambda: self._writer is None and not self._waiting_writers)
             self._acting += 1
         try:
             yield
@@ -70,15 +94,16 @@ class LearnerStateExclusion:
     @contextmanager
     def changing_state(self):
         with self._condition:
+            self._refuse_reentry()
             self._waiting_writers += 1
-            self._condition.wait_for(lambda: not (self._writing or self._acting))
+            self._condition.wait_for(lambda: self._writer is None and not self._acting)
             self._waiting_writers -= 1
-            self._writing = True
+            self._writer = threading.get_ident()
         try:
             yield
         finally:
             with self._condition:
-                self._writing = False
+                self._writer = None
                 self._condition.notify_all()
 
 

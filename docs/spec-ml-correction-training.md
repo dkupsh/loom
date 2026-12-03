@@ -685,8 +685,10 @@ stays the canonical CPU `act`, so callbacks that call the module never
 reach a learner. The learner group owns device placement. The runner with
 worker index `i` is served by learner `(i - 1) mod L`. The algorithm binds
 every runner after it builds the learner group, and binds each runner
-again when it restores it. A runner without a binding refuses to act with
-`SamplingForwardError`.
+again as part of restoring it, with RLlib's restore handling: a runner that
+fails its binding is taken out of service and restored again later. A
+runner without a binding refuses to act with `SamplingForwardError`, which
+takes it out of service the same way.
 
 A learner serves acting requests in their own Ray concurrency group, with
 one slot per runner routed to it, `ceil(R / L)` for `R` runners. Each
@@ -701,7 +703,10 @@ makes on a remote learner, by name or by function, arrives through its
 state reads. Each such call waits for the admitted acting requests to
 finish, and no new request is admitted while one waits or runs. A request
 therefore runs whole under one set of weights, even one whose runner died
-while an update was issued. A late request from a dead runner runs after
+while an update was issued. `act` is never called from inside a learner
+group call: the thread that holds the learner's state fails with
+`LearnerStateReentryError` if it enters again, instead of waiting on itself.
+A late request from a dead runner runs after
 the update, under one set of weights, and its result is dropped with its
 caller. Runners act only inside sample calls, and PPO updates only after
 every sample call has returned, so in a healthy run the update waits for
@@ -710,9 +715,11 @@ keep its runner acting into the update. Each request reads the weights
 under no-grad with its own generator. Requests run under the learner
 allocator's limit and free what they allocate. Concurrent requests hold
 their activations at once, so their summed peak must stay within the
-learner memory plan. `LEARNER` requires remote learners, and the config
-accepts only a `SamplingForward` for `sampling_forward`, from its setter, a
-dict or saved state.
+learner memory plan. `LEARNER` requires remote learners. The config
+accepts only a `SamplingForward` for `sampling_forward`. Its setter checks
+it, and so does the sampling source check that validation and every
+learner group and learner construction pass through, which covers a value
+from a dict or saved state.
 
 Learners allocate
 accelerators only after the corpus, curriculum, and environment fingerprint

@@ -10,6 +10,7 @@ from loomml.env.correction import CorrectionEnv
 from loomml.train import _corpus_codec as codec
 from loomml.train.corpus import CorrectionCorpus, Split
 
+from .acting import require_sampling_forward
 from .curriculum import CorrectionCurriculum, CurriculumStage
 from .cursors import call_episode_cursor
 
@@ -115,6 +116,10 @@ def require_sampling_identity(config):
 
 
 def require_sampling_source(config):
+    # Every learner group, learner and validated config is built through
+    # here, so the setting that a dict or saved state can carry is checked
+    # here too.
+    require_sampling_forward(config.sampling_forward)
     identity = require_sampling_identity(config)
     directory = config.sampling_corpus_directory
     if type(directory) is not str or (identity, directory) not in _verified_sources:

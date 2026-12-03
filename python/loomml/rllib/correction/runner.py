@@ -41,7 +41,7 @@ from ray.train._internal.checkpoint_manager import _TrainingResult
 from ray.tune import Checkpoint
 from ray.tune.result import STDERR_FILE, STDOUT_FILE, TRIAL_INFO
 
-from .acting import LearnerActing, SamplingForward, SamplingForwardError, acting_learner
+from .acting import LearnerActing, SamplingForward, acting_learner, require_sampling_forward
 from .connectors import (
     BudgetedAdvantageEstimation,
     PadPPOEpoch,
@@ -544,7 +544,13 @@ class CorrectionPPO(PPO):
         return restored
 
     def _bind_acting_learners(self, runner_ids=None):
-        """Bind each runner to the learner that computes its forward."""
+        """Bind each runner to the learner that computes its forward.
+
+        Binding is part of restoring a runner, with RLlib's restore handling:
+        a runner that fails it is taken out of service and restored again
+        later. One left in service without a binding refuses to act, which
+        takes it out of service the same way.
+        """
         if self.config.sampling_forward is not SamplingForward.LEARNER:
             return
         learners = [
@@ -552,14 +558,11 @@ class CorrectionPPO(PPO):
                 lambda learner: ray.get_runtime_context().current_actor
             )
         ]
-        runners = self.env_runner_group
-        results = runners.foreach_env_runner(
+        self.env_runner_group.foreach_env_runner(
             lambda runner: runner.bind_acting_learner(acting_learner(runner.worker_index, learners)),
             local_env_runner=False, remote_worker_ids=runner_ids,
+            timeout_seconds=self.config.env_runner_restore_timeout_s,
         )
-        expected = runners.num_healthy_remote_workers() if runner_ids is None else len(runner_ids)
-        if len(results) != expected or not all(results):
-            raise SamplingForwardError("binding env runners to learners requires every healthy runner")
 
     def training_step(self):
         self._require_usable_checkpoint_state()
@@ -584,12 +587,6 @@ class CorrectionPPO(PPO):
             super().cleanup()
         finally:
             self.episode_cursors.close()
-
-
-def _require_sampling_forward(forward):
-    if type(forward) is not SamplingForward:
-        raise ValueError("the correction sampling forward must be a SamplingForward")
-    return forward
 
 
 class CorrectionPPOConfig(PPOConfig):
@@ -661,7 +658,7 @@ class CorrectionPPOConfig(PPOConfig):
 
     def place_sampling_forward(self, forward):
         """Choose where env runners compute the forward they act with."""
-        self._sampling_forward = _require_sampling_forward(forward)
+        self._sampling_forward = require_sampling_forward(forward)
         return self
 
     def checkpoint_provenance(self, *, blob_store):
@@ -710,8 +707,6 @@ class CorrectionPPOConfig(PPOConfig):
         return super().update_from_dict(config_dict)
 
     def validate(self):
-        # Dict ingestion and saved state both set the attribute directly.
-        _require_sampling_forward(self._sampling_forward)
         validate_training_inputs(self)
         require_sampling_source(self)
         _require_separate_validation(self)
