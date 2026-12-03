@@ -62,9 +62,10 @@ def rollout_kernels():
     """Run eager CPU forwards in this context with parallel rollout kernels.
 
     They compute the canonical path's function in another summation order.
-    Only an env runner's policy forward opts in; every other caller, including
-    the runner's callbacks, bundle export's parity check, learners, and value
-    scoring, keeps the canonical path.
+    Only an env runner's sampler opts in, around the forward that chooses its
+    actions; every other caller, including the runner's callbacks, bundle
+    export's parity check, learners, and value scoring, keeps the canonical
+    path.
     """
     token = _ROLLOUT_KERNELS.set(True)
     try:

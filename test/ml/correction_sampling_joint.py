@@ -58,6 +58,7 @@ from loomml.env.correction import (
     ROOT_SHA256,
     VIOLATIONS,
 )
+from loomml.rllib.correction import actor as correction_actor
 from loomml.rllib.correction.connectors import WholeEpisodeLearnerGroup, whole_episode_ppo_loss
 from loomml.rllib.correction.curriculum import CorrectionCurriculum, CurriculumBand, CurriculumStage
 from loomml.rllib.correction.curriculum_callbacks import (
@@ -180,6 +181,7 @@ class Audit(RLlibCallback):
         self.failed = False
         self.crash_on_draw = False
         self.native_draw = None
+        self.callback_kernel_choices = []
 
     def on_environment_created(self, *, env, env_runner, **kwargs):
         # Exercise Loom's copy with Gymnasium's defensive copy disabled.
@@ -252,6 +254,19 @@ class Audit(RLlibCallback):
         info = episode.get_infos(0)
         self.started.append((info[EPISODE_INDEX], info[ROOT_SHA256]))
         self.stages.append(episode.custom_data[EPISODE_CURRICULUM_STAGE])
+
+    def on_episode_step(self, *, env_runner, rl_module, **kwargs):
+        # A callback gets the sampler's module but not its rollout kernels.
+        choices = []
+        choose = correction_actor._rollout_cpu
+
+        def record(rows):
+            choices.append(choose(rows))
+            return choices[-1]
+
+        with patch.object(correction_actor, "_rollout_cpu", record), torch.random.fork_rng():
+            rl_module.forward_inference(env_runner._cached_to_module)
+        self.callback_kernel_choices.append(choices)
 
     def on_episode_end(self, *, episode, **kwargs):
         self.finished.append(episode.get_infos(0)[EPISODE_INDEX])
@@ -431,6 +446,8 @@ def sample_and_check_runner(runner):
     assert next(runner.module.parameters()).device.type == "cpu"
     episodes = runner.sample(num_timesteps=6)
     audit = runner_audit(runner)
+    assert audit.callback_kernel_choices and all(audit.callback_kernel_choices)
+    assert not any(map(any, audit.callback_kernel_choices))
     draws = runner.config.env_config["test_draws"]
     assert audit.failed
     assert audit.started == list(enumerate(draws[:4]))

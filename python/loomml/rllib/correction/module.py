@@ -1,7 +1,6 @@
 """RLlib ownership and ragged batch adaptation for the correction policy."""
 
 from collections.abc import Mapping
-from contextlib import nullcontext
 from pathlib import Path
 
 import torch
@@ -12,13 +11,7 @@ from ray.rllib.utils.spaces.ragged import RaggedBatch
 
 from loomml._core import correction as native
 
-from .actor import (
-    OPERATION_TABLE_FILENAME,
-    CorrectionActor,
-    _row_owners,
-    disjoint_union,
-    rollout_kernels,
-)
+from .actor import OPERATION_TABLE_FILENAME, CorrectionActor, _row_owners, disjoint_union
 from .distribution import CANDIDATE_SET, CorrectionActionDistribution, action_inputs
 from .outcome_targets import OUTCOME_PRIORS, _OutcomePriors
 from .value import OutcomeHeads, ScalarCritic, pool_nodes
@@ -114,9 +107,6 @@ class CorrectionRLModule(TorchRLModule, ValueFunctionAPI, InferenceOnlyAPI):
     def setup(self):
         table = Path(__file__).with_name(OPERATION_TABLE_FILENAME)
         self.actor = CorrectionActor(table)
-        # The env runner that owns this module sets this for its policy
-        # forwards; no other forward uses the rollout kernels.
-        self.policy_rollout_kernels = False
         if self.inference_only:
             return
         config = self.model_config
@@ -162,10 +152,7 @@ class CorrectionRLModule(TorchRLModule, ValueFunctionAPI, InferenceOnlyAPI):
     get_train_action_dist_cls = get_inference_action_dist_cls
 
     def _forward(self, batch, **kwargs):
-        with rollout_kernels() if self.policy_rollout_kernels else nullcontext():
-            return self._draw(batch[Columns.OBS])
-
-    def _draw(self, observations):
+        observations = batch[Columns.OBS]
         if observations["global"].device.type != "cpu":
             raise ValueError("correction sampling requires CPU observations")
         graphs, encoding = encode_batch(self.actor, observations)

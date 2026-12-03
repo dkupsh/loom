@@ -42,6 +42,7 @@ from ray.train._internal.checkpoint_manager import _TrainingResult
 from ray.tune import Checkpoint
 from ray.tune.result import STDERR_FILE, STDOUT_FILE, TRIAL_INFO
 
+from .actor import rollout_kernels
 from .connectors import (
     BudgetedAdvantageEstimation,
     PadPPOEpoch,
@@ -222,9 +223,11 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
             _environment_inputs.reset(token)
         self.env = _CopyObservations(self.env)
 
-    def make_module(self):
-        super().make_module()
-        self.module.policy_rollout_kernels = True
+    def _policy_forward(self, forward, batch, **kwargs):
+        # Callbacks get the same module outside this call and keep the
+        # canonical path.
+        with rollout_kernels():
+            return forward(batch, **kwargs)
 
     @property
     def next_episode(self):
