@@ -74,13 +74,19 @@ public:
       return high.takeError();
     return (static_cast<PathFinderPressure>(*high) << 64) | *low;
   }
+  /// Refuses `items` that each occupy `itemBytes` beyond the remaining bytes.
+  llvm::Error requireItems(std::uint64_t items, std::size_t itemBytes) const {
+    if (items > bytes_.size() / itemBytes)
+      return candidateError("candidate capture list is truncated");
+    return llvm::Error::success();
+  }
   /// A count whose items each occupy at least `itemBytes` remaining bytes.
   llvm::Expected<std::size_t> count(std::size_t itemBytes) {
     auto value = integer<std::uint64_t>();
     if (!value)
       return value.takeError();
-    if (*value > bytes_.size() / itemBytes)
-      return candidateError("candidate capture list is truncated");
+    if (llvm::Error error = requireItems(*value, itemBytes))
+      return std::move(error);
     return static_cast<std::size_t>(*value);
   }
   template <typename Value, typename Read>
@@ -283,7 +289,11 @@ SpatialCandidateSnapshot::decode(FrozenSpatialPnrProblemHandle problem,
               return width.takeError();
             if (*width == 0)
               return candidateError("candidate capture tag has no width");
-            std::vector<std::uint64_t> words(llvm::APInt::getNumWords(*width));
+            const auto wordCount = llvm::APInt::getNumWords(*width);
+            if (llvm::Error error =
+                    reader.requireItems(wordCount, sizeof(std::uint64_t)))
+              return std::move(error);
+            std::vector<std::uint64_t> words(wordCount);
             for (std::uint64_t &word : words) {
               auto value = reader.integer<std::uint64_t>();
               if (!value)
