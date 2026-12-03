@@ -5,6 +5,7 @@ from typing import NamedTuple
 import numpy as np
 import torch
 import tree
+from ray.rllib.algorithms.algorithm_config import TorchCompileWhatToCompile
 from ray.rllib.algorithms.ppo.ppo import (
     LEARNER_RESULTS_CURR_KL_COEFF_KEY,
     LEARNER_RESULTS_KL_KEY,
@@ -52,6 +53,17 @@ def validate_training_inputs(config):
         or config.off_policy_estimation_methods
     ):
         raise ValueError("correction training requires online sampler input")
+    if config.torch_compile_worker or (
+        config.torch_compile_learner
+        and config.torch_compile_learner_what_to_compile != TorchCompileWhatToCompile.FORWARD_TRAIN
+    ):
+        raise ValueError("correction training compiles only the learner's training forward")
+    if config.torch_compile_learner and config.torch_compile_learner_dynamo_backend != "inductor":
+        raise ValueError("correction training compiles its training forward with Inductor")
+    if config.torch_compile_learner and config.torch_compile_learner_dynamo_mode is not None:
+        raise ValueError(
+            "correction training compiles its training forward in Inductor's default mode"
+        )
 
 
 class MinibatchScale(NamedTuple):

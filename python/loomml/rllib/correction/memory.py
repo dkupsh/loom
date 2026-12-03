@@ -14,6 +14,8 @@ from ray.rllib.core.columns import Columns
 from ray.rllib.utils.spaces import graph_space_utils
 from ray.rllib.utils.spaces.ragged import RaggedBatch
 
+from .module import TRAINING_COMPILE_SECONDS
+
 
 # The learner process allocates CUDA memory in expandable segments. A
 # training pass over one of the largest graphs leaves too little device
@@ -235,16 +237,18 @@ def serialized_observation_bytes(episodes):
 _LARGEST_TRAINING_SECONDS_PER_ROW = 2.2
 
 
-def collective_timeout_s(minibatch_size):
-    """The learner process-group timeout for minibatches of this size.
+def collective_timeout_s(config):
+    """The learner process-group timeout for a recipe's minibatches.
 
     Between two collectives a learner computes at most one minibatch, or
     GAE's value passes over its shard, which take less. Work-balanced shards
     and shuffled minibatches keep the learners close, but a minibatch drawn
-    entirely from the largest Train graphs bounds a peer's wait. Twice its
-    measured time leaves room for host contention.
+    entirely from the largest Train graphs bounds a peer's wait. A compiling
+    learner may also compile its training graphs within that minibatch.
+    Twice the measured time leaves room for host contention.
     """
-    return ceil(2 * minibatch_size * _LARGEST_TRAINING_SECONDS_PER_ROW)
+    compile_s = TRAINING_COMPILE_SECONDS if config.torch_compile_learner else 0
+    return ceil(2 * (config.minibatch_size * _LARGEST_TRAINING_SECONDS_PER_ROW + compile_s))
 
 
 def episode_work(episode):

@@ -178,7 +178,7 @@ class WholeEpisodeLearnerGroup(LearnerGroup):
         require_sampling_source(config)
         self.check_cursor_available = None
         config = config.copy(copy_frozen=False).learners(
-            learner_collective_timeout_s=collective_timeout_s(config.minibatch_size)
+            learner_collective_timeout_s=collective_timeout_s(config)
         )
         super().__init__(config=config, **kwargs)
 

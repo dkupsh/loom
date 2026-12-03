@@ -25,6 +25,7 @@ from ray.rllib.utils.numpy import convert_to_numpy
 from ray.rllib.utils.spaces.ragged import RaggedArray
 from ray.rllib.utils.spaces.space_utils import unbatch
 from torch import nn
+from torch._dynamo.utils import counters as dynamo_counters
 from torch.nn import functional as F
 from torch.nn.parallel import DistributedDataParallel
 
@@ -569,8 +570,16 @@ def check_accumulation_equivalence(config):
         # Move the policy off the behavior logits so the KL term is nonzero.
         for param in module.actor.parameters():
             param.add_(torch.randn_like(param) * 0.05)
+    # The recipe compiles CUDA learners only. This CPU check compiles
+    # explicitly so that it exercises the compiled training forward.
+    assert not config.torch_compile_learner
+    assert config.copy(copy_frozen=False).learners(num_gpus_per_learner=1).torch_compile_learner
     # One minibatch holds every row, so both runs take the same single step.
-    config = config.copy(copy_frozen=False).training(minibatch_size=rows)
+    config = (
+        config.copy(copy_frozen=False)
+        .training(minibatch_size=rows)
+        .framework(torch_compile_learner=True)
+    )
     reference = config.build_learner(spaces=spaces)
     reference.module[mid].unwrapped().load_state_dict(module.state_dict())
     accumulated = config.build_learner(spaces=spaces)
@@ -581,7 +590,8 @@ def check_accumulation_equivalence(config):
     # small rows share micro-batches and each large row runs alone.
     budget = LEARNER_MEMORY.rows[LearnerPass.TRAINING]
     large = budget.row_bytes(len(compute["node_kind"]), len(compute["arc_source"]))
-    split = _updated(accumulated, episodes, (1.5 * large / LEARNER_MEMORY.planned_fraction, 0))
+    capacity = (1.5 * large / LEARNER_MEMORY.planned_fraction, 0)
+    split = _updated(accumulated, episodes, capacity)
     assert whole["micro_batches"] == 1 and whole["rows"] == [rows]
     assert split["micro_batches"] > 2 and sum(split["rows"]) == rows
     assert max(split["rows"]) > 1
@@ -604,6 +614,16 @@ def check_accumulation_equivalence(config):
     (whole_variance,), (split_variance,) = whole["explained_variance"], split["explained_variance"]
     assert torch.isfinite(whole_variance)
     close(split_variance, whole_variance)
+
+    # Both runs compiled the training forward, single-row passes included. A
+    # learner the process builds later reuses those graphs. Recompiling for
+    # each learner would reach Dynamo's recompile limit and train eagerly.
+    graphs = dynamo_counters["stats"]["unique_graphs"]
+    assert graphs > 0
+    again = config.build_learner(spaces=spaces)
+    again.set_state(reference.get_state())
+    _updated(again, episodes, capacity)
+    assert dynamo_counters["stats"]["unique_graphs"] == graphs
 
 
 if __name__ == "__main__":

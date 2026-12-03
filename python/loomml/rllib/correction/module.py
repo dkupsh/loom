@@ -1,6 +1,7 @@
 """RLlib ownership and ragged batch adaptation for the correction policy."""
 
 from collections.abc import Mapping
+from functools import cache
 from pathlib import Path
 
 import torch
@@ -11,7 +12,13 @@ from ray.rllib.utils.spaces.ragged import RaggedBatch
 
 from loomml._core import correction as native
 
-from .actor import OPERATION_TABLE_FILENAME, CorrectionActor, _row_owners, disjoint_union
+from .actor import (
+    OPERATION_TABLE_FILENAME,
+    CorrectionActor,
+    CorrectionActorCore,
+    _row_owners,
+    disjoint_union,
+)
 from .distribution import CANDIDATE_SET, CorrectionActionDistribution, action_inputs
 from .outcome_targets import OUTCOME_PRIORS, _OutcomePriors
 from .value import OutcomeHeads, ScalarCritic, pool_nodes
@@ -69,6 +76,63 @@ def encode_batch(actor, observations):
     return graphs, actor.core.encode(graphs)
 
 
+_EMBEDDING_BACKWARD = torch.ops.aten.embedding_dense_backward.default
+
+# Measured cold compile of every graph of the training forward in one learner
+# process on an RTX 4090: over curriculum-mix minibatches, 86 to 98 seconds
+# for its two graphs, one for single-row passes and one for larger passes.
+TRAINING_COMPILE_SECONDS = 100
+
+
+@cache
+def _training_backend():
+    """Inductor with the embedding backward left to ATen.
+
+    Inductor decomposes the embedding backward into atomic adds, which contend
+    on the node embeddings' few-row tables and dominate the compiled backward.
+    ATen reduces sorted segments instead. Only this compile's decomposition
+    table omits the operator, so the ATen lowering applies only here. The
+    backward of each compiled graph that embeds must keep the operator, or
+    the compile fails. A CPU learner's forward splits into several graphs,
+    and only some of them embed.
+
+    Dynamo keys compiled code by backend identity, so a process has one
+    backend. A module built later in the same process reuses the compiled
+    code instead of recompiling, which would fall back to eager after the
+    recompile limit.
+    """
+    from torch._inductor import lowering
+    from torch._inductor.compile_fx import compile_fx, compile_fx_inner
+    from torch._inductor.decomposition import select_decomp_table
+
+    if _EMBEDDING_BACKWARD not in lowering.fallbacks:
+        lowering.make_fallback(_EMBEDDING_BACKWARD, warn=False, override_decomp=True)
+
+    def backend(graph, example_inputs):
+        embeds = bool(
+            graph.graph.find_nodes(op="call_function", target=torch.nn.functional.embedding)
+        )
+
+        def inner(compiled, inputs, **kwargs):
+            if embeds and kwargs.get("is_backward") and not compiled.graph.find_nodes(
+                op="call_function", target=_EMBEDDING_BACKWARD
+            ):
+                raise RuntimeError(
+                    "the compiled training backward decomposed the embedding backward"
+                )
+            return compile_fx_inner(compiled, inputs, **kwargs)
+
+        decompositions = {
+            op: decomposition for op, decomposition in select_decomp_table().items()
+            if op != _EMBEDDING_BACKWARD
+        }
+        return compile_fx(
+            graph, example_inputs, inner_compile=inner, decompositions=decompositions
+        )
+
+    return backend
+
+
 def _anchor_rows(logits, graphs):
     counts = graphs.anchor_offsets.diff().tolist()
     return RaggedBatch(logits.split(counts))
@@ -104,6 +168,10 @@ class CorrectionTrainingConfigError(ValueError):
 class CorrectionRLModule(TorchRLModule, ValueFunctionAPI, InferenceOnlyAPI):
     """Own the actor and the training-only value side."""
 
+    # The training forward's tensor computation, called with the actor core.
+    # Only a learner compiles it.
+    score_training = staticmethod(CorrectionActorCore.forward)
+
     def setup(self):
         table = Path(__file__).with_name(OPERATION_TABLE_FILENAME)
         self.actor = CorrectionActor(table)
@@ -117,6 +185,22 @@ class CorrectionRLModule(TorchRLModule, ValueFunctionAPI, InferenceOnlyAPI):
             )
         self.critic = ScalarCritic()
         self.outcomes = OutcomeHeads(priors)
+
+    def compile(self, compile_config):
+        """Compile the training forward's tensor computation for a learner.
+
+        Graph sizes vary with every batch, so its shapes are dynamic. The
+        outcome channels' VJPs retain the training graph, which a backward
+        with donated buffers refuses. AOTAutograd compiles that backward when
+        it first runs, so the learner process gives up donated buffers.
+        Reaching the recompile limit fails instead of training eagerly.
+        Sampling, values, export, and inference stay eager.
+        """
+        torch._functorch.config.donated_buffer = False
+        torch._dynamo.config.fail_on_recompile_limit_hit = True
+        self.score_training = torch.compile(
+            CorrectionActorCore.forward, dynamic=True, backend=_training_backend()
+        )
 
     def get_non_inference_attributes(self):
         return ["critic", "outcomes"]
@@ -178,10 +262,12 @@ class CorrectionRLModule(TorchRLModule, ValueFunctionAPI, InferenceOnlyAPI):
     def _forward_train(self, batch, **kwargs):
         graphs = _observation_union(batch[Columns.OBS])
         candidates = batch[Columns.ACTION_DIST_INPUTS][CANDIDATE_SET]
-        anchors = batch[Columns.ACTIONS][:, 0]
+        # One layout for every batch: a strided column would make the compiled
+        # training forward recompile when the layout changes.
+        anchors = batch[Columns.ACTIONS][:, 0].contiguous()
         flat, owners, lengths = _candidate_union(candidates, anchors)
-        encoding, anchor_logits, value_logits = self.actor.core(
-            graphs, anchors.long(), flat, owners
+        encoding, anchor_logits, value_logits = self.score_training(
+            self.actor.core, graphs, anchors.long(), flat, owners
         )
         logits = action_inputs(
             _anchor_rows(anchor_logits, graphs),
