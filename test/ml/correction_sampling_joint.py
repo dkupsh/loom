@@ -39,6 +39,7 @@ from ray.rllib.core.columns import Columns
 from ray.rllib.core.learner.learner_group import LearnerGroup
 from ray.rllib.core.rl_module.apis import ValueFunctionAPI
 from ray.rllib.core.rl_module.rl_module import RLModule, RLModuleSpec
+from ray.rllib.execution.rollout_ops import UnretiredSampleCallsError, synchronous_parallel_sample
 from ray.rllib.evaluation.postprocessing import Postprocessing
 from ray.rllib.utils.actor_manager import RemoteCallResults, ResultOrError
 from ray.rllib.utils.checkpoints import Checkpointable
@@ -518,6 +519,7 @@ def main(fixture, scratch):
     # Keep Ray's scratch directory local even when the checkout path would
     # exceed the length limit for Unix socket names.
     check_lossless_checkpoint_weights()
+    check_continuous_dispatch()
     fd = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY)
     try:
         native_config, other_config, binding, roots = prepare_corpus(scratch / "corpus", fixture)
@@ -1017,6 +1019,100 @@ def check_partial_batch_refusal(config, storage, checkpoint, weights):
             update.assert_not_called()
     finally:
         algo.stop()
+
+
+class ScriptExhausted(BaseException):
+    """A sampler fetched past its script; a BaseException escapes its retries."""
+
+
+class ScriptedSample:
+    def __init__(self, worker, ordinal, rows):
+        self.worker, self.ordinal, self.rows = worker, ordinal, rows
+
+    def env_steps(self):
+        return self.rows
+
+
+class ScriptedRunnerGroup:
+    """Runner group whose sample calls end in a fixed order, one event per fetch.
+
+    ("return", worker, rows) returns the worker's call in flight, ("fail",
+    worker) retires it as a failed runner, and ("raise",) fails the fetch
+    without retiring any call.
+    """
+
+    def __init__(self, workers, events):
+        self.workers, self.healthy, self.events = tuple(workers), set(workers), list(events)
+        self.issued, self.in_flight, self.calls = [], {}, Counter()
+
+    def num_remote_workers(self):
+        return len(self.workers)
+
+    def healthy_worker_ids(self):
+        return sorted(self.healthy)
+
+    def num_healthy_remote_workers(self):
+        return len(self.healthy)
+
+    def foreach_env_runner_async(self, func, *, tag, remote_worker_ids):
+        for worker in remote_worker_ids:
+            assert worker in self.healthy and (worker, tag) not in self.in_flight
+            self.issued.append(worker)
+            self.in_flight[worker, tag] = self.calls[worker]
+            self.calls[worker] += 1
+        return len(remote_worker_ids)
+
+    def num_in_flight_async_reqs(self, tag):
+        return sum(call_tag == tag for _, call_tag in self.in_flight)
+
+    def fetch_ready_async_reqs(self, *, tags, timeout_seconds):
+        if not self.events:
+            raise ScriptExhausted(f"fetch past the script with {self.in_flight} in flight")
+        kind, *args = self.events.pop(0)
+        if kind == "raise":
+            raise RuntimeError("scripted driver-side fetch failure")
+        worker = args[0]
+        ordinal = self.in_flight.pop((worker, tags))
+        if kind == "fail":
+            self.healthy.discard(worker)
+            return []
+        return [(worker, ([ScriptedSample(worker, ordinal, args[1])], None))]
+
+
+def check_continuous_dispatch():
+    def sample(group, quota):
+        return synchronous_parallel_sample(
+            worker_set=group, max_env_steps=quota, sample_timeout_s=None, continuous=True,
+            _uses_new_env_runners=True,
+        )
+
+    # The second runner's first call stays out while the first runner's
+    # third return meets the quota exactly; dispatch stops there and the
+    # drain keeps the held call.
+    group = ScriptedRunnerGroup((1, 2), (
+        ("return", 1, 4), ("return", 1, 4), ("return", 1, 2), ("return", 2, 4),
+    ))
+    samples = sample(group, 10)
+    assert group.issued == [1, 2, 1, 1]
+    assert [(e.ordinal, e.worker) for e in samples] == [(0, 1), (0, 2), (1, 1), (2, 1)]
+
+    # A fetch that fails without retiring a call ends cleanup at once and
+    # names the runners whose calls never returned.
+    group = ScriptedRunnerGroup((1, 2), (("return", 1, 4), ("raise",), ("raise",)))
+    try:
+        sample(group, 10)
+    except UnretiredSampleCallsError as error:
+        assert "EnvRunners [1, 2]" in str(error)
+        assert isinstance(error.__context__, RuntimeError)
+    else:
+        raise AssertionError("an unretired call must fail the sample")
+    assert group.events == []
+
+    # Once every runner has failed, the sample holds what returned, below the quota.
+    group = ScriptedRunnerGroup((1, 2), (("return", 1, 3), ("fail", 2), ("fail", 1)))
+    samples = sample(group, 10)
+    assert group.issued == [1, 2, 1]
+    assert [(e.ordinal, e.worker, e.rows) for e in samples] == [(0, 1, 3)]
 
 
 @ray.remote(num_cpus=0)

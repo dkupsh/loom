@@ -86,6 +86,20 @@ def require_untimed_sampling(sample_timeout_s, *, saved):
     )
 
 
+def require_resumable_sampling(saved_config):
+    """Refuse resuming a saved correction run whose sampling would change.
+
+    A run saved before the recipe recorded its sampling mode would resume
+    under the current default instead of the mode it sampled with.
+    """
+    require_untimed_sampling(saved_config["sample_timeout_s"], saved=True)
+    if "continuous_sampling" not in saved_config:
+        raise ValueError(
+            "the saved correction run predates its recorded sampling mode; "
+            "start a new run instead of resuming it"
+        )
+
+
 def adopt_sampling_source(identity, directory):
     binding = parse_sampling_identity(identity)
     corpus = CorrectionCorpus.open(directory)

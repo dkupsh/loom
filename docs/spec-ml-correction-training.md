@@ -781,11 +781,18 @@ under-represent long episodes. The batch is ordered by each runner's call
 ordinal, then by slot, as rounds would order it. The recipe selects this
 with the fork's `continuous_sampling` option of RLlib's synchronous
 sampler, which requires `sample_timeout_s` to be none and
-`max_requests_in_flight_per_env_runner` to be at least 1.
+`max_requests_in_flight_per_env_runner` to be at least 1. The recipe
+records `continuous_sampling`. Resuming a checkpoint or Tune trial whose
+saved config lacks it, because it was saved before the recipe recorded the
+sampling mode, is refused; start a new run instead.
 
 Each sampling call owns its sample requests: they carry a tag unique to the
-call, and every exit from the call, including an exception, waits for every
-request still in flight to return or fail and discards their results. No
+call. A call that meets its quota or loses every runner has no request in
+flight when it returns. A call that an exception ends waits a bounded time
+for its requests in flight to return or fail and discards their results; if
+a request is still in flight when that wait ends, or a failed fetch retires
+none, the call raises `UnretiredSampleCallsError` naming the runners whose
+requests it did not receive, chained to the original exception. No
 reply counts toward another call's quota. The row quota counts the rows of
 the returned episodes, while the sampling metrics of every returned call
 count once, separately from the quota. Refilling ends when the quota is met
@@ -809,11 +816,16 @@ sampler adds no retry, wait, or shortage type of its own. Because every
 call has returned or failed before the sampler returns, no call is in
 flight while the training step installs weights.
 
-Weights are fixed while an iteration samples, and each slot's episodes form
-one stream keyed by its local episode index. An episode at a given slot and
-index therefore has the same content in either sampling mode when it is
-reserved under the same curriculum stage. The stage, and with it the root
-distribution, is assigned at reservation and depends on runner timing near
+Each slot's root draws form one stream keyed by its local episode index, so
+the root at a given slot and index depends only on that index and the stage
+reserved for it. The rest of the episode also depends on the runner's
+action sampling state, which every earlier episode of the slot advances,
+and on the weights acting it, which change at update boundaries that fall
+at different indices in the two modes. The two modes therefore produce the
+same episode at a slot and index only when the weights stay fixed and the
+slot's earlier episodes match, as in a fixed-weight comparison of the two
+samplers, and when the index is reserved under the same stage. The stage,
+and with it the root distribution, is assigned at reservation and depends on runner timing near
 a promotion, as described below. How many indices receive the previous
 stage depends on how far faster runners have advanced, in continuous
 sampling across calls and in lockstep sampling within a round. Neither mode makes a seeded multi-runner run reproduce its stages or

@@ -5,6 +5,7 @@ checkpoint, which ends the trial; a fresh driver resumes it from that
 checkpoint, and the resumed learners update and save matching weights.
 """
 
+import json
 import os
 from pathlib import Path
 import sys
@@ -149,9 +150,25 @@ def refuse_invalid_corpus(scratch):
             assert "cannot verify correction checkpoint" in expect_refusal(
                 lambda: restore(scratch), CorrectionTuneRestoreError
             )
+        # A run saved before the recipe recorded its sampling mode would
+        # resume under the current default.
+        state_file, = experiment.glob("experiment_state-*.json")
+        state = json.loads(original[state_file.name])
+        for trial in state["trial_data"]:
+            trial_state = json.loads(trial[0])
+            del trial_state["config"]["continuous_sampling"]
+            trial[0] = json.dumps(trial_state)
+        state_file.write_text(json.dumps(state))
+        try:
+            assert "predates its recorded sampling mode" in expect_refusal(
+                lambda: restore(scratch), CorrectionTuneRestoreError
+            )
+        finally:
+            state_file.write_bytes(original[state_file.name])
         tune_restore.assert_not_called()
         assert snapshots() == original
-    print("Tune refused corpus changes and an unpublished checkpoint identity", flush=True)
+    print("Tune refused corpus changes, an unpublished checkpoint identity, and an unrecorded "
+          "sampling mode", flush=True)
 
 
 def resume(scratch):

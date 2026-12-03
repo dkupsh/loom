@@ -26,7 +26,7 @@ from .runner import CorrectionPPO
 from .sampling import (
     CorrectionSampleTimeoutError,
     register_sampling_source,
-    require_untimed_sampling,
+    require_resumable_sampling,
 )
 from .tracking import CorrectionWandbCallback
 from .training_state import require_correction_checkpoint
@@ -122,7 +122,7 @@ def restore_correction_tuner(
             # Tune saves a run that a Stopper or nothing ends with an empty criterion.
             require_stop_criterion(trial["stopping_criterion"])
             # Tune re-adds finished and skipped trials and validates their configs.
-            require_untimed_sampling(config["sample_timeout_s"], saved=True)
+            require_resumable_sampling(config)
             saved_store = Path(config["_checkpoint_blob_store"]).resolve(strict=True)
             if saved_store != trusted_store:
                 raise ValueError("saved trial uses a different checkpoint BlobStore")
