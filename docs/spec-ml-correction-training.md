@@ -671,6 +671,15 @@ the running cluster, which would otherwise wait for placement until the
 time budget ends. The configured runner count fixes the logical slots of
 the run, see below.
 
+A run on one host at a fixed per-runner thread count reproduces its
+episodes and trained weights. The rollout forward's floating-point results
+depend on the CPU kernel set and the thread count, so a run whose runners
+span hosts with different kernel sets (for example AVX-512 and AVX2), or
+that changes the thread count, agrees with it only up to floating-point
+differences in the forward's outputs, such as action log-probabilities;
+the sampled actions matched in every probe. Training does not require
+bit-reproducibility across hosts, and the recipe adds no mechanism for it.
+
 When acting, the env runner's RLModule scores anchors, samples one, obtains
 that anchor's candidate set from `loomml._core` on the observation copy, and
 samples its value, as the contract's
