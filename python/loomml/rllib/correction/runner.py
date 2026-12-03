@@ -47,6 +47,7 @@ from .connectors import (
     WholeEpisodeLearnerGroup,
     WholeEpisodeLossMask,
     require_complete_episodes,
+    require_no_policies_to_train,
     whole_episode_ppo_loss,
 )
 from .cursors import COMPONENT_EPISODE_CURSORS, CorrectionEpisodeCursors
@@ -708,6 +709,8 @@ class CorrectionPPOConfig(PPOConfig):
     def build_learner_group(
         self, *, env=None, spaces=None, rl_module_spec=None, placement_group=None
     ):
+        # Before the module spec or the group copies the config.
+        require_no_policies_to_train(self.policies_to_train)
         require_sampling_source(self)
         if rl_module_spec is None:
             rl_module_spec = self.get_multi_rl_module_spec(env=env, spaces=spaces)
@@ -716,6 +719,7 @@ class CorrectionPPOConfig(PPOConfig):
         )
 
     def build_learner(self, **kwargs):
+        require_no_policies_to_train(self.policies_to_train)
         require_sampling_source(self)
         return super().build_learner(**kwargs)
 

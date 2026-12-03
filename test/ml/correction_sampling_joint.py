@@ -11,6 +11,7 @@ import pickle
 import shutil
 import subprocess
 import sys
+from threading import Lock
 from time import monotonic, sleep
 from unittest.mock import patch
 
@@ -329,6 +330,18 @@ def expect_refusal(call, error_type=ValueError):
     raise AssertionError("expected a refusal")
 
 
+class UnpicklableFilter:
+    """A policies_to_train filter that owns a lock, so that neither pickle nor
+    deepcopy can copy it, and that fails if a learner consults it."""
+
+    def __init__(self):
+        self.lock = Lock()
+
+    def __call__(self, *args):
+        with self.lock:
+            raise AssertionError("a correction learner consulted policies_to_train")
+
+
 def check_seal(config, directory, environment_config, other_config, binding):
     def seal(target, env_config=environment_config, curriculum=binding):
         return target.seal_sampling(
@@ -390,12 +403,16 @@ def check_seal(config, directory, environment_config, other_config, binding):
     assert "custom learner connectors" in expect_refusal(
         lambda: custom_connector.build_learner_connector(OBSERVATION_SPACE, ACTION_SPACE)
     )
-    # Validation and every learner build refuse policies_to_train.
-    with_filter = config.copy().multi_agent(policies_to_train=[DEFAULT_MODULE_ID])
-    assert "policies_to_train" in expect_refusal(with_filter.validate)
-    assert "policies_to_train" in expect_refusal(lambda: with_filter.build_learner(
-        spaces={DEFAULT_MODULE_ID: (OBSERVATION_SPACE, ACTION_SPACE)}
-    ))
+    # Validation and every construction refuse policies_to_train before they
+    # copy the config, which a filter that owns a lock would break.
+    with_filter = config.copy().multi_agent(policies_to_train=UnpicklableFilter())
+    spaces = {DEFAULT_MODULE_ID: (OBSERVATION_SPACE, ACTION_SPACE)}
+    for construct in (
+        with_filter.validate,
+        lambda: with_filter.build_learner(spaces=spaces),
+        lambda: with_filter.build_learner_group(spaces=spaces),
+    ):
+        assert "policies_to_train" in expect_refusal(construct)
     expect_refusal(config.copy().environment("CartPole-v1").build_learner_group)
     unchecked_start = config.copy().rl_module(rl_module_spec=RLModuleSpec(
         module_class=ActorWithTestValues, load_state_path="unchecked-module",

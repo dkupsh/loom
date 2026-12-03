@@ -1,5 +1,6 @@
 """Correction's learner-side episode and batch boundary."""
 
+from copy import copy
 from dataclasses import dataclass
 from math import ceil
 
@@ -26,6 +27,33 @@ from .sampling import require_sampling_source
 
 class CorrectionTrainingInputError(ValueError):
     """A training setting that correction training refuses."""
+
+
+def require_no_policies_to_train(policies_to_train):
+    """Correction trains its single module and supports no policies_to_train.
+
+    Validation, the config's learner and learner group builders, and each
+    module change run this rule before they copy or change anything.
+    """
+    if policies_to_train is not None:
+        raise CorrectionTrainingInputError(
+            "correction training trains its single module and does not support "
+            "policies_to_train"
+        )
+
+
+def without_policies_to_train(config):
+    """A deep copy of the config without the policies_to_train correction ignores.
+
+    The filter is cleared on a shallow snapshot first, so the deep copy never
+    reaches it.
+    """
+    if config.policies_to_train is None:
+        return config
+    snapshot = copy(config)
+    # Bypass the frozen-config gate: the snapshot is private to this copy.
+    object.__setattr__(snapshot, "policies_to_train", None)
+    return snapshot.copy()
 
 
 def configured_minibatch_size(config, minibatch_size=None):
@@ -197,6 +225,18 @@ class WholeEpisodeLearnerGroup(LearnerGroup):
             learner_collective_timeout_s=collective_timeout_s(config.minibatch_size)
         )
         super().__init__(config=config, **kwargs)
+
+    def get_ctor_args_and_kwargs(self):
+        args, kwargs = super().get_ctor_args_and_kwargs()
+        return args, {**kwargs, "config": without_policies_to_train(kwargs["config"])}
+
+    def add_module(self, *, new_should_module_be_updated=None, **kwargs):
+        require_no_policies_to_train(new_should_module_be_updated)
+        return super().add_module(new_should_module_be_updated=new_should_module_be_updated, **kwargs)
+
+    def remove_module(self, module_id, *, new_should_module_be_updated=None):
+        require_no_policies_to_train(new_should_module_be_updated)
+        return super().remove_module(module_id, new_should_module_be_updated=new_should_module_be_updated)
 
     def update(self, *, episodes=None, minibatch_size=None, **kwargs):
         if episodes is None:

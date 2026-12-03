@@ -18,7 +18,13 @@ from torch.nn import functional as F
 
 from loomml.env.correction import QUALITY_TARGET_PRESENT
 
-from .connectors import CorrectionTrainingInputError, PadPPOEpoch, configured_minibatch_size
+from .connectors import (
+    CorrectionTrainingInputError,
+    PadPPOEpoch,
+    configured_minibatch_size,
+    require_no_policies_to_train,
+    without_policies_to_train,
+)
 from .diagnostics import GRADIENT_ROWS, log_memory
 from .gradient_channels import OUTCOME_CHANNELS, project_outcome_channels
 from .learner_diagnostics import log_learner_rows
@@ -44,6 +50,7 @@ _POLICIES_TO_TRAIN_STATE = "should_module_be_updated"
 
 
 def validate_training_inputs(config):
+    require_no_policies_to_train(config.policies_to_train)
     if config.gamma != 1:
         raise CorrectionTrainingInputError("correction training requires gamma = 1")
     if config._torch_lr_scheduler_classes is not None:
@@ -61,17 +68,6 @@ def validate_training_inputs(config):
             "correction training requires a positive minibatch size: its passes, "
             "padding, and host memory are planned per minibatch"
         )
-    if config.policies_to_train is not None:
-        raise CorrectionTrainingInputError(
-            "correction training trains its single module and does not support "
-            "policies_to_train"
-        )
-
-
-def _without_policies_to_train(config):
-    if config.policies_to_train is None:
-        return config
-    return config.copy(copy_frozen=False).multi_agent(policies_to_train=None)
 
 
 class MinibatchScale(NamedTuple):
@@ -194,7 +190,8 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
         self._summed = {}
 
     def build(self):
-        validate_training_inputs(self.config)
+        # Per-module overrides apply to the single correction module.
+        validate_training_inputs(self.config.get_config_for_module(DEFAULT_MODULE_ID))
         super().build()
         LEARNER_MEMORY.reserve(self._device)
         # A checkpoint before the first update still carries the controls
@@ -214,13 +211,17 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
         state.pop(_POLICIES_TO_TRAIN_STATE, None)
         return state
 
-    def set_state(self, state):
-        # A state saved by an earlier learner may still carry one.
-        super().set_state({key: value for key, value in state.items() if key != _POLICIES_TO_TRAIN_STATE})
-
     def get_ctor_args_and_kwargs(self):
         args, kwargs = super().get_ctor_args_and_kwargs()
-        return args, {**kwargs, "config": _without_policies_to_train(kwargs["config"])}
+        return args, {**kwargs, "config": without_policies_to_train(kwargs["config"])}
+
+    def add_module(self, *, new_should_module_be_updated=None, **kwargs):
+        require_no_policies_to_train(new_should_module_be_updated)
+        return super().add_module(new_should_module_be_updated=new_should_module_be_updated, **kwargs)
+
+    def remove_module(self, module_id, *, new_should_module_be_updated=None):
+        require_no_policies_to_train(new_should_module_be_updated)
+        return super().remove_module(module_id, new_should_module_be_updated=new_should_module_be_updated)
 
     def _get_optimizer_state(self):
         # Keep the dtype and shape of every buffer, including Adam's scalar step tensor.
@@ -357,7 +358,6 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
         return super().micro_batch_error(error, micro_batch)
 
     def configure_optimizers_for_module(self, module_id, config=None):
-        validate_training_inputs(config)
         module = self.module[module_id].unwrapped()
         outcome_params = list(module.outcomes.parameters())
         compatibility_params = list(module.actor.core.hardware_compatibility.parameters())

@@ -6,8 +6,8 @@ import gc
 import os
 import time
 from pathlib import Path
+import pickle
 import sys
-from threading import Lock
 import weakref
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -29,17 +29,19 @@ import ray.rllib.core.learner.torch.torch_learner as torch_learner
 from ray.rllib.algorithms.ppo.torch.ppo_torch_learner import PPOTorchLearner
 from ray.rllib.core import COMPONENT_LEARNER, COMPONENT_RL_MODULE, DEFAULT_MODULE_ID
 from ray.rllib.core.columns import Columns
+from ray.rllib.utils.checkpoints import Checkpointable
 from ray.rllib.utils.spaces import graph_space_utils
 from ray.rllib.utils.spaces.ragged import RaggedBatch
 from torch.nn import functional as F
 
 from correction_actor_joint import actor_cases
 from correction_learner_joint import recipe, sample_episode
+from correction_sampling_joint import UnpicklableFilter
 from loomml.env.correction import ACTION_SPACE, OBSERVATION_SPACE, QUALITY_TARGET_PRESENT
 from loomml.rllib.correction.gradient_channels import OUTCOME_CHANNELS
 from loomml.rllib.correction import memory
 from loomml.rllib.correction.connectors import CorrectionTrainingInputError, balanced_shards
-from loomml.rllib.correction.memory import HostMemoryBudget, LearnerMemoryError
+from loomml.rllib.correction.memory import HostMemoryBudget, LearnerMemoryError, LearnerPass
 from loomml.rllib.correction.observation_deltas import ColumnDelta, encode_episode_observations
 from loomml.rllib.correction.learner import (
     PPO_LOSS_WEIGHTING,
@@ -345,29 +347,48 @@ def check_update(config):
 
 
 def _install_filter(learner):
-    """Install, after the build, a filter that fails if it is consulted and
-    that no pickle can serialize."""
-    lock = Lock()
+    learner.config.multi_agent(policies_to_train=UnpicklableFilter())
 
-    def consulted(*args):
-        with lock:
-            raise AssertionError("a correction learner consulted policies_to_train")
 
-    learner.config.multi_agent(policies_to_train=consulted)
+def _refused_module_changes(owner, module_id):
+    """Module changes that would install a filter, each refused."""
+    refusals = []
+    for change in (
+        lambda: owner.add_module(
+            module_id=f"{module_id}_added", module_spec=None,
+            new_should_module_be_updated=UnpicklableFilter(),
+        ),
+        lambda: owner.remove_module(module_id, new_should_module_be_updated=UnpicklableFilter()),
+    ):
+        try:
+            change()
+        except CorrectionTrainingInputError as error:
+            refusals.append(str(error))
+    return len(refusals) == 2 and all("policies_to_train" in refusal for refusal in refusals)
 
 
 def _without_filter(learner):
     """The learner's state and constructor arguments omit its installed filter,
-    and a restored legacy filter is discarded."""
-    installed = learner.config.policies_to_train
+    and a module change that would install one is refused before it changes
+    the learner."""
     _, kwargs = learner.get_ctor_args_and_kwargs()
-    learner.set_state({"should_module_be_updated": lambda *args: False})
     return (
-        installed is not None,
+        learner.config.policies_to_train is not None,
         "should_module_be_updated" not in learner.get_state(),
         kwargs["config"].policies_to_train is None,
-        learner.config.policies_to_train is installed,
+        _refused_module_changes(learner, DEFAULT_MODULE_ID),
+        set(learner.module.keys()) == {DEFAULT_MODULE_ID},
     )
+
+
+def _saved_policies_to_train(checkpoint):
+    """policies_to_train in each constructor config a checkpoint saved."""
+    saved = []
+    for path in sorted(checkpoint.rglob(Checkpointable.CLASS_AND_CTOR_ARGS_FILE_NAME)):
+        _, kwargs = pickle.loads(path.read_bytes())["ctor_args_and_kwargs"]
+        if "config" in kwargs:
+            saved.append(kwargs["config"].policies_to_train)
+    return saved
 
 
 def _direct_updates(episodes):
@@ -454,8 +475,8 @@ def _track_pass_lifetimes(learner):
         return start
 
     ColumnDelta.materialize = recorded
-    memory.materialize_on_device = starting("value", memory.materialize_on_device)
-    torch_learner.materialize_on_device = starting("training", torch_learner.materialize_on_device)
+    memory.materialize_on_device = starting(LearnerPass.VALUE, memory.materialize_on_device)
+    torch_learner.materialize_on_device = starting(LearnerPass.TRAINING, torch_learner.materialize_on_device)
     # One row per part: a shard is several value parts and a minibatch
     # several training micro-batches, so a part that outlives its pass is
     # still alive when the next one starts.
@@ -479,7 +500,7 @@ def _pass_lifetimes(learner):
     return Counter(kind for kind, _ in tracker.rebuilding), tracker.outlived
 
 
-def check_one_pass_rebuilt(config, episodes):
+def check_one_pass_rebuilt(config, episodes, scratch):
     """Each learner releases a value part or a training micro-batch, its
     device copy, and the rows it rebuilt, before it builds the next."""
     # One minibatch per rank, in episode order: the longer shard's later rows
@@ -507,12 +528,26 @@ def check_one_pass_rebuilt(config, episodes):
             result.get()
         group.update(episodes=episodes, shuffle_batch_per_epoch=False)
         receipts = [result.get() for result in group.foreach_learner(_pass_lifetimes)]
+
+        # A checkpoint saved with a filter on the group and on its learners
+        # carries none, and the group refuses a module change that would
+        # install one.
+        assert _refused_module_changes(group, DEFAULT_MODULE_ID)
+        group.config.multi_agent(policies_to_train=UnpicklableFilter())
+        try:
+            checkpoint = Path(group.save_to_path(scratch / "learner-group-checkpoint"))
+        finally:
+            group.config.multi_agent(policies_to_train=None)
+        saved = _saved_policies_to_train(checkpoint)
+        assert len(saved) == 2 and saved == [None, None], saved
+        print("A checkpoint saved with filters installed carries none", flush=True)
     finally:
         group.shutdown()
     for _, outlived in receipts:
         assert not outlived, outlived
     assert any(
-        rebuilding["value"] >= 2 and rebuilding["training"] >= 2 for rebuilding, _ in receipts
+        rebuilding[LearnerPass.VALUE] >= 2 and rebuilding[LearnerPass.TRAINING] >= 2
+        for rebuilding, _ in receipts
     ), receipts
     print("Each learner held the rebuilt rows and device copies of one pass at a time", flush=True)
 
@@ -584,7 +619,7 @@ def main(fixture, scratch):
             include_dashboard=False, _temp_dir=f"/proc/{os.getpid()}/fd/{fd}/ray",
         )
         episodes = check_update(config)
-        check_one_pass_rebuilt(config, episodes)
+        check_one_pass_rebuilt(config, episodes, scratch)
         check_failures_end_the_learner_group(config, episodes)
     finally:
         ray.shutdown()
