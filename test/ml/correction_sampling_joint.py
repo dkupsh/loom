@@ -46,6 +46,7 @@ from ray.rllib.utils.metrics import (
     ALL_MODULES, LEARNER_RESULTS, NUM_ENV_STEPS_TRAINED_LIFETIME, WEIGHTS_SEQ_NO,
 )
 from ray.rllib.utils.spaces.ragged import RaggedBatch
+from ray.rllib.utils.torch_utils import materialize_on_device
 from ray.train._internal.storage import StorageContext
 
 from loomml._core import BlobStore, correction as native
@@ -71,9 +72,8 @@ from loomml.rllib.correction.cursors import (
 )
 from loomml.rllib.correction.distribution import CANDIDATE_SET, CorrectionActionDistribution
 from loomml.rllib.correction.learner import PPO_LOSS_WEIGHTING, CorrectionPPOTorchLearner
-from loomml.rllib.correction.memory import select_rows
 from loomml.rllib.correction.module import CorrectionRLModule
-from loomml.rllib.correction.observation_deltas import ColumnDelta, materialize_row
+from loomml.rllib.correction.observation_deltas import ColumnDelta
 from loomml.rllib.correction.runner import CorrectionEnvRunner, CorrectionPPO, CorrectionPPOConfig
 from loomml.rllib.correction import sampling
 from loomml.rllib.correction.sampling import CorrectionCurriculumBinding
@@ -459,6 +459,11 @@ def sample_and_check_runner(runner):
     return episodes
 
 
+def whole(row):
+    """A stored or batched observation row as a whole array."""
+    return np.asarray(row.materialize() if isinstance(row, ColumnDelta) else row)
+
+
 def check_stored_observations(episode, emitted):
     """The runner's stored deltas restore every observation's emitted bytes.
 
@@ -473,7 +478,7 @@ def check_stored_observations(episode, emitted):
         assert rows.keys() == emitted[index, t].keys()
         for key, expected in emitted[index, t].items():
             stored = rows[key][t]
-            actual = np.asarray(materialize_row(stored))
+            actual = whole(stored)
             assert actual.dtype == expected.dtype and actual.shape == expected.shape, key
             assert actual.tobytes() == expected.tobytes(), key
             if t and isinstance(columns[key], RaggedBatch):
@@ -497,7 +502,7 @@ def check_batch(config, episodes):
         observations = episode.get_observations()
         np.testing.assert_array_equal(observations["global"][:, 1], np.arange(len(episode) + 1))
         assert [
-            np.asarray(materialize_row(row))[-1] for row in observations["node_fan_in"]
+            whole(row)[-1] for row in observations["node_fan_in"]
         ] == list(range(len(episode) + 1))
 
     module = config.get_multi_rl_module_spec(spaces={
@@ -510,9 +515,7 @@ def check_batch(config, episodes):
 
     with patch.object(native, "candidate_set", side_effect=AssertionError("learner rebuilt support")):
         batch = connector(rl_module=module, batch={}, episodes=episodes)[DEFAULT_MODULE_ID]
-        module[DEFAULT_MODULE_ID].forward_train(
-            select_rows(batch, range(len(batch[Columns.LOSS_MASK])), "cpu")
-        )
+        module[DEFAULT_MODULE_ID].forward_train(materialize_on_device(batch))
     assert all(batch[Columns.LOSS_MASK])
     inputs = batch[Columns.ACTION_DIST_INPUTS]
     assert isinstance(inputs["anchor"], RaggedBatch)
@@ -530,7 +533,7 @@ def check_batch(config, episodes):
         for t in range(n):
             anchor, value = batch[Columns.ACTIONS][row].tolist()
             recorded = episode.get_extra_model_outputs(Columns.ACTION_DIST_INPUTS, t)
-            raw = {key: np.asarray(materialize_row(column[t])) for key, column in obs.items()}
+            raw = {key: whole(column[t]) for key, column in obs.items()}
             expected = native.candidate_set(raw, anchor)
             assert inputs["anchor"][row].dtype == inputs["value"][row].dtype == torch.float32
             assert inputs["anchor"][row].numel() == np.count_nonzero(raw["node_movable"] == 1)

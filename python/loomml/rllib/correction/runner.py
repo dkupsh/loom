@@ -60,6 +60,7 @@ from .learner import (
     PPO_LOSS_WEIGHTING,
     _KL_COEFFICIENT_FLOOR,
     CorrectionPPOTorchLearner,
+    CorrectionTrainingInputError,
     validate_training_inputs,
 )
 from .module import CorrectionRLModule
@@ -155,6 +156,11 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
             raise ValueError("correction sampling requires a separate Ray actor")
         if config.num_gpus_per_env_runner != 0:
             raise ValueError("correction env runners require zero GPUs")
+        if not config.episodes_to_numpy:
+            raise CorrectionTrainingInputError(
+                "correction env runners store each complete episode's observations as "
+                "NumPy deltas, so they require episodes_to_numpy"
+            )
         # The fork can leave inherited visibility unchanged for zero-device
         # actors. Set it here in the isolated process before module creation.
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
@@ -687,16 +693,6 @@ class CorrectionPPOConfig(PPOConfig):
             or not self.restart_failed_sub_environments
         ):
             raise ValueError("correction PPO requires complete-episode CPU env runners")
-        if not self.episodes_to_numpy:
-            raise ValueError(
-                "correction env runners store each complete episode's observations as "
-                "NumPy deltas, so they require episodes_to_numpy"
-            )
-        if self._learner_connector is not None:
-            raise ValueError(
-                "correction PPO refuses custom learner connectors: only its own "
-                "learner pipeline reads the delta-stored episode observations"
-            )
         if (
             not self.enable_rl_module_and_learner
             or not self.enable_env_runner_and_connector_v2
@@ -724,6 +720,12 @@ class CorrectionPPOConfig(PPOConfig):
         return super().build_learner(**kwargs)
 
     def build_learner_connector(self, input_observation_space, input_action_space, device=None):
+        # Every learner builds its connector here.
+        if self._learner_connector is not None:
+            raise CorrectionTrainingInputError(
+                "correction PPO refuses custom learner connectors: only its own "
+                "learner pipeline reads the delta-stored episode observations"
+            )
         pipeline = super().build_learner_connector(
             input_observation_space, input_action_space, device=device
         )

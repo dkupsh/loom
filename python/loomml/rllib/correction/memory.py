@@ -13,8 +13,9 @@ import torch
 from ray.rllib.core.columns import Columns
 from ray.rllib.utils.spaces import graph_space_utils
 from ray.rllib.utils.spaces.ragged import RaggedBatch
+from ray.rllib.utils.torch_utils import materialize_on_device
 
-from .observation_deltas import ColumnDelta, materialize_row
+from .observation_deltas import ColumnDelta
 
 
 # The learner process allocates CUDA memory in expandable segments. A
@@ -313,30 +314,27 @@ def configure_learner_allocator():
     os.environ[ALLOCATOR_ENVIRONMENT] = ALLOCATOR_SETTING
 
 
-def select_rows(batch, rows, device=None):
-    """Select the given rows of a column batch.
-
-    Given a device, materialize each selected observation row and copy the
-    rows there. Without one, the observation rows keep their stored form.
-    """
+def select_rows(batch, rows):
+    """Select the given rows of a column batch, in their stored form."""
     index = torch.as_tensor(rows, dtype=torch.long)
 
     def select(column):
         if column is None:
             return None
         if isinstance(column, RaggedBatch):
-            selected = column[rows]
-            if device is None:
-                return selected
-            return selected.map(lambda row: materialize_row(row).to(device))
-        selected = column[index.to(column.device)]
-        return selected if device is None else selected.to(device)
+            return column[rows]
+        return column[index.to(column.device)]
 
     return {key: graph_space_utils.map_structure(select, value) for key, value in batch.items()}
 
 
 class ValueBatches:
-    """Split GAE's value computation into passes that fit the learner device."""
+    """Split GAE's value computation into passes that fit the learner device.
+
+    Each part's observation rows are materialized on the learner device when
+    the part is built. GAE computes one part's values before it asks for the
+    next, so the part is cleared then, before the next one is built.
+    """
 
     def __init__(self, device, host_rows, budget=LEARNER_MEMORY):
         self.device = device
@@ -350,6 +348,10 @@ class ValueBatches:
         parts = self.budget.partition(
             observations, rows, LearnerPass.VALUE, self.device, self.host_rows
         )
-        for part in parts:
-            self.current = graph_size(observations, part)
-            yield select_rows({Columns.OBS: observations}, part, self.device)
+        for rows_of_part in parts:
+            self.current = graph_size(observations, rows_of_part)
+            part = materialize_on_device(
+                select_rows({Columns.OBS: observations}, rows_of_part), self.device
+            )
+            yield part
+            part.clear()

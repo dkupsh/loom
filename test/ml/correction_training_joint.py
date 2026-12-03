@@ -1,6 +1,7 @@
 """Compare the shipped two-rank correction update with unpadded PPO."""
 
 from collections import Counter
+from contextlib import contextmanager
 import os
 import time
 from pathlib import Path
@@ -30,7 +31,10 @@ from correction_actor_joint import actor_cases
 from correction_learner_joint import recipe, sample_episode
 from loomml.env.correction import ACTION_SPACE, OBSERVATION_SPACE, QUALITY_TARGET_PRESENT
 from loomml.rllib.correction.gradient_channels import OUTCOME_CHANNELS
+from loomml.rllib.correction import memory
+from loomml.rllib.correction.connectors import balanced_shards
 from loomml.rllib.correction.memory import HostMemoryBudget, LearnerMemoryError
+from loomml.rllib.correction.observation_deltas import encode_episode_observations
 from loomml.rllib.correction.learner import (
     PPO_LOSS_WEIGHTING,
     CorrectionPPOTorchLearner,
@@ -266,12 +270,33 @@ def check_update(config):
         for index, (obs, rewards, quality) in enumerate(zip(
             actor_cases(), ([0.2, -0.6, 1.5], [0.8, -0.2]), (None, 0.75), strict=True
         )):
-            episodes.append(sample_episode(module, obs, rewards, quality, episode_index=index))
+            episode = sample_episode(module, obs, rewards, quality, episode_index=index)
+            # Train on episodes in the form the env runners store.
+            encode_episode_observations(episode)
+            episodes.append(episode)
 
-        # A batch above the host memory budget is refused before any shard is
-        # built, so neither learner computes anything.
-        with patch("loomml.rllib.correction.connectors.LEARNER_HOST_MEMORY",
-                   HostMemoryBudget(held_fraction=1e-9)):
+        # The host budget holds the stored batch's copies and one rebuilt pass
+        # per learner. One byte less is refused before any shard is built, so
+        # neither learner computes anything; the exact budget trains.
+        shards = balanced_shards(episodes, 2)
+        driver = memory.resident_observation_bytes(episodes)
+        stored = driver + 2 * sum(map(memory.serialized_observation_bytes, shards))
+        rebuilt = sum(
+            memory.rebuilt_pass_bytes(shard, memory.rebuilt_pass_rows(config)) for shard in shards
+        )
+        assert rebuilt > 0
+
+        @contextmanager
+        def host_budget(limit):
+            available = SimpleNamespace(available=limit - driver)
+            with (
+                patch("loomml.rllib.correction.connectors.LEARNER_HOST_MEMORY",
+                      HostMemoryBudget(held_fraction=1.0)),
+                patch.object(memory, "psutil", SimpleNamespace(virtual_memory=lambda: available)),
+            ):
+                yield
+
+        with host_budget(stored + rebuilt - 1):
             try:
                 group.update(episodes=episodes, num_epochs=2, shuffle_batch_per_epoch=False)
             except LearnerMemoryError as error:
@@ -281,7 +306,8 @@ def check_update(config):
         assert all(not visits for visits, _, _ in
                    (result.get() for result in group.foreach_learner(_receipt)))
 
-        group.update(episodes=episodes, num_epochs=2, shuffle_batch_per_epoch=False)
+        with host_budget(stored + rebuilt):
+            group.update(episodes=episodes, num_epochs=2, shuffle_batch_per_epoch=False)
         receipts = [result.get() for result in group.foreach_learner(_receipt)]
         assert sorted([len(rows) for rows in visits] for visits, _, _ in receipts) == [
             [2, 0, 2, 0], [2, 1, 2, 1],

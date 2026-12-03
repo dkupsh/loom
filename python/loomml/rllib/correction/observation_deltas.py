@@ -7,14 +7,12 @@ from it is a `ColumnDelta`; a column equal to it is the first observation's
 array itself. The fixed-width `global` column stays whole.
 
 The episodes keep this form from the env runner through the driver to the
-learners. A row is whole only while one learner pass computes it: the
-learner materializes a training micro-batch's rows as it copies them to its
-device, and GAE's value passes materialize each part's rows with
-`materialize_row`.
+learners. A row is whole only while one learner pass computes it: the fork's
+`materialize_on_device` materializes the rows of one training micro-batch or
+one GAE value part as it copies them to the learner device.
 """
 
 import numpy as np
-import torch
 from ray.rllib.utils.spaces.ragged import DeferredRow, RaggedBatch
 
 
@@ -78,7 +76,3 @@ def encode_episode_observations(episode):
     # further steps, and the cache would otherwise carry a full copy.
     episode._last_added_observation = None
 
-
-def materialize_row(row):
-    """The full tensor of one batch row, which may be a `ColumnDelta`."""
-    return torch.from_numpy(row.materialize()) if isinstance(row, ColumnDelta) else row

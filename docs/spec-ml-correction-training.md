@@ -542,7 +542,10 @@ allocator's limit, less what the learner holds, is a `LearnerMemoryError`.
 The learner admits every row of its batch for both passes before the first
 value pass, and checks each minibatch's partition before its first
 micro-batch. A learner without a CUDA device computes a minibatch at once,
-and its value passes hold at most one minibatch's rows each.
+and its value passes hold at most one minibatch's rows each. Correction
+training refuses a minibatch size below one, which RLlib would read as one
+minibatch of the whole batch: the passes, the epoch padding, and the host
+memory plan all count rows per minibatch.
 Micro-batches hold only real transitions; padding rows contribute no loss
 and are never computed, except one masked row on a rank that holds only
 padding, so that its distributed gradient reduction still runs.
@@ -678,17 +681,26 @@ would otherwise carry a full copy.
 
 Episodes keep this form from the runner through the driver and the object
 store to the learners. A row is whole only while one learner pass computes
-it. The training micro-batches keep their rows encoded, and the fork's
-learner materializes one micro-batch's rows as it copies them to the device,
-just before computing it. Each GAE value part materializes its rows as it
-copies them to the device. The fork's ragged batch carries an encoded row as
-a `DeferredRow`, which batching, slicing, and tensor conversion pass through
-unchanged; tensor conversion refuses a deferred row outside a ragged batch.
-Row sizes for the memory plans and the work-balanced shards come from the
-stored lengths without materializing a row. The first observation's ragged
-arrays become read-only when the runner encodes the episode, since its later
-rows read them. Correction PPO refuses `episodes_to_numpy=False` and custom
-learner connectors, which would see the encoded observations.
+it. The fork's `materialize_on_device` is the one place that materializes a
+deferred row, on any device or on the host. The training micro-batches keep
+their rows encoded until the learner copies one micro-batch to its device,
+just before computing it, and GAE builds each value part on the device the
+same way. The learner releases each micro-batch's copy, and GAE's value
+batches clear each part, before the next one is built, so a learner holds
+the rebuilt rows of at most one pass. The fork's ragged batch carries an
+encoded row as a `DeferredRow`, which batching, slicing, and tensor
+conversion pass through unchanged; tensor conversion refuses a deferred row
+outside a ragged batch. Row sizes for the memory plans and the
+work-balanced shards come from the stored lengths without materializing a
+row. The first observation's ragged arrays become read-only when the runner
+encodes the episode, since its later rows read them.
+
+Only the correction pipeline reads the encoded observations. A correction
+env runner refuses `episodes_to_numpy=False`, whose episodes it would not
+encode. Where every learner builds its connector, the configuration refuses
+a custom learner connector, and every learner refuses a callable
+`policies_to_train`, which would read the batch before its rows are
+materialized; there is one correction policy to train.
 
 When acting, the env runner's RLModule scores anchors, samples one, obtains
 that anchor's candidate set from `loomml._core` on the observation copy, and

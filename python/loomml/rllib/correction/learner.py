@@ -41,17 +41,33 @@ _QUALITY = OutcomeChannel.QUALITY
 PPO_LOSS_WEIGHTING = "correction_ppo_loss_weighting"
 
 
+class CorrectionTrainingInputError(ValueError):
+    """A training setting that correction training refuses."""
+
+
 def validate_training_inputs(config):
     if config.gamma != 1:
-        raise ValueError("correction training requires gamma = 1")
+        raise CorrectionTrainingInputError("correction training requires gamma = 1")
     if config._torch_lr_scheduler_classes is not None:
-        raise ValueError("correction training requires the RLlib learning-rate schedule")
+        raise CorrectionTrainingInputError(
+            "correction training requires the RLlib learning-rate schedule"
+        )
     if (
         config.input_ != "sampler"
         or config.input_config
         or config.off_policy_estimation_methods
     ):
-        raise ValueError("correction training requires online sampler input")
+        raise CorrectionTrainingInputError("correction training requires online sampler input")
+    if type(config.minibatch_size) is not int or config.minibatch_size < 1:
+        raise CorrectionTrainingInputError(
+            "correction training requires a positive minibatch size: its passes, "
+            "padding, and host memory are planned per minibatch"
+        )
+    if callable(config.policies_to_train):
+        raise CorrectionTrainingInputError(
+            "correction training trains its one policy and refuses a policies_to_train "
+            "filter, which would read the delta-stored observations"
+        )
 
 
 class MinibatchScale(NamedTuple):

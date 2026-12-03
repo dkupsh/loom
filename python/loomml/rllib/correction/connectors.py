@@ -61,9 +61,6 @@ class PadPPOEpoch(ConnectorV2):
         self.padded_rows = None
 
     def __call__(self, *, batch, **kwargs):
-        if not self.minibatch_size:
-            return batch
-
         # One trainable module per rank. Pad after GAE and any outcome
         # connectors so synthetic rows never enter trajectory computations.
         module_id, = batch
@@ -153,7 +150,7 @@ def balanced_shards(episodes, num_shards):
 
 def epoch_rows(rows, minibatch_size):
     """The next multiple of the minibatch size that holds `rows` rows."""
-    return ceil(rows / minibatch_size) * minibatch_size if minibatch_size else rows
+    return ceil(rows / minibatch_size) * minibatch_size
 
 
 @dataclass
