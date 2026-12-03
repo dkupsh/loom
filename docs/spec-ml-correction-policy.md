@@ -419,11 +419,12 @@ scalar readouts reduce each row, and segments reduce in original local arc
 or node order with `segment_reduce`. The added panel rows are internal to
 the projection. The scripted archive always computes this way, and so does
 every eager CPU forward unless its caller opts into rollout kernels. Only
-an env runner opts in, for the forwards of its sampling, through the
-actor's `rollout_kernels` context. Those forwards project each layer with
-one `F.linear` and reduce the same ordered segments with `index_add_` and
-`scatter_reduce`. Bundle export's parity check and CPU learner and value
-forwards keep the canonical path. The CUDA learner uses `F.linear`,
+an env runner's policy forward opts in: the runner marks its own module,
+whose policy forward enters the actor's `rollout_kernels` context. Those
+forwards project each layer with one `F.linear` and reduce the same ordered
+segments with `index_add_` and `scatter_reduce`. The runner's callbacks,
+bundle export's parity check, and CPU learner and value forwards keep the
+canonical path, and a compiled forward never opts in. The CUDA learner uses `F.linear`,
 `index_add_` and `scatter_reduce` for its forward computation. All of these compute the same
 function of the same weights and differ only in floating-point summation
 order. Other CPU settings and cross-device comparisons follow the

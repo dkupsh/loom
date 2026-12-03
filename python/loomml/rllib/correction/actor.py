@@ -62,9 +62,9 @@ def rollout_kernels():
     """Run eager CPU forwards in this context with parallel rollout kernels.
 
     They compute the canonical path's function in another summation order.
-    Only an env runner's sampling opts in; every other caller, including
-    bundle export's parity check, learners, and value scoring, keeps the
-    canonical path.
+    Only an env runner's policy forward opts in; every other caller, including
+    the runner's callbacks, bundle export's parity check, learners, and value
+    scoring, keeps the canonical path.
     """
     token = _ROLLOUT_KERNELS.set(True)
     try:
@@ -76,8 +76,13 @@ def rollout_kernels():
 def _rollout_cpu(rows: Tensor) -> bool:
     # Callers test this inside `if not torch.jit.is_scripting()`, which
     # TorchScript does not compile, so the archive's code records are
-    # unchanged.
-    return rows.device.type == "cpu" and _ROLLOUT_KERNELS.get()
+    # unchanged. A compiled forward never opts in, and Dynamo folds the test
+    # before it would trace the context variable.
+    return (
+        not torch.compiler.is_compiling()
+        and rows.device.type == "cpu"
+        and _ROLLOUT_KERNELS.get()
+    )
 
 
 def _group_sum(rows: Tensor, groups: _Groups) -> Tensor:

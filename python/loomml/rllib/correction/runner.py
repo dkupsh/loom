@@ -42,7 +42,6 @@ from ray.train._internal.checkpoint_manager import _TrainingResult
 from ray.tune import Checkpoint
 from ray.tune.result import STDERR_FILE, STDOUT_FILE, TRIAL_INFO
 
-from .actor import rollout_kernels
 from .connectors import (
     BudgetedAdvantageEstimation,
     PadPPOEpoch,
@@ -215,6 +214,10 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
             _environment_inputs.reset(token)
         self.env = _CopyObservations(self.env)
 
+    def make_module(self):
+        super().make_module()
+        self.module.policy_rollout_kernels = True
+
     @property
     def next_episode(self):
         """The native episode cursor, available to runner callbacks."""
@@ -238,10 +241,6 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
     ):
         if random_actions or (num_timesteps is not None and num_episodes is not None):
             raise ValueError("correction sampling requires policy actions and one sampling quota")
-        with rollout_kernels():
-            return self._sample_complete(num_timesteps, num_episodes, explore, force_reset)
-
-    def _sample_complete(self, num_timesteps, num_episodes, explore, force_reset):
         if num_episodes is not None:
             episodes = super().sample(num_episodes=num_episodes, explore=explore)
             require_complete_episodes(episodes)
