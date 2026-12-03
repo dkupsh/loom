@@ -378,9 +378,10 @@ def check_seal(config, directory, environment_config, other_config, binding):
     assert "one environment per runner" in expect_refusal(
         lambda: CorrectionEnvRunner(config=vector_config)
     )
-    # RLlib would drop a slow call's episodes and queue every later call behind it.
+    # RLlib would drop the episodes of a call that outlasts the timeout.
     assert "waits for every sample call" in expect_refusal(
-        config.copy().env_runners(sample_timeout_s=600).validate
+        config.copy().env_runners(sample_timeout_s=600).validate,
+        sampling.CorrectionSampleTimeoutError,
     )
     expect_refusal(config.copy().environment("CartPole-v1").build_learner_group)
     unchecked_start = config.copy().rl_module(rl_module_spec=RLModuleSpec(
@@ -565,7 +566,14 @@ def check_training(scratch, native_config, other_config, binding, roots):
         for first in (4, 8):
             trained_metric = (LEARNER_RESULTS, ALL_MODULES, NUM_ENV_STEPS_TRAINED_LIFETIME)
             previous_count = algo.metrics.peek(trained_metric, default=0)
-            algo.train()
+            # The sampler drops any call that outlasts the timeout it receives.
+            with patch.object(
+                ppo, "synchronous_parallel_sample", wraps=ppo.synchronous_parallel_sample
+            ) as sample:
+                algo.train()
+            assert sample.call_args_list and all(
+                call.kwargs["sample_timeout_s"] is None for call in sample.call_args_list
+            )
             # One update trains ten real rows and allocates sixteen tensor
             # rows. A threshold of eleven requires two updates.
             assert algo.metrics.peek(trained_metric) - previous_count == 20

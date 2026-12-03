@@ -77,6 +77,7 @@ from .sampling import (
     require_sampling_curriculum,
     require_sampling_identity,
     require_sampling_source,
+    require_untimed_sampling,
     sampling_identity_metadata,
     seal_sampling,
 )
@@ -666,13 +667,7 @@ class CorrectionPPOConfig(PPOConfig):
             _require_separate_validation(self.get_evaluation_config_object())
         if self.num_envs_per_env_runner != 1:
             raise ValueError("correction sampling requires one environment per runner")
-        if self.sample_timeout_s is not None:
-            # RLlib drops a late call's episodes while the runner still
-            # finishes it, so every later call queues behind it and is late too.
-            raise ValueError(
-                "correction sampling waits for every sample call: sample_timeout_s must be "
-                "None, and Tune's time_budget_s bounds a stalled run"
-            )
+        require_untimed_sampling(self.sample_timeout_s, saved=False)
         super().validate()
         if self.in_evaluation:
             return

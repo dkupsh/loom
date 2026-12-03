@@ -702,13 +702,20 @@ trained-transition counters, including the iteration stopping threshold,
 count only those valid rows.
 
 The driver waits for every sample call. The recipe sets RLlib's
-`sample_timeout_s` to none and rejects a finite value. RLlib discards the
-episodes of a call that misses its timeout, but the runner still finishes
-that call, so each later call queues behind it and misses the timeout too.
-A call collects whole episodes and can take minutes, so any timeout short
-enough to matter would stop episodes from reaching the learners. A runner
-that stalls without failing is bounded by Tune's wall-clock budget, which
-`fit_correction_run` requires, as in [Learner Memory](#learner-memory).
+`sample_timeout_s` to none, and a finite value raises
+`CorrectionSampleTimeoutError` in validation. RLlib discards the episodes
+of a call that misses its timeout, although the runner still completes the
+call. A call returns at least `rollout_fragment_length` steps of whole
+episodes. Steps can take about a second each, so a call can outlast RLlib's
+60-second default, and an iteration whose calls all miss the timeout
+updates nothing. Resuming a checkpoint or Tune trial whose saved config has
+a finite `sample_timeout_s` raises the same error; start a new run instead.
+
+`fit_correction_run` is the supported training entry point. A runner that
+stalls without failing is bounded by its required Tune wall-clock budget,
+as in [Learner Memory](#learner-memory). A direct `CorrectionPPO.train()`
+call has no wall-clock bound, and a stalled runner can block it
+indefinitely.
 
 An episode that shutdown, an actor crash, or a tail `InternalError` discards
 never reaches a learner. The algorithm owns a checkpointable reservation

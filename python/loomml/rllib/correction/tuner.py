@@ -14,7 +14,11 @@ from ray.tune.experiment.trial import Trial
 
 from .run_record import TrainingRunRecord, TrainingRunRecordError, _TrainingRunRecordCallback
 from .runner import CorrectionPPO
-from .sampling import register_sampling_source
+from .sampling import (
+    CorrectionSampleTimeoutError,
+    register_sampling_source,
+    require_untimed_sampling,
+)
 from .tracking import CorrectionWandbCallback
 from .training_state import require_correction_checkpoint
 
@@ -104,6 +108,7 @@ def restore_correction_tuner(
                 resume_errored if status == Trial.ERROR else resume_unfinished
             ):
                 continue
+            require_untimed_sampling(config["sample_timeout_s"], saved=True)
             saved_trial = Trial.from_json_state(trial_json, stub=True)
             saved_trial.restore_run_metadata(runtime_metadata)
             if saved_trial.checkpoint is not None:
@@ -120,6 +125,8 @@ def restore_correction_tuner(
                     blob_store=trusted_store, resume=True,
                 ):
                     pass
+    except CorrectionSampleTimeoutError:
+        raise
     except Exception as error:
         raise CorrectionTuneRestoreError(f"cannot verify correction Tune {context}: {error}") from error
 
