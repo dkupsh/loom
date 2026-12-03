@@ -650,6 +650,27 @@ one environment per runner, so the pinned sampler's complete-episode quota
 cannot discard a sibling trajectory. The runner copies every member of each
 reset and transition observation before RLlib stores it in an episode.
 
+Each node's declared Ray CPUs are its env runner budget. The process that
+starts Ray declares them, once per node: `ray.init(num_cpus=...)` on a
+single host, or `ray start --num-cpus` on each node of a cluster, after
+excluding the cores other work on that host uses. Sampling and the learner
+update never overlap: runners wait for each update, and learners and the
+driver mostly wait while runners sample. The recipe therefore gives learners
+and the driver zero CPUs, and `CorrectionPPOConfig.validate` refuses any
+other value. The driver's and each learner's bundle instead hold a small
+share of Ray's head-node resource, so the Tune trainable and the learners
+run on the head node, where Tune starts and the accelerators are; the share
+also keeps a learner bundle without devices from being empty, which Ray
+refuses. A learner or driver process with no CPU bundle still runs one
+intra-op thread. Each runner's
+bundle requests `num_cpus_per_env_runner` CPUs, which Ray also sets as the
+runner's thread count. `env_runner_capacity` counts the runner bundles that
+a set of nodes holds, node by node, for every resource a bundle requests.
+`fit_correction_run` refuses a config whose runners exceed that count for
+the running cluster, which would otherwise wait for placement until the
+time budget ends. The configured runner count fixes the logical slots of
+the run, see below.
+
 When acting, the env runner's RLModule scores anchors, samples one, obtains
 that anchor's candidate set from `loomml._core` on the observation copy, and
 samples its value, as the contract's

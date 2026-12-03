@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory, mkdtemp
 import pyarrow.fs
 import ray
 from gymnasium.vector import VectorObservationWrapper
+from ray._common.constants import HEAD_NODE_RESOURCE_NAME
 from ray.rllib.algorithms.ppo import PPO, PPOConfig
 from ray.rllib.connectors.learner import (
     AddColumnsFromEpisodesToTrainBatch,
@@ -542,6 +543,30 @@ class CorrectionPPO(PPO):
             self.episode_cursors.close()
 
 
+# The driver's and each learner's bundle ask for this share of the head
+# node's own resource, which only places them there, as Ray Train places its
+# head-pinned actors. It also keeps a learner bundle without CPUs or GPUs
+# from being empty, which Ray refuses.
+_HEAD_NODE = {HEAD_NODE_RESOURCE_NAME: 0.001}
+
+
+def env_runner_capacity(config, nodes):
+    """The env runners whose resource bundles the given Ray nodes hold.
+
+    Each node's declared CPUs are its env runner budget: the driver and the
+    learners reserve none. A node holds as many runner bundles as every
+    resource a bundle requests allows. `nodes` are `ray.nodes()` entries.
+    """
+    request = {"CPU": config.num_cpus_per_env_runner, **config.custom_resources_per_env_runner}
+    request = {name: amount for name, amount in request.items() if amount}
+    if not request:
+        raise ValueError("correction env runner bundles must request resources")
+    return sum(
+        min(int(node["Resources"].get(name, 0) // amount) for name, amount in request.items())
+        for node in nodes if node["Alive"]
+    )
+
+
 class CorrectionPPOConfig(PPOConfig):
     """Wire correction sampling into RLlib before building the Tune trial."""
 
@@ -586,9 +611,16 @@ class CorrectionPPOConfig(PPOConfig):
             rollout_fragment_length=64,
         )
         self.learners(
+            num_cpus_per_learner=0,
+            custom_resources_per_learner=_HEAD_NODE,
             add_default_connectors_to_learner_pipeline=False,
             learner_config_dict={PPO_LOSS_WEIGHTING: whole_episode_ppo_loss},
         )
+        # Sampling and the learner update never overlap: runners wait for
+        # the update, and learners and the driver mostly wait while runners
+        # sample. Neither reserves CPUs, so every CPU a node declares runs env
+        # runners. Both stay on the head node, where Tune starts.
+        self.resources(num_cpus_for_main_process=0, custom_resources_for_main_process=_HEAD_NODE)
         self.fault_tolerance(restart_failed_sub_environments=True)
         self.rl_module(rl_module_spec=RLModuleSpec(module_class=CorrectionRLModule))
 
@@ -679,6 +711,8 @@ class CorrectionPPOConfig(PPOConfig):
             or not self.restart_failed_sub_environments
         ):
             raise ValueError("correction PPO requires complete-episode CPU env runners")
+        if self.num_cpus_per_learner != 0 or self.num_cpus_for_main_process != 0:
+            raise ValueError("node CPUs belong to correction env runners: learners and the driver reserve none")
         if (
             not self.enable_rl_module_and_learner
             or not self.enable_env_runner_and_connector_v2

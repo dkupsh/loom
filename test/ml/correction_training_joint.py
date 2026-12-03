@@ -354,7 +354,7 @@ def main(fixture, scratch):
     config = (
         recipe(fixture, scratch / "distributed-corpus")
         .env_runners(rollout_fragment_length=4)
-        .learners(num_learners=2, num_cpus_per_learner=1, num_gpus_per_learner=0)
+        .learners(num_learners=2, num_gpus_per_learner=0)
         .training(train_batch_size_per_learner=4, minibatch_size=2)
         .debugging(seed=30)
     )
