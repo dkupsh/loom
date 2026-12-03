@@ -1025,7 +1025,7 @@ pinned dependencies:
     indefinitely;
   * GAE over recorded values, in which GAE reads the value predictions that
     env runners recorded while acting instead of computing the value
-    function, and refuses a batch with a truncated step; and
+    function, and refuses any episode that is not terminated; and
   * a configured timeout for the collectives between remote learners.
 
   The fork gitlink is the sole version owner for Ray. Install the release

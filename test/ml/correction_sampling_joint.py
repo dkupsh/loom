@@ -383,6 +383,13 @@ def check_seal(config, directory, environment_config, other_config, binding):
         config.copy().env_runners(sample_timeout_s=600).validate,
         sampling.CorrectionSampleTimeoutError,
     )
+    # Without either, RLlib skips the startup sync of the learner's weights.
+    assert "must stay enabled" in expect_refusal(
+        config.copy().env_runners(
+            merge_env_runner_states=False, broadcast_env_runner_states=False
+        ).validate,
+        sampling.CorrectionWeightSyncError,
+    )
     expect_refusal(config.copy().environment("CartPole-v1").build_learner_group)
     unchecked_start = config.copy().rl_module(rl_module_spec=RLModuleSpec(
         module_class=ActorWithTestValues, load_state_path="unchecked-module",

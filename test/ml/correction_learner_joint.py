@@ -58,7 +58,7 @@ from loomml.rllib.correction.learner import (
     minibatch_counts,
     minibatch_scale,
 )
-from loomml.rllib.correction.memory import LEARNER_MEMORY
+from loomml.rllib.correction.memory import LEARNER_MEMORY, LearnerMemoryError
 from loomml.rllib.correction.outcome_targets import COUNT_CHANNELS, OUTCOME_TARGETS, OutcomeChannel
 from loomml.rllib.correction.recipe import CorrectionTrainingRecipe
 
@@ -605,6 +605,37 @@ def check_accumulation_equivalence(config):
     close(split_variance, whole_variance)
 
 
+
+def check_refusal_before_any_step(config):
+    """A row that fits no training pass refuses the whole batch before the
+    optimizer steps of the minibatches ahead of it."""
+    mid = DEFAULT_MODULE_ID
+    memory, compute = actor_cases()
+    learner = config.build_learner(spaces={mid: (OBSERVATION_SPACE, ACTION_SPACE)})
+    module = learner.module[mid].unwrapped()
+    # The first minibatch holds the small rows, the second the large ones.
+    episodes = [
+        sample_episode(module, memory, [0.8, -0.2], 0.75, episode_index=0),
+        sample_episode(module, compute, [0.1, 0.4], 0.5, episode_index=1),
+    ]
+    small, large = (
+        LEARNER_MEMORY.row.row_bytes(len(case["node_kind"]), len(case["arc_source"]))
+        for case in (memory, compute)
+    )
+    assert small < large
+    before = deepcopy(module.state_dict())
+    capacity = ((small + large) / 2 / LEARNER_MEMORY.device_fraction, 0)
+    with patch("loomml.rllib.correction.memory._device_capacity", return_value=capacity):
+        try:
+            learner.update(episodes=deepcopy(episodes), minibatch_size=2, num_epochs=1,
+                           timesteps={NUM_ENV_STEPS_SAMPLED_LIFETIME: 50_000})
+        except LearnerMemoryError as error:
+            assert "a training pass over row" in str(error), error
+        else:
+            raise AssertionError("the learner memory budget did not refuse the batch")
+    for name, value in module.state_dict().items():
+        assert torch.equal(value, before[name]), name
+
 if __name__ == "__main__":
     fixture, scratch = map(Path, sys.argv[2:])
     torch.manual_seed(30)
@@ -615,6 +646,7 @@ if __name__ == "__main__":
     config = recipe(fixture, scratch / "unit-corpus")
     check_recipe_and_update(config)
     check_accumulation_equivalence(config)
+    check_refusal_before_any_step(config)
     torch.multiprocessing.spawn(
         check_outcome_rank, args=((scratch / "gloo").absolute().as_uri(),), nprocs=2
     )

@@ -59,6 +59,12 @@ class LearnerMemoryBudget:
         if _device_capacity(device) is not None:
             torch.cuda.set_per_process_memory_fraction(self.device_fraction, device)
 
+    def admit(self, observations, device):
+        """Refuse a batch with a row that no training pass can hold on the device."""
+        capacity = _device_capacity(device)
+        if capacity is not None:
+            self._check(observations, range(len(observations[NODE_COLUMN])), capacity)
+
     def partition(self, observations, rows, device):
         """Split `rows`, in order, into consecutive parts for one pass each."""
         rows = list(rows)

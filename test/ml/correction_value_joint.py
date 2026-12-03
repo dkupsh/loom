@@ -243,23 +243,46 @@ def check_targets_and_gae(module, observations):
     gae_module = multi_module[DEFAULT_MODULE_ID]
     gae = GeneralAdvantageEstimation(gamma=1, lambda_=0.97, recorded_values=True)
 
-    def value_targets():
-        # GAE reads the values that the acting forward records.
+    def record():
+        # The acting forward records the critic's value of each observation.
         with torch.no_grad():
-            recorded = gae_module.forward_exploration(_batch(tensor_rows))[Columns.VF_PREDS]
-            result = gae(rl_module=multi_module,
-                         batch={DEFAULT_MODULE_ID: {**batch, Columns.VF_PREDS: recorded}},
-                         episodes=episodes)[DEFAULT_MODULE_ID]
-        return result[Postprocessing.VALUE_TARGETS][batch[Columns.LOSS_MASK]]
+            return gae_module.forward_exploration(_batch(tensor_rows))[Columns.VF_PREDS]
 
-    baseline = value_targets()
+    def estimate(values):
+        with torch.no_grad():
+            result = gae(rl_module=multi_module,
+                         batch={DEFAULT_MODULE_ID: {**batch, Columns.VF_PREDS: values}},
+                         episodes=episodes)[DEFAULT_MODULE_ID]
+        mask = batch[Columns.LOSS_MASK]
+        return result[Postprocessing.VALUE_TARGETS][mask], result[Postprocessing.ADVANTAGES][mask]
+
+    recorded = record()
+    baseline = estimate(recorded)
     with torch.no_grad():
         for head in gae_module.outcomes.heads.values():
             head[-1].bias.add_(50)
-    torch.testing.assert_close(value_targets(), baseline, rtol=0, atol=0)
+    assert torch.equal(record(), recorded)
     with torch.no_grad():
         gae_module.critic.network[-1].bias.add_(50)
-    assert not torch.equal(value_targets(), baseline)
+    # GAE reads the recorded values, not the learner's critic after acting.
+    torch.testing.assert_close(estimate(recorded), baseline, rtol=0, atol=0)
+    assert not torch.equal(estimate(record())[0], baseline[0])
+    # A recorded chunk holds no value for the observation after its last step.
+    for truncated in (False, True):
+        unfinished = episode(feasible, 1, (0,) * 8, None, truncated=truncated)
+        columns = {
+            Columns.VF_PREDS: torch.zeros(1),
+            Columns.REWARDS: torch.ones(1),
+            Columns.TERMINATEDS: torch.tensor([False]),
+            Columns.TRUNCATEDS: torch.tensor([truncated]),
+            Columns.LOSS_MASK: torch.tensor([True]),
+        }
+        try:
+            gae(rl_module=multi_module, batch={DEFAULT_MODULE_ID: columns}, episodes=[unfinished])
+        except ValueError as error:
+            assert "requires terminated episodes" in str(error)
+        else:
+            raise AssertionError("GAE over recorded values accepted an unfinished episode")
 
 
 def check_export(module):
