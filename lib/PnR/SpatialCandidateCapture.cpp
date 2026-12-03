@@ -6,6 +6,8 @@
 
 #include "llvm/Support/Endian.h"
 
+#include <utility>
+
 using namespace loom::pnr;
 using detail::candidateError;
 
@@ -108,16 +110,20 @@ public:
   llvm::Error indices(std::vector<PnrIndex> &values) {
     return list(values, sizeof(PnrIndex), [&] { return integer<PnrIndex>(); });
   }
-  llvm::Error sparsePressures(std::vector<PathFinderPressure> &values) {
-    auto size = integer<std::uint64_t>();
-    if (!size)
-      return size.takeError();
+  /// A sparse history whose dense length must be the problem's `size`.
+  llvm::Error sparsePressures(std::vector<PathFinderPressure> &values,
+                              std::size_t size) {
+    auto encodedSize = integer<std::uint64_t>();
+    if (!encodedSize)
+      return encodedSize.takeError();
+    if (*encodedSize != size)
+      return candidateError("candidate capture history has the wrong width");
     auto nonzero = count(sizeof(std::uint64_t) + 2 * sizeof(std::uint64_t));
     if (!nonzero)
       return nonzero.takeError();
-    if (*nonzero > *size)
+    if (*nonzero > size)
       return candidateError("candidate capture history is malformed");
-    values.assign(*size, 0);
+    values.assign(size, 0);
     std::optional<std::uint64_t> previous;
     for (std::size_t entry = 0; entry != *nonzero; ++entry) {
       auto index = integer<std::uint64_t>();
@@ -126,7 +132,7 @@ public:
       auto value = pressure();
       if (!value)
         return value.takeError();
-      if (*index >= *size || (previous && *index <= *previous) || *value == 0)
+      if (*index >= size || (previous && *index <= *previous) || *value == 0)
         return candidateError("candidate capture history is malformed");
       values[*index] = *value;
       previous = *index;
@@ -615,9 +621,16 @@ SpatialCandidateCapture::decode(FrozenSpatialPnrProblemHandle problem,
   if (!present)
     return present.takeError();
   storage->presentPressure = *present;
-  for (auto *history : {&storage->routeHistory, &storage->residentTagHistory,
-                        &storage->encodingTagHistory})
-    if (llvm::Error error = reader.sparsePressures(*history))
+  // Each history is as wide as the route cost state sizes it from the problem.
+  const auto &frozen = storage->candidate->problem();
+  const std::size_t tagDomainCount =
+      frozen.routing().tagContinuity().matchDomains().size();
+  for (auto [history, size] :
+       {std::pair{&storage->routeHistory,
+                  frozen.resources().capacityDimensions().size()},
+        std::pair{&storage->residentTagHistory, tagDomainCount},
+        std::pair{&storage->encodingTagHistory, tagDomainCount}})
+    if (llvm::Error error = reader.sparsePressures(*history, size))
       return std::move(error);
   for (std::uint64_t *counter :
        {&storage->pressureSaturations, &storage->endpointExpansions,
