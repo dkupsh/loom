@@ -1,6 +1,7 @@
 """Exercise native recovery and two CPU PPO learners on the pinned fork."""
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import copy, deepcopy
 import hashlib
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import pickle
 import shutil
+import signal
 import subprocess
 import sys
 from time import monotonic, sleep
@@ -43,7 +45,11 @@ from ray.rllib.evaluation.postprocessing import Postprocessing
 from ray.rllib.utils.actor_manager import RemoteCallResults, ResultOrError
 from ray.rllib.utils.checkpoints import Checkpointable
 from ray.rllib.utils.metrics import (
-    ALL_MODULES, LEARNER_RESULTS, NUM_ENV_STEPS_TRAINED_LIFETIME, WEIGHTS_SEQ_NO,
+    ALL_MODULES,
+    LEARNER_RESULTS,
+    NUM_ENV_STEPS_SAMPLED_LIFETIME,
+    NUM_ENV_STEPS_TRAINED_LIFETIME,
+    WEIGHTS_SEQ_NO,
 )
 from ray.rllib.utils.spaces.ragged import RaggedBatch
 from ray.train._internal.storage import StorageContext
@@ -523,6 +529,7 @@ def main(fixture, scratch):
         )
         check_training(scratch, native_config, other_config, binding, roots)
         check_learner_acting(scratch, native_config, binding, roots)
+        check_acting_exclusion(scratch, native_config, binding, roots)
     finally:
         ray.shutdown()
         os.close(fd)
@@ -707,6 +714,14 @@ def check_learner_acting(scratch, native_config, binding, roots):
     assert "requires no sample timeout" in expect_refusal(
         config.copy().env_runners(sample_timeout_s=60.0).validate
     )
+    # Dict ingestion and saved state set the attribute without the setter.
+    as_string = {"_sampling_forward": SamplingForward.LEARNER.value}
+    assert "must be a SamplingForward" in expect_refusal(
+        config.copy(copy_frozen=False).update_from_dict(as_string).validate
+    )
+    assert "must be a SamplingForward" in expect_refusal(
+        CorrectionPPOConfig.from_state({**config.get_state(), **as_string}).validate
+    )
     storage = StorageContext(
         storage_path=str(scratch), experiment_dir_name="correction", trial_dir_name="acting"
     )
@@ -765,6 +780,109 @@ def check_learner_acting(scratch, native_config, binding, roots):
 
         message, = group.foreach_env_runner(unbound, remote_worker_ids=[1])
         assert "not been bound" in message
+
+        # Only the sampler's action forward goes to the learner: the unbound
+        # runner's module still acts on its own CPU, without a learner call.
+        before = served()
+        actions, = group.foreach_env_runner(
+            lambda runner: runner.module.forward_exploration({Columns.OBS: observations})[
+                Columns.ACTIONS
+            ],
+            remote_worker_ids=[1],
+        )
+        assert actions.shape == (1, 2) and served() == before
+    finally:
+        algo.stop()
+
+
+def check_acting_exclusion(scratch, native_config, binding, roots):
+    """Two runners act inside one learner at once, and an update waits for both.
+
+    The learner holds every acting request inside its native candidate query
+    until the driver releases it. Both runners' requests must be held at
+    once. One runner is then killed with its request still held, and the
+    update issued next must start only after both requests finish.
+    """
+    directory = scratch / "acting_barrier"
+    directory.mkdir()
+    release = directory / "release"
+    release.touch()
+
+    class BarrierLearner(CorrectionPPOTorchLearner):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            query = correction_module._native_candidates
+
+            def held(*args):
+                name = f"{os.getpid()}-{monotonic()}"
+                if not release.exists():
+                    (directory / f"inside-{name}").touch()
+                    while not release.exists():
+                        sleep(0.01)
+                    (directory / f"done-{name}").touch()
+                return query(*args)
+
+            correction_module._native_candidates = held
+
+        def update(self, **kwargs):
+            inside = len(list(directory.glob("inside-*")))
+            done = len(list(directory.glob("done-*")))
+            (directory / f"update-{inside}-{done}").touch()
+            return super().update(**kwargs)
+
+    seed, _, _ = choose_run_seed(scratch / "corpus", native_config, roots)
+    blob_store = scratch / "exclusion_blobs"
+    blob_store.mkdir()
+    config = (
+        CorrectionPPOConfig()
+        .env_runners(num_env_runners=2, num_cpus_per_env_runner=0.5, rollout_fragment_length=1,
+                     sample_timeout_s=None)
+        .learners(learner_class=BarrierLearner, num_learners=1, num_cpus_per_learner=1,
+                  num_gpus_per_learner=0)
+        .training(train_batch_size_per_learner=2, minibatch_size=2, num_epochs=1)
+        .fault_tolerance(restart_failed_env_runners=True, delay_between_env_runner_restarts_s=0)
+        .debugging(seed=seed)
+        .checkpoint_provenance(blob_store=blob_store)
+        .place_sampling_forward(SamplingForward.LEARNER)
+    )
+    config.seal_sampling(
+        corpus_directory=scratch / "corpus", environment_config=native_config, curriculum=binding
+    )
+    storage = StorageContext(
+        storage_path=str(scratch), experiment_dir_name="correction", trial_dir_name="exclusion"
+    )
+    algo = CorrectionPPO(config=config, storage=storage)
+    try:
+        group = algo.env_runner_group
+        sample = lambda worker: group.foreach_env_runner(
+            lambda runner: runner.sample(num_episodes=1)[0], remote_worker_ids=[worker]
+        )
+        episodes = sample(1) + sample(2)
+        pids = group.foreach_env_runner(lambda runner: os.getpid())
+        release.unlink()
+        with ThreadPoolExecutor(3) as pool:
+            try:
+                sampling = [pool.submit(sample, worker) for worker in (1, 2)]
+                deadline = monotonic() + 60
+                while len(list(directory.glob("inside-*"))) < 2:
+                    assert monotonic() < deadline, "the runners' requests were not inside act at once"
+                    sleep(0.05)
+                os.kill(pids[1], signal.SIGKILL)
+                update = pool.submit(
+                    algo.learner_group.update, episodes=episodes,
+                    timesteps={NUM_ENV_STEPS_SAMPLED_LIFETIME: 0}, num_epochs=1,
+                )
+                sleep(3)
+                assert not update.done(), "the update ran while acting requests were inside act"
+            finally:
+                # Held requests would otherwise keep the pool from shutting down.
+                release.touch()
+            update.result(timeout=120)
+            sampling[0].result(timeout=120)
+            sampling[1].result(timeout=120)
+        # update-{requests inside act}-{requests done} when the update began
+        markers = [path.name for path in directory.glob("update-*")]
+        assert markers == ["update-2-2"], f"the update ran while acting requests were inside act: {markers}"
     finally:
         algo.stop()
 

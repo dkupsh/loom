@@ -147,7 +147,6 @@ class CorrectionRLModule(TorchRLModule, ValueFunctionAPI, InferenceOnlyAPI):
     def setup(self):
         table = Path(__file__).with_name(OPERATION_TABLE_FILENAME)
         self.actor = CorrectionActor(table)
-        self._acting = None
         if self.inference_only:
             return
         config = self.model_config
@@ -192,17 +191,11 @@ class CorrectionRLModule(TorchRLModule, ValueFunctionAPI, InferenceOnlyAPI):
     get_exploration_action_dist_cls = get_inference_action_dist_cls
     get_train_action_dist_cls = get_inference_action_dist_cls
 
-    def act_with(self, acting):
-        """Act through `acting(observations)` instead of this module's actor."""
-        self._acting = acting
-
     def _forward(self, batch, **kwargs):
         observations = batch[Columns.OBS]
         if observations["global"].device.type != "cpu":
             raise ValueError("correction sampling requires CPU observations")
-        if self._acting is None:
-            return act(self.actor, observations)
-        return self._acting(observations)
+        return act(self.actor, observations)
 
     def _forward_train(self, batch, **kwargs):
         graphs = _observation_union(batch[Columns.OBS])

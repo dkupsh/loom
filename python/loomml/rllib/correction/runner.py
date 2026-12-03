@@ -24,6 +24,7 @@ from ray.rllib.core import (
     COMPONENT_RL_MODULE,
     DEFAULT_MODULE_ID,
 )
+from ray.rllib.core.columns import Columns
 from ray.rllib.core.rl_module.rl_module import RLModuleSpec
 from ray.rllib.env.single_agent_env_runner import SingleAgentEnvRunner
 from ray.rllib.utils import force_list
@@ -171,14 +172,23 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
 
     def make_module(self):
         super().make_module()
-        if self.config.sampling_forward is SamplingForward.LEARNER:
-            # The runner refuses to act until the algorithm binds a learner.
-            self.module.act_with(LearnerActing())
+        # Under LEARNER the runner refuses to act until the algorithm binds a
+        # learner.
+        self._acting = (
+            LearnerActing() if self.config.sampling_forward is SamplingForward.LEARNER else None
+        )
 
     def bind_acting_learner(self, learner):
-        """Act through `learner` from the next forward on."""
-        self.module.act_with(LearnerActing(learner))
+        """Act through `learner` from the next sampled forward on."""
+        self._acting = LearnerActing(learner)
         return True
+
+    def _policy_forward(self, forward, batch, **kwargs):
+        # Only the sampler's own action forward acts through a learner.
+        # Callbacks that call the module keep its canonical CPU forward.
+        if self._acting is None:
+            return forward(batch, **kwargs)
+        return self._acting(batch[Columns.OBS])
 
     @property
     def next_episode(self):
@@ -576,6 +586,12 @@ class CorrectionPPO(PPO):
             self.episode_cursors.close()
 
 
+def _require_sampling_forward(forward):
+    if type(forward) is not SamplingForward:
+        raise ValueError("the correction sampling forward must be a SamplingForward")
+    return forward
+
+
 class CorrectionPPOConfig(PPOConfig):
     """Wire correction sampling into RLlib before building the Tune trial."""
 
@@ -645,9 +661,7 @@ class CorrectionPPOConfig(PPOConfig):
 
     def place_sampling_forward(self, forward):
         """Choose where env runners compute the forward they act with."""
-        if type(forward) is not SamplingForward:
-            raise ValueError("the correction sampling forward must be a SamplingForward")
-        self._sampling_forward = forward
+        self._sampling_forward = _require_sampling_forward(forward)
         return self
 
     def checkpoint_provenance(self, *, blob_store):
@@ -696,6 +710,8 @@ class CorrectionPPOConfig(PPOConfig):
         return super().update_from_dict(config_dict)
 
     def validate(self):
+        # Dict ingestion and saved state both set the attribute directly.
+        _require_sampling_forward(self._sampling_forward)
         validate_training_inputs(self)
         require_sampling_source(self)
         _require_separate_validation(self)

@@ -679,10 +679,13 @@ forward runs. Both settings compute the same function, `act`:
   inputs.
 
 Under `LEARNER`, the runner stays a CPU process with accelerators hidden.
-The learner group owns device placement. The runner with worker index `i`
-is served by learner `(i - 1) mod L`. The algorithm binds every runner
-after it builds the learner group, and binds each runner again when it
-restores it. A runner without a binding refuses to act with
+Only the sampler's own action forward goes to the learner: the runner
+dispatches it in the fork's `_policy_forward` hook. The module's forward
+stays the canonical CPU `act`, so callbacks that call the module never
+reach a learner. The learner group owns device placement. The runner with
+worker index `i` is served by learner `(i - 1) mod L`. The algorithm binds
+every runner after it builds the learner group, and binds each runner
+again when it restores it. A runner without a binding refuses to act with
 `SamplingForwardError`.
 
 A learner serves acting requests in their own Ray concurrency group, with
@@ -690,15 +693,26 @@ one slot per runner routed to it, `ceil(R / L)` for `R` runners. Each
 request's native candidate query runs on the learner's host without the
 GIL, so concurrent requests overlap on as many CPUs as the learner has. The
 learner's other calls stay in Ray's default group and run one at a time.
-Runners act only inside sample calls, and PPO updates only after every
-sample call has returned. `LEARNER` therefore requires no sample timeout:
-a timed-out call would keep acting while learners update. Acting never
-overlaps an update, and the learner acts with exactly the weights that the
-next update starts from. Each request reads the weights under no-grad with
-its own generator. Requests run under the learner allocator's limit and
-free what they allocate. Concurrent requests hold their activations at
-once, so their summed peak must stay within the learner memory plan.
-`LEARNER` requires remote learners.
+
+Ray's concurrency groups do not exclude each other, so the learner owns
+the exclusion between acting and its state. Every call the learner group
+makes on a remote learner, by name or by function, arrives through its
+`apply`: updates, weight and state installs, restores, module changes and
+state reads. Each such call waits for the admitted acting requests to
+finish, and no new request is admitted while one waits or runs. A request
+therefore runs whole under one set of weights, even one whose runner died
+while an update was issued. A late request from a dead runner runs after
+the update, under one set of weights, and its result is dropped with its
+caller. Runners act only inside sample calls, and PPO updates only after
+every sample call has returned, so in a healthy run the update waits for
+nothing. `LEARNER` also requires no sample timeout: a timed-out call would
+keep its runner acting into the update. Each request reads the weights
+under no-grad with its own generator. Requests run under the learner
+allocator's limit and free what they allocate. Concurrent requests hold
+their activations at once, so their summed peak must stay within the
+learner memory plan. `LEARNER` requires remote learners, and the config
+accepts only a `SamplingForward` for `sampling_forward`, from its setter, a
+dict or saved state.
 
 Learners allocate
 accelerators only after the corpus, curriculum, and environment fingerprint

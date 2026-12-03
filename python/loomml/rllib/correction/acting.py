@@ -1,5 +1,7 @@
 """Where env runners compute the policy forward they act with."""
 
+import threading
+from contextlib import contextmanager
 from enum import Enum
 from math import ceil
 
@@ -36,6 +38,48 @@ def acting_learner(worker_index, learners):
 def runners_per_learner(num_env_runners, num_learners):
     """The most runners that `acting_learner` routes to one learner."""
     return ceil(num_env_runners / num_learners)
+
+
+class LearnerStateExclusion:
+    """Keep a learner's acting requests apart from changes to its state.
+
+    Acting requests read the learner's weights and run concurrently with
+    each other. Every other call changes or reads the learner's state as a
+    whole and runs alone: it waits for the admitted acting requests to
+    finish, and no acting request is admitted while it waits or runs.
+    """
+
+    def __init__(self):
+        self._condition = threading.Condition()
+        self._acting = 0
+        self._waiting_writers = 0
+        self._writing = False
+
+    @contextmanager
+    def acting(self):
+        with self._condition:
+            self._condition.wait_for(lambda: not (self._writing or self._waiting_writers))
+            self._acting += 1
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._acting -= 1
+                self._condition.notify_all()
+
+    @contextmanager
+    def changing_state(self):
+        with self._condition:
+            self._waiting_writers += 1
+            self._condition.wait_for(lambda: not (self._writing or self._acting))
+            self._waiting_writers -= 1
+            self._writing = True
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._writing = False
+                self._condition.notify_all()
 
 
 def _host_arrays(observations, convert):
