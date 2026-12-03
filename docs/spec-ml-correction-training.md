@@ -673,17 +673,20 @@ admitted Train rows. The recipe initializes the outcome priors from that
 same Train manifest. The config carries the identity as a canonical hex
 string and the corpus directory as an absolute path. The directory contains
 the manifests, roots, and artifact store and must be accessible to Tune drivers
-and workers. A fresh driver verifies that source before Tune placement and
-caches the verified identity and location. Each env runner adopts the Train
-manifest itself before it constructs its environment, so every sampled
-episode starts from a root replayed and checked in its own process. Every
-other process that receives the sealed config, which includes the trial's
-algorithm and its learners, checks the corpus digest and environment
-fingerprint against the manifests, checks each admitted Train root file
-against its SHA-256 and manifest row by decoding it, and derives the
-curriculum from the Train manifest without replaying roots. The correction
-learner checks the seal during construction, before Torch selects its
-device. RLlib reports the
+and workers. A fresh driver adopts that source before Tune placement and
+caches the verified identity and location. `restore_correction_tuner` and
+`CorrectionPPO.from_checkpoint` also adopt the source their saved config
+names before restoring, even in a process that verified it earlier. Each env
+runner adopts the Train manifest itself before it constructs its environment,
+so every sampled episode starts from a root replayed and checked in its own
+process. The trial's algorithm and its learners do not replay roots. Each
+checks the corpus digest and environment fingerprint against the manifests,
+checks each admitted Train root file against its SHA-256 and manifest row by
+decoding it, and derives the curriculum from the Train manifest. A process
+runs that check once per seal and corpus directory and caches the
+curriculum; a root file that changes afterward is refused by the env runners
+that adopt it. The correction learner checks the seal during construction,
+before Torch selects its device. RLlib reports the
 identity under `correction_sampling_identity` and synchronizes weights to env
 runners after each update.
 

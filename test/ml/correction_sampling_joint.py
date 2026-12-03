@@ -621,6 +621,11 @@ def check_training(scratch, native_config, other_config, binding, roots):
     with patch("ray.tune.trainable.trainable.DEFAULT_STORAGE_PATH", str(scratch / "resumed")), patch.object(
         sampling, "_sealed_curricula", {}
     ), patch.object(sampling, "_verified_sources", set()):
+        # A standalone restore adopts the saved source before RLlib builds runners.
+        with patch.object(CorrectionCorpusManifest, "adopt", side_effect=AssertionError("restore adopted")):
+            assert "restore adopted" in expect_refusal(
+                lambda: CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store), AssertionError
+            )
         resumed = CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store)
     try:
         assert resumed.training_iteration == iteration
@@ -938,12 +943,12 @@ def check_source_verification(config, directory, root):
         with patch.object(sampling, "_sealed_curricula", {}), patch.object(
             sampling, "_verified_sources", set()
         ):
+            # The trial's algorithm validates its config before RLlib builds
+            # runners, which would hide a runner's refusal.
             with patch.object(CorrectionCorpusManifest, "adopt", side_effect=AssertionError("re-adopted")):
-                assert "does not match digest" in expect_refusal(
-                    lambda: sampling.require_sampling_source(config)
-                )
+                assert "does not match digest" in expect_refusal(config.copy(copy_frozen=False).validate)
                 path.write_bytes(original)
-                assert sampling.require_sampling_source(config) == config.sampling_corpus_directory
+                config.copy(copy_frozen=False).validate()
                 path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
             assert "does not match digest" in expect_refusal(
                 lambda: CorrectionPPO.default_resource_request(config.to_dict())

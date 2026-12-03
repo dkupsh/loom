@@ -73,6 +73,7 @@ from .sampling import (
     TrainRunnerInputs,
     _environment_inputs,
     adopt_sampling_source,
+    adopt_saved_sampling_source,
     parse_sampling_identity,
     require_sampling_curriculum,
     require_sampling_identity,
@@ -261,6 +262,8 @@ class CorrectionPPO(PPO):
         ) as verified:
             if config is None:
                 config = verified.saved_config
+            # Restored runners replay the corpus, so a fresh driver verifies it first.
+            adopt_saved_sampling_source(config)
             if blob_store is not None:
                 config = {**config, "_checkpoint_blob_store": os.fspath(blob_store)}
             kwargs["config"] = config

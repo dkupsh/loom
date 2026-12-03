@@ -199,6 +199,8 @@ class CorrectionCorpusManifest:
             digest = row["root_file_sha256"]
             if _json(row["problem"]) not in problems:
                 raise ValueError("admitted root must name a problem of this split")
+            if digest in rows:
+                raise ValueError("corpus repeats an admitted root")
             rows[digest] = row
             files.append((codec.hex_digest(digest),
                           codec.read_digest_file(directory / _ROOT_FILES, digest)))

@@ -103,6 +103,16 @@ def register_sampling_source(identity, directory, *, environment_identity=None):
     return manifest
 
 
+def adopt_saved_sampling_source(config):
+    """Adopt the source a saved config names before a fresh driver restores it.
+
+    The source is re-read even if this process verified it earlier.
+    """
+    identity, directory = config.get("_sampling_seal"), config.get("_sampling_corpus_directory")
+    register_sampling_source(identity, directory)
+    return identity, directory
+
+
 def seal_sampling(corpus_directory, environment_config, curriculum):
     if type(environment_config) is not native.ConfigBytes:
         raise TypeError("correction sampling requires native environment config bytes")
