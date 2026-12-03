@@ -9,6 +9,7 @@ from pathlib import Path
 
 from ray import tune
 from ray.train._internal.storage import get_fs_and_path
+from ray.tune.error import TuneError
 from ray.tune.execution.experiment_state import _find_newest_experiment_checkpoint
 from ray.tune.experiment.trial import Trial
 
@@ -69,6 +70,10 @@ def fit_correction_run(config, *, run_config, time_budget_s, record_path, tracke
         config.algo_class, param_space=config.to_dict(), run_config=run_config,
         tune_config=tune.TuneConfig(time_budget_s=time_budget_s),
     ).fit()
+    if isinstance(result.error, str):
+        # Tune pickles only Ray task and actor errors. It returns any other
+        # trial error, such as a failed callback, as its error file's text.
+        raise TuneError(result.error)
     if result.error is not None:
         raise result.error
     return result

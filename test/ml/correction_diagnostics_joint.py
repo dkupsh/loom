@@ -24,6 +24,7 @@ if __name__ == "__main__":
 import ray
 from ray import tune
 from ray.tune.constants import RAY_TUNE_CALLBACKS_ENV_VAR
+from ray.tune.error import TuneError
 from ray.train._internal.storage import StorageContext
 import torch
 import wandb
@@ -277,8 +278,9 @@ def check_budget_stop(config, diagnostics, server, scratch, pins):
             # A restored experiment keeps the budget that remained when it was saved.
             time_budget_s=45, record_path=path, tracker=tracker,
             loom_source_revision="fixture-source", pinned_dependency_revisions=pins,
-        ), Exception)
-        assert marker.exists() and tracker.history_rows == 2, error
+        ), TuneError)
+        assert "completion callback failed" in error and marker.exists(), error
+        assert tracker.history_rows == 2
         error = expect_refusal(
             lambda: restore_correction_tuner(
                 scratch / "budget-stop", blob_store=stalled.checkpoint_blob_store,

@@ -613,10 +613,12 @@ such as one stopped by the budget, fails with
 `TrainingRunBudgetStopError`, which names the last training iteration and
 the criterion, and gets no receipt. A budget stop that comes after the
 last reported result met the criterion, for instance while Tune completes
-the final save, counts as complete. After a budget stop the tracker usually
-fails first with `CorrectionTrackerDeliveryError`: W&B commits a row at the
-next step or at finish, so the unfinished W&B run lacks the last reported
-iteration.
+the final save, counts as complete. So does a retry that the budget stops
+before it reports a result: its last reported result is still the earlier
+attempt's, which met the criterion and whose checkpoints exist. After a
+budget stop the tracker usually fails first with
+`CorrectionTrackerDeliveryError`: W&B commits a row at the next step or at
+finish, so the unfinished W&B run lacks the last reported iteration.
 
 The host memory budget, `LEARNER_HOST_MEMORY`, guards the host memory of a
 learner batch. Before any shard is serialized, the driver projects the
