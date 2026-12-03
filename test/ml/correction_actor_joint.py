@@ -19,7 +19,7 @@ from ray.rllib.utils.spaces.ragged import RaggedBatch
 
 from loomml._core import correction as native
 from loomml.env.correction import ACTION_SPACE, OBSERVATION_SPACE
-from loomml.rllib.correction.actor import _groups, _typed_pool, script_actor
+from loomml.rllib.correction.actor import GraphUnion, _groups, _typed_pool, script_actor
 from loomml.rllib.correction.cpu_scoring import (
     ActorExportError,
     ActorExportFailure,
@@ -35,6 +35,7 @@ from loomml.rllib.correction.outcome_targets import (
     OUTCOME_PRIORS,
     outcome_priors_from_manifest,
 )
+from loomml.rllib.correction.value import pool_nodes
 from loomml.train._corpus_codec import canonical_bytes
 from loomml.train.corpus import CorrectionCorpusManifest, Split
 
@@ -402,13 +403,19 @@ def check_distribution():
 
 
 def check_pooled_max_ties():
-    # Two nodes tie for their block's maximum. A negative upstream gradient
-    # still splits evenly between them.
-    nodes = torch.tensor([[1.0], [1.0], [0.0]], requires_grad=True)
-    owners = torch.tensor([0, 0, 1])
+    # Two nodes tie for their group's maximum. A negative upstream gradient
+    # still splits evenly between them, in typed pooling with interleaved
+    # block owners and in value pooling over each graph.
+    nodes = torch.tensor([[1.0], [0.0], [1.0]], requires_grad=True)
+    owners = torch.tensor([0, 1, 0])
     pooled = _typed_pool(nodes, _groups(owners, 2), torch.argsort(owners, stable=True))
-    maxima = pooled[:, 1]
-    (-2 * maxima).sum().backward()
+    (-2 * pooled[:, 1]).sum().backward()
+    assert torch.equal(nodes.grad, torch.tensor([[-1.0], [-2.0], [-1.0]]))
+
+    nodes = torch.tensor([[1.0], [1.0], [0.0]], requires_grad=True)
+    empty = torch.zeros(0, dtype=torch.long)
+    graphs = GraphUnion({}, torch.tensor([0, 0, 1]), torch.tensor([0, 2, 3]), empty, empty)
+    (-2 * pool_nodes(graphs, nodes)[:, 2]).sum().backward()
     assert torch.equal(nodes.grad, torch.tensor([[-1.0], [-1.0], [-2.0]]))
 
 

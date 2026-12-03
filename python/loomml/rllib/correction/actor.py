@@ -59,19 +59,27 @@ def _group_sum(rows: Tensor, groups: _Groups) -> Tensor:
 
 
 def _pooled_max(rows: Tensor, groups: _Groups) -> Tensor:
-    """Each owner's maximum, splitting the gradient evenly among tied rows."""
-    maxima = rows.new_full((groups.size, rows.size(1)), float("-inf"))
-    return maxima.scatter_reduce_(
-        0, groups.index[:, None].expand_as(rows), rows, "amax", include_self=True
+    """Each owner's maximum, splitting the gradient evenly among tied rows.
+
+    An owner without rows gets -inf. The amax backward counts the initializer
+    as tied wherever it equals the maximum, even when the reduction excludes
+    it, so the initializer is NaN, which equals no maximum.
+    """
+    maxima = rows.new_full((groups.size, rows.size(1)), float("nan")).scatter_reduce_(
+        0, groups.index[:, None].expand_as(rows), rows, "amax", include_self=False
     )
+    present = torch.zeros(groups.size, dtype=torch.bool, device=rows.device)
+    present = present.index_fill_(0, groups.index, True)
+    return maxima.masked_fill(~present[:, None], float("-inf"))
 
 
 def _segment_max(rows: Tensor, groups: _Groups) -> Tensor:
-    """Each owner's maximum over detached rows sorted by owner.
+    """Each owner's maximum over rows sorted by owner, without a gradient.
 
     CPU segment_reduce's max backward gives each tied row the whole gradient
     when that gradient is negative, so maxima with gradients use _pooled_max.
     """
+    rows = rows.detach()
     if rows.device.type == "cpu":
         return torch.segment_reduce(rows, "max", lengths=groups.lengths, unsafe=True)
     return _pooled_max(rows, groups)
@@ -246,7 +254,7 @@ class _GraphAttention(nn.Module):
         scores = (queries * keys).sum(-1) * self.attention_scale
 
         # A stable softmax over incoming arcs for each destination and head.
-        maxima = _segment_max(scores.detach(), incoming)
+        maxima = _segment_max(scores, incoming)
         weights = (scores - maxima.index_select(0, target)).exp()
         totals = _group_sum(weights, incoming)
         weights = weights / totals.index_select(0, target)
