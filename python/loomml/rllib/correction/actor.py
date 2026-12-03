@@ -4,6 +4,8 @@ import io
 import json
 import math
 import sys
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Dict, List, NamedTuple, Tuple
 from zipfile import is_zipfile
@@ -52,13 +54,30 @@ def _groups(index: Tensor, size: int) -> _Groups:
     return _Groups(index, size, lengths)
 
 
+_ROLLOUT_KERNELS = ContextVar("correction_rollout_kernels", default=False)
+
+
+@contextmanager
+def rollout_kernels():
+    """Run eager CPU forwards in this context with parallel rollout kernels.
+
+    They compute the canonical path's function in another summation order.
+    Only an env runner's sampling opts in; every other caller, including
+    bundle export's parity check, learners, and value scoring, keeps the
+    canonical path.
+    """
+    token = _ROLLOUT_KERNELS.set(True)
+    try:
+        yield
+    finally:
+        _ROLLOUT_KERNELS.reset(token)
+
+
 def _rollout_cpu(rows: Tensor) -> bool:
-    # Only the scripted archive and deterministic execution promise
-    # batch-independent CPU bits; eager rollout uses parallel kernels.
     # Callers test this inside `if not torch.jit.is_scripting()`, which
     # TorchScript does not compile, so the archive's code records are
     # unchanged.
-    return rows.device.type == "cpu" and not torch.are_deterministic_algorithms_enabled()
+    return rows.device.type == "cpu" and _ROLLOUT_KERNELS.get()
 
 
 def _group_sum(rows: Tensor, groups: _Groups) -> Tensor:

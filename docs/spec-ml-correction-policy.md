@@ -417,13 +417,14 @@ runners use their configured thread and backend settings.
 On the canonical CPU path, each matrix panel uses the same GEMM shape,
 scalar readouts reduce each row, and segments reduce in original local arc
 or node order with `segment_reduce`. The added panel rows are internal to
-the projection. The scripted archive always computes this way. Eager
-execution does so when deterministic algorithms are enabled, as in the
-canonical worker. Eager CPU execution without deterministic algorithms,
-which is how rollout runners act, projects each layer with one `F.linear`
-and reduces the same ordered segments with `index_add_` and
-`scatter_reduce`. The CUDA learner uses `F.linear`, `index_add_` and
-`scatter_reduce` for its forward computation. All of these compute the same
+the projection. The scripted archive always computes this way, and so does
+every eager CPU forward unless its caller opts into rollout kernels. Only
+an env runner opts in, for the forwards of its sampling, through the
+actor's `rollout_kernels` context. Those forwards project each layer with
+one `F.linear` and reduce the same ordered segments with `index_add_` and
+`scatter_reduce`. Bundle export's parity check and CPU learner and value
+forwards keep the canonical path. The CUDA learner uses `F.linear`,
+`index_add_` and `scatter_reduce` for its forward computation. All of these compute the same
 function of the same weights and differ only in floating-point summation
 order. Other CPU settings and cross-device comparisons follow the
 [bundle export tolerance](spec-ml-correction-training.md#bundle-export).
