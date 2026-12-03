@@ -777,13 +777,48 @@ iteration's transition quota. The driver then waits for every call still in
 flight and keeps all of their episodes. Only this final drain waits for the
 slowest runner; lockstep rounds would make every runner wait for the slowest
 episode of each round. Discarding the episodes in flight would
-under-represent long episodes. Weights are fixed while an iteration samples,
-and each slot's episodes form one stream keyed by its local episode index,
-so continuous collection changes only how many episodes each slot
-contributes to an iteration. The batch is ordered by each runner's call
+under-represent long episodes. The batch is ordered by each runner's call
 ordinal, then by slot, as rounds would order it. The recipe selects this
 with the fork's `continuous_sampling` option of RLlib's synchronous
-sampler, which requires `sample_timeout_s` to be none.
+sampler, which requires `sample_timeout_s` to be none and
+`max_requests_in_flight_per_env_runner` to be at least 1.
+
+Each sampling call owns its sample requests: they carry a tag unique to the
+call, and every exit from the call, including an exception, waits for every
+request still in flight to return or fail and discards their results. No
+reply counts toward another call's quota. The row quota counts the rows of
+the returned episodes, while the sampling metrics of every returned call
+count once, separately from the quota. Refilling ends when the quota is met
+or when no call is in flight. A runner that fails receives no further call,
+so once every runner has failed, the sampler hands over the episodes it
+holds, which may be fewer rows than the quota or none. Runner exhaustion is
+not a separate shortage: the learner group's rule decides whether the
+handed-over batch is short. It refuses fewer episodes than learners before
+any learner starts, so an update may train on fewer rows than the quota,
+and PPO returns without an update when no runner returns an episode.
+Episodes carry no stamp of the weights that acted them, so every returned
+row counts toward the quota. A rule that marks returned episodes stale
+against a digest of the learners' weights read at the start of the attempt
+composes on the same terms: the quota counts only rows of current episodes,
+a runner that returns a stale episode receives no further call in that
+attempt while the other runners keep refilling, and once the quota is met
+or no runner is left issuing, the sampler hands every returned episode,
+stale ones included, to the learner group, which drops and counts the stale
+ones. The group's shortage rule and skip path then decide the attempt; the
+sampler adds no retry, wait, or shortage type of its own. Because every
+call has returned or failed before the sampler returns, no call is in
+flight while the training step installs weights.
+
+Weights are fixed while an iteration samples, and each slot's episodes form
+one stream keyed by its local episode index. An episode at a given slot and
+index therefore has the same content in either sampling mode when it is
+reserved under the same curriculum stage. The stage, and with it the root
+distribution, is assigned at reservation and depends on runner timing near
+a promotion, as described below. How many indices receive the previous
+stage depends on how far faster runners have advanced, in continuous
+sampling across calls and in lockstep sampling within a round. Neither mode makes a seeded multi-runner run reproduce its stages or
+episodes independently of timing. The gate decides from the outcomes in
+episode-ID order given the stages that the episodes record.
 
 An episode that shutdown, an actor crash, or a tail `InternalError` discards
 never reaches a learner. The algorithm owns a checkpointable reservation

@@ -90,6 +90,8 @@ from loomml.train.corpus import CorrectionCorpus, CorrectionCorpusManifest, Spli
 
 EPISODE_INDEX = "episode_index"
 EPISODE_SLOT = "episode_slot"
+# Bounds a held sample call in sampling that never refills a runner.
+REFILL_DEADLINE_S = 60
 
 
 def prepare_corpus(directory, fixture):
@@ -1017,6 +1019,42 @@ def check_partial_batch_refusal(config, storage, checkpoint, weights):
         algo.stop()
 
 
+@ray.remote(num_cpus=0)
+class SampleCallCounter:
+    def __init__(self):
+        self.started = Counter()
+
+    def start(self, slot):
+        self.started[slot] += 1
+
+    def count(self, slot):
+        return self.started[slot]
+
+
+def record_sample_calls(counter):
+    def install(runner):
+        sample = runner.sample
+        runner.sampled_calls = []
+        runner.refilled_while_held = None
+
+        def recorded_sample(**kwargs):
+            ray.get(counter.start.remote(runner.worker_index))
+            if runner.worker_index == 2 and runner.refilled_while_held is None:
+                # Hold the first call until the other runner starts its third.
+                # Lockstep rounds never start a call while this one is out.
+                deadline = monotonic() + REFILL_DEADLINE_S
+                while ray.get(counter.count.remote(1)) < 3 and monotonic() < deadline:
+                    sleep(0.05)
+                runner.refilled_while_held = ray.get(counter.count.remote(1)) >= 3
+            episodes = sample(**kwargs)
+            runner.sampled_calls.append([episode.get_infos(0)[EPISODE_INDEX] for episode in episodes])
+            return episodes
+
+        runner.sample = recorded_sample
+
+    return install
+
+
 def check_continuous_sampling(config, storage):
     target = (
         config.copy().env_runners(num_env_runners=2).learners(num_learners=0)
@@ -1024,35 +1062,32 @@ def check_continuous_sampling(config, storage):
     )
     algo = CorrectionPPO(config=target, storage=storage)
     try:
-        def slow_second_runner(runner):
-            if runner.worker_index == 2:
-                sample = runner.sample
-                runner.sample = lambda **kwargs: (sleep(3), sample(**kwargs))[1]
-            return len(runner_audit(runner).finished)
-
         group = algo.env_runner_group
-        before = dict(zip((1, 2), group.foreach_env_runner(slow_second_runner)))
+        group.foreach_env_runner(record_sample_calls(SampleCallCounter.remote()))
         # Stop the iteration at the update; only its input is under test.
         with patch.object(
             WholeEpisodeLearnerGroup, "update", autospec=True, side_effect=InterruptedError
         ) as update:
             expect_refusal(algo.training_step, InterruptedError)
-        received = Counter(
+        received = [
             (episode.custom_data[EPISODE_SLOT], episode.get_infos(0)[EPISODE_INDEX])
             for episode in update.call_args.kwargs["episodes"]
+        ]
+        slots = group.foreach_env_runner(
+            lambda runner: (runner.worker_index, runner.sampled_calls, runner.refilled_while_held)
         )
-        finished = Counter(
+        calls = {slot: slot_calls for slot, slot_calls, _ in slots}
+        # The first runner refills while the second runner's call is out.
+        assert dict((slot, held) for slot, _, held in slots) == {1: None, 2: True}
+        # The batch holds every call, including those drained after the
+        # quota, ordered by call ordinal, then by slot.
+        assert received == [
             (slot, index)
-            for slot, indices in group.foreach_env_runner(
-                lambda runner: (runner.worker_index, runner_audit(runner).finished)
-            )
-            for index in indices[before[slot]:]
-        )
-        # The fast runner refills while the slow one samples, and the drain
-        # keeps every episode that was in flight when the quota was met.
-        assert received == finished
-        per_slot = Counter(slot for slot, _ in received.elements())
-        assert per_slot[1] > per_slot[2] >= 1
+            for ordinal in range(max(map(len, calls.values())))
+            for slot in sorted(calls)
+            if ordinal < len(calls[slot])
+            for index in calls[slot][ordinal]
+        ]
     finally:
         algo.stop()
 
