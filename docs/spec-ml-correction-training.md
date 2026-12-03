@@ -765,15 +765,25 @@ the source a resume verification checked, and records none for any other
 verification. A checkpoint must record its algorithm constructed as RLlib's
 `Algorithm` is: the class takes its config as its first positional
 parameter, and the checkpoint records that config as the one positional
-argument and only other keywords. Verification refuses any other
-constructor shape. `from_checkpoint` constructs the algorithm class the
-checkpoint was saved by, and refuses a class that is not a subclass of the
-class it is called on before constructing anything. It passes the caller's
-config, or else the saved one, with any blob store merged in, as that one
-positional argument, and the authenticated saved keywords, which the
-caller's keywords override by name, as RLlib does; any other caller keyword
-goes to the restore. Verification checks the run source against that same
-config before the algorithm is constructed. Tune's
+argument in a tuple and only other keywords, which must bind to the class's
+constructor. Verification refuses any other constructor shape.
+`from_checkpoint` constructs the algorithm class the checkpoint was saved
+by, and refuses a class that is not a subclass of the class it is called on
+before constructing anything. A caller's config, a dict or an
+`AlgorithmConfig`, is translated once, as the `Algorithm` constructor
+translates it, with any explicit blob store merged in, so a deprecated
+alias such as `num_workers` takes effect before the logical runner slots
+are compared. Verification checks the run source and the slots against that
+one translation, or against the saved config when the caller passes none,
+before the algorithm is constructed. `from_checkpoint` passes that config as
+the one positional argument, and the authenticated saved keywords, which
+the caller's keywords override by name, as RLlib does. Unlike RLlib, only a
+named parameter is overridden: a caller keyword that matches only the name
+of a `**kwargs` catch-all, such as `options=` for a `**options`
+constructor, goes to the restore with every other caller keyword, as do the
+old API stack's `policy_ids`, `policy_mapping_fn` and `policies_to_train`,
+which RLlib's `Algorithm.from_checkpoint` accepts and drops for a new API
+stack checkpoint. Tune's
 restore uses the restoring algorithm; each holds the snapshot in that algorithm's private
 slot until RLlib's nested `restore_from_path` of that snapshot takes it.
 That restore refuses, before it changes any state, a snapshot whose recorded

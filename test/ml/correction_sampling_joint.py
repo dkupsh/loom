@@ -1050,31 +1050,56 @@ def live_state(algo):
 
 
 def check_constructor_call(checkpoint, blob_store, config):
-    """from_checkpoint constructs the saved class from the saved config, with
-    the blob store merged in, as the one positional argument and the saved
-    keywords. A caller config naming a source that lacks a receipt is refused
-    before construction."""
-    with constructor_calls() as calls:
-        expect_refusal(lambda: CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store),
-                       ConstructorEntered)
-        (saved,), keywords = calls.pop()
-        assert saved["_checkpoint_blob_store"] == os.fspath(blob_store)
-        assert keywords == {"variant": "saved"}
-        directory = Path(config.sampling_corpus_directory)
-        relocated = directory.parent / "relocated-starts"
-        shutil.copytree(starts_of(directory), relocated)
-        try:
+    """from_checkpoint translates a config once, with the explicit blob store
+    merged in, and constructs the saved class from it as the one positional
+    argument and the saved keywords. Verification reads that same config, so
+    a caller config whose source or runner slots differ is refused before
+    construction."""
+    directory = Path(config.sampling_corpus_directory)
+    relocated = directory.parent / "relocated-starts"
+    store = blob_store.parent / "relocated-blobs"
+    shutil.copytree(starts_of(directory), relocated)
+    shutil.copytree(blob_store, store)
+    state = config.get_state()
+    try:
+        with constructor_calls() as calls:
+            expect_refusal(lambda: CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store),
+                           ConstructorEntered)
+            (saved,), keywords = calls.pop()
+            assert Path(saved.checkpoint_blob_store) == blob_store.resolve()
+            assert keywords == {"variant": "saved"}
+            # A caller config naming another start directory, with another
+            # blob store holding the same objects, reaches the constructor.
+            hidden = blob_store.with_suffix(".hidden")
+            blob_store.rename(hidden)
+            try:
+                expect_refusal(lambda: CorrectionPPO.from_checkpoint(checkpoint, blob_store=store, config={
+                    **state, "_sampling_start_directory": str(relocated),
+                }), ConstructorEntered)
+            finally:
+                hidden.rename(blob_store)
+            (moved,), _ = calls.pop()
+            assert Path(moved.sampling_start_directory) == relocated
+            assert Path(moved.checkpoint_blob_store) == store.resolve()
             receipt = start_receipt(directory, Split.VALIDATION)
             (relocated / receipt.relative_to(starts_of(directory))).unlink()
             message = expect_refusal(
                 lambda: CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store, config={
-                    **config.get_state(), "_sampling_start_directory": str(relocated),
+                    **state, "_sampling_start_directory": str(relocated),
                 }))
             assert "no correction start receipt" in message, message
             assert f"--start-directory {relocated}" in message, message
+            # The constructor's translation resolves a deprecated alias, and
+            # verification compares the runner slots it resolves to.
+            slots = {key: value for key, value in state.items() if key != "class"}
+            assert "logical runner slots differ" in expect_refusal(
+                lambda: CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store, config={
+                    **slots, "num_env_runners": 1, "num_workers": 2,
+                }))
             assert calls == []
-        finally:
-            shutil.rmtree(relocated)
+    finally:
+        shutil.rmtree(relocated)
+        shutil.rmtree(store)
 
 
 def check_constructor_contract(algo, directory, blob_store, checkpoint):
@@ -1088,6 +1113,7 @@ def check_constructor_contract(algo, directory, blob_store, checkpoint):
             CorrectionCheckpointError)
 
     for name, shape in (("positional", ((config, "saved"), keywords)),
+                        ("list", ([config], keywords)),
                         ("keyword_config", ((config,), {**keywords, "config": config}))):
         with patch.object(KeywordCorrectionPPO, "get_ctor_args_and_kwargs", return_value=shape):
             assert refused(algo.save_to_path(directory / name))
@@ -1095,8 +1121,12 @@ def check_constructor_contract(algo, directory, blob_store, checkpoint):
     def keyword_only_config(self, *, config=None, **kwargs):
         raise AssertionError("constructed")
 
-    with patch.object(KeywordCorrectionPPO, "__init__", keyword_only_config):
-        assert refused(checkpoint)
+    def unbound_positional(self, config, extra, /):
+        raise AssertionError("constructed")
+
+    for constructor in (keyword_only_config, unbound_positional):
+        with patch.object(KeywordCorrectionPPO, "__init__", constructor):
+            assert refused(checkpoint)
 
 
 def check_resume_receipts(directory, resume, state=lambda: None):

@@ -360,16 +360,23 @@ def _require_constructor_contract(saved_class, args, kwargs):
     """Require RLlib Algorithm's own constructor contract, the only one
     from_checkpoint replays: the class takes its config as its first
     positional parameter, and the checkpoint records that config as the one
-    positional argument and only other keywords."""
+    positional argument in a tuple and only other keywords, which bind."""
     if not isinstance(saved_class, type):
         raise CorrectionCheckpointError("invalid correction checkpoint constructor state")
-    first = next(iter(signature(saved_class).parameters.values()), None)
-    if not (
+    constructor = signature(saved_class)
+    first = next(iter(constructor.parameters.values()), None)
+    supported = (
         first is not None and first.name == "config"
         and first.kind in (Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD)
-        and isinstance(args, (tuple, list)) and len(args) == 1 and isinstance(args[0], dict)
+        and isinstance(args, tuple) and len(args) == 1 and isinstance(args[0], dict)
         and isinstance(kwargs, dict) and "config" not in kwargs
-    ):
+    )
+    if supported:
+        try:
+            constructor.bind(*args, **kwargs)
+        except TypeError:
+            supported = False
+    if not supported:
         raise CorrectionCheckpointError(
             f"correction checkpoint algorithm {saved_class.__qualname__} is not constructed as "
             "RLlib's Algorithm is: config as its first positional parameter, saved as the one "
