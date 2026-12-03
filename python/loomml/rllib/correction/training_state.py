@@ -36,6 +36,7 @@ from .sampling import (
     parse_sampling_identity,
     require_matching_sampling_identity,
     saved_sampling_source,
+    saved_start_directory,
 )
 
 
@@ -386,8 +387,11 @@ def _verify_checkpoint_states(root, files, seal, config, weights_digest, *, resu
     learner_state = decoded[learner]
     if resume:
         _require_resume_state(learner_state)
-        # Every resume path passes here. The run's source must still admit
-        # the Train and Validation starts its learners and ranking restore.
+        # A resume continues the saved run, so the saved config must record
+        # its start directory whichever config names the source.
+        saved_start_directory(saved_config)
+        # Every resume verifies here once. The source must still admit the
+        # Train and Validation starts its learners and ranking restore.
         check_run_source(*saved_sampling_source(saved_config if config is None else config))
     return saved_config, weights, learner_state
 

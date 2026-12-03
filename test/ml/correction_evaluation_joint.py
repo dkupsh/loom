@@ -2,7 +2,6 @@
 
 from dataclasses import replace
 from hashlib import sha256
-from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -198,12 +197,11 @@ def validation_controls(directory, corpus, exports, args, test_start, work):
     assert second.provenance.chain[2:] == first.provenance.chain
     for pair in ((second, first), (first, first), (second, sibling), (sibling, second),
                  (second, independent), (independent, second)):
-        request = evaluation._request(pair, **args, deadline_ms=0, workers=1)
-        stdin = SimpleNamespace(buffer=BytesIO(codec.canonical_bytes(request)))
-        with patch.object(sys, "stdin", stdin), patch.object(evaluation, "_validation") as run:
-            refused = codec.decode_json(evaluation._cpu_evaluation("Validation"))
+        with patch.object(evaluation, "_run_worker") as run:
+            refusal("distinct and oldest first on one verified lineage",
+                    lambda: evaluation.rank_validation_checkpoints(pair, deadline_ms=0, **args),
+                    evaluation.CorrectionEvaluationError)
         run.assert_not_called()
-        assert "distinct and oldest first on one verified lineage" in refused["error"]
     print("verified lineage controls passed (ancestor gap tie, reversed, duplicate, "
           "both sibling orders, both independent orders)")
     return validation.selected

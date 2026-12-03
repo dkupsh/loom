@@ -73,7 +73,7 @@ from loomml.rllib.correction.distribution import CANDIDATE_SET, CorrectionAction
 from loomml.rllib.correction.learner import PPO_LOSS_WEIGHTING, CorrectionPPOTorchLearner
 from loomml.rllib.correction.module import CorrectionRLModule
 from loomml.rllib.correction.runner import CorrectionEnvRunner, CorrectionPPO, CorrectionPPOConfig
-from loomml.rllib.correction import sampling
+from loomml.rllib.correction import sampling, training_state
 from loomml.rllib.correction.sampling import CorrectionCurriculumBinding
 from loomml.rllib.correction.training_state import (
     CHECKPOINT_MANIFEST,
@@ -633,6 +633,8 @@ def check_training(scratch, native_config, other_config, binding, roots):
         check_failed_learner_restore(algo, checkpoint, learner_weights_digest(weights))
         check_resume_receipts(scratch / "corpus", lambda: algo.restore_from_path(checkpoint))
         check_resume_receipts(scratch / "corpus", lambda: algo.restore(str(checkpoint)))
+        checked_once(lambda: algo.restore(str(checkpoint)))
+        checked_once(lambda: algo.restore_from_path(checkpoint))
     finally:
         algo.stop()
 
@@ -643,7 +645,7 @@ def check_training(scratch, native_config, other_config, binding, roots):
         # builds runners, which would hide a runner's refusal.
         check_resume_receipts(scratch / "corpus", lambda: CorrectionPPO.from_checkpoint(
             checkpoint, blob_store=blob_store))
-        resumed = CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store)
+        resumed = checked_once(lambda: CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store))
     try:
         assert resumed.training_iteration == iteration
         assert resumed.episode_cursors.get_state() == cursor_state[COMPONENT_EPISODE_CURSORS]
@@ -949,6 +951,16 @@ def check_reporting(algo, directory, root):
             assert pickle.loads(pickle.dumps(result["config"]))["_sampling_seal"] == algo.config.sampling_seal
     finally:
         moved.rename(path)
+
+
+def checked_once(resume):
+    """A resume checks its source once, before RLlib or Tune changes any
+    state, and its nested RLlib restore adopts that verified snapshot."""
+    with patch.object(training_state, "check_run_source",
+                      wraps=training_state.check_run_source) as check:
+        result = resume()
+    assert check.call_count == 1, check.call_count
+    return result
 
 
 def check_resume_receipts(directory, resume):

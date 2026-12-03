@@ -746,13 +746,20 @@ placement, the trial's algorithm, and its learners run that check once per
 seal, corpus directory, and start directory, and cache the curriculum.
 Every resume, whether `restore_correction_tuner`,
 `CorrectionPPO.from_checkpoint`, Tune's in-place restore, or a full
-`restore_from_path`, passes through `require_correction_checkpoint`, which
-runs the seal's checks again before it returns the verified checkpoint, the
-Validation receipt and start files included, even in a process that checked
-the source earlier. It checks the source the restoring config names, or the
-checkpoint's saved config when none is given. Every split is checked
-against the one manifest snapshot whose corpus digest matched the seal, so a
-corpus republished during the check cannot mix splits. Each env runner restores the Train starts itself
+`restore_from_path`, verifies its checkpoint once through
+`require_correction_checkpoint` with `resume=True`, before it constructs an
+algorithm or Tune resets its counters. That call runs the seal's checks
+again, the Validation receipt and start files included, even in a process
+that checked the source earlier. It checks the source the restoring config
+names, or the checkpoint's saved config when none is given, and always
+requires the saved config to record its start directory. Every split is
+checked against the one manifest snapshot whose corpus digest matched the
+seal, so a corpus republished during the check cannot mix splits.
+`from_checkpoint` and Tune's restore hand the verified snapshot to RLlib,
+whose nested `restore_from_path` adopts it without verifying again. A
+selective component restore and `warm_start_from_checkpoint` authenticate
+the checkpoint with `resume=False`: they continue no saved run and do not
+recheck the start receipts. Each env runner restores the Train starts itself
 before it constructs its environment, so every sampled episode starts from a
 start restored and checked in its own process. No process replays a root at
 startup. A root or start file that changes after a check is refused by the
@@ -820,7 +827,12 @@ unfinished reservations at the saved indices.
 The correction config and runner reject RLlib evaluation. Only the training
 runner group receives the live cursor handle. Validation runs in a separate
 CPU process through the native kernel on bundles exported from checkpoints,
-so it has its own evaluation state and devices.
+so it has its own evaluation state and devices. The caller's process
+verifies the export records before that process starts, so an export from an
+earlier run format raises `CorrectionRunFormatError` to the caller; the CPU
+process receives only the verified handoffs and refuses a corpus whose
+digest differs from the one they were verified against. Test claims share
+that boundary.
 
 ## Checkpoints
 
