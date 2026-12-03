@@ -3,6 +3,7 @@
 from collections import Counter
 from contextlib import contextmanager
 from copy import copy, deepcopy
+import faulthandler
 import hashlib
 import json
 import os
@@ -417,13 +418,17 @@ def check_seal(config, directory, environment_config, other_config, binding):
     assert "invalid correction sampling seal identity" in expect_refusal(
         lambda: CorrectionPPO.default_resource_request(override)
     )
-    # A Tune override reaches placement unsealed; PPO's batch validation would
-    # loop forever on a zero fragment.
+    # A Tune override bypasses sealing; PPO's batch validation would loop
+    # forever on a zero fragment, so a regression fails within a deadline.
     override = config.to_dict()
     override["rollout_fragment_length"] = 0
-    assert "positive int" in expect_refusal(
-        lambda: CorrectionPPO.default_resource_request(override)
-    )
+    faulthandler.dump_traceback_later(120, exit=True)
+    try:
+        assert "positive int" in expect_refusal(
+            lambda: CorrectionPPO.default_resource_request(override)
+        )
+    finally:
+        faulthandler.cancel_dump_traceback_later()
     gpu_config = config.copy().learners(num_gpus_per_learner=1)
     bundles = CorrectionPPO.default_resource_request(gpu_config).bundles
     assert sum(bundle.get("GPU", 0) for bundle in bundles) == 2

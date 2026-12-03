@@ -690,12 +690,14 @@ configured value is refused. The number of runners that one node holds is
 then bounded by its Ray memory as well as by its CPUs.
 
 A runner's rollout fragment is its default sampling quota, and one
-validator refuses a fragment that is not a positive integer wherever it is
-read: in config validation, before PPO's batch-size check, which never ends
-on a zero fragment; in sealing; in placement; at runner construction; and at
-the runner's own worker index in every sample call without a quota, so a
-runner whose live fragment is zero refuses rather than returning empty
-samples. The runner fixes the observations it may hold when it is
+validator refuses a fragment that is not a positive integer before anything
+acts on it: in config validation, before PPO's batch-size check, which never
+ends on a zero fragment; in sealing; in placement; at runner construction;
+and at the runner's own worker index in every sample call without a quota,
+so a runner whose live fragment is zero refuses rather than returning empty
+samples. The runner meets a timestep quota with one-episode samples of the
+base runner, which therefore never reads the live batch mode or fragment.
+The runner fixes the observations it may hold when it is
 constructed, from the fragment of the config that Ray sized it with, and
 refuses an explicit quota that is not a non-negative integer, and any quota
 whose bound exceeds those observations, including the default quota after a

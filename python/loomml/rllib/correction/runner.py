@@ -278,10 +278,12 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
                 episodes = super().sample(num_episodes=num_episodes, explore=explore)
                 require_complete_episodes(episodes)
                 return episodes
-            # A timestep quota on the base runner would cut in-progress episodes.
+            # A timestep quota on the base runner would cut in-progress episodes,
+            # and a quota-free call would read the live batch mode and fragment.
+            # Each episode sample resets the environment, as force_reset asks.
             episodes, rows = [], 0
             while rows < num_timesteps:
-                complete = super().sample(explore=explore, force_reset=force_reset)
+                complete = super().sample(num_episodes=1, explore=explore)
                 require_complete_episodes(complete)
                 episodes.extend(complete)
                 rows += sum(map(len, complete))
