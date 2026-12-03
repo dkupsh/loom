@@ -645,7 +645,11 @@ device memory for the fragmentation of fixed-size allocator segments.
 Sampling is RLlib's. Env runners are CPU processes with accelerator devices
 hidden, and learners own the accelerators. `CorrectionEnvRunner` masks CUDA
 inside each Ray actor before module construction and uses the actor's
-configured CPU thread settings. Construction and recreation require exactly
+configured CPU thread settings. It also sets glibc to serve every
+allocation from its heap and never to trim that heap, so each policy
+forward reuses the previous step's pages instead of faulting in freshly
+mapped activations. A runner therefore keeps the working set of its
+largest forward resident. Construction and recreation require exactly
 one environment per runner, so the pinned sampler's complete-episode quota
 cannot discard a sibling trajectory. The runner copies every member of each
 reset and transition observation before RLlib stores it in an episode.

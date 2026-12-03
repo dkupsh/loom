@@ -1,5 +1,6 @@
 """CPU sampling and whole-episode PPO configuration for correction."""
 
+import ctypes
 import os
 from copy import deepcopy
 from hashlib import sha256
@@ -113,6 +114,28 @@ def _require_separate_validation(config):
         raise ValueError("correction evaluation uses the separate Validation path")
 
 
+# glibc mallopt parameters. A trim threshold of -1 disables trimming.
+_M_TRIM_THRESHOLD = -1
+_M_MMAP_MAX = -4
+_NEVER_TRIM = -1
+
+
+def _retain_freed_heap():
+    """Keep freed policy activations in this process for the next step.
+
+    glibc maps each block above its mmap threshold, at most 32 MiB, freshly
+    and unmaps it on free. Every forward then faults its activations in as
+    zeroed pages, serialized on the address space, which costs more than the
+    forward's arithmetic on large graphs. Serving all blocks from a heap
+    that is never trimmed reuses the previous step's pages, so the runner
+    keeps its largest forward's working set resident.
+    """
+    libc = ctypes.CDLL("libc.so.6")
+    for parameter, value in ((_M_MMAP_MAX, 0), (_M_TRIM_THRESHOLD, _NEVER_TRIM)):
+        if libc.mallopt(parameter, value) != 1:
+            raise OSError(f"glibc refused mallopt({parameter}, {value})")
+
+
 _CORRECTION_CALLBACKS = (CorrectionCurriculumCallbacks, CorrectionDiagnosticsCallbacks)
 
 
@@ -148,6 +171,7 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
         # The fork can leave inherited visibility unchanged for zero-device
         # actors. Set it here in the isolated process before module creation.
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        _retain_freed_heap()
         self._episode_cursors = env_creator.cursor_handle
         self._environment_view, self._corpus, manifest = adopt_sampling_source(
             identity, env_creator.corpus_directory
