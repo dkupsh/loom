@@ -193,7 +193,7 @@ A workload's **identity** is the tuple:
 
 The release contract is `loom.synthetic_workload.generator 1.0`. During
 implementation, provisional generators use distinct `1.0-pre.N` versions;
-the current provisional version is `1.0-pre.14`. Their manifests retain
+the current provisional version is `1.0-pre.15`. Their manifests retain
 those identities and are never relabeled as release manifests. Once frontend
 and corpus release validation is complete, the release identity must be
 assigned consistently and its deterministic generation and admission
