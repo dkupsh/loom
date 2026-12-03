@@ -287,8 +287,8 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
                 rows += sum(map(len, complete))
             return episodes
         finally:
-            # Keep only the metrics of the returned episodes, so the runner
-            # holds no observation past this call.
+            # Keep only the metrics of the returned episodes. The env-to-module
+            # cache keeps the last final observation until the next reset.
             self._log_done_episodes()
 
 
@@ -712,6 +712,7 @@ class CorrectionPPOConfig(PPOConfig):
         """Adopt the corpus and bind the prepared curriculum before requesting resources."""
         if self.sampling_seal is not None:
             raise ValueError("correction sampling inputs are already sealed")
+        reserved_fragment(self)
         identity, directory, manifest = seal_sampling(
             corpus_directory, environment_config, curriculum
         )

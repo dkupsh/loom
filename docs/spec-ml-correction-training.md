@@ -689,16 +689,27 @@ recreated, or restored runner actor carry the same reservation; a
 configured value is refused. The number of runners that one node holds is
 then bounded by its Ray memory as well as by its CPUs.
 
-The runner refuses a sample call that its reservation does not cover. It
-fixes the observations it may hold when it is constructed, from the
-fragment of the config that Ray sized it with, and refuses a quota that
-is not a non-negative integer or whose bound exceeds them, including the
-default quota after a change to its live rollout fragment. PPO passes no
-quota, with or without continuous sampling. RLlib's sampler keeps each
-completed episode for `get_metrics()`; at the end of every sample call the
-runner logs those episodes' metrics and releases them, so it holds no
-returned observation after the call and `get_metrics()` reports the same
-metrics.
+Sealing refuses a rollout fragment that is not a positive integer, and
+placement refuses it again for a fragment changed after sealing, so the
+fragment, which is also every runner's default quota, has one owner of its
+integer rule. The runner fixes the observations it may hold when it is
+constructed, from the fragment of the config that Ray sized it with, and
+refuses a quota that is not a non-negative integer or whose bound exceeds
+them, including the default quota after a change to its live rollout
+fragment. PPO passes no quota, with or without continuous sampling, so only
+a caller that passes its own quota to `foreach_env_runner`, or changes a
+runner's live config, meets the refusal. That is a caller error: RLlib's
+fault-aware apply handles it as any other `sample()` error and exits the
+runner actor, which RLlib restores when failed runners restart. RLlib's sampler keeps
+each completed episode for `get_metrics()`; at the end of every sample call
+the runner logs those episodes' metrics and releases the metrics cache's
+references to them, and `get_metrics()` reports the same metrics. The
+env-to-module cache still holds the final observation of the call's last
+episode, sharing that episode's arrays, until the next call resets the
+environment and replaces it. Every sample resets the environment first, so
+that observation coexists only with the next call's reset observation,
+which the bound already covers: its first episode counts L + 1 >= 2
+observations.
 
 The bound counts observations, each sized by the largest initial
 observation; route changes within an episode change an observation's

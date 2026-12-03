@@ -405,6 +405,9 @@ def check_seal(config, directory, environment_config, other_config, binding):
         assert "does not match digest" in expect_refusal(lambda: seal(config))
     finally:
         root_path.write_bytes(saved)
+    # The fragment is every runner's default quota, so sealing owns its int rule.
+    bool_fragment = config.copy().env_runners(rollout_fragment_length=True)
+    assert "positive int" in expect_refusal(lambda: seal(bool_fragment))
 
     seal(config)
     assert sampling.parse_sampling_identity(config.sampling_seal) == binding
@@ -473,14 +476,6 @@ def sample_and_check_runner(runner):
     assert os.environ["CUDA_VISIBLE_DEVICES"] == ""
     assert torch.get_num_threads() == 2
     assert next(runner.module.parameters()).device.type == "cpu"
-    # Ray sized the runner for one call at its one-step fragment.
-    assert "reservation covers" in expect_refusal(lambda: runner.sample(num_timesteps=6))
-    assert "non-negative int" in expect_refusal(lambda: runner.sample(num_episodes=1.5))
-    runner.config.env_runners(rollout_fragment_length=6)
-    try:
-        assert "reservation covers" in expect_refusal(runner.sample)
-    finally:
-        runner.config.env_runners(rollout_fragment_length=1)
     with kernel_choices() as sampler_choices:
         episodes = runner.sample() + runner.sample() + runner.sample()
     # The runner keeps no returned episode, only its metrics.
@@ -508,6 +503,31 @@ def sample_and_check_runner(runner):
     finally:
         runner.config.env_runners(num_envs_per_env_runner=1)
     return episodes
+
+
+def check_quota_caller_errors(algo):
+    """A quota that is not an int, or exceeds the one-step fragment Ray sized the
+    runner for, is a caller error: RLlib's fault-aware apply exits the runner
+    before it draws an episode."""
+    group = algo.env_runner_group
+
+    def live_fragment(runner):
+        runner.config.env_runners(rollout_fragment_length=6)
+        return runner.sample()
+
+    for call in (
+        lambda runner: runner.sample(num_timesteps=6),
+        lambda runner: runner.sample(num_episodes=0.5),
+        live_fragment,
+    ):
+        assert group.num_healthy_remote_workers() == 1
+        assert group.foreach_env_runner(call, timeout_seconds=30) == []
+        assert group.num_healthy_remote_workers() == 0
+        # Ray restarts the actor; RLlib brings it back once it answers a probe.
+        deadline = monotonic() + 60
+        while not algo.restore_env_runners(group):
+            assert monotonic() < deadline
+            sleep(0.5)
 
 
 def check_batch(config, episodes):
@@ -710,6 +730,8 @@ def check_training(scratch, native_config, other_config, binding, roots):
         assert stage is CurriculumStage.HARD and info[EPISODE_INDEX] == 20
         expected, = draw_sequence(seed, CurriculumStage.HARD, start=20, count=1)
         assert info[ROOT_SHA256] == expected
+        assert resumed.episode_cursors.get_state()["next_indices"] == [21]
+        check_quota_caller_errors(resumed)
         assert resumed.episode_cursors.get_state()["next_indices"] == [21]
 
         ray.kill(resumed.episode_cursors.handle)

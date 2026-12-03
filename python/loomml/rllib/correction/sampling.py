@@ -173,9 +173,17 @@ def require_sampling_curriculum(config):
 
 
 def reserved_fragment(config):
-    """The rollout fragment that each env runner's memory reservation covers."""
+    """The rollout fragment that each env runner's memory reservation covers.
+
+    It is also every runner's default sampling quota, so a fragment that is not
+    a positive int is refused here rather than by a runner mid-training.
+    """
     # RLlib gives the first runner the largest share of an automatic fragment.
-    return config.get_rollout_fragment_length(1)
+    fragment = config.get_rollout_fragment_length(1)
+    if type(fragment) is not int or fragment < 1:
+        raise ValueError(
+            f"a correction rollout fragment must be a positive int, not {fragment!r}")
+    return fragment
 
 
 def runner_memory(config):
