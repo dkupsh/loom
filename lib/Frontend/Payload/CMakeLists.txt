@@ -86,7 +86,7 @@ add_mlir_library(LoomFrontendPayload
   ${loom_payload_llvm_libs}
 )
 
-add_llvm_pass_plugin(LoomRelocatablePayloadPass
+add_llvm_library(LoomRelocatablePayloadPass MODULE NO_EXPORT
   RelocatablePayloadPass.cpp
 
   PARTIAL_SOURCES_INTENDED

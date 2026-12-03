@@ -57,7 +57,7 @@ mlir_target_link_libraries(LoomFrontendRaising PUBLIC
   LLVMTransformUtils
 )
 
-add_llvm_pass_plugin(LoomCandidateProjectionPass
+add_llvm_library(LoomCandidateProjectionPass MODULE NO_EXPORT
   CandidateProjectionPass.cpp
 
   PARTIAL_SOURCES_INTENDED
