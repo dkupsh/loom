@@ -1,8 +1,5 @@
 """The compile backend of the correction learner's training forward."""
 
-from contextlib import contextmanager
-from functools import cache
-
 import torch
 from torch import Tensor
 from torch._inductor.custom_graph_pass import CustomGraphPass, get_hash_for_files
@@ -13,7 +10,7 @@ from torch._inductor.custom_graph_pass import CustomGraphPass, get_hash_for_file
 # passes.
 TRAINING_COMPILE_SECONDS = 100
 
-_EMBEDDING_BACKWARD = torch.ops.aten.embedding_dense_backward.default
+_EMBEDDING_BACKWARD = torch.ops.aten.embedding_dense_backward
 
 
 def learner_compiles(config):
@@ -35,7 +32,7 @@ def _aten_embedding_backward(
     grad: Tensor, indices: Tensor, num_weights: int, padding_idx: int, scale_grad_by_freq: bool
 ) -> Tensor:
     """ATen's embedding backward, which Inductor calls as an opaque kernel."""
-    return _EMBEDDING_BACKWARD(grad, indices, num_weights, padding_idx, scale_grad_by_freq)
+    return _EMBEDDING_BACKWARD.default(grad, indices, num_weights, padding_idx, scale_grad_by_freq)
 
 
 @_aten_embedding_backward.register_fake
@@ -62,10 +59,14 @@ class _KeepAtenEmbeddingBackward(CustomGraphPass):
 
     def __call__(self, graph):
         # Graph copies copy each node's operators, so operators compare by name.
+        family = str(_EMBEDDING_BACKWARD)
+        overload_prefix = f"{family}."
+        wrapper = str(_ATEN_EMBEDDING_BACKWARD)
         for node in graph.nodes:
-            origins = {str(node.target), str(node.meta.get("original_aten"))}
-            if str(_EMBEDDING_BACKWARD) in origins and str(node.target) != str(
-                _ATEN_EMBEDDING_BACKWARD
+            target = str(node.target)
+            operators = (target, str(node.meta.get("original_aten")))
+            if target != wrapper and any(
+                name == family or name.startswith(overload_prefix) for name in operators
             ):
                 raise RuntimeError(
                     "the compiled training backward does not call ATen's embedding backward"
@@ -75,59 +76,63 @@ class _KeepAtenEmbeddingBackward(CustomGraphPass):
         return get_hash_for_files((__file__,))
 
 
-@contextmanager
-def training_settings():
-    """The compiler settings of the training forward's whole compile lifecycle.
+def configure_compiled_learner_process():
+    """Give the compiling learner ownership of its process's compiler settings.
 
-    Each compiled learner update applies them for the forward and backward
-    and restores the previous values on exit. The outcome channels' VJPs
-    retain the training graph, which a
-    backward with donated buffers refuses; AOTAutograd chooses donation when
-    it compiles the forward and checks the setting again on each backward.
-    Reaching Dynamo's recompile limit fails instead of training eagerly.
+    AOTAutograd chooses donation while compiling and checks it during the
+    retained backwards. Dynamo reads the recompile limit before entering the
+    backend, and error suppression would hide the backend's refusals.
     """
-    import torch._dynamo.config
-    import torch._functorch.config
+    from torch._dynamo import config as dynamo_config
+    from torch._functorch import config as functorch_config
 
-    with (
-        torch._functorch.config.patch(donated_buffer=False),
-        torch._dynamo.config.patch(fail_on_recompile_limit_hit=True),
-    ):
-        yield
+    functorch_config.donated_buffer = False
+    dynamo_config.suppress_errors = False
+    dynamo_config.fail_on_recompile_limit_hit = True
 
 
-@cache
-def training_backend():
-    """Inductor with the embedding backward left to ATen.
+def _require_supported_settings():
+    from torch._dynamo import config as dynamo_config
+    from torch._inductor import config as inductor_config
+    from torch._inductor.compiler_bisector import CompilerBisector
 
-    Inductor decomposes the embedding backward into atomic adds, which contend
-    on the node embeddings' few-row tables and dominate the compiled backward.
-    ATen reduces sorted segments instead. Only this backend's decomposition
-    table maps the operator to ATen's kernel, so no other compile changes.
+    if "JOINT_CUSTOM_PRE_PASS" in inductor_config.disabled_passes.upper():
+        raise RuntimeError("correction training requires Inductor's joint_custom_pre_pass")
+    if CompilerBisector.get_backend() is not None:
+        raise RuntimeError("correction training is incompatible with compiler bisection")
+    if dynamo_config.suppress_errors:
+        raise RuntimeError("correction training requires Dynamo suppress_errors=False")
+    if inductor_config.fallback_embedding_bag_byte_unpack and not inductor_config.fallback_random:
+        raise RuntimeError(
+            "correction training cannot use fallback_embedding_bag_byte_unpack with "
+            "fallback_random=False because it mutates the shared decomposition table"
+        )
 
-    The backend pins the Inductor settings that the routing and its guard
-    depend on: a decomposition that applies to every operator, and joint
-    graph passes, which run the guard.
 
-    Dynamo keys compiled code by backend identity, so a process has one
-    backend. A module built later in the same process reuses the compiled
-    code instead of recompiling, which would fall back to eager after the
-    recompile limit.
-    """
+def _compile_training(graph, example_inputs):
+    # Check before selecting a decomposition table or consulting either cache.
+    _require_supported_settings()
+
     from torch._inductor.compile_fx import compile_fx
     from torch._inductor.decomposition import select_decomp_table
 
-    def backend(graph, example_inputs):
-        decompositions = {**select_decomp_table(), _EMBEDDING_BACKWARD: _ATEN_EMBEDDING_BACKWARD}
-        return compile_fx(
-            graph,
-            example_inputs,
-            decompositions=decompositions,
-            config_patches={
-                "selective_decompose": False,
-                "use_joint_graph_passes": True,
-                "joint_custom_pre_pass": _KeepAtenEmbeddingBackward(),
-            },
-        )
+    # Inductor decomposes the embedding backward into contended atomic adds.
+    # The correction backend uses ATen's sorted segment reduction instead.
+    decompositions = {**select_decomp_table(), _EMBEDDING_BACKWARD.default: _ATEN_EMBEDDING_BACKWARD}
+    return compile_fx(
+        graph,
+        example_inputs,
+        decompositions=decompositions,
+        config_patches={
+            "selective_decompose": False,
+            "use_joint_graph_passes": True,
+            "joint_custom_pre_pass": _KeepAtenEmbeddingBackward(),
+        },
+    )
 
-    return backend
+
+def training_backend():
+    """Return the training backend with a stable identity for Dynamo's cache."""
+    # Compiler bisection can replace the callable when torch.compile receives it.
+    _require_supported_settings()
+    return _compile_training

@@ -654,18 +654,23 @@ any Inductor mode other than the default.
   learner compiles only when its configuration asks for it.
 * The compiled backward leaves the embedding backward to ATen, which reduces
   sorted segments instead of contending atomic additions into the node
-  embeddings' few-row tables. Only the training backend's decomposition table
-  maps the operator to ATen's kernel, so no other compile in the process
-  changes. The backend pins the Inductor settings that routing depends on:
-  decomposition of every operator, and joint graph passes. The compile fails
-  if any node of the joint training graph traced from the embedding backward,
-  or the operator itself, is not that kernel. Inductor's and AOTAutograd's
-  caches key the training graphs by the backend's definition, so a graph that
-  stock Inductor or another version of the backend compiled is never reused.
-* The outcome channels' vector-Jacobian products retain the training graph,
-  so compiled learner updates disable AOTAutograd's donated buffers. The
-  learner applies that setting and the recompile-limit failure for the forward
-  and backward and restores the previous values when the update exits.
+  embeddings' few-row tables. The training backend maps the operator to
+  ATen's kernel in its local decomposition table and pins decomposition of
+  every operator and joint graph passes. Its guard refuses all raw overloads
+  of the embedding backward and any node decomposed from one. Inductor's and
+  AOTAutograd's caches key the training graphs by the backend's definition.
+* The backend refuses pass disabling, compiler bisection, Dynamo error
+  suppression, and the embedding-bag fallback configuration that mutates the
+  shared decomposition table. It checks these settings before handing the
+  backend to `torch.compile` and again before selecting decompositions and
+  consulting either cache.
+* A compiling correction learner owns three compiler settings in its process.
+  At build time it disables AOTAutograd's donated buffers, enables Dynamo's
+  recompile-limit failure, and disables Dynamo's error suppression. These
+  settings persist across updates. AOTAutograd chooses donation when it
+  compiles and checks it during the retained outcome-channel backward calls.
+  Dynamo checks its recompile limit before it calls the backend and surfaces
+  backend refusals.
 * Compilation changes no parameter, state-dict entry, or dtype.
 
 Measured against eager learning on the curriculum mix, compiled learning
@@ -1118,8 +1123,11 @@ Retained evidence must cover:
 * the training backend, under global Inductor settings that would skip its
   routing, calls ATen's embedding backward, never reuses a training graph
   that stock Inductor or another backend identity cached in either cache,
-  and reuses its own;
-* the training compile settings end with each learner update;
+  and reuses its own with or without the AOTAutograd cache;
+* the guard refuses each raw embedding backward overload and decomposed
+  provenance, and accepts the ATen wrapper;
+* the backend refuses incompatible settings before compilation, and the
+  compiling learner installs its process's settings when built;
 * curriculum normalization over populated cells, with renormalization inside a
   size class when a source is absent;
 * complete iteration diagnostics preserve real transition counts and exact
