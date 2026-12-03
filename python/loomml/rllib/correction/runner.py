@@ -42,7 +42,6 @@ from ray.tune import Checkpoint
 from ray.tune.result import STDERR_FILE, STDOUT_FILE, TRIAL_INFO
 
 from .connectors import (
-    AdmitTrainingRows,
     PadPPOEpoch,
     WholeEpisodeLearnerGroup,
     WholeEpisodeLossMask,
@@ -75,10 +74,10 @@ from .sampling import (
     _environment_inputs,
     adopt_sampling_source,
     parse_sampling_identity,
+    require_runner_weight_sync,
     require_sampling_curriculum,
     require_sampling_identity,
     require_sampling_source,
-    require_startup_weight_sync,
     require_untimed_sampling,
     sampling_identity_metadata,
     seal_sampling,
@@ -670,7 +669,7 @@ class CorrectionPPOConfig(PPOConfig):
         if self.num_envs_per_env_runner != 1:
             raise ValueError("correction sampling requires one environment per runner")
         require_untimed_sampling(self.sample_timeout_s, saved=False)
-        require_startup_weight_sync(self)
+        require_runner_weight_sync(self)
         super().validate()
         if self.in_evaluation:
             return
@@ -724,7 +723,6 @@ class CorrectionPPOConfig(PPOConfig):
         # The learner batch stays on the host. The learner's micro-batches
         # copy the rows they need to the device.
         pipeline.append(NumpyToTensor(as_learner_connector=True))
-        pipeline.append(AdmitTrainingRows(device=device))
         # GAE reads the critic values that the env runners recorded with the
         # weights of this update; they sync after every update. The fork's
         # terminal flag gates both the bootstrap and the recurrence, so a real

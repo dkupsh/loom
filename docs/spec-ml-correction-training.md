@@ -537,20 +537,25 @@ passes. A pass is one micro-batch's forward pass, outcome-channel
 vector-Jacobian products, and PPO backward pass. GAE needs no pass: it reads
 the critic values that the env runners recorded.
 
-The budget splits rows in order into parts whose modeled bytes fit the
-planned fraction, less what the learner already holds. Small rows share a
-part. A row above the plan runs alone. A row whose modeled bytes exceed the
-allocator's limit, less what the learner holds, is a `LearnerMemoryError`.
-A learner connector admits every row of the batch before the first
-optimizer step, so a refused batch leaves the learner unchanged. The learner
-also checks each minibatch's partition before its first micro-batch. A
-learner without a CUDA device computes a minibatch at once.
+What the learner holds is its allocated device memory plus the update's
+persistent bytes that do not exist yet: each trainable parameter's gradient
+and Adam moments, which the first steps allocate and later minibatches
+keep. Counting them before they exist, and as allocated once they do,
+keeps what the learner holds from growing during the update. After the
+learner connector builds the batch, and before the update's first
+optimizer step, the learner admits every row: a row whose modeled bytes
+exceed the allocator's limit, less what the learner holds, is a
+`LearnerMemoryError`, and the refused batch leaves the learner unchanged.
+Each minibatch's partition then splits its admitted rows in order into
+parts whose modeled bytes fit the planned fraction, less what the learner
+holds. Small rows share a part. A row above the plan runs alone. A learner
+without a CUDA device computes a minibatch at once.
 Micro-batches hold only real transitions; padding rows contribute no loss
 and are never computed, except one masked row on a rank that holds only
 padding, so that its distributed gradient reduction still runs.
 
-The learner's own steps run no collectives: the connectors, including the
-admission, GAE, and the epoch padding, and the micro-batch, loss, and
+The learner's own steps run no collectives: the connectors, including GAE
+and the epoch padding, the admission, and the micro-batch, loss, and
 postprocessing hooks are rank-local. The minibatch counts, the KL, and the
 outcome-channel gradients are summed by the fork's sum hooks. The learner
 group sends every remote learner the same padded row count, so their
@@ -561,10 +566,11 @@ supervises every synchronous call to its remote learners: startup and the
 process-group setup, the build, the update, state and weight transfers,
 module changes, and checkpoint saves and restores. On the first failure it
 kills every learner, so no peer waits in a collective, and raises the
-failing learner's error: a refused admission or partition, a failed
-training pass, or any other error. A runtime device out-of-memory error
-in a pass becomes a `LearnerMemoryError` that names its pass and the rows,
-graph nodes, and arcs it held. The failure is terminal for the learner
+failing learner's error: a refused admission, a failed training pass, or
+any other error. A runtime device out-of-memory error in a pass becomes a
+`LearnerMemoryError` that names its pass and the rows, graph nodes, and
+arcs it held; unlike a refused admission, it can follow the optimizer steps
+of earlier minibatches. The failure is terminal for the learner
 group and fails the training run. The run resumes from its last checkpoint
 through `restore_correction_tuner`, as in [Checkpoints](#checkpoints); each
 restored learner owns its optimizer state. The correction learner refuses
@@ -689,8 +695,14 @@ sample call runs between two synchronizations and collects only episodes
 that it starts, so the recorded values come from exactly the weights that
 the next update starts from. A lagged runner would record stale values.
 RLlib's startup synchronization runs only while env runner states merge or
-broadcast, so correction PPO refuses a configuration that disables both with a
-`CorrectionWeightSyncError`.
+broadcast. Each synchronization is an asynchronous `set_state` request per
+runner, which RLlib issues after collecting the runner's finished requests
+and drops at the runner's in-flight request limit. Correction PPO refuses,
+with a `CorrectionWeightSyncError`, a configuration that disables both state
+merging and broadcasting or sets `max_requests_in_flight_per_env_runner`
+below 1. Every runner then receives each synchronization: its previous
+`set_state` finished before the sample call it has since returned, and its
+next sample call follows the new one in the actor's call order.
 
 Use `loomml.rllib.correction.tuner.restore_correction_tuner` to resume a
 correction Tune experiment. This is the supported restore entry point. It

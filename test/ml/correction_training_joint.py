@@ -317,17 +317,17 @@ def _inject(learner, *, where):
             def refuse(*args, **kwargs):
                 raise LearnerMemoryError(_INJECTED)
 
-            learner_module.LEARNER_MEMORY = SimpleNamespace(partition=refuse)
+            learner_module.LEARNER_MEMORY = SimpleNamespace(admit=refuse)
     return os.getpid()
 
 
 def check_failures_end_the_learner_group(config, episodes):
-    """A failure in one rank's training pass, outcome-channel buffers, or partition
+    """A failure in one rank's training pass, outcome-channel buffers, or admission
     ends the learner group: the driver raises it promptly and no learner survives."""
     expected = {
         "training": (LearnerMemoryError, "a training pass over"),
         "channels": (torch.OutOfMemoryError, _INJECTED),
-        "partition": (LearnerMemoryError, _INJECTED),
+        "admission": (LearnerMemoryError, _INJECTED),
     }
     for where, (kind, message) in expected.items():
         group = config.build_learner_group(spaces=_SPACES)

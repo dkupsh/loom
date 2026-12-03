@@ -577,10 +577,12 @@ def check_accumulation_equivalence(config):
     accumulated.set_state(reference.get_state())
 
     whole = _updated(reference, episodes, None)
-    # A device that plans for about one and a half of the larger rows. The
-    # small rows share micro-batches and each large row runs alone.
+    # A device that plans for about one and a half of the larger rows beside
+    # the update's gradients and moments. The small rows share micro-batches
+    # and each large row runs alone.
     large = LEARNER_MEMORY.row.row_bytes(len(compute["node_kind"]), len(compute["arc_source"]))
-    split = _updated(accumulated, episodes, (1.5 * large / LEARNER_MEMORY.planned_fraction, 0))
+    capacity = 1.5 * large + persistent_update_bytes(accumulated)
+    split = _updated(accumulated, episodes, (capacity / LEARNER_MEMORY.planned_fraction, 0))
     assert whole["micro_batches"] == 1 and whole["rows"] == [rows]
     assert split["micro_batches"] > 2 and sum(split["rows"]) == rows
     assert max(split["rows"]) > 1
@@ -606,9 +608,37 @@ def check_accumulation_equivalence(config):
 
 
 
+def _update_parameters(learner):
+    return [
+        param for optimizer in learner._named_optimizers.values()
+        for group in optimizer.param_groups for param in group["params"] if param.requires_grad
+    ]
+
+
+def persistent_update_bytes(learner):
+    """Each trainable parameter's gradient and two Adam moments."""
+    return 3 * sum(param.numel() * param.element_size() for param in _update_parameters(learner))
+
+
+def allocated_update_bytes(learner):
+    """The gradients and Adam moments that the learner holds now."""
+    held = sum(
+        param.grad.numel() * param.grad.element_size()
+        for param in _update_parameters(learner) if param.grad is not None
+    )
+    for optimizer in learner._named_optimizers.values():
+        for state in optimizer.state.values():
+            held += sum(
+                state[moment].numel() * state[moment].element_size()
+                for moment in ("exp_avg", "exp_avg_sq") if moment in state
+            )
+    return held
+
+
 def check_refusal_before_any_step(config):
-    """A row that fits no training pass refuses the whole batch before the
-    optimizer steps of the minibatches ahead of it."""
+    """A row that fits a training pass only beside the update's gradients and
+    optimizer state as they stand before its first step refuses the whole
+    batch before that step."""
     mid = DEFAULT_MODULE_ID
     memory, compute = actor_cases()
     learner = config.build_learner(spaces={mid: (OBSERVATION_SPACE, ACTION_SPACE)})
@@ -618,16 +648,17 @@ def check_refusal_before_any_step(config):
         sample_episode(module, memory, [0.8, -0.2], 0.75, episode_index=0),
         sample_episode(module, compute, [0.1, 0.4], 0.5, episode_index=1),
     ]
-    small, large = (
-        LEARNER_MEMORY.row.row_bytes(len(case["node_kind"]), len(case["arc_source"]))
-        for case in (memory, compute)
-    )
-    assert small < large
+    large = LEARNER_MEMORY.row.row_bytes(len(compute["node_kind"]), len(compute["arc_source"]))
+    persistent = persistent_update_bytes(learner)
+    assert allocated_update_bytes(learner) == 0
+    # The large row fits beside what a fresh learner holds, but not beside
+    # the gradients and moments its update allocates.
+    total = (large + persistent / 2) / LEARNER_MEMORY.device_fraction
     before = deepcopy(module.state_dict())
-    capacity = ((small + large) / 2 / LEARNER_MEMORY.device_fraction, 0)
-    with patch("loomml.rllib.correction.memory._device_capacity", return_value=capacity):
+    with patch("loomml.rllib.correction.memory._device_capacity",
+               side_effect=lambda device: (total, allocated_update_bytes(learner))):
         try:
-            learner.update(episodes=deepcopy(episodes), minibatch_size=2, num_epochs=1,
+            learner.update(episodes=deepcopy(episodes), minibatch_size=2, num_epochs=2,
                            timesteps={NUM_ENV_STEPS_SAMPLED_LIFETIME: 50_000})
         except LearnerMemoryError as error:
             assert "a training pass over row" in str(error), error
@@ -635,6 +666,7 @@ def check_refusal_before_any_step(config):
             raise AssertionError("the learner memory budget did not refuse the batch")
     for name, value in module.state_dict().items():
         assert torch.equal(value, before[name]), name
+    assert allocated_update_bytes(learner) == 0
 
 if __name__ == "__main__":
     fixture, scratch = map(Path, sys.argv[2:])

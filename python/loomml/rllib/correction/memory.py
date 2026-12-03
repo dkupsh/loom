@@ -41,13 +41,18 @@ class RowMemory:
 
 @dataclass(frozen=True)
 class LearnerMemoryBudget:
-    """Partition rows into training passes that fit the learner's device.
+    """Admit and partition rows into training passes that fit the learner's device.
 
     The learner's CUDA allocator may reserve at most `device_fraction` of the
     device; beyond it, the allocator releases its cached segments before it
-    reserves more. A pass plans for `planned_fraction` of the device, less
-    what the learner already holds. A row above that plan runs alone if it
-    fits the allocator's limit. A row that does not is a `LearnerMemoryError`.
+    reserves more. The learner holds what is allocated now plus the update's
+    persistent bytes that do not exist yet: each trainable parameter's
+    gradient and Adam moments, which the first steps allocate and later
+    minibatches keep. Admission refuses a batch with a row above the
+    allocator's limit, less what the learner holds, as a `LearnerMemoryError`,
+    before the update's first optimizer step. A pass plans for
+    `planned_fraction` of the device, less what the learner holds; an
+    admitted row above that plan runs alone.
     """
 
     row: RowMemory
@@ -59,23 +64,34 @@ class LearnerMemoryBudget:
         if _device_capacity(device) is not None:
             torch.cuda.set_per_process_memory_fraction(self.device_fraction, device)
 
-    def admit(self, observations, device):
-        """Refuse a batch with a row that no training pass can hold on the device."""
-        capacity = _device_capacity(device)
-        if capacity is not None:
-            self._check(observations, range(len(observations[NODE_COLUMN])), capacity)
+    def admit(self, observations, device, optimizers):
+        """Refuse a batch with a row that no training pass of its update can hold."""
+        capacity = _update_capacity(device, optimizers)
+        if capacity is None:
+            return
+        total, held = capacity
+        limit = self.device_fraction * total - held
+        for row in range(len(observations[NODE_COLUMN])):
+            size = row_bytes(observations, row, self.row)
+            if size > limit:
+                raise LearnerMemoryError(
+                    f"a training pass over row {row} "
+                    f"({graph_size(observations, [row])}) needs {size:.0f} bytes, "
+                    f"but the learner allocator has {limit:.0f} bytes left beside "
+                    "the update's parameter gradients and optimizer state"
+                )
 
-    def partition(self, observations, rows, device):
-        """Split `rows`, in order, into consecutive parts for one pass each."""
+    def partition(self, observations, rows, device, optimizers):
+        """Split admitted `rows`, in order, into consecutive parts for one pass each."""
         rows = list(rows)
-        capacity = _device_capacity(device)
+        capacity = _update_capacity(device, optimizers)
         if capacity is None:
             return [rows]
-        sizes = self._check(observations, rows, capacity)
         total, held = capacity
         planned = self.planned_fraction * total - held
         parts, part, used = [], [], 0.0
-        for row, size in zip(rows, sizes, strict=True):
+        for row in rows:
+            size = row_bytes(observations, row, self.row)
             if part and used + size > planned:
                 parts.append(part)
                 part, used = [], 0.0
@@ -84,18 +100,38 @@ class LearnerMemoryBudget:
         parts.append(part)
         return parts
 
-    def _check(self, observations, rows, capacity):
-        total, held = capacity
-        limit = self.device_fraction * total - held
-        sizes = [row_bytes(observations, row, self.row) for row in rows]
-        for row, size in zip(rows, sizes, strict=True):
-            if size > limit:
-                raise LearnerMemoryError(
-                    f"a training pass over row {row} "
-                    f"({graph_size(observations, [row])}) needs {size:.0f} bytes, "
-                    f"but the learner allocator has {limit:.0f} bytes left"
+
+# Adam keeps two moments in each trainable parameter's shape and dtype.
+_ADAM_MOMENTS = ("exp_avg", "exp_avg_sq")
+
+
+def unallocated_update_bytes(optimizers):
+    """The persistent bytes of an update that its parameters do not hold yet.
+
+    Each trainable parameter keeps a gradient and its Adam moments once the
+    update computes and applies one; what already exists counts as allocated.
+    """
+    pending = 0
+    for optimizer in optimizers:
+        for group in optimizer.param_groups:
+            for param in group["params"]:
+                if not param.requires_grad:
+                    continue
+                size = param.numel() * param.element_size()
+                state = optimizer.state.get(param, {})
+                pending += size * (
+                    (param.grad is None) + sum(moment not in state for moment in _ADAM_MOMENTS)
                 )
-        return sizes
+    return pending
+
+
+def _update_capacity(device, optimizers):
+    """The device's total bytes and those an update holds, if the device is bounded."""
+    capacity = _device_capacity(device)
+    if capacity is None:
+        return None
+    total, allocated = capacity
+    return total, allocated + unallocated_update_bytes(optimizers)
 
 
 def row_bytes(observations, row, cost):

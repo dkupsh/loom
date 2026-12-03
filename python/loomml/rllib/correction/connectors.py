@@ -11,7 +11,7 @@ from ray.rllib.core.learner.training_data import TrainingData
 from ray.rllib.utils.spaces import graph_space_utils
 from ray.rllib.utils.spaces.ragged import RaggedBatch
 
-from .memory import LEARNER_HOST_MEMORY, LEARNER_MEMORY, collective_timeout_s, episode_work
+from .memory import LEARNER_HOST_MEMORY, collective_timeout_s, episode_work
 from .sampling import require_sampling_source
 
 
@@ -91,25 +91,6 @@ def whole_episode_ppo_loss(learner, upstream, *, module_id, config, batch, fwd_o
     loss = upstream(module_id=module_id, config=config, batch=batch, fwd_out=fwd_out)
     # The learner reduces the logged KL across ranks once per minibatch.
     return loss * learner.minibatch_scale.ppo
-
-
-class AdmitTrainingRows(ConnectorV2):
-    """Refuse a batch before its first optimizer step if a row fits no training pass.
-
-    Each minibatch's micro-batches check their rows against the same budget,
-    but a refusal there would follow the optimizer steps of earlier
-    minibatches. RLlib raises the refusal on every learner before its next
-    collective.
-    """
-
-    def __init__(self, *, device, **kwargs):
-        super().__init__(**kwargs)
-        self.device = device
-
-    def __call__(self, *, batch, **kwargs):
-        for data in batch.values():
-            LEARNER_MEMORY.admit(data[Columns.OBS], self.device)
-        return batch
 
 
 def balanced_shards(episodes, num_shards):

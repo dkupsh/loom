@@ -244,6 +244,15 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
         )
         return result if _no_metrics_reduce else self.metrics.reduce()
 
+    def _make_batch_if_necessary(self, training_data):
+        batch = super()._make_batch_if_necessary(training_data)
+        # Admit every row before the update's first optimizer step, so a
+        # refused batch leaves the learner unchanged. RLlib raises the refusal
+        # on every learner before its next collective.
+        for data in batch.policy_batches.values():
+            LEARNER_MEMORY.admit(data[Columns.OBS], self._device, self._named_optimizers.values())
+        return batch
+
     @property
     def minibatch_scale(self):
         """The loss normalization of the minibatch being computed."""
@@ -266,8 +275,9 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
         # A rank with only padding still runs one masked row, so that it
         # reduces its gradients with the other ranks.
         rows = data[Columns.LOSS_MASK].nonzero().flatten().tolist() or [0]
-        # RLlib raises a refusal on every learner before its next collective.
-        parts = LEARNER_MEMORY.partition(data[Columns.OBS], rows, self._device)
+        parts = LEARNER_MEMORY.partition(
+            data[Columns.OBS], rows, self._device, self._named_optimizers.values()
+        )
         self._minibatch_rows = int(data[Columns.LOSS_MASK].sum())
         self._minibatch_counts = minibatch_counts(data, self._device)
         self._minibatch_scale = None

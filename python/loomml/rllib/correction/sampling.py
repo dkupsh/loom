@@ -90,23 +90,31 @@ class CorrectionWeightSyncError(ValueError):
     """Correction env runners would sample without the learner's weights."""
 
 
-def require_startup_weight_sync(config):
-    """Refuse a run whose env runners would start without the learner's weights.
+def require_runner_weight_sync(config):
+    """Refuse a run whose env runners could sample without the learner's weights.
 
     RLlib sends the learner's initial weights to the env runners only within
     its state sync, which it skips when a run neither merges nor broadcasts
-    env runner states. The runners would then act and record GAE's critic
-    values with their own initialization.
+    env runner states. Every weight sync is an asynchronous `set_state`
+    request that RLlib drops for an env runner at its in-flight request
+    limit, so the limit must admit one. A runner's sample calls then follow
+    its `set_state` in the actor's call order. Otherwise the runners would
+    act and record GAE's critic values with stale weights.
     """
     merges = config.merge_env_runner_states is True or (
         config.merge_env_runner_states == "training_only"
     )
-    if merges or config.broadcast_env_runner_states:
-        return
-    raise CorrectionWeightSyncError(
-        "correction env runners record GAE's critic values with the learner's weights: "
-        "merge_env_runner_states or broadcast_env_runner_states must stay enabled"
-    )
+    if not (merges or config.broadcast_env_runner_states):
+        raise CorrectionWeightSyncError(
+            "correction env runners record GAE's critic values with the learner's weights: "
+            "merge_env_runner_states or broadcast_env_runner_states must stay enabled"
+        )
+    if config.max_requests_in_flight_per_env_runner < 1:
+        raise CorrectionWeightSyncError(
+            "correction env runners record GAE's critic values with the learner's weights: "
+            "max_requests_in_flight_per_env_runner must be at least 1, not "
+            f"{config.max_requests_in_flight_per_env_runner!r}"
+        )
 
 
 def adopt_sampling_source(identity, directory):

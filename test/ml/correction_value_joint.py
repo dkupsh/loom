@@ -267,6 +267,31 @@ def check_targets_and_gae(module, observations):
     # GAE reads the recorded values, not the learner's critic after acting.
     torch.testing.assert_close(estimate(recorded), baseline, rtol=0, atol=0)
     assert not torch.equal(estimate(record())[0], baseline[0])
+    # A terminated trajectory with nonuniform recorded values, against GAE
+    # computed directly: the terminal step bootstraps from zero, and the
+    # advantages are standardized over the transitions in the loss.
+    values, rewards = np.array([0.5, -0.25, 1.0]), np.array([0.2, -0.6, 1.5])
+    raw, following = np.zeros(3), 0.0
+    for t in reversed(range(3)):
+        next_value = values[t + 1] if t + 1 < 3 else 0.0
+        following = rewards[t] + next_value - values[t] + 0.97 * following
+        raw[t] = following
+    columns = {
+        Columns.VF_PREDS: torch.tensor(values, dtype=torch.float32),
+        Columns.REWARDS: torch.tensor(rewards, dtype=torch.float32),
+        Columns.TERMINATEDS: torch.tensor([False, False, True]),
+        Columns.TRUNCATEDS: torch.zeros(3, dtype=torch.bool),
+        Columns.LOSS_MASK: torch.ones(3, dtype=torch.bool),
+    }
+    with torch.no_grad():
+        result = gae(rl_module=multi_module, batch={DEFAULT_MODULE_ID: columns},
+                     episodes=[episode(feasible, 3, (0,) * 8, 0.5, terminated=True)])
+    result = result[DEFAULT_MODULE_ID]
+    torch.testing.assert_close(result[Postprocessing.VALUE_TARGETS].double(),
+                               torch.from_numpy(raw + values), rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(result[Postprocessing.ADVANTAGES].double(),
+                               torch.from_numpy((raw - raw.mean()) / raw.std()),
+                               rtol=1e-5, atol=1e-5)
     # A recorded chunk holds no value for the observation after its last step.
     for truncated in (False, True):
         unfinished = episode(feasible, 1, (0,) * 8, None, truncated=truncated)

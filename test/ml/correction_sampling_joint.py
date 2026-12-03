@@ -390,6 +390,11 @@ def check_seal(config, directory, environment_config, other_config, binding):
         ).validate,
         sampling.CorrectionWeightSyncError,
     )
+    # Without an in-flight request, RLlib drops every weight sync.
+    assert "must be at least 1" in expect_refusal(
+        config.copy().env_runners(max_requests_in_flight_per_env_runner=0).validate,
+        sampling.CorrectionWeightSyncError,
+    )
     expect_refusal(config.copy().environment("CartPole-v1").build_learner_group)
     unchecked_start = config.copy().rl_module(rl_module_spec=RLModuleSpec(
         module_class=ActorWithTestValues, load_state_path="unchecked-module",
