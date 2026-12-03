@@ -2,6 +2,7 @@
 
 from collections import Counter
 from contextlib import contextmanager
+import gc
 import os
 import time
 from pathlib import Path
@@ -21,6 +22,7 @@ if __name__ == "__main__":
 import psutil
 import ray
 import torch
+import tree
 import ray.rllib.core.learner.torch.torch_learner as torch_learner
 from ray.rllib.algorithms.ppo.torch.ppo_torch_learner import PPOTorchLearner
 from ray.rllib.core import DEFAULT_MODULE_ID
@@ -34,7 +36,7 @@ from correction_learner_joint import recipe, sample_episode
 from loomml.env.correction import ACTION_SPACE, OBSERVATION_SPACE, QUALITY_TARGET_PRESENT
 from loomml.rllib.correction.gradient_channels import OUTCOME_CHANNELS
 from loomml.rllib.correction import memory
-from loomml.rllib.correction.connectors import balanced_shards
+from loomml.rllib.correction.connectors import CorrectionTrainingInputError, balanced_shards
 from loomml.rllib.correction.memory import HostMemoryBudget, LearnerMemoryError
 from loomml.rllib.correction.observation_deltas import ColumnDelta, encode_episode_observations
 from loomml.rllib.correction.learner import (
@@ -259,6 +261,15 @@ def _receipt(learner):
     return audit.visits, audit.quality_rows, audit.checked
 
 
+def _refuse_other_minibatch(episodes):
+    def update(learner):
+        try:
+            learner.update(episodes=episodes, minibatch_size=learner.config.minibatch_size + 1)
+        except CorrectionTrainingInputError as error:
+            return str(error)
+    return update
+
+
 def check_update(config):
     config.validate()
     assert config.learner_class is CorrectionPPOTorchLearner
@@ -326,17 +337,21 @@ def check_update(config):
                 tuple(row) for visits, _, _ in receipts for mini in visits[start:start + 2] for row in mini
             ) == {(index, t): 1 for index, episode in enumerate(episodes) for t in range(len(episode))}
         print("Two CPU ranks matched unpadded losses and gradients across both epochs", flush=True)
+        # A learner refuses another minibatch size even when the group is bypassed.
+        refusals = [result.get() for result in group.foreach_learner(_refuse_other_minibatch(episodes))]
+        assert all(refusal and "configured size" in refusal for refusal in refusals), refusals
         return episodes
     finally:
         group.shutdown()
 
 
 class _PassLifetimes:
-    """Record, on one learner, rebuilt rows that outlive their pass.
+    """Record, on one learner, rebuilt rows and device copies that outlive their pass.
 
-    Each materialized row is weakly referenced with its pass. When a pass
-    starts, a row of an earlier pass still alive is recorded. No garbage
-    collection runs, so a row that a reference cycle keeps counts as alive.
+    Each materialized row, and each tensor a pass's device copy made, is
+    weakly referenced with its pass. When a pass starts, one of an earlier
+    pass still alive is recorded. Cyclic garbage collection is disabled while
+    it records, so one that a reference cycle keeps counts as alive.
     """
 
     def __init__(self):
@@ -347,15 +362,15 @@ class _PassLifetimes:
         self.current = None
 
     def start(self, kind):
-        self.live = [(owner, row) for owner, row in self.live if row() is not None]
+        self.live = [(owner, rebuilt) for owner, rebuilt in self.live if rebuilt() is not None]
         if self.live:
             self.outlived.append((kind, sorted({owner for owner, _ in self.live})))
         self.passes[kind] += 1
         self.current = (kind, self.passes[kind])
 
-    def record(self, row):
+    def record(self, rebuilt):
         self.rebuilding.add(self.current)
-        self.live.append((self.current, weakref.ref(row)))
+        self.live.append((self.current, weakref.ref(rebuilt)))
 
 
 def _track_pass_lifetimes(learner):
@@ -367,10 +382,21 @@ def _track_pass_lifetimes(learner):
         tracker.record(row)
         return row
 
+    def items(batch):
+        for leaf in tree.flatten(batch):
+            yield from leaf if isinstance(leaf, RaggedBatch) else (leaf,)
+
     def starting(kind, copy):
         def start(batch, device=None):
             tracker.start(kind)
-            return copy(batch, device)
+            stored = {id(item) for item in items(batch)}
+            copied = copy(batch, device)
+            # On a CUDA learner every copied tensor is new; on a CPU learner
+            # only the rebuilt rows are.
+            for item in items(copied):
+                if torch.is_tensor(item) and id(item) not in stored:
+                    tracker.record(item)
+            return copied
         return start
 
     ColumnDelta.materialize = recorded
@@ -380,16 +406,18 @@ def _track_pass_lifetimes(learner):
     # several training micro-batches, so a part that outlives its pass is
     # still alive when the next one starts.
     memory.LearnerMemoryBudget.partition = lambda self, observations, rows, *args: [[row] for row in rows]
+    gc.disable()
 
 
 def _pass_lifetimes(learner):
+    gc.enable()
     tracker = learner.pass_lifetimes
     return Counter(kind for kind, _ in tracker.rebuilding), tracker.outlived
 
 
 def check_one_pass_rebuilt(config, episodes):
-    """Each learner releases a value part or a training micro-batch, and the
-    rows it rebuilt, before it builds the next."""
+    """Each learner releases a value part or a training micro-batch, its
+    device copy, and the rows it rebuilt, before it builds the next."""
     # One minibatch per rank, in episode order: the longer shard's later rows
     # are consecutive value parts and consecutive micro-batches, each with
     # rows to rebuild.
@@ -408,7 +436,7 @@ def check_one_pass_rebuilt(config, episodes):
     assert any(
         rebuilding["value"] >= 2 and rebuilding["training"] >= 2 for rebuilding, _ in receipts
     ), receipts
-    print("Each learner held the rebuilt rows of one pass at a time", flush=True)
+    print("Each learner held the rebuilt rows and device copies of one pass at a time", flush=True)
 
 
 _INJECTED = "injected on rank 0"

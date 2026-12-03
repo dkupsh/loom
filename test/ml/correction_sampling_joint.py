@@ -59,7 +59,11 @@ from loomml.env.correction import (
     ROOT_SHA256,
     VIOLATIONS,
 )
-from loomml.rllib.correction.connectors import WholeEpisodeLearnerGroup, whole_episode_ppo_loss
+from loomml.rllib.correction.connectors import (
+    CorrectionTrainingInputError,
+    WholeEpisodeLearnerGroup,
+    whole_episode_ppo_loss,
+)
 from loomml.rllib.correction.curriculum import CorrectionCurriculum, CurriculumBand, CurriculumStage
 from loomml.rllib.correction.curriculum_callbacks import (
     COMPONENT_CURRICULUM,
@@ -820,6 +824,18 @@ def check_lossless_checkpoint_weights():
     assert learner_weights_digest(module.state_dict()) == changed
 
 
+def _train_every_module(module_id, batch=None):
+    return True
+
+
+def _install_filter(learner):
+    try:
+        learner.set_state({"should_module_be_updated": _train_every_module})
+    except CorrectionTrainingInputError as error:
+        return str(error), learner.config.policies_to_train
+    return None, learner.config.policies_to_train
+
+
 def check_checkpoint_authentication(algo, checkpoint):
     manifest_file = checkpoint / CHECKPOINT_MANIFEST
     manifest = codec.decode_json(manifest_file.read_bytes())
@@ -904,6 +920,28 @@ def check_checkpoint_authentication(algo, checkpoint):
             algo, "_restore_checkpoint_learners", side_effect=AssertionError("restored"),
         ):
             assert reason in expect_refusal(lambda: algo.restore_from_path(checkpoint), CorrectionCheckpointError)
+
+    # A saved policies_to_train filter is refused before a restore changes the
+    # algorithm or constructs one, and no learner installs one from a state.
+    iteration = algo.training_iteration
+    filtered = pickle.dumps({**learner, "should_module_be_updated": _train_every_module})
+    with edit_authenticated_learner(filtered), patch.object(
+        algo, "_restore_checkpoint_learners", side_effect=AssertionError("restored"),
+    ), patch.object(CorrectionPPO, "setup", side_effect=AssertionError("constructed")):
+        for call in (
+            lambda: algo.restore_from_path(checkpoint),
+            lambda: algo.restore(str(checkpoint)),
+            lambda: CorrectionPPO.from_checkpoint(checkpoint, config=algo.config, blob_store=store_path),
+        ):
+            assert "policies_to_train" in expect_refusal(call, CorrectionCheckpointError)
+    assert algo.training_iteration == iteration > 0
+    assert algo.training_state.provenance == provenance
+    installs = [
+        result.get() for result in algo.learner_group.foreach_learner(_install_filter, healthy_only=False)
+    ]
+    assert installs and all(
+        refusal and "policies_to_train" in refusal and installed is None for refusal, installed in installs
+    ), installs
 
     def optimizer_registrations():
         return [

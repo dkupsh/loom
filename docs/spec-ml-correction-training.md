@@ -702,9 +702,12 @@ env runner refuses `episodes_to_numpy=False`, whose episodes it would not
 encode. Where every learner builds its connector, the configuration refuses
 a custom learner connector, and every learner refuses a callable
 `policies_to_train`, which would read the batch before its rows are
-materialized; there is one correction policy to train. A full checkpoint
-restore refuses a saved learner state with such a filter before it applies
-any learner state, since RLlib's learner restore installs the saved filter.
+materialized; there is one correction policy to train. Every learner also
+refuses to install such a filter from a learner state or a module change,
+the other ways RLlib installs one, so no checkpoint it saves carries one.
+Full resume preflight refuses a saved learner state that carries one; a
+warm start installs only the module weights, so it may still start from
+such a checkpoint.
 
 When acting, the env runner's RLModule scores anchors, samples one, obtains
 that anchor's candidate set from `loomml._core` on the observation copy, and
@@ -836,9 +839,12 @@ with the run's, and checks all payload hashes. A missing, unlisted, or
 changed file causes refusal before any checkpoint payload is deserialized.
 Restore reads a private snapshot of the authenticated bytes. Malformed
 state and a missing learner subtree cause refusal. Full resume also
-requires optimizer and PPO control state. Each learner verifies the saved
-optimizer names and module ownership before loading state, then checks its
-optimizer registrations and lossless optimizer state digests after loading.
+requires optimizer and PPO control state and refuses a learner state that
+carries a `policies_to_train` filter, so a full restore, Tune resume, and
+`from_checkpoint` refuse it before they change or construct an algorithm.
+Each learner verifies the saved optimizer names and module ownership before
+loading state, then checks its optimizer registrations and lossless
+optimizer state digests after loading.
 The lineage is installed only after every learner acknowledges the restore
 and reports the expected live tensor digest. Any learner or runner
 synchronization failure prevents the algorithm from continuing until a

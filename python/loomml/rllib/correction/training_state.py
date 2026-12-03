@@ -30,6 +30,7 @@ from loomml.train import _corpus_codec as codec
 
 from .curriculum_callbacks import COMPONENT_CURRICULUM
 from .cursors import COMPONENT_EPISODE_CURSORS
+from .learner import require_trained_policies
 from .sampling import parse_sampling_identity, require_matching_sampling_identity
 
 
@@ -311,6 +312,8 @@ def _decode_state(stream, suffix):
 def _require_resume_state(state):
     if not isinstance(state, dict) or COMPONENT_RL_MODULE in state:
         raise CorrectionCheckpointError("invalid correction checkpoint learner state")
+    # Refused here, before any restore path changes or constructs an algorithm.
+    require_trained_policies(state.get("should_module_be_updated"))
     optimizers = state.get(COMPONENT_OPTIMIZER)
     if not isinstance(optimizers, dict) or not optimizers:
         raise CorrectionCheckpointError("full correction checkpoint requires optimizer state")

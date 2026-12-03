@@ -61,7 +61,6 @@ from .learner import (
     PPO_LOSS_WEIGHTING,
     _KL_COEFFICIENT_FLOOR,
     CorrectionPPOTorchLearner,
-    require_trained_policies,
     validate_training_inputs,
 )
 from .module import CorrectionRLModule
@@ -321,8 +320,6 @@ class CorrectionPPO(PPO):
             return super().restore_from_path(verified.path.joinpath(*parts), component=component, **kwargs)
 
     def _restore_verified_checkpoint(self, verified, **kwargs):
-        # RLlib's learner set_state would install the saved filter as is.
-        require_trained_policies(verified.learner_state.get("should_module_be_updated"))
         self._checkpoint_restore_failed = True
         self._restore_checkpoint_learners(verified, verified.learner_state)
         Checkpointable.restore_from_path(self, verified.path, **kwargs)
