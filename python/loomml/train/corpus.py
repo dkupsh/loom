@@ -159,6 +159,8 @@ _CORPUS_SCHEMA = "loom.ml.correction_corpus 1.0"
 _ROOT_FILES = "roots"
 # Transitions of the fixed-action rollout that verification compares per root.
 ROLLOUT_STEPS = 8
+# Failing roots a verification failure note names.
+_LISTED_FAILURES = 8
 _SYNTHETIC_MANIFESTS = "synthetic-manifests"
 
 
@@ -423,7 +425,19 @@ class CorrectionCorpus:
             _available_worker_memory())
         jobs = [(split, raw) for split in inputs for raw in split.files]
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            starts = list(pool.map(lambda job: job[0].verify(job[1], rollout_steps), jobs))
+            futures = [pool.submit(split.verify, raw, rollout_steps) for split, raw in jobs]
+        failures = [(raw, future.exception()) for (_, raw), future in zip(jobs, futures)
+                    if future.exception() is not None]
+        if failures:
+            # The first failure keeps its typed distinction; the note counts
+            # every failing root and names the first few.
+            first = failures[0][1]
+            listed = "; ".join(f"{raw.hex()}: {error}"
+                               for raw, error in failures[:_LISTED_FAILURES])
+            first.add_note(
+                f"{len(failures)} of {len(jobs)} roots fail start verification: {listed}")
+            raise first
+        starts = [future.result() for future in futures]
         location = inputs[0].location
         names = location.write_starts({raw.hex(): start for (_, raw), start in zip(jobs, starts)})
         for split in inputs:
