@@ -591,6 +591,15 @@ finishing the W&B run. History confirmation then takes up to another
 `timeout`. A budget stop therefore returns within roughly the budget, plus
 10 seconds, plus twice the tracker timeout.
 
+The budget is only a stall safeguard. The run's `RunConfig` `stop`
+criterion, such as a training iteration count, must end it before the
+budget expires. A budget stop means a stall and fails the run. The tracker
+receipt certifies only that the iteration history reached W&B, not that the
+run met its `stop` criterion. After a budget stop, the tracker's experiment
+end usually raises `CorrectionTrackerDeliveryError`, because the trial
+reported no iteration or the history of the unfinished W&B run cannot be
+confirmed; if W&B already holds every row, a receipt can still be written.
+
 The host memory budget, `LEARNER_HOST_MEMORY`, guards the host memory of a
 learner batch. Before any shard is serialized, the driver projects the
 batch's observation bytes: once for each allocation the driver holds and,

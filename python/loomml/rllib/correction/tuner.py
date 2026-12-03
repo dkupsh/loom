@@ -31,9 +31,11 @@ def fit_correction_run(config, *, run_config, time_budget_s, record_path, tracke
                        loom_source_revision, pinned_dependency_revisions):
     """Fit one correction trial, persist its lineage, and confirm tracker history.
 
-    `time_budget_s` is when Tune starts stopping the run. A learner or runner
-    that stalls without failing and outside any collective ends only through
-    it; the shutdown after it is bounded by Tune and the tracker timeout.
+    The `stop` criterion in `run_config` must end the run before
+    `time_budget_s`, which is only a stall safeguard: when it expires, Tune
+    starts stopping the run. A learner or runner that stalls without failing
+    and outside any collective ends only through it. A budget stop fails the
+    run; a tracker receipt certifies history delivery, not completion.
     """
     if not isinstance(tracker, CorrectionWandbCallback):
         raise TypeError("correction training requires a verified W&B Tune callback")
