@@ -1,6 +1,7 @@
 """CPU sampling and whole-episode PPO configuration for correction."""
 
 import ctypes
+import logging
 import os
 from copy import deepcopy
 from hashlib import sha256
@@ -115,26 +116,46 @@ def _require_separate_validation(config):
         raise ValueError("correction evaluation uses the separate Validation path")
 
 
-# glibc mallopt parameters. A trim threshold of -1 disables trimming.
-_M_TRIM_THRESHOLD = -1
-_M_MMAP_MAX = -4
-_NEVER_TRIM = -1
+# Each env runner process starts with glibc tunables that keep a freed
+# policy forward's pages for the next step: glibc serves every block from its
+# heap and never trims it. Otherwise each activation above glibc's mmap
+# threshold, at most 32 MiB, is freshly mapped and unmapped on free, so
+# every forward faults its activations in as zeroed pages, which costs more
+# than its arithmetic on large graphs. glibc reads tunables only at process
+# start. Other allocators ignore them. Ray preloads jemalloc into workers
+# under RAY_LD_PRELOAD_ON_WORKERS=1; jemalloc keeps such pages only with
+# purging disabled, and then holds about twice glibc's memory on the largest
+# graphs.
+_GLIBC_TUNABLES = "GLIBC_TUNABLES"
+_HEAP_RETENTION = "glibc.malloc.mmap_max=0:glibc.malloc.trim_threshold=18446744073709551615"
+_GLIBC_LIBRARY_PREFIX = "libc.so"
 
 
-def _retain_freed_heap():
-    """Keep freed policy activations in this process for the next step.
+class _SymbolInfo(ctypes.Structure):
+    _fields_ = [("library", ctypes.c_char_p), ("base", ctypes.c_void_p),
+                ("symbol", ctypes.c_char_p), ("address", ctypes.c_void_p)]
 
-    glibc maps each block above its mmap threshold, at most 32 MiB, freshly
-    and unmaps it on free. Every forward then faults its activations in as
-    zeroed pages, serialized on the address space, which costs more than the
-    forward's arithmetic on large graphs. Serving all blocks from a heap
-    that is never trimmed reuses the previous step's pages, so the runner
-    keeps its largest forward's working set resident.
-    """
-    libc = ctypes.CDLL("libc.so.6")
-    for parameter, value in ((_M_MMAP_MAX, 0), (_M_TRIM_THRESHOLD, _NEVER_TRIM)):
-        if libc.mallopt(parameter, value) != 1:
-            raise OSError(f"glibc refused mallopt({parameter}, {value})")
+
+def _malloc_library():
+    """The file of the library whose malloc this process calls."""
+    process = ctypes.CDLL(None)
+    process.dladdr.argtypes = (ctypes.c_void_p, ctypes.POINTER(_SymbolInfo))
+    info = _SymbolInfo()
+    if not process.dladdr(ctypes.cast(process.malloc, ctypes.c_void_p), ctypes.byref(info)):
+        raise OSError("dladdr cannot locate malloc")
+    return Path(os.fsdecode(info.library))
+
+
+def _report_heap_retention():
+    """Log when this process's allocator does not keep freed forward pages."""
+    library = _malloc_library()
+    if (not library.name.startswith(_GLIBC_LIBRARY_PREFIX)
+            or os.environ.get(_GLIBC_TUNABLES) != _HEAP_RETENTION):
+        logging.getLogger(__name__).warning(
+            "correction env runner heap retention is inactive: malloc comes from %s "
+            "with %s=%r, so each policy forward faults in its activations",
+            library, _GLIBC_TUNABLES, os.environ.get(_GLIBC_TUNABLES),
+        )
 
 
 _CORRECTION_CALLBACKS = (CorrectionCurriculumCallbacks, CorrectionDiagnosticsCallbacks)
@@ -172,7 +193,7 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
         # The fork can leave inherited visibility unchanged for zero-device
         # actors. Set it here in the isolated process before module creation.
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
-        _retain_freed_heap()
+        _report_heap_retention()
         self._episode_cursors = env_creator.cursor_handle
         self._environment_view, self._corpus, manifest = adopt_sampling_source(
             identity, env_creator.corpus_directory
@@ -607,6 +628,7 @@ class CorrectionPPOConfig(PPOConfig):
         )
         self.env_runners(
             env_runner_cls=CorrectionEnvRunner,
+            runtime_env_per_env_runner={"env_vars": {_GLIBC_TUNABLES: _HEAP_RETENTION}},
             create_local_env_runner=False,
             num_envs_per_env_runner=1,
             num_gpus_per_env_runner=0,
