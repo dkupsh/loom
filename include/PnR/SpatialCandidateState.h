@@ -57,14 +57,16 @@ struct SpatialCandidateInitialization final {
   llvm::ArrayRef<PnrIndex> registerFifoTransfers;
 };
 
-/// Compact owned replay inputs for one fully routed candidate: every selected
-/// decision plus each RouteTree flattened to its source, sinks, and forward
-/// arc paths. Capturing walks candidate state without mutating it;
-/// materialization replays the walk into a fresh candidate, commits it, and
-/// verifies it, so holders of many snapshots pay materialization only for the
-/// one they restore.
-struct SpatialFullyRoutedSnapshot final {
+/// Compact owned replay inputs for one committed candidate, complete or
+/// partial: every selected decision, including unbound ones of a candidate
+/// that supports unbinding, plus each RouteTree flattened to its source, bound
+/// sinks, and forward arc paths. Capturing walks candidate state without
+/// mutating it; materialization replays the walk into a fresh candidate,
+/// commits it, and verifies it, so holders of many snapshots pay
+/// materialization only for the one they restore.
+struct SpatialCandidateSnapshot final {
   FrozenSpatialPnrProblemHandle problem;
+  bool supportsUnbinding = false;
   std::vector<SpatialComputeBindingSelection> computeBindings;
   std::vector<SpatialMemoryBindingSelection> memoryBindings;
   std::vector<PnrIndex> portAttachments;
@@ -74,7 +76,8 @@ struct SpatialFullyRoutedSnapshot final {
   std::vector<PnrIndex> memoryUseDispatches;
   std::vector<PnrIndex> memoryExposureSelections;
   std::vector<PnrIndex> registerFifoTransfers;
-  /// Per logical net source endpoint; invalid for register-fifo nets.
+  /// Per logical net source endpoint; invalid for register-fifo and unrouted
+  /// nets.
   std::vector<PnrIndex> routeSources;
   struct SinkPath final {
     PnrIndex logicalNet = 0;
@@ -83,7 +86,8 @@ struct SpatialFullyRoutedSnapshot final {
     std::size_t pathOffset = 0;
     std::size_t pathLength = 0;
   };
-  /// Grouped by logical net in ascending net then sink order.
+  /// Bound sinks only, grouped by logical net in ascending net then sink
+  /// order.
   std::vector<SinkPath> sinkPaths;
   /// Concatenated source-to-sink forward arc paths.
   std::vector<PnrIndex> arcPaths;
@@ -92,6 +96,15 @@ struct SpatialFullyRoutedSnapshot final {
   /// register-FIFO nets have an empty slice.
   std::vector<std::size_t> routeTagValueOffsets;
   std::vector<std::optional<llvm::APInt>> routeTagValues;
+
+  /// Appends the canonical bytes of every member but `problem`, which the
+  /// reader supplies. The bytes are canonical for one native build.
+  void encode(std::vector<std::uint8_t> &bytes) const;
+  /// Reads one encoded snapshot from the front of `bytes` and advances it.
+  /// Indices are checked only by materialization against `problem`.
+  static llvm::Expected<SpatialCandidateSnapshot>
+  decode(FrozenSpatialPnrProblemHandle problem,
+         llvm::ArrayRef<std::uint8_t> &bytes);
 };
 
 /// Cold reconstruction of every route-derived Mapping fact for the current
@@ -328,18 +341,15 @@ public:
   bool memoryUseOwnerBound(PnrIndex use) const;
   bool logicalMemoryReady(PnrIndex binding) const;
 
-  /// Reconstructs an independent candidate from this candidate's selected
-  /// decisions and complete RouteTrees. Rebuildable capacity, tag, handshake,
-  /// timing, and objective state is derived again from its semantic owners.
-  /// This is the snapshot boundary used for routed search incumbents.
-  llvm::Expected<SpatialCandidateStateHandle> cloneFullyRouted() const;
-
-  /// Captures the compact replay inputs of a fully routed candidate without
-  /// mutating or deriving any state.
-  llvm::Expected<SpatialFullyRoutedSnapshot> snapshotFullyRouted() const;
-  /// Replays a captured snapshot into a fresh verified candidate.
+  /// Captures the compact replay inputs of this committed candidate without
+  /// mutating or deriving any state. Routed search incumbents and persisted
+  /// correction starts use this boundary.
+  llvm::Expected<SpatialCandidateSnapshot> snapshot() const;
+  /// Replays a captured snapshot into a fresh verified candidate. Rebuildable
+  /// capacity, tag, handshake, timing, and objective state is derived again
+  /// from its semantic owners.
   static llvm::Expected<SpatialCandidateStateHandle>
-  materializeFullyRouted(const SpatialFullyRoutedSnapshot &snapshot);
+  materialize(const SpatialCandidateSnapshot &snapshot);
 
   SpatialCandidateState(SpatialCandidateState &&) = delete;
   SpatialCandidateState &operator=(const SpatialCandidateState &) = delete;

@@ -4,18 +4,311 @@
 #include "SpatialActionExecutorInternal.h"
 #include "SpatialCandidateStateInternal.h"
 
+#include "llvm/Support/Endian.h"
+
 using namespace loom::pnr;
 using detail::candidateError;
 
-llvm::Expected<SpatialFullyRoutedSnapshot>
-SpatialCandidateState::snapshotFullyRouted() const {
+namespace {
+
+/// Little-endian fixed-width writer of the candidate capture codec.
+class CaptureWriter final {
+public:
+  explicit CaptureWriter(std::vector<std::uint8_t> &bytes) : bytes_(bytes) {}
+
+  template <typename Integer> void integer(Integer value) {
+    std::uint8_t data[sizeof(Integer)];
+    llvm::support::endian::write<Integer, llvm::endianness::little>(data,
+                                                                     value);
+    bytes_.insert(bytes_.end(), std::begin(data), std::end(data));
+  }
+  void pressure(PathFinderPressure value) {
+    integer<std::uint64_t>(static_cast<std::uint64_t>(value));
+    integer<std::uint64_t>(static_cast<std::uint64_t>(value >> 64));
+  }
+  template <typename Value, typename Write>
+  void list(llvm::ArrayRef<Value> values, Write write) {
+    integer<std::uint64_t>(values.size());
+    for (const Value &value : values)
+      write(value);
+  }
+  void indices(llvm::ArrayRef<PnrIndex> values) {
+    list(values, [&](PnrIndex value) { integer(value); });
+  }
+  /// Histories are mostly zero, so only nonzero entries are written.
+  void sparsePressures(llvm::ArrayRef<PathFinderPressure> values) {
+    integer<std::uint64_t>(values.size());
+    integer<std::uint64_t>(llvm::count_if(
+        values, [](PathFinderPressure value) { return value != 0; }));
+    for (auto [index, value] : llvm::enumerate(values))
+      if (value != 0) {
+        integer<std::uint64_t>(index);
+        pressure(value);
+      }
+  }
+
+private:
+  std::vector<std::uint8_t> &bytes_;
+};
+
+class CaptureReader final {
+public:
+  explicit CaptureReader(llvm::ArrayRef<std::uint8_t> &bytes)
+      : bytes_(bytes) {}
+
+  template <typename Integer> llvm::Expected<Integer> integer() {
+    if (bytes_.size() < sizeof(Integer))
+      return candidateError("candidate capture bytes are truncated");
+    const auto value =
+        llvm::support::endian::read<Integer, llvm::endianness::little>(
+            bytes_.data());
+    bytes_ = bytes_.drop_front(sizeof(Integer));
+    return value;
+  }
+  llvm::Expected<PathFinderPressure> pressure() {
+    auto low = integer<std::uint64_t>();
+    if (!low)
+      return low.takeError();
+    auto high = integer<std::uint64_t>();
+    if (!high)
+      return high.takeError();
+    return (static_cast<PathFinderPressure>(*high) << 64) | *low;
+  }
+  /// A count whose items each occupy at least `itemBytes` remaining bytes.
+  llvm::Expected<std::size_t> count(std::size_t itemBytes) {
+    auto value = integer<std::uint64_t>();
+    if (!value)
+      return value.takeError();
+    if (*value > bytes_.size() / itemBytes)
+      return candidateError("candidate capture list is truncated");
+    return static_cast<std::size_t>(*value);
+  }
+  template <typename Value, typename Read>
+  llvm::Error list(std::vector<Value> &values, std::size_t itemBytes,
+                   Read read) {
+    auto size = count(itemBytes);
+    if (!size)
+      return size.takeError();
+    values.clear();
+    values.reserve(*size);
+    for (std::size_t index = 0; index != *size; ++index) {
+      auto value = read();
+      if (!value)
+        return value.takeError();
+      values.push_back(std::move(*value));
+    }
+    return llvm::Error::success();
+  }
+  llvm::Error indices(std::vector<PnrIndex> &values) {
+    return list(values, sizeof(PnrIndex), [&] { return integer<PnrIndex>(); });
+  }
+  llvm::Error sparsePressures(std::vector<PathFinderPressure> &values) {
+    auto size = integer<std::uint64_t>();
+    if (!size)
+      return size.takeError();
+    auto nonzero = count(sizeof(std::uint64_t) + 2 * sizeof(std::uint64_t));
+    if (!nonzero)
+      return nonzero.takeError();
+    if (*nonzero > *size)
+      return candidateError("candidate capture history is malformed");
+    values.assign(*size, 0);
+    std::optional<std::uint64_t> previous;
+    for (std::size_t entry = 0; entry != *nonzero; ++entry) {
+      auto index = integer<std::uint64_t>();
+      if (!index)
+        return index.takeError();
+      auto value = pressure();
+      if (!value)
+        return value.takeError();
+      if (*index >= *size || (previous && *index <= *previous) || *value == 0)
+        return candidateError("candidate capture history is malformed");
+      values[*index] = *value;
+      previous = *index;
+    }
+    return llvm::Error::success();
+  }
+
+private:
+  llvm::ArrayRef<std::uint8_t> &bytes_;
+};
+
+} // namespace
+
+void SpatialCandidateSnapshot::encode(std::vector<std::uint8_t> &bytes) const {
+  CaptureWriter writer(bytes);
+  writer.integer<std::uint8_t>(supportsUnbinding);
+  writer.list(llvm::ArrayRef(computeBindings),
+              [&](const SpatialComputeBindingSelection &binding) {
+                writer.integer(binding.placement);
+                writer.integer(binding.instructionContext);
+              });
+  writer.list(llvm::ArrayRef(memoryBindings),
+              [&](const SpatialMemoryBindingSelection &binding) {
+                writer.integer(binding.placement);
+              });
+  writer.indices(portAttachments);
+  writer.indices(graphBoundaryAttachments);
+  writer.indices(memoryOperationPlans);
+  writer.list(llvm::ArrayRef(logicalMemoryBindings),
+              [&](const SpatialLogicalMemoryBindingSelection &binding) {
+                writer.integer(binding.target);
+                writer.integer<std::uint64_t>(binding.physicalOffsetBytes);
+              });
+  writer.indices(memoryUseDispatches);
+  writer.indices(memoryExposureSelections);
+  writer.indices(registerFifoTransfers);
+  writer.indices(routeSources);
+  writer.list(llvm::ArrayRef(sinkPaths), [&](const SinkPath &path) {
+    writer.integer(path.logicalNet);
+    writer.integer(path.sink);
+    writer.integer(path.endpoint);
+    writer.integer<std::uint64_t>(path.pathOffset);
+    writer.integer<std::uint64_t>(path.pathLength);
+  });
+  writer.indices(arcPaths);
+  writer.list(llvm::ArrayRef(routeTagValueOffsets), [&](std::size_t offset) {
+    writer.integer<std::uint64_t>(offset);
+  });
+  writer.list(llvm::ArrayRef(routeTagValues),
+              [&](const std::optional<llvm::APInt> &value) {
+                writer.integer<std::uint8_t>(value.has_value());
+                if (!value)
+                  return;
+                writer.integer<std::uint32_t>(value->getBitWidth());
+                for (unsigned word = 0; word != value->getNumWords(); ++word)
+                  writer.integer<std::uint64_t>(value->getRawData()[word]);
+              });
+}
+
+llvm::Expected<SpatialCandidateSnapshot>
+SpatialCandidateSnapshot::decode(FrozenSpatialPnrProblemHandle problem,
+                                 llvm::ArrayRef<std::uint8_t> &bytes) {
+  CaptureReader reader(bytes);
+  SpatialCandidateSnapshot snapshot;
+  snapshot.problem = std::move(problem);
+  auto unbinding = reader.integer<std::uint8_t>();
+  if (!unbinding)
+    return unbinding.takeError();
+  if (*unbinding > 1)
+    return candidateError("candidate capture unbinding flag is malformed");
+  snapshot.supportsUnbinding = *unbinding;
+  const auto index = [&] { return reader.integer<PnrIndex>(); };
+  if (llvm::Error error = reader.list(
+          snapshot.computeBindings, 2 * sizeof(PnrIndex),
+          [&]() -> llvm::Expected<SpatialComputeBindingSelection> {
+            auto placement = index();
+            if (!placement)
+              return placement.takeError();
+            auto context = index();
+            if (!context)
+              return context.takeError();
+            return SpatialComputeBindingSelection{*placement, *context};
+          }))
+    return std::move(error);
+  if (llvm::Error error = reader.list(
+          snapshot.memoryBindings, sizeof(PnrIndex),
+          [&]() -> llvm::Expected<SpatialMemoryBindingSelection> {
+            auto placement = index();
+            if (!placement)
+              return placement.takeError();
+            return SpatialMemoryBindingSelection{*placement};
+          }))
+    return std::move(error);
+  for (auto *values :
+       {&snapshot.portAttachments, &snapshot.graphBoundaryAttachments,
+        &snapshot.memoryOperationPlans})
+    if (llvm::Error error = reader.indices(*values))
+      return std::move(error);
+  if (llvm::Error error = reader.list(
+          snapshot.logicalMemoryBindings,
+          sizeof(PnrIndex) + sizeof(std::uint64_t),
+          [&]() -> llvm::Expected<SpatialLogicalMemoryBindingSelection> {
+            auto target = index();
+            if (!target)
+              return target.takeError();
+            auto offset = reader.integer<std::uint64_t>();
+            if (!offset)
+              return offset.takeError();
+            return SpatialLogicalMemoryBindingSelection{*target, *offset};
+          }))
+    return std::move(error);
+  for (auto *values :
+       {&snapshot.memoryUseDispatches, &snapshot.memoryExposureSelections,
+        &snapshot.registerFifoTransfers, &snapshot.routeSources})
+    if (llvm::Error error = reader.indices(*values))
+      return std::move(error);
+  if (llvm::Error error = reader.list(
+          snapshot.sinkPaths, 3 * sizeof(PnrIndex) + 2 * sizeof(std::uint64_t),
+          [&]() -> llvm::Expected<SinkPath> {
+            SinkPath path;
+            for (PnrIndex *field : {&path.logicalNet, &path.sink,
+                                    &path.endpoint}) {
+              auto value = index();
+              if (!value)
+                return value.takeError();
+              *field = *value;
+            }
+            for (std::size_t *field : {&path.pathOffset, &path.pathLength}) {
+              auto value = reader.integer<std::uint64_t>();
+              if (!value)
+                return value.takeError();
+              *field = static_cast<std::size_t>(*value);
+            }
+            return path;
+          }))
+    return std::move(error);
+  if (llvm::Error error = reader.indices(snapshot.arcPaths))
+    return std::move(error);
+  if (llvm::Error error = reader.list(
+          snapshot.routeTagValueOffsets, sizeof(std::uint64_t),
+          [&]() -> llvm::Expected<std::size_t> {
+            auto offset = reader.integer<std::uint64_t>();
+            if (!offset)
+              return offset.takeError();
+            return static_cast<std::size_t>(*offset);
+          }))
+    return std::move(error);
+  if (llvm::Error error = reader.list(
+          snapshot.routeTagValues, sizeof(std::uint8_t),
+          [&]() -> llvm::Expected<std::optional<llvm::APInt>> {
+            auto present = reader.integer<std::uint8_t>();
+            if (!present)
+              return present.takeError();
+            if (*present > 1)
+              return candidateError("candidate capture tag is malformed");
+            if (!*present)
+              return std::nullopt;
+            auto width = reader.integer<std::uint32_t>();
+            if (!width)
+              return width.takeError();
+            if (*width == 0)
+              return candidateError("candidate capture tag has no width");
+            std::vector<std::uint64_t> words(llvm::APInt::getNumWords(*width));
+            for (std::uint64_t &word : words) {
+              auto value = reader.integer<std::uint64_t>();
+              if (!value)
+                return value.takeError();
+              word = *value;
+            }
+            llvm::APInt value(*width, words);
+            // Bits above the width are not part of the canonical encoding.
+            if (llvm::ArrayRef(value.getRawData(), value.getNumWords()) !=
+                llvm::ArrayRef(words))
+              return candidateError("candidate capture tag is not canonical");
+            return std::optional(std::move(value));
+          }))
+    return std::move(error);
+  return snapshot;
+}
+
+llvm::Expected<SpatialCandidateSnapshot>
+SpatialCandidateState::snapshot() const {
   if (activeTransaction_)
     return candidateError("cannot snapshot an active candidate transaction");
-  if (!isComplete() || unroutedObligationCount_ != 0)
-    return candidateError("cannot snapshot an incompletely routed candidate");
 
-  SpatialFullyRoutedSnapshot snapshot;
+  SpatialCandidateSnapshot snapshot;
   snapshot.problem = problem_;
+  snapshot.supportsUnbinding = supportsUnbinding_;
   snapshot.computeBindings = computeBindings_;
   snapshot.memoryBindings = memoryBindings_;
   snapshot.portAttachments = portAttachments_;
@@ -40,21 +333,21 @@ SpatialCandidateState::snapshotFullyRouted() const {
     }
     const RouteTreeState &sourceTree = routeTree(logicalNet);
     const auto source = sourceTree.sourceEndpoint();
-    if (!source)
-      return candidateError("fully routed snapshot lacks a route source");
-    snapshot.routeSources[logicalNet] = *source;
+    if (source)
+      snapshot.routeSources[logicalNet] = *source;
 
     const PnrIndex sinkCount =
         problem_->transfers().logicalNets()[logicalNet].sinkCount;
     for (PnrIndex sink = 0; sink != sinkCount; ++sink) {
       const auto endpoint = sourceTree.sinkEndpoint(sink);
       if (!endpoint)
-        return candidateError("fully routed snapshot lacks a route sink");
+        continue;
+      if (!source)
+        return candidateError("snapshot RouteTree binds a sink without source");
 
       auto slot = sourceTree.findNode(*endpoint);
       if (!slot)
-        return candidateError(
-            "fully routed snapshot sink is absent from its RouteTree");
+        return candidateError("snapshot sink is absent from its RouteTree");
       reversePath.clear();
       for (std::size_t depth = 0;; ++depth) {
         if (depth > sourceTree.nodeStorage().size())
@@ -84,16 +377,15 @@ SpatialCandidateState::snapshotFullyRouted() const {
 }
 
 llvm::Expected<SpatialCandidateStateHandle>
-SpatialCandidateState::materializeFullyRouted(
-    const SpatialFullyRoutedSnapshot &snapshot) {
+SpatialCandidateState::materialize(const SpatialCandidateSnapshot &snapshot) {
   if (!snapshot.problem)
-    return candidateError("fully routed snapshot has no problem owner");
+    return candidateError("candidate snapshot has no problem owner");
   if (snapshot.routeTagValueOffsets.size() !=
           snapshot.problem->transfers().logicalNets().size() + 1 ||
       snapshot.routeTagValueOffsets.empty() ||
       snapshot.routeTagValueOffsets.front() != 0 ||
       snapshot.routeTagValueOffsets.back() != snapshot.routeTagValues.size())
-    return candidateError("fully routed snapshot tag CSR is malformed");
+    return candidateError("candidate snapshot tag CSR is malformed");
   const SpatialCandidateInitialization initialization{
       snapshot.computeBindings,       snapshot.memoryBindings,
       snapshot.portAttachments,       snapshot.graphBoundaryAttachments,
@@ -101,7 +393,8 @@ SpatialCandidateState::materializeFullyRouted(
       snapshot.memoryUseDispatches,   snapshot.memoryExposureSelections,
       snapshot.registerFifoTransfers,
   };
-  auto cloned = create(snapshot.problem, initialization);
+  auto cloned = createImpl(snapshot.problem, initialization,
+                          snapshot.supportsUnbinding);
   if (!cloned)
     return cloned.takeError();
 
@@ -113,6 +406,9 @@ SpatialCandidateState::materializeFullyRouted(
     return move.takeError();
 
   const auto arcs = snapshot.problem->routing().routingArcs();
+  if (snapshot.routeSources.size() !=
+      snapshot.problem->transfers().logicalNets().size())
+    return candidateError("candidate snapshot route sources are malformed");
   std::size_t nextSinkPath = 0;
   for (PnrIndex logicalNet = 0; logicalNet != snapshot.routeSources.size();
        ++logicalNet) {
@@ -125,14 +421,14 @@ SpatialCandidateState::materializeFullyRouted(
     for (; nextSinkPath != snapshot.sinkPaths.size() &&
            snapshot.sinkPaths[nextSinkPath].logicalNet == logicalNet;
          ++nextSinkPath) {
-      const SpatialFullyRoutedSnapshot::SinkPath &record =
+      const SpatialCandidateSnapshot::SinkPath &record =
           snapshot.sinkPaths[nextSinkPath];
       if (llvm::Error error =
               move->bindRouteSink(logicalNet, record.sink, record.endpoint))
         return std::move(error);
       if (record.pathOffset > snapshot.arcPaths.size() ||
           record.pathLength > snapshot.arcPaths.size() - record.pathOffset)
-        return candidateError("fully routed snapshot arc path is truncated");
+        return candidateError("candidate snapshot arc path is truncated");
       const llvm::ArrayRef<PnrIndex> forwardPath =
           llvm::ArrayRef<PnrIndex>(snapshot.arcPaths)
               .slice(record.pathOffset, record.pathLength);
@@ -154,7 +450,7 @@ SpatialCandidateState::materializeFullyRouted(
     }
   }
   if (nextSinkPath != snapshot.sinkPaths.size())
-    return candidateError("fully routed snapshot sink is out of net order");
+    return candidateError("candidate snapshot sink is out of net order");
 
   if (llvm::Error error = move->commit())
     return std::move(error);
@@ -168,10 +464,10 @@ SpatialCandidateState::materializeFullyRouted(
     const std::size_t begin = snapshot.routeTagValueOffsets[logicalNet];
     const std::size_t end = snapshot.routeTagValueOffsets[logicalNet + 1];
     if (begin > end || end > snapshot.routeTagValues.size())
-      return candidateError("fully routed snapshot tag slice is malformed");
+      return candidateError("candidate snapshot tag slice is malformed");
     if (end - begin != (*cloned)->tagValues(logicalNet).size())
       return candidateError(
-          "fully routed snapshot tag slice disagrees with its RouteTree");
+          "candidate snapshot tag slice disagrees with its RouteTree");
     for (std::size_t local = 0; local != end - begin; ++local) {
       const auto &value = snapshot.routeTagValues[begin + local];
       if (!value)
@@ -186,14 +482,6 @@ SpatialCandidateState::materializeFullyRouted(
   if (llvm::Error error = (*cloned)->verify())
     return std::move(error);
   return std::move(*cloned);
-}
-
-llvm::Expected<SpatialCandidateStateHandle>
-SpatialCandidateState::cloneFullyRouted() const {
-  auto snapshot = snapshotFullyRouted();
-  if (!snapshot)
-    return snapshot.takeError();
-  return materializeFullyRouted(*snapshot);
 }
 
 llvm::Expected<SpatialCandidateStateHandle>
@@ -279,4 +567,55 @@ SpatialActionExecutorScratch::restoreCandidate(
                                       saved.endpointQueries);
   router_.negotiationIterationCount_ = saved.negotiationIterations;
   return candidate;
+}
+
+llvm::Error
+SpatialCandidateCapture::encode(std::vector<std::uint8_t> &bytes) const {
+  if (!storage_)
+    return candidateError("candidate capture has no owner");
+  auto snapshot = storage_->candidate->snapshot();
+  if (!snapshot)
+    return snapshot.takeError();
+  snapshot->encode(bytes);
+  CaptureWriter writer(bytes);
+  writer.pressure(storage_->presentPressure);
+  writer.sparsePressures(storage_->routeHistory);
+  writer.sparsePressures(storage_->residentTagHistory);
+  writer.sparsePressures(storage_->encodingTagHistory);
+  for (std::uint64_t counter :
+       {storage_->pressureSaturations, storage_->endpointExpansions,
+        storage_->endpointQueries, storage_->negotiationIterations})
+    writer.integer(counter);
+  return llvm::Error::success();
+}
+
+llvm::Expected<SpatialCandidateCapture>
+SpatialCandidateCapture::decode(FrozenSpatialPnrProblemHandle problem,
+                                llvm::ArrayRef<std::uint8_t> &bytes) {
+  auto snapshot = SpatialCandidateSnapshot::decode(std::move(problem), bytes);
+  if (!snapshot)
+    return snapshot.takeError();
+  auto candidate = SpatialCandidateState::materialize(*snapshot);
+  if (!candidate)
+    return candidate.takeError();
+  auto storage = std::make_shared<Storage>();
+  storage->candidate = std::move(*candidate);
+  CaptureReader reader(bytes);
+  auto present = reader.pressure();
+  if (!present)
+    return present.takeError();
+  storage->presentPressure = *present;
+  for (auto *history : {&storage->routeHistory, &storage->residentTagHistory,
+                        &storage->encodingTagHistory})
+    if (llvm::Error error = reader.sparsePressures(*history))
+      return std::move(error);
+  for (std::uint64_t *counter :
+       {&storage->pressureSaturations, &storage->endpointExpansions,
+        &storage->endpointQueries, &storage->negotiationIterations}) {
+    auto value = reader.integer<std::uint64_t>();
+    if (!value)
+      return value.takeError();
+    *counter = *value;
+  }
+  return SpatialCandidateCapture(std::move(storage));
 }

@@ -464,9 +464,9 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
     return llvm::Error::success();
   };
 
-  std::shared_ptr<const SpatialFullyRoutedSnapshot> bestSelectedRankIncumbent;
+  std::shared_ptr<const SpatialCandidateSnapshot> bestSelectedRankIncumbent;
   std::optional<dse::ObjectiveVector> bestSelectedRankObjective;
-  std::shared_ptr<const SpatialFullyRoutedSnapshot> bestFeasibleIncumbent;
+  std::shared_ptr<const SpatialCandidateSnapshot> bestFeasibleIncumbent;
   std::optional<dse::ObjectiveVector> bestFeasibleObjective;
   const auto captureIncumbent = [&](const dse::ObjectiveVector &objective,
                                     bool feasible) -> llvm::Error {
@@ -493,14 +493,14 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
         return searchError("a feasible incumbent is incompletely routed");
       return llvm::Error::success();
     }
-    auto snapshot = candidate.snapshotFullyRouted();
+    auto snapshot = candidate.snapshot();
     if (!snapshot)
       return snapshot.takeError();
     if (statistics.incumbentSnapshotCount ==
         std::numeric_limits<std::uint64_t>::max())
       return searchError("search incumbent snapshot count overflows u64");
     ++statistics.incumbentSnapshotCount;
-    auto shared = std::make_shared<const SpatialFullyRoutedSnapshot>(
+    auto shared = std::make_shared<const SpatialCandidateSnapshot>(
         std::move(*snapshot));
     if (improvesSelectedRank) {
       bestSelectedRankIncumbent = shared;
@@ -516,10 +516,10 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
   // The materialized candidate must reproduce the objective observed when the
   // snapshot was captured; a mismatch means a derived-state owner diverged.
   const auto restoreIncumbent =
-      [&](const SpatialFullyRoutedSnapshot &snapshot,
+      [&](const SpatialCandidateSnapshot &snapshot,
           const std::optional<dse::ObjectiveVector> &expected,
           llvm::StringRef mismatch) -> llvm::Error {
-    auto restored = SpatialCandidateState::materializeFullyRouted(snapshot);
+    auto restored = SpatialCandidateState::materialize(snapshot);
     if (!restored)
       return restored.takeError();
     auto restoredObjective = problem.objectiveProgram().evaluate(**restored);

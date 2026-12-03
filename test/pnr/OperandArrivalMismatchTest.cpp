@@ -264,7 +264,7 @@ buildLengtheningFabric(ArtifactStore &store, bool twoPlacements = false,
   return take(std::move(design).finalize()).roots().front();
 }
 
-llvm::ArrayRef<PnrIndex> sinkPath(const SpatialFullyRoutedSnapshot &snapshot,
+llvm::ArrayRef<PnrIndex> sinkPath(const SpatialCandidateSnapshot &snapshot,
                                   PnrIndex net, PnrIndex sink) {
   const auto found = llvm::find_if(snapshot.sinkPaths, [&](const auto &path) {
     return path.logicalNet == net && path.sink == sink;
@@ -357,7 +357,7 @@ void checkTaggedLengtheningDetour(
         candidate, MappingMeasureKind::OperandArrivalMismatchCycles));
   };
   const auto initialMismatch = mismatch();
-  const auto before = take(candidate.snapshotFullyRouted());
+  const auto before = take(candidate.snapshot());
   require(candidate.tagValues(first).empty(),
           "seed already selected the tagged detour");
   SpatialRestartTailScratch tail;
@@ -367,7 +367,7 @@ void checkTaggedLengtheningDetour(
   require(result.kind == SpatialRestartTailResult::Kind::Candidate,
           "tag relation violation on an optional detour failed the slot: " +
               result.diagnostic);
-  const auto after = take(candidate.snapshotFullyRouted());
+  const auto after = take(candidate.snapshot());
   for (PnrIndex sink = 0; sink < nets[first].sinks.size(); ++sink)
     require(sinkPath(after, first, sink) == sinkPath(before, first, sink),
             "declining a tagged detour changed the original tree");
@@ -431,7 +431,7 @@ void checkRouteLengthening(mlir::MLIRContext &context, ArtifactStore &store,
       positive.size() == 2,
       "lengthening fixture did not start with two early external operands: " +
           llvm::Twine(initialMismatch));
-  const auto before = take(seed.candidate->snapshotFullyRouted());
+  const auto before = take(seed.candidate->snapshot());
   auto rankBefore = take(problem->objectiveProgram().evaluate(*seed.candidate));
 
   SpatialRestartTailScratch tail;
@@ -440,7 +440,7 @@ void checkRouteLengthening(mlir::MLIRContext &context, ArtifactStore &store,
       tail.run(*seed.candidate, 0, SpatialSlotHandoff::Ordinary, accounting);
   require(result.kind == SpatialRestartTailResult::Kind::Candidate,
           "lengthening tail failed: " + result.diagnostic);
-  const auto after = take(seed.candidate->snapshotFullyRouted());
+  const auto after = take(seed.candidate->snapshot());
   auto rankAfter = take(problem->objectiveProgram().evaluate(*seed.candidate));
   llvm::outs() << "route-lengthening before=" << initialMismatch
                << " after=" << mismatch(*seed.candidate)
@@ -458,7 +458,7 @@ void checkRouteLengthening(mlir::MLIRContext &context, ArtifactStore &store,
   const auto published =
       take(take(projectFinalizedSpatialMappingWarmSeed(spatial, problem))
                .materializeCandidate());
-  require(take(published->snapshotFullyRouted()).arcPaths == after.arcPaths,
+  require(take(published->snapshot()).arcPaths == after.arcPaths,
           "ordinary generation did not publish the lengthened routes");
 
   const PnrIndex sharedNet = positive[0].first;
@@ -479,7 +479,7 @@ void checkRouteLengthening(mlir::MLIRContext &context, ArtifactStore &store,
       dataflow, tech.view(), module.view(), boundedConfig, constraints.view()));
   auto boundedSeed =
       take(createCanonicalPathFinderSpatialSeed(boundedProblem, work));
-  require(take(boundedSeed.candidate->snapshotFullyRouted()).arcPaths ==
+  require(take(boundedSeed.candidate->snapshot()).arcPaths ==
               before.arcPaths,
           "endpoint-limit fixture did not start from the same routes");
   SpatialPnrGenerationAccounting boundedWork;
@@ -487,7 +487,7 @@ void checkRouteLengthening(mlir::MLIRContext &context, ArtifactStore &store,
       *boundedSeed.candidate, 0, SpatialSlotHandoff::Ordinary, boundedWork);
   require(boundedResult.kind == SpatialRestartTailResult::Kind::Candidate,
           "endpoint work limit failed the slot: " + boundedResult.diagnostic);
-  const auto bounded = take(boundedSeed.candidate->snapshotFullyRouted());
+  const auto bounded = take(boundedSeed.candidate->snapshot());
   require(sinkPath(bounded, positive[0].first, positive[0].second) ==
                   sinkPath(after, positive[0].first, positive[0].second) &&
               sinkPath(bounded, positive[1].first, positive[1].second) ==
@@ -530,7 +530,7 @@ void checkRouteLengthening(mlir::MLIRContext &context, ArtifactStore &store,
       dataflow, tech.view(), module.view(), config, constrained.view()));
   auto constrainedSeed =
       take(createCanonicalPathFinderSpatialSeed(constrainedProblem, work));
-  require(take(constrainedSeed.candidate->snapshotFullyRouted()).arcPaths ==
+  require(take(constrainedSeed.candidate->snapshot()).arcPaths ==
               before.arcPaths,
           "the no-good changed the feasible start");
   SpatialPnrGenerationAccounting constrainedWork;
@@ -539,7 +539,7 @@ void checkRouteLengthening(mlir::MLIRContext &context, ArtifactStore &store,
                constrainedWork);
   require(constrainedResult.kind == SpatialRestartTailResult::Kind::Candidate,
           "a declined K alternative failed its slot");
-  const auto kept = take(constrainedSeed.candidate->snapshotFullyRouted());
+  const auto kept = take(constrainedSeed.candidate->snapshot());
   require(sinkPath(kept, sharedNet, positive[0].second) == oldPath &&
               sinkPath(kept, sharedNet, sharedSink) ==
                   sinkPath(before, sharedNet, sharedSink) &&
@@ -988,7 +988,24 @@ void partialCandidateWorkflow(
   requireColdObjective(original, originalExecutor);
   require(take(spatialMappingViolationsAreZero(original)),
           "unplaced realizations entered the objective's violation vector");
-  requireFailureContains(original.snapshotFullyRouted(), "incompletely routed");
+  // The partial start survives its snapshot: materialization reproduces its
+  // unbound decisions, bound sinks, objective, and canonical bytes.
+  const auto partial = take(original.snapshot());
+  auto restored = take(SpatialCandidateState::materialize(partial));
+  std::vector<std::uint8_t> partialBytes;
+  std::vector<std::uint8_t> restoredBytes;
+  partial.encode(partialBytes);
+  take(restored->snapshot()).encode(restoredBytes);
+  llvm::ArrayRef<std::uint8_t> encoded = partialBytes;
+  auto decoded = take(SpatialCandidateSnapshot::decode(problem, encoded));
+  require(encoded.empty() && partialBytes == restoredBytes &&
+              restored->unplacedCount() == 1 &&
+              restored->supportsUnbinding() &&
+              take(problem->objectiveProgram().evaluate(*restored)).codes() ==
+                  take(problem->objectiveProgram().evaluate(original))
+                      .codes() &&
+              decoded.arcPaths == partial.arcPaths,
+          "a partial candidate snapshot did not round-trip");
   requireFailureContains(
       finalizeSpatialMappingCandidate(original, dataflow, tech.view(),
                                       fabric.view(), empty.view(), store),

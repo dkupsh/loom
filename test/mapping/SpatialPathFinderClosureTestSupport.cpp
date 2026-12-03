@@ -419,7 +419,7 @@ void exerciseReroutedHandshakeCycle(
           net, std::nullopt,
           static_cast<pnr::PnrIndex>(direct - traversals.begin())}));
   requireSuccess(bufferedMove.commit());
-  const auto before = take(candidate->snapshotFullyRouted());
+  const auto before = take(candidate->snapshot());
 
   requireSuccess(executor.prepare(*candidate));
   auto probe =
@@ -437,7 +437,7 @@ void exerciseReroutedHandshakeCycle(
                failure.message());
       }));
   if (candidate->selectedHandshakeViolation() != 0 ||
-      take(candidate->snapshotFullyRouted()).arcPaths != before.arcPaths)
+      take(candidate->snapshot()).arcPaths != before.arcPaths)
     fail("rejected Search did not restore the buffered route");
   requireSuccess(candidate->verify());
 }

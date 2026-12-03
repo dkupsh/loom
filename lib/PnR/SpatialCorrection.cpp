@@ -191,10 +191,10 @@ llvm::Error SpatialCorrectionRun::retainIncumbents() {
     improvesFeasible = *improvement;
   }
   if (*improvesRouted || improvesFeasible) {
-    auto snapshot = candidate().snapshotFullyRouted();
+    auto snapshot = candidate().snapshot();
     if (!snapshot)
       return snapshot.takeError();
-    RoutedIncumbent retained{std::make_shared<const SpatialFullyRoutedSnapshot>(
+    RoutedIncumbent retained{std::make_shared<const SpatialCandidateSnapshot>(
                                  std::move(*snapshot)),
                              objective()};
     if (*improvesRouted)
@@ -360,7 +360,7 @@ SpatialCorrectionRun::handoff() {
   const auto materialize = [&](Kind kind, const RoutedIncumbent &incumbent)
       -> llvm::Expected<std::optional<SpatialCorrectionHandoff>> {
     auto state =
-        SpatialCandidateState::materializeFullyRouted(*incumbent.snapshot);
+        SpatialCandidateState::materialize(*incumbent.snapshot);
     if (!state)
       return state.takeError();
     auto recomputed = (*state)->problem().objectiveProgram().evaluate(**state);

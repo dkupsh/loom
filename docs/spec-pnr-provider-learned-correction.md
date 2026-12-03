@@ -185,6 +185,14 @@ profile requires the Spatial owner to support partial states as follows:
   projections, and router state. Restoring a capture and applying any action
   sequence yields exactly the states that sequence yields from the captured
   state. The training environment's root capture is the same mechanism.
+  A capture has one canonical byte encoding per native build: the state's
+  snapshot, then the router's present pressure, its nonzero history
+  entries, and its work counters. The snapshot records every selected
+  decision, unbound ones included, whether the state supports unbinding,
+  and each RouteTree flattened to its source, its bound sinks with their
+  forward arc paths, and its Physical Tag values. Decoding replays the
+  snapshot through ordinary routing transactions into a fresh state, derives
+  every other projection again from its semantic owner, and verifies it.
 * Every dependent selection belongs to that dependency closure: port and
   graph-boundary attachments, RegFIFO versus external disposition, logical
   memory binding, memory operation plan, memory-use dispatch, memory
