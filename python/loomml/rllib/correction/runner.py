@@ -269,9 +269,14 @@ class CorrectionPPO(PPO):
             if blob_store is not None:
                 config = {**config, "_checkpoint_blob_store": os.fspath(blob_store)}
             kwargs.pop("config", None)
-            # Construct the algorithm only after its source verified, as
-            # RLlib's from_checkpoint would from the saved constructor state.
-            algorithm = cls(config=config)
+            # Like RLlib's from_checkpoint, construct the class the checkpoint
+            # was saved by, and only a subclass of this one; construct it only
+            # after its source verified.
+            algorithm_class = verified.saved_class
+            if not issubclass(algorithm_class, cls):
+                raise CorrectionCheckpointError(
+                    f"checkpoint algorithm {algorithm_class.__qualname__} is not a {cls.__qualname__}")
+            algorithm = algorithm_class(config=config)
             algorithm._resume_verified(verified, lambda: algorithm.restore_from_path(
                 verified.path, **kwargs))
             return algorithm

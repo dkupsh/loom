@@ -762,8 +762,10 @@ checked against the one manifest snapshot whose corpus digest matched the
 seal, so a corpus republished during the check cannot mix splits.
 Only a resume verification can feed a resume. The verified snapshot records
 the source a resume verification checked, and records none for any other
-verification. `from_checkpoint` constructs the algorithm and Tune's restore
-uses the restoring one; each holds the snapshot in that algorithm's private
+verification. `from_checkpoint` constructs the algorithm class the
+checkpoint was saved by, as RLlib does, and refuses one that is not a
+subclass of the class it is called on before constructing anything. Tune's
+restore uses the restoring algorithm; each holds the snapshot in that algorithm's private
 slot until RLlib's nested `restore_from_path` of that snapshot takes it.
 That restore refuses, before it changes any state, a snapshot whose recorded
 source differs from the algorithm's own, and does not verify it again. A

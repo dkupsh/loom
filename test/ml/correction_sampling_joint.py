@@ -82,6 +82,7 @@ from loomml.rllib.correction.training_state import (
     MODULE_COMPONENT,
     CorrectionCheckpointError,
     learner_weights_digest,
+    optimizer_state_digest,
     require_correction_checkpoint,
 )
 from loomml.train import _corpus_codec as codec
@@ -979,10 +980,15 @@ def checked_once(resume):
 
 def live_state(algo):
     """The counters and state a refused resume must leave unchanged."""
+    optimizers = [result.get() for result in algo.learner_group.foreach_learner(
+        lambda learner: {name: optimizer_state_digest(optimizer.state_dict())
+                         for name, optimizer in learner._named_optimizers.items()},
+        healthy_only=False,
+    )]
     return (algo.iteration, algo._time_total, algo._timesteps_total,
             algo._checkpoint_restore_failed,
             learner_weights_digest(algo.learner_group.get_weights()[DEFAULT_MODULE_ID]),
-            algo.episode_cursors.get_state(), algo.curriculum_state.get_state(),
+            optimizers, algo.episode_cursors.get_state(), algo.curriculum_state.get_state(),
             algo.training_state.get_state())
 
 
