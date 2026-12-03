@@ -157,14 +157,16 @@ auto withProblemInputs(const CorrectionProblemRef &problem,
   auto dataflow = ::dataflow::importCanonicalDataflow(problem.dataflow, store);
   if (!dataflow)
     return problemImportError(dataflow.takeError());
-  auto techMapping = mapping::importTechMapping(problem.techMapping, store);
-  if (!techMapping)
-    return problemImportError(techMapping.takeError());
   auto fabric = fabric::importEntireFabricRoot(problem.fabric, store);
   if (!fabric)
     return problemImportError(fabric.takeError());
-  auto constraints =
-      mapping::importSpatialMappingConstraintSet(problem.constraints, store);
+  auto techMapping = mapping::importTechMapping(
+      problem.techMapping, dataflow->view(), fabric->view(), store);
+  if (!techMapping)
+    return problemImportError(techMapping.takeError());
+  auto constraints = mapping::importSpatialMappingConstraintSet(
+      problem.constraints, dataflow->view(), techMapping->view(),
+      fabric->view(), store);
   if (!constraints)
     return problemImportError(constraints.takeError());
   auto timing = fabric::importFabricPhysicalTimingProfile(
