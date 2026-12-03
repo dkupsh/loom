@@ -665,11 +665,6 @@ class CorrectionPPOConfig(PPOConfig):
 
     def validate(self):
         validate_training_inputs(self)
-        if self.policies_to_train is not None:
-            raise CorrectionTrainingInputError(
-                "correction training trains its single module and does not support "
-                "policies_to_train"
-            )
         require_sampling_source(self)
         _require_separate_validation(self)
         module_spec = self.rl_module_spec

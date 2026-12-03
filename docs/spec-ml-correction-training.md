@@ -701,9 +701,13 @@ Only the correction pipeline reads the encoded observations. A correction
 env runner refuses `episodes_to_numpy=False`, whose episodes it would not
 encode. Where every learner builds its connector, the configuration refuses
 a custom learner connector. Correction trains its single module and
-ignores, and at validation refuses, `policies_to_train`: the learner decides
-from that fixed module which modules an update trains, so no filter, however
-a learner acquired it, ever reads the delta-stored batch.
+ignores `policies_to_train`: the learner decides from that fixed module which
+modules an update trains, so no filter, however a learner acquired it, ever
+reads the delta-stored batch. A configuration that sets one is refused when
+it is validated and when a learner is built from it. Learner state,
+including the weights a learner sends for synchronization, and a learner's
+constructor arguments never carry one, and a restored state's legacy filter
+is discarded.
 
 When acting, the env runner's RLModule scores anchors, samples one, obtains
 that anchor's candidate set from `loomml._core` on the observation copy, and

@@ -39,6 +39,8 @@ _FAST_LEARNING_RATE_MULTIPLIER = 10
 _KL_COEFFICIENT_FLOOR = 0.2
 _QUALITY = OutcomeChannel.QUALITY
 PPO_LOSS_WEIGHTING = "correction_ppo_loss_weighting"
+# The learner state field in which RLlib saves policies_to_train.
+_POLICIES_TO_TRAIN_STATE = "should_module_be_updated"
 
 
 def validate_training_inputs(config):
@@ -59,6 +61,17 @@ def validate_training_inputs(config):
             "correction training requires a positive minibatch size: its passes, "
             "padding, and host memory are planned per minibatch"
         )
+    if config.policies_to_train is not None:
+        raise CorrectionTrainingInputError(
+            "correction training trains its single module and does not support "
+            "policies_to_train"
+        )
+
+
+def _without_policies_to_train(config):
+    if config.policies_to_train is None:
+        return config
+    return config.copy(copy_frozen=False).multi_agent(policies_to_train=None)
 
 
 class MinibatchScale(NamedTuple):
@@ -190,10 +203,24 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
             self.curr_kl_coeffs_per_module[module_id]
             self.entropy_coeff_schedulers_per_module[module_id]
 
+    # Correction trains its single module. The learner never consults
+    # policies_to_train, so no filter reads the delta-stored batch, and its
+    # state and constructor arguments never carry one.
     def should_module_be_updated(self, module_id, multi_agent_batch=None):
-        # Correction trains its single module. It never consults
-        # policies_to_train, so no filter reads the delta-stored batch.
         return module_id == DEFAULT_MODULE_ID
+
+    def get_state(self, *args, **kwargs):
+        state = super().get_state(*args, **kwargs)
+        state.pop(_POLICIES_TO_TRAIN_STATE, None)
+        return state
+
+    def set_state(self, state):
+        # A state saved by an earlier learner may still carry one.
+        super().set_state({key: value for key, value in state.items() if key != _POLICIES_TO_TRAIN_STATE})
+
+    def get_ctor_args_and_kwargs(self):
+        args, kwargs = super().get_ctor_args_and_kwargs()
+        return args, {**kwargs, "config": _without_policies_to_train(kwargs["config"])}
 
     def _get_optimizer_state(self):
         # Keep the dtype and shape of every buffer, including Adam's scalar step tensor.

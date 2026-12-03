@@ -390,9 +390,12 @@ def check_seal(config, directory, environment_config, other_config, binding):
     assert "custom learner connectors" in expect_refusal(
         lambda: custom_connector.build_learner_connector(OBSERVATION_SPACE, ACTION_SPACE)
     )
-    assert "policies_to_train" in expect_refusal(
-        config.copy().multi_agent(policies_to_train=[DEFAULT_MODULE_ID]).validate
-    )
+    # Validation and every learner build refuse policies_to_train.
+    with_filter = config.copy().multi_agent(policies_to_train=[DEFAULT_MODULE_ID])
+    assert "policies_to_train" in expect_refusal(with_filter.validate)
+    assert "policies_to_train" in expect_refusal(lambda: with_filter.build_learner(
+        spaces={DEFAULT_MODULE_ID: (OBSERVATION_SPACE, ACTION_SPACE)}
+    ))
     expect_refusal(config.copy().environment("CartPole-v1").build_learner_group)
     unchecked_start = config.copy().rl_module(rl_module_spec=RLModuleSpec(
         module_class=ActorWithTestValues, load_state_path="unchecked-module",

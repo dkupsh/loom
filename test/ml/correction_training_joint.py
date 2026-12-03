@@ -7,6 +7,7 @@ import os
 import time
 from pathlib import Path
 import sys
+from threading import Lock
 import weakref
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -19,13 +20,14 @@ if __name__ == "__main__":
     main(*(Path(arg).resolve(strict=True) for arg in sys.argv[2:]))
     raise SystemExit(0)
 
+import numpy as np
 import psutil
 import ray
 import torch
 import tree
 import ray.rllib.core.learner.torch.torch_learner as torch_learner
 from ray.rllib.algorithms.ppo.torch.ppo_torch_learner import PPOTorchLearner
-from ray.rllib.core import DEFAULT_MODULE_ID
+from ray.rllib.core import COMPONENT_LEARNER, COMPONENT_RL_MODULE, DEFAULT_MODULE_ID
 from ray.rllib.core.columns import Columns
 from ray.rllib.utils.spaces import graph_space_utils
 from ray.rllib.utils.spaces.ragged import RaggedBatch
@@ -270,11 +272,16 @@ def check_update(config):
         assert len(installed) == 2
         module = config.get_rl_module_spec(spaces=_SPACES).build()
         module.set_state(group.get_weights()[DEFAULT_MODULE_ID])
-        episodes = []
+        episodes, whole_bytes = [], {}
         for index, (obs, rewards, quality) in enumerate(zip(
             actor_cases(), ([0.2, -0.6, 1.5], [0.8, -0.2]), (None, 0.75), strict=True
         )):
             episode = sample_episode(module, obs, rewards, quality, episode_index=index)
+            # Each observation's size as the environment emitted it, whole.
+            whole_bytes[id(episode)] = [
+                sum(np.asarray(leaf).nbytes for leaf in tree.flatten(episode.get_observations(t)))
+                for t in range(len(episode.observations))
+            ]
             # Train on episodes in the form the env runners store.
             encode_episode_observations(episode)
             episodes.append(episode)
@@ -290,8 +297,12 @@ def check_update(config):
         shards = balanced_shards(episodes, 2)
         driver = memory.resident_observation_bytes(episodes)
         stored = driver + 2 * sum(map(memory.serialized_observation_bytes, shards))
+        # A CPU learner's pass holds one minibatch of observations rebuilt whole.
         rebuilt = sum(
-            memory.rebuilt_pass_bytes(shard, memory.rebuilt_pass_rows(config)) for shard in shards
+            sum(sorted(
+                (size for episode in shard for size in whole_bytes[id(episode)]), reverse=True
+            )[:config.minibatch_size])
+            for shard in shards
         )
         assert rebuilt > 0
 
@@ -333,14 +344,36 @@ def check_update(config):
         group.shutdown()
 
 
-def _consulted(module_id, batch=None):
-    raise AssertionError("a correction learner consulted policies_to_train")
+def _install_filter(learner):
+    """Install, after the build, a filter that fails if it is consulted and
+    that no pickle can serialize."""
+    lock = Lock()
+
+    def consulted(*args):
+        with lock:
+            raise AssertionError("a correction learner consulted policies_to_train")
+
+    learner.config.multi_agent(policies_to_train=consulted)
+
+
+def _without_filter(learner):
+    """The learner's state and constructor arguments omit its installed filter,
+    and a restored legacy filter is discarded."""
+    installed = learner.config.policies_to_train
+    _, kwargs = learner.get_ctor_args_and_kwargs()
+    learner.set_state({"should_module_be_updated": lambda *args: False})
+    return (
+        installed is not None,
+        "should_module_be_updated" not in learner.get_state(),
+        kwargs["config"].policies_to_train is None,
+        learner.config.policies_to_train is installed,
+    )
 
 
 def _direct_updates(episodes):
     """On one learner, called directly: an update with another minibatch size
-    is refused before its weights change, and an update after a live config
-    change installs a filter trains without consulting it."""
+    is refused before its weights change, and an update with an installed
+    filter trains without consulting it."""
 
     def updates(learner):
         module = learner.module[DEFAULT_MODULE_ID].unwrapped()
@@ -359,12 +392,8 @@ def _direct_updates(episodes):
         else:
             refusal = None
         refused_unchanged = not changed(before)
-        learner.config.multi_agent(policies_to_train=_consulted)
-        try:
-            before = weights()
-            learner.update(episodes=episodes)
-        finally:
-            learner.config.multi_agent(policies_to_train=None)
+        before = weights()
+        learner.update(episodes=episodes)
         return refusal, refused_unchanged, changed(before)
 
     return updates
@@ -460,11 +489,20 @@ def check_one_pass_rebuilt(config, episodes):
         spaces=_SPACES
     )
     try:
+        # The filter stays installed through every update and weight fetch below.
+        for result in group.foreach_learner(_install_filter):
+            result.get()
         updates = [result.get() for result in group.foreach_learner(_direct_updates(episodes))]
         for refusal, refused_unchanged, trained in updates:
             assert refusal and "configured size" in refusal and refused_unchanged, updates
             assert trained, updates
-        print("Each learner refused another minibatch size and trained without a live filter", flush=True)
+        weights = group.get_state(
+            components=f"{COMPONENT_LEARNER}/{COMPONENT_RL_MODULE}/{DEFAULT_MODULE_ID}", inference_only=True,
+        )[COMPONENT_LEARNER][COMPONENT_RL_MODULE][DEFAULT_MODULE_ID]
+        assert weights
+        omitted = [result.get() for result in group.foreach_learner(_without_filter)]
+        assert omitted and all(all(receipt) for receipt in omitted), omitted
+        print("Each learner refused another minibatch size and ignored an installed filter", flush=True)
         for result in group.foreach_learner(_track_pass_lifetimes):
             result.get()
         group.update(episodes=episodes, shuffle_batch_per_epoch=False)
