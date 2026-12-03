@@ -372,9 +372,16 @@ SpatialCandidateState::createImpl(FrozenSpatialPnrProblemHandle problem,
       physicalTiming->worstArrivalDelayQuanta,
       physicalTiming->totalNegativeSlackQuanta));
   candidate->supportsUnbinding_ = supportsUnbinding;
-  if (supportsUnbinding)
+  if (supportsUnbinding) {
+    // A partial candidate counts only obligations and operand ingress whose
+    // terminals are ready, as every committed move maintains them.
     candidate->unroutedObligationCount_ =
         candidate->countReadyUnroutedObligations();
+    auto readyPressure = candidate->measureReadyOperandIngressPressure();
+    if (!readyPressure)
+      return readyPressure.takeError();
+    candidate->sharedOperandIngressPressure_ = *readyPressure;
+  }
   for (PnrIndex index = 0; index < candidate->computeBindings_.size(); ++index)
     if (llvm::Error error = candidate->validateComputeBinding(index))
       return std::move(error);
