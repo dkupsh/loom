@@ -18,6 +18,7 @@ from torch.nn import functional as F
 
 from loomml.env.correction import QUALITY_TARGET_PRESENT
 
+from .acting import observation_tensors
 from .connectors import PadPPOEpoch
 from .diagnostics import GRADIENT_ROWS, log_memory
 from .gradient_channels import OUTCOME_CHANNELS, project_outcome_channels
@@ -31,6 +32,7 @@ from .memory import (
     graph_size,
     select_rows,
 )
+from .module import act
 from .outcome_targets import COUNT_CHANNELS, OUTCOME_TARGETS, OutcomeChannel
 from .sampling import require_sampling_source
 
@@ -244,6 +246,20 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
             gpu_bytes=torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None,
         )
         return result if _no_metrics_reduce else self.metrics.reduce()
+
+    def act(self, observations, seed):
+        """Act for an env runner with this learner's module on its device.
+
+        Ray runs a learner's calls one at a time, and PPO samples only
+        between updates, so the forward never overlaps an update. It runs
+        under the learner's allocator limit and frees what it allocates.
+        """
+        module = self.module[DEFAULT_MODULE_ID].unwrapped()
+        with torch.no_grad():
+            return act(
+                module.actor, observation_tensors(observations),
+                torch.Generator().manual_seed(seed),
+            )
 
     @property
     def minibatch_scale(self):

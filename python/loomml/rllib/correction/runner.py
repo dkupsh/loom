@@ -40,6 +40,7 @@ from ray.train._internal.checkpoint_manager import _TrainingResult
 from ray.tune import Checkpoint
 from ray.tune.result import STDERR_FILE, STDOUT_FILE, TRIAL_INFO
 
+from .acting import LearnerActing, SamplingForward, SamplingForwardError, acting_learner
 from .connectors import (
     BudgetedAdvantageEstimation,
     PadPPOEpoch,
@@ -168,6 +169,17 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
             _environment_inputs.reset(token)
         self.env = _CopyObservations(self.env)
 
+    def make_module(self):
+        super().make_module()
+        if self.config.sampling_forward is SamplingForward.LEARNER:
+            # The runner refuses to act until the algorithm binds a learner.
+            self.module.act_with(LearnerActing())
+
+    def bind_acting_learner(self, learner):
+        """Act through `learner` from the next forward on."""
+        self.module.act_with(LearnerActing(learner))
+        return True
+
     @property
     def next_episode(self):
         """The native episode cursor, available to runner callbacks."""
@@ -241,6 +253,7 @@ class CorrectionPPO(PPO):
         try:
             super().setup(config)
             self.learner_group.check_cursor_available = self.episode_cursors.availability_check()
+            self._bind_acting_learners()
             self._configure_diagnostic_timers()
         except BaseException:
             self.episode_cursors.close()
@@ -515,7 +528,28 @@ class CorrectionPPO(PPO):
             != env_runner_group.num_remote_env_runners()
         ):
             self.episode_cursors.require_available()
-        return super().restore_env_runners(env_runner_group)
+        restored = super().restore_env_runners(env_runner_group)
+        if restored and env_runner_group is self.env_runner_group:
+            self._bind_acting_learners(restored)
+        return restored
+
+    def _bind_acting_learners(self, runner_ids=None):
+        """Bind each runner to the learner that computes its forward."""
+        if self.config.sampling_forward is not SamplingForward.LEARNER:
+            return
+        learners = [
+            result.get() for result in self.learner_group.foreach_learner(
+                lambda learner: ray.get_runtime_context().current_actor
+            )
+        ]
+        runners = self.env_runner_group
+        results = runners.foreach_env_runner(
+            lambda runner: runner.bind_acting_learner(acting_learner(runner.worker_index, learners)),
+            local_env_runner=False, remote_worker_ids=runner_ids,
+        )
+        expected = runners.num_healthy_remote_workers() if runner_ids is None else len(runner_ids)
+        if len(results) != expected or not all(results):
+            raise SamplingForwardError("binding env runners to learners requires every healthy runner")
 
     def training_step(self):
         self._require_usable_checkpoint_state()
@@ -552,6 +586,7 @@ class CorrectionPPOConfig(PPOConfig):
         self._sampling_seal = None
         self._sampling_corpus_directory = None
         self._checkpoint_blob_store = None
+        self._sampling_forward = SamplingForward.RUNNER
         self.callbacks(_CORRECTION_CALLBACKS)
         self.training(
             gamma=1,
@@ -603,6 +638,17 @@ class CorrectionPPOConfig(PPOConfig):
     @property
     def checkpoint_blob_store(self):
         return self._checkpoint_blob_store
+
+    @property
+    def sampling_forward(self):
+        return self._sampling_forward
+
+    def place_sampling_forward(self, forward):
+        """Choose where env runners compute the forward they act with."""
+        if type(forward) is not SamplingForward:
+            raise ValueError("the correction sampling forward must be a SamplingForward")
+        self._sampling_forward = forward
+        return self
 
     def checkpoint_provenance(self, *, blob_store):
         """Configure the independently provisioned Loom BlobStore for checkpoints."""
@@ -679,6 +725,8 @@ class CorrectionPPOConfig(PPOConfig):
             or not self.restart_failed_sub_environments
         ):
             raise ValueError("correction PPO requires complete-episode CPU env runners")
+        if self.sampling_forward is SamplingForward.LEARNER and self.num_learners < 1:
+            raise ValueError("the learner sampling forward requires remote learners")
         if (
             not self.enable_rl_module_and_learner
             or not self.enable_env_runner_and_connector_v2

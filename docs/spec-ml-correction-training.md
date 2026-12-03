@@ -397,6 +397,7 @@ Recipe fields are RLlib PPO settings, except the one marked as an extension:
 | `rollout_fragment_length` | 64, the minimum steps per env-runner sample |
 | `train_batch_size_per_learner` | 8192 |
 | `minibatch_size` | 4096 |
+| `sampling_forward` (extension) | `RUNNER`; see [Sampling](#sampling) |
 
 The KL floor is applied after RLlib's own coefficient update, and only bounds
 it from below. The recipe validates `gamma` and the online sampler input
@@ -662,7 +663,34 @@ both KL terms from them. The RLModule carries the taken prefix's anchor
 ordinal and one copy of its candidate set with these logits. The
 distribution checks the value logits against the recorded support before
 normalizing them. Learners read the same candidate set from the batch to
-score the taken anchor's values. Learners allocate
+score the taken anchor's values.
+
+The recipe's `sampling_forward`, a `SamplingForward`, sets where that acting
+forward runs. Both settings compute the same function, `act`:
+
+* **`RUNNER`** (the default). The runner's own module computes the forward
+  on the runner's CPU. The deployed policy computes this forward, so it is
+  the reference for export parity and evaluation.
+* **`LEARNER`**. The runner sends the observation to one remote learner,
+  with a seed drawn from the runner's default Torch generator. The learner
+  scores the observation with its current module on its own device. It
+  draws both factors on the host with a generator seeded by the request,
+  and returns the actions, the behavior log-prob and the distribution
+  inputs.
+
+Under `LEARNER`, the runner stays a CPU process with accelerators hidden.
+The learner group owns device placement. The runner with worker index `i`
+is served by learner `(i - 1) mod L`. The algorithm binds every runner
+after it builds the learner group, and binds each runner again when it
+restores it. A runner without a binding refuses to act with
+`SamplingForwardError`. Ray runs a learner's calls one at a time, and PPO
+samples only between updates. The forward therefore never overlaps an
+update, and the learner acts with exactly the weights that the next update
+starts from. The forward runs under the learner allocator's limit and frees
+what it allocates, so the learner memory plan is unchanged. `LEARNER`
+requires remote learners.
+
+Learners allocate
 accelerators only after the corpus, curriculum, and environment fingerprint
 are sealed. The driver passes the corpus directory, resolved native
 environment config, and typed `CorrectionCurriculumBinding` to

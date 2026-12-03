@@ -17,5 +17,6 @@ def training_recipe_values(config):
     return {
         "schema": "loom.ml.correction_training 1.0",
         **{key: getattr(config, key) for key in _RECIPE_FIELDS},
+        "sampling_forward": config.sampling_forward.value,
         "kl_coefficient_floor": _KL_COEFFICIENT_FLOOR,
     }

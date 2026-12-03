@@ -61,10 +61,11 @@ class _CategoricalRows:
             raise ValueError("correction action is outside its factor's domain")
         return self.log_probs[starts + ordinals]
 
-    def draw(self):
-        return torch.stack(
-            [row.multinomial(1).squeeze(0) for row in self.log_probs.exp().split(self.lengths)]
-        )
+    def draw(self, generator=None):
+        return torch.stack([
+            row.multinomial(1, generator=generator).squeeze(0)
+            for row in self.log_probs.exp().split(self.lengths)
+        ])
 
     def entropy(self):
         return self._sum_by_row(-self.log_probs.exp() * self.supported_log_probs)
@@ -111,18 +112,19 @@ class CorrectionActionDistribution(Distribution):
         )
 
     @classmethod
-    def draw(cls, anchor_logits, score_values):
+    def draw(cls, anchor_logits, score_values, generator=None):
         """Take the anchor first, then ask for its domain and sample within it.
 
         The scorer returns the value-logit rows and native candidate-set columns
         for the given anchor ordinals. The returned inputs reconstruct the same
-        taken-prefix distribution on the learner.
+        taken-prefix distribution on the learner. Both draws use `generator`,
+        or Torch's default generator when it is None.
         """
         anchors = _CategoricalRows(anchor_logits)
-        taken_anchors = anchors.draw().int()
+        taken_anchors = anchors.draw(generator).int()
         value_logits, candidates = score_values(taken_anchors)
         values = _CategoricalRows(value_logits, candidates["supported"])
-        taken_values = values.draw().int()
+        taken_values = values.draw(generator).int()
         actions = torch.stack([taken_anchors, taken_values], dim=1)
         logp = anchors.logp(taken_anchors) + values.logp(taken_values)
         return actions, logp, action_inputs(anchor_logits, value_logits, taken_anchors, candidates)

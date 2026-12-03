@@ -58,6 +58,8 @@ from loomml.env.correction import (
     ROOT_SHA256,
     VIOLATIONS,
 )
+from loomml.rllib.correction.acting import SamplingForward, SamplingForwardError, observation_arrays
+from loomml.rllib.correction.actor import OPERATION_TABLE_FILENAME, CorrectionActor
 from loomml.rllib.correction.connectors import WholeEpisodeLearnerGroup, whole_episode_ppo_loss
 from loomml.rllib.correction.curriculum import CorrectionCurriculum, CurriculumBand, CurriculumStage
 from loomml.rllib.correction.curriculum_callbacks import (
@@ -71,6 +73,7 @@ from loomml.rllib.correction.cursors import (
 )
 from loomml.rllib.correction.distribution import CANDIDATE_SET, CorrectionActionDistribution
 from loomml.rllib.correction.learner import PPO_LOSS_WEIGHTING, CorrectionPPOTorchLearner
+from loomml.rllib.correction import module as correction_module
 from loomml.rllib.correction.module import CorrectionRLModule
 from loomml.rllib.correction.runner import CorrectionEnvRunner, CorrectionPPO, CorrectionPPOConfig
 from loomml.rllib.correction import sampling
@@ -517,6 +520,7 @@ def main(fixture, scratch):
             include_dashboard=False, _temp_dir=f"/proc/{os.getpid()}/fd/{fd}/ray",
         )
         check_training(scratch, native_config, other_config, binding, roots)
+        check_learner_acting(scratch, native_config, binding, roots)
     finally:
         ray.shutdown()
         os.close(fd)
@@ -664,6 +668,98 @@ def check_training(scratch, native_config, other_config, binding, roots):
 
     check_partial_batch_refusal(config, storage, Path(checkpoint), weights)
     check_checkpoint_refuses_other_corpus(config, native_config, checkpoint, storage, scratch)
+
+
+class ServingLearner(CorrectionPPOTorchLearner):
+    served = 0
+
+    def act(self, observations, seed):
+        ServingLearner.served += 1
+        return super().act(observations, seed)
+
+
+def check_learner_acting(scratch, native_config, binding, roots):
+    """Runners act through their learner, and a restored runner is bound again."""
+    seed, _, _ = choose_run_seed(scratch / "corpus", native_config, roots)
+    blob_store = scratch / "acting_blobs"
+    blob_store.mkdir()
+    config = (
+        CorrectionPPOConfig()
+        # Two runners, one per learner, so that every update has an episode
+        # for each learner.
+        .env_runners(num_env_runners=2, num_cpus_per_env_runner=0.5, rollout_fragment_length=1)
+        .learners(learner_class=ServingLearner, num_learners=2, num_cpus_per_learner=1,
+                  num_gpus_per_learner=0)
+        .training(train_batch_size_per_learner=2, minibatch_size=2, num_epochs=1)
+        .fault_tolerance(restart_failed_env_runners=True, delay_between_env_runner_restarts_s=0)
+        .debugging(seed=seed)
+        .checkpoint_provenance(blob_store=blob_store)
+        .place_sampling_forward(SamplingForward.LEARNER)
+    )
+    config.seal_sampling(
+        corpus_directory=scratch / "corpus", environment_config=native_config, curriculum=binding
+    )
+    assert "requires remote learners" in expect_refusal(config.copy().learners(num_learners=0).validate)
+    storage = StorageContext(
+        storage_path=str(scratch), experiment_dir_name="correction", trial_dir_name="acting"
+    )
+    algo = CorrectionPPO(config=config, storage=storage)
+    try:
+        group = algo.env_runner_group
+        served = lambda: [r.get() for r in algo.learner_group.foreach_learner(lambda l: type(l).served)]
+        episodes = group.foreach_env_runner(lambda runner: runner.sample(num_episodes=1)[0])
+        assert served() == [len(episode) for episode in episodes]
+        episode = episodes[0]
+
+        # Each learner acts as the CPU forward of its own weights with the same seed.
+        actor = CorrectionActor(Path(correction_module.__file__).with_name(OPERATION_TABLE_FILENAME))
+        actor.load_state_dict({
+            name.partition(".")[2]: torch.tensor(weight)
+            for name, weight in algo.learner_group.get_weights()[DEFAULT_MODULE_ID].items()
+            if name.startswith("actor.")
+        })
+        observations = {
+            key: torch.from_numpy(np.array(column))[None] if key == "global"
+            else RaggedBatch([torch.from_numpy(np.array(column))])
+            for key, column in episode.get_observations(1).items()
+        }
+        with torch.no_grad():
+            local = correction_module.act(actor, observations, torch.Generator().manual_seed(5))
+        for learner in algo.learner_group.foreach_learner(
+            lambda learner: ray.get_runtime_context().current_actor
+        ):
+            remote = ray.get(learner.get().act.remote(observation_arrays(observations), 5))
+            for key in (Columns.ACTIONS, Columns.ACTION_LOGP):
+                assert torch.equal(remote[key], local[key])
+            for factor in ("anchor", "value"):
+                for row, expected in zip(remote[Columns.ACTION_DIST_INPUTS][factor],
+                                         local[Columns.ACTION_DIST_INPUTS][factor], strict=True):
+                    assert torch.equal(row, expected)
+        algo.train()
+
+        # Ray restarts a crashed runner without its learner. It refuses to act
+        # until the algorithm restores it.
+        assert group.foreach_env_runner(
+            lambda runner: os._exit(3), remote_worker_ids=[2], timeout_seconds=30
+        ) == []
+        deadline = monotonic() + 45
+        while algo.restore_env_runners(group) != [2]:
+            assert monotonic() < deadline, "Ray did not restart the crashed runner"
+            sleep(0.1)
+        before = served()
+        episode, = group.foreach_env_runner(
+            lambda runner: runner.sample(num_episodes=1)[0], remote_worker_ids=[2]
+        )
+        assert [now - then for now, then in zip(served(), before)] == [0, len(episode)]
+
+        def unbound(runner):
+            runner.make_module()
+            return expect_refusal(lambda: runner.sample(num_episodes=1), SamplingForwardError)
+
+        message, = group.foreach_env_runner(unbound, remote_worker_ids=[1])
+        assert "not been bound" in message
+    finally:
+        algo.stop()
 
 
 def check_checkpoint_refuses_other_corpus(config, native_config, checkpoint, storage, scratch):
