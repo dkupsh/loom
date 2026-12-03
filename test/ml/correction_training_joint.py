@@ -261,15 +261,6 @@ def _receipt(learner):
     return audit.visits, audit.quality_rows, audit.checked
 
 
-def _refuse_other_minibatch(episodes):
-    def update(learner):
-        try:
-            learner.update(episodes=episodes, minibatch_size=learner.config.minibatch_size + 1)
-        except CorrectionTrainingInputError as error:
-            return str(error)
-    return update
-
-
 def check_update(config):
     config.validate()
     assert config.learner_class is CorrectionPPOTorchLearner
@@ -337,12 +328,45 @@ def check_update(config):
                 tuple(row) for visits, _, _ in receipts for mini in visits[start:start + 2] for row in mini
             ) == {(index, t): 1 for index, episode in enumerate(episodes) for t in range(len(episode))}
         print("Two CPU ranks matched unpadded losses and gradients across both epochs", flush=True)
-        # A learner refuses another minibatch size even when the group is bypassed.
-        refusals = [result.get() for result in group.foreach_learner(_refuse_other_minibatch(episodes))]
-        assert all(refusal and "configured size" in refusal for refusal in refusals), refusals
         return episodes
     finally:
         group.shutdown()
+
+
+def _train_every_module(module_id, batch=None):
+    return True
+
+
+def _learner_refusals(episodes):
+    """On one learner: an update with another minibatch size, and an update or
+    a state export after a live config change installs a filter, each refused
+    before the learner's weights change."""
+
+    def refusals(learner):
+        module = learner.module[DEFAULT_MODULE_ID].unwrapped()
+        weights = {name: value.clone() for name, value in module.state_dict().items()}
+
+        def refusal(call):
+            try:
+                call()
+            except CorrectionTrainingInputError as error:
+                return str(error)
+
+        size = refusal(lambda: learner.update(
+            episodes=episodes, minibatch_size=learner.config.minibatch_size + 1
+        ))
+        learner.config.multi_agent(policies_to_train=_train_every_module)
+        try:
+            used = refusal(lambda: learner.update(episodes=episodes))
+            exported = refusal(learner.get_state)
+        finally:
+            learner.config.multi_agent(policies_to_train=None)
+        unchanged = all(
+            torch.equal(value, weights[name]) for name, value in module.state_dict().items()
+        )
+        return size, used, exported, unchanged
+
+    return refusals
 
 
 class _PassLifetimes:
@@ -350,8 +374,8 @@ class _PassLifetimes:
 
     Each materialized row, and each tensor a pass's device copy made, is
     weakly referenced with its pass. When a pass starts, one of an earlier
-    pass still alive is recorded. Cyclic garbage collection is disabled while
-    it records, so one that a reference cycle keeps counts as alive.
+    pass still alive is recorded. Cyclic garbage collection is disabled during
+    the update, so one that a reference cycle keeps counts as alive.
     """
 
     def __init__(self):
@@ -406,11 +430,21 @@ def _track_pass_lifetimes(learner):
     # several training micro-batches, so a part that outlives its pass is
     # still alive when the next one starts.
     memory.LearnerMemoryBudget.partition = lambda self, observations, rows, *args: [[row] for row in rows]
-    gc.disable()
+    update = learner.update
+
+    def collected_after(*args, **kwargs):
+        enabled = gc.isenabled()
+        gc.disable()
+        try:
+            return update(*args, **kwargs)
+        finally:
+            if enabled:
+                gc.enable()
+
+    learner.update = collected_after
 
 
 def _pass_lifetimes(learner):
-    gc.enable()
     tracker = learner.pass_lifetimes
     return Counter(kind for kind, _ in tracker.rebuilding), tracker.outlived
 
@@ -425,6 +459,12 @@ def check_one_pass_rebuilt(config, episodes):
         spaces=_SPACES
     )
     try:
+        refusals = [result.get() for result in group.foreach_learner(_learner_refusals(episodes))]
+        for size, used, exported, unchanged in refusals:
+            assert size and "configured size" in size, refusals
+            assert all(refusal and "policies_to_train" in refusal for refusal in (used, exported)), refusals
+            assert unchanged, refusals
+        print("Each learner refused another minibatch size and a live filter before training", flush=True)
         for result in group.foreach_learner(_track_pass_lifetimes):
             result.get()
         group.update(episodes=episodes, shuffle_batch_per_epoch=False)

@@ -63,10 +63,12 @@ def validate_training_inputs(config):
 
 
 def require_trained_policies(policies_to_train):
-    """Refuse a policies_to_train filter, wherever a learner would install it.
+    """Refuse a policies_to_train filter where a learner uses or exports it.
 
     RLlib would call the filter with each minibatch, whose observations are
-    still delta-stored.
+    still delta-stored. A learner can acquire one after it is built, from its
+    state, a module change, or its live config, so it is refused when an
+    update would use it and when the learner's state would export it.
     """
     if callable(policies_to_train):
         raise CorrectionTrainingInputError(
@@ -204,20 +206,9 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
             self.curr_kl_coeffs_per_module[module_id]
             self.entropy_coeff_schedulers_per_module[module_id]
 
-    # RLlib installs a filter from a learner state, after restoring its module,
-    # and from a module change. Each is refused before it changes the learner,
-    # so no learner state carries one.
-    def set_state(self, state):
-        require_trained_policies(state.get("should_module_be_updated"))
-        super().set_state(state)
-
-    def add_module(self, *, new_should_module_be_updated=None, **kwargs):
-        require_trained_policies(new_should_module_be_updated)
-        return super().add_module(new_should_module_be_updated=new_should_module_be_updated, **kwargs)
-
-    def remove_module(self, module_id, *, new_should_module_be_updated=None):
-        require_trained_policies(new_should_module_be_updated)
-        return super().remove_module(module_id, new_should_module_be_updated=new_should_module_be_updated)
+    def get_state(self, *args, **kwargs):
+        require_trained_policies(self.config.policies_to_train)
+        return super().get_state(*args, **kwargs)
 
     def _get_optimizer_state(self):
         # Keep the dtype and shape of every buffer, including Adam's scalar step tensor.
@@ -249,6 +240,7 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
         _no_metrics_reduce=False,
     ):
         minibatch_size = configured_minibatch_size(self.config, minibatch_size)
+        require_trained_policies(self.config.policies_to_train)
         # The learner group sends every remote learner the same padded row
         # count, so their epochs hold equal numbers of minibatches.
         (padding,) = self._learner_connector[PadPPOEpoch]

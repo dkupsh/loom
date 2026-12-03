@@ -702,12 +702,13 @@ env runner refuses `episodes_to_numpy=False`, whose episodes it would not
 encode. Where every learner builds its connector, the configuration refuses
 a custom learner connector, and every learner refuses a callable
 `policies_to_train`, which would read the batch before its rows are
-materialized; there is one correction policy to train. Every learner also
-refuses to install such a filter from a learner state or a module change,
-the other ways RLlib installs one, so no checkpoint it saves carries one.
-Full resume preflight refuses a saved learner state that carries one; a
-warm start installs only the module weights, so it may still start from
-such a checkpoint.
+materialized; there is one correction policy to train. A learner can still
+acquire one after it is built, from its state, a module change, or its live
+config, so the filter is refused where it is used and where it is exported:
+an update refuses it before it touches its batch, and the learner's state
+refuses to export it, so no checkpoint carries one. Full resume preflight
+refuses a saved learner state that carries one; a warm start installs only
+the module weights, so it may still start from such a checkpoint.
 
 When acting, the env runner's RLModule scores anchors, samples one, obtains
 that anchor's candidate set from `loomml._core` on the observation copy, and
