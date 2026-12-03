@@ -259,31 +259,37 @@ mismatch or a start with zero resident occurrences is refused.
 
 Replaying a root, above all an `AnnealingFailure`, costs far more than
 restoring it, so a corpus replays each root once per native build.
-`python -m loomml.train.verify_starts <corpus> --workers N` verifies a
-published corpus. For every admitted root of every split it replays the root
-as [Construction](spec-ml-correction-environment.md#construction) defines,
+Verifying a root replays it as
+[Construction](spec-ml-correction-environment.md#construction) defines,
 encodes its capture as a start, and restores that start. The restored start
 must re-encode to the same bytes and reproduce the replayed start's facts,
 its reset observation, and every transition of an eight-step fixed-action
-rollout. Roots verify concurrently on `N` threads, further bounded by memory
-as root construction is. A corpus is verified after construction publishes
-its manifests, and again for each native build that trains on it.
+rollout. The rollout length is fixed.
+
+Construction verifies a new corpus itself. Each problem job verifies its
+admitted roots by replaying them from the job's own cache, so a new corpus
+constructs each root once. After the manifests are published, construction
+writes the starts and receipts into the corpus directory.
+`python -m loomml.train.verify_starts <corpus> --workers N` verifies an
+existing corpus for a new native build, or writes its starts outside a
+read-only corpus. It replays every admitted root of every split, on `N`
+threads further bounded by memory as root construction is.
 
 Verification writes under a **replay directory** named by the SHA-256 of the
 canonical replay identity: the environment fingerprint, both replay
 descriptors, and the SHA-256 of the loaded `loomml._core` file. The replay
-directory lives in the corpus directory unless `--start-directory` names
-another location, as a read-only corpus requires. Each start file is named
-by its SHA-256 under `starts/`. Only after every root of the corpus verifies
-does verification write one receipt per manifest, named by the manifest
-digest:
+directory is the only owner of the build identity. Shared libraries that
+`loomml._core` loads are not hashed. The replay directory lives in the
+corpus directory unless `--start-directory` names another location, as a
+read-only corpus requires. Each start file is named by its root file's
+SHA-256 under `starts/`. Only after every root of the corpus verifies does
+verification write one receipt per manifest, named by the manifest digest:
 
 ```text
 CorrectionStartReceipt             // loom.ml.correction_start_receipt 1.0
 {
-  environment_fingerprint, replay, build_sha256   // the replay identity
   manifest_digest
-  starts: { root file SHA-256: start file SHA-256 }
+  starts: { root file SHA-256: start SHA-256 }  // exactly the admitted roots
 }
 ```
 
@@ -291,14 +297,16 @@ Every file is written under a temporary name and renamed into place, so an
 interrupted verification leaves no receipt.
 
 Adoption never replays a root. It reads the manifest's receipt from the
-replay directory of the loaded build, checks every admitted root file and
-start file against its SHA-256, restores each start as
+replay directory of the loaded build, requires its roots to be exactly the
+manifest's admitted roots, checks every admitted root file and each root's
+start file against their SHA-256s, restores each start as
 [Capture](spec-ml-correction-environment.md#capture) defines, and checks its
-facts against the manifest row. A missing, mismatched, or incomplete receipt
-or an unreadable start file raises `CorrectionStartReceiptError`, whose
-message names the verify command for that corpus and start directory. A
-start that does not restore its root is refused as `MalformedStart`. No
-process falls back to replay.
+facts against the manifest row. Because a start file is named by its root, a
+receipt that pairs a root with another root's start fails the hash check. A
+missing, mismatched, or incomplete receipt or an unreadable start file raises
+`CorrectionStartReceiptError`, whose message names the verify command for
+that corpus and start directory. A start that does not restore its root is
+refused as `MalformedStart`. No process falls back to replay.
 
 ## Curriculum
 

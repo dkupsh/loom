@@ -197,8 +197,10 @@ correctionConstructionWorkerCount(const ResolvedPnrConfigView &counterpart,
                                   std::uint32_t requestedWorkers,
                                   std::uint64_t memoryBytes);
 
-/// A construction job retains freezes and reusable seeds for its lifetime.
-/// The process cache additionally retains prepared roots for replay.
+/// Retains problem freezes, restart seeds, and prepared roots for its
+/// lifetime. A corpus construction job owns one per problem, so verifying a
+/// constructed root replays it from this cache; adoption in a training
+/// process uses the process cache.
 class CorrectionRootCache final {
 public:
   CorrectionRootCache();
@@ -224,16 +226,16 @@ public:
           const CorrectionRootRecipe &recipe, const ArtifactStore &store,
           const ResolvedPnrConfigView *counterpart = nullptr);
 
-  static llvm::Expected<PreparedCorrectionRootHandle>
+  llvm::Expected<PreparedCorrectionRootHandle>
   validate(const ResolvedCorrectionEnvironmentView &view,
            const CorrectionEnvironmentIdentity &identity,
            const CorrectionRoot &record, const ArtifactStore &store,
            const ResolvedPnrConfigView *counterpart = nullptr);
 
   /// Restores a recorded root from its persisted start without constructing
-  /// it. The problem is frozen through the process cache; the start must
-  /// decode, reproduce the recorded objective, and not end at run start.
-  static llvm::Expected<PreparedCorrectionRootHandle>
+  /// it. The problem is frozen through this cache; the start must decode,
+  /// reproduce the recorded objective, and not end at run start.
+  llvm::Expected<PreparedCorrectionRootHandle>
   restore(const ResolvedCorrectionEnvironmentView &view,
           const CorrectionEnvironmentIdentity &identity,
           const CorrectionRoot &record, llvm::ArrayRef<std::uint8_t> start,
@@ -242,7 +244,6 @@ public:
   CorrectionCacheStatistics statistics() const;
 
 private:
-  explicit CorrectionRootCache(bool retainRoots);
   struct Storage;
   std::unique_ptr<Storage> storage_;
 };

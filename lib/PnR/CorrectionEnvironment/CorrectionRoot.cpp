@@ -403,24 +403,19 @@ correctionConstructionWorkerCount(const ResolvedPnrConfigView &counterpart,
 struct CorrectionRootCache::Storage final {
   Memo<ProblemKey, CorrectionProblemAdmission> problems;
   Memo<SeedKey, SeedResult> seeds;
-  std::optional<Memo<RootKey, RootResult>> roots;
+  Memo<RootKey, RootResult> roots;
   std::atomic<std::uint64_t> problemFreezes{0};
   std::atomic<std::uint64_t> rootConstructions{0};
   std::atomic<std::uint64_t> restartStartConstructions{0};
 };
 
-CorrectionRootCache::CorrectionRootCache() : CorrectionRootCache(false) {}
-
-CorrectionRootCache::CorrectionRootCache(bool retainRoots)
-    : storage_(std::make_unique<Storage>()) {
-  if (retainRoots)
-    storage_->roots.emplace();
-}
+CorrectionRootCache::CorrectionRootCache()
+    : storage_(std::make_unique<Storage>()) {}
 
 CorrectionRootCache::~CorrectionRootCache() = default;
 
 CorrectionRootCache &CorrectionRootCache::process() {
-  static CorrectionRootCache instance(true);
+  static CorrectionRootCache instance;
   return instance;
 }
 
@@ -635,9 +630,6 @@ llvm::Expected<PreparedCorrectionRootHandle> CorrectionRootCache::prepare(
          std::move(*anchor), CorrectionFeasibilityLabel::Unknown},
         std::move(*facts), view.identity(), std::move(*capture)));
   };
-  if (!storage_->roots)
-    return build();
-
   RootKey key{seedKey,
               recipe.index(),
               {},
@@ -645,7 +637,7 @@ llvm::Expected<PreparedCorrectionRootHandle> CorrectionRootCache::prepare(
                           : std::nullopt};
   for (const auto &binding : assignment)
     std::get<2>(key).emplace_back(binding.realization, binding.value);
-  auto result = storage_->roots->get(key, [&]() -> llvm::Expected<RootResult> {
+  auto result = storage_->roots.get(key, [&]() -> llvm::Expected<RootResult> {
     auto prepared = build();
     if (!prepared) {
       auto saved = CachedError::take(prepared.takeError());
@@ -671,8 +663,8 @@ llvm::Expected<PreparedCorrectionRootHandle> CorrectionRootCache::validate(
   if (!(record.replay == replayFor(view, record.problem)))
     return fail(Failure::ReplayDescriptor,
                 "recorded root replay does not match");
-  auto prepared = process().prepare(view, record.problem, record.recipe, store,
-                                    counterpart);
+  auto prepared =
+      prepare(view, record.problem, record.recipe, store, counterpart);
   if (!prepared)
     return prepared.takeError();
   if ((*prepared)->record_.objectiveCodes != record.objectiveCodes)
@@ -692,7 +684,7 @@ llvm::Expected<PreparedCorrectionRootHandle> CorrectionRootCache::restore(
   if (!(record.replay == replayFor(view, record.problem)))
     return fail(Failure::ReplayDescriptor,
                 "recorded root replay does not match");
-  auto admission = process().prepareProblem(view, record.problem, store);
+  auto admission = prepareProblem(view, record.problem, store);
   if (!admission)
     return admission.takeError();
   const auto *problem = std::get_if<FrozenSpatialPnrProblemHandle>(&*admission);

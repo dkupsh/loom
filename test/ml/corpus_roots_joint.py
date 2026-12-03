@@ -109,7 +109,6 @@ def verify_roots(work, serial_workers, fixture, store):
     conflict = conflicting_assignment(crossbar, witnesses[0])
 
     result = corpus.construct_roots(work, assignments=(conflict,), workers=serial_workers)
-    result.verify_starts(work, workers=serial_workers)
     train, validation, test = result.manifests
     for manifest, name in ((train, "crossbar"), (validation, "problem")):
         for kind in ("Empty", "RestartStart"):
@@ -253,7 +252,6 @@ def verify_rejections(work, fixture):
         "problem": payload["problems"][0]["problem"],
         "reason": {"kind": "InvalidProblem", "code": "FrozenInput"},
     }]
-    corpus.CorrectionCorpus.open(rejected).verify_starts(rejected, workers=2)
     overflow.adopt(rejected)
     payload["correction_replay_descriptor"] = "loom.spatial_pnr.correction 2.2"
     stale = codec.canonical_bytes(payload)
@@ -272,7 +270,6 @@ def verify_witness_failure(work, fixture, ordinary, listed):
         view.validate_counterpart(counterpart)
         failed = corpus.construct_roots(work, assignments=(listed,), workers=2)
         reopened = corpus.CorrectionCorpus.open(work)
-        reopened.verify_starts(work, workers=2)
         for split in corpus.Split:
             before = ordinary.manifest(split)
             after = reopened.manifest(split)
@@ -334,7 +331,6 @@ def assert_deterministic_reservation(work):
             resource.setrlimit(resource.RLIMIT_AS, (address_space, limits[1]))
             view.validate_counterpart(counterpart)
             result = corpus.construct_roots(work, workers=workers)
-            result.verify_starts(work, workers=workers)
             for manifest in result.manifests:
                 manifest.adopt(work)
             results.append(result)
@@ -454,14 +450,18 @@ def assert_incomplete_construction(work):
         assert (clean / "roots" / digest).read_bytes() == data
         assert (work / "roots" / digest).read_bytes() == data
 
-    # Construction uses per-problem caches. The first verification enters the
-    # process cache cold, fails during AnnealingFailure replay alone, and
-    # leaves no receipt.
-    fault.loom_test_refuse_allocation(allocation)
-    assert_resource_exhausted(lambda: reference.verify_starts(clean, workers=1), annealing)
-    assert not list(clean.glob(f"*/{train.digest}.json"))
-    reference.verify_starts(clean, workers=1)
+    # Construction verified its starts from per-problem caches. A standalone
+    # verification enters the process cache cold, fails during
+    # AnnealingFailure replay alone, and leaves no receipt.
     assert train.adopt(clean).split is core.Split.TRAIN
+    starts = work.with_name(work.name + "-starts")
+    starts.mkdir()
+    fault.loom_test_refuse_allocation(allocation)
+    assert_resource_exhausted(
+        lambda: reference.verify_starts(clean, workers=1, start_directory=starts), annealing)
+    assert not list(starts.glob(f"*/{train.digest}.json"))
+    reference.verify_starts(clean, workers=1, start_directory=starts)
+    assert train.adopt(clean, starts).split is core.Split.TRAIN
     assert_publication_io(work.with_name("publication-io"), fault)
 
 

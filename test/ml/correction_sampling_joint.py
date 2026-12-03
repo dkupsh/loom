@@ -960,8 +960,7 @@ def check_source_verification(config, directory, root):
     """Every startup role refuses a changed root file, a changed start file,
     and a missing receipt, naming the verify command, and none replays."""
     receipt = train_receipt(directory)
-    start, = (receipt.parent / "starts").glob(
-        json.loads(receipt.read_bytes())["starts"][root.hex()])
+    start = receipt.parent / "starts" / root.hex()
     roles = (
         # The trial's algorithm validates its config before RLlib builds
         # runners, which would hide a runner's refusal.
@@ -982,9 +981,10 @@ def check_source_verification(config, directory, root):
         path.rename(hidden)
         return lambda: hidden.rename(path)
 
+    replayed = AssertionError("replayed")
     with patch.object(sampling, "_sealed_curricula", {}), patch.object(
-        corpus_module._AdmissionInputs, "verify", side_effect=AssertionError("replayed")
-    ):
+        corpus_module._AdmissionInputs, "verify", side_effect=replayed
+    ), patch.object(native.Corpus, "replay", side_effect=replayed):
         for change, expected in ((lambda: flip(directory / "roots" / root.hex()),
                                   "does not match digest"),
                                  (lambda: flip(start), "verify_starts"),

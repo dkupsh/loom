@@ -129,14 +129,14 @@ CorrectionCorpus::replay(const ResolvedCorrectionEnvironmentView &view,
                          CorrectionSplit split, CorrectionCorpusReplay replay,
                          llvm::ArrayRef<CorrectionAdmittedRootFile> files,
                          CorrectionRootDecoder decode,
-                         const ArtifactStore &store) {
-  return admit(view, identity, config, counterpart, split, replay, files,
-               decode,
-               [&](const CorrectionRoot &record, const CorrectionAdmittedRootFile &,
-                   const ResolvedPnrConfigView &annealing) {
-                 return CorrectionRootCache::validate(view, identity, record,
-                                                      store, &annealing);
-               });
+                         const ArtifactStore &store,
+                         CorrectionRootCache &cache) {
+  return admit(
+      view, identity, config, counterpart, split, replay, files, decode,
+      [&](const CorrectionRoot &record, const CorrectionAdmittedRootFile &,
+          const ResolvedPnrConfigView &annealing) {
+        return cache.validate(view, identity, record, store, &annealing);
+      });
 }
 
 llvm::Expected<std::shared_ptr<const CorrectionCorpus>> CorrectionCorpus::adopt(
@@ -145,15 +145,14 @@ llvm::Expected<std::shared_ptr<const CorrectionCorpus>> CorrectionCorpus::adopt(
     CorrectionConfigBytes counterpart, CorrectionSplit split,
     CorrectionCorpusReplay replay,
     llvm::ArrayRef<CorrectionAdmittedRootFile> files,
-    CorrectionRootDecoder decode, const ArtifactStore &store) {
-  return admit(view, identity, config, counterpart, split, replay, files,
-               decode,
-               [&](const CorrectionRoot &record,
-                   const CorrectionAdmittedRootFile &file,
-                   const ResolvedPnrConfigView &) {
-                 return CorrectionRootCache::restore(view, identity, record,
-                                                     file.start, store);
-               });
+    CorrectionRootDecoder decode, const ArtifactStore &store,
+    CorrectionRootCache &cache) {
+  return admit(
+      view, identity, config, counterpart, split, replay, files, decode,
+      [&](const CorrectionRoot &record, const CorrectionAdmittedRootFile &file,
+          const ResolvedPnrConfigView &) {
+        return cache.restore(view, identity, record, file.start, store);
+      });
 }
 
 const PreparedCorrectionRootHandle *

@@ -511,14 +511,15 @@ After construction, the environment captures the constructed state through
 the profile's lossless
 [candidate capture](spec-pnr-provider-learned-correction.md#partial-candidate-states),
 the same mechanism that retains the provider's best complete state. During
-corpus construction, a problem job reuses its freeze and restart seeds and
-releases each prepared root after its admission decision. A
+corpus construction, each problem job owns a cache that retains its freeze,
+restart seeds, and prepared roots until the job ends, so verifying the job's
+admitted roots replays them without constructing them again. A
 `RestartStart` shares its unchanged seed capture.
 
 A capture persists as a **start**: the capture's canonical encoding followed
-by the work its construction consumed. Only verification, as
-[Persisted Starts](spec-ml-correction-training.md#persisted-starts) defines,
-constructs a root, at most once per process, and encodes its start.
+by the work its construction consumed. Only construction and verification,
+as [Persisted Starts](spec-ml-correction-training.md#persisted-starts)
+defines, construct a root, at most once per cache, and encode its start.
 Environment adoption never constructs a root. It freezes the root's problem,
 decodes the start, cold-recomputes the restored state's objective, and
 requires it to equal both the recorded objective and the restored run's
@@ -541,7 +542,9 @@ loomml.rllib.correction    RLlib extensions: env creator, RLModule, action
 ```
 
 `Corpus.replay` admits roots by constructing them and serves only
-verification. `Corpus.adopt` admits roots from their persisted starts.
+verification. `Corpus.adopt` admits roots from their persisted starts. Both
+take an optional `RootConstruction` cache, a construction job's, and use the
+process cache otherwise.
 `Corpus.root` returns an admitted root's facts, record, and encoded start.
 
 `info` carries the members listed in [Step](#step).

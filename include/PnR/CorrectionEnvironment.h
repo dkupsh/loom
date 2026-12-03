@@ -61,24 +61,26 @@ struct CorrectionCorpusReplay final {
 
 class CorrectionCorpus final {
 public:
-  /// Admits each root by constructing it again. Only start verification
-  /// replays roots.
+  /// Admits each root by constructing it again through `cache`. Only start
+  /// verification replays roots.
   static llvm::Expected<std::shared_ptr<const CorrectionCorpus>>
   replay(const ResolvedCorrectionEnvironmentView &view,
          const CorrectionEnvironmentIdentity &identity,
          CorrectionConfigBytes config, CorrectionConfigBytes counterpart,
          CorrectionSplit split, CorrectionCorpusReplay replay,
          llvm::ArrayRef<CorrectionAdmittedRootFile> files,
-         CorrectionRootDecoder decode, const ArtifactStore &store);
+         CorrectionRootDecoder decode, const ArtifactStore &store,
+         CorrectionRootCache &cache);
 
-  /// Admits each root by restoring its persisted start.
+  /// Admits each root by restoring its persisted start through `cache`.
   static llvm::Expected<std::shared_ptr<const CorrectionCorpus>>
   adopt(const ResolvedCorrectionEnvironmentView &view,
         const CorrectionEnvironmentIdentity &identity,
         CorrectionConfigBytes config, CorrectionConfigBytes counterpart,
         CorrectionSplit split, CorrectionCorpusReplay replay,
         llvm::ArrayRef<CorrectionAdmittedRootFile> files,
-        CorrectionRootDecoder decode, const ArtifactStore &store);
+        CorrectionRootDecoder decode, const ArtifactStore &store,
+        CorrectionRootCache &cache);
 
   const CorrectionEnvironmentIdentity &identity() const { return identity_; }
   CorrectionSplit split() const { return split_; }

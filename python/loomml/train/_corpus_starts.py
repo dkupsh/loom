@@ -48,10 +48,11 @@ def _write_atomically(path, data):
 class StartLocation:
     """The starts of one corpus for one environment, replay, and native build.
 
-    The directory is named by the SHA-256 of its replay identity, under the
-    corpus directory unless an explicit start directory overrides it. Start
-    files are named by their SHA-256 and each manifest's receipt by the
-    manifest digest it admits.
+    The directory is named by the SHA-256 of its replay identity, which alone
+    names the build, under the corpus directory unless an explicit start
+    directory overrides it. Each start file is named by the root it starts,
+    and each manifest's receipt, named by the manifest digest it admits, maps
+    every admitted root to its start's SHA-256.
     """
 
     corpus_directory: Path
@@ -60,18 +61,15 @@ class StartLocation:
     replay: tuple[str, str]
 
     @property
-    def identity(self):
-        return {
+    def directory(self):
+        identity = {
             "schema": REPLAY_SCHEMA,
             "environment_fingerprint": self.environment_fingerprint.hex(),
             "replay": list(self.replay),
             "build_sha256": build_sha256(),
         }
-
-    @property
-    def directory(self):
         base = self.corpus_directory if self.start_directory is None else self.start_directory
-        return Path(base) / hashlib.sha256(codec.canonical_bytes(self.identity)).hexdigest()
+        return Path(base) / hashlib.sha256(codec.canonical_bytes(identity)).hexdigest()
 
     def _refuse(self, reason):
         override = ("" if self.start_directory is None
@@ -82,7 +80,7 @@ class StartLocation:
         )
 
     def read(self, manifest_digest, roots):
-        """Return each listed root's start, checked against its SHA-256."""
+        """Return the start of exactly the listed roots, checked against the receipt."""
         try:
             data = (self.directory / f"{manifest_digest}.json").read_bytes()
         except FileNotFoundError:
@@ -94,31 +92,35 @@ class StartLocation:
             raise self._refuse("correction start receipt is malformed") from None
         starts = receipt.get("starts") if isinstance(receipt, dict) else None
         if (not isinstance(starts, dict)
-                or receipt != {**self.identity, "schema": RECEIPT_SCHEMA,
-                               "manifest_digest": manifest_digest, "starts": starts}):
-            raise self._refuse("correction start receipt does not match this manifest and build")
+                or receipt != {"schema": RECEIPT_SCHEMA, "manifest_digest": manifest_digest,
+                               "starts": starts}):
+            raise self._refuse("correction start receipt does not match this manifest")
+        if starts.keys() != set(roots):
+            omitted, foreign = sorted(set(roots) - starts.keys()), sorted(starts.keys() - set(roots))
+            reason = (f"omits admitted root {omitted[0]}" if omitted
+                      else f"names root {foreign[0]} that this manifest does not admit")
+            raise self._refuse(f"correction start receipt {reason}")
         files, result = self.directory / _STARTS, {}
         for root in roots:
-            if root not in starts:
-                raise self._refuse(f"correction start receipt omits admitted root {root}")
             try:
-                result[root] = codec.read_digest_file(files, starts[root])
-            except (OSError, ValueError) as error:
+                start = (files / root).read_bytes()
+            except OSError as error:
                 raise self._refuse(f"correction start of root {root} is unreadable: {error}") from None
+            if hashlib.sha256(start).hexdigest() != starts[root]:
+                raise self._refuse(f"correction start of root {root} differs from its receipt")
+            result[root] = start
         return result
 
     def write_starts(self, starts):
-        """Write each start file atomically under its SHA-256; return their names."""
+        """Write each root's start atomically under the root; return their SHA-256s."""
         files = self.directory / _STARTS
         files.mkdir(parents=True, exist_ok=True)
-        names = {}
         for root, data in starts.items():
-            names[root] = hashlib.sha256(data).hexdigest()
-            _write_atomically(files / names[root], data)
-        return names
+            _write_atomically(files / root, data)
+        return {root: hashlib.sha256(data).hexdigest() for root, data in starts.items()}
 
-    def write_receipt(self, manifest_digest, names):
+    def write_receipt(self, manifest_digest, digests):
         """Admit written starts for one manifest. Only a complete verification calls this."""
-        receipt = {**self.identity, "schema": RECEIPT_SCHEMA,
-                   "manifest_digest": manifest_digest, "starts": dict(sorted(names.items()))}
+        receipt = {"schema": RECEIPT_SCHEMA, "manifest_digest": manifest_digest,
+                   "starts": dict(sorted(digests.items()))}
         _write_atomically(self.directory / f"{manifest_digest}.json", codec.canonical_bytes(receipt))

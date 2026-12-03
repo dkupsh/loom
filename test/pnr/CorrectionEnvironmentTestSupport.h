@@ -104,7 +104,7 @@ replayTestCorpus(const ResolvedCorrectionEnvironmentView &view,
         return llvm::createStringError(std::errc::invalid_argument,
                                        "unrecognized test root file");
       },
-      store);
+      store, CorrectionRootCache::process());
 }
 
 void checkCorrectionEnvironmentRoots(

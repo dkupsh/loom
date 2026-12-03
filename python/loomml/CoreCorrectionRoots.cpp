@@ -92,7 +92,9 @@ Corpus admitCorpus(decltype(&CorrectionCorpus::adopt) admission,
                    CorrectionSplit split,
                    const std::vector<RootFileInput> &files, nb::object decode,
                    const ArtifactStore &store,
-                   const std::pair<std::string, std::string> &replay) {
+                   const std::pair<std::string, std::string> &replay,
+                   CorrectionRootCache *construction) {
+  auto &cache = construction ? *construction : CorrectionRootCache::process();
   std::vector<CorrectionAdmittedRootFile> admitted;
   for (const auto &file : files)
     admitted.push_back({file.digest, file.bytes, file.start});
@@ -133,7 +135,8 @@ Corpus admitCorpus(decltype(&CorrectionCorpus::adopt) admission,
   };
   auto corpus = unlocked([&] {
     return admission(view, identity, config.view(), counterpart.view(), split,
-                     {replay.first, replay.second}, admitted, decoder, store);
+                     {replay.first, replay.second}, admitted, decoder, store,
+                     cache);
   });
   if (forkedDuringNativeWork.load()) {
     if (!corpus)
@@ -152,13 +155,14 @@ Corpus replayCorpus(const ResolvedCorrectionEnvironmentView &view,
                     CorrectionSplit split,
                     const std::vector<std::pair<nb::bytes, nb::bytes>> &files,
                     nb::object decode, const ArtifactStore &store,
-                    const std::pair<std::string, std::string> &replay) {
+                    const std::pair<std::string, std::string> &replay,
+                    CorrectionRootCache *construction) {
   std::vector<RootFileInput> inputs;
   for (const auto &[digest, bytes] : files)
     inputs.push_back({sha256Of(digest), bytesOf(bytes), {}});
   return admitCorpus(&CorrectionCorpus::replay, view, identity, config,
                      counterpart, split, inputs, std::move(decode), store,
-                     replay);
+                     replay, construction);
 }
 
 Corpus adoptCorpus(
@@ -167,13 +171,14 @@ Corpus adoptCorpus(
     const ConfigBytes &counterpart, CorrectionSplit split,
     const std::vector<std::tuple<nb::bytes, nb::bytes, nb::bytes>> &files,
     nb::object decode, const ArtifactStore &store,
-    const std::pair<std::string, std::string> &replay) {
+    const std::pair<std::string, std::string> &replay,
+    CorrectionRootCache *construction) {
   std::vector<RootFileInput> inputs;
   for (const auto &[digest, bytes, start] : files)
     inputs.push_back({sha256Of(digest), bytesOf(bytes), bytesOf(start)});
   return admitCorpus(&CorrectionCorpus::adopt, view, identity, config,
                      counterpart, split, inputs, std::move(decode), store,
-                     replay);
+                     replay, construction);
 }
 
 } // namespace
@@ -412,14 +417,18 @@ void bindRoots(nb::module_ &module) {
                   nb::arg("identity"), nb::arg("config"),
                   nb::arg("counterpart"), nb::arg("split"), nb::arg("files"),
                   nb::arg("decode").none(), nb::arg("store"), nb::arg("replay"),
-                  "Admit roots by constructing them again. Only start "
+                  nb::arg("construction").none() = nb::none(),
+                  "Admit roots by constructing them again through "
+                  "`construction`, or the process cache. Only start "
                   "verification replays roots.")
       .def_static("adopt", &adoptCorpus, nb::arg("view"), nb::arg("identity"),
                   nb::arg("config"), nb::arg("counterpart"), nb::arg("split"),
                   nb::arg("files"), nb::arg("decode").none(), nb::arg("store"),
                   nb::arg("replay"),
+                  nb::arg("construction").none() = nb::none(),
                   "Admit roots by restoring each (digest, root, start) "
-                  "file's persisted start.")
+                  "file's persisted start through `construction`, or the "
+                  "process cache.")
       .def(
           "root",
           [](const Corpus &corpus, const nb::bytes &digest) {

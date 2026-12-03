@@ -165,12 +165,12 @@ void checkReplay(const ResolvedCorrectionEnvironmentView &view,
                  const PreparedCorrectionRootHandle &root,
                  const ArtifactStore &store) {
   auto record = root->record(CorrectionFeasibilityLabel::WitnessKnown);
-  require(take(CorrectionRootCache::validate(view, view.identity(), record,
-                                             store)) == root,
+  require(take(CorrectionRootCache::process().validate(view, view.identity(),
+                                                       record, store)) == root,
           "validation reconstructed a cached root");
   const auto rejected = [&](const CorrectionRoot &altered, Failure failure) {
-    require(hasFailure(CorrectionRootCache::validate(view, view.identity(),
-                                                     altered, store),
+    require(hasFailure(CorrectionRootCache::process().validate(
+                           view, view.identity(), altered, store),
                        failure),
             "altered root did not fail with the expected typed reason");
   };
@@ -188,10 +188,10 @@ void checkReplay(const ResolvedCorrectionEnvironmentView &view,
   rejected(altered, Failure::QualityAnchor);
   auto foreign = view.identity();
   foreign.environmentDescriptor += ".changed";
-  require(
-      hasFailure(CorrectionRootCache::validate(view, foreign, record, store),
-                 Failure::FingerprintMismatch),
-      "foreign environment root record passed");
+  require(hasFailure(CorrectionRootCache::process().validate(view, foreign,
+                                                             record, store),
+                     Failure::FingerprintMismatch),
+          "foreign environment root record passed");
 }
 
 void checkReset(const ResolvedCorrectionEnvironmentView &view,
@@ -429,12 +429,11 @@ void checkCorrectionEnvironmentRoots(
                      Failure::CounterpartConfig),
           "AnnealingFailure accepted a counterpart with altered routing");
   require(
-      hasFailure(CorrectionCorpus::adopt(view, view.identity(),
-                                         configBytes(limitedView.config()),
-                                         configBytes(counterpart),
-                                         CorrectionSplit::Train,
-                                         CorrectionCorpusReplay::current(),
-                                         {}, {}, store),
+      hasFailure(CorrectionCorpus::adopt(
+                     view, view.identity(), configBytes(limitedView.config()),
+                     configBytes(counterpart), CorrectionSplit::Train,
+                     CorrectionCorpusReplay::current(), {}, {}, store,
+                     CorrectionRootCache::process()),
                  Failure::ConfigMismatch),
       "corpus under another exact C was admitted");
   const auto annealing = take(CorrectionRootCache::process().prepare(
@@ -444,7 +443,7 @@ void checkCorrectionEnvironmentRoots(
   require(
       annealing->facts().unplaced == 0 &&
           annealing->facts().violations[0] > 0 &&
-          take(CorrectionRootCache::validate(
+          take(CorrectionRootCache::process().validate(
               limitedView, limitedView.identity(), record, store,
               &limitedCounterpart)) == annealing,
       "ordinary annealing failure did not replay to a complete invalid root");
