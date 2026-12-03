@@ -52,13 +52,34 @@ def _groups(index: Tensor, size: int) -> _Groups:
     return _Groups(index, size, lengths)
 
 
+def _rollout_cpu(rows: Tensor) -> bool:
+    # Only the scripted archive and deterministic execution promise
+    # batch-independent CPU bits; eager rollout uses parallel kernels.
+    # Callers test this inside `if not torch.jit.is_scripting()`, which
+    # TorchScript does not compile, so the archive's code records are
+    # unchanged.
+    return rows.device.type == "cpu" and not torch.are_deterministic_algorithms_enabled()
+
+
 def _group_sum(rows: Tensor, groups: _Groups) -> Tensor:
+    if not torch.jit.is_scripting():
+        if _rollout_cpu(rows):
+            # CPU rows arrive in segment order, described by the lengths.
+            owners = _row_owners(groups.lengths, rows.size(0))
+            return rows.new_zeros((groups.size, rows.size(1))).index_add_(0, owners, rows)
     if rows.device.type == "cpu":
         return torch.segment_reduce(rows, "sum", lengths=groups.lengths, unsafe=True)
     return rows.new_zeros((groups.size, rows.size(1))).index_add_(0, groups.index, rows)
 
 
 def _group_max(rows: Tensor, groups: _Groups) -> Tensor:
+    if not torch.jit.is_scripting():
+        if _rollout_cpu(rows):
+            owners = _row_owners(groups.lengths, rows.size(0))
+            maxima = rows.new_full((groups.size, rows.size(1)), float("-inf"))
+            return maxima.scatter_reduce_(
+                0, owners[:, None].expand_as(rows), rows, "amax", include_self=True
+            )
     if rows.device.type == "cpu":
         return torch.segment_reduce(rows, "max", lengths=groups.lengths, unsafe=True)
     maxima = rows.new_full((groups.size, rows.size(1)), float("-inf"))
@@ -133,7 +154,7 @@ def _row_norm() -> nn.LayerNorm:
 
 
 class _RowLinear(nn.Linear):
-    """Project CPU rows with a batch-size-independent reduction."""
+    """Project canonical CPU rows with a batch-size-independent reduction."""
 
     __constants__ = ["projection_shape"]
     panel_rows: int
@@ -147,6 +168,9 @@ class _RowLinear(nn.Linear):
         rows = input.size(0)
         if input.device.type != "cpu" or rows == 0:
             return F.linear(input, self.weight, self.bias)
+        if not torch.jit.is_scripting():
+            if _rollout_cpu(input):
+                return F.linear(input, self.weight, self.bias)
         if self.projection_shape[1] == 1:
             output = (input * self.weight).sum(dim=-1, keepdim=True)
             bias = self.bias
