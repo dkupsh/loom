@@ -396,6 +396,7 @@ Recipe fields are RLlib PPO settings, except the one marked as an extension:
 | `batch_mode` | `complete_episodes` |
 | `rollout_fragment_length` | 64, the minimum steps per env-runner sample |
 | `sample_timeout_s` | none, required: the driver waits for every sample call, see [Sampling](#sampling) |
+| `continuous_sampling` (fork) | true: each env runner keeps one sample call in flight until the batch is full, see [Sampling](#sampling) |
 | `train_batch_size_per_learner` | 8192 |
 | `minibatch_size` | 4096 |
 
@@ -769,6 +770,21 @@ and the shutdown that follows, as in [Learner Memory](#learner-memory). A
 direct `CorrectionPPO.train()` call has no wall-clock bound, and a stalled
 runner can block it indefinitely.
 
+Sampling is continuous. Each healthy env runner keeps one sample call in
+flight. When a call returns, the driver adds its episodes to the batch and
+issues that runner's next call at once, until the batch holds the
+iteration's transition quota. The driver then waits for every call still in
+flight and keeps all of their episodes. Only this final drain waits for the
+slowest runner; lockstep rounds would make every runner wait for the slowest
+episode of each round. Discarding the episodes in flight would
+under-represent long episodes. Weights are fixed while an iteration samples,
+and each slot's episodes form one stream keyed by its local episode index,
+so continuous collection changes only how many episodes each slot
+contributes to an iteration. The batch is ordered by each runner's call
+ordinal, then by slot, as rounds would order it. The recipe selects this
+with the fork's `continuous_sampling` option of RLlib's synchronous
+sampler, which requires `sample_timeout_s` to be none.
+
 An episode that shutdown, an actor crash, or a tail `InternalError` discards
 never reaches a learner. The algorithm owns a checkpointable reservation
 service for the next local episode index of each runner slot. An environment
@@ -791,7 +807,10 @@ in the algorithm. The curriculum callback installs the sealed Train root
 distribution at `on_environment_created` through
 `SealedCorrectionEnv.install_distribution`. The reservation service returns
 the active curriculum stage with the episode ID. A stage change takes effect
-for subsequent reservations and leaves the per-slot indices intact. The
+for subsequent reservations and leaves the per-slot indices intact. Which
+reservations those are depends on sampling progress: until the slowest
+earlier episode resolves, faster runners keep reserving under the previous
+stage. The
 runner records the reserved stage on the episode at reset. The driver uses
 that stage, the root digest from reset info, and the ending and handoff from
 terminal info to evaluate eligibility and success.

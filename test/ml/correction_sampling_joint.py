@@ -89,6 +89,7 @@ from loomml.train.corpus import CorrectionCorpus, CorrectionCorpusManifest, Spli
 
 
 EPISODE_INDEX = "episode_index"
+EPISODE_SLOT = "episode_slot"
 
 
 def prepare_corpus(directory, fixture):
@@ -248,7 +249,8 @@ class Audit(RLlibCallback):
         native_env.reset = reset_observation
         native_env.step = transition
 
-    def on_episode_start(self, *, episode, **kwargs):
+    def on_episode_start(self, *, episode, env_runner, **kwargs):
+        episode.custom_data[EPISODE_SLOT] = env_runner.worker_index
         info = episode.get_infos(0)
         self.started.append((info[EPISODE_INDEX], info[ROOT_SHA256]))
         self.stages.append(episode.custom_data[EPISODE_CURRICULUM_STAGE])
@@ -675,6 +677,7 @@ def check_training(scratch, native_config, other_config, binding, roots):
         resumed.stop()
 
     check_partial_batch_refusal(config, storage, Path(checkpoint), weights)
+    check_continuous_sampling(config, storage)
     check_checkpoint_refuses_other_corpus(config, native_config, checkpoint, storage, scratch)
 
 
@@ -1010,6 +1013,46 @@ def check_partial_batch_refusal(config, storage, checkpoint, weights):
         ) as update:
             expect_refusal(algo.training_step, CorrectionCursorServiceError)
             update.assert_not_called()
+    finally:
+        algo.stop()
+
+
+def check_continuous_sampling(config, storage):
+    target = (
+        config.copy().env_runners(num_env_runners=2).learners(num_learners=0)
+        .training(train_batch_size_per_learner=12)
+    )
+    algo = CorrectionPPO(config=target, storage=storage)
+    try:
+        def slow_second_runner(runner):
+            if runner.worker_index == 2:
+                sample = runner.sample
+                runner.sample = lambda **kwargs: (sleep(3), sample(**kwargs))[1]
+            return len(runner_audit(runner).finished)
+
+        group = algo.env_runner_group
+        before = dict(zip((1, 2), group.foreach_env_runner(slow_second_runner)))
+        # Stop the iteration at the update; only its input is under test.
+        with patch.object(
+            WholeEpisodeLearnerGroup, "update", autospec=True, side_effect=InterruptedError
+        ) as update:
+            expect_refusal(algo.training_step, InterruptedError)
+        received = Counter(
+            (episode.custom_data[EPISODE_SLOT], episode.get_infos(0)[EPISODE_INDEX])
+            for episode in update.call_args.kwargs["episodes"]
+        )
+        finished = Counter(
+            (slot, index)
+            for slot, indices in group.foreach_env_runner(
+                lambda runner: (runner.worker_index, runner_audit(runner).finished)
+            )
+            for index in indices[before[slot]:]
+        )
+        # The fast runner refills while the slow one samples, and the drain
+        # keeps every episode that was in flight when the quota was met.
+        assert received == finished
+        per_slot = Counter(slot for slot, _ in received.elements())
+        assert per_slot[1] > per_slot[2] >= 1
     finally:
         algo.stop()
 

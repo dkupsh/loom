@@ -586,6 +586,7 @@ class CorrectionPPOConfig(PPOConfig):
             batch_mode="complete_episodes",
             rollout_fragment_length=64,
             sample_timeout_s=None,
+            continuous_sampling=True,
         )
         self.learners(
             add_default_connectors_to_learner_pipeline=False,
