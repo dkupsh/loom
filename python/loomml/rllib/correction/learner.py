@@ -19,7 +19,12 @@ from torch.nn import functional as F
 
 from loomml.env.correction import QUALITY_TARGET_PRESENT
 
-from .connectors import PadPPOEpoch, require_weights_sequence
+from .connectors import (
+    VERIFIED_INSTALL_REQUIRED,
+    PadPPOEpoch,
+    WeightsSequenceError,
+    require_weights_sequence,
+)
 from .diagnostics import GRADIENT_ROWS, log_memory
 from .gradient_channels import OUTCOME_CHANNELS, project_outcome_channels
 from .learner_diagnostics import log_learner_rows
@@ -213,6 +218,10 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
     def set_state(self, state):
         require_weights_sequence(state, self._weights_seq_no)
         super().set_state(state)
+
+    def restore_from_path(self, *args, **kwargs):
+        # RLlib restores the module subcomponent before the learner's state.
+        raise WeightsSequenceError(f"a learner restore bypasses its weights sequence; {VERIFIED_INSTALL_REQUIRED}")
 
     def install_checkpoint(self, state, weights, weights_digest):
         """Install verified checkpoint weights, with the learner state of a full restore.

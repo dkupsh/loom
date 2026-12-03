@@ -20,7 +20,7 @@ import psutil
 import ray
 import torch
 from ray.rllib.algorithms.ppo.torch.ppo_torch_learner import PPOTorchLearner
-from ray.rllib.core import DEFAULT_MODULE_ID
+from ray.rllib.core import COMPONENT_LEARNER, COMPONENT_RL_MODULE, DEFAULT_MODULE_ID
 from ray.rllib.core.columns import Columns
 from ray.rllib.utils.metrics.metrics_logger import MetricsLogger
 from ray.rllib.utils.spaces import graph_space_utils
@@ -256,7 +256,7 @@ def _receipt(learner):
     return audit.visits, audit.quality_rows, audit.checked
 
 
-def check_update(config):
+def check_update(config, scratch):
     config.validate()
     assert config.learner_class is CorrectionPPOTorchLearner
     group = config.build_learner_group(spaces=_SPACES)
@@ -309,6 +309,22 @@ def check_update(config):
             pass
         else:
             raise AssertionError("the learner group installed weights without a new number")
+        # RLlib's checkpoint restore installs each learner's module before its
+        # state, and `load_module_state` restores only the module. The group
+        # refuses both before any learner reads the checkpoint.
+        saved = Path(group.save_to_path(scratch / "learner_group"))
+        for restore in (
+            lambda: group.restore_from_path(saved),
+            lambda: group.load_module_state(
+                multi_rl_module_ckpt_dir=str(saved / COMPONENT_LEARNER / COMPONENT_RL_MODULE)
+            ),
+        ):
+            try:
+                restore()
+            except WeightsSequenceError:
+                pass
+            else:
+                raise AssertionError("the learner group restored weights without a new number")
         group.update(episodes=episodes + [stale], num_epochs=2, shuffle_batch_per_epoch=False)
         assert group.metrics.peek(STALE_EPISODES) == 3
         receipts = [result.get() for result in group.foreach_learner(_receipt)]
@@ -393,7 +409,7 @@ def main(fixture, scratch):
             address="local", num_cpus=2, num_gpus=0, object_store_memory=100 * 1024 * 1024,
             include_dashboard=False, _temp_dir=f"/proc/{os.getpid()}/fd/{fd}/ray",
         )
-        episodes = check_update(config)
+        episodes = check_update(config, scratch)
         check_failures_end_the_learner_group(config, episodes)
     finally:
         ray.shutdown()

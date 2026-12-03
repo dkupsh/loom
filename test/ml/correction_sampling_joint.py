@@ -82,7 +82,7 @@ from loomml.rllib.correction.learner import (
 )
 from loomml.rllib.correction.module import CorrectionRLModule
 from loomml.rllib.correction.runner import (
-    STALE_SAMPLE_RETRIES,
+    SAMPLE_SHORTAGE_RETRIES,
     CorrectionEnvRunner,
     CorrectionPPO,
     CorrectionPPOConfig,
@@ -1041,14 +1041,14 @@ def check_partial_batch_refusal(config, storage, checkpoint, weights):
         assert trained > previous
         # A restarted runner can also hold the failure of a call from before
         # its restart. The retry's sync collects it and takes the runner out
-        # of service. Runners still restarting miss the first retry's health
-        # probe, so PPO samples nothing and would return without an update;
-        # that is a shortage too, and the next retry's restoration brings the
-        # runners back with the learners' state.
+        # of service. Runners whose restart outlasts the restoration timeout
+        # miss the first retry, so PPO samples nothing and would return
+        # without an update; that is a shortage too, and the next retry's
+        # restoration brings the runners back with the learners' state.
         runners = algo.env_runner_group
         sync_weights = runners.sync_weights
         probe = runners.probe_unhealthy_env_runners
-        collected, missed = [], []
+        collected, missed, elapsed = [], [], [0.0]
 
         def sync_and_collect_failures(**kwargs):
             sync_weights(**kwargs)
@@ -1060,6 +1060,7 @@ def check_partial_batch_refusal(config, storage, checkpoint, weights):
         def probe_after_restart(**kwargs):
             if collected and not missed:
                 missed.append(None)
+                elapsed[0] += 2 * algo.config.env_runner_restore_timeout_s
                 return []
             return probe(**kwargs)
 
@@ -1068,6 +1069,7 @@ def check_partial_batch_refusal(config, storage, checkpoint, weights):
         with (
             patch.object(runners, "sync_weights", side_effect=sync_and_collect_failures),
             patch.object(runners, "probe_unhealthy_env_runners", side_effect=probe_after_restart),
+            patch("loomml.rllib.correction.runner.monotonic", lambda: monotonic() + elapsed[0]),
         ):
             result = algo.train()
         assert len(collected) == 2 and missed
@@ -1077,11 +1079,11 @@ def check_partial_batch_refusal(config, storage, checkpoint, weights):
         assert trained > previous
         runners.foreach_env_runner(restarted)
         with patch.object(runners, "sync_weights") as sync:
-            assert f"after {STALE_SAMPLE_RETRIES} runner restorations" in expect_refusal(
+            assert f"after {SAMPLE_SHORTAGE_RETRIES} runner restorations" in expect_refusal(
                 algo.train, EpisodeShortageError
             )
-        assert sync.call_count == STALE_SAMPLE_RETRIES
-        assert algo.metrics.peek(SKIPPED_UPDATES) == STALE_SAMPLE_RETRIES + 1
+        assert sync.call_count == SAMPLE_SHORTAGE_RETRIES
+        assert algo.metrics.peek(SKIPPED_UPDATES) == SAMPLE_SHORTAGE_RETRIES + 1
         assert algo.metrics.peek(trained_metric) == trained
     finally:
         algo.stop()

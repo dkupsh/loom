@@ -5,6 +5,7 @@ from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
+from time import monotonic, sleep
 
 import pyarrow.fs
 import ray
@@ -109,11 +110,14 @@ from .training_state import (
 _WARM_START_REQUIRED = "use warm_start_from_checkpoint to restore correction module weights"
 # Runner restorations and resamples after a training step skips its update
 # for an episode shortage, before the step raises it. The first retry brings
-# back a runner that Ray restarted after the last weight sync. The second
-# covers one that was still restarting at the first retry's health probe, or
-# that failed during its resample. A shortage that outlasts both is persistent,
-# and the run resumes from its last checkpoint.
-STALE_SAMPLE_RETRIES = 2
+# back a runner that Ray restarted after the last weight sync, waiting for one
+# that is still restarting while too few runners serve the learners. The
+# second covers a runner that fails during the first resample. A shortage that
+# outlasts both is persistent, and the run resumes from its last checkpoint.
+SAMPLE_SHORTAGE_RETRIES = 2
+# The pause between health probes of a runner that Ray is restarting, for a
+# probe that fails at once rather than waiting out its timeout.
+RUNNER_RESTORE_POLL_S = 1
 
 
 def _require_separate_validation(config):
@@ -388,13 +392,13 @@ class CorrectionPPO(PPO):
         results = list(self.learner_group.foreach_learner(call, healthy_only=False))
         if len(results) != max(1, len(self.learner_group)):
             raise CorrectionCheckpointError("checkpoint requires a result from every learner")
-        digests = set()
+        responses = set()
         for result in results:
             response = result.get()
             if isinstance(response, CorrectionCheckpointError):
                 raise response
-            digests.add(response)
-        return digests
+            responses.add(response)
+        return responses
 
     def _sync_checkpoint_weights(self):
         try:
@@ -514,7 +518,7 @@ class CorrectionPPO(PPO):
         self._require_usable_checkpoint_state()
         self.episode_cursors.require_available()
         try:
-            for retry in range(STALE_SAMPLE_RETRIES + 1):
+            for retry in range(SAMPLE_SHORTAGE_RETRIES + 1):
                 if retry:
                     self._restore_sampling_runners()
                 try:
@@ -525,7 +529,7 @@ class CorrectionPPO(PPO):
                     self.metrics.log_value(SKIPPED_UPDATES, 1, reduce="sum")
                     shortage = error
             raise EpisodeShortageError(
-                f"{shortage}, after {STALE_SAMPLE_RETRIES} runner restorations and resamples"
+                f"{shortage}, after {SAMPLE_SHORTAGE_RETRIES} runner restorations and resamples"
             ) from shortage
         finally:
             # RLlib can treat a runner failure during sampling as a missing
@@ -543,22 +547,38 @@ class CorrectionPPO(PPO):
 
     def _restore_sampling_runners(self):
         # A runner that Ray restarted acts with its constructor weights until
-        # the learners' weights reach it. Waiting for this sync collects the
-        # failures of earlier asynchronous calls too, so RLlib's restoration,
-        # which runs before every training step, then brings each failed runner
-        # back with the learners' state.
-        self.env_runner_group.sync_weights(
+        # the learners' weights reach it. Before sending them, the sync waits
+        # for each runner's earlier `set_state` requests, so the failure of one
+        # that a restarted runner lost takes it out of service. The new request
+        # is not awaited: the runner's next sample call follows it in the
+        # actor's call order.
+        runners = self.env_runner_group
+        runners.sync_weights(
             from_worker_or_learner_group=self.learner_group,
             inference_only=True,
             timeout_seconds=self.config.env_runner_restore_timeout_s,
         )
-        restored = self.restore_env_runners(self.env_runner_group)
-        if restored:
-            self._make_on_env_runners_recreated_callbacks(
-                config=self.config,
-                env_runner_group=self.env_runner_group,
-                restored_env_runner_indices=restored,
-            )
+        # RLlib's restoration, which also runs before every training step,
+        # brings each runner out of service that answers its health probe back
+        # with the learners' state. A runner that Ray is still restarting
+        # misses the probe, so while too few runners serve the learners and Ray
+        # restarts failed runners, probe again until the restoration timeout.
+        deadline = monotonic() + self.config.env_runner_restore_timeout_s
+        while True:
+            restored = self.restore_env_runners(runners)
+            if restored:
+                self._make_on_env_runners_recreated_callbacks(
+                    config=self.config,
+                    env_runner_group=runners,
+                    restored_env_runner_indices=restored,
+                )
+            if (
+                runners.num_healthy_remote_workers() >= max(1, len(self.learner_group))
+                or not self.config.restart_failed_env_runners
+                or monotonic() >= deadline
+            ):
+                return
+            sleep(RUNNER_RESTORE_POLL_S)
 
     def _before_evaluate(self):
         raise ValueError("correction evaluation uses the separate Validation path")

@@ -144,6 +144,9 @@ class WeightsSequenceError(ValueError):
     """A state would change the learner module without advancing its weights sequence number."""
 
 
+VERIFIED_INSTALL_REQUIRED = "use the verified checkpoint restore or warm start"
+
+
 def require_weights_sequence(state, weights_seq_no):
     """Refuse a learner state that would rename the weights at `weights_seq_no`.
 
@@ -157,7 +160,7 @@ def require_weights_sequence(state, weights_seq_no):
     if (COMPONENT_RL_MODULE in state and not incoming) or 0 < incoming < weights_seq_no:
         raise WeightsSequenceError(
             f"a state with weights sequence number {incoming} would change the module of "
-            f"a learner at {weights_seq_no}; use the verified checkpoint restore or warm start"
+            f"a learner at {weights_seq_no}; {VERIFIED_INSTALL_REQUIRED}"
         )
 
 
@@ -209,6 +212,12 @@ class WholeEpisodeLearnerGroup(LearnerGroup):
         if COMPONENT_LEARNER in state:
             require_weights_sequence(state[COMPONENT_LEARNER], self.weights_seq_no())
         super().set_state(state)
+
+    def restore_from_path(self, *args, **kwargs):
+        # RLlib's checkpoint restore installs each learner's module before its
+        # state, and `load_module_state` restores only the module, so neither
+        # reaches the sequence rule.
+        raise WeightsSequenceError(f"a learner group restore bypasses its weights sequence; {VERIFIED_INSTALL_REQUIRED}")
 
     def add_module(self, **kwargs):
         # The torch learner replaces an existing module without advancing the
