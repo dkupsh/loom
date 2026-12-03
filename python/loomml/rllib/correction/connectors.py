@@ -3,20 +3,19 @@
 from dataclasses import dataclass
 from math import ceil
 
-import numpy as np
 import torch
 from ray.rllib.connectors.connector_v2 import ConnectorV2
-from ray.rllib.core import COMPONENT_LEARNER, COMPONENT_RL_MODULE
+from ray.rllib.core import DEFAULT_MODULE_ID
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.learner.learner_group import LearnerGroup
 from ray.rllib.core.learner.training_data import TrainingData
-from ray.rllib.utils.metrics import WEIGHTS_SEQ_NO
 from ray.rllib.utils.spaces import graph_space_utils
 from ray.rllib.utils.spaces.ragged import RaggedBatch
 
 from .diagnostics import STALE_EPISODES
 from .memory import LEARNER_HOST_MEMORY, collective_timeout_s, episode_work
 from .sampling import require_sampling_source
+from .training_state import learner_weights_digest
 
 
 def require_complete_episodes(episodes):
@@ -140,33 +139,22 @@ class EpisodeShortageError(ValueError):
     """Fewer sampled episodes were acted with the learners' weights than there are learners."""
 
 
-class WeightsSequenceError(ValueError):
-    """A state would change the learner module without advancing its weights sequence number."""
+# The episode's `custom_data` key for the digest of the weights that acted it.
+ACTING_WEIGHTS = "correction_acting_weights"
 
 
-VERIFIED_INSTALL_REQUIRED = "use the verified checkpoint restore or warm start"
+def acting_weights_digest(module):
+    """The digest of the weights with which a module acts and records critic values.
 
-
-def require_weights_sequence(state, weights_seq_no):
-    """Refuse a learner state that would rename the weights at `weights_seq_no`.
-
-    Runners record the sequence number of the weights they act with, and the
-    learner group trains only on episodes recorded with its own. So a number
-    names one set of weights. RLlib installs a state's module only above the
-    learner's number, except that it forces a module without a number, as
-    `LearnerGroup.set_weights` sends it, and it adopts a lower number.
+    A runner's module holds exactly the learner module's inference-only state,
+    so both sides hash the same tensors, by name, dtype, shape, and bytes.
     """
-    incoming = state.get(WEIGHTS_SEQ_NO, 0)
-    if (COMPONENT_RL_MODULE in state and not incoming) or 0 < incoming < weights_seq_no:
-        raise WeightsSequenceError(
-            f"a state with weights sequence number {incoming} would change the module of "
-            f"a learner at {weights_seq_no}; {VERIFIED_INSTALL_REQUIRED}"
-        )
+    return learner_weights_digest(module.get_state(inference_only=True))
 
 
-def acted_with(episode, weights_seq_no):
-    """Whether every step of an episode was acted with the given weights."""
-    return bool((np.asarray(episode.get_extra_model_outputs(WEIGHTS_SEQ_NO)) == weights_seq_no).all())
+def acted_with(episode, digest):
+    """Whether an episode was acted with the weights of the given digest."""
+    return episode.custom_data.get(ACTING_WEIGHTS) == digest
 
 
 class WholeEpisodeLearnerGroup(LearnerGroup):
@@ -207,26 +195,6 @@ class WholeEpisodeLearnerGroup(LearnerGroup):
             **kwargs,
         )
 
-    def set_state(self, state):
-        # Refuse here, before a learner raises and so ends the group.
-        if COMPONENT_LEARNER in state:
-            require_weights_sequence(state[COMPONENT_LEARNER], self.weights_seq_no())
-        super().set_state(state)
-
-    def restore_from_path(self, *args, **kwargs):
-        # RLlib's checkpoint restore installs each learner's module before its
-        # state, and `load_module_state` restores only the module, so neither
-        # reaches the sequence rule.
-        raise WeightsSequenceError(f"a learner group restore bypasses its weights sequence; {VERIFIED_INSTALL_REQUIRED}")
-
-    def add_module(self, **kwargs):
-        # The torch learner replaces an existing module without advancing the
-        # weights sequence number.
-        raise WeightsSequenceError("correction training has one fixed learner module")
-
-    def remove_module(self, module_id, **kwargs):
-        raise WeightsSequenceError("correction training has one fixed learner module")
-
     def weights_seq_no(self):
         """The sequence number of the weights that every learner holds."""
         (current,) = {
@@ -237,20 +205,28 @@ class WholeEpisodeLearnerGroup(LearnerGroup):
     def _current_episodes(self, episodes):
         """Keep the episodes acted with the learners' weights and count the rest.
 
-        A runner records the weights sequence number of each step. One that
-        Ray restarted after a weight sync acts with its constructor weights
-        until the next sync, and its episodes would bring their critic values
-        into GAE. Fewer current episodes than learners, at least one with a
-        local learner, is an `EpisodeShortageError` before any learner starts,
-        whether stale episodes were dropped or the batch was already short.
+        A runner stamps each episode with the digest of the weights it acted
+        with. Any change to the learners' weights since, by an update, a
+        restore, or any other install, or a runner that Ray restarted after a
+        weight sync and acts with its constructor weights, leaves a different
+        digest, and the episode's critic values would not come from the
+        weights it trains. Fewer current episodes than learners, at least one
+        with a local learner, is an `EpisodeShortageError` before any learner
+        starts, whether stale episodes were dropped or the batch was already
+        short.
         """
-        current = self.weights_seq_no()
+        # Every learner holds the same weights.
+        (current,) = {
+            result.get() for result in self.foreach_learner(
+                lambda learner: acting_weights_digest(learner.module[DEFAULT_MODULE_ID].unwrapped())
+            )
+        }
         accepted = [episode for episode in episodes if acted_with(episode, current)]
         if self.metrics is not None:
             self.metrics.log_value(STALE_EPISODES, len(episodes) - len(accepted), reduce="sum")
         if len(accepted) < max(1, len(self)):
             raise EpisodeShortageError(
                 f"{len(accepted)} of {len(episodes)} sampled episodes were acted with the "
-                f"learners' weights {current}, fewer than one per learner"
+                f"learners' weights {current[:12]}, fewer than one per learner"
             )
         return accepted

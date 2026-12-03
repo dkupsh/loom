@@ -9,6 +9,7 @@ from time import monotonic, sleep
 
 import pyarrow.fs
 import ray
+from ray.exceptions import ActorDiedError
 from gymnasium.vector import VectorObservationWrapper
 from ray.rllib.algorithms.ppo import PPO, PPOConfig
 from ray.rllib.connectors.learner import (
@@ -43,10 +44,12 @@ from ray.tune import Checkpoint
 from ray.tune.result import STDERR_FILE, STDOUT_FILE, TRIAL_INFO
 
 from .connectors import (
+    ACTING_WEIGHTS,
     PadPPOEpoch,
     EpisodeShortageError,
     WholeEpisodeLearnerGroup,
     WholeEpisodeLossMask,
+    acting_weights_digest,
     require_complete_episodes,
     whole_episode_ppo_loss,
 )
@@ -190,10 +193,10 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
         """The native episode cursor, available to runner callbacks."""
         return self.env.unwrapped.envs[0].unwrapped.next_episode
 
-    def install_checkpoint_weights(self, weights, weights_seq_no):
+    def install_learner_weights(self, weights, weights_seq_no):
         # A missing sequence forces the update in RLlib. Adopt the learners'
-        # sequence, which may be below this runner's, so that later syncs
-        # follow it and its episodes record the weights they act with.
+        # sequence, which may be below this runner's, so that RLlib's later
+        # syncs reach this runner.
         self.set_state({COMPONENT_RL_MODULE: weights})
         self._weights_seq_no = weights_seq_no
         return True
@@ -209,6 +212,18 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
     ):
         if random_actions or (num_timesteps is not None and num_episodes is not None):
             raise ValueError("correction sampling requires policy actions and one sampling quota")
+        # A sample call collects only episodes that it starts, and no install
+        # can run during it, so one digest names the weights of all of them.
+        digest = acting_weights_digest(self.module)
+        episodes = self._sample_complete_episodes(
+            num_timesteps=num_timesteps, num_episodes=num_episodes,
+            explore=explore, force_reset=force_reset,
+        )
+        for episode in episodes:
+            episode.custom_data[ACTING_WEIGHTS] = digest
+        return episodes
+
+    def _sample_complete_episodes(self, *, num_timesteps, num_episodes, explore, force_reset):
         if num_episodes is not None:
             episodes = super().sample(num_episodes=num_episodes, explore=explore)
             require_complete_episodes(episodes)
@@ -402,20 +417,24 @@ class CorrectionPPO(PPO):
 
     def _sync_checkpoint_weights(self):
         try:
-            state = self.learner_group.get_state(
-                components=f"{COMPONENT_LEARNER}/{COMPONENT_RL_MODULE}", inference_only=True,
-            )[COMPONENT_LEARNER]
-            payload = ray.put(state[COMPONENT_RL_MODULE])
-            weights_seq_no = state[WEIGHTS_SEQ_NO]
-            runners = self.env_runner_group
-            results = runners.foreach_env_runner(
-                lambda runner: runner.install_checkpoint_weights(ray.get(payload), weights_seq_no),
-                local_env_runner=False, healthy_only=False,
-            )
-            if len(results) != runners.num_remote_env_runners() or not all(results):
+            results = self._install_learner_weights(healthy_only=False)
+            if len(results) != self.env_runner_group.num_remote_env_runners() or not all(results):
                 raise CorrectionCheckpointError("checkpoint weight synchronization requires every runner")
         except Exception as error:
             raise CorrectionCheckpointError(f"correction checkpoint weight synchronization failed: {error}") from error
+
+    def _install_learner_weights(self, *, healthy_only):
+        """Install the learners' weights and sequence number on the runners, and wait."""
+        state = self.learner_group.get_state(
+            components=f"{COMPONENT_LEARNER}/{COMPONENT_RL_MODULE}", inference_only=True,
+        )[COMPONENT_LEARNER]
+        payload = ray.put(state[COMPONENT_RL_MODULE])
+        weights_seq_no = state[WEIGHTS_SEQ_NO]
+        return self.env_runner_group.foreach_env_runner(
+            lambda runner: runner.install_learner_weights(ray.get(payload), weights_seq_no),
+            local_env_runner=False, healthy_only=healthy_only,
+            timeout_seconds=self.config.env_runner_restore_timeout_s,
+        )
 
     def _require_usable_checkpoint_state(self):
         if self._checkpoint_restore_failed:
@@ -546,39 +565,60 @@ class CorrectionPPO(PPO):
             raise EpisodeShortageError("no healthy runner returned an episode")
 
     def _restore_sampling_runners(self):
-        # A runner that Ray restarted acts with its constructor weights until
-        # the learners' weights reach it. Before sending them, the sync waits
-        # for each runner's earlier `set_state` requests, so the failure of one
-        # that a restarted runner lost takes it out of service. The new request
-        # is not awaited: the runner's next sample call follows it in the
-        # actor's call order.
         runners = self.env_runner_group
-        runners.sync_weights(
-            from_worker_or_learner_group=self.learner_group,
-            inference_only=True,
-            timeout_seconds=self.config.env_runner_restore_timeout_s,
-        )
         # RLlib's restoration, which also runs before every training step,
         # brings each runner out of service that answers its health probe back
-        # with the learners' state. A runner that Ray is still restarting
-        # misses the probe, so while too few runners serve the learners and Ray
-        # restarts failed runners, probe again until the restoration timeout.
+        # with the learners' state.
+        self._await_restarting_runners(runners)
+        restored = self.restore_env_runners(runners)
+        if restored:
+            self._make_on_env_runners_recreated_callbacks(
+                config=self.config,
+                env_runner_group=runners,
+                restored_env_runner_indices=restored,
+            )
+        # A runner that Ray restarted while RLlib still counts it healthy acts
+        # with its constructor weights. RLlib's own sync is asynchronous and
+        # can drop a request behind one in flight, so the retry installs the
+        # learners' weights on every healthy runner and waits for them.
+        self._install_learner_weights(healthy_only=True)
+
+    def _await_restarting_runners(self, runners):
+        """Wait, within the restoration timeout, for runners that Ray is restarting.
+
+        RLlib probes a runner out of service once per restoration, and one that
+        Ray is still restarting misses it. While fewer runners are healthy than
+        there are learners, or than configured runners if those are fewer, ping
+        the runners out of service until enough answer, none can still restart,
+        or the timeout passes. Each ping waits at most the probe timeout and
+        the time left.
+        """
+        if not self.config.restart_failed_env_runners:
+            return
+        manager = runners._worker_manager
+        needed = max(1, min(len(self.learner_group), runners.num_remote_env_runners()))
+        restarting = set(manager.actor_ids()) - set(manager.healthy_actor_ids())
         deadline = monotonic() + self.config.env_runner_restore_timeout_s
-        while True:
-            restored = self.restore_env_runners(runners)
-            if restored:
-                self._make_on_env_runners_recreated_callbacks(
-                    config=self.config,
-                    env_runner_group=runners,
-                    restored_env_runner_indices=restored,
-                )
-            if (
-                runners.num_healthy_remote_workers() >= max(1, len(self.learner_group))
-                or not self.config.restart_failed_env_runners
-                or monotonic() >= deadline
-            ):
+        answered = set()
+        while restarting and runners.num_healthy_remote_workers() + len(answered) < needed:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
                 return
-            sleep(RUNNER_RESTORE_POLL_S)
+            results = manager.foreach_actor(
+                lambda actor: actor.ping(),
+                remote_actor_ids=sorted(restarting),
+                healthy_only=False,
+                timeout_seconds=min(self.config.env_runner_health_probe_timeout_s, remaining),
+                mark_healthy=False,
+            )
+            for result in results:
+                if result.ok:
+                    answered.add(result.actor_id)
+                # A ping to a runner that has exhausted its restarts fails at once.
+                if result.ok or isinstance(result.get(), ActorDiedError):
+                    restarting.discard(result.actor_id)
+            if restarting:
+                sleep(min(RUNNER_RESTORE_POLL_S, max(0.0, deadline - monotonic())))
 
     def _before_evaluate(self):
         raise ValueError("correction evaluation uses the separate Validation path")

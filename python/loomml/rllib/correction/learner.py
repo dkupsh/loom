@@ -19,12 +19,7 @@ from torch.nn import functional as F
 
 from loomml.env.correction import QUALITY_TARGET_PRESENT
 
-from .connectors import (
-    VERIFIED_INSTALL_REQUIRED,
-    PadPPOEpoch,
-    WeightsSequenceError,
-    require_weights_sequence,
-)
+from .connectors import PadPPOEpoch
 from .diagnostics import GRADIENT_ROWS, log_memory
 from .gradient_channels import OUTCOME_CHANNELS, project_outcome_channels
 from .learner_diagnostics import log_learner_rows
@@ -49,9 +44,6 @@ _FAST_LEARNING_RATE_MULTIPLIER = 10
 _KL_COEFFICIENT_FLOOR = 0.2
 _QUALITY = OutcomeChannel.QUALITY
 PPO_LOSS_WEIGHTING = "correction_ppo_loss_weighting"
-# An env runner records the weights sequence number it acts with. Its
-# constructor weights carry 0, which no learner weights carry.
-INITIAL_WEIGHTS_SEQ_NO = 1
 
 
 class PartialUpdateError(RuntimeError):
@@ -196,7 +188,6 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
         validate_training_inputs(self.config)
         super().build()
         LEARNER_MEMORY.reserve(self._device)
-        self._weights_seq_no = INITIAL_WEIGHTS_SEQ_NO
         # A checkpoint before the first update still carries the controls
         # that the first PPO loss will read.
         for module_id in self.module.keys():
@@ -215,23 +206,16 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
         self._require_complete_update()
         return super().get_state(*args, **kwargs)
 
-    def set_state(self, state):
-        require_weights_sequence(state, self._weights_seq_no)
-        super().set_state(state)
-
-    def restore_from_path(self, *args, **kwargs):
-        # RLlib restores the module subcomponent before the learner's state.
-        raise WeightsSequenceError(f"a learner restore bypasses its weights sequence; {VERIFIED_INSTALL_REQUIRED}")
 
     def install_checkpoint(self, state, weights, weights_digest):
         """Install verified checkpoint weights, with the learner state of a full restore.
 
-        These are the only installs that need not advance the weights sequence
-        number: a full restore adopts the checkpoint's number and a warm start
-        keeps the learner's, and the algorithm then installs the weights with
-        that number on every runner. A warm start keeps the optimizer state of
-        a partial update, so it refuses one before changing anything. A full
-        restore replaces a partial update once every check has passed.
+        A full restore adopts the checkpoint's weights sequence number and a
+        warm start keeps the learner's; the algorithm then installs the weights
+        with that number on every runner, so RLlib's later syncs reach them. A
+        warm start keeps the optimizer state of a partial update, so it refuses
+        one before changing anything. A full restore replaces a partial update
+        once every check has passed.
         """
         if state is None:
             self._require_complete_update()

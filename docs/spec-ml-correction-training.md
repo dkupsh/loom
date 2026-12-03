@@ -717,72 +717,75 @@ next sample call follows the new one in the actor's call order.
 
 Ray can still restart a runner under the same handle after a
 synchronization and before its next sample call. RLlib's actor manager has
-seen no failed request, so it does not restore that runner, which acts with
-its constructor weights until the next synchronization. The learners
-therefore accept episodes by provenance. A runner records the weights
-sequence number of every step it acts, under RLlib's `weights_seq_no`
-column. The learners' sequence starts at 1, so a runner's constructor
-weights, numbered 0, never match it.
+seen no failed request, so it does not restore that runner, which acts
+with its constructor weights until the next synchronization. The learners
+therefore accept episodes by the content of the weights that acted them.
+At the start of each sample call a runner hashes its module's state, and
+it stamps every episode the call collects with that digest under the
+episode's `correction_acting_weights` custom data; a sample call collects
+only episodes that it starts, and no install runs during it. The digest is
+`learner_weights_digest` of the module's inference-only state: the names,
+dtypes, shapes, and bytes of the actor and critic tensors, in name order.
+A runner's module holds exactly the learner module's inference-only state,
+so both sides hash the same tensors. RLlib's `weights_seq_no` keeps only
+its role in RLlib's own weight sync.
 
-Between two verified installs, a sequence number names one set of learner
-weights. Every update advances it, and every other install is refused.
-RLlib installs a state's module only above the learner's number, but it
-forces a module that carries no number, as `LearnerGroup.set_weights`
-sends it, and it adopts a lower number. Its checkpoint restore,
-`restore_from_path`, installs each learner's module before the learner's
-state, and `load_module_state` restores only the module, so neither
-reaches that rule. The learner group refuses all of them with a
-`WeightsSequenceError` on the driver, before any learner reads the state
-or the checkpoint, so the refusal leaves the learners running; a learner
-applies the same rules to a state or checkpoint it receives directly. The
-group also refuses `add_module` and `remove_module`, since the torch
-learner can replace a module at the same number. A state at the learner's
-own number keeps the learner's module.
+Before sharding a batch, the learner group computes the digest of the
+learners' current weights once, and keeps only the episodes stamped with
+it. It counts the rest under `correction_stale_episodes`; the group is
+that counter's only owner. An episode thus trains only against the weights
+that produced its recorded critic values, whatever changed the learners'
+weights since: an update, a checkpoint restore or warm start, RLlib's
+`set_weights`, `restore_from_path`, or `load_module_state`, a module
+change, or a failed install that left part of a state behind. A restarted
+runner's episodes are dropped, and the update's weight sync repairs the
+runner. The digest costs one copy of the 2.8 MB inference-only state to
+the host and about 4 ms of hashing on a CPU, once per update on each
+learner and once per sample call on each runner. Fewer current episodes
+than learners, at least one with a local learner, is a shortage, whatever
+its cause: dropped stale episodes, a sampled batch that was already short,
+or an empty one. The group raises an `EpisodeShortageError` before any
+learner starts. PPO returns without an update when no runner returns an
+episode, and the training step treats a step that did not advance the
+learners' weights sequence number, which every update advances, as the
+same shortage.
 
-The verified checkpoint restore and warm start are the verified installs.
-They do not advance the number: the restore adopts the checkpoint's, which
-an earlier update may have used, and the warm start keeps the learner's
-for new weights. Each then installs the weights with that number on every
-runner before any runner samples again, so no episode recorded before the
-install reaches an update after it. Each learner installs them through
-`install_checkpoint`, which checks the optimizer state of a full restore
-and the digest of the installed weights before it clears a partial update.
-A warm start refuses a learner that holds a partial update before changing
-anything.
-
-Before sharding a batch, the learner group keeps only the episodes whose
-every step was acted with the learners' current number, and counts the
-rest under `correction_stale_episodes`. A restarted runner's episodes are
-dropped, and the update's weight sync repairs the runner. Fewer current
-episodes than learners, at least one with a local learner, is a shortage,
-whatever its cause: dropped stale episodes, a sampled batch that was
-already short, or an empty one. The group raises an `EpisodeShortageError`
-before any learner starts. PPO returns without an update when no runner
-returns an episode, and the training step treats a step that did not
-advance the learners' number as the same shortage.
+The verified checkpoint restore and warm start install through each
+learner's `install_checkpoint`, which checks the optimizer state of a full
+restore and the digest of the installed weights before it clears a partial
+update. A warm start refuses a learner that holds a partial update before
+changing anything. A full restore adopts the checkpoint's weights sequence
+number and a warm start keeps the learner's; both then install the weights
+with that number on every runner and wait for it, so that RLlib's later
+syncs, which install a state only above a runner's number, reach the
+runners.
 
 On a shortage the training step skips its update and counts it under
 `correction_skipped_updates`. It then restores the sampling runners and
 samples again, up to `SAMPLE_SHORTAGE_RETRIES` times; a shortage after the
 last retry fails the step with `EpisodeShortageError`, and the run resumes
 from its last checkpoint through `restore_correction_tuner`. Restoration
-first sends the learners' weights to every healthy runner. Before sending,
-the sync waits up to `env_runner_restore_timeout_s` for each runner's
-earlier `set_state` requests, so a request that a restarted runner lost,
-such as a connector-state sync, fails there and RLlib takes the runner out
-of service. The new request is not awaited; the runner's next sample call
-follows it in the actor's call order. RLlib's own restoration, which also
-runs before every training step, then probes the runners out of service,
-brings each one that answers back with the learners' state, and fires the
-recreation callbacks. A runner that Ray is still restarting, which can
-include the `delay_between_env_runner_restarts_s` pause of a runner whose
-call raised, misses the probe. So while fewer healthy runners than
-learners remain, at least one with a local learner, and Ray restarts
-failed runners, restoration probes again until
-`env_runner_restore_timeout_s` has passed. The first retry thus repairs a
-runner that Ray restarted after the last synchronization. The second
-covers a runner that fails during the first resample, or a restart that
-outlasts the timeout. A shortage that outlasts both is persistent.
+has three parts. First, while fewer healthy runners remain than the
+learners need, at least one and no more than the configured runners, and
+Ray restarts failed runners, it pings the runners out of service until
+enough answer, none can still restart, or `env_runner_restore_timeout_s`
+passes. Each ping waits at most the lesser of
+`env_runner_health_probe_timeout_s` and the time left. A ping to a runner
+that has exhausted its restarts fails at once, and a runner that Ray is
+still restarting, which can include the
+`delay_between_env_runner_restarts_s` pause of a runner whose call raised,
+answers once it is back. Second, RLlib's own restoration, which also runs
+before every training step, probes the runners out of service, brings each
+one that answers back with the learners' state, and fires the recreation
+callbacks. Third, the step installs the learners' weights and sequence
+number on every healthy runner and waits for each install. RLlib's own
+weight sync is asynchronous and drops a request behind one still in
+flight, so it cannot repair a runner that Ray restarted while RLlib still
+counts it healthy; the blocking install does, and the runner's next sample
+call follows it. The first retry thus repairs a runner that Ray restarted
+after the last synchronization. The second covers a runner that fails
+during the first resample, or a restart that outlasts the timeout. A
+shortage that outlasts both is persistent.
 
 A skipped attempt still consumed its samples. Its sampling metrics count
 once, stale rows included, so `num_env_steps_sampled_lifetime` counts
@@ -803,19 +806,21 @@ excluding them would make the metric disagree with that state.
 
 A sampler other than RLlib's synchronous one, such as continuous sampling
 that keeps runner calls in flight, composes with these rules through the
-learner group and the training step. Its row quota counts only rows acted
-with the learners' current number, while the sampling metrics of every
-returned call count once, as above. A runner whose call returns a stale
-episode receives no further calls in that attempt; the sampler keeps
-issuing to the other runners and counting their current rows. It hands the
-current episodes to the learner group when the quota is met or no runner
-is left to issue to, after every call in flight has returned or failed, as
-RLlib's synchronous sampler returns when no runner is healthy. The group's
-shortage rule decides, so an update may train on fewer rows than the
-quota, as a synchronous attempt does after dropping stale episodes. A
-shortage, an empty batch included, takes the same skip, restoration, and
-resample path under the same `SAMPLE_SHORTAGE_RETRIES`. No call is in
-flight across a restoration's weight sync.
+learner group and the training step. At the start of an attempt it reads
+the learners' digest, and an episode is current when its stamp equals it.
+Its row quota counts only rows of current episodes, while the sampling
+metrics of every returned call count once, as above. A runner whose call
+returns a stale episode receives no further calls in that attempt; the
+sampler keeps issuing to the other runners and counting their current
+rows. When the quota is met or no runner is left to issue to, and every
+call in flight has returned or failed, it hands every returned episode,
+stale ones included, to the learner group, as RLlib's synchronous sampler
+returns when no runner is healthy. The group drops and counts the stale
+episodes, and its shortage rule decides, so an update may train on fewer
+rows than the quota, as a synchronous attempt does after dropping stale
+episodes. A shortage, an empty batch included, takes the same skip,
+restoration, and resample path under the same `SAMPLE_SHORTAGE_RETRIES`.
+No call is in flight across a restoration's weight install.
 
 Use `loomml.rllib.correction.tuner.restore_correction_tuner` to resume a
 correction Tune experiment. This is the supported restore entry point. It

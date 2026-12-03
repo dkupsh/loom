@@ -16,7 +16,7 @@ from ray.rllib.algorithms.ppo.ppo import (
     LEARNER_RESULTS_CURR_KL_COEFF_KEY,
     LEARNER_RESULTS_VF_EXPLAINED_VAR_KEY,
 )
-from ray.rllib.core import COMPONENT_RL_MODULE, DEFAULT_MODULE_ID
+from ray.rllib.core import DEFAULT_MODULE_ID
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.learner.training_data import TrainingData
 from ray.rllib.env.single_agent_episode import SingleAgentEpisode
@@ -43,7 +43,7 @@ from loomml.rllib.correction.gradient_channels import (
     _PROJECTION_TOLERANCE,
     project_outcome_channels,
 )
-from loomml.rllib.correction.connectors import WeightsSequenceError
+from loomml.rllib.correction.connectors import ACTING_WEIGHTS, acting_weights_digest
 from loomml.rllib.correction.curriculum import CurriculumBand, CurriculumCell, CurriculumStage
 from loomml.rllib.correction.curriculum_callbacks import CorrectionCurriculumCallbacks
 from loomml.rllib.correction.diagnostics import (
@@ -52,7 +52,6 @@ from loomml.rllib.correction.diagnostics import (
     diagnostic_group,
 )
 from loomml.rllib.correction.learner import (
-    INITIAL_WEIGHTS_SEQ_NO,
     PPO_LOSS_WEIGHTING,
     PartialUpdateError,
     _encoder_channel,
@@ -361,7 +360,7 @@ def recipe(fixture, directory):
 
 
 def sample_episode(module, observation, rewards, quality, *, episode_index=None,
-                   weights_seq_no=INITIAL_WEIGHTS_SEQ_NO):
+                   acting_weights=None):
     size = len(rewards)
     observations = []
     for t in range(size + 1):
@@ -392,7 +391,7 @@ def sample_episode(module, observation, rewards, quality, *, episode_index=None,
         infos=[{}] * size + [terminal],
         extra_model_outputs={
             **{key: [row[key] for row in outputs] for key in outputs[0]},
-            WEIGHTS_SEQ_NO: [weights_seq_no] * size,
+            WEIGHTS_SEQ_NO: [0] * size,
         },
         len_lookback_buffer=0,
         observation_space=OBSERVATION_SPACE,
@@ -404,6 +403,9 @@ def sample_episode(module, observation, rewards, quality, *, episode_index=None,
         CurriculumStage.FOUNDATION, CurriculumCell(2, native.RecipeKind.EMPTY, band, band),
         native.Handoff.FEASIBLE if quality is not None else native.Handoff.COMPLETE,
         quality is not None,
+    )
+    episode.custom_data[ACTING_WEIGHTS] = (
+        acting_weights if acting_weights is not None else acting_weights_digest(module)
     )
     return episode
 
@@ -581,31 +583,7 @@ def check_accumulation_equivalence(config):
     reference = config.build_learner(spaces=spaces)
     reference.module[mid].unwrapped().load_state_dict(module.state_dict())
     accumulated = config.build_learner(spaces=spaces)
-    # Fresh learners share a weights sequence number, at which RLlib keeps the
-    # module, so recorded episodes still name the weights that acted them.
-    initial = deepcopy(accumulated.module[mid].unwrapped().state_dict())
-    assert any(not torch.equal(weight, initial[name]) for name, weight in module.state_dict().items())
     accumulated.set_state(reference.get_state())
-    # RLlib forces a module without a sequence number, as `set_weights` sends
-    # it, and adopts a lower number. Either would let episodes recorded with
-    # one set of weights train another, so the learner refuses both.
-    weights = reference.get_state()[COMPONENT_RL_MODULE]
-    for state in (
-        {COMPONENT_RL_MODULE: weights},
-        {COMPONENT_RL_MODULE: weights, WEIGHTS_SEQ_NO: INITIAL_WEIGHTS_SEQ_NO + 1},
-    ):
-        if WEIGHTS_SEQ_NO in state:
-            accumulated._weights_seq_no = INITIAL_WEIGHTS_SEQ_NO + 2
-        try:
-            accumulated.set_state(state)
-        except WeightsSequenceError:
-            pass
-        else:
-            raise AssertionError(f"the learner accepted a module at {state.get(WEIGHTS_SEQ_NO)}")
-    accumulated._weights_seq_no = INITIAL_WEIGHTS_SEQ_NO
-    for name, weight in accumulated.module[mid].unwrapped().state_dict().items():
-        assert torch.equal(weight, initial[name]), name
-    accumulated.module[mid].unwrapped().load_state_dict(module.state_dict())
 
     whole = _updated(reference, episodes, None)
     # A device that plans for about one and a half of the larger rows beside
@@ -686,7 +664,7 @@ def check_refusal_before_any_step(config):
     # the gradients and moments its update allocates.
     total = (large + persistent / 2) / LEARNER_MEMORY.device_fraction
     before = deepcopy(module.state_dict())
-    assert learner._weights_seq_no == INITIAL_WEIGHTS_SEQ_NO
+    weights_seq_no = learner._weights_seq_no
     with patch("loomml.rllib.correction.memory._device_capacity",
                side_effect=lambda device: (total, allocated_update_bytes(learner))):
         try:
@@ -699,7 +677,7 @@ def check_refusal_before_any_step(config):
     for name, value in module.state_dict().items():
         assert torch.equal(value, before[name]), name
     assert allocated_update_bytes(learner) == 0
-    assert learner._weights_seq_no == INITIAL_WEIGHTS_SEQ_NO
+    assert learner._weights_seq_no == weights_seq_no
 
 
 def check_partial_update_is_terminal(config):
