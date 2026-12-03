@@ -19,7 +19,7 @@ from ray.rllib.utils.spaces.ragged import RaggedBatch
 
 from loomml._core import correction as native
 from loomml.env.correction import ACTION_SPACE, OBSERVATION_SPACE
-from loomml.rllib.correction.actor import script_actor
+from loomml.rllib.correction.actor import _groups, _typed_pool, script_actor
 from loomml.rllib.correction.cpu_scoring import (
     ActorExportError,
     ActorExportFailure,
@@ -401,6 +401,17 @@ def check_distribution():
             raise AssertionError(f"accepted invalid logit {bad} with support {support}")
 
 
+def check_pooled_max_ties():
+    # Two nodes tie for their block's maximum. A negative upstream gradient
+    # still splits evenly between them.
+    nodes = torch.tensor([[1.0], [1.0], [0.0]], requires_grad=True)
+    owners = torch.tensor([0, 0, 1])
+    pooled = _typed_pool(nodes, _groups(owners, 2), torch.argsort(owners, stable=True))
+    maxima = pooled[:, 1]
+    (-2 * maxima).sum().backward()
+    assert torch.equal(nodes.grad, torch.tensor([[-1.0], [-1.0], [-2.0]]))
+
+
 def check_canonical_parity():
     assert torch.get_num_threads() == 1
     assert torch.backends.cpu.get_cpu_capability() == "DEFAULT"
@@ -411,6 +422,7 @@ def check_canonical_parity():
 
 
 if __name__ == "__main__":
+    check_pooled_max_ties()
     check_source_actor()
     with patch.dict(os.environ, {"ATEN_CPU_CAPABILITY": "avx2"}):
         run_canonical_cpu_worker(

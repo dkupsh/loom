@@ -6,7 +6,7 @@ from typing import NamedTuple
 import torch
 from torch import Tensor, nn
 
-from .actor import GraphUnion, _Groups, _WIDTH, _group_max, _group_sum
+from .actor import GraphUnion, _Groups, _WIDTH, _group_sum, _pooled_max
 from .outcome_targets import COUNT_CHANNELS, OutcomeChannel, _OutcomePriors
 
 
@@ -20,7 +20,7 @@ def pool_nodes(graphs: GraphUnion, nodes: Tensor) -> Tensor:
     groups = _Groups(graphs.node_graph, lengths.numel(), lengths)
     counts = lengths.clamp_min(1).to(nodes.dtype).unsqueeze(1)
     sums = _group_sum(nodes, groups)
-    maxima = _group_max(nodes, groups).masked_fill(lengths[:, None] == 0, 0.0)
+    maxima = _pooled_max(nodes, groups).masked_fill(lengths[:, None] == 0, 0.0)
     return torch.cat((sums / counts, sums / counts.sqrt(), maxima), dim=-1)
 
 
