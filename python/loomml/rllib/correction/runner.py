@@ -584,6 +584,7 @@ class CorrectionPPOConfig(PPOConfig):
             gym_env_vectorize_mode="sync",
             batch_mode="complete_episodes",
             rollout_fragment_length=64,
+            sample_timeout_s=None,
         )
         self.learners(
             add_default_connectors_to_learner_pipeline=False,
@@ -665,6 +666,13 @@ class CorrectionPPOConfig(PPOConfig):
             _require_separate_validation(self.get_evaluation_config_object())
         if self.num_envs_per_env_runner != 1:
             raise ValueError("correction sampling requires one environment per runner")
+        if self.sample_timeout_s is not None:
+            # RLlib drops a late call's episodes while the runner still
+            # finishes it, so every later call queues behind it and is late too.
+            raise ValueError(
+                "correction sampling waits for every sample call: sample_timeout_s must be "
+                "None, and Tune's time_budget_s bounds a stalled run"
+            )
         super().validate()
         if self.in_evaluation:
             return

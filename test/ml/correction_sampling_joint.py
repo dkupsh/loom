@@ -378,6 +378,10 @@ def check_seal(config, directory, environment_config, other_config, binding):
     assert "one environment per runner" in expect_refusal(
         lambda: CorrectionEnvRunner(config=vector_config)
     )
+    # RLlib would drop a slow call's episodes and queue every later call behind it.
+    assert "waits for every sample call" in expect_refusal(
+        config.copy().env_runners(sample_timeout_s=600).validate
+    )
     expect_refusal(config.copy().environment("CartPole-v1").build_learner_group)
     unchecked_start = config.copy().rl_module(rl_module_spec=RLModuleSpec(
         module_class=ActorWithTestValues, load_state_path="unchecked-module",

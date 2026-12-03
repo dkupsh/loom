@@ -395,6 +395,7 @@ Recipe fields are RLlib PPO settings, except the one marked as an extension:
 | `grad_clip`, `grad_clip_by` | 40, `global_norm` |
 | `batch_mode` | `complete_episodes` |
 | `rollout_fragment_length` | 64, the minimum steps per env-runner sample |
+| `sample_timeout_s` | none, required: the driver waits for every sample call, see [Sampling](#sampling) |
 | `train_batch_size_per_learner` | 8192 |
 | `minibatch_size` | 4096 |
 
@@ -699,6 +700,15 @@ learner uses the original mask for the outcome channels, including on a rank
 with an all-padding minibatch. RLlib's
 trained-transition counters, including the iteration stopping threshold,
 count only those valid rows.
+
+The driver waits for every sample call. The recipe sets RLlib's
+`sample_timeout_s` to none and rejects a finite value. RLlib discards the
+episodes of a call that misses its timeout, but the runner still finishes
+that call, so each later call queues behind it and misses the timeout too.
+A call collects whole episodes and can take minutes, so any timeout short
+enough to matter would stop episodes from reaching the learners. A runner
+that stalls without failing is bounded by Tune's wall-clock budget, which
+`fit_correction_run` requires, as in [Learner Memory](#learner-memory).
 
 An episode that shutdown, an actor crash, or a tail `InternalError` discards
 never reaches a learner. The algorithm owns a checkpointable reservation
