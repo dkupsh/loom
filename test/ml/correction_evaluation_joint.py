@@ -120,7 +120,7 @@ def fixture_exports(directory, work, view):
     }
     early, late, sibling, independent = (work / name for name in
                                          ("earlier", "later", "sibling", "independent"))
-    fixture_checkpoint(early, checkpoint_store, seal, module.get_state())
+    fixture_checkpoint(early, checkpoint_store, seal, module.get_state(), directory)
     first = export_correction_bundle(early, **export_args)
     record = codec.decode_json((early / CHECKPOINT_MANIFEST).read_bytes())
     record["parent_checkpoint_identity"] = first.provenance.checkpoint_identity
@@ -142,7 +142,7 @@ def fixture_exports(directory, work, view):
         observation_space=OBSERVATION_SPACE, action_space=ACTION_SPACE,
         model_config={OUTCOME_PRIORS: outcome_priors_from_manifest(corpus.manifest(Split.TRAIN))},
     )
-    fixture_checkpoint(independent, checkpoint_store, seal, independent_module.get_state())
+    fixture_checkpoint(independent, checkpoint_store, seal, independent_module.get_state(), directory)
     cold = export_correction_bundle(independent, **export_args)
     branch = export_child(independent, sibling)
     assert second.provenance.chain[1:] == branch.provenance.chain[1:]

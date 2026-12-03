@@ -917,11 +917,13 @@ run the same module. A failed check refuses export.
 
 After bundle authoring succeeds, the exporter publishes canonical JSON under
 its SHA-256 in the trusted export record BlobStore. The record's fields are
-`schema` (`loom.ml.correction_bundle_export 1.0`), `bundle_root` (the exact
+`schema` (`loom.ml.correction_bundle_export 2.0`), `bundle_root` (the exact
 Artifact root reference), `checkpoint_identity`, `sampling_identity`, and
 `start_directory`, copied from the checkpoint's saved config. Validation
 ranking restores its starts from that directory and refuses exports whose
-records name different ones.
+records name different ones. Verification refuses a record of any other
+schema, including the `1.0` records that lack `start_directory`, and asks
+for the checkpoint to be exported again.
 The handoff carries that record's SHA-256, the bundle root, and the
 checkpoint provenance. The claim consumer obtains both trusted store
 locations independently of the handoff. `verify_correction_bundle_export`

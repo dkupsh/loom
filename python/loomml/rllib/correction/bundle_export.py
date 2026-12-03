@@ -28,7 +28,7 @@ from .training_state import (
 )
 
 
-_SCHEMA = "loom.ml.correction_bundle_export 1.0"
+_SCHEMA = "loom.ml.correction_bundle_export 2.0"
 _RECORD_LIMIT = 4096
 _PANEL_SIZE = 64
 _BATCH_SIZE = 8
@@ -43,17 +43,19 @@ class CorrectionBundleExportError(ValueError):
 class CorrectionBundleExport:
     """The content-addressed handoff to a claim consumer.
 
-    `start_directory` is the checkpoint run's start directory, from which
-    Validation restores its persisted starts.
+    `start_directory` is the checkpoint run's resolved absolute start
+    directory, from which Validation restores its persisted starts.
     """
 
     identity: str
     bundle_root: native.ArtifactRootReference
     provenance: CheckpointProvenance
-    start_directory: str | None
+    start_directory: str
 
 
 def _record_bytes(bundle_root, checkpoint, sampling_identity, start_directory):
+    if type(start_directory) is not str or not Path(start_directory).is_absolute():
+        raise ValueError("correction bundle export requires an absolute start directory")
     return codec.canonical_bytes({
         "schema": _SCHEMA,
         "bundle_root": codec.reference(bundle_root),
@@ -71,6 +73,10 @@ def verify_correction_bundle_export(
         codec.hex_digest(identity)
         raw = export_store.get(identity, _RECORD_LIMIT)
         record = codec.decode_json(raw)
+        schema = record.get("schema") if isinstance(record, dict) else None
+        if schema != _SCHEMA:
+            raise ValueError(f"export record schema {schema!r} is not {_SCHEMA!r}; "
+                             "export the checkpoint again")
         root = codec.decode_reference(record["bundle_root"])
         checkpoint = record["checkpoint_identity"]
         seal = record["sampling_identity"]
@@ -240,6 +246,8 @@ def export_correction_bundle(
     ) as verified:
         seal = verified.saved_config["_sampling_seal"]
         start_directory = verified.saved_config["_sampling_start_directory"]
+        if type(start_directory) is not str or not Path(start_directory).is_absolute():
+            raise CorrectionBundleExportError("checkpoint config names no absolute start directory")
         binding = parse_sampling_identity(seal)
         corpus = CorrectionCorpus.open(directory)
         if corpus.digest != binding.corpus_digest:
