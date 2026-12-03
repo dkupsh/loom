@@ -12,7 +12,12 @@ from ray.train._internal.storage import get_fs_and_path
 from ray.tune.execution.experiment_state import _find_newest_experiment_checkpoint
 from ray.tune.experiment.trial import Trial
 
-from .run_record import TrainingRunRecord, TrainingRunRecordError, _TrainingRunRecordCallback
+from .run_record import (
+    TrainingRunRecord,
+    TrainingRunRecordError,
+    _TrainingRunRecordCallback,
+    require_stop_criterion,
+)
 from .runner import CorrectionPPO
 from .sampling import (
     CorrectionSampleTimeoutError,
@@ -31,11 +36,12 @@ def fit_correction_run(config, *, run_config, time_budget_s, record_path, tracke
                        loom_source_revision, pinned_dependency_revisions):
     """Fit one correction trial, persist its lineage, and confirm tracker history.
 
-    The `stop` criterion in `run_config` must end the run before
+    `run_config.stop`, a dict of metric thresholds, must end the run before
     `time_budget_s`, which is only a stall safeguard: when it expires, Tune
     starts stopping the run. A learner or runner that stalls without failing
-    and outside any collective ends only through it. A budget stop raises
-    `TrainingRunBudgetStopError` unless the tracker fails first, and the run
+    and outside any collective ends only through it. A run whose last
+    reported result does not meet the stop criterion raises
+    `TrainingRunBudgetStopError` unless the tracker fails first, and its
     record gets no tracker receipt.
     """
     if not isinstance(tracker, CorrectionWandbCallback):
@@ -43,6 +49,7 @@ def fit_correction_run(config, *, run_config, time_budget_s, record_path, tracke
     if (isinstance(time_budget_s, bool) or not isinstance(time_budget_s, (int, float))
             or not math.isfinite(time_budget_s) or time_budget_s <= 0):
         raise ValueError("correction training requires a finite, positive wall-clock time budget")
+    require_stop_criterion(run_config.stop)
     record_path = Path(record_path).resolve()
     record = TrainingRunRecord.from_config(
         config, run_name=tracker.name, tracker_project=tracker.project,

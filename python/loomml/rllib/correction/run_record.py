@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from ray import tune
 from ray.tune.experiment import Trial
 from ray.tune.result import TRAINING_ITERATION
+from ray.tune.utils import flatten_dict
 
 from loomml._core.correction import ArtifactRootReference, ArtifactStore
 from loomml.train import _corpus_codec as codec
@@ -28,8 +29,30 @@ class TrainingRunRecordError(ValueError):
     """The run record or its checkpoint lineage could not be published."""
 
 
+class TrainingRunStopCriterionError(TrainingRunRecordError):
+    """A tracked run's stop criterion is not a dict of metric thresholds."""
+
+
 class TrainingRunBudgetStopError(TrainingRunRecordError):
-    """Tune's time budget stopped the run before its stop criterion ended it."""
+    """The run ended, usually at Tune's time budget, before its stop criterion was met."""
+
+
+def require_stop_criterion(stop):
+    """Require Tune's dict form of the stop criterion, the one way a tracked run ends."""
+    if (
+        type(stop) is not dict or not stop
+        or any(type(key) is not str or type(value) not in (int, float) for key, value in stop.items())
+    ):
+        raise TrainingRunStopCriterionError(
+            "tracked correction training requires RunConfig.stop as a non-empty dict of "
+            f"metric thresholds, not {stop!r}"
+        )
+
+
+def _stop_criterion_met(stop, result):
+    # Tune stops a trial when any threshold is reached in its flattened result.
+    flat = flatten_dict(result)
+    return any(key in flat and flat[key] >= value for key, value in stop.items())
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,9 +245,6 @@ class _TrainingRunRecordCallback(tune.Callback):
         self.tracker = tracker
         self.blob_store = blob_store
         self._checkpoint_failure = None
-        # Tune reports completion only when a result meets the stop criterion.
-        # Its time budget and experiment stops end trials without it.
-        self._completed = False
 
     def _verified(self, trial, checkpoint, iteration):
         from .training_state import require_correction_checkpoint
@@ -263,18 +283,18 @@ class _TrainingRunRecordCallback(tune.Callback):
             self._checkpoint_failure = str(error)
             raise
 
-    def on_trial_complete(self, *, trial, **kwargs):
-        self._completed = True
-
     def on_experiment_end(self, *, trials, **kwargs):
         if self._checkpoint_failure is not None:
             raise TrainingRunRecordError(f"checkpoint append failed: {self._checkpoint_failure}")
         if len(trials) == 1 and trials[0].status == Trial.TERMINATED:
-            if not self._completed:
-                iteration = trials[0].last_result.get(TRAINING_ITERATION, 0)
+            trial, = trials
+            # The last reported result decides completion. It survives retries,
+            # restores, and a budget stop during the final save.
+            if not _stop_criterion_met(trial.stopping_criterion, trial.last_result):
+                iteration = trial.last_result.get(TRAINING_ITERATION, 0)
                 raise TrainingRunBudgetStopError(
-                    "Tune's time budget stopped the run before its stop criterion, after "
-                    f"training iteration {iteration}; a budget stop means a stall and fails the run"
+                    f"the run ended after training iteration {iteration} without meeting its stop "
+                    f"criterion {trial.stopping_criterion}; a time budget stop means a stall"
                 )
             receipt = self.tracker.receipt
             if receipt is None:
@@ -283,8 +303,7 @@ class _TrainingRunRecordCallback(tune.Callback):
             replace(record, tracker_receipt=receipt).write(self.path)
 
     def get_state(self):
-        return {"checkpoint_failure": self._checkpoint_failure, "completed": self._completed}
+        return {"checkpoint_failure": self._checkpoint_failure}
 
     def set_state(self, state):
         self._checkpoint_failure = state["checkpoint_failure"]
-        self._completed = state["completed"]
