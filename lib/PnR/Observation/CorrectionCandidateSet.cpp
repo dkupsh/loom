@@ -106,7 +106,12 @@ void distancesFrom(Index source,
 }
 
 /// Bytes of the starts x endpoint residents distance table that one reach
-/// measurement may hold.
+/// measurement may hold. The table is transient scratch inside a runner's
+/// policy forward, whose memory reservation measures 16 kB per graph node
+/// (3.7 GB on the 234k-node Train graph). The Train corpora's tables stay
+/// below 6 MB, at most 1,224 starts, so this cap leaves them unchanged and
+/// only stops a wide domain from adding gigabytes outside that measurement.
+/// Above it, each start searches forward, which gives the same features.
 constexpr std::size_t reachTableByteLimit = std::size_t{64} << 20;
 
 /// Reach features from each start to one side's endpoint occurrences, in
