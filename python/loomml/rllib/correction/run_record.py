@@ -49,47 +49,54 @@ def require_stop_criterion(stop):
         )
 
 
-# Trial attribute that holds the criterion stop of the trial's current
-# attempt. Tune saves it with the trial's status and last result.
+# Training iteration of the result Tune stopped the trial on by its
+# criterion. The capture sets the attribute to None at the start of every
+# attempt, so it also identifies a tracked trial.
 _CRITERION_STOP = "correction_criterion_stop"
 
 
-def _criterion_met(stop, result):
-    # Tune stops a trial when any threshold is reached in its flattened result.
-    flat = flatten_dict(result)
-    return any(key in flat and flat[key] >= value for key, value in stop.items())
-
-
 class _CriterionStopCapture(tune.Callback):
-    """Mark a trial attempt that Tune stopped on a result meeting its stop criterion.
+    """Record the training iteration at which Tune stopped a trial attempt by its criterion.
 
     It must be the first callback: Tune decides on a result before any
     callback sees it, and later callbacks may rewrite the result.
     """
 
-    def _set(self, trial, stopped):
-        setattr(trial, _CRITERION_STOP, stopped)
-        trial.invalidate_json_state()
-
     def on_trial_result(self, *, trial, result, **kwargs):
-        if result[DONE] and _criterion_met(trial.stopping_criterion, result):
-            self._set(trial, True)
+        if not result[DONE]:
+            return
+        # Tune's own threshold rule, without its done short-circuit. A
+        # missing or None metric does not meet its threshold.
+        available = {
+            key: value for key, value in flatten_dict(result).items()
+            if key != DONE and value is not None
+        }
+        if trial.should_stop(available):
+            self._save(trial, result[TRAINING_ITERATION])
 
     def on_trial_start(self, *, trial, **kwargs):
-        # A new attempt, including a restored one, must earn its own mark.
-        self._set(trial, False)
+        self._save(trial, None)
 
     on_trial_error = on_trial_recover = on_trial_start
 
+    def _save(self, trial, iteration):
+        setattr(trial, _CRITERION_STOP, iteration)
+        trial.invalidate_json_state()
 
-def require_criterion_stop_capture(callbacks):
-    """Refuse a saved tracked run whose callbacks predate the criterion stop capture."""
+def require_tracked_restore(callbacks, saved_trials):
+    """Require the saved capture and recorder when restoring a tracked run.
+
+    `saved_trials` are the decoded trial states of the experiment snapshot.
+    """
     callbacks = list(callbacks or ())
-    if any(isinstance(callback, _TrainingRunRecordCallback) for callback in callbacks) and not (
-        callbacks and isinstance(callbacks[0], _CriterionStopCapture)
-    ):
+    recorders = [callback for callback in callbacks if isinstance(callback, _TrainingRunRecordCallback)]
+    if not recorders and not any(_CRITERION_STOP in trial for trial in saved_trials):
+        return
+    if (len(recorders) != 1 or not isinstance(callbacks[0], _CriterionStopCapture)
+            or getattr(recorders[0], "capture", None) is not callbacks[0]):
         raise TrainingRunRecordError(
-            "the saved correction run predates its criterion stop capture; start a new run"
+            "the saved tracked correction run lacks its criterion stop capture and run "
+            "record callbacks; start a new run"
         )
 
 
@@ -278,10 +285,11 @@ class TrainingRunRecord:
 
 
 class _TrainingRunRecordCallback(tune.Callback):
-    def __init__(self, path, tracker, blob_store):
+    def __init__(self, path, tracker, blob_store, capture):
         self.path = path
         self.tracker = tracker
         self.blob_store = blob_store
+        self.capture = capture
         self._checkpoint_failure = None
 
     def _verified(self, trial, checkpoint, iteration):
@@ -326,17 +334,35 @@ class _TrainingRunRecordCallback(tune.Callback):
             raise TrainingRunRecordError(f"checkpoint append failed: {self._checkpoint_failure}")
         if len(trials) == 1 and trials[0].status == Trial.TERMINATED:
             trial, = trials
-            if not getattr(trial, _CRITERION_STOP, False):
+            stop = getattr(trial, _CRITERION_STOP, None)
+            if stop is None:
                 iteration = trial.last_result.get(TRAINING_ITERATION, 0)
                 raise TrainingRunBudgetStopError(
                     f"the run ended after training iteration {iteration} before its stop criterion "
                     f"{trial.stopping_criterion} stopped it, as when the time budget stops a "
                     "stalled or slow run"
                 )
+            if type(stop) is not int or stop <= 0:
+                raise TrainingRunRecordError("run record has an invalid criterion stopping iteration")
             receipt = self.tracker.receipt
             if receipt is None:
                 raise TrainingRunRecordError("run record has no verified tracker receipt")
             record = TrainingRunRecord._read(self.path)
+            # The tracker state and the record may be saved apart from the trial.
+            if not receipt.history or receipt.history[-1].last_iteration != stop:
+                raise TrainingRunRecordError(
+                    f"the tracked history does not end at training iteration {stop}, "
+                    "where Tune stopped the run"
+                )
+            checkpoint = trial.latest_checkpoint_result
+            saved = checkpoint.metrics[TRAINING_ITERATION] if checkpoint is not None else None
+            lineage = record.checkpoint_lineage
+            recorded = lineage[-1].training_iteration if lineage else None
+            if recorded != saved or (recorded is not None and recorded > stop):
+                raise TrainingRunRecordError(
+                    f"the recorded checkpoint iteration {recorded} does not match Tune's "
+                    f"checkpoint lineage at the stopping iteration {stop} (latest checkpoint: {saved})"
+                )
             replace(record, tracker_receipt=receipt).write(self.path)
 
     def get_state(self):

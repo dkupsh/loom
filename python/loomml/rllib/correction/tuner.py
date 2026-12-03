@@ -3,9 +3,11 @@
 import json
 import math
 import os
+from contextlib import suppress
 from copy import copy
 from dataclasses import replace
 from pathlib import Path
+from uuid import uuid4
 
 from ray import cloudpickle, tune
 from ray.train._internal.storage import get_fs_and_path
@@ -17,10 +19,11 @@ from ray.tune.impl.tuner_internal import _TUNER_PKL
 from .run_record import (
     TrainingRunRecord,
     TrainingRunRecordError,
+    _CRITERION_STOP,
     _CriterionStopCapture,
     _TrainingRunRecordCallback,
-    require_criterion_stop_capture,
     require_stop_criterion,
+    require_tracked_restore,
 )
 from .runner import CorrectionPPO
 from .sampling import (
@@ -34,6 +37,27 @@ from .training_state import require_correction_checkpoint
 
 class CorrectionTuneRestoreError(RuntimeError):
     """The saved correction experiment could not be verified for resume."""
+
+
+def _clear_unfinished_stops(filesystem, snapshot, state, saved_trials):
+    changed = False
+    for entry, trial in zip(state["trial_data"], saved_trials, strict=True):
+        if trial["status"] != Trial.TERMINATED and trial.get(_CRITERION_STOP) is not None:
+            trial[_CRITERION_STOP] = None
+            entry[0] = json.dumps(trial)
+            changed = True
+    if changed:
+        # Tune can terminate a skipped or pending trial without starting it.
+        # Replace the snapshot before Tune loads it or reclassifies its trials.
+        staged = f"{snapshot}.{uuid4().hex}.pending"
+        try:
+            with filesystem.open_output_stream(staged) as stream:
+                stream.write(json.dumps(state).encode())
+            filesystem.move(staged, snapshot)
+        except Exception:
+            with suppress(OSError):
+                filesystem.delete_file(staged)
+            raise
 
 
 def fit_correction_run(config, *, run_config, time_budget_s, record_path, tracker,
@@ -65,9 +89,10 @@ def fit_correction_run(config, *, run_config, time_budget_s, record_path, tracke
         raise TrainingRunRecordError("tracked correction training requires a checkpoint BlobStore")
     record_path.parent.mkdir(parents=True, exist_ok=True)
     record.write(record_path, overwrite=False)
+    capture = _CriterionStopCapture()
     run_config = replace(run_config, callbacks=[
-        _CriterionStopCapture(), *(run_config.callbacks or ()), tracker,
-        _TrainingRunRecordCallback(record_path, tracker, blob_store),
+        capture, *(run_config.callbacks or ()), tracker,
+        _TrainingRunRecordCallback(record_path, tracker, blob_store, capture),
     ])
     result, = tune.Tuner(
         config.algo_class, param_space=config.to_dict(), run_config=run_config,
@@ -101,17 +126,19 @@ def restore_correction_tuner(
         if snapshot is None:
             raise ValueError("no saved experiment snapshot")
         with filesystem.open_input_stream(snapshot) as stream:
-            trials = json.load(stream)["trial_data"]
+            state = json.load(stream)
+        trials = state["trial_data"]
         if not isinstance(trials, list) or not trials:
             raise ValueError("experiment snapshot contains no saved trials")
+        saved_trials = [json.loads(trial_json) for trial_json, _ in trials]
         # Tune.restore restores the callbacks saved here with the run config.
         with filesystem.open_input_stream(Path(fs_path, _TUNER_PKL).as_posix()) as stream:
-            require_criterion_stop_capture(cloudpickle.loads(stream.readall())["_run_config"].callbacks)
+            callbacks = cloudpickle.loads(stream.readall())["_run_config"].callbacks
+        require_tracked_restore(callbacks, saved_trials)
 
         verified = set()
-        for trial_json, runtime_metadata in trials:
+        for trial, (trial_json, runtime_metadata) in zip(saved_trials, trials, strict=True):
             # Verify the plain JSON seal and source before decoding Tune objects.
-            trial = json.loads(trial_json)
             context = f"trial {trial['trial_id']} in experiment {path}"
             config = trial["config"]
             # Tune saves a run that a Stopper or nothing ends with an empty criterion.
@@ -150,6 +177,8 @@ def restore_correction_tuner(
                     blob_store=trusted_store, resume=True,
                 ):
                     pass
+        context = f"experiment {path}"
+        _clear_unfinished_stops(filesystem, snapshot, state, saved_trials)
     except CorrectionSampleTimeoutError:
         raise
     except Exception as error:

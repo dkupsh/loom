@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from threading import Thread
@@ -22,10 +23,15 @@ if __name__ == "__main__":
     raise SystemExit(0)
 
 import ray
-from ray import tune
+from ray import cloudpickle, tune
 from ray.tune.constants import RAY_TUNE_CALLBACKS_ENV_VAR
 from ray.tune.error import TuneError
+from ray.tune.execution.tune_controller import TuneController
+from ray.tune.experiment import Trial
 from ray.tune.result import DONE
+from ray.tune.stopper import TimeoutStopper
+from ray.tune.utils.serialization import TuneFunctionEncoder
+from ray.train._internal.checkpoint_manager import _CheckpointManager
 from ray.train._internal.storage import StorageContext
 import torch
 import wandb
@@ -42,11 +48,12 @@ from loomml.rllib.correction.run_record import (
     TrainingRunRecord,
     TrainingRunRecordError,
     _CRITERION_STOP,
+    _CriterionStopCapture,
     _TrainingRunRecordCallback,
 )
 from loomml.rllib.correction.tracking import CorrectionTrackerDeliveryError, CorrectionWandbCallback
 from loomml.rllib.correction.training_state import require_correction_checkpoint
-from loomml.rllib.correction.tuner import fit_correction_run, restore_correction_tuner
+from loomml.rllib.correction.tuner import CorrectionTuneRestoreError, fit_correction_run, restore_correction_tuner
 from loomml.train import _corpus_codec as codec
 from loomml.train.corpus import CorrectionCorpus
 
@@ -263,6 +270,111 @@ def check_finished_restore(rows, path, tracker, trial, experiment):
     del rows[5]
     restore_finished()
     assert TrainingRunRecord.read(path) == record
+    check_saved_snapshots(rows, path, record, experiment)
+
+
+def saved_copy(experiment, name, *, unfinished=False, budget_expired=False,
+               record_path=None, drop_last_row=False):
+    """Copy the saved fixture with the trial and callbacks from the requested snapshot."""
+    copy = experiment.with_name(name)
+    shutil.copytree(experiment, copy)
+    if unfinished or drop_last_row:
+        state_file = max(copy.glob("experiment_state-*.json"))
+        state = json.loads(state_file.read_text())
+        entry, = state["trial_data"]
+        if unfinished:
+            entry[0] = json.dumps({**json.loads(entry[0]), "status": Trial.RUNNING})
+        if drop_last_row:
+            saved = Trial.from_json_state(entry[0], stub=True)
+            saved.restore_run_metadata(entry[1])
+            manager = saved.run_metadata.checkpoint_manager
+            earlier, _ = manager.best_checkpoint_results
+            saved.run_metadata.checkpoint_manager = _CheckpointManager(manager.checkpoint_config)
+            saved.run_metadata.checkpoint_manager.register_checkpoint(earlier)
+            saved.run_metadata.invalidate_cache()
+            entry[1] = saved.run_metadata.get_json_state()
+        if budget_expired:
+            state["runner_data"]["_stopper"] = TuneFunctionEncoder().default(TimeoutStopper(0))
+        state_file.write_text(json.dumps(state))
+    if record_path is not None:
+        tuner = cloudpickle.loads((copy / "tuner.pkl").read_bytes())
+        callbacks = tuner["_run_config"].callbacks
+        recorder, = (callback for callback in callbacks
+                     if isinstance(callback, _TrainingRunRecordCallback))
+        recorder.path = record_path
+        (copy / "tuner.pkl").write_bytes(cloudpickle.dumps(tuner))
+        if drop_last_row:
+            tracker, = (i for i, callback in enumerate(callbacks)
+                        if isinstance(callback, CorrectionWandbCallback))
+            callback_file = max(copy.glob("callback-states-*.pkl"))
+            states = cloudpickle.loads(callback_file.read_bytes())
+            del states[tracker]["expected"][4]
+            callback_file.write_bytes(cloudpickle.dumps(states))
+    return copy
+
+
+def check_saved_snapshots(rows, path, record, experiment):
+    blobs = experiment.parent / "checkpoint-blobs"
+
+    def restore(copy, **flags):
+        return restore_correction_tuner(copy, blob_store=blobs, trainable=RollbackPPO, **flags)
+
+    # A run of the same name and path without the callbacks replaced the
+    # saved callbacks of the tracked run.
+    untracked = saved_copy(experiment, "untracked", unfinished=True)
+    tune.Tuner(RollbackPPO, run_config=tune.RunConfig(
+        name=untracked.name, storage_path=str(untracked.parent),
+    ))
+    error = expect_refusal(lambda: restore(untracked), CorrectionTuneRestoreError)
+    assert "lacks its criterion stop capture" in error, error
+
+    # Tune skips an unfinished trial, or stops a pending trial when the
+    # restored budget expires before an actor is available.
+    for name, budget_expired in (("skipped", False), ("expired", True)):
+        pending = path.with_name(f"{name}.json")
+        replace(record, tracker_receipt=None).write(pending)
+        unfinished = saved_copy(
+            experiment, name, unfinished=True, budget_expired=budget_expired, record_path=pending,
+        )
+        with patch.object(TuneController, "_maybe_add_actors"):
+            error = expect_refusal(
+                lambda: restore(unfinished, resume_unfinished=budget_expired).fit(),
+                TrainingRunBudgetStopError,
+            )
+        assert "after training iteration 4" in error, error
+        assert TrainingRunRecord._read(pending).tracker_receipt is None
+
+    # The trial was saved after Tune stopped it, the tracker state and the
+    # run record before its last result and checkpoint.
+    stale = path.with_name("stale-history.json")
+    replace(record, tracker_receipt=None, checkpoint_lineage=record.checkpoint_lineage[:-1]).write(stale)
+
+    stale_copy = saved_copy(experiment, "stale-history", record_path=stale, drop_last_row=True)
+    latest = rows.pop(4)
+    try:
+        error = expect_refusal(lambda: restore(stale_copy).fit(), TrainingRunRecordError)
+    finally:
+        rows[4] = latest
+    assert "does not end at training iteration 4" in error, error
+    assert TrainingRunRecord._read(stale).tracker_receipt is None
+    stale_checkpoints = saved_copy(experiment, "stale-checkpoints", record_path=stale)
+    error = expect_refusal(lambda: restore(stale_checkpoints).fit(), TrainingRunRecordError)
+    assert "latest checkpoint: 4" in error, error
+    assert TrainingRunRecord._read(stale).tracker_receipt is None
+
+
+def check_capture():
+    capture = _CriterionStopCapture()
+    trial = Trial("fixture", stub=True, stopping_criterion={_SCORE: 1, "training_iteration": 2})
+    capture.on_trial_start(trial=trial)
+    assert getattr(trial, _CRITERION_STOP) is None
+    result = {DONE: True, _SCORE: None, "training_iteration": 1}
+    capture.on_trial_result(trial=trial, result=result)
+    assert getattr(trial, _CRITERION_STOP) is None
+    capture.on_trial_result(trial=trial, result={**result, "training_iteration": 2})
+    assert getattr(trial, _CRITERION_STOP) == 2
+    capture.on_trial_start(trial=trial)
+    assert getattr(trial, _CRITERION_STOP) is None
 
 
 def check_budget_stop(config, diagnostics, server, scratch, pins):
@@ -337,6 +449,7 @@ def check_bundle(record, path, scratch, bundle_tool):
 
 
 def main(fixture, scratch, bundle_tool=None):
+    check_capture()
     check_supported_margins()
     directory = scratch / "corpus"
     env, _, binding, _ = prepare_corpus(directory, fixture)
@@ -454,8 +567,8 @@ def main(fixture, scratch, bundle_tool=None):
     assert "no verified tracker receipt" in expect_refusal(
         lambda: TrainingRunRecord.read(pending), TrainingRunRecordError,
     )
-    callback = _TrainingRunRecordCallback(pending, tracker, blobs)
-    complete = SimpleNamespace(status="TERMINATED", **{_CRITERION_STOP: True})
+    callback = _TrainingRunRecordCallback(pending, tracker, blobs, _CriterionStopCapture())
+    complete = SimpleNamespace(trial_id="complete", status=Trial.TERMINATED, **{_CRITERION_STOP: 4})
     assert "no verified tracker receipt" in expect_refusal(
         lambda: callback.on_experiment_end(trials=[complete]),
         TrainingRunRecordError,
