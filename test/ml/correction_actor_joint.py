@@ -405,18 +405,20 @@ def check_distribution():
 def check_pooled_max_ties():
     # Two nodes tie for their group's maximum. A negative upstream gradient
     # still splits evenly between them, in typed pooling with interleaved
-    # block owners and in value pooling over each graph.
-    nodes = torch.tensor([[1.0], [0.0], [1.0]], requires_grad=True)
+    # block owners and in value pooling over each graph. The second feature
+    # is -inf everywhere, so its ties also equal a -inf initializer.
+    inf = float("inf")
+    nodes = torch.tensor([[1.0, -inf], [0.0, -inf], [1.0, -inf]], requires_grad=True)
     owners = torch.tensor([0, 1, 0])
     pooled = _typed_pool(nodes, _groups(owners, 2), torch.argsort(owners, stable=True))
-    (-2 * pooled[:, 1]).sum().backward()
-    assert torch.equal(nodes.grad, torch.tensor([[-1.0], [-2.0], [-1.0]]))
+    (-2 * pooled[:, 2:4]).sum().backward()
+    assert torch.equal(nodes.grad, torch.tensor([[-1.0, -1.0], [-2.0, -2.0], [-1.0, -1.0]]))
 
-    nodes = torch.tensor([[1.0], [1.0], [0.0]], requires_grad=True)
+    nodes = torch.tensor([[1.0, -inf], [1.0, -inf], [0.0, -inf]], requires_grad=True)
     empty = torch.zeros(0, dtype=torch.long)
     graphs = GraphUnion({}, torch.tensor([0, 0, 1]), torch.tensor([0, 2, 3]), empty, empty)
-    (-2 * pool_nodes(graphs, nodes)[:, 2]).sum().backward()
-    assert torch.equal(nodes.grad, torch.tensor([[-1.0], [-1.0], [-2.0]]))
+    (-2 * pool_nodes(graphs, nodes)[:, 4:6]).sum().backward()
+    assert torch.equal(nodes.grad, torch.tensor([[-1.0, -1.0], [-1.0, -1.0], [-2.0, -2.0]]))
 
 
 def check_canonical_parity():

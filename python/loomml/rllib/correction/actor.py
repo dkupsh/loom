@@ -78,11 +78,15 @@ def _segment_max(rows: Tensor, groups: _Groups) -> Tensor:
 
     CPU segment_reduce's max backward gives each tied row the whole gradient
     when that gradient is negative, so maxima with gradients use _pooled_max.
+    Without a gradient, the -inf initializer needs no presence mask.
     """
     rows = rows.detach()
     if rows.device.type == "cpu":
         return torch.segment_reduce(rows, "max", lengths=groups.lengths, unsafe=True)
-    return _pooled_max(rows, groups)
+    maxima = rows.new_full((groups.size, rows.size(1)), float("-inf"))
+    return maxima.scatter_reduce_(
+        0, groups.index[:, None].expand_as(rows), rows, "amax", include_self=True
+    )
 
 
 def _offsets(counts: Tensor) -> Tensor:
