@@ -64,13 +64,11 @@ def require_matching_sampling_identity(expected, saved):
 
 
 def _sampling_source(identity, directory, start_directory):
-    """Check the shape of a sealed source: seal, corpus, and optional start directory."""
+    """Check the shape of a sealed source: seal, corpus, and start directory."""
     parse_sampling_identity(identity)
     if type(directory) is not str or not Path(directory).is_absolute():
         raise ValueError("correction sampling requires an absolute corpus directory")
-    if start_directory is not None and (
-        type(start_directory) is not str or not Path(start_directory).is_absolute()
-    ):
+    if type(start_directory) is not str or not Path(start_directory).is_absolute():
         raise ValueError("correction sampling requires an absolute start directory")
     return identity, directory, start_directory
 
@@ -114,6 +112,18 @@ def check_sampling_source(identity, directory, start_directory):
     return view, manifest
 
 
+def _check_run_source(identity, directory, start_directory):
+    """Check a run's whole source before its driver trains or resumes.
+
+    Validation ranking and export restore the Validation starts, so a
+    missing Validation receipt is refused before any training.
+    """
+    view, manifest = check_sampling_source(identity, directory, start_directory)
+    CorrectionCorpus.open(directory).manifest(Split.VALIDATION).check_starts(
+        directory, start_directory)
+    return view, manifest
+
+
 def check_saved_sampling_source(config):
     """Check the source a saved config names before a fresh driver restores it.
 
@@ -121,25 +131,22 @@ def check_saved_sampling_source(config):
     """
     source = (config.get("_sampling_seal"), config.get("_sampling_corpus_directory"),
               config["_sampling_start_directory"])
-    check_sampling_source(*source)
+    _check_run_source(*source)
     return source
 
 
 def seal_sampling(corpus_directory, environment_config, curriculum, start_directory=None):
+    """Seal a source. Starts default to the corpus directory, which the seal records."""
     if type(environment_config) is not native.ConfigBytes:
         raise TypeError("correction sampling requires native environment config bytes")
     identity = encode_sampling_identity(curriculum)
     environment_identity = native.EnvironmentView.project(environment_config).identity
     directory = str(Path(corpus_directory).resolve(strict=True))
-    if start_directory is not None:
-        start_directory = str(Path(start_directory).resolve(strict=True))
-    view, manifest = check_sampling_source(identity, directory, start_directory)
+    start_directory = str(Path(
+        directory if start_directory is None else start_directory).resolve(strict=True))
+    view, manifest = _check_run_source(identity, directory, start_directory)
     if environment_identity != view.identity:
         raise ValueError("correction environment config differs from the sealed corpus")
-    # Validation ranking and export restore the Validation starts, so the
-    # seal refuses a missing Validation receipt before training begins.
-    CorrectionCorpus.open(directory).manifest(Split.VALIDATION).check_starts(
-        directory, start_directory)
     return identity, directory, start_directory, manifest
 
 
@@ -177,7 +184,7 @@ class TrainRunnerInputs:
 
     identity: str
     corpus_directory: str
-    start_directory: str | None
+    start_directory: str
     cursor_handle: object
 
     def __call__(self, context):

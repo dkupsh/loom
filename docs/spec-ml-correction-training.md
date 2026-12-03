@@ -729,14 +729,16 @@ and start files, which Validation ranking and export restore. It derives all
 three stage distributions
 from the admitted Train rows. The recipe initializes the outcome priors from
 that same Train manifest. The config carries the identity as a canonical hex
-string and the corpus and start directories as absolute paths. The corpus
+string and the corpus and start directories as resolved absolute paths; an
+unset start directory is recorded as the corpus directory. The corpus
 directory contains the manifests, roots, and artifact store. Both directories
 must be accessible to Tune drivers and workers. A fresh driver before Tune
 placement, the trial's algorithm, and its learners run that check once per
 seal, corpus directory, and start directory, and cache the curriculum.
-`restore_correction_tuner` and `CorrectionPPO.from_checkpoint` run it again
-for the source their saved config names before restoring, even in a process
-that checked it earlier. Each env runner restores the Train starts itself
+`restore_correction_tuner` and `CorrectionPPO.from_checkpoint` run the
+seal's checks again, the Validation receipt and start files included, for the
+source their saved config names before restoring, even in a process that
+checked it earlier. Each env runner restores the Train starts itself
 before it constructs its environment, so every sampled episode starts from a
 start restored and checked in its own process. No process replays a root at
 startup. A root or start file that changes after a check is refused by the

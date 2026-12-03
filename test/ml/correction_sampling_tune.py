@@ -173,8 +173,10 @@ def resume(scratch):
     # The resumed trial checkpoints after its update, which refuses learners
     # whose weights differ.
     assert result.error is None, result.error
+    # An unset start directory is sealed as the resolved corpus directory.
     assert (
-        result.config["_sampling_seal"], result.config["_sampling_corpus_directory"], None
+        result.config["_sampling_seal"], result.config["_sampling_corpus_directory"],
+        result.config["_sampling_corpus_directory"],
     ) in sampling._sealed_curricula
     assert result.metrics["training_iteration"] == 2
     saved_index = int((scratch / "saved_index").read_text())

@@ -630,6 +630,7 @@ class CorrectionPPOConfig(PPOConfig):
 
         `start_directory` names where verification wrote the starts of a
         read-only corpus; by default they live inside the corpus directory.
+        The config records the resolved absolute directory either way.
         """
         if self.sampling_seal is not None:
             raise ValueError("correction sampling inputs are already sealed")

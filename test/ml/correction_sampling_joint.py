@@ -158,8 +158,8 @@ def starts_of(directory):
     return directory.parent / f"{directory.name}-starts"
 
 
-def train_receipt(directory):
-    digest = CorrectionCorpus.open(directory).manifest(Split.TRAIN).digest
+def start_receipt(directory, split=Split.TRAIN):
+    digest = CorrectionCorpus.open(directory).manifest(split).digest
     receipt, = starts_of(directory).glob(f"*/{digest}.json")
     return receipt
 
@@ -638,16 +638,18 @@ def check_training(scratch, native_config, other_config, binding, roots):
         sampling, "_sealed_curricula", {}
     ):
         # A standalone restore checks the saved source's starts before RLlib
-        # builds runners, which would hide a runner's refusal.
-        receipt = train_receipt(scratch / "corpus")
-        hidden = receipt.with_suffix(".hidden")
-        receipt.rename(hidden)
-        try:
-            assert "loomml.train.verify_starts" in expect_refusal(
-                lambda: CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store)
-            )
-        finally:
-            hidden.rename(receipt)
+        # builds runners, which would hide a runner's refusal. Like the seal,
+        # it also requires the Validation receipt that ranking restores from.
+        for split in (Split.TRAIN, Split.VALIDATION):
+            receipt = start_receipt(scratch / "corpus", split)
+            hidden = receipt.with_suffix(".hidden")
+            receipt.rename(hidden)
+            try:
+                assert "loomml.train.verify_starts" in expect_refusal(
+                    lambda: CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store)
+                )
+            finally:
+                hidden.rename(receipt)
         resumed = CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store)
     try:
         assert resumed.training_iteration == iteration
@@ -959,7 +961,7 @@ def check_reporting(algo, directory, root):
 def check_source_verification(config, directory, root):
     """Every startup role refuses a changed root file, a changed start file,
     and a missing receipt, naming the verify command, and none replays."""
-    receipt = train_receipt(directory)
+    receipt = start_receipt(directory)
     start = receipt.parent / "starts" / root.hex()
     roles = (
         # The trial's algorithm validates its config before RLlib builds
