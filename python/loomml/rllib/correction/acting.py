@@ -1,6 +1,7 @@
 """Where env runners compute the policy forward they act with."""
 
 from enum import Enum
+from math import ceil
 
 import numpy as np
 import ray
@@ -23,9 +24,18 @@ class SamplingForwardError(RuntimeError):
     """An env runner that acts on a learner has no learner to act on."""
 
 
+# The Ray concurrency group of a learner's acting requests.
+ACTING_GROUP = "acting"
+
+
 def acting_learner(worker_index, learners):
     """The learner, among `learners` in index order, that serves a runner."""
     return learners[(worker_index - 1) % len(learners)]
+
+
+def runners_per_learner(num_env_runners, num_learners):
+    """The most runners that `acting_learner` routes to one learner."""
+    return ceil(num_env_runners / num_learners)
 
 
 def _host_arrays(observations, convert):

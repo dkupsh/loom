@@ -58,7 +58,9 @@ from loomml.env.correction import (
     ROOT_SHA256,
     VIOLATIONS,
 )
-from loomml.rllib.correction.acting import SamplingForward, SamplingForwardError, observation_arrays
+from loomml.rllib.correction.acting import (
+    ACTING_GROUP, SamplingForward, SamplingForwardError, observation_arrays,
+)
 from loomml.rllib.correction.actor import OPERATION_TABLE_FILENAME, CorrectionActor
 from loomml.rllib.correction.connectors import WholeEpisodeLearnerGroup, whole_episode_ppo_loss
 from loomml.rllib.correction.curriculum import CorrectionCurriculum, CurriculumBand, CurriculumStage
@@ -673,6 +675,7 @@ def check_training(scratch, native_config, other_config, binding, roots):
 class ServingLearner(CorrectionPPOTorchLearner):
     served = 0
 
+    @ray.method(concurrency_group=ACTING_GROUP)
     def act(self, observations, seed):
         ServingLearner.served += 1
         return super().act(observations, seed)
@@ -687,7 +690,8 @@ def check_learner_acting(scratch, native_config, binding, roots):
         CorrectionPPOConfig()
         # Two runners, one per learner, so that every update has an episode
         # for each learner.
-        .env_runners(num_env_runners=2, num_cpus_per_env_runner=0.5, rollout_fragment_length=1)
+        .env_runners(num_env_runners=2, num_cpus_per_env_runner=0.5, rollout_fragment_length=1,
+                     sample_timeout_s=None)
         .learners(learner_class=ServingLearner, num_learners=2, num_cpus_per_learner=1,
                   num_gpus_per_learner=0)
         .training(train_batch_size_per_learner=2, minibatch_size=2, num_epochs=1)
@@ -700,6 +704,9 @@ def check_learner_acting(scratch, native_config, binding, roots):
         corpus_directory=scratch / "corpus", environment_config=native_config, curriculum=binding
     )
     assert "requires remote learners" in expect_refusal(config.copy().learners(num_learners=0).validate)
+    assert "requires no sample timeout" in expect_refusal(
+        config.copy().env_runners(sample_timeout_s=60.0).validate
+    )
     storage = StorageContext(
         storage_path=str(scratch), experiment_dir_name="correction", trial_dir_name="acting"
     )

@@ -683,12 +683,22 @@ The learner group owns device placement. The runner with worker index `i`
 is served by learner `(i - 1) mod L`. The algorithm binds every runner
 after it builds the learner group, and binds each runner again when it
 restores it. A runner without a binding refuses to act with
-`SamplingForwardError`. Ray runs a learner's calls one at a time, and PPO
-samples only between updates. The forward therefore never overlaps an
-update, and the learner acts with exactly the weights that the next update
-starts from. The forward runs under the learner allocator's limit and frees
-what it allocates, so the learner memory plan is unchanged. `LEARNER`
-requires remote learners.
+`SamplingForwardError`.
+
+A learner serves acting requests in their own Ray concurrency group, with
+one slot per runner routed to it, `ceil(R / L)` for `R` runners. Each
+request's native candidate query runs on the learner's host without the
+GIL, so concurrent requests overlap on as many CPUs as the learner has. The
+learner's other calls stay in Ray's default group and run one at a time.
+Runners act only inside sample calls, and PPO updates only after every
+sample call has returned. `LEARNER` therefore requires no sample timeout:
+a timed-out call would keep acting while learners update. Acting never
+overlaps an update, and the learner acts with exactly the weights that the
+next update starts from. Each request reads the weights under no-grad with
+its own generator. Requests run under the learner allocator's limit and
+free what they allocate. Concurrent requests hold their activations at
+once, so their summed peak must stay within the learner memory plan.
+`LEARNER` requires remote learners.
 
 Learners allocate
 accelerators only after the corpus, curriculum, and environment fingerprint

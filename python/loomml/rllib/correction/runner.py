@@ -725,8 +725,12 @@ class CorrectionPPOConfig(PPOConfig):
             or not self.restart_failed_sub_environments
         ):
             raise ValueError("correction PPO requires complete-episode CPU env runners")
-        if self.sampling_forward is SamplingForward.LEARNER and self.num_learners < 1:
-            raise ValueError("the learner sampling forward requires remote learners")
+        if self.sampling_forward is SamplingForward.LEARNER:
+            if self.num_learners < 1:
+                raise ValueError("the learner sampling forward requires remote learners")
+            # A timed-out sample call keeps acting while learners update.
+            if self.sample_timeout_s is not None:
+                raise ValueError("the learner sampling forward requires no sample timeout")
         if (
             not self.enable_rl_module_and_learner
             or not self.enable_env_runner_and_connector_v2
