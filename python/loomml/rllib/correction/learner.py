@@ -22,6 +22,7 @@ from .connectors import (
     CorrectionTrainingInputError,
     PadPPOEpoch,
     configured_minibatch_size,
+    refuse_module_change,
     require_no_policies_to_train,
     without_policies_to_train,
 )
@@ -51,6 +52,12 @@ _POLICIES_TO_TRAIN_STATE = "should_module_be_updated"
 
 def validate_training_inputs(config):
     require_no_policies_to_train(config.policies_to_train)
+    # The single module's config is the top-level config.
+    if config.algorithm_config_overrides_per_module:
+        raise CorrectionTrainingInputError(
+            "correction training configures its single module by the top-level config "
+            "and does not support algorithm_config_overrides_per_module"
+        )
     if config.gamma != 1:
         raise CorrectionTrainingInputError("correction training requires gamma = 1")
     if config._torch_lr_scheduler_classes is not None:
@@ -190,8 +197,7 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
         self._summed = {}
 
     def build(self):
-        # Per-module overrides apply to the single correction module.
-        validate_training_inputs(self.config.get_config_for_module(DEFAULT_MODULE_ID))
+        validate_training_inputs(self.config)
         super().build()
         LEARNER_MEMORY.reserve(self._device)
         # A checkpoint before the first update still carries the controls
@@ -215,13 +221,11 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
         args, kwargs = super().get_ctor_args_and_kwargs()
         return args, {**kwargs, "config": without_policies_to_train(kwargs["config"])}
 
-    def add_module(self, *, new_should_module_be_updated=None, **kwargs):
-        require_no_policies_to_train(new_should_module_be_updated)
-        return super().add_module(new_should_module_be_updated=new_should_module_be_updated, **kwargs)
+    def add_module(self, **kwargs):
+        refuse_module_change()
 
-    def remove_module(self, module_id, *, new_should_module_be_updated=None):
-        require_no_policies_to_train(new_should_module_be_updated)
-        return super().remove_module(module_id, new_should_module_be_updated=new_should_module_be_updated)
+    def remove_module(self, module_id, **kwargs):
+        refuse_module_change()
 
     def _get_optimizer_state(self):
         # Keep the dtype and shape of every buffer, including Adam's scalar step tensor.
@@ -334,7 +338,7 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
             )
             flats = flatten_channels(channels, active, encoder)
             kl = None
-            if self.distributed and self.config.get_config_for_module(module_id).use_kl_loss:
+            if self.distributed and self.config.use_kl_loss:
                 rows = self.minibatch_scale.rows
                 kl = torch.zeros(2, dtype=torch.float64, device=self._device)
                 kl[0] = rows

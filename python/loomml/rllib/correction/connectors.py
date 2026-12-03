@@ -32,14 +32,23 @@ class CorrectionTrainingInputError(ValueError):
 def require_no_policies_to_train(policies_to_train):
     """Correction trains its single module and supports no policies_to_train.
 
-    Validation, the config's learner and learner group builders, and each
-    module change run this rule before they copy or change anything.
+    Validation and the config's learner and learner group builders run this
+    rule before they copy anything.
     """
     if policies_to_train is not None:
         raise CorrectionTrainingInputError(
             "correction training trains its single module and does not support "
             "policies_to_train"
         )
+
+
+def refuse_module_change():
+    """Correction trains exactly one module, the default one: the learner and
+    the learner group refuse to add or remove a module."""
+    raise CorrectionTrainingInputError(
+        "correction training trains its single default module and does not support "
+        "adding or removing modules"
+    )
 
 
 def without_policies_to_train(config):
@@ -230,13 +239,11 @@ class WholeEpisodeLearnerGroup(LearnerGroup):
         args, kwargs = super().get_ctor_args_and_kwargs()
         return args, {**kwargs, "config": without_policies_to_train(kwargs["config"])}
 
-    def add_module(self, *, new_should_module_be_updated=None, **kwargs):
-        require_no_policies_to_train(new_should_module_be_updated)
-        return super().add_module(new_should_module_be_updated=new_should_module_be_updated, **kwargs)
+    def add_module(self, **kwargs):
+        refuse_module_change()
 
-    def remove_module(self, module_id, *, new_should_module_be_updated=None):
-        require_no_policies_to_train(new_should_module_be_updated)
-        return super().remove_module(module_id, new_should_module_be_updated=new_should_module_be_updated)
+    def remove_module(self, module_id, **kwargs):
+        refuse_module_change()
 
     def update(self, *, episodes=None, minibatch_size=None, **kwargs):
         if episodes is None:

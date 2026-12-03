@@ -700,15 +700,16 @@ encodes the episode, since its later rows read them.
 Only the correction pipeline reads the encoded observations. A correction
 env runner refuses `episodes_to_numpy=False`, whose episodes it would not
 encode. Where every learner builds its connector, the configuration refuses
-a custom learner connector. Correction trains its single module and
-supports exactly one `policies_to_train`: none. One rule refuses a filter in
-a configuration when it is validated or builds a learner or learner group,
-and when a module change would install one, each before anything is copied
-or changed. The learner decides from its fixed
-module which modules an update trains, so a filter set on a live learner is
-never consulted and never reads the delta-stored batch, and no learner
-state, weight synchronization, or learner or learner group constructor
-arguments carry one.
+a custom learner connector. Correction trains exactly one module, the
+default one, configured only by the top-level configuration. The learner
+and the learner group refuse to add or remove a module. When a
+configuration is validated or builds a learner or learner group, one rule
+refuses a `policies_to_train` filter and another refuses
+`algorithm_config_overrides_per_module`, each before anything is copied.
+The learner decides from its fixed module which modules an update trains,
+so a filter set on a live learner is never consulted and never reads the
+delta-stored batch, and no learner state, weight synchronization, or
+learner or learner group constructor arguments carry one.
 
 When acting, the env runner's RLModule scores anchors, samples one, obtains
 that anchor's candidate set from `loomml._core` on the observation copy, and

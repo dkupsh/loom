@@ -351,26 +351,22 @@ def _install_filter(learner):
 
 
 def _refused_module_changes(owner, module_id):
-    """Module changes that would install a filter, each refused."""
+    """Adding a module and removing the trained one, each refused."""
     refusals = []
     for change in (
-        lambda: owner.add_module(
-            module_id=f"{module_id}_added", module_spec=None,
-            new_should_module_be_updated=UnpicklableFilter(),
-        ),
-        lambda: owner.remove_module(module_id, new_should_module_be_updated=UnpicklableFilter()),
+        lambda: owner.add_module(module_id=f"{module_id}_added", module_spec=None),
+        lambda: owner.remove_module(module_id),
     ):
         try:
             change()
         except CorrectionTrainingInputError as error:
             refusals.append(str(error))
-    return len(refusals) == 2 and all("policies_to_train" in refusal for refusal in refusals)
+    return len(refusals) == 2 and all("adding or removing modules" in refusal for refusal in refusals)
 
 
 def _without_filter(learner):
     """The learner's state and constructor arguments omit its installed filter,
-    and a module change that would install one is refused before it changes
-    the learner."""
+    and a module change is refused before it changes the learner."""
     _, kwargs = learner.get_ctor_args_and_kwargs()
     return (
         learner.config.policies_to_train is not None,
@@ -439,7 +435,9 @@ class _PassLifetimes:
     def start(self, kind):
         self.live = [(owner, rebuilt) for owner, rebuilt in self.live if rebuilt() is not None]
         if self.live:
-            self.outlived.append((kind, sorted({owner for owner, _ in self.live})))
+            # Passes are unordered enum members: sort by name.
+            owners = {owner for owner, _ in self.live}
+            self.outlived.append((kind, sorted(owners, key=lambda owner: (owner[0].name, owner[1]))))
         self.passes[kind] += 1
         self.current = (kind, self.passes[kind])
 
@@ -530,8 +528,7 @@ def check_one_pass_rebuilt(config, episodes, scratch):
         receipts = [result.get() for result in group.foreach_learner(_pass_lifetimes)]
 
         # A checkpoint saved with a filter on the group and on its learners
-        # carries none, and the group refuses a module change that would
-        # install one.
+        # carries none, and the group refuses a module change.
         assert _refused_module_changes(group, DEFAULT_MODULE_ID)
         group.config.multi_agent(policies_to_train=UnpicklableFilter())
         try:

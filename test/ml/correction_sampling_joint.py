@@ -404,15 +404,23 @@ def check_seal(config, directory, environment_config, other_config, binding):
         lambda: custom_connector.build_learner_connector(OBSERVATION_SPACE, ACTION_SPACE)
     )
     # Validation and every construction refuse policies_to_train before they
-    # copy the config, which a filter that owns a lock would break.
+    # copy the config, which a filter that owns a lock would break, and refuse
+    # a per-module config: the single module's config is the top-level one.
     with_filter = config.copy().multi_agent(policies_to_train=UnpicklableFilter())
+    with_override = config.copy().rl_module(
+        algorithm_config_overrides_per_module={DEFAULT_MODULE_ID: {"gamma": 0.99}}
+    )
     spaces = {DEFAULT_MODULE_ID: (OBSERVATION_SPACE, ACTION_SPACE)}
-    for construct in (
-        with_filter.validate,
-        lambda: with_filter.build_learner(spaces=spaces),
-        lambda: with_filter.build_learner_group(spaces=spaces),
+    for refused, rule in (
+        (with_filter, "policies_to_train"),
+        (with_override, "algorithm_config_overrides_per_module"),
     ):
-        assert "policies_to_train" in expect_refusal(construct)
+        for construct in (
+            refused.validate,
+            lambda: refused.build_learner(spaces=spaces),
+            lambda: refused.build_learner_group(spaces=spaces),
+        ):
+            assert rule in expect_refusal(construct)
     expect_refusal(config.copy().environment("CartPole-v1").build_learner_group)
     unchecked_start = config.copy().rl_module(rl_module_spec=RLModuleSpec(
         module_class=ActorWithTestValues, load_state_path="unchecked-module",
