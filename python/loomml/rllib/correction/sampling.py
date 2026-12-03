@@ -172,14 +172,15 @@ def require_sampling_curriculum(config):
     return _verified_sources[config.sampling_seal, directory].curriculum
 
 
-def reserved_fragment(config):
-    """The rollout fragment that each env runner's memory reservation covers.
+def rollout_fragment(config, worker_index=1):
+    """An env runner's rollout fragment, which is its default sampling quota.
 
-    It is also every runner's default sampling quota, so a fragment that is not
-    a positive int is refused here rather than by a runner mid-training.
+    A fragment that is not a positive int is refused here, before PPO's batch
+    validation or a runner's quota-free sample can act on it. RLlib gives the
+    first runner the largest share of an automatic fragment, so its fragment
+    sizes every runner's memory reservation.
     """
-    # RLlib gives the first runner the largest share of an automatic fragment.
-    fragment = config.get_rollout_fragment_length(1)
+    fragment = config.get_rollout_fragment_length(worker_index)
     if type(fragment) is not int or fragment < 1:
         raise ValueError(
             f"a correction rollout fragment must be a positive int, not {fragment!r}")
@@ -190,7 +191,7 @@ def runner_memory(config):
     """Ray `memory` bytes for each env runner of a sealed correction config."""
     directory = require_sampling_source(config)
     footprint = _verified_sources[config.sampling_seal, directory].runner
-    return RUNNER_MEMORY.reservation(footprint, reserved_fragment(config))
+    return RUNNER_MEMORY.reservation(footprint, rollout_fragment(config))
 
 
 @dataclass(frozen=True, slots=True)

@@ -417,6 +417,13 @@ def check_seal(config, directory, environment_config, other_config, binding):
     assert "invalid correction sampling seal identity" in expect_refusal(
         lambda: CorrectionPPO.default_resource_request(override)
     )
+    # A Tune override reaches placement unsealed; PPO's batch validation would
+    # loop forever on a zero fragment.
+    override = config.to_dict()
+    override["rollout_fragment_length"] = 0
+    assert "positive int" in expect_refusal(
+        lambda: CorrectionPPO.default_resource_request(override)
+    )
     gpu_config = config.copy().learners(num_gpus_per_learner=1)
     bundles = CorrectionPPO.default_resource_request(gpu_config).bundles
     assert sum(bundle.get("GPU", 0) for bundle in bundles) == 2
@@ -506,19 +513,22 @@ def sample_and_check_runner(runner):
 
 
 def check_quota_caller_errors(algo):
-    """A quota that is not an int, or exceeds the one-step fragment Ray sized the
-    runner for, is a caller error: RLlib's fault-aware apply exits the runner
-    before it draws an episode."""
+    """A quota that is not an int or exceeds the one-step fragment Ray sized the
+    runner for, or a live fragment that is not positive, is a caller error:
+    RLlib's fault-aware apply exits the runner before it draws an episode."""
     group = algo.env_runner_group
 
-    def live_fragment(runner):
-        runner.config.env_runners(rollout_fragment_length=6)
-        return runner.sample()
+    def live_fragment(length):
+        def call(runner):
+            runner.config.update_from_dict({"rollout_fragment_length": length})
+            return runner.sample()
+        return call
 
     for call in (
         lambda runner: runner.sample(num_timesteps=6),
         lambda runner: runner.sample(num_episodes=0.5),
-        live_fragment,
+        live_fragment(6),
+        live_fragment(0),
     ):
         assert group.num_healthy_remote_workers() == 1
         assert group.foreach_env_runner(call, timeout_seconds=30) == []

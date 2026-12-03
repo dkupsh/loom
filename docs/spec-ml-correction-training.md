@@ -689,27 +689,37 @@ recreated, or restored runner actor carry the same reservation; a
 configured value is refused. The number of runners that one node holds is
 then bounded by its Ray memory as well as by its CPUs.
 
-Sealing refuses a rollout fragment that is not a positive integer, and
-placement refuses it again for a fragment changed after sealing, so the
-fragment, which is also every runner's default quota, has one owner of its
-integer rule. The runner fixes the observations it may hold when it is
+A runner's rollout fragment is its default sampling quota, and one
+validator refuses a fragment that is not a positive integer wherever it is
+read: in config validation, before PPO's batch-size check, which never ends
+on a zero fragment; in sealing; in placement; at runner construction; and at
+the runner's own worker index in every sample call without a quota, so a
+runner whose live fragment is zero refuses rather than returning empty
+samples. The runner fixes the observations it may hold when it is
 constructed, from the fragment of the config that Ray sized it with, and
-refuses a quota that is not a non-negative integer or whose bound exceeds
-them, including the default quota after a change to its live rollout
-fragment. PPO passes no quota, with or without continuous sampling, so only
-a caller that passes its own quota to `foreach_env_runner`, or changes a
-runner's live config, meets the refusal. That is a caller error: RLlib's
-fault-aware apply handles it as any other `sample()` error and exits the
-runner actor, which RLlib restores when failed runners restart. RLlib's sampler keeps
-each completed episode for `get_metrics()`; at the end of every sample call
-the runner logs those episodes' metrics and releases the metrics cache's
-references to them, and `get_metrics()` reports the same metrics. The
-env-to-module cache still holds the final observation of the call's last
-episode, sharing that episode's arrays, until the next call resets the
-environment and replaces it. Every sample resets the environment first, so
-that observation coexists only with the next call's reset observation,
-which the bound already covers: its first episode counts L + 1 >= 2
-observations.
+refuses an explicit quota that is not a non-negative integer, and any quota
+whose bound exceeds those observations, including the default quota after a
+change to its live rollout fragment. PPO passes no quota, with or without
+continuous sampling, so only a caller that passes its own quota to
+`foreach_env_runner`, or changes a runner's live config, meets the refusal.
+That is a caller error: RLlib's fault-aware apply handles it as any other
+`sample()` error and exits the runner actor, which RLlib restores when
+failed runners restart.
+
+RLlib's sampler keeps each completed episode for `get_metrics()`; at the end
+of every sample call the runner logs those episodes' metrics and releases
+the metrics cache's references to them, and `get_metrics()` reports the same
+metrics. The env-to-module cache holds one observation between calls. After
+a call that completes an episode, it is the final observation of the call's
+last episode: the cache's ragged graph arrays, the observation's
+variable-length members, are that episode's arrays rather than copies, and
+only its fixed-length members are batched copies. A call with
+`num_timesteps=0` draws nothing and leaves the cache as it was; a call with
+`num_episodes=0` resets the environment and caches the reset observation
+without completing an episode. A call that samples resets the environment
+before it steps and only then replaces the cache, so the cached observation
+coexists only with that call's reset observation, which the reservation
+covers: it counts at least L + 1 >= 2 observations.
 
 The bound counts observations, each sized by the largest initial
 observation; route changes within an episode change an observation's

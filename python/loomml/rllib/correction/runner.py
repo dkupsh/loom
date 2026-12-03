@@ -81,7 +81,7 @@ from .sampling import (
     require_sampling_curriculum,
     require_sampling_identity,
     require_sampling_source,
-    reserved_fragment,
+    rollout_fragment,
     runner_memory,
     sampling_identity_metadata,
     seal_sampling,
@@ -214,7 +214,7 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
         # Ray sized this actor from the fragment of the config it was created
         # with; a later change to the live config does not resize it.
         self._reserved_observations = self._episode_steps.held_observations(
-            timesteps=reserved_fragment(config)
+            timesteps=rollout_fragment(config)
         )
         super().__init__(config=config.copy(), **kwargs)
 
@@ -261,7 +261,7 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
         if random_actions or (num_timesteps is not None and num_episodes is not None):
             raise ValueError("correction sampling requires policy actions and one sampling quota")
         if num_timesteps is None and num_episodes is None:
-            num_timesteps = self.config.get_rollout_fragment_length(self.worker_index)
+            num_timesteps = rollout_fragment(self.config, self.worker_index)
         quota = num_timesteps if num_episodes is None else num_episodes
         if type(quota) is not int or quota < 0:
             raise ValueError("a correction sampling quota must be a non-negative int")
@@ -288,7 +288,7 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
             return episodes
         finally:
             # Keep only the metrics of the returned episodes. The env-to-module
-            # cache keeps the last final observation until the next reset.
+            # cache keeps one observation until the next reset.
             self._log_done_episodes()
 
 
@@ -712,7 +712,7 @@ class CorrectionPPOConfig(PPOConfig):
         """Adopt the corpus and bind the prepared curriculum before requesting resources."""
         if self.sampling_seal is not None:
             raise ValueError("correction sampling inputs are already sealed")
-        reserved_fragment(self)
+        rollout_fragment(self)
         identity, directory, manifest = seal_sampling(
             corpus_directory, environment_config, curriculum
         )
@@ -749,6 +749,7 @@ class CorrectionPPOConfig(PPOConfig):
     def validate(self):
         validate_training_inputs(self)
         require_sampling_source(self)
+        rollout_fragment(self)
         _require_separate_validation(self)
         module_spec = self.rl_module_spec
         module_specs = (module_spec,) if isinstance(module_spec, RLModuleSpec) else (
