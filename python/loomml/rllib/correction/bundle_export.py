@@ -122,13 +122,13 @@ def _exchange_anchor(environment, root, observation):
     return None
 
 
-def _validation_panel(directory, manifest, view, payload):
+def _validation_panel(directory, start_directory, manifest, view, payload):
     roots = sorted({codec.hex_digest(row["root_file_sha256"]) for row in payload["admitted"]})
     if len(roots) < _PANEL_SIZE:
         raise CorrectionBundleExportError(
             f"Validation manifest admits {len(roots)} roots, export requires {_PANEL_SIZE} distinct states"
         )
-    corpus = manifest.adopt(directory)
+    corpus = manifest.adopt(directory, start_directory)
     environment = native.Environment(
         view, corpus, native.Split.VALIDATION, native.EpisodeId(0, 0, 0, 0), view.identity,
     )
@@ -220,9 +220,13 @@ def _check_parity(module, adopted, panel):
 
 def export_correction_bundle(
     checkpoint, *, corpus_directory, checkpoint_store, export_store,
-    artifact_store, bundle_blob_store, filesystem=None,
+    artifact_store, bundle_blob_store, filesystem=None, start_directory=None,
 ):
-    """Publish the actor and a trusted record only after Validation parity."""
+    """Publish the actor and a trusted record only after Validation parity.
+
+    Validation roots restore from the persisted starts under
+    `start_directory`, or inside the corpus directory by default.
+    """
     directory = Path(corpus_directory)
     with require_correction_checkpoint(
         checkpoint, filesystem, blob_store=checkpoint_store,
@@ -237,7 +241,7 @@ def export_correction_bundle(
         view = native.EnvironmentView.project(codec.decode_config(payload["config"]))
         if view.identity.fingerprint != binding.environment_fingerprint:
             raise CorrectionBundleExportError("Validation environment differs from the checkpoint fingerprint")
-        panel = _validation_panel(directory, validation, view, payload)
+        panel = _validation_panel(directory, start_directory, validation, view, payload)
 
         priors = outcome_priors_from_manifest(corpus.manifest(Split.TRAIN))
         with torch.device("cpu"):

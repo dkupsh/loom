@@ -251,9 +251,54 @@ can contribute to a corpus digest.
 Data is selected only through a manifest. Recursive discovery of root files
 is forbidden, because it would also find holdouts and rejected candidates. A
 relocated corpus resolves each file by its recorded digest.
-Adoption compares each admitted row's anchor, net, occupancy, unplaced, and
-violation counts with those of the replayed start. A mismatch or a replayed
-start with zero resident occurrences refuses adoption.
+Verification and adoption compare each admitted row's anchor, net,
+occupancy, unplaced, and violation counts with those of its start. A
+mismatch or a start with zero resident occurrences is refused.
+
+### Persisted Starts
+
+Replaying a root, above all an `AnnealingFailure`, costs far more than
+restoring it, so a corpus replays each root once per native build.
+`python -m loomml.train.verify_starts <corpus> --workers N` verifies a
+published corpus. For every admitted root of every split it replays the root
+as [Construction](spec-ml-correction-environment.md#construction) defines,
+encodes its capture as a start, and restores that start. The restored start
+must re-encode to the same bytes and reproduce the replayed start's facts,
+its reset observation, and every transition of an eight-step fixed-action
+rollout. Roots verify concurrently on `N` threads, further bounded by memory
+as root construction is. A corpus is verified after construction publishes
+its manifests, and again for each native build that trains on it.
+
+Verification writes under a **replay directory** named by the SHA-256 of the
+canonical replay identity: the environment fingerprint, both replay
+descriptors, and the SHA-256 of the loaded `loomml._core` file. The replay
+directory lives in the corpus directory unless `--start-directory` names
+another location, as a read-only corpus requires. Each start file is named
+by its SHA-256 under `starts/`. Only after every root of the corpus verifies
+does verification write one receipt per manifest, named by the manifest
+digest:
+
+```text
+CorrectionStartReceipt             // loom.ml.correction_start_receipt 1.0
+{
+  environment_fingerprint, replay, build_sha256   // the replay identity
+  manifest_digest
+  starts: { root file SHA-256: start file SHA-256 }
+}
+```
+
+Every file is written under a temporary name and renamed into place, so an
+interrupted verification leaves no receipt.
+
+Adoption never replays a root. It reads the manifest's receipt from the
+replay directory of the loaded build, checks every admitted root file and
+start file against its SHA-256, restores each start as
+[Capture](spec-ml-correction-environment.md#capture) defines, and checks its
+facts against the manifest row. A missing, mismatched, or incomplete receipt
+or an unreadable start file raises `CorrectionStartReceiptError`, whose
+message names the verify command for that corpus and start directory. A
+start that does not restore its root is refused as `MalformedStart`. No
+process falls back to replay.
 
 ## Curriculum
 
@@ -666,36 +711,37 @@ score the taken anchor's values. Learners allocate
 accelerators only after the corpus, curriculum, and environment fingerprint
 are sealed. The driver passes the corpus directory, resolved native
 environment config, and typed `CorrectionCurriculumBinding` to
-`CorrectionPPOConfig.seal_sampling`. The driver adopts the Train manifest
-and verifies the corpus digest and projected environment fingerprint against
-the curriculum binding and derives all three stage distributions from the
-admitted Train rows. The recipe initializes the outcome priors from that
-same Train manifest. The config carries the identity as a canonical hex
-string and the corpus directory as an absolute path. The directory contains
-the manifests, roots, and artifact store and must be accessible to Tune drivers
-and workers. A fresh driver adopts that source before Tune placement and
-caches the verified identity and location. `restore_correction_tuner` and
-`CorrectionPPO.from_checkpoint` also adopt the source their saved config
-names before restoring, even in a process that verified it earlier. Each env
-runner adopts the Train manifest itself before it constructs its environment,
-so every sampled episode starts from a root replayed and checked in its own
-process. The trial's algorithm and its learners do not replay roots. Each
-checks the corpus digest and environment fingerprint against the manifests,
-checks each admitted Train root file against its SHA-256 and manifest row by
-decoding it, and derives the curriculum from the Train manifest. A process
-runs that check once per seal and corpus directory and caches the
-curriculum; a root file that changes afterward is refused by the env runners
-that adopt it. The correction learner checks the seal during construction,
-before Torch selects its device. RLlib reports the
+`CorrectionPPOConfig.seal_sampling`, with the start directory when
+verification wrote the [persisted starts](#persisted-starts) outside the
+corpus. The driver checks the source against the curriculum binding: the
+corpus digest, the projected environment fingerprint, each admitted Train
+root file against its SHA-256 and manifest row, and the Train receipt and
+start files of the loaded build. It derives all three stage distributions
+from the admitted Train rows. The recipe initializes the outcome priors from
+that same Train manifest. The config carries the identity as a canonical hex
+string and the corpus and start directories as absolute paths. The corpus
+directory contains the manifests, roots, and artifact store. Both directories
+must be accessible to Tune drivers and workers. A fresh driver before Tune
+placement, the trial's algorithm, and its learners run that check once per
+seal, corpus directory, and start directory, and cache the curriculum.
+`restore_correction_tuner` and `CorrectionPPO.from_checkpoint` run it again
+for the source their saved config names before restoring, even in a process
+that checked it earlier. Each env runner restores the Train starts itself
+before it constructs its environment, so every sampled episode starts from a
+start restored and checked in its own process. No process replays a root at
+startup. A root or start file that changes after a check is refused by the
+env runners that restore it. The correction learner checks the seal during
+construction, before Torch selects its device. RLlib reports the
 identity under `correction_sampling_identity` and synchronizes weights to env
 runners after each update.
 
 Use `loomml.rllib.correction.tuner.restore_correction_tuner` to resume a
 correction Tune experiment. This is the supported restore entry point. It
-reads the latest experiment snapshot and re-adopts the corpus sources for
-all saved trial configs before invoking Tune. An invalid source raises
-`CorrectionTuneRestoreError` and leaves the experiment snapshot files
-unchanged. Restore access to the original sealed corpus before retrying.
+reads the latest experiment snapshot and re-checks the corpus sources and
+their persisted starts for all saved trial configs before invoking Tune. An
+invalid source raises `CorrectionTuneRestoreError` and leaves the experiment
+snapshot files unchanged. Restore access to the original sealed corpus, or
+verify its starts for the running build, before retrying.
 
 Learners receive only complete, terminated episodes. The recipe sets RLlib's
 `batch_mode` to `complete_episodes`. The runner meets the transition quota by
@@ -829,7 +875,7 @@ environment fingerprint against the checkpoint seal.
    least 64 correction states drawn from Validation problems, including
    exchangeable and occupied values. Both modules must mask exactly the same
    entries, and every unmasked logit `s` of the loaded module must lie within
-   `1e-3 * (1 + |s|)` of the training module's. The exporter replays admitted
+   `1e-3 * (1 + |s|)` of the training module's. The exporter restores admitted
    Validation starts in root-file digest order and takes 64 distinct
    observations with anchors. It checks every anchor logit and the complete
    candidate set of one anchor per observation. The anchor ordinal cycles

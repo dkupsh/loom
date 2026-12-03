@@ -35,6 +35,7 @@ from loomml.rllib.correction.runner import CorrectionPPO, CorrectionPPOConfig
 from loomml.rllib.correction.training_state import CHECKPOINT_MANIFEST
 from loomml.rllib.correction.tuner import CorrectionTuneRestoreError, restore_correction_tuner
 from loomml.train import _corpus_codec as codec
+from loomml.train.corpus import CorrectionCorpus, Split
 
 
 LEARNER_FAILURE = "learner failed after the saved checkpoint"
@@ -141,6 +142,18 @@ def refuse_invalid_corpus(scratch):
             for path, raw in manifests.items():
                 path.write_bytes(raw)
         assert snapshots() == original
+
+        receipt, = directory.glob("*/" + CorrectionCorpus.open(directory).manifest(Split.TRAIN).digest
+                                  + ".json")
+        hidden = receipt.with_suffix(".hidden")
+        receipt.rename(hidden)
+        try:
+            assert "loomml.train.verify_starts" in expect_refusal(
+                lambda: restore(scratch), CorrectionTuneRestoreError
+            )
+        finally:
+            hidden.rename(receipt)
+        assert snapshots() == original
         checkpoint, = experiment.glob("*/checkpoint_*")
         manifest_file = checkpoint / CHECKPOINT_MANIFEST
         manifest = codec.decode_json(manifest_file.read_bytes())
@@ -155,14 +168,14 @@ def refuse_invalid_corpus(scratch):
 
 
 def resume(scratch):
-    assert not sampling._verified_sources
+    assert not sampling._sealed_curricula
     result, = restore(scratch).fit()
     # The resumed trial checkpoints after its update, which refuses learners
     # whose weights differ.
     assert result.error is None, result.error
     assert (
-        result.config["_sampling_seal"], result.config["_sampling_corpus_directory"]
-    ) in sampling._verified_sources
+        result.config["_sampling_seal"], result.config["_sampling_corpus_directory"], None
+    ) in sampling._sealed_curricula
     assert result.metrics["training_iteration"] == 2
     saved_index = int((scratch / "saved_index").read_text())
     assert result.metrics["first_episode_index"] == saved_index

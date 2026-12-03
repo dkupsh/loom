@@ -85,13 +85,14 @@ from loomml.rllib.correction.training_state import (
     require_correction_checkpoint,
 )
 from loomml.train import _corpus_codec as codec
+from loomml.train import corpus as corpus_module
 from loomml.train.corpus import CorrectionCorpus, CorrectionCorpusManifest, Split, read_correction_root
 
 
 EPISODE_INDEX = "episode_index"
 
 
-def prepare_corpus(directory, fixture):
+def prepare_corpus(directory, fixture, start_directory=None):
     store = directory / "artifact-store"
     roots = directory / "roots"
     roots.mkdir(parents=True)
@@ -144,16 +145,29 @@ def prepare_corpus(directory, fixture):
             "problems": [{"problem": row["problem"]} for row in rows],
         }))
     corpus = CorrectionCorpus.open(directory)
+    # Its roots were prepared in this process, so verification replays none.
+    corpus.verify_starts(directory, workers=1, start_directory=start_directory)
     binding = CorrectionCurriculumBinding(corpus.digest, view.identity.fingerprint)
     return config, codec.decode_config(fixture_data["unbounded_config"]), binding, tuple(
         bytes.fromhex(row["root_file_sha256"]) for row in admitted
     )
 
 
+def starts_of(directory):
+    """The explicit start directory this test verifies its corpus into."""
+    return directory.parent / f"{directory.name}-starts"
+
+
+def train_receipt(directory):
+    digest = CorrectionCorpus.open(directory).manifest(Split.TRAIN).digest
+    receipt, = starts_of(directory).glob(f"*/{digest}.json")
+    return receipt
+
+
 def choose_run_seed(directory, config, roots):
     view = native.EnvironmentView.project(config)
     manifest = CorrectionCorpus.open(directory).manifest(Split.TRAIN)
-    corpus = manifest.adopt(directory)
+    corpus = manifest.adopt(directory, starts_of(directory))
     curriculum = CorrectionCurriculum(manifest)
     def draw_sequence(seed, stage, *, start=0, count=20):
         probe = native.Environment(
@@ -327,7 +341,8 @@ def expect_refusal(call, error_type=ValueError):
 def check_seal(config, directory, environment_config, other_config, binding):
     def seal(target, env_config=environment_config, curriculum=binding):
         return target.seal_sampling(
-            corpus_directory=directory, environment_config=env_config, curriculum=curriculum
+            corpus_directory=directory, environment_config=env_config, curriculum=curriculum,
+            start_directory=starts_of(directory),
         )
 
     gpu_config = config.copy().learners(num_gpus_per_learner=1)
@@ -511,7 +526,8 @@ def main(fixture, scratch):
     check_lossless_checkpoint_weights()
     fd = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        native_config, other_config, binding, roots = prepare_corpus(scratch / "corpus", fixture)
+        native_config, other_config, binding, roots = prepare_corpus(
+            scratch / "corpus", fixture, starts_of(scratch / "corpus"))
         ray.init(
             address="local", num_cpus=3, num_gpus=0, object_store_memory=100 * 1024 * 1024,
             include_dashboard=False, _temp_dir=f"/proc/{os.getpid()}/fd/{fd}/ray",
@@ -620,12 +636,18 @@ def check_training(scratch, native_config, other_config, binding, roots):
 
     with patch("ray.tune.trainable.trainable.DEFAULT_STORAGE_PATH", str(scratch / "resumed")), patch.object(
         sampling, "_sealed_curricula", {}
-    ), patch.object(sampling, "_verified_sources", set()):
-        # A standalone restore adopts the saved source before RLlib builds runners.
-        with patch.object(CorrectionCorpusManifest, "adopt", side_effect=AssertionError("restore adopted")):
-            assert "restore adopted" in expect_refusal(
-                lambda: CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store), AssertionError
+    ):
+        # A standalone restore checks the saved source's starts before RLlib
+        # builds runners, which would hide a runner's refusal.
+        receipt = train_receipt(scratch / "corpus")
+        hidden = receipt.with_suffix(".hidden")
+        receipt.rename(hidden)
+        try:
+            assert "loomml.train.verify_starts" in expect_refusal(
+                lambda: CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store)
             )
+        finally:
+            hidden.rename(receipt)
         resumed = CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store)
     try:
         assert resumed.training_iteration == iteration
@@ -682,6 +704,7 @@ def check_checkpoint_refuses_other_corpus(config, native_config, checkpoint, sto
         path.write_bytes(codec.canonical_bytes(manifest))
     expected = sampling.parse_sampling_identity(config.sampling_seal)
     corpus = CorrectionCorpus.open(directory)
+    corpus.verify_starts(directory, workers=1)
     other_config = config.copy().learners(num_learners=0)
     other_config._sampling_seal = None
     other_config.seal_sampling(
@@ -934,30 +957,47 @@ def check_reporting(algo, directory, root):
 
 
 def check_source_verification(config, directory, root):
-    """Every process refuses a changed root; only one that restores starts, or
-    places a Tune trial, replays roots."""
-    path = directory / "roots" / root.hex()
-    original = path.read_bytes()
-    path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
-    try:
-        with patch.object(sampling, "_sealed_curricula", {}), patch.object(
-            sampling, "_verified_sources", set()
-        ):
-            # The trial's algorithm validates its config before RLlib builds
-            # runners, which would hide a runner's refusal.
-            with patch.object(CorrectionCorpusManifest, "adopt", side_effect=AssertionError("re-adopted")):
-                assert "does not match digest" in expect_refusal(config.copy(copy_frozen=False).validate)
-                path.write_bytes(original)
-                config.copy(copy_frozen=False).validate()
-                path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
-            assert "does not match digest" in expect_refusal(
-                lambda: CorrectionPPO.default_resource_request(config.to_dict())
-            )
-            assert "does not match digest" in expect_refusal(
-                lambda: sampling.adopt_sampling_source(config.sampling_seal, config.sampling_corpus_directory)
-            )
-    finally:
-        path.write_bytes(original)
+    """Every startup role refuses a changed root file, a changed start file,
+    and a missing receipt, naming the verify command, and none replays."""
+    receipt = train_receipt(directory)
+    start, = (receipt.parent / "starts").glob(
+        json.loads(receipt.read_bytes())["starts"][root.hex()])
+    roles = (
+        # The trial's algorithm validates its config before RLlib builds
+        # runners, which would hide a runner's refusal.
+        lambda: config.copy(copy_frozen=False).validate(),
+        lambda: CorrectionPPO.default_resource_request(config.to_dict()),
+        lambda: sampling.adopt_sampling_source(
+            config.sampling_seal, config.sampling_corpus_directory,
+            config.sampling_start_directory),
+    )
+
+    def flip(path):
+        original = path.read_bytes()
+        path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        return lambda: path.write_bytes(original)
+
+    def hide(path):
+        hidden = path.with_suffix(".hidden")
+        path.rename(hidden)
+        return lambda: hidden.rename(path)
+
+    with patch.object(sampling, "_sealed_curricula", {}), patch.object(
+        corpus_module._AdmissionInputs, "verify", side_effect=AssertionError("replayed")
+    ):
+        for change, expected in ((lambda: flip(directory / "roots" / root.hex()),
+                                  "does not match digest"),
+                                 (lambda: flip(start), "verify_starts"),
+                                 (lambda: hide(receipt), "verify_starts")):
+            undo = change()
+            try:
+                for role in roles:
+                    # Each role runs in a fresh process with nothing checked yet.
+                    sampling._sealed_curricula.clear()
+                    assert expected in expect_refusal(role)
+            finally:
+                undo()
+            config.copy(copy_frozen=False).validate()
 
 
 def check_partial_batch_refusal(config, storage, checkpoint, weights):

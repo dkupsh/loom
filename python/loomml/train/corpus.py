@@ -228,16 +228,20 @@ class CorrectionCorpusManifest:
             rows, dict(files), ArtifactStore(str(directory / "artifact-store")), location,
         )
 
-    def check_root_files(self, directory: Path) -> None:
-        """Check every admitted root file's digest, decoding, and manifest row without replay."""
-        inputs = self._inputs(Path(directory), None)
+    def check_starts(self, directory: Path, start_directory: Path | None = None) -> None:
+        """Check every admitted root file and its persisted start without restoring it."""
+        inputs = self._inputs(Path(directory), start_directory)
         for data in inputs.files.values():
             _decode_admitted(inputs.rows, data)
+        inputs.location.read(self.digest, inputs.rows)
 
-    def adopt(self, directory: Path) -> core.Corpus:
-        """Replay exactly the starts admitted by this split's manifest."""
-        inputs = self._inputs(Path(directory), None)
-        corpus = inputs.admit(core.Corpus.replay, list(inputs.files.items()))
+    def adopt(self, directory: Path, start_directory: Path | None = None) -> core.Corpus:
+        """Restore exactly the starts admitted by this split's manifest without replay."""
+        inputs = self._inputs(Path(directory), start_directory)
+        starts = inputs.location.read(self.digest, inputs.rows)
+        corpus = inputs.admit(core.Corpus.adopt, [
+            (raw, data, starts[raw.hex()]) for raw, data in inputs.files.items()
+        ])
         for raw in inputs.files:
             _check_start_facts(inputs.rows[raw.hex()], corpus.root(raw).facts)
         return corpus

@@ -120,6 +120,7 @@ def main(fixture, work):
     empty_validation = validation_path.read_bytes()
     view = make_validation(directory, fixture, config)
     corpus = CorrectionCorpus.open(directory)
+    corpus.verify_starts(directory, workers=1)
     seal = encode_sampling_identity(CorrectionCurriculumBinding(
         corpus.digest, view.identity.fingerprint,
     ))

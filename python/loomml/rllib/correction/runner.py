@@ -73,12 +73,11 @@ from .sampling import (
     TrainRunnerInputs,
     _environment_inputs,
     adopt_sampling_source,
-    adopt_saved_sampling_source,
+    check_saved_sampling_source,
     parse_sampling_identity,
     require_sampling_curriculum,
     require_sampling_identity,
     require_sampling_source,
-    require_verified_sampling_source,
     sampling_identity_metadata,
     seal_sampling,
 )
@@ -152,7 +151,7 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
         self._episode_cursors = env_creator.cursor_handle
         self._environment_view, self._corpus, manifest = adopt_sampling_source(
-            identity, env_creator.corpus_directory
+            identity, env_creator.corpus_directory, env_creator.start_directory
         )
         self.curriculum = CorrectionCurriculum(manifest)
         super().__init__(config=config.copy(), **kwargs)
@@ -221,9 +220,9 @@ class CorrectionPPO(PPO):
     @classmethod
     def default_resource_request(cls, config):
         config = cls.get_default_config().update_from_dict(config)
-        # A driver that did not seal this source adopts it before Tune
-        # places the trial.
-        require_verified_sampling_source(config)
+        # A driver that did not seal this source checks its persisted starts
+        # before Tune places the trial.
+        require_sampling_source(config)
         return super().default_resource_request(config)
 
     def setup(self, config):
@@ -240,7 +239,8 @@ class CorrectionPPO(PPO):
         # RLlib passes the creator only to the training runner group. The
         # live cursor handle never enters the config.
         self.env_creator = TrainRunnerInputs(
-            self.config.sampling_seal, directory, self.episode_cursors.handle
+            self.config.sampling_seal, directory, self.config.sampling_start_directory,
+            self.episode_cursors.handle,
         )
         try:
             super().setup(config)
@@ -262,8 +262,9 @@ class CorrectionPPO(PPO):
         ) as verified:
             if config is None:
                 config = verified.saved_config
-            # Restored runners replay the corpus, so a fresh driver verifies it first.
-            adopt_saved_sampling_source(config)
+            # Restored runners restore persisted starts, so a fresh driver
+            # checks their receipt first.
+            check_saved_sampling_source(config)
             if blob_store is not None:
                 config = {**config, "_checkpoint_blob_store": os.fspath(blob_store)}
             kwargs["config"] = config
@@ -557,6 +558,7 @@ class CorrectionPPOConfig(PPOConfig):
         super().__init__(algo_class=algo_class or CorrectionPPO)
         self._sampling_seal = None
         self._sampling_corpus_directory = None
+        self._sampling_start_directory = None
         self._checkpoint_blob_store = None
         self.callbacks(_CORRECTION_CALLBACKS)
         self.training(
@@ -607,6 +609,10 @@ class CorrectionPPOConfig(PPOConfig):
         return self._sampling_corpus_directory
 
     @property
+    def sampling_start_directory(self):
+        return self._sampling_start_directory
+
+    @property
     def checkpoint_blob_store(self):
         return self._checkpoint_blob_store
 
@@ -618,17 +624,23 @@ class CorrectionPPOConfig(PPOConfig):
         self._checkpoint_blob_store = str(store)
         return self
 
-    def seal_sampling(self, *, corpus_directory, environment_config, curriculum):
-        """Adopt the corpus and bind the prepared curriculum before requesting resources."""
+    def seal_sampling(self, *, corpus_directory, environment_config, curriculum,
+                      start_directory=None):
+        """Check the corpus and its persisted starts and bind the prepared curriculum.
+
+        `start_directory` names where verification wrote the starts of a
+        read-only corpus; by default they live inside the corpus directory.
+        """
         if self.sampling_seal is not None:
             raise ValueError("correction sampling inputs are already sealed")
-        identity, directory, manifest = seal_sampling(
-            corpus_directory, environment_config, curriculum
+        identity, directory, start_directory, manifest = seal_sampling(
+            corpus_directory, environment_config, curriculum, start_directory
         )
         priors = outcome_priors_from_manifest(manifest)
         self.rl_module(model_config={**self.model_config, OUTCOME_PRIORS: priors})
         self._sampling_seal = identity
         self._sampling_corpus_directory = directory
+        self._sampling_start_directory = start_directory
         return self
 
     def get_default_learner_class(self):

@@ -93,6 +93,7 @@ def fixture_corpus(directory, fixture, mapping_fixture, author, work):
         })
     train_path.write_bytes(codec.canonical_bytes(train))
     test_path.write_bytes(codec.canonical_bytes(test))
+    CorrectionCorpus.open(directory).verify_starts(directory, workers=1)
     return view, start
 
 
@@ -224,7 +225,7 @@ def validation_deadline_control(corpus, directory, exports, args):
         patch.object(evaluation, "_outcome_row", return_value={"outcome": "Interrupted"}),
         patch.object(native, "evaluate_spatial_mappings", side_effect=(late, late, admitted, late)),
     ):
-        report = evaluation._validation(corpus, directory, problems, artifacts, blobs,
+        report = evaluation._validation(corpus, directory, None, problems, artifacts, blobs,
                                         (earlier, later), grant, 1)
     rows = report["ranking"]
     assert [row["checkpoint_ordinal"] for row in rows] == [1, 0]

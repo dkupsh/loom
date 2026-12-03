@@ -63,11 +63,21 @@ def require_matching_sampling_identity(expected, saved):
         raise ValueError("checkpoint sampling seal differs from the running seal")
 
 
+def _sampling_source(identity, directory, start_directory):
+    """Check the shape of a sealed source: seal, corpus, and optional start directory."""
+    parse_sampling_identity(identity)
+    if type(directory) is not str or not Path(directory).is_absolute():
+        raise ValueError("correction sampling requires an absolute corpus directory")
+    if start_directory is not None and (
+        type(start_directory) is not str or not Path(start_directory).is_absolute()
+    ):
+        raise ValueError("correction sampling requires an absolute start directory")
+    return identity, directory, start_directory
+
+
 def _open_sealed_manifest(identity, directory):
     """Check a corpus's manifests against the seal and project its Train config."""
     binding = parse_sampling_identity(identity)
-    if type(directory) is not str or not Path(directory).is_absolute():
-        raise ValueError("correction sampling requires an absolute corpus directory")
     corpus = CorrectionCorpus.open(directory)
     if corpus.digest != binding.corpus_digest:
         raise ValueError("correction sampling source differs from the sealed corpus digest")
@@ -80,47 +90,53 @@ def _open_sealed_manifest(identity, directory):
     return view, manifest
 
 
-def adopt_sampling_source(identity, directory):
+def adopt_sampling_source(identity, directory, start_directory):
+    """Restore the sealed Train starts that a receipt admits. Nothing is replayed."""
+    identity, directory, start_directory = _sampling_source(identity, directory, start_directory)
     view, manifest = _open_sealed_manifest(identity, directory)
-    adopted = manifest.adopt(directory)
+    adopted = manifest.adopt(directory, start_directory)
     if view.identity != adopted.identity:
         raise ValueError("correction environment config differs from the adopted corpus")
     return view, adopted, manifest
 
 
-# Each process caches the curriculum of a source whose manifests match the
-# seal. A source is verified only in a process that adopted it.
+# Each process caches the curriculum of a source whose manifests, root files,
+# and persisted starts match the seal.
 _sealed_curricula = {}
-_verified_sources = set()
 
 
-def register_sampling_source(identity, directory, *, environment_identity=None):
-    view, _, manifest = adopt_sampling_source(identity, directory)
-    if environment_identity is not None and environment_identity != view.identity:
-        raise ValueError("correction environment config differs from the adopted corpus")
-    _sealed_curricula[identity, directory] = CorrectionCurriculum(manifest)
-    _verified_sources.add((identity, directory))
-    return manifest
+def check_sampling_source(identity, directory, start_directory):
+    """Check a source's manifests, root files, and start receipt without restoring."""
+    source = _sampling_source(identity, directory, start_directory)
+    view, manifest = _open_sealed_manifest(identity, directory)
+    manifest.check_starts(directory, start_directory)
+    _sealed_curricula[source] = CorrectionCurriculum(manifest)
+    return view, manifest
 
 
-def adopt_saved_sampling_source(config):
-    """Adopt the source a saved config names before a fresh driver restores it.
+def check_saved_sampling_source(config):
+    """Check the source a saved config names before a fresh driver restores it.
 
-    The source is re-read even if this process verified it earlier.
+    The source is re-read even if this process checked it earlier.
     """
-    identity, directory = config.get("_sampling_seal"), config.get("_sampling_corpus_directory")
-    register_sampling_source(identity, directory)
-    return identity, directory
+    source = (config.get("_sampling_seal"), config.get("_sampling_corpus_directory"),
+              config.get("_sampling_start_directory"))
+    check_sampling_source(*source)
+    return source
 
 
-def seal_sampling(corpus_directory, environment_config, curriculum):
+def seal_sampling(corpus_directory, environment_config, curriculum, start_directory=None):
     if type(environment_config) is not native.ConfigBytes:
         raise TypeError("correction sampling requires native environment config bytes")
     identity = encode_sampling_identity(curriculum)
     environment_identity = native.EnvironmentView.project(environment_config).identity
     directory = str(Path(corpus_directory).resolve(strict=True))
-    manifest = register_sampling_source(identity, directory, environment_identity=environment_identity)
-    return identity, directory, manifest
+    if start_directory is not None:
+        start_directory = str(Path(start_directory).resolve(strict=True))
+    view, manifest = check_sampling_source(identity, directory, start_directory)
+    if environment_identity != view.identity:
+        raise ValueError("correction environment config differs from the sealed corpus")
+    return identity, directory, start_directory, manifest
 
 
 def require_sampling_identity(config):
@@ -133,33 +149,22 @@ def require_sampling_identity(config):
     return identity
 
 
+def _config_source(config):
+    return _sampling_source(require_sampling_identity(config), config.sampling_corpus_directory,
+                            config.sampling_start_directory)
+
+
 def require_sampling_source(config):
-    """Check the seal against the source's manifests and root files.
-
-    Env runners adopt the source before they sample, so a process that only
-    reads the Train manifest checks its root files without replaying them.
-    """
-    identity = require_sampling_identity(config)
-    directory = config.sampling_corpus_directory
-    if type(directory) is not str or (identity, directory) not in _sealed_curricula:
-        _, manifest = _open_sealed_manifest(identity, directory)
-        manifest.check_root_files(directory)
-        _sealed_curricula[identity, directory] = CorrectionCurriculum(manifest)
-    return directory
-
-
-def require_verified_sampling_source(config):
-    """Adopt the source in this process unless it already has."""
-    identity = require_sampling_identity(config)
-    directory = config.sampling_corpus_directory
-    if type(directory) is not str or (identity, directory) not in _verified_sources:
-        register_sampling_source(identity, directory)
-    return directory
+    """Check the seal against the source's manifests, root files, and receipt once."""
+    source = _config_source(config)
+    if source not in _sealed_curricula:
+        check_sampling_source(*source)
+    return source[1]
 
 
 def require_sampling_curriculum(config):
-    directory = require_sampling_source(config)
-    return _sealed_curricula[config.sampling_seal, directory]
+    require_sampling_source(config)
+    return _sealed_curricula[_config_source(config)]
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,6 +173,7 @@ class TrainRunnerInputs:
 
     identity: str
     corpus_directory: str
+    start_directory: str | None
     cursor_handle: object
 
     def __call__(self, context):

@@ -269,8 +269,11 @@ def check_manifest_facts(directory, config, binding):
             path.write_bytes(codec.canonical_bytes(payload))
             changed = CorrectionCorpus.open(directory)
             forged = CorrectionCurriculumBinding(changed.digest, binding.environment_fingerprint)
-            assert "root facts disagree" in expect_refusal(
+            assert "verify_starts" in expect_refusal(
                 lambda: seal_sampling(directory, config, forged)
+            )
+            assert "root facts disagree" in expect_refusal(
+                lambda: changed.verify_starts(directory, workers=1)
             )
     finally:
         path.write_bytes(original)
