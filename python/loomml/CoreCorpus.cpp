@@ -451,7 +451,8 @@ void bindCorpus(nb::module_ &core) {
                       syn::SyntheticRejection::HostRunFailed,
                       syn::SyntheticRejection::ShapeNotPreserved,
                       syn::SyntheticRejection::SizeOutOfRange,
-                      syn::SyntheticRejection::DuplicateTopology})
+                      syn::SyntheticRejection::DuplicateTopology,
+                      syn::SyntheticRejection::ValidationBudgetExceeded})
     rejection.value(syn::toString(reason).data(), reason);
   nb::class_<SyntheticSelection>(module, "SyntheticSelection")
       .def_ro("name", &SyntheticSelection::name)

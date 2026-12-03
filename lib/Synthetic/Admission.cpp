@@ -6,6 +6,7 @@
 
 #include "ADG/Builtin.h"
 #include "Dataflow/IR/DataflowCanonicalArtifact.h"
+#include "Dataflow/IR/DataflowGraphValidation.h"
 #include "Frontend/Compilation/OwnershipCandidateGenerator.h"
 #include "Frontend/Compilation/StructuredSpecialMathAccuracy.h"
 #include "Frontend/Raising/StructuredRaising.h"
@@ -199,7 +200,10 @@ compileSynthetic(const GenerationOptions &options, StringRef directory,
         lowering::lowerStructuredProgramToCanonicalDataflowWithProjection(
             exact->structuredProgram, {}, {}, exact->sourceProvenance);
     if (!lowered) {
-      addDiagnostic(lowered.takeError());
+      auto error = lowered.takeError();
+      if (error.isA<dataflow::GraphValidationBudgetExceeded>())
+        return std::move(error);
+      addDiagnostic(std::move(error));
       continue;
     }
     if (!lowered->artifact.view().graphs().empty())
@@ -327,9 +331,13 @@ attemptWorkload(const GenerationOptions &options, StringRef directory,
     return std::nullopt;
   };
   auto compiled = compileSynthetic(options, directory, attempt.realized, fabric);
-  if (!compiled)
-    return reject(SyntheticRejection::CompileFailed,
-                  llvm::toString(compiled.takeError()));
+  if (!compiled) {
+    auto error = compiled.takeError();
+    auto reason = error.isA<dataflow::GraphValidationBudgetExceeded>()
+                      ? SyntheticRejection::ValidationBudgetExceeded
+                      : SyntheticRejection::CompileFailed;
+    return reject(reason, llvm::toString(std::move(error)));
+  }
   auto oracle = runOracle(options, directory);
   if (!oracle.expected.empty()) {
     if (auto error =
@@ -457,9 +465,10 @@ llvm::Error detail::validateRecord(const WorkloadRecord &record) {
     using R = SyntheticRejection;
     const auto reason = attempt.rejection;
     if (reason && static_cast<unsigned>(*reason) >
-                      static_cast<unsigned>(R::DuplicateTopology))
+                      static_cast<unsigned>(R::ValidationBudgetExceeded))
       return invalid("unknown workload rejection");
-    const bool beforeOracle = reason == R::CompileFailed;
+    const bool beforeOracle =
+        reason == R::CompileFailed || reason == R::ValidationBudgetExceeded;
     const bool sized = !reason || reason == R::SizeOutOfRange ||
                        reason == R::DuplicateTopology;
     const bool hasOracle = oracle != attempt.files.end();

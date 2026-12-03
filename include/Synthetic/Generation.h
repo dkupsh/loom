@@ -17,6 +17,7 @@ enum class SyntheticRejection : std::uint8_t {
   ShapeNotPreserved,
   SizeOutOfRange,
   DuplicateTopology,
+  ValidationBudgetExceeded,
 };
 
 llvm::StringRef toString(SyntheticRejection rejection);

@@ -565,6 +565,10 @@ each rule lands in IR.
    Each value result and each completion witness must have exactly one token
    per invocation. The verifier also checks that the completion frontier
    covers actor retirement under the selectors along each dependency path.
+   Retirement-close validation shares a fixed budget of witness expansions
+   across the close queries for one graph. Reusing a cached result consumes no
+   expansion. Exhausting the budget before the search can finish produces the
+   distinct `validation budget exceeded` diagnostic.
 4. The HostCore-to-AccCore data plane is the explicit ordinary-operand segment
    of `dataflow.thread.launch`. Values, memrefs, dynamic source lower bounds,
    source steps, and other launch parameters cross directly as typed SSA

@@ -14,10 +14,20 @@
 
 namespace dataflow {
 
+/// Retirement-close validation exhausted the graph's witness search budget.
+class GraphValidationBudgetExceeded final
+    : public llvm::ErrorInfo<GraphValidationBudgetExceeded> {
+public:
+  static char ID;
+  void log(llvm::raw_ostream &stream) const override;
+  std::error_code convertToErrorCode() const override;
+};
+
 /// Whether the completion events causally cover this phase's false close.
 /// Ordered phase cardinality alone is not a close witness for another instance.
-bool retirementCoversClose(mlir::Value closeSignal,
-                           mlir::ValueRange completion);
+/// Returns a typed error if the search exhausts its witness budget.
+llvm::Expected<bool> retirementCoversClose(mlir::Value closeSignal,
+                                           mlir::ValueRange completion);
 
 llvm::Error validateFinalizedGraph(GraphOp graph);
 llvm::Error validateFinalizedProgram(::mlir::ModuleOp module);

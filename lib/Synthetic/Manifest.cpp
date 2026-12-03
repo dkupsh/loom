@@ -105,7 +105,7 @@ decodeReason(const Object &object) {
   auto reason = object.getString("reason");
   for (auto candidate :
        {R::CompileFailed, R::HostRunFailed, R::ShapeNotPreserved,
-        R::SizeOutOfRange, R::DuplicateTopology})
+        R::SizeOutOfRange, R::DuplicateTopology, R::ValidationBudgetExceeded})
     if (reason == toString(candidate))
       return candidate;
   return malformed("rejection reason");
@@ -249,6 +249,8 @@ llvm::StringRef toString(SyntheticRejection rejection) {
     return "SizeOutOfRange";
   case SyntheticRejection::DuplicateTopology:
     return "DuplicateTopology";
+  case SyntheticRejection::ValidationBudgetExceeded:
+    return "ValidationBudgetExceeded";
   }
   llvm_unreachable("closed synthetic rejection");
 }

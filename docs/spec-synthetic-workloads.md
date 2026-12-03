@@ -293,8 +293,11 @@ A failed check records one typed reason:
 ```text
 SyntheticRejection =
     CompileFailed | HostRunFailed | ShapeNotPreserved
-  | SizeOutOfRange | DuplicateTopology
+  | SizeOutOfRange | DuplicateTopology | ValidationBudgetExceeded
 ```
+
+When the frontend exhausts the retirement-close validation budget, admission
+records `ValidationBudgetExceeded` and the diagnostic `validation budget exceeded`.
 
 **Size retry.** On `SizeOutOfRange`, the generator rescales the realized
 size parameters deterministically toward `T` and retries, at most four

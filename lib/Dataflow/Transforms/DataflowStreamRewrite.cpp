@@ -57,25 +57,32 @@ StreamOp splitCompletionPhase(StreamOp stream,
   return completion;
 }
 
-bool applyValidCompletionSplit(StreamOp source,
-                               const CompletionCollectors &collectors) {
+llvm::Expected<bool>
+applyValidCompletionSplit(StreamOp source,
+                          const CompletionCollectors &collectors) {
   auto completion = splitCompletionPhase(source, collectors);
   auto graph = source->getParentOfType<GraphOp>();
   auto ret = llvm::cast<GraphReturnOp>(graph.getBody().front().getTerminator());
-  if (!retirementCoversClose(source.getPhase(), ret.getComplete()) ||
-      !retirementCoversClose(completion.getPhase(), ret.getComplete()))
-    return false;
+  for (mlir::Value phase : {source.getPhase(), completion.getPhase()}) {
+    auto covered = retirementCoversClose(phase, ret.getComplete());
+    if (!covered)
+      return covered.takeError();
+    if (!*covered)
+      return false;
+  }
 
   // The split changes the alignment of the collectors and can invalidate
   // cardinality even when both streams have causal close witnesses.
   if (llvm::Error error = validateFinalizedGraph(graph)) {
+    if (error.isA<GraphValidationBudgetExceeded>())
+      return std::move(error);
     llvm::consumeError(std::move(error));
     return false;
   }
   return true;
 }
 
-bool hasValidCompletionSplit(StreamOp stream) {
+llvm::Expected<bool> hasValidCompletionSplit(StreamOp stream) {
   auto graph = stream->getParentOfType<GraphOp>();
   mlir::IRMapping mapping;
   mlir::OwningOpRef<GraphOp> candidate(
@@ -94,7 +101,10 @@ enumerateStreamCompletionPhaseSplitDecisions(
     auto stream = llvm::dyn_cast<StreamOp>(actor.op);
     if (!stream || collectCompletions(stream).carries.empty())
       continue;
-    if (hasValidCompletionSplit(stream))
+    auto valid = hasValidCompletionSplit(stream);
+    if (!valid)
+      return valid.takeError();
+    if (*valid)
       decisions.emplace_back(
           StreamCompletionPhaseSplitRewrite{actor.ref.entity});
   }
@@ -121,7 +131,10 @@ materializeStreamCompletionPhaseSplitProjection(
   mlir::OwningOpRef<mlir::ModuleOp> candidate(
       llvm::cast<mlir::ModuleOp>(parent.module()->clone(mapping)));
   auto source = llvm::cast<StreamOp>(mapping.lookup(stream.getOperation()));
-  if (!applyValidCompletionSplit(source, collectCompletions(source)))
+  auto valid = applyValidCompletionSplit(source, collectCompletions(source));
+  if (!valid)
+    return valid.takeError();
+  if (!*valid)
     return std::optional<MaterializedDataflowRewriteProjection>{};
   return finalizeDataflowRewriteCandidate(parent, *candidate, mapping,
                                           trackedStaticGraphLaunches);

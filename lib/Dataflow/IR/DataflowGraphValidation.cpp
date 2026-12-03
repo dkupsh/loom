@@ -19,6 +19,7 @@
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Errc.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include <cstdint>
 #include <functional>
@@ -231,141 +232,194 @@ bool isCovered(dataflow::detail::GraphCausalDependencyCache &causalDependencies,
   });
 }
 
-bool coversFalseClose(mlir::Value witness, mlir::Value closeSignal,
-                      llvm::DenseSet<mlir::Value> &visited,
-                      SelectorLanes &selectorLanes,
-                      SelectorCorrespondenceCache &correspondence) {
-  if (!witness)
-    return false;
+constexpr uint64_t retirementCloseExpansionLimit = 60'000'000;
 
-  std::optional<mlir::Value> insertedSelector;
-  if (auto result = llvm::dyn_cast<mlir::OpResult>(witness)) {
-    if (auto demux = llvm::dyn_cast<dataflow::DemuxOp>(result.getOwner())) {
-      auto it =
-          findEquivalentSelector(selectorLanes, demux.getSel(), correspondence);
-      if (it != selectorLanes.end()) {
-        if (it->second != result.getResultNumber())
+class FalseCloseSearch {
+public:
+  FalseCloseSearch(mlir::Value closeSignal,
+                   SelectorCorrespondenceCache &correspondence,
+                   uint64_t &expansions)
+      : closeSignal(closeSignal), correspondence(correspondence),
+        expansions(expansions) {}
+
+  bool coversRoot(mlir::Value witness) {
+    // Each root starts with the baseline's fresh selector map.
+    selectorLanes = SelectorLanes{};
+    return covers(witness);
+  }
+
+private:
+  bool covers(mlir::Value witness) {
+    if (!witness || unconditionalFailures.contains(witness))
+      return false;
+    if (expansions >= retirementCloseExpansionLimit) {
+      // Record the denied attempt without expanding the witness.
+      expansions = retirementCloseExpansionLimit + 1;
+      return false;
+    }
+    ++expansions;
+    uint64_t checksBefore = pathSensitiveChecks;
+    bool covered = expand(witness);
+    // A failed search that never consulted selector lanes or hit the active
+    // path rules out every continuation. Reusing it also preserves the lane
+    // map's iteration order, since the skipped search would never mutate it.
+    if (!covered && pathSensitiveChecks == checksBefore &&
+        expansions <= retirementCloseExpansionLimit)
+      unconditionalFailures.insert(witness);
+    return covered;
+  }
+
+  bool expand(mlir::Value witness) {
+    std::optional<mlir::Value> insertedSelector;
+    if (auto result = llvm::dyn_cast<mlir::OpResult>(witness)) {
+      if (auto demux = llvm::dyn_cast<dataflow::DemuxOp>(result.getOwner())) {
+        ++pathSensitiveChecks;
+        auto it =
+            findEquivalentSelector(selectorLanes, demux.getSel(), correspondence);
+        if (it != selectorLanes.end()) {
+          if (it->second != result.getResultNumber())
+            return false;
+        } else {
+          selectorLanes.try_emplace(demux.getSel(), result.getResultNumber());
+          insertedSelector = demux.getSel();
+        }
+      }
+    }
+    llvm::scope_exit selectorCleanup([&] {
+      if (insertedSelector)
+        selectorLanes.erase(*insertedSelector);
+    });
+
+    if (!visited.insert(witness).second) {
+      ++pathSensitiveChecks;
+      return false;
+    }
+    llvm::scope_exit visitedCleanup([&] { visited.erase(witness); });
+    mlir::Operation *def = witness.getDefiningOp();
+    if (!def)
+      return false;
+
+    auto covers = [&](mlir::Value value) {
+      return this->covers(value);
+    };
+    auto coversInLane = [&](mlir::Value value, mlir::Value selector,
+                            unsigned lane) {
+      auto it = findEquivalentSelector(selectorLanes, selector, correspondence);
+      bool inserted = it == selectorLanes.end();
+      if (!inserted) {
+        if (it->second != lane)
           return false;
       } else {
-        selectorLanes.try_emplace(demux.getSel(), result.getResultNumber());
-        insertedSelector = demux.getSel();
+        selectorLanes.try_emplace(selector, lane);
       }
-    }
-  }
-  llvm::scope_exit selectorCleanup([&] {
-    if (insertedSelector)
-      selectorLanes.erase(*insertedSelector);
-  });
-
-  if (!visited.insert(witness).second)
-    return false;
-  llvm::scope_exit visitedCleanup([&] { visited.erase(witness); });
-  mlir::Operation *def = witness.getDefiningOp();
-  if (!def)
-    return false;
-
-  auto covers = [&](mlir::Value value) {
-    return coversFalseClose(value, closeSignal, visited, selectorLanes,
-                            correspondence);
-  };
-  auto coversInLane = [&](mlir::Value value, mlir::Value selector,
-                          unsigned lane) {
-    auto it = findEquivalentSelector(selectorLanes, selector, correspondence);
-    bool inserted = it == selectorLanes.end();
-    if (!inserted) {
-      if (it->second != lane)
-        return false;
-    } else {
-      selectorLanes.try_emplace(selector, lane);
-    }
-    llvm::scope_exit cleanup([&] {
-      if (inserted)
-        selectorLanes.erase(selector);
-    });
-    return covers(value);
-  };
-  if (auto demux = llvm::dyn_cast<dataflow::DemuxOp>(def)) {
-    auto result = llvm::dyn_cast<mlir::OpResult>(witness);
-    if (result && result.getResultNumber() == 0) {
-      mlir::Value phase = demux.getSel();
-      llvm::DenseSet<mlir::Value> phaseVisited;
-      while (phase && phaseVisited.insert(phase).second) {
-        if (haveEquivalentCorrespondence(phase, closeSignal) ||
-            dataflow::semantics::haveEquivalentOrderedCardinality(phase,
-                                                                  closeSignal))
-          return true;
-        mlir::Operation *phaseDef = phase.getDefiningOp();
-        auto output =
-            dataflow::semantics::getVectorBoundaryOutputPhase(phaseDef);
-        auto input = dataflow::semantics::getVectorBoundaryInputPhase(phaseDef);
-        if (!output || !input || *output != phase)
-          break;
-        phase = *input;
-      }
-    }
-    return covers(demux.getInput());
-  }
-  if (auto sync = llvm::dyn_cast<dataflow::SyncOp>(def)) {
-    return llvm::any_of(sync.getInputs(), covers);
-  }
-  if (auto mux = llvm::dyn_cast<dataflow::MuxOp>(def)) {
-    if (auto gate = closeSignal.getDefiningOp<dataflow::GateOp>()) {
-      bool conditional = true;
-      for (auto [lane, input] : llvm::enumerate(mux.getInputs())) {
-        auto closes = dataflow::semantics::gateClosesWhenSelected(
-            gate, mux.getSel(), lane);
-        if (!closes) {
-          conditional = false;
-          break;
+      llvm::scope_exit cleanup([&] {
+        if (inserted)
+          selectorLanes.erase(selector);
+      });
+      return covers(value);
+    };
+    if (auto demux = llvm::dyn_cast<dataflow::DemuxOp>(def)) {
+      auto result = llvm::dyn_cast<mlir::OpResult>(witness);
+      if (result && result.getResultNumber() == 0) {
+        mlir::Value phase = demux.getSel();
+        llvm::DenseSet<mlir::Value> phaseVisited;
+        while (phase && phaseVisited.insert(phase).second) {
+          if (haveEquivalentCorrespondence(phase, closeSignal) ||
+              dataflow::semantics::haveEquivalentOrderedCardinality(phase,
+                                                                    closeSignal))
+            return true;
+          mlir::Operation *phaseDef = phase.getDefiningOp();
+          auto output =
+              dataflow::semantics::getVectorBoundaryOutputPhase(phaseDef);
+          auto input = dataflow::semantics::getVectorBoundaryInputPhase(phaseDef);
+          if (!output || !input || *output != phase)
+            break;
+          phase = *input;
         }
-        if (!*closes)
-          continue;
-        if (!coversInLane(input, mux.getSel(), lane))
-          return false;
       }
-      if (conditional)
-        return true;
+      return covers(demux.getInput());
     }
-    for (auto [lane, input] : llvm::enumerate(mux.getInputs())) {
-      if (coversInLane(input, mux.getSel(), lane))
-        return true;
+    if (auto sync = llvm::dyn_cast<dataflow::SyncOp>(def)) {
+      return llvm::any_of(sync.getInputs(), covers);
+    }
+    if (auto mux = llvm::dyn_cast<dataflow::MuxOp>(def)) {
+      ++pathSensitiveChecks;
+      if (auto gate = closeSignal.getDefiningOp<dataflow::GateOp>()) {
+        bool conditional = true;
+        for (auto [lane, input] : llvm::enumerate(mux.getInputs())) {
+          auto closes = dataflow::semantics::gateClosesWhenSelected(
+              gate, mux.getSel(), lane);
+          if (!closes) {
+            conditional = false;
+            break;
+          }
+          if (!*closes)
+            continue;
+          if (!coversInLane(input, mux.getSel(), lane))
+            return false;
+        }
+        if (conditional)
+          return true;
+      }
+      for (auto [lane, input] : llvm::enumerate(mux.getInputs())) {
+        if (coversInLane(input, mux.getSel(), lane))
+          return true;
+      }
+      return false;
+    }
+    if (auto carry = llvm::dyn_cast<dataflow::CarryOp>(def)) {
+      return covers(carry.getInit()) || covers(carry.getCarry());
+    }
+    if (auto invariant = llvm::dyn_cast<dataflow::InvariantOp>(def))
+      return covers(invariant.getInit());
+    if (mlir::Value done = dataflow::semantics::getMemoryActorDone(def)) {
+      return witness == done &&
+             covers(dataflow::semantics::getMemoryActorControl(def));
     }
     return false;
   }
-  if (auto carry = llvm::dyn_cast<dataflow::CarryOp>(def)) {
-    return covers(carry.getInit()) || covers(carry.getCarry());
-  }
-  if (auto invariant = llvm::dyn_cast<dataflow::InvariantOp>(def))
-    return covers(invariant.getInit());
-  if (mlir::Value done = dataflow::semantics::getMemoryActorDone(def)) {
-    return witness == done &&
-           covers(dataflow::semantics::getMemoryActorControl(def));
-  }
-  return false;
-}
+
+  mlir::Value closeSignal;
+  SelectorCorrespondenceCache &correspondence;
+  uint64_t &expansions;
+  uint64_t pathSensitiveChecks = 0;
+  llvm::DenseSet<mlir::Value> visited;
+  SelectorLanes selectorLanes;
+  llvm::DenseSet<mlir::Value> unconditionalFailures;
+};
 
 class RetirementCloseAnalysis {
 public:
   explicit RetirementCloseAnalysis(mlir::ValueRange completion)
       : completion(completion) {}
 
-  bool covers(mlir::Value closeSignal) {
+  llvm::Expected<bool> covers(mlir::Value closeSignal) {
     if (auto known = coverage.find(closeSignal); known != coverage.end())
       return known->second;
-    // Only whole-frontier queries have an empty path and recursion stack.
-    // The recursive walk continues to check each inherited lane constraint.
+    FalseCloseSearch search(closeSignal, correspondence, expansions);
     bool covered = llvm::any_of(completion, [&](mlir::Value witness) {
-      llvm::DenseSet<mlir::Value> visited;
-      SelectorLanes selectorLanes;
-      return coversFalseClose(witness, closeSignal, visited, selectorLanes,
-                              correspondence);
+      return search.coversRoot(witness);
     });
+    if (expansions > retirementCloseExpansionLimit)
+      return llvm::make_error<dataflow::GraphValidationBudgetExceeded>();
     coverage.try_emplace(closeSignal, covered);
     return covered;
   }
 
+  llvm::Expected<bool> coversAll(mlir::ValueRange closeSignals) {
+    for (mlir::Value signal : closeSignals) {
+      auto covered = covers(signal);
+      if (!covered)
+        return covered.takeError();
+      if (!*covered)
+        return false;
+    }
+    return true;
+  }
+
 private:
   mlir::ValueRange completion;
+  uint64_t expansions = 0;
   SelectorCorrespondenceCache correspondence;
   llvm::DenseMap<mlir::Value, bool> coverage;
 };
@@ -1717,8 +1771,21 @@ private:
 
 } // namespace
 
-bool dataflow::retirementCoversClose(mlir::Value closeSignal,
-                                     mlir::ValueRange completion) {
+char dataflow::GraphValidationBudgetExceeded::ID = 0;
+
+void dataflow::GraphValidationBudgetExceeded::log(
+    llvm::raw_ostream &stream) const {
+  stream << "validation budget exceeded";
+}
+
+std::error_code
+dataflow::GraphValidationBudgetExceeded::convertToErrorCode() const {
+  return llvm::inconvertibleErrorCode();
+}
+
+llvm::Expected<bool>
+dataflow::retirementCoversClose(mlir::Value closeSignal,
+                                mlir::ValueRange completion) {
   return RetirementCloseAnalysis(completion).covers(closeSignal);
 }
 
@@ -1862,13 +1929,13 @@ llvm::Error dataflow::validateFinalizedGraph(GraphOp graph) {
   for (auto [index, stream] : llvm::enumerate(ret.getStreams())) {
     llvm::SmallVector<mlir::Value, 2> closeSignals;
     cardinality.collectStreamCloseSignals(stream, closeSignals);
-    bool covered =
-        closeSignals.empty()
-            ? isCovered(causalDependencies, stream, ret.getComplete())
-            : llvm::all_of(closeSignals, [&](mlir::Value signal) {
-                return retirementClose.covers(signal);
-              });
+    auto covered = closeSignals.empty()
+                       ? llvm::Expected<bool>(isCovered(
+                             causalDependencies, stream, ret.getComplete()))
+                       : retirementClose.coversAll(closeSignals);
     if (!covered)
+      return covered.takeError();
+    if (!*covered)
       return graphError(llvm::Twine("retirement frontier does not causally ") +
                         "cover stream output #" + llvm::Twine(index));
   }
@@ -1894,8 +1961,10 @@ llvm::Error dataflow::validateFinalizedGraph(GraphOp graph) {
 
   for (mlir::Operation &op : entry.without_terminator()) {
     if (auto gate = llvm::dyn_cast<dataflow::GateOp>(op)) {
-      bool covered = retirementClose.covers(gate.getAfterCond());
-      if (!covered) {
+      auto covered = retirementClose.covers(gate.getAfterCond());
+      if (!covered)
+        return covered.takeError();
+      if (!*covered) {
         std::string message =
             "retirement frontier does not cover close/reset of "
             "'dataflow.gate'";
@@ -1913,9 +1982,10 @@ llvm::Error dataflow::validateFinalizedGraph(GraphOp graph) {
     cardinality.collectStreamCloseSignals(closeSignal, sourceCloses);
     if (sourceCloses.empty())
       sourceCloses.push_back(closeSignal);
-    if (!llvm::all_of(sourceCloses, [&](mlir::Value signal) {
-          return retirementClose.covers(signal);
-        }))
+    auto covered = retirementClose.coversAll(sourceCloses);
+    if (!covered)
+      return covered.takeError();
+    if (!*covered)
       return graphError(
           llvm::Twine("retirement frontier does not cover close/reset of '") +
           op.getName().getStringRef() + "'");
