@@ -24,6 +24,24 @@ from .memory import (
 from .sampling import require_sampling_source
 
 
+class CorrectionTrainingInputError(ValueError):
+    """A training setting that correction training refuses."""
+
+
+def configured_minibatch_size(config, minibatch_size=None):
+    """The configured minibatch size, which no update may override.
+
+    The learner passes, the epoch padding, and the host memory plan all count
+    rows per configured minibatch.
+    """
+    if minibatch_size is not None and minibatch_size != config.minibatch_size:
+        raise CorrectionTrainingInputError(
+            f"correction PPO minibatches use the configured size {config.minibatch_size}, "
+            f"not {minibatch_size}"
+        )
+    return config.minibatch_size
+
+
 def require_complete_episodes(episodes):
     for episode in episodes:
         if (
@@ -183,8 +201,7 @@ class WholeEpisodeLearnerGroup(LearnerGroup):
     def update(self, *, episodes=None, minibatch_size=None, **kwargs):
         if episodes is None:
             raise ValueError("correction PPO updates require sampled episodes")
-        if minibatch_size is not None and minibatch_size != self.config.minibatch_size:
-            raise ValueError("correction PPO minibatches must use the configured size")
+        minibatch_size = configured_minibatch_size(self.config, minibatch_size)
         if self.check_cursor_available is not None:
             self.check_cursor_available()
         require_complete_episodes(episodes)
@@ -192,13 +209,13 @@ class WholeEpisodeLearnerGroup(LearnerGroup):
         # Refuse before any shard is serialized, so that no learner starts.
         LEARNER_HOST_MEMORY.check(episodes, shards, rebuilt_pass_rows(self.config))
         padded_rows = max(
-            (epoch_rows(sum(map(len, shard)), self.config.minibatch_size) for shard in shards),
+            (epoch_rows(sum(map(len, shard)), minibatch_size) for shard in shards),
             default=0,
         )
         return super().update(
             training_data=_WholeEpisodeTrainingData(
                 episodes=episodes, shards=shards, padded_rows=padded_rows
             ),
-            minibatch_size=self.config.minibatch_size,
+            minibatch_size=minibatch_size,
             **kwargs,
         )

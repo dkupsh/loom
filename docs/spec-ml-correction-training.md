@@ -545,7 +545,9 @@ micro-batch. A learner without a CUDA device computes a minibatch at once,
 and its value passes hold at most one minibatch's rows each. Correction
 training refuses a minibatch size below one, which RLlib would read as one
 minibatch of the whole batch: the passes, the epoch padding, and the host
-memory plan all count rows per minibatch.
+memory plan all count rows per minibatch. For the same reason, an update of
+the learner group or of one correction learner uses the configured
+minibatch size and refuses any other.
 Micro-batches hold only real transitions; padding rows contribute no loss
 and are never computed, except one masked row on a rank that holds only
 padding, so that its distributed gradient reduction still runs.
@@ -700,7 +702,9 @@ env runner refuses `episodes_to_numpy=False`, whose episodes it would not
 encode. Where every learner builds its connector, the configuration refuses
 a custom learner connector, and every learner refuses a callable
 `policies_to_train`, which would read the batch before its rows are
-materialized; there is one correction policy to train.
+materialized; there is one correction policy to train. A full checkpoint
+restore refuses a saved learner state with such a filter before it applies
+any learner state, since RLlib's learner restore installs the saved filter.
 
 When acting, the env runner's RLModule scores anchors, samples one, obtains
 that anchor's candidate set from `loomml._core` on the observation copy, and

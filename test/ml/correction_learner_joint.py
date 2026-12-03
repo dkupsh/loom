@@ -366,6 +366,11 @@ def sample_episode(module, observation, rewards, quality, *, episode_index=None)
         if episode_index is not None:
             row["global"] = row["global"].copy()
             row["global"][:2] = episode_index, t
+            # Each step changes one node's overuse, so an encoded episode
+            # stores its later observations as deltas.
+            overuse = observation["node_overuse"].copy()
+            overuse[0] = t
+            row["node_overuse"] = overuse.view(RaggedArray)
         observations.append(row)
     tensors = [
         {key: torch.from_numpy(column) for key, column in row.items()}

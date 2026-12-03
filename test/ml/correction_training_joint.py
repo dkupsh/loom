@@ -6,6 +6,7 @@ import os
 import time
 from pathlib import Path
 import sys
+import weakref
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -20,6 +21,7 @@ if __name__ == "__main__":
 import psutil
 import ray
 import torch
+import ray.rllib.core.learner.torch.torch_learner as torch_learner
 from ray.rllib.algorithms.ppo.torch.ppo_torch_learner import PPOTorchLearner
 from ray.rllib.core import DEFAULT_MODULE_ID
 from ray.rllib.core.columns import Columns
@@ -34,7 +36,7 @@ from loomml.rllib.correction.gradient_channels import OUTCOME_CHANNELS
 from loomml.rllib.correction import memory
 from loomml.rllib.correction.connectors import balanced_shards
 from loomml.rllib.correction.memory import HostMemoryBudget, LearnerMemoryError
-from loomml.rllib.correction.observation_deltas import encode_episode_observations
+from loomml.rllib.correction.observation_deltas import ColumnDelta, encode_episode_observations
 from loomml.rllib.correction.learner import (
     PPO_LOSS_WEIGHTING,
     CorrectionPPOTorchLearner,
@@ -275,6 +277,11 @@ def check_update(config):
             encode_episode_observations(episode)
             episodes.append(episode)
 
+        assert any(
+            isinstance(row, ColumnDelta)
+            for episode in episodes for row in episode.observations.data["node_overuse"]
+        )
+
         # The host budget holds the stored batch's copies and one rebuilt pass
         # per learner. One byte less is refused before any shard is built, so
         # neither learner computes anything; the exact budget trains.
@@ -322,6 +329,86 @@ def check_update(config):
         return episodes
     finally:
         group.shutdown()
+
+
+class _PassLifetimes:
+    """Record, on one learner, rebuilt rows that outlive their pass.
+
+    Each materialized row is weakly referenced with its pass. When a pass
+    starts, a row of an earlier pass still alive is recorded. No garbage
+    collection runs, so a row that a reference cycle keeps counts as alive.
+    """
+
+    def __init__(self):
+        self.passes = Counter()
+        self.rebuilding = set()
+        self.live = []
+        self.outlived = []
+        self.current = None
+
+    def start(self, kind):
+        self.live = [(owner, row) for owner, row in self.live if row() is not None]
+        if self.live:
+            self.outlived.append((kind, sorted({owner for owner, _ in self.live})))
+        self.passes[kind] += 1
+        self.current = (kind, self.passes[kind])
+
+    def record(self, row):
+        self.rebuilding.add(self.current)
+        self.live.append((self.current, weakref.ref(row)))
+
+
+def _track_pass_lifetimes(learner):
+    tracker = learner.pass_lifetimes = _PassLifetimes()
+    materialize = ColumnDelta.materialize
+
+    def recorded(delta):
+        row = materialize(delta)
+        tracker.record(row)
+        return row
+
+    def starting(kind, copy):
+        def start(batch, device=None):
+            tracker.start(kind)
+            return copy(batch, device)
+        return start
+
+    ColumnDelta.materialize = recorded
+    memory.materialize_on_device = starting("value", memory.materialize_on_device)
+    torch_learner.materialize_on_device = starting("training", torch_learner.materialize_on_device)
+    # One row per part: a shard is several value parts and a minibatch
+    # several training micro-batches, so a part that outlives its pass is
+    # still alive when the next one starts.
+    memory.LearnerMemoryBudget.partition = lambda self, observations, rows, *args: [[row] for row in rows]
+
+
+def _pass_lifetimes(learner):
+    tracker = learner.pass_lifetimes
+    return Counter(kind for kind, _ in tracker.rebuilding), tracker.outlived
+
+
+def check_one_pass_rebuilt(config, episodes):
+    """Each learner releases a value part or a training micro-batch, and the
+    rows it rebuilt, before it builds the next."""
+    # One minibatch per rank, in episode order: the longer shard's later rows
+    # are consecutive value parts and consecutive micro-batches, each with
+    # rows to rebuild.
+    group = config.copy(copy_frozen=False).training(minibatch_size=4).build_learner_group(
+        spaces=_SPACES
+    )
+    try:
+        for result in group.foreach_learner(_track_pass_lifetimes):
+            result.get()
+        group.update(episodes=episodes, shuffle_batch_per_epoch=False)
+        receipts = [result.get() for result in group.foreach_learner(_pass_lifetimes)]
+    finally:
+        group.shutdown()
+    for _, outlived in receipts:
+        assert not outlived, outlived
+    assert any(
+        rebuilding["value"] >= 2 and rebuilding["training"] >= 2 for rebuilding, _ in receipts
+    ), receipts
+    print("Each learner held the rebuilt rows of one pass at a time", flush=True)
 
 
 _INJECTED = "injected on rank 0"
@@ -391,6 +478,7 @@ def main(fixture, scratch):
             include_dashboard=False, _temp_dir=f"/proc/{os.getpid()}/fd/{fd}/ray",
         )
         episodes = check_update(config)
+        check_one_pass_rebuilt(config, episodes)
         check_failures_end_the_learner_group(config, episodes)
     finally:
         ray.shutdown()

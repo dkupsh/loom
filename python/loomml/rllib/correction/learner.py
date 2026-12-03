@@ -18,7 +18,7 @@ from torch.nn import functional as F
 
 from loomml.env.correction import QUALITY_TARGET_PRESENT
 
-from .connectors import PadPPOEpoch
+from .connectors import CorrectionTrainingInputError, PadPPOEpoch, configured_minibatch_size
 from .diagnostics import GRADIENT_ROWS, log_memory
 from .gradient_channels import OUTCOME_CHANNELS, project_outcome_channels
 from .learner_diagnostics import log_learner_rows
@@ -41,10 +41,6 @@ _QUALITY = OutcomeChannel.QUALITY
 PPO_LOSS_WEIGHTING = "correction_ppo_loss_weighting"
 
 
-class CorrectionTrainingInputError(ValueError):
-    """A training setting that correction training refuses."""
-
-
 def validate_training_inputs(config):
     if config.gamma != 1:
         raise CorrectionTrainingInputError("correction training requires gamma = 1")
@@ -63,7 +59,16 @@ def validate_training_inputs(config):
             "correction training requires a positive minibatch size: its passes, "
             "padding, and host memory are planned per minibatch"
         )
-    if callable(config.policies_to_train):
+    require_trained_policies(config.policies_to_train)
+
+
+def require_trained_policies(policies_to_train):
+    """Refuse a policies_to_train filter, from the config or a learner state.
+
+    RLlib would call the filter with each minibatch, whose observations are
+    still delta-stored.
+    """
+    if callable(policies_to_train):
         raise CorrectionTrainingInputError(
             "correction training trains its one policy and refuses a policies_to_train "
             "filter, which would read the delta-stored observations"
@@ -228,6 +233,7 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
         padded_rows=None,
         _no_metrics_reduce=False,
     ):
+        minibatch_size = configured_minibatch_size(self.config, minibatch_size)
         # The learner group sends every remote learner the same padded row
         # count, so their epochs hold equal numbers of minibatches.
         (padding,) = self._learner_connector[PadPPOEpoch]
