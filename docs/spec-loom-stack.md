@@ -1025,8 +1025,10 @@ pinned dependencies:
     indefinitely;
   * chunked value computation, in which GAE computes the value function over
     consecutive parts of the batch that a connector argument supplies,
-    without gradients; and
-  * a configured timeout for the collectives between remote learners.
+    without gradients;
+  * a configured timeout for the collectives between remote learners; and
+  * learner compilation of every Torch module of a multi-module learner when
+    the learner compiles its training forward.
 
   The fork gitlink is the sole version owner for Ray. Install the release
   wheel for Ray core at the version declared in
