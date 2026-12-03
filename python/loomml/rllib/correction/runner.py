@@ -64,7 +64,6 @@ from .learner import (
     CorrectionPPOTorchLearner,
     validate_training_inputs,
 )
-from .memory import RUNNER_MEMORY
 from .module import CorrectionRLModule
 from .outcome_targets import (
     OUTCOME_PRIORS,
@@ -80,6 +79,7 @@ from .sampling import (
     require_sampling_curriculum,
     require_sampling_identity,
     require_sampling_source,
+    runner_memory,
     sampling_identity_metadata,
     seal_sampling,
 )
@@ -663,6 +663,20 @@ class CorrectionPPOConfig(PPOConfig):
     def checkpoint_blob_store(self):
         return self._checkpoint_blob_store
 
+    @property
+    def memory_per_env_runner(self):
+        # RLlib reads this for placement bundles and for every created,
+        # recreated, or restored runner, so each derives it from the sealed
+        # corpus and the current rollout fragment.
+        if self.sampling_seal is None:
+            return None
+        return runner_memory(self)
+
+    @memory_per_env_runner.setter
+    def memory_per_env_runner(self, value):
+        if value is not None:
+            raise ValueError("correction env runner memory derives from the sealed corpus")
+
     def checkpoint_provenance(self, *, blob_store):
         """Configure the independently provisioned Loom BlobStore for checkpoints."""
         store = Path(blob_store).resolve(strict=True)
@@ -675,16 +689,11 @@ class CorrectionPPOConfig(PPOConfig):
         """Adopt the corpus and bind the prepared curriculum before requesting resources."""
         if self.sampling_seal is not None:
             raise ValueError("correction sampling inputs are already sealed")
-        identity, directory, manifest, nodes = seal_sampling(
+        identity, directory, manifest = seal_sampling(
             corpus_directory, environment_config, curriculum
         )
         priors = outcome_priors_from_manifest(manifest)
         self.rl_module(model_config={**self.model_config, OUTCOME_PRIORS: priors})
-        # Placement and every recreated runner reserve this memory, sized for
-        # the rollout fragment configured before sealing.
-        self.env_runners(memory_per_env_runner=RUNNER_MEMORY.reservation(
-            nodes, self.get_rollout_fragment_length()
-        ))
         self._sampling_seal = identity
         self._sampling_corpus_directory = directory
         return self

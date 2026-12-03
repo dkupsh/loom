@@ -12,6 +12,7 @@ from loomml.train.corpus import CorrectionCorpus, Split
 
 from .curriculum import CorrectionCurriculum, CurriculumStage
 from .cursors import call_episode_cursor
+from .memory import RUNNER_MEMORY, RunnerFootprint
 
 
 class CorrectionCurriculumBinding(
@@ -80,7 +81,15 @@ def adopt_sampling_source(identity, directory):
     return view, adopted, manifest
 
 
-# Each driver verifies source bytes before caching the derived curriculum.
+@dataclass(frozen=True)
+class VerifiedSource:
+    """What a process derives from one verified Train corpus."""
+
+    curriculum: CorrectionCurriculum
+    runner: RunnerFootprint
+
+
+# Each process verifies source bytes before caching what it derives from them.
 _verified_sources = {}
 
 
@@ -90,25 +99,34 @@ def register_sampling_source(identity, directory, *, environment_identity=None):
     view, corpus, manifest = adopt_sampling_source(identity, directory)
     if environment_identity is not None and environment_identity != view.identity:
         raise ValueError("correction environment config differs from the adopted corpus")
-    _verified_sources[identity, directory] = CorrectionCurriculum(manifest)
-    return view, corpus, manifest
+    _verified_sources[identity, directory] = VerifiedSource(
+        CorrectionCurriculum(manifest), runner_footprint(view, corpus, manifest)
+    )
+    return manifest
 
 
-def largest_root_nodes(view, corpus, manifest):
-    """Graph nodes of the largest Train problem's initial observation.
+def runner_footprint(view, corpus, manifest):
+    """The facts of a Train corpus that bound its env runners' memory.
 
     Roots of one problem share its graph up to the traversal nodes of their
     routes, so one root per problem, the first by digest, measures it.
     """
+    rows = codec.decode_json(manifest.canonical_bytes)["admitted"]
     roots = {}
-    for row in sorted(codec.decode_json(manifest.canonical_bytes)["admitted"],
-                      key=lambda row: row["root_file_sha256"]):
+    for row in sorted(rows, key=lambda row: row["root_file_sha256"]):
         roots.setdefault(codec.canonical_bytes(row["problem"]), row["root_file_sha256"])
     environment = native.Environment(
         view, corpus, native.Split.TRAIN, native.EpisodeId(0, 0, 0, 0), view.identity
     )
-    return max(
-        len(environment.reset(codec.hex_digest(root))[0]["node_kind"]) for root in roots.values()
+    nodes = {
+        problem: len(environment.reset(codec.hex_digest(root))[0]["node_kind"])
+        for problem, root in roots.items()
+    }
+    return RunnerFootprint(
+        nodes=max(nodes.values()),
+        episode_steps=max(view.step_limit(row["anchor_count"]) for row in rows),
+        problem_nodes=sum(nodes.values()),
+        root_nodes=sum(nodes[codec.canonical_bytes(row["problem"])] for row in rows),
     )
 
 
@@ -118,10 +136,8 @@ def seal_sampling(corpus_directory, environment_config, curriculum):
     identity = encode_sampling_identity(curriculum)
     environment_identity = native.EnvironmentView.project(environment_config).identity
     directory = str(Path(corpus_directory).resolve(strict=True))
-    view, corpus, manifest = register_sampling_source(
-        identity, directory, environment_identity=environment_identity
-    )
-    return identity, directory, manifest, largest_root_nodes(view, corpus, manifest)
+    manifest = register_sampling_source(identity, directory, environment_identity=environment_identity)
+    return identity, directory, manifest
 
 
 def require_sampling_identity(config):
@@ -144,7 +160,15 @@ def require_sampling_source(config):
 
 def require_sampling_curriculum(config):
     directory = require_sampling_source(config)
-    return _verified_sources[config.sampling_seal, directory]
+    return _verified_sources[config.sampling_seal, directory].curriculum
+
+
+def runner_memory(config):
+    """Ray `memory` bytes for each env runner of a sealed correction config."""
+    directory = require_sampling_source(config)
+    footprint = _verified_sources[config.sampling_seal, directory].runner
+    # RLlib gives the first runner the largest share of an automatic fragment.
+    return RUNNER_MEMORY.reservation(footprint, config.get_rollout_fragment_length(1))
 
 
 @dataclass(frozen=True, slots=True)

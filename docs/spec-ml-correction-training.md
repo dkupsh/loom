@@ -663,15 +663,24 @@ complete-episode quota cannot discard a sibling trajectory. The runner
 copies every member of each reset and transition observation before RLlib
 stores it in an episode.
 
-Each runner reserves Ray `memory` for what it holds. When it seals
-sampling, the driver resets one root of each Train problem, the first by
-root digest, and takes the largest initial observation's node count.
-`RUNNER_MEMORY` owns the measured bytes per node of the retained forward
-and per node of each sample row. With the rollout fragment length
-configured when sampling is sealed, they turn this count into the
-reservation, which `seal_sampling` sets as `memory_per_env_runner`. Placement bundles and every created or recreated
-runner actor carry it, so the number of runners that one node holds is
-bounded by its Ray memory as well as by its CPUs.
+Each runner reserves Ray `memory` for what it holds: its largest forward's
+retained working set, every observation of the episodes one sample
+returns, and its adopted corpus. Each process that verifies a sampling
+source derives the runner footprint of its Train corpus: the largest
+initial observation's node count, from one root of each problem, the first
+by root digest; the longest episode, from each admitted root's step limit,
+which the environment view computes from the root's anchor count; and the
+graph nodes summed over its problems and over its roots by problem. A sample adds complete episodes until it reaches the
+rollout fragment length F, so it holds at most 2(F - 1) + L + 1
+observations, where L is the longest step limit. `RUNNER_MEMORY` owns the
+measured bytes per node of the retained forward, per node of each held
+observation, and per problem node and per root node of the adopted corpus.
+`CorrectionPPOConfig.memory_per_env_runner` derives the reservation from
+the footprint and the current fragment whenever RLlib reads it, so
+placement bundles and every created, recreated, or restored runner actor
+carry the same reservation; a configured value is refused. The number of
+runners that one node holds is then bounded by its Ray memory as well as
+by its CPUs.
 
 When acting, the env runner's RLModule scores anchors, samples one, obtains
 that anchor's candidate set from `loomml._core` on the observation copy, and

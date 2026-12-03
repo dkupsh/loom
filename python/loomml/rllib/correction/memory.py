@@ -302,25 +302,56 @@ class ValueBatches:
 
 
 @dataclass(frozen=True)
-class RunnerMemory:
-    """Host memory that one CPU env runner holds, linear in its largest graph.
+class RunnerFootprint:
+    """The Train corpus facts that bound one env runner's host memory."""
 
-    A runner keeps its largest policy forward's pages between steps, and it
-    holds a sample's observations until it returns them, each row at most the
-    largest graph.
+    # Graph nodes of the largest initial observation.
+    nodes: int
+    # The longest step limit of any admitted root's episode.
+    episode_steps: int
+    # Graph nodes summed over the corpus's problems, and over its roots by
+    # each root's problem.
+    problem_nodes: int
+    root_nodes: int
+
+
+@dataclass(frozen=True)
+class RunnerMemory:
+    """Host memory that one CPU env runner holds.
+
+    A runner keeps its largest policy forward's pages between steps, holds
+    each observation of the episodes one sample returns, each at most the
+    largest graph, and holds its adopted corpus: each problem's frozen model
+    and each root's prepared start.
     """
 
     node_bytes: float
-    sample_node_bytes: float
+    observation_node_bytes: float
+    problem_node_bytes: float
+    root_node_bytes: float
 
-    def reservation(self, nodes, rows):
-        """Ray `memory` bytes for a runner whose samples hold `rows` rows of
-        graphs of at most `nodes` nodes."""
-        return ceil(nodes * (self.node_bytes + self.sample_node_bytes * rows))
+    def reservation(self, footprint, fragment_steps):
+        """Ray `memory` bytes for a runner sampling `fragment_steps` steps per call."""
+        # A sample adds whole episodes until it reaches the fragment: fewer
+        # than `fragment_steps` steps before its last episode, each episode at
+        # least one step and one observation more than its steps, then one
+        # episode of at most `episode_steps` steps.
+        observations = 2 * (fragment_steps - 1) + footprint.episode_steps + 1
+        return ceil(
+            footprint.nodes * (self.node_bytes + self.observation_node_bytes * observations)
+            + self.problem_node_bytes * footprint.problem_nodes
+            + self.root_node_bytes * footprint.root_nodes
+        )
 
 
-# Least-squares fits of the peak resident bytes of a real two-thread env
-# runner process over 104k to 427k graph nodes, with retained heap pages, at
-# 8 and 64 sample rows, scaled up so that no measured runner exceeds its
-# model. Complete episodes carry a sample a few rows past its fragment.
-RUNNER_MEMORY = RunnerMemory(node_bytes=32000.0, sample_node_bytes=240.0)
+# Peak resident bytes of real two-thread env runner processes with retained
+# heap pages, over 234k- and 427k-node Train corpora at 10 to 84 held
+# observations, less each corpus's measured adoption, and the adoption of
+# one to eight roots of a 234k-node problem, scaled up so that no measured
+# runner or adoption exceeds its model.
+RUNNER_MEMORY = RunnerMemory(
+    node_bytes=16000.0,
+    observation_node_bytes=200.0,
+    problem_node_bytes=9000.0,
+    root_node_bytes=250.0,
+)
