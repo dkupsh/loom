@@ -750,16 +750,23 @@ Each process that resumes a checkpoint verifies it once through
 in-place restore in the trial actor before Tune resets its counters, and a
 full `restore_from_path` before it loads any state. A resumed Tune trial is
 therefore verified twice in total, once by the `restore_correction_tuner`
-driver and once by its trial actor. That call runs the seal's checks
+driver and once by its trial actor. A fresh trial actor also reads its
+Train split once when it constructs the algorithm, before Tune calls
+restore; a driver's `from_checkpoint` reuses the curriculum its verification
+cached and reads the source once. That call runs the seal's checks
 again, the Validation receipt and start files included, even in a process
 that checked the source earlier. It checks the source the restoring config
 names, or the checkpoint's saved config when none is given, and always
 requires the saved config to record its start directory. Every split is
 checked against the one manifest snapshot whose corpus digest matched the
 seal, so a corpus republished during the check cannot mix splits.
-`from_checkpoint` passes the verified snapshot to RLlib's nested
-`restore_from_path` as a restore argument, and Tune's restore binds it to
-the restoring algorithm's `load_checkpoint`; neither verifies it again. A
+Only a resume verification can feed a resume. The verified snapshot records
+the source a resume verification checked, and records none for any other
+verification. `from_checkpoint` constructs the algorithm and Tune's restore
+uses the restoring one; each holds the snapshot in that algorithm's private
+slot until RLlib's nested `restore_from_path` of that snapshot takes it.
+That restore refuses, before it changes any state, a snapshot whose recorded
+source differs from the algorithm's own, and does not verify it again. A
 selective component restore and `warm_start_from_checkpoint` authenticate
 the checkpoint with `resume=False`: they continue no saved run and do not
 recheck the start receipts. Each env runner restores the Train starts itself
@@ -774,8 +781,9 @@ runners after each update.
 Use `loomml.rllib.correction.tuner.restore_correction_tuner` to resume a
 correction Tune experiment. This is the supported restore entry point. It
 reads the latest experiment snapshot and, before invoking Tune, verifies
-each checkpoint that a trial will resume, its source included. It then
-checks each remaining source of a saved trial config once. An
+each checkpoint that a trial will resume. It checks each distinct source of
+the saved trial configs once: within the first checkpoint verification that
+names it, or afterwards when no resumed checkpoint names it. An
 invalid source raises `CorrectionTuneRestoreError`, or
 `CorrectionRunFormatError` for a saved config that records no start
 directory, and leaves the experiment snapshot files unchanged. Restore access to the original sealed corpus, or

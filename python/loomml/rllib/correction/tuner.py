@@ -82,8 +82,9 @@ def restore_correction_tuner(
         if not isinstance(trials, list) or not trials:
             raise ValueError("experiment snapshot contains no saved trials")
 
-        # Each resumed checkpoint's verification checks its source. Other
-        # sources are checked once each after every checkpoint is verified.
+        # Every resumed checkpoint is verified, and each distinct source is
+        # checked once: by the first checkpoint verification that names it,
+        # or afterwards when no resumed checkpoint names it.
         checked, unchecked = set(), {}
         for trial_json, runtime_metadata in trials:
             # Verify the plain JSON seal and BlobStore before decoding Tune objects.
@@ -116,9 +117,9 @@ def restore_correction_tuner(
                 continue
             with require_correction_checkpoint(
                 checkpoint.path, checkpoint.filesystem, config=config,
-                blob_store=trusted_store, resume=True,
+                blob_store=trusted_store, resume=True, checked_sources=checked,
             ):
-                checked.add(source)
+                pass
         for source, context in unchecked.items():
             if source not in checked:
                 check_run_source(*source)

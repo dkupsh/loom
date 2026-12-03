@@ -72,7 +72,12 @@ class CheckpointProvenance:
 
 @dataclass(frozen=True, slots=True)
 class VerifiedCorrectionCheckpoint:
-    """An authenticated snapshot and the exact weights to be restored or exported."""
+    """An authenticated snapshot and the exact weights to be restored or exported.
+
+    `resume_source` is the sealed source a resume verification checked, and
+    None for any other verification. Only a snapshot verified for resume
+    may feed a full restore.
+    """
 
     _directory: TemporaryDirectory
     provenance: CheckpointProvenance
@@ -80,6 +85,7 @@ class VerifiedCorrectionCheckpoint:
     weights_digest: str
     saved_config: dict
     learner_state: dict
+    resume_source: tuple | None
 
     @property
     def path(self):
@@ -344,7 +350,8 @@ def _require_resume_state(state):
         raise CorrectionCheckpointError("full correction checkpoint requires PPO control state")
 
 
-def _verify_checkpoint_states(root, files, seal, config, weights_digest, *, resume):
+def _verify_checkpoint_states(root, files, seal, config, weights_digest, *, resume,
+                              checked_sources):
     constructor = root / Checkpointable.CLASS_AND_CTOR_ARGS_FILE_NAME
     algorithm = _state_file(root, Algorithm.STATE_FILE_NAME)
     training = _state_file(root / COMPONENT_TRAINING_STATE)
@@ -385,19 +392,30 @@ def _verify_checkpoint_states(root, files, seal, config, weights_digest, *, resu
     if learner_weights_digest(weights) != weights_digest:
         raise CorrectionCheckpointError("checkpoint learner weights differ from the published identity")
     learner_state = decoded[learner]
-    if resume:
-        _require_resume_state(learner_state)
-        # A resume continues the saved run, so the saved config must record
-        # its start directory whichever config names the source.
-        saved_start_directory(saved_config)
-        # Every resume verifies here once. The source must still admit the
-        # Train and Validation starts its learners and ranking restore.
-        check_run_source(*saved_sampling_source(saved_config if config is None else config))
-    return saved_config, weights, learner_state
+    if not resume:
+        return saved_config, weights, learner_state, None
+    _require_resume_state(learner_state)
+    # A resume continues the saved run, so the saved config must record its
+    # start directory whichever config names the source.
+    saved_start_directory(saved_config)
+    # The source must still admit the Train and Validation starts that the
+    # learners and Validation ranking restore.
+    source = saved_sampling_source(saved_config if config is None else config)
+    if checked_sources is None or source not in checked_sources:
+        check_run_source(*source)
+        if checked_sources is not None:
+            checked_sources.add(source)
+    return saved_config, weights, learner_state, source
 
 
-def require_correction_checkpoint(path, filesystem=None, *, config=None, blob_store=None, resume=False):
-    """Authenticate every payload byte before decoding any checkpoint state."""
+def require_correction_checkpoint(path, filesystem=None, *, config=None, blob_store=None, resume=False,
+                                  checked_sources=None):
+    """Authenticate every payload byte before decoding any checkpoint state.
+
+    A resume verification also checks the run's source. A caller verifying
+    several checkpoints passes one `checked_sources` set, so each distinct
+    source is checked once across those calls.
+    """
     try:
         path, filesystem = resolve_checkpoint_path(path, filesystem)
         if blob_store is None and config is not None:
@@ -420,11 +438,13 @@ def require_correction_checkpoint(path, filesystem=None, *, config=None, blob_st
             snapshot = Path(directory.name)
             _copy_authenticated_payload(path, filesystem, snapshot, files)
             (snapshot / CHECKPOINT_MANIFEST).write_bytes(raw)
-            saved_config, weights, learner_state = _verify_checkpoint_states(
+            saved_config, weights, learner_state, resume_source = _verify_checkpoint_states(
                 snapshot, files, seal, config, weights_digest, resume=resume,
+                checked_sources=checked_sources,
             )
             return VerifiedCorrectionCheckpoint(
                 directory, provenance, weights, weights_digest, saved_config, learner_state,
+                resume_source,
             )
         except BaseException:
             directory.cleanup()

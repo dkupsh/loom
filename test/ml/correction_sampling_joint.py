@@ -73,7 +73,7 @@ from loomml.rllib.correction.distribution import CANDIDATE_SET, CorrectionAction
 from loomml.rllib.correction.learner import PPO_LOSS_WEIGHTING, CorrectionPPOTorchLearner
 from loomml.rllib.correction.module import CorrectionRLModule
 from loomml.rllib.correction.runner import CorrectionEnvRunner, CorrectionPPO, CorrectionPPOConfig
-from loomml.rllib.correction import sampling, training_state
+from loomml.rllib.correction import sampling
 from loomml.rllib.correction.sampling import CorrectionCurriculumBinding
 from loomml.rllib.correction.training_state import (
     CHECKPOINT_MANIFEST,
@@ -631,6 +631,14 @@ def check_training(scratch, native_config, other_config, binding, roots):
         weights = algo.learner_group.get_weights()[DEFAULT_MODULE_ID]
         iteration = algo.training_iteration
         check_failed_learner_restore(algo, checkpoint, learner_weights_digest(weights))
+        # A successful restore clears the failed-restore flag. Then move the
+        # curriculum window away from the checkpoint's, so a refused resume
+        # that installed any saved state would change it.
+        algo.restore_from_path(checkpoint)
+        assert not algo._checkpoint_restore_failed
+        curriculum = algo.curriculum_state.get_state()
+        moved = [not success for success in curriculum["window"]] or [True]
+        algo.curriculum_state.set_state({**curriculum, "window": moved})
         # Tune's Trainable.restore would reset this counter.
         assert algo.iteration > 0
         for resume in (lambda: algo.restore_from_path(checkpoint),
@@ -960,12 +968,12 @@ def check_reporting(algo, directory, root):
 
 
 def checked_once(resume):
-    """A resume checks its source once; its nested RLlib restore adopts that
-    verified snapshot."""
-    with patch.object(training_state, "check_run_source",
-                      wraps=training_state.check_run_source) as check:
+    """A resume reads its source once, including the algorithm's own setup;
+    its nested RLlib restore adopts that verified snapshot."""
+    with patch.object(sampling, "_open_sealed_corpus",
+                      wraps=sampling._open_sealed_corpus) as read:
         result = resume()
-    assert check.call_count == 1, check.call_count
+    assert read.call_count == 1, read.call_count
     return result
 
 
