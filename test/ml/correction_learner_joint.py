@@ -580,7 +580,14 @@ def check_accumulation_equivalence(config):
     reference = config.build_learner(spaces=spaces)
     reference.module[mid].unwrapped().load_state_dict(module.state_dict())
     accumulated = config.build_learner(spaces=spaces)
+    # Fresh learners share a weights sequence number, at which RLlib keeps the
+    # module, so recorded episodes still name the weights that acted them.
+    initial = deepcopy(accumulated.module[mid].unwrapped().state_dict())
+    assert any(not torch.equal(weight, initial[name]) for name, weight in module.state_dict().items())
     accumulated.set_state(reference.get_state())
+    for name, weight in accumulated.module[mid].unwrapped().state_dict().items():
+        assert torch.equal(weight, initial[name]), name
+    accumulated.module[mid].unwrapped().load_state_dict(module.state_dict())
 
     whole = _updated(reference, episodes, None)
     # A device that plans for about one and a half of the larger rows beside
@@ -709,14 +716,20 @@ def check_partial_update_is_terminal(config):
             assert "injected after the first step" in str(error), error
         else:
             raise AssertionError("the injected failure did not end the update")
-    for _ in range(2):
+    # Neither a later update nor a checkpoint can start from the partial update.
+    for attempt in (
+        lambda: learner.update(episodes=deepcopy(episodes), minibatch_size=2, num_epochs=1,
+                               timesteps=timesteps),
+        lambda: learner.update(episodes=deepcopy(episodes), minibatch_size=2, num_epochs=1,
+                               timesteps=timesteps),
+        learner.get_state,
+    ):
         try:
-            learner.update(episodes=deepcopy(episodes), minibatch_size=2, num_epochs=1,
-                           timesteps=timesteps)
+            attempt()
         except PartialUpdateError as error:
             assert "injected after the first step" in str(error), error
         else:
-            raise AssertionError("the learner accepted an update after a partial update")
+            raise AssertionError("the learner used its state after a partial update")
 
 if __name__ == "__main__":
     fixture, scratch = map(Path, sys.argv[2:])

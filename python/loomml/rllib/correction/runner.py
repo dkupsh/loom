@@ -44,6 +44,7 @@ from ray.tune.result import STDERR_FILE, STDOUT_FILE, TRIAL_INFO
 
 from .connectors import (
     PadPPOEpoch,
+    StaleEpisodesError,
     WholeEpisodeLearnerGroup,
     WholeEpisodeLossMask,
     require_complete_episodes,
@@ -56,7 +57,11 @@ from .curriculum_callbacks import (
     CorrectionCurriculumCallbacks,
     CorrectionCurriculumState,
 )
-from .diagnostics import AddCorrectionDiagnosticGroups, CorrectionDiagnosticsCallbacks
+from .diagnostics import (
+    SKIPPED_UPDATES,
+    AddCorrectionDiagnosticGroups,
+    CorrectionDiagnosticsCallbacks,
+)
 from .learner import (
     PPO_LOSS_WEIGHTING,
     _KL_COEFFICIENT_FLOOR,
@@ -104,6 +109,9 @@ from .training_state import (
 
 
 _WARM_START_REQUIRED = "use warm_start_from_checkpoint to restore correction module weights"
+# Weight syncs and resamples after a training step skips its update for
+# stale episodes, before the step raises the shortage.
+STALE_SAMPLE_RETRIES = 2
 
 
 def _require_separate_validation(config):
@@ -382,8 +390,13 @@ class CorrectionPPO(PPO):
                     for name, digest in expected.items():
                         if optimizer_state_digest(learner._named_optimizers[name].state_dict()) != digest:
                             raise CorrectionCheckpointError(f"restored optimizer {name!r} differs from the checkpoint")
+                # RLlib keeps the module of a state whose weights sequence
+                # number is not above the learner's.
                 module = learner.module[DEFAULT_MODULE_ID].unwrapped()
                 module.set_state(weights)
+                if state is not None:
+                    # The verified learner state replaces a partial update.
+                    learner._partial_update = None
                 return learner_weights_digest(module.state_dict())
             except Exception as error:
                 # A raised learner error would end the learner group. Report the
@@ -527,7 +540,22 @@ class CorrectionPPO(PPO):
         self._require_usable_checkpoint_state()
         self.episode_cursors.require_available()
         try:
-            super().training_step()
+            for retry in range(STALE_SAMPLE_RETRIES + 1):
+                try:
+                    super().training_step()
+                    return
+                except StaleEpisodesError as shortage:
+                    # No learner started, so the step skips its update.
+                    self.metrics.log_value(SKIPPED_UPDATES, 1, reduce="sum")
+                    if retry == STALE_SAMPLE_RETRIES:
+                        raise StaleEpisodesError(
+                            f"{shortage}, after {STALE_SAMPLE_RETRIES} weight syncs and resamples"
+                        ) from shortage
+                # A runner that Ray restarted after the last sync acts with its
+                # constructor weights until the learners' weights reach it.
+                self.env_runner_group.sync_weights(
+                    from_worker_or_learner_group=self.learner_group, inference_only=True,
+                )
         finally:
             # RLlib can treat a runner failure during sampling as a missing
             # batch. The shared cursor is the authority on whether to proceed.

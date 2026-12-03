@@ -578,8 +578,10 @@ arcs it held; unlike a refused admission, it can follow the optimizer steps
 of earlier minibatches. The failure is terminal for the learner
 group and fails the training run. A local learner whose update fails after
 an optimizer step holds a partial update, which the iteration's weight
-sync never sent to the env runners; every later update of that learner
-raises a `PartialUpdateError`. The run resumes from its last checkpoint
+sync never sent to the env runners; every later update of that learner,
+and every read of its state, including a checkpoint save, raises a
+`PartialUpdateError`. Only a full verified checkpoint restore replaces the
+partial update; a warm start keeps its optimizer state and is refused. The run resumes from its last checkpoint
 through `restore_correction_tuner`, as in [Checkpoints](#checkpoints); each
 restored learner owns its optimizer state. The correction learner refuses
 asynchronous updates and learner calls with a timeout or returning object
@@ -720,14 +722,21 @@ therefore accept episodes by provenance. A runner records the weights
 sequence number of every step it acts, under RLlib's `weights_seq_no`
 column. The learners' sequence starts at 1, so a runner's constructor
 weights, numbered 0, never match it; a checkpoint restore or warm start
-installs the learners' number together with their weights. A learner given
-a state adopts its module whatever the state's number, which RLlib would
-otherwise skip at a number not above the learner's own. Before sharding
-a batch, the learner group keeps only the episodes whose every step was
-acted with the learners' current number, and counts the rest under
-`correction_stale_episodes`. A restarted runner's episodes are dropped, and
-the update's weight sync repairs the runner. A batch with no current
-episode is a `StaleEpisodesError`.
+installs the learners' number together with their weights. Any other
+learner state keeps RLlib's rule: its module replaces the learner's only
+at a higher number, so equal numbers always name the same weights; the
+checkpoint restore and warm start install their verified module directly.
+Before sharding a batch, the learner group keeps only the episodes whose
+every step was acted with the learners' current number, and counts the
+rest under `correction_stale_episodes`. A restarted runner's episodes are
+dropped, and the update's weight sync repairs the runner. When the current
+episodes are fewer than one per learner, at least one with a local
+learner, while the sampled ones were not, the group raises a
+`StaleEpisodesError` before any learner starts. The training step then
+skips its update, counts it under `correction_skipped_updates`, sends the
+learners' weights to every runner, and samples again, up to
+`STALE_SAMPLE_RETRIES` times; a shortage after the last retry fails the
+step with `StaleEpisodesError`.
 
 Use `loomml.rllib.correction.tuner.restore_correction_tuner` to resume a
 correction Tune experiment. This is the supported restore entry point. It

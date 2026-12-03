@@ -58,7 +58,11 @@ from loomml.env.correction import (
     ROOT_SHA256,
     VIOLATIONS,
 )
-from loomml.rllib.correction.connectors import WholeEpisodeLearnerGroup, whole_episode_ppo_loss
+from loomml.rllib.correction.connectors import (
+    StaleEpisodesError,
+    WholeEpisodeLearnerGroup,
+    whole_episode_ppo_loss,
+)
 from loomml.rllib.correction.curriculum import CorrectionCurriculum, CurriculumBand, CurriculumStage
 from loomml.rllib.correction.curriculum_callbacks import (
     COMPONENT_CURRICULUM,
@@ -69,10 +73,20 @@ from loomml.rllib.correction.cursors import (
     CorrectionCursorServiceError,
     CorrectionEpisodeCursors,
 )
+from loomml.rllib.correction.diagnostics import SKIPPED_UPDATES, STALE_EPISODES
 from loomml.rllib.correction.distribution import CANDIDATE_SET, CorrectionActionDistribution
-from loomml.rllib.correction.learner import PPO_LOSS_WEIGHTING, CorrectionPPOTorchLearner
+from loomml.rllib.correction.learner import (
+    PPO_LOSS_WEIGHTING,
+    CorrectionPPOTorchLearner,
+    PartialUpdateError,
+)
 from loomml.rllib.correction.module import CorrectionRLModule
-from loomml.rllib.correction.runner import CorrectionEnvRunner, CorrectionPPO, CorrectionPPOConfig
+from loomml.rllib.correction.runner import (
+    STALE_SAMPLE_RETRIES,
+    CorrectionEnvRunner,
+    CorrectionPPO,
+    CorrectionPPOConfig,
+)
 from loomml.rllib.correction import sampling
 from loomml.rllib.correction.sampling import CorrectionCurriculumBinding
 from loomml.rllib.correction.training_state import (
@@ -952,7 +966,10 @@ def check_reporting(algo, directory, root):
 
 
 def check_partial_batch_refusal(config, storage, checkpoint, weights):
-    target = config.copy().env_runners(num_env_runners=2).learners(num_learners=0)
+    # The audit learner reduces across two ranks; this run trains on one.
+    target = config.copy().env_runners(num_env_runners=2).learners(
+        num_learners=0, learner_class=CorrectionPPOTorchLearner
+    )
     algo = CorrectionPPO(config=target, storage=storage)
     try:
         assert "logical runner slots differ" in expect_refusal(
@@ -963,12 +980,21 @@ def check_partial_batch_refusal(config, storage, checkpoint, weights):
         curriculum_state = algo.curriculum_state.get_state()
         corpus = sampling.parse_sampling_identity(config.sampling_seal).corpus_digest
         def stale_runner_weights(runner):
-            runner.set_state({WEIGHTS_SEQ_NO: 10_000})
-            return runner.module.get_state()
+            weights = runner.module.get_state()
+            runner.set_state({COMPONENT_RL_MODULE: weights, WEIGHTS_SEQ_NO: 10_000})
+            assert runner._weights_seq_no == 10_000
+            return weights
 
         before = algo.env_runner_group.foreach_env_runner(stale_runner_weights)
         algo.warm_start_from_checkpoint(checkpoint)
         after = algo.env_runner_group.foreach_env_runner(lambda runner: runner.module.get_state())
+        # The runners adopt the learners' lower sequence number with their weights.
+        learner_seq, = (result.get() for result in algo.learner_group.foreach_learner(
+            lambda learner: learner._weights_seq_no
+        ))
+        assert algo.env_runner_group.foreach_env_runner(
+            lambda runner: runner._weights_seq_no
+        ) == [learner_seq] * 2
         assert len(before) == len(after) == 2
         for old, installed in zip(before, after, strict=True):
             assert any(not np.array_equal(old[name], weight) for name, weight in installed.items())
@@ -991,12 +1017,50 @@ def check_partial_batch_refusal(config, storage, checkpoint, weights):
         assert "use warm_start_from_checkpoint" in expect_refusal(
             lambda: algo.restore_from_path(restored_checkpoint, component=COMPONENT_LEARNER_GROUP)
         )
+        # The warm-started runners' episodes train without a skipped update.
+        trained_metric = (LEARNER_RESULTS, ALL_MODULES, NUM_ENV_STEPS_TRAINED_LIFETIME)
+        result = algo.train()
+        assert algo.metrics.peek(trained_metric) > 0
+        assert result.get(STALE_EPISODES, 0) == 0 and SKIPPED_UPDATES not in result
+
+        # Runners that Ray restarted after that sync act with their constructor
+        # weights, numbered 0. The step skips its update, syncs the learners'
+        # weights and resamples. Without a sync that reaches them, it raises
+        # the shortage after its retries.
+        def restarted(runner):
+            runner._weights_seq_no = 0
+
+        trained = algo.metrics.peek(trained_metric)
+        algo.env_runner_group.foreach_env_runner(restarted)
+        result = algo.train()
+        assert result[SKIPPED_UPDATES] == 1 and result[STALE_EPISODES] > 0
+        trained, previous = algo.metrics.peek(trained_metric), trained
+        assert trained > previous
+        algo.env_runner_group.foreach_env_runner(restarted)
+        with patch.object(algo.env_runner_group, "sync_weights") as sync:
+            assert f"after {STALE_SAMPLE_RETRIES} weight syncs" in expect_refusal(
+                algo.train, StaleEpisodesError
+            )
+        assert sync.call_count == STALE_SAMPLE_RETRIES
+        assert algo.metrics.peek(SKIPPED_UPDATES) == STALE_SAMPLE_RETRIES + 1
+        assert algo.metrics.peek(trained_metric) == trained
     finally:
         algo.stop()
 
     algo = CorrectionPPO(config=target, storage=storage)
     try:
         assert algo.episode_cursors.get_state()["next_indices"] == [0, 0]
+        # A learner holding a partial update has no checkpoint. Only a full
+        # verified restore replaces its state, after which it saves again.
+        def hold_partial_update(learner):
+            learner._partial_update = "RuntimeError: injected after an optimizer step"
+
+        algo.learner_group.foreach_learner(hold_partial_update)
+        refused = checkpoint.parent / "partial_update_checkpoint"
+        assert "injected after an optimizer step" in expect_refusal(
+            lambda: algo.save_to_path(refused), PartialUpdateError
+        )
+        assert not refused.exists()
         algo.restore_from_path(restored_checkpoint)
         assert algo.training_state.provenance.chain == chain
 

@@ -193,15 +193,17 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
             self.curr_kl_coeffs_per_module[module_id]
             self.entropy_coeff_schedulers_per_module[module_id]
 
-    def set_state(self, state):
-        # RLlib keeps the learner's module unless the state's weights sequence
-        # number is 0 or above the learner's. Every correction learner starts at
-        # INITIAL_WEIGHTS_SEQ_NO, so a state saved before the first update
-        # would leave the module unchanged. A learner adopts any state it is given.
-        current, self._weights_seq_no = self._weights_seq_no, 0
-        super().set_state(state)
-        if self._weights_seq_no == 0:
-            self._weights_seq_no = current
+    def _require_complete_update(self):
+        if self._partial_update is not None:
+            raise PartialUpdateError(
+                f"the learner holds a partial update after {self._partial_update}; "
+                "restore the run from its last checkpoint"
+            )
+
+    def get_state(self, *args, **kwargs):
+        # A checkpoint of a partial update would resume from it.
+        self._require_complete_update()
+        return super().get_state(*args, **kwargs)
 
     def _get_optimizer_state(self):
         # Keep the dtype and shape of every buffer, including Adam's scalar step tensor.
@@ -244,13 +246,10 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
             )
         if batch is not None or not has_episodes:
             raise ValueError("correction learner updates require sampled episodes")
-        if self._partial_update is not None:
-            raise PartialUpdateError(
-                f"the learner holds a partial update after {self._partial_update}; "
-                "resume the run from its last checkpoint"
-            )
+        self._require_complete_update()
         if training_data is None:
             training_data = TrainingData(episodes=episodes, episodes_refs=episodes_refs)
+        training_data.validate()
         training_data.solve_refs()
         # Admit every row before RLlib starts the update, so a refused update
         # leaves the learner unchanged, its weights sequence number included.

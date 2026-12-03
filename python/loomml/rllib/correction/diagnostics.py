@@ -41,6 +41,7 @@ LEARNER_ROWS = "correction_learner_rows"
 GRADIENT_ROWS = "correction_gradient_rows"
 MEMORY = "correction_memory"
 STALE_EPISODES = "correction_stale_episodes"
+SKIPPED_UPDATES = "correction_skipped_updates"
 
 _NO_HANDOFF = -1
 

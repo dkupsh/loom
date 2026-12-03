@@ -285,16 +285,17 @@ def check_update(config):
                    (result.get() for result in group.foreach_learner(_receipt)))
 
         # A runner that Ray restarted after the weight sync acts with its
-        # constructor weights, sequence 0. Its episodes never reach GAE.
+        # constructor weights, sequence 0. Its episodes never reach GAE, and
+        # one current episode cannot fill both learners' shards.
         stale = sample_episode(module, actor_cases()[0], [0.4, 0.1], 0.5, episode_index=2,
                                weights_seq_no=0)
         group.metrics = MetricsLogger()
         try:
-            group.update(episodes=[stale], num_epochs=2, shuffle_batch_per_epoch=False)
+            group.update(episodes=[episodes[0], stale], num_epochs=2, shuffle_batch_per_epoch=False)
         except StaleEpisodesError as error:
-            assert "none of 1 sampled episodes" in str(error), error
+            assert "1 of 2 sampled episodes" in str(error), error
         else:
-            raise AssertionError("the learner group trained on stale episodes only")
+            raise AssertionError("the learner group trained without one current episode per learner")
         assert all(not visits for visits, _, _ in
                    (result.get() for result in group.foreach_learner(_receipt)))
         group.update(episodes=episodes + [stale], num_epochs=2, shuffle_batch_per_epoch=False)

@@ -137,7 +137,7 @@ class _WholeEpisodeTrainingData(TrainingData):
 
 
 class StaleEpisodesError(ValueError):
-    """No sampled episode was acted with the learners' current weights."""
+    """Too few sampled episodes were acted with the learners' current weights."""
 
 
 def acted_with(episode, weights_seq_no):
@@ -189,7 +189,8 @@ class WholeEpisodeLearnerGroup(LearnerGroup):
         A runner records the weights sequence number of each step. One that
         Ray restarted after a weight sync acts with its constructor weights
         until the next sync, and its episodes would bring their critic values
-        into GAE.
+        into GAE. Dropping them may leave fewer episodes than learners, which
+        is a `StaleEpisodesError` before any learner starts.
         """
         # Every learner holds the same weights.
         (current,) = {
@@ -198,9 +199,9 @@ class WholeEpisodeLearnerGroup(LearnerGroup):
         accepted = [episode for episode in episodes if acted_with(episode, current)]
         if self.metrics is not None:
             self.metrics.log_value(STALE_EPISODES, len(episodes) - len(accepted), reduce="sum")
-        if not accepted:
+        if len(accepted) < max(1, len(self)) <= len(episodes):
             raise StaleEpisodesError(
-                f"none of {len(episodes)} sampled episodes was acted with the learners' "
-                f"weights {current}"
+                f"{len(accepted)} of {len(episodes)} sampled episodes were acted with the "
+                f"learners' weights {current}, fewer than one per learner"
             )
         return accepted
