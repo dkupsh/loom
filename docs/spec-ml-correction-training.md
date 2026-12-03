@@ -649,13 +649,15 @@ configured CPU thread settings. The recipe gives each runner, through
 `runtime_env_per_env_runner`, glibc tunables that the process reads when
 it starts: glibc then serves every allocation from its heap and never
 trims that heap. Each policy forward reuses the previous step's pages
-instead of faulting in freshly mapped activations. Other allocators ignore
-the tunables. A runner whose malloc does not come from glibc, such as the
-jemalloc that Ray preloads into workers under
-`RAY_LD_PRELOAD_ON_WORKERS=1`, or whose glibc started without them, logs
-that this retention is inactive. A retaining runner keeps the working set
-of its largest forward resident, and every runner holds a sample's
-observations until it returns them. Construction and recreation require
+instead of faulting in freshly mapped activations, and a runner keeps the
+working set of its largest forward resident. The runner memory reservation
+below is measured for glibc with these tunables. A runner whose malloc does
+not come from glibc, such as the jemalloc that Ray preloads into workers
+under `RAY_LD_PRELOAD_ON_WORKERS=1`, refuses to start with
+`CorrectionRunnerAllocatorError`; jemalloc keeps freed pages only with
+purging disabled and then holds about twice glibc's memory. A glibc runner
+that started without the tunables logs that retention is inactive and
+holds less than its reservation. Construction and recreation require
 exactly one environment per runner, so the pinned sampler's
 complete-episode quota cannot discard a sibling trajectory. The runner
 copies every member of each reset and transition observation before RLlib

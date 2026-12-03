@@ -122,10 +122,11 @@ def _require_separate_validation(config):
 # threshold, at most 32 MiB, is freshly mapped and unmapped on free, so
 # every forward faults its activations in as zeroed pages, which costs more
 # than its arithmetic on large graphs. glibc reads tunables only at process
-# start. Other allocators ignore them. Ray preloads jemalloc into workers
-# under RAY_LD_PRELOAD_ON_WORKERS=1; jemalloc keeps such pages only with
-# purging disabled, and then holds about twice glibc's memory on the largest
-# graphs.
+# start. The runner memory reservation is measured for glibc with them;
+# glibc without them holds less. Other allocators ignore them: Ray preloads
+# jemalloc into workers under RAY_LD_PRELOAD_ON_WORKERS=1, and jemalloc
+# keeps such pages only with purging disabled, holding about twice glibc's
+# memory on the largest graphs. Runners refuse any malloc but glibc's.
 _GLIBC_TUNABLES = "GLIBC_TUNABLES"
 _HEAP_RETENTION = "glibc.malloc.mmap_max=0:glibc.malloc.trim_threshold=18446744073709551615"
 _GLIBC_LIBRARY_PREFIX = "libc.so"
@@ -146,15 +147,22 @@ def _malloc_library():
     return Path(os.fsdecode(info.library))
 
 
-def _report_heap_retention():
-    """Log when this process's allocator does not keep freed forward pages."""
+class CorrectionRunnerAllocatorError(RuntimeError):
+    """An env runner's malloc is not the glibc its memory reservation measures."""
+
+
+def _require_heap_retention():
+    """Refuse a non-glibc malloc and log when glibc started without retention."""
     library = _malloc_library()
-    if (not library.name.startswith(_GLIBC_LIBRARY_PREFIX)
-            or os.environ.get(_GLIBC_TUNABLES) != _HEAP_RETENTION):
+    if not library.name.startswith(_GLIBC_LIBRARY_PREFIX):
+        raise CorrectionRunnerAllocatorError(
+            f"correction env runners require glibc malloc, but malloc comes from {library}"
+        )
+    if os.environ.get(_GLIBC_TUNABLES) != _HEAP_RETENTION:
         logging.getLogger(__name__).warning(
-            "correction env runner heap retention is inactive: malloc comes from %s "
-            "with %s=%r, so each policy forward faults in its activations",
-            library, _GLIBC_TUNABLES, os.environ.get(_GLIBC_TUNABLES),
+            "correction env runner heap retention is inactive: glibc started with "
+            "%s=%r, so each policy forward faults in its activations",
+            _GLIBC_TUNABLES, os.environ.get(_GLIBC_TUNABLES),
         )
 
 
@@ -193,7 +201,7 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
         # The fork can leave inherited visibility unchanged for zero-device
         # actors. Set it here in the isolated process before module creation.
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
-        _report_heap_retention()
+        _require_heap_retention()
         self._episode_cursors = env_creator.cursor_handle
         self._environment_view, self._corpus, manifest = adopt_sampling_source(
             identity, env_creator.corpus_directory
