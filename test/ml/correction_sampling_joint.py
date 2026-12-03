@@ -962,7 +962,7 @@ def check_source_verification(config, directory, root):
     """Every startup role refuses a changed root file, a changed start file,
     and a missing receipt, naming the verify command, and none replays."""
     receipt = start_receipt(directory)
-    start = receipt.parent / "starts" / root.hex()
+    start = receipt.parent / "starts" / json.loads(receipt.read_bytes())["starts"][root.hex()]
     roles = (
         # The trial's algorithm validates its config before RLlib builds
         # runners, which would hide a runner's refusal.

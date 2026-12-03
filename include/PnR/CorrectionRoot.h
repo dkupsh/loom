@@ -197,10 +197,11 @@ correctionConstructionWorkerCount(const ResolvedPnrConfigView &counterpart,
                                   std::uint32_t requestedWorkers,
                                   std::uint64_t memoryBytes);
 
-/// Retains problem freezes, restart seeds, and prepared roots for its
-/// lifetime. A corpus construction job owns one per problem, so verifying a
-/// constructed root replays it from this cache; adoption in a training
-/// process uses the process cache.
+/// Retains problem freezes and restart seeds for its lifetime, and prepared
+/// roots until `releaseRoots`. A corpus construction job owns one per
+/// problem: verifying a constructed root replays it from this cache, and the
+/// job releases each root once it is verified or rejected. Adoption in a
+/// training process uses the process cache.
 class CorrectionRootCache final {
 public:
   CorrectionRootCache();
@@ -240,6 +241,9 @@ public:
           const CorrectionEnvironmentIdentity &identity,
           const CorrectionRoot &record, llvm::ArrayRef<std::uint8_t> start,
           const ArtifactStore &store);
+
+  /// Drops every retained prepared root; a later prepare constructs again.
+  void releaseRoots();
 
   CorrectionCacheStatistics statistics() const;
 

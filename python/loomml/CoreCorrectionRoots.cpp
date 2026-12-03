@@ -475,7 +475,14 @@ void bindRoots(nb::module_ &module) {
                 }));
           },
           nb::arg("view"), nb::arg("problem"), nb::arg("store"),
-          nb::arg("counterpart"));
+          nb::arg("counterpart"))
+      .def(
+          "release_roots",
+          [](CorrectionRootCache &cache) {
+            unlocked([&] { cache.releaseRoots(); });
+          },
+          "Drop every retained prepared root once it is verified or "
+          "rejected.");
   module.def("construction_worker_count",
              [](const ResolvedCorrectionEnvironmentView &view,
                 const ConfigBytes &counterpart, std::uint32_t workers,

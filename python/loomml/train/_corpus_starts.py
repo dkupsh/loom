@@ -6,6 +6,7 @@ other process restores the starts a receipt names and never replays a root.
 
 import hashlib
 import os
+import re
 import tempfile
 from dataclasses import dataclass
 from functools import cache
@@ -19,10 +20,16 @@ REPLAY_SCHEMA = "loom.ml.correction_start_replay 1.0"
 RECEIPT_SCHEMA = "loom.ml.correction_start_receipt 1.0"
 VERIFY_COMMAND = "python -m loomml.train.verify_starts"
 _STARTS = "starts"
+_HEX_DIGEST = re.compile("[0-9a-f]{64}")
 
 
 class CorrectionStartReceiptError(ValueError):
     """No receipt admits a manifest's persisted starts for the loaded build."""
+
+
+def start_name(root, data):
+    """The SHA-256 of a root file's digest followed by its start's bytes."""
+    return hashlib.sha256(bytes.fromhex(root) + data).hexdigest()
 
 
 @cache
@@ -50,9 +57,11 @@ class StartLocation:
 
     The directory is named by the SHA-256 of its replay identity, which alone
     names the build, under the corpus directory unless an explicit start
-    directory overrides it. Each start file is named by the root it starts,
-    and each manifest's receipt, named by the manifest digest it admits, maps
-    every admitted root to its start's SHA-256.
+    directory overrides it. Corpora with different counterpart configs can
+    share it and admit the same root digest with different starts, so each
+    start file is named by `start_name` over its root and its bytes. Each
+    manifest's receipt, named by the manifest digest it admits, maps every
+    admitted root to its start file's name.
     """
 
     corpus_directory: Path
@@ -102,25 +111,33 @@ class StartLocation:
             raise self._refuse(f"correction start receipt {reason}")
         files, result = self.directory / _STARTS, {}
         for root in roots:
+            name = starts[root]
+            if type(name) is not str or not _HEX_DIGEST.fullmatch(name):
+                raise self._refuse(f"correction start receipt names a malformed start of root {root}")
             try:
-                start = (files / root).read_bytes()
+                start = (files / name).read_bytes()
             except OSError as error:
                 raise self._refuse(f"correction start of root {root} is unreadable: {error}") from None
-            if hashlib.sha256(start).hexdigest() != starts[root]:
+            if start_name(root, start) != name:
                 raise self._refuse(f"correction start of root {root} differs from its receipt")
             result[root] = start
         return result
 
-    def write_starts(self, starts):
-        """Write each root's start atomically under the root; return their SHA-256s."""
+    def write_start(self, root, data):
+        """Write one verified start atomically under its name and return the name.
+
+        A start without a receipt admits nothing, so verification writes each
+        start as soon as it verifies.
+        """
         files = self.directory / _STARTS
         files.mkdir(parents=True, exist_ok=True)
-        for root, data in starts.items():
-            _write_atomically(files / root, data)
-        return {root: hashlib.sha256(data).hexdigest() for root, data in starts.items()}
+        name = start_name(root, data)
+        _write_atomically(files / name, data)
+        return name
 
-    def write_receipt(self, manifest_digest, digests):
+    def write_receipt(self, manifest_digest, names):
         """Admit written starts for one manifest. Only a complete verification calls this."""
         receipt = {"schema": RECEIPT_SCHEMA, "manifest_digest": manifest_digest,
-                   "starts": dict(sorted(digests.items()))}
+                   "starts": dict(sorted(names.items()))}
+        self.directory.mkdir(parents=True, exist_ok=True)
         _write_atomically(self.directory / f"{manifest_digest}.json", codec.canonical_bytes(receipt))

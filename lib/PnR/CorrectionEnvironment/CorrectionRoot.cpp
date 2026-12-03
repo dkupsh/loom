@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <map>
+#include <memory>
 #include <mutex>
 
 namespace loom::pnr {
@@ -75,13 +76,16 @@ template <typename Key, typename Value> class Memo final {
 public:
   template <typename Build>
   llvm::Expected<Value> get(const Key &key, Build build) {
-    Entry *entry;
+    std::shared_ptr<Entry> entry;
     {
       std::lock_guard<std::mutex> lock(mapMutex_);
-      entry = &entries_.try_emplace(key).first->second;
+      auto &slot = entries_[key];
+      if (!slot)
+        slot = std::make_shared<Entry>();
+      entry = slot;
     }
-    // Each identity is serialized independently. Unrelated problems can be
-    // prepared concurrently, and this table never erases an entry.
+    // Each identity is serialized independently, so unrelated problems can
+    // be prepared concurrently. A caller keeps its entry alive across clear.
     std::lock_guard<std::mutex> lock(entry->mutex);
     if (!entry->value) {
       auto result = build();
@@ -92,13 +96,18 @@ public:
     return *entry->value;
   }
 
+  void clear() {
+    std::lock_guard<std::mutex> lock(mapMutex_);
+    entries_.clear();
+  }
+
 private:
   struct Entry final {
     std::mutex mutex;
     std::optional<Value> value;
   };
   std::mutex mapMutex_;
-  std::map<Key, Entry> entries_;
+  std::map<Key, std::shared_ptr<Entry>> entries_;
 };
 
 struct RestartStart final {
@@ -418,6 +427,8 @@ CorrectionRootCache &CorrectionRootCache::process() {
   static CorrectionRootCache instance;
   return instance;
 }
+
+void CorrectionRootCache::releaseRoots() { storage_->roots.clear(); }
 
 CorrectionRoot
 PreparedCorrectionRoot::record(CorrectionFeasibilityLabel label) const {

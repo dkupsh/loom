@@ -266,14 +266,17 @@ must re-encode to the same bytes and reproduce the replayed start's facts,
 its reset observation, and every transition of an eight-step fixed-action
 rollout. The rollout length is fixed.
 
-Construction verifies a new corpus itself. Each problem job verifies its
-admitted roots by replaying them from the job's own cache, so a new corpus
-constructs each root once. After the manifests are published, construction
-writes the starts and receipts into the corpus directory.
-`python -m loomml.train.verify_starts <corpus> --workers N` verifies an
-existing corpus for a new native build, or writes its starts outside a
-read-only corpus. It replays every admitted root of every split, on `N`
-threads further bounded by memory as root construction is.
+Construction verifies a new corpus itself. Each problem job verifies an
+admitted root as soon as it is admitted, by replaying it from the job's own
+cache, so a new corpus constructs each root once. The job's cache releases
+each prepared root once it is verified or rejected, and the verified start is
+written into the corpus directory at once, so neither is held until the
+build completes. After the manifests are published, construction writes the
+receipts. `python -m loomml.train.verify_starts <corpus> --workers N`
+verifies an existing corpus for a new native build, or writes its starts
+outside a read-only corpus. It replays every admitted root of every split, on
+`N` threads further bounded by memory as root construction is, and writes
+each start as it verifies.
 
 Verification writes under a **replay directory** named by the SHA-256 of the
 canonical replay identity: the environment fingerprint, both replay
@@ -281,28 +284,34 @@ descriptors, and the SHA-256 of the loaded `loomml._core` file. The replay
 directory is the only owner of the build identity. Shared libraries that
 `loomml._core` loads are not hashed. The replay directory lives in the
 corpus directory unless `--start-directory` names another location, as a
-read-only corpus requires. Each start file is named by its root file's
-SHA-256 under `starts/`. Only after every root of the corpus verifies does
-verification write one receipt per manifest, named by the manifest digest:
+read-only corpus requires. Corpora whose configs differ only in their
+counterpart share a replay directory, and an `AnnealingFailure` root record
+does not name the counterpart, so two corpora can admit one root digest with
+different starts. Each start file is therefore named under `starts/` by the
+SHA-256 of the root file's 32-byte digest followed by the start bytes. Only
+after every root of the corpus verifies does verification write one receipt
+per manifest, named by the manifest digest:
 
 ```text
 CorrectionStartReceipt             // loom.ml.correction_start_receipt 1.0
 {
   manifest_digest
-  starts: { root file SHA-256: start SHA-256 }  // exactly the admitted roots
+  starts: { root file SHA-256: start file name }  // exactly the admitted roots
 }
 ```
 
-Every file is written under a temporary name and renamed into place, so an
-interrupted verification leaves no receipt.
+Every file is written under a temporary name and renamed into place. A start
+file without a receipt admits nothing. Receipts are written one manifest at a
+time, so an interrupted verification can leave a Train receipt without the
+Validation receipt. The seal and every resume refuse that state.
 
 Adoption never replays a root. It reads the manifest's receipt from the
 replay directory of the loaded build, requires its roots to be exactly the
 manifest's admitted roots, checks every admitted root file and each root's
 start file against their SHA-256s, restores each start as
 [Capture](spec-ml-correction-environment.md#capture) defines, and checks its
-facts against the manifest row. Because a start file is named by its root, a
-receipt that pairs a root with another root's start fails the hash check. A
+facts against the manifest row. Because a start file's name covers its root,
+a receipt that pairs a root with another root's start fails the hash check. A
 missing, mismatched, or incomplete receipt or an unreadable start file raises
 `CorrectionStartReceiptError`, whose message names the verify command for
 that corpus and start directory. A start that does not restore its root is
