@@ -700,15 +700,10 @@ encodes the episode, since its later rows read them.
 Only the correction pipeline reads the encoded observations. A correction
 env runner refuses `episodes_to_numpy=False`, whose episodes it would not
 encode. Where every learner builds its connector, the configuration refuses
-a custom learner connector, and every learner refuses a callable
-`policies_to_train`, which would read the batch before its rows are
-materialized; there is one correction policy to train. A learner can still
-acquire one after it is built, from its state, a module change, or its live
-config, so the filter is refused where it is used and where it is exported:
-an update refuses it before it touches its batch, and the learner's state
-refuses to export it, so no checkpoint carries one. Full resume preflight
-refuses a saved learner state that carries one; a warm start installs only
-the module weights, so it may still start from such a checkpoint.
+a custom learner connector. Correction trains its single module and
+ignores, and at validation refuses, `policies_to_train`: the learner decides
+from that fixed module which modules an update trains, so no filter, however
+a learner acquired it, ever reads the delta-stored batch.
 
 When acting, the env runner's RLModule scores anchors, samples one, obtains
 that anchor's candidate set from `loomml._core` on the observation copy, and
@@ -840,12 +835,9 @@ with the run's, and checks all payload hashes. A missing, unlisted, or
 changed file causes refusal before any checkpoint payload is deserialized.
 Restore reads a private snapshot of the authenticated bytes. Malformed
 state and a missing learner subtree cause refusal. Full resume also
-requires optimizer and PPO control state and refuses a learner state that
-carries a `policies_to_train` filter, so a full restore, Tune resume, and
-`from_checkpoint` refuse it before they change or construct an algorithm.
-Each learner verifies the saved optimizer names and module ownership before
-loading state, then checks its optimizer registrations and lossless
-optimizer state digests after loading.
+requires optimizer and PPO control state. Each learner verifies the saved
+optimizer names and module ownership before loading state, then checks its
+optimizer registrations and lossless optimizer state digests after loading.
 The lineage is installed only after every learner acknowledges the restore
 and reports the expected live tensor digest. Any learner or runner
 synchronization failure prevents the algorithm from continuing until a

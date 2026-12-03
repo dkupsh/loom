@@ -383,6 +383,16 @@ def check_seal(config, directory, environment_config, other_config, binding):
     assert "one environment per runner" in expect_refusal(
         lambda: CorrectionEnvRunner(config=vector_config)
     )
+    # Only the correction pipeline reads the delta-stored observations.
+    list_episodes = config.copy().env_runners(episodes_to_numpy=False)
+    assert "require episodes_to_numpy" in expect_refusal(lambda: CorrectionEnvRunner(config=list_episodes))
+    custom_connector = config.copy().training(learner_connector=lambda *args: [])
+    assert "custom learner connectors" in expect_refusal(
+        lambda: custom_connector.build_learner_connector(OBSERVATION_SPACE, ACTION_SPACE)
+    )
+    assert "policies_to_train" in expect_refusal(
+        config.copy().multi_agent(policies_to_train=[DEFAULT_MODULE_ID]).validate
+    )
     expect_refusal(config.copy().environment("CartPole-v1").build_learner_group)
     unchecked_start = config.copy().rl_module(rl_module_spec=RLModuleSpec(
         module_class=ActorWithTestValues, load_state_path="unchecked-module",
@@ -820,10 +830,6 @@ def check_lossless_checkpoint_weights():
     assert learner_weights_digest(module.state_dict()) == changed
 
 
-def _train_every_module(module_id, batch=None):
-    return True
-
-
 def check_checkpoint_authentication(algo, checkpoint):
     manifest_file = checkpoint / CHECKPOINT_MANIFEST
     manifest = codec.decode_json(manifest_file.read_bytes())
@@ -908,22 +914,6 @@ def check_checkpoint_authentication(algo, checkpoint):
             algo, "_restore_checkpoint_learners", side_effect=AssertionError("restored"),
         ):
             assert reason in expect_refusal(lambda: algo.restore_from_path(checkpoint), CorrectionCheckpointError)
-
-    # A saved policies_to_train filter is refused before a restore changes the
-    # algorithm or constructs one.
-    iteration = algo.training_iteration
-    filtered = pickle.dumps({**learner, "should_module_be_updated": _train_every_module})
-    with edit_authenticated_learner(filtered), patch.object(
-        algo, "_restore_checkpoint_learners", side_effect=AssertionError("restored"),
-    ), patch.object(CorrectionPPO, "setup", side_effect=AssertionError("constructed")):
-        for call in (
-            lambda: algo.restore_from_path(checkpoint),
-            lambda: algo.restore(str(checkpoint)),
-            lambda: CorrectionPPO.from_checkpoint(checkpoint, config=algo.config, blob_store=store_path),
-        ):
-            assert "policies_to_train" in expect_refusal(call, CorrectionCheckpointError)
-    assert algo.training_iteration == iteration > 0
-    assert algo.training_state.provenance == provenance
 
     def optimizer_registrations():
         return [
@@ -1087,6 +1077,7 @@ def check_restart(algo, scratch, draws):
     def sample_in_replacement(runner):
         assert runner.next_episode.local_episode_index == 13
         episode, = runner.sample(num_episodes=1)
+        check_stored_observations(episode, runner_audit(runner).emitted)
         return os.getpid(), episode.get_infos(0)
 
     (replacement_pid, info), = group.foreach_env_runner(sample_in_replacement)

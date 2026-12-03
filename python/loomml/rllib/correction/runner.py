@@ -149,6 +149,11 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
             raise ValueError("correction evaluation uses the separate Validation path")
         if config.num_envs_per_env_runner != 1:
             raise ValueError("correction sampling requires one environment per runner")
+        if not config.episodes_to_numpy:
+            raise CorrectionTrainingInputError(
+                "correction env runners store each complete episode's observations as "
+                "NumPy deltas, so they require episodes_to_numpy"
+            )
         identity = require_sampling_identity(config)
         if type(env_creator) is not TrainRunnerInputs or env_creator.identity != identity:
             raise ValueError("correction sampling requires verified Train runner inputs")
@@ -156,11 +161,6 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
             raise ValueError("correction sampling requires a separate Ray actor")
         if config.num_gpus_per_env_runner != 0:
             raise ValueError("correction env runners require zero GPUs")
-        if not config.episodes_to_numpy:
-            raise CorrectionTrainingInputError(
-                "correction env runners store each complete episode's observations as "
-                "NumPy deltas, so they require episodes_to_numpy"
-            )
         # The fork can leave inherited visibility unchanged for zero-device
         # actors. Set it here in the isolated process before module creation.
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
@@ -665,6 +665,11 @@ class CorrectionPPOConfig(PPOConfig):
 
     def validate(self):
         validate_training_inputs(self)
+        if self.policies_to_train is not None:
+            raise CorrectionTrainingInputError(
+                "correction training trains its single module and does not support "
+                "policies_to_train"
+            )
         require_sampling_source(self)
         _require_separate_validation(self)
         module_spec = self.rl_module_spec

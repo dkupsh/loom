@@ -333,40 +333,41 @@ def check_update(config):
         group.shutdown()
 
 
-def _train_every_module(module_id, batch=None):
-    return True
+def _consulted(module_id, batch=None):
+    raise AssertionError("a correction learner consulted policies_to_train")
 
 
-def _learner_refusals(episodes):
-    """On one learner: an update with another minibatch size, and an update or
-    a state export after a live config change installs a filter, each refused
-    before the learner's weights change."""
+def _direct_updates(episodes):
+    """On one learner, called directly: an update with another minibatch size
+    is refused before its weights change, and an update after a live config
+    change installs a filter trains without consulting it."""
 
-    def refusals(learner):
+    def updates(learner):
         module = learner.module[DEFAULT_MODULE_ID].unwrapped()
-        weights = {name: value.clone() for name, value in module.state_dict().items()}
 
-        def refusal(call):
-            try:
-                call()
-            except CorrectionTrainingInputError as error:
-                return str(error)
+        def weights():
+            return {name: value.clone() for name, value in module.state_dict().items()}
 
-        size = refusal(lambda: learner.update(
-            episodes=episodes, minibatch_size=learner.config.minibatch_size + 1
-        ))
-        learner.config.multi_agent(policies_to_train=_train_every_module)
+        def changed(before):
+            return any(not torch.equal(value, before[name]) for name, value in module.state_dict().items())
+
+        before = weights()
         try:
-            used = refusal(lambda: learner.update(episodes=episodes))
-            exported = refusal(learner.get_state)
+            learner.update(episodes=episodes, minibatch_size=learner.config.minibatch_size + 1)
+        except CorrectionTrainingInputError as error:
+            refusal = str(error)
+        else:
+            refusal = None
+        refused_unchanged = not changed(before)
+        learner.config.multi_agent(policies_to_train=_consulted)
+        try:
+            before = weights()
+            learner.update(episodes=episodes)
         finally:
             learner.config.multi_agent(policies_to_train=None)
-        unchanged = all(
-            torch.equal(value, weights[name]) for name, value in module.state_dict().items()
-        )
-        return size, used, exported, unchanged
+        return refusal, refused_unchanged, changed(before)
 
-    return refusals
+    return updates
 
 
 class _PassLifetimes:
@@ -459,12 +460,11 @@ def check_one_pass_rebuilt(config, episodes):
         spaces=_SPACES
     )
     try:
-        refusals = [result.get() for result in group.foreach_learner(_learner_refusals(episodes))]
-        for size, used, exported, unchanged in refusals:
-            assert size and "configured size" in size, refusals
-            assert all(refusal and "policies_to_train" in refusal for refusal in (used, exported)), refusals
-            assert unchanged, refusals
-        print("Each learner refused another minibatch size and a live filter before training", flush=True)
+        updates = [result.get() for result in group.foreach_learner(_direct_updates(episodes))]
+        for refusal, refused_unchanged, trained in updates:
+            assert refusal and "configured size" in refusal and refused_unchanged, updates
+            assert trained, updates
+        print("Each learner refused another minibatch size and trained without a live filter", flush=True)
         for result in group.foreach_learner(_track_pass_lifetimes):
             result.get()
         group.update(episodes=episodes, shuffle_batch_per_epoch=False)
