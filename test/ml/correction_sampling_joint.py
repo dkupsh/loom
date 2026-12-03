@@ -929,7 +929,8 @@ def check_reporting(algo, directory, root):
 
 
 def check_source_verification(config, directory, root):
-    """Only a process that restores starts, or places a Tune trial, replays roots."""
+    """Every process refuses a changed root; only one that restores starts, or
+    places a Tune trial, replays roots."""
     path = directory / "roots" / root.hex()
     original = path.read_bytes()
     path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
@@ -938,7 +939,12 @@ def check_source_verification(config, directory, root):
             sampling, "_verified_sources", set()
         ):
             with patch.object(CorrectionCorpusManifest, "adopt", side_effect=AssertionError("re-adopted")):
+                assert "does not match digest" in expect_refusal(
+                    lambda: sampling.require_sampling_source(config)
+                )
+                path.write_bytes(original)
                 assert sampling.require_sampling_source(config) == config.sampling_corpus_directory
+                path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
             assert "does not match digest" in expect_refusal(
                 lambda: CorrectionPPO.default_resource_request(config.to_dict())
             )

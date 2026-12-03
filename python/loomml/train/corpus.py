@@ -189,15 +189,8 @@ class CorrectionCorpusManifest:
     def digest(self) -> str:
         return hashlib.sha256(self.canonical_bytes).hexdigest()
 
-    def adopt(self, directory: Path) -> core.Corpus:
-        """Restore exactly the starts admitted by this split's manifest."""
-        directory = Path(directory)
-        payload = json.loads(self.canonical_bytes)
-        config = codec.decode_config(payload["config"])
-        counterpart = codec.decode_config(payload["counterpart_config"])
-        view = core.EnvironmentView.project(config)
-        if payload["environment_descriptor_version"] != view.identity.environment_descriptor:
-            raise ValueError("corpus environment descriptor mismatch")
+    def _read_admitted(self, directory, payload):
+        """Read every admitted root file and check it against its digest."""
         for digest in payload["synthetic_manifests"]:
             codec.read_digest_file(directory / _SYNTHETIC_MANIFESTS, digest)
         files, rows = [], {}
@@ -209,16 +202,28 @@ class CorrectionCorpusManifest:
             rows[digest] = row
             files.append((codec.hex_digest(digest),
                           codec.read_digest_file(directory / _ROOT_FILES, digest)))
+        return rows, files
 
+    def check_root_files(self, directory: Path) -> None:
+        """Check every admitted root file's digest, decoding, and manifest row without replay."""
+        rows, files = self._read_admitted(Path(directory), json.loads(self.canonical_bytes))
+        for _, data in files:
+            _decode_admitted(rows, data)
+
+    def adopt(self, directory: Path) -> core.Corpus:
+        """Restore exactly the starts admitted by this split's manifest."""
+        directory = Path(directory)
+        payload = json.loads(self.canonical_bytes)
+        config = codec.decode_config(payload["config"])
+        counterpart = codec.decode_config(payload["counterpart_config"])
+        view = core.EnvironmentView.project(config)
+        if payload["environment_descriptor_version"] != view.identity.environment_descriptor:
+            raise ValueError("corpus environment descriptor mismatch")
+        rows, files = self._read_admitted(directory, payload)
         records = []
 
         def decode(data):
-            record = codec.decode_root(data)
-            row = rows[hashlib.sha256(data).hexdigest()]
-            if (row["problem"] != codec.problem(record.problem)
-                    or row["source"] != codec.SOURCE_NAMES[record.recipe.kind]
-                    or row["feasibility"] != codec.feasibility(record.feasibility)):
-                raise ValueError("root file disagrees with its manifest row")
+            row, record = _decode_admitted(rows, data)
             records.append((row, record))
             return record
 
@@ -237,6 +242,16 @@ class CorrectionCorpusManifest:
                    for key, value in _manifest_start_facts(facts).items()):
                 raise ValueError("correction root facts disagree with its manifest row")
         return corpus
+
+
+def _decode_admitted(rows, data):
+    record = codec.decode_root(data)
+    row = rows[hashlib.sha256(data).hexdigest()]
+    if (row["problem"] != codec.problem(record.problem)
+            or row["source"] != codec.SOURCE_NAMES[record.recipe.kind]
+            or row["feasibility"] != codec.feasibility(record.feasibility)):
+        raise ValueError("root file disagrees with its manifest row")
+    return row, record
 
 
 def _manifest_start_facts(facts):

@@ -124,15 +124,16 @@ def require_sampling_identity(config):
 
 
 def require_sampling_source(config):
-    """Check the seal against the source's manifests.
+    """Check the seal against the source's manifests and root files.
 
     Env runners adopt the source before they sample, so a process that only
-    reads the Train manifest does not replay its roots.
+    reads the Train manifest checks its root files without replaying them.
     """
     identity = require_sampling_identity(config)
     directory = config.sampling_corpus_directory
     if type(directory) is not str or (identity, directory) not in _sealed_curricula:
         _, manifest = _open_sealed_manifest(identity, directory)
+        manifest.check_root_files(directory)
         _sealed_curricula[identity, directory] = CorrectionCurriculum(manifest)
     return directory
 
