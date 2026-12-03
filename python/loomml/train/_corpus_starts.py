@@ -6,7 +6,6 @@ other process restores the starts a receipt names and never replays a root.
 
 import hashlib
 import os
-import re
 import tempfile
 from dataclasses import dataclass
 from functools import cache
@@ -20,7 +19,6 @@ REPLAY_SCHEMA = "loom.ml.correction_start_replay 1.0"
 RECEIPT_SCHEMA = "loom.ml.correction_start_receipt 1.0"
 VERIFY_COMMAND = "python -m loomml.train.verify_starts"
 _STARTS = "starts"
-_HEX_DIGEST = re.compile("[0-9a-f]{64}")
 
 
 class CorrectionStartReceiptError(ValueError):
@@ -112,8 +110,11 @@ class StartLocation:
         files, result = self.directory / _STARTS, {}
         for root in roots:
             name = starts[root]
-            if type(name) is not str or not _HEX_DIGEST.fullmatch(name):
-                raise self._refuse(f"correction start receipt names a malformed start of root {root}")
+            try:
+                codec.hex_digest(name)
+            except (TypeError, ValueError):
+                raise self._refuse(
+                    f"correction start receipt names a malformed start of root {root}") from None
             try:
                 start = (files / name).read_bytes()
             except OSError as error:

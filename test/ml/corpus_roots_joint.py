@@ -263,6 +263,41 @@ def verify_rejections(work, fixture):
         raise AssertionError("an empty split accepted stale rejection rows")
 
 
+def receipt_starts(start_directory, manifest):
+    receipt, = start_directory.glob(f"*/{manifest.digest}.json")
+    names = json.loads(receipt.read_bytes())["starts"]
+    return {root: (receipt.parent / "starts" / name).read_bytes() for root, name in names.items()}
+
+
+def verify_shared_start_directory(work, fixture):
+    # Two corpora differ only in their counterpart, so they share a replay
+    # directory and admit an AnnealingFailure root digest with different
+    # starts. Each corpus directory keeps the starts its construction wrote.
+    corpora = {}
+    for counterpart in ("limited_counterpart", "recalibrated_counterpart"):
+        target = work.with_name(f"{work.name}-{counterpart}")
+        for directory in ("artifact-store", "train", "validation", "test"):
+            shutil.copytree(work / directory, target / directory)
+        write_populations(target, fixture, "limited_config", counterpart)
+        corpora[target] = corpus.construct_roots(target, workers=2)
+    own = {target: {split: receipt_starts(target, result.manifest(split)) for split in corpus.Split}
+           for target, result in corpora.items()}
+    limited, recalibrated = own.values()
+    assert any(root in recalibrated[split] and recalibrated[split][root] != start
+               for split in corpus.Split for root, start in limited[split].items())
+
+    shared = work.with_name(work.name + "-shared-starts")
+    shared.mkdir()
+    for target, result in corpora.items():
+        result.verify_starts(target, workers=2, start_directory=shared)
+    replay_directories = {receipt.parent for receipt in shared.glob("*/*.json")}
+    assert len(replay_directories) == 1
+    for target, result in corpora.items():
+        for manifest in result.manifests:
+            assert receipt_starts(shared, manifest) == own[target][manifest.split]
+            manifest.adopt(target, shared)
+
+
 def verify_witness_failure(work, fixture, ordinary, listed):
     for counterpart_name in ("unrepresentable_calibration_counterpart",
                              "oversized_proposals_counterpart"):
@@ -558,6 +593,7 @@ def main():
     verify_roots(work, 1 if args.order == "torch-first" else 4, fixture, store)
     if args.order == "core-first":
         verify_rejections(work, fixture)
+        verify_shared_start_directory(work, fixture)
         verify_temporary_violation_policy(fixture, store)
         verify_resource_cases(args, work, fixture)
     print(args.order, "verified correction corpus manifest and native construction")

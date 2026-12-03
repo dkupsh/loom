@@ -32,7 +32,7 @@ from correction_sampling_joint import (
 )
 from loomml.rllib.correction import sampling
 from loomml.rllib.correction.runner import CorrectionPPO, CorrectionPPOConfig
-from loomml.rllib.correction.training_state import CHECKPOINT_MANIFEST
+from loomml.rllib.correction.training_state import CHECKPOINT_MANIFEST, require_correction_checkpoint
 from loomml.rllib.correction.tuner import CorrectionTuneRestoreError, restore_correction_tuner
 from loomml.train import _corpus_codec as codec
 from loomml.train.corpus import CorrectionCorpus, Split
@@ -174,10 +174,10 @@ def resume(scratch):
     # whose weights differ.
     assert result.error is None, result.error
     # An unset start directory is sealed as the resolved corpus directory.
-    assert (
-        result.config["_sampling_seal"], result.config["_sampling_corpus_directory"],
-        result.config["_sampling_corpus_directory"],
-    ) in sampling._sealed_curricula
+    with require_correction_checkpoint(result.checkpoint.path, result.checkpoint.filesystem,
+                                       config=result.config) as verified:
+        saved = verified.saved_config
+    assert saved["_sampling_start_directory"] == str((scratch / "tune_corpus").resolve(strict=True))
     assert result.metrics["training_iteration"] == 2
     saved_index = int((scratch / "saved_index").read_text())
     assert result.metrics["first_episode_index"] == saved_index

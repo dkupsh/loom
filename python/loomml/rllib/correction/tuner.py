@@ -14,7 +14,7 @@ from ray.tune.experiment.trial import Trial
 
 from .run_record import TrainingRunRecord, TrainingRunRecordError, _TrainingRunRecordCallback
 from .runner import CorrectionPPO
-from .sampling import check_saved_sampling_source
+from .sampling import CorrectionRunFormatError, check_run_source, saved_sampling_source
 from .tracking import CorrectionWandbCallback
 from .training_state import require_correction_checkpoint
 
@@ -91,11 +91,11 @@ def restore_correction_tuner(
             saved_store = Path(config["_checkpoint_blob_store"]).resolve(strict=True)
             if saved_store != trusted_store:
                 raise ValueError("saved trial uses a different checkpoint BlobStore")
-            source = (config["_sampling_seal"], config["_sampling_corpus_directory"],
-                      config["_sampling_start_directory"])
+            source = saved_sampling_source(config)
             if source not in verified:
                 # Deduplicate only within this preflight.
-                verified.add(check_saved_sampling_source(config))
+                check_run_source(*source)
+                verified.add(source)
 
             status = trial["status"]
             if status == Trial.TERMINATED or not (
@@ -118,6 +118,8 @@ def restore_correction_tuner(
                     blob_store=trusted_store, resume=True,
                 ):
                     pass
+    except CorrectionRunFormatError:
+        raise
     except Exception as error:
         raise CorrectionTuneRestoreError(f"cannot verify correction Tune {context}: {error}") from error
 

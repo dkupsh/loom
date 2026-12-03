@@ -744,10 +744,15 @@ directory contains the manifests, roots, and artifact store. Both directories
 must be accessible to Tune drivers and workers. A fresh driver before Tune
 placement, the trial's algorithm, and its learners run that check once per
 seal, corpus directory, and start directory, and cache the curriculum.
-`restore_correction_tuner` and `CorrectionPPO.from_checkpoint` run the
-seal's checks again, the Validation receipt and start files included, for the
-source their saved config names before restoring, even in a process that
-checked it earlier. Each env runner restores the Train starts itself
+Every resume, whether `restore_correction_tuner`,
+`CorrectionPPO.from_checkpoint`, Tune's in-place restore, or a full
+`restore_from_path`, passes through `require_correction_checkpoint`, which
+runs the seal's checks again before it returns the verified checkpoint, the
+Validation receipt and start files included, even in a process that checked
+the source earlier. It checks the source the restoring config names, or the
+checkpoint's saved config when none is given. Every split is checked
+against the one manifest snapshot whose corpus digest matched the seal, so a
+corpus republished during the check cannot mix splits. Each env runner restores the Train starts itself
 before it constructs its environment, so every sampled episode starts from a
 start restored and checked in its own process. No process replays a root at
 startup. A root or start file that changes after a check is refused by the
@@ -760,8 +765,9 @@ Use `loomml.rllib.correction.tuner.restore_correction_tuner` to resume a
 correction Tune experiment. This is the supported restore entry point. It
 reads the latest experiment snapshot and re-checks the corpus sources and
 their persisted starts for all saved trial configs before invoking Tune. An
-invalid source raises `CorrectionTuneRestoreError` and leaves the experiment
-snapshot files unchanged. Restore access to the original sealed corpus, or
+invalid source raises `CorrectionTuneRestoreError`, or
+`CorrectionRunFormatError` for a saved config that records no start
+directory, and leaves the experiment snapshot files unchanged. Restore access to the original sealed corpus, or
 verify its starts for the running build, before retrying.
 
 Learners receive only complete, terminated episodes. The recipe sets RLlib's
@@ -921,9 +927,12 @@ its SHA-256 in the trusted export record BlobStore. The record's fields are
 Artifact root reference), `checkpoint_identity`, `sampling_identity`, and
 `start_directory`, copied from the checkpoint's saved config. Validation
 ranking restores its starts from that directory and refuses exports whose
-records name different ones. Verification refuses a record of any other
-schema, including the `1.0` records that lack `start_directory`, and asks
-for the checkpoint to be exported again.
+records name different ones. A record is at most 4,096 bytes:
+the exporter refuses a larger record before publishing it, and verification
+reads no more. Verification refuses a record of any other schema with
+`CorrectionRunFormatError`. A run whose config records no start directory
+cannot be resumed or exported either, and raises the same error. No
+migration exists; that error directs the caller to start a new run.
 The handoff carries that record's SHA-256, the bundle root, and the
 checkpoint provenance. The claim consumer obtains both trusted store
 locations independently of the handoff. `verify_correction_bundle_export`

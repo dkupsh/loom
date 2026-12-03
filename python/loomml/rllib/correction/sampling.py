@@ -63,35 +63,62 @@ def require_matching_sampling_identity(expected, saved):
         raise ValueError("checkpoint sampling seal differs from the running seal")
 
 
+class CorrectionRunFormatError(ValueError):
+    """A record from an earlier run format, which this build cannot resume or export.
+
+    No migration exists, so the only recovery is a new run.
+    """
+
+    def __init__(self, detail):
+        super().__init__(f"{detail}; start a new run")
+
+
+def _absolute_directory(directory, role):
+    if type(directory) is not str or not Path(directory).is_absolute():
+        raise ValueError(f"correction sampling requires an absolute {role} directory")
+    return directory
+
+
 def _sampling_source(identity, directory, start_directory):
     """Check the shape of a sealed source: seal, corpus, and start directory."""
     parse_sampling_identity(identity)
-    if type(directory) is not str or not Path(directory).is_absolute():
-        raise ValueError("correction sampling requires an absolute corpus directory")
-    if type(start_directory) is not str or not Path(start_directory).is_absolute():
-        raise ValueError("correction sampling requires an absolute start directory")
-    return identity, directory, start_directory
+    return (identity, _absolute_directory(directory, "corpus"),
+            _absolute_directory(start_directory, "start"))
 
 
-def _open_sealed_manifest(identity, directory):
-    """Check a corpus's manifests against the seal and project its Train config."""
+def saved_start_directory(config):
+    """The resolved start directory a saved run config records."""
+    start_directory = config.get("_sampling_start_directory")
+    if start_directory is None:
+        raise CorrectionRunFormatError("correction run config records no start directory")
+    return _absolute_directory(start_directory, "start")
+
+
+def saved_sampling_source(config):
+    """The sealed source a saved run config names."""
+    return _sampling_source(config.get("_sampling_seal"), config.get("_sampling_corpus_directory"),
+                            saved_start_directory(config))
+
+
+def _open_sealed_corpus(identity, directory):
+    """Read a corpus's manifests once, check them against the seal, and project Train's config."""
     binding = parse_sampling_identity(identity)
     corpus = CorrectionCorpus.open(directory)
     if corpus.digest != binding.corpus_digest:
         raise ValueError("correction sampling source differs from the sealed corpus digest")
-    manifest = corpus.manifest(Split.TRAIN)
     view = native.EnvironmentView.project(codec.decode_config(
-        codec.decode_json(manifest.canonical_bytes)["config"]
+        codec.decode_json(corpus.manifest(Split.TRAIN).canonical_bytes)["config"]
     ))
     if view.identity.fingerprint != binding.environment_fingerprint:
         raise ValueError("correction sampling source differs from the sealed environment fingerprint")
-    return view, manifest
+    return view, corpus
 
 
 def adopt_sampling_source(identity, directory, start_directory):
     """Restore the sealed Train starts that a receipt admits. Nothing is replayed."""
     identity, directory, start_directory = _sampling_source(identity, directory, start_directory)
-    view, manifest = _open_sealed_manifest(identity, directory)
+    view, corpus = _open_sealed_corpus(identity, directory)
+    manifest = corpus.manifest(Split.TRAIN)
     adopted = manifest.adopt(directory, start_directory)
     if view.identity != adopted.identity:
         raise ValueError("correction environment config differs from the adopted corpus")
@@ -102,37 +129,32 @@ def adopt_sampling_source(identity, directory, start_directory):
 # and persisted starts match the seal.
 _sealed_curricula = {}
 
+# Training restores Train starts. Validation ranking and export restore
+# Validation starts, so a run's driver refuses a source missing either.
+_RUN_SPLITS = (Split.TRAIN, Split.VALIDATION)
 
-def check_sampling_source(identity, directory, start_directory):
-    """Check a source's manifests, root files, and start receipt without restoring."""
+
+def check_sampling_source(identity, directory, start_directory, splits=(Split.TRAIN,)):
+    """Check a source's manifests, root files, and the start receipts of `splits`.
+
+    Every split is checked against the one manifest snapshot whose digest
+    matched the seal. Nothing is restored.
+    """
     source = _sampling_source(identity, directory, start_directory)
-    view, manifest = _open_sealed_manifest(identity, directory)
-    manifest.check_starts(directory, start_directory)
+    view, corpus = _open_sealed_corpus(identity, directory)
+    for split in splits:
+        corpus.manifest(split).check_starts(directory, start_directory)
+    manifest = corpus.manifest(Split.TRAIN)
     _sealed_curricula[source] = CorrectionCurriculum(manifest)
     return view, manifest
 
 
-def _check_run_source(identity, directory, start_directory):
+def check_run_source(identity, directory, start_directory):
     """Check a run's whole source before its driver trains or resumes.
-
-    Validation ranking and export restore the Validation starts, so a
-    missing Validation receipt is refused before any training.
-    """
-    view, manifest = check_sampling_source(identity, directory, start_directory)
-    CorrectionCorpus.open(directory).manifest(Split.VALIDATION).check_starts(
-        directory, start_directory)
-    return view, manifest
-
-
-def check_saved_sampling_source(config):
-    """Check the source a saved config names before a fresh driver restores it.
 
     The source is re-read even if this process checked it earlier.
     """
-    source = (config.get("_sampling_seal"), config.get("_sampling_corpus_directory"),
-              config["_sampling_start_directory"])
-    _check_run_source(*source)
-    return source
+    return check_sampling_source(identity, directory, start_directory, _RUN_SPLITS)
 
 
 def seal_sampling(corpus_directory, environment_config, curriculum, start_directory=None):
@@ -144,7 +166,7 @@ def seal_sampling(corpus_directory, environment_config, curriculum, start_direct
     directory = str(Path(corpus_directory).resolve(strict=True))
     start_directory = str(Path(
         directory if start_directory is None else start_directory).resolve(strict=True))
-    view, manifest = _check_run_source(identity, directory, start_directory)
+    view, manifest = check_run_source(identity, directory, start_directory)
     if environment_identity != view.identity:
         raise ValueError("correction environment config differs from the sealed corpus")
     return identity, directory, start_directory, manifest

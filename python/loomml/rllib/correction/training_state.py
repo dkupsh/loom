@@ -30,7 +30,13 @@ from loomml.train import _corpus_codec as codec
 
 from .curriculum_callbacks import COMPONENT_CURRICULUM
 from .cursors import COMPONENT_EPISODE_CURSORS
-from .sampling import parse_sampling_identity, require_matching_sampling_identity
+from .sampling import (
+    CorrectionRunFormatError,
+    check_run_source,
+    parse_sampling_identity,
+    require_matching_sampling_identity,
+    saved_sampling_source,
+)
 
 
 COMPONENT_TRAINING_STATE = "correction_training_state"
@@ -380,6 +386,9 @@ def _verify_checkpoint_states(root, files, seal, config, weights_digest, *, resu
     learner_state = decoded[learner]
     if resume:
         _require_resume_state(learner_state)
+        # Every resume path passes here. The run's source must still admit
+        # the Train and Validation starts its learners and ranking restore.
+        check_run_source(*saved_sampling_source(saved_config if config is None else config))
     return saved_config, weights, learner_state
 
 
@@ -416,7 +425,7 @@ def require_correction_checkpoint(path, filesystem=None, *, config=None, blob_st
         except BaseException:
             directory.cleanup()
             raise
-    except CorrectionCheckpointError:
+    except (CorrectionCheckpointError, CorrectionRunFormatError):
         raise
     except Exception as error:
         raise CorrectionCheckpointError(f"cannot verify correction checkpoint: {error}") from error

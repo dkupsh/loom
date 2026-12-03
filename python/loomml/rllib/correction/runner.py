@@ -73,7 +73,6 @@ from .sampling import (
     TrainRunnerInputs,
     _environment_inputs,
     adopt_sampling_source,
-    check_saved_sampling_source,
     parse_sampling_identity,
     require_sampling_curriculum,
     require_sampling_identity,
@@ -262,9 +261,6 @@ class CorrectionPPO(PPO):
         ) as verified:
             if config is None:
                 config = verified.saved_config
-            # Restored runners restore persisted starts, so a fresh driver
-            # checks their receipt first.
-            check_saved_sampling_source(config)
             if blob_store is not None:
                 config = {**config, "_checkpoint_blob_store": os.fspath(blob_store)}
             kwargs["config"] = config
@@ -273,6 +269,8 @@ class CorrectionPPO(PPO):
     def _restore_config(self):
         return {
             "_sampling_seal": self.config.sampling_seal,
+            "_sampling_corpus_directory": self.config.sampling_corpus_directory,
+            "_sampling_start_directory": self.config.sampling_start_directory,
             "num_env_runners": self.config.num_env_runners,
             "_checkpoint_blob_store": self.config.checkpoint_blob_store,
         }

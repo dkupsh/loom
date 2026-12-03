@@ -26,7 +26,11 @@ from loomml.rllib.correction.cursors import COMPONENT_EPISODE_CURSORS
 from loomml.rllib.correction.module import CorrectionRLModule
 from loomml.rllib.correction.outcome_targets import OUTCOME_PRIORS, outcome_priors_from_manifest
 from loomml.rllib.correction.runner import CorrectionPPO
-from loomml.rllib.correction.sampling import CorrectionCurriculumBinding, encode_sampling_identity
+from loomml.rllib.correction.sampling import (
+    CorrectionCurriculumBinding,
+    CorrectionRunFormatError,
+    encode_sampling_identity,
+)
 from loomml.rllib.correction.training_state import (
     CHECKPOINT_MANIFEST, COMPONENT_TRAINING_STATE, LEARNER_COMPONENT, MODULE_COMPONENT,
     CheckpointProvenance, CorrectionCheckpointError, checkpoint_payload_digests,
@@ -217,8 +221,8 @@ def main(fixture, work):
     assert record["start_directory"] == str(directory)
     earlier = {key: value for key, value in record.items() if key != "start_directory"}
     earlier["schema"] = "loom.ml.correction_bundle_export 1.0"
-    refusal("export the checkpoint again",
-            lambda: verify(export_store.put(codec.canonical_bytes(earlier))))
+    refusal("start a new run", lambda: verify(export_store.put(codec.canonical_bytes(earlier))),
+            CorrectionRunFormatError)
     record["foreign"] = True
     refusal("invalid correction bundle export record",
             lambda: verify(export_store.put(codec.canonical_bytes(record))))

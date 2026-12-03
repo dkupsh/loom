@@ -631,6 +631,8 @@ def check_training(scratch, native_config, other_config, binding, roots):
         weights = algo.learner_group.get_weights()[DEFAULT_MODULE_ID]
         iteration = algo.training_iteration
         check_failed_learner_restore(algo, checkpoint, learner_weights_digest(weights))
+        check_resume_receipts(scratch / "corpus", lambda: algo.restore_from_path(checkpoint))
+        check_resume_receipts(scratch / "corpus", lambda: algo.restore(str(checkpoint)))
     finally:
         algo.stop()
 
@@ -638,18 +640,9 @@ def check_training(scratch, native_config, other_config, binding, roots):
         sampling, "_sealed_curricula", {}
     ):
         # A standalone restore checks the saved source's starts before RLlib
-        # builds runners, which would hide a runner's refusal. Like the seal,
-        # it also requires the Validation receipt that ranking restores from.
-        for split in (Split.TRAIN, Split.VALIDATION):
-            receipt = start_receipt(scratch / "corpus", split)
-            hidden = receipt.with_suffix(".hidden")
-            receipt.rename(hidden)
-            try:
-                assert "loomml.train.verify_starts" in expect_refusal(
-                    lambda: CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store)
-                )
-            finally:
-                hidden.rename(receipt)
+        # builds runners, which would hide a runner's refusal.
+        check_resume_receipts(scratch / "corpus", lambda: CorrectionPPO.from_checkpoint(
+            checkpoint, blob_store=blob_store))
         resumed = CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store)
     try:
         assert resumed.training_iteration == iteration
@@ -956,6 +949,19 @@ def check_reporting(algo, directory, root):
             assert pickle.loads(pickle.dumps(result["config"]))["_sampling_seal"] == algo.config.sampling_seal
     finally:
         moved.rename(path)
+
+
+def check_resume_receipts(directory, resume):
+    """Like the seal, every resume requires the Train receipt and the
+    Validation receipt that ranking restores from."""
+    for split in (Split.TRAIN, Split.VALIDATION):
+        receipt = start_receipt(directory, split)
+        hidden = receipt.with_suffix(".hidden")
+        receipt.rename(hidden)
+        try:
+            assert "loomml.train.verify_starts" in expect_refusal(resume)
+        finally:
+            hidden.rename(receipt)
 
 
 def check_source_verification(config, directory, root):

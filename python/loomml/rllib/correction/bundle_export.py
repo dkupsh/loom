@@ -18,7 +18,7 @@ from .actor import script_actor
 from .distribution import CANDIDATE_SET
 from .module import CorrectionRLModule
 from .outcome_targets import OUTCOME_PRIORS, outcome_priors_from_manifest
-from .sampling import parse_sampling_identity
+from .sampling import CorrectionRunFormatError, parse_sampling_identity, saved_start_directory
 from .training_state import (
     CheckpointIdentity,
     CheckpointProvenance,
@@ -29,6 +29,7 @@ from .training_state import (
 
 
 _SCHEMA = "loom.ml.correction_bundle_export 2.0"
+# The reader reads at most this many record bytes, so export refuses a larger record.
 _RECORD_LIMIT = 4096
 _PANEL_SIZE = 64
 _BATCH_SIZE = 8
@@ -56,13 +57,16 @@ class CorrectionBundleExport:
 def _record_bytes(bundle_root, checkpoint, sampling_identity, start_directory):
     if type(start_directory) is not str or not Path(start_directory).is_absolute():
         raise ValueError("correction bundle export requires an absolute start directory")
-    return codec.canonical_bytes({
+    record = codec.canonical_bytes({
         "schema": _SCHEMA,
         "bundle_root": codec.reference(bundle_root),
         "checkpoint_identity": checkpoint,
         "sampling_identity": sampling_identity,
         "start_directory": start_directory,
     })
+    if len(record) > _RECORD_LIMIT:
+        raise ValueError(f"correction bundle export record exceeds {_RECORD_LIMIT} bytes")
+    return record
 
 
 def verify_correction_bundle_export(
@@ -75,8 +79,7 @@ def verify_correction_bundle_export(
         record = codec.decode_json(raw)
         schema = record.get("schema") if isinstance(record, dict) else None
         if schema != _SCHEMA:
-            raise ValueError(f"export record schema {schema!r} is not {_SCHEMA!r}; "
-                             "export the checkpoint again")
+            raise CorrectionRunFormatError(f"export record schema {schema!r} is not {_SCHEMA!r}")
         root = codec.decode_reference(record["bundle_root"])
         checkpoint = record["checkpoint_identity"]
         seal = record["sampling_identity"]
@@ -98,6 +101,8 @@ def verify_correction_bundle_export(
         if provenance != verified:
             raise ValueError("export record requires the complete verified checkpoint chain")
         return CorrectionBundleExport(identity, root, verified, start_directory)
+    except CorrectionRunFormatError:
+        raise
     except (OSError, TypeError, KeyError, ValueError) as error:
         raise CorrectionBundleExportError(f"cannot verify correction bundle export: {error}") from error
 
@@ -245,9 +250,7 @@ def export_correction_bundle(
         checkpoint, filesystem, blob_store=checkpoint_store,
     ) as verified:
         seal = verified.saved_config["_sampling_seal"]
-        start_directory = verified.saved_config["_sampling_start_directory"]
-        if type(start_directory) is not str or not Path(start_directory).is_absolute():
-            raise CorrectionBundleExportError("checkpoint config names no absolute start directory")
+        start_directory = saved_start_directory(verified.saved_config)
         binding = parse_sampling_identity(seal)
         corpus = CorrectionCorpus.open(directory)
         if corpus.digest != binding.corpus_digest:
@@ -275,7 +278,10 @@ def export_correction_bundle(
     adopted = native.adopt_policy(archive)
     _check_parity(module, adopted, panel)
     bundle_root = adopted.publish(artifact_store, bundle_blob_store)
-    record = _record_bytes(bundle_root, provenance.checkpoint_identity, seal, start_directory)
+    try:
+        record = _record_bytes(bundle_root, provenance.checkpoint_identity, seal, start_directory)
+    except ValueError as error:
+        raise CorrectionBundleExportError(f"cannot record correction bundle export: {error}") from error
     identity = sha256(record).hexdigest()
     if export_store.put(record) != identity:
         raise CorrectionBundleExportError("BlobStore returned a different export record identity")
