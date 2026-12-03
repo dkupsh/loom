@@ -3,6 +3,7 @@
 from collections import Counter
 from contextlib import contextmanager
 from copy import copy, deepcopy
+from functools import wraps
 import hashlib
 import json
 import os
@@ -347,6 +348,25 @@ class SiblingCorrectionPPO(CorrectionPPO):
     pass
 
 
+class ConstructorEntered(Exception):
+    pass
+
+
+@contextmanager
+def constructor_calls():
+    """Record each KeywordCorrectionPPO constructor call and stop it on entry."""
+    calls = []
+    original = KeywordCorrectionPPO.__init__
+
+    @wraps(original)
+    def enter(self, *args, **kwargs):
+        calls.append((args, kwargs))
+        raise ConstructorEntered
+
+    with patch.object(KeywordCorrectionPPO, "__init__", enter):
+        yield calls
+
+
 def expect_refusal(call, error_type=ValueError):
     try:
         call()
@@ -663,6 +683,7 @@ def check_training(scratch, native_config, other_config, binding, roots):
             check_resume_receipts(scratch / "corpus", resume, lambda: live_state(algo))
         checked_once(lambda: algo.restore(str(checkpoint)))
         checked_once(lambda: algo.restore_from_path(checkpoint))
+        check_constructor_contract(algo, scratch / "constructor_shapes", blob_store, checkpoint)
     finally:
         algo.stop()
 
@@ -682,10 +703,22 @@ def check_training(scratch, native_config, other_config, binding, roots):
                 lambda: SiblingCorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store),
                 CorrectionCheckpointError,
             )
-        resumed = checked_once(lambda: CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store))
+            check_constructor_call(checkpoint, blob_store, config)
+        # The caller's constructor keywords override the saved ones, and any
+        # other keyword reaches the restore.
+        restored = []
+        restore_from_path = KeywordCorrectionPPO.restore_from_path
+
+        def restore_with_option(self, path, *, restore_option=None, **kwargs):
+            restored.append(restore_option)
+            return restore_from_path(self, path, **kwargs)
+
+        with patch.object(KeywordCorrectionPPO, "restore_from_path", restore_with_option):
+            resumed = checked_once(lambda: CorrectionPPO.from_checkpoint(
+                checkpoint, blob_store=blob_store, variant="override", restore_option="reached"))
     try:
-        # It constructs the saved class with the saved constructor arguments.
-        assert type(resumed) is KeywordCorrectionPPO and resumed.variant == "saved"
+        assert type(resumed) is KeywordCorrectionPPO and resumed.variant == "override"
+        assert restored == ["reached"]
         assert resumed.training_iteration == iteration
         assert resumed.episode_cursors.get_state() == cursor_state[COMPONENT_EPISODE_CURSORS]
         assert resumed.curriculum_state.get_state() == curriculum_state
@@ -1014,6 +1047,56 @@ def live_state(algo):
             learner_weights_digest(algo.learner_group.get_weights()[DEFAULT_MODULE_ID]),
             optimizers, algo.episode_cursors.get_state(), algo.curriculum_state.get_state(),
             algo.training_state.get_state())
+
+
+def check_constructor_call(checkpoint, blob_store, config):
+    """from_checkpoint constructs the saved class from the saved config, with
+    the blob store merged in, as the one positional argument and the saved
+    keywords. A caller config naming a source that lacks a receipt is refused
+    before construction."""
+    with constructor_calls() as calls:
+        expect_refusal(lambda: CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store),
+                       ConstructorEntered)
+        (saved,), keywords = calls.pop()
+        assert saved["_checkpoint_blob_store"] == os.fspath(blob_store)
+        assert keywords == {"variant": "saved"}
+        directory = Path(config.sampling_corpus_directory)
+        relocated = directory.parent / "relocated-starts"
+        shutil.copytree(starts_of(directory), relocated)
+        try:
+            receipt = start_receipt(directory, Split.VALIDATION)
+            (relocated / receipt.relative_to(starts_of(directory))).unlink()
+            message = expect_refusal(
+                lambda: CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store, config={
+                    **config.get_state(), "_sampling_start_directory": str(relocated),
+                }))
+            assert "no correction start receipt" in message, message
+            assert f"--start-directory {relocated}" in message, message
+            assert calls == []
+        finally:
+            shutil.rmtree(relocated)
+
+
+def check_constructor_contract(algo, directory, blob_store, checkpoint):
+    """Verification refuses any constructor shape other than RLlib
+    Algorithm's own, naming the supported one."""
+    (config,), keywords = algo.get_ctor_args_and_kwargs()
+
+    def refused(path):
+        return "config as its first positional parameter" in expect_refusal(
+            lambda: require_correction_checkpoint(path, blob_store=blob_store),
+            CorrectionCheckpointError)
+
+    for name, shape in (("positional", ((config, "saved"), keywords)),
+                        ("keyword_config", ((config,), {**keywords, "config": config}))):
+        with patch.object(KeywordCorrectionPPO, "get_ctor_args_and_kwargs", return_value=shape):
+            assert refused(algo.save_to_path(directory / name))
+
+    def keyword_only_config(self, *, config=None, **kwargs):
+        raise AssertionError("constructed")
+
+    with patch.object(KeywordCorrectionPPO, "__init__", keyword_only_config):
+        assert refused(checkpoint)
 
 
 def check_resume_receipts(directory, resume, state=lambda: None):

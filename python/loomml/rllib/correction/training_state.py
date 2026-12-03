@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from hashlib import file_digest, sha256
+from inspect import Parameter, signature
 import json
 from math import isfinite
 import os
@@ -355,6 +356,26 @@ def _require_resume_state(state):
         raise CorrectionCheckpointError("full correction checkpoint requires PPO control state")
 
 
+def _require_constructor_contract(saved_class, args, kwargs):
+    """Require RLlib Algorithm's own constructor contract, the only one
+    from_checkpoint replays: the class takes its config as its first
+    positional parameter, and the checkpoint records that config as the one
+    positional argument and only other keywords."""
+    if not isinstance(saved_class, type):
+        raise CorrectionCheckpointError("invalid correction checkpoint constructor state")
+    first = next(iter(signature(saved_class).parameters.values()), None)
+    if not (
+        first is not None and first.name == "config"
+        and first.kind in (Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD)
+        and isinstance(args, (tuple, list)) and len(args) == 1 and isinstance(args[0], dict)
+        and isinstance(kwargs, dict) and "config" not in kwargs
+    ):
+        raise CorrectionCheckpointError(
+            f"correction checkpoint algorithm {saved_class.__qualname__} is not constructed as "
+            "RLlib's Algorithm is: config as its first positional parameter, saved as the one "
+            "positional argument, with only other keywords")
+
+
 def _verify_checkpoint_states(root, files, seal, config, weights_digest, *, resume,
                               checked_sources):
     constructor = root / Checkpointable.CLASS_AND_CTOR_ARGS_FILE_NAME
@@ -378,10 +399,10 @@ def _verify_checkpoint_states(root, files, seal, config, weights_digest, *, resu
             with path.open("rb") as stream:
                 if not isinstance(json.load(stream), dict):
                     raise CorrectionCheckpointError(f"invalid correction checkpoint metadata {name}")
-    (saved_config,), ctor_kwargs = decoded[constructor]["ctor_args_and_kwargs"]
     saved_class = decoded[constructor]["class"]
-    if not isinstance(saved_class, type) or not isinstance(ctor_kwargs, dict):
-        raise CorrectionCheckpointError("invalid correction checkpoint constructor state")
+    ctor_args, ctor_kwargs = decoded[constructor]["ctor_args_and_kwargs"]
+    _require_constructor_contract(saved_class, ctor_args, ctor_kwargs)
+    saved_config, = ctor_args
     require_matching_sampling_identity(seal, saved_config["_sampling_seal"])
     if config is not None:
         slots = config.get("num_env_runners")

@@ -762,11 +762,18 @@ checked against the one manifest snapshot whose corpus digest matched the
 seal, so a corpus republished during the check cannot mix splits.
 Only a resume verification can feed a resume. The verified snapshot records
 the source a resume verification checked, and records none for any other
-verification. `from_checkpoint` constructs the algorithm class the
-checkpoint was saved by from the authenticated constructor arguments it was
-saved with, which the caller's keywords override, as RLlib does, and refuses
-a class that is not a subclass of the class it is called on before
-constructing anything. Tune's
+verification. A checkpoint must record its algorithm constructed as RLlib's
+`Algorithm` is: the class takes its config as its first positional
+parameter, and the checkpoint records that config as the one positional
+argument and only other keywords. Verification refuses any other
+constructor shape. `from_checkpoint` constructs the algorithm class the
+checkpoint was saved by, and refuses a class that is not a subclass of the
+class it is called on before constructing anything. It passes the caller's
+config, or else the saved one, with any blob store merged in, as that one
+positional argument, and the authenticated saved keywords, which the
+caller's keywords override by name, as RLlib does; any other caller keyword
+goes to the restore. Verification checks the run source against that same
+config before the algorithm is constructed. Tune's
 restore uses the restoring algorithm; each holds the snapshot in that algorithm's private
 slot until RLlib's nested `restore_from_path` of that snapshot takes it.
 That restore refuses, before it changes any state, a snapshot whose recorded

@@ -259,33 +259,32 @@ class CorrectionPPO(PPO):
     def from_checkpoint(cls, path, filesystem=None, *, blob_store=None, **kwargs):
         if isinstance(path, Checkpoint):
             path, filesystem = path.path, path.filesystem
-        config = kwargs.get("config")
+        config = kwargs.pop("config", None)
         if config is not None and not isinstance(config, dict):
             config = config.get_state()
+        # The verified constructor contract gives the config one slot, the
+        # first positional argument, so the call passes the caller's config or
+        # else the saved one; verification checks the run source against that
+        # same config before anything is constructed.
         with require_correction_checkpoint(
             path, filesystem, config=config, blob_store=blob_store, resume=True,
         ) as verified:
+            config = dict(verified.saved_config if config is None else config)
             if blob_store is not None:
-                config = {**(verified.saved_config if config is None else config),
-                          "_checkpoint_blob_store": os.fspath(blob_store)}
-            if config is not None:
-                kwargs["config"] = config
+                config["_checkpoint_blob_store"] = os.fspath(blob_store)
             # Like RLlib's from_checkpoint, construct the class the checkpoint
-            # was saved by, and only a subclass of this one, from the arguments
-            # it was saved with, which the caller's keywords override; and
-            # construct it only after its source verified.
+            # was saved by, and only a subclass of this one, from the keywords
+            # it was saved with, which the caller's keywords override by name.
             algorithm_class = verified.saved_class
             if not issubclass(algorithm_class, cls):
                 raise CorrectionCheckpointError(
                     f"checkpoint algorithm {algorithm_class.__qualname__} is not a {cls.__qualname__}")
-            args, ctor_kwargs = [verified.saved_config], dict(verified.saved_kwargs)
-            for index, (name, parameter) in enumerate(signature(algorithm_class).parameters.items()):
-                if name in kwargs:
-                    if parameter.kind is Parameter.POSITIONAL_OR_KEYWORD and index < len(args):
-                        args[index] = kwargs.pop(name)
-                    else:
-                        ctor_kwargs[name] = kwargs.pop(name)
-            algorithm = algorithm_class(*args, **ctor_kwargs)
+            ctor_kwargs = dict(verified.saved_kwargs)
+            for parameter in list(signature(algorithm_class).parameters.values())[1:]:
+                if parameter.name in kwargs and parameter.kind in (
+                        Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY):
+                    ctor_kwargs[parameter.name] = kwargs.pop(parameter.name)
+            algorithm = algorithm_class(config, **ctor_kwargs)
             algorithm._resume_verified(verified, lambda: algorithm.restore_from_path(
                 verified.path, **kwargs))
             return algorithm
