@@ -59,9 +59,7 @@ def _verified_exports(exports, corpus_directory, checkpoint_store, export_store)
     try:
         if any(type(export) is not CorrectionBundleExport for export in exports):
             raise CorrectionEvaluationError("evaluation requires a correction bundle export handoff")
-        directory = Path(corpus_directory).resolve()
-        corpus = CorrectionCorpus.open(directory)
-        artifacts = native.ArtifactStore(str(directory / "artifact-store"))
+        corpus = CorrectionCorpus.open(Path(corpus_directory).resolve())
         store = BlobStore(str(Path(export_store).resolve()))
         verified = []
         for export in exports:
@@ -71,7 +69,6 @@ def _verified_exports(exports, corpus_directory, checkpoint_store, export_store)
                 bundle_root=export.bundle_root, provenance=export.provenance,
                 corpus_digest=corpus.digest,
             ))
-            artifacts.require_model_parameter_bundle_root(export.bundle_root)
         for earlier, later in zip(verified, verified[1:]):
             if earlier.provenance.chain[0] not in later.provenance.chain[1:]:
                 raise CorrectionEvaluationError(
@@ -168,16 +165,23 @@ def run_test_claim(
     return CorrectionTestClaim(Path(result["path"]), result["digest"])
 
 
-def _request_exports(request, corpus):
-    """Rebuild the handoffs the caller verified against this corpus."""
+def _request_exports(request, corpus, artifacts):
+    """Rebuild the handoffs the caller verified against this corpus.
+
+    Each bundle root must be present in this process's Artifact Store before
+    evaluation reserves anything.
+    """
     if corpus.digest != request["corpus_digest"]:
         raise CorrectionEvaluationError("corpus differs from the one its exports were verified against")
-    return [CorrectionBundleExport(
+    exports = [CorrectionBundleExport(
         row["export_identity"], codec.decode_reference(row["bundle_root"]),
         CheckpointProvenance(tuple(CheckpointIdentity(**entry)
                                    for entry in row["checkpoint_provenance"])),
         row["start_directory"],
     ) for row in request["exports"]]
+    for export in exports:
+        artifacts.require_model_parameter_bundle_root(export.bundle_root)
+    return exports
 
 
 def _problems(corpus):
@@ -434,7 +438,7 @@ def _cpu_evaluation(mode):
         blobs = BlobStore(request["bundle_blob_store"])
         deadline_ms, workers = request["deadline_ms"], request["workers"]
         native.validate_spatial_deadline(deadline_ms)
-        exports = _request_exports(request, corpus)
+        exports = _request_exports(request, corpus, artifacts)
         problems = _problems(corpus)
         # Validation uses the Test manifest for corpus identity and split membership.
         # Test input artifacts and Validation root episodes are accessed only by

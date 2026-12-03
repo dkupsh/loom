@@ -82,9 +82,11 @@ def restore_correction_tuner(
         if not isinstance(trials, list) or not trials:
             raise ValueError("experiment snapshot contains no saved trials")
 
-        verified = set()
+        # Each resumed checkpoint's verification checks its source. Other
+        # sources are checked once each after every checkpoint is verified.
+        checked, unchecked = set(), {}
         for trial_json, runtime_metadata in trials:
-            # Verify the plain JSON seal and source before decoding Tune objects.
+            # Verify the plain JSON seal and BlobStore before decoding Tune objects.
             trial = json.loads(trial_json)
             context = f"trial {trial['trial_id']} in experiment {path}"
             config = trial["config"]
@@ -92,32 +94,34 @@ def restore_correction_tuner(
             if saved_store != trusted_store:
                 raise ValueError("saved trial uses a different checkpoint BlobStore")
             source = saved_sampling_source(config)
-            if source not in verified:
-                # Deduplicate only within this preflight.
-                check_run_source(*source)
-                verified.add(source)
 
             status = trial["status"]
-            if status == Trial.TERMINATED or not (
+            checkpoint = None
+            if status != Trial.TERMINATED and (
                 resume_errored if status == Trial.ERROR else resume_unfinished
             ):
+                saved_trial = Trial.from_json_state(trial_json, stub=True)
+                saved_trial.restore_run_metadata(runtime_metadata)
+                if saved_trial.checkpoint is not None:
+                    # Apply the same storage relocation Tune will apply to the trial.
+                    storage = copy(saved_trial.storage)
+                    experiment = Path(fs_path)
+                    storage.storage_filesystem = filesystem
+                    storage.storage_fs_path = str(experiment.parent)
+                    storage.experiment_dir_name = experiment.name
+                    saved_trial.set_storage(storage)
+                    checkpoint = saved_trial.checkpoint
+            if checkpoint is None:
+                unchecked.setdefault(source, context)
                 continue
-            saved_trial = Trial.from_json_state(trial_json, stub=True)
-            saved_trial.restore_run_metadata(runtime_metadata)
-            if saved_trial.checkpoint is not None:
-                # Apply the same storage relocation Tune will apply to the trial.
-                storage = copy(saved_trial.storage)
-                experiment = Path(fs_path)
-                storage.storage_filesystem = filesystem
-                storage.storage_fs_path = str(experiment.parent)
-                storage.experiment_dir_name = experiment.name
-                saved_trial.set_storage(storage)
-                checkpoint = saved_trial.checkpoint
-                with require_correction_checkpoint(
-                    checkpoint.path, checkpoint.filesystem, config=config,
-                    blob_store=trusted_store, resume=True,
-                ):
-                    pass
+            with require_correction_checkpoint(
+                checkpoint.path, checkpoint.filesystem, config=config,
+                blob_store=trusted_store, resume=True,
+            ):
+                checked.add(source)
+        for source, context in unchecked.items():
+            if source not in checked:
+                check_run_source(*source)
     except CorrectionRunFormatError:
         raise
     except Exception as error:

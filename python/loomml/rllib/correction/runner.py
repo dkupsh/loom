@@ -1,6 +1,5 @@
 """CPU sampling and whole-episode PPO configuration for correction."""
 
-from contextvars import ContextVar
 import os
 from copy import deepcopy
 from hashlib import sha256
@@ -11,6 +10,7 @@ import pyarrow.fs
 import ray
 from gymnasium.vector import VectorObservationWrapper
 from ray.rllib.algorithms.ppo import PPO, PPOConfig
+from ray.rllib.callbacks.utils import make_callback
 from ray.rllib.connectors.learner import (
     AddColumnsFromEpisodesToTrainBatch,
     AddObservationsFromEpisodesToBatch,
@@ -88,6 +88,7 @@ from .training_state import (
     CheckpointProvenance,
     CorrectionCheckpointError,
     CorrectionTrainingState,
+    VerifiedCorrectionCheckpoint,
     checkpoint_blob_store,
     checkpoint_payload_digests,
     checkpoint_record,
@@ -212,13 +213,11 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
         return episodes
 
 
-# from_checkpoint and restore verify a resumed checkpoint once, before they
-# construct an algorithm or Tune resets its counters. RLlib then restores the
-# verified snapshot through restore_from_path, which adopts it unverified.
-_verified_resume = ContextVar("correction_verified_resume", default=None)
-
-
 class CorrectionPPO(PPO):
+    # The snapshot restore() verified, held only until Trainable.restore
+    # calls this instance's load_checkpoint.
+    _verified_load = None
+
     @classmethod
     def get_default_config(cls):
         return CorrectionPPOConfig(algo_class=cls)
@@ -271,11 +270,10 @@ class CorrectionPPO(PPO):
             if blob_store is not None:
                 config = {**config, "_checkpoint_blob_store": os.fspath(blob_store)}
             kwargs["config"] = config
-            token = _verified_resume.set(verified)
-            try:
-                return super().from_checkpoint(str(verified.path), **kwargs)
-            finally:
-                _verified_resume.reset(token)
+            # RLlib constructs the algorithm, then passes this kwarg to its
+            # restore_from_path, which adopts the snapshot verified here.
+            return super().from_checkpoint(str(verified.path), verified_checkpoint=verified,
+                                           **kwargs)
 
     def _restore_config(self):
         return {
@@ -296,24 +294,38 @@ class CorrectionPPO(PPO):
         with require_correction_checkpoint(
             checkpoint.path, checkpoint.filesystem, config=self._restore_config(), resume=True,
         ) as verified:
-            token = _verified_resume.set(verified)
+            self._verified_load = verified
             try:
                 return super().restore(_TrainingResult(
                     checkpoint=Checkpoint.from_directory(str(verified.path)),
                     metrics=checkpoint_path.metrics,
                 ))
             finally:
-                _verified_resume.reset(token)
+                self._verified_load = None
 
-    def restore_from_path(self, path, *, component=None, filesystem=None, **kwargs):
+    def load_checkpoint(self, checkpoint_dir):
+        verified, self._verified_load = self._verified_load, None
+        if verified is None:
+            return super().load_checkpoint(checkpoint_dir)
+        # Algorithm.load_checkpoint, restoring the snapshot restore() verified.
+        self.restore_from_path(checkpoint_dir, verified_checkpoint=verified)
+        make_callback(
+            "on_checkpoint_loaded",
+            callbacks_objects=self.callbacks,
+            callbacks_functions=self.config.callbacks_on_checkpoint_loaded,
+            kwargs=dict(algorithm=self),
+        )
+
+    def restore_from_path(self, path, *, component=None, filesystem=None,
+                          verified_checkpoint=None, **kwargs):
         path, filesystem = resolve_checkpoint_path(path, filesystem)
-        verified = _verified_resume.get()
-        if verified is not None:
-            # The enclosing resume verified this snapshot; adopt it once.
-            _verified_resume.set(None)
-            if component is not None or path != verified.path:
+        if verified_checkpoint is not None:
+            # from_checkpoint and restore() verified this snapshot before
+            # constructing the algorithm or changing its counters.
+            if (type(verified_checkpoint) is not VerifiedCorrectionCheckpoint
+                    or component is not None or path != verified_checkpoint.path):
                 raise CorrectionCheckpointError("a verified resume restores only its own snapshot")
-            return self._restore_verified_checkpoint(verified, **kwargs)
+            return self._restore_verified_checkpoint(verified_checkpoint, **kwargs)
         if component is not None:
             # Accept an RLlib component path when it names that component
             # under its original Algorithm checkpoint.

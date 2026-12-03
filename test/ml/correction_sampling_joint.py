@@ -631,8 +631,11 @@ def check_training(scratch, native_config, other_config, binding, roots):
         weights = algo.learner_group.get_weights()[DEFAULT_MODULE_ID]
         iteration = algo.training_iteration
         check_failed_learner_restore(algo, checkpoint, learner_weights_digest(weights))
-        check_resume_receipts(scratch / "corpus", lambda: algo.restore_from_path(checkpoint))
-        check_resume_receipts(scratch / "corpus", lambda: algo.restore(str(checkpoint)))
+        # Tune's Trainable.restore would reset this counter.
+        assert algo.iteration > 0
+        for resume in (lambda: algo.restore_from_path(checkpoint),
+                       lambda: algo.restore(str(checkpoint))):
+            check_resume_receipts(scratch / "corpus", resume, lambda: live_state(algo))
         checked_once(lambda: algo.restore(str(checkpoint)))
         checked_once(lambda: algo.restore_from_path(checkpoint))
     finally:
@@ -641,10 +644,13 @@ def check_training(scratch, native_config, other_config, binding, roots):
     with patch("ray.tune.trainable.trainable.DEFAULT_STORAGE_PATH", str(scratch / "resumed")), patch.object(
         sampling, "_sealed_curricula", {}
     ):
-        # A standalone restore checks the saved source's starts before RLlib
-        # builds runners, which would hide a runner's refusal.
-        check_resume_receipts(scratch / "corpus", lambda: CorrectionPPO.from_checkpoint(
-            checkpoint, blob_store=blob_store))
+        # A standalone restore checks the saved source's starts before it
+        # constructs the algorithm and RLlib builds runners, which would
+        # hide a runner's refusal.
+        with patch.object(CorrectionPPO, "setup",
+                          side_effect=AssertionError("constructed before its source check")):
+            check_resume_receipts(scratch / "corpus", lambda: CorrectionPPO.from_checkpoint(
+                checkpoint, blob_store=blob_store))
         resumed = checked_once(lambda: CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store))
     try:
         assert resumed.training_iteration == iteration
@@ -954,8 +960,8 @@ def check_reporting(algo, directory, root):
 
 
 def checked_once(resume):
-    """A resume checks its source once, before RLlib or Tune changes any
-    state, and its nested RLlib restore adopts that verified snapshot."""
+    """A resume checks its source once; its nested RLlib restore adopts that
+    verified snapshot."""
     with patch.object(training_state, "check_run_source",
                       wraps=training_state.check_run_source) as check:
         result = resume()
@@ -963,10 +969,21 @@ def checked_once(resume):
     return result
 
 
-def check_resume_receipts(directory, resume):
+def live_state(algo):
+    """The counters and state a refused resume must leave unchanged."""
+    return (algo.iteration, algo._time_total, algo._timesteps_total,
+            algo._checkpoint_restore_failed,
+            learner_weights_digest(algo.learner_group.get_weights()[DEFAULT_MODULE_ID]),
+            algo.episode_cursors.get_state(), algo.curriculum_state.get_state(),
+            algo.training_state.get_state())
+
+
+def check_resume_receipts(directory, resume, state=lambda: None):
     """Like the seal, every resume requires the Train receipt and the
-    Validation receipt that ranking restores from."""
+    Validation receipt that ranking restores from, and refuses a missing one
+    before it changes any state."""
     for split in (Split.TRAIN, Split.VALIDATION):
+        before = state()
         receipt = start_receipt(directory, split)
         hidden = receipt.with_suffix(".hidden")
         receipt.rename(hidden)
@@ -974,6 +991,7 @@ def check_resume_receipts(directory, resume):
             assert "loomml.train.verify_starts" in expect_refusal(resume)
         finally:
             hidden.rename(receipt)
+        assert state() == before
 
 
 def check_source_verification(config, directory, root):
