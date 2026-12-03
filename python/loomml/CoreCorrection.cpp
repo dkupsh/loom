@@ -1720,14 +1720,16 @@ void bindValues(nb::module_ &module) {
             return view.config().policy().search.initializer.seedAttemptCount;
           })
       .def(
-          "step_limit",
+          "episode_steps",
           [](const ResolvedCorrectionEnvironmentView &view,
              std::uint64_t anchors) {
-            const auto *policy =
-                view.config().policy().search.correctionPolicy();
+            const auto &search = view.config().policy().search;
+            const auto *policy = search.correctionPolicy();
             if (!policy)
               raisePrecondition("the view does not select learned correction");
-            return take(spatialCorrectionStepLimit(*policy, anchors));
+            auto fewest = take(spatialCorrectionShortestRun(search, anchors));
+            return std::make_pair(
+                fewest, take(spatialCorrectionStepLimit(*policy, anchors)));
           },
           nb::arg("anchors"))
       .def(

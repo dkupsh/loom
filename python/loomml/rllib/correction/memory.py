@@ -302,13 +302,34 @@ class ValueBatches:
 
 
 @dataclass(frozen=True)
+class EpisodeSteps:
+    """The fewest and most steps of any completed Train episode."""
+
+    fewest: int
+    most: int
+
+    def held_observations(self, *, timesteps=None, episodes=None):
+        """Observations of the complete episodes one sample call returns.
+
+        A timestep quota adds whole episodes until it is met: fewer than
+        `timesteps` steps before the last episode, in episodes of at least
+        `fewest` steps, each with one observation more than its steps, then
+        one episode of at most `most` steps. An episode quota returns that
+        many episodes.
+        """
+        if episodes is not None:
+            return episodes * (self.most + 1)
+        before = timesteps - 1
+        return before + before // self.fewest + self.most + 1
+
+
+@dataclass(frozen=True)
 class RunnerFootprint:
     """The Train corpus facts that bound one env runner's host memory."""
 
     # Graph nodes of the largest initial observation.
     nodes: int
-    # The longest step limit of any admitted root's episode.
-    episode_steps: int
+    episodes: EpisodeSteps
     # Graph nodes summed over the corpus's problems, and over its roots by
     # each root's problem.
     problem_nodes: int
@@ -332,11 +353,7 @@ class RunnerMemory:
 
     def reservation(self, footprint, fragment_steps):
         """Ray `memory` bytes for a runner sampling `fragment_steps` steps per call."""
-        # A sample adds whole episodes until it reaches the fragment: fewer
-        # than `fragment_steps` steps before its last episode, each episode at
-        # least one step and one observation more than its steps, then one
-        # episode of at most `episode_steps` steps.
-        observations = 2 * (fragment_steps - 1) + footprint.episode_steps + 1
+        observations = footprint.episodes.held_observations(timesteps=fragment_steps)
         return ceil(
             footprint.nodes * (self.node_bytes + self.observation_node_bytes * observations)
             + self.problem_node_bytes * footprint.problem_nodes

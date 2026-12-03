@@ -76,10 +76,12 @@ from .sampling import (
     TrainRunnerInputs,
     _environment_inputs,
     adopt_sampling_source,
+    episode_steps,
     parse_sampling_identity,
     require_sampling_curriculum,
     require_sampling_identity,
     require_sampling_source,
+    reserved_fragment,
     runner_memory,
     sampling_identity_metadata,
     seal_sampling,
@@ -208,6 +210,7 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
             identity, env_creator.corpus_directory
         )
         self.curriculum = CorrectionCurriculum(manifest)
+        self._episode_steps = episode_steps(self._environment_view, manifest)
         super().__init__(config=config.copy(), **kwargs)
 
     def make_env(self):
@@ -252,24 +255,39 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
     ):
         if random_actions or (num_timesteps is not None and num_episodes is not None):
             raise ValueError("correction sampling requires policy actions and one sampling quota")
-        if num_episodes is not None:
-            episodes = super().sample(num_episodes=num_episodes, explore=explore)
-            require_complete_episodes(episodes)
-            return episodes
-
-        minimum = (
-            num_timesteps
-            if num_timesteps is not None
-            else self.config.get_rollout_fragment_length(self.worker_index)
+        # The memory reservation covers the episodes of one call at the
+        # reserved fragment. RLlib's metrics cache keeps them until
+        # `get_metrics()`, which PPO calls in the same remote call.
+        if self._done_episodes_for_metrics:
+            raise ValueError("drain the previous sample's episodes with get_metrics() first")
+        if num_timesteps is None and num_episodes is None:
+            num_timesteps = self.config.get_rollout_fragment_length(self.worker_index)
+        held = self._episode_steps.held_observations(
+            timesteps=num_timesteps, episodes=num_episodes
         )
-        # A timestep quota on the base runner would cut in-progress episodes.
-        episodes, rows = [], 0
-        while rows < minimum:
-            complete = super().sample(explore=explore, force_reset=force_reset)
-            require_complete_episodes(complete)
-            episodes.extend(complete)
-            rows += sum(map(len, complete))
-        return episodes
+        covered = self._episode_steps.held_observations(timesteps=reserved_fragment(self.config))
+        if held > covered:
+            raise ValueError(
+                f"a sample call can hold {held} observations, but the runner's memory "
+                f"reservation covers {covered}"
+            )
+        try:
+            if num_episodes is not None:
+                episodes = super().sample(num_episodes=num_episodes, explore=explore)
+                require_complete_episodes(episodes)
+                return episodes
+            # A timestep quota on the base runner would cut in-progress episodes.
+            episodes, rows = [], 0
+            while rows < num_timesteps:
+                complete = super().sample(explore=explore, force_reset=force_reset)
+                require_complete_episodes(complete)
+                episodes.extend(complete)
+                rows += sum(map(len, complete))
+            return episodes
+        except BaseException:
+            # A failed call's episodes never reach a learner.
+            self._done_episodes_for_metrics.clear()
+            raise
 
 
 class CorrectionPPO(PPO):

@@ -12,7 +12,7 @@ from loomml.train.corpus import CorrectionCorpus, Split
 
 from .curriculum import CorrectionCurriculum, CurriculumStage
 from .cursors import call_episode_cursor
-from .memory import RUNNER_MEMORY, RunnerFootprint
+from .memory import RUNNER_MEMORY, EpisodeSteps, RunnerFootprint
 
 
 class CorrectionCurriculumBinding(
@@ -124,9 +124,18 @@ def runner_footprint(view, corpus, manifest):
     }
     return RunnerFootprint(
         nodes=max(nodes.values()),
-        episode_steps=max(view.step_limit(row["anchor_count"]) for row in rows),
+        episodes=episode_steps(view, manifest),
         problem_nodes=sum(nodes.values()),
         root_nodes=sum(nodes[codec.canonical_bytes(row["problem"])] for row in rows),
+    )
+
+
+def episode_steps(view, manifest):
+    """Step bounds of the completed episodes of a Train manifest's roots."""
+    rows = codec.decode_json(manifest.canonical_bytes)["admitted"]
+    bounds = [view.episode_steps(anchors) for anchors in {row["anchor_count"] for row in rows}]
+    return EpisodeSteps(
+        fewest=min(fewest for fewest, _ in bounds), most=max(most for _, most in bounds)
     )
 
 
@@ -163,12 +172,17 @@ def require_sampling_curriculum(config):
     return _verified_sources[config.sampling_seal, directory].curriculum
 
 
+def reserved_fragment(config):
+    """The rollout fragment that each env runner's memory reservation covers."""
+    # RLlib gives the first runner the largest share of an automatic fragment.
+    return config.get_rollout_fragment_length(1)
+
+
 def runner_memory(config):
     """Ray `memory` bytes for each env runner of a sealed correction config."""
     directory = require_sampling_source(config)
     footprint = _verified_sources[config.sampling_seal, directory].runner
-    # RLlib gives the first runner the largest share of an automatic fragment.
-    return RUNNER_MEMORY.reservation(footprint, config.get_rollout_fragment_length(1))
+    return RUNNER_MEMORY.reservation(footprint, reserved_fragment(config))
 
 
 @dataclass(frozen=True, slots=True)

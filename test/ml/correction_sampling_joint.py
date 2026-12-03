@@ -282,6 +282,31 @@ def runner_audit(runner):
     return next(callback for callback in runner._callbacks if isinstance(callback, Audit))
 
 
+def sample_drained(runner, **quota):
+    """One direct sample call, drained as PPO's remote call drains it."""
+    episodes = runner.sample(**quota)
+    runner.get_metrics()
+    return episodes
+
+
+def runner_reservations(algo, state):
+    """Memory that a trial's placement requests from its saved config `state`, and
+    that each runner actor of `algo` holds."""
+
+    @ray.remote(num_cpus=0)
+    def placement_in_trial(state):
+        # A trial process derives placement from the saved config alone.
+        with patch.object(sampling, "_verified_sources", {}):
+            bundles = CorrectionPPO.default_resource_request(state).bundles
+        return {bundle["memory"] for bundle in bundles if "memory" in bundle}
+
+    placement = ray.get(placement_in_trial.remote(state))
+    actors = set(algo.env_runner_group.foreach_env_runner(
+        lambda runner: ray.get_runtime_context().get_assigned_resources()["memory"]
+    ))
+    return placement, actors
+
+
 class ActorWithTestValues(CorrectionRLModule, ValueFunctionAPI):
     def compute_values(self, batch, embeddings=None):
         # Include the critic parameters in DDP's backward graph while supplying
@@ -444,7 +469,12 @@ def sample_and_check_runner(runner):
     assert os.environ["CUDA_VISIBLE_DEVICES"] == ""
     assert torch.get_num_threads() == 2
     assert next(runner.module.parameters()).device.type == "cpu"
-    episodes = runner.sample(num_timesteps=6)
+    # The runner's reservation covers one call at its one-step fragment.
+    assert "reservation covers" in expect_refusal(lambda: runner.sample(num_timesteps=6))
+    episodes = runner.sample()
+    assert "get_metrics" in expect_refusal(runner.sample)
+    runner.get_metrics()
+    episodes += sample_drained(runner) + sample_drained(runner)
     audit = runner_audit(runner)
     assert audit.callback_kernel_choices and all(audit.callback_kernel_choices)
     assert not any(map(any, audit.callback_kernel_choices))
@@ -465,7 +495,6 @@ def sample_and_check_runner(runner):
         assert not env.closed
     finally:
         runner.config.env_runners(num_envs_per_env_runner=1)
-    runner.get_metrics()
     return episodes
 
 
@@ -562,7 +591,9 @@ def check_training(scratch, native_config, other_config, binding, roots):
         storage_path=str(scratch), experiment_dir_name="correction", trial_dir_name="cpu"
     )
     algo = CorrectionPPO(config=config, storage=storage)
+    reserved = sampling.runner_memory(config)
     try:
+        assert runner_reservations(algo, config.to_dict()) == ({reserved}, {reserved})
         check_evaluation_runner_refusal(algo)
         group = algo.env_runner_group
         episodes, = group.foreach_env_runner(sample_and_check_runner)
@@ -639,6 +670,7 @@ def check_training(scratch, native_config, other_config, binding, roots):
     ):
         resumed = CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store)
     try:
+        assert runner_reservations(resumed, config.to_dict()) == ({reserved}, {reserved})
         assert resumed.training_iteration == iteration
         assert resumed.episode_cursors.get_state() == cursor_state[COMPONENT_EPISODE_CURSORS]
         assert resumed.curriculum_state.get_state() == curriculum_state
@@ -659,7 +691,7 @@ def check_training(scratch, native_config, other_config, binding, roots):
         assert resumed.curriculum_state.window == (False,) * 3
 
         def sample_stage(runner):
-            episode, = runner.sample(num_episodes=1)
+            episode, = sample_drained(runner, num_episodes=1)
             return episode.custom_data[EPISODE_CURRICULUM_STAGE], episode.get_infos(0)
 
         (stage, info), = resumed.env_runner_group.foreach_env_runner(sample_stage)
@@ -945,9 +977,17 @@ def check_reporting(algo, directory, root):
 
 
 def check_partial_batch_refusal(config, storage, checkpoint, weights):
-    target = config.copy().env_runners(num_env_runners=2).learners(num_learners=0)
+    target = (
+        config.copy()
+        .env_runners(num_env_runners=2, rollout_fragment_length=2)
+        .learners(num_learners=0)
+        .training(train_batch_size_per_learner=4)
+    )
     algo = CorrectionPPO(config=target, storage=storage)
     try:
+        reserved = sampling.runner_memory(target)
+        assert reserved != sampling.runner_memory(config)
+        assert runner_reservations(algo, target.to_dict()) == ({reserved}, {reserved})
         assert "logical runner slots differ" in expect_refusal(
             lambda: algo.restore_from_path(checkpoint)
         )
@@ -994,7 +1034,7 @@ def check_partial_batch_refusal(config, storage, checkpoint, weights):
         assert algo.training_state.provenance.chain == chain
 
         def first_episode_index(runner):
-            episode, = runner.sample(num_episodes=1)
+            episode, = sample_drained(runner, num_episodes=1)
             return runner.worker_index, episode.get_infos(0)[EPISODE_INDEX]
 
         started = algo.env_runner_group.foreach_env_runner(first_episode_index)
@@ -1039,7 +1079,7 @@ def check_restart(algo, scratch, draws):
 
     def sample_in_replacement(runner):
         assert runner.next_episode.local_episode_index == 13
-        episode, = runner.sample(num_episodes=1)
+        episode, = sample_drained(runner, num_episodes=1)
         return os.getpid(), episode.get_infos(0)
 
     (replacement_pid, info), = group.foreach_env_runner(sample_in_replacement)
@@ -1057,6 +1097,6 @@ def check_restart(algo, scratch, draws):
         restored.close()
 
     cursor.set_state({**state, "next_indices": [15]})
-    episode, = group.foreach_env_runner(lambda runner: runner.sample(num_episodes=1)[0])
+    episode, = group.foreach_env_runner(lambda runner: sample_drained(runner, num_episodes=1)[0])
     assert episode.get_infos(0)[EPISODE_INDEX] == 15
     assert episode.get_infos(0)[ROOT_SHA256] == draws[15]
