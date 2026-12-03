@@ -106,6 +106,8 @@ from loomml.train.corpus import CorrectionCorpus, CorrectionCorpusManifest, Spli
 EPISODE_INDEX = "episode_index"
 # The runners' health probe timeout in the restoration scenarios.
 PROBE_S = 2.0
+# How long a test runner holds its pings while it stands in for a restart.
+HELD_PING_S = 30 * PROBE_S
 
 
 def prepare_corpus(directory, fixture):
@@ -269,12 +271,14 @@ class Audit(RLlibCallback):
         info = episode.get_infos(0)
         self.started.append((info[EPISODE_INDEX], info[ROOT_SHA256]))
         self.stages.append(episode.custom_data[EPISODE_CURRICULUM_STAGE])
-        if env_runner.__dict__.pop("change_weights_on_episode_start", False):
-            # A configured callback changes the weights after the sample call
-            # has started and before the episode's first action.
-            with torch.no_grad():
-                for param in env_runner.module.critic.parameters():
-                    param.add_(1.0)
+        if env_runner.__dict__.pop("install_on_episode_start", False):
+            # Stand in for a weight install that reaches the module after the
+            # sample call has started and before the episode's first action.
+            weights = env_runner.module.get_state()
+            env_runner.set_state({COMPONENT_RL_MODULE: {
+                name: weight + 1 if name.startswith("critic.") else weight
+                for name, weight in weights.items()
+            }})
 
     def on_episode_end(self, *, episode, **kwargs):
         self.finished.append(episode.get_infos(0)[EPISODE_INDEX])
@@ -416,6 +420,12 @@ def check_seal(config, directory, environment_config, other_config, binding):
     # Without an in-flight request, RLlib drops every weight sync.
     assert "must be at least 1" in expect_refusal(
         config.copy().env_runners(max_requests_in_flight_per_env_runner=0).validate,
+        sampling.CorrectionWeightSyncError,
+    )
+    # Without a window for the acknowledgement, a training step's own weight
+    # install would take every runner out of service.
+    assert "must be positive" in expect_refusal(
+        config.copy().fault_tolerance(env_runner_health_probe_timeout_s=0).validate,
         sampling.CorrectionWeightSyncError,
     )
     expect_refusal(config.copy().environment("CartPole-v1").build_learner_group)
@@ -1084,14 +1094,14 @@ def check_partial_batch_refusal(config, storage, checkpoint, weights):
             return [after - previous for after, previous in zip(counts(), before)]
 
         runners.foreach_env_runner(record_samples)
-        # Weights that change while a runner samples leave episodes that name
-        # no weights. The step skips its update for the shortage, installs
-        # the learners' weights and resamples.
-        def change_weights_on_episode_start(runner):
-            runner.change_weights_on_episode_start = True
+        # An install that races a sample call leaves episodes that name no
+        # weights. The step skips its update for the shortage, installs the
+        # learners' weights and resamples.
+        def install_on_episode_start(runner):
+            runner.install_on_episode_start = True
 
         trained = algo.metrics.peek(trained_metric)
-        runners.foreach_env_runner(change_weights_on_episode_start)
+        runners.foreach_env_runner(install_on_episode_start)
         result = algo.train()
         assert result[SKIPPED_UPDATES] == 1 and result[STALE_EPISODES] > 0
         trained, previous = algo.metrics.peek(trained_metric), trained
@@ -1126,13 +1136,20 @@ def check_partial_batch_refusal(config, storage, checkpoint, weights):
         restarting_until = checkpoint.parent / "runner_restarted"
 
         def restart(ready):
-            def ping():
-                while not ready():
-                    sleep(0.05)
-                return "pong"
-
             def restart_runner(runner):
                 restarted(runner)
+                runner.pings = 0
+                # The held pings release on their own deadline too, so a
+                # failing scenario cannot hold the runner and the run's
+                # shutdown.
+                released_at = monotonic() + HELD_PING_S
+
+                def ping():
+                    runner.pings += 1
+                    while not ready() and monotonic() < released_at:
+                        sleep(0.05)
+                    return "pong"
+
                 runner.ping = ping
 
             return restart_runner
@@ -1164,6 +1181,13 @@ def check_partial_batch_refusal(config, storage, checkpoint, weights):
         assert algo._counters["total_num_restored_workers"] == restorations + 1
         assert runners.healthy_env_runner_ids() == [2]
         assert durations and all(duration < PROBE_S / 2 for duration in durations)
+        pings = dict(runners.foreach_env_runner(
+            lambda runner: (runner.worker_index, runner.pings), healthy_only=False,
+        ))
+        # The answering runner's restart outlasted a probe. The other one
+        # received the same probes and one more from RLlib's restoration,
+        # which did not wait for it.
+        assert pings[2] >= 2 and pings[1] == pings[2] + 1
         trained, previous = algo.metrics.peek(trained_metric), trained
         assert trained > previous
         assert acted_with_current(current) == {1: False, 2: True}
@@ -1183,6 +1207,21 @@ def check_partial_batch_refusal(config, storage, checkpoint, weights):
         assert install.call_count == SAMPLE_SHORTAGE_RETRIES
         assert counts()[0] - skipped == SAMPLE_SHORTAGE_RETRIES + 1
         assert algo.metrics.peek(trained_metric) == trained
+    finally:
+        algo.stop()
+
+    # Without Ray's restarts, runners that missed an install acknowledgement
+    # are still alive, and the next retry's probes bring them back.
+    algo = CorrectionPPO(
+        config=target.copy().fault_tolerance(restart_failed_env_runners=False), storage=storage,
+    )
+    try:
+        runners = algo.env_runner_group
+        runners.foreach_env_runner(restarted)
+        runners.foreach_env_runner(install_slowly)
+        skipped, stale = train_one_step()
+        assert skipped == 2 and stale > 0
+        assert algo.metrics.peek(trained_metric) > 0
     finally:
         algo.stop()
 

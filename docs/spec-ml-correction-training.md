@@ -713,8 +713,10 @@ broadcast. Each synchronization is an asynchronous `set_state` request per
 runner, which RLlib issues after collecting the runner's finished requests
 and drops at the runner's in-flight request limit. Correction PPO refuses,
 with a `CorrectionWeightSyncError`, a configuration that disables both state
-merging and broadcasting or sets `max_requests_in_flight_per_env_runner`
-below 1. Every runner then receives each synchronization: its previous
+merging and broadcasting, sets `max_requests_in_flight_per_env_runner`
+below 1, or sets `env_runner_health_probe_timeout_s` to zero or below, which
+is the window in which a runner acknowledges a training step's own weight
+install. Every runner then receives each synchronization: its previous
 `set_state` finished before the sample call it has since returned, and its
 next sample call follows the new one in the actor's call order.
 
@@ -723,13 +725,18 @@ synchronization and before its next sample call. RLlib's actor manager has
 seen no failed request, so it does not restore that runner, which acts
 with its constructor weights until the next synchronization. The learners
 therefore accept episodes by the content of the weights that acted them.
-At the start and the end of each sample call a runner hashes its module's
-state. A sample call collects only episodes that it starts, and no install
-call runs during it, but a configured callback can still change the
-weights. When both digests agree, the runner stamps every episode the call
-collects with that digest under the episode's `correction_acting_weights`
-custom data. Otherwise it stamps them with no digest, which matches no
-weights, so the learners drop them as stale. The digest is
+A runner's acting state changes only through weight installs: the
+synchronizations above, the restoration sync, and the training step's own
+install. Callbacks must not change module or connector state. At the start
+and the end of each sample call a runner hashes its module's state; a
+sample call collects only episodes that it starts. When both digests agree,
+the runner stamps every episode the call collects with that digest under
+the episode's `correction_acting_weights` custom data. Otherwise an install
+reached the module during the call, and the runner stamps the episodes with
+no digest, which matches no weights, so the learners drop them as stale.
+The two digests detect an install that races a sample call. They do not
+guard against arbitrary in-process mutation: a change that is made and
+undone within one call leaves them equal. The digest is
 `learner_weights_digest` of the module's inference-only state: the names,
 dtypes, shapes, and bytes of the actor and critic tensors, in name order.
 A runner's module holds exactly the learner module's inference-only state,
@@ -772,12 +779,14 @@ samples again, up to `SAMPLE_SHORTAGE_RETRIES` times; a shortage after the
 last retry fails the step with `EpisodeShortageError`, and the run resumes
 from its last checkpoint through `restore_correction_tuner`. Restoration
 has three parts. First, while fewer healthy runners remain than the
-learners need, at least one and no more than the configured runners, and
-Ray restarts failed runners, it pings the runners out of service until
-enough answer, none can still restart, or `env_runner_restore_timeout_s`
-passes, and marks each runner that answers healthy. Each ping waits at most
-the lesser of `env_runner_health_probe_timeout_s` and the time left. A ping
-to a runner that has exhausted its restarts fails at once, and a runner
+learners need, at least one and no more than the configured runners, it
+pings the runners out of service until enough answer, none can still
+answer, or `env_runner_restore_timeout_s` passes, and marks each runner
+that answers healthy. A runner is out of service while Ray restarts it, or
+after it missed an earlier retry's install acknowledgement, which the
+probes recover whether or not Ray restarts failed runners. Each ping waits
+at most the lesser of `env_runner_health_probe_timeout_s` and the time
+left. A ping to a runner that died for good fails at once, and a runner
 that Ray is still restarting, which can include the
 `delay_between_env_runner_restarts_s` pause of a runner whose call raised,
 answers once it is back. Second, RLlib's own restoration, which also runs
@@ -793,8 +802,8 @@ still in flight, so it cannot repair a runner that Ray restarted while
 RLlib still counts it healthy; the blocking install does, and the runner's
 next sample call follows it. A runner that does not acknowledge the
 install in time may still be installing, and a sample call would queue
-behind it, so the step marks it out of service for the attempt; RLlib's
-next restoration brings it back. Too few runners left to serve the
+behind it, so the step marks it out of service for the attempt; the next
+retry's probes, or RLlib's restoration before the next step, bring it back. Too few runners left to serve the
 learners is then a shortage of the resample like any other. The first
 retry thus repairs a runner that Ray restarted after the last
 synchronization. The second covers a runner that fails during the first

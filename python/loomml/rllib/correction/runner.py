@@ -211,11 +211,11 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
     ):
         if random_actions or (num_timesteps is not None and num_episodes is not None):
             raise ValueError("correction sampling requires policy actions and one sampling quota")
-        # A sample call collects only episodes that it starts, and no install
-        # call can run during it. A callback can still change the weights, so
-        # the start digest names the weights of every episode only if the end
-        # digest equals it. Otherwise the episodes name no weights and every
-        # learner drops them as stale.
+        # A sample call collects only episodes that it starts. The acting
+        # weights change only through installs, and the start digest names
+        # the weights of every episode only if no install reached the module
+        # during the call, which the end digest checks. Otherwise the episodes
+        # name no weights and every learner drops them as stale.
         digest = acting_weights_digest(self.module)
         episodes = self._sample_complete_episodes(
             num_timesteps=num_timesteps, num_episodes=num_episodes,
@@ -584,7 +584,7 @@ class CorrectionPPO(PPO):
         # probes each runner out of service once. The retry's own probes mark
         # the runners that answer healthy, so the restoration syncs them with
         # the learners' state and probes no runner again.
-        self._await_restarting_runners(runners)
+        self._probe_runners_out_of_service(runners)
         restored = self.restore_env_runners(runners, probe_timeout_seconds=0)
         if restored:
             self._make_on_env_runners_recreated_callbacks(
@@ -598,44 +598,45 @@ class CorrectionPPO(PPO):
         # learners' weights on every healthy runner. A runner that does not
         # acknowledge the install within a health probe may still be
         # installing, and a sample would queue behind it. It sits out this
-        # attempt, and RLlib's next restoration brings it back.
+        # attempt, and the next retry's probes or RLlib's next restoration
+        # bring it back.
         installed = self._install_learner_weights(
             healthy_only=True, timeout_seconds=self.config.env_runner_health_probe_timeout_s,
         )
         for runner_id in set(manager.healthy_actor_ids()) - installed:
             manager.set_actor_state(runner_id, healthy=False)
 
-    def _await_restarting_runners(self, runners):
-        """Probe, within the restoration timeout, runners that Ray is restarting.
+    def _probe_runners_out_of_service(self, runners):
+        """Probe, within the restoration timeout, the runners out of service.
 
-        While fewer runners are healthy than there are learners, or than
-        configured runners if those are fewer, ping the runners out of service
-        until enough answer, none can still restart, or the timeout passes.
-        Each ping waits at most the probe timeout and the time left, and a
-        runner that answers is marked healthy for RLlib's restoration.
+        A runner is out of service while Ray restarts it, or after it missed
+        a retry's install acknowledgement. While fewer runners are healthy
+        than there are learners, or than configured runners if those are
+        fewer, ping the runners out of service until enough answer, none can
+        still answer, or the timeout passes. Each ping waits at most the
+        probe timeout and the time left, and a runner that answers is marked
+        healthy for RLlib's restoration.
         """
-        if not self.config.restart_failed_env_runners:
-            return
         manager = runners._worker_manager
         needed = max(1, min(len(self.learner_group), runners.num_remote_env_runners()))
-        restarting = set(manager.actor_ids()) - set(manager.healthy_actor_ids())
+        out_of_service = set(manager.actor_ids()) - set(manager.healthy_actor_ids())
         deadline = monotonic() + self.config.env_runner_restore_timeout_s
-        while restarting and runners.num_healthy_remote_workers() < needed:
+        while out_of_service and runners.num_healthy_remote_workers() < needed:
             remaining = deadline - monotonic()
             if remaining <= 0:
                 return
             results = manager.foreach_actor(
                 lambda actor: actor.ping(),
-                remote_actor_ids=sorted(restarting),
+                remote_actor_ids=sorted(out_of_service),
                 healthy_only=False,
                 timeout_seconds=min(self.config.env_runner_health_probe_timeout_s, remaining),
                 mark_healthy=True,
             )
             for result in results:
-                # A ping to a runner that has exhausted its restarts fails at once.
+                # A ping to a runner that died for good fails at once.
                 if result.ok or isinstance(result.get(), ActorDiedError):
-                    restarting.discard(result.actor_id)
-            if restarting:
+                    out_of_service.discard(result.actor_id)
+            if out_of_service:
                 sleep(min(RUNNER_RESTORE_POLL_S, max(0.0, deadline - monotonic())))
 
     def _before_evaluate(self):
