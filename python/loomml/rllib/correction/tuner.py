@@ -7,14 +7,13 @@ from copy import copy
 from dataclasses import replace
 from pathlib import Path
 
-import ray
 from ray import tune
 from ray.train._internal.storage import get_fs_and_path
 from ray.tune.execution.experiment_state import _find_newest_experiment_checkpoint
 from ray.tune.experiment.trial import Trial
 
 from .run_record import TrainingRunRecord, TrainingRunRecordError, _TrainingRunRecordCallback
-from .runner import CorrectionPPO, env_runner_capacity
+from .runner import CorrectionPPO
 from .sampling import register_sampling_source
 from .tracking import CorrectionWandbCallback
 from .training_state import require_correction_checkpoint
@@ -30,20 +29,12 @@ def fit_correction_run(config, *, run_config, time_budget_s, record_path, tracke
 
     `time_budget_s` is Tune's wall-clock bound on the run. A learner that
     stalls without failing and outside any collective ends only at this bound.
-    The caller starts Ray, which declares each node's env runner CPUs; the
-    config's runners must fit them.
     """
     if not isinstance(tracker, CorrectionWandbCallback):
         raise TypeError("correction training requires a verified W&B Tune callback")
     if (isinstance(time_budget_s, bool) or not isinstance(time_budget_s, (int, float))
             or not math.isfinite(time_budget_s) or time_budget_s <= 0):
         raise ValueError("correction training requires a finite, positive wall-clock time budget")
-    capacity = env_runner_capacity(config, ray.nodes())
-    if config.num_env_runners > capacity:
-        raise ValueError(
-            f"{config.num_env_runners} correction env runners exceed the "
-            f"{capacity} that the Ray nodes' declared resources hold"
-        )
     record_path = Path(record_path).resolve()
     record = TrainingRunRecord.from_config(
         config, run_name=tracker.name, tracker_project=tracker.project,

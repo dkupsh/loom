@@ -653,32 +653,35 @@ reset and transition observation before RLlib stores it in an episode.
 Each node's declared Ray CPUs are its env runner budget. The process that
 starts Ray declares them, once per node: `ray.init(num_cpus=...)` on a
 single host, or `ray start --num-cpus` on each node of a cluster, after
-excluding the cores other work on that host uses. Sampling and the learner
-update never overlap: runners wait for each update, and learners and the
-driver mostly wait while runners sample. The recipe therefore gives learners
-and the driver zero CPUs, and `CorrectionPPOConfig.validate` refuses any
-other value. The driver's and each learner's bundle instead hold a small
-share of Ray's head-node resource, so the Tune trainable and the learners
-run on the head node, where Tune starts and the accelerators are; the share
-also keeps a learner bundle without devices from being empty, which Ray
-refuses. A learner or driver process with no CPU bundle still runs one
-intra-op thread. Each runner's
-bundle requests `num_cpus_per_env_runner` CPUs, which Ray also sets as the
-runner's thread count. `env_runner_capacity` counts the runner bundles that
-a set of nodes holds, node by node, for every resource a bundle requests.
-`fit_correction_run` refuses a config whose runners exceed that count for
-the running cluster, which would otherwise wait for placement until the
-time budget ends. The configured runner count fixes the logical slots of
-the run, see below.
+excluding the cores other work on that host uses. The recipe gives learners
+and the driver zero CPUs. This assumes that acting and the learner update
+rarely contend for CPUs: learners and the driver mostly wait while runners
+sample, and runners mostly wait for each update. A sample call that outlasts
+the sample timeout keeps acting during the update and the steps after it,
+and so can overlap them. The driver's and each learner's bundle instead hold
+a small share of Ray's head-node resource, so the Tune trainable and the
+learners run on the head node, where Tune starts and the accelerators are;
+the share also keeps a learner bundle without devices from being empty,
+which Ray refuses. `CorrectionPPOConfig.validate` checks the effective
+driver and learner bundles: each holds the head-node share and no CPUs. A
+learner or driver process with no CPU bundle still runs one intra-op thread.
+Each runner's bundle requests `num_cpus_per_env_runner` CPUs, which Ray also
+sets as the runner's thread count. Ray owns placement: the operator sizes
+`num_env_runners` to the declared CPUs, and a run whose runners do not fit
+waits in placement until its time budget ends. The configured runner count
+fixes the logical slots of the run, see below.
 
-A run on one host at a fixed per-runner thread count reproduces its
+The recipe makes no bit-reproducibility guarantee. Curriculum stage
+assignment depends on the order in which slots complete episodes, so neither
+one host nor a fixed thread count makes two runs identical. As an
+observation: on one host, two runs of two iterations with two runners at two
+threads each, one remote learner and the same seed produced the same 200
 episodes and trained weights. The rollout forward's floating-point results
-depend on the CPU kernel set and the thread count, so a run whose runners
-span hosts with different kernel sets (for example AVX-512 and AVX2), or
-that changes the thread count, agrees with it only up to floating-point
-differences in the forward's outputs, such as action log-probabilities;
-the sampled actions matched in every probe. Training does not require
-bit-reproducibility across hosts, and the recipe adds no mechanism for it.
+depend on the CPU kernel set and the thread count. Runners on hosts with
+different kernel sets (for example AVX-512 and AVX2), or at another thread
+count, can therefore differ in logits, so occasionally in sampled actions
+and in the behaviour log-probabilities PPO trains against; the sampled
+actions matched in every probe.
 
 When acting, the env runner's RLModule scores anchors, samples one, obtains
 that anchor's candidate set from `loomml._core` on the observation copy, and
