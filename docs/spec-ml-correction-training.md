@@ -630,21 +630,23 @@ device memory for the fragmentation of fixed-size allocator segments.
 
 ### Learner Compilation
 
-The recipe resolves RLlib's `torch_compile_learner` against the learner
-device unless a configuration sets it explicitly: CUDA learners compile and
-CPU learners train eagerly. A compiling learner compiles only the tensor
-computation of its training forward: the encoder, the anchor scores, and the
-sampled anchors' domain scores over a disjoint union.
-Sampling, GAE's value passes, export, its parity check, and inference run
-eagerly. The learner refuses worker compilation, any other compile target,
-a backend other than Inductor, and any Inductor mode other than the
-default.
+The recipe leaves RLlib's `torch_compile_learner` unset, and each learner
+resolves an unset value against its device: CUDA learners compile and CPU
+learners train eagerly. An explicit `True` or `False` applies to either
+device, and serialized configurations keep the value exactly, unset
+included. A compiling learner compiles only the tensor computation of its
+training forward: the encoder, the anchor scores, and the sampled anchors'
+domain scores over a disjoint union. Sampling, GAE's value passes, export,
+its parity check, and inference run eagerly. The learner refuses worker
+compilation, any other compile target, a backend other than Inductor, and
+any Inductor mode other than the default.
 
-* Shapes are dynamic, since every micro-batch is a different union. A CUDA
-  learner process compiles two graphs, one for single-row passes and one for
-  larger passes, and fails rather than training eagerly if a pass would
-  compile beyond Dynamo's recompile limit. Every learner module that one
-  process builds reuses the same compiled graphs.
+* Shapes are dynamic, since every micro-batch is a different union. A pass
+  that would compile beyond Dynamo's recompile limit fails rather than
+  training eagerly. Every learner module that one process builds reuses the
+  same compiled graphs. Over the measured curriculum mix a CUDA learner
+  process compiled two graphs, one for single-row passes and one for larger
+  passes; that count is an observation, not a guarantee.
 * A CPU learner's group reductions count each group's rows, an output whose
   shape depends on data, so a CPU learner that compiles splits its training
   forward into several graphs at those counts. No CUDA learner runs those
@@ -652,13 +654,27 @@ default.
   learner compiles only when its configuration asks for it.
 * The compiled backward leaves the embedding backward to ATen, which reduces
   sorted segments instead of contending atomic additions into the node
-  embeddings' few-row tables. The compile fails if the backward of a graph
-  that embeds decomposes it.
+  embeddings' few-row tables. Only the training backend's decomposition table
+  maps the operator to ATen's kernel, so no other compile in the process
+  changes. The compile fails if any node of the joint training graph traced
+  from the embedding backward is not that kernel. Inductor's and
+  AOTAutograd's caches key the training graphs by the backend's definition,
+  so a graph that stock Inductor or another version of the backend compiled
+  is never reused.
 * The outcome channels' vector-Jacobian products retain the training graph,
   so the learner process gives up AOTAutograd's donated buffers.
-* Compilation changes no parameter, state-dict entry, or dtype. Gradients,
-  projected outcome contributions, and short training trajectories agree
-  with eager learning within the variation between two eager runs.
+* Compilation changes no parameter, state-dict entry, or dtype.
+
+Measured against eager learning on the curriculum mix, compiled learning
+agrees closely on raw encoder, channel, and applied gradients, keeps the
+projection invariants, and keeps short training trajectories within the
+eager repeat bounds. It does not meet the literal final-contribution gate:
+after four updates the projected overuse contribution has cosine 0.208 to
+eager's, below the 0.95 floor, and the median cosine is 0.953, below 0.99.
+A second eager run misses the same gate against the first, at 0.195 for
+overuse, so the gate does not separate compiled from eager learning. Over
+six eager references, compiled learning's mean contribution cosine lies
+within the range between eager runs.
 
 On an RTX 4090 the compiled training passes run about 1.45 to 1.55 times
 as many rows per second as eager ones, from 104k-node rows through the
@@ -1096,6 +1112,8 @@ Retained evidence must cover:
   including with nearly parallel references;
 * a second learner module in one process reuses the compiled training
   forward without recompiling;
+* the training backend never reuses a training graph that stock Inductor
+  cached, and it reuses its own;
 * curriculum normalization over populated cells, with renormalization inside a
   size class when a source is absent;
 * complete iteration diagnostics preserve real transition counts and exact

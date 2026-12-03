@@ -589,27 +589,10 @@ class CorrectionPPOConfig(PPOConfig):
             add_default_connectors_to_learner_pipeline=False,
             learner_config_dict={PPO_LOSS_WEIGHTING: whole_episode_ppo_loss},
         )
-        # Resolved against the learner device unless set explicitly.
-        self.torch_compile_learner = None
+        # Unset: the learner resolves it against its device.
+        self.framework(torch_compile_learner=None)
         self.fault_tolerance(restart_failed_sub_environments=True)
         self.rl_module(rl_module_spec=RLModuleSpec(module_class=CorrectionRLModule))
-
-    @property
-    def torch_compile_learner(self):
-        """Whether each learner compiles its training forward.
-
-        Unless set explicitly, CUDA learners compile and CPU learners train
-        eagerly. A CPU learner's group reductions count rows with an output
-        whose shape depends on data, so its forward compiles as several graphs
-        that no CUDA learner runs, at a cost above its eager training.
-        """
-        if self._torch_compile_learner is None:
-            return self.num_gpus_per_learner > 0
-        return self._torch_compile_learner
-
-    @torch_compile_learner.setter
-    def torch_compile_learner(self, value):
-        self._torch_compile_learner = value
 
     @property
     def sampling_seal(self):

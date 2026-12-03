@@ -14,7 +14,7 @@ from ray.rllib.core.columns import Columns
 from ray.rllib.utils.spaces import graph_space_utils
 from ray.rllib.utils.spaces.ragged import RaggedBatch
 
-from .module import TRAINING_COMPILE_SECONDS
+from .training_compile import TRAINING_COMPILE_SECONDS, learner_compiles
 
 
 # The learner process allocates CUDA memory in expandable segments. A
@@ -247,7 +247,7 @@ def collective_timeout_s(config):
     learner may also compile its training graphs within that minibatch.
     Twice the measured time leaves room for host contention.
     """
-    compile_s = TRAINING_COMPILE_SECONDS if config.torch_compile_learner else 0
+    compile_s = TRAINING_COMPILE_SECONDS if learner_compiles(config) else 0
     return ceil(2 * (config.minibatch_size * _LARGEST_TRAINING_SECONDS_PER_ROW + compile_s))
 
 

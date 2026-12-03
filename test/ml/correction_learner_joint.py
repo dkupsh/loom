@@ -62,6 +62,7 @@ from loomml.rllib.correction.learner import (
 from loomml.rllib.correction.memory import LEARNER_MEMORY, LearnerPass
 from loomml.rllib.correction.outcome_targets import COUNT_CHANNELS, OUTCOME_TARGETS, OutcomeChannel
 from loomml.rllib.correction.recipe import CorrectionTrainingRecipe
+from loomml.rllib.correction.training_compile import learner_compiles
 
 
 def require_refusal(call, expected):
@@ -572,8 +573,8 @@ def check_accumulation_equivalence(config):
             param.add_(torch.randn_like(param) * 0.05)
     # The recipe compiles CUDA learners only. This CPU check compiles
     # explicitly so that it exercises the compiled training forward.
-    assert not config.torch_compile_learner
-    assert config.copy(copy_frozen=False).learners(num_gpus_per_learner=1).torch_compile_learner
+    assert config.torch_compile_learner is None and not learner_compiles(config)
+    assert learner_compiles(config.copy(copy_frozen=False).learners(num_gpus_per_learner=1))
     # One minibatch holds every row, so both runs take the same single step.
     config = (
         config.copy(copy_frozen=False)

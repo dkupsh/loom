@@ -1,7 +1,6 @@
 """RLlib ownership and ragged batch adaptation for the correction policy."""
 
 from collections.abc import Mapping
-from functools import cache
 from pathlib import Path
 
 import torch
@@ -21,6 +20,7 @@ from .actor import (
 )
 from .distribution import CANDIDATE_SET, CorrectionActionDistribution, action_inputs
 from .outcome_targets import OUTCOME_PRIORS, _OutcomePriors
+from .training_compile import training_backend
 from .value import OutcomeHeads, ScalarCritic, pool_nodes
 
 
@@ -74,63 +74,6 @@ def encode_batch(actor, observations):
     """Encode the observation column batch once, including for value heads."""
     graphs = _observation_union(observations)
     return graphs, actor.core.encode(graphs)
-
-
-_EMBEDDING_BACKWARD = torch.ops.aten.embedding_dense_backward.default
-
-# Measured cold compile of every graph of the training forward in one learner
-# process on an RTX 4090: over curriculum-mix minibatches, 86 to 98 seconds
-# for its two graphs, one for single-row passes and one for larger passes.
-TRAINING_COMPILE_SECONDS = 100
-
-
-@cache
-def _training_backend():
-    """Inductor with the embedding backward left to ATen.
-
-    Inductor decomposes the embedding backward into atomic adds, which contend
-    on the node embeddings' few-row tables and dominate the compiled backward.
-    ATen reduces sorted segments instead. Only this compile's decomposition
-    table omits the operator, so the ATen lowering applies only here. The
-    backward of each compiled graph that embeds must keep the operator, or
-    the compile fails. A CPU learner's forward splits into several graphs,
-    and only some of them embed.
-
-    Dynamo keys compiled code by backend identity, so a process has one
-    backend. A module built later in the same process reuses the compiled
-    code instead of recompiling, which would fall back to eager after the
-    recompile limit.
-    """
-    from torch._inductor import lowering
-    from torch._inductor.compile_fx import compile_fx, compile_fx_inner
-    from torch._inductor.decomposition import select_decomp_table
-
-    if _EMBEDDING_BACKWARD not in lowering.fallbacks:
-        lowering.make_fallback(_EMBEDDING_BACKWARD, warn=False, override_decomp=True)
-
-    def backend(graph, example_inputs):
-        embeds = bool(
-            graph.graph.find_nodes(op="call_function", target=torch.nn.functional.embedding)
-        )
-
-        def inner(compiled, inputs, **kwargs):
-            if embeds and kwargs.get("is_backward") and not compiled.graph.find_nodes(
-                op="call_function", target=_EMBEDDING_BACKWARD
-            ):
-                raise RuntimeError(
-                    "the compiled training backward decomposed the embedding backward"
-                )
-            return compile_fx_inner(compiled, inputs, **kwargs)
-
-        decompositions = {
-            op: decomposition for op, decomposition in select_decomp_table().items()
-            if op != _EMBEDDING_BACKWARD
-        }
-        return compile_fx(
-            graph, example_inputs, inner_compile=inner, decompositions=decompositions
-        )
-
-    return backend
 
 
 def _anchor_rows(logits, graphs):
@@ -199,7 +142,7 @@ class CorrectionRLModule(TorchRLModule, ValueFunctionAPI, InferenceOnlyAPI):
         torch._functorch.config.donated_buffer = False
         torch._dynamo.config.fail_on_recompile_limit_hit = True
         self.score_training = torch.compile(
-            CorrectionActorCore.forward, dynamic=True, backend=_training_backend()
+            CorrectionActorCore.forward, dynamic=True, backend=training_backend()
         )
 
     def get_non_inference_attributes(self):
