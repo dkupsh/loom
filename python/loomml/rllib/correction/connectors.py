@@ -153,7 +153,11 @@ def acting_weights_digest(module):
 
 
 def acted_with(episode, digest):
-    """Whether an episode was acted with the weights of the given digest."""
+    """Whether an episode was acted with the weights of the given digest.
+
+    An episode whose weights changed while its runner sampled it names no
+    weights and was acted with none.
+    """
     return episode.custom_data.get(ACTING_WEIGHTS) == digest
 
 
@@ -202,6 +206,19 @@ class WholeEpisodeLearnerGroup(LearnerGroup):
         }
         return current
 
+    def weights_digest(self):
+        """The acting-weights digest of the weights that every learner holds.
+
+        An episode is current for an update only if its runner stamped it
+        with this digest.
+        """
+        (current,) = {
+            result.get() for result in self.foreach_learner(
+                lambda learner: acting_weights_digest(learner.module[DEFAULT_MODULE_ID].unwrapped())
+            )
+        }
+        return current
+
     def _current_episodes(self, episodes):
         """Keep the episodes acted with the learners' weights and count the rest.
 
@@ -215,12 +232,7 @@ class WholeEpisodeLearnerGroup(LearnerGroup):
         starts, whether stale episodes were dropped or the batch was already
         short.
         """
-        # Every learner holds the same weights.
-        (current,) = {
-            result.get() for result in self.foreach_learner(
-                lambda learner: acting_weights_digest(learner.module[DEFAULT_MODULE_ID].unwrapped())
-            )
-        }
+        current = self.weights_digest()
         accepted = [episode for episode in episodes if acted_with(episode, current)]
         if self.metrics is not None:
             self.metrics.log_value(STALE_EPISODES, len(episodes) - len(accepted), reduce="sum")

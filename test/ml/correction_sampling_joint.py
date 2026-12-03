@@ -59,6 +59,7 @@ from loomml.env.correction import (
     VIOLATIONS,
 )
 from loomml.rllib.correction.connectors import (
+    ACTING_WEIGHTS,
     EpisodeShortageError,
     WholeEpisodeLearnerGroup,
     whole_episode_ppo_loss,
@@ -103,6 +104,8 @@ from loomml.train.corpus import CorrectionCorpus, CorrectionCorpusManifest, Spli
 
 
 EPISODE_INDEX = "episode_index"
+# The runners' health probe timeout in the restoration scenarios.
+PROBE_S = 2.0
 
 
 def prepare_corpus(directory, fixture):
@@ -262,10 +265,16 @@ class Audit(RLlibCallback):
         native_env.reset = reset_observation
         native_env.step = transition
 
-    def on_episode_start(self, *, episode, **kwargs):
+    def on_episode_start(self, *, episode, env_runner, **kwargs):
         info = episode.get_infos(0)
         self.started.append((info[EPISODE_INDEX], info[ROOT_SHA256]))
         self.stages.append(episode.custom_data[EPISODE_CURRICULUM_STAGE])
+        if env_runner.__dict__.pop("change_weights_on_episode_start", False):
+            # A configured callback changes the weights after the sample call
+            # has started and before the episode's first action.
+            with torch.no_grad():
+                for param in env_runner.module.critic.parameters():
+                    param.add_(1.0)
 
     def on_episode_end(self, *, episode, **kwargs):
         self.finished.append(episode.get_infos(0)[EPISODE_INDEX])
@@ -972,7 +981,7 @@ def check_partial_batch_refusal(config, storage, checkpoint, weights):
     # The audit learner reduces across two ranks; this run trains on one.
     target = config.copy().env_runners(num_env_runners=2).learners(
         num_learners=0, learner_class=CorrectionPPOTorchLearner
-    )
+    ).fault_tolerance(env_runner_health_probe_timeout_s=PROBE_S)
     algo = CorrectionPPO(config=target, storage=storage)
     try:
         assert "logical runner slots differ" in expect_refusal(
@@ -1026,55 +1035,153 @@ def check_partial_batch_refusal(config, storage, checkpoint, weights):
         assert algo.metrics.peek(trained_metric) > 0
         assert result.get(STALE_EPISODES, 0) == 0 and SKIPPED_UPDATES not in result
 
-        # Runners that Ray restarted after that sync act with their constructor
-        # weights, so their episodes name other weights. The step skips its
-        # update, installs the learners' weights and resamples. Without an
-        # install that reaches them, it raises the shortage after its retries.
+        runners = algo.env_runner_group
+        manager = runners._worker_manager
+
+        def record_samples(runner):
+            sample = runner.sample
+            runner.sampled_with = []
+
+            def recorded(**kwargs):
+                episodes = sample(**kwargs)
+                runner.sampled_with.extend(episode.custom_data[ACTING_WEIGHTS] for episode in episodes)
+                return episodes
+
+            runner.sample = recorded
+
+        def take_samples(runner):
+            sampled, runner.sampled_with = runner.sampled_with, []
+            return runner.worker_index, sampled
+
+        def acted_with_current(digest):
+            # Which runners sampled episodes with the learners' weights.
+            return {
+                index: digest in sampled
+                for index, sampled in runners.foreach_env_runner(take_samples, healthy_only=False)
+            }
+
+        # Runners that Ray restarted after a weight sync act with their
+        # constructor weights.
         def restarted(runner):
             with torch.no_grad():
                 for param in runner.module.critic.parameters():
                     param.add_(1.0)
             runner._weights_seq_no = 0
 
+        def counts():
+            # Skipped updates and stale episodes since the last reduced
+            # iteration, whose sums read as NaN.
+            return [
+                np.nan_to_num(algo.metrics.peek(key, default=0))
+                for key in (SKIPPED_UPDATES, STALE_EPISODES)
+            ]
+
+        def train_one_step():
+            # One training step, without the restorations of RLlib's other
+            # steps in the same iteration.
+            before = counts()
+            algo.training_step()
+            return [after - previous for after, previous in zip(counts(), before)]
+
+        runners.foreach_env_runner(record_samples)
+        # Weights that change while a runner samples leave episodes that name
+        # no weights. The step skips its update for the shortage, installs
+        # the learners' weights and resamples.
+        def change_weights_on_episode_start(runner):
+            runner.change_weights_on_episode_start = True
+
         trained = algo.metrics.peek(trained_metric)
-        runners = algo.env_runner_group
-        runners.foreach_env_runner(restarted)
+        runners.foreach_env_runner(change_weights_on_episode_start)
         result = algo.train()
         assert result[SKIPPED_UPDATES] == 1 and result[STALE_EPISODES] > 0
         trained, previous = algo.metrics.peek(trained_metric), trained
         assert trained > previous
-        # Runners out of service and still restarting at RLlib's restoration
-        # before the step leave PPO nothing to sample, so it would return
-        # without an update. That is a shortage too, and the retry's
-        # restoration brings the runners back with the learners' state.
-        probe = runners.probe_unhealthy_env_runners
-        missed = []
 
-        def probe_after_restart(**kwargs):
-            if not missed:
-                missed.append(None)
-                return []
-            return probe(**kwargs)
+        # A runner that does not acknowledge the retry's install within a
+        # health probe sits out the attempt, so no sample queues behind the
+        # install, and the other runner serves the learners.
+        def install_slowly(runner):
+            def install(*args):
+                del runner.install_learner_weights
+                sleep(2 * PROBE_S)
+                return runner.install_learner_weights(*args)
 
-        restorations = algo._counters["total_num_restored_workers"]
-        out_of_service = runners.healthy_env_runner_ids()
+            runner.install_learner_weights = install
+
+        current = algo.learner_group.weights_digest()
         runners.foreach_env_runner(restarted)
-        for index in out_of_service:
-            runners._worker_manager.set_actor_state(index, healthy=False)
-        with patch.object(runners, "probe_unhealthy_env_runners", side_effect=probe_after_restart):
-            result = algo.train()
-        assert len(out_of_service) == 2 and missed
-        assert algo._counters["total_num_restored_workers"] == restorations + 2
-        assert result[SKIPPED_UPDATES] == 1
+        runners.foreach_env_runner(install_slowly, remote_worker_ids=[1])
+        skipped, stale = train_one_step()
+        assert skipped == 1 and stale > 0
+        assert runners.healthy_env_runner_ids() == [2]
+        assert acted_with_current(current) == {1: False, 2: True}
         trained, previous = algo.metrics.peek(trained_metric), trained
         assert trained > previous
+        assert algo.restore_env_runners(runners) == [1]
+
+        # Runners that Ray is still restarting leave PPO nothing to sample.
+        # The retry probes them until one answers, and RLlib's restoration
+        # then syncs it without waiting on another probe of the one still
+        # restarting.
+        restarting_until = checkpoint.parent / "runner_restarted"
+
+        def restart(ready):
+            def ping():
+                while not ready():
+                    sleep(0.05)
+                return "pong"
+
+            def restart_runner(runner):
+                restarted(runner)
+                runner.ping = ping
+
+            return restart_runner
+
+        answers_at = monotonic() + 2.5 * PROBE_S
+        runners.foreach_env_runner(restart(lambda: monotonic() >= answers_at), remote_worker_ids=[2])
+        runners.foreach_env_runner(restart(restarting_until.exists), remote_worker_ids=[1])
+        for index in (1, 2):
+            manager.set_actor_state(index, healthy=False)
+        restorations = algo._counters["total_num_restored_workers"]
+        restore = algo.restore_env_runners
+        durations = []
+
+        def timed_restore(*args, **kwargs):
+            start = monotonic()
+            try:
+                return restore(*args, **kwargs)
+            finally:
+                durations.append(monotonic() - start)
+
+        current = algo.learner_group.weights_digest()
+        try:
+            with patch.object(algo, "restore_env_runners", timed_restore):
+                skipped, _ = train_one_step()
+        finally:
+            # The runner still restarting answers once the step has returned.
+            restarting_until.touch()
+        assert skipped == 1
+        assert algo._counters["total_num_restored_workers"] == restorations + 1
+        assert runners.healthy_env_runner_ids() == [2]
+        assert durations and all(duration < PROBE_S / 2 for duration in durations)
+        trained, previous = algo.metrics.peek(trained_metric), trained
+        assert trained > previous
+        assert acted_with_current(current) == {1: False, 2: True}
+        assert algo.restore_env_runners(runners) == [1]
+
+        # Without an install that reaches the restarted runners, the step
+        # raises the shortage after its retries.
         runners.foreach_env_runner(restarted)
-        with patch.object(algo, "_install_learner_weights") as install:
+        skipped, _ = counts()
+        with patch.object(
+            algo, "_install_learner_weights",
+            side_effect=lambda **kwargs: set(runners.healthy_env_runner_ids()),
+        ) as install:
             assert f"after {SAMPLE_SHORTAGE_RETRIES} runner restorations" in expect_refusal(
                 algo.train, EpisodeShortageError
             )
         assert install.call_count == SAMPLE_SHORTAGE_RETRIES
-        assert algo.metrics.peek(SKIPPED_UPDATES) == SAMPLE_SHORTAGE_RETRIES + 1
+        assert counts()[0] - skipped == SAMPLE_SHORTAGE_RETRIES + 1
         assert algo.metrics.peek(trained_metric) == trained
     finally:
         algo.stop()

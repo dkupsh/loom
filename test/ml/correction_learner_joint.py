@@ -359,8 +359,7 @@ def recipe(fixture, directory):
     )
 
 
-def sample_episode(module, observation, rewards, quality, *, episode_index=None,
-                   acting_weights=None):
+def sample_episode(module, observation, rewards, quality, *, episode_index=None):
     size = len(rewards)
     observations = []
     for t in range(size + 1):
@@ -404,9 +403,7 @@ def sample_episode(module, observation, rewards, quality, *, episode_index=None,
         native.Handoff.FEASIBLE if quality is not None else native.Handoff.COMPLETE,
         quality is not None,
     )
-    episode.custom_data[ACTING_WEIGHTS] = (
-        acting_weights if acting_weights is not None else acting_weights_digest(module)
-    )
+    episode.custom_data[ACTING_WEIGHTS] = acting_weights_digest(module)
     return episode
 
 
