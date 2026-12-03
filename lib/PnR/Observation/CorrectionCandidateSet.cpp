@@ -105,14 +105,19 @@ void distancesFrom(Index source,
   }
 }
 
+/// Bytes of the starts x endpoint residents distance table that one reach
+/// measurement may hold.
+constexpr std::size_t reachTableByteLimit = std::size_t{64} << 20;
+
 /// Reach features from each start to one side's endpoint occurrences, in
 /// start order. Endpoints that share a resident share its search, and each
 /// side searches from whichever set is smaller, over `backward`, the reverse
 /// of `forward`, when it starts from the endpoint residents; both directions
 /// give the same distances. Searching from the endpoint residents keeps a
-/// starts x endpoint residents distance table, so it exists only while the
-/// endpoint residents are fewer than the starts: it holds fewer than starts^2
-/// entries, and the starts are the anchor's distinct candidate residents.
+/// starts x endpoint residents distance table, so it runs only while the
+/// endpoint residents are fewer than the starts, the anchor's distinct
+/// candidate residents, and the table fits in `reachTableByteLimit`;
+/// otherwise each start searches forward and keeps no table.
 std::vector<std::array<float, 4>>
 reachFeatures(const Neighborhood &graph, llvm::ArrayRef<Index> starts,
               llvm::ArrayRef<Index> endpoints,
@@ -122,15 +127,17 @@ reachFeatures(const Neighborhood &graph, llvm::ArrayRef<Index> starts,
     return std::vector<std::array<float, 4>>(starts.size());
   std::vector<Index> targets;
   std::vector<Index> slots;
+  llvm::DenseMap<Index, Index> slotOf;
   for (const auto endpoint : endpoints) {
     const auto resident = graph.resident(graph.binding[endpoint].first);
     if (resident < 0) {
       slots.push_back(-1);
       continue;
     }
-    const auto found = llvm::find(targets, resident);
-    slots.push_back(static_cast<Index>(found - targets.begin()));
-    if (found == targets.end())
+    const auto [found, inserted] =
+        slotOf.try_emplace(resident, static_cast<Index>(targets.size()));
+    slots.push_back(found->second);
+    if (inserted)
       targets.push_back(resident);
   }
 
@@ -164,8 +171,9 @@ reachFeatures(const Neighborhood &graph, llvm::ArrayRef<Index> starts,
   result.reserve(starts.size());
   std::vector<Index> distances;
   std::vector<Index> queue;
-  if (targets.size() < starts.size()) {
-    const auto width = targets.size();
+  const auto width = targets.size();
+  if (width < starts.size() &&
+      width <= reachTableByteLimit / sizeof(Index) / starts.size()) {
     std::vector<Index> table(starts.size() * width);
     for (const auto &[slot, target] : llvm::enumerate(targets)) {
       distancesFrom(target, backward, distances, queue);
