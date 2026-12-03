@@ -3,14 +3,17 @@
 from dataclasses import dataclass
 from math import ceil
 
+import numpy as np
 import torch
 from ray.rllib.connectors.connector_v2 import ConnectorV2
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.learner.learner_group import LearnerGroup
 from ray.rllib.core.learner.training_data import TrainingData
+from ray.rllib.utils.metrics import WEIGHTS_SEQ_NO
 from ray.rllib.utils.spaces import graph_space_utils
 from ray.rllib.utils.spaces.ragged import RaggedBatch
 
+from .diagnostics import STALE_EPISODES
 from .memory import LEARNER_HOST_MEMORY, collective_timeout_s, episode_work
 from .sampling import require_sampling_source
 
@@ -133,6 +136,15 @@ class _WholeEpisodeTrainingData(TrainingData):
         ]
 
 
+class StaleEpisodesError(ValueError):
+    """No sampled episode was acted with the learners' current weights."""
+
+
+def acted_with(episode, weights_seq_no):
+    """Whether every step of an episode was acted with the given weights."""
+    return bool((np.asarray(episode.get_extra_model_outputs(WEIGHTS_SEQ_NO)) == weights_seq_no).all())
+
+
 class WholeEpisodeLearnerGroup(LearnerGroup):
     """Send intact correction trajectories through RLlib's learner pipeline."""
 
@@ -141,6 +153,7 @@ class WholeEpisodeLearnerGroup(LearnerGroup):
         self._is_shut_down = True
         require_sampling_source(config)
         self.check_cursor_available = None
+        self.metrics = None
         config = config.copy(copy_frozen=False).learners(
             learner_collective_timeout_s=collective_timeout_s(config.minibatch_size)
         )
@@ -154,6 +167,7 @@ class WholeEpisodeLearnerGroup(LearnerGroup):
         if self.check_cursor_available is not None:
             self.check_cursor_available()
         require_complete_episodes(episodes)
+        episodes = self._current_episodes(episodes)
         shards = () if self.is_local else tuple(balanced_shards(episodes, len(self)))
         # Refuse before any shard is serialized, so that no learner starts.
         LEARNER_HOST_MEMORY.check(episodes, shards)
@@ -168,3 +182,25 @@ class WholeEpisodeLearnerGroup(LearnerGroup):
             minibatch_size=self.config.minibatch_size,
             **kwargs,
         )
+
+    def _current_episodes(self, episodes):
+        """Keep the episodes acted with the learners' weights and count the rest.
+
+        A runner records the weights sequence number of each step. One that
+        Ray restarted after a weight sync acts with its constructor weights
+        until the next sync, and its episodes would bring their critic values
+        into GAE.
+        """
+        # Every learner holds the same weights.
+        (current,) = {
+            result.get() for result in self.foreach_learner(lambda learner: learner._weights_seq_no)
+        }
+        accepted = [episode for episode in episodes if acted_with(episode, current)]
+        if self.metrics is not None:
+            self.metrics.log_value(STALE_EPISODES, len(episodes) - len(accepted), reduce="sum")
+        if not accepted:
+            raise StaleEpisodesError(
+                f"none of {len(episodes)} sampled episodes was acted with the learners' "
+                f"weights {current}"
+            )
+        return accepted

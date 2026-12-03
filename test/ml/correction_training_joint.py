@@ -22,6 +22,7 @@ import torch
 from ray.rllib.algorithms.ppo.torch.ppo_torch_learner import PPOTorchLearner
 from ray.rllib.core import DEFAULT_MODULE_ID
 from ray.rllib.core.columns import Columns
+from ray.rllib.utils.metrics.metrics_logger import MetricsLogger
 from ray.rllib.utils.spaces import graph_space_utils
 from ray.rllib.utils.spaces.ragged import RaggedBatch
 from torch.nn import functional as F
@@ -29,6 +30,8 @@ from torch.nn import functional as F
 from correction_actor_joint import actor_cases
 from correction_learner_joint import recipe, sample_episode
 from loomml.env.correction import ACTION_SPACE, OBSERVATION_SPACE, QUALITY_TARGET_PRESENT
+from loomml.rllib.correction.connectors import StaleEpisodesError
+from loomml.rllib.correction.diagnostics import STALE_EPISODES
 from loomml.rllib.correction.gradient_channels import OUTCOME_CHANNELS
 from loomml.rllib.correction.memory import HostMemoryBudget, LearnerMemoryError
 from loomml.rllib.correction.learner import (
@@ -281,7 +284,21 @@ def check_update(config):
         assert all(not visits for visits, _, _ in
                    (result.get() for result in group.foreach_learner(_receipt)))
 
-        group.update(episodes=episodes, num_epochs=2, shuffle_batch_per_epoch=False)
+        # A runner that Ray restarted after the weight sync acts with its
+        # constructor weights, sequence 0. Its episodes never reach GAE.
+        stale = sample_episode(module, actor_cases()[0], [0.4, 0.1], 0.5, episode_index=2,
+                               weights_seq_no=0)
+        group.metrics = MetricsLogger()
+        try:
+            group.update(episodes=[stale], num_epochs=2, shuffle_batch_per_epoch=False)
+        except StaleEpisodesError as error:
+            assert "none of 1 sampled episodes" in str(error), error
+        else:
+            raise AssertionError("the learner group trained on stale episodes only")
+        assert all(not visits for visits, _, _ in
+                   (result.get() for result in group.foreach_learner(_receipt)))
+        group.update(episodes=episodes + [stale], num_epochs=2, shuffle_batch_per_epoch=False)
+        assert group.metrics.peek(STALE_EPISODES) == 2
         receipts = [result.get() for result in group.foreach_learner(_receipt)]
         assert sorted([len(rows) for rows in visits] for visits, _, _ in receipts) == [
             [2, 0, 2, 0], [2, 1, 2, 1],

@@ -12,6 +12,7 @@ from ray.rllib.algorithms.ppo.ppo import (
 from ray.rllib.algorithms.ppo.torch.ppo_torch_learner import PPOTorchLearner
 from ray.rllib.core import DEFAULT_AGENT_ID, DEFAULT_MODULE_ID
 from ray.rllib.core.columns import Columns
+from ray.rllib.core.learner.training_data import TrainingData
 from ray.rllib.policy.sample_batch import MultiAgentBatch, SampleBatch
 from ray.rllib.utils.metrics import NUM_AGENT_STEPS_TRAINED, NUM_AGENT_STEPS_TRAINED_LIFETIME
 from torch.nn import functional as F
@@ -38,6 +39,13 @@ _FAST_LEARNING_RATE_MULTIPLIER = 10
 _KL_COEFFICIENT_FLOOR = 0.2
 _QUALITY = OutcomeChannel.QUALITY
 PPO_LOSS_WEIGHTING = "correction_ppo_loss_weighting"
+# An env runner records the weights sequence number it acts with. Its
+# constructor weights carry 0, which no learner weights carry.
+INITIAL_WEIGHTS_SEQ_NO = 1
+
+
+class PartialUpdateError(RuntimeError):
+    """An earlier update failed after an optimizer step, so the learner holds a partial update."""
 
 
 def validate_training_inputs(config):
@@ -171,16 +179,29 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
         self._minibatch_counts = None
         self._minibatch_scale = None
         self._summed = {}
+        self._stepped = False
+        self._partial_update = None
 
     def build(self):
         validate_training_inputs(self.config)
         super().build()
         LEARNER_MEMORY.reserve(self._device)
+        self._weights_seq_no = INITIAL_WEIGHTS_SEQ_NO
         # A checkpoint before the first update still carries the controls
         # that the first PPO loss will read.
         for module_id in self.module.keys():
             self.curr_kl_coeffs_per_module[module_id]
             self.entropy_coeff_schedulers_per_module[module_id]
+
+    def set_state(self, state):
+        # RLlib keeps the learner's module unless the state's weights sequence
+        # number is 0 or above the learner's. Every correction learner starts at
+        # INITIAL_WEIGHTS_SEQ_NO, so a state saved before the first update
+        # would leave the module unchanged. A learner adopts any state it is given.
+        current, self._weights_seq_no = self._weights_seq_no, 0
+        super().set_state(state)
+        if self._weights_seq_no == 0:
+            self._weights_seq_no = current
 
     def _get_optimizer_state(self):
         # Keep the dtype and shape of every buffer, including Adam's scalar step tensor.
@@ -223,35 +244,41 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
             )
         if batch is not None or not has_episodes:
             raise ValueError("correction learner updates require sampled episodes")
+        if self._partial_update is not None:
+            raise PartialUpdateError(
+                f"the learner holds a partial update after {self._partial_update}; "
+                "resume the run from its last checkpoint"
+            )
+        if training_data is None:
+            training_data = TrainingData(episodes=episodes, episodes_refs=episodes_refs)
+        training_data.solve_refs()
+        # Admit every row before RLlib starts the update, so a refused update
+        # leaves the learner unchanged, its weights sequence number included.
+        LEARNER_MEMORY.admit(training_data.episodes, self._device, self._named_optimizers.values())
         device = self._device
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
-        result = super().update(
-            episodes=episodes,
-            episodes_refs=episodes_refs,
-            training_data=training_data,
-            timesteps=timesteps,
-            num_total_minibatches=num_total_minibatches,
-            num_epochs=num_epochs,
-            minibatch_size=minibatch_size,
-            shuffle_batch_per_epoch=shuffle_batch_per_epoch,
-            return_state=return_state,
-            _no_metrics_reduce=True,
-        )
+        self._stepped = False
+        try:
+            result = super().update(
+                training_data=training_data,
+                timesteps=timesteps,
+                num_total_minibatches=num_total_minibatches,
+                num_epochs=num_epochs,
+                minibatch_size=minibatch_size,
+                shuffle_batch_per_epoch=shuffle_batch_per_epoch,
+                return_state=return_state,
+                _no_metrics_reduce=True,
+            )
+        except BaseException as error:
+            if self._stepped:
+                self._partial_update = f"{type(error).__name__}: {error}"
+            raise
         log_memory(
             self.metrics, key=DEFAULT_MODULE_ID,
             gpu_bytes=torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None,
         )
         return result if _no_metrics_reduce else self.metrics.reduce()
-
-    def _make_batch_if_necessary(self, training_data):
-        batch = super()._make_batch_if_necessary(training_data)
-        # Admit every row before the update's first optimizer step, so a
-        # refused batch leaves the learner unchanged. RLlib raises the refusal
-        # on every learner before its next collective.
-        for data in batch.policy_batches.values():
-            LEARNER_MEMORY.admit(data[Columns.OBS], self._device, self._named_optimizers.values())
-        return batch
 
     @property
     def minibatch_scale(self):
@@ -320,6 +347,15 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
                 "ran out of device memory"
             )
         return super().micro_batch_error(error, micro_batch)
+
+    def apply_gradients(self, gradients_dict):
+        self._stepped = True
+        super().apply_gradients(gradients_dict)
+        # Release the step's gradients before the next forward pass. Across
+        # learners they are views of one reduced buffer, which a replaced
+        # encoder gradient would otherwise keep alive beside its replacement.
+        for optimizer in self._named_optimizers.values():
+            optimizer.zero_grad(set_to_none=True)
 
     def configure_optimizers_for_module(self, module_id, config=None):
         validate_training_inputs(config)

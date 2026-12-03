@@ -45,12 +45,11 @@ class LearnerMemoryBudget:
 
     The learner's CUDA allocator may reserve at most `device_fraction` of the
     device; beyond it, the allocator releases its cached segments before it
-    reserves more. The learner holds what is allocated now plus the update's
-    persistent bytes that do not exist yet: each trainable parameter's
-    gradient and Adam moments, which the first steps allocate and later
-    minibatches keep. Admission refuses a batch with a row above the
-    allocator's limit, less what the learner holds, as a `LearnerMemoryError`,
-    before the update's first optimizer step. A pass plans for
+    reserves more. The learner holds what is allocated now plus the bytes of
+    the update's parameter state that do not exist yet: each trainable
+    parameter's gradient and Adam moments. Admission refuses an update's episodes with a
+    row above the allocator's limit, less what the learner holds, as a
+    `LearnerMemoryError`, before the update starts. A pass plans for
     `planned_fraction` of the device, less what the learner holds; an
     admitted row above that plan runs alone.
     """
@@ -64,22 +63,22 @@ class LearnerMemoryBudget:
         if _device_capacity(device) is not None:
             torch.cuda.set_per_process_memory_fraction(self.device_fraction, device)
 
-    def admit(self, observations, device, optimizers):
-        """Refuse a batch with a row that no training pass of its update can hold."""
+    def admit(self, episodes, device, optimizers):
+        """Refuse episodes with a row that no training pass of their update can hold."""
         capacity = _update_capacity(device, optimizers)
         if capacity is None:
             return
         total, held = capacity
         limit = self.device_fraction * total - held
-        for row in range(len(observations[NODE_COLUMN])):
-            size = row_bytes(observations, row, self.row)
-            if size > limit:
-                raise LearnerMemoryError(
-                    f"a training pass over row {row} "
-                    f"({graph_size(observations, [row])}) needs {size:.0f} bytes, "
-                    f"but the learner allocator has {limit:.0f} bytes left beside "
-                    "the update's parameter gradients and optimizer state"
-                )
+        for episode in episodes:
+            for nodes, arcs in episode_graph_sizes(episode):
+                size = self.row.row_bytes(nodes, arcs)
+                if size > limit:
+                    raise LearnerMemoryError(
+                        f"a training pass over a row of {nodes} graph nodes and {arcs} arcs "
+                        f"needs {size:.0f} bytes, but the learner allocator has {limit:.0f} "
+                        "bytes left beside the update's parameter gradients and optimizer state"
+                    )
 
     def partition(self, observations, rows, device, optimizers):
         """Split admitted `rows`, in order, into consecutive parts for one pass each."""
@@ -106,10 +105,12 @@ _ADAM_MOMENTS = ("exp_avg", "exp_avg_sq")
 
 
 def unallocated_update_bytes(optimizers):
-    """The persistent bytes of an update that its parameters do not hold yet.
+    """The bytes of an update's parameter state that do not exist yet.
 
-    Each trainable parameter keeps a gradient and its Adam moments once the
-    update computes and applies one; what already exists counts as allocated.
+    Each trainable parameter holds a gradient while a minibatch computes,
+    until the learner releases it after the minibatch's step, and keeps its
+    Adam moments from its first step on. What already exists counts as
+    allocated.
     """
     pending = 0
     for optimizer in optimizers:
@@ -267,13 +268,16 @@ def collective_timeout_s(minibatch_size):
     return ceil(2 * minibatch_size * _LARGEST_TRAINING_SECONDS_PER_ROW)
 
 
+def episode_graph_sizes(episode):
+    """Yield the graph nodes and arcs of each of an episode's rows."""
+    for t in range(len(episode)):
+        observation = episode.get_observations(t)
+        yield len(observation[NODE_COLUMN]), len(observation[ARC_COLUMN])
+
+
 def episode_work(episode):
     """Estimate an episode's training work by its rows' modeled pass bytes."""
-    cost = LEARNER_MEMORY.row
-    return sum(
-        cost.row_bytes(len(observation[NODE_COLUMN]), len(observation[ARC_COLUMN]))
-        for observation in (episode.get_observations(t) for t in range(len(episode)))
-    )
+    return sum(LEARNER_MEMORY.row.row_bytes(*sizes) for sizes in episode_graph_sizes(episode))
 
 
 def configure_learner_allocator():

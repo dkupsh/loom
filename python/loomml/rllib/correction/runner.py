@@ -36,6 +36,7 @@ from ray.rllib.utils.metrics import (
     LEARNER_UPDATE_TIMER,
     NUM_ENV_STEPS_SAMPLED_LIFETIME,
     TIMERS,
+    WEIGHTS_SEQ_NO,
 )
 from ray.train._internal.checkpoint_manager import _TrainingResult
 from ray.tune import Checkpoint
@@ -175,11 +176,12 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
         """The native episode cursor, available to runner callbacks."""
         return self.env.unwrapped.envs[0].unwrapped.next_episode
 
-    def install_checkpoint_weights(self, weights):
-        # A missing sequence forces the update in RLlib. Reset the comparison
-        # baseline so subsequent learner updates can follow a restored counter.
+    def install_checkpoint_weights(self, weights, weights_seq_no):
+        # A missing sequence forces the update in RLlib. Adopt the learners'
+        # sequence, which may be below this runner's, so that later syncs
+        # follow it and its episodes record the weights they act with.
         self.set_state({COMPONENT_RL_MODULE: weights})
-        self._weights_seq_no = 0
+        self._weights_seq_no = weights_seq_no
         return True
 
     def sample(
@@ -243,6 +245,7 @@ class CorrectionPPO(PPO):
         try:
             super().setup(config)
             self.learner_group.check_cursor_available = self.episode_cursors.availability_check()
+            self.learner_group.metrics = self.metrics
             self._configure_diagnostic_timers()
         except BaseException:
             self.episode_cursors.close()
@@ -408,13 +411,14 @@ class CorrectionPPO(PPO):
 
     def _sync_checkpoint_weights(self):
         try:
-            weights = self.learner_group.get_state(
+            state = self.learner_group.get_state(
                 components=f"{COMPONENT_LEARNER}/{COMPONENT_RL_MODULE}", inference_only=True,
-            )[COMPONENT_LEARNER][COMPONENT_RL_MODULE]
-            payload = ray.put(weights)
+            )[COMPONENT_LEARNER]
+            payload = ray.put(state[COMPONENT_RL_MODULE])
+            weights_seq_no = state[WEIGHTS_SEQ_NO]
             runners = self.env_runner_group
             results = runners.foreach_env_runner(
-                lambda runner: runner.install_checkpoint_weights(ray.get(payload)),
+                lambda runner: runner.install_checkpoint_weights(ray.get(payload), weights_seq_no),
                 local_env_runner=False, healthy_only=False,
             )
             if len(results) != runners.num_remote_env_runners() or not all(results):

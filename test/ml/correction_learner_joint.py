@@ -20,7 +20,7 @@ from ray.rllib.core import DEFAULT_MODULE_ID
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.learner.training_data import TrainingData
 from ray.rllib.env.single_agent_episode import SingleAgentEpisode
-from ray.rllib.utils.metrics import NUM_ENV_STEPS_SAMPLED_LIFETIME
+from ray.rllib.utils.metrics import NUM_ENV_STEPS_SAMPLED_LIFETIME, WEIGHTS_SEQ_NO
 from ray.rllib.utils.numpy import convert_to_numpy
 from ray.rllib.utils.spaces.ragged import RaggedArray
 from ray.rllib.utils.spaces.space_utils import unbatch
@@ -51,7 +51,9 @@ from loomml.rllib.correction.diagnostics import (
     diagnostic_group,
 )
 from loomml.rllib.correction.learner import (
+    INITIAL_WEIGHTS_SEQ_NO,
     PPO_LOSS_WEIGHTING,
+    PartialUpdateError,
     _encoder_channel,
     _outcome_losses,
     flatten_channels,
@@ -357,7 +359,8 @@ def recipe(fixture, directory):
     )
 
 
-def sample_episode(module, observation, rewards, quality, *, episode_index=None):
+def sample_episode(module, observation, rewards, quality, *, episode_index=None,
+                   weights_seq_no=INITIAL_WEIGHTS_SEQ_NO):
     size = len(rewards)
     observations = []
     for t in range(size + 1):
@@ -386,7 +389,10 @@ def sample_episode(module, observation, rewards, quality, *, episode_index=None)
         actions=actions,
         rewards=rewards,
         infos=[{}] * size + [terminal],
-        extra_model_outputs={key: [row[key] for row in outputs] for key in outputs[0]},
+        extra_model_outputs={
+            **{key: [row[key] for row in outputs] for key in outputs[0]},
+            WEIGHTS_SEQ_NO: [weights_seq_no] * size,
+        },
         len_lookback_buffer=0,
         observation_space=OBSERVATION_SPACE,
         action_space=ACTION_SPACE,
@@ -655,18 +661,62 @@ def check_refusal_before_any_step(config):
     # the gradients and moments its update allocates.
     total = (large + persistent / 2) / LEARNER_MEMORY.device_fraction
     before = deepcopy(module.state_dict())
+    assert learner._weights_seq_no == INITIAL_WEIGHTS_SEQ_NO
     with patch("loomml.rllib.correction.memory._device_capacity",
                side_effect=lambda device: (total, allocated_update_bytes(learner))):
         try:
             learner.update(episodes=deepcopy(episodes), minibatch_size=2, num_epochs=2,
                            timesteps={NUM_ENV_STEPS_SAMPLED_LIFETIME: 50_000})
         except LearnerMemoryError as error:
-            assert "a training pass over row" in str(error), error
+            assert "a training pass over a row" in str(error), error
         else:
             raise AssertionError("the learner memory budget did not refuse the batch")
     for name, value in module.state_dict().items():
         assert torch.equal(value, before[name]), name
     assert allocated_update_bytes(learner) == 0
+    assert learner._weights_seq_no == INITIAL_WEIGHTS_SEQ_NO
+
+
+def check_partial_update_is_terminal(config):
+    """An update that fails after an optimizer step leaves the learner unusable."""
+    mid = DEFAULT_MODULE_ID
+    memory, compute = actor_cases()
+    learner = config.build_learner(spaces={mid: (OBSERVATION_SPACE, ACTION_SPACE)})
+    module = learner.module[mid].unwrapped()
+    episodes = [
+        sample_episode(module, memory, [0.8, -0.2], 0.75, episode_index=0),
+        sample_episode(module, compute, [0.1, 0.4], 0.5, episode_index=1),
+    ]
+    timesteps = {NUM_ENV_STEPS_SAMPLED_LIFETIME: 50_000}
+    learner.update(episodes=deepcopy(episodes), minibatch_size=2, num_epochs=1,
+                   timesteps=timesteps)
+    # Each step's gradients are released before the next forward pass.
+    assert all(param.grad is None for param in module.parameters())
+    upstream = learner.compute_loss_for_module
+    calls = []
+
+    def fail_second(**kwargs):
+        calls.append(None)
+        if len(calls) == 2:
+            raise RuntimeError("injected after the first step")
+        return upstream(**kwargs)
+
+    with patch.object(learner, "compute_loss_for_module", side_effect=fail_second):
+        try:
+            learner.update(episodes=deepcopy(episodes), minibatch_size=2, num_epochs=1,
+                           timesteps=timesteps)
+        except RuntimeError as error:
+            assert "injected after the first step" in str(error), error
+        else:
+            raise AssertionError("the injected failure did not end the update")
+    for _ in range(2):
+        try:
+            learner.update(episodes=deepcopy(episodes), minibatch_size=2, num_epochs=1,
+                           timesteps=timesteps)
+        except PartialUpdateError as error:
+            assert "injected after the first step" in str(error), error
+        else:
+            raise AssertionError("the learner accepted an update after a partial update")
 
 if __name__ == "__main__":
     fixture, scratch = map(Path, sys.argv[2:])
@@ -679,6 +729,7 @@ if __name__ == "__main__":
     check_recipe_and_update(config)
     check_accumulation_equivalence(config)
     check_refusal_before_any_step(config)
+    check_partial_update_is_terminal(config)
     torch.multiprocessing.spawn(
         check_outcome_rank, args=((scratch / "gloo").absolute().as_uri(),), nprocs=2
     )
