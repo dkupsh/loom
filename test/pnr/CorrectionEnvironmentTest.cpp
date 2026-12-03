@@ -198,9 +198,9 @@ void checkReset(const ResolvedCorrectionEnvironmentView &view,
                 const ResolvedPnrConfigView &counterpart,
                 llvm::ArrayRef<CorrectionTestRootFile> files,
                 const ArtifactStore &store) {
-  const auto train = take(adoptTestCorpus(
+  const auto train = take(replayTestCorpus(
       view, counterpart, CorrectionSplit::Train, files.take_front(2), store));
-  const auto test = take(adoptTestCorpus(
+  const auto test = take(replayTestCorpus(
       view, counterpart, CorrectionSplit::Test, files.drop_front(2), store));
   const auto local = files[0].input().fileSha256;
   const auto foreign = files[2].input().fileSha256;
@@ -370,7 +370,7 @@ void checkCorrectionEnvironmentRoots(
   }};
   checkReset(view, counterpart, files, store);
   auto corpus = take(
-      adoptTestCorpus(view, counterpart, CorrectionSplit::Train, files, store));
+      replayTestCorpus(view, counterpart, CorrectionSplit::Train, files, store));
   auto env = take(CorrectionEnvironment::create(
       view, corpus, CorrectionSplit::Train, {3, 0, 0, 0}, view.identity()));
   const auto first = take(env->reset(files[0].input().fileSha256));
@@ -503,7 +503,7 @@ void checkCorrectionEnvironmentTail(const ResolvedConfig &annealingBase,
   const CorrectionTestRootFile file{
       {29}, root->record(CorrectionFeasibilityLabel::Unknown)};
   const auto corpus = take(
-      adoptTestCorpus(view, counterpart, CorrectionSplit::Train, file, store));
+      replayTestCorpus(view, counterpart, CorrectionSplit::Train, file, store));
   auto env = take(CorrectionEnvironment::create(
       view, corpus, CorrectionSplit::Train, {23, 3, 5, 29}, view.identity()));
   const auto initial = take(env->reset(file.input().fileSha256));

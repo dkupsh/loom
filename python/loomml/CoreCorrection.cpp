@@ -18,6 +18,7 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/tuple.h>
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
@@ -69,6 +70,7 @@ FailureFamily familyOf(Failure reason) {
   case Failure::EpisodeIndexExhausted:
   case Failure::RootDigest:
   case Failure::MalformedRoot:
+  case Failure::MalformedStart:
   case Failure::ProblemImport:
     return FailureFamily::Precondition;
   case Failure::MalformedView:
@@ -1368,20 +1370,25 @@ template <typename Ref> Ref decodeAssignmentRef(const nb::bytes &value) {
   return std::move(*decoded);
 }
 
-Corpus adoptCorpus(const ResolvedCorrectionEnvironmentView &view,
+/// One admitted root file as Python supplies it, with its persisted start
+/// when the admission restores starts.
+struct RootFileInput final {
+  CorrectionFileSha256 digest;
+  std::vector<std::uint8_t> bytes;
+  std::vector<std::uint8_t> start;
+};
+
+Corpus admitCorpus(decltype(&CorrectionCorpus::adopt) admission,
+                   const ResolvedCorrectionEnvironmentView &view,
                    const CorrectionEnvironmentIdentity &identity,
                    const ConfigBytes &config, const ConfigBytes &counterpart,
                    CorrectionSplit split,
-                   const std::vector<std::pair<nb::bytes, nb::bytes>> &files,
-                   nb::object decode, const ArtifactStore &store,
+                   const std::vector<RootFileInput> &files, nb::object decode,
+                   const ArtifactStore &store,
                    const std::pair<std::string, std::string> &replay) {
-  std::vector<std::vector<std::uint8_t>> contents;
   std::vector<CorrectionAdmittedRootFile> admitted;
-  contents.reserve(files.size());
-  for (const auto &[digest, bytes] : files)
-    contents.push_back(bytesOf(bytes));
-  for (std::size_t i = 0; i != files.size(); ++i)
-    admitted.push_back({sha256Of(files[i].first), contents[i]});
+  for (const auto &file : files)
+    admitted.push_back({file.digest, file.bytes, file.start});
   if (!files.empty() && !PyCallable_Check(decode.ptr()))
     raisePrecondition("a root decoder is callable");
   PendingException pending;
@@ -1418,10 +1425,8 @@ Corpus adoptCorpus(const ResolvedCorrectionEnvironmentView &view,
     return std::move(*root);
   };
   auto corpus = unlocked([&] {
-    return CorrectionCorpus::adopt(view, identity, config.view(),
-                                   counterpart.view(), split,
-                                   {replay.first, replay.second}, admitted,
-                                   decoder, store);
+    return admission(view, identity, config.view(), counterpart.view(), split,
+                     {replay.first, replay.second}, admitted, decoder, store);
   });
   if (forkedDuringNativeWork.load()) {
     if (!corpus)
@@ -1432,6 +1437,36 @@ Corpus adoptCorpus(const ResolvedCorrectionEnvironmentView &view,
   if (!corpus)
     pending.rethrow(corpus.takeError());
   return Corpus{std::move(*corpus)};
+}
+
+Corpus replayCorpus(const ResolvedCorrectionEnvironmentView &view,
+                    const CorrectionEnvironmentIdentity &identity,
+                    const ConfigBytes &config, const ConfigBytes &counterpart,
+                    CorrectionSplit split,
+                    const std::vector<std::pair<nb::bytes, nb::bytes>> &files,
+                    nb::object decode, const ArtifactStore &store,
+                    const std::pair<std::string, std::string> &replay) {
+  std::vector<RootFileInput> inputs;
+  for (const auto &[digest, bytes] : files)
+    inputs.push_back({sha256Of(digest), bytesOf(bytes), {}});
+  return admitCorpus(&CorrectionCorpus::replay, view, identity, config,
+                     counterpart, split, inputs, std::move(decode), store,
+                     replay);
+}
+
+Corpus adoptCorpus(
+    const ResolvedCorrectionEnvironmentView &view,
+    const CorrectionEnvironmentIdentity &identity, const ConfigBytes &config,
+    const ConfigBytes &counterpart, CorrectionSplit split,
+    const std::vector<std::tuple<nb::bytes, nb::bytes, nb::bytes>> &files,
+    nb::object decode, const ArtifactStore &store,
+    const std::pair<std::string, std::string> &replay) {
+  std::vector<RootFileInput> inputs;
+  for (const auto &[digest, bytes, start] : files)
+    inputs.push_back({sha256Of(digest), bytesOf(bytes), bytesOf(start)});
+  return admitCorpus(&CorrectionCorpus::adopt, view, identity, config,
+                     counterpart, split, inputs, std::move(decode), store,
+                     replay);
 }
 
 //===----------------------------------------------------------------------===//
@@ -1485,6 +1520,7 @@ void bindEnums(nb::module_ &module) {
       .value("UNPLACED_REALIZATIONS", Failure::UnplacedRealizations)
       .value("RUN_START_ENDING", Failure::RunStartEnding)
       .value("MALFORMED_ROOT", Failure::MalformedRoot)
+      .value("MALFORMED_START", Failure::MalformedStart)
       .value("ROOT_DIGEST", Failure::RootDigest)
       .value("ROOT_MEMBERSHIP", Failure::RootMembership)
       .value("SPLIT_MISMATCH", Failure::SplitMismatch)
@@ -1973,12 +2009,32 @@ void bindValues(nb::module_ &module) {
       .def("record",
            [](const PreparedRoot &root, CorrectionFeasibilityLabel label) {
              return RootRecord{root.handle->record(label)};
-           });
+           })
+      .def_prop_ro("start", [](const PreparedRoot &root) {
+        return bytesOf(take(unlocked([&] { return root.handle->start(); })));
+      });
   nb::class_<Corpus>(module, "Corpus")
+      .def_static("replay", &replayCorpus, nb::arg("view"),
+                  nb::arg("identity"), nb::arg("config"),
+                  nb::arg("counterpart"), nb::arg("split"), nb::arg("files"),
+                  nb::arg("decode").none(), nb::arg("store"), nb::arg("replay"),
+                  "Admit roots by constructing them again. Only start "
+                  "verification replays roots.")
       .def_static("adopt", &adoptCorpus, nb::arg("view"), nb::arg("identity"),
                   nb::arg("config"), nb::arg("counterpart"), nb::arg("split"),
                   nb::arg("files"), nb::arg("decode").none(), nb::arg("store"),
-                  nb::arg("replay"))
+                  nb::arg("replay"),
+                  "Admit roots by restoring each (digest, root, start) "
+                  "file's persisted start.")
+      .def(
+          "root",
+          [](const Corpus &corpus, const nb::bytes &digest) {
+            const auto *root = corpus.handle->root(sha256Of(digest));
+            if (!root)
+              raisePrecondition("the corpus admits no root with this digest");
+            return PreparedRoot{*root};
+          },
+          nb::arg("digest"))
       .def_static("current_replay", [] {
         const auto replay = CorrectionCorpusReplay::current();
         return std::pair(replay.correction.str(), replay.annealing.str());
@@ -2155,12 +2211,12 @@ void bindEnvironment(nb::module_ &module) {
 /// The exception each native reason raises, and the reasons root
 /// construction returns as data, derived from the classification above.
 void bindFailureTable(nb::module_ &module) {
-  static_assert(static_cast<unsigned>(Failure::ArtifactIO) == 38,
+  static_assert(static_cast<unsigned>(Failure::ArtifactIO) == 39,
                 "bind every CorrectionEnvironmentFailure");
   nb::dict raised;
   nb::list rejections;
   nb::object members = module.attr("Failure").attr("__members__");
-  if (nb::len(members) != 39)
+  if (nb::len(members) != 40)
     throw std::runtime_error("the Failure enum binding is incomplete");
   for (nb::handle member : members.attr("values")()) {
     const auto reason = nb::cast<Failure>(member);

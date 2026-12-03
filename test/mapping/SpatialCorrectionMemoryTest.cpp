@@ -214,7 +214,7 @@ void checkEnvironmentEpisode(const pnr::ResolvedPnrConfigView &config,
   const CorrectionTestRootFile file{
       {57}, root->record(CorrectionFeasibilityLabel::Unknown)};
   const auto corpus = take(
-      adoptTestCorpus(view, counterpart, CorrectionSplit::Train, file, store));
+      replayTestCorpus(view, counterpart, CorrectionSplit::Train, file, store));
   auto env = take(CorrectionEnvironment::create(
       view, corpus, CorrectionSplit::Train, {17, 0, 0, 0}, view.identity()));
   const auto initial = take(env->reset(file.input().fileSha256));
@@ -340,7 +340,7 @@ void checkPartialEnvironmentEnding(
   const CorrectionTestRootFile file{
       {19}, root->record(CorrectionFeasibilityLabel::Unknown)};
   const auto corpus = take(
-      adoptTestCorpus(view, counterpart, CorrectionSplit::Train, file, store));
+      replayTestCorpus(view, counterpart, CorrectionSplit::Train, file, store));
   auto env = take(CorrectionEnvironment::create(
       view, corpus, CorrectionSplit::Train, {17, 0, 0, 0}, view.identity()));
   auto initial = *take(env->reset(file.input().fileSha256)).observation;

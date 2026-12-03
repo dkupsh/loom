@@ -9,6 +9,7 @@
 #include "PnR/SpatialPnrStages.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/Endian.h"
 
 #include <atomic>
 #include <map>
@@ -428,6 +429,18 @@ PreparedCorrectionRoot::record(CorrectionFeasibilityLabel label) const {
   return result;
 }
 
+llvm::Expected<std::vector<std::uint8_t>> PreparedCorrectionRoot::start() const {
+  std::vector<std::uint8_t> bytes;
+  if (auto error = capture_.encode(bytes))
+    return ownerError(Owner::Correction, std::move(error));
+  for (const std::uint64_t consumed : facts_.consumedWork) {
+    std::uint8_t word[sizeof(consumed)];
+    llvm::support::endian::write64le(word, consumed);
+    llvm::append_range(bytes, word);
+  }
+  return bytes;
+}
+
 llvm::Expected<CorrectionProblemAdmission> CorrectionRootCache::prepareProblem(
     const ResolvedCorrectionEnvironmentView &view,
     const CorrectionProblemRef &problem, const ArtifactStore &store) {
@@ -666,6 +679,62 @@ llvm::Expected<PreparedCorrectionRootHandle> CorrectionRootCache::validate(
     return fail(Failure::QualityAnchor,
                 "recorded root quality anchor does not match");
   return std::move(*prepared);
+}
+
+llvm::Expected<PreparedCorrectionRootHandle> CorrectionRootCache::restore(
+    const ResolvedCorrectionEnvironmentView &view,
+    const CorrectionEnvironmentIdentity &identity, const CorrectionRoot &record,
+    llvm::ArrayRef<std::uint8_t> start, const ArtifactStore &store) {
+  if (auto error = view.validateIdentity(identity))
+    return std::move(error);
+  if (!(record.replay == replayFor(view, record.problem)))
+    return fail(Failure::ReplayDescriptor,
+                "recorded root replay does not match");
+  auto admission = process().prepareProblem(view, record.problem, store);
+  if (!admission)
+    return admission.takeError();
+  const auto *problem = std::get_if<FrozenSpatialPnrProblemHandle>(&*admission);
+  if (!problem)
+    return fail(Failure::MalformedStart,
+                "persisted start names a problem that fails its checks");
+  const auto malformed = [](const llvm::Twine &reason) {
+    return fail(Failure::MalformedStart, "persisted start " + reason);
+  };
+
+  llvm::ArrayRef<std::uint8_t> bytes = start;
+  auto capture = SpatialCandidateCapture::decode(*problem, bytes);
+  if (!capture)
+    return malformed("does not decode: " +
+                     llvm::toString(capture.takeError()));
+  std::array<std::uint64_t, pnrWorkUnitCount> consumed;
+  if (bytes.size() != consumed.size() * sizeof(std::uint64_t))
+    return malformed("has a malformed work record");
+  for (auto [unit, value] : llvm::enumerate(consumed))
+    value = llvm::support::endian::read64le(bytes.data() +
+                                            unit * sizeof(std::uint64_t));
+
+  SpatialCorrectionRun run(restartOrdinal(record.recipe));
+  if (auto error = run.start(*capture))
+    return ownerError(Owner::Correction, std::move(error));
+  auto objective = coldObjective(run.candidate());
+  if (!objective)
+    return malformed("does not verify: " +
+                     llvm::toString(objective.takeError()));
+  if (objective->codes() != run.objective().codes())
+    return malformed("has differing cold and incremental objectives");
+  if (objective->codes() != llvm::ArrayRef(record.objectiveCodes))
+    return malformed("does not reproduce its recorded objective");
+  if (run.statistics().ending)
+    return malformed("ends at run start");
+  auto facts = rootFacts(run.candidate(), run.anchors().size(), RootWork{});
+  if (!facts)
+    return ownerError(Owner::Correction, facts.takeError());
+  facts->consumedWork = consumed;
+  auto saved = record;
+  saved.feasibility = CorrectionFeasibilityLabel::Unknown;
+  return PreparedCorrectionRootHandle(
+      new PreparedCorrectionRoot(std::move(saved), std::move(*facts),
+                                 view.identity(), std::move(*capture)));
 }
 
 CorrectionCacheStatistics CorrectionRootCache::statistics() const {

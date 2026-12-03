@@ -47,6 +47,8 @@ using CorrectionRootDecoder = llvm::function_ref<llvm::Expected<CorrectionRoot>(
 struct CorrectionAdmittedRootFile final {
   CorrectionFileSha256 fileSha256;
   llvm::ArrayRef<std::uint8_t> bytes;
+  /// The root's persisted start. Only adoption reads it.
+  llvm::ArrayRef<std::uint8_t> start;
 };
 
 struct CorrectionCorpusReplay final {
@@ -59,6 +61,17 @@ struct CorrectionCorpusReplay final {
 
 class CorrectionCorpus final {
 public:
+  /// Admits each root by constructing it again. Only start verification
+  /// replays roots.
+  static llvm::Expected<std::shared_ptr<const CorrectionCorpus>>
+  replay(const ResolvedCorrectionEnvironmentView &view,
+         const CorrectionEnvironmentIdentity &identity,
+         CorrectionConfigBytes config, CorrectionConfigBytes counterpart,
+         CorrectionSplit split, CorrectionCorpusReplay replay,
+         llvm::ArrayRef<CorrectionAdmittedRootFile> files,
+         CorrectionRootDecoder decode, const ArtifactStore &store);
+
+  /// Admits each root by restoring its persisted start.
   static llvm::Expected<std::shared_ptr<const CorrectionCorpus>>
   adopt(const ResolvedCorrectionEnvironmentView &view,
         const CorrectionEnvironmentIdentity &identity,
@@ -69,6 +82,9 @@ public:
 
   const CorrectionEnvironmentIdentity &identity() const { return identity_; }
   CorrectionSplit split() const { return split_; }
+  /// The admitted root with this file digest, or null.
+  const PreparedCorrectionRootHandle *
+  root(const CorrectionFileSha256 &fileSha256) const;
 
 private:
   CorrectionCorpus(CorrectionEnvironmentIdentity identity,
@@ -79,6 +95,18 @@ private:
     CorrectionRootIdentity identity;
     PreparedCorrectionRootHandle prepared;
   };
+
+  using Admission = llvm::function_ref<
+      llvm::Expected<PreparedCorrectionRootHandle>(
+          const CorrectionRoot &, const CorrectionAdmittedRootFile &,
+          const ResolvedPnrConfigView &annealing)>;
+  static llvm::Expected<std::shared_ptr<const CorrectionCorpus>>
+  admit(const ResolvedCorrectionEnvironmentView &view,
+        const CorrectionEnvironmentIdentity &identity,
+        CorrectionConfigBytes config, CorrectionConfigBytes counterpart,
+        CorrectionSplit split, CorrectionCorpusReplay replay,
+        llvm::ArrayRef<CorrectionAdmittedRootFile> files,
+        CorrectionRootDecoder decode, Admission prepare);
 
   CorrectionEnvironmentIdentity identity_;
   CorrectionSplit split_;

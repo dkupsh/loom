@@ -76,13 +76,13 @@ llvm::Error CorrectionCorpusReplay::validate() const {
   return llvm::Error::success();
 }
 
-llvm::Expected<std::shared_ptr<const CorrectionCorpus>> CorrectionCorpus::adopt(
+llvm::Expected<std::shared_ptr<const CorrectionCorpus>> CorrectionCorpus::admit(
     const ResolvedCorrectionEnvironmentView &view,
     const CorrectionEnvironmentIdentity &identity, CorrectionConfigBytes config,
     CorrectionConfigBytes counterpart, CorrectionSplit split,
     CorrectionCorpusReplay replay,
     llvm::ArrayRef<CorrectionAdmittedRootFile> files,
-    CorrectionRootDecoder decode, const ArtifactStore &store) {
+    CorrectionRootDecoder decode, Admission prepare) {
   if (auto error = view.validateIdentity(identity))
     return std::move(error);
   if (!validSplit(split))
@@ -110,8 +110,7 @@ llvm::Expected<std::shared_ptr<const CorrectionCorpus>> CorrectionCorpus::adopt(
     auto record = decode(file.bytes);
     if (!record)
       return fail(Failure::MalformedRoot, llvm::toString(record.takeError()));
-    auto prepared = CorrectionRootCache::validate(view, identity, *record,
-                                                  store, &*annealing);
+    auto prepared = prepare(*record, file, *annealing);
     if (!prepared)
       return prepared.takeError();
     corpus->roots_.emplace(
@@ -120,6 +119,47 @@ llvm::Expected<std::shared_ptr<const CorrectionCorpus>> CorrectionCorpus::adopt(
               std::move(*prepared)});
   }
   return std::shared_ptr<const CorrectionCorpus>(std::move(corpus));
+}
+
+llvm::Expected<std::shared_ptr<const CorrectionCorpus>>
+CorrectionCorpus::replay(const ResolvedCorrectionEnvironmentView &view,
+                         const CorrectionEnvironmentIdentity &identity,
+                         CorrectionConfigBytes config,
+                         CorrectionConfigBytes counterpart,
+                         CorrectionSplit split, CorrectionCorpusReplay replay,
+                         llvm::ArrayRef<CorrectionAdmittedRootFile> files,
+                         CorrectionRootDecoder decode,
+                         const ArtifactStore &store) {
+  return admit(view, identity, config, counterpart, split, replay, files,
+               decode,
+               [&](const CorrectionRoot &record, const CorrectionAdmittedRootFile &,
+                   const ResolvedPnrConfigView &annealing) {
+                 return CorrectionRootCache::validate(view, identity, record,
+                                                      store, &annealing);
+               });
+}
+
+llvm::Expected<std::shared_ptr<const CorrectionCorpus>> CorrectionCorpus::adopt(
+    const ResolvedCorrectionEnvironmentView &view,
+    const CorrectionEnvironmentIdentity &identity, CorrectionConfigBytes config,
+    CorrectionConfigBytes counterpart, CorrectionSplit split,
+    CorrectionCorpusReplay replay,
+    llvm::ArrayRef<CorrectionAdmittedRootFile> files,
+    CorrectionRootDecoder decode, const ArtifactStore &store) {
+  return admit(view, identity, config, counterpart, split, replay, files,
+               decode,
+               [&](const CorrectionRoot &record,
+                   const CorrectionAdmittedRootFile &file,
+                   const ResolvedPnrConfigView &) {
+                 return CorrectionRootCache::restore(view, identity, record,
+                                                     file.start, store);
+               });
+}
+
+const PreparedCorrectionRootHandle *
+CorrectionCorpus::root(const CorrectionFileSha256 &fileSha256) const {
+  const auto found = roots_.find(fileSha256);
+  return found == roots_.end() ? nullptr : &found->second.prepared;
 }
 
 CorrectionRootRandomStream::CorrectionRootRandomStream(

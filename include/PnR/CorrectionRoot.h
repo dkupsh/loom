@@ -155,6 +155,9 @@ public:
   const CorrectionRootFacts &facts() const { return facts_; }
   const CorrectionEnvironmentIdentity &identity() const { return identity_; }
   const FrozenSpatialPnrProblem &problem() const { return *capture_.problem(); }
+  /// The persisted start: the capture's canonical bytes followed by the work
+  /// its construction consumed, one u64 per work unit.
+  llvm::Expected<std::vector<std::uint8_t>> start() const;
 
 private:
   PreparedCorrectionRoot(CorrectionRoot record, CorrectionRootFacts facts,
@@ -226,6 +229,15 @@ public:
            const CorrectionEnvironmentIdentity &identity,
            const CorrectionRoot &record, const ArtifactStore &store,
            const ResolvedPnrConfigView *counterpart = nullptr);
+
+  /// Restores a recorded root from its persisted start without constructing
+  /// it. The problem is frozen through the process cache; the start must
+  /// decode, reproduce the recorded objective, and not end at run start.
+  static llvm::Expected<PreparedCorrectionRootHandle>
+  restore(const ResolvedCorrectionEnvironmentView &view,
+          const CorrectionEnvironmentIdentity &identity,
+          const CorrectionRoot &record, llvm::ArrayRef<std::uint8_t> start,
+          const ArtifactStore &store);
 
   CorrectionCacheStatistics statistics() const;
 
