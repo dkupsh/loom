@@ -82,7 +82,7 @@ def require_untimed_sampling(sample_timeout_s, *, saved):
         )
     raise CorrectionSampleTimeoutError(
         "correction sampling waits for every sample call: sample_timeout_s must be None, "
-        f"not {sample_timeout_s!r}; Tune's time_budget_s bounds a stalled run"
+        f"not {sample_timeout_s!r}; Tune's time_budget_s ends a stalled run"
     )
 
 

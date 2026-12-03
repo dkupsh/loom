@@ -31,8 +31,9 @@ def fit_correction_run(config, *, run_config, time_budget_s, record_path, tracke
                        loom_source_revision, pinned_dependency_revisions):
     """Fit one correction trial, persist its lineage, and confirm tracker history.
 
-    `time_budget_s` is Tune's wall-clock bound on the run. A learner that
-    stalls without failing and outside any collective ends only at this bound.
+    `time_budget_s` is when Tune starts stopping the run. A learner or runner
+    that stalls without failing and outside any collective ends only through
+    it; the shutdown after it is bounded by Tune and the tracker timeout.
     """
     if not isinstance(tracker, CorrectionWandbCallback):
         raise TypeError("correction training requires a verified W&B Tune callback")
@@ -92,6 +93,8 @@ def restore_correction_tuner(
             trial = json.loads(trial_json)
             context = f"trial {trial['trial_id']} in experiment {path}"
             config = trial["config"]
+            # Tune re-adds finished and skipped trials and validates their configs.
+            require_untimed_sampling(config["sample_timeout_s"], saved=True)
             saved_store = Path(config["_checkpoint_blob_store"]).resolve(strict=True)
             if saved_store != trusted_store:
                 raise ValueError("saved trial uses a different checkpoint BlobStore")
@@ -108,7 +111,6 @@ def restore_correction_tuner(
                 resume_errored if status == Trial.ERROR else resume_unfinished
             ):
                 continue
-            require_untimed_sampling(config["sample_timeout_s"], saved=True)
             saved_trial = Trial.from_json_state(trial_json, stub=True)
             saved_trial.restore_run_metadata(runtime_metadata)
             if saved_trial.checkpoint is not None:

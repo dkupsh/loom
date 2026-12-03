@@ -667,10 +667,10 @@ class CorrectionPPOConfig(PPOConfig):
             _require_separate_validation(self.get_evaluation_config_object())
         if self.num_envs_per_env_runner != 1:
             raise ValueError("correction sampling requires one environment per runner")
-        require_untimed_sampling(self.sample_timeout_s, saved=False)
         super().validate()
         if self.in_evaluation:
             return
+        require_untimed_sampling(self.sample_timeout_s, saved=False)
         if (
             self.env_runner_cls is None
             or not issubclass(self.env_runner_cls, CorrectionEnvRunner)

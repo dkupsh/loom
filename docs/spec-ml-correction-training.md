@@ -574,9 +574,22 @@ error.
 
 The collective timeout bounds how long a learner waits in a collective for
 a peer that stalls without failing. A stall in which no learner fails and
-none waits in a collective is bounded only by Tune's wall-clock budget,
+none waits in a collective ends only through Tune's wall-clock budget,
 `TuneConfig.time_budget_s`. Without it, such a stall can wait
 indefinitely, so `fit_correction_run` requires the budget.
+
+The budget bounds when Tune starts shutdown, not when `fit` returns. Tune
+checks the budget on each controller step, independent of trial results,
+and once it expires requests a stop for every running trial. The stop runs
+on the trial actor after its current call, so a stalled iteration never
+reaches it. Tune force-kills a trial actor that has not stopped 10 seconds
+after the request, and waits at most that long in its final cleanup. A
+budget stop does not report trial completion to callbacks, so the W&B
+callback never signals its logging actor to finish. Its experiment end
+waits the tracker's full `timeout` for that actor and then kills it without
+finishing the W&B run. History confirmation then takes up to another
+`timeout`. A budget stop therefore returns within roughly the budget, plus
+10 seconds, plus twice the tracker timeout.
 
 The host memory budget, `LEARNER_HOST_MEMORY`, guards the host memory of a
 learner batch. Before any shard is serialized, the driver projects the
@@ -712,10 +725,10 @@ updates nothing. Resuming a checkpoint or Tune trial whose saved config has
 a finite `sample_timeout_s` raises the same error; start a new run instead.
 
 `fit_correction_run` is the supported training entry point. A runner that
-stalls without failing is bounded by its required Tune wall-clock budget,
-as in [Learner Memory](#learner-memory). A direct `CorrectionPPO.train()`
-call has no wall-clock bound, and a stalled runner can block it
-indefinitely.
+stalls without failing ends through its required Tune wall-clock budget
+and the shutdown that follows, as in [Learner Memory](#learner-memory). A
+direct `CorrectionPPO.train()` call has no wall-clock bound, and a stalled
+runner can block it indefinitely.
 
 An episode that shutdown, an actor crash, or a tail `InternalError` discards
 never reaches a learner. The algorithm owns a checkpointable reservation
