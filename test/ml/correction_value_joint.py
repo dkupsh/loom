@@ -116,7 +116,8 @@ def check_setup(priors):
             raise AssertionError("accepted training configuration without manifest priors")
     inference = CorrectionRLModule(**spaces, model_config={}, inference_only=True)
     assert set(inference.state_dict()) == {
-        f"actor.{name}" for name in inference.actor.state_dict()
+        *(f"actor.{name}" for name in inference.actor.state_dict()),
+        *(f"critic.{name}" for name in inference.critic.state_dict()),
     }
     config = cloudpickle.loads(cloudpickle.dumps({OUTCOME_PRIORS: priors}))
     return CorrectionRLModule(**spaces, model_config=config)
@@ -124,6 +125,8 @@ def check_setup(priors):
 
 def check_heads(module, batch, priors):
     acting = module.forward_exploration(batch)
+    # The acting forward records the learner's value of each observation.
+    torch.testing.assert_close(acting[Columns.VF_PREDS], module.compute_values(batch))
     with patch.object(module.actor.core, "encode", wraps=module.actor.core.encode) as encode:
         output = module.forward_train({**batch, **acting})
         pooled = output[Columns.EMBEDDINGS]
@@ -238,11 +241,14 @@ def check_targets_and_gae(module, observations):
     )
     multi_module = module.as_multi_rl_module()
     gae_module = multi_module[DEFAULT_MODULE_ID]
-    gae = GeneralAdvantageEstimation(gamma=1, lambda_=0.97)
+    gae = GeneralAdvantageEstimation(gamma=1, lambda_=0.97, recorded_values=True)
 
     def value_targets():
+        # GAE reads the values that the acting forward records.
         with torch.no_grad():
-            result = gae(rl_module=multi_module, batch={DEFAULT_MODULE_ID: batch},
+            recorded = gae_module.forward_exploration(_batch(tensor_rows))[Columns.VF_PREDS]
+            result = gae(rl_module=multi_module,
+                         batch={DEFAULT_MODULE_ID: {**batch, Columns.VF_PREDS: recorded}},
                          episodes=episodes)[DEFAULT_MODULE_ID]
         return result[Postprocessing.VALUE_TARGETS][batch[Columns.LOSS_MASK]]
 
@@ -258,8 +264,10 @@ def check_targets_and_gae(module, observations):
 
 def check_export(module):
     actor_state = module.actor.state_dict()
+    # Env runners receive the critic with the actor; the archive holds only the actor.
     assert set(module.get_state(inference_only=True)) == {
-        f"actor.{name}" for name in actor_state
+        *(f"actor.{name}" for name in actor_state),
+        *(f"critic.{name}" for name in module.critic.state_dict()),
     }
     assert any(name.startswith("outcomes.") for name in module.state_dict())
     assert any(name.startswith("critic.") for name in module.state_dict())

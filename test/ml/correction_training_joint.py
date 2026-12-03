@@ -309,7 +309,7 @@ def _inject(learner, *, where):
         def oom(*args, **kwargs):
             raise torch.OutOfMemoryError(_INJECTED)
 
-        if where == "value":
+        if where == "training":
             learner.module[DEFAULT_MODULE_ID].unwrapped().compute_values = oom
         elif where == "channels":
             learner_module.flatten_channels = oom
@@ -322,10 +322,10 @@ def _inject(learner, *, where):
 
 
 def check_failures_end_the_learner_group(config, episodes):
-    """A failure in one rank's value pass, outcome-channel buffers, or partition
+    """A failure in one rank's training pass, outcome-channel buffers, or partition
     ends the learner group: the driver raises it promptly and no learner survives."""
     expected = {
-        "value": (LearnerMemoryError, "a value pass over"),
+        "training": (LearnerMemoryError, "a training pass over"),
         "channels": (torch.OutOfMemoryError, _INJECTED),
         "partition": (LearnerMemoryError, _INJECTED),
     }

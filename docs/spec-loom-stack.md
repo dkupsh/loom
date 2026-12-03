@@ -1023,9 +1023,9 @@ pinned dependencies:
     only at Tune's wall-clock budget, `TuneConfig.time_budget_s`, which
     correction training requires; without it, the stall can wait
     indefinitely;
-  * chunked value computation, in which GAE computes the value function over
-    consecutive parts of the batch that a connector argument supplies,
-    without gradients; and
+  * GAE over recorded values, in which GAE reads the value predictions that
+    env runners recorded while acting instead of computing the value
+    function, and refuses a batch with a truncated step; and
   * a configured timeout for the collectives between remote learners.
 
   The fork gitlink is the sole version owner for Ray. Install the release

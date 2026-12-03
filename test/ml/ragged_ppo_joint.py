@@ -1,4 +1,4 @@
-"""Prove ragged columns, chunked GAE, and accumulation through distributed learners."""
+"""Prove ragged columns and accumulation through distributed learners."""
 
 import argparse
 import contextlib
@@ -29,7 +29,6 @@ from ray.rllib.algorithms.ppo.torch.ppo_torch_learner import (
     _explained_variance_from_moments,
     _value_moments,
 )
-from ray.rllib.connectors.learner import GeneralAdvantageEstimation
 from ray.rllib.core import COMPONENT_LEARNER
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.learner.learner_group import LearnerFailure
@@ -278,43 +277,11 @@ class CpuEnvRunner(SingleAgentEnvRunner):
         super().__init__(worker_index=worker_index, **kwargs)
 
 
-VALUE_PART_ROWS = 3
-
-
 def slice_rows(data, start, stop):
     return {
         key: graph_space_utils.map_structure(lambda column: column[start:stop], value)
         for key, value in data.items()
     }
-
-
-class ComparedAdvantageEstimation(GeneralAdvantageEstimation):
-    """Compute GAE over value parts and check it against whole-batch GAE."""
-
-    def __init__(self, *, gamma, lambda_):
-        super().__init__(gamma=gamma, lambda_=lambda_, value_batches=self.value_parts)
-        self.whole = GeneralAdvantageEstimation(gamma=gamma, lambda_=lambda_)
-        self.parts = 0
-        self.grad_enabled = set()
-
-    def value_parts(self, batch):
-        rows = len(batch[Columns.LOSS_MASK])
-        for start in range(0, rows, VALUE_PART_ROWS):
-            self.grad_enabled.add(torch.is_grad_enabled())
-            self.parts += 1
-            yield slice_rows(batch, start, start + VALUE_PART_ROWS)
-
-    def __call__(self, *, batch, **kwargs):
-        reference = self.whole(
-            batch={module_id: dict(data) for module_id, data in batch.items()}, **kwargs
-        )
-        batch = super().__call__(batch=batch, **kwargs)
-        for module_id, data in batch.items():
-            for column in (Postprocessing.ADVANTAGES, Postprocessing.VALUE_TARGETS):
-                torch.testing.assert_close(
-                    data[column], reference[module_id][column], rtol=0, atol=0
-                )
-        return batch
 
 
 class ProbeLearner(PPOTorchLearner):
@@ -326,13 +293,6 @@ class ProbeLearner(PPOTorchLearner):
     @classmethod
     def accumulates_gradients(cls):
         return True
-
-    def build(self):
-        super().build()
-        self._learner_connector.remove(GeneralAdvantageEstimation)
-        self._learner_connector.append(
-            ComparedAdvantageEstimation(gamma=self.config.gamma, lambda_=self.config.lambda_)
-        )
 
     def micro_batches(self, batch):
         # Each rank splits its minibatch into a different number of
@@ -1054,7 +1014,6 @@ def git_output(root, *args):
 
 def learner_receipt(learner):
     module = learner.module["default_policy"].unwrapped()
-    estimation = learner._learner_connector.connectors[-1]
     return (
         os.getpid(),
         tuple(ray.get_runtime_context().get_accelerator_ids()["GPU"]),
@@ -1063,7 +1022,6 @@ def learner_receipt(learner):
         module.weight.item(),
         ray_provenance(),
         learner.micro_batch_counts,
-        (estimation.parts, tuple(estimation.grad_enabled)),
         learner.checked_variances,
     )
 
@@ -1178,13 +1136,10 @@ def main():
             not args.corrupt_behavior_logits
         ), "PPO accepted corrupted behavior logits"
         learners = learner_receipts(algorithm)
-        for pid, _, batches, bootstrap_rows, weight, _, micro, values, variances in learners:
+        for pid, _, batches, bootstrap_rows, weight, _, micro, variances in learners:
             assert batches > 0 and bootstrap_rows > 0 and weight != before[pid]
             assert variances == len(micro)
             assert micro and all(count > 1 for count in micro)
-            # Chunked GAE ran without gradients and matched whole-batch GAE.
-            parts, grad_enabled = values
-            assert parts > 1 and grad_enabled == (False,), values
         counts = {receipt[6] for receipt in learners}
         assert len(counts) == 2, counts
         assert len({receipt[4] for receipt in learners}) == 1

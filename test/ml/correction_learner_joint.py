@@ -58,7 +58,7 @@ from loomml.rllib.correction.learner import (
     minibatch_counts,
     minibatch_scale,
 )
-from loomml.rllib.correction.memory import LEARNER_MEMORY, LearnerPass
+from loomml.rllib.correction.memory import LEARNER_MEMORY
 from loomml.rllib.correction.outcome_targets import COUNT_CHANNELS, OUTCOME_TARGETS, OutcomeChannel
 from loomml.rllib.correction.recipe import CorrectionTrainingRecipe
 
@@ -579,8 +579,7 @@ def check_accumulation_equivalence(config):
     whole = _updated(reference, episodes, None)
     # A device that plans for about one and a half of the larger rows. The
     # small rows share micro-batches and each large row runs alone.
-    budget = LEARNER_MEMORY.rows[LearnerPass.TRAINING]
-    large = budget.row_bytes(len(compute["node_kind"]), len(compute["arc_source"]))
+    large = LEARNER_MEMORY.row.row_bytes(len(compute["node_kind"]), len(compute["arc_source"]))
     split = _updated(accumulated, episodes, (1.5 * large / LEARNER_MEMORY.planned_fraction, 0))
     assert whole["micro_batches"] == 1 and whole["rows"] == [rows]
     assert split["micro_batches"] > 2 and sum(split["rows"]) == rows

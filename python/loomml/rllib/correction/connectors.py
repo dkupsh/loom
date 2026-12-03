@@ -5,21 +5,13 @@ from math import ceil
 
 import torch
 from ray.rllib.connectors.connector_v2 import ConnectorV2
-from ray.rllib.connectors.learner import GeneralAdvantageEstimation
 from ray.rllib.core.columns import Columns
 from ray.rllib.core.learner.learner_group import LearnerGroup
 from ray.rllib.core.learner.training_data import TrainingData
 from ray.rllib.utils.spaces import graph_space_utils
 from ray.rllib.utils.spaces.ragged import RaggedBatch
 
-from .memory import (
-    LEARNER_HOST_MEMORY,
-    LEARNER_MEMORY,
-    LearnerMemoryError,
-    ValueBatches,
-    collective_timeout_s,
-    episode_work,
-)
+from .memory import LEARNER_HOST_MEMORY, collective_timeout_s, episode_work
 from .sampling import require_sampling_source
 
 
@@ -99,34 +91,6 @@ def whole_episode_ppo_loss(learner, upstream, *, module_id, config, batch, fwd_o
     loss = upstream(module_id=module_id, config=config, batch=batch, fwd_out=fwd_out)
     # The learner reduces the logged KL across ranks once per minibatch.
     return loss * learner.minibatch_scale.ppo
-
-
-class BudgetedAdvantageEstimation(ConnectorV2):
-    """Run GAE's value passes within the learner memory budget on every rank.
-
-    The batch's rows are admitted for both learner passes before any value
-    pass. RLlib raises a refusal or a failed value pass on every learner
-    before its next collective.
-    """
-
-    def __init__(self, *, gamma, lambda_, device, **kwargs):
-        super().__init__(**kwargs)
-        self.device = device
-        self.value_batches = ValueBatches(device)
-        self.estimation = GeneralAdvantageEstimation(
-            gamma=gamma, lambda_=lambda_, value_batches=self.value_batches
-        )
-
-    def __call__(self, *, batch, **kwargs):
-        try:
-            for data in batch.values():
-                LEARNER_MEMORY.admit(data[Columns.OBS], self.device)
-            batch = self.estimation(batch=batch, **kwargs)
-        except torch.OutOfMemoryError as error:
-            raise LearnerMemoryError(
-                f"a value pass over {self.value_batches.current} ran out of device memory"
-            ) from error
-        return batch
 
 
 def balanced_shards(episodes, num_shards):

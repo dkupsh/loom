@@ -26,7 +26,6 @@ from .memory import (
     LEARNER_MEMORY,
     LearnerMemoryError,
     NODE_COLUMN,
-    LearnerPass,
     configure_learner_allocator,
     graph_size,
     select_rows,
@@ -268,14 +267,12 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
         # reduces its gradients with the other ranks.
         rows = data[Columns.LOSS_MASK].nonzero().flatten().tolist() or [0]
         # RLlib raises a refusal on every learner before its next collective.
-        parts = LEARNER_MEMORY.partition(
-            data[Columns.OBS], rows, LearnerPass.TRAINING, self._device
-        )
+        parts = LEARNER_MEMORY.partition(data[Columns.OBS], rows, self._device)
         self._minibatch_rows = int(data[Columns.LOSS_MASK].sum())
         self._minibatch_counts = minibatch_counts(data, self._device)
         self._minibatch_scale = None
         self._outcome_gradients.pop(module_id, None)
-        return [{module_id: select_rows(data, part, None)} for part in parts]
+        return [{module_id: select_rows(data, part)} for part in parts]
 
     def minibatch_sums(self):
         return [self._minibatch_counts]

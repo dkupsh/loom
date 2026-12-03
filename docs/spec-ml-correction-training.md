@@ -418,7 +418,8 @@ encoder:
 
 * **Scalar critic.** It owns the value trunk and its readout, reads the
   encoder output through a stop-gradient, and is the only value that enters
-  GAE.
+  GAE. Env runners record its value of each observation they act on, and
+  GAE reads those recorded values.
 * **Outcome heads.** These predict the terminal outcome in the same three
   violation groups as the shaping potential, plus quality:
   * **overuse:** the `CapacityOveruse` count;
@@ -458,7 +459,10 @@ head's bias is the fixed value `1/2`.
 
 Training module setup requires priors computed from the admitted Train
 manifest. Each start row must carry the exact Mapping violation registry keys.
-Inference-only modules construct the actor without the training heads.
+Inference-only modules, which env runners hold, construct the actor and the
+scalar critic without the outcome heads. The critic's initialization there
+draws from an isolated random stream, because weight synchronization always
+replaces it, so a seeded runner samples the same actions as without it.
 
 ### Gradient Channels
 
@@ -520,35 +524,31 @@ initial rate and when its schedule advances.
 A recipe minibatch of the largest Train graphs does not fit a learner
 device at once, so the learner declares that it accumulates gradients and
 computes the minibatch in micro-batches through the fork's gradient
-accumulation and chunked value computation. The learner
-batch stays in host memory. Only the rows of one pass are on the device.
+accumulation. The learner batch stays in host memory. Only the rows of one
+pass are on the device.
 
 The learner memory budget, `LEARNER_MEMORY`, owns the device plan. It holds
-a measured linear model of the peak device bytes that one row adds to each
+a measured linear model of the peak device bytes that one row adds to a
 pass, per graph node and per graph arc, the fraction of device memory a pass
 plans to use, and the fraction the learner's CUDA allocator may reserve.
 Beyond that limit the allocator releases its cached segments before it
 reserves more, which keeps fragmentation from growing the reserve across
-passes. The passes are:
-
-* **Value pass.** GAE computes the critic's values over consecutive parts of
-  the batch, without gradients, and concatenates them.
-* **Training pass.** One micro-batch's forward pass, outcome-channel
-  vector-Jacobian products, and PPO backward pass.
+passes. A pass is one micro-batch's forward pass, outcome-channel
+vector-Jacobian products, and PPO backward pass. GAE needs no pass: it reads
+the critic values that the env runners recorded.
 
 The budget splits rows in order into parts whose modeled bytes fit the
 planned fraction, less what the learner already holds. Small rows share a
 part. A row above the plan runs alone. A row whose modeled bytes exceed the
 allocator's limit, less what the learner holds, is a `LearnerMemoryError`.
-The learner admits every row of its batch for both passes before the first
-value pass, and checks each minibatch's partition before its first
+The learner checks each minibatch's partition before its first
 micro-batch. A learner without a CUDA device computes a minibatch at once.
 Micro-batches hold only real transitions; padding rows contribute no loss
 and are never computed, except one masked row on a rank that holds only
 padding, so that its distributed gradient reduction still runs.
 
-The learner's own steps run no collectives: the connectors, including the
-value passes and the epoch padding, and the micro-batch, loss, and
+The learner's own steps run no collectives: the connectors, including GAE
+and the epoch padding, and the micro-batch, loss, and
 postprocessing hooks are rank-local. The minibatch counts, the KL, and the
 outcome-channel gradients are summed by the fork's sum hooks. The learner
 group sends every remote learner the same padded row count, so their
@@ -655,6 +655,9 @@ When acting, the env runner's RLModule scores anchors, samples one, obtains
 that anchor's candidate set from `loomml._core` on the observation copy, and
 samples its value, as the contract's
 [Module Interface](spec-ml-correction-policy.md#module-interface) defines.
+It also records, under RLlib's value-prediction column, the scalar critic's
+value of the observation, read from the same encoding. The action path does
+not read it.
 The env-runner connector records in the episode, at contract widths, the
 taken anchor's candidate set and the behavior policy's distribution inputs:
 its anchor logits and the taken anchor's masked value logits. These are
@@ -677,8 +680,12 @@ the manifests, roots, and artifact store and must be accessible to Tune drivers
 and workers. A fresh driver verifies that source before Tune placement and
 caches the verified identity and location. The correction learner checks the
 seal during construction, before Torch selects its device. RLlib reports the
-identity under `correction_sampling_identity` and synchronizes weights to env
-runners after each update.
+identity under `correction_sampling_identity` and synchronizes the actor and
+critic weights to env runners after each update, and at startup, restore,
+warm start, and runner recreation, before the runners sample again. Every
+sample call runs between two synchronizations and collects only episodes
+that it starts, so the recorded values come from exactly the weights that
+the next update starts from. A lagged runner would record stale values.
 
 Use `loomml.rllib.correction.tuner.restore_correction_tuner` to resume a
 correction Tune experiment. This is the supported restore entry point. It
@@ -691,7 +698,9 @@ Learners receive only complete, terminated episodes. The recipe sets RLlib's
 `batch_mode` to `complete_episodes`. The runner meets the transition quota by
 collecting whole episodes, and the LearnerGroup balances transition counts
 across learners without splitting episodes. The learner connector uses
-RLlib's terminal flags and GAE over the real transitions of each episode.
+RLlib's terminal flags and the fork's GAE over the recorded values of the
+real transitions of each episode. A terminal transition needs no value of
+the final observation.
 Outcome targets are broadcast before batching. After GAE, learners pad epochs
 to equal minibatch counts across ranks.
 Each real transition contributes once per epoch. PPO masks padding and

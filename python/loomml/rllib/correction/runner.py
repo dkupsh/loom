@@ -14,6 +14,7 @@ from ray.rllib.connectors.learner import (
     AddColumnsFromEpisodesToTrainBatch,
     AddObservationsFromEpisodesToBatch,
     BatchIndividualItems,
+    GeneralAdvantageEstimation,
     NumpyToTensor,
 )
 from ray.rllib.core import (
@@ -41,7 +42,6 @@ from ray.tune import Checkpoint
 from ray.tune.result import STDERR_FILE, STDOUT_FILE, TRIAL_INFO
 
 from .connectors import (
-    BudgetedAdvantageEstimation,
     PadPPOEpoch,
     WholeEpisodeLearnerGroup,
     WholeEpisodeLossMask,
@@ -718,13 +718,15 @@ class CorrectionPPOConfig(PPOConfig):
         pipeline.append(AddObservationsFromEpisodesToBatch(as_learner_connector=True))
         pipeline.append(AddColumnsFromEpisodesToTrainBatch())
         pipeline.append(BatchIndividualItems(multi_agent=False))
-        # The learner batch stays on the host. GAE's value passes and the
-        # learner's micro-batches copy the rows they need to the device.
+        # The learner batch stays on the host. The learner's micro-batches
+        # copy the rows they need to the device.
         pipeline.append(NumpyToTensor(as_learner_connector=True))
-        # The fork's terminal flag gates both the bootstrap and the recurrence.
-        # A real terminal transition needs no extra row for either calculation.
-        pipeline.append(BudgetedAdvantageEstimation(
-            gamma=self.gamma, lambda_=self.lambda_, device=device
+        # GAE reads the critic values that the env runners recorded with the
+        # weights of this update; they sync after every update. The fork's
+        # terminal flag gates both the bootstrap and the recurrence, so a real
+        # terminal transition needs no extra row or value for either.
+        pipeline.append(GeneralAdvantageEstimation(
+            gamma=self.gamma, lambda_=self.lambda_, recorded_values=True
         ))
         pipeline.append(PadPPOEpoch(minibatch_size=self.minibatch_size))
         return pipeline
