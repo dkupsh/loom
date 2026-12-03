@@ -268,6 +268,7 @@ class CorrectionPPO(PPO):
         return {
             "_sampling_seal": self.config.sampling_seal,
             "num_env_runners": self.config.num_env_runners,
+            "continuous_sampling": self.config.continuous_sampling,
             "_checkpoint_blob_store": self.config.checkpoint_blob_store,
         }
 

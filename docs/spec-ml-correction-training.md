@@ -784,15 +784,20 @@ sampler, which requires `sample_timeout_s` to be none and
 `max_requests_in_flight_per_env_runner` to be at least 1. The recipe
 records `continuous_sampling`. Resuming a checkpoint or Tune trial whose
 saved config lacks it, because it was saved before the recipe recorded the
-sampling mode, is refused; start a new run instead.
+sampling mode, is refused; start a new run instead. A resume whose
+effective config selects the other mode is refused before any state is
+restored, so a run keeps the mode it sampled with.
 
 Each sampling call owns its sample requests: they carry a tag unique to the
-call. A call that meets its quota or loses every runner has no request in
-flight when it returns. A call that an exception ends waits a bounded time
-for its requests in flight to return or fail and discards their results; if
-a request is still in flight when that wait ends, or a failed fetch retires
-none, the call raises `UnretiredSampleCallsError` naming the runners whose
-requests it did not receive, chained to the original exception. No
+call, and the actor manager tracks each request as soon as it is submitted,
+so a submission that raises leaves the earlier ones tracked. A call that
+meets its quota or loses every runner has no request in flight when it
+returns. A call that an exception ends waits a bounded time for its
+requests in flight to return or fail and discards their results, retrying a
+failed fetch within that time. If a request is still in flight when the
+wait ends, the call raises `UnretiredSampleCallsError` naming the runners
+that the actor manager still tracks a request for, chained to the original
+exception. No
 reply counts toward another call's quota. The row quota counts the rows of
 the returned episodes, while the sampling metrics of every returned call
 count once, separately from the quota. Refilling ends when the quota is met

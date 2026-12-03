@@ -3,6 +3,7 @@
 from collections import Counter
 from contextlib import contextmanager
 from copy import copy, deepcopy
+from enum import Enum, auto
 import hashlib
 import json
 import os
@@ -12,6 +13,7 @@ import shutil
 import subprocess
 import sys
 from time import monotonic, sleep
+from types import SimpleNamespace
 from unittest.mock import patch
 
 if __name__ == "__main__":
@@ -39,9 +41,14 @@ from ray.rllib.core.columns import Columns
 from ray.rllib.core.learner.learner_group import LearnerGroup
 from ray.rllib.core.rl_module.apis import ValueFunctionAPI
 from ray.rllib.core.rl_module.rl_module import RLModule, RLModuleSpec
+from ray.rllib.execution import rollout_ops
 from ray.rllib.execution.rollout_ops import UnretiredSampleCallsError, synchronous_parallel_sample
 from ray.rllib.evaluation.postprocessing import Postprocessing
-from ray.rllib.utils.actor_manager import RemoteCallResults, ResultOrError
+from ray.rllib.utils.actor_manager import (
+    FaultTolerantActorManager,
+    RemoteCallResults,
+    ResultOrError,
+)
 from ray.rllib.utils.checkpoints import Checkpointable
 from ray.rllib.utils.metrics import (
     ALL_MODULES, LEARNER_RESULTS, NUM_ENV_STEPS_TRAINED_LIFETIME, WEIGHTS_SEQ_NO,
@@ -953,6 +960,16 @@ def check_partial_batch_refusal(config, storage, checkpoint, weights):
         assert "logical runner slots differ" in expect_refusal(
             lambda: algo.restore_from_path(checkpoint)
         )
+        # A full restore under the other sampling mode would switch the
+        # saved run's mode.
+        switched = {
+            **algo._restore_config(), "num_env_runners": config.num_env_runners,
+            "continuous_sampling": not config.continuous_sampling,
+        }
+        assert "resume it under the same sampling mode" in expect_refusal(
+            lambda: require_correction_checkpoint(checkpoint, config=switched, resume=True),
+            CorrectionCheckpointError,
+        )
         cursor_state = {"run_seed": config.seed, "next_indices": [1, 3]}
         algo.episode_cursors.set_state(cursor_state)
         curriculum_state = algo.curriculum_state.get_state()
@@ -1033,17 +1050,39 @@ class ScriptedSample:
         return self.rows
 
 
-class ScriptedRunnerGroup:
-    """Runner group whose sample calls end in a fixed order, one event per fetch.
+class SampleEvent(Enum):
+    """What one fetch of a scripted runner group does."""
 
-    ("return", worker, rows) returns the worker's call in flight, ("fail",
-    worker) retires it as a failed runner, and ("raise",) fails the fetch
-    without retiring any call.
-    """
+    # (RETURN, worker, rows): the worker's call in flight returns.
+    RETURN = auto()
+    # (FAIL, worker): the worker fails, which retires its call.
+    FAIL = auto()
+    # (RAISE,): the fetch fails without retiring a call.
+    RAISE = auto()
+    # (WAIT,): the fetch waits its whole timeout and nothing returns.
+    WAIT = auto()
+
+
+class ScriptedClock:
+    """Stands in for the sampler's clock; only scripted waits advance it."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class ScriptedRunnerGroup:
+    """Runner group whose sample calls end in a fixed order, one event per fetch."""
 
     def __init__(self, workers, events):
         self.workers, self.healthy, self.events = tuple(workers), set(workers), list(events)
         self.issued, self.in_flight, self.calls = [], {}, Counter()
+        self.clock = ScriptedClock()
 
     def num_remote_workers(self):
         return len(self.workers)
@@ -1065,54 +1104,102 @@ class ScriptedRunnerGroup:
     def num_in_flight_async_reqs(self, tag):
         return sum(call_tag == tag for _, call_tag in self.in_flight)
 
+    def in_flight_async_req_worker_ids(self, tag):
+        return sorted(worker for worker, call_tag in self.in_flight if call_tag == tag)
+
     def fetch_ready_async_reqs(self, *, tags, timeout_seconds):
         if not self.events:
             raise ScriptExhausted(f"fetch past the script with {self.in_flight} in flight")
-        kind, *args = self.events.pop(0)
-        if kind == "raise":
+        event, *args = self.events.pop(0)
+        if event is SampleEvent.RAISE:
             raise RuntimeError("scripted driver-side fetch failure")
+        if event is SampleEvent.WAIT:
+            self.clock.sleep(timeout_seconds)
+            return []
         worker = args[0]
         ordinal = self.in_flight.pop((worker, tags))
-        if kind == "fail":
+        if event is SampleEvent.FAIL:
             self.healthy.discard(worker)
             return []
         return [(worker, ([ScriptedSample(worker, ordinal, args[1])], None))]
 
 
+class SubmissionHandle:
+    """Actor handle whose `apply.remote` submits, or fails, without Ray."""
+
+    def __init__(self, fails):
+        self.fails = fails
+        self.apply = SimpleNamespace(remote=self.submit)
+
+    def submit(self, func, **kwargs):
+        if self.fails:
+            raise RuntimeError("scripted submission failure")
+        return object()
+
+
 def check_continuous_dispatch():
+    RETURN, FAIL, RAISE, WAIT = SampleEvent
+
     def sample(group, quota):
-        return synchronous_parallel_sample(
-            worker_set=group, max_env_steps=quota, sample_timeout_s=None, continuous=True,
-            _uses_new_env_runners=True,
-        )
+        with patch.object(rollout_ops, "time", group.clock):
+            return synchronous_parallel_sample(
+                worker_set=group, max_env_steps=quota, sample_timeout_s=None, continuous=True,
+                _uses_new_env_runners=True,
+            )
+
+    def expect_sample_error(group, error_type):
+        try:
+            sample(group, 10)
+        except error_type as error:
+            assert group.events == [], group.events
+            return error
+        raise AssertionError(f"the sample must raise {error_type.__name__}")
 
     # The second runner's first call stays out while the first runner's
     # third return meets the quota exactly; dispatch stops there and the
     # drain keeps the held call.
     group = ScriptedRunnerGroup((1, 2), (
-        ("return", 1, 4), ("return", 1, 4), ("return", 1, 2), ("return", 2, 4),
+        (RETURN, 1, 4), (RETURN, 1, 4), (RETURN, 1, 2), (RETURN, 2, 4),
     ))
     samples = sample(group, 10)
     assert group.issued == [1, 2, 1, 1]
     assert [(e.ordinal, e.worker) for e in samples] == [(0, 1), (0, 2), (1, 1), (2, 1)]
 
-    # A fetch that fails without retiring a call ends cleanup at once and
-    # names the runners whose calls never returned.
-    group = ScriptedRunnerGroup((1, 2), (("return", 1, 4), ("raise",), ("raise",)))
-    try:
-        sample(group, 10)
-    except UnretiredSampleCallsError as error:
-        assert "EnvRunners [1, 2]" in str(error)
-        assert isinstance(error.__context__, RuntimeError)
-    else:
-        raise AssertionError("an unretired call must fail the sample")
-    assert group.events == []
+    # Cleanup retries fetches that fail without retiring a call until every
+    # call retires, then raises the error that ended the sample.
+    group = ScriptedRunnerGroup((1, 2), (
+        (RETURN, 1, 4), (RAISE,), (RAISE,), (RAISE,), (RETURN, 2, 4), (RETURN, 1, 4),
+    ))
+    error = expect_sample_error(group, RuntimeError)
+    assert not isinstance(error, UnretiredSampleCallsError) and group.in_flight == {}, error
+
+    # One runner fails during cleanup while the other's call is still in
+    # flight when the deadline expires; the error names only the latter.
+    group = ScriptedRunnerGroup((1, 2), ((RETURN, 1, 4), (RAISE,), (FAIL, 2), (WAIT,)))
+    error = expect_sample_error(group, UnretiredSampleCallsError)
+    assert "1 sample calls" in str(error) and str(error).endswith("EnvRunners [1]"), error
+    assert isinstance(error.__context__, RuntimeError)
 
     # Once every runner has failed, the sample holds what returned, below the quota.
-    group = ScriptedRunnerGroup((1, 2), (("return", 1, 3), ("fail", 2), ("fail", 1)))
+    group = ScriptedRunnerGroup((1, 2), ((RETURN, 1, 3), (FAIL, 2), (FAIL, 1)))
     samples = sample(group, 10)
     assert group.issued == [1, 2, 1]
     assert [(e.ordinal, e.worker, e.rows) for e in samples] == [(0, 1, 3)]
+
+    # A submission that raises leaves the calls submitted before it tracked,
+    # so the cleanup above still owns them.
+    manager = FaultTolerantActorManager(
+        [SubmissionHandle(fails=False), SubmissionHandle(fails=True)],
+        max_remote_requests_in_flight_per_actor=1,
+    )
+    try:
+        manager.foreach_actor_async(lambda runner: None, tag="sample")
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("the failed submission must raise")
+    assert manager.actor_ids_with_outstanding_async_reqs("sample") == [0]
+    assert manager.num_outstanding_async_reqs("sample") == 1
 
 
 @ray.remote(num_cpus=0)
