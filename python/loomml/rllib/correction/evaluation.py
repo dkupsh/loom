@@ -63,7 +63,7 @@ def _export_reference(export):
 
 
 def _request(exports, corpus_directory, checkpoint_store, export_store, bundle_blob_store,
-             deadline_ms, workers, start_directory=None):
+             deadline_ms, workers):
     if type(deadline_ms) is not int or not 0 <= deadline_ms < 2**64:
         raise CorrectionEvaluationError("deadline_ms must be an unsigned 64-bit integer")
     if type(workers) is not int or not 1 <= workers < 2**32:
@@ -71,7 +71,6 @@ def _request(exports, corpus_directory, checkpoint_store, export_store, bundle_b
     return {
         "exports": [_export_reference(export) for export in exports],
         "corpus_directory": str(Path(corpus_directory).resolve()),
-        "start_directory": None if start_directory is None else str(Path(start_directory).resolve()),
         "checkpoint_store": str(Path(checkpoint_store).resolve()),
         "export_store": str(Path(export_store).resolve()),
         "bundle_blob_store": str(Path(bundle_blob_store).resolve()),
@@ -96,21 +95,21 @@ def _run_worker(mode, request):
 
 def rank_validation_checkpoints(
     exports, *, corpus_directory, checkpoint_store, export_store, bundle_blob_store,
-    deadline_ms, workers=1, start_directory=None,
+    deadline_ms, workers=1,
 ):
     """Rank oldest-first exports from one lineage in a fresh CPU process.
 
     The bundle roots must reside in the corpus's Artifact Store. The two
     trusted BlobStore locations come from the caller independently of the
     handoffs. The returned ranking is evidence for checkpoint selection.
-    Validation roots restore from the persisted starts under
-    `start_directory`, or inside the corpus directory by default.
+    Validation roots restore from the persisted starts of the start
+    directory the exports' checkpoint run used.
     """
     exports = tuple(exports)
     if not exports:
         raise CorrectionEvaluationError("Validation requires an exported checkpoint")
     request = _request(exports, corpus_directory, checkpoint_store, export_store,
-                       bundle_blob_store, deadline_ms, workers, start_directory)
+                       bundle_blob_store, deadline_ms, workers)
     result, raw = _run_worker("Validation", request)
     return CorrectionValidationResult(exports[result["ranking"][0]["checkpoint_ordinal"]], raw)
 
@@ -261,9 +260,13 @@ def _root_diagnostics(manifest, directory, starts, view, train, artifacts, blobs
         }
 
 
-def _validation(corpus, directory, starts, problems, artifacts, blobs, exports, deadline_ms,
-                workers):
+def _validation(corpus, directory, problems, artifacts, blobs, exports, deadline_ms, workers):
     manifest = corpus.manifest(Split.VALIDATION)
+    # Every export's record carries its checkpoint run's start directory.
+    start_directories = {export.start_directory for export in exports}
+    if len(start_directories) != 1:
+        raise CorrectionEvaluationError("Validation exports name different start directories")
+    starts, = start_directories
     view, configs = _checked_configs(manifest)
     if not problems:
         raise CorrectionEvaluationError("Validation requires a nonempty problem population")
@@ -412,9 +415,8 @@ def _cpu_evaluation(mode):
         # Test input artifacts and Validation root episodes are accessed only by
         # their respective drivers.
         if mode == "Validation":
-            result = _validation(corpus, directory, request["start_directory"],
-                                 problems[Split.VALIDATION], artifacts, blobs, exports,
-                                 deadline_ms, workers)
+            result = _validation(corpus, directory, problems[Split.VALIDATION], artifacts,
+                                 blobs, exports, deadline_ms, workers)
         elif mode == "Test":
             manifest = corpus.manifest(Split.TEST)
             _, primary = _checked_configs(manifest)

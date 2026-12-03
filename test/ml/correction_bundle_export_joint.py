@@ -81,7 +81,8 @@ def fixture_checkpoint(path, store, seal, weights):
     components = {
         Checkpointable.CLASS_AND_CTOR_ARGS_FILE_NAME: {
             "class": CorrectionPPO,
-            "ctor_args_and_kwargs": (({"_sampling_seal": seal},), {}),
+            "ctor_args_and_kwargs": (({"_sampling_seal": seal,
+                                       "_sampling_start_directory": None},), {}),
         },
         Algorithm.STATE_FILE_NAME + ".pkl": {},
         f"{COMPONENT_TRAINING_STATE}/{state}": {"sampling_identity": seal},

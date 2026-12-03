@@ -92,7 +92,7 @@ def restore_correction_tuner(
             if saved_store != trusted_store:
                 raise ValueError("saved trial uses a different checkpoint BlobStore")
             source = (config["_sampling_seal"], config["_sampling_corpus_directory"],
-                      config.get("_sampling_start_directory"))
+                      config["_sampling_start_directory"])
             if source not in verified:
                 # Deduplicate only within this preflight.
                 verified.add(check_saved_sampling_source(config))

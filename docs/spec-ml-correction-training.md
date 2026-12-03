@@ -724,7 +724,9 @@ verification wrote the [persisted starts](#persisted-starts) outside the
 corpus. The driver checks the source against the curriculum binding: the
 corpus digest, the projected environment fingerprint, each admitted Train
 root file against its SHA-256 and manifest row, and the Train receipt and
-start files of the loaded build. It derives all three stage distributions
+start files of the loaded build. The seal also checks the Validation receipt
+and start files, which Validation ranking and export restore. It derives all
+three stage distributions
 from the admitted Train rows. The recipe initializes the outcome priors from
 that same Train manifest. The config carries the identity as a canonical hex
 string and the corpus and start directories as absolute paths. The corpus
@@ -871,7 +873,9 @@ the corpus directory, trusted checkpoint BlobStore location, export record
 BlobStore, and the bundle's Artifact Store and BlobStore. The exporter
 authenticates the checkpoint with `require_correction_checkpoint` and uses
 its verified learner weights. It checks the corpus digest and Validation
-environment fingerprint against the checkpoint seal.
+environment fingerprint against the checkpoint seal. Validation starts are
+restored from the start directory of the checkpoint's saved config, the one
+the run sealed; neither export nor Validation ranking takes its own.
 
 1. Call `script_actor` with the checkpoint actor and the `loom_contract`
    contents. Its fresh worker scripts an evaluation-mode copy and saves
@@ -903,7 +907,10 @@ run the same module. A failed check refuses export.
 After bundle authoring succeeds, the exporter publishes canonical JSON under
 its SHA-256 in the trusted export record BlobStore. The record's fields are
 `schema` (`loom.ml.correction_bundle_export 1.0`), `bundle_root` (the exact
-Artifact root reference), `checkpoint_identity`, and `sampling_identity`.
+Artifact root reference), `checkpoint_identity`, `sampling_identity`, and
+`start_directory`, copied from the checkpoint's saved config. Validation
+ranking restores its starts from that directory and refuses exports whose
+records name different ones.
 The handoff carries that record's SHA-256, the bundle root, and the
 checkpoint provenance. The claim consumer obtains both trusted store
 locations independently of the handoff. `verify_correction_bundle_export`

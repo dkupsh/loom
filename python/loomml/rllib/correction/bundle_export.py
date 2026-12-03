@@ -41,19 +41,25 @@ class CorrectionBundleExportError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class CorrectionBundleExport:
-    """The content-addressed handoff to a claim consumer."""
+    """The content-addressed handoff to a claim consumer.
+
+    `start_directory` is the checkpoint run's start directory, from which
+    Validation restores its persisted starts.
+    """
 
     identity: str
     bundle_root: native.ArtifactRootReference
     provenance: CheckpointProvenance
+    start_directory: str | None
 
 
-def _record_bytes(bundle_root, checkpoint, sampling_identity):
+def _record_bytes(bundle_root, checkpoint, sampling_identity, start_directory):
     return codec.canonical_bytes({
         "schema": _SCHEMA,
         "bundle_root": codec.reference(bundle_root),
         "checkpoint_identity": checkpoint,
         "sampling_identity": sampling_identity,
+        "start_directory": start_directory,
     })
 
 
@@ -68,7 +74,8 @@ def verify_correction_bundle_export(
         root = codec.decode_reference(record["bundle_root"])
         checkpoint = record["checkpoint_identity"]
         seal = record["sampling_identity"]
-        if raw != _record_bytes(root, checkpoint, seal):
+        start_directory = record["start_directory"]
+        if raw != _record_bytes(root, checkpoint, seal, start_directory):
             raise ValueError("invalid correction bundle export record")
         if root != bundle_root:
             raise ValueError("export record names a different bundle root")
@@ -84,7 +91,7 @@ def verify_correction_bundle_export(
         verified = verify_checkpoint_chain(store, checkpoint, seal)
         if provenance != verified:
             raise ValueError("export record requires the complete verified checkpoint chain")
-        return CorrectionBundleExport(identity, root, verified)
+        return CorrectionBundleExport(identity, root, verified, start_directory)
     except (OSError, TypeError, KeyError, ValueError) as error:
         raise CorrectionBundleExportError(f"cannot verify correction bundle export: {error}") from error
 
@@ -220,18 +227,19 @@ def _check_parity(module, adopted, panel):
 
 def export_correction_bundle(
     checkpoint, *, corpus_directory, checkpoint_store, export_store,
-    artifact_store, bundle_blob_store, filesystem=None, start_directory=None,
+    artifact_store, bundle_blob_store, filesystem=None,
 ):
     """Publish the actor and a trusted record only after Validation parity.
 
-    Validation roots restore from the persisted starts under
-    `start_directory`, or inside the corpus directory by default.
+    Validation roots restore from the persisted starts of the checkpoint
+    run's start directory.
     """
     directory = Path(corpus_directory)
     with require_correction_checkpoint(
         checkpoint, filesystem, blob_store=checkpoint_store,
     ) as verified:
         seal = verified.saved_config["_sampling_seal"]
+        start_directory = verified.saved_config["_sampling_start_directory"]
         binding = parse_sampling_identity(seal)
         corpus = CorrectionCorpus.open(directory)
         if corpus.digest != binding.corpus_digest:
@@ -259,8 +267,8 @@ def export_correction_bundle(
     adopted = native.adopt_policy(archive)
     _check_parity(module, adopted, panel)
     bundle_root = adopted.publish(artifact_store, bundle_blob_store)
-    record = _record_bytes(bundle_root, provenance.checkpoint_identity, seal)
+    record = _record_bytes(bundle_root, provenance.checkpoint_identity, seal, start_directory)
     identity = sha256(record).hexdigest()
     if export_store.put(record) != identity:
         raise CorrectionBundleExportError("BlobStore returned a different export record identity")
-    return CorrectionBundleExport(identity, bundle_root, provenance)
+    return CorrectionBundleExport(identity, bundle_root, provenance, start_directory)

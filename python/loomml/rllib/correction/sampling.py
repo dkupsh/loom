@@ -120,7 +120,7 @@ def check_saved_sampling_source(config):
     The source is re-read even if this process checked it earlier.
     """
     source = (config.get("_sampling_seal"), config.get("_sampling_corpus_directory"),
-              config.get("_sampling_start_directory"))
+              config["_sampling_start_directory"])
     check_sampling_source(*source)
     return source
 
@@ -136,6 +136,10 @@ def seal_sampling(corpus_directory, environment_config, curriculum, start_direct
     view, manifest = check_sampling_source(identity, directory, start_directory)
     if environment_identity != view.identity:
         raise ValueError("correction environment config differs from the sealed corpus")
+    # Validation ranking and export restore the Validation starts, so the
+    # seal refuses a missing Validation receipt before training begins.
+    CorrectionCorpus.open(directory).manifest(Split.VALIDATION).check_starts(
+        directory, start_directory)
     return identity, directory, start_directory, manifest
 
 
