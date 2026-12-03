@@ -670,8 +670,9 @@ process that verifies a sampling source derives the runner footprint of its
 Train corpus: the largest initial observation's node count, from one root
 of each problem, the first by root digest; the fewest and most steps of any
 completed episode, which the environment view derives from each admitted
-root's anchor count through the native step limit and the same ending rule
-that ends a correction run; and the graph nodes summed over its problems
+root's anchor count and the thresholds that the native ending rule of a
+correction run compares: one step under the first-verified goal, otherwise
+the smaller of the step limit and the no-progress limit; and the graph nodes summed over its problems
 and over its roots by problem. A sample adds complete episodes until it
 reaches the rollout fragment length F. With episodes of at least m and at
 most L steps, it returns at most (F - 1) + floor((F - 1) / m) + L + 1

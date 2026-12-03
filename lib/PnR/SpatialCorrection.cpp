@@ -77,13 +77,13 @@ spatialCorrectionShortestRun(const ResolvedPnrSearchPolicy &search,
   auto limit = spatialCorrectionStepLimit(*policy, anchors);
   if (!limit)
     return limit.takeError();
-  // No run ends sooner than one whose every step commits with a feasible
-  // incumbent and never improves: each ending is reached first on those
-  // inputs, and the step limit ends every run.
-  std::uint64_t steps = 1;
-  while (!spatialCorrectionStepEnding(search, steps, *limit, steps, true))
-    ++steps;
-  return steps;
+  // The earliest step at which each ending of spatialCorrectionStepEnding
+  // can hold: a feasible commit ends the first step under the first-verified
+  // goal; otherwise the step limit, or a non-improving streak, which grows by
+  // at most one per step, reaching the no-progress limit.
+  if (search.completionGoal == ResolvedPnrCompletionGoal::FirstVerifiedCandidate)
+    return 1;
+  return std::min(*limit, policy->noProgressStepLimit);
 }
 
 llvm::Expected<std::uint64_t> spatialCorrectionInputStepLimit(

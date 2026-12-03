@@ -124,7 +124,8 @@ spatialCorrectionStepEnding(const ResolvedPnrSearchPolicy &search,
                             std::uint64_t nonImprovingSteps,
                             bool committedFeasible);
 
-/// The fewest steps after which a run over `anchors` anchors can end.
+/// The fewest steps after which a run over `anchors` anchors can end under
+/// spatialCorrectionStepEnding, from the thresholds that rule compares.
 llvm::Expected<std::uint64_t>
 spatialCorrectionShortestRun(const ResolvedPnrSearchPolicy &search,
                              std::uint64_t anchors);
