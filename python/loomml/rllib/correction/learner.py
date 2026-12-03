@@ -1,5 +1,6 @@
 """RLlib PPO with separate correction outcome gradients."""
 
+from contextlib import nullcontext
 from typing import NamedTuple
 
 import numpy as np
@@ -34,7 +35,7 @@ from .memory import (
 )
 from .outcome_targets import COUNT_CHANNELS, OUTCOME_TARGETS, OutcomeChannel
 from .sampling import require_sampling_source
-from .training_compile import learner_compiles
+from .training_compile import learner_compiles, training_settings
 
 
 _FAST_LEARNING_RATE_MULTIPLIER = 10
@@ -246,18 +247,20 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
         device = self._device
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
-        result = super().update(
-            episodes=episodes,
-            episodes_refs=episodes_refs,
-            training_data=training_data,
-            timesteps=timesteps,
-            num_total_minibatches=num_total_minibatches,
-            num_epochs=num_epochs,
-            minibatch_size=minibatch_size,
-            shuffle_batch_per_epoch=shuffle_batch_per_epoch,
-            return_state=return_state,
-            _no_metrics_reduce=True,
-        )
+        settings = training_settings() if self.config.torch_compile_learner else nullcontext()
+        with settings:
+            result = super().update(
+                episodes=episodes,
+                episodes_refs=episodes_refs,
+                training_data=training_data,
+                timesteps=timesteps,
+                num_total_minibatches=num_total_minibatches,
+                num_epochs=num_epochs,
+                minibatch_size=minibatch_size,
+                shuffle_batch_per_epoch=shuffle_batch_per_epoch,
+                return_state=return_state,
+                _no_metrics_reduce=True,
+            )
         log_memory(
             self.metrics, key=DEFAULT_MODULE_ID,
             gpu_bytes=torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None,

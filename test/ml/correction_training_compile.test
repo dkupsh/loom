@@ -1,3 +1,3 @@
 # REQUIRES: loomml-installed
 # RUN: rm -rf %t && mkdir -p %t
-# RUN: env CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=1 TMPDIR=%t %python -I %S/correction_training_compile.py %loomml_site
+# RUN: env CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=1 TMPDIR=%t TORCHINDUCTOR_CACHE_DIR=%t/inductor %python -I %S/correction_training_compile.py %loomml_site

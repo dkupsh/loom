@@ -12,6 +12,8 @@ if __name__ == "__main__":
 
 import numpy as np
 import torch
+import torch._dynamo.config
+import torch._functorch.config
 from ray.rllib.algorithms.ppo.ppo import (
     LEARNER_RESULTS_CURR_KL_COEFF_KEY,
     LEARNER_RESULTS_VF_EXPLAINED_VAR_KEY,
@@ -625,6 +627,9 @@ def check_accumulation_equivalence(config):
     again.set_state(reference.get_state())
     _updated(again, episodes, capacity)
     assert dynamo_counters["stats"]["unique_graphs"] == graphs
+    # The training compile settings end with each update.
+    assert torch._functorch.config.donated_buffer
+    assert not torch._dynamo.config.fail_on_recompile_limit_hit
 
 
 if __name__ == "__main__":

@@ -656,13 +656,16 @@ any Inductor mode other than the default.
   sorted segments instead of contending atomic additions into the node
   embeddings' few-row tables. Only the training backend's decomposition table
   maps the operator to ATen's kernel, so no other compile in the process
-  changes. The compile fails if any node of the joint training graph traced
-  from the embedding backward is not that kernel. Inductor's and
-  AOTAutograd's caches key the training graphs by the backend's definition,
-  so a graph that stock Inductor or another version of the backend compiled
-  is never reused.
+  changes. The backend pins the Inductor settings that routing depends on:
+  decomposition of every operator, and joint graph passes. The compile fails
+  if any node of the joint training graph traced from the embedding backward,
+  or the operator itself, is not that kernel. Inductor's and AOTAutograd's
+  caches key the training graphs by the backend's definition, so a graph that
+  stock Inductor or another version of the backend compiled is never reused.
 * The outcome channels' vector-Jacobian products retain the training graph,
-  so the learner process gives up AOTAutograd's donated buffers.
+  so compiled learner updates disable AOTAutograd's donated buffers. The
+  learner applies that setting and the recompile-limit failure for the forward
+  and backward and restores the previous values when the update exits.
 * Compilation changes no parameter, state-dict entry, or dtype.
 
 Measured against eager learning on the curriculum mix, compiled learning
@@ -1112,8 +1115,11 @@ Retained evidence must cover:
   including with nearly parallel references;
 * a second learner module in one process reuses the compiled training
   forward without recompiling;
-* the training backend never reuses a training graph that stock Inductor
-  cached, and it reuses its own;
+* the training backend, under global Inductor settings that would skip its
+  routing, calls ATen's embedding backward, never reuses a training graph
+  that stock Inductor or another backend identity cached in either cache,
+  and reuses its own;
+* the training compile settings end with each learner update;
 * curriculum normalization over populated cells, with renormalization inside a
   size class when a source is absent;
 * complete iteration diagnostics preserve real transition counts and exact

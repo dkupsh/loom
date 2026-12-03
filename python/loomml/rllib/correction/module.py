@@ -133,14 +133,9 @@ class CorrectionRLModule(TorchRLModule, ValueFunctionAPI, InferenceOnlyAPI):
         """Compile the training forward's tensor computation for a learner.
 
         Graph sizes vary with every batch, so its shapes are dynamic. The
-        outcome channels' VJPs retain the training graph, which a backward
-        with donated buffers refuses. AOTAutograd compiles that backward when
-        it first runs, so the learner process gives up donated buffers.
-        Reaching the recompile limit fails instead of training eagerly.
-        Sampling, values, export, and inference stay eager.
+        learner compiles it under the training compile settings. Sampling,
+        values, export, and inference stay eager.
         """
-        torch._functorch.config.donated_buffer = False
-        torch._dynamo.config.fail_on_recompile_limit_hit = True
         self.score_training = torch.compile(
             CorrectionActorCore.forward, dynamic=True, backend=training_backend()
         )
