@@ -539,7 +539,7 @@ void spatialConfigBoundariesPinRegisteredKinds() {
   const auto timing = take(
       loom::fabric::projectNormalizedFabricPhysicalTimingProfile(
           fixture.fabric.view()));
-  const std::array<ResolvedSpatialAnnealingOptions, 6> unsupported{{
+  const std::array<ResolvedSpatialAnnealingOptions, 6> selectorVariants{{
       {SpatialForceDirectedPlacement{1}, {}, {}},
       {SpatialRandomPlacement{}, {}, {}},
       {{}, SpatialMovementAnnealing{0}, {}},
@@ -547,20 +547,26 @@ void spatialConfigBoundariesPinRegisteredKinds() {
       {{}, SpatialUnbindingAnnealing{1}, {}},
       {{}, {}, SpatialSequentialRouting{}},
   }};
-  for (const auto &options : unsupported) {
+  for (const auto &[ordinal, options] : llvm::enumerate(selectorVariants)) {
     search.searchMode = ResolvedSpatialPnrSlotSearch{
         ResolvedSpatialPnrAnnealingSearch{search.annealingSearch(), options}};
     const auto view = take(projectResolvedSpatialPnrConfigView(extended));
     const auto result =
         generateSpatialMappings({dataflow, tech.view(), fixture.fabric.view(),
                                  timing, view, constraints.view(), store, 1});
-    const auto *unavailable =
-        std::get_if<UnsupportedSpatialPnrGeneration>(&result);
-    if (!unavailable ||
-        unavailable->reason !=
-            UnsupportedSpatialPnrGenerationReason::SlotSearchCapability ||
-        !(unavailable->accounting == SpatialPnrGenerationAccounting{}))
-      fail("an extended selector reached direct search before admission");
+    const auto *generated = std::get_if<GeneratedSpatialMappings>(&result);
+    if (!generated || generated->candidates.empty() ||
+        generated->accounting.seedAttemptSlots !=
+            search.initializer.seedAttemptCount)
+      fail("direct Spatial selector variant " + llvm::Twine(ordinal) +
+           " did not complete its configured restarts with a Mapping");
+    for (const auto &reference : generated->candidates) {
+      const auto mapping =
+          take(loom::mapping::importSpatialMapping(reference, store));
+      requireSuccess(loom::mapping::admitSpatialMappingConstraints(
+          dataflow, tech.view(), fixture.fabric.view(), constraints.view(),
+          mapping.view()));
+    }
   }
 }
 
