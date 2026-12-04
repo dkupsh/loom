@@ -350,7 +350,7 @@ void emitSpatialActionEvent(
 char SpatialAnnealingScratchExhausted::ID;
 
 void SpatialAnnealingScratchExhausted::log(llvm::raw_ostream &stream) const {
-  stream << "Spatial annealing could not allocate search scratch";
+  stream << "Spatial annealing could not reserve calibration samples";
 }
 
 std::error_code SpatialAnnealingScratchExhausted::convertToErrorCode() const {
@@ -408,7 +408,7 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
     std::uint64_t seedAttemptOrdinal,
     const ResolvedPnrAnnealingSearch &annealingSearch,
     ExecutionControlView executionControl,
-    SpatialPnrWorkLedgerView workLedger) noexcept try {
+    SpatialPnrWorkLedgerView workLedger) noexcept {
   if (!candidateHandle)
     return searchError("candidate owner is null");
   SpatialCandidateState &candidate = *candidateHandle;
@@ -446,8 +446,12 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
     return searchError(
         "Spatial annealing calibration reservation exceeds the scratch limit");
   positiveCalibrationDeltas_.clear();
-  positiveCalibrationDeltas_.reserve(
-      static_cast<std::size_t>(annealing.calibrationProposalCount));
+  try {
+    positiveCalibrationDeltas_.reserve(
+        static_cast<std::size_t>(annealing.calibrationProposalCount));
+  } catch (const std::bad_alloc &) {
+    return llvm::make_error<SpatialAnnealingScratchExhausted>();
+  }
   const auto *options = policy.search.spatialAnnealingOptions();
   const auto *algorithm = options ? &options->algorithm : nullptr;
   std::optional<detail::SpatialPlacementDistance> placementDistance;
@@ -1253,8 +1257,6 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
   emitProvisionalHandshakeProjectionStatistics(
       actionExecutor_.handshakeProjectionStatistics(), seedAttemptOrdinal);
   return statistics;
-} catch (const std::bad_alloc &) {
-  return llvm::make_error<SpatialAnnealingScratchExhausted>();
 }
 
 std::size_t SpatialAnnealingSearchScratch::retainedStorageBytes() const {

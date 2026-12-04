@@ -13,11 +13,10 @@ using loom::pnr::detail::executorError;
 SpatialActionProbe::SpatialActionProbe(
     SpatialActionExecutorScratch &owner, SpatialMoveTransaction move,
     dse::ObjectiveVector objective,
-    dse::ObjectiveSignedDifference energyDifference, bool negotiatedRouting,
+    dse::ObjectiveSignedDifference energyDifference, bool resetRouteCosts,
     bool routeTagsSynchronized, bool semanticChange)
     : owner_(&owner), move_(std::move(move)), objective_(std::move(objective)),
-      energyDifference_(energyDifference),
-      negotiatedRouting_(negotiatedRouting),
+      energyDifference_(energyDifference), resetRouteCosts_(resetRouteCosts),
       routeTagsSynchronized_(routeTagsSynchronized),
       semanticChange_(semanticChange) {}
 
@@ -25,7 +24,7 @@ SpatialActionProbe::SpatialActionProbe(SpatialActionProbe &&other) noexcept
     : owner_(other.owner_), move_(std::move(other.move_)),
       objective_(std::move(other.objective_)),
       energyDifference_(other.energyDifference_),
-      negotiatedRouting_(other.negotiatedRouting_),
+      resetRouteCosts_(other.resetRouteCosts_),
       routeTagsSynchronized_(other.routeTagsSynchronized_),
       semanticChange_(other.semanticChange_) {
   other.owner_ = nullptr;
@@ -58,8 +57,8 @@ llvm::Error SpatialActionProbe::commit() {
   if (llvm::Error error = move_.commit())
     return error;
   llvm::Error synchronization =
-      negotiatedRouting_ ? owner->routeCosts_->resetFromVerifiedCandidate()
-                         : owner->routeCosts_->commitTagProjectionDelta();
+      resetRouteCosts_ ? owner->routeCosts_->resetFromVerifiedCandidate()
+                       : owner->routeCosts_->commitTagProjectionDelta();
   owner->currentObjective_ = objective_;
   owner->activeProbe_ = false;
   owner_ = nullptr;
@@ -72,10 +71,10 @@ llvm::Error SpatialActionProbe::discard() {
   SpatialActionExecutorScratch *owner = owner_;
   move_.rollback();
   llvm::Error synchronization =
-      negotiatedRouting_ ? owner->routeCosts_->resetFromVerifiedCandidate()
-                         : owner->routeCosts_->synchronizeCandidateTraversals(
-                               owner->routeCostTraversals_);
-  if (!synchronization && !negotiatedRouting_ && routeTagsSynchronized_)
+      resetRouteCosts_ ? owner->routeCosts_->resetFromVerifiedCandidate()
+                       : owner->routeCosts_->synchronizeCandidateTraversals(
+                             owner->routeCostTraversals_);
+  if (!synchronization && !resetRouteCosts_ && routeTagsSynchronized_)
     synchronization = owner->restoreCandidateTagDelta();
   owner->activeProbe_ = false;
   owner_ = nullptr;
@@ -106,7 +105,7 @@ SpatialActionProbe::resolve(std::uint64_t temperature,
 llvm::Expected<SpatialActionProbe>
 SpatialActionExecutorScratch::finishProbe(SpatialCandidateState &candidate,
                                           SpatialMoveTransaction move,
-                                          bool negotiatedRouting) {
+                                          bool resetRouteCosts) {
   const bool semanticChange = move.hasSemanticChange();
   routeCostTraversals_.assign(move.touchedRouteTraversals().begin(),
                               move.touchedRouteTraversals().end());
@@ -118,16 +117,15 @@ SpatialActionExecutorScratch::finishProbe(SpatialCandidateState &candidate,
   if (routeTagsSynchronized) {
     auto projected = move.summarizeCurrentTagAssignmentDelta();
     if (!projected)
-      return restoreAfterFailure(move, projected.takeError(),
-                                 negotiatedRouting);
+      return restoreAfterFailure(move, projected.takeError(), resetRouteCosts);
     tagDelta = std::move(*projected);
     routeTagLogicalNets_ = tagDelta->logicalNets;
     routeTagDomains_ = tagDelta->domains;
   }
   if (llvm::Error error =
           routeCosts_->synchronizeCandidateTraversals(routeCostTraversals_))
-    return restoreAfterFailure(move, std::move(error), negotiatedRouting);
-  if (!semanticChange && !negotiatedRouting && !routeCostLogicalNets_.empty()) {
+    return restoreAfterFailure(move, std::move(error), resetRouteCosts);
+  if (!semanticChange && !resetRouteCosts && !routeCostLogicalNets_.empty()) {
     auto tagDelta = move.summarizeCurrentTagAssignmentDelta();
     if (!tagDelta)
       return restoreAfterFailure(move, tagDelta.takeError(), false);
@@ -139,7 +137,7 @@ SpatialActionExecutorScratch::finishProbe(SpatialCandidateState &candidate,
   } else if (routeTagsSynchronized) {
     if (llvm::Error error = routeCosts_->synchronizeTagProjection(
             *tagDelta, routeCostLogicalNets_))
-      return restoreAfterFailure(move, std::move(error), negotiatedRouting);
+      return restoreAfterFailure(move, std::move(error), resetRouteCosts);
   }
 
   dse::ObjectiveVector objective = *currentObjective_;
@@ -148,20 +146,19 @@ SpatialActionExecutorScratch::finishProbe(SpatialCandidateState &candidate,
     auto evaluated = candidate.problem().objectiveProgram().evaluate(
         candidate, candidateScratch_.operandArrivalScratch());
     if (!evaluated)
-      return restoreAfterFailure(move, evaluated.takeError(),
-                                 negotiatedRouting);
+      return restoreAfterFailure(move, evaluated.takeError(), resetRouteCosts);
     objective = std::move(*evaluated);
     auto evaluatedDifference =
         candidate.problem().objectiveProgram().selectedEnergyDifference(
             objective, *currentObjective_);
     if (!evaluatedDifference)
       return restoreAfterFailure(move, evaluatedDifference.takeError(),
-                                 negotiatedRouting);
+                                 resetRouteCosts);
     difference = *evaluatedDifference;
   }
 
   activeProbe_ = true;
   return SpatialActionProbe(*this, std::move(move), std::move(objective),
-                            difference, negotiatedRouting,
-                            routeTagsSynchronized, semanticChange);
+                            difference, resetRouteCosts, routeTagsSynchronized,
+                            semanticChange);
 }

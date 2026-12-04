@@ -353,3 +353,29 @@ llvm::Error SpatialActionExecutorScratch::routeReadyNet(
   }
   return syncClaims();
 }
+
+std::optional<SpatialSequentialRouteRequest>
+SpatialActionExecutorScratch::sequentialRouteRequest(
+    const SpatialCandidateState &candidate, PnrIndex logicalNet) const {
+  const PnrIndex anchor = pendingRouteAnchors_[logicalNet];
+  switch (pendingRouteKinds_[logicalNet]) {
+  case PendingRouteKind::SingleSink:
+    return SpatialSequentialRouteRequest{
+        logicalNet, SpatialSequentialSingleSink{anchor}, std::nullopt, {}};
+  case PendingRouteKind::RootedSubtree:
+    return SpatialSequentialRouteRequest{
+        logicalNet, SpatialSequentialRootedSubtree{anchor}, std::nullopt, {}};
+  case PendingRouteKind::WholeNet:
+  case PendingRouteKind::MissingSinks:
+    if (candidate.sourceReady(logicalNet)) {
+      const auto &net =
+          candidate.problem().transfers().logicalNets()[logicalNet];
+      for (PnrIndex sink = 0; sink < net.sinkCount; ++sink)
+        if (candidate.sinkReady(logicalNet, sink))
+          return SpatialSequentialRouteRequest{
+              logicalNet, SpatialSequentialWholeNet{}, std::nullopt, {}};
+    }
+    return std::nullopt;
+  }
+  llvm_unreachable("unknown pending routing scope");
+}

@@ -421,7 +421,8 @@ SpatialPathFinderRouterScratch::routeToClosure(
     SpatialCandidateState &candidate, SpatialCandidateScratch &candidateScratch,
     SpatialRouteCostState &costs, SpatialPathFinderRoutingLimits limits,
     llvm::ArrayRef<RouteCost> evaluationPriorities,
-    SpatialRoutingClosureRequirement closureRequirement) {
+    SpatialRoutingClosureRequirement closureRequirement,
+    SpatialAnnealingRouting routing) {
   if (llvm::Error error = costs.resetFromCandidate())
     return std::move(error);
   auto moveOrError = candidate.beginMove(candidateScratch);
@@ -429,15 +430,41 @@ SpatialPathFinderRouterScratch::routeToClosure(
     return moveOrError.takeError();
   SpatialMoveTransaction move = std::move(*moveOrError);
 
-  auto result = routeToClosureInMove(move, candidate, costs, limits, {},
-                                     evaluationPriorities, closureRequirement);
+  auto result = [&]() -> llvm::Expected<SpatialPathFinderClosureResult> {
+    if (std::holds_alternative<SpatialPathFinderRouting>(routing))
+      return routeToClosureInMove(move, candidate, costs, limits, {},
+                                  evaluationPriorities, closureRequirement);
+    if (llvm::Error error = routeSequentialToClosureInMove(
+            move, candidate, costs, limits.endpointExpansionLimit))
+      return error;
+    return SpatialPathFinderClosureResult{};
+  }();
   auto closed = result ? move.close() : llvm::Expected<bool>(result.takeError());
   if (llvm::Error failure =
           detail::classifyMoveCloseFailure(move, std::move(closed)))
     return rollbackIteration(move, costs, std::move(failure));
   if (llvm::Error error = move.commit())
     return error;
+  if (std::holds_alternative<SpatialSequentialRouting>(routing)) {
+    if (llvm::Error error = costs.resetFromCandidate())
+      return error;
+    result->capacityClosed = !candidate.hasTransportClosureViolation();
+  }
   return result;
+}
+
+bool SpatialPathFinderRouterScratch::routingClosureSatisfied(
+    const SpatialCandidateRouteProjection &projection,
+    const RoutingRegionState &region, bool deferHandshakeCycleUntilClose,
+    bool routeCutHolds) {
+  return projection.routeTerminalsCompatible &&
+         (projection.selectedHandshakeAcyclic ||
+          deferHandshakeCycleUntilClose) &&
+         region.unroutedObligationCount == 0 &&
+         region.routeCapacityOveruse == 0 &&
+         region.tagResidentCapacityOveruse == 0 &&
+         region.tagUnassignedCount == 0 && region.tagConflictCount == 0 &&
+         !routeCutHolds;
 }
 
 llvm::Expected<SpatialPathFinderClosureResult>
@@ -559,14 +586,9 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
       return holds.takeError();
     initialRouteCutHolds = *holds;
   }
-  if (initialProjection->routeTerminalsCompatible &&
-      (initialProjection->selectedHandshakeAcyclic ||
-       deferHandshakeCycleUntilClose) &&
-      initialRegion->unroutedObligationCount == 0 &&
-      initialRegion->routeCapacityOveruse == 0 &&
-      initialRegion->tagResidentCapacityOveruse == 0 &&
-      initialRegion->tagUnassignedCount == 0 &&
-      initialRegion->tagConflictCount == 0 && !initialRouteCutHolds)
+  if (routingClosureSatisfied(*initialProjection, *initialRegion,
+                              deferHandshakeCycleUntilClose,
+                              initialRouteCutHolds))
     return SpatialPathFinderClosureResult{0, true};
 
   std::optional<dse::ObjectiveVector> bestRankObjective;

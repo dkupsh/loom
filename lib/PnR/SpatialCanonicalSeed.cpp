@@ -5,6 +5,7 @@
 #include "PnR/SpatialRouteCostState.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/Errc.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -12,8 +13,7 @@
 #include <string>
 #include <utility>
 
-using namespace loom::pnr;
-
+namespace loom::pnr {
 namespace {
 
 SpatialPnrWorkLedgerView workLedger(SpatialPathFinderSeedWorkSummary &summary) {
@@ -64,26 +64,39 @@ llvm::Error retainSeedFailure(llvm::Error error,
         return llvm::Error(std::move(failure));
       },
       [&](std::unique_ptr<EndpointRouteSearchFailure> failure) -> llvm::Error {
-        if (failure->kind() == EndpointRouteSearchFailureKind::Invalid)
+        switch (failure->kind()) {
+        case EndpointRouteSearchFailureKind::Invalid:
+        case EndpointRouteSearchFailureKind::ArithmeticOverflow:
           sawInternalFailure = true;
-        else
+          break;
+        case EndpointRouteSearchFailureKind::Unreachable:
+        case EndpointRouteSearchFailureKind::WorkLimit:
+        case EndpointRouteSearchFailureKind::CostRangeExhausted:
           sawCompletedFailure = true;
+          break;
+        }
         return llvm::Error(std::move(failure));
       },
       [&](std::unique_ptr<RoutingNegotiationError> failure) -> llvm::Error {
-        if (failure->kind() ==
-            RoutingNegotiationError::Kind::ArithmeticOverflow)
-          sawCompletedFailure = true;
-        else
-          sawInternalFailure = true;
+        sawInternalFailure = true;
         return llvm::Error(std::move(failure));
       },
       [&](std::unique_ptr<SpatialPathFinderClosureFailure> failure)
           -> llvm::Error {
-        // An interrupted closure completed no owner boundary, so the seed
-        // attempt stays planned and unconsumed.
-        if (failure->kind() != SpatialPathFinderClosureFailure::Kind::Interrupted)
+        switch (failure->kind()) {
+        case SpatialPathFinderClosureFailure::Kind::NonClosure:
+        case SpatialPathFinderClosureFailure::Kind::NoProgress:
+        case SpatialPathFinderClosureFailure::Kind::RegionalLimit:
+        case SpatialPathFinderClosureFailure::Kind::FixedTerminalCapacityCut:
           sawCompletedFailure = true;
+          break;
+        case SpatialPathFinderClosureFailure::Kind::Interrupted:
+          break;
+        case SpatialPathFinderClosureFailure::Kind::
+            SelectedCombinationalHandshakeCycle:
+          sawInternalFailure = true;
+          break;
+        }
         return llvm::Error(std::move(failure));
       },
       [&](const llvm::ErrorInfoBase &failure) -> llvm::Error {
@@ -126,13 +139,12 @@ llvm::Expected<bool> retainRolledBackInitializer(llvm::Error error) {
   return recoverable;
 }
 
-} // namespace
-
-llvm::Expected<SpatialPathFinderSeed> loom::pnr::createPathFinderSpatialSeed(
-    FrozenSpatialPnrProblemHandle problem, std::uint32_t attemptOrdinal,
-    SpatialPathFinderSeedWorkSummary &workSummary,
-    llvm::ArrayRef<RouteCost> evaluationPriorities,
-    ExecutionControlView executionControl) {
+llvm::Expected<SpatialPathFinderSeed>
+createSeed(FrozenSpatialPnrProblemHandle problem, std::uint32_t attemptOrdinal,
+           SpatialPathFinderSeedWorkSummary &workSummary,
+           llvm::ArrayRef<RouteCost> evaluationPriorities,
+           ExecutionControlView executionControl,
+           SpatialAnnealingRouting selectedRouter) {
   workSummary = {};
   const SpatialPnrWorkLedgerView ledger = workLedger(workSummary);
   if (llvm::Error error = ledger.plan(SpatialPnrWorkKind::SeedAttempt))
@@ -172,14 +184,19 @@ llvm::Expected<SpatialPathFinderSeed> loom::pnr::createPathFinderSpatialSeed(
       {policy.endpointExpansionLimit, policy.negotiationIterationLimit,
        policy.noProgressIterationLimit, policy.noProgressTrendWindow},
       evaluationPriorities,
-      SpatialRoutingClosureRequirement::PolicyAdmittedTemporary);
-  if (routing &&
+      SpatialRoutingClosureRequirement::PolicyAdmittedTemporary,
+      selectedRouter);
+  const bool routingSucceeded = static_cast<bool>(routing);
+  if ((routingSucceeded ||
+       std::holds_alternative<SpatialSequentialRouting>(selectedRouter)) &&
       (workSummary.endpointExpansions != router.endpointExpansionCount() ||
        workSummary.negotiationIterations != router.negotiationIterationCount()))
-    return llvm::createStringError(
-        std::make_error_code(std::errc::invalid_argument),
-        "Spatial seed routing counters disagree with the work ledger");
-  if (!routing) {
+    return llvm::joinErrors(
+        routing.takeError(),
+        llvm::createStringError(
+            std::make_error_code(std::errc::invalid_argument),
+            "Spatial seed routing counters disagree with the work ledger"));
+  if (!routingSucceeded) {
     const bool admitsUnrouted = llvm::is_contained(
         candidate->problem().config().policy().temporaryViolations.admitted,
         ResolvedPnrViolationKind::UnroutedObligation);
@@ -201,11 +218,46 @@ llvm::Expected<SpatialPathFinderSeed> loom::pnr::createPathFinderSpatialSeed(
                                initializerPreference};
 }
 
+} // namespace
+
 llvm::Expected<SpatialPathFinderSeed>
-loom::pnr::createCanonicalPathFinderSpatialSeed(
+createSpatialRestartSeed(FrozenSpatialPnrProblemHandle problem,
+                         std::uint32_t attemptOrdinal,
+                         SpatialPathFinderSeedWorkSummary &workSummary,
+                         ExecutionControlView executionControl) {
+  const auto *options =
+      problem ? problem->config().policy().search.spatialAnnealingOptions()
+              : nullptr;
+  return createSeed(
+      std::move(problem), attemptOrdinal, workSummary, {}, executionControl,
+      options ? options->routing
+              : SpatialAnnealingRouting(SpatialPathFinderRouting{}));
+}
+
+llvm::Expected<SpatialPathFinderSeed>
+createPathFinderSpatialSeed(FrozenSpatialPnrProblemHandle problem,
+                            std::uint32_t attemptOrdinal,
+                            SpatialPathFinderSeedWorkSummary &workSummary,
+                            llvm::ArrayRef<RouteCost> evaluationPriorities,
+                            ExecutionControlView executionControl) {
+  if (problem &&
+      usesSequentialSpatialRouting(problem->config().policy().search)) {
+    workSummary = {};
+    return llvm::createStringError(
+        llvm::errc::invalid_argument,
+        "PathFinder seed requires a configuration that selects PathFinder");
+  }
+  return createSeed(std::move(problem), attemptOrdinal, workSummary,
+                    evaluationPriorities, executionControl,
+                    SpatialPathFinderRouting{});
+}
+
+llvm::Expected<SpatialPathFinderSeed> createCanonicalPathFinderSpatialSeed(
     FrozenSpatialPnrProblemHandle problem,
     SpatialPathFinderSeedWorkSummary &workSummary,
     llvm::ArrayRef<RouteCost> evaluationPriorities) {
   return createPathFinderSpatialSeed(std::move(problem), 0, workSummary,
                                      evaluationPriorities);
 }
+
+} // namespace loom::pnr

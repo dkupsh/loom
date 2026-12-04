@@ -380,8 +380,8 @@ SpatialRestartResult runSpatialRestartImpl(
   const auto seedBegin = std::chrono::steady_clock::now();
   llvm::Expected<SpatialPathFinderSeed> seed = [&]() {
     if (!preparedSeedHandoff)
-      return createPathFinderSpatialSeed(problem, attempt, seedWork, {},
-                                         executionControl);
+      return createSpatialRestartSeed(problem, attempt, seedWork,
+                                      executionControl);
     if (preparedSeedHandoff->consumed)
       return llvm::Expected<SpatialPathFinderSeed>(llvm::createStringError(
           std::make_error_code(std::errc::invalid_argument),

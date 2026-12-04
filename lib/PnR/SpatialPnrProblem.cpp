@@ -2,6 +2,7 @@
 #include "PnR/RoutingNegotiation.h"
 
 #include "Observation/CorrectionObservationInternal.h"
+#include "Placement/PlacementDistance.h"
 #include "PnrDerivedContextInternal.h"
 #include "PnrDerivedContextSessionInternal.h"
 #include "SpatialActiveProblemStatistics.h"
@@ -327,7 +328,11 @@ public:
     const auto &progressIndex = timingContext.progressIndex;
     auto bindingRelations = detail::SpatialBindingRelationModel::create(
         dataflow.identity(), *realizations, *constraints, *transfers, *ports,
-        *routing);
+        *routing,
+        detail::usesSpatialPlacementDistance(
+            config.policy().search.spatialAnnealingOptions())
+            ? &fabric
+            : nullptr);
     if (!bindingRelations)
       return bindingRelations.takeError();
     auto memoryConstraints =

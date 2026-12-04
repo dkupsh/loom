@@ -1,6 +1,7 @@
 #include "PnR/SpatialPathFinderRouter.h"
 
 #include "PnR/SpatialCandidateState.h"
+#include "PnR/SpatialPathFinderRouterInternal.h"
 #include "PnR/SpatialRouteConstraintModel.h"
 #include "SequentialRoutingFacts.h"
 
@@ -17,6 +18,48 @@ llvm::Error invalid(llvm::StringRef message) {
       EndpointRouteSearchFailureKind::Invalid, message.str());
 }
 } // namespace
+
+bool loom::pnr::usesSequentialSpatialRouting(
+    const ResolvedPnrSearchPolicy &search) {
+  const auto *options = search.spatialAnnealingOptions();
+  return options &&
+         std::holds_alternative<SpatialSequentialRouting>(options->routing);
+}
+
+llvm::Error SpatialPathFinderRouterScratch::routeSequentialToClosureInMove(
+    SpatialMoveTransaction &move, const SpatialCandidateState &candidate,
+    SpatialRouteCostState &costs, std::uint64_t endpointExpansionLimit) {
+  if (preparedProblem_ != &candidate.problem() || !costs.isBoundTo(candidate) ||
+      endpointExpansionLimit == 0)
+    return invalid(
+        "sequential closure inputs do not share the prepared domain");
+  auto projection = move.projectCurrentRoutes();
+  if (!projection)
+    return detail::classifyRoutedRelationFailure(projection.takeError());
+  const RoutingRegionState region{
+      projection->unroutedObligationCount, projection->routeCapacityOveruse,
+      projection->tagResidentCapacityOveruse, projection->tagUnassignedCount,
+      projection->tagConflictCount};
+  if (routingClosureSatisfied(*projection, region, false, false))
+    return llvm::Error::success();
+
+  std::vector<SpatialSequentialRouteRequest> requests;
+  const auto nets = candidate.problem().transfers().logicalNets();
+  requests.reserve(nets.size());
+  for (PnrIndex net = 0; net < nets.size(); ++net) {
+    if (candidate.usesRegisterFifo(net) || !candidate.sourceReady(net))
+      continue;
+    for (PnrIndex sink = 0; sink < nets[net].sinkCount; ++sink)
+      if (candidate.sinkReady(net, sink)) {
+        requests.push_back(
+            {net, SpatialSequentialWholeNet{}, std::nullopt, {}});
+        break;
+      }
+  }
+  auto swept = routeSequentialInMove(move, candidate, costs, requests,
+                                     endpointExpansionLimit);
+  return swept.takeError();
+}
 
 llvm::Expected<RouteCost> SpatialPathFinderRouterScratch::routeSequentialInMove(
     SpatialMoveTransaction &move, const SpatialCandidateState &candidate,

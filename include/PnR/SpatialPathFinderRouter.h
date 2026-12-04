@@ -49,6 +49,8 @@ struct SpatialSequentialRouteRequest final {
   llvm::ArrayRef<PnrIndex> omittedTraversals;
 };
 
+bool usesSequentialSpatialRouting(const ResolvedPnrSearchPolicy &search);
+
 /// Additional peak worker storage beyond ordinary endpoint and move scratch.
 /// Overflow is reported before the caller reserves restart workers.
 std::optional<std::uint64_t>
@@ -194,7 +196,13 @@ public:
                  SpatialPathFinderRoutingLimits limits,
                  llvm::ArrayRef<RouteCost> evaluationPriorities,
                  SpatialRoutingClosureRequirement closureRequirement =
-                     SpatialRoutingClosureRequirement::Final);
+                     SpatialRoutingClosureRequirement::Final,
+                 SpatialAnnealingRouting routing = SpatialPathFinderRouting{});
+
+  /// Keeps already closed routes or rebuilds the entire external net set.
+  llvm::Error routeSequentialToClosureInMove(
+      SpatialMoveTransaction &move, const SpatialCandidateState &candidate,
+      SpatialRouteCostState &costs, std::uint64_t endpointExpansionLimit);
 
   /// Applies negotiated routing inside an already active Mapping move. The
   /// caller owns close, objective evaluation, and commit or rollback. An
@@ -327,6 +335,12 @@ private:
     std::uint64_t tagUnassignedCount = 0;
     std::uint64_t tagConflictCount = 0;
   };
+
+  static bool
+  routingClosureSatisfied(const SpatialCandidateRouteProjection &projection,
+                          const RoutingRegionState &region,
+                          bool deferHandshakeCycleUntilClose,
+                          bool routeCutHolds);
 
   llvm::Expected<NetProjection>
   projectLogicalNet(const SpatialCandidateState &candidate,

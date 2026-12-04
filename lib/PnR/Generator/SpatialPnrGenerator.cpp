@@ -710,11 +710,6 @@ runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
       return std::move(*failure);
 
   const auto &search = inputs.config.policy().search;
-  if (search.spatialAnnealingOptions())
-    return UnsupportedSpatialPnrGeneration{
-        UnsupportedSpatialPnrGenerationReason::SlotSearchCapability, accounting,
-        "extended Spatial annealing selectors require unavailable search "
-        "support"};
   const auto *policy = search.correctionPolicy();
   const auto *correction = inputs.correction;
   const bool hasBundle = correction && correction->policyBundle;
@@ -879,8 +874,14 @@ runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
           "prepared Spatial seed handoff does not bind the exact frozen "
           "problem"};
   }
+  auto optionScratchBytes =
+      detail::boundSpatialAnnealingOptionScratch(*problem);
+  if (!optionScratchBytes)
+    return internal(InternalSpatialPnrGenerationReason::AccountingOverflow,
+                    accounting, optionScratchBytes.takeError());
+
   std::uint64_t correctionScratchBytes = 0;
-  std::uint64_t workerScratchReservationBytes = 0;
+  std::uint64_t workerScratchReservationBytes = *optionScratchBytes;
   std::uint64_t sharedCorrectionBytes = 0;
   std::uint64_t samplingSeed = 0;
   if (policy && executableRestartCount != 0) {
@@ -1090,18 +1091,24 @@ runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
       (!replay || replaySlots.front().has_value());
   std::uint32_t firstPendingRestart = 0;
   const auto reserveWithBuiltinScratch = [&](std::uint64_t builtinBytes) {
-    return correctionScratchBytes +
-           std::min(builtinBytes, std::numeric_limits<std::uint64_t>::max() -
-                                      correctionScratchBytes);
+    const auto reserved =
+        llvm::checkedAddUnsigned(builtinBytes, correctionScratchBytes);
+    return reserved ? llvm::checkedAddUnsigned(*reserved, *optionScratchBytes)
+                    : std::nullopt;
   };
   if (calibrateWorkerMemory) {
     runRestart(0);
-    // Only the ordinary executor and tail supply the builtin estimate.
-    // The observation, trace and incumbent reservation was computed above.
+    // The option allowance covers allocations outside the retained scratch,
+    // even when restart zero returns before preparing its search or tail.
     const auto &restart = restartResults.front();
-    workerScratchReservationBytes = reserveWithBuiltinScratch(
-        policy ? restart.workerScratchRetainedBytes
-               : restart.workerScratchReservationBytes);
+    const auto builtinBytes = policy ? restart.workerScratchRetainedBytes
+                                     : restart.workerScratchReservationBytes;
+    const auto reserved = reserveWithBuiltinScratch(builtinBytes);
+    if (!reserved)
+      return internal(InternalSpatialPnrGenerationReason::AccountingOverflow,
+                      accounting,
+                      "Spatial worker scratch reservation overflows u64");
+    workerScratchReservationBytes = *reserved;
     firstPendingRestart = 1;
   }
   detail::SpatialPnrWorkerAllocation workerAllocation =
@@ -1128,7 +1135,8 @@ runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
   });
 
   const auto keepStartingRestarts = [&] {
-    return (!scorer && !replay && !inputs.replayExpectation) ||
+    return (!scorer && !replay && !inputs.replayExpectation &&
+            !search.spatialAnnealingOptions()) ||
            !inputs.executionControl.stopRequested();
   };
   if (executableRestartCount == 0) {
@@ -1202,9 +1210,15 @@ runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
     workerAllocation.maximumObservedWorkerScratchBytes =
         std::max(workerAllocation.maximumObservedWorkerScratchBytes,
                  restart.workerScratchRetainedBytes);
-  if (!scorer && !executionBudget.memoryBytes)
-    workerAllocation.workerScratchReservationBytes = reserveWithBuiltinScratch(
+  if (!scorer && !executionBudget.memoryBytes) {
+    const auto reserved = reserveWithBuiltinScratch(
         workerAllocation.maximumObservedWorkerScratchBytes);
+    if (!reserved)
+      return internal(InternalSpatialPnrGenerationReason::AccountingOverflow,
+                      accounting,
+                      "Spatial worker scratch reservation overflows u64");
+    workerAllocation.workerScratchReservationBytes = *reserved;
+  }
 
   std::vector<ArtifactRootReference> candidates;
   bool semanticLimitReached = false;

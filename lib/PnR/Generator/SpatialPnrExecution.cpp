@@ -1,12 +1,42 @@
 #include "SpatialPnrExecution.h"
 
 #include "Common/MappingDebugLog.h"
+#include "Placement/PlacementDistance.h"
+#include "Placement/RealizationNeighborhood.h"
+#include "PnR/SpatialPathFinderRouter.h"
 #include "PnR/SpatialPnrProblem.h"
+
+#include "llvm/Support/CheckedArithmetic.h"
 
 #include <algorithm>
 #include <limits>
+#include <system_error>
 
 namespace loom::pnr::detail {
+
+llvm::Expected<std::uint64_t>
+boundSpatialAnnealingOptionScratch(const FrozenSpatialPnrProblem &problem) {
+  const auto &search = problem.config().policy().search;
+  const auto *options = search.spatialAnnealingOptions();
+  if (!options)
+    return 0;
+  const auto routing = spatialSequentialRoutingScratchBound(
+      problem, options->routing, search.routing.endpointExpansionLimit);
+  auto distance = spatialPlacementDistanceScratchBytes(problem);
+  if (!distance)
+    return distance.takeError();
+  auto batches = spatialBindingBatchScratchBytes(problem);
+  if (!batches)
+    return batches.takeError();
+  auto total = llvm::checkedAddUnsigned<std::uint64_t>(*distance, *batches);
+  if (total && routing)
+    total = llvm::checkedAddUnsigned(*total, *routing);
+  if (!total || !routing)
+    return llvm::createStringError(
+        std::errc::value_too_large,
+        "Spatial annealing option scratch reservation overflows u64");
+  return *total;
+}
 
 std::uint32_t memoryLimitedWorkerCount(std::uint64_t workerMemoryBytes,
                                        std::uint64_t workerReservationBytes) {

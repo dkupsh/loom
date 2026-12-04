@@ -67,6 +67,13 @@ struct SpatialPathFinderSeedHandoff final {
 using SpatialPathFinderSeedHandoffHandle =
     std::shared_ptr<SpatialPathFinderSeedHandoff>;
 
+/// Builds one formal builtin restart seed with the frozen slot's router.
+llvm::Expected<SpatialPathFinderSeed>
+createSpatialRestartSeed(FrozenSpatialPnrProblemHandle problem,
+                         std::uint32_t attemptOrdinal,
+                         SpatialPathFinderSeedWorkSummary &workSummary,
+                         ExecutionControlView executionControl = {});
+
 /// Builds one exact initializer slot and applies its explicit global
 /// PathFinder routing Action. A failed slot is returned as an error and is not
 /// replaced by another attempt ordinal. An execution stop observed by the
