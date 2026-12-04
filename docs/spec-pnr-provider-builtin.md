@@ -1124,7 +1124,7 @@ of proposal slots or collapse every non-final level into the same hot regime.
 Spatial `report_only` disables repair. Other Spatial presets select CP-SAT
 with `(max_region_decisions, max_solver_calls)` of `(64,128)`, `(256,1024)`,
 `(512,4096)`, `(1024,8192)`, and `(2048,16384)` respectively. Each enabled
-preset uses `max_route_expansions` of 110,000,000. Every System preset
+preset uses `max_route_expansions` of 400,000,000. Every System preset
 disables repair while retaining its other limits.
 
 ## Builtin Objective Closure
