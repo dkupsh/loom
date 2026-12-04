@@ -77,6 +77,7 @@ from loomml.rllib.correction.connectors import (
     ACTING_WEIGHTS,
     EpisodeShortageError,
     WholeEpisodeLearnerGroup,
+    acted_with,
     whole_episode_ppo_loss,
 )
 from loomml.rllib.correction.curriculum import CorrectionCurriculum, CurriculumBand, CurriculumStage
@@ -1507,8 +1508,8 @@ class ScriptExhausted(BaseException):
 
 
 class ScriptedSample:
-    def __init__(self, worker, ordinal, rows):
-        self.worker, self.ordinal, self.rows = worker, ordinal, rows
+    def __init__(self, worker, ordinal, rows, current=True):
+        self.worker, self.ordinal, self.rows, self.current = worker, ordinal, rows, current
 
     def env_steps(self):
         return self.rows
@@ -1517,7 +1518,8 @@ class ScriptedSample:
 class SampleEvent(Enum):
     """What one fetch of a scripted runner group does."""
 
-    # (RETURN, worker, rows): the worker's call in flight returns.
+    # (RETURN, worker, rows[, current]): the worker's call in flight returns
+    # an episode, acted with the current weights unless `current` is false.
     RETURN = auto()
     # (FAIL, worker): the worker fails, which retires its call.
     FAIL = auto()
@@ -1580,7 +1582,7 @@ class ScriptedRunnerGroup:
         if event is SampleEvent.FAIL:
             self.healthy.discard(worker)
             return []
-        return [(worker, ([ScriptedSample(worker, ordinal, args[1])], None))]
+        return [(worker, ([ScriptedSample(worker, ordinal, *args[1:])], None))]
 
 
 class ScriptedCall:
@@ -1624,11 +1626,11 @@ class ScriptedRay:
 def check_continuous_dispatch():
     RETURN, FAIL, RAISE = SampleEvent
 
-    def sample(worker_set, clock, quota=10):
+    def sample(worker_set, clock, quota=10, is_current=None):
         with patch.object(rollout_ops, "time", clock):
             return synchronous_parallel_sample(
                 worker_set=worker_set, max_env_steps=quota, sample_timeout_s=None,
-                continuous=True, _uses_new_env_runners=True,
+                continuous=True, is_current=is_current, _uses_new_env_runners=True,
             )
 
     def expect_sample_error(worker_set, clock, error_type):
@@ -1647,6 +1649,17 @@ def check_continuous_dispatch():
     samples = sample(group, group.clock)
     assert group.issued == [1, 2, 1, 1]
     assert [(e.ordinal, e.worker) for e in samples] == [(0, 1), (0, 2), (1, 1), (2, 1)]
+
+    # Only current rows count toward the quota, and the runner that returned
+    # a stale episode receives no further call; the sample still holds it.
+    group = ScriptedRunnerGroup((1, 2), (
+        (RETURN, 1, 4), (RETURN, 2, 4, False), (RETURN, 1, 4), (RETURN, 1, 4),
+    ))
+    samples = sample(group, group.clock, is_current=lambda episode: episode.current)
+    assert group.issued == [1, 2, 1, 1] and group.events == []
+    assert [(e.ordinal, e.worker, e.current) for e in samples] == [
+        (0, 1, True), (0, 2, False), (1, 1, True), (2, 1, True),
+    ]
 
     # Cleanup retries fetches that fail without retiring a call until every
     # call retires, then raises the error that ended the sample.
@@ -1736,6 +1749,33 @@ def record_sample_calls(counter):
     return install
 
 
+def stale_first_call(counter):
+    """Make the second runner's first call stale and hold the first runner's
+    first call until it has returned, so a quota that counted stale rows would
+    refill the second runner."""
+    def install(runner):
+        sample = runner.sample
+        runner.sampled_calls = []
+        if runner.worker_index == 2:
+            # An install races the call, so its episode names no weights.
+            runner.install_on_episode_start = True
+
+        def ordered_sample(**kwargs):
+            if runner.worker_index == 1 and not runner.sampled_calls:
+                deadline = monotonic() + REFILL_DEADLINE_S
+                while ray.get(counter.count.remote(2)) < 1 and monotonic() < deadline:
+                    sleep(0.05)
+            episodes = sample(**kwargs)
+            if runner.worker_index == 2:
+                # Counts the second runner's returned calls.
+                ray.get(counter.start.remote(2))
+            return episodes
+
+        runner.sample = ordered_sample
+
+    return install
+
+
 def check_continuous_sampling(config, storage):
     target = (
         config.copy().env_runners(num_env_runners=2).learners(num_learners=0)
@@ -1769,6 +1809,26 @@ def check_continuous_sampling(config, storage):
             if ordinal < len(calls[slot])
             for index in calls[slot][ordinal]
         ]
+
+        # Only rows acted with the learners' weights count toward the quota, a
+        # runner that returns a stale episode receives no further call in the
+        # attempt, and the learner group receives every episode.
+        group.foreach_env_runner(stale_first_call(SampleCallCounter.remote()))
+        with patch.object(
+            WholeEpisodeLearnerGroup, "update", autospec=True, side_effect=InterruptedError
+        ) as update:
+            expect_refusal(algo.training_step, InterruptedError)
+        episodes = update.call_args.kwargs["episodes"]
+        current = algo.learner_group.weights_digest()
+        assert [
+            episode.custom_data[EPISODE_SLOT] for episode in episodes
+            if not acted_with(episode, current)
+        ] == [2]
+        assert sum(len(episode) for episode in episodes if acted_with(episode, current)) >= 12
+        calls = dict(group.foreach_env_runner(
+            lambda runner: (runner.worker_index, len(runner.sampled_calls))
+        ))
+        assert calls[2] == 1 and calls[1] >= 2, calls
     finally:
         algo.stop()
 

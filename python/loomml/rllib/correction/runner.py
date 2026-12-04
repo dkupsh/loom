@@ -4,6 +4,7 @@ import ctypes
 import logging
 import os
 from copy import deepcopy
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
@@ -53,6 +54,7 @@ from .connectors import (
     EpisodeShortageError,
     WholeEpisodeLearnerGroup,
     WholeEpisodeLossMask,
+    acted_with,
     acting_weights_digest,
     require_complete_episodes,
     whole_episode_ppo_loss,
@@ -672,6 +674,12 @@ class CorrectionPPO(PPO):
             # episode, which a lost cursor explains before any runner does.
             self.episode_cursors.require_available()
             raise EpisodeShortageError("no healthy runner returned an episode")
+
+    def continuous_sample_filter(self):
+        # Read once per attempt: no install changes the learners' weights
+        # while the sample runs, and the learner group drops the episodes
+        # that this filter refuses.
+        return partial(acted_with, digest=self.learner_group.weights_digest())
 
     def _restore_sampling_runners(self):
         runners = self.env_runner_group

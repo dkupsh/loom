@@ -1052,12 +1052,12 @@ steps. Sampled steps keep counting skipped attempts because they measure
 consumed episodes, which the cursors and the curriculum record too;
 excluding them would make the metric disagree with that state.
 
-A sampler other than RLlib's synchronous one, such as continuous sampling
-that keeps runner calls in flight, composes with these rules through the
-learner group and the training step. At the start of an attempt it reads
-the learners' digest from the group's `weights_digest`, and an episode is
-current when its stamp equals it.
-Its row quota counts only rows of current episodes, while the sampling
+Continuous sampling, which keeps runner calls in flight, composes with
+these rules through the learner group and the training step. At the start
+of each attempt, the fork's PPO asks `continuous_sample_filter` for the
+episodes that count, and `CorrectionPPO` answers with the learners' digest
+from the group's `weights_digest`: an episode is current when its stamp
+equals it. The sampler's row quota counts only rows of current episodes, while the sampling
 metrics of every returned call count once, as above. A runner whose call
 returns a stale episode receives no further calls in that attempt; the
 sampler keeps issuing to the other runners and counting their current
@@ -1151,19 +1151,14 @@ which may be fewer rows than the quota or none. Runner exhaustion is not a
 separate shortage: the learner group's rule decides whether the handed-over
 batch is short. It refuses fewer episodes than learners before any learner
 starts, so an update may train on fewer rows than the quota, and PPO
-returns without an update when no runner returns an episode. Episodes carry
-no stamp of the weights that acted them, so every returned row counts
-toward the quota. A rule that marks returned episodes stale against a
-digest of the learners' weights read at the start of the attempt composes
-on the same terms: the quota counts only rows of current episodes, a runner
-that returns a stale episode receives no further call in that attempt while
-the other runners keep refilling, and once the quota is met or no runner is
-left issuing, the sampler hands every returned episode, stale ones
-included, to the learner group, which drops and counts the stale ones. The
-group's shortage rule and skip path then decide the attempt; the sampler
-adds no retry, wait, or shortage type of its own. Because every call has
-returned or failed before the sampler returns, no call is in flight while
-the training step installs weights.
+returns without an update when no runner returns an episode. The quota
+counts only rows of episodes acted with the learners' current weights, and
+a runner that returns a stale episode receives no further call in that
+attempt, as the shortage rules above state. The group's shortage rule and
+skip path decide the attempt; the sampler adds no retry, wait, or shortage
+type of its own. Because every call has returned or failed before the
+sampler returns, no call is in flight while the training step installs
+weights.
 
 Each slot's root draws form one stream keyed by its local episode index, so
 the root at a given slot and index depends only on that index and the stage
