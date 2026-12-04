@@ -58,7 +58,29 @@ def _group_sum(rows: Tensor, groups: _Groups) -> Tensor:
     return rows.new_zeros((groups.size, rows.size(1))).index_add_(0, groups.index, rows)
 
 
-def _group_max(rows: Tensor, groups: _Groups) -> Tensor:
+def _pooled_max(rows: Tensor, groups: _Groups) -> Tensor:
+    """Each owner's maximum, splitting the gradient evenly among tied rows.
+
+    An owner without rows gets -inf. The amax backward counts the initializer
+    as tied wherever it equals the maximum, even when the reduction excludes
+    it, so the initializer is NaN, which equals no maximum.
+    """
+    maxima = rows.new_full((groups.size, rows.size(1)), float("nan")).scatter_reduce_(
+        0, groups.index[:, None].expand_as(rows), rows, "amax", include_self=False
+    )
+    present = torch.zeros(groups.size, dtype=torch.bool, device=rows.device)
+    present = present.index_fill_(0, groups.index, True)
+    return maxima.masked_fill(~present[:, None], float("-inf"))
+
+
+def _segment_max(rows: Tensor, groups: _Groups) -> Tensor:
+    """Each owner's maximum over rows sorted by owner, without a gradient.
+
+    CPU segment_reduce's max backward gives each tied row the whole gradient
+    when that gradient is negative, so maxima with gradients use _pooled_max.
+    Without a gradient, the -inf initializer needs no presence mask.
+    """
+    rows = rows.detach()
     if rows.device.type == "cpu":
         return torch.segment_reduce(rows, "max", lengths=groups.lengths, unsafe=True)
     maxima = rows.new_full((groups.size, rows.size(1)), float("-inf"))
@@ -98,11 +120,11 @@ def disjoint_union(observations: List[Dict[str, Tensor]]) -> GraphUnion:
     node_offsets = _offsets(node_counts)
     node_graph = _row_owners(node_counts, union["node.Kind"].numel())
     arc_graph = _row_owners(arc_counts, union["arc.source"].numel())
-    arc_offsets = node_offsets[arc_graph]
+    arc_offsets = node_offsets.index_select(0, arc_graph)
     union["arc.source"] = union["arc.source"].long() + arc_offsets
     union["arc.target"] = union["arc.target"].long() + arc_offsets
     anchor_nodes = torch.nonzero(union["node.Movable"] == 1).flatten()
-    anchor_graph = node_graph[anchor_nodes]
+    anchor_graph = node_graph.index_select(0, anchor_nodes)
     anchor_counts = torch.zeros_like(node_counts).index_add_(
         0, anchor_graph, torch.ones_like(anchor_graph)
     )
@@ -228,16 +250,18 @@ class _GraphAttention(nn.Module):
         edge_key, edge_value = (self.arc_kind(kind) + self.arc_attribute(attribute)).chunk(
             2, dim=-1
         )
-        queries = q[target].reshape(-1, self.heads, self.head_width)
-        keys = (k[source] + edge_key).reshape(-1, self.heads, self.head_width)
-        values = (v[source] + edge_value).reshape(-1, self.heads, self.head_width)
+        queries = q.index_select(0, target).reshape(-1, self.heads, self.head_width)
+        keys = (k.index_select(0, source) + edge_key).reshape(-1, self.heads, self.head_width)
+        values = (v.index_select(0, source) + edge_value).reshape(
+            -1, self.heads, self.head_width
+        )
         scores = (queries * keys).sum(-1) * self.attention_scale
 
         # A stable softmax over incoming arcs for each destination and head.
-        maxima = _group_max(scores.detach(), incoming)
-        weights = (scores - maxima[target]).exp()
+        maxima = _segment_max(scores, incoming)
+        weights = (scores - maxima.index_select(0, target)).exp()
         totals = _group_sum(weights, incoming)
-        weights = weights / totals[target]
+        weights = weights / totals.index_select(0, target)
 
         messages = (values * weights.unsqueeze(-1)).reshape(-1, self.width)
         aggregate = _group_sum(messages, incoming)
@@ -246,8 +270,9 @@ class _GraphAttention(nn.Module):
 
 
 def _typed_pool(nodes: Tensor, groups: _Groups, order: Tensor) -> Tensor:
+    maxima = _pooled_max(nodes, groups)
     if nodes.device.type == "cpu":
-        nodes = nodes[order]
+        nodes = nodes.index_select(0, order)
         counts = groups.lengths.to(dtype=nodes.dtype)
     else:
         counts = nodes.new_zeros(groups.size).index_add_(
@@ -255,7 +280,6 @@ def _typed_pool(nodes: Tensor, groups: _Groups, order: Tensor) -> Tensor:
         )
     totals = _group_sum(nodes, groups)
     means = totals / counts.clamp_min(1).unsqueeze(1)
-    maxima = _group_max(nodes, groups)
     present = counts > 0
     maxima = maxima.masked_fill(~present[:, None], 0.0)
     return torch.cat(
@@ -274,7 +298,7 @@ class _TypedExchange(nn.Module):
 
     def forward(self, nodes: Tensor, pooled: Tensor, groups: Tensor) -> Tensor:
         updates = self.projection(pooled).reshape(pooled.size(0), -1, self.width)
-        return nodes + (updates * self.gate).reshape(-1, self.width)[groups]
+        return nodes + (updates * self.gate).reshape(-1, self.width).index_select(0, groups)
 
 
 class _GraphEncoder(nn.Module):
@@ -309,8 +333,8 @@ class _GraphEncoder(nn.Module):
         if nodes.device.type == "cpu":
             # Each segment reduces in the original local arc or node order.
             arc_order = torch.argsort(target, stable=True)
-            source, target = source[arc_order], target[arc_order]
-            kind, attribute = kind[arc_order], attribute[arc_order]
+            source, target = source.index_select(0, arc_order), target.index_select(0, arc_order)
+            kind, attribute = kind.index_select(0, arc_order), attribute.index_select(0, arc_order)
             pool_order = torch.argsort(groups, stable=True)
         incoming = _groups(target, nodes.size(0))
 
@@ -351,7 +375,7 @@ class _HardwareCompatibility(nn.Module):
     def forward(
         self, anchors: Tensor, values: Tensor, query_rows: Tensor, features: Tensor
     ) -> Tensor:
-        q = self.query(anchors)[query_rows]
+        q = self.query(anchors).index_select(0, query_rows)
         k = self.key(values)
         product = q * k
         bilinear = product.sum(-1) * self.bilinear_scale
@@ -380,7 +404,11 @@ class CorrectionActorCore(nn.Module):
     def score_anchors(self, graphs: GraphUnion, encoding: GraphEncoding) -> Tensor:
         anchors = graphs.anchor_nodes
         features = torch.cat(
-            [encoding.nodes[anchors], encoding.context[graphs.node_graph[anchors]]], dim=-1
+            [
+                encoding.nodes.index_select(0, anchors),
+                encoding.context.index_select(0, graphs.node_graph.index_select(0, anchors)),
+            ],
+            dim=-1,
         )
         return self.anchor_head(features).squeeze(-1) * self.score_scale()
 
@@ -400,10 +428,12 @@ class CorrectionActorCore(nn.Module):
             selected = (starts + anchors).masked_fill(
                 starts == graphs.anchor_offsets[1:], 0
             )
-            queries = encoding.nodes[graphs.anchor_nodes[selected]]
-        occurrences = graphs.node_offsets[candidate_graph] + candidates["occurrence"].long()
+            queries = encoding.nodes.index_select(0, graphs.anchor_nodes.index_select(0, selected))
+        occurrences = (
+            graphs.node_offsets.index_select(0, candidate_graph) + candidates["occurrence"].long()
+        )
         context = self.context_state(candidates["context_state"].long())
-        values = encoding.nodes[occurrences] + context
+        values = encoding.nodes.index_select(0, occurrences) + context
         scores = self.hardware_head(values).squeeze(-1) + self.hardware_compatibility(
             queries, values, candidate_graph, candidates["features"]
         )

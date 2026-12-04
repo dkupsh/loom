@@ -232,7 +232,7 @@ def serialized_observation_bytes(episodes):
 
 # Measured training time per row of the largest Train graphs (32x32 Fabric)
 # on an RTX 4090, the longest of any admitted row.
-_LARGEST_TRAINING_SECONDS_PER_ROW = 2.2
+_LARGEST_TRAINING_SECONDS_PER_ROW = 0.94
 
 
 def collective_timeout_s(minibatch_size):
