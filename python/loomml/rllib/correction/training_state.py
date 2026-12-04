@@ -34,7 +34,7 @@ from .sampling import (
     CorrectionSampleTimeoutError,
     parse_sampling_identity,
     require_matching_sampling_identity,
-    require_untimed_sampling,
+    require_resumable_sampling,
 )
 
 
@@ -384,7 +384,7 @@ def _verify_checkpoint_states(root, files, seal, config, weights_digest, *, resu
         raise CorrectionCheckpointError("checkpoint learner weights differ from the published identity")
     learner_state = decoded[learner]
     if resume:
-        require_untimed_sampling(saved_config["sample_timeout_s"], saved=True)
+        require_resumable_sampling(saved_config, config)
         _require_resume_state(learner_state)
     return saved_config, weights, learner_state
 

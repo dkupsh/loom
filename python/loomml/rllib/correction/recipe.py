@@ -9,6 +9,7 @@ _RECIPE_FIELDS = (
     "use_kl_loss", "kl_coeff", "kl_target",
     "entropy_coeff", "vf_loss_coeff", "vf_clip_param", "lr", "grad_clip", "grad_clip_by",
     "batch_mode", "rollout_fragment_length", "sample_timeout_s",
+    "continuous_sampling",
     "train_batch_size_per_learner", "minibatch_size",
     "shuffle_batch_per_epoch",
 )

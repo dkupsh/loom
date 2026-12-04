@@ -400,6 +400,7 @@ class CorrectionPPO(PPO):
         return {
             "_sampling_seal": self.config.sampling_seal,
             "num_env_runners": self.config.num_env_runners,
+            "continuous_sampling": self.config.continuous_sampling,
             "_checkpoint_blob_store": self.config.checkpoint_blob_store,
         }
 
@@ -793,6 +794,7 @@ class CorrectionPPOConfig(PPOConfig):
             batch_mode="complete_episodes",
             rollout_fragment_length=64,
             sample_timeout_s=None,
+            continuous_sampling=True,
         )
         self.learners(
             add_default_connectors_to_learner_pipeline=False,

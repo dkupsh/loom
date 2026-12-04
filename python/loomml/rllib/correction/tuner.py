@@ -29,7 +29,7 @@ from .runner import CorrectionPPO
 from .sampling import (
     CorrectionSampleTimeoutError,
     register_sampling_source,
-    require_untimed_sampling,
+    require_resumable_sampling,
 )
 from .tracking import CorrectionWandbCallback
 from .training_state import require_correction_checkpoint
@@ -78,6 +78,8 @@ def fit_correction_run(config, *, run_config, time_budget_s, record_path, tracke
             or not math.isfinite(time_budget_s) or time_budget_s <= 0):
         raise ValueError("correction training requires a finite, positive wall-clock time budget")
     require_stop_criterion(run_config.stop)
+    # Validate before the record or Tune saves the config.
+    config.validate()
     record_path = Path(record_path).resolve()
     record = TrainingRunRecord.from_config(
         config, run_name=tracker.name, tracker_project=tracker.project,
@@ -143,7 +145,7 @@ def restore_correction_tuner(
             # Tune saves a run that a Stopper or nothing ends with an empty criterion.
             require_stop_criterion(trial["stopping_criterion"])
             # Tune re-adds finished and skipped trials and validates their configs.
-            require_untimed_sampling(config["sample_timeout_s"], saved=True)
+            require_resumable_sampling(config)
             saved_store = Path(config["_checkpoint_blob_store"]).resolve(strict=True)
             if saved_store != trusted_store:
                 raise ValueError("saved trial uses a different checkpoint BlobStore")

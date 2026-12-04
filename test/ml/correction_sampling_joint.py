@@ -4,6 +4,7 @@ from collections import Counter
 from contextlib import contextmanager
 from copy import copy, deepcopy
 import faulthandler
+from enum import Enum, auto
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ import subprocess
 import sys
 from threading import Lock
 from time import monotonic, sleep
+from types import SimpleNamespace
 from unittest.mock import patch
 
 if __name__ == "__main__":
@@ -41,8 +43,16 @@ from ray.rllib.core.columns import Columns
 from ray.rllib.core.learner.learner_group import LearnerGroup
 from ray.rllib.core.rl_module.apis import ValueFunctionAPI
 from ray.rllib.core.rl_module.rl_module import RLModule, RLModuleSpec
+from ray.rllib.env.env_runner_group import EnvRunnerGroup
+from ray.rllib.execution import rollout_ops
+from ray.rllib.execution.rollout_ops import UnretiredSampleCallsError, synchronous_parallel_sample
 from ray.rllib.evaluation.postprocessing import Postprocessing
-from ray.rllib.utils.actor_manager import RemoteCallResults, ResultOrError
+from ray.rllib.utils import actor_manager
+from ray.rllib.utils.actor_manager import (
+    FaultTolerantActorManager,
+    RemoteCallResults,
+    ResultOrError,
+)
 from ray.rllib.utils.checkpoints import Checkpointable
 from ray.rllib.utils.metrics import (
     ALL_MODULES, EPISODE_LEN_MEAN, LEARNER_RESULTS, NUM_ENV_STEPS_TRAINED_LIFETIME,
@@ -114,6 +124,9 @@ EPISODE_INDEX = "episode_index"
 PROBE_S = 2.0
 # How long a test runner holds its pings while it stands in for a restart.
 HELD_PING_S = 30 * PROBE_S
+EPISODE_SLOT = "episode_slot"
+# Bounds a held sample call in sampling that never refills a runner.
+REFILL_DEADLINE_S = 60
 
 
 def prepare_corpus(directory, fixture):
@@ -278,6 +291,7 @@ class Audit(RLlibCallback):
         native_env.step = transition
 
     def on_episode_start(self, *, episode, env_runner, **kwargs):
+        episode.custom_data[EPISODE_SLOT] = env_runner.worker_index
         info = episode.get_infos(0)
         self.started.append((info[EPISODE_INDEX], info[ROOT_SHA256]))
         self.stages.append(episode.custom_data[EPISODE_CURRICULUM_STAGE])
@@ -530,6 +544,12 @@ def check_seal(config, directory, environment_config, other_config, binding):
             lambda: refused.build_learner_group(spaces=spaces),
         ):
             assert rule in expect_refusal(construct)
+    # A checkpoint's config state drops a deprecated -1, and None would read
+    # as an unrecorded mode, so the sampling mode must be a bool.
+    for mode in (-1, None, 1):
+        assert "must be a bool" in expect_refusal(
+            config.copy().env_runners(continuous_sampling=mode).validate
+        )
     expect_refusal(config.copy().environment("CartPole-v1").build_learner_group)
     unchecked_start = config.copy().rl_module(rl_module_spec=RLModuleSpec(
         module_class=ActorWithTestValues, load_state_path="unchecked-module",
@@ -734,6 +754,7 @@ def main(fixture, scratch):
     # Keep Ray's scratch directory local even when the checkout path would
     # exceed the length limit for Unix socket names.
     check_lossless_checkpoint_weights()
+    check_continuous_dispatch()
     fd = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY)
     try:
         native_config, other_config, binding, roots = prepare_corpus(scratch / "corpus", fixture)
@@ -900,6 +921,7 @@ def check_training(scratch, native_config, other_config, binding, roots):
         resumed.stop()
 
     check_partial_batch_refusal(config, storage, Path(checkpoint), weights)
+    check_continuous_sampling(config, storage)
     check_checkpoint_refuses_other_corpus(config, native_config, checkpoint, storage, scratch)
 
 
@@ -1184,6 +1206,21 @@ def check_partial_batch_refusal(config, storage, checkpoint, weights):
         assert "logical runner slots differ" in expect_refusal(
             lambda: algo.restore_from_path(checkpoint)
         )
+        # A full restore under the other sampling mode would switch the
+        # saved run's mode.
+        switched = {
+            **algo._restore_config(), "num_env_runners": config.num_env_runners,
+            "continuous_sampling": not config.continuous_sampling,
+        }
+        assert "resume it under the same sampling mode" in expect_refusal(
+            lambda: require_correction_checkpoint(checkpoint, config=switched, resume=True),
+            CorrectionCheckpointError,
+        )
+        unrecorded = {key: value for key, value in switched.items() if key != "continuous_sampling"}
+        assert "does not record its sampling mode" in expect_refusal(
+            lambda: require_correction_checkpoint(checkpoint, config=unrecorded, resume=True),
+            CorrectionCheckpointError,
+        )
         cursor_state = {"run_seed": config.seed, "next_indices": [1, 3]}
         algo.episode_cursors.set_state(cursor_state)
         curriculum_state = algo.curriculum_state.get_state()
@@ -1461,6 +1498,277 @@ def check_partial_batch_refusal(config, storage, checkpoint, weights):
         ) as update:
             expect_refusal(algo.training_step, CorrectionCursorServiceError)
             update.assert_not_called()
+    finally:
+        algo.stop()
+
+
+class ScriptExhausted(BaseException):
+    """A sampler fetched past its script; a BaseException escapes its retries."""
+
+
+class ScriptedSample:
+    def __init__(self, worker, ordinal, rows):
+        self.worker, self.ordinal, self.rows = worker, ordinal, rows
+
+    def env_steps(self):
+        return self.rows
+
+
+class SampleEvent(Enum):
+    """What one fetch of a scripted runner group does."""
+
+    # (RETURN, worker, rows): the worker's call in flight returns.
+    RETURN = auto()
+    # (FAIL, worker): the worker fails, which retires its call.
+    FAIL = auto()
+    # (RAISE,): the fetch fails without retiring a call.
+    RAISE = auto()
+
+
+class ScriptedClock:
+    """Stands in for the sampler's clock; only scripted waits advance it."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class ScriptedRunnerGroup:
+    """Runner group whose sample calls end in a fixed order, one event per fetch."""
+
+    def __init__(self, workers, events):
+        self.workers, self.healthy, self.events = tuple(workers), set(workers), list(events)
+        self.issued, self.in_flight, self.calls = [], {}, Counter()
+        self.clock = ScriptedClock()
+
+    def num_remote_workers(self):
+        return len(self.workers)
+
+    def healthy_worker_ids(self):
+        return sorted(self.healthy)
+
+    def num_healthy_remote_workers(self):
+        return len(self.healthy)
+
+    def foreach_env_runner_async(self, func, *, tag, remote_worker_ids):
+        for worker in remote_worker_ids:
+            assert worker in self.healthy and (worker, tag) not in self.in_flight
+            self.issued.append(worker)
+            self.in_flight[worker, tag] = self.calls[worker]
+            self.calls[worker] += 1
+        return len(remote_worker_ids)
+
+    def num_in_flight_async_reqs(self, tag):
+        return sum(call_tag == tag for _, call_tag in self.in_flight)
+
+    def in_flight_async_req_worker_ids(self, tag):
+        return sorted(worker for worker, call_tag in self.in_flight if call_tag == tag)
+
+    def fetch_ready_async_reqs(self, *, tags, timeout_seconds):
+        if not self.events:
+            raise ScriptExhausted(f"fetch past the script with {self.in_flight} in flight")
+        event, *args = self.events.pop(0)
+        if event is SampleEvent.RAISE:
+            raise RuntimeError("scripted driver-side fetch failure")
+        worker = args[0]
+        ordinal = self.in_flight.pop((worker, tags))
+        if event is SampleEvent.FAIL:
+            self.healthy.discard(worker)
+            return []
+        return [(worker, ([ScriptedSample(worker, ordinal, args[1])], None))]
+
+
+class ScriptedCall:
+    """A submitted call, hashable like the ObjectRef it stands in for."""
+
+    def __init__(self, outcome):
+        self.outcome = outcome
+
+
+class ScriptedActorHandle:
+    """Actor handle whose calls resolve to `outcome` through `ScriptedRay`.
+
+    An exception `outcome` is raised when the call's result is fetched, and a
+    `submission_error` fails the submission itself.
+    """
+
+    def __init__(self, outcome=None, submission_error=None):
+        self.outcome, self.submission_error = outcome, submission_error
+        self.apply = SimpleNamespace(remote=self.submit)
+
+    def submit(self, func, **kwargs):
+        if self.submission_error is not None:
+            raise self.submission_error
+        return ScriptedCall(self.outcome)
+
+
+class ScriptedRay:
+    """Stands in for Ray inside the actor manager; every call is ready at once."""
+
+    @staticmethod
+    def wait(calls, *, num_returns, timeout, fetch_local):
+        return list(calls), []
+
+    @staticmethod
+    def get(call):
+        if isinstance(call.outcome, BaseException):
+            raise call.outcome
+        return call.outcome
+
+
+def check_continuous_dispatch():
+    RETURN, FAIL, RAISE = SampleEvent
+
+    def sample(worker_set, clock, quota=10):
+        with patch.object(rollout_ops, "time", clock):
+            return synchronous_parallel_sample(
+                worker_set=worker_set, max_env_steps=quota, sample_timeout_s=None,
+                continuous=True, _uses_new_env_runners=True,
+            )
+
+    def expect_sample_error(worker_set, clock, error_type):
+        try:
+            sample(worker_set, clock)
+        except error_type as error:
+            return error
+        raise AssertionError(f"the sample must raise {error_type.__name__}")
+
+    # The second runner's first call stays out while the first runner's
+    # third return meets the quota exactly; dispatch stops there and the
+    # drain keeps the held call.
+    group = ScriptedRunnerGroup((1, 2), (
+        (RETURN, 1, 4), (RETURN, 1, 4), (RETURN, 1, 2), (RETURN, 2, 4),
+    ))
+    samples = sample(group, group.clock)
+    assert group.issued == [1, 2, 1, 1]
+    assert [(e.ordinal, e.worker) for e in samples] == [(0, 1), (0, 2), (1, 1), (2, 1)]
+
+    # Cleanup retries fetches that fail without retiring a call until every
+    # call retires, then raises the error that ended the sample.
+    group = ScriptedRunnerGroup((1, 2), (
+        (RETURN, 1, 4), (RAISE,), (RAISE,), (RAISE,), (RETURN, 2, 4), (RETURN, 1, 4),
+    ))
+    error = expect_sample_error(group, group.clock, RuntimeError)
+    assert not isinstance(error, UnretiredSampleCallsError), error
+    assert group.events == [] and group.in_flight == {}, (group.events, group.in_flight)
+
+    # Through the runner group and its actor manager: runner 0 returns,
+    # fetching runner 1's result fails on the driver, and runner 2 has died.
+    # Each fetch retires every call it processes before raising, so cleanup
+    # retries only runner 1's call until the deadline and names it alone.
+    manager = FaultTolerantActorManager([
+        ScriptedActorHandle(([ScriptedSample(0, 0, 4)], None)),
+        ScriptedActorHandle(OSError("scripted driver-side fetch failure")),
+        ScriptedActorHandle(ray.exceptions.RayActorError()),
+    ], max_remote_requests_in_flight_per_actor=1)
+    runners = object.__new__(EnvRunnerGroup)
+    runners._worker_manager, runners._local_env_runner = manager, None
+    runners._ignore_ray_errors_on_env_runners = True
+    with (
+        patch.object(actor_manager, "ray", ScriptedRay),
+        patch.object(rollout_ops, "_CONTINUOUS_CLEANUP_S", 0.3),
+    ):
+        error = expect_sample_error(runners, ScriptedClock(), UnretiredSampleCallsError)
+    assert "1 sample calls" in str(error) and str(error).endswith("EnvRunners [1]"), error
+    assert isinstance(error.__context__, OSError)
+    assert manager.healthy_actor_ids() == [0, 1]
+
+    # Once every runner has failed, the sample holds what returned, below the quota.
+    group = ScriptedRunnerGroup((1, 2), ((RETURN, 1, 3), (FAIL, 2), (FAIL, 1)))
+    samples = sample(group, group.clock)
+    assert group.issued == [1, 2, 1]
+    assert [(e.ordinal, e.worker, e.rows) for e in samples] == [(0, 1, 3)]
+
+    # A submission that raises leaves the calls submitted before it tracked,
+    # so the cleanup above still owns them.
+    manager = FaultTolerantActorManager(
+        [ScriptedActorHandle(), ScriptedActorHandle(submission_error=RuntimeError("submission"))],
+        max_remote_requests_in_flight_per_actor=1,
+    )
+    try:
+        manager.foreach_actor_async(lambda runner: None, tag="sample")
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("the failed submission must raise")
+    assert manager.actor_ids_with_outstanding_async_reqs("sample") == [0]
+    assert manager.num_outstanding_async_reqs("sample") == 1
+
+
+@ray.remote(num_cpus=0)
+class SampleCallCounter:
+    def __init__(self):
+        self.started = Counter()
+
+    def start(self, slot):
+        self.started[slot] += 1
+
+    def count(self, slot):
+        return self.started[slot]
+
+
+def record_sample_calls(counter):
+    def install(runner):
+        sample = runner.sample
+        runner.sampled_calls = []
+        runner.refilled_while_held = None
+
+        def recorded_sample(**kwargs):
+            ray.get(counter.start.remote(runner.worker_index))
+            if runner.worker_index == 2 and runner.refilled_while_held is None:
+                # Hold the first call until the other runner starts its third.
+                # Lockstep rounds never start a call while this one is out.
+                deadline = monotonic() + REFILL_DEADLINE_S
+                while ray.get(counter.count.remote(1)) < 3 and monotonic() < deadline:
+                    sleep(0.05)
+                runner.refilled_while_held = ray.get(counter.count.remote(1)) >= 3
+            episodes = sample(**kwargs)
+            runner.sampled_calls.append([episode.get_infos(0)[EPISODE_INDEX] for episode in episodes])
+            return episodes
+
+        runner.sample = recorded_sample
+
+    return install
+
+
+def check_continuous_sampling(config, storage):
+    target = (
+        config.copy().env_runners(num_env_runners=2).learners(num_learners=0)
+        .training(train_batch_size_per_learner=12)
+    )
+    algo = CorrectionPPO(config=target, storage=storage)
+    try:
+        group = algo.env_runner_group
+        group.foreach_env_runner(record_sample_calls(SampleCallCounter.remote()))
+        # Stop the iteration at the update; only its input is under test.
+        with patch.object(
+            WholeEpisodeLearnerGroup, "update", autospec=True, side_effect=InterruptedError
+        ) as update:
+            expect_refusal(algo.training_step, InterruptedError)
+        received = [
+            (episode.custom_data[EPISODE_SLOT], episode.get_infos(0)[EPISODE_INDEX])
+            for episode in update.call_args.kwargs["episodes"]
+        ]
+        slots = group.foreach_env_runner(
+            lambda runner: (runner.worker_index, runner.sampled_calls, runner.refilled_while_held)
+        )
+        calls = {slot: slot_calls for slot, slot_calls, _ in slots}
+        # The first runner refills while the second runner's call is out.
+        assert dict((slot, held) for slot, _, held in slots) == {1: None, 2: True}
+        # The batch holds every call, including those drained after the
+        # quota, ordered by call ordinal, then by slot.
+        assert received == [
+            (slot, index)
+            for ordinal in range(max(map(len, calls.values())))
+            for slot in sorted(calls)
+            if ordinal < len(calls[slot])
+            for index in calls[slot][ordinal]
+        ]
     finally:
         algo.stop()
 

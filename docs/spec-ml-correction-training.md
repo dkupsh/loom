@@ -396,6 +396,7 @@ Recipe fields are RLlib PPO settings, except the one marked as an extension:
 | `batch_mode` | `complete_episodes` |
 | `rollout_fragment_length` | 64, the minimum steps per env-runner sample |
 | `sample_timeout_s` | none, required: the driver waits for every sample call, see [Sampling](#sampling) |
+| `continuous_sampling` (fork) | true: each env runner keeps one sample call in flight until the batch is full, see [Sampling](#sampling) |
 | `train_batch_size_per_learner` | 8192 |
 | `minibatch_size` | 4096 |
 
@@ -1109,6 +1110,77 @@ and the shutdown that follows, as in [Learner Memory](#learner-memory). A
 direct `CorrectionPPO.train()` call has no wall-clock bound, and a stalled
 runner can block it indefinitely.
 
+Sampling is continuous. Each healthy env runner keeps one sample call in
+flight. When a call returns, the driver adds its episodes to the batch and
+issues that runner's next call at once, until the batch holds the
+iteration's transition quota. The driver then waits for every call still in
+flight and keeps all of their episodes. Only this final drain waits for the
+slowest runner; lockstep rounds would make every runner wait for the slowest
+episode of each round. Discarding the episodes in flight would
+under-represent long episodes. The batch is ordered by each runner's call
+ordinal, then by slot, as rounds would order it. The recipe selects this
+with the fork's `continuous_sampling` option of RLlib's synchronous
+sampler, which requires `sample_timeout_s` to be none and
+`max_requests_in_flight_per_env_runner` to be at least 1. The recipe
+records `continuous_sampling`. Resuming a checkpoint or Tune trial whose
+saved config lacks it, because it was saved before the recipe recorded the
+sampling mode, is refused; start a new run instead. A resume whose
+effective config lacks the mode or selects the other one is refused before
+any state is restored, so a run keeps the mode it sampled with. Config
+validation accepts only a bool `continuous_sampling`, and a tracked run
+validates its config before writing its record or handing it to Tune.
+
+Each sampling call owns its sample requests: they carry a tag unique to the
+call, and the actor manager tracks each request as soon as it is submitted,
+so a submission that raises leaves the earlier ones tracked. A call that
+meets its quota or loses every runner has no request in flight when it
+returns. A call that an exception ends waits a bounded time for its
+requests in flight to return or fail and discards their results, retrying a
+failed fetch within that time. A fetch retires every request it processes
+and raises a driver-side failure only after processing the others, so only
+the requests whose results cannot be fetched stay in flight. If a request
+is still in flight when the wait ends, the call raises
+`UnretiredSampleCallsError` naming the runners that the actor manager still
+tracks a request for, chained to the original exception. No reply counts
+toward another call's quota. The row quota counts the rows of the returned
+episodes, while the sampling metrics of every returned call count once,
+separately from the quota. Refilling ends when the quota is met or when no
+call is in flight. A runner that fails receives no further call, so once
+every runner has failed, the sampler hands over the episodes it holds,
+which may be fewer rows than the quota or none. Runner exhaustion is not a
+separate shortage: the learner group's rule decides whether the handed-over
+batch is short. It refuses fewer episodes than learners before any learner
+starts, so an update may train on fewer rows than the quota, and PPO
+returns without an update when no runner returns an episode. Episodes carry
+no stamp of the weights that acted them, so every returned row counts
+toward the quota. A rule that marks returned episodes stale against a
+digest of the learners' weights read at the start of the attempt composes
+on the same terms: the quota counts only rows of current episodes, a runner
+that returns a stale episode receives no further call in that attempt while
+the other runners keep refilling, and once the quota is met or no runner is
+left issuing, the sampler hands every returned episode, stale ones
+included, to the learner group, which drops and counts the stale ones. The
+group's shortage rule and skip path then decide the attempt; the sampler
+adds no retry, wait, or shortage type of its own. Because every call has
+returned or failed before the sampler returns, no call is in flight while
+the training step installs weights.
+
+Each slot's root draws form one stream keyed by its local episode index, so
+the root at a given slot and index depends only on that index and the stage
+reserved for it. The rest of the episode also depends on the runner's
+action sampling state, which every earlier episode of the slot advances,
+and on the weights acting it, which change at update boundaries that fall
+at different indices in the two modes. The two modes therefore produce the
+same episode at a slot and index only when the weights stay fixed and the
+slot's earlier episodes match, as in a fixed-weight comparison of the two
+samplers, and when the index is reserved under the same stage. The stage,
+and with it the root distribution, is assigned at reservation and depends on runner timing near
+a promotion, as described below. How many indices receive the previous
+stage depends on how far faster runners have advanced, in continuous
+sampling across calls and in lockstep sampling within a round. Neither mode makes a seeded multi-runner run reproduce its stages or
+episodes independently of timing. The gate decides from the outcomes in
+episode-ID order given the stages that the episodes record.
+
 An episode that shutdown, an actor crash, or a tail `InternalError` discards
 never reaches a learner. The algorithm owns a checkpointable reservation
 service for the next local episode index of each runner slot. An environment
@@ -1131,7 +1203,10 @@ in the algorithm. The curriculum callback installs the sealed Train root
 distribution at `on_environment_created` through
 `SealedCorrectionEnv.install_distribution`. The reservation service returns
 the active curriculum stage with the episode ID. A stage change takes effect
-for subsequent reservations and leaves the per-slot indices intact. The
+for subsequent reservations and leaves the per-slot indices intact. Which
+reservations those are depends on sampling progress: until the slowest
+earlier episode resolves, faster runners keep reserving under the previous
+stage. The
 runner records the reserved stage on the episode at reset. The driver uses
 that stage, the root digest from reset info, and the ending and handoff from
 terminal info to evaluate eligibility and success.
