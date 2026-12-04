@@ -1,5 +1,6 @@
 add_mlir_library(LoomPnR
   DeterministicSearchProtocol.cpp
+  EndpointLabelSearch.cpp
   EndpointRouter.cpp
   EndpointRoutingTopology.cpp
   ExpNegativeQ64Table.cpp
