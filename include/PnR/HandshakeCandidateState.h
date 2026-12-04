@@ -248,6 +248,11 @@ private:
 
 class HandshakeCandidateTransaction final {
 public:
+  enum class CycleEvidence : std::uint8_t {
+    Diagnostic,
+    Required,
+  };
+
   HandshakeCandidateTransaction(HandshakeCandidateTransaction &&other) noexcept;
   HandshakeCandidateTransaction(const HandshakeCandidateTransaction &) = delete;
   HandshakeCandidateTransaction &
@@ -261,7 +266,10 @@ public:
   llvm::Error addTraversalUses(PnrIndex traversal, PnrIndex count);
   llvm::Error removeTraversalUses(PnrIndex traversal, PnrIndex count);
 
-  llvm::Expected<bool> close();
+  /// Required evidence makes the exact cyclic graph visible to a caller
+  /// comparing scoped violations before rollback.
+  llvm::Expected<bool>
+  close(CycleEvidence evidence = CycleEvidence::Diagnostic);
   /// Materializes the graph of the current pending selection without closing
   /// the transaction, so a repair that cuts one witness cycle can observe the
   /// next witness before it commits. Returns whether the pending selection is

@@ -1,4 +1,4 @@
-#include "PnR/SpatialNetRouter.h"
+#include "PnR/SpatialPathFinderRouter.h"
 
 #include "PnR/SpatialCandidateState.h"
 
@@ -128,7 +128,17 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::routeSequentialReleased(
     if (llvm::Error error = move.bindRouteSource(
             logicalNet, candidate.logicalNetSourceEndpoint(logicalNet)))
       return error;
-  return routeSelectedSinks(move, candidate, costs, logicalNet,
-                            endpointExpansionLimit, cut, omittedTraversals,
-                            usage);
+  auto cost =
+      routeSelectedSinks(move, candidate, costs, logicalNet,
+                         endpointExpansionLimit, cut, omittedTraversals, usage);
+  if (!cost || !cut)
+    return cost;
+  auto retainedCut = internalRouteCutHolds(candidate, *cut);
+  if (!retainedCut)
+    return retainedCut.takeError();
+  if (*retainedCut)
+    return llvm::make_error<SpatialPathFinderClosureFailure>(
+        SpatialPathFinderClosureFailure::Kind::NonClosure,
+        "a retained route branch still selects the forbidden traversal");
+  return cost;
 }

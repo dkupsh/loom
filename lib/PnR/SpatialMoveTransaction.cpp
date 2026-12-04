@@ -1498,7 +1498,8 @@ llvm::Expected<bool> SpatialMoveTransaction::close() {
   }
   std::optional<bool> sequentialHandshakeClosure;
   if (sequential) {
-    auto closure = scratch_->handshakeTransaction_->close();
+    auto closure = scratch_->handshakeTransaction_->close(
+        HandshakeCandidateTransaction::CycleEvidence::Required);
     if (!closure)
       return closure.takeError();
     sequentialHandshakeClosure = *closure;

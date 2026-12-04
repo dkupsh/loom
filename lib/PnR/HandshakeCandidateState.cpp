@@ -1676,7 +1676,8 @@ llvm::Expected<bool> HandshakeCandidateTransaction::pendingSelectionAcyclic() {
   return closure->acyclic;
 }
 
-llvm::Expected<bool> HandshakeCandidateTransaction::close() {
+llvm::Expected<bool>
+HandshakeCandidateTransaction::close(CycleEvidence evidence) {
   if (!scratch_)
     return candidateError("transaction is no longer active");
   if (closed_)
@@ -1728,7 +1729,8 @@ llvm::Expected<bool> HandshakeCandidateTransaction::close() {
     addWork(state_->materializationDeterministicWork_, denseProjectionWork);
     cycle_ = !*acyclic;
     if (cycle_) {
-      if (!mapping_debug::enabled(mapping_debug::Level::Decision)) {
+      if (evidence != CycleEvidence::Required &&
+          !mapping_debug::enabled(mapping_debug::Level::Decision)) {
         closed_ = true;
         return false;
       }
@@ -1815,10 +1817,10 @@ llvm::Expected<bool> HandshakeCandidateTransaction::close() {
   cycle_ = !closure->acyclic;
   // The incremental closure is the hot legality check. Constructing the
   // entire graph again merely to format a rejected probe's optional witness
-  // turns a local negative decision into Fabric-sized work. Final candidate
-  // verification remains an independent whole-graph rebuild; materialize a
-  // transient witness here only when diagnostics will actually consume it.
-  if (cycle_ && mapping_debug::enabled(mapping_debug::Level::Decision)) {
+  // turns a local negative decision into Fabric-sized work. Materialize the
+  // rejected graph when a scoped close check needs it or diagnostics use it.
+  if (cycle_ && (evidence == CycleEvidence::Required ||
+                 mapping_debug::enabled(mapping_debug::Level::Decision))) {
     auto graph = materializeReusableHandshakeGraph(
         *state_->index_, state_->activeFragments_, storage.reusableGraph);
     if (!graph)
