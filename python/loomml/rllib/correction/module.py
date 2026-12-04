@@ -98,6 +98,48 @@ def _native_candidates(observations, anchors):
     }
 
 
+def _to_device(observations, device):
+    return {
+        key: column.map(lambda row: row.to(device)) if isinstance(column, RaggedBatch)
+        else column.to(device)
+        for key, column in observations.items()
+    }
+
+
+def act(actor, critic, observations, generator=None):
+    """Draw one action per host observation row with the actor's weights.
+
+    The actor scores on the device that holds its parameters, and the critic
+    there records GAE's value of each observation from the acting encoding.
+    The observations, native candidate sets, logits and values returned and
+    both draws stay on the host. Both draws use `generator`, or Torch's
+    default generator when it is None.
+    """
+    device = actor.core.logit_scale_unconstrained.device
+    graphs, encoding = encode_batch(actor, _to_device(observations, device))
+
+    def score_values(anchors):
+        candidates = _native_candidates(observations, anchors)
+        flat, owners, lengths = _candidate_union(candidates, anchors)
+        values = actor.core.score_values(
+            graphs, encoding, anchors.long().to(device),
+            {key: column.to(device) for key, column in flat.items()}, owners.to(device),
+        )
+        return RaggedBatch(values.cpu().split(lengths)), candidates
+
+    actions, logp, logits = CorrectionActionDistribution.draw(
+        _anchor_rows(actor.core.score_anchors(graphs, encoding).cpu(), graphs),
+        score_values,
+        generator,
+    )
+    return {
+        Columns.ACTIONS: actions,
+        Columns.ACTION_LOGP: logp,
+        Columns.ACTION_DIST_INPUTS: logits,
+        Columns.VF_PREDS: critic(pool_nodes(graphs, encoding.nodes)).cpu(),
+    }
+
+
 class CorrectionTrainingConfigError(ValueError):
     """The training module is missing manifest-derived outcome priors."""
 
@@ -164,29 +206,7 @@ class CorrectionRLModule(TorchRLModule, ValueFunctionAPI, InferenceOnlyAPI):
         observations = batch[Columns.OBS]
         if observations["global"].device.type != "cpu":
             raise ValueError("correction sampling requires CPU observations")
-        graphs, encoding = encode_batch(self.actor, observations)
-
-        def score_values(anchors):
-            candidates = _native_candidates(observations, anchors)
-            flat, owners, lengths = _candidate_union(candidates, anchors)
-            values = self.actor.core.score_values(
-                graphs, encoding, anchors.long(), flat, owners
-            )
-            return RaggedBatch(values.split(lengths)), candidates
-
-        actions, logp, logits = CorrectionActionDistribution.draw(
-            _anchor_rows(self.actor.core.score_anchors(graphs, encoding), graphs),
-            score_values,
-        )
-        return {
-            Columns.ACTIONS: actions,
-            Columns.ACTION_LOGP: logp,
-            Columns.ACTION_DIST_INPUTS: logits,
-            # GAE's value of this observation, read from the acting encoding.
-            Columns.VF_PREDS: self.compute_values(
-                batch, embeddings=pool_nodes(graphs, encoding.nodes)
-            ),
-        }
+        return act(self.actor, self.critic, observations)
 
     def _forward_train(self, batch, **kwargs):
         graphs = _observation_union(batch[Columns.OBS])

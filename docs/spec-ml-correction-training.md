@@ -461,6 +461,7 @@ Recipe fields are RLlib PPO settings, except the one marked as an extension:
 | `continuous_sampling` (fork) | true: each env runner keeps one sample call in flight until the batch is full, see [Sampling](#sampling) |
 | `train_batch_size_per_learner` | 8192 |
 | `minibatch_size` | 4096 |
+| `sampling_forward` (extension) | `RUNNER`; see [Sampling](#sampling) |
 
 The KL floor is applied after RLlib's own coefficient update, and only bounds
 it from below. The recipe validates `gamma` and the online sampler input
@@ -484,8 +485,9 @@ encoder:
 
 * **Scalar critic.** It owns the value trunk and its readout, reads the
   encoder output through a stop-gradient, and is the only value that enters
-  GAE. Env runners record its value of each observation they act on, and
-  GAE reads those recorded values.
+  GAE. The acting forward records its value of each observation a runner
+  acts on, on the runner or, under the `LEARNER` sampling forward, on the
+  learner, and GAE reads those recorded values.
 * **Outcome heads.** These predict the terminal outcome in the same three
   violation groups as the shaping potential, plus quality:
   * **overuse:** the `CapacityOveruse` count;
@@ -966,7 +968,7 @@ Each node's declared Ray CPUs are its env runner budget. The process that
 starts Ray declares them, once per node: `ray.init(num_cpus=...)` on a
 single host, or `ray start --num-cpus` on each node of a cluster, after
 excluding the cores other work on that host uses. The recipe gives learners
-and the driver zero CPUs. This assumes that acting and the learner update
+and the driver zero CPUs, as the default `RUNNER` sampling forward requires. This assumes that acting and the learner update
 rarely contend for CPUs: learners and the driver mostly wait while runners
 sample, and runners mostly wait for each update. A sample call that outlasts
 the sample timeout keeps acting during the update and the steps after it,
@@ -975,7 +977,12 @@ a small share of Ray's head-node resource, so the Tune trainable and the
 learners run on the head node, where Tune starts and the accelerators are;
 the share also keeps a learner bundle without devices from being empty,
 which Ray refuses. `CorrectionPPOConfig.validate` checks the effective
-driver and learner bundles: each holds the head-node share and no CPUs. A
+driver and learner bundles: each holds the head-node share, the driver's
+holds no CPUs, and each learner's holds the acting CPUs of the sampling
+forward. Under `RUNNER` a learner acts for no runner and holds no CPUs.
+Under `LEARNER` it holds the positive `num_cpus_per_learner` that the native
+candidate queries of its concurrent acting requests run on, see
+[Sampling](#sampling). A
 learner or driver process with no CPU bundle still runs one intra-op thread.
 Each runner's bundle requests `num_cpus_per_env_runner` CPUs, which Ray also
 sets as the runner's thread count. Ray owns placement: the operator sizes
@@ -1010,7 +1017,71 @@ both KL terms from them. The RLModule carries the taken prefix's anchor
 ordinal and one copy of its candidate set with these logits. The
 distribution checks the value logits against the recorded support before
 normalizing them. Learners read the same candidate set from the batch to
-score the taken anchor's values. Learners allocate
+score the taken anchor's values.
+
+The recipe's `sampling_forward`, a `SamplingForward`, sets where that acting
+forward runs. Both settings compute the same function, `act`:
+
+* **`RUNNER`** (the default). The runner's own module computes the forward
+  on the runner's CPU. The deployed policy computes this forward, so it is
+  the reference for export parity and evaluation.
+* **`LEARNER`**. The runner sends the observation to one remote learner,
+  with a seed drawn from the runner's default Torch generator. The learner
+  scores the observation with its current module on its own device. It
+  draws both factors on the host with a generator seeded by the request,
+  and returns the actions, the behavior log-prob, the distribution inputs,
+  and its critic's value of the observation, which GAE reads as the
+  recorded value.
+
+Under `LEARNER`, the runner stays a CPU process with accelerators hidden.
+Only the sampler's own action forward goes to the learner: the runner
+dispatches it in the fork's `_policy_forward` hook. The module's forward
+stays the canonical CPU `act`, so callbacks that call the module never
+reach a learner. The learner group owns device placement. The runner with
+worker index `i` is served by learner `(i - 1) mod L`. The algorithm binds
+every runner after it builds the learner group, and binds each runner
+again as part of restoring it. Each runner acknowledges its binding with its
+id. A runner that fails or does not acknowledge within the restore timeout
+is taken out of service, is not reported as restored, and is pinged and
+bound again by a later restore. The driver's calls run on a runner in
+order, so a late acknowledgement lands before that ping. A runner without a
+binding refuses to act with `SamplingForwardError`, which takes it out of
+service the same way.
+
+A learner serves acting requests in their own Ray concurrency group, with
+one slot per runner routed to it, `ceil(R / L)` for `R` runners. Each
+request's native candidate query runs on the learner's host without the
+GIL, so concurrent requests overlap on as many CPUs as the learner has. The
+learner's other calls stay in Ray's default group and run one at a time.
+
+Ray's concurrency groups do not exclude each other, so the learner owns
+the exclusion between acting and its state. Every call the learner group
+makes on a remote learner, by name or by function, arrives through its
+`apply`: updates, weight and state installs, restores, module changes and
+state reads. Each such call waits for the admitted acting requests to
+finish, and no new request is admitted while one waits or runs. A request
+therefore runs whole under one set of weights, even one whose runner died
+while an update was issued. `act` is never called from inside a learner
+group call: the thread that holds the learner's state fails with
+`LearnerStateReentryError` if it enters again, instead of waiting on itself.
+A learner call that gives up waiting for the lock withdraws and wakes the
+requests queued behind it.
+A late request from a dead runner runs after
+the update, under one set of weights, and its result is dropped with its
+caller. Runners act only inside sample calls, and PPO updates only after
+every sample call has returned, so in a healthy run the update waits for
+nothing. The recipe's refusal of a sample timeout also covers `LEARNER`: a
+timed-out call would keep its runner acting into the update. Each request reads the weights
+under no-grad with its own generator. Requests run under the learner
+allocator's limit and free what they allocate. Concurrent requests hold
+their activations at once, so their summed peak must stay within the
+learner memory plan. `LEARNER` requires remote learners. The config
+accepts only a `SamplingForward` for `sampling_forward`. Its setter checks
+it, and so does the sampling source check that validation and every
+learner group and learner construction pass through, which covers a value
+from a dict or saved state.
+
+Learners allocate
 accelerators only after the corpus, curriculum, and environment fingerprint
 are sealed. The driver passes the corpus directory, resolved native
 environment config, and typed `CorrectionCurriculumBinding` to
@@ -1122,7 +1193,13 @@ undone within one call leaves them equal. The digest is
 `learner_weights_digest` of the module's inference-only state: the names,
 dtypes, shapes, and bytes of the actor and critic tensors, in name order.
 A runner's module holds exactly the learner module's inference-only state,
-so both sides hash the same tensors. RLlib's `weights_seq_no` keeps only
+so both sides hash the same tensors. Under the `LEARNER` sampling forward a
+learner draws the actions and records the values with its own weights, while
+the runner still stamps its module's digest. Learner weights change only in
+learner group calls, which PPO makes after every sample call has returned,
+so a runner whose digest matches the learners' acted through exactly those
+weights. A runner that missed a synchronization stamps another digest, and
+the learners drop its episodes as stale. RLlib's `weights_seq_no` keeps only
 its role in RLlib's own weight sync.
 
 The learner group's `weights_digest` is the one query for the digest of

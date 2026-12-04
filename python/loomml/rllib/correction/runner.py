@@ -31,6 +31,7 @@ from ray.rllib.core import (
     COMPONENT_RL_MODULE,
     DEFAULT_MODULE_ID,
 )
+from ray.rllib.core.columns import Columns
 from ray.rllib.core.rl_module.rl_module import RLModuleSpec
 from ray.rllib.env.single_agent_env_runner import SingleAgentEnvRunner
 from ray.rllib.utils import force_list
@@ -48,6 +49,7 @@ from ray.train._internal.checkpoint_manager import _TrainingResult
 from ray.tune import Checkpoint
 from ray.tune.result import STDERR_FILE, STDOUT_FILE, TRIAL_INFO
 
+from .acting import LearnerActing, SamplingForward, acting_learner, require_sampling_forward
 from .actor import rollout_kernels
 from .connectors import (
     ACTING_WEIGHTS,
@@ -273,11 +275,31 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
             _environment_inputs.reset(token)
         self.env = _CopyObservations(self.env)
 
+    def make_module(self):
+        super().make_module()
+        # Under LEARNER the runner refuses to act until the algorithm binds a
+        # learner.
+        self._acting = (
+            LearnerActing() if self.config.sampling_forward is SamplingForward.LEARNER else None
+        )
+
+    def bind_acting_learner(self, learner):
+        """Act through `learner` from the next sampled forward on.
+
+        Returns this runner's worker index, its id in the runner group, as
+        the acknowledgement of the binding.
+        """
+        self._acting = LearnerActing(learner)
+        return self.worker_index
+
     def _policy_forward(self, forward, batch, **kwargs):
-        # Callbacks get the same module outside this call and keep the
-        # canonical path.
-        with rollout_kernels():
-            return forward(batch, **kwargs)
+        # Only the sampler's own action forward acts through a learner.
+        # Callbacks that call the module keep its canonical CPU forward, and
+        # only the runner's own forward takes the rollout kernels.
+        if self._acting is None:
+            with rollout_kernels():
+                return forward(batch, **kwargs)
+        return self._acting(batch[Columns.OBS])
 
     @property
     def next_episode(self):
@@ -387,6 +409,7 @@ class CorrectionPPO(PPO):
             super().setup(config)
             self.learner_group.check_cursor_available = self.episode_cursors.availability_check()
             self.learner_group.metrics = self.metrics
+            self._bind_acting_learners()
             self._configure_diagnostic_timers()
         except BaseException:
             self.episode_cursors.close()
@@ -694,7 +717,40 @@ class CorrectionPPO(PPO):
             != env_runner_group.num_remote_env_runners()
         ):
             self.episode_cursors.require_available()
-        return super().restore_env_runners(env_runner_group, **kwargs)
+        restored = super().restore_env_runners(env_runner_group, **kwargs)
+        if restored and env_runner_group is self.env_runner_group:
+            restored = self._bind_acting_learners(restored)
+        return restored
+
+    def _bind_acting_learners(self, runner_ids=None):
+        """Bind runners to the learners that compute their forward.
+
+        Binding is part of restoring a runner. Each runner acknowledges its
+        binding with its id. A runner that fails or does not acknowledge
+        within the restore timeout is taken out of service, so a later
+        restore pings and binds it again. Ray runs the driver's calls on a
+        runner in submission order, so a timed-out binding that completes
+        late does so before that ping, and the new binding replaces it.
+        Returns the ids of the runners now bound and in service.
+        """
+        runners = self.env_runner_group
+        expected = runners.healthy_env_runner_ids() if runner_ids is None else list(runner_ids)
+        if self.config.sampling_forward is not SamplingForward.LEARNER:
+            return expected
+        learners = [
+            result.get() for result in self.learner_group.foreach_learner(
+                lambda learner: ray.get_runtime_context().current_actor
+            )
+        ]
+        acknowledged = set(runners.foreach_env_runner(
+            lambda runner: runner.bind_acting_learner(acting_learner(runner.worker_index, learners)),
+            local_env_runner=False, remote_worker_ids=expected,
+            timeout_seconds=self.config.env_runner_restore_timeout_s,
+        ))
+        for runner_id in set(expected) - acknowledged:
+            # RLlib has no public call that takes a runner out of service.
+            runners._worker_manager.set_actor_state(runner_id, healthy=False)
+        return [runner_id for runner_id in expected if runner_id in acknowledged]
 
     def training_step(self):
         self._require_usable_checkpoint_state()
@@ -828,6 +884,7 @@ class CorrectionPPOConfig(PPOConfig):
         self._sampling_corpus_directory = None
         self._sampling_start_directory = None
         self._checkpoint_blob_store = None
+        self._sampling_forward = SamplingForward.RUNNER
         self.callbacks(_CORRECTION_CALLBACKS)
         self.training(
             gamma=1,
@@ -910,6 +967,15 @@ class CorrectionPPOConfig(PPOConfig):
     def memory_per_env_runner(self, value):
         if value is not None:
             raise ValueError("correction env runner memory derives from the sealed corpus")
+
+    @property
+    def sampling_forward(self):
+        return self._sampling_forward
+
+    def place_sampling_forward(self, forward):
+        """Choose where env runners compute the forward they act with."""
+        self._sampling_forward = require_sampling_forward(forward)
+        return self
 
     def checkpoint_provenance(self, *, blob_store):
         """Configure the independently provisioned Loom BlobStore for checkpoints."""
@@ -997,13 +1063,29 @@ class CorrectionPPOConfig(PPOConfig):
             or not self.restart_failed_sub_environments
         ):
             raise ValueError("correction PPO requires complete-episode CPU env runners")
-        if any(
-            bundle.get("CPU") or not bundle.get(HEAD_NODE_RESOURCE_NAME)
-            for bundle in (_get_main_process_bundle(self), *_get_learner_bundles(self))
+        acting_cpus = 0
+        if self.sampling_forward is SamplingForward.LEARNER:
+            if self.num_learners < 1:
+                raise ValueError("the learner sampling forward requires remote learners")
+            acting_cpus = self.num_cpus_per_learner
+            if type(acting_cpus) not in (int, float) or acting_cpus <= 0:
+                raise ValueError(
+                    "the learner sampling forward requires a positive num_cpus_per_learner "
+                    "for its acting requests"
+                )
+        main_bundle = _get_main_process_bundle(self)
+        learner_bundles = _get_learner_bundles(self)
+        if (
+            main_bundle.get("CPU")
+            or any(bundle.get("CPU") != acting_cpus for bundle in learner_bundles)
+            or not all(
+                bundle.get(HEAD_NODE_RESOURCE_NAME) for bundle in (main_bundle, *learner_bundles)
+            )
         ):
             raise ValueError(
-                "correction learners and the driver hold the head-node share and no CPUs: "
-                "node CPUs belong to env runners"
+                "correction learners and the driver hold the head-node share and no CPUs, "
+                "except that learners acting for env runners hold num_cpus_per_learner: "
+                "the other node CPUs belong to env runners"
             )
         if (
             not self.enable_rl_module_and_learner

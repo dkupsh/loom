@@ -1,19 +1,23 @@
 """Exercise native recovery and two CPU PPO learners on the pinned fork."""
 
 from collections import Counter
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, suppress
 from copy import copy, deepcopy
 import faulthandler
 from enum import Enum, auto
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
 import pickle
 import shutil
+import signal
 import subprocess
 import sys
 from threading import Lock
+import threading
 from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -55,7 +59,11 @@ from ray.rllib.utils.actor_manager import (
 )
 from ray.rllib.utils.checkpoints import Checkpointable
 from ray.rllib.utils.metrics import (
-    ALL_MODULES, EPISODE_LEN_MEAN, LEARNER_RESULTS, NUM_ENV_STEPS_TRAINED_LIFETIME,
+    ALL_MODULES,
+    EPISODE_LEN_MEAN,
+    LEARNER_RESULTS,
+    NUM_ENV_STEPS_SAMPLED_LIFETIME,
+    NUM_ENV_STEPS_TRAINED_LIFETIME,
     WEIGHTS_SEQ_NO,
 )
 from ray.rllib.utils.spaces.ragged import RaggedBatch
@@ -72,7 +80,16 @@ from loomml.env.correction import (
     ROOT_SHA256,
     VIOLATIONS,
 )
+from loomml.rllib.correction.acting import (
+    ACTING_GROUP,
+    LearnerStateExclusion,
+    LearnerStateReentryError,
+    SamplingForward,
+    SamplingForwardError,
+    observation_arrays,
+)
 from loomml.rllib.correction import actor as correction_actor
+from loomml.rllib.correction.actor import OPERATION_TABLE_FILENAME, CorrectionActor
 from loomml.rllib.correction.connectors import (
     ACTING_WEIGHTS,
     EpisodeShortageError,
@@ -97,6 +114,8 @@ from loomml.rllib.correction.learner import (
     CorrectionPPOTorchLearner,
     PartialUpdateError,
 )
+from loomml.rllib.correction import learner as correction_learner
+from loomml.rllib.correction import module as correction_module
 from loomml.rllib.correction.module import CorrectionRLModule
 from loomml.rllib.correction.observation_deltas import ColumnDelta
 from loomml.rllib.correction.runner import (
@@ -117,6 +136,7 @@ from loomml.rllib.correction.training_state import (
     optimizer_state_digest,
     require_correction_checkpoint,
 )
+from loomml.rllib.correction.value import ScalarCritic
 from loomml.train import _corpus_codec as codec
 from loomml.train import corpus as corpus_module
 from loomml.train.corpus import CorrectionCorpus, CorrectionCorpusManifest, Split, read_correction_root
@@ -130,6 +150,10 @@ HELD_PING_S = 30 * PROBE_S
 EPISODE_SLOT = "episode_slot"
 # Bounds a held sample call in sampling that never refills a runner.
 REFILL_DEADLINE_S = 60
+# A restore that waits this long for a runner's binding acknowledgement.
+RESTORE_TIMEOUT_S = 10
+# The seed of the acting request that arrives while an update waits.
+LATE_SEED = 7_777
 
 
 def prepare_corpus(directory, fixture, start_directory=None):
@@ -797,6 +821,7 @@ def main(fixture, scratch):
     # exceed the length limit for Unix socket names.
     check_lossless_checkpoint_weights()
     check_continuous_dispatch()
+    check_abandoned_writer()
     fd = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY)
     try:
         native_config, other_config, binding, roots = prepare_corpus(
@@ -806,6 +831,8 @@ def main(fixture, scratch):
             include_dashboard=False, _temp_dir=f"/proc/{os.getpid()}/fd/{fd}/ray",
         )
         check_training(scratch, native_config, other_config, binding, roots)
+        check_learner_acting(scratch, native_config, binding, roots)
+        check_acting_exclusion(scratch, native_config, binding, roots)
     finally:
         ray.shutdown()
         os.close(fd)
@@ -1010,6 +1037,416 @@ def check_training(scratch, native_config, other_config, binding, roots):
     check_partial_batch_refusal(config, storage, Path(checkpoint), weights)
     check_continuous_sampling(config, storage)
     check_checkpoint_refuses_other_corpus(config, native_config, checkpoint, storage, scratch)
+
+
+class ServingLearner(CorrectionPPOTorchLearner):
+    served = 0
+
+    @ray.method(concurrency_group=ACTING_GROUP)
+    def act(self, observations, seed):
+        ServingLearner.served += 1
+        return super().act(observations, seed)
+
+
+def check_abandoned_writer():
+    """A learner call that gives up waiting for the lock lets queued requests in.
+
+    One request holds the learner's lock and a learner call waits behind it.
+    A second request arrives and waits behind the call. Then only the call
+    is woken, and it gives up. The second request must then get in while the
+    first still holds the lock.
+    """
+    exclusion = LearnerStateExclusion()
+    gives_up = threading.Event()
+
+    class CountingCondition(threading.Condition):
+        waiting = 0
+
+        def wait(self, timeout=None):
+            self.waiting += 1
+            try:
+                woken = super().wait(timeout)
+            finally:
+                self.waiting -= 1
+            if gives_up.is_set() and threading.current_thread() is writer:
+                raise RuntimeError("the learner call gives up")
+            return woken
+
+    condition = exclusion._condition = CountingCondition()
+    holding, release, late = threading.Event(), threading.Event(), threading.Event()
+
+    def hold():
+        with exclusion.acting():
+            holding.set()
+            release.wait()
+
+    def write():
+        with suppress(RuntimeError), exclusion.changing_state():
+            pass
+
+    def arrive_late():
+        with exclusion.acting():
+            late.set()
+
+    def waiters(count):
+        deadline = monotonic() + 10
+        while condition.waiting != count:
+            assert monotonic() < deadline, f"expected {count} waiters"
+            sleep(0.001)
+
+    # Daemon threads: a request left blocked must not keep the check alive.
+    holder = threading.Thread(target=hold, daemon=True)
+    writer = threading.Thread(target=write, daemon=True)
+    queued = threading.Thread(target=arrive_late, daemon=True)
+    holder.start()
+    holding.wait()
+    writer.start()
+    waiters(1)
+    queued.start()
+    waiters(2)
+    gives_up.set()
+    with condition:
+        # Waiters wake in arrival order: this wakes only the learner call.
+        condition.notify(1)
+    writer.join(10)
+    try:
+        assert late.wait(10), "a request queued behind an abandoned learner call stayed blocked"
+    finally:
+        release.set()
+        holder.join(10)
+        queued.join(10)
+
+
+def check_learner_acting(scratch, native_config, binding, roots):
+    """Runners act through their learner, and a restored runner is bound again."""
+    seed, _, _ = choose_run_seed(scratch / "corpus", native_config, roots)
+    blob_store = scratch / "acting_blobs"
+    blob_store.mkdir()
+    dies_when_bound = scratch / "acting_dies_when_bound"
+    binds_late = scratch / "acting_binds_late"
+
+    class RestoredRunner(CorrectionEnvRunner):
+        def bind_acting_learner(self, learner):
+            # A runner that dies again, or acknowledges only after the restore
+            # timeout, while the algorithm restores it.
+            if dies_when_bound.exists():
+                os._exit(3)
+            if binds_late.exists():
+                sleep(3 * RESTORE_TIMEOUT_S)
+            return super().bind_acting_learner(learner)
+
+    config = (
+        CorrectionPPOConfig()
+        # Two runners, one per learner, so that every update has an episode
+        # for each learner.
+        .env_runners(env_runner_cls=RestoredRunner, num_env_runners=2, num_cpus_per_env_runner=0.5,
+                     rollout_fragment_length=1, sample_timeout_s=None)
+        .learners(learner_class=ServingLearner, num_learners=2, num_cpus_per_learner=1,
+                  num_gpus_per_learner=0)
+        .training(train_batch_size_per_learner=2, minibatch_size=2, num_epochs=1)
+        .fault_tolerance(restart_failed_env_runners=True, delay_between_env_runner_restarts_s=0,
+                         env_runner_restore_timeout_s=RESTORE_TIMEOUT_S)
+        .debugging(seed=seed)
+        .checkpoint_provenance(blob_store=blob_store)
+        .place_sampling_forward(SamplingForward.LEARNER)
+    )
+    config.seal_sampling(
+        corpus_directory=scratch / "corpus", environment_config=native_config, curriculum=binding
+    )
+    assert "requires remote learners" in expect_refusal(config.copy().learners(num_learners=0).validate)
+    assert "sample_timeout_s must be None" in expect_refusal(
+        config.copy().env_runners(sample_timeout_s=60.0).validate
+    )
+    # Dict ingestion and saved state set the attribute without the setter.
+    # Validation and learner construction both refuse it.
+    as_string = {"_sampling_forward": SamplingForward.LEARNER.value}
+    from_dict = config.copy(copy_frozen=False).update_from_dict(as_string)
+    from_state = CorrectionPPOConfig.from_state({**config.get_state(), **as_string})
+    for refused in (from_dict.validate, from_state.validate, from_dict.build_learner_group,
+                    from_state.build_learner):
+        assert "must be a SamplingForward" in expect_refusal(refused)
+    storage = StorageContext(
+        storage_path=str(scratch), experiment_dir_name="correction", trial_dir_name="acting"
+    )
+    algo = CorrectionPPO(config=config, storage=storage)
+    try:
+        group = algo.env_runner_group
+        served = lambda: [r.get() for r in algo.learner_group.foreach_learner(lambda l: type(l).served)]
+        episodes = group.foreach_env_runner(lambda runner: runner.sample(num_episodes=1)[0])
+        assert served() == [len(episode) for episode in episodes]
+        episode = episodes[0]
+
+        # Each learner acts and records values as the CPU forward of its own
+        # weights with the same seed.
+        actor = CorrectionActor(Path(correction_module.__file__).with_name(OPERATION_TABLE_FILENAME))
+        critic = ScalarCritic()
+        weights = algo.learner_group.get_weights()[DEFAULT_MODULE_ID]
+        for part, prefix in ((actor, "actor."), (critic, "critic.")):
+            part.load_state_dict({
+                name.removeprefix(prefix): torch.tensor(weight)
+                for name, weight in weights.items() if name.startswith(prefix)
+            })
+        observations = {
+            key: torch.from_numpy(np.array(column))[None] if key == "global"
+            else RaggedBatch([torch.from_numpy(np.array(column))])
+            for key, column in episode.get_observations(1).items()
+        }
+        with torch.no_grad():
+            local = correction_module.act(
+                actor, critic, observations, torch.Generator().manual_seed(5)
+            )
+        for learner in algo.learner_group.foreach_learner(
+            lambda learner: ray.get_runtime_context().current_actor
+        ):
+            remote = ray.get(learner.get().act.remote(observation_arrays(observations), 5))
+            for key in (Columns.ACTIONS, Columns.ACTION_LOGP, Columns.VF_PREDS):
+                assert torch.equal(remote[key], local[key])
+            for factor in ("anchor", "value"):
+                for row, expected in zip(remote[Columns.ACTION_DIST_INPUTS][factor],
+                                         local[Columns.ACTION_DIST_INPUTS][factor], strict=True):
+                    assert torch.equal(row, expected)
+        algo.train()
+
+        # Ray restarts a crashed runner without its learner. It refuses to act
+        # until the algorithm restores it and it acknowledges its binding. A
+        # runner that dies or does not acknowledge while it is restored is not
+        # reported as restored, and stays out of service until a later restore
+        # binds it.
+        def crash_runner_2():
+            assert group.foreach_env_runner(
+                lambda runner: os._exit(3), remote_worker_ids=[2], timeout_seconds=30
+            ) == []
+
+        def restore_runner_2():
+            deadline = monotonic() + 120
+            while algo.restore_env_runners(group) != [2]:
+                assert monotonic() < deadline, "the algorithm did not restore the crashed runner"
+                sleep(0.1)
+
+        def restore_unbound(failure):
+            failure.touch()
+            restored = algo._counters["total_num_restored_workers"]
+            deadline = monotonic() + 120
+            while algo._counters["total_num_restored_workers"] == restored:
+                assert algo.restore_env_runners(group) == [], "an unbound runner was reported restored"
+                assert monotonic() < deadline, "Ray did not restart the crashed runner"
+                sleep(0.1)
+            failure.unlink()
+            assert group.num_healthy_remote_workers() == 1
+
+        crash_runner_2()
+        restore_unbound(dies_when_bound)
+        restore_runner_2()
+        crash_runner_2()
+        restore_unbound(binds_late)
+        # The late binding completes before the next restore's ping.
+        restore_runner_2()
+        assert group.num_healthy_remote_workers() == 2
+        before = served()
+        episode, = group.foreach_env_runner(
+            lambda runner: runner.sample(num_episodes=1)[0], remote_worker_ids=[2]
+        )
+        assert [now - then for now, then in zip(served(), before)] == [0, len(episode)]
+
+        def unbound(runner):
+            runner.make_module()
+            return expect_refusal(lambda: runner.sample(num_episodes=1), SamplingForwardError)
+
+        message, = group.foreach_env_runner(unbound, remote_worker_ids=[1])
+        assert "not been bound" in message
+
+        # Only the sampler's action forward goes to the learner: the unbound
+        # runner's module still acts on its own CPU, without a learner call.
+        before = served()
+        actions, = group.foreach_env_runner(
+            lambda runner: runner.module.forward_exploration({Columns.OBS: observations})[
+                Columns.ACTIONS
+            ],
+            remote_worker_ids=[1],
+        )
+        assert actions.shape == (1, 2) and served() == before
+
+        # Acting is never called from inside a learner group call, which
+        # reaches a learner through its `apply`. It fails instead of waiting
+        # for the call that holds the learner.
+        arrays = observation_arrays(observations)
+        for learner in algo.learner_group.foreach_learner(
+            lambda learner: ray.get_runtime_context().current_actor
+        ):
+            call = learner.get().apply.remote(lambda learner: learner.act(arrays, 5))
+            expect_refusal(lambda: ray.get(call, timeout=60), LearnerStateReentryError)
+    finally:
+        algo.stop()
+
+
+def check_acting_exclusion(scratch, native_config, binding, roots):
+    """Two runners act inside one learner at once, and an update waits for both.
+
+    Three runners share the learner, so it has three acting slots. While the
+    driver holds them, the learner keeps each acting request inside its
+    native candidate query until the driver releases that request. Runners 1
+    and 2 sample, and both their requests must be held at once. One runner is then
+    killed with its request still held, and an update is issued. The
+    learner's lock reports each thread that waits on it. Once the update
+    waits there, a new acting request arrives in the third slot and must
+    wait behind it. The
+    driver then releases the held requests one at a time. The update must
+    begin only after the end of both protected forwards, and the late
+    request only after the update.
+    """
+    directory = scratch / "acting_barrier"
+    directory.mkdir()
+    hold, armed = directory / "hold", directory / "armed"
+
+    def update_markers():
+        return sorted(path.name for path in directory.glob("update-*"))
+
+    class ReportingCondition(threading.Condition):
+        """The learner lock's condition, reporting each wait once armed."""
+
+        def __init__(self, role):
+            super().__init__()
+            self._role = role
+
+        def wait(self, timeout=None):
+            if armed.exists():
+                waiting = "writer" if getattr(self._role, "writer", False) else "reader"
+                (directory / f"{waiting}-waiting").touch()
+            return super().wait(timeout)
+
+    class BarrierLearner(CorrectionPPOTorchLearner):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            query = correction_module._native_candidates
+            forward = correction_learner.act
+            requests = itertools.count()
+            held = threading.local()
+
+            def held_query(*args):
+                if hold.exists():
+                    held.request = next(requests)
+                    (directory / f"inside-{held.request}").touch()
+                    while not (directory / f"release-{held.request}").exists():
+                        sleep(0.01)
+                return query(*args)
+
+            def protected_forward(*args, **kwargs):
+                result = forward(*args, **kwargs)
+                request = getattr(held, "request", None)
+                if request is not None:
+                    del held.request
+                    (directory / f"done-{request}").touch()
+                return result
+
+            def reporting_forward(actor, critic, observations, generator):
+                if generator.initial_seed() == LATE_SEED:
+                    (directory / f"late-after-{'-'.join(update_markers())}").touch()
+                return protected_forward(actor, critic, observations, generator)
+
+            correction_module._native_candidates = held_query
+            correction_learner.act = reporting_forward
+            self._role = threading.local()
+            self._state_exclusion._condition = ReportingCondition(self._role)
+
+        def apply(self, func, *args, **kwargs):
+            self._role.writer = True
+            try:
+                return super().apply(func, *args, **kwargs)
+            finally:
+                self._role.writer = False
+
+        def update(self, **kwargs):
+            inside = len(list(directory.glob("inside-*")))
+            done = len(list(directory.glob("done-*")))
+            (directory / f"update-{inside}-{done}").touch()
+            return super().update(**kwargs)
+
+    seed, _, _ = choose_run_seed(scratch / "corpus", native_config, roots)
+    blob_store = scratch / "exclusion_blobs"
+    blob_store.mkdir()
+    config = (
+        CorrectionPPOConfig()
+        .env_runners(num_env_runners=3, num_cpus_per_env_runner=0.5, rollout_fragment_length=1,
+                     sample_timeout_s=None)
+        .learners(learner_class=BarrierLearner, num_learners=1, num_cpus_per_learner=1,
+                  num_gpus_per_learner=0)
+        .training(train_batch_size_per_learner=3, minibatch_size=3, num_epochs=1)
+        .fault_tolerance(restart_failed_env_runners=True, delay_between_env_runner_restarts_s=0)
+        .debugging(seed=seed)
+        .checkpoint_provenance(blob_store=blob_store)
+        .place_sampling_forward(SamplingForward.LEARNER)
+    )
+    config.seal_sampling(
+        corpus_directory=scratch / "corpus", environment_config=native_config, curriculum=binding
+    )
+    storage = StorageContext(
+        storage_path=str(scratch), experiment_dir_name="correction", trial_dir_name="exclusion"
+    )
+    algo = CorrectionPPO(config=config, storage=storage)
+    try:
+        group = algo.env_runner_group
+        sample = lambda worker: group.foreach_env_runner(
+            lambda runner: runner.sample(num_episodes=1)[0], remote_worker_ids=[worker]
+        )
+        episodes = sample(1) + sample(2)
+        pids = group.foreach_env_runner(lambda runner: os.getpid())
+        (learner,) = [result.get() for result in algo.learner_group.foreach_learner(
+            lambda learner: ray.get_runtime_context().current_actor
+        )]
+        arrays = observation_arrays({
+            key: torch.from_numpy(np.array(column))[None] if key == "global"
+            else RaggedBatch([torch.from_numpy(np.array(column))])
+            for key, column in episodes[0].get_observations(0).items()
+        })
+
+        def wait_for(name, refusal):
+            deadline = monotonic() + 60
+            while not (directory / name).exists():
+                assert monotonic() < deadline, refusal
+                sleep(0.01)
+
+        hold.touch()
+        with ThreadPoolExecutor(3) as pool:
+            try:
+                sampling = [pool.submit(sample, worker) for worker in (1, 2)]
+                for request in (0, 1):
+                    wait_for(f"inside-{request}", "the runners' requests were not inside act at once")
+                # Later requests run without being held.
+                hold.unlink()
+                os.kill(pids[1], signal.SIGKILL)
+                armed.touch()
+                update = pool.submit(
+                    algo.learner_group.update, episodes=episodes,
+                    timesteps={NUM_ENV_STEPS_SAMPLED_LIFETIME: 0}, num_epochs=1,
+                )
+                wait_for("writer-waiting", "the update did not wait for the acting requests")
+                late = learner.act.remote(arrays, LATE_SEED)
+                wait_for("reader-waiting", "a request arriving after the update did not wait behind it")
+                for request in (0, 1):
+                    assert update_markers() == [], (
+                        f"the update ran while acting requests were inside act: {update_markers()}"
+                    )
+                    (directory / f"release-{request}").touch()
+                    wait_for(f"done-{request}", "a released acting request did not finish")
+            finally:
+                # Held requests would otherwise keep the pool from shutting down.
+                hold.unlink(missing_ok=True)
+                for request in (0, 1):
+                    (directory / f"release-{request}").touch()
+            update.result(timeout=120)
+            ray.get(late, timeout=120)
+            sampling[0].result(timeout=120)
+            sampling[1].result(timeout=120)
+        # update-{requests inside act}-{requests done} when the update began
+        assert update_markers() == ["update-2-2"], (
+            f"the update ran while acting requests were inside act: {update_markers()}"
+        )
+        late_markers = sorted(path.name for path in directory.glob("late-*"))
+        assert late_markers == ["late-after-update-2-2"], (
+            f"a request arriving after the waiting update ran before it: {late_markers}"
+        )
+    finally:
+        algo.stop()
 
 
 def check_checkpoint_refuses_other_corpus(config, native_config, checkpoint, storage, scratch):

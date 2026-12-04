@@ -10,6 +10,7 @@ from loomml.env.correction import CorrectionEnv
 from loomml.train import _corpus_codec as codec
 from loomml.train.corpus import CorrectionCorpus, Split
 
+from .acting import require_sampling_forward
 from .curriculum import CorrectionCurriculum, CurriculumStage
 from .cursors import call_episode_cursor
 from .memory import RUNNER_MEMORY, EpisodeSteps, RunnerFootprint
@@ -315,6 +316,10 @@ def _config_source(config):
 
 def require_sampling_source(config):
     """Check the seal against the source's manifests, root files, and receipt once."""
+    # Every learner group, learner and validated config is built through
+    # here, so the setting that a dict or saved state can carry is checked
+    # here too.
+    require_sampling_forward(config.sampling_forward)
     source = _config_source(config)
     if source not in _sealed_curricula:
         check_sampling_source(*source)

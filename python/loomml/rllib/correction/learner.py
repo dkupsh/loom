@@ -3,6 +3,7 @@
 from typing import NamedTuple
 
 import numpy as np
+import ray
 import torch
 import tree
 from ray.rllib.algorithms.ppo.ppo import (
@@ -19,6 +20,13 @@ from torch.nn import functional as F
 
 from loomml.env.correction import QUALITY_TARGET_PRESENT
 
+from .acting import (
+    ACTING_GROUP,
+    LearnerStateExclusion,
+    SamplingForward,
+    observation_tensors,
+    runners_per_learner,
+)
 from .connectors import (
     CorrectionTrainingInputError,
     PadPPOEpoch,
@@ -38,6 +46,7 @@ from .memory import (
     graph_size,
     select_rows,
 )
+from .module import act
 from .outcome_targets import COUNT_CHANNELS, OUTCOME_TARGETS, OutcomeChannel
 from .sampling import require_sampling_source
 from .training_state import (
@@ -199,6 +208,7 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
         require_sampling_source(config)
         configure_learner_allocator()
         super().__init__(config=config, **kwargs)
+        self._state_exclusion = LearnerStateExclusion()
         self._outcome_gradients = {}
         self._minibatch_rows = 0
         self._minibatch_counts = None
@@ -360,6 +370,47 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
             gpu_bytes=torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None,
         )
         return result if _no_metrics_reduce else self.metrics.reduce()
+
+    @classmethod
+    def actor_concurrency_groups(cls, config):
+        """One acting slot per runner this learner serves.
+
+        Each request's native candidate query runs on the learner's host
+        while the others score, so concurrent requests overlap on as many
+        CPUs as the learner has.
+        """
+        slots = 1
+        if config.sampling_forward is SamplingForward.LEARNER:
+            slots = runners_per_learner(config.num_env_runners, config.num_learners)
+        return {ACTING_GROUP: slots}
+
+    def apply(self, func, *args, **kwargs):
+        # Every call the learner group makes on a remote learner, by name or
+        # by function, arrives here: an update, a weight or state install, a
+        # restore, a module change or a state read. It changes or reads the
+        # learner's state as a whole, so it runs apart from acting requests.
+        with self._state_exclusion.changing_state():
+            return super().apply(func, *args, **kwargs)
+
+    @ray.method(concurrency_group=ACTING_GROUP)
+    def act(self, observations, seed):
+        """Act for an env runner with this learner's module on its device.
+
+        Acting requests run concurrently with each other and never with a
+        learner group call, so each runs whole under one set of weights,
+        including a request whose runner has died. It is never called from
+        inside a learner group call, which holds the learner's state; such a
+        call fails with `LearnerStateReentryError`. Each reads the module's
+        weights under no-grad with its own generator. It runs under the
+        learner's allocator limit and frees what it allocates.
+        """
+        with self._state_exclusion.acting():
+            module = self.module[DEFAULT_MODULE_ID].unwrapped()
+            with torch.no_grad():
+                return act(
+                    module.actor, module.critic, observation_tensors(observations),
+                    torch.Generator().manual_seed(seed),
+                )
 
     @property
     def minibatch_scale(self):
