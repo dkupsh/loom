@@ -2,6 +2,7 @@
 
 from collections import Counter
 from contextlib import contextmanager
+from copy import deepcopy
 import gc
 import os
 import time
@@ -556,7 +557,13 @@ def check_one_pass_rebuilt(config, episodes, scratch):
         print("Each learner refused another minibatch size and ignored an installed filter", flush=True)
         for result in group.foreach_learner(_track_pass_lifetimes):
             result.get()
-        group.update(episodes=episodes, shuffle_batch_per_epoch=False)
+        # The direct updates moved the learners' weights, so the tracked pass
+        # trains copies stamped as acted with the weights they now hold.
+        current = group.weights_digest()
+        tracked = deepcopy(episodes)
+        for episode in tracked:
+            episode.custom_data[ACTING_WEIGHTS] = current
+        group.update(episodes=tracked, shuffle_batch_per_epoch=False)
         receipts = [result.get() for result in group.foreach_learner(_pass_lifetimes)]
 
         # A checkpoint saved with a filter on the group and on its learners

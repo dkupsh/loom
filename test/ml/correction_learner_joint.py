@@ -652,6 +652,7 @@ def check_refusal_before_any_step(config):
     batch before that step."""
     mid = DEFAULT_MODULE_ID
     memory, compute = actor_cases()
+    config = config.copy(copy_frozen=False).training(minibatch_size=2)
     learner = config.build_learner(spaces={mid: (OBSERVATION_SPACE, ACTION_SPACE)})
     module = learner.module[mid].unwrapped()
     # The first minibatch holds the small rows, the second the large ones.
@@ -670,7 +671,7 @@ def check_refusal_before_any_step(config):
     with patch("loomml.rllib.correction.memory._device_capacity",
                side_effect=lambda device: (total, allocated_update_bytes(learner))):
         try:
-            learner.update(episodes=deepcopy(episodes), minibatch_size=2, num_epochs=2,
+            learner.update(episodes=deepcopy(episodes), num_epochs=2,
                            timesteps={NUM_ENV_STEPS_SAMPLED_LIFETIME: 50_000})
         except LearnerMemoryError as error:
             assert "a training pass over a row" in str(error), error
@@ -686,6 +687,7 @@ def check_partial_update_is_terminal(config):
     """An update that fails after an optimizer step leaves the learner unusable."""
     mid = DEFAULT_MODULE_ID
     memory, compute = actor_cases()
+    config = config.copy(copy_frozen=False).training(minibatch_size=2)
     learner = config.build_learner(spaces={mid: (OBSERVATION_SPACE, ACTION_SPACE)})
     module = learner.module[mid].unwrapped()
     episodes = [
@@ -693,7 +695,7 @@ def check_partial_update_is_terminal(config):
         sample_episode(module, compute, [0.1, 0.4], 0.5, episode_index=1),
     ]
     timesteps = {NUM_ENV_STEPS_SAMPLED_LIFETIME: 50_000}
-    learner.update(episodes=deepcopy(episodes), minibatch_size=2, num_epochs=1,
+    learner.update(episodes=deepcopy(episodes), num_epochs=1,
                    timesteps=timesteps)
     # Each step's gradients are released before the next forward pass.
     assert all(param.grad is None for param in module.parameters())
@@ -708,7 +710,7 @@ def check_partial_update_is_terminal(config):
 
     with patch.object(learner, "compute_loss_for_module", side_effect=fail_second):
         try:
-            learner.update(episodes=deepcopy(episodes), minibatch_size=2, num_epochs=1,
+            learner.update(episodes=deepcopy(episodes), num_epochs=1,
                            timesteps=timesteps)
         except RuntimeError as error:
             assert "injected after the first step" in str(error), error
@@ -716,9 +718,9 @@ def check_partial_update_is_terminal(config):
             raise AssertionError("the injected failure did not end the update")
     # Neither a later update nor a checkpoint can start from the partial update.
     for attempt in (
-        lambda: learner.update(episodes=deepcopy(episodes), minibatch_size=2, num_epochs=1,
+        lambda: learner.update(episodes=deepcopy(episodes), num_epochs=1,
                                timesteps=timesteps),
-        lambda: learner.update(episodes=deepcopy(episodes), minibatch_size=2, num_epochs=1,
+        lambda: learner.update(episodes=deepcopy(episodes), num_epochs=1,
                                timesteps=timesteps),
         learner.get_state,
     ):
