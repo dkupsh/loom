@@ -58,7 +58,6 @@ enum class Reason {
   SignatureMismatch,
   ProvenInfeasible,
   ProofNotEstablished,
-  MemoryOccurrenceAssignmentBudgetExceeded,
   Interrupted,
   EmptyGraphCover,
   ForeignGraphReference,
@@ -69,6 +68,8 @@ enum class Reason {
   CandidateFinalizationFailed,
   CandidateImportFailed,
   ConstraintPublicationFailed,
+  // Appended so the existing Python enum values stay stable.
+  MemoryOccurrenceAssignmentBudgetExceeded,
 };
 
 struct Failure {
@@ -418,8 +419,6 @@ void bindCorpus(nb::module_ &core) {
       .value("SignatureMismatch", Reason::SignatureMismatch)
       .value("ProvenInfeasible", Reason::ProvenInfeasible)
       .value("ProofNotEstablished", Reason::ProofNotEstablished)
-      .value("MemoryOccurrenceAssignmentBudgetExceeded",
-             Reason::MemoryOccurrenceAssignmentBudgetExceeded)
       .value("Interrupted", Reason::Interrupted)
       .value("EmptyGraphCover", Reason::EmptyGraphCover)
       .value("ForeignGraphReference", Reason::ForeignGraphReference)
@@ -429,8 +428,9 @@ void bindCorpus(nb::module_ &core) {
       .value("MatchRowDerivationFailed", Reason::MatchRowDerivationFailed)
       .value("CandidateFinalizationFailed", Reason::CandidateFinalizationFailed)
       .value("CandidateImportFailed", Reason::CandidateImportFailed)
-      .value("ConstraintPublicationFailed",
-             Reason::ConstraintPublicationFailed);
+      .value("ConstraintPublicationFailed", Reason::ConstraintPublicationFailed)
+      .value("MemoryOccurrenceAssignmentBudgetExceeded",
+             Reason::MemoryOccurrenceAssignmentBudgetExceeded);
   nb::class_<Failure>(module, "Failure")
       .def_ro("owner", &Failure::owner)
       .def_ro("reason", &Failure::reason)

@@ -66,9 +66,10 @@ materializeTechMappingCandidate(const TechMappingGenerationInputs &inputs,
                                 llvm::ArrayRef<const TechMatchRow *> rows);
 
 /// `memoryAssignmentBudgetExceeded` reports that one memory-occurrence supply
-/// check stopped at its fixed assignment-trial budget. The search stops there:
-/// any covers already collected are not a complete answer and the cover in
-/// question is neither admitted nor proven infeasible.
+/// check stopped at its fixed assignment-trial budget before the requested
+/// cover quota was filled. The search stops there: the covers already
+/// collected are verified, the cover in question is neither admitted nor
+/// proven infeasible, and the rest of the stream is not established.
 struct TechCoverSearchResult final {
   std::vector<std::vector<const TechMatchRow *>> covers;
   bool exhausted = true;

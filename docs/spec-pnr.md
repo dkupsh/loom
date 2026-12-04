@@ -276,11 +276,15 @@ placements already made. The budget is a semantic constant, not a resolved
 configuration, so the same check stops at the same trial on every host and
 thread count. A check that reaches it reports
 `AssignmentSearchBudgetExceeded`, which is not an infeasibility proof. Tech
-cover search stops at that check and the invocation is
-`Incomplete(MemoryOccurrenceAssignmentBudgetExceeded)` with no candidate;
-corpus population records the pair under that reason. Root-supply admission of
-a materialized TechMapping reports the same check as an undecided disposition,
-and the root-complete generator then cannot complete its frontier.
+cover search stops at that check. Covers verified before it stay published:
+the invocation then generates them with `SemanticLimitReached` and the typed
+budget detail. Without one, the invocation is
+`Incomplete(MemoryOccurrenceAssignmentBudgetExceeded)`, and corpus population
+records the pair under that reason. A stop while looking ahead past an
+already filled candidate quota leaves nothing requested undecided and reports
+no budget detail. Root-supply admission of a materialized TechMapping reports
+the same check as an undecided disposition. The TechMapping DSE adapters keep
+their generic incomplete reason and add the `SearchBudgetExceeded` cause.
 
 ### Spatial PnR
 

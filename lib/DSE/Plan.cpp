@@ -777,15 +777,18 @@ public:
     return CompletedDsePlanExecution(digest);
   }
 
-  static llvm::Error
-  appendGenerate(CompletedDsePlanExecution &completed,
-                 GenerateInvocationRecord invocation,
-                 GenerateInvocationWorkSummary workSummary,
-                 std::optional<std::vector<std::uint8_t>> feedback,
-                 bool dispatched, CandidateLineages inputLineages) {
-    return completed.appendGenerate(std::move(invocation),
-                                    std::move(workSummary), std::move(feedback),
-                                    dispatched, std::move(inputLineages));
+  static llvm::Error appendGenerate(CompletedDsePlanExecution &completed,
+                                    GenerateInvocationRecord invocation,
+                                    GenerateInvocationWorkSummary workSummary,
+                                    CandidateGeneratorProviderResult &result,
+                                    CandidateLineages inputLineages) {
+    const auto *incomplete =
+        std::get_if<IncompleteCandidateGeneratorResult>(&result.outcome);
+    return completed.appendGenerate(
+        std::move(invocation), std::move(workSummary),
+        std::move(result.ownerFeedback),
+        incomplete ? incomplete->cause : std::nullopt, result.dispatched,
+        std::move(inputLineages));
   }
 
   static void
@@ -1132,16 +1135,28 @@ bool CompletedDsePlanExecution::generateInvocationWasDispatched(
   return ordinal < generateDispatched_.size() && generateDispatched_[ordinal];
 }
 
+std::optional<CandidateGeneratorIncompleteCause>
+CompletedDsePlanExecution::generateInvocationIncompleteCause(
+    std::size_t ordinal) const {
+  return ordinal < generateIncompleteCauses_.size()
+             ? generateIncompleteCauses_[ordinal]
+             : std::nullopt;
+}
+
 llvm::Error CompletedDsePlanExecution::appendGenerate(
     GenerateInvocationRecord invocation,
     GenerateInvocationWorkSummary workSummary,
-    std::optional<std::vector<std::uint8_t>> feedback, bool dispatched,
-    CandidateLineages inputLineages) {
+    std::optional<std::vector<std::uint8_t>> feedback,
+    std::optional<CandidateGeneratorIncompleteCause> incompleteCause,
+    bool dispatched, CandidateLineages inputLineages) {
   if (invocation.planNodeOrdinal != nodeOutputs_.size())
     return invalid("Generate invocation ordinal does not follow plan order");
   if (invocation.incompleteReason && invocation.infeasibilityProof)
     return invalid("Generate invocation has both incomplete and "
                    "ProvenInfeasible outcomes");
+  if (incompleteCause && !invocation.incompleteReason)
+    return invalid("Generate invocation has an incomplete cause without an "
+                   "incomplete outcome");
   if (workSummary.planNodeOrdinal != invocation.planNodeOrdinal)
     return invalid("Generate work summary names a different plan node");
   if (llvm::Error error = validateCandidateGeneratorWorkSummary(
@@ -1153,6 +1168,7 @@ llvm::Error CompletedDsePlanExecution::appendGenerate(
   generateInvocations_.push_back(std::move(invocation));
   generateWorkSummaries_.push_back(std::move(workSummary));
   generateDispatched_.push_back(dispatched);
+  generateIncompleteCauses_.push_back(incompleteCause);
   if (feedback)
     generateFeedback_.push_back({planNodeOrdinal, std::move(*feedback)});
   nodeOutputs_.push_back(
@@ -1198,6 +1214,16 @@ IncompleteDsePlanExecution::incompleteGenerateInvocation() const {
       });
   return found == availableExecution_.generateInvocations().end() ? nullptr
                                                                   : &*found;
+}
+
+std::optional<CandidateGeneratorIncompleteCause>
+IncompleteDsePlanExecution::incompleteGenerateCause() const {
+  const GenerateInvocationRecord *invocation = incompleteGenerateInvocation();
+  if (!invocation)
+    return std::nullopt;
+  return availableExecution_.generateInvocationIncompleteCause(
+      static_cast<std::size_t>(
+          invocation - availableExecution_.generateInvocations().data()));
 }
 
 const GenerateInvocationWorkSummary *
@@ -1482,8 +1508,8 @@ llvm::Expected<DsePlanExecutionOutcome> detail::executeDsePlanWithWorkExecutor(
               task.planNodeOrdinal, std::move(result.workSummary)};
           if (llvm::Error error = DsePlanExecutionBuilder::appendGenerate(
                   completed, std::move(invocationRecord),
-                  std::move(workSummary), std::move(result.ownerFeedback),
-                  result.dispatched, std::move(taskInputLineages[taskIndex])))
+                  std::move(workSummary), result,
+                  std::move(taskInputLineages[taskIndex])))
             return std::move(error);
           if (canContinue(incomplete->reason)) {
             if (!retainedIncompleteness)
@@ -1511,8 +1537,8 @@ llvm::Expected<DsePlanExecutionOutcome> detail::executeDsePlanWithWorkExecutor(
               task.planNodeOrdinal, std::move(result.workSummary)};
           if (llvm::Error error = DsePlanExecutionBuilder::appendGenerate(
                   completed, std::move(invocationRecord),
-                  std::move(workSummary), std::move(result.ownerFeedback),
-                  result.dispatched, std::move(taskInputLineages[taskIndex])))
+                  std::move(workSummary), result,
+                  std::move(taskInputLineages[taskIndex])))
             return std::move(error);
           continue;
         }
@@ -1529,8 +1555,7 @@ llvm::Expected<DsePlanExecutionOutcome> detail::executeDsePlanWithWorkExecutor(
             task.planNodeOrdinal, std::move(result.workSummary)};
         if (llvm::Error error = DsePlanExecutionBuilder::appendGenerate(
                 completed, std::move(invocationRecord), std::move(workSummary),
-                std::move(result.ownerFeedback), result.dispatched,
-                std::move(taskInputLineages[taskIndex])))
+                result, std::move(taskInputLineages[taskIndex])))
           return std::move(error);
       }
       if (blockingIncompleteness)
@@ -1595,8 +1620,7 @@ llvm::Expected<DsePlanExecutionOutcome> detail::executeDsePlanWithWorkExecutor(
             std::move(result->workSummary)};
         if (llvm::Error error = DsePlanExecutionBuilder::appendGenerate(
                 completed, std::move(invocationRecord), std::move(workSummary),
-                std::move(result->ownerFeedback), result->dispatched,
-                std::move(inputLineages)))
+                *result, std::move(inputLineages)))
           return std::move(error);
         if (canContinue(incomplete->reason)) {
           if (!retainedIncompleteness)
@@ -1626,8 +1650,7 @@ llvm::Expected<DsePlanExecutionOutcome> detail::executeDsePlanWithWorkExecutor(
             std::move(result->workSummary)};
         if (llvm::Error error = DsePlanExecutionBuilder::appendGenerate(
                 completed, std::move(invocationRecord), std::move(workSummary),
-                std::move(result->ownerFeedback), result->dispatched,
-                std::move(inputLineages)))
+                *result, std::move(inputLineages)))
           return std::move(error);
         continue;
       }
@@ -1645,8 +1668,7 @@ llvm::Expected<DsePlanExecutionOutcome> detail::executeDsePlanWithWorkExecutor(
           std::move(result->workSummary)};
       if (llvm::Error error = DsePlanExecutionBuilder::appendGenerate(
               completed, std::move(invocationRecord), std::move(workSummary),
-              std::move(result->ownerFeedback), result->dispatched,
-              std::move(inputLineages)))
+              *result, std::move(inputLineages)))
         return std::move(error);
       continue;
     }

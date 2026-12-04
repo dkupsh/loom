@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -373,6 +374,13 @@ encodeRecord(const DseRunKey &runKey, const WorkUnitKey &workUnit,
       },
       result.outcome);
   encodeWorkSummary(encoder, result.workSummary);
+  // The optional incomplete cause trails the record by its canonical
+  // spelling; a record without one ends after the work summary.
+  if (const auto *incomplete =
+          std::get_if<IncompleteCandidateGeneratorResult>(&result.outcome))
+    if (incomplete->cause)
+      encoder.text(
+          candidateGeneratorIncompleteCauseSpelling(*incomplete->cause));
   return encoder.take();
 }
 
@@ -454,12 +462,22 @@ decodeRecord(llvm::ArrayRef<std::uint8_t> bytes, const DseRunKey &runKey,
   auto workSummary = decodeWorkSummary(decoder);
   if (!workSummary)
     return workSummary.takeError();
+  std::optional<CandidateGeneratorIncompleteCause> incompleteCause;
+  if (incompleteReason && !decoder.empty()) {
+    auto spelling = decoder.text("incomplete outcome cause");
+    if (!spelling)
+      return spelling.takeError();
+    incompleteCause = parseCandidateGeneratorIncompleteCause(*spelling);
+    if (!incompleteCause)
+      return invalid("incomplete outcome cause is unknown");
+  }
   if (!decoder.empty())
     return invalid("recovery record has trailing bytes");
   if (incompleteReason)
     return CandidateGeneratorProviderResult{
         IncompleteCandidateGeneratorResult{
-            *incompleteReason, std::move(*outputs), std::move(*lineage)},
+            *incompleteReason, std::move(*outputs), std::move(*lineage),
+            incompleteCause},
         std::move(*workSummary)};
   if (infeasibilityProof)
     return CandidateGeneratorProviderResult{

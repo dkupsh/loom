@@ -108,6 +108,11 @@ struct GeneratedTechMappings final {
   TechMappingGenerationTermination termination;
   TechMappingGenerationAccounting accounting;
   TechMappingGenerationFeedback feedback = {};
+  /// Set only with SemanticLimitReached: the published candidates are
+  /// verified, and the rest of the requested stream stopped at a
+  /// memory-occurrence check that reached
+  /// spatialMemoryOccurrenceAssignmentTrialBudget.
+  bool memoryAssignmentBudgetExceeded = false;
 };
 
 struct ProvenInfeasibleTechMapping final {
@@ -118,8 +123,8 @@ struct ProvenInfeasibleTechMapping final {
 /// Neither reason is an infeasibility proof.
 /// MemoryOccurrenceAssignmentBudgetExceeded records that one exact
 /// memory-occurrence supply check stopped at
-/// spatialMemoryOccurrenceAssignmentTrialBudget; the invocation then stops and
-/// publishes no candidate.
+/// spatialMemoryOccurrenceAssignmentTrialBudget before any candidate was
+/// verified.
 enum class IncompleteTechMappingGenerationReason : std::uint8_t {
   ProofNotEstablished,
   MemoryOccurrenceAssignmentBudgetExceeded,
@@ -228,6 +233,11 @@ struct TechMappingCandidateEnumerationResult final {
   std::uint64_t visitedCandidates = 0;
   std::optional<TechMappingInterruptionSnapshot> interruption;
   TechMappingGenerationFeedback feedback = {};
+  /// Set only with SemanticLimitReached when the stream, after its visited
+  /// candidates, stopped at a memory-occurrence check that reached
+  /// spatialMemoryOccurrenceAssignmentTrialBudget rather than at a visitor
+  /// stop or a semantic evaluation bound.
+  bool memoryAssignmentBudgetExceeded = false;
 };
 
 /// Materializes and visits the canonical TechMapping stream until its domain,

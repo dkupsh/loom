@@ -41,6 +41,9 @@
 
 namespace {
 
+constexpr llvm::StringLiteral memoryAssignmentBudgetExceededSpelling =
+    "memory-occurrence-assignment-budget-exceeded";
+
 llvm::cl::opt<std::string>
     inputPath(llvm::cl::Positional, llvm::cl::desc("<canonical Dataflow MLIR>"),
               llvm::cl::Required);
@@ -173,6 +176,8 @@ generatedReport(const loom::mapping::GeneratedTechMappings &generated,
               loom::mapping::TechMappingGenerationTermination::SearchExhausted
           ? "search-exhausted"
           : "semantic-limit-reached";
+  if (generated.memoryAssignmentBudgetExceeded)
+    result["incomplete_reason"] = memoryAssignmentBudgetExceededSpelling;
   result["accounting"] = accounting(generated.accounting);
   appendFeedback(result, generated.feedback);
   result["candidate_count"] = generated.candidates.size();
@@ -239,7 +244,7 @@ outcomeReport(const loom::mapping::TechMappingGenerationOutcome &outcome,
       break;
     case loom::mapping::IncompleteTechMappingGenerationReason::
         MemoryOccurrenceAssignmentBudgetExceeded:
-      result["reason"] = "memory-occurrence-assignment-budget-exceeded";
+      result["reason"] = memoryAssignmentBudgetExceededSpelling;
       break;
     }
     result["accounting"] = accounting(incomplete->accounting);

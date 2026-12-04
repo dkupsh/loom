@@ -1179,6 +1179,7 @@ TechCoverSearchResult searchTechMatchCovers(
       return result;
     }
     if (frontier.memoryAssignmentBudgetExceeded) {
+      result.covers = std::move(frontier.covers);
       result.exhausted = false;
       result.memoryAssignmentBudgetExceeded = true;
       return result;
@@ -1263,6 +1264,13 @@ TechCoverSearchResult searchTechMatchCovers(
   pending.push(initial);
   std::set<SparseProductIndex> visited{{}};
   std::uint64_t fullSupplyChecks = 0;
+  // Covers admitted before a budget stop stay verified. A stop while looking
+  // ahead past the requested quota leaves no requested cover undecided.
+  const auto stopAtMemoryAssignmentBudget = [&] {
+    result.exhausted = false;
+    result.memoryAssignmentBudgetExceeded = result.covers.size() < coverLimit;
+    return result;
+  };
   while (!pending.empty()) {
     if (executionControl.stopRequested()) {
       result.exhausted = false;
@@ -1304,11 +1312,8 @@ TechCoverSearchResult searchTechMatchCovers(
       const SpatialMemoryOccurrenceSupplyAnalysis supply =
           analyzeMemoryOccurrenceSupply(currentCover, accounting,
                                         MemorySupplyCheckScope::FullCover);
-      if (supply.budgetExceeded()) {
-        result.exhausted = false;
-        result.memoryAssignmentBudgetExceeded = true;
-        return result;
-      }
+      if (supply.budgetExceeded())
+        return stopAtMemoryAssignmentBudget();
       supplyAdmissible = supply.admissible();
       if (!supplyAdmissible)
         emitMemorySupplyRejection(fullSupplyChecks - 1, currentCover, supply);
@@ -1332,11 +1337,8 @@ TechCoverSearchResult searchTechMatchCovers(
           return result;
         }
         if (advance.kind ==
-            ComponentAdvanceKind::MemoryAssignmentBudgetExceeded) {
-          result.exhausted = false;
-          result.memoryAssignmentBudgetExceeded = true;
-          return result;
-        }
+            ComponentAdvanceKind::MemoryAssignmentBudgetExceeded)
+          return stopAtMemoryAssignmentBudget();
         if (lazy.cursor->truncated())
           result.exhausted = false;
         if (advance.kind == ComponentAdvanceKind::Exhausted)

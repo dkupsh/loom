@@ -366,11 +366,6 @@ generateTechMappings(const TechMappingGenerationInputs &inputs) {
     outcome.feedback = std::move(search.feedback);
     return finish(TechMappingGenerationOutcome(std::move(outcome)));
   }
-  if (search.memoryAssignmentBudgetExceeded)
-    return finish(TechMappingGenerationOutcome(IncompleteTechMappingGeneration{
-        IncompleteTechMappingGenerationReason::
-            MemoryOccurrenceAssignmentBudgetExceeded,
-        accounting, std::move(search.feedback)}));
   for (const auto &cover : search.covers) {
     if (inputs.executionControl.stopRequested()) {
       auto outcome =
@@ -416,6 +411,12 @@ generateTechMappings(const TechMappingGenerationInputs &inputs) {
         std::move(candidates),
         exhausted ? TechMappingGenerationTermination::SearchExhausted
                   : TechMappingGenerationTermination::SemanticLimitReached,
+        accounting, std::move(search.feedback),
+        search.memoryAssignmentBudgetExceeded}));
+  if (search.memoryAssignmentBudgetExceeded)
+    return finish(TechMappingGenerationOutcome(IncompleteTechMappingGeneration{
+        IncompleteTechMappingGenerationReason::
+            MemoryOccurrenceAssignmentBudgetExceeded,
         accounting, std::move(search.feedback)}));
   if (exhausted)
     return finish(TechMappingGenerationOutcome(
@@ -470,12 +471,6 @@ enumerateTechMappingCandidates(
             TechMappingInterruptionStage::CoverSearch, accounting, std::nullopt,
             search.covers.empty() ? domain->actors.size() : 0, 0, resources),
         std::move(search.feedback)};
-  // A memory-occurrence budget stop leaves the stream incomplete without an
-  // infeasibility proof; no partial cover list is visited.
-  if (search.memoryAssignmentBudgetExceeded)
-    return TechMappingCandidateEnumerationResult{
-        TechMappingGenerationTermination::SemanticLimitReached, accounting, 0,
-        std::nullopt, std::move(search.feedback)};
   std::set<ArtifactRootReference, decltype(&artifactRootReferenceLess)> seen(
       artifactRootReferenceLess);
   std::uint64_t visited = 0;
@@ -519,7 +514,11 @@ enumerateTechMappingCandidates(
   return TechMappingCandidateEnumerationResult{
       exhausted ? TechMappingGenerationTermination::SearchExhausted
                 : TechMappingGenerationTermination::SemanticLimitReached,
-      accounting, visited, std::nullopt, std::move(search.feedback)};
+      accounting,
+      visited,
+      std::nullopt,
+      std::move(search.feedback),
+      search.memoryAssignmentBudgetExceeded && !visitorStopped};
 }
 
 } // namespace loom::mapping

@@ -62,6 +62,24 @@ llvm::StringRef candidateGeneratorIncompleteReasonSpelling(
   llvm_unreachable("unknown candidate-generator incomplete reason");
 }
 
+llvm::StringRef candidateGeneratorIncompleteCauseSpelling(
+    CandidateGeneratorIncompleteCause cause) {
+  switch (cause) {
+  case CandidateGeneratorIncompleteCause::SearchBudgetExceeded:
+    return "search_budget_exceeded";
+  }
+  llvm_unreachable("unknown candidate-generator incomplete cause");
+}
+
+std::optional<CandidateGeneratorIncompleteCause>
+parseCandidateGeneratorIncompleteCause(llvm::StringRef spelling) {
+  for (const CandidateGeneratorIncompleteCause cause :
+       {CandidateGeneratorIncompleteCause::SearchBudgetExceeded})
+    if (spelling == candidateGeneratorIncompleteCauseSpelling(cause))
+      return cause;
+  return std::nullopt;
+}
+
 namespace {
 
 std::vector<const CandidateGeneratorDescriptor *> &descriptors() {

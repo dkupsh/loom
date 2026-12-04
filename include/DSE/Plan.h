@@ -273,6 +273,11 @@ public:
   /// means the result was recovered/imported without dispatching provider work
   /// in this execution.
   bool generateInvocationWasDispatched(std::size_t ordinal) const;
+  /// The optional typed cause of an incomplete invocation, aligned with
+  /// generateInvocations(). It refines, and never replaces, the invocation's
+  /// incompleteReason.
+  std::optional<CandidateGeneratorIncompleteCause>
+  generateInvocationIncompleteCause(std::size_t ordinal) const;
   llvm::ArrayRef<GenerateInvocationWorkSummary> generateWorkSummaries() const {
     return generateWorkSummaries_;
   }
@@ -320,10 +325,12 @@ private:
 
   explicit CompletedDsePlanExecution(ComponentViewDigest digest)
       : resolvedDseConfigViewDigest_(digest) {}
-  llvm::Error appendGenerate(GenerateInvocationRecord invocation,
-                             GenerateInvocationWorkSummary workSummary,
-                             std::optional<std::vector<std::uint8_t>> feedback,
-                             bool dispatched, CandidateLineages inputLineages);
+  llvm::Error appendGenerate(
+      GenerateInvocationRecord invocation,
+      GenerateInvocationWorkSummary workSummary,
+      std::optional<std::vector<std::uint8_t>> feedback,
+      std::optional<CandidateGeneratorIncompleteCause> incompleteCause,
+      bool dispatched, CandidateLineages inputLineages);
   void
   appendPromote(std::vector<std::vector<ArtifactRootReference>> outputBindings,
                 CandidateLineages candidateLineages,
@@ -338,6 +345,8 @@ private:
   std::vector<GenerateInvocationWorkSummary> generateWorkSummaries_;
   std::vector<GenerateInvocationFeedback> generateFeedback_;
   std::vector<bool> generateDispatched_;
+  std::vector<std::optional<CandidateGeneratorIncompleteCause>>
+      generateIncompleteCauses_;
   ComponentViewDigest resolvedDseConfigViewDigest_;
 
   friend class DsePlanExecutionBuilder;
@@ -380,6 +389,9 @@ public:
   retainedOutput(std::size_t outputSlotOrdinal) const;
   const GenerateInvocationRecord *incompleteGenerateInvocation() const;
   const GenerateInvocationWorkSummary *incompleteGenerateWorkSummary() const;
+  /// The typed cause the incomplete Generate invocation reported, if any.
+  std::optional<CandidateGeneratorIncompleteCause>
+  incompleteGenerateCause() const;
 
 private:
   IncompleteDsePlanExecution(std::uint64_t nodeOrdinal,
