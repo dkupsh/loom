@@ -18,6 +18,11 @@ namespace loom::pnr {
 namespace detail {
 class SpatialMemoryConstraintScratch;
 class SpatialPlacementDistance;
+
+struct SpatialPlacementDistanceFilter final {
+  SpatialPlacementDistance *distance = nullptr;
+  std::uint32_t maximum = 0;
+};
 }
 
 class FrozenSpatialPnrProblem;
@@ -31,10 +36,9 @@ public:
   SpatialActionDomainScratch();
   ~SpatialActionDomainScratch();
 
-  llvm::Error
-  prepare(const FrozenSpatialPnrProblem &problem,
-          std::optional<std::uint32_t> maximumDistance = std::nullopt);
-  llvm::Error rebuild(const SpatialCandidateState &candidate);
+  llvm::Error prepare(const FrozenSpatialPnrProblem &problem);
+  llvm::Error rebuild(const SpatialCandidateState &candidate,
+                      detail::SpatialPlacementDistanceFilter distance = {});
   /// Rebuilds only the projection state one committed Action can invalidate:
   /// the relation loads and realization segments the changed decisions'
   /// relation values touch, the transport segments of the touched logical
@@ -45,7 +49,8 @@ public:
       const SpatialCandidateState &candidate,
       llvm::ArrayRef<std::pair<SpatialCandidateScratch::DecisionKind, PnrIndex>>
           changedDecisions,
-      llvm::ArrayRef<PnrIndex> touchedLogicalNets);
+      llvm::ArrayRef<PnrIndex> touchedLogicalNets,
+      detail::SpatialPlacementDistanceFilter distance = {});
 
   SpatialActionProposalDomain view() const;
   llvm::Expected<std::optional<SpatialMappingAction>>
@@ -54,9 +59,6 @@ public:
   std::uint64_t movableDecisionCount() const;
   llvm::ArrayRef<PnrIndex> currentRelationChoices() const {
     return relationChoices_;
-  }
-  detail::SpatialPlacementDistance *placementDistance() const {
-    return placementDistance_.get();
   }
   std::uint64_t selectableMovableDecisionCount(
       const ResolvedPnrActionProposalPolicy &policy,
@@ -81,8 +83,10 @@ private:
   llvm::Error appendRealizationRange(std::size_t offset);
   llvm::Error appendTransportRange(std::size_t offset);
   llvm::Error appendResourceRange(std::size_t offset);
-  llvm::Error emitRealizationSegment(const SpatialCandidateState &candidate,
-                                     PnrIndex decision);
+  llvm::Error
+  emitRealizationSegment(const SpatialCandidateState &candidate,
+                         PnrIndex decision,
+                         detail::SpatialPlacementDistanceFilter distance);
   llvm::Error emitTransportNetSegment(const SpatialCandidateState &candidate,
                                       PnrIndex logicalNet);
   llvm::Error emitTransportWitnessTail(const SpatialCandidateState &candidate,
@@ -140,8 +144,6 @@ private:
   std::uint64_t affectedEpoch_ = 0;
   bool segmentsValid_ = false;
   const FrozenSpatialPnrProblem *preparedProblem_ = nullptr;
-  std::unique_ptr<detail::SpatialPlacementDistance> placementDistance_;
-  std::optional<std::uint32_t> maximumDistance_;
 };
 
 } // namespace loom::pnr

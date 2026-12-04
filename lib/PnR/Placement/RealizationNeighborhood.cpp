@@ -152,7 +152,7 @@ sampleExchange(const FrozenSpatialPnrProblem &problem,
     for (PnrIndex local = 0; local < count; ++local) {
       if (!(donorOf(problem, recipient, local) == donor))
         continue;
-      if (distance &&
+      if (maximumDistance &&
           !distance->within(
               placementVertex(bindings, *distance, recipient,
                               current[recipient]),
@@ -323,6 +323,7 @@ loom::pnr::detail::proposeSpatialNeighborhood(
     const ResolvedPnrActionProposalPolicy &policy,
     const SpatialAnnealingAlgorithm *algorithm,
     DeterministicPnrRandomStream &stream, ExecutionControlView executionControl,
+    SpatialPlacementDistance *distance,
     std::optional<std::uint64_t> currentTemperature,
     std::uint64_t initialTemperature, std::uint64_t minimumTemperature) {
   if (!selectsCompositeRealizationNeighborhood(algorithm)) {
@@ -367,9 +368,12 @@ loom::pnr::detail::proposeSpatialNeighborhood(
     if (*arity == 0)
       return selectSingle(view.realizationAnchors, view.realizationChoices,
                           stream);
-    return sampleExchange(problem, current, eligible, *arity + 1,
-                          domain.placementDistance(), swap->maximumDistance,
-                          stream);
+    if (swap->maximumDistance && !distance)
+      return llvm::createStringError(
+          std::errc::invalid_argument,
+          "Spatial finite exchange has no distance projection");
+    return sampleExchange(problem, current, eligible, *arity + 1, distance,
+                          swap->maximumDistance, stream);
   }
 
   const auto &unbinding = std::get<SpatialUnbindingAnnealing>(*algorithm);

@@ -454,8 +454,18 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
   }
   const auto *options = policy.search.spatialAnnealingOptions();
   const auto *algorithm = options ? &options->algorithm : nullptr;
-  if (llvm::Error error = actionDomain_.prepare(
-          problem, detail::spatialMovementDistance(algorithm)))
+  std::optional<detail::SpatialPlacementDistance> placementDistance;
+  detail::SpatialPlacementDistanceFilter distanceFilter;
+  if (const auto maximumDistance = detail::spatialMovementDistance(algorithm);
+      maximumDistance &&
+      annealingSearch.actionProposal.realizationBindingWeight) {
+    auto distance = detail::SpatialPlacementDistance::create(problem);
+    if (!distance)
+      return distance.takeError();
+    placementDistance.emplace(std::move(*distance));
+    distanceFilter = {&*placementDistance, *maximumDistance};
+  }
+  if (llvm::Error error = actionDomain_.prepare(problem))
     return error;
   if (llvm::Error error =
           actionExecutor_.prepare(candidate, workLedger, executionControl))
@@ -675,7 +685,7 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
       DeterministicPnrRandomStream::create(policy.determinism.masterSeed,
                                            seedAttemptOrdinal,
                                            PnrRandomStreamPurpose::Calibration);
-  if (llvm::Error error = actionDomain_.rebuild(candidate))
+  if (llvm::Error error = actionDomain_.rebuild(candidate, distanceFilter))
     return std::move(error);
   if (llvm::Error error = reserveInactiveActionCapacity())
     return std::move(error);
@@ -691,7 +701,7 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
       return std::move(error);
     auto action = detail::proposeSpatialNeighborhood(
         problem, actionDomain_, annealingSearch.actionProposal, algorithm,
-        calibrationStream, executionControl);
+        calibrationStream, executionControl, distanceFilter.distance);
     if (!action) {
       auto failure = consumeTransitionFailure(action.takeError());
       if (!failure)
@@ -827,7 +837,7 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
   do {
     if (executionControl.stopRequested())
       return finishInterrupted();
-    if (llvm::Error error = actionDomain_.rebuild(candidate))
+    if (llvm::Error error = actionDomain_.rebuild(candidate, distanceFilter))
       return std::move(error);
     bool domainCurrent = true;
     bool pendingDomainChangesValid = false;
@@ -893,9 +903,11 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
       if (!domainCurrent) {
         if (pendingDomainChangesValid) {
           if (llvm::Error error = actionDomain_.applyCommitted(
-                  candidate, pendingDomainDecisions, pendingDomainNets))
+                  candidate, pendingDomainDecisions, pendingDomainNets,
+                  distanceFilter))
             return std::move(error);
-        } else if (llvm::Error error = actionDomain_.rebuild(candidate)) {
+        } else if (llvm::Error error =
+                       actionDomain_.rebuild(candidate, distanceFilter)) {
           return std::move(error);
         }
         pendingDomainChangesValid = false;
@@ -915,8 +927,9 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
         return std::move(error);
       auto action = detail::proposeSpatialNeighborhood(
           problem, actionDomain_, annealingSearch.actionProposal, algorithm,
-          proposalStream, executionControl, schedule->temperature(),
-          statistics.initialTemperature, annealing.minimumTemperature);
+          proposalStream, executionControl, distanceFilter.distance,
+          schedule->temperature(), statistics.initialTemperature,
+          annealing.minimumTemperature);
       if (!action) {
         auto failure = consumeTransitionFailure(action.takeError());
         if (!failure)

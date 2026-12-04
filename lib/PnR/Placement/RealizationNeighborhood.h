@@ -47,6 +47,7 @@ proposeSpatialNeighborhood(
     const ResolvedPnrActionProposalPolicy &policy,
     const SpatialAnnealingAlgorithm *algorithm,
     DeterministicPnrRandomStream &stream, ExecutionControlView executionControl,
+    SpatialPlacementDistance *distance = nullptr,
     std::optional<std::uint64_t> currentTemperature = std::nullopt,
     std::uint64_t initialTemperature = 0, std::uint64_t minimumTemperature = 0);
 

@@ -47,20 +47,8 @@ template <typename T> std::size_t retainedBytes(const std::vector<T> &values) {
 SpatialActionDomainScratch::SpatialActionDomainScratch() = default;
 SpatialActionDomainScratch::~SpatialActionDomainScratch() = default;
 
-llvm::Error SpatialActionDomainScratch::prepare(
-    const FrozenSpatialPnrProblem &problem,
-    std::optional<std::uint32_t> maximumDistance) {
-  if (maximumDistance && (!placementDistance_ || preparedProblem_ != &problem ||
-                          maximumDistance_ != maximumDistance)) {
-    auto distance = detail::SpatialPlacementDistance::create(problem);
-    if (!distance)
-      return distance.takeError();
-    placementDistance_ = std::make_unique<detail::SpatialPlacementDistance>(
-        std::move(*distance));
-  } else if (!maximumDistance) {
-    placementDistance_.reset();
-  }
-  maximumDistance_ = maximumDistance;
+llvm::Error
+SpatialActionDomainScratch::prepare(const FrozenSpatialPnrProblem &problem) {
   const detail::SpatialBindingRelationModel &relations =
       problem.bindingRelations();
   const auto decisionOffsets = relations.relations().decisionChoiceOffsets();
@@ -638,7 +626,8 @@ llvm::Error SpatialActionDomainScratch::rebuildRelationLoads(
 }
 
 llvm::Error SpatialActionDomainScratch::emitRealizationSegment(
-    const SpatialCandidateState &candidate, PnrIndex decision) {
+    const SpatialCandidateState &candidate, PnrIndex decision,
+    detail::SpatialPlacementDistanceFilter filter) {
   const detail::SpatialBindingRelationModel &relations =
       preparedProblem_->bindingRelations();
   const std::size_t offset = realizationChoices_.size();
@@ -651,11 +640,10 @@ llvm::Error SpatialActionDomainScratch::emitRealizationSegment(
       if (current.placement == choice.placement &&
           current.instructionContext == choice.instructionContext)
         continue;
-      if (placementDistance_ &&
-          !placementDistance_->within(
-              placementDistance_->computeVertex(current.placement),
-              placementDistance_->computeVertex(choice.placement),
-              *maximumDistance_))
+      if (filter.distance &&
+          !filter.distance->within(
+              filter.distance->computeVertex(current.placement),
+              filter.distance->computeVertex(choice.placement), filter.maximum))
         continue;
       ++examinedRealizationChoiceCount_;
       if (!relationChoiceIsLegal(realization,
@@ -673,11 +661,10 @@ llvm::Error SpatialActionDomainScratch::emitRealizationSegment(
       const PnrIndex current = candidate.memoryBinding(realization).placement;
       if (current == choice.placement)
         continue;
-      if (placementDistance_ &&
-          !placementDistance_->within(
-              placementDistance_->memoryVertex(current),
-              placementDistance_->memoryVertex(choice.placement),
-              *maximumDistance_))
+      if (filter.distance &&
+          !filter.distance->within(
+              filter.distance->memoryVertex(current),
+              filter.distance->memoryVertex(choice.placement), filter.maximum))
         continue;
       ++examinedRealizationChoiceCount_;
       if (!relationChoiceIsLegal(decision, static_cast<PnrIndex>(localChoice),
@@ -1082,8 +1069,9 @@ llvm::Error SpatialActionDomainScratch::rebuildResourceSection(
   return llvm::Error::success();
 }
 
-llvm::Error
-SpatialActionDomainScratch::rebuild(const SpatialCandidateState &candidate) {
+llvm::Error SpatialActionDomainScratch::rebuild(
+    const SpatialCandidateState &candidate,
+    detail::SpatialPlacementDistanceFilter filter) {
   if (preparedProblem_ == nullptr)
     return invalid("scratch storage was not prepared");
   if (&candidate.problem() != preparedProblem_)
@@ -1110,7 +1098,7 @@ SpatialActionDomainScratch::rebuild(const SpatialCandidateState &candidate) {
             SpatialActionChoiceRange{0, 0});
   for (PnrIndex decision = 0; decision < relations.realizationDecisionCount();
        ++decision)
-    if (llvm::Error error = emitRealizationSegment(candidate, decision))
+    if (llvm::Error error = emitRealizationSegment(candidate, decision, filter))
       return error;
 
   const auto &transfers = preparedProblem_->transfers();
@@ -1136,7 +1124,8 @@ llvm::Error SpatialActionDomainScratch::applyCommitted(
     const SpatialCandidateState &candidate,
     llvm::ArrayRef<std::pair<SpatialCandidateScratch::DecisionKind, PnrIndex>>
         changedDecisions,
-    llvm::ArrayRef<PnrIndex> touchedLogicalNets) {
+    llvm::ArrayRef<PnrIndex> touchedLogicalNets,
+    detail::SpatialPlacementDistanceFilter filter) {
   if (preparedProblem_ == nullptr)
     return invalid("scratch storage was not prepared");
   if (&candidate.problem() != preparedProblem_)
@@ -1146,7 +1135,7 @@ llvm::Error SpatialActionDomainScratch::applyCommitted(
   for (const auto &change : changedDecisions)
     fallback |= change.first == DecisionKind::RegisterFifoTransfer;
   if (fallback)
-    return rebuild(candidate);
+    return rebuild(candidate, filter);
 
   const detail::SpatialBindingRelationModel &relations =
       preparedProblem_->bindingRelations();
@@ -1286,7 +1275,8 @@ llvm::Error SpatialActionDomainScratch::applyCommitted(
   for (PnrIndex decision = 0; decision < relations.realizationDecisionCount();
        ++decision) {
     if (realizationAffectedMarks_[decision] == epoch) {
-      if (llvm::Error error = emitRealizationSegment(candidate, decision))
+      if (llvm::Error error =
+              emitRealizationSegment(candidate, decision, filter))
         return error;
       continue;
     }
@@ -1361,7 +1351,7 @@ llvm::Error SpatialActionDomainScratch::applyCommitted(
     const auto appliedResourceAnchors = resourceAnchors_;
     const auto appliedResourceChoices = resourceChoices_;
     const auto appliedLoads = relationValueLoads_;
-    if (llvm::Error error = rebuild(candidate))
+    if (llvm::Error error = rebuild(candidate, filter))
       return error;
     const auto sameAnchors = [](const auto &lhs, const auto &rhs) {
       if (lhs.size() != rhs.size())
