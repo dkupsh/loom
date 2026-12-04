@@ -85,8 +85,10 @@ owners:
   paired with every Test Fabric.
 * **TechMapping.** Produced by the ordinary TechMapping owner under the
   TechMapping config the corpus configuration names, in one invocation per
-  reachable graph of the workload's Dataflow program, each covering that
-  graph alone. Each generated candidate of each invocation's canonical set
+  retained graph, each covering that graph alone. The retained graphs are
+  the reachable graphs of the workload's Dataflow program that survive the
+  collision exclusions below; a workload's compiled size still counts the
+  actors of all of its reachable graphs. Each generated candidate of each invocation's canonical set
   is its own problem. `K` is the exact empty
   constraint set.
 * **Config.** `C` is the correction environment's adopted config.

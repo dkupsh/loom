@@ -183,14 +183,15 @@ A workload has at most one composition tree. A consumer requests a
 composition tree and a target size `T`. The compiled **size** is the number
 of actors in the finalized Canonical Dataflow Program, as its
 [closed entity catalog](spec-compiler-part-3-dfg.md#closed-entity-catalog)
-identifies them: the operations of its reachable graph bodies. The reachable
-graphs are the catalog's `Graph` entities, which are exactly the graphs that
-carry [graph topology signatures](#identity-and-signatures) and on which a
-consumer invokes TechMapping. A graph definition itself, its structural
-terminator and boundary arguments, thread definitions and launches, the
-LLVM functions that launch them, the host harness (`main`, input
-initialization, and the checksum and print), globals, and module attributes
-are not actors and do not count. The generator derives **realized parameters** as
+identifies them: the operations in the body of every catalog `Graph`, that
+is, every reachable graph definition. Each such graph carries a
+[graph topology signature](#identity-and-signatures). Size counts every
+catalog graph, including graphs a consumer later excludes; a consumer that
+maps the workload invokes TechMapping only on the graphs it retains. A graph
+definition itself, its structural terminator and boundary arguments, thread
+definitions and launches, the LLVM functions that launch them, the host
+harness (`main`, input initialization, and the checksum and print), globals,
+and module attributes are not actors and do not count. The generator derives **realized parameters** as
 a deterministic function of the request and the seed.
 Failed size checks may rescale dimensions within their legal domains.
 The requested tree remains the identity source.
