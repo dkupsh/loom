@@ -1,0 +1,21 @@
+//===- SyntheticRejections.def - Synthetic workload rejections -*- C++ -*-===//
+//
+// Single declaration source for the closed SyntheticRejection domain.
+// Ordinals are stable values shared with the Python binding; Spelling is the
+// canonical manifest and Python spelling.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef LOOM_SYNTHETIC_REJECTION
+#define LOOM_SYNTHETIC_REJECTION(Name, Ordinal, Spelling)
+#endif
+
+LOOM_SYNTHETIC_REJECTION(CompileFailed, 0, "CompileFailed")
+LOOM_SYNTHETIC_REJECTION(HostRunFailed, 1, "HostRunFailed")
+LOOM_SYNTHETIC_REJECTION(ShapeNotPreserved, 2, "ShapeNotPreserved")
+LOOM_SYNTHETIC_REJECTION(SizeOutOfRange, 3, "SizeOutOfRange")
+LOOM_SYNTHETIC_REJECTION(DuplicateTopology, 4, "DuplicateTopology")
+LOOM_SYNTHETIC_REJECTION(ValidationBudgetExceeded, 5,
+                         "ValidationBudgetExceeded")
+
+#undef LOOM_SYNTHETIC_REJECTION

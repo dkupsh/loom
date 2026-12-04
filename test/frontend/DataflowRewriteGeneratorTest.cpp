@@ -493,7 +493,8 @@ void exactParentAndOneAtomicChildArePublished() {
 
 void expectRejectedCompletionSplits(
     const dataflow::CanonicalDataflowArtifact &parent) {
-  auto decisions = take(dataflow::enumerateFixedDataflowRewriteDecisions(parent));
+  auto decisions =
+      take(dataflow::enumerateFixedDataflowRewriteDecisions(parent)).decisions;
   if (llvm::any_of(decisions, [](const auto &decision) {
         return std::holds_alternative<
             dataflow::StreamCompletionPhaseSplitRewrite>(decision);
@@ -842,7 +843,7 @@ void lineageRejectsAValidForeignChild() {
   auto parentReference =
       take(dataflow::publishCanonicalDataflow(parent, store));
   auto decisions =
-      take(dataflow::enumerateFixedDataflowRewriteDecisions(parent));
+      take(dataflow::enumerateFixedDataflowRewriteDecisions(parent)).decisions;
   if (decisions.empty())
     fail("Dataflow lineage fixture has no legal rewrite decision");
   auto encoded =

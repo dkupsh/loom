@@ -47,7 +47,7 @@ materializePureComputeFanoutRewriteProjection(
     const DataflowRewriteDecision &decision,
     llvm::ArrayRef<StaticGraphLaunchRef> trackedStaticGraphLaunches);
 
-llvm::Expected<std::vector<DataflowRewriteDecision>>
+llvm::Expected<DataflowRewriteEnumeration>
 enumerateStreamCompletionPhaseSplitDecisions(
     const CanonicalDataflowArtifact &parent);
 

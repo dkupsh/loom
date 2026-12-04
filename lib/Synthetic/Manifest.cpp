@@ -7,11 +7,9 @@
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/SHA256.h"
 
-#include <cassert>
-#include <cstddef>
-#include <iterator>
 #include <set>
 #include <tuple>
 
@@ -105,9 +103,9 @@ decodeReason(const Object &object) {
   if (!object.get("reason"))
     return std::nullopt;
   auto reason = object.getString("reason");
-  for (auto [index, name] : llvm::enumerate(syntheticRejectionNames))
-    if (reason == name)
-      return static_cast<SyntheticRejection>(index);
+  for (const SyntheticRejectionSpelling &entry : syntheticRejectionSpellings)
+    if (reason == entry.spelling)
+      return entry.rejection;
   return malformed("rejection reason");
 }
 
@@ -238,10 +236,13 @@ llvm::Expected<WorkloadRecord> decodeRecord(const Value &value) {
 } // namespace
 
 llvm::StringRef toString(SyntheticRejection rejection) {
-  auto index = static_cast<std::size_t>(rejection);
-  assert(index < std::size(syntheticRejectionNames) &&
-         "closed synthetic rejection");
-  return syntheticRejectionNames[index];
+  switch (rejection) {
+#define LOOM_SYNTHETIC_REJECTION(Name, Ordinal, Spelling)                      \
+  case SyntheticRejection::Name:                                               \
+    return Spelling;
+#include "Synthetic/SyntheticRejections.def"
+  }
+  llvm_unreachable("closed synthetic rejection");
 }
 
 Object serializeSignatures(const WorkloadSignatures &signatures) {

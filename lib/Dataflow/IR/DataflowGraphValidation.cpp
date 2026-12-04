@@ -248,9 +248,9 @@ class FalseCloseSearch {
 public:
   FalseCloseSearch(mlir::Value closeSignal,
                    SelectorCorrespondenceCache &correspondence,
-                   uint64_t &expansions)
+                   dataflow::RetirementCloseBudget &budget)
       : closeSignal(closeSignal), correspondence(correspondence),
-        expansions(expansions) {}
+        budget(budget) {}
 
   bool coversRoot(mlir::Value witness) {
     // Each root starts with the baseline's fresh selector map.
@@ -262,19 +262,14 @@ private:
   bool covers(mlir::Value witness) {
     if (!witness || unconditionalFailures.contains(witness))
       return false;
-    if (expansions >= retirementCloseExpansionLimit) {
-      // Record the denied attempt without expanding the witness.
-      expansions = retirementCloseExpansionLimit + 1;
+    if (!budget.charge())
       return false;
-    }
-    ++expansions;
     uint64_t checksBefore = pathSensitiveChecks;
     bool covered = expand(witness);
     // A failed search that never consulted selector lanes or hit the active
     // path rules out every continuation. Reusing it also preserves the lane
     // map's iteration order, since the skipped search would never mutate it.
-    if (!covered && pathSensitiveChecks == checksBefore &&
-        expansions <= retirementCloseExpansionLimit)
+    if (!covered && pathSensitiveChecks == checksBefore && !budget.exhausted())
       unconditionalFailures.insert(witness);
     return covered;
   }
@@ -390,7 +385,7 @@ private:
 
   mlir::Value closeSignal;
   SelectorCorrespondenceCache &correspondence;
-  uint64_t &expansions;
+  dataflow::RetirementCloseBudget &budget;
   uint64_t pathSensitiveChecks = 0;
   llvm::DenseSet<mlir::Value> visited;
   SelectorLanes selectorLanes;
@@ -399,17 +394,18 @@ private:
 
 class RetirementCloseAnalysis {
 public:
-  explicit RetirementCloseAnalysis(mlir::ValueRange completion)
-      : completion(completion) {}
+  RetirementCloseAnalysis(mlir::ValueRange completion,
+                          dataflow::RetirementCloseBudget &budget)
+      : completion(completion), budget(budget) {}
 
   llvm::Expected<bool> covers(mlir::Value closeSignal) {
     if (auto known = coverage.find(closeSignal); known != coverage.end())
       return known->second;
-    FalseCloseSearch search(closeSignal, correspondence, expansions);
+    FalseCloseSearch search(closeSignal, correspondence, budget);
     bool covered = llvm::any_of(completion, [&](mlir::Value witness) {
       return search.coversRoot(witness);
     });
-    if (expansions > retirementCloseExpansionLimit)
+    if (budget.exhausted())
       return llvm::make_error<dataflow::GraphValidationBudgetExceeded>();
     coverage.try_emplace(closeSignal, covered);
     return covered;
@@ -428,7 +424,7 @@ public:
 
 private:
   mlir::ValueRange completion;
-  uint64_t expansions = 0;
+  dataflow::RetirementCloseBudget &budget;
   SelectorCorrespondenceCache correspondence;
   llvm::DenseMap<mlir::Value, bool> coverage;
 };
@@ -1780,6 +1776,20 @@ private:
 
 } // namespace
 
+bool dataflow::RetirementCloseBudget::charge() {
+  if (expansions >= retirementCloseExpansionLimit) {
+    // Record the denied attempt without expanding the witness.
+    expansions = retirementCloseExpansionLimit + 1;
+    return false;
+  }
+  ++expansions;
+  return true;
+}
+
+bool dataflow::RetirementCloseBudget::exhausted() const {
+  return expansions > retirementCloseExpansionLimit;
+}
+
 char dataflow::GraphValidationBudgetExceeded::ID = 0;
 
 void dataflow::GraphValidationBudgetExceeded::log(
@@ -1794,11 +1804,18 @@ dataflow::GraphValidationBudgetExceeded::convertToErrorCode() const {
 
 llvm::Expected<bool>
 dataflow::retirementCoversClose(mlir::Value closeSignal,
-                                mlir::ValueRange completion) {
-  return RetirementCloseAnalysis(completion).covers(closeSignal);
+                                mlir::ValueRange completion,
+                                RetirementCloseBudget &budget) {
+  return RetirementCloseAnalysis(completion, budget).covers(closeSignal);
 }
 
 llvm::Error dataflow::validateFinalizedGraph(GraphOp graph) {
+  RetirementCloseBudget budget;
+  return validateFinalizedGraph(graph, budget);
+}
+
+llvm::Error dataflow::validateFinalizedGraph(GraphOp graph,
+                                             RetirementCloseBudget &budget) {
   if (!graph || graph.isExternal())
     return graphError("finalized graph must have a body");
   mlir::Block &entry = graph.getBody().front();
@@ -1934,7 +1951,7 @@ llvm::Error dataflow::validateFinalizedGraph(GraphOp graph) {
       return graphError(llvm::Twine("retirement frontier does not causally ") +
                         "cover value output #" + llvm::Twine(index));
 
-  RetirementCloseAnalysis retirementClose(ret.getComplete());
+  RetirementCloseAnalysis retirementClose(ret.getComplete(), budget);
   for (auto [index, stream] : llvm::enumerate(ret.getStreams())) {
     llvm::SmallVector<mlir::Value, 2> closeSignals;
     cardinality.collectStreamCloseSignals(stream, closeSignals);

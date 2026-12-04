@@ -27,8 +27,6 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <atomic>
-#include <cstddef>
-#include <iterator>
 #include <set>
 #include <thread>
 #include <tuple>
@@ -466,8 +464,10 @@ llvm::Error detail::validateRecord(const WorkloadRecord &record) {
       return invalid("invalid attempt file inventory or digest");
     using R = SyntheticRejection;
     const auto reason = attempt.rejection;
-    if (reason && static_cast<std::size_t>(*reason) >=
-                      std::size(syntheticRejectionNames))
+    if (reason && llvm::none_of(syntheticRejectionSpellings,
+                                [&](const SyntheticRejectionSpelling &entry) {
+                                  return entry.rejection == *reason;
+                                }))
       return invalid("unknown workload rejection");
     const bool beforeOracle =
         reason == R::CompileFailed || reason == R::ValidationBudgetExceeded;

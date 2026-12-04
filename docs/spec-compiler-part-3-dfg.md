@@ -372,13 +372,16 @@ The eight rules have these exact legality boundaries:
   supplies the complete collector set and those demux selectors. The original
   and cloned streams must each retain a causal close witness at graph return.
   Enumeration validates the rewritten graph, including its output and
-  completion cardinality. A split that fails the graph proof, or whose proof
-  exhausts the retirement-close budget, yields no candidate; the other
-  decisions remain available. Each split is proved on its own candidate
-  graph: its two close checks and the validation of the rewritten graph each
-  start with a full budget, so the result depends neither on enumeration
-  order nor on other candidates. Materializing a requested split runs the same
-  proof and refuses with `validation budget exceeded` when the budget runs out.
+  completion cardinality; a split that fails this proof yields no candidate.
+  All split proofs of one enumeration share one retirement-close budget, the
+  same fixed budget that validating one graph uses, spent on eligible streams
+  in canonical actor order. When it runs out, the splits already proved remain
+  candidates, while the split whose proof ran out and every later eligible
+  split yield no candidate and are counted as unproven. An enumeration with
+  unproven splits is incomplete, not an error; the other decisions remain
+  available. Materializing a requested split proves its own candidate graph
+  with one full budget and refuses with `validation budget exceeded` when that
+  budget runs out.
   Identical recurrence operands, step kind, and predicate establish ordered
   phase cardinality, not interchangeable retirement evidence. This is an
   optional DSE candidate; ordinary lowering retains one stream, and runtime
