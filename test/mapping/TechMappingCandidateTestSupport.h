@@ -13,6 +13,10 @@ namespace mlir {
 class MLIRContext;
 }
 
+namespace loom::pnr {
+struct SpatialPnrGenerationInputs;
+}
+
 namespace loom::test {
 
 void exerciseHandshakeCandidateRefcounts(
@@ -74,6 +78,12 @@ void exerciseSpatialProgressWitnessClosure(
 
 void exerciseSpatialAnnealingReplay(
     const pnr::FrozenSpatialPnrProblemHandle &problem, bool warmScratch);
+
+void exerciseSpatialDirectReplay(
+    pnr::SpatialPnrGenerationInputs inputs,
+    const pnr::FrozenSpatialPnrProblemHandle &problem, bool warmProblem,
+    const pnr::FrozenSpatialPnrProblemHandle &foreignProblem,
+    const ArtifactStore &interruptedStore);
 
 void exercisePathFinderFixedTerminalCutRejection(
     pnr::SpatialCandidateState &candidate,

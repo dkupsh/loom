@@ -1,1 +1,2 @@
 # RUN: %loom-spatial-candidate-workflow-test annealing-warm-replay
+# RUN: %loom-spatial-candidate-workflow-test annealing-direct-warm-replay

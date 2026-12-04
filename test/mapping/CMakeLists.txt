@@ -199,6 +199,9 @@ target_link_libraries(loom-tech-mapping-artifact-test-support PUBLIC
   MLIRMemRefDialect
   MLIRParser
   LLVMSupport
+
+  PRIVATE
+  LoomPnRGenerator
 )
 
 target_link_libraries(loom-tech-mapping-artifact-test PRIVATE

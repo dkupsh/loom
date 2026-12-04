@@ -21,6 +21,7 @@
 #include "PnR/SpatialExactRepair.h"
 #include "PnR/SpatialGlobalRoutingClosure.h"
 #include "PnR/SpatialPathFinderRouter.h"
+#include "PnR/SpatialPnrGenerator.h"
 #include "PnR/SpatialRouteCostState.h"
 #include "ResourceCapacityVerification.h"
 #include "SpatialBindingRelationModel.h"
@@ -40,6 +41,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -1638,6 +1640,155 @@ void loom::test::exerciseSpatialAnnealingReplay(
   if (foreignSeed)
     fail("Spatial annealing accepted an out-of-range seed ordinal");
   llvm::consumeError(foreignSeed.takeError());
+}
+
+void loom::test::exerciseSpatialDirectReplay(
+    pnr::SpatialPnrGenerationInputs inputs,
+    const pnr::FrozenSpatialPnrProblemHandle &problem, bool warmProblem,
+    const pnr::FrozenSpatialPnrProblemHandle &foreignProblem,
+    const ArtifactStore &interruptedStore) {
+  using namespace pnr;
+  using Publication =
+      std::pair<ArtifactRootReference, std::vector<std::uint64_t>>;
+  std::mutex observerMutex;
+  std::vector<Publication> observed;
+  const auto observe = [&](const ArtifactRootReference &ref,
+                           const std::optional<dse::ObjectiveVector> &objective,
+                           std::chrono::steady_clock::time_point finalizedAt) {
+    if (!objective || finalizedAt > std::chrono::steady_clock::now())
+      fail("Spatial replay lost publication telemetry");
+    std::lock_guard<std::mutex> lock(observerMutex);
+    observed.emplace_back(ref, objective->codes().vec());
+  };
+  inputs.observePublication = observe;
+  const auto &search = inputs.config.policy().search;
+  const bool firstVerified = search.completionGoal ==
+                             ResolvedPnrCompletionGoal::FirstVerifiedCandidate;
+  const std::uint64_t expectedSeeds =
+      firstVerified ? 1 : search.initializer.seedAttemptCount;
+  const auto recorded = generateSpatialMappings(inputs);
+  const auto result = describeSpatialPnrReplayResult(recorded);
+  if (!result || result->candidates.empty() || observed.empty() ||
+      result->formalAccounting.seedAttemptSlots != expectedSeeds)
+    fail("direct Spatial recording did not publish a verified candidate");
+  const auto recordedPublications = std::exchange(observed, {});
+  const SpatialPnrReplayExpectation expectation{
+      describeSpatialPnrReplayInvocation(inputs), *result};
+  if (expectation.invocation.configDescriptor !=
+          "loom.spatial_pnr.config.16.0" ||
+      expectation.invocation.annealingDescriptor != spatialAnnealingDescriptor)
+    fail("direct Spatial recording did not use the baseline descriptor pair");
+
+  if (warmProblem)
+    inputs.preparedActiveProblem = problem;
+  inputs.replayExpectation = &expectation;
+  for (std::uint32_t workers : {1U, 4U}) {
+    inputs.candidateWorkerCount = workers;
+    const auto replayed = generateSpatialMappings(inputs);
+    const auto *generated = std::get_if<GeneratedSpatialMappings>(&replayed);
+    const auto replayResult = describeSpatialPnrReplayResult(replayed);
+    if (!generated || !replayResult ||
+        replayResult->candidates != result->candidates ||
+        !(replayResult->outcome == result->outcome) ||
+        !(replayResult->formalAccounting == result->formalAccounting) ||
+        (!firstVerified &&
+         !(generated->accounting == result->formalAccounting)) ||
+        generated->accounting.seedAttemptSlots <
+            result->formalAccounting.seedAttemptSlots ||
+        std::exchange(observed, {}) != recordedPublications)
+      fail("direct Spatial replay changed formal results or publication order");
+  }
+  if (!warmProblem || firstVerified)
+    return;
+
+  const auto requireMismatch = [&](auto mutate, bool ranSearch) {
+    auto wrong = expectation;
+    mutate(wrong);
+    auto mismatchInputs = inputs;
+    mismatchInputs.replayExpectation = &wrong;
+    // Cache validation would reject the foreign frozen problem if reached.
+    if (!ranSearch)
+      mismatchInputs.preparedActiveProblem = foreignProblem;
+    const auto rejected = generateSpatialMappings(mismatchInputs);
+    const auto *failure = std::get_if<InternalSpatialPnrGeneration>(&rejected);
+    if (!failure ||
+        failure->reason != InternalSpatialPnrGenerationReason::ReplayMismatch ||
+        (failure->accounting.finalizedRestarts > 0) != ranSearch ||
+        !observed.empty())
+      fail("Spatial replay mismatch did not fail with buffered publications");
+  };
+  requireMismatch(
+      [](auto &wrong) {
+        wrong.invocation.constraints = wrong.invocation.fabric;
+      },
+      false);
+  requireMismatch(
+      [](auto &wrong) {
+        wrong.invocation.configDescriptor = "loom.spatial_pnr.config.16.1";
+      },
+      false);
+  requireMismatch(
+      [](auto &wrong) {
+        wrong.invocation.annealingDescriptor = "loom.spatial_pnr.annealing 2.1";
+      },
+      false);
+  requireMismatch([](auto &wrong) { wrong.invocation.configBytes.clear(); },
+                  false);
+  requireMismatch(
+      [](auto &wrong) { wrong.invocation.maximumCandidatePublications = 1; },
+      false);
+  requireMismatch(
+      [](auto &wrong) {
+        auto bytes = wrong.invocation.timingDigest.bytes();
+        bytes.front() ^= 1;
+        wrong.invocation.timingDigest =
+            take(ComponentViewDigest::fromBytes(bytes));
+      },
+      false);
+  requireMismatch([](auto &wrong) { wrong.invocation.solverBuild.clear(); },
+                  false);
+  requireMismatch(
+      [](auto &wrong) { ++wrong.invocation.workLimits.front().limit; }, false);
+  requireMismatch(
+      [](auto &wrong) { ++wrong.result.formalAccounting.seedAttemptSlots; },
+      true);
+  requireMismatch([](auto &wrong) { wrong.result.candidates.pop_back(); },
+                  true);
+  requireMismatch(
+      [](auto &wrong) {
+        wrong.result.outcome =
+            IncompleteSpatialPnrGenerationReason::NoPreparedSeed;
+      },
+      true);
+
+  auto wrong = expectation;
+  ++wrong.result.formalAccounting.seedAttemptSlots;
+  SpatialPnrGenerationInputs stoppedInputs{
+      inputs.dataflow,       inputs.techMapping, inputs.fabric,
+      inputs.physicalTiming, inputs.config,      inputs.constraints,
+      interruptedStore};
+  const auto stopWhenPublished = [&] {
+    auto stored = interruptedStore.get(recordedPublications.front().first);
+    if (stored)
+      return true;
+    llvm::consumeError(stored.takeError());
+    return false;
+  };
+  stoppedInputs.executionControl = {
+      &stopWhenPublished, [](const void *context) {
+        return (*static_cast<const decltype(stopWhenPublished) *>(context))();
+      }};
+  stoppedInputs.observePublication = observe;
+  stoppedInputs.replayExpectation = &wrong;
+  const auto stopped = generateSpatialMappings(stoppedInputs);
+  const auto *interrupted =
+      std::get_if<InterruptedSpatialPnrGeneration>(&stopped);
+  if (!interrupted || !observed.empty() ||
+      interrupted->candidates.size() != 1 ||
+      interrupted->candidates.front() != recordedPublications.front().first ||
+      interrupted->accounting.seedAttemptSlots != 1 ||
+      interrupted->snapshot.frontier.publicationSlots != 1)
+    fail("interrupted Spatial replay lost its actual publication frontier");
 }
 
 void loom::test::exercisePathFinderFixedTerminalCutRejection(
