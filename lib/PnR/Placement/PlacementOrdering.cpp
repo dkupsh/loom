@@ -68,17 +68,20 @@ std::optional<std::uint64_t> loom::pnr::detail::spatialInitialPlacementScratchBo
   };
   charge(realizations, sizeof(std::vector<PnrIndex>));
   charge(offsets[realizations], sizeof(PnrIndex));
+  std::uint64_t largestDomain = 0;
+  for (std::uint64_t decision = 0; decision < realizations; ++decision)
+    largestDomain =
+        std::max(largestDomain,
+                 std::uint64_t(offsets[decision + 1] - offsets[decision]));
+  // The solver validates the supplied order with one seen array. Replacing
+  // it can hold the old and the new largest row at the same time.
+  charge(largestDomain, 2 * sizeof(std::uint8_t));
   if (force) {
     charge(realizations, sizeof(std::vector<PnrIndex>) + sizeof(PnrIndex));
     // Each sink can add two incidences. A growing row can retain its old
     // buffer until the replacement is installed.
     charge(problem.transfers().logicalNetSinkBindings().size(),
            6 * sizeof(PnrIndex));
-    std::uint64_t largestDomain = 0;
-    for (std::uint64_t decision = 0; decision < realizations; ++decision)
-      largestDomain =
-          std::max(largestDomain, std::uint64_t(offsets[decision + 1] -
-                                                offsets[decision]));
     charge(largestDomain, 3 * sizeof(ForcePlacementScore));
   }
   return total;
