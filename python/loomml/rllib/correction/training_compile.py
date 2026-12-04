@@ -1,5 +1,7 @@
 """The compile backend of the correction learner's training forward."""
 
+from contextlib import contextmanager
+
 import torch
 from torch import Tensor
 from torch._inductor.custom_graph_pass import CustomGraphPass, get_hash_for_files
@@ -76,19 +78,36 @@ class _KeepAtenEmbeddingBackward(CustomGraphPass):
         return get_hash_for_files((__file__,))
 
 
-def configure_compiled_learner_process():
-    """Give the compiling learner ownership of its process's compiler settings.
+@contextmanager
+def training_settings(*, enabled=True):
+    """Apply compiler settings in the context executing correction training.
 
     AOTAutograd chooses donation while compiling and checks it during the
     retained backwards. Dynamo reads the recompile limit before entering the
     backend, and error suppression would hide the backend's refusals.
     """
+    if not enabled:
+        yield
+        return
+
     from torch._dynamo import config as dynamo_config
     from torch._functorch import config as functorch_config
 
-    functorch_config.donated_buffer = False
-    dynamo_config.suppress_errors = False
-    dynamo_config.fail_on_recompile_limit_hit = True
+    # A fresh Torch config patch creates a ContextVar that the executing
+    # context retains after exit. Use the existing config entries so the
+    # number of context variables stays bounded across training forwards.
+    suppress_errors = dynamo_config.suppress_errors
+    fail_on_recompile = dynamo_config.fail_on_recompile_limit_hit
+    donated_buffer = functorch_config.donated_buffer
+    try:
+        dynamo_config.suppress_errors = False
+        dynamo_config.fail_on_recompile_limit_hit = True
+        functorch_config.donated_buffer = False
+        yield
+    finally:
+        functorch_config.donated_buffer = donated_buffer
+        dynamo_config.fail_on_recompile_limit_hit = fail_on_recompile
+        dynamo_config.suppress_errors = suppress_errors
 
 
 def _require_supported_settings():

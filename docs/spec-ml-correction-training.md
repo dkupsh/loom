@@ -664,10 +664,11 @@ any Inductor mode other than the default.
   shared decomposition table. It checks these settings before handing the
   backend to `torch.compile` and again before selecting decompositions and
   consulting either cache.
-* A compiling correction learner owns three compiler settings in its process.
-  At build time it disables AOTAutograd's donated buffers, enables Dynamo's
-  recompile-limit failure, and disables Dynamo's error suppression. These
-  settings persist across updates. AOTAutograd chooses donation when it
+* A compiling correction learner disables AOTAutograd's donated buffers,
+  enables Dynamo's recompile-limit failure, and disables Dynamo's error
+  suppression while it sets up or runs a compiled forward and throughout each
+  update. It applies the settings in the executing thread's context and
+  restores the caller's values on exit. AOTAutograd chooses donation when it
   compiles and checks it during the retained outcome-channel backward calls.
   Dynamo checks its recompile limit before it calls the backend and surfaces
   backend refusals.

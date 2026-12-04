@@ -20,7 +20,7 @@ from .actor import (
 )
 from .distribution import CANDIDATE_SET, CorrectionActionDistribution, action_inputs
 from .outcome_targets import OUTCOME_PRIORS, _OutcomePriors
-from .training_compile import training_backend
+from .training_compile import training_backend, training_settings
 from .value import OutcomeHeads, ScalarCritic, pool_nodes
 
 
@@ -136,9 +136,11 @@ class CorrectionRLModule(TorchRLModule, ValueFunctionAPI, InferenceOnlyAPI):
         learner compiles it under the training compile settings. Sampling,
         values, export, and inference stay eager.
         """
-        self.score_training = torch.compile(
-            CorrectionActorCore.forward, dynamic=True, backend=training_backend()
-        )
+        with training_settings():
+            score = torch.compile(
+                CorrectionActorCore.forward, dynamic=True, backend=training_backend()
+            )
+        self.score_training = training_settings()(score)
 
     def get_non_inference_attributes(self):
         return ["critic", "outcomes"]

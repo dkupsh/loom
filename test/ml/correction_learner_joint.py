@@ -12,8 +12,6 @@ if __name__ == "__main__":
 
 import numpy as np
 import torch
-import torch._dynamo.config
-import torch._functorch.config
 from ray.rllib.algorithms.ppo.ppo import (
     LEARNER_RESULTS_CURR_KL_COEFF_KEY,
     LEARNER_RESULTS_VF_EXPLAINED_VAR_KEY,
@@ -583,11 +581,7 @@ def check_accumulation_equivalence(config):
         .training(minibatch_size=rows)
         .framework(torch_compile_learner=True)
     )
-    torch._dynamo.config.suppress_errors = True
     reference = config.build_learner(spaces=spaces)
-    assert not torch._functorch.config.donated_buffer
-    assert torch._dynamo.config.fail_on_recompile_limit_hit
-    assert not torch._dynamo.config.suppress_errors
     reference.module[mid].unwrapped().load_state_dict(module.state_dict())
     accumulated = config.build_learner(spaces=spaces)
     accumulated.set_state(reference.get_state())
@@ -631,9 +625,6 @@ def check_accumulation_equivalence(config):
     again.set_state(reference.get_state())
     _updated(again, episodes, capacity)
     assert dynamo_counters["stats"]["unique_graphs"] == graphs
-    assert not torch._functorch.config.donated_buffer
-    assert torch._dynamo.config.fail_on_recompile_limit_hit
-    assert not torch._dynamo.config.suppress_errors
 
 
 if __name__ == "__main__":
