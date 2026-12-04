@@ -803,6 +803,7 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
       AnnealingTemperatureSchedule::create(annealing, *initialTemperature);
   if (!schedule)
     return schedule.takeError();
+  const std::uint64_t startTemperature = schedule->temperature();
 
   loom::mapping_debug::emit(
       loom::mapping_debug::Level::Summary,
@@ -924,7 +925,7 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
       auto action = detail::proposeSpatialNeighborhood(
           problem, actionDomain_, annealingSearch.actionProposal, algorithm,
           proposalStream, executionControl, distanceFilter.distance,
-          schedule->temperature(), statistics.initialTemperature,
+          schedule->temperature(), startTemperature,
           annealing.minimumTemperature);
       if (!action) {
         auto failure = consumeTransitionFailure(action.takeError());
