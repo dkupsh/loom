@@ -62,28 +62,28 @@ def successful(name, rows, workers=1, driver=loom_cc):
 
 catalog = [
     ("Accumulate", 157, {"lanes": 3, "trip_count": 16}),
-    ("BitSerial", 209, {"bits": 32}),
+    ("BitSerial", 252, {"bits": 32, "lanes": 2}),
     ("Broadcast", 145, {"fan_out": 8}),
     ("Butterfly", 294, {"points": 8}),
-    ("Compaction", 163, {"keep_rate": 777}),
-    ("DataDependentLoop", 149, {"form": "VariableBound"}),
-    ("Gather", 203, {"pattern": "Csr"}),
+    ("Compaction", 198, {"keep_rate": 777, "lanes": 2}),
+    ("DataDependentLoop", 164, {"form": "VariableBound", "lanes": 2}),
+    ("Gather", 228, {"pattern": "Csr", "lanes": 2}),
     ("IrregularFanIn", 376, {"fan_ins": [12, 1, 3]}),
     ("LoopCarried", 152, {"distance": 3, "body_depth": 4}),
-    ("MemoryCarried", 109, {"distance": 3, "direction": "Backward"}),
+    ("MemoryCarried", 124, {"distance": 3, "direction": "Backward", "lanes": 2}),
     ("Predicated", 179, {"branches": 3, "form": "IfElse"}),
     ("RandomDag", 153, {"nodes": 8, "edge_density": 625}),
     ("Reconvergent", 130, {"short_depth": 2, "long_depth": 6}),
     ("ReductionTree", 106, {"kind": "Sum", "lanes": 8}),
-    ("ScatterUpdate", 151, {"bins": 8, "conflict_rate": 500}),
+    ("ScatterUpdate", 163, {"bins": 8, "conflict_rate": 500, "lanes": 2}),
     ("SerialChain", 91, {"depth": 4}),
     ("SimdBand", 121, {"lanes": 4}),
     ("SortNetwork", 175, {"width": 8, "network": "OddEven"}),
     ("StencilWindow", 132, {"dimensions": 2, "radius": 1, "boundary": "None"}),
-    ("Strided", 123, {"stride": 7}),
+    ("Strided", 148, {"stride": 7, "lanes": 2}),
     ("Systolic", 239, {"rows": 3, "columns": 3}),
-    ("TableLookup", 148, {"table_size": 31}),
-    ("Worklist", 170, {"form": "Queue", "capacity": 13}),
+    ("TableLookup", 162, {"table_size": 31, "lanes": 2}),
+    ("Worklist", 195, {"form": "Queue", "capacity": 13, "lanes": 2}),
 ]
 requests = [
     request(
@@ -98,7 +98,7 @@ band = leaf("SimdBand", {"lanes": 4})
 requests.append(request(dict(combinator="ForkJoin", children=[chain, band]), 243))
 requests.append(request(dict(
     combinator="Nest", depth=2, bounds="Triangular", perfect=False,
-    children=[leaf("Compaction", {"keep_rate": 777})],
+    children=[leaf("Compaction", {"keep_rate": 777, "lanes": 1})],
 ), 200))
 requests.extend(
     (
@@ -177,17 +177,25 @@ subprocess.run([str(sort_host)], check=True)
 memory_rows, _ = successful(
     "typed-memory",
     [
-        request(leaf("Gather", {"pattern": "Random"}, "F32", "FloatArithmetic"), 130),
-        request(leaf("Compaction", {"keep_rate": 777}, "F32", "FloatArithmetic"), 169),
+        request(leaf("Gather", {"pattern": "Random", "lanes": 1}, "F32", "FloatArithmetic"), 130),
+        request(leaf("Compaction", {"keep_rate": 777, "lanes": 1}, "F32", "FloatArithmetic"), 169),
     ],
 )
 for row in memory_rows:
     assert row["outcome"]["kind"] == "Admitted", row
     assert row["outcome"]["witnesses"][0]["actors"], row
 
-result, output = generate("bad-domain", [request(leaf("SerialChain", {"depth": 65}), 38)])
+# A loop motif reaches a size its request misses only through retries that
+# rescale its lanes.
+rescaled_rows, _ = successful("rescaled", [request(leaf("Strided", {"stride": 7, "lanes": 1}), 240)])
+rescaled = rescaled_rows[0]["outcome"]
+assert rescaled["kind"] == "Admitted" and len(rescaled["attempts"]) > 2, rescaled
+lanes = [a["realized_parameters"]["parameters"]["lanes"] for a in rescaled["attempts"]]
+assert lanes == sorted(lanes) and lanes[-1] > 2, lanes
+
+result, output = generate("bad-domain", [request(leaf("SerialChain", {"depth": 257}), 38)])
 assert result.returncode and "InvalidDomain" in result.stderr and not output.exists()
-impossible_scatter = leaf("ScatterUpdate", {"bins": 6, "conflict_rate": 300})
+impossible_scatter = leaf("ScatterUpdate", {"bins": 6, "conflict_rate": 300, "lanes": 1})
 result, output = generate(
     "bad-scatter-domain",
     [requests[0], request(dict(combinator="ForkJoin", children=[chain, impossible_scatter]), 243)],

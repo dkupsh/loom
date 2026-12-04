@@ -12,7 +12,6 @@ namespace {
 using llvm::StringRef;
 using std::to_string;
 
-constexpr unsigned inputLength = arrayLength + 16;
 constexpr Element channelType{ElementType::I64,
                               OperationFamily::ModularArithmetic};
 
@@ -101,6 +100,7 @@ Channel TranslationUnit::emitLeaf(const ArchetypeInstance &instance,
   storage.push_back({aName, element, inputLength, false});
   storage.push_back({bName, element, inputLength, false});
   storage.push_back({idxName, u32, inputLength, false});
+  const auto outSlot = storage.size();
   storage.push_back({outName, element, inputLength, true});
 
   body.line("{");
@@ -137,7 +137,7 @@ Channel TranslationUnit::emitLeaf(const ArchetypeInstance &instance,
     if (const auto *scatter =
             std::get_if<ScatterUpdateParameters>(&instance.parameters)) {
       body.line("/* Clear storage before this scatter invocation. */");
-      body.line("for (unsigned j = 0; j < ", scatter->bins,
+      body.line("for (unsigned j = 0; j < ", scatter->bins * scatter->lanes,
                 "u; ++j) out[j] = 0;");
     }
   }
@@ -145,6 +145,7 @@ Channel TranslationUnit::emitLeaf(const ArchetypeInstance &instance,
 
   Motif motif(body, instance, id, nextRandom(seed));
   auto shape = motif.emit();
+  storage[outSlot].length = motif.outputLength;
   instances.push_back({{firstLine, body.nextLine - 1},
                        std::move(shape),
                        motif.scatter,
@@ -153,7 +154,8 @@ Channel TranslationUnit::emitLeaf(const ArchetypeInstance &instance,
   body.indent -= 2;
   body.line("}");
   motif.emitInputInitializer(initialization);
-  if (const auto *table = std::get_if<TableLookupShape>(&instance.parameters)) {
+  if (const auto *table =
+          std::get_if<TableLookupParameters>(&instance.parameters)) {
     Source decl(tables);
     decl.line("static const ", element.spelling(), " ", motif.table(), "[",
               table->entries, "] = {");

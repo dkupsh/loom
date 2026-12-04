@@ -8,6 +8,8 @@
 namespace loom::synthetic::detail {
 
 constexpr unsigned arrayLength = 2048;
+// Input buffers leave slack for the offset a Nest applies to its child.
+constexpr unsigned inputLength = arrayLength + 16;
 constexpr llvm::StringLiteral sourceName = "workload.c";
 constexpr llvm::StringLiteral sourceLocation = "/synthetic/workload.c";
 
@@ -82,6 +84,9 @@ struct Motif {
   unsigned signalIndex = 0;
   std::optional<ScatterPhases> scatter;
   std::optional<unsigned> dagEdges;
+  // Elements of `out` the motif writes; lanes of some motifs need more than
+  // one input buffer's length.
+  unsigned outputLength = inputLength;
 
   std::string a(unsigned index) const;
   std::string b(unsigned index) const;

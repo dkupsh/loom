@@ -69,18 +69,23 @@ bool powerBetween(unsigned value, unsigned min, unsigned max) {
   return between(value, min, max) && llvm::isPowerOf2_32(value);
 }
 
-bool domain(SerialChainShape p) { return between(p.depth, 2u, 64u); }
-bool domain(SimdBandParameters p) { return between(p.lanes, 2u, 64u); }
+// Loop motifs place each lane in its own slice of the leaf's buffers.
+constexpr unsigned maximumLanes = 32;
+
+bool lanes(unsigned value) { return between(value, 1u, maximumLanes); }
+
+bool domain(SerialChainShape p) { return between(p.depth, 2u, 256u); }
+bool domain(SimdBandParameters p) { return between(p.lanes, 2u, 256u); }
 bool domain(ReductionTreeShape p) {
   return between(p.lanes, 2u, 64u) && valid(p.kind, reductions);
 }
 bool domain(AccumulateParameters p) {
-  return between(p.lanes, 1u, 16u) && between(p.tripCount, 4u, 1024u);
+  return between(p.lanes, 1u, 64u) && between(p.tripCount, 4u, 1024u);
 }
-bool domain(BroadcastShape p) { return between(p.consumers, 2u, 64u); }
+bool domain(BroadcastShape p) { return between(p.consumers, 2u, 256u); }
 bool domain(ReconvergentShape p) {
-  return p.shortDepth < p.longDepth && between(p.shortDepth, 1u, 32u) &&
-         between(p.longDepth, 1u, 32u);
+  return p.shortDepth < p.longDepth && between(p.shortDepth, 1u, 128u) &&
+         between(p.longDepth, 1u, 128u);
 }
 bool domain(const IrregularFanInParameters &p) {
   if (!between(p.fanIns.size(), std::size_t(2), std::size_t(64)))
@@ -90,15 +95,15 @@ bool domain(const IrregularFanInParameters &p) {
   return *minimum >= 1 && *maximum <= 32 && *minimum < *maximum;
 }
 bool domain(StencilWindowParameters p) {
-  return between(p.dimensions, 1u, 3u) && between(p.radius, 1u, 3u) &&
+  return between(p.dimensions, 1u, 3u) && between(p.radius, 1u, 5u) &&
          valid(p.boundary, boundaries);
 }
 bool domain(LoopCarriedShape p) {
-  return between(p.distance, 1u, 8u) && between(p.bodyDepth, 1u, 16u);
+  return between(p.distance, 1u, 8u) && between(p.bodyDepth, 1u, 64u);
 }
 bool domain(ButterflyShape p) { return powerBetween(p.points, 4, 64); }
 bool domain(SystolicShape p) {
-  return between(p.rows, 2u, 16u) && between(p.columns, 2u, 16u);
+  return between(p.rows, 2u, 32u) && between(p.columns, 2u, 32u);
 }
 bool domain(SortNetworkShape p) {
   return powerBetween(p.width, 4, 32) && valid(p.kind, networks);
@@ -107,22 +112,36 @@ bool domain(RandomDagParameters p) {
   return between(p.nodes, 4u, 128u) && between(p.edgeDensity, 1u, 1000u);
 }
 bool domain(PredicatedParameters p) {
-  return between(p.branches, 1u, 4u) && valid(p.form, predicates);
+  return between(p.branches, 1u, 32u) && valid(p.form, predicates);
 }
-bool domain(DataDependentLoopParameters p) { return valid(p.form, dynamics); }
-bool domain(BitSerialShape p) { return between(p.bits, 8u, 32u); }
-bool domain(StridedShape p) { return between(p.stride, 2u, 8u); }
-bool domain(GatherParameters p) { return valid(p.pattern, gathers); }
+bool domain(DataDependentLoopParameters p) {
+  return valid(p.form, dynamics) && lanes(p.lanes);
+}
+bool domain(BitSerialParameters p) {
+  return between(p.bits, 8u, 32u) && lanes(p.lanes);
+}
+bool domain(StridedParameters p) {
+  return between(p.stride, 2u, 8u) && lanes(p.lanes);
+}
+bool domain(GatherParameters p) {
+  return valid(p.pattern, gathers) && lanes(p.lanes);
+}
 bool domain(ScatterUpdateParameters p) {
-  return between(p.bins, 4u, 256u) && p.conflictRate <= 1000;
+  return between(p.bins, 4u, 256u) && p.conflictRate <= 1000 && lanes(p.lanes);
 }
-bool domain(CompactionParameters p) { return between(p.keepRate, 1u, 999u); }
-bool domain(TableLookupShape p) { return between(p.entries, 16u, 256u); }
-bool domain(MemoryCarriedShape p) {
-  return between(p.distance, 1u, 8u) && valid(p.direction, directions);
+bool domain(CompactionParameters p) {
+  return between(p.keepRate, 1u, 999u) && lanes(p.lanes);
+}
+bool domain(TableLookupParameters p) {
+  return between(p.entries, 16u, 256u) && lanes(p.lanes);
+}
+bool domain(MemoryCarriedParameters p) {
+  return between(p.distance, 1u, 8u) && valid(p.direction, directions) &&
+         lanes(p.lanes);
 }
 bool domain(WorklistParameters p) {
-  return between(p.capacity, 4u, 64u) && valid(p.form, worklists);
+  return between(p.capacity, 4u, 64u) && valid(p.form, worklists) &&
+         lanes(p.lanes);
 }
 
 bool integer(ElementType type) { return type <= ElementType::I64; }
@@ -263,28 +282,36 @@ Object parameters(PredicatedParameters p) {
   return Object{{"branches", p.branches}, {"form", spell(p.form, predicates)}};
 }
 Object parameters(DataDependentLoopParameters p) {
-  return Object{{"form", spell(p.form, dynamics)}};
+  return Object{{"form", spell(p.form, dynamics)}, {"lanes", p.lanes}};
 }
-Object parameters(BitSerialShape p) { return Object{{"bits", p.bits}}; }
-Object parameters(StridedShape p) { return Object{{"stride", p.stride}}; }
+Object parameters(BitSerialParameters p) {
+  return Object{{"bits", p.bits}, {"lanes", p.lanes}};
+}
+Object parameters(StridedParameters p) {
+  return Object{{"stride", p.stride}, {"lanes", p.lanes}};
+}
 Object parameters(GatherParameters p) {
-  return Object{{"pattern", spell(p.pattern, gathers)}};
+  return Object{{"pattern", spell(p.pattern, gathers)}, {"lanes", p.lanes}};
 }
 Object parameters(ScatterUpdateParameters p) {
-  return Object{{"bins", p.bins}, {"conflict_rate", p.conflictRate}};
+  return Object{
+      {"bins", p.bins}, {"conflict_rate", p.conflictRate}, {"lanes", p.lanes}};
 }
 Object parameters(CompactionParameters p) {
-  return Object{{"keep_rate", p.keepRate}};
+  return Object{{"keep_rate", p.keepRate}, {"lanes", p.lanes}};
 }
-Object parameters(TableLookupShape p) {
-  return Object{{"table_size", p.entries}};
+Object parameters(TableLookupParameters p) {
+  return Object{{"table_size", p.entries}, {"lanes", p.lanes}};
 }
-Object parameters(MemoryCarriedShape p) {
+Object parameters(MemoryCarriedParameters p) {
   return Object{{"distance", p.distance},
-                {"direction", spell(p.direction, directions)}};
+                {"direction", spell(p.direction, directions)},
+                {"lanes", p.lanes}};
 }
 Object parameters(WorklistParameters p) {
-  return Object{{"form", spell(p.form, worklists)}, {"capacity", p.capacity}};
+  return Object{{"form", spell(p.form, worklists)},
+                {"capacity", p.capacity},
+                {"lanes", p.lanes}};
 }
 
 struct Fields {
@@ -372,26 +399,29 @@ ArchetypeParameters decodeParameters(SyntheticArchetype archetype, Fields &f) {
         f.enumeration<PredicatedForm>("form", predicates)};
   case A::DataDependentLoop:
     return DataDependentLoopParameters{
-        f.enumeration<DynamicLoopForm>("form", dynamics)};
+        f.enumeration<DynamicLoopForm>("form", dynamics), f.number("lanes")};
   case A::BitSerial:
-    return BitSerialShape{f.number("bits")};
+    return BitSerialParameters{f.number("bits"), f.number("lanes")};
   case A::Strided:
-    return StridedShape{f.number("stride")};
+    return StridedParameters{f.number("stride"), f.number("lanes")};
   case A::Gather:
-    return GatherParameters{f.enumeration<GatherPattern>("pattern", gathers)};
+    return GatherParameters{f.enumeration<GatherPattern>("pattern", gathers),
+                            f.number("lanes")};
   case A::ScatterUpdate:
-    return ScatterUpdateParameters{f.number("bins"), f.number("conflict_rate")};
+    return ScatterUpdateParameters{f.number("bins"), f.number("conflict_rate"),
+                                   f.number("lanes")};
   case A::Compaction:
-    return CompactionParameters{f.number("keep_rate")};
+    return CompactionParameters{f.number("keep_rate"), f.number("lanes")};
   case A::TableLookup:
-    return TableLookupShape{f.number("table_size")};
+    return TableLookupParameters{f.number("table_size"), f.number("lanes")};
   case A::MemoryCarried:
-    return MemoryCarriedShape{
+    return MemoryCarriedParameters{
         f.number("distance"),
-        f.enumeration<SweepDirection>("direction", directions)};
+        f.enumeration<SweepDirection>("direction", directions),
+        f.number("lanes")};
   case A::Worklist:
     return WorklistParameters{f.enumeration<WorklistForm>("form", worklists),
-                              f.number("capacity")};
+                              f.number("capacity"), f.number("lanes")};
   }
   llvm_unreachable("closed archetype");
 }
@@ -499,21 +529,44 @@ void writeCanonical(llvm::raw_ostream &stream, const Value &value) {
   }
 }
 
+// One retry moves every size parameter toward the target. Compiled size grows
+// as a power of each parameter: a parameter of degree k (one factor of a
+// k-factor product) moves by the k-th root of target / observed.
 struct Scale {
   std::uint64_t observed, target, entropy;
 
-  unsigned operator()(unsigned v, unsigned minimum, unsigned maximum) {
+  unsigned operator()(unsigned v, unsigned minimum, unsigned maximum,
+                      unsigned degree = 1) {
     if (observed == target)
       return v;
-    // The product is exact even for the full u64 target domain.
-    auto numerator = static_cast<__uint128_t>(v) * target;
-    auto denominator = std::max<std::uint64_t>(1, observed);
-    numerator += denominator / 2;
-    auto next = numerator / denominator;
+    // Exact for the full u64 target domain: every value and candidate is at
+    // most 257 and the degree at most 3, so each product stays below 2^89.
+    auto raise = [&](std::uint64_t base) {
+      __uint128_t result = 1;
+      for (unsigned i = 0; i < degree; ++i)
+        result *= base;
+      return result;
+    };
+    const __uint128_t want = raise(v) * target;
+    const std::uint64_t denominator = std::max<std::uint64_t>(1, observed);
+    // The largest n <= maximum + 1 with n^degree * observed <= want, then the
+    // nearer of n and n + 1 in compiled size, rounding ties up.
+    std::uint64_t low = 0, high = std::uint64_t(maximum) + 1;
+    while (low < high) {
+      auto middle = (low + high + 1) / 2;
+      if (raise(middle) * denominator <= want)
+        low = middle;
+      else
+        high = middle - 1;
+    }
+    std::uint64_t next = low;
+    if (next <= maximum && raise(next + 1) * denominator - want <=
+                               want - raise(next) * denominator)
+      ++next;
     if (next == v && ((entropy++ & 1u) || minimum == maximum))
-      next = target > observed ? v + 1 : v - 1;
+      next = target > observed ? std::uint64_t(v) + 1 : std::uint64_t(v) - 1;
     return static_cast<unsigned>(
-        std::clamp<__uint128_t>(next, minimum, maximum));
+        std::clamp<std::uint64_t>(next, minimum, maximum));
   }
 
   unsigned power(unsigned v, unsigned minimum, unsigned maximum) {
@@ -524,41 +577,70 @@ struct Scale {
     return std::min(maximum, lower * 2);
   }
 
-  template <typename T> void operator()(T &) {}
-  void operator()(SerialChainShape &p) { p.depth = (*this)(p.depth, 2, 64); }
-  void operator()(SimdBandParameters &p) { p.lanes = (*this)(p.lanes, 2, 64); }
+  unsigned lanes(unsigned v) { return (*this)(v, 1, maximumLanes); }
+
+  // Every archetype has an explicit rule; none is silently left unscaled.
+  void operator()(SerialChainShape &p) { p.depth = (*this)(p.depth, 2, 256); }
+  void operator()(SimdBandParameters &p) { p.lanes = (*this)(p.lanes, 2, 256); }
   void operator()(ReductionTreeShape &p) { p.lanes = (*this)(p.lanes, 2, 64); }
   void operator()(AccumulateParameters &p) {
-    p.lanes = (*this)(p.lanes, 1, 16);
+    p.lanes = (*this)(p.lanes, 1, 64);
   }
   void operator()(BroadcastShape &p) {
-    p.consumers = (*this)(p.consumers, 2, 64);
+    p.consumers = (*this)(p.consumers, 2, 256);
   }
   void operator()(ReconvergentShape &p) {
-    p.shortDepth = (*this)(p.shortDepth, 1, 31);
-    p.longDepth = (*this)(p.longDepth, p.shortDepth + 1, 32);
+    p.shortDepth = (*this)(p.shortDepth, 1, 127);
+    p.longDepth = (*this)(p.longDepth, p.shortDepth + 1, 128);
   }
+  // Only the profile length is sized: the profile repeats or truncates
+  // cyclically, and its extreme fan-ins stay present so the witnessed maximum
+  // and spread are those of the request.
+  void operator()(IrregularFanInParameters &p) {
+    const auto length = (*this)(p.fanIns.size(), 2, 64);
+    const auto [low, high] =
+        std::minmax_element(p.fanIns.begin(), p.fanIns.end());
+    const unsigned minimum = *low, maximum = *high;
+    std::vector<unsigned> fanIns;
+    for (unsigned i = 0; i < length; ++i)
+      fanIns.push_back(p.fanIns[i % p.fanIns.size()]);
+    if (!llvm::is_contained(fanIns, maximum))
+      fanIns.back() = maximum;
+    if (!llvm::is_contained(fanIns, minimum)) {
+      const bool soleMaximumFirst =
+          fanIns.front() == maximum && llvm::count(fanIns, maximum) == 1;
+      fanIns[soleMaximumFirst ? 1 : 0] = minimum;
+    }
+    p.fanIns = std::move(fanIns);
+  }
+  // A window covers (2 radius + 1)^dimensions points.
   void operator()(StencilWindowParameters &p) {
-    p.radius = (*this)(p.radius, 1, 3);
+    p.radius = (*this)(p.radius, 1, 5, p.dimensions);
   }
   void operator()(LoopCarriedShape &p) {
-    p.bodyDepth = (*this)(p.bodyDepth, 1, 16);
+    p.bodyDepth = (*this)(p.bodyDepth, 1, 64);
   }
   void operator()(ButterflyShape &p) { p.points = power(p.points, 4, 64); }
   void operator()(SystolicShape &p) {
-    p.rows = (*this)(p.rows, 2, 16);
-    p.columns = (*this)(p.columns, 2, 16);
+    p.rows = (*this)(p.rows, 2, 32, 2);
+    p.columns = (*this)(p.columns, 2, 32, 2);
   }
   void operator()(SortNetworkShape &p) { p.width = power(p.width, 4, 32); }
   void operator()(RandomDagParameters &p) {
     p.nodes = (*this)(p.nodes, 4, 128);
   }
   void operator()(PredicatedParameters &p) {
-    p.branches = (*this)(p.branches, 1, 4);
+    p.branches = (*this)(p.branches, 1, 32);
   }
-  void operator()(TableLookupShape &p) {
-    p.entries = (*this)(p.entries, 16, 256);
-  }
+  void operator()(DataDependentLoopParameters &p) { p.lanes = lanes(p.lanes); }
+  void operator()(BitSerialParameters &p) { p.lanes = lanes(p.lanes); }
+  void operator()(StridedParameters &p) { p.lanes = lanes(p.lanes); }
+  void operator()(GatherParameters &p) { p.lanes = lanes(p.lanes); }
+  void operator()(ScatterUpdateParameters &p) { p.lanes = lanes(p.lanes); }
+  void operator()(CompactionParameters &p) { p.lanes = lanes(p.lanes); }
+  void operator()(TableLookupParameters &p) { p.lanes = lanes(p.lanes); }
+  void operator()(MemoryCarriedParameters &p) { p.lanes = lanes(p.lanes); }
+  void operator()(WorklistParameters &p) { p.lanes = lanes(p.lanes); }
 };
 
 void rescale(WorkloadTree &tree, Scale &scale) {

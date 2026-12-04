@@ -89,21 +89,39 @@ struct PredicatedParameters {
   unsigned branches;
   PredicatedForm form;
 };
+// `lanes` counts independent copies of a loop motif's per-element work in
+// one loop body; it is the motif's compiled-size dimension.
 struct DataDependentLoopParameters {
   DynamicLoopForm form;
+  unsigned lanes;
+};
+struct BitSerialParameters {
+  unsigned bits, lanes;
+};
+struct StridedParameters {
+  unsigned stride, lanes;
 };
 struct GatherParameters {
   GatherPattern pattern;
+  unsigned lanes;
 };
 struct ScatterUpdateParameters {
-  unsigned bins, conflictRate;
+  unsigned bins, conflictRate, lanes;
 };
 struct CompactionParameters {
-  unsigned keepRate;
+  unsigned keepRate, lanes;
+};
+struct TableLookupParameters {
+  unsigned entries, lanes;
+};
+struct MemoryCarriedParameters {
+  unsigned distance;
+  SweepDirection direction;
+  unsigned lanes;
 };
 struct WorklistParameters {
   WorklistForm form;
-  unsigned capacity;
+  unsigned capacity, lanes;
 };
 
 using ArchetypeParameters =
@@ -112,10 +130,10 @@ using ArchetypeParameters =
                  IrregularFanInParameters, StencilWindowParameters,
                  LoopCarriedShape, ButterflyShape, SystolicShape,
                  SortNetworkShape, RandomDagParameters, PredicatedParameters,
-                 DataDependentLoopParameters, BitSerialShape, StridedShape,
-                 GatherParameters, ScatterUpdateParameters,
-                 CompactionParameters, TableLookupShape, MemoryCarriedShape,
-                 WorklistParameters>;
+                 DataDependentLoopParameters, BitSerialParameters,
+                 StridedParameters, GatherParameters, ScatterUpdateParameters,
+                 CompactionParameters, TableLookupParameters,
+                 MemoryCarriedParameters, WorklistParameters>;
 
 struct ArchetypeInstance {
   ArchetypeParameters parameters;

@@ -47,17 +47,17 @@ are the legal ranges; consumers choose values within them.
 
 | Archetype | Motif | Parameters | Shape witness |
 |---|---|---|---|
-| `SerialChain` | `c1 -> c2 -> ... -> ck`, a fresh operation per link | depth `k` in 2-64 | a path of `k` dependent operations |
-| `SimdBand` | `W` independent lanes of one operation | lanes `W` in 2-64 | `W` same-operation Dataflow operations with no edge between them |
+| `SerialChain` | `c1 -> c2 -> ... -> ck`, a fresh operation per link | depth `k` in 2-256 | a path of `k` dependent operations |
+| `SimdBand` | `W` independent lanes of one operation | lanes `W` in 2-256 | `W` same-operation Dataflow operations with no edge between them |
 | `ReductionTree` | a balanced tree over `W` lanes | `W` in 2-64; kind `Sum, Max, Min, ArgMax` | a reduction of fan-in `W` |
-| `Accumulate` | a multiply-accumulate into a loop-carried accumulator | lanes in 1-16; trip count in 4-1024 | a retained initialized feedback edge into an accumulator |
-| `Broadcast` | one value feeding `F` consumers | fan-out `F` in 2-64 | one value with `F` consumers |
-| `Reconvergent` | a split that rejoins over paths of unequal depth | depths `d1 < d2` in 1-32 | a join whose operand paths differ in depth by `d2 - d1` |
+| `Accumulate` | a multiply-accumulate into a loop-carried accumulator | lanes in 1-64; trip count in 4-1024 | a retained initialized feedback edge into an accumulator |
+| `Broadcast` | one value feeding `F` consumers | fan-out `F` in 2-256 | one value with `F` consumers |
+| `Reconvergent` | a split that rejoins over paths of unequal depth | depths `d1 < d2` in 1-128 | a join whose operand paths differ in depth by `d2 - d1` |
 | `IrregularFanIn` | operations with highly uneven fan-in | fan-in profile: a list of 2-64 fan-ins, each 1-32, whose maximum is 2-32 and exceeds its minimum | an in-degree spread, over the motif's operations, of at least the profile's maximum minus its minimum |
-| `StencilWindow` | a sliding window over 1-3 dimensions | dimensions 1-3; radius 1-3; boundary `None, Clamp, Predicated` | overlapping reads feeding one operation per window |
-| `LoopCarried` | a recurrence, including scans | distance 1-8; body depth 1-16 | a retained chain of `d` unit-distance carries for distance `d` |
+| `StencilWindow` | a sliding window over 1-3 dimensions | dimensions 1-3; radius 1-5; boundary `None, Clamp, Predicated` | overlapping reads feeding one operation per window |
+| `LoopCarried` | a recurrence, including scans | distance 1-8; body depth 1-64 | a retained chain of `d` unit-distance carries for distance `d` |
 | `Butterfly` | log-stage butterflies with a twiddle recurrence | points 4-64, a power of two | `log2(points)` butterfly stages |
-| `Systolic` | a 2D grid of multiply-accumulates, as in a matmul tile | rows and columns 2-16 | a grid of accumulators with row and column reuse |
+| `Systolic` | a 2D grid of multiply-accumulates, as in a matmul tile | rows and columns 2-32 | a grid of accumulators with row and column reuse |
 | `SortNetwork` | compare-exchange stages | width 4-32, a power of two; network `Bitonic, OddEven` | compare-select pairs per stage |
 | `RandomDag` | a random DAG with a controlled operation mix | logical nodes 4-128; edge density 1-1000 per mille of the possible forward edges | none beyond admission |
 
@@ -86,21 +86,37 @@ to compiled size when they survive lowering.
 
 | Archetype | Motif | Parameters | Shape witness |
 |---|---|---|---|
-| `Predicated` | conditional computation in a loop body | branch count 1-4; form `Select, IfElse` | a select or mux on the computed path |
-| `DataDependentLoop` | a loop whose trip count or exit depends on data | form `While, EarlyExit, VariableBound` | a loop without a static trip count |
-| `BitSerial` | a short fixed inner loop with per-bit predication | bits 8-32 | an inner loop over bits with a select |
+| `Predicated` | conditional computation in a loop body | branch count 1-32; form `Select, IfElse` | a select or mux on the computed path |
+| `DataDependentLoop` | a loop whose trip count or exit depends on data | form `While, EarlyExit, VariableBound`; lanes | a loop without a static trip count |
+| `BitSerial` | a short fixed inner loop with per-bit predication | bits 8-32; lanes | an inner loop over bits with a select |
 
 ### Memory Access
 
 | Archetype | Motif | Parameters | Shape witness |
 |---|---|---|---|
-| `Strided` | strided or array-of-structures access, including transpose | stride 2-8 | a non-unit-stride access stream |
-| `Gather` | indirect loads `a[idx[i]]` | index pattern `Permutation, Random, Csr` | a load whose address depends on a loaded value |
-| `ScatterUpdate` | read-modify-write through an index, as in histograms | bins 4-256; exact conflict rate 0-1000 per mille, subject to joint feasibility below | a store whose address depends on a loaded value, after a load of the same address |
-| `Compaction` | writes at a data-dependent output index | keep rate 1-999 per mille of elements kept | a store index carried by a predicated increment |
-| `TableLookup` | reads from a constant table | table size 16-256 | a load from a constant array indexed by a computed value |
-| `MemoryCarried` | in-place read-after-write across iterations, including backward sweeps and DP lookback | distance 1-8; direction `Forward, Backward` | a memory dependence between iterations |
-| `Worklist` | an explicit queue or stack | form `Queue, Stack`; capacity 4-64 | a data-dependent loop over a pointer-indexed buffer |
+| `Strided` | strided or array-of-structures access, including transpose | stride 2-8; lanes | a non-unit-stride access stream |
+| `Gather` | indirect loads `a[idx[i]]` | index pattern `Permutation, Random, Csr`; lanes | a load whose address depends on a loaded value |
+| `ScatterUpdate` | read-modify-write through an index, as in histograms | bins 4-256; exact conflict rate 0-1000 per mille, subject to joint feasibility below; lanes | a store whose address depends on a loaded value, after a load of the same address |
+| `Compaction` | writes at a data-dependent output index | keep rate 1-999 per mille of elements kept; lanes | a store index carried by a predicated increment |
+| `TableLookup` | reads from a constant table | table size 16-256; lanes | a load from a constant array indexed by a computed value |
+| `MemoryCarried` | in-place read-after-write across iterations, including backward sweeps and DP lookback | distance 1-8; direction `Forward, Backward`; lanes | a memory dependence between iterations |
+| `Worklist` | an explicit queue or stack | form `Queue, Stack`; capacity 4-64; lanes | a data-dependent loop over a pointer-indexed buffer |
+
+**Lanes.** The loop motifs of the Control and Memory Access tables, except
+`Predicated`, take `lanes` in 1-32: independent copies of the motif's
+per-element work in one loop body, each on its own slice of the instance's
+buffers. Lanes are their compiled-size dimension; their other parameters
+change what the motif computes, not how much. A `Strided` lane reads the next
+field of each record. A `Gather` lane gathers from the source shifted by 32
+elements per lane. A `BitSerial` lane serializes its own word. A
+`DataDependentLoop` lane carries its own state, and the first lane's state
+or control decides the exit. A `Compaction` lane compacts its own selection,
+rotated by one residue per lane, into its own output region. A `TableLookup`
+lane reads the entry one past the previous lane's. A `MemoryCarried` lane runs
+its own recurrence. A `Worklist` lane folds every visited item into its own
+checksum. A `ScatterUpdate` lane replays the measured sequence into its own
+copy of the bins, so every lane realizes the requested rate, and the
+recorded update and conflict counts sum over the lanes.
 
 For `ScatterUpdate`, initialization and the measured update sequence are
 distinct phases. Initialization writes are excluded from the conflict-rate
@@ -301,6 +317,32 @@ size parameters deterministically toward `T` and retries, at most four
 times, each retry derived from the identity, so the retry sequence and its
 result are part of the identity's deterministic output. A workload still out of range is
 rejected. Every other rejection is final; no workload is repaired.
+
+A retry rescales every archetype instance of the tree, including every
+combinator's children, by the ratio `r = T / observed size`. A size
+parameter of degree `k`, the number of factors it contributes to a product,
+moves to the integer nearest, in compiled size, to its value times the
+`k`-th root of `r`, within its domain. When that leaves a parameter
+unchanged, a bit drawn from the identity decides whether it steps by one
+toward `T` instead. Each archetype's size parameters and degrees are:
+
+| Archetype | Rescaled parameters (degree) |
+|---|---|
+| `SerialChain` | depth (1) |
+| `SimdBand`, `ReductionTree`, `Accumulate` | lanes (1) |
+| `Broadcast` | fan-out (1) |
+| `Reconvergent` | short depth, then long depth above it (1) |
+| `IrregularFanIn` | profile length (1), by cyclic repetition or truncation; fan-ins are unchanged, and a truncation missing the profile's maximum or minimum replaces its last, respectively first (second when the first is the only maximum), fan-in with it, so the maximum and spread are kept |
+| `StencilWindow` | radius (dimensions) |
+| `LoopCarried` | body depth (1) |
+| `Butterfly`, `SortNetwork` | points or width (1), rounded to a power of two toward `T` |
+| `Systolic` | rows (2), columns (2) |
+| `RandomDag` | logical nodes (1) |
+| `Predicated` | branch count (1) |
+| loop motifs with `lanes` | lanes (1) |
+
+Operation choice, element type, rates, forms, policies, and the tree's
+combinators and their parameters are never rescaled.
 
 ## Manifest
 
