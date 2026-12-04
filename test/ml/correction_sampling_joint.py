@@ -262,9 +262,8 @@ def starts_of(directory):
 
 
 def start_receipt(directory, split=Split.TRAIN):
-    digest = CorrectionCorpus.open(directory).manifest(split).digest
-    receipt, = starts_of(directory).glob(f"*/{digest}.json")
-    return receipt
+    manifest = CorrectionCorpus.open(directory).manifest(split)
+    return manifest._inputs(directory, starts_of(directory)).location._receipt_path(manifest.digest)
 
 
 def choose_run_seed(directory, config, roots):
@@ -1895,7 +1894,9 @@ def check_source_verification(config, directory, root):
     """Every startup role refuses a changed root file, a changed start file,
     and a missing receipt, naming the verify command, and none replays."""
     receipt = start_receipt(directory)
-    start = receipt.parent / "starts" / json.loads(receipt.read_bytes())["starts"][root.hex()]
+    manifest = CorrectionCorpus.open(directory).manifest(Split.TRAIN)
+    location = manifest._inputs(directory, starts_of(directory)).location
+    start = location.directory / "starts" / json.loads(receipt.read_bytes())["starts"][root.hex()]
     roles = (
         # The trial's algorithm validates its config before RLlib builds
         # runners, which would hide a runner's refusal.

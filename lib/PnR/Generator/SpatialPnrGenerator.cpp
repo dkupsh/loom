@@ -41,6 +41,15 @@ namespace {
 
 using namespace detail;
 
+std::optional<SpatialPnrExecutionAbort>
+artifactAbort(const llvm::Error &error) {
+  if (const auto kind = classifyArtifactError(error))
+    return *kind == ArtifactErrorKind::StoreIO
+               ? SpatialPnrExecutionAbort::ArtifactIO
+               : SpatialPnrExecutionAbort::ArtifactIntegrity;
+  return std::nullopt;
+}
+
 void projectSpatialWork(llvm::json::Object &fields,
                         const SpatialPnrGenerationAccounting &accounting) {
   fields["planned_seed_attempt_slots"] = accounting.plannedSeedAttemptSlots;
@@ -957,8 +966,7 @@ runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
       restart.disposition = SpatialRestartDisposition::Internal;
       restart.internalReason =
           InternalSpatialPnrGenerationReason::CandidateFinalization;
-      if (classifyArtifactError(error) == ArtifactErrorKind::StoreIO)
-        restart.abort = SpatialPnrExecutionAbort::ArtifactIO;
+      restart.abort = artifactAbort(error);
       restart.diagnostic = llvm::toString(std::move(error));
     };
     // Finalization owns the capped slot even if progress admission declines

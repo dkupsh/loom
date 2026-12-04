@@ -4,16 +4,17 @@ import hashlib
 import marshal
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from types import CodeType
 
-import loomml
+from loomml._source_snapshot import ConstructionSourceError, construction_source_digest
 
 from . import _corpus_codec as codec
-from ._corpus_starts import _write_atomically, start_name
+from ._corpus_starts import _sync_directory, _write_atomically, start_name
 
 
-_SCHEMA = "loom.ml.correction_construction_record 1.1"
+_SCHEMA = "loom.ml.correction_construction_record 1.2"
 _RESULT_FIELDS = {"admitted", "rejected", "starts"}
 
 # Process-launch inputs read by index lowering, diagnostics, and Spatial PnR
@@ -43,6 +44,14 @@ class ConstructionEnvironmentError(ValueError):
     """A construction environment input could not be identified."""
 
 
+@dataclass(frozen=True)
+class ConstructionResult:
+    admitted: list
+    rejected: list
+    starts: dict
+    recordable: bool
+
+
 def _sha256(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -56,15 +65,11 @@ def _portable_code(code):
 
 
 def construction_implementation(construct):
-    """Hash the installed source tree and the executing job's entry point."""
-    package = Path(loomml.__file__).parent
-    sources = {path.relative_to(package).as_posix(): _sha256(path.read_bytes())
-               for path in sorted(package.rglob("*.py"))}
-    code = construct.__code__
+    """Bind the pinned package and the executing job's entry point."""
     return _sha256(codec.canonical_bytes({
         "python": sys.version,
-        "sources": sources,
-        "entry_point": _sha256(marshal.dumps(_portable_code(code), 2)),
+        "source_snapshot": construction_source_digest(),
+        "entry_point": _sha256(marshal.dumps(_portable_code(construct.__code__), 2)),
     }))
 
 
@@ -96,6 +101,7 @@ class ConstructionRecords:
         self.starts = starts
         for path in (directory / "roots", directory / "starts", starts):
             path.mkdir(parents=True, exist_ok=True)
+        _sync_directory(directory.parent)
 
     def get_or_construct(self, fields, construct, *, verify_inputs=None):
         key = {"schema": _SCHEMA, **fields}
@@ -109,12 +115,12 @@ class ConstructionRecords:
         else:
             if verify_inputs is not None:
                 verify_inputs()
+            construction_source_digest()
             return self._reuse(path, key)
 
-        admitted, rejected, starts = construct()
-        # Owner-internal diagnostics still belong in the manifest, but the
-        # native owner gives no determinism guarantee for them.
-        if any(row["reason"]["code"] == "OWNER_INTERNAL" for _, row in rejected):
+        outcome = construct()
+        admitted, rejected, starts = outcome.admitted, outcome.rejected, outcome.starts
+        if not outcome.recordable:
             return admitted, rejected, starts
         result = {"admitted": admitted, "rejected": rejected, "starts": starts}
         data = codec.canonical_bytes({
@@ -124,11 +130,15 @@ class ConstructionRecords:
             for digest, name in starts.items():
                 _link(self.roots / digest, self.directory / "roots" / digest)
                 _link(self.starts / name, self.directory / "starts" / name)
+            if starts:
+                _sync_directory(self.directory / "roots")
+                _sync_directory(self.directory / "starts")
+            construction_source_digest()
             try:
                 _write_atomically(path, data, exclusive=True)
             except FileExistsError:
                 self._reuse(path, key, expected=data)
-        except ConstructionRecordError:
+        except (ConstructionRecordError, ConstructionSourceError):
             raise
         except (OSError, ValueError) as error:
             raise ConstructionRecordError(path, error) from error

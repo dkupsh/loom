@@ -12,9 +12,11 @@ inline llvm::Error fail(CorrectionEnvironmentFailure kind,
 
 inline llvm::Error ownerError(InternalSpatialPnrGenerationReason owner,
                               llvm::Error error) {
-  const auto kind = classifyArtifactError(error) == ArtifactErrorKind::StoreIO
-                        ? CorrectionEnvironmentFailure::ArtifactIO
-                        : CorrectionEnvironmentFailure::OwnerInternal;
+  auto kind = CorrectionEnvironmentFailure::OwnerInternal;
+  if (const auto artifact = classifyArtifactError(error))
+    kind = *artifact == ArtifactErrorKind::StoreIO
+               ? CorrectionEnvironmentFailure::ArtifactIO
+               : CorrectionEnvironmentFailure::ProblemImport;
   return llvm::make_error<CorrectionEnvironmentError>(
       kind, llvm::toString(std::move(error)), owner);
 }

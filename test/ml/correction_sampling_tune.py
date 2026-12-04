@@ -144,8 +144,8 @@ def refuse_invalid_corpus(scratch):
                 path.write_bytes(raw)
         assert snapshots() == original
 
-        receipt, = directory.glob("*/" + CorrectionCorpus.open(directory).manifest(Split.TRAIN).digest
-                                  + ".json")
+        train = CorrectionCorpus.open(directory).manifest(Split.TRAIN)
+        receipt = train._inputs(directory, None).location._receipt_path(train.digest)
         hidden = receipt.with_suffix(".hidden")
         receipt.rename(hidden)
         try:

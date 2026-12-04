@@ -304,7 +304,7 @@ correction and counterpart config byte digests, the corpus seed, both
 replay descriptors, the loaded native module's SHA-256, the environment
 fingerprint, the sorted construction work limits, and the problem's listed
 assignment recipes in order. The key also covers the installed LoomML
-Python source tree and executing construction entry point, the Python and
+Python source snapshot and executing construction entry point, the Python and
 NumPy versions, and the effective native index width and Spatial verification
 settings. Construction records
 the process settings `LOOM_INDEX_WIDTH`, `LOOM_PNR_VERIFY_ACTION_DOMAIN`,
@@ -312,6 +312,10 @@ the process settings `LOOM_INDEX_WIDTH`, `LOOM_PNR_VERIFY_ACTION_DOMAIN`,
 `GLIBC_TUNABLES`, and `LD_LIBRARY_PATH`. These settings are process-launch
 inputs. Libraries in `LD_PRELOAD` and `LD_AUDIT` must have absolute
 paths and readable bytes so construction can identify them by digest.
+LoomML pins its source tree at import and compiles its Python modules from
+those bytes. Construction checks that the installation still matches before
+reusing or writing a record. Changes raise `ConstructionSourceError` and
+require a new process.
 
 When a problem finishes, construction hard-links its root and verified
 start files into the shared pool. It then atomically publishes the record
@@ -326,12 +330,20 @@ in a manifest, and jobs that report them are evaluated again on retry.
 A corrupt or mismatched record raises
 `ConstructionRecordError`. Concurrent jobs can publish disjoint records,
 and identical concurrent publication of the same record succeeds.
-Completed records survive an interrupted build. After all problem jobs
-complete, construction stages the three manifests and their receipts in a
-publication directory. It then atomically replaces `current-corpus` to
-publish the entire generation. Readers resolve the pointer once and can
-continue reading the previous generation if a new one publishes during
-their check. The pointer and receipt locations are outside the corpus digest.
+Completed records survive an interrupted build. Construction and standalone
+start verification stage a complete receipt set before publishing. In a
+constructed corpus, both publish a generation containing all three manifests
+and their receipts by atomically replacing `current-corpus`. An external
+start directory, or a legacy corpus with top-level manifests, publishes its
+receipt set through a separate pointer scoped to the corpus digest and replay
+identity. File data and staged directory entries are synced before the
+pointer changes, and the pointer's directory is synced after the change.
+
+An identical publication keeps the current generation. A failed publisher
+removes its private staging directory when it can handle the failure.
+Completed generations are retained for the lifetime of the corpus or
+external start directory so readers can keep using an earlier snapshot.
+The pointer and receipt locations are outside the corpus digest.
 
 ### Persisted Starts
 
@@ -378,11 +390,10 @@ CorrectionStartReceipt             // loom.ml.correction_start_receipt 1.0
 }
 ```
 
-Every file is written under a temporary name and renamed into place. A start
-file without a receipt admits nothing. Standalone verification writes
-receipts one manifest at a time, so an interruption can leave a Train
-receipt without the Validation receipt. The seal and every resume require
-both receipts.
+Every file is written under a temporary name and renamed into place.
+A start file without a receipt admits nothing. An interrupted standalone
+verification leaves the previous receipt generation available to readers.
+The seal and every resume require the Train and Validation receipts.
 
 Adoption never replays a root. It reads the manifest's receipt for the
 loaded build from the replay directory or the manifest's publication,

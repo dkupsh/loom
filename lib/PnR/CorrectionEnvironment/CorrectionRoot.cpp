@@ -39,6 +39,9 @@ llvm::Error generationError(const InternalSpatialPnrGeneration &failure) {
     case SpatialPnrExecutionAbort::ArtifactIO:
       kind = Failure::ArtifactIO;
       break;
+    case SpatialPnrExecutionAbort::ArtifactIntegrity:
+      kind = Failure::ProblemImport;
+      break;
     }
   }
   return llvm::make_error<CorrectionEnvironmentError>(kind, failure.diagnostic,

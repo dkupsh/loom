@@ -157,7 +157,8 @@ void bindSpatialPnrOutcomes(nb::module_ &module) {
   using Abort = SpatialPnrExecutionAbort;
   nb::enum_<Abort>(module, "SpatialPnrExecutionAbort")
       .value("ResourceExhausted", Abort::ResourceExhausted)
-      .value("ArtifactIO", Abort::ArtifactIO);
+      .value("ArtifactIO", Abort::ArtifactIO)
+      .value("ArtifactIntegrity", Abort::ArtifactIntegrity);
   using Internal = InternalSpatialPnrGeneration;
   bindOutcome<Internal>(module, "SpatialPnrInternalError")
       .def_ro("reason", &Internal::reason)

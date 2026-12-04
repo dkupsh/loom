@@ -4,8 +4,10 @@ Verification replays every admitted root once and writes its start here. Every
 other process restores the starts a receipt names and never replays a root.
 """
 
+import fcntl
 import hashlib
 import os
+import shutil
 import tempfile
 from dataclasses import dataclass
 from functools import cache
@@ -19,6 +21,8 @@ REPLAY_SCHEMA = "loom.ml.correction_start_replay 1.0"
 RECEIPT_SCHEMA = "loom.ml.correction_start_receipt 1.0"
 VERIFY_COMMAND = "python -m loomml.train.verify_starts"
 _STARTS = "starts"
+_PUBLICATIONS = "corpus-publications"
+_CURRENT = "current-corpus"
 
 
 class CorrectionStartReceiptError(ValueError):
@@ -36,19 +40,115 @@ def build_sha256():
     return hashlib.sha256(Path(loomml._core.__file__).read_bytes()).hexdigest()
 
 
-def _write_atomically(path, data, *, exclusive=False):
+def _sync_directory(directory):
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _write_atomically(path, data, *, exclusive=False, sync=True, sync_directory=True):
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(descriptor, "wb") as stream:
             stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
+            if sync:
+                stream.flush()
+                os.fsync(stream.fileno())
         if exclusive:
             os.link(temporary, path)
         else:
             os.replace(temporary, path)
+        if sync and sync_directory:
+            _sync_directory(path.parent)
     finally:
         Path(temporary).unlink(missing_ok=True)
+
+
+def current_publication(directory):
+    try:
+        name = (directory / _CURRENT).read_text(encoding="ascii")
+    except FileNotFoundError:
+        return None
+    if not name.startswith("generation-") or Path(name).name != name:
+        raise ValueError("invalid correction corpus publication")
+    return publication_path(directory, name)
+
+
+def publication_path(directory, name):
+    return directory / _PUBLICATIONS / name
+
+
+def _contains_files(directory, files):
+    try:
+        return all((directory / name).read_bytes() == data for name, data in files.items())
+    except FileNotFoundError:
+        return False
+
+
+def _sync_tree(directory):
+    for entry in directory.iterdir():
+        if entry.is_dir():
+            _sync_tree(entry)
+        else:
+            with entry.open("rb") as stream:
+                os.fsync(stream.fileno())
+    _sync_directory(directory)
+
+
+def _sync_directories(directories):
+    for directory in directories:
+        if directory.is_dir():
+            _sync_directory(directory)
+
+
+def publish_generation(directory, files, *, manifests=None, require_current=False,
+                       durable_directories=()):
+    """Publish a complete immutable generation under one atomic pointer."""
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / ".publication.lock").open("a") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        current = current_publication(directory)
+        compatible = (current is not None
+                      and (manifests is None or _contains_files(current, manifests)))
+        if require_current and not compatible:
+            raise ValueError("verify the corpus published in this directory")
+        if compatible and _contains_files(current, files):
+            _sync_directories(durable_directories)
+            return current
+
+        publications = directory / _PUBLICATIONS
+        publications.mkdir(exist_ok=True)
+        staged = Path(tempfile.mkdtemp(dir=publications, prefix="generation-"))
+        try:
+            if compatible:
+                shutil.copytree(current, staged, dirs_exist_ok=True, copy_function=os.link)
+            for name, data in files.items():
+                target = staged / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                _write_atomically(target, data, sync=False)
+            _sync_tree(staged)
+            _sync_directory(publications)
+            _sync_directories(durable_directories)
+            _write_atomically(directory / _CURRENT, staged.name.encode("ascii"))
+        except BaseException as error:
+            # A pointer-directory fsync may fail after the pointer was switched.
+            # In that case live readers can already see the complete generation.
+            try:
+                if current_publication(directory) != staged:
+                    shutil.rmtree(staged)
+                    _sync_directory(publications)
+            except OSError as cleanup:
+                error.add_note(f"cannot discard staged corpus {staged}: {cleanup}")
+            raise
+        return staged
+
+
+def receipt_bytes(manifest_digest, names):
+    return codec.canonical_bytes({
+        "schema": RECEIPT_SCHEMA, "manifest_digest": manifest_digest, "starts": names,
+    })
 
 
 @dataclass(frozen=True)
@@ -69,6 +169,7 @@ class StartLocation:
     environment_fingerprint: bytes
     replay: tuple[str, str]
     receipt_snapshot: Path | None = None
+    corpus_digest: str | None = None
 
     @property
     def directory(self):
@@ -89,9 +190,16 @@ class StartLocation:
             " with this build before training on this corpus"
         )
 
-    def _receipt_path(self, manifest_digest, snapshot=None):
-        snapshot = self.receipt_snapshot if snapshot is None else snapshot
-        directory = self.directory if snapshot is None else snapshot / self.directory.name
+    @property
+    def receipt_set(self):
+        return self.directory / "receipt-sets" / self.corpus_digest
+
+    def _receipt_path(self, manifest_digest):
+        directory = self.directory
+        if self.receipt_snapshot is not None:
+            directory = self.receipt_snapshot / directory.name
+        elif self.corpus_digest is not None:
+            directory = current_publication(self.receipt_set) or directory
         return directory / f"{manifest_digest}.json"
 
     def read(self, manifest_digest, roots):
@@ -141,13 +249,5 @@ class StartLocation:
         files = self.directory / _STARTS
         files.mkdir(parents=True, exist_ok=True)
         name = start_name(root, data)
-        _write_atomically(files / name, data)
+        _write_atomically(files / name, data, sync_directory=False)
         return name
-
-    def write_receipt(self, manifest_digest, names, *, snapshot=None):
-        """Admit written starts for one manifest. Only a complete verification calls this."""
-        receipt = {"schema": RECEIPT_SCHEMA, "manifest_digest": manifest_digest,
-                   "starts": dict(sorted(names.items()))}
-        path = self._receipt_path(manifest_digest, snapshot)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        _write_atomically(path, codec.canonical_bytes(receipt))

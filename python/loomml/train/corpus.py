@@ -17,7 +17,6 @@ import os
 import resource
 import shutil
 import subprocess
-import tempfile
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -28,6 +27,8 @@ from pathlib import Path
 
 import numpy as np
 
+from loomml._source_snapshot import ConstructionSourceError as ConstructionSourceError
+from loomml._source_snapshot import construction_source_digest
 from loomml._core import corpus as native
 from loomml._core import correction as core
 from loomml._core.correction import ArtifactRootReference, ArtifactStore, ConfigBytes
@@ -41,9 +42,13 @@ from ._corpus_codec import problem as _problem
 from ._corpus_codec import reference as _reference
 from ._corpus_records import ConstructionEnvironmentError as ConstructionEnvironmentError
 from ._corpus_records import ConstructionRecordError as ConstructionRecordError
+from ._corpus_records import ConstructionResult
 from ._corpus_records import ConstructionRecords as _ConstructionRecords
 from ._corpus_records import construction_environment, construction_implementation
-from ._corpus_starts import StartLocation, _write_atomically, build_sha256
+from ._corpus_starts import (
+    StartLocation, _write_atomically, build_sha256, current_publication,
+    publication_path, publish_generation, receipt_bytes,
+)
 
 
 class Split(str, Enum):
@@ -200,8 +205,6 @@ _ROLLOUT_STEPS = 8
 # Failing roots a verification failure note names.
 _LISTED_FAILURES = 8
 _SYNTHETIC_MANIFESTS = "synthetic-manifests"
-_PUBLICATIONS = "corpus-publications"
-_CURRENT_CORPUS = "current-corpus"
 
 
 def _manifest_path(directory, split):
@@ -229,6 +232,7 @@ class CorrectionCorpusManifest:
     split: Split
     canonical_bytes: bytes
     publication: str | None = field(default=None, compare=False, repr=False)
+    corpus_digest: str | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self):
         payload = codec.decode_json(self.canonical_bytes)
@@ -270,10 +274,10 @@ class CorrectionCorpusManifest:
         override = None if start_directory is None else Path(start_directory).resolve()
         receipt_snapshot = None
         if self.publication is not None and (override is None or override == directory.resolve()):
-            receipt_snapshot = directory / _PUBLICATIONS / self.publication
+            receipt_snapshot = publication_path(directory, self.publication)
         location = StartLocation(
             directory, override, view.identity.fingerprint, _manifest_replay(payload),
-            receipt_snapshot,
+            receipt_snapshot, self.corpus_digest,
         )
         return _AdmissionInputs(
             self, view, config, codec.decode_config(payload["counterpart_config"]),
@@ -466,21 +470,18 @@ class CorrectionCorpus:
     @classmethod
     def open(cls, directory: Path) -> CorrectionCorpus:
         directory = Path(directory)
-        try:
-            publication = (directory / _CURRENT_CORPUS).read_text(encoding="ascii")
-        except FileNotFoundError:
-            # Legacy corpora published the manifests directly.
-            return cls._open_publication(directory, None)
-        if (not publication.startswith("generation-")
-                or Path(publication).name != publication):
-            raise ValueError("invalid correction corpus publication")
-        return cls._open_publication(directory / _PUBLICATIONS / publication, publication)
+        snapshot = current_publication(directory)
+        # Legacy corpora published the manifests directly.
+        return cls._open_publication(snapshot or directory, snapshot.name if snapshot else None)
 
     @classmethod
     def _open_publication(cls, directory, publication):
+        manifests = [(split, _manifest_path(directory, split).read_bytes()) for split in Split]
+        digest = hashlib.sha256(b"".join(hashlib.sha256(data).digest()
+                                        for _, data in manifests)).hexdigest()
         return cls(tuple(CorrectionCorpusManifest(
-            split, _manifest_path(directory, split).read_bytes(), publication,
-        ) for split in Split))
+            split, data, publication, digest,
+        ) for split, data in manifests))
 
     def manifest(self, split: Split) -> CorrectionCorpusManifest:
         if not isinstance(split, Split):
@@ -498,9 +499,10 @@ class CorrectionCorpus:
         build.
         """
         directory = Path(directory).resolve(strict=True)
-        if CorrectionCorpus.open(directory) != self:
+        published = CorrectionCorpus.open(directory)
+        if published != self:
             raise ValueError("verify the corpus published in this directory")
-        inputs = [manifest._inputs(directory, start_directory) for manifest in self.manifests]
+        inputs = [manifest._inputs(directory, start_directory) for manifest in published.manifests]
         workers = core.construction_worker_count(
             inputs[0].view, inputs[0].counterpart, _worker_count(workers),
             _available_worker_memory())
@@ -523,17 +525,38 @@ class CorrectionCorpus:
             first.add_note(
                 f"{len(failures)} of {len(jobs)} roots fail start verification: {listed}")
             raise first
-        self._write_receipts(location, {raw.hex(): future.result()
-                                        for (_, raw), future in zip(jobs, futures)})
+        names = {raw.hex(): future.result() for (_, raw), future in zip(jobs, futures)}
+        if location.receipt_snapshot is None:
+            publish_generation(location.receipt_set, self._receipt_files(names),
+                               durable_directories=(location.receipt_set.parent,
+                                                    *self._durable_starts(location)))
+        else:
+            self._publish(directory, location, names, verifying=True)
         return location.directory
 
-    def _write_receipts(self, location, names, *, snapshot=None):
-        """Admit the written starts of every root, one manifest's receipt at a time."""
+    def _receipt_files(self, names):
+        files = {}
         for manifest in self.manifests:
             admitted = json.loads(manifest.canonical_bytes)["admitted"]
-            location.write_receipt(manifest.digest, {
+            files[Path(f"{manifest.digest}.json")] = receipt_bytes(manifest.digest, {
                 row["root_file_sha256"]: names[row["root_file_sha256"]] for row in admitted},
-                snapshot=snapshot)
+            )
+        return files
+
+    @staticmethod
+    def _durable_starts(location):
+        replay = location.directory
+        return replay / "starts", replay, replay.parent
+
+    def _publish(self, directory, location, names, *, verifying=False):
+        manifests = {_manifest_path(Path(), manifest.split): manifest.canonical_bytes
+                     for manifest in self.manifests}
+        receipts = {Path(location.directory.name) / name: data
+                    for name, data in self._receipt_files(names).items()}
+        durable = (directory / _ROOT_FILES, directory / _SYNTHETIC_MANIFESTS,
+                   *self._durable_starts(location))
+        return publish_generation(directory, {**manifests, **receipts}, manifests=manifests,
+                                  require_current=verifying, durable_directories=durable)
 
 
 class RootAdmissionReason(Enum):
@@ -1116,6 +1139,13 @@ def _admission_reason(reason, **details):
     return {"kind": type(reason).__name__, "code": reason.value, **details}
 
 
+def _recordable_outcome(outcome):
+    return isinstance(outcome, (
+        core.InfeasibilityProof, core.UnsupportedProblem, core.IncompleteProblem,
+        core.InvalidProblem, core.PreparedRoot, core.RootRejection,
+    ))
+
+
 def _construct_problem(problem_row, split, view, config, counterpart, seed, listed, limits,
                        store, roots, replay, location):
     """Construct, admit, and verify one problem's roots.
@@ -1129,12 +1159,15 @@ def _construct_problem(problem_row, split, view, config, counterpart, seed, list
     construction = core.RootConstruction()
     reason = construction.check_problem(view, problem, store)
     if reason is not None:
-        return [], [((-1, 0), {"problem": problem_row, "reason": _native_reason(reason)})], {}
+        rejected = [((-1, 0), {"problem": problem_row, "reason": _native_reason(reason)})]
+        return ConstructionResult([], rejected, {}, _recordable_outcome(reason))
 
     admitted, rejected, names = [], [], {}
+    recordable = True
     try:
         witnesses = construction.counterpart_witnesses(view, problem, store, counterpart)
     except core.OwnerInternalError as error:
+        recordable = _recordable_outcome(error)
         kind = core.RecipeKind.ASSIGNMENT
         rejected.append(((kind.value, -1), {
             "problem": problem_row,
@@ -1159,6 +1192,7 @@ def _construct_problem(problem_row, split, view, config, counterpart, seed, list
             construction.release_roots()
 
     def consider(recipe):
+        nonlocal recordable
         annealing = recipe.kind is core.RecipeKind.ANNEALING_FAILURE
         try:
             root = construction.prepare_root(view, problem, recipe, store,
@@ -1178,13 +1212,14 @@ def _construct_problem(problem_row, split, view, config, counterpart, seed, list
                 reason = _admission_reason(RootAdmissionReason.DUPLICATE,
                                            admitted_root=seen[start])
         if reason is not None:
+            recordable &= _recordable_outcome(root)
             rejected.append((order, {"candidate_root": {"problem": problem_row,
                                                         "recipe": codec.recipe(recipe)},
                                      "reason": reason}))
             return
         data = codec.encode_root(root.record(label))
         digest = hashlib.sha256(data).hexdigest()
-        _write_atomically(roots / digest, data)
+        _write_atomically(roots / digest, data, sync_directory=False)
         verified, _ = _verify_start(admit_files, view, split, bytes.fromhex(digest), data)
         names[digest] = location.write_start(digest, verified)
         seen[start] = digest
@@ -1201,7 +1236,7 @@ def _construct_problem(problem_row, split, view, config, counterpart, seed, list
             admit(make(ordinal))
     for recipe in itertools.chain(witness_recipes, listed):
         admit(recipe)
-    return admitted, rejected, names
+    return ConstructionResult(admitted, rejected, names, recordable)
 
 
 def _candidate_rejection(root, limits):
@@ -1318,7 +1353,7 @@ def construct_roots(
             data = (directory / split.value.lower() / "manifest.json").read_bytes()
             if hashlib.sha256(data).digest() != codec.hex_digest(digest):
                 raise ValueError("synthetic manifest digest mismatch")
-            _write_atomically(synthetic_manifests / digest, data)
+            _write_atomically(synthetic_manifests / digest, data, sync_directory=False)
             # Problem jobs are independent. The stable sort restores the
             # source and slot order without losing order inside a listing.
             for name in ("tech_mapping_config", "synthetic_pairings", "fabrics"):
@@ -1330,14 +1365,9 @@ def construct_roots(
                            rejected=[row for _, row in sorted(rejected, key=lambda entry: entry[0])])
             manifests.append(CorrectionCorpusManifest(split, codec.canonical_bytes(payload)))
 
+    construction_source_digest()
     corpus = CorrectionCorpus(tuple(manifests))
-    publications = directory / _PUBLICATIONS
-    publications.mkdir(exist_ok=True)
-    snapshot = Path(tempfile.mkdtemp(dir=publications, prefix="generation-"))
-    for manifest in corpus.manifests:
-        _write_atomically(_manifest_path(snapshot, manifest.split), manifest.canonical_bytes)
-    corpus._write_receipts(location, names, snapshot=snapshot)
-    _write_atomically(directory / _CURRENT_CORPUS, snapshot.name.encode("ascii"))
+    snapshot = corpus._publish(directory, location, names)
     return CorrectionCorpus._open_publication(snapshot, snapshot.name)
 
 

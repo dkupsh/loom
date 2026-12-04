@@ -278,7 +278,11 @@ enum class InternalSpatialPnrGenerationReason : std::uint8_t {
   Correction,
 };
 
-enum class SpatialPnrExecutionAbort { ResourceExhausted, ArtifactIO };
+enum class SpatialPnrExecutionAbort {
+  ResourceExhausted,
+  ArtifactIO,
+  ArtifactIntegrity
+};
 
 struct InternalSpatialPnrGeneration final {
   InternalSpatialPnrGenerationReason reason;

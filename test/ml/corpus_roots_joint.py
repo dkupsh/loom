@@ -191,25 +191,66 @@ def verify_roots(work, serial_workers, fixture, store):
 
 
 def verify_failed_publication(work, previous, assignment):
-    write = corpus._write_atomically
+    from loomml.train import _corpus_starts as starts
 
-    def refuse_validation(path, data):
+    write = starts._write_atomically
+
+    def refuse_validation(path, data, **options):
         if path.name == "validation.manifest.json":
             raise OSError(errno.ENOSPC, "injected publication failure")
-        return write(path, data)
+        return write(path, data, **options)
 
-    with patch.object(corpus, "_write_atomically", refuse_validation):
-        try:
-            corpus.construct_roots(work, assignments=(assignment,), workers=1)
-        except OSError as error:
-            assert error.errno == errno.ENOSPC
-        else:
-            raise AssertionError("the selected publication fault did not stop construction")
+    unchanged = corpus.construct_roots(work, assignments=(assignment,), workers=1)
+    assert unchanged.manifests[0].publication == previous.manifests[0].publication
+    generations = set((work / "corpus-publications").iterdir())
+    path = work / "train.population.json"
+    original = path.read_bytes()
+    payload = json.loads(original)
+    payload["cell_coverage"].append({"cell": {"kind": "archetype", "name": "fixture", "size_bin": 0},
+                                     "target": 1, "admitted": 0})
+    path.write_bytes(codec.canonical_bytes(payload))
+    try:
+        with patch.object(starts, "_write_atomically", refuse_validation):
+            try:
+                corpus.construct_roots(work, assignments=(assignment,), workers=1)
+            except OSError as error:
+                assert error.errno == errno.ENOSPC
+            else:
+                raise AssertionError("the selected publication fault did not stop construction")
+    finally:
+        path.write_bytes(original)
+    assert set((work / "corpus-publications").iterdir()) == generations
     current = corpus.CorrectionCorpus.open(work)
     assert current == previous
     assert current.manifests[0].publication == previous.manifests[0].publication
     for manifest in current.manifests:
         manifest.check_starts(work)
+
+    original_starts = {root: data for manifest in current.manifests
+                       for root, data in receipt_starts(work, manifest).items()}
+    validation_receipt = current.manifest(corpus.Split.VALIDATION).digest + ".json"
+
+    def refuse_receipt(path, data, **options):
+        if path.name == validation_receipt:
+            raise OSError(errno.ENOSPC, "injected receipt publication failure")
+        return write(path, data, **options)
+
+    with (patch.object(starts, "build_sha256", lambda: "f" * 64),
+          patch.object(starts, "_write_atomically", refuse_receipt),
+          patch.object(corpus._AdmissionInputs, "verify",
+                       lambda _, raw: original_starts[raw.hex()])):
+        try:
+            current.verify_starts(work, workers=1)
+        except OSError as error:
+            assert error.errno == errno.ENOSPC
+        else:
+            raise AssertionError("the selected receipt fault did not stop verification")
+        reopened = corpus.CorrectionCorpus.open(work)
+        assert reopened.manifests[0].publication == previous.manifests[0].publication
+        for manifest in reopened.manifests:
+            location = manifest._inputs(work, None).location
+            assert not location._receipt_path(manifest.digest).exists()
+    assert set((work / "corpus-publications").iterdir()) == generations
 
 
 def verify_temporary_violation_policy(fixture, store):
@@ -317,7 +358,10 @@ def verify_shared_start_directory(work, fixture):
     shared.mkdir()
     for target, result in corpora.items():
         result.verify_starts(target, workers=2, start_directory=shared)
-    replay_directories = {receipt.parent for receipt in shared.glob("*/*.json")}
+    replay_directories = {
+        manifest._inputs(target, shared).location.directory
+        for target, result in corpora.items() for manifest in result.manifests
+    }
     assert len(replay_directories) == 1
     for target, result in corpora.items():
         for manifest in result.manifests:
@@ -515,14 +559,18 @@ def assert_incomplete_construction(work):
     record_pool = work / "construction-records"
     completed = {json.loads(path.read_bytes())["split"] for path in record_pool.glob("*.json")}
     assert "Train" in completed and "Validation" not in completed
-    with patch.object(core, "verify_problem_inputs", wraps=core.verify_problem_inputs) as verify:
+    rebuilt = []
+    lookup = corpus._ConstructionRecords.get_or_construct
+
+    def observe(records, fields, construct, **options):
+        def count_construction():
+            rebuilt.append(fields["split"])
+            return construct()
+        return lookup(records, fields, count_construction, **options)
+
+    with patch.object(corpus._ConstructionRecords, "get_or_construct", observe):
         retry = corpus.construct_roots(work, workers=1)
-    expected = set()
-    for split in completed:
-        payload = json.loads((work / f"{split.lower()}.population.json").read_bytes())
-        expected.update(codec.canonical_json(row["problem"]) for row in payload["problems"])
-    assert {codec.canonical_json(codec.problem(call.args[1]))
-            for call in verify.call_args_list} == expected
+    assert rebuilt == [split.value for split in corpus.Split if split.value not in completed]
     assert retry.digest == reference.digest
     for digest, data in staged.items():
         assert (clean / "roots" / digest).read_bytes() == data
@@ -537,7 +585,7 @@ def assert_incomplete_construction(work):
     fault.loom_test_refuse_allocation(allocation)
     assert_resource_exhausted(
         lambda: reference.verify_starts(clean, workers=1, start_directory=starts), annealing)
-    assert not list(starts.glob(f"*/{train.digest}.json"))
+    assert not train._inputs(clean, starts).location._receipt_path(train.digest).exists()
     reference.verify_starts(clean, workers=1, start_directory=starts)
     assert train.adopt(clean, starts).split is core.Split.TRAIN
     assert_publication_io(work.with_name("publication-io"), fault)
