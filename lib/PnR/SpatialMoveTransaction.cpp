@@ -1905,6 +1905,7 @@ void SpatialMoveTransaction::rollback() noexcept {
 }
 
 void SpatialMoveTransaction::finish() {
+  sequentialRouting_.reset();
   state_->activeTransaction_ = nullptr;
   scratch_->activeTransaction_ = nullptr;
   scratch_->resetTransaction();

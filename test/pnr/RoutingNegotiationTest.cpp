@@ -1,9 +1,11 @@
 #include "PnR/RoutingNegotiation.h"
 
 #include "../../lib/PnR/SequentialRouting/SequentialRoutingFacts.h"
+#include "../../lib/PnR/SpatialProgressAnalysis.h"
 #include "Common/ArtifactText.h"
 #include "Common/ResolvedPnrPolicy.h"
 #include "Config/ResolvedConfig.h"
+#include "Fabric/Identity/FabricPhysicalTiming.h"
 #include "Mapping/Artifact/MappingConstraintSet.h"
 #include "PnR/PnrConfig.h"
 #include "PnR/SpatialCandidateInitializer.h"
@@ -779,6 +781,49 @@ void transactionalSequentialSweep(llvm::StringRef storePath,
       });
   expectValid(__func__, candidate->verify());
 
+  const auto normalized = takeValue(
+      __func__, ::loom::fabric::projectNormalizedFabricPhysicalTimingProfile(
+                    fabric.view()));
+  std::vector<::loom::fabric::FabricTraversalPhysicalTiming> expensive(
+      normalized.traversals().begin(), normalized.traversals().end());
+  for (auto &traversal : expensive)
+    traversal.delayQuanta = maxFiniteRouteCost / routeCostScale + 1;
+  const auto timing =
+      takeValue(__func__, ::loom::fabric::createFabricPhysicalTimingProfile(
+                              fabric.view(),
+                              ::loom::fabric::FabricPhysicalTimingProfileKind::
+                                  TargetCharacterization,
+                              "routing fixture", "routing fixture",
+                              "routing fixture", 1, expensive));
+  const auto costlyProblem =
+      takeValue(__func__, freezeSpatialPnrProblem(dataflow.view(), tech.view(),
+                                                  fabric.view(), timing, config,
+                                                  constraints.view()));
+  auto costly =
+      takeValue(__func__, createCanonicalSpatialCandidate(costlyProblem));
+  auto costlyPrices =
+      takeValue(__func__, SpatialRouteCostState::create(*costly));
+  SpatialCandidateScratch costlyScratch;
+  expectValid(__func__, costlyScratch.prepare(*costlyProblem));
+  SpatialPathFinderRouterScratch costlyRouter;
+  expectValid(__func__, costlyRouter.prepare(*costlyProblem));
+  auto costlyMove = takeValue(__func__, costly->beginMove(costlyScratch));
+  auto finiteRange = costlyRouter.routeSequentialInMove(
+      costlyMove, *costly, costlyPrices, *singleWithMandatoryTraversal, limit);
+  if (finiteRange)
+    fail(__func__, "nonrepresentable physical timing still routed");
+  llvm::handleAllErrors(
+      finiteRange.takeError(),
+      [&](const SpatialPathFinderClosureFailure &failure) {
+        if (failure.kind() !=
+                SpatialPathFinderClosureFailure::Kind::NonClosure ||
+            !llvm::StringRef(failure.message())
+                 .contains("finite route-cost range"))
+          fail(__func__,
+               "finite cost range was treated as fixed unreachability");
+      });
+  expectValid(__func__, costly->verify());
+
   SpatialNetRouterScratch netRouter;
   expectValid(__func__, netRouter.prepare(*problem));
   bool observedCapacityRejection = false;
@@ -855,6 +900,58 @@ void transactionalSequentialSweep(llvm::StringRef storePath,
     expectValid(__func__, candidate->verify());
     (void)route(SpatialSequentialRouteRequest{
         multicast->logicalNet, SpatialSequentialSingleSink{0}, {}, {}});
+  }
+
+  {
+    const auto net = multicast->logicalNet;
+    const auto &tree = candidate->routeTree(net);
+    std::optional<PnrIndex> dependent;
+    const auto &spec = problem->transfers().logicalNets()[net];
+    for (PnrIndex sink = 0; sink < tree.sinkObligationCount(); ++sink) {
+      const auto dependencies = takeValue(
+          __func__, spatialSinkProgressDependencies(*problem, net, sink));
+      for (const auto &requirement : dependencies)
+        if (std::holds_alternative<FrozenSpatialExternalSinkPrerequisite>(
+                requirement)) {
+          dependent = sink;
+        }
+    }
+    if (!dependent)
+      fail(__func__, "multicast fixture lost its external progress dependency");
+    const auto local = takeValue(
+        __func__,
+        spatialTerminalProvidesLocalProgressBoundary(
+            *candidate,
+            problem->transfers()
+                .logicalNetSinkBindings()[spec.sinkOffset + *dependent]));
+    const auto endpoint = *tree.sinkEndpoint(*dependent);
+    const auto incoming = graph.reverseAdjacencyOffsets[endpoint];
+    if (graph.reverseAdjacencyOffsets[endpoint + 1] != incoming + 1)
+      fail(__func__, "dependent multicast sink has no mandatory traversal");
+    const auto arc = graph.reverseArcOrdinals[incoming];
+    auto request = *multicast;
+    request.cut =
+        SpatialTraversalRouteCut{net, dependent, graph.arcs[arc].traversal};
+    auto progressMove =
+        takeValue(__func__, candidate->beginMove(candidateScratch));
+    auto result = router.routeSequentialInMove(progressMove, *candidate, priced,
+                                               request, limit);
+    if (result)
+      fail(__func__,
+           "net router routed the dependent sink past a mandatory cut");
+    if (local)
+      fail(__func__,
+           "fixture requires a dependency with no local progress boundary");
+    llvm::handleAllErrors(
+        result.takeError(),
+        [&](const SpatialPathFinderClosureFailure &failure) {
+          if (failure.kind() !=
+                  SpatialPathFinderClosureFailure::Kind::NonClosure ||
+              !llvm::StringRef(failure.message()).contains("partial RouteTree"))
+            fail(__func__, "stranding a progress-dependent sibling lost "
+                           "partial-tree evidence");
+        });
+    expectValid(__func__, candidate->verify());
   }
 
   std::vector<PnrIndex> omitted(problem->routing().traversals().size());

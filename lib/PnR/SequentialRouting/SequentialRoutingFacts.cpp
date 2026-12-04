@@ -139,10 +139,15 @@ llvm::Error SequentialRoutingFacts::rejectNewViolations(
     if (!llvm::any_of(before.logicalNets, swept) &&
         !llvm::any_of(after.logicalNets, swept))
       continue;
-    if (after.residentOveruse > before.residentOveruse)
+    const bool resident = after.residentOveruse > before.residentOveruse;
+    const bool packed = after.packedRowOveruse > before.packedRowOveruse;
+    if (resident && packed)
+      return nonClosure("sequential routing increased tag-resident capacity "
+                        "overuse and packed switch row overuse");
+    if (resident)
       return nonClosure(
           "sequential routing increased tag-resident capacity overuse");
-    if (after.packedRowOveruse > before.packedRowOveruse)
+    if (packed)
       return nonClosure(
           "sequential routing increased packed switch row overuse");
   }
