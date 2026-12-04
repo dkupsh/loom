@@ -675,6 +675,27 @@ void sequentialRestartCompletion(
     fail(__func__, "seed arithmetic overflow changed the internal outcome or "
                    "work frontier");
 
+  const auto sequentialOptions = std::exchange(slot.options, std::nullopt);
+  const auto baselineConfig =
+      takeValue(__func__, projectResolvedSpatialPnrConfigView(resolved));
+  const auto slowBaselineProblem = takeValue(
+      __func__, freezeSpatialPnrProblem(dataflow, tech, fabric, slowTiming,
+                                        baselineConfig, constraints));
+  const auto failedBaselineSeed =
+      generate(baselineConfig, slowBaselineProblem, {}, &slowTiming);
+  const auto *baselineArithmetic =
+      std::get_if<InternalSpatialPnrGeneration>(&failedBaselineSeed);
+  if (!baselineArithmetic ||
+      baselineArithmetic->reason !=
+          InternalSpatialPnrGenerationReason::SeedConstruction ||
+      baselineArithmetic->diagnostic !=
+          "canonical seed owner completion disagrees with its typed outcome" ||
+      baselineArithmetic->accounting.plannedSeedAttemptSlots != 1 ||
+      baselineArithmetic->accounting.seedAttemptSlots != 1 || published != 0)
+    fail(__func__, "PathFinder seed overflow changed the owner completion "
+                   "outcome or work frontier");
+  slot.options = sequentialOptions;
+
   search.routing.endpointExpansionLimit = u64Max;
   const auto overflowingConfig =
       takeValue(__func__, projectResolvedSpatialPnrConfigView(resolved));

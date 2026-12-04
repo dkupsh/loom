@@ -47,7 +47,9 @@ std::string errorMessage(const llvm::ErrorInfoBase &error) {
 }
 
 llvm::Error retainSeedFailure(llvm::Error error,
-                              SpatialPnrWorkLedgerView ledger) {
+                              SpatialPnrWorkLedgerView ledger,
+                              const SpatialAnnealingRouting &router) {
+  const bool sequential = std::holds_alternative<SpatialSequentialRouting>(router);
   bool sawCompletedFailure = false;
   bool sawInternalFailure = false;
   llvm::Error retained = llvm::handleErrors(
@@ -66,8 +68,11 @@ llvm::Error retainSeedFailure(llvm::Error error,
       [&](std::unique_ptr<EndpointRouteSearchFailure> failure) -> llvm::Error {
         switch (failure->kind()) {
         case EndpointRouteSearchFailureKind::Invalid:
-        case EndpointRouteSearchFailureKind::ArithmeticOverflow:
           sawInternalFailure = true;
+          break;
+        case EndpointRouteSearchFailureKind::ArithmeticOverflow:
+          sawInternalFailure |= sequential;
+          sawCompletedFailure |= !sequential;
           break;
         case EndpointRouteSearchFailureKind::Unreachable:
         case EndpointRouteSearchFailureKind::WorkLimit:
@@ -78,7 +83,11 @@ llvm::Error retainSeedFailure(llvm::Error error,
         return llvm::Error(std::move(failure));
       },
       [&](std::unique_ptr<RoutingNegotiationError> failure) -> llvm::Error {
-        sawInternalFailure = true;
+        const bool completed =
+            !sequential && failure->kind() ==
+                               RoutingNegotiationError::Kind::ArithmeticOverflow;
+        sawCompletedFailure |= completed;
+        sawInternalFailure |= !completed;
         return llvm::Error(std::move(failure));
       },
       [&](std::unique_ptr<SpatialPathFinderClosureFailure> failure)
@@ -94,7 +103,8 @@ llvm::Error retainSeedFailure(llvm::Error error,
           break;
         case SpatialPathFinderClosureFailure::Kind::
             SelectedCombinationalHandshakeCycle:
-          sawInternalFailure = true;
+          sawInternalFailure |= sequential;
+          sawCompletedFailure |= !sequential;
           break;
         }
         return llvm::Error(std::move(failure));
@@ -154,7 +164,7 @@ createSeed(FrozenSpatialPnrProblemHandle problem, std::uint32_t attemptOrdinal,
       std::move(problem), attemptOrdinal, initializerAssignmentAttempts, ledger,
       executionControl);
   if (!initialized)
-    return retainSeedFailure(initialized.takeError(), ledger);
+    return retainSeedFailure(initialized.takeError(), ledger, selectedRouter);
   if (initializerAssignmentAttempts !=
       workSummary.initializerAssignmentAttempts)
     return llvm::createStringError(
@@ -201,10 +211,10 @@ createSeed(FrozenSpatialPnrProblemHandle problem, std::uint32_t attemptOrdinal,
         candidate->problem().config().policy().temporaryViolations.admitted,
         ResolvedPnrViolationKind::UnroutedObligation);
     if (!admitsUnrouted)
-      return retainSeedFailure(routing.takeError(), ledger);
+      return retainSeedFailure(routing.takeError(), ledger, selectedRouter);
     auto retained = retainRolledBackInitializer(routing.takeError());
     if (!retained)
-      return retainSeedFailure(retained.takeError(), ledger);
+      return retainSeedFailure(retained.takeError(), ledger, selectedRouter);
     if (!*retained)
       return llvm::createStringError(
           std::make_error_code(std::errc::invalid_argument),
