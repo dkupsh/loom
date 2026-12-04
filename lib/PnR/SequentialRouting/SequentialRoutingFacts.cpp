@@ -117,12 +117,25 @@ SequentialRoutingFacts::capture(const SpatialCandidateState &candidate,
   result.cyclicComponents = ::cyclicComponents(candidate.handshake());
   if (result.cyclicComponents.empty())
     return result;
+  // The baseline sees the committed selection. Staged validation runs after
+  // handshake close, when the same refcounts describe the staged routes.
+  const auto &handshake = candidate.handshake();
+  std::vector<PnrIndex> switchFragments;
+  for (PnrIndex fragment : handshake.index().switchTraversalFragments())
+    if (handshake.fragmentRefcount(fragment) != 0)
+      switchFragments.push_back(fragment);
+  for (const auto &relation : handshake.index().switchContentionRelations())
+    if (handshake.fragmentRefcount(relation.fragment) != 0)
+      switchFragments.push_back(relation.fragment);
+  llvm::sort(switchFragments);
+  switchFragments.erase(
+      std::unique(switchFragments.begin(), switchFragments.end()),
+      switchFragments.end());
   const auto traversalCount = candidate.problem().routing().traversals().size();
   const auto traversalWords = llvm::divideCeil(traversalCount, 64);
   for (auto &group : result.cyclicComponents)
     if (llvm::Error error = visitSelectedHandshakeCycleRouteTraversals(
-            candidate, [&](PnrIndex net) { return tags.values(net); },
-            group.arcs, sweptNets,
+            candidate, switchFragments, group.arcs, sweptNets,
             [&](PnrIndex net, PnrIndex traversal) {
               group.hasSelectedRoutes = true;
               const auto word = traversal / 64;

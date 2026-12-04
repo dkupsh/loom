@@ -8,7 +8,7 @@
 #include "SpatialSwitchRowPacking.h"
 
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/SmallSet.h"
+#include "llvm/ADT/SmallVector.h"
 
 #include <algorithm>
 #include <array>
@@ -850,45 +850,26 @@ llvm::Error SpatialPathFinderRouterScratch::buildCanonicalNetOrder(
 
 llvm::Error loom::pnr::detail::visitSelectedHandshakeCycleRouteTraversals(
     const SpatialCandidateState &candidate,
-    llvm::function_ref<llvm::ArrayRef<std::optional<llvm::APInt>>(PnrIndex)>
-        tagValues,
-    llvm::ArrayRef<PnrIndex> frozenWitness,
-    llvm::ArrayRef<PnrIndex> logicalNets,
+    llvm::ArrayRef<PnrIndex> switchFragments,
+    llvm::ArrayRef<PnrIndex> cycleArcs, llvm::ArrayRef<PnrIndex> logicalNets,
     llvm::function_ref<void(PnrIndex, PnrIndex)> visit) {
   const auto &problem = candidate.problem();
   const auto &handshake = problem.handshake();
   const auto &routing = problem.routing();
-  llvm::SmallSet<PnrIndex, 32> cycleArcs;
-  for (PnrIndex arc : frozenWitness)
-    cycleArcs.insert(arc);
   const auto fragmentOffsets = handshake.projectionFragmentArcOffsets();
   const auto fragmentIntersectsCycle = [&](PnrIndex fragment) {
     return llvm::any_of(
         handshake.projectionFragmentArcs().slice(fragmentOffsets[fragment],
                                                  fragmentOffsets[fragment + 1] -
                                                      fragmentOffsets[fragment]),
-        [&](PnrIndex arc) { return cycleArcs.contains(arc); });
+        [&](PnrIndex arc) { return llvm::binary_search(cycleArcs, arc); });
   };
 
-  // Reuse the switch activation owner with the same provisional routes and
-  // freshly projected tags. The committed candidate handshake can still
-  // describe the routes that preceded this move and is not evidence here.
-  std::vector<const RouteTreeState *> routes;
-  std::vector<llvm::ArrayRef<std::optional<llvm::APInt>>> tags;
-  for (PnrIndex net = 0; net < problem.transfers().logicalNets().size();
-       ++net) {
-    routes.push_back(&candidate.routeTree(net));
-    tags.push_back(tagValues(net));
-  }
-  auto switchFragments =
-      deriveSpatialTemporalSwitchHandshakeFragments(problem, routes, tags);
-  if (!switchFragments)
-    return switchFragments.takeError();
   std::vector<std::uint8_t> cycleTraversals(routing.traversals().size(), 0);
   std::map<PnrIndex,
            std::vector<::loom::fabric::FabricSwitchHandshakeContentionRelation>>
       witnessedContention;
-  for (PnrIndex fragment : *switchFragments) {
+  for (PnrIndex fragment : switchFragments) {
     if (!fragmentIntersectsCycle(fragment))
       continue;
     const auto record = handshake.fragments()[fragment];
@@ -938,7 +919,7 @@ llvm::Error loom::pnr::detail::visitSelectedHandshakeCycleRouteTraversals(
     const auto occurrence = relations.front().occurrence;
     const auto &owner = handshake.ownerModels()[ownerOrdinal];
     selectedCrosspoints.clear();
-    for (PnrIndex fragment : *switchFragments) {
+    for (PnrIndex fragment : switchFragments) {
       const auto record = handshake.fragments()[fragment];
       if (record.owner != ownerOrdinal)
         continue;
@@ -1015,16 +996,30 @@ loom::pnr::detail::selectedHandshakeCycleRouteTraversals(
     const SpatialTagAssignmentSummary &tagSummary,
     llvm::ArrayRef<PnrIndex> frozenWitness,
     llvm::ArrayRef<PnrIndex> logicalNets) {
-  std::vector<HandshakeCycleRouteTraversal> result;
+  // PathFinder can ask about provisional routes and tags before the
+  // transaction installs the corresponding handshake selection.
+  const auto &problem = candidate.problem();
   const auto values = llvm::ArrayRef(tagSummary.netTagValues);
+  std::vector<const RouteTreeState *> routes;
+  std::vector<llvm::ArrayRef<std::optional<llvm::APInt>>> tags;
+  for (PnrIndex net = 0; net < problem.transfers().logicalNets().size();
+       ++net) {
+    routes.push_back(&candidate.routeTree(net));
+    const auto begin = tagSummary.netTagValueOffsets[net];
+    tags.push_back(
+        values.slice(begin, tagSummary.netTagValueOffsets[net + 1] - begin));
+  }
+  auto switchFragments =
+      deriveSpatialTemporalSwitchHandshakeFragments(problem, routes, tags);
+  if (!switchFragments)
+    return switchFragments.takeError();
+
+  llvm::SmallVector<PnrIndex, 32> cycleArcs(frozenWitness.begin(),
+                                            frozenWitness.end());
+  llvm::sort(cycleArcs);
+  std::vector<HandshakeCycleRouteTraversal> result;
   if (llvm::Error error = visitSelectedHandshakeCycleRouteTraversals(
-          candidate,
-          [&](PnrIndex net) {
-            const auto begin = tagSummary.netTagValueOffsets[net];
-            return values.slice(begin,
-                                tagSummary.netTagValueOffsets[net + 1] - begin);
-          },
-          frozenWitness, logicalNets,
+          candidate, *switchFragments, cycleArcs, logicalNets,
           [&](PnrIndex net, PnrIndex traversal) {
             result.push_back({net, traversal});
           }))
