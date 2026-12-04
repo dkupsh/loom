@@ -16,14 +16,20 @@ namespace loom::pnr {
 enum class SpatialRootSupplyDisposition : std::uint8_t {
   Admissible,
   ProvenInfeasible,
+  MemoryAssignmentBudgetExceeded,
 };
+
+llvm::StringRef
+spatialRootSupplyDispositionSpelling(SpatialRootSupplyDisposition disposition);
 
 /// Exact necessary root-supply closure for a TechMapping. Admissible means
 /// only that every compute realization can receive a distinct resident
 /// context and every memory realization has a joint occurrence assignment
 /// satisfying operation-port, ingress, internal-connection, and resident-row
-/// supply. Routing, attachment, and progress closure remain owned by full
-/// Spatial PnR and its independent verifier.
+/// supply. MemoryAssignmentBudgetExceeded means the joint memory search
+/// stopped at its fixed trial budget and decides neither way. Routing,
+/// attachment, and progress closure remain owned by full Spatial PnR and its
+/// independent verifier.
 struct SpatialRootSupplyAdmission final {
   SpatialRootSupplyDisposition disposition =
       SpatialRootSupplyDisposition::Admissible;

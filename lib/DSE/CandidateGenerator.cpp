@@ -62,6 +62,24 @@ llvm::StringRef candidateGeneratorIncompleteReasonSpelling(
   llvm_unreachable("unknown candidate-generator incomplete reason");
 }
 
+llvm::StringRef candidateGeneratorIncompleteCauseSpelling(
+    CandidateGeneratorIncompleteCause cause) {
+  switch (cause) {
+  case CandidateGeneratorIncompleteCause::SearchBudgetExceeded:
+    return "search_budget_exceeded";
+  }
+  llvm_unreachable("unknown candidate-generator incomplete cause");
+}
+
+std::optional<CandidateGeneratorIncompleteCause>
+parseCandidateGeneratorIncompleteCause(llvm::StringRef spelling) {
+  for (const CandidateGeneratorIncompleteCause cause :
+       {CandidateGeneratorIncompleteCause::SearchBudgetExceeded})
+    if (spelling == candidateGeneratorIncompleteCauseSpelling(cause))
+      return cause;
+  return std::nullopt;
+}
+
 namespace {
 
 std::vector<const CandidateGeneratorDescriptor *> &descriptors() {
@@ -1285,6 +1303,15 @@ replayCandidateGeneratorInvocation(
   };
   if (lineage(replayed) != lineage(recorded))
     return invalid("replayed lineage differs from the recorded lineage");
+  const auto incompleteCause =
+      [](const CandidateGeneratorProviderResult &provided)
+      -> std::optional<CandidateGeneratorIncompleteCause> {
+    const auto *incomplete =
+        std::get_if<IncompleteCandidateGeneratorResult>(&provided.outcome);
+    return incomplete ? incomplete->cause : std::nullopt;
+  };
+  if (incompleteCause(replayed) != incompleteCause(recorded))
+    return invalid("replayed incomplete cause differs from the recorded cause");
   replayed.dispatched = true;
   return result;
 }

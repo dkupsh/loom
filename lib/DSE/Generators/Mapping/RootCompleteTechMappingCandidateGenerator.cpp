@@ -305,6 +305,15 @@ accumulate(const ::loom::mapping::TechMappingGenerationAccounting &source,
                     "publication slot");
 }
 
+/// A TechMapping memory-occurrence assignment budget stop refines the generic
+/// incomplete reason with the generic search-budget cause.
+std::optional<CandidateGeneratorIncompleteCause>
+incompleteCause(bool memoryAssignmentBudgetExceeded) {
+  if (!memoryAssignmentBudgetExceeded)
+    return std::nullopt;
+  return CandidateGeneratorIncompleteCause::SearchBudgetExceeded;
+}
+
 std::vector<CandidateGeneratorWorkUnitSummary> workSummary(
     const ::loom::mapping::TechMappingGenerationAccounting &accounting) {
   return {
@@ -339,7 +348,8 @@ void emitFeedback(
       ::loom::mapping_debug::Event::MappingFailure,
       [&](llvm::json::Object &fields) {
         fields["failure_scope"] = "tech_cover_compute_context_hall_demand";
-        fields["closure_status"] = "proven_infeasible";
+        fields["closure_status"] = ::loom::mapping_debug::closureStatusSpelling(
+            ::loom::mapping_debug::ClosureStatus::ProvenInfeasible);
         fields["proof_scope"] = "checked_compute_demand_relation";
         fields["cover_compute_demand_count"] = feedback->coverDemandCount();
         fields["cover_compute_maximum_matching"] =
@@ -369,7 +379,8 @@ consumeTechMappingOutcome(
     std::vector<ArtifactRootReference> &outputs,
     std::vector<CandidateGeneratorLineageEdge> &lineage,
     std::optional<::loom::mapping::TechMappingComputeContextHallDeficit>
-        &feedback) {
+        &feedback,
+    bool &memoryAssignmentBudgetExceeded) {
   const auto &currentAccounting = std::visit(
       [](const auto &result)
           -> const ::loom::mapping::TechMappingGenerationAccounting & {
@@ -398,6 +409,7 @@ consumeTechMappingOutcome(
           {}});
       outputs.push_back(std::move(candidate));
     }
+    memoryAssignmentBudgetExceeded |= generated->memoryAssignmentBudgetExceeded;
     if (generated->termination ==
         ::loom::mapping::TechMappingGenerationTermination::SemanticLimitReached)
       return std::optional<CandidateGeneratorIncompleteReason>{
@@ -407,10 +419,16 @@ consumeTechMappingOutcome(
   if (std::holds_alternative<::loom::mapping::ProvenInfeasibleTechMapping>(
           outcome))
     return std::nullopt;
-  if (std::holds_alternative<::loom::mapping::IncompleteTechMappingGeneration>(
-          outcome))
+  if (const auto *incomplete =
+          std::get_if<::loom::mapping::IncompleteTechMappingGeneration>(
+              &outcome)) {
+    memoryAssignmentBudgetExceeded |=
+        incomplete->reason ==
+        ::loom::mapping::IncompleteTechMappingGenerationReason::
+            MemoryOccurrenceAssignmentBudgetExceeded;
     return std::optional<CandidateGeneratorIncompleteReason>{
         CandidateGeneratorIncompleteReason::ProofNotEstablished};
+  }
   if (auto *interrupted =
           std::get_if<::loom::mapping::InterruptedTechMappingGeneration>(
               &outcome)) {
@@ -461,6 +479,7 @@ invokeProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
   ::loom::mapping::TechMappingGenerationAccounting accounting;
   std::optional<::loom::mapping::TechMappingComputeContextHallDeficit> feedback;
   std::optional<CandidateGeneratorIncompleteReason> incompleteReason;
+  bool memoryAssignmentBudgetExceeded = false;
   const auto rememberIncomplete =
       [&](CandidateGeneratorIncompleteReason reason) {
         if (!incompleteReason ||
@@ -507,7 +526,7 @@ invokeProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
         ::loom::mapping::generateTechMappings(
             {dataflow, completeCover, fabric->view(), *generationConfig, store,
              executionControl}),
-        accounting, outputs, lineage, feedback);
+        accounting, outputs, lineage, feedback, memoryAssignmentBudgetExceeded);
     if (!incomplete)
       return incomplete.takeError();
     if (*incomplete)
@@ -530,7 +549,8 @@ invokeProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
         IncompleteCandidateGeneratorResult{
             *incompleteReason,
             {{CandidateGeneratorOutputSlotRef(0), std::move(outputs)}},
-            std::move(lineage)},
+            std::move(lineage),
+            incompleteCause(memoryAssignmentBudgetExceeded)},
         workSummary(accounting), encodeFeedback(feedback)};
   return CandidateGeneratorProviderResult{
       CompletedCandidateGeneratorResult{
@@ -638,6 +658,7 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeApplicationGraphProvider(
   std::uint64_t rootSupplyConstructionNanoseconds = 0;
   std::optional<::loom::mapping::TechMappingComputeContextHallDeficit> feedback;
   std::optional<CandidateGeneratorIncompleteReason> incompleteReason;
+  bool memoryAssignmentBudgetExceeded = false;
   const std::optional<std::uint64_t> maximumOutputs =
       invocation.maximumOutputArtifacts(CandidateGeneratorOutputSlotRef(0));
   bool outputDemandReached = false;
@@ -756,12 +777,40 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeApplicationGraphProvider(
                     spatialMemoryOccurrenceSupplyFailureKindSpelling(
                         admission->memoryFailure);
                 fields["disposition"] =
-                    admission->disposition ==
-                            ::loom::pnr::SpatialRootSupplyDisposition::
-                                ProvenInfeasible
-                        ? "proven_infeasible"
-                        : "admissible";
+                    ::loom::pnr::spatialRootSupplyDispositionSpelling(
+                        admission->disposition);
               });
+          if (admission->disposition ==
+              ::loom::pnr::SpatialRootSupplyDisposition::
+                  MemoryAssignmentBudgetExceeded) {
+            // An undecided candidate is neither admitted nor rejected, so the
+            // generator result cannot claim a complete frontier.
+            rememberIncomplete(
+                CandidateGeneratorIncompleteReason::ProofNotEstablished);
+            memoryAssignmentBudgetExceeded = true;
+            ::loom::mapping_debug::emit(
+                ::loom::mapping_debug::Level::Summary,
+                ::loom::mapping_debug::Stage::TechMapping,
+                ::loom::mapping_debug::Event::MappingFailure,
+                [&](llvm::json::Object &fields) {
+                  fields["failure_scope"] = "root_supply_admission";
+                  fields["closure_status"] =
+                      ::loom::mapping_debug::closureStatusSpelling(
+                          ::loom::mapping_debug::ClosureStatus::
+                              ProofNotEstablished);
+                  fields["tech_mapping"] =
+                      formatArtifactIdentityHex(candidate.artifact);
+                  fields["memory_demand_count"] = admission->memoryDemandCount;
+                  fields["memory_assignment_attempts"] =
+                      admission->memoryAssignmentAttempts;
+                  fields["memory_supply_failure"] = ::loom::mapping::
+                      spatialMemoryOccurrenceSupplyFailureKindSpelling(
+                          admission->memoryFailure);
+                  fields["diagnostic"] = admission->diagnostic;
+                });
+            return ::loom::mapping::TechMappingCandidateEnumerationControl::
+                Continue;
+          }
           if (admission->disposition ==
               ::loom::pnr::SpatialRootSupplyDisposition::ProvenInfeasible) {
             ++rootSupplyRejections;
@@ -771,7 +820,10 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeApplicationGraphProvider(
                 ::loom::mapping_debug::Event::MappingFailure,
                 [&](llvm::json::Object &fields) {
                   fields["failure_scope"] = "root_supply_admission";
-                  fields["closure_status"] = "proven_infeasible";
+                  fields["closure_status"] =
+                      ::loom::mapping_debug::closureStatusSpelling(
+                          ::loom::mapping_debug::ClosureStatus::
+                              ProvenInfeasible);
                   fields["tech_mapping"] =
                       formatArtifactIdentityHex(candidate.artifact);
                   fields["compute_demand_count"] =
@@ -836,9 +888,13 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeApplicationGraphProvider(
           ::loom::mapping_debug::Event::MappingFailure,
           [&](llvm::json::Object &fields) {
             fields["failure_scope"] = "graph_root_supply_frontier";
-            fields["closure_status"] = enumeration->interruption
-                                           ? "cancelled_or_timeout"
-                                           : "proof_not_established";
+            fields["closure_status"] =
+                ::loom::mapping_debug::closureStatusSpelling(
+                    enumeration->interruption
+                        ? ::loom::mapping_debug::ClosureStatus::
+                              CancelledOrTimeout
+                        : ::loom::mapping_debug::ClosureStatus::
+                              ProofNotEstablished);
             fields["graph"] = graph.entity.value();
             fields["candidate_evaluations"] =
                 enumeration->accounting.candidateEvaluations;
@@ -850,6 +906,8 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeApplicationGraphProvider(
           feedback, *enumeration->feedback.computeContextHall);
     if (llvm::Error error = accumulate(enumeration->accounting, accounting))
       return std::move(error);
+    memoryAssignmentBudgetExceeded |=
+        enumeration->memoryAssignmentBudgetExceeded;
     if (llvm::Error error =
             accumulate(admittedForGraph, accounting.publicationSlots,
                        "admitted publication slot"))
@@ -943,7 +1001,8 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeApplicationGraphProvider(
         IncompleteCandidateGeneratorResult{
             *incompleteReason,
             {{CandidateGeneratorOutputSlotRef(0), std::move(outputs)}},
-            std::move(lineage)},
+            std::move(lineage),
+            incompleteCause(memoryAssignmentBudgetExceeded)},
         workSummary(accounting), encodeFeedback(feedback)};
   return CandidateGeneratorProviderResult{
       CompletedCandidateGeneratorResult{

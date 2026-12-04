@@ -3374,6 +3374,7 @@ CandidateGeneratorProviderResult {
                     canonical ArtifactRootReference collection>
       lineage_contributions:
         canonical array<CandidateGeneratorLineageContribution>
+      cause: absent | CandidateGeneratorIncompleteCause
     }
   work_summary:
     dense array<CandidateGeneratorWorkUnitRef, planned, consumed>
@@ -3388,6 +3389,9 @@ CandidateGeneratorIncompleteReason =
   | Unsupported          // tag 3
   | ExecutionFailed      // tag 4
   | CancelledOrTimeout   // tag 5
+
+CandidateGeneratorIncompleteCause =
+    SearchBudgetExceeded // spelling search_budget_exceeded
 ```
 
 `CandidateGeneratorProviderResult` is a transient report to the controller,
@@ -3406,6 +3410,20 @@ reason.
 members of `Incomplete` even when they retain no candidate. Neither the
 provider nor the controller may promote one of those reasons, a finite prefix,
 or an ordinary completed empty result to `ProvenInfeasible`.
+
+The optional `cause` refines an `Incomplete` reason without changing its
+classification; every incomplete result without a known cause leaves it
+absent. `SearchBudgetExceeded` means a fixed, deterministic search budget of
+the generator was exhausted before the search reached a decision; the
+generator identifies which search it was, and the cause is never an
+infeasibility proof. The cause has one canonical spelling owner. The
+finalized work recovery record appends that spelling after the work summary,
+so a record written without a cause decodes as absent, and the plan result
+exposes the incomplete Generate node's cause next to its reason. The
+root-complete and application-graph TechMapping adapters set
+`SearchBudgetExceeded` when a TechMapping memory-occurrence assignment check
+stopped at its trial budget, keeping their reason `ProofNotEstablished` or
+`SemanticLimitReached`.
 
 `owner_feedback` is optional, transient, and descriptor-owned. The central
 controller validates its canonical bytes against the exact typed invocation

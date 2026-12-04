@@ -288,7 +288,13 @@ bool memoryChoiceIsLegal(
   return true;
 }
 
-bool searchMemoryOccurrenceAssignment(
+enum class MemoryAssignmentSearchResult : std::uint8_t {
+  Assigned,
+  Infeasible,
+  BudgetExceeded,
+};
+
+MemoryAssignmentSearchResult searchMemoryOccurrenceAssignment(
     llvm::ArrayRef<PreparedMemoryOccurrenceDemand> demands,
     llvm::ArrayRef<std::uint64_t> capacities,
     std::vector<std::optional<std::size_t>> &assignment,
@@ -308,7 +314,7 @@ bool searchMemoryOccurrenceAssignment(
                               analysis.deterministicWork))
         legalChoices.push_back(occurrence);
     if (legalChoices.empty())
-      return false;
+      return MemoryAssignmentSearchResult::Infeasible;
     if (selected == demands.size() ||
         legalChoices.size() < selectedChoices.size()) {
       selected = demandOrdinal;
@@ -316,24 +322,29 @@ bool searchMemoryOccurrenceAssignment(
     }
   }
   if (selected == demands.size())
-    return true;
+    return MemoryAssignmentSearchResult::Assigned;
 
   const PreparedMemoryOccurrenceDemand &demand = demands[selected];
   for (const std::size_t occurrence : selectedChoices) {
-    saturatingIncrement(analysis.assignmentAttempts);
+    if (analysis.assignmentAttempts ==
+        spatialMemoryOccurrenceAssignmentTrialBudget)
+      return MemoryAssignmentSearchResult::BudgetExceeded;
+    ++analysis.assignmentAttempts;
     assignment[selected] = occurrence;
     usedCapacity[occurrence] += demand.residentDemand;
     for (const MemoryExclusiveKey &resource : demand.resources)
       usedResources[occurrence].insert(resource);
-    if (searchMemoryOccurrenceAssignment(demands, capacities, assignment,
-                                         usedCapacity, usedResources, analysis))
-      return true;
+    const MemoryAssignmentSearchResult result =
+        searchMemoryOccurrenceAssignment(demands, capacities, assignment,
+                                         usedCapacity, usedResources, analysis);
+    if (result != MemoryAssignmentSearchResult::Infeasible)
+      return result;
     for (const MemoryExclusiveKey &resource : demand.resources)
       usedResources[occurrence].erase(resource);
     usedCapacity[occurrence] -= demand.residentDemand;
     assignment[selected].reset();
   }
-  return false;
+  return MemoryAssignmentSearchResult::Infeasible;
 }
 
 } // namespace
@@ -567,6 +578,8 @@ llvm::StringRef spatialMemoryOccurrenceSupplyFailureKindSpelling(
     return "resident_capacity_deficit";
   case SpatialMemoryOccurrenceSupplyFailureKind::JointAssignmentInfeasible:
     return "joint_assignment_infeasible";
+  case SpatialMemoryOccurrenceSupplyFailureKind::AssignmentSearchBudgetExceeded:
+    return "assignment_search_budget_exceeded";
   }
   llvm_unreachable("unknown memory occurrence-supply failure");
 }
@@ -709,10 +722,20 @@ analyzeSpatialMemoryOccurrenceSupply(
   std::vector<std::optional<std::size_t>> assignment(prepared.size());
   std::vector<std::uint64_t> usedCapacity(capacities.size(), 0);
   std::vector<std::set<MemoryExclusiveKey>> usedResources(capacities.size());
-  if (!searchMemoryOccurrenceAssignment(prepared, capacities, assignment,
-                                        usedCapacity, usedResources, analysis))
+  switch (searchMemoryOccurrenceAssignment(prepared, capacities, assignment,
+                                           usedCapacity, usedResources,
+                                           analysis)) {
+  case MemoryAssignmentSearchResult::Assigned:
+    break;
+  case MemoryAssignmentSearchResult::Infeasible:
     analysis.failure =
         SpatialMemoryOccurrenceSupplyFailureKind::JointAssignmentInfeasible;
+    break;
+  case MemoryAssignmentSearchResult::BudgetExceeded:
+    analysis.failure = SpatialMemoryOccurrenceSupplyFailureKind::
+        AssignmentSearchBudgetExceeded;
+    break;
+  }
   return analysis;
 }
 

@@ -268,6 +268,24 @@ diagnostics expose memory-row frontier limits, constructive-search invocations,
 completed-cover checks, publications, and the existing deterministic row and
 cover work counters.
 
+The joint memory-occurrence assignment that closes Memory root supply is an
+exact backtracking search with a fixed work budget of
+`spatialMemoryOccurrenceAssignmentTrialBudget` assignment trials. One trial
+tentatively places one memory demand on one occurrence that is legal under the
+placements already made. The budget is a semantic constant, not a resolved
+configuration, so the same check stops at the same trial on every host and
+thread count. A check that reaches it reports
+`AssignmentSearchBudgetExceeded`, which is not an infeasibility proof. Tech
+cover search stops at that check. Covers verified before it stay published:
+the invocation then generates them with `SemanticLimitReached` and the typed
+budget detail. Without one, the invocation is
+`Incomplete(MemoryOccurrenceAssignmentBudgetExceeded)`, and corpus population
+records the pair under that reason. A stop while looking ahead past an
+already filled candidate quota leaves nothing requested undecided and reports
+no budget detail. Root-supply admission of a materialized TechMapping reports
+the same check as an undecided disposition. The TechMapping DSE adapters keep
+their generic incomplete reason and add the `SearchBudgetExceeded` cause.
+
 ### Spatial PnR
 
 One Spatial invocation has the exact tuple:

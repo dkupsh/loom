@@ -581,10 +581,27 @@ enum class CandidateGeneratorIncompleteReason : std::uint32_t {
 llvm::StringRef candidateGeneratorIncompleteReasonSpelling(
     CandidateGeneratorIncompleteReason reason);
 
+/// Optional typed cause refining a generic incomplete reason. It never changes
+/// the reason's classification, and an incomplete result without a known
+/// cause carries none.
+enum class CandidateGeneratorIncompleteCause : std::uint8_t {
+  /// A fixed, deterministic search budget of the generator was exhausted
+  /// before the search reached a decision. It is not an infeasibility proof.
+  SearchBudgetExceeded,
+};
+
+/// The canonical spelling owner of CandidateGeneratorIncompleteCause, used by
+/// every persisted encoding.
+llvm::StringRef candidateGeneratorIncompleteCauseSpelling(
+    CandidateGeneratorIncompleteCause cause);
+std::optional<CandidateGeneratorIncompleteCause>
+parseCandidateGeneratorIncompleteCause(llvm::StringRef spelling);
+
 struct IncompleteCandidateGeneratorResult final {
   CandidateGeneratorIncompleteReason reason;
   std::vector<CandidateGeneratorOutputBinding> retainedOutputBindings;
   std::vector<CandidateGeneratorLineageEdge> lineageEdges;
+  std::optional<CandidateGeneratorIncompleteCause> cause = std::nullopt;
 };
 
 struct ProvenInfeasibleCandidateGeneratorResult final {

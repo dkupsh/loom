@@ -3,6 +3,7 @@
 #include "Common/TimeoutBudgets.h"
 
 #include "Config/ResolvedConfig.h"
+#include "Fabric/Identity/FabricRefBytes.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Error.h"
@@ -467,6 +468,149 @@ void exactMemoryOccurrenceSupplyShapesFrontier() {
     fail("Temporal memory capacity lost its occurrence-global accounting");
 }
 
+// The smallest occurrence count `holes` whose pigeonhole refutation needs more
+// assignment trials than the budget. With one more demand than holes and the
+// demands placed in order, the search tree has floor(e * holes!) - 1 nodes,
+// one trial each.
+std::uint64_t pigeonholeHolesBeyondAssignmentBudget() {
+  std::uint64_t holes = 1;
+  std::uint64_t refutationTrials = 1;
+  while (refutationTrials <=
+         loom::mapping::spatialMemoryOccurrenceAssignmentTrialBudget) {
+    ++holes;
+    // sum_{k=1..holes} holes!/(holes-k)! = holes * (1 + previous sum).
+    refutationTrials = holes * (1 + refutationTrials);
+  }
+  return holes;
+}
+
+// `holes` canonical Temporal occurrences of the given capacity.
+std::vector<loom::mapping::SpatialMemoryOccurrenceSupplyView>
+pigeonholes(std::uint64_t holes, std::uint64_t capacity) {
+  std::vector<loom::mapping::SpatialMemoryOccurrenceSupplyView> occurrences;
+  for (std::uint64_t hole = 0; hole != holes; ++hole)
+    occurrences.push_back(
+        {loom::fabric::FabricMemoryOccurrenceRef(hole), capacity});
+  llvm::sort(occurrences, [](const auto &lhs, const auto &rhs) {
+    return loom::fabric::canonicalFabricBytes(lhs.occurrence) <
+           loom::fabric::canonicalFabricBytes(rhs.occurrence);
+  });
+  return occurrences;
+}
+
+// Two Temporal memory engines share the one-row pigeonholes. Engine A has one
+// demand per hole and engine B one more, so each per-engine capacity check
+// passes and only the joint search sees the pigeonhole.
+std::vector<loom::mapping::SpatialMemoryOccurrenceDemandView>
+pigeonholeBeyondAssignmentBudget() {
+  const std::uint64_t holes = pigeonholeHolesBeyondAssignmentBudget();
+  loom::mapping::SpatialMemoryOccurrenceDemandView demand;
+  demand.schedule = fabric::Schedule::Temporal;
+  demand.residentDemand = 1;
+  demand.occurrences = pigeonholes(holes, 1);
+  std::vector<loom::mapping::SpatialMemoryOccurrenceDemandView> demands(
+      holes + 1, demand);
+  for (std::uint64_t pigeon = 0; pigeon != holes; ++pigeon)
+    demands[pigeon].engine = loom::fabric::FabricMemoryEngineTemplateRef(0);
+  demands.back().engine = loom::fabric::FabricMemoryEngineTemplateRef(1);
+  return demands;
+}
+
+// One memory row covers every actor on its own occurrence and needs no joint
+// check. Every other cover takes, for each actor pair, one of
+// `optionsPerPair` pair rows whose two-row demand fits one pigeonhole alone;
+// one pair more than holes refutes only past the budget, though the aggregate
+// capacity fits.
+loom::mapping::detail::TechMatchDomain
+wholeOrPigeonholePairs(const loom::ArtifactIdentity &owner,
+                       std::uint64_t optionsPerPair) {
+  const std::uint64_t pairs = pigeonholeHolesBeyondAssignmentBudget() + 1;
+  loom::mapping::detail::TechMatchDomain domain;
+  loom::mapping::SpatialMemoryOccurrenceDemandView pairDemand;
+  pairDemand.engine = loom::fabric::FabricMemoryEngineTemplateRef(0);
+  pairDemand.schedule = fabric::Schedule::Temporal;
+  pairDemand.residentDemand = 2;
+  pairDemand.occurrences = pigeonholes(pairs - 1, 3);
+  loom::mapping::SpatialMemoryOccurrenceDemandView wholeDemand = pairDemand;
+  wholeDemand.engine = loom::fabric::FabricMemoryEngineTemplateRef(1);
+  wholeDemand.residentDemand = pairs * 2;
+  wholeDemand.occurrences = {
+      {loom::fabric::FabricMemoryOccurrenceRef(pairs), pairs * 2}};
+  loom::mapping::detail::TechMatchRow whole{
+      {0}, {}, loom::mapping::TechMemoryRealizationView{}, {}, wholeDemand};
+  for (std::uint64_t slot = 0; slot != pairs * 2; ++slot) {
+    whole.actorSlots.push_back(slot);
+    domain.actors.push_back(actor(owner, slot));
+  }
+  domain.rows.push_back(std::move(whole));
+  for (std::uint64_t pair = 0; pair != pairs; ++pair)
+    for (std::uint64_t option = 0; option != optionsPerPair; ++option) {
+      const auto ingress = static_cast<std::uint8_t>(pair * 2 + option);
+      auto demand = pairDemand;
+      demand.exclusiveResources.push_back(
+          {loom::mapping::SpatialMemoryExclusiveResourceKind::
+               TemporalExternalIngress,
+           {ingress}});
+      domain.rows.push_back(loom::mapping::detail::TechMatchRow{
+          {static_cast<std::uint8_t>(ingress + 1)},
+          {pair * 2, pair * 2 + 1},
+          loom::mapping::TechMemoryRealizationView{},
+          {},
+          std::move(demand)});
+    }
+  return domain;
+}
+
+void memoryAssignmentBudgetIsNotAProof() {
+  const auto demands = pigeonholeBeyondAssignmentBudget();
+  std::vector<const loom::mapping::SpatialMemoryOccurrenceDemandView *>
+      pointers;
+  for (const auto &demand : demands)
+    pointers.push_back(&demand);
+  const auto supply =
+      take(loom::mapping::analyzeSpatialMemoryOccurrenceSupply(pointers));
+  if (!supply.budgetExceeded() || supply.provenInfeasible() ||
+      supply.assignmentAttempts !=
+          loom::mapping::spatialMemoryOccurrenceAssignmentTrialBudget)
+    fail("the memory assignment search did not stop exactly at its budget");
+
+  const loom::ArtifactIdentity owner = identity();
+  const auto domain = wholeOrPigeonholePairs(owner, 2);
+
+  // Below the quota, the verified cover survives the stop, which reports the
+  // rest of the stream as undecided rather than infeasible.
+  loom::mapping::TechMappingGenerationAccounting accounting;
+  const auto open = loom::mapping::detail::searchTechMatchCovers(
+      domain, config(65536, 2), accounting);
+  if (open.covers.size() != 1 || open.covers.front().size() != 1 ||
+      !open.memoryAssignmentBudgetExceeded || open.exhausted ||
+      accounting.memorySupplyRejectedChecks != 0)
+    fail("a memory assignment budget stop dropped a verified cover or was "
+         "reported as a cover decision");
+
+  // The same stop while looking ahead past a filled quota leaves nothing
+  // requested undecided.
+  loom::mapping::TechMappingGenerationAccounting filledAccounting;
+  const auto filled = loom::mapping::detail::searchTechMatchCovers(
+      domain, config(65536, 1), filledAccounting);
+  if (filled.covers.size() != 1 || filled.memoryAssignmentBudgetExceeded ||
+      filled.exhausted ||
+      filledAccounting.memorySupplySearchWork !=
+          accounting.memorySupplySearchWork)
+    fail("a memory assignment budget stop past a filled quota was reported");
+
+  // With one row per pair, the whole-row cover is queued complete while its
+  // sibling expansion forces every pair row and stops at the budget; the
+  // queued cover still comes first.
+  loom::mapping::TechMappingGenerationAccounting siblingAccounting;
+  const auto sibling = loom::mapping::detail::searchTechMatchCovers(
+      wholeOrPigeonholePairs(owner, 1), config(65536, 2), siblingAccounting);
+  if (sibling.covers.size() != 1 || sibling.covers.front().size() != 1 ||
+      !sibling.memoryAssignmentBudgetExceeded || sibling.exhausted ||
+      siblingAccounting.memorySupplyRejectedChecks != 0)
+    fail("a memory assignment budget stop dropped a queued verified cover");
+}
+
 void prospectiveSeedHasOneKeyedOutcome() {
   const loom::ArtifactIdentity owner = identity();
   const std::array<dataflow::ActorRef, 1> actors = {actor(owner, 0)};
@@ -532,6 +676,7 @@ int main() {
   exactComputeContextSupplyShapesFrontier();
   disjointActorsRespectSharedContextCapacity();
   exactMemoryOccurrenceSupplyShapesFrontier();
+  memoryAssignmentBudgetIsNotAProof();
   boundedConstructiveFrontierDoesNotFallThrough();
   constructiveForcedClosureRetainsCompleteDemand();
   completedProductSurvivesExpansionLimit();

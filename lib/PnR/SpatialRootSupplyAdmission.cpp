@@ -4,6 +4,7 @@
 #include "Mapping/Artifact/SpatialPhysicalDemandProjection.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/ErrorHandling.h"
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -28,6 +29,19 @@ void saturatingAdd(std::uint64_t source, std::uint64_t &target) {
 }
 
 } // namespace
+
+llvm::StringRef
+spatialRootSupplyDispositionSpelling(SpatialRootSupplyDisposition disposition) {
+  switch (disposition) {
+  case SpatialRootSupplyDisposition::Admissible:
+    return "admissible";
+  case SpatialRootSupplyDisposition::ProvenInfeasible:
+    return "proven_infeasible";
+  case SpatialRootSupplyDisposition::MemoryAssignmentBudgetExceeded:
+    return "memory_assignment_budget_exceeded";
+  }
+  llvm_unreachable("unknown root-supply disposition");
+}
 
 llvm::Expected<SpatialRootSupplyAdmission>
 analyzeSpatialRootSupply(const ::loom::mapping::TechMappingView &techMapping,
@@ -116,7 +130,17 @@ analyzeSpatialRootSupply(const ::loom::mapping::TechMappingView &techMapping,
   result.memoryAssignmentAttempts = memorySupply->assignmentAttempts;
   result.memoryFailure = memorySupply->failure;
   saturatingAdd(memorySupply->deterministicWork, result.deterministicWork);
-  if (!memorySupply->admissible()) {
+  if (memorySupply->budgetExceeded()) {
+    result.disposition =
+        SpatialRootSupplyDisposition::MemoryAssignmentBudgetExceeded;
+    result.diagnostic =
+        "memory occurrence supply is " +
+        ::loom::mapping::spatialMemoryOccurrenceSupplyFailureKindSpelling(
+            memorySupply->failure)
+            .str() +
+        " after " + std::to_string(memorySupply->assignmentAttempts) +
+        " assignment trials";
+  } else if (!memorySupply->admissible()) {
     result.disposition = SpatialRootSupplyDisposition::ProvenInfeasible;
     result.diagnostic =
         "memory occurrence supply is " +
