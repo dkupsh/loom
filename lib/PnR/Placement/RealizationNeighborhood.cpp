@@ -240,9 +240,9 @@ sampleUnbinding(const FrozenSpatialPnrProblem &problem,
 
   const auto &bindings = problem.bindingRelations();
   const auto &policy = problem.config().policy().search.initializer;
-  InitializerRelationSolver solver(bindings.relations());
-  auto solved = solver.solveReleasedWithCurrentLast(
-      policy.assignmentAttemptLimitPerSeed, current, released,
+  auto solved = InitializerRelationSolver::solveReleasedWithCurrentLast(
+      bindings.relations(), policy.assignmentAttemptLimitPerSeed, current,
+      released,
       [&](PnrIndex relation) {
         return bindings.relationAppliesToRealization(relation);
       },
@@ -390,31 +390,104 @@ llvm::Expected<std::size_t> loom::pnr::detail::spatialBindingBatchScratchBytes(
     const FrozenSpatialPnrProblem &problem) {
   const auto &search = problem.config().policy().search;
   const auto *options = search.spatialAnnealingOptions();
-  if (!options ||
-      !std::holds_alternative<SpatialSwapAnnealing>(options->algorithm))
+  if (!selectsCompositeRealizationNeighborhood(options ? &options->algorithm
+                                                       : nullptr))
     return 0;
   const auto &annealing = search.annealingSearch();
   if (!annealing.actionProposal.realizationBindingWeight)
     return 0;
   const auto &bindings = problem.bindingRelations();
-  const auto offsets = bindings.relations().decisionChoiceOffsets();
+  const auto &model = bindings.relations();
+  const auto offsets = model.decisionChoiceOffsets();
   std::uint64_t participants = 0;
+  std::uint64_t longestIncidence = 0;
   for (PnrIndex decision = 0; decision < bindings.realizationDecisionCount();
-       ++decision)
-    participants += offsets[decision + 1] - offsets[decision] > 1;
+       ++decision) {
+    if (offsets[decision + 1] - offsets[decision] <= 1)
+      continue;
+    ++participants;
+    longestIncidence = std::max<std::uint64_t>(
+        longestIncidence, bindings.decisionRelations(decision).size());
+  }
   const auto overflow = [] {
     return llvm::createStringError(
         std::errc::value_too_large,
         "Spatial binding batch scratch overflows size_t");
   };
-  // One exchange proposal holds the eligible list and one list of donors.
+  const auto *unbinding =
+      std::get_if<SpatialUnbindingAnnealing>(&options->algorithm);
+  const std::uint64_t batchArity =
+      unbinding
+          ? unbinding->maxUnbindings
+          : (std::get<SpatialSwapAnnealing>(options->algorithm).allowThreeSwap
+                 ? 3
+                 : 2);
+  const std::uint64_t limit = std::min(participants, batchArity);
   const auto eligibleBytes = llvm::checkedMulUnsigned<std::uint64_t>(
       bindings.realizationDecisionCount(), sizeof(PnrIndex));
+  if (!eligibleBytes ||
+      *eligibleBytes > std::numeric_limits<std::size_t>::max())
+    return overflow();
+  if (limit == 0)
+    return static_cast<std::size_t>(*eligibleBytes);
+
+  std::uint64_t relationCheck = 0;
+  for (const auto &relation : model.relations()) {
+    const auto capacities = llvm::checkedMulUnsigned<std::uint64_t>(
+        relation.valueCapacityCount, sizeof(std::uint64_t));
+    const auto members = llvm::checkedMulUnsigned<std::uint64_t>(
+        relation.memberCount, sizeof(PnrIndex));
+    if (!capacities || !members)
+      return overflow();
+    relationCheck = std::max({relationCheck, *capacities, *members});
+  }
+  const auto incidence = llvm::checkedMulUnsigned(limit, longestIncidence);
+  const auto affectedRelations =
+      incidence ? llvm::checkedMulUnsigned(
+                      std::min<std::uint64_t>(*incidence,
+                                              model.decisionRelations().size()),
+                      3 * std::uint64_t(sizeof(PnrIndex)))
+                : std::nullopt;
+  const auto choices = llvm::checkedMulUnsigned<std::uint64_t>(
+      model.decisionCount(), sizeof(PnrIndex));
+  // Composite Actions check their frozen binding overlay before probing.
+  // The overlay and incidence list remain live until the probe returns.
+  auto overlay = choices && affectedRelations
+                     ? llvm::checkedAddUnsigned(*choices, *affectedRelations)
+                     : std::nullopt;
+  if (overlay)
+    overlay = llvm::checkedAddUnsigned(*overlay, relationCheck);
+  if (!overlay)
+    return overflow();
+  if (!unbinding && limit < 2)
+    overlay = 0;
+
+  if (unbinding) {
+    auto solve = InitializerRelationSolver::releasedChoiceScratchBound(
+        model, 0, bindings.realizationDecisionCount(), limit,
+        search.initializer.assignmentAttemptLimitPerSeed,
+        [&](PnrIndex relation) {
+          return bindings.relationAppliesToRealization(relation);
+        });
+    // The eligible list, release list and outgoing actions can overlap
+    // with the reduced solve or its projected result.
+    const auto actions = llvm::checkedMulUnsigned<std::uint64_t>(
+        limit, sizeof(PnrIndex) + 3 * sizeof(SpatialMappingAction));
+    auto total = actions ? llvm::checkedAddUnsigned(*eligibleBytes, *actions)
+                         : std::nullopt;
+    if (total && solve)
+      total = llvm::checkedAddUnsigned(*total, std::max(*solve, *overlay));
+    if (!total || !solve || *total > std::numeric_limits<std::size_t>::max())
+      return overflow();
+    return static_cast<std::size_t>(*total);
+  }
+
+  // One exchange proposal holds the eligible list and one list of donors.
   const auto donorBytes = llvm::checkedMulUnsigned<std::uint64_t>(
       participants, sizeof(ExchangeParticipant));
-  const auto sampling = eligibleBytes && donorBytes
-                            ? llvm::checkedAddUnsigned(*eligibleBytes, *donorBytes)
-                            : std::nullopt;
+  const auto sampling =
+      donorBytes ? llvm::checkedAddUnsigned(*eligibleBytes, *donorBytes)
+                 : std::nullopt;
   if (!sampling || *sampling > std::numeric_limits<std::size_t>::max())
     return overflow();
   if (participants < 2)
@@ -465,8 +538,9 @@ llvm::Expected<std::size_t> loom::pnr::detail::spatialBindingBatchScratchBytes(
   constexpr std::uint64_t nodeBytes =
       sizeof(SpatialBindingBatchKey) + 4 * sizeof(void *);
   const auto keys = llvm::checkedMulUnsigned(*slots, nodeBytes);
-  const auto bytes = keys ? llvm::checkedAddUnsigned(*keys, *sampling)
-                          : std::nullopt;
+  const auto bytes =
+      keys ? llvm::checkedAddUnsigned(*keys, std::max(*sampling, *overlay))
+           : std::nullopt;
   if (!bytes || *bytes > std::numeric_limits<std::size_t>::max())
     return overflow();
   return static_cast<std::size_t>(*bytes);

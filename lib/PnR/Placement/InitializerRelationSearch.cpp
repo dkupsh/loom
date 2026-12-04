@@ -4,6 +4,7 @@
 #include "../InitializerChoiceOrder.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/CheckedArithmetic.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -263,6 +264,115 @@ InitializerRelationSolver::solvePartialWithReleasedChoices(
       checkBoundSubset);
 }
 
+std::optional<std::uint64_t>
+InitializerRelationSolver::releasedChoiceScratchBound(
+    const InitializerRelationModel &model, PnrIndex firstReleaseDecision,
+    PnrIndex endReleaseDecision, std::uint64_t releaseLimit,
+    std::uint64_t assignmentLimit,
+    llvm::function_ref<bool(PnrIndex)> includeRelation) {
+  const auto offsets = model.decisionChoiceOffsets();
+  std::uint64_t largestChoiceCount = 0;
+  for (PnrIndex decision = firstReleaseDecision; decision < endReleaseDecision;
+       ++decision)
+    largestChoiceCount = std::max<std::uint64_t>(
+        largestChoiceCount, offsets[decision + 1] - offsets[decision]);
+
+  std::optional<std::uint64_t> bytes = 0;
+  const auto charge = [&](std::optional<std::uint64_t> count,
+                          std::uint64_t width) {
+    const auto term =
+        count ? llvm::checkedMulUnsigned(*count, width) : std::nullopt;
+    bytes =
+        bytes && term ? llvm::checkedAddUnsigned(*bytes, *term) : std::nullopt;
+  };
+  constexpr auto index = sizeof(PnrIndex);
+  // Release marks and ordinals, fixed-to-reduced index and projected result.
+  charge(model.decisionCount(), sizeof(std::uint8_t) + 2 * index);
+  charge(releaseLimit, index);
+  // Each decision can also own a model-incidence vector, a preferred
+  // choice and a result choice. Singleton synthetic decisions use the
+  // same storage in the reduced model and solver.
+  constexpr auto decisionBytes = sizeof(std::vector<PnrIndex>) + 12 * index;
+  constexpr auto choiceBytes =
+      sizeof(std::uint8_t) + sizeof(RemovedChoice) + 3 * index;
+  charge(releaseLimit, decisionBytes);
+  charge(llvm::checkedMulUnsigned(releaseLimit, largestChoiceCount),
+         choiceBytes);
+  // Search reuses the choice and journal arrays on backtracking. Only the
+  // call stack grows with the attempt limit, and fixed roots add no branch.
+  charge(std::min(releaseLimit, assignmentLimit), 512);
+  charge(1, 4096); // Solver objects, outer search call and failure diagnostics.
+
+  charge(model.relations().size(), sizeof(InitializerRelationInput));
+  const auto releasable = [&](PnrIndex decision) {
+    return decision >= firstReleaseDecision && decision < endReleaseDecision;
+  };
+  std::vector<std::uint64_t> addedChoices(
+      endReleaseDecision - firstReleaseDecision, 0);
+  for (auto [ordinal, relation] : llvm::enumerate(model.relations())) {
+    if (!includeRelation(ordinal))
+      continue;
+    const auto relationMembers = model.members(relation);
+    bool hasReleasedMember = false;
+    std::uint64_t projectedExtras = 0;
+    std::uint64_t maxDecisionExtras = 0;
+    for (const auto &member : relationMembers) {
+      const PnrIndex decision = member.decision;
+      if (!releasable(decision))
+        continue;
+      hasReleasedMember = true;
+      const std::uint64_t extra = offsets[decision + 1] - offsets[decision] - 1;
+      const auto sum = llvm::checkedAddUnsigned(projectedExtras, extra);
+      if (!sum)
+        return std::nullopt;
+      projectedExtras = *sum;
+      auto &decisionExtras = addedChoices[decision - firstReleaseDecision];
+      decisionExtras += extra;
+      maxDecisionExtras = std::max(maxDecisionExtras, decisionExtras);
+    }
+    for (const auto &member : relationMembers)
+      if (releasable(member.decision))
+        addedChoices[member.decision - firstReleaseDecision] = 0;
+
+    // Checking a retained relation can still allocate a load/values buffer.
+    charge(relation.valueCapacityCount, 5 * sizeof(std::uint64_t));
+    charge(relation.memberCount, index);
+    if (!hasReleasedMember)
+      continue;
+
+    // One release can expand multiple members of the same relation. Use the
+    // smaller of the whole relation and the cap times the largest expansion
+    // of any decision. Fixed members each contribute at most one value.
+    const auto members = std::uint64_t(relation.memberCount);
+    const auto cappedExtras =
+        llvm::checkedMulUnsigned(releaseLimit, maxDecisionExtras);
+    const auto values = llvm::checkedAddUnsigned(
+        members,
+        std::min(projectedExtras, cappedExtras.value_or(projectedExtras)));
+    charge(1, sizeof(InitializerRelationRecord) + sizeof(BinaryEqualSupport) +
+                  sizeof(AllDifferentRelationSupport) + index + 2);
+    // Member input vectors, flattened model members and their incidence,
+    // value lookup support, queues, cursors and Hall witnesses. A growing
+    // vector can hold old and new buffers totaling three live row widths.
+    charge(members, 3 * (sizeof(InitializerRelationMemberInput) +
+                         sizeof(InitializerRelationMember) +
+                         sizeof(AllDifferentMemberSupport) + 8 * index));
+    charge(values, 3 * (sizeof(AllDifferentChoiceOccurrence) +
+                        2 * sizeof(BinaryEqualDepletedValue) +
+                        sizeof(AllDifferentForcedValue) +
+                        4 * sizeof(std::size_t) + 16 * index + 3));
+    if (relation.kind != InitializerRelationKind::Capacity)
+      charge(members, decisionBytes + choiceBytes);
+    if (relation.kind == InitializerRelationKind::Disjoint) {
+      charge(values ? llvm::checkedMulUnsigned(members, *values) : std::nullopt,
+             3 * index);
+      // Matching can recurse through at most the relation's member count.
+      charge(members, 256);
+    }
+  }
+  return bytes;
+}
+
 llvm::Expected<InitializerRelationSolveResult>
 InitializerRelationSolver::solveReleasedWithCurrentLast(
     std::uint64_t assignmentLimit, llvm::ArrayRef<PnrIndex> currentChoices,
@@ -270,6 +380,22 @@ InitializerRelationSolver::solveReleasedWithCurrentLast(
     llvm::function_ref<bool(PnrIndex)> includeRelation,
     ExecutionControlView executionControl) {
   return solveReleasedChoices(
+      *model_, decisionChoiceOffsets_, workLedger_, assignmentAttempts_,
+      assignmentLimit, currentChoices, releasedDecisions,
+      [](llvm::ArrayRef<PnrIndex>) -> llvm::Expected<bool> { return true; },
+      nullptr, includeRelation, executionControl);
+}
+
+llvm::Expected<InitializerRelationSolveResult>
+InitializerRelationSolver::solveReleasedWithCurrentLast(
+    const InitializerRelationModel &model, std::uint64_t assignmentLimit,
+    llvm::ArrayRef<PnrIndex> currentChoices,
+    llvm::ArrayRef<PnrIndex> releasedDecisions,
+    llvm::function_ref<bool(PnrIndex)> includeRelation,
+    ExecutionControlView executionControl) {
+  std::uint64_t assignmentAttempts = 0;
+  return solveReleasedChoices(
+      model, model.decisionChoiceOffsets(), {}, assignmentAttempts,
       assignmentLimit, currentChoices, releasedDecisions,
       [](llvm::ArrayRef<PnrIndex>) -> llvm::Expected<bool> { return true; },
       nullptr, includeRelation, executionControl);
@@ -281,11 +407,28 @@ InitializerRelationSolver::solveReleasedChoices(
     llvm::ArrayRef<PnrIndex> releasedDecisions,
     llvm::function_ref<llvm::Expected<bool>(llvm::ArrayRef<PnrIndex>)>
         validateCompleteAssignment,
+    llvm::function_ref<bool(PnrIndex)> checkBoundSubset) {
+  return solveReleasedChoices(
+      *model_, decisionChoiceOffsets_, workLedger_, assignmentAttempts_,
+      assignmentLimit, fixedChoices, releasedDecisions,
+      validateCompleteAssignment, checkBoundSubset, nullptr, {});
+}
+
+llvm::Expected<InitializerRelationSolveResult>
+InitializerRelationSolver::solveReleasedChoices(
+    const InitializerRelationModel &model,
+    llvm::ArrayRef<PnrIndex> decisionChoiceOffsets,
+    SpatialPnrWorkLedgerView workLedger, std::uint64_t &assignmentAttempts,
+    std::uint64_t assignmentLimit, llvm::ArrayRef<PnrIndex> fixedChoices,
+    llvm::ArrayRef<PnrIndex> releasedDecisions,
+    llvm::function_ref<llvm::Expected<bool>(llvm::ArrayRef<PnrIndex>)>
+        validateCompleteAssignment,
     llvm::function_ref<bool(PnrIndex)> checkBoundSubset,
     llvm::function_ref<bool(PnrIndex)> includeRelation,
     ExecutionControlView executionControl) {
-  assignmentAttempts_ = 0;
-  if (fixedChoices.size() != domainCounts_.size())
+  assignmentAttempts = 0;
+  const std::size_t decisionCount = decisionChoiceOffsets.size() - 1;
+  if (fixedChoices.size() != decisionCount)
     return assignmentError(
         "fixed choice count does not match the decision domain");
 
@@ -293,9 +436,9 @@ InitializerRelationSolver::solveReleasedChoices(
                                  releasedDecisions.end());
   llvm::sort(released);
   released.erase(std::unique(released.begin(), released.end()), released.end());
-  std::vector<std::uint8_t> releasedMarks(domainCounts_.size(), 0);
+  std::vector<std::uint8_t> releasedMarks(decisionCount, 0);
   for (PnrIndex decision : released) {
-    if (decision >= domainCounts_.size())
+    if (decision >= decisionCount)
       return assignmentError("a released decision is outside the domain");
     releasedMarks[decision] = 1;
   }
@@ -308,7 +451,7 @@ InitializerRelationSolver::solveReleasedChoices(
       continue;
     }
     const PnrIndex choiceCount =
-        decisionChoiceOffsets_[decision + 1] - decisionChoiceOffsets_[decision];
+        decisionChoiceOffsets[decision + 1] - decisionChoiceOffsets[decision];
     if (fixed >= choiceCount)
       return assignmentError("a fixed choice is outside its decision domain");
   }
@@ -320,18 +463,18 @@ InitializerRelationSolver::solveReleasedChoices(
   for (PnrIndex decision : released) {
     reducedDecision[decision] =
         static_cast<PnrIndex>(reducedChoiceCounts.size());
-    reducedChoiceCounts.push_back(decisionChoiceOffsets_[decision + 1] -
-                                  decisionChoiceOffsets_[decision]);
+    reducedChoiceCounts.push_back(decisionChoiceOffsets[decision + 1] -
+                                  decisionChoiceOffsets[decision]);
   }
 
   const auto appendReleasedMember = [&](const InitializerRelationMember &member,
                                         InitializerRelationInput &relation) {
     std::vector<PnrIndex> projectedValues;
-    const PnrIndex choiceCount = decisionChoiceOffsets_[member.decision + 1] -
-                                 decisionChoiceOffsets_[member.decision];
+    const PnrIndex choiceCount = decisionChoiceOffsets[member.decision + 1] -
+                                 decisionChoiceOffsets[member.decision];
     projectedValues.reserve(choiceCount);
     for (PnrIndex choice = 0; choice < choiceCount; ++choice)
-      projectedValues.push_back(model_->projectedValue(member, choice));
+      projectedValues.push_back(model.projectedValue(member, choice));
     relation.members.push_back({reducedDecision[member.decision],
                                 std::move(projectedValues), member.demand});
   };
@@ -351,16 +494,15 @@ InitializerRelationSolver::solveReleasedChoices(
   };
 
   std::vector<InitializerRelationInput> reducedRelations;
-  reducedRelations.reserve(model_->relations().size());
-  const auto modelFixedChoices =
-      fixedChoices.take_front(model_->decisionCount());
-  for (PnrIndex relationOrdinal = 0;
-       relationOrdinal < model_->relations().size(); ++relationOrdinal) {
+  reducedRelations.reserve(model.relations().size());
+  const auto modelFixedChoices = fixedChoices.take_front(model.decisionCount());
+  for (PnrIndex relationOrdinal = 0; relationOrdinal < model.relations().size();
+       ++relationOrdinal) {
     if (includeRelation && !includeRelation(relationOrdinal))
       continue;
     const InitializerRelationRecord &record =
-        model_->relations()[relationOrdinal];
-    const auto members = model_->members(record);
+        model.relations()[relationOrdinal];
+    const auto members = model.members(record);
     const auto absent = [&](const InitializerRelationMember &member) {
       return !releasedMarks[member.decision] &&
              fixedChoices[member.decision] == getInvalidPnrIndex();
@@ -373,8 +515,8 @@ InitializerRelationSolver::solveReleasedChoices(
           return releasedMarks[member.decision] != 0;
         });
     if (!hasReleasedMember) {
-      if (!model_->relationSatisfied(relationOrdinal, modelFixedChoices,
-                                     bool(checkBoundSubset)))
+      if (!model.relationSatisfied(relationOrdinal, modelFixedChoices,
+                                   bool(checkBoundSubset)))
         return fixedInfeasible(
             "retained initializer choices violate a hard relation");
       continue;
@@ -383,7 +525,7 @@ InitializerRelationSolver::solveReleasedChoices(
     InitializerRelationInput reduced;
     reduced.kind = record.kind;
     if (record.kind == InitializerRelationKind::Capacity) {
-      const auto capacities = model_->valueCapacities(record);
+      const auto capacities = model.valueCapacities(record);
       reduced.valueCapacities.assign(capacities.begin(), capacities.end());
       for (const InitializerRelationMember &member : members) {
         if (absent(member))
@@ -393,7 +535,7 @@ InitializerRelationSolver::solveReleasedChoices(
           continue;
         }
         const PnrIndex value =
-            model_->projectedValue(member, fixedChoices[member.decision]);
+            model.projectedValue(member, fixedChoices[member.decision]);
         if (member.demand > reduced.valueCapacities[value])
           return fixedInfeasible(
               "retained initializer choices exceed relation capacity");
@@ -415,7 +557,7 @@ InitializerRelationSolver::solveReleasedChoices(
         continue;
       }
       const PnrIndex value =
-          model_->projectedValue(member, fixedChoices[member.decision]);
+          model.projectedValue(member, fixedChoices[member.decision]);
       if (record.kind == InitializerRelationKind::Equal) {
         if (equalFixedValue && *equalFixedValue != value)
           return fixedInfeasible(
@@ -449,7 +591,7 @@ InitializerRelationSolver::solveReleasedChoices(
       projected[decision] = reducedChoices[local];
     return projected;
   };
-  InitializerRelationSolver reducedSolver(*reducedModel, {}, workLedger_);
+  InitializerRelationSolver reducedSolver(*reducedModel, {}, workLedger);
   std::vector<PnrIndex> currentChoices;
   if (includeRelation) {
     currentChoices.assign(reducedModel->decisionCount(), getInvalidPnrIndex());
@@ -464,7 +606,7 @@ InitializerRelationSolver::solveReleasedChoices(
       [&](llvm::ArrayRef<PnrIndex> reducedChoices) -> llvm::Expected<bool> {
         return validateCompleteAssignment(projectChoices(reducedChoices));
       });
-  assignmentAttempts_ = reducedSolver.assignmentAttempts();
+  assignmentAttempts = reducedSolver.assignmentAttempts();
   if (!reducedResult) {
     llvm::Error translated = llvm::handleErrors(
         reducedResult.takeError(),
@@ -484,8 +626,8 @@ InitializerRelationSolver::solveReleasedChoices(
   InitializerRelationSolveResult solved;
   solved.choices = projectChoices(reducedResult->choices);
   if (!checkBoundSubset && !includeRelation)
-    if (llvm::Error error = model_->verifyChoices(
-            llvm::ArrayRef(solved.choices).take_front(model_->decisionCount())))
+    if (llvm::Error error = model.verifyChoices(
+            llvm::ArrayRef(solved.choices).take_front(model.decisionCount())))
       return std::move(error);
   solved.assignmentAttempts = reducedResult->assignmentAttempts;
   return solved;

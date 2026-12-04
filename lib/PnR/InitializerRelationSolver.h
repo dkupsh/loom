@@ -245,6 +245,22 @@ public:
       llvm::function_ref<bool(PnrIndex)> includeRelation,
       ExecutionControlView executionControl);
 
+  static llvm::Expected<InitializerRelationSolveResult>
+  solveReleasedWithCurrentLast(
+      const InitializerRelationModel &model, std::uint64_t assignmentLimit,
+      llvm::ArrayRef<PnrIndex> currentChoices,
+      llvm::ArrayRef<PnrIndex> releasedDecisions,
+      llvm::function_ref<bool(PnrIndex)> includeRelation,
+      ExecutionControlView executionControl);
+
+  /// Storage for one reduced solve with at most releaseLimit movable decisions
+  /// from the given consecutive decisions of the frozen model.
+  static std::optional<std::uint64_t> releasedChoiceScratchBound(
+      const InitializerRelationModel &model, PnrIndex firstReleaseDecision,
+      PnrIndex endReleaseDecision, std::uint64_t releaseLimit,
+      std::uint64_t assignmentLimit,
+      llvm::function_ref<bool(PnrIndex)> includeRelation);
+
   std::uint64_t assignmentAttempts() const { return assignmentAttempts_; }
   std::size_t retainedStorageBytes() const;
 
@@ -370,9 +386,19 @@ private:
       llvm::ArrayRef<PnrIndex> releasedDecisions,
       llvm::function_ref<llvm::Expected<bool>(llvm::ArrayRef<PnrIndex>)>
           validateCompleteAssignment,
+      llvm::function_ref<bool(PnrIndex)> checkBoundSubset);
+
+  static llvm::Expected<InitializerRelationSolveResult> solveReleasedChoices(
+      const InitializerRelationModel &model,
+      llvm::ArrayRef<PnrIndex> decisionChoiceOffsets,
+      SpatialPnrWorkLedgerView workLedger, std::uint64_t &assignmentAttempts,
+      std::uint64_t assignmentLimit, llvm::ArrayRef<PnrIndex> fixedChoices,
+      llvm::ArrayRef<PnrIndex> releasedDecisions,
+      llvm::function_ref<llvm::Expected<bool>(llvm::ArrayRef<PnrIndex>)>
+          validateCompleteAssignment,
       llvm::function_ref<bool(PnrIndex)> checkBoundSubset,
-      llvm::function_ref<bool(PnrIndex)> includeRelation = nullptr,
-      ExecutionControlView executionControl = {});
+      llvm::function_ref<bool(PnrIndex)> includeRelation,
+      ExecutionControlView executionControl);
 
   const InitializerRelationModel *model_ = nullptr;
   std::vector<PnrIndex> decisionChoiceOffsets_;
