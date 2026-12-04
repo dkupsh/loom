@@ -195,17 +195,29 @@ llvm::json::Value serializeIdentity(const WorkloadRequest &request);
 llvm::json::Value serializeLineage(const WorkloadRequest &request);
 std::string canonicalJson(const llvm::json::Value &value);
 
+/// The compiled sizes admitted for a target size `T`: within 20% of it,
+/// [ceil(4 T / 5), floor(6 T / 5)].
+struct SizeWindow {
+  std::uint64_t lowest, highest;
+  bool contains(std::uint64_t size) const {
+    return lowest <= size && size <= highest;
+  }
+};
+SizeWindow sizeWindow(std::uint64_t target);
+
 /// A realized tree with its observed compiled size.
 struct SizedAttempt {
-  const WorkloadTree &tree;
+  const WorkloadTree *tree;
   std::uint64_t observed;
 };
 
-/// Derives the next attempt from the last one, and from the attempt before it
-/// when there is one. Resizes only structural sizes. Operation choice, rates,
-/// policies and tree structure remain part of the original request.
-WorkloadTree resize(SizedAttempt last, std::optional<SizedAttempt> previous,
-                    std::uint64_t target, std::uint64_t entropy);
+/// The next attempt after `attempts`, oldest first, whose last attempt
+/// missed the window of `target`; none when every tree the sizing rule
+/// reaches has already been attempted. Resizes only structural sizes.
+/// Operation choice, rates, policies and tree structure remain part of the
+/// original request.
+std::optional<WorkloadTree> resize(llvm::ArrayRef<SizedAttempt> attempts,
+                                   std::uint64_t target);
 
 } // namespace loom::synthetic
 

@@ -33,6 +33,10 @@
 namespace loom::synthetic {
 namespace {
 
+// A workload is compiled at most this many times: its request and the
+// retries its size misses lead to.
+constexpr unsigned maximumAttempts = 5;
+
 using detail::Emission;
 using llvm::StringRef;
 using llvm::json::Array;
@@ -345,7 +349,7 @@ attemptWorkload(const GenerationOptions &options, StringRef directory,
                   llvm::toString(witnesses.takeError()));
   auto signatures = computeSignatures(compiled->artifact.view());
   attempt.observedSize = signatures.size;
-  if (!detail::sizeInRange(signatures.size, target))
+  if (!sizeWindow(target).contains(signatures.size))
     return reject(SyntheticRejection::SizeOutOfRange,
                   "compiled size outside 80–120% of target");
   if (store) {
@@ -357,28 +361,22 @@ attemptWorkload(const GenerationOptions &options, StringRef directory,
   return AdmittedWorkload{std::move(signatures), std::move(*witnesses)};
 }
 
-// The next attempt after a size rejection, sized from the last two attempts.
-WorkloadTree nextAttempt(llvm::ArrayRef<WorkloadAttempt> attempts,
-                         std::uint64_t target, std::uint64_t entropy) {
-  const auto &last = attempts.back();
-  std::optional<SizedAttempt> previous;
-  if (attempts.size() > 1)
-    previous.emplace(SizedAttempt{attempts.drop_back().back().realized,
-                                  *attempts.drop_back().back().observedSize});
-  return resize({last.realized, *last.observedSize}, previous, target, entropy);
+// The attempt after a size rejection, or none when the sizing rule reaches
+// only trees already attempted.
+std::optional<WorkloadTree>
+nextAttempt(llvm::ArrayRef<WorkloadAttempt> attempts, std::uint64_t target) {
+  std::vector<SizedAttempt> sized;
+  for (const auto &attempt : attempts)
+    sized.push_back({&attempt.realized, *attempt.observedSize});
+  return resize(sized, target);
 }
 
 llvm::Error generateOne(WorkloadRecord &record,
                         const GenerationOptions &options,
                         const ArtifactStore *store,
                         const fabric::FinalizedFabricRoot &fabric) {
-  std::uint64_t entropy = 0;
-  auto identityDigest =
-      digestBytes(canonicalJson(serializeIdentity(record.request)));
-  for (unsigned i = 0; i < 8; ++i)
-    entropy = entropy * 256 + identityDigest[i];
   WorkloadTree realized = record.request.tree;
-  for (unsigned ordinal = 0; ordinal < 5; ++ordinal) {
+  for (unsigned ordinal = 0; ordinal < maximumAttempts; ++ordinal) {
     WorkloadAttempt attempt{std::move(realized), {}, {}, {}, {}, {}};
     auto admitted = attemptWorkload(
         options,
@@ -393,10 +391,13 @@ llvm::Error generateOne(WorkloadRecord &record,
       return llvm::Error::success();
     }
     record.rejection = last.rejection;
-    if (last.rejection != SyntheticRejection::SizeOutOfRange || ordinal == 4)
+    if (last.rejection != SyntheticRejection::SizeOutOfRange ||
+        ordinal + 1 == maximumAttempts)
       return llvm::Error::success();
-    realized = nextAttempt(record.attempts, record.request.targetSize,
-                           detail::nextRandom(entropy));
+    auto next = nextAttempt(record.attempts, record.request.targetSize);
+    if (!next)
+      return llvm::Error::success();
+    realized = std::move(*next);
     record.rejection.reset();
   }
   llvm_unreachable("bounded attempt count");
@@ -414,12 +415,6 @@ bool isNonzero(const Digest &digest) { return digest != Digest{}; }
 
 } // namespace
 
-bool detail::sizeInRange(std::uint64_t observed, std::uint64_t target) {
-  const auto size = static_cast<__uint128_t>(observed);
-  const auto t = static_cast<__uint128_t>(target);
-  return 4 * t <= 5 * size && 5 * size <= 6 * t;
-}
-
 std::string detail::workloadName(const WorkloadRequest &request) {
   return hexDigest(digestBytes(canonicalJson(serializeIdentity(request))));
 }
@@ -433,18 +428,13 @@ llvm::Error detail::validateRecord(const WorkloadRecord &record) {
     return error;
   if (record.name != workloadName(record.request))
     return invalid("workload record name does not match its identity");
-  if (record.attempts.empty() || record.attempts.size() > 5 ||
+  if (record.attempts.empty() || record.attempts.size() > maximumAttempts ||
       record.admitted.has_value() == record.rejection.has_value() ||
       record.attempts.back().rejection != record.rejection ||
       record.duplicateTopology.has_value() !=
           (record.rejection == SyntheticRejection::DuplicateTopology) ||
       (record.duplicateTopology && !isNonzero(*record.duplicateTopology)))
     return invalid("invalid workload outcome or attempt sequence");
-  std::uint64_t entropy = 0;
-  const auto identity =
-      digestBytes(canonicalJson(serializeIdentity(record.request)));
-  for (auto byte : llvm::ArrayRef(identity).take_front(8))
-    entropy = entropy * 256 + byte;
   WorkloadTree expected = record.request.tree;
   std::optional<Emission> emission;
   for (auto [ordinal, attempt] : llvm::enumerate(record.attempts)) {
@@ -482,16 +472,20 @@ llvm::Error detail::validateRecord(const WorkloadRecord &record) {
       return invalid("attempt metadata is inconsistent with the failed check");
     if (sized &&
         (!*attempt.observedSize ||
-         sizeInRange(*attempt.observedSize, record.request.targetSize) ==
+         sizeWindow(record.request.targetSize)
+                 .contains(*attempt.observedSize) ==
              (reason == R::SizeOutOfRange)))
       return invalid("attempt size is inconsistent with its outcome");
-    const bool retry = ordinal + 1 < record.attempts.size();
-    if (retry != (ordinal < 4 && reason == R::SizeOutOfRange))
-      return invalid("incorrect workload size retry sequence");
-    if (retry)
-      expected =
+    // Generation stops exactly where the sizing rule does.
+    std::optional<WorkloadTree> next;
+    if (ordinal + 1 < maximumAttempts && reason == R::SizeOutOfRange)
+      next =
           nextAttempt(llvm::ArrayRef(record.attempts).take_front(ordinal + 1),
-                      record.request.targetSize, nextRandom(entropy));
+                      record.request.targetSize);
+    if (next.has_value() != (ordinal + 1 < record.attempts.size()))
+      return invalid("incorrect workload size retry sequence");
+    if (next)
+      expected = std::move(*next);
   }
   if (!record.admitted)
     return llvm::Error::success();

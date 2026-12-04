@@ -103,20 +103,29 @@ to compiled size when they survive lowering.
 | `Worklist` | an explicit queue or stack | form `Queue, Stack`; capacity 4-64; lanes | a data-dependent loop over a pointer-indexed buffer |
 
 **Lanes.** The loop motifs of the Control and Memory Access tables, except
-`Predicated`, take `lanes` in 1-32: independent copies of the motif's
-per-element work in one loop body, each on its own slice of the instance's
-buffers. Lanes are their compiled-size dimension; their other parameters
-change what the motif computes, not how much. A `Strided` lane reads the next
-field of each record. A `Gather` lane gathers from the source shifted by 32
-elements per lane. A `BitSerial` lane serializes its own word. A
-`DataDependentLoop` lane carries its own state, and the first lane's state
-or control decides the exit. A `Compaction` lane compacts its own selection,
-rotated by one residue per lane, into its own output region. A `TableLookup`
-lane reads the entry one past the previous lane's. A `MemoryCarried` lane runs
-its own recurrence. A `Worklist` lane folds every visited item into its own
-checksum. A `ScatterUpdate` lane replays the measured sequence into its own
-copy of the bins, so every lane realizes the requested rate, and the
-recorded update and conflict counts sum over the lanes.
+`Predicated`, take `lanes` in 1-32, the number of independent copies of the
+motif's per-element work. Lanes are their compiled-size dimension; their other
+parameters change what the motif computes, not how much. `lanes` 1 is the
+motif alone. Lane `l` owns payload region `l` of every buffer of its leaf:
+elements `[l R, (l + 1) R)`, where `R` is one input buffer's length, so the
+leaf's buffers hold `lanes R` elements. A lane reads, indexes and writes only
+its own region, with its own state variables, so no two lanes share a load or
+a store. Each region receives the leaf's input: the leaf's own initialized
+data, or a copy of the upstream channel when the leaf consumes one, and
+every region's index buffer is initialized with the motif's own index
+structure. Lanes share only the control the motif requires:
+
+* `DataDependentLoop`, `BitSerial`, `Strided`, `Gather`, `ScatterUpdate`,
+  `Compaction`, `TableLookup` and `MemoryCarried` lanes share the motif's
+  loop. A `DataDependentLoop` exit follows the first lane's state or control,
+  a `Csr` `Gather` follows the first lane's row extents, and `TableLookup`
+  lanes read the one constant table.
+* Each `Worklist` lane traverses its own queue or stack, held in its own
+  region, in its own loop.
+
+A `ScatterUpdate` lane replays the measured sequence into its own bins, so
+every lane realizes the requested rate, and the recorded update and conflict
+counts sum over the lanes.
 
 For `ScatterUpdate`, initialization and the measured update sequence are
 distinct phases. Initialization writes are excluded from the conflict-rate
@@ -293,7 +302,8 @@ A generated workload is admitted only when every check passes, in order:
    operations, and no two instances share a witness operation. An
    optimization that removed the motif rejects the workload; the generator
    never disables an optimization to keep it.
-4. **Size in range.** The compiled size lies within `[0.8 T, 1.2 T]`.
+4. **Size in range.** The compiled size lies within the window
+   `[ceil(4 T / 5), floor(6 T / 5)]`, that is within `[0.8 T, 1.2 T]`.
 5. **Unique.** No admitted workload of the same run shares its opcode-free
    topology signature. Workloads are checked in canonical identity order, so the
    first identity with a signature is the one admitted. For a single
@@ -312,30 +322,46 @@ SyntheticRejection =
   | SizeOutOfRange | DuplicateTopology
 ```
 
-**Size retry.** On `SizeOutOfRange`, the generator rescales the realized
-size parameters deterministically toward `T` and retries, at most four
-times, each retry derived from the identity, so the retry sequence and its
-result are part of the identity's deterministic output. A workload still out of range is
-rejected. Every other rejection is final; no workload is repaired.
+**Size retry.** On `SizeOutOfRange`, the generator derives the next attempt
+from the attempts so far and retries, for at most five attempts in all. The
+retry sequence is a deterministic function of the identity and the observed
+sizes, so it is part of the identity's deterministic output, and replay
+validation recomputes it, including where it stops. A workload still out of
+range is rejected. Every other rejection is final; no workload is repaired.
 
-A retry rescales every archetype instance of the tree, including every
-combinator's children. Compiled size is modeled as affine in each size
-parameter raised to its degree `k`, the number of factors it contributes to a
-product, so a fixed infrastructure floor plus a power law is fitted exactly.
-With `u = v^k`, a parameter moves along the secant through the last attempt
-`(u, O)` and the attempt before it `(u', O')` to
+A retry resizes every archetype instance of the tree, including every
+combinator's children. It aims at the nearest edge of the window: its lowest
+size `L` when the last attempt fell short, its highest size `H` when it
+overshot. Compiled size is modeled as affine in each size parameter `v`
+raised to its degree `k`, the number of factors it contributes to a product,
+so a fixed infrastructure floor plus a power law is fitted exactly. With
+`u = v^k`, every parameter follows one line through the last attempt
+`(u, O)` and a second point `(u', O')`, which predicts the goal `G` at
 
 ```text
-u_next = (u (T - O') - u' (T - O)) / (O - O')
+u_goal = (u (G - O') - u' (G - O)) / (O - O')
 ```
 
-and then to the integer value whose `k`-th power is nearest `u_next`, within
-its domain. Before the second attempt, or when the two attempts have the same
-size, the other point is the empty workload (`u' = 0`, `O' = 0`), which
-reduces the step to the value times the `k`-th root of `T / O`. When that
-leaves a parameter unchanged, a bit drawn from the identity decides whether it
-steps by one toward `T` instead. Each archetype's size parameters and degrees
-are:
+The second point is the attempt before the last when the size moved the way
+the parameters did, toward the window that attempt missed: the secant.
+Otherwise, and before the second attempt, it is the empty workload
+(`u' = 0`, `O' = 0`), the proportional step `u G / O`. A secant step moves a
+parameter at most 4 times as far as the proportional step would: beyond that,
+`u_goal` is the proportional step scaled by 4. The parameter then moves to
+the value predicted to just reach the window, the smallest `v` with
+`v^k >= u_goal` when growing and the largest with `v^k <= u_goal` when
+shrinking, within its domain; a power-of-two parameter rounds further, up when
+growing and down when shrinking. All of this is exact integer arithmetic.
+
+A tree already attempted is never compiled again; its observed size is reused.
+While it still falls short of the window on the last attempt's side, the
+candidate moves one grid step further, every parameter by one unit or one power
+of two toward the window. Once it is past the window, the candidate moves one
+grid step back toward the last attempt's parameters. The first candidate not
+yet attempted is the next attempt. The retries stop early, rejecting the
+workload, when the candidate returns to the last attempt or to a candidate
+already considered, so every attempt compiles a new tree. Each archetype's
+size parameters and degrees are:
 
 | Archetype | Rescaled parameters (degree) |
 |---|---|
@@ -346,14 +372,15 @@ are:
 | `IrregularFanIn` | profile length (1), by cyclic repetition or truncation; fan-ins are unchanged, and a truncation missing the profile's maximum or minimum replaces its last, respectively first (second when the first is the only maximum), fan-in with it, so the maximum and spread are kept |
 | `StencilWindow` | radius (dimensions) |
 | `LoopCarried` | body depth (1) |
-| `Butterfly`, `SortNetwork` | points or width (1), rounded to a power of two toward `T` |
+| `Butterfly`, `SortNetwork` | points or width (1), on the powers of two |
 | `Systolic` | rows (2), columns (2) |
 | `RandomDag` | logical nodes (1) |
 | `Predicated` | branch count (1) |
 | loop motifs with `lanes` | lanes (1) |
 
-Operation choice, element type, rates, forms, policies, and the tree's
-combinators and their parameters are never rescaled.
+Validation and the size retry read the same domain bounds. Operation choice,
+element type, rates, forms, policies, and the tree's combinators and their
+parameters are never resized.
 
 ## Manifest
 

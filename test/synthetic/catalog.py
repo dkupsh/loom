@@ -2,10 +2,12 @@
 
 import hashlib
 import json
+import math
 import shlex
 import shutil
 import subprocess
 import sys
+from fractions import Fraction
 from pathlib import Path
 
 scratch, generator, clang, loom_cc = sys.argv[1:]
@@ -62,12 +64,12 @@ def successful(name, rows, workers=1, driver=loom_cc):
 
 catalog = [
     ("Accumulate", 157, {"lanes": 3, "trip_count": 16}),
-    ("BitSerial", 252, {"bits": 32, "lanes": 2}),
+    ("BitSerial", 260, {"bits": 32, "lanes": 2}),
     ("Broadcast", 145, {"fan_out": 8}),
     ("Butterfly", 294, {"points": 8}),
-    ("Compaction", 198, {"keep_rate": 777, "lanes": 2}),
-    ("DataDependentLoop", 164, {"form": "VariableBound", "lanes": 2}),
-    ("Gather", 228, {"pattern": "Csr", "lanes": 2}),
+    ("Compaction", 225, {"keep_rate": 777, "lanes": 2}),
+    ("DataDependentLoop", 171, {"form": "VariableBound", "lanes": 2}),
+    ("Gather", 244, {"pattern": "Csr", "lanes": 2}),
     ("IrregularFanIn", 376, {"fan_ins": [12, 1, 3]}),
     ("LoopCarried", 152, {"distance": 3, "body_depth": 4}),
     ("MemoryCarried", 124, {"distance": 3, "direction": "Backward", "lanes": 2}),
@@ -75,15 +77,15 @@ catalog = [
     ("RandomDag", 153, {"nodes": 8, "edge_density": 625}),
     ("Reconvergent", 130, {"short_depth": 2, "long_depth": 6}),
     ("ReductionTree", 106, {"kind": "Sum", "lanes": 8}),
-    ("ScatterUpdate", 163, {"bins": 8, "conflict_rate": 500, "lanes": 2}),
+    ("ScatterUpdate", 179, {"bins": 8, "conflict_rate": 500, "lanes": 2}),
     ("SerialChain", 91, {"depth": 4}),
     ("SimdBand", 121, {"lanes": 4}),
     ("SortNetwork", 175, {"width": 8, "network": "OddEven"}),
     ("StencilWindow", 132, {"dimensions": 2, "radius": 1, "boundary": "None"}),
-    ("Strided", 148, {"stride": 7, "lanes": 2}),
+    ("Strided", 149, {"stride": 7, "lanes": 2}),
     ("Systolic", 239, {"rows": 3, "columns": 3}),
-    ("TableLookup", 162, {"table_size": 31, "lanes": 2}),
-    ("Worklist", 195, {"form": "Queue", "capacity": 13, "lanes": 2}),
+    ("TableLookup", 171, {"table_size": 31, "lanes": 2}),
+    ("Worklist", 262, {"form": "Queue", "capacity": 13, "lanes": 2}),
 ]
 requests = [
     request(
@@ -131,8 +133,9 @@ for row in serial:
         assert outcome["reason"] == "DuplicateTopology"
         assert len(attempts) == 1
     elif identity["target_size"] == 1:
+        # The minimum chain has no smaller candidate, so it stops at once.
         assert outcome["reason"] == "SizeOutOfRange"
-        assert len(attempts) == 5
+        assert len(attempts) == 1
         for attempt in attempts:
             assert attempt["reason"] == "SizeOutOfRange"
             assert set(attempt["files"]) == {"workload.c", "expected.txt"}
@@ -185,13 +188,59 @@ for row in memory_rows:
     assert row["outcome"]["kind"] == "Admitted", row
     assert row["outcome"]["witnesses"][0]["actors"], row
 
-# A loop motif reaches a size its request misses only through retries that
-# rescale its lanes.
-rescaled_rows, _ = successful("rescaled", [request(leaf("Strided", {"stride": 7, "lanes": 1}), 240)])
+# Every lane of a loop motif keeps its own loads, arithmetic and store after
+# the frontend: compiled size rises by at least that much with each lane.
+lane_motifs = [(name, params) for name, _, params in catalog if name in (
+    "BitSerial", "Compaction", "DataDependentLoop", "Gather", "MemoryCarried",
+    "ScatterUpdate", "Strided", "TableLookup", "Worklist")]
+assert len(lane_motifs) == 9
+lane_rows, _ = successful("lanes", [
+    request(leaf(name, {**params, "lanes": lanes}), 1)
+    for name, params in lane_motifs for lanes in (1, 2, 3)
+], 27)
+lane_sizes = {}
+for row in lane_rows:
+    tree = row["identity"]["tree"]
+    lane_sizes.setdefault(tree["archetype"], {})[tree["parameters"]["lanes"]] = (
+        row["outcome"]["attempts"][0]["observed_size"])
+for name, sizes in lane_sizes.items():
+    assert all(sizes[lanes + 1] - sizes[lanes] >= 8 for lanes in (1, 2)), (name, sizes)
+
+
+def window(target):
+    return (4 * target + 4) // 5, 6 * target // 5
+
+
+def sized_lanes(lanes, observed, other_lanes, other_observed, target):
+    """The spec's retry for one degree-1 parameter, exactly, in lanes 1-32."""
+    low, high = window(target)
+    grow = observed < low
+    goal = low if grow else high
+    proportional = Fraction(lanes * (goal - observed), observed)
+    step = proportional if other_observed is None else Fraction(
+        (lanes - other_lanes) * (goal - observed), observed - other_observed)
+    step = max(min(step, 4 * abs(proportional)), -4 * abs(proportional))
+    value = math.ceil(lanes + step) if grow else math.floor(lanes + step)
+    return min(max(value, 1), 32)
+
+
+# A loop motif that misses its window grows its lanes until it lands in it.
+# The third attempt follows the secant through the first two observations,
+# which differs from the proportional step for this request.
+rescaled_rows, _ = successful("rescaled", [request(leaf("Strided", {"stride": 7, "lanes": 1}), 220)])
 rescaled = rescaled_rows[0]["outcome"]
-assert rescaled["kind"] == "Admitted" and len(rescaled["attempts"]) > 2, rescaled
-lanes = [a["realized_parameters"]["parameters"]["lanes"] for a in rescaled["attempts"]]
-assert lanes == sorted(lanes) and lanes[-1] > 2, lanes
+attempts = [(a["realized_parameters"]["parameters"]["lanes"], a.get("observed_size"))
+            for a in rescaled["attempts"]]
+assert rescaled["kind"] == "Admitted" and len(attempts) >= 3, attempts
+assert rescaled["attempts"][0]["reason"] == "SizeOutOfRange", attempts
+assert all(left[0] < right[0] for left, right in zip(attempts, attempts[1:])), attempts
+low, high = window(220)
+assert low <= attempts[-1][1] <= high, attempts
+(first, first_size), (second, second_size), (third, _) = attempts[:3]
+assert second == sized_lanes(first, first_size, None, None, 220), attempts
+secant = sized_lanes(second, second_size, first, first_size, 220)
+assert secant != sized_lanes(second, second_size, None, None, 220), attempts
+assert third == secant, attempts
 
 result, output = generate("bad-domain", [request(leaf("SerialChain", {"depth": 257}), 38)])
 assert result.returncode and "InvalidDomain" in result.stderr and not output.exists()
