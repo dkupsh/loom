@@ -3,7 +3,6 @@
 import os
 from copy import deepcopy
 from hashlib import sha256
-from inspect import Parameter, signature
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 
@@ -97,6 +96,7 @@ from .training_state import (
     read_saved_learner_weights,
     require_correction_checkpoint,
     require_empty_checkpoint_directory,
+    require_resume,
     resolve_checkpoint_path,
     verify_checkpoint_chain,
 )
@@ -256,54 +256,43 @@ class CorrectionPPO(PPO):
             raise
 
     @classmethod
-    def from_checkpoint(cls, path, filesystem=None, *, blob_store=None, **kwargs):
+    def from_checkpoint(cls, path, filesystem=None, *, blob_store, **kwargs):
         if isinstance(path, Checkpoint):
             path, filesystem = path.path, path.filesystem
-        # The verified constructor contract gives the config one slot, the
-        # first positional argument, so the call passes the caller's config or
-        # else the saved one. A caller's config is translated once, as the
-        # constructor would, and verification checks the run source and slots
-        # against that one translation before anything is constructed.
+        # The explicit blob store is resolved once: it authenticates the
+        # snapshot, and the constructed algorithm records it.
+        blob_store = str(Path(blob_store).resolve(strict=True))
         config = kwargs.pop("config", None)
-        if config is not None:
-            config = cls._resume_config(config, blob_store)
-        with require_correction_checkpoint(
-            path, filesystem, config=None if config is None else config.get_state(),
-            blob_store=blob_store, resume=True,
-        ) as verified:
-            if config is None:
-                config = cls._resume_config(verified.saved_config, blob_store)
+        with require_correction_checkpoint(path, filesystem, blob_store=blob_store) as verified:
             # Like RLlib's from_checkpoint, construct the class the checkpoint
-            # was saved by, and only a subclass of this one, from the keywords
-            # it was saved with, which the caller's keywords override by name.
+            # was saved by, and only a subclass of this one.
             algorithm_class = verified.saved_class
             if not issubclass(algorithm_class, cls):
                 raise CorrectionCheckpointError(
                     f"checkpoint algorithm {algorithm_class.__qualname__} is not a {cls.__qualname__}")
-            ctor_kwargs = dict(verified.saved_kwargs)
-            for parameter in list(signature(algorithm_class).parameters.values())[1:]:
-                if parameter.name in kwargs and parameter.kind in (
-                        Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY):
-                    ctor_kwargs[parameter.name] = kwargs.pop(parameter.name)
-            algorithm = algorithm_class(config, **ctor_kwargs)
+            # One config, the caller's or else the saved one, prepared as the
+            # saved class's constructor prepares it, is the config the resume
+            # verification checks and the config the constructor receives.
+            prepared = algorithm_class._prepared_config(
+                verified.saved_config if config is None else config)
+            prepared.checkpoint_provenance(blob_store=blob_store)
+            verified = require_resume(verified, prepared.get_state())
+            algorithm = algorithm_class(prepared)
             algorithm._resume_verified(verified, lambda: algorithm.restore_from_path(
                 verified.path, **kwargs))
             return algorithm
 
     @classmethod
-    def _resume_config(cls, config, blob_store):
-        """Translate a config dict or AlgorithmConfig as the Algorithm
-        constructor does, with an explicit checkpoint blob store merged in."""
+    def _prepared_config(cls, config):
+        """Translate a config dict or AlgorithmConfig with this class's
+        defaults, as RLlib's Algorithm constructor does. The constructor then
+        copies the prepared config's state unchanged."""
         default = cls.get_default_config()
         if isinstance(config, dict):
-            config = default.from_state(config) if "class" in config else default.update_from_dict(config)
-        elif isinstance(config, type(default)):
-            config = default.from_state(config.get_state())
-        else:
-            config = default.update_from_dict(config.to_dict())
-        if blob_store is not None:
-            config.checkpoint_provenance(blob_store=blob_store)
-        return config
+            return default.from_state(config) if "class" in config else default.update_from_dict(config)
+        if isinstance(config, type(default)):
+            return default.from_state(config.get_state())
+        return default.update_from_dict(config.to_dict())
 
     def _restore_config(self):
         return {

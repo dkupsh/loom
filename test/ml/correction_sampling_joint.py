@@ -3,7 +3,6 @@
 from collections import Counter
 from contextlib import contextmanager
 from copy import copy, deepcopy
-from functools import wraps
 import hashlib
 import json
 import os
@@ -332,39 +331,26 @@ class AuditLearner(CorrectionPPOTorchLearner):
             )
 
 
-class KeywordCorrectionPPO(CorrectionPPO):
-    """An algorithm whose checkpoint records a constructor keyword."""
+class SavedCorrectionPPO(CorrectionPPO):
+    """RLlib's Algorithm constructor, with defaults that differ from its base's."""
 
-    def __init__(self, config=None, *, variant="default", **kwargs):
-        self.variant = variant
-        super().__init__(config=config, **kwargs)
-
-    def get_ctor_args_and_kwargs(self):
-        args, kwargs = super().get_ctor_args_and_kwargs()
-        return args, {**kwargs, "variant": self.variant}
+    @classmethod
+    def get_default_config(cls):
+        return super().get_default_config().env_runners(num_env_runners=1)
 
 
 class SiblingCorrectionPPO(CorrectionPPO):
     pass
 
 
-class ConstructorEntered(Exception):
-    pass
+class CustomInitCorrectionPPO(SavedCorrectionPPO):
+    def __init__(self, config=None, **kwargs):
+        super().__init__(config, **kwargs)
 
 
-@contextmanager
-def constructor_calls():
-    """Record each KeywordCorrectionPPO constructor call and stop it on entry."""
-    calls = []
-    original = KeywordCorrectionPPO.__init__
-
-    @wraps(original)
-    def enter(self, *args, **kwargs):
-        calls.append((args, kwargs))
-        raise ConstructorEntered
-
-    with patch.object(KeywordCorrectionPPO, "__init__", enter):
-        yield calls
+class CustomNewCorrectionPPO(SavedCorrectionPPO):
+    def __new__(cls, *args, **kwargs):
+        return super().__new__(cls)
 
 
 def expect_refusal(call, error_type=ValueError):
@@ -597,7 +583,7 @@ def check_training(scratch, native_config, other_config, binding, roots):
     storage = StorageContext(
         storage_path=str(scratch), experiment_dir_name="correction", trial_dir_name="cpu"
     )
-    algo = KeywordCorrectionPPO(config=config, storage=storage, variant="saved")
+    algo = SavedCorrectionPPO(config=config, storage=storage)
     try:
         check_evaluation_runner_refusal(algo)
         group = algo.env_runner_group
@@ -683,7 +669,7 @@ def check_training(scratch, native_config, other_config, binding, roots):
             check_resume_receipts(scratch / "corpus", resume, lambda: live_state(algo))
         checked_once(lambda: algo.restore(str(checkpoint)))
         checked_once(lambda: algo.restore_from_path(checkpoint))
-        check_constructor_contract(algo, scratch / "constructor_shapes", blob_store, checkpoint)
+        check_constructor_contract(algo, scratch / "constructor_shapes", blob_store)
     finally:
         algo.stop()
 
@@ -699,26 +685,27 @@ def check_training(scratch, native_config, other_config, binding, roots):
                 checkpoint, blob_store=blob_store))
             # Like RLlib, it constructs only a subclass of the class it is
             # called on.
-            assert "KeywordCorrectionPPO is not a SiblingCorrectionPPO" in expect_refusal(
+            assert "SavedCorrectionPPO is not a SiblingCorrectionPPO" in expect_refusal(
                 lambda: SiblingCorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store),
                 CorrectionCheckpointError,
             )
-            check_constructor_call(checkpoint, blob_store, config)
-        # The caller's constructor keywords override the saved ones, and any
-        # other keyword reaches the restore.
+            check_refused_configs(checkpoint, blob_store, config)
+        check_prepared_configs(checkpoint, blob_store, config)
+        # Without a caller config it resumes the saved one, and every caller
+        # keyword reaches the restore.
         restored = []
-        restore_from_path = KeywordCorrectionPPO.restore_from_path
+        restore_from_path = SavedCorrectionPPO.restore_from_path
 
         def restore_with_option(self, path, *, restore_option=None, **kwargs):
             restored.append(restore_option)
             return restore_from_path(self, path, **kwargs)
 
-        with patch.object(KeywordCorrectionPPO, "restore_from_path", restore_with_option):
+        with patch.object(SavedCorrectionPPO, "restore_from_path", restore_with_option):
             resumed = checked_once(lambda: CorrectionPPO.from_checkpoint(
-                checkpoint, blob_store=blob_store, variant="override", restore_option="reached"))
+                checkpoint, blob_store=blob_store, restore_option="reached"))
     try:
-        assert type(resumed) is KeywordCorrectionPPO and resumed.variant == "override"
-        assert restored == ["reached"]
+        assert type(resumed) is SavedCorrectionPPO and restored == ["reached"]
+        assert Path(resumed.config.checkpoint_blob_store) == blob_store.resolve()
         assert resumed.training_iteration == iteration
         assert resumed.episode_cursors.get_state() == cursor_state[COMPONENT_EPISODE_CURSORS]
         assert resumed.curriculum_state.get_state() == curriculum_state
@@ -896,33 +883,36 @@ def check_checkpoint_authentication(algo, checkpoint):
         "corpus_digest": foreign_digest,
     }))
 
-    def refuse_before_decode(reason):
+    def refuse_before_decode(reason, unconfigured_reason=None):
+        """`unconfigured_reason` is from_checkpoint's, which authenticates the
+        snapshot before it prepares any run config."""
         with patch.object(pickle, "load", side_effect=AssertionError("decoded before authentication")) as load:
             calls = (
-                lambda: algo.restore_from_path(checkpoint),
-                lambda: algo.restore(str(checkpoint)),
-                lambda: CorrectionPPO.from_checkpoint(
+                (lambda: algo.restore_from_path(checkpoint), reason),
+                (lambda: algo.restore(str(checkpoint)), reason),
+                (lambda: CorrectionPPO.from_checkpoint(
                     checkpoint, config=algo.config, blob_store=store_path,
-                ),
-                lambda: algo.warm_start_from_checkpoint(checkpoint),
+                ), unconfigured_reason or reason),
+                (lambda: algo.warm_start_from_checkpoint(checkpoint), reason),
             )
-            for call in calls:
+            for call, expected in calls:
                 message = expect_refusal(call, CorrectionCheckpointError)
-                assert reason in message, (reason, message)
+                assert expected in message, (expected, message)
             load.assert_not_called()
         assert algo.training_state.provenance == provenance
 
-    for updates, publish, reason in (
-        ({"sampling_identity": foreign_seal}, False, "differs from the running seal"),
-        ({"parent_checkpoint_identity": foreign_parent}, False, "cannot verify correction checkpoint"),
-        ({"parent_checkpoint_identity": foreign_parent}, True, "lineage carries a different corpus"),
-        ({"parent_checkpoint_identity": foreign_digest}, True, foreign_digest),
+    for updates, publish, reason, unconfigured_reason in (
+        ({"sampling_identity": foreign_seal}, False, "differs from the running seal",
+         "cannot verify correction checkpoint"),
+        ({"parent_checkpoint_identity": foreign_parent}, False, "cannot verify correction checkpoint", None),
+        ({"parent_checkpoint_identity": foreign_parent}, True, "lineage carries a different corpus", None),
+        ({"parent_checkpoint_identity": foreign_digest}, True, foreign_digest, None),
     ):
         updated = codec.canonical_bytes({**manifest, **updates})
         if publish:
             store.put(updated)
         with edit_checkpoint_file(manifest_file, updated):
-            refuse_before_decode(reason)
+            refuse_before_decode(reason, unconfigured_reason)
 
     for relative_path in (
         Checkpointable.CLASS_AND_CTOR_ARGS_FILE_NAME,
@@ -1049,84 +1039,92 @@ def live_state(algo):
             algo.training_state.get_state())
 
 
-def check_constructor_call(checkpoint, blob_store, config):
-    """from_checkpoint translates a config once, with the explicit blob store
-    merged in, and constructs the saved class from it as the one positional
-    argument and the saved keywords. Verification reads that same config, so
-    a caller config whose source or runner slots differ is refused before
-    construction."""
+def check_refused_configs(checkpoint, blob_store, config):
+    """from_checkpoint refuses, before it constructs the algorithm, a caller
+    config whose prepared form names a source without a receipt or other
+    logical runner slots."""
+    directory = Path(config.sampling_corpus_directory)
+    relocated = directory.parent / "relocated-starts"
+    shutil.copytree(starts_of(directory), relocated)
+    try:
+        receipt = start_receipt(directory, Split.VALIDATION)
+        (relocated / receipt.relative_to(starts_of(directory))).unlink()
+        message = expect_refusal(
+            lambda: CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store, config={
+                **config.get_state(), "_sampling_start_directory": str(relocated),
+            }))
+        assert "no correction start receipt" in message, message
+        assert f"--start-directory {relocated}" in message, message
+    finally:
+        shutil.rmtree(relocated)
+    # Preparing a dict resolves a deprecated alias before the slots compare.
+    plain = {key: value for key, value in config.get_state().items() if key != "class"}
+    assert "logical runner slots differ" in expect_refusal(
+        lambda: CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store, config={
+            **plain, "num_env_runners": 1, "num_workers": 2,
+        }))
+
+
+def check_prepared_configs(checkpoint, blob_store, config):
+    """A caller's dict or AlgorithmConfig is prepared once, with the saved
+    class's defaults and the explicit blob store, and the algorithm RLlib
+    initializes from it resumes the start directory and blob store that
+    verification checked."""
     directory = Path(config.sampling_corpus_directory)
     relocated = directory.parent / "relocated-starts"
     store = blob_store.parent / "relocated-blobs"
     shutil.copytree(starts_of(directory), relocated)
     shutil.copytree(blob_store, store)
-    state = config.get_state()
+    # A dict without its class or runner slots takes the saved class's
+    # defaults, which match the checkpoint's slots where its base's do not.
+    plain = {
+        key: value for key, value in config.get_state().items()
+        if key not in ("class", "num_env_runners")
+    }
+    moved = config.copy(copy_frozen=False)
+    moved._sampling_start_directory = str(relocated)
+    hidden = blob_store.with_suffix(".hidden")
+    blob_store.rename(hidden)
     try:
-        with constructor_calls() as calls:
-            expect_refusal(lambda: CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store),
-                           ConstructorEntered)
-            (saved,), keywords = calls.pop()
-            assert Path(saved.checkpoint_blob_store) == blob_store.resolve()
-            assert keywords == {"variant": "saved"}
-            # A caller config naming another start directory, with another
-            # blob store holding the same objects, reaches the constructor.
-            hidden = blob_store.with_suffix(".hidden")
-            blob_store.rename(hidden)
+        for caller in ({**plain, "_sampling_start_directory": str(relocated)}, moved):
+            algorithm = CorrectionPPO.from_checkpoint(checkpoint, blob_store=store, config=caller)
             try:
-                expect_refusal(lambda: CorrectionPPO.from_checkpoint(checkpoint, blob_store=store, config={
-                    **state, "_sampling_start_directory": str(relocated),
-                }), ConstructorEntered)
+                assert type(algorithm) is SavedCorrectionPPO
+                assert Path(algorithm.config.sampling_start_directory) == relocated
+                assert Path(algorithm.config.checkpoint_blob_store) == store.resolve()
             finally:
-                hidden.rename(blob_store)
-            (moved,), _ = calls.pop()
-            assert Path(moved.sampling_start_directory) == relocated
-            assert Path(moved.checkpoint_blob_store) == store.resolve()
-            receipt = start_receipt(directory, Split.VALIDATION)
-            (relocated / receipt.relative_to(starts_of(directory))).unlink()
-            message = expect_refusal(
-                lambda: CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store, config={
-                    **state, "_sampling_start_directory": str(relocated),
-                }))
-            assert "no correction start receipt" in message, message
-            assert f"--start-directory {relocated}" in message, message
-            # The constructor's translation resolves a deprecated alias, and
-            # verification compares the runner slots it resolves to.
-            slots = {key: value for key, value in state.items() if key != "class"}
-            assert "logical runner slots differ" in expect_refusal(
-                lambda: CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store, config={
-                    **slots, "num_env_runners": 1, "num_workers": 2,
-                }))
-            assert calls == []
+                algorithm.stop()
     finally:
+        hidden.rename(blob_store)
         shutil.rmtree(relocated)
         shutil.rmtree(store)
 
 
-def check_constructor_contract(algo, directory, blob_store, checkpoint):
-    """Verification refuses any constructor shape other than RLlib
-    Algorithm's own, naming the supported one."""
+def check_constructor_contract(algo, directory, blob_store):
+    """Verification refuses any constructor other than RLlib Algorithm's
+    own, naming that contract."""
     (config,), keywords = algo.get_ctor_args_and_kwargs()
+    assert keywords == {}
 
     def refused(path):
-        return "config as its first positional parameter" in expect_refusal(
+        return "RLlib's Algorithm constructor" in expect_refusal(
             lambda: require_correction_checkpoint(path, blob_store=blob_store),
             CorrectionCheckpointError)
 
-    for name, shape in (("positional", ((config, "saved"), keywords)),
-                        ("list", ([config], keywords)),
-                        ("keyword_config", ((config,), {**keywords, "config": config}))):
-        with patch.object(KeywordCorrectionPPO, "get_ctor_args_and_kwargs", return_value=shape):
+    for name, shape in (("keyword", ((config,), {"variant": "saved"})),
+                        ("positional", ((config, "saved"), {})),
+                        ("list", ([config], {}))):
+        with patch.object(SavedCorrectionPPO, "get_ctor_args_and_kwargs", return_value=shape):
             assert refused(algo.save_to_path(directory / name))
 
-    def keyword_only_config(self, *, config=None, **kwargs):
-        raise AssertionError("constructed")
-
-    def unbound_positional(self, config, extra, /):
-        raise AssertionError("constructed")
-
-    for constructor in (keyword_only_config, unbound_positional):
-        with patch.object(KeywordCorrectionPPO, "__init__", constructor):
-            assert refused(checkpoint)
+    # Save as each class with another constructor, without constructing one.
+    for constructor in (CustomInitCorrectionPPO, CustomNewCorrectionPPO):
+        algo.__class__ = constructor
+        try:
+            saved = algo.save_to_path(directory / constructor.__name__)
+        finally:
+            algo.__class__ = SavedCorrectionPPO
+        assert refused(saved)
 
 
 def check_resume_receipts(directory, resume, state=lambda: None):

@@ -744,9 +744,10 @@ directory contains the manifests, roots, and artifact store. Both directories
 must be accessible to Tune drivers and workers. A fresh driver before Tune
 placement, the trial's algorithm, and its learners run that check once per
 seal, corpus directory, and start directory, and cache the curriculum.
-Each process that resumes a checkpoint verifies it once through
-`require_correction_checkpoint` with `resume=True`:
-`CorrectionPPO.from_checkpoint` before it constructs the algorithm, Tune's
+Each process that resumes a checkpoint verifies it once for resume:
+`CorrectionPPO.from_checkpoint` with `require_resume` before it constructs
+the algorithm, and through `require_correction_checkpoint` with
+`resume=True` Tune's
 in-place restore in the trial actor before Tune resets its counters, and a
 full `restore_from_path` before it loads any state. A resumed Tune trial is
 therefore verified twice in total, once by the `restore_correction_tuner`
@@ -762,28 +763,29 @@ checked against the one manifest snapshot whose corpus digest matched the
 seal, so a corpus republished during the check cannot mix splits.
 Only a resume verification can feed a resume. The verified snapshot records
 the source a resume verification checked, and records none for any other
-verification. A checkpoint must record its algorithm constructed as RLlib's
-`Algorithm` is: the class takes its config as its first positional
-parameter, and the checkpoint records that config as the one positional
-argument in a tuple and only other keywords, which must bind to the class's
-constructor. Verification refuses any other constructor shape.
-`from_checkpoint` constructs the algorithm class the checkpoint was saved
-by, and refuses a class that is not a subclass of the class it is called on
-before constructing anything. A caller's config, a dict or an
-`AlgorithmConfig`, is translated once, as the `Algorithm` constructor
-translates it, with any explicit blob store merged in, so a deprecated
-alias such as `num_workers` takes effect before the logical runner slots
-are compared. Verification checks the run source and the slots against that
-one translation, or against the saved config when the caller passes none,
-before the algorithm is constructed. `from_checkpoint` passes that config as
-the one positional argument, and the authenticated saved keywords, which
-the caller's keywords override by name, as RLlib does. Unlike RLlib, only a
-named parameter is overridden: a caller keyword that matches only the name
-of a `**kwargs` catch-all, such as `options=` for a `**options`
-constructor, goes to the restore with every other caller keyword, as do the
-old API stack's `policy_ids`, `policy_mapping_fn` and `policies_to_train`,
-which RLlib's `Algorithm.from_checkpoint` accepts and drops for a new API
-stack checkpoint. Tune's
+verification. Verification accepts only a checkpoint whose algorithm RLlib's
+own `Algorithm` constructor built: the saved class defines no other
+`__init__` and no custom `__new__`, and the checkpoint records the saved
+config as the one positional argument and no keywords. `CorrectionPPO` and
+any subclass that keeps that constructor satisfy it; verification refuses
+any other constructor with a typed error naming this contract. A Tune
+trial's checkpoint records the actor class Ray derives from the algorithm
+class, wrapping every method for tracing; the contract applies to the
+algorithm class that actor class wraps, and that is the class a resume
+constructs.
+`from_checkpoint` requires an explicit blob store, which it resolves once
+and uses both to authenticate the snapshot and as the constructed
+algorithm's store. It constructs the algorithm class the checkpoint was
+saved by, and refuses a class that is not a subclass of the class it is
+called on before constructing anything. It prepares one config, the
+caller's dict or `AlgorithmConfig` or else the saved config, with the saved
+class's defaults as the `Algorithm` constructor translates it, so a
+deprecated alias such as `num_workers` takes effect, and merges the blob
+store in. The resume verification checks the seal, the logical runner
+slots and the run source against that prepared config, and the constructor
+receives it; the constructor copies its state unchanged. Every other caller
+keyword, including the old API stack's `policy_ids`, `policy_mapping_fn` and
+`policies_to_train`, goes to the restore. Tune's
 restore uses the restoring algorithm; each holds the snapshot in that algorithm's private
 slot until RLlib's nested `restore_from_path` of that snapshot takes it.
 That restore refuses, before it changes any state, a snapshot whose recorded

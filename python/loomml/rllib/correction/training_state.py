@@ -1,8 +1,7 @@
 """Authenticated checkpoints for sealed correction training."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import file_digest, sha256
-from inspect import Parameter, signature
 import json
 from math import isfinite
 import os
@@ -75,9 +74,9 @@ class CheckpointProvenance:
 class VerifiedCorrectionCheckpoint:
     """An authenticated snapshot and the exact weights to be restored or exported.
 
-    `saved_class` and `saved_kwargs` are the algorithm class the checkpoint
-    was saved by and the keyword arguments it was constructed with; its one
-    positional argument was `saved_config`.
+    `saved_class` is the algorithm class the checkpoint was saved by, which
+    RLlib's Algorithm constructor built from `saved_config` alone; for a Tune
+    trial, it is the class that Ray's actor class wraps.
     `resume_source` is the sealed source a resume verification checked, and
     None for any other verification. Only a snapshot verified for resume
     may feed a full restore.
@@ -90,7 +89,6 @@ class VerifiedCorrectionCheckpoint:
     saved_config: dict
     learner_state: dict
     saved_class: type
-    saved_kwargs: dict
     resume_source: tuple | None
 
     @property
@@ -357,34 +355,31 @@ def _require_resume_state(state):
 
 
 def _require_constructor_contract(saved_class, args, kwargs):
-    """Require RLlib Algorithm's own constructor contract, the only one
-    from_checkpoint replays: the class takes its config as its first
-    positional parameter, and the checkpoint records that config as the one
-    positional argument in a tuple and only other keywords, which bind."""
+    """Return the algorithm class a checkpoint was saved by, requiring the
+    only constructor a resume rebuilds: RLlib Algorithm's own, with no other
+    __init__ or custom __new__, which the checkpoint records as the saved
+    config as the one positional argument and no keywords.
+
+    A Tune trial's checkpoint records the actor class Ray derived from the
+    algorithm class, whose every method Ray wraps for tracing; the contract
+    applies to, and a resume constructs, the algorithm class it wraps.
+    """
     if not isinstance(saved_class, type):
         raise CorrectionCheckpointError("invalid correction checkpoint constructor state")
-    constructor = signature(saved_class)
-    first = next(iter(constructor.parameters.values()), None)
-    supported = (
-        first is not None and first.name == "config"
-        and first.kind in (Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD)
-        and isinstance(args, tuple) and len(args) == 1 and isinstance(args[0], dict)
-        and isinstance(kwargs, dict) and "config" not in kwargs
-    )
-    if supported:
-        try:
-            constructor.bind(*args, **kwargs)
-        except TypeError:
-            supported = False
-    if not supported:
+    algorithm_class = saved_class.__dict__.get("__ray_actor_class__", saved_class)
+    if not (isinstance(algorithm_class, type)
+            and algorithm_class.__init__ is Algorithm.__init__
+            and algorithm_class.__new__ is object.__new__
+            and isinstance(args, tuple) and len(args) == 1 and isinstance(args[0], dict)
+            and kwargs == {}):
         raise CorrectionCheckpointError(
-            f"correction checkpoint algorithm {saved_class.__qualname__} is not constructed as "
-            "RLlib's Algorithm is: config as its first positional parameter, saved as the one "
-            "positional argument, with only other keywords")
+            f"correction checkpoint algorithm {saved_class.__qualname__} is not constructed by "
+            "RLlib's Algorithm constructor from its saved config alone: no other __init__ or "
+            "__new__, the config as the one positional argument, and no keywords")
+    return algorithm_class
 
 
-def _verify_checkpoint_states(root, files, seal, config, weights_digest, *, resume,
-                              checked_sources):
+def _verify_checkpoint_states(root, files, seal, weights_digest):
     constructor = root / Checkpointable.CLASS_AND_CTOR_ARGS_FILE_NAME
     algorithm = _state_file(root, Algorithm.STATE_FILE_NAME)
     training = _state_file(root / COMPONENT_TRAINING_STATE)
@@ -406,15 +401,10 @@ def _verify_checkpoint_states(root, files, seal, config, weights_digest, *, resu
             with path.open("rb") as stream:
                 if not isinstance(json.load(stream), dict):
                     raise CorrectionCheckpointError(f"invalid correction checkpoint metadata {name}")
-    saved_class = decoded[constructor]["class"]
     ctor_args, ctor_kwargs = decoded[constructor]["ctor_args_and_kwargs"]
-    _require_constructor_contract(saved_class, ctor_args, ctor_kwargs)
+    saved_class = _require_constructor_contract(decoded[constructor]["class"], ctor_args, ctor_kwargs)
     saved_config, = ctor_args
     require_matching_sampling_identity(seal, saved_config["_sampling_seal"])
-    if config is not None:
-        slots = config.get("num_env_runners")
-        if slots is not None and slots != saved_config["num_env_runners"]:
-            raise CorrectionCheckpointError("checkpoint correction logical runner slots differ from the run")
     if decoded[training] != {"sampling_identity": seal}:
         raise CorrectionCheckpointError("invalid correction checkpoint training state")
     require_matching_sampling_identity(seal, decoded[curriculum]["sampling_identity"])
@@ -425,30 +415,46 @@ def _verify_checkpoint_states(root, files, seal, config, weights_digest, *, resu
     weights = decoded[module]
     if learner_weights_digest(weights) != weights_digest:
         raise CorrectionCheckpointError("checkpoint learner weights differ from the published identity")
-    learner_state = decoded[learner]
-    if not resume:
-        return saved_config, weights, learner_state, saved_class, ctor_kwargs, None
-    _require_resume_state(learner_state)
+    return saved_config, weights, decoded[learner], saved_class
+
+
+def _require_run_slots(saved_config, config):
+    slots = config.get("num_env_runners")
+    if slots is not None and slots != saved_config["num_env_runners"]:
+        raise CorrectionCheckpointError("checkpoint correction logical runner slots differ from the run")
+
+
+def require_resume(verified, config, checked_sources=None):
+    """Return the snapshot verified to resume the run `config` names.
+
+    The run must carry the snapshot's seal and logical runner slots, and the
+    snapshot must hold resumable learner state. The run's source must still
+    admit the Train and Validation starts that the learners and Validation
+    ranking restore. A caller verifying several checkpoints passes one
+    `checked_sources` set, so each distinct source is checked once.
+    """
+    saved_config = verified.saved_config
+    require_matching_sampling_identity(config.get("_sampling_seal"), saved_config["_sampling_seal"])
+    _require_run_slots(saved_config, config)
+    _require_resume_state(verified.learner_state)
     # A resume continues the saved run, so the saved config must record its
     # start directory whichever config names the source.
     saved_start_directory(saved_config)
-    # The source must still admit the Train and Validation starts that the
-    # learners and Validation ranking restore.
-    source = saved_sampling_source(saved_config if config is None else config)
+    source = saved_sampling_source(config)
     if checked_sources is None or source not in checked_sources:
         check_run_source(*source)
         if checked_sources is not None:
             checked_sources.add(source)
-    return saved_config, weights, learner_state, saved_class, ctor_kwargs, source
+    return replace(verified, resume_source=source)
 
 
 def require_correction_checkpoint(path, filesystem=None, *, config=None, blob_store=None, resume=False,
                                   checked_sources=None):
     """Authenticate every payload byte before decoding any checkpoint state.
 
-    A resume verification also checks the run's source. A caller verifying
-    several checkpoints passes one `checked_sources` set, so each distinct
-    source is checked once across those calls.
+    A `config` naming the run must carry the checkpoint's seal and logical
+    runner slots. A resume verification also runs `require_resume` against
+    `config`, or the saved config when none is given.
     """
     try:
         path, filesystem = resolve_checkpoint_path(path, filesystem)
@@ -472,15 +478,18 @@ def require_correction_checkpoint(path, filesystem=None, *, config=None, blob_st
             snapshot = Path(directory.name)
             _copy_authenticated_payload(path, filesystem, snapshot, files)
             (snapshot / CHECKPOINT_MANIFEST).write_bytes(raw)
-            (saved_config, weights, learner_state, saved_class, saved_kwargs,
-             resume_source) = _verify_checkpoint_states(
-                snapshot, files, seal, config, weights_digest, resume=resume,
-                checked_sources=checked_sources,
-            )
-            return VerifiedCorrectionCheckpoint(
+            saved_config, weights, learner_state, saved_class = _verify_checkpoint_states(
+                snapshot, files, seal, weights_digest)
+            verified = VerifiedCorrectionCheckpoint(
                 directory, provenance, weights, weights_digest, saved_config, learner_state,
-                saved_class, saved_kwargs, resume_source,
+                saved_class, None,
             )
+            if resume:
+                return require_resume(verified, saved_config if config is None else config,
+                                      checked_sources)
+            if config is not None:
+                _require_run_slots(saved_config, config)
+            return verified
         except BaseException:
             directory.cleanup()
             raise
