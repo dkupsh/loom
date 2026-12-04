@@ -37,6 +37,7 @@
 #include "PnR/SpatialMappingWarmSeed.h"
 #include "PnR/SpatialNetRouter.h"
 #include "PnR/SpatialPathFinderRouter.h"
+#include "PnR/SpatialPnrGenerator.h"
 #include "PnR/SpatialPnrProblem.h"
 #include "PnR/SpatialRouteCostState.h"
 
@@ -204,7 +205,7 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
 fabric::FinalizedFabricRoot buildRegisterFifoFabric(
     const ArtifactStore &store, bool feedbackBypassable = true,
     std::size_t aluCount = 1, std::uint32_t residentContexts = 3,
-    bool externalFeedback = true) {
+    bool externalFeedback = true, bool fullFeedback = false) {
   using namespace adg;
 
   const PortType bits128 = take(PortType::bits(128));
@@ -217,7 +218,26 @@ fabric::FinalizedFabricRoot buildRegisterFifoFabric(
   peInputs.reserve(moduleTypes.size());
   std::vector<SpatialBackedge> feedback;
   feedback.reserve(moduleTypes.size());
-  for (std::size_t input = 0; input < moduleTypes.size(); ++input) {
+  if (fullFeedback) {
+    std::vector<SpatialValue> switchInputs;
+    for (std::size_t input = 0; input < moduleTypes.size(); ++input)
+      switchInputs.push_back(take(spatial.input(input)));
+    for (std::size_t input = 0; input < moduleTypes.size(); ++input) {
+      feedback.push_back(take(spatial.createBackedge(tagged128)));
+      switchInputs.push_back(feedback.back().value());
+    }
+    const std::vector<std::vector<std::uint32_t>> connected(
+        moduleTypes.size(), {0, 1, 2, 3, 4, 5, 6, 7});
+    const auto selected = take(spatial.addSwitch(
+        switchInputs,
+        SwitchSpec::temporal(
+            std::vector<PortType>(switchInputs.size(), tagged128), moduleTypes,
+            connected, 12,
+            ::fabric::TemporalSwitchFixedPriority{{0, 1, 2, 3, 4, 5, 6, 7}})));
+    peInputs.assign(selected.values().begin(), selected.values().end());
+  }
+  for (std::size_t input = 0; !fullFeedback && input < moduleTypes.size();
+       ++input) {
     if (!externalFeedback) {
       peInputs.push_back(take(spatial.input(input)));
       continue;
@@ -891,10 +911,10 @@ struct ChainedAddProblem final {
   pnr::FrozenSpatialPnrProblemHandle problem;
 };
 
-ChainedAddProblem freezeChainedAddProblem(ArtifactStore &store,
-                                          mlir::MLIRContext &context,
-                                          const fabric::FinalizedFabricRoot &fabric,
-                                          std::size_t addCount) {
+ChainedAddProblem freezeChainedAddProblem(
+    ArtifactStore &store, mlir::MLIRContext &context,
+    const fabric::FinalizedFabricRoot &fabric, std::size_t addCount,
+    const ResolvedConfig &pnrResolved = buildSpatialPnrTestResolvedConfig()) {
   auto dataflowArtifact = buildChainedAddDataflow(context, addCount);
   (void)take(dataflow::publishCanonicalDataflow(dataflowArtifact, store));
   const auto &dataflow = dataflowArtifact.view();
@@ -915,7 +935,6 @@ ChainedAddProblem freezeChainedAddProblem(ArtifactStore &store,
       mapping::importTechMapping(techCandidates->candidates.front(), store));
   auto constraints = buildSpatialMappingConstraints(
       context, dataflow, tech.view(), fabric.view(), store);
-  ResolvedConfig pnrResolved = buildSpatialPnrTestResolvedConfig();
   const auto pnrConfig =
       take(pnr::projectResolvedSpatialPnrConfigView(pnrResolved));
   auto problem = take(pnr::freezeSpatialPnrProblem(
@@ -1121,6 +1140,185 @@ void exerciseAdmittedRegisterFifoAdoption(
             externalObjective, {})) != 0)
       fail("tied adoption changed the selected total ordering");
   }
+}
+
+void exerciseRelocatingSequentialAdoption(ArtifactStore &store,
+                                          mlir::MLIRContext &context,
+                                          ResolvedConfig resolved) {
+  using namespace pnr;
+  auto &objective = resolved.dse.objectiveCatalogs;
+  objective.dimensions.erase(
+      llvm::find_if(objective.dimensions, [](const auto &dimension) {
+        return std::holds_alternative<ResolvedMappingMeasureObjectiveSource>(
+            dimension.source);
+      }));
+  objective.weightedLevels = {{{{0, 1}, {1, 1}}}};
+  const auto fabric = buildRegisterFifoFabric(
+      store, /*feedbackBypassable=*/false, /*aluCount=*/2,
+      /*residentContexts=*/4, /*externalFeedback=*/true, /*fullFeedback=*/true);
+  const auto chain =
+      freezeChainedAddProblem(store, context, fabric, 2, resolved);
+  const auto &problem = chain.problem;
+  const auto placements = problem->realizations().computePlacements();
+  const auto &bindings = problem->bindingRelations();
+  const auto hasTwoFus = [&](PnrIndex realization) {
+    const auto choices = bindings.computeChoices(realization);
+    return llvm::any_of(choices, [&](const auto &choice) {
+      return placements[choice.placement].fu !=
+             placements[choices.front().placement].fu;
+    });
+  };
+  const auto options = problem->localTransfers().options();
+  const auto pair = llvm::find_if(options, [&](const auto &option) {
+    return hasTwoFus(option.producerRealization) &&
+           hasTwoFus(option.consumerRealization);
+  });
+  if (pair == options.end())
+    fail("relocating adoption fixture has no cross-ALU pairing");
+  SpatialPathFinderSeedWorkSummary work;
+  auto seed = take(createSpatialRestartSeed(problem, 0, work));
+  auto &candidate = *seed.candidate;
+  const auto producerFu =
+      placements[candidate.computeBinding(pair->producerRealization).placement]
+          .fu;
+  const auto consumer = candidate.computeBinding(pair->consumerRealization);
+  if (placements[consumer.placement].fu != producerFu) {
+    SpatialActionDomainScratch domain;
+    requireSuccess(domain.prepare(*problem));
+    requireSuccess(domain.rebuild(candidate));
+    const auto choices = domain.view().realizationChoices;
+    const auto sameFu = llvm::find_if(choices, [&](const auto &action) {
+      const auto *choice = std::get_if<SpatialComputeBindingAction>(&action);
+      return choice && choice->realization == pair->consumerRealization &&
+             placements[choice->placement].fu == producerFu;
+    });
+    if (sameFu == choices.end())
+      fail("relocating adoption fixture cannot occupy one ALU initially");
+    SpatialActionExecutorScratch setup;
+    requireSuccess(setup.prepare(candidate));
+    auto probe = take(setup.probe(candidate, *sameFu));
+    requireSuccess(probe.commit());
+  }
+  if (!take(spatialMappingViolationsAreZero(candidate)) ||
+      candidate.usesRegisterFifo(pair->logicalNet) ||
+      candidate.routeTree(pair->logicalNet).isUnrouted())
+    fail("relocating adoption requires a feasible, external same-ALU route");
+
+  const auto route = [&](PnrIndex net) {
+    const auto &tree = candidate.routeTree(net);
+    return tree.isUnrouted() ? llvm::SmallVector<RouteTreeNode>{}
+                             : llvm::to_vector(tree.nodeStorage());
+  };
+  std::vector<llvm::SmallVector<RouteTreeNode>> priorRoutes;
+  for (PnrIndex net = 0; net < problem->transfers().logicalNets().size(); ++net)
+    priorRoutes.push_back(route(net));
+  const auto original = llvm::to_vector(candidate.computeBindingSelections());
+  struct SweepObservation {
+    const SpatialCandidateState &candidate;
+    PnrIndex pairedNet;
+    std::vector<bool> &released;
+  };
+  std::vector<bool> released(priorRoutes.size());
+  const SweepObservation observation{candidate, pair->logicalNet, released};
+  const ExecutionControlView observe{
+      &observation, [](const void *context) {
+        const auto &state = *static_cast<const SweepObservation *>(context);
+        if (state.candidate.usesRegisterFifo(state.pairedNet))
+          for (PnrIndex net = 0; net < state.released.size(); ++net)
+            if (state.candidate.routeTree(net).isUnrouted())
+              state.released[net] = true;
+        return false;
+      }};
+  SpatialLocalTransferAdoptionScratch adoption;
+  SpatialLocalTransferAdoptionStatistics statistics;
+  SpatialActionExecutorScratch executor;
+  requireSuccess(adoption.run(candidate, 0, statistics, executor, observe));
+  if (!statistics.probes || statistics.relocated != 1 ||
+      !candidate.usesRegisterFifo(pair->logicalNet) ||
+      !candidate.routeTree(pair->logicalNet).isUnrouted() ||
+      executor.endpointExpansionCount() == 0 ||
+      executor.negotiationIterationCount() != 0)
+    fail("sequential adoption did not relocate a realization and reroute");
+  bool reroutedIncident = false;
+  bool preservedUnrelated = false;
+  for (PnrIndex net = 0; net < priorRoutes.size(); ++net) {
+    const auto &before = priorRoutes[net];
+    if (before.empty() || candidate.usesRegisterFifo(net))
+      continue;
+    const bool incident =
+        llvm::any_of(problem->ports().portDemands(), [&](const auto &demand) {
+          return demand.logicalNet == net &&
+                 demand.kind == FrozenSpatialPortDemandKind::Compute &&
+                 original[demand.realization].placement !=
+                     candidate.computeBinding(demand.realization).placement;
+        });
+    const auto after = route(net);
+    if (after.empty() || (!incident && (released[net] || before != after)))
+      fail("sequential adoption lost an external tree outside its reroute "
+           "scope");
+    reroutedIncident |= incident && released[net];
+    preservedUnrelated |= !incident;
+  }
+  if (!reroutedIncident || !preservedUnrelated)
+    fail("sequential adoption fixture lost its incident or unrelated witness");
+  requireSuccess(candidate.verify());
+  requireSuccess(executor.verifyCandidateProjection());
+  llvm::outs()
+      << "sequential register-FIFO relocation and incident reroute passed\n";
+}
+
+void exerciseIndependentVerificationRefusal(
+    const RepairEnvironment &environment, mlir::MLIRContext &context) {
+  using namespace pnr;
+  const auto timing = take(
+      fabric::projectNormalizedFabricPhysicalTimingProfile(environment.fabric));
+  SpatialPnrGenerationInputs inputs{
+      environment.dataflow,  environment.techMapping,
+      environment.fabric,    timing,
+      environment.pnrConfig, environment.parentConstraints.view(),
+      environment.store};
+  const auto control = generateSpatialMappings(inputs);
+  const auto *accepted = std::get_if<GeneratedSpatialMappings>(&control);
+  if (!accepted || accepted->candidates.size() != 1)
+    fail("independent verification control did not publish one Mapping");
+  const mapping::SpatialNoGoodLiteral literal =
+      mapping::SpatialMappingIdentityEqualsLiteral{accepted->candidates.front(),
+                                                   nullptr};
+  const auto rejected = finalizeNoGood(environment, literal);
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(
+      llvm::toStringRef(rejected.canonicalBytes().bytes()), &context);
+  if (!module)
+    fail("cannot parse independent verification refusal constraint");
+  const auto root = *module->getOps<::mapping::ConstraintsSpatialOp>().begin();
+  // Simulate a frozen projection that missed the no-good. Reuse the control
+  // identity for cache admission while giving the independent verifier the
+  // genuine restrictive clause.
+  const auto verifierInput =
+      take(mapping::SpatialMappingConstraintSetView::import(
+          inputs.constraints.identity(), root, inputs.dataflow,
+          inputs.techMapping, inputs.fabric, inputs.store));
+  SpatialPnrGenerationInputs probe{
+      inputs.dataflow, inputs.techMapping, inputs.fabric, inputs.physicalTiming,
+      inputs.config,   verifierInput,      inputs.store};
+  probe.preparedActiveProblem = take(environment.freeze(inputs.constraints));
+  unsigned publications = 0;
+  const auto observe = [&](const auto &, const auto &, auto) {
+    ++publications;
+  };
+  probe.observePublication = observe;
+  const auto outcome = generateSpatialMappings(probe);
+  const auto *failure = std::get_if<InternalSpatialPnrGeneration>(&outcome);
+  if (!failure ||
+      failure->reason !=
+          InternalSpatialPnrGenerationReason::CandidateFinalization ||
+      failure->accounting.finalizedRestarts != 0 ||
+      failure->accounting.publicationSlots != 1 || publications != 0 ||
+      !llvm::StringRef(failure->diagnostic)
+           .contains("this Mapping repeats the recorded counterexample"))
+    fail(
+        "independent verification refusal lost its typed outcome or published");
+  llvm::outs() << "independent verification rejected publication with its "
+                  "typed outcome\n";
 }
 
 /// Two individually acyclic pairings on two ALUs close a mutual handshake
@@ -1643,6 +1841,7 @@ void exerciseSpatialRegisterFifoRuntimeCounterexampleExactRepair() {
       SpatialSequentialRouting{}};
   exerciseAdmittedRegisterFifoAdoption(dataflow, tech.view(), fabric.view(),
                                        constraints.view(), sequentialResolved);
+  exerciseRelocatingSequentialAdoption(store, context, sequentialResolved);
   pnr::SpatialPathFinderSeedWorkSummary work;
   auto seed = take(pnr::createCanonicalPathFinderSpatialSeed(problem, work));
   pnr::PnrIndex selectedNet = pnr::getInvalidPnrIndex();
@@ -1711,6 +1910,23 @@ void exerciseSpatialRegisterFifoRuntimeCounterexampleExactRepair() {
         return pnr::freezeSpatialPnrProblem(
             dataflow, tech.view(), fabric.view(), pnrConfig, candidate);
       }};
+  sequentialResolved.dse.spatialPnr.search.initializer.seedAttemptCount = 1;
+  const auto verificationConfig =
+      take(pnr::projectResolvedSpatialPnrConfigView(sequentialResolved));
+  const RepairEnvironment verification{
+      dataflow,
+      tech.view(),
+      fabric.view(),
+      constraints,
+      parentMapping,
+      verificationConfig,
+      store,
+      [&](const mapping::SpatialMappingConstraintSetView &candidate) {
+        return pnr::freezeSpatialPnrProblem(dataflow, tech.view(),
+                                            fabric.view(), verificationConfig,
+                                            candidate);
+      }};
+  exerciseIndependentVerificationRefusal(verification, context);
   const mapping::SpatialNoGoodLiteral routeLiteral =
       mapping::SpatialNetUsesTraversalLiteral{producer, std::nullopt,
                                               *traversal};

@@ -421,6 +421,70 @@ loom::pnr::SpatialPnrGenerationOutcome generateSharedStreamMappings(
        fixture.constraints->view(), store});
 }
 
+void exerciseSequentialOrderDependence(
+    loom::pnr::SpatialCandidateState &candidate,
+    loom::pnr::SpatialCandidateScratch &scratch, unsigned flexibleOperand) {
+  using namespace loom::pnr;
+  const auto &problem = candidate.problem();
+  const auto demands = operandDemands(problem);
+  const auto request = [&](unsigned operand) {
+    return SpatialSequentialRouteRequest{
+        problem.ports().portDemands()[demands[operand]].logicalNet,
+        SpatialSequentialWholeNet{},
+        {},
+        {}};
+  };
+  const auto flexible = request(flexibleOperand);
+  const auto forced = request(1 - flexibleOperand);
+  if (flexible.logicalNet >= forced.logicalNet)
+    fail("order fixture must give the flexible net the first canonical key");
+  const std::array requests{forced, flexible};
+  const auto snapshot = [&] {
+    std::vector<std::uint8_t> bytes;
+    take(candidate.snapshot()).encode(bytes);
+    return bytes;
+  };
+
+  SpatialPathFinderRouterScratch router;
+  requireSuccess(router.prepare(problem));
+  auto costs = take(SpatialRouteCostState::create(candidate));
+  const auto before = snapshot();
+  const auto limit =
+      problem.config().policy().search.routing.endpointExpansionLimit;
+  auto move = take(candidate.beginMove(scratch));
+  auto result =
+      router.routeSequentialInMove(move, candidate, costs, requests, limit);
+  if (result)
+    fail("canonical sweep left the forced split leg available");
+  requireSuccess(llvm::handleErrors(
+      result.takeError(), [](const SpatialPathFinderClosureFailure &failure) {
+        if (failure.kind() != SpatialPathFinderClosureFailure::Kind::NonClosure)
+          fail("canonical sweep lost its typed non-closure");
+      }));
+  if (snapshot() != before)
+    fail("failed canonical sweep changed the initial candidate");
+  requireSuccess(candidate.verify());
+
+  // Singleton sweeps keep the first selection while routing the second net.
+  auto reversedCosts = take(SpatialRouteCostState::create(candidate));
+  for (const auto &selected : requests) {
+    auto reversed = take(candidate.beginMove(scratch));
+    take(router.routeSequentialInMove(reversed, candidate, reversedCosts,
+                                      selected, limit));
+    if (!take(reversed.close()))
+      fail("reversed sweep introduced a handshake cycle");
+    requireSuccess(reversed.commit());
+  }
+  for (const auto &selected : requests)
+    if (!candidate.routeTree(selected.logicalNet).sinkEndpoint(0))
+      fail("reversed sweep did not route both original obligations");
+  if (router.negotiationIterationCount() != 0)
+    fail("sequential routing charged negotiation work");
+  requireSuccess(candidate.verify());
+  llvm::outs()
+      << "sequential canonical non-closure and reversed closure passed\n";
+}
+
 /// Search on a split t2s must treat opposite outputs for distinct nets like
 /// any other routing conflict: take a legal bypass when one exists, and end
 /// with a typed non-closure and an incomplete outcome when none does.
@@ -438,6 +502,16 @@ void exerciseSplitBoundarySearch(
   loom::pnr::SpatialCandidateScratch scratch;
   requireSuccess(scratch.prepare(*fixture->problem));
   attachOperands(*candidate, scratch, {0, 1}, {0, 1});
+  if (bypass) {
+    const auto demands = operandDemands(*fixture->problem);
+    const auto ports = fixture->problem->ports().portDemands();
+    if (ports[demands[*bypass]].logicalNet <
+        ports[demands[1 - *bypass]].logicalNet) {
+      auto copy = take(loom::pnr::SpatialCandidateState::materialize(
+          take(candidate->snapshot())));
+      exerciseSequentialOrderDependence(*copy, scratch, *bypass);
+    }
+  }
   loom::pnr::SpatialGlobalRoutingClosureScratch routing;
   auto closure = routing.run(*candidate);
   const auto outcome = generateSharedStreamMappings(dataflow, *fixture, store);
