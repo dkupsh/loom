@@ -64,7 +64,7 @@ class ResumeCorrectionPPO(CorrectionPPO):
 
 
 def start(fixture, scratch):
-    env_config, _, binding, _ = prepare_corpus(scratch / "tune_corpus", fixture)
+    env_config, _, binding, _ = prepare_corpus(scratch / "tune_corpus", fixture, export_ready=True)
     blob_store = scratch / "tune_checkpoint_blobs"
     blob_store.mkdir()
     interrupt = scratch / "interrupt"

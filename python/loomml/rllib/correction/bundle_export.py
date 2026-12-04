@@ -4,7 +4,6 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
-import numpy as np
 import torch
 from ray.rllib.core.columns import Columns
 from ray.rllib.utils.spaces.ragged import RaggedBatch
@@ -14,6 +13,7 @@ from loomml.env.correction import ACTION_SPACE, OBSERVATION_SPACE
 from loomml.train import _corpus_codec as codec
 from loomml.train.corpus import CorrectionCorpus, Split
 
+from ._validation_panel import CorrectionValidationPanelError, validation_panel
 from .actor import script_actor
 from .distribution import CANDIDATE_SET
 from .module import CorrectionRLModule
@@ -31,7 +31,6 @@ from .training_state import (
 _SCHEMA = "loom.ml.correction_bundle_export 2.0"
 # The reader reads at most this many record bytes, so export refuses a larger record.
 _RECORD_LIMIT = 4096
-_PANEL_SIZE = 64
 _BATCH_SIZE = 8
 _TOLERANCE = 1e-3
 
@@ -107,86 +106,6 @@ def verify_correction_bundle_export(
         raise CorrectionBundleExportError(f"cannot verify correction bundle export: {error}") from error
 
 
-@dataclass(frozen=True, slots=True)
-class _PanelState:
-    root: bytes
-    observation: dict
-    anchor: int
-    candidates: dict
-
-
-def _observation_identity(observation):
-    digest = sha256()
-    for name in sorted(observation):
-        values = observation[name]
-        digest.update(values.nbytes.to_bytes(8, "big"))
-        digest.update(values.tobytes())
-    return digest.digest()
-
-
-def _exchange_anchor(environment, root, observation):
-    """Find an anchor with a supported occupied value that commits an Exchange."""
-    bound = observation["node_bound"][observation["node_movable"] == 1]
-    for index in np.flatnonzero(bound == 1):
-        anchor = int(index)
-        candidates = native.candidate_set(observation, anchor)
-        occupied = candidates["context_state"] == native.ContextState.OCCUPIED.value
-        for value in np.flatnonzero(occupied & candidates["supported"]):
-            environment.reset(root)
-            _, _, _, _, step = environment.step(anchor, int(value))
-            if (step.resolution == native.Resolution.EXCHANGE
-                    and step.outcome == native.ProbeOutcome.COMMITTED):
-                return anchor, candidates
-    return None
-
-
-def _validation_panel(directory, start_directory, manifest, view, payload):
-    roots = sorted({codec.hex_digest(row["root_file_sha256"]) for row in payload["admitted"]})
-    if len(roots) < _PANEL_SIZE:
-        raise CorrectionBundleExportError(
-            f"Validation manifest admits {len(roots)} roots, export requires {_PANEL_SIZE} distinct states"
-        )
-    corpus = manifest.adopt(directory, start_directory)
-    environment = native.Environment(
-        view, corpus, native.Split.VALIDATION, native.EpisodeId(0, 0, 0, 0), view.identity,
-    )
-    panel, seen = [], set()
-    exchange = False
-    for root in roots:
-        observation, _ = environment.reset(root)
-        observation = {name: values.copy() for name, values in observation.items()}
-        anchors = int(np.count_nonzero(observation["node_movable"] == 1))
-        identity = _observation_identity(observation)
-        if not anchors or identity in seen:
-            continue
-        seen.add(identity)
-
-        witness = None if exchange else _exchange_anchor(environment, root, observation)
-        if witness is not None:
-            anchor, candidates = witness
-            exchange = True
-        elif len(panel) < _PANEL_SIZE:
-            anchor = len(panel) % anchors
-            candidates = native.candidate_set(observation, anchor)
-        else:
-            continue
-
-        state = _PanelState(root, observation, anchor, candidates)
-        if len(panel) == _PANEL_SIZE:
-            panel[-1] = state
-        else:
-            panel.append(state)
-        if len(panel) == _PANEL_SIZE and exchange:
-            return panel
-    if len(panel) < _PANEL_SIZE:
-        raise CorrectionBundleExportError(
-            f"Validation has {len(panel)} distinct scorable starts, export requires {_PANEL_SIZE}"
-        )
-    raise CorrectionBundleExportError(
-        "Validation panel has no supported occupied value that commits an Exchange"
-    )
-
-
 def _tensor_columns(rows, *, stack=()):
     columns = {}
     for name in rows[0]:
@@ -260,7 +179,10 @@ def export_correction_bundle(
         view = native.EnvironmentView.project(codec.decode_config(payload["config"]))
         if view.identity.fingerprint != binding.environment_fingerprint:
             raise CorrectionBundleExportError("Validation environment differs from the checkpoint fingerprint")
-        panel = _validation_panel(directory, start_directory, validation, view, payload)
+        try:
+            panel = validation_panel(directory, start_directory, validation, view)
+        except CorrectionValidationPanelError as error:
+            raise CorrectionBundleExportError(str(error)) from error
 
         priors = outcome_priors_from_manifest(corpus.manifest(Split.TRAIN))
         with torch.device("cpu"):

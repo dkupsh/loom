@@ -281,6 +281,9 @@ manifest lists only problems whose Fabrics match those dimensions and
 adds `selection` with the sorted dimensions and the SHA-256 of that
 split's parent population manifest. Its other fields describe the parent
 pool, including the Fabric descriptions, coverage and failed pairs.
+The parent must be a full population. Selecting from a selected parent
+raises `FabricSelectionError`. Population readers validate each recorded
+real-workload fraction using the configuration's fraction rule.
 
 Construction checks each problem against the declared Fabric dimensions
 and carries `selection` into the corpus manifests. A selected corpus has
@@ -300,18 +303,35 @@ construction record schema, the complete problem row and split, the
 correction and counterpart config byte digests, the corpus seed, both
 replay descriptors, the loaded native module's SHA-256, the environment
 fingerprint, the sorted construction work limits, and the problem's listed
-assignment recipes in order.
+assignment recipes in order. The key also covers the installed LoomML
+Python source tree and executing construction entry point, the Python and
+NumPy versions, and the effective native index width and Spatial verification
+settings. Construction records
+the process settings `LOOM_INDEX_WIDTH`, `LOOM_PNR_VERIFY_ACTION_DOMAIN`,
+`LOOM_PNR_VERIFY_TAG_CONTINUITY`, `LOOM_VERBOSE_LEVEL`, `PYTHONHASHSEED`,
+`GLIBC_TUNABLES`, and `LD_LIBRARY_PATH`. These settings are process-launch
+inputs. Libraries in `LD_PRELOAD` and `LD_AUDIT` must have absolute
+paths and readable bytes so construction can identify them by digest.
 
 When a problem finishes, construction hard-links its root and verified
 start files into the shared pool. It then atomically publishes the record
 with its key fields, ordered admitted and rejected rows, start names, and
 a digest covering those results. Reuse checks the key fields, result
 digest, and every root and start file digest before linking the files
-into the corpus. A corrupt or mismatched record raises
+into the corpus. It first reimports the problem's exact artifact closure
+through a fresh store, without freezing the problem or constructing roots.
+An input import or storage error stops the build. Construction records
+only deterministic outcomes. Native owner-internal diagnostics may appear
+in a manifest, and jobs that report them are evaluated again on retry.
+A corrupt or mismatched record raises
 `ConstructionRecordError`. Concurrent jobs can publish disjoint records,
 and identical concurrent publication of the same record succeeds.
-Completed records survive an interrupted build. The corpus manifests and
-receipts publish after all problem jobs complete.
+Completed records survive an interrupted build. After all problem jobs
+complete, construction stages the three manifests and their receipts in a
+publication directory. It then atomically replaces `current-corpus` to
+publish the entire generation. Readers resolve the pointer once and can
+continue reading the previous generation if a new one publishes during
+their check. The pointer and receipt locations are outside the corpus digest.
 
 ### Persisted Starts
 
@@ -329,8 +349,8 @@ admitted root as soon as it is admitted, by replaying it from the job's own
 cache, so a new corpus constructs each root once. The job's cache releases
 each prepared root once it is verified or rejected, and the verified start is
 written into the corpus directory at once, so neither is held until the
-build completes. After the manifests are published, construction writes the
-receipts. `python -m loomml.train.verify_starts <corpus> --workers N`
+build completes. Construction publishes the receipts and manifests together.
+`python -m loomml.train.verify_starts <corpus> --workers N`
 verifies an existing corpus for a new native build, or writes its starts
 outside a read-only corpus. It replays every admitted root of every split, on
 `N` threads further bounded by memory as root construction is, and writes
@@ -359,12 +379,14 @@ CorrectionStartReceipt             // loom.ml.correction_start_receipt 1.0
 ```
 
 Every file is written under a temporary name and renamed into place. A start
-file without a receipt admits nothing. Receipts are written one manifest at a
-time, so an interrupted verification can leave a Train receipt without the
-Validation receipt. The seal and every resume refuse that state.
+file without a receipt admits nothing. Standalone verification writes
+receipts one manifest at a time, so an interruption can leave a Train
+receipt without the Validation receipt. The seal and every resume require
+both receipts.
 
-Adoption never replays a root. It reads the manifest's receipt from the
-replay directory of the loaded build, requires its roots to be exactly the
+Adoption never replays a root. It reads the manifest's receipt for the
+loaded build from the replay directory or the manifest's publication,
+requires its roots to be exactly the
 manifest's admitted roots, checks every admitted root file and each root's
 start file against their SHA-256s, restores each start as
 [Capture](spec-ml-correction-environment.md#capture) defines, and checks its
@@ -1214,7 +1236,11 @@ corpus. The driver checks the source against the curriculum binding: the
 corpus digest, the projected environment fingerprint, each admitted Train
 root file against its SHA-256 and manifest row, and the Train receipt and
 start files of the loaded build. The seal also checks the Validation receipt
-and start files, which Validation ranking and export restore. It derives all
+and start files, which Validation ranking and export restore. Sealing
+requires the same panel as bundle export, with 64 distinct scorable
+Validation states and a supported occupied value that commits an
+Exchange. A shortfall raises `CorrectionSamplingSealError`. The Test
+claim checks its own problem population when requested. The seal derives all
 three stage distributions
 from the admitted Train rows. The recipe initializes the outcome priors from
 that same Train manifest. The config carries the identity as a canonical hex

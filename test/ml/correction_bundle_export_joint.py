@@ -1,11 +1,9 @@
 """Export through the native owner using an admitted fixture corpus and checkpoint."""
 
 from hashlib import sha256
-from itertools import combinations, islice
 import json
 from pathlib import Path
 import pickle
-import subprocess
 import sys
 from unittest.mock import patch
 
@@ -29,7 +27,9 @@ from loomml.rllib.correction.runner import CorrectionPPO
 from loomml.rllib.correction.sampling import (
     CorrectionCurriculumBinding,
     CorrectionRunFormatError,
+    CorrectionSamplingSealError,
     encode_sampling_identity,
+    seal_sampling,
 )
 from loomml.rllib.correction.training_state import (
     CHECKPOINT_MANIFEST, COMPONENT_TRAINING_STATE, LEARNER_COMPONENT, MODULE_COMPONENT,
@@ -37,45 +37,7 @@ from loomml.rllib.correction.training_state import (
     checkpoint_record, learner_weights_digest, resolve_checkpoint_path,
 )
 from loomml.train import _corpus_codec as codec
-from loomml.train.corpus import CorrectionCorpus, Split, _manifest_start_facts
-
-
-def make_validation(directory, fixture, config):
-    # Partial assignments on the fixture's nine-anchor crossbar give different
-    # native observations, including bound realizations that can exchange.
-    store_path = directory / "artifact-store"
-    store = native.ArtifactStore(str(store_path))
-    data = json.loads(subprocess.check_output([fixture, store_path, "--corpus"]))
-    problem = codec.decode_problem(data["crossbar"])
-    manifest_path = directory / "validation.manifest.json"
-    payload = codec.decode_json(manifest_path.read_bytes())
-    view = native.EnvironmentView.project(config)
-    counterpart = codec.decode_config(payload["counterpart_config"])
-    witness = native.counterpart_witnesses(view, problem, store, counterpart)[0]
-    assert len(witness.anchor_bindings) == 9
-    choices = islice(combinations(witness.anchor_bindings, 4), 63)
-    starts = [
-        (data["crossbar"], native.RootRecipe.assignment([witness.bindings[i] for i in keep], 0))
-        for keep in choices
-    ]
-    # Include a different Fabric and graph size in the learner's ragged input.
-    starts.append((data["feedback"], native.RootRecipe.empty(0)))
-    for problem_row, recipe in starts:
-        prepared = native.prepare_root(view, codec.decode_problem(problem_row), recipe, store, counterpart)
-        assert isinstance(prepared, native.PreparedRoot), prepared.reason
-        record = prepared.record(native.FeasibilityLabel.UNKNOWN)
-        raw = codec.encode_root(record)
-        digest = sha256(raw).hexdigest()
-        (directory / "roots" / digest).write_bytes(raw)
-        payload["admitted"].append({
-            "root_file_sha256": digest, "problem": problem_row,
-            "source": codec.SOURCE_NAMES[recipe.kind],
-            "feasibility": codec.feasibility(record.feasibility),
-            **_manifest_start_facts(prepared.facts),
-        })
-    payload["problems"] = [{"problem": data[name]} for name in ("crossbar", "feedback")]
-    manifest_path.write_bytes(codec.canonical_bytes(payload))
-    return view
+from loomml.train.corpus import CorrectionCorpus, Split
 
 
 def fixture_checkpoint(path, store, seal, weights, start_directory):
@@ -120,15 +82,12 @@ def refusal(message, call, error_type=export.CorrectionBundleExportError):
 
 def main(fixture, work):
     directory = work / "corpus"
-    config, _, _, _ = prepare_corpus(directory, fixture)
+    config, _, binding, _ = prepare_corpus(directory, fixture, export_ready=True)
     validation_path = directory / "validation.manifest.json"
-    empty_validation = validation_path.read_bytes()
-    view = make_validation(directory, fixture, config)
+    validation = codec.decode_json(validation_path.read_bytes())
+    empty_validation = codec.canonical_bytes({**validation, "admitted": [], "problems": []})
+    seal, _, _, _ = seal_sampling(directory, config, binding)
     corpus = CorrectionCorpus.open(directory)
-    corpus.verify_starts(directory, workers=1)
-    seal = encode_sampling_identity(CorrectionCurriculumBinding(
-        corpus.digest, view.identity.fingerprint,
-    ))
     torch.manual_seed(376)
     module = CorrectionRLModule(
         observation_space=OBSERVATION_SPACE, action_space=ACTION_SPACE,
@@ -237,9 +196,11 @@ def main(fixture, work):
         refusal("Validation environment differs", lambda: run(wrong_fingerprint))
         validation_path.write_bytes(empty_validation)
         empty_corpus = CorrectionCorpus.open(directory)
-        empty_seal = encode_sampling_identity(CorrectionCurriculumBinding(
-            empty_corpus.digest, view.identity.fingerprint,
-        ))
+        empty_corpus.verify_starts(directory, workers=1)
+        empty_binding = CorrectionCurriculumBinding(empty_corpus.digest, binding.environment_fingerprint)
+        refusal("Validation manifest admits 0 roots",
+                lambda: seal_sampling(directory, config, empty_binding), CorrectionSamplingSealError)
+        empty_seal = encode_sampling_identity(empty_binding)
         foreign = _matching_checkpoint(work / "foreign", checkpoint_blobs, seal, module)
         refusal("export corpus differs", lambda: run(foreign))
         short = _matching_checkpoint(work / "short", checkpoint_blobs, empty_seal, module)

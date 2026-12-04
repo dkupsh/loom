@@ -355,7 +355,7 @@ def check_outcome_rank(rank, rendezvous):
 
 
 def recipe(fixture, directory):
-    environment, _, binding, _ = prepare_corpus(directory, fixture)
+    environment, _, binding, _ = prepare_corpus(directory, fixture, export_ready=True)
     return CorrectionTrainingRecipe().seal_sampling(
         corpus_directory=directory, environment_config=environment, curriculum=binding
     )

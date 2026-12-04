@@ -372,6 +372,26 @@ def check_selection(parent, output):
             "fabric_dimensions": [4], "population_sha256": hashlib.sha256(upstream).hexdigest(),
         })
         assert (output / name).read_bytes() == codec.canonical_bytes(expected)
+    try:
+        corpus.select_population(output, corpus.FabricSelection(frozenset({4})),
+                                 output.with_name("nested"))
+    except corpus.FabricSelectionError:
+        pass
+    else:
+        raise AssertionError("selected a population from a selected parent")
+    test_path = output / "test.population.json"
+    original = test_path.read_bytes()
+    test = json.loads(original)
+    test["fabrics"][0]["real_workload_fraction"] = [0, 1]
+    test_path.write_bytes(codec.canonical_bytes(test))
+    try:
+        corpus.construct_roots(output, workers=1)
+    except ValueError as error:
+        assert "real_workload_fraction" in str(error)
+    else:
+        raise AssertionError("construction accepted an invalid real-workload fraction")
+    finally:
+        test_path.write_bytes(original)
     train_path = output / "train.population.json"
     train = load(train_path)
     train["problems"] = load(parent / train_path.name)["problems"]

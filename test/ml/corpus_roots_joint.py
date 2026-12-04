@@ -182,9 +182,34 @@ def verify_roots(work, serial_workers, fixture, store):
         keys = [(order[row["kind"]], row["restart_ordinal"]) for row in recipes]
         assert keys == sorted(keys)
     assert corpus.CorrectionCorpus.open(work).digest == result.digest
-    raw = b"".join(hashlib.sha256((work / f"{s}.manifest.json").read_bytes()).digest()
+    snapshot = work / "corpus-publications" / train.publication
+    raw = b"".join(hashlib.sha256((snapshot / f"{s}.manifest.json").read_bytes()).digest()
                    for s in ("train", "validation", "test"))
     assert result.digest == hashlib.sha256(raw).hexdigest()
+    if serial_workers == 1:
+        verify_failed_publication(work, result, conflict)
+
+
+def verify_failed_publication(work, previous, assignment):
+    write = corpus._write_atomically
+
+    def refuse_validation(path, data):
+        if path.name == "validation.manifest.json":
+            raise OSError(errno.ENOSPC, "injected publication failure")
+        return write(path, data)
+
+    with patch.object(corpus, "_write_atomically", refuse_validation):
+        try:
+            corpus.construct_roots(work, assignments=(assignment,), workers=1)
+        except OSError as error:
+            assert error.errno == errno.ENOSPC
+        else:
+            raise AssertionError("the selected publication fault did not stop construction")
+    current = corpus.CorrectionCorpus.open(work)
+    assert current == previous
+    assert current.manifests[0].publication == previous.manifests[0].publication
+    for manifest in current.manifests:
+        manifest.check_starts(work)
 
 
 def verify_temporary_violation_policy(fixture, store):
@@ -203,7 +228,8 @@ def verify_temporary_violation_policy(fixture, store):
 
 def verify_rejections(work, fixture):
     rejected = work.with_name(work.name + "-rejections")
-    shutil.copytree(work, rejected, ignore=shutil.ignore_patterns("roots", "*.manifest.json"))
+    shutil.copytree(work, rejected, ignore=shutil.ignore_patterns(
+        "roots", "current-corpus", "corpus-publications"))
     view, _ = write_populations(rejected, fixture, "limited_config", "limited_counterpart")
     crossbar = codec.decode_problem(fixture["crossbar"])
     store = core.ArtifactStore(str(rejected / "artifact-store"))
@@ -265,10 +291,9 @@ def verify_rejections(work, fixture):
         raise AssertionError("an empty split accepted stale rejection rows")
 
 
-def receipt_starts(start_directory, manifest):
-    receipt, = start_directory.glob(f"*/{manifest.digest}.json")
-    names = json.loads(receipt.read_bytes())["starts"]
-    return {root: (receipt.parent / "starts" / name).read_bytes() for root, name in names.items()}
+def receipt_starts(directory, manifest, start_directory=None):
+    inputs = manifest._inputs(directory, start_directory)
+    return inputs.location.read(manifest.digest, inputs.rows)
 
 
 def verify_shared_start_directory(work, fixture):
@@ -296,7 +321,7 @@ def verify_shared_start_directory(work, fixture):
     assert len(replay_directories) == 1
     for target, result in corpora.items():
         for manifest in result.manifests:
-            assert receipt_starts(shared, manifest) == own[target][manifest.split]
+            assert receipt_starts(target, manifest, shared) == own[target][manifest.split]
             manifest.adopt(target, shared)
 
 
@@ -407,7 +432,7 @@ def assert_artifact_io(work, owner, diagnostic, detail, *, records=None):
         assert detail in str(error)
     else:
         raise AssertionError("the selected Artifact fault did not stop construction")
-    assert not list(work.glob("*.manifest.json"))
+    assert not (work / "current-corpus").exists()
 
 
 def assert_publication_io(work, fault):
@@ -465,7 +490,7 @@ def assert_incomplete_construction(work):
         lambda: corpus.construct_roots(work, workers=1, records=work / "allocation-records"),
         annealing,
     )
-    assert not list(work.glob("*.manifest.json"))
+    assert not (work / "current-corpus").exists()
 
     for split, opening, code in (
         ("train", True, errno.EMFILE),
@@ -490,11 +515,14 @@ def assert_incomplete_construction(work):
     record_pool = work / "construction-records"
     completed = {json.loads(path.read_bytes())["split"] for path in record_pool.glob("*.json")}
     assert "Train" in completed and "Validation" not in completed
-    with patch.object(corpus, "_construct_problem", wraps=corpus._construct_problem) as construct:
+    with patch.object(core, "verify_problem_inputs", wraps=core.verify_problem_inputs) as verify:
         retry = corpus.construct_roots(work, workers=1)
-    assert {call.args[1].value for call in construct.call_args_list} == {
-        split.value for split in corpus.Split
-    } - completed
+    expected = set()
+    for split in completed:
+        payload = json.loads((work / f"{split.lower()}.population.json").read_bytes())
+        expected.update(codec.canonical_json(row["problem"]) for row in payload["problems"])
+    assert {codec.canonical_json(codec.problem(call.args[1]))
+            for call in verify.call_args_list} == expected
     assert retry.digest == reference.digest
     for digest, data in staged.items():
         assert (clean / "roots" / digest).read_bytes() == data
@@ -546,22 +574,21 @@ def verify_relocated(work):
 
 
 def main():
+    global core, corpus, codec
     args = arguments()
     if args.order is None:
         command = [sys.executable, "-I", __file__, *sys.argv[1:]]
         for order in ("torch-first", "core-first"):
             subprocess.run([*command, "--order", order], check=True)
         serial, concurrent = (args.work / order for order in ("torch-first", "core-first"))
-        # Persisted starts and receipts are also independent of worker count.
-        digest = hashlib.sha256((serial / "train.manifest.json").read_bytes()).hexdigest()
-        receipt, = serial.glob(f"*/{digest}.json")
-        starts = receipt.parent / "starts"
-        paths = (
-            *(path.relative_to(serial) for path in serial.glob("*.manifest.json")),
-            *(path.relative_to(serial) for path in (serial / "roots").iterdir()),
-            *(path.relative_to(serial) for path in starts.parent.glob("*.json")),
-            *(path.relative_to(serial) for path in starts.iterdir()),
-        )
+        sys.path.insert(0, str(args.site.resolve(strict=True)))
+        from loomml.train import corpus
+        first = corpus.CorrectionCorpus.open(serial)
+        second = corpus.CorrectionCorpus.open(concurrent)
+        assert first == second
+        for a, b in zip(first.manifests, second.manifests, strict=True):
+            assert receipt_starts(serial, a) == receipt_starts(concurrent, b)
+        paths = [path.relative_to(serial) for path in (serial / "roots").iterdir()]
         assert len(list((serial / "roots").iterdir())) == len(list((concurrent / "roots").iterdir()))
         for path in paths:
             assert (serial / path).read_bytes() == (concurrent / path).read_bytes(), path
@@ -591,7 +618,6 @@ def main():
     if args.order == "torch-first":
         import torch
         import ray
-    global core, corpus, codec
     from loomml._core import correction as core
     from loomml.train import _corpus_codec as codec, corpus
     if args.resource_case:

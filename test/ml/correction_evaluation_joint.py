@@ -15,7 +15,7 @@ sys.path[:0] = [sys.argv[1], str(Path(__file__).resolve().parent)]
 
 import torch
 
-from correction_bundle_export_joint import fixture_checkpoint, make_validation, refusal
+from correction_bundle_export_joint import fixture_checkpoint, refusal
 from correction_policy_inference import publish_fixture_bundles
 from correction_sampling_joint import prepare_corpus
 from loomml._core import BlobStore, correction as native, generate_spatial_mappings
@@ -32,8 +32,8 @@ from loomml.train.corpus import CorrectionCorpus, Split, _manifest_start_facts
 
 
 def fixture_corpus(directory, fixture, mapping_fixture, author, work):
-    config, _, _, _ = prepare_corpus(directory, fixture)
-    view = make_validation(directory, fixture, config)
+    config, _, _, _ = prepare_corpus(directory, fixture, export_ready=True)
+    view = native.EnvironmentView.project(config)
     train_path = directory / "train.manifest.json"
     test_path = directory / "test.manifest.json"
     train = codec.decode_json(train_path.read_bytes())

@@ -9,6 +9,7 @@
 
 #include "PnR/PnrIndex.h"
 #include "PnR/SpatialCandidateState.h"
+#include "PnR/SpatialConstructionChecks.h"
 #include "PnR/SpatialPnrProblem.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -16,7 +17,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cstdlib>
 #include <limits>
 #include <system_error>
 
@@ -1327,11 +1327,7 @@ llvm::Error SpatialActionDomainScratch::applyCommitted(
   if (llvm::Error error = rebuildResourceSection(candidate))
     return error;
 
-  static const bool verifyAgainstRebuild = [] {
-    const char *value = std::getenv("LOOM_PNR_VERIFY_ACTION_DOMAIN");
-    return value != nullptr && value[0] != '0';
-  }();
-  if (verifyAgainstRebuild) {
+  if (detail::verifyActionDomainUpdates()) {
     const auto appliedRealizationAnchors = realizationAnchors_;
     const auto appliedRealizationChoices = realizationChoices_;
     const auto appliedTransportAnchors = transportAnchors_;

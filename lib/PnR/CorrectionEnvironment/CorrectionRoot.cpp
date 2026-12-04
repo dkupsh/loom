@@ -146,13 +146,14 @@ CorrectionRootReplay replayFor(const ResolvedCorrectionEnvironmentView &view,
           spatialCorrectionDescriptor.str()};
 }
 
-llvm::Error problemImportError(llvm::Error error) {
+llvm::Error problemImportError(llvm::Error error,
+                               Owner owner = Owner::FrozenModelConstruction) {
   if (const auto kind = classifyArtifactError(error)) {
     switch (*kind) {
     case ArtifactErrorKind::Content:
       return fail(Failure::ProblemImport, llvm::toString(std::move(error)));
     case ArtifactErrorKind::StoreIO:
-      return ownerError(Owner::FrozenModelConstruction, std::move(error));
+      return ownerError(owner, std::move(error));
     }
   }
   return fail(Failure::Precondition, llvm::toString(std::move(error)));
@@ -449,6 +450,14 @@ llvm::Expected<std::vector<std::uint8_t>> PreparedCorrectionRoot::start() const 
   return bytes;
 }
 
+llvm::Error verifyCorrectionProblemInputs(
+    const ResolvedCorrectionEnvironmentView &view,
+    const CorrectionProblemRef &problem, const ArtifactStore &store) {
+  return withProblemInputs(problem, store, view.config(), [](auto) -> llvm::Error {
+    return llvm::Error::success();
+  });
+}
+
 llvm::Expected<CorrectionProblemAdmission> CorrectionRootCache::prepareProblem(
     const ResolvedCorrectionEnvironmentView &view,
     const CorrectionProblemRef &problem, const ArtifactStore &store) {
@@ -493,7 +502,8 @@ CorrectionRootCache::counterpartWitnesses(
         for (const auto &reference : generated->candidates) {
           auto mapped = mapping::importSpatialMapping(reference, store);
           if (!mapped)
-            return ownerError(Owner::CandidateVerification, mapped.takeError());
+            return problemImportError(mapped.takeError(),
+                                      Owner::CandidateVerification);
           CorrectionAssignment assignment{{}, 0};
           for (const auto &binding : mapped->view().computeBindings())
             assignment.bindings.push_back(

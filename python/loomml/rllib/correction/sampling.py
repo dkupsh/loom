@@ -10,6 +10,7 @@ from loomml.env.correction import CorrectionEnv
 from loomml.train import _corpus_codec as codec
 from loomml.train.corpus import CorrectionCorpus, Split
 
+from ._validation_panel import CorrectionValidationPanelError, validation_panel
 from .acting import require_sampling_forward
 from .curriculum import CorrectionCurriculum, CurriculumStage
 from .cursors import call_episode_cursor
@@ -230,12 +231,18 @@ def check_sampling_source(identity, directory, start_directory, splits=(Split.TR
     matched the seal. Nothing is restored.
     """
     source = _sampling_source(identity, directory, start_directory)
-    view, corpus = _open_sealed_corpus(identity, directory)
-    for split in splits:
-        corpus.manifest(split).check_starts(directory, start_directory)
+    view, corpus = _check_source(source, splits)
     manifest = corpus.manifest(Split.TRAIN)
     _sealed_curricula[source] = CorrectionCurriculum(manifest)
     return view, manifest
+
+
+def _check_source(source, splits):
+    identity, directory, start_directory = source
+    view, corpus = _open_sealed_corpus(identity, directory)
+    for split in splits:
+        corpus.manifest(split).check_starts(directory, start_directory)
+    return view, corpus
 
 
 def check_run_source(identity, directory, start_directory):
@@ -284,6 +291,10 @@ def episode_steps(view, manifest):
     )
 
 
+class CorrectionSamplingSealError(ValueError):
+    """The corpus cannot support a sealed correction run."""
+
+
 def seal_sampling(corpus_directory, environment_config, curriculum, start_directory=None):
     """Seal a source. Starts default to the corpus directory, which the seal records."""
     if type(environment_config) is not native.ConfigBytes:
@@ -293,9 +304,16 @@ def seal_sampling(corpus_directory, environment_config, curriculum, start_direct
     directory = str(Path(corpus_directory).resolve(strict=True))
     start_directory = str(Path(
         directory if start_directory is None else start_directory).resolve(strict=True))
-    view, manifest = check_run_source(identity, directory, start_directory)
+    source = (identity, directory, start_directory)
+    view, corpus = _check_source(source, _RUN_SPLITS)
     if environment_identity != view.identity:
         raise ValueError("correction environment config differs from the sealed corpus")
+    try:
+        validation_panel(directory, start_directory, corpus.manifest(Split.VALIDATION), view)
+    except CorrectionValidationPanelError as error:
+        raise CorrectionSamplingSealError(str(error)) from error
+    manifest = corpus.manifest(Split.TRAIN)
+    _sealed_curricula[source] = CorrectionCurriculum(manifest)
     return identity, directory, start_directory, manifest
 
 

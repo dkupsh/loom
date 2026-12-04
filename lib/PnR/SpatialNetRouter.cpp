@@ -1,4 +1,5 @@
 #include "PnR/SpatialNetRouter.h"
+#include "PnR/SpatialConstructionChecks.h"
 #include "PnR/SpatialPathFinderRouter.h"
 
 #include "SpatialPhysicalTiming.h"
@@ -10,7 +11,6 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
-#include <cstdlib>
 #include <limits>
 #include <system_error>
 #include <tuple>
@@ -472,14 +472,6 @@ SpatialNetRouterScratch::updateCurrentTagUses(const RouteTreeState &tree,
   return costs.updateSelectedLogicalNetTagUses(tree, tagContinuity_);
 }
 
-static bool verifyTagContinuityExtension() {
-  static const bool enabled = [] {
-    const char *value = std::getenv("LOOM_PNR_VERIFY_TAG_CONTINUITY");
-    return value && value[0] == '1' && value[1] == '\0';
-  }();
-  return enabled;
-}
-
 llvm::Error SpatialNetRouterScratch::updateTagUsesForBranch(
     const RouteTreeState &tree, SpatialRouteCostState &costs,
     PnrIndex attachment, llvm::ArrayRef<PnrIndex> branchArcs) {
@@ -489,7 +481,7 @@ llvm::Error SpatialNetRouterScratch::updateTagUsesForBranch(
     return extended.takeError();
   if (!*extended)
     return updateCurrentTagUses(tree, costs);
-  if (verifyTagContinuityExtension()) {
+  if (detail::verifyTagContinuityExtension()) {
     if (llvm::Error error = detail::rebuildSpatialTagContinuityUnchecked(
             tree, tagContinuityShadow_, tagContinuityShadowScratch_))
       return error;

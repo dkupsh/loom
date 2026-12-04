@@ -202,6 +202,11 @@ correctionConstructionWorkerCount(const ResolvedPnrConfigView &counterpart,
 /// problem: verifying a constructed root replays it from this cache, and the
 /// job releases each root once it is verified or rejected. Adoption in a
 /// training process uses the process cache.
+/// Import the exact input artifact closure without freezing or constructing it.
+llvm::Error verifyCorrectionProblemInputs(
+    const ResolvedCorrectionEnvironmentView &view,
+    const CorrectionProblemRef &problem, const ArtifactStore &store);
+
 class CorrectionRootCache final {
 public:
   CorrectionRootCache();

@@ -3,7 +3,9 @@
 
 #include "CoreCorrectionBoundary.h"
 
+#include "Common/IndexWidth.h"
 #include "Fabric/Identity/FabricRefBytes.h"
+#include "PnR/SpatialConstructionChecks.h"
 
 #include <nanobind/operators.h>
 #include <nanobind/stl/array.h>
@@ -483,6 +485,23 @@ void bindRoots(nb::module_ &module) {
           },
           "Drop every retained prepared root once it is verified or "
           "rejected.");
+  module.def("construction_native_environment", [] {
+    nb::dict result;
+    result["index_width"] = take(unlocked([] { return getIndexBitWidth(nullptr); }));
+    result["verify_action_domain"] = loom::pnr::detail::verifyActionDomainUpdates();
+    result["verify_tag_continuity"] = loom::pnr::detail::verifyTagContinuityExtension();
+    return result;
+  });
+  module.def("verify_problem_inputs",
+             [](const ResolvedCorrectionEnvironmentView &view,
+                const CorrectionProblemRef &problem, const std::string &directory) {
+               auto error = unlocked([&] {
+                 return verifyCorrectionProblemInputs(view, problem,
+                                                      ArtifactStore(directory));
+               });
+               if (error)
+                 raiseFailure(capture(std::move(error)));
+             });
   module.def("construction_worker_count",
              [](const ResolvedCorrectionEnvironmentView &view,
                 const ConfigBytes &counterpart, std::uint32_t workers,

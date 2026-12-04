@@ -452,7 +452,7 @@ def main(fixture, scratch, bundle_tool=None):
     check_capture()
     check_supported_margins()
     directory = scratch / "corpus"
-    env, _, binding, _ = prepare_corpus(directory, fixture)
+    env, _, binding, _ = prepare_corpus(directory, fixture, export_ready=True)
     blobs = scratch / "checkpoint-blobs"
     blobs.mkdir()
     config = (

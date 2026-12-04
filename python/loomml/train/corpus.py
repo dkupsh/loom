@@ -17,6 +17,7 @@ import os
 import resource
 import shutil
 import subprocess
+import tempfile
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -38,8 +39,10 @@ from ._corpus_codec import canonical_json as _json
 from ._corpus_codec import config as _config
 from ._corpus_codec import problem as _problem
 from ._corpus_codec import reference as _reference
+from ._corpus_records import ConstructionEnvironmentError as ConstructionEnvironmentError
 from ._corpus_records import ConstructionRecordError as ConstructionRecordError
 from ._corpus_records import ConstructionRecords as _ConstructionRecords
+from ._corpus_records import construction_environment, construction_implementation
 from ._corpus_starts import StartLocation, _write_atomically, build_sha256
 
 
@@ -81,11 +84,18 @@ class Fabric:
     real_workload_fraction: tuple[int, int] = (1, 1)
 
     def __post_init__(self):
-        fraction = self.real_workload_fraction
-        if (not isinstance(fraction, tuple) or len(fraction) != 2
-                or any(type(part) is not int for part in fraction)
-                or not 0 < fraction[0] <= fraction[1]):
-            raise ValueError("real_workload_fraction must be a rational in (0, 1]")
+        _check_real_workload_fraction(self.real_workload_fraction)
+
+
+def _check_real_workload_fraction(fraction):
+    if (not isinstance(fraction, tuple) or len(fraction) != 2
+            or any(type(part) is not int for part in fraction)
+            or not 0 < fraction[0] <= fraction[1]):
+        raise ValueError("real_workload_fraction must be a rational in (0, 1]")
+
+
+class FabricSelectionError(ValueError):
+    """A Fabric selection cannot be derived from its population."""
 
 
 @dataclass(frozen=True)
@@ -190,6 +200,8 @@ _ROLLOUT_STEPS = 8
 # Failing roots a verification failure note names.
 _LISTED_FAILURES = 8
 _SYNTHETIC_MANIFESTS = "synthetic-manifests"
+_PUBLICATIONS = "corpus-publications"
+_CURRENT_CORPUS = "current-corpus"
 
 
 def _manifest_path(directory, split):
@@ -216,6 +228,7 @@ def read_correction_root(directory: Path, digest: bytes) -> core.RootRecord:
 class CorrectionCorpusManifest:
     split: Split
     canonical_bytes: bytes
+    publication: str | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self):
         payload = codec.decode_json(self.canonical_bytes)
@@ -254,9 +267,13 @@ class CorrectionCorpusManifest:
         if payload["environment_descriptor_version"] != view.identity.environment_descriptor:
             raise ValueError("corpus environment descriptor mismatch")
         rows, files = self._read_admitted(directory, payload)
+        override = None if start_directory is None else Path(start_directory).resolve()
+        receipt_snapshot = None
+        if self.publication is not None and (override is None or override == directory.resolve()):
+            receipt_snapshot = directory / _PUBLICATIONS / self.publication
         location = StartLocation(
-            directory, None if start_directory is None else Path(start_directory).resolve(),
-            view.identity.fingerprint, _manifest_replay(payload),
+            directory, override, view.identity.fingerprint, _manifest_replay(payload),
+            receipt_snapshot,
         )
         return _AdmissionInputs(
             self, view, config, codec.decode_config(payload["counterpart_config"]),
@@ -449,8 +466,21 @@ class CorrectionCorpus:
     @classmethod
     def open(cls, directory: Path) -> CorrectionCorpus:
         directory = Path(directory)
-        return cls(tuple(CorrectionCorpusManifest(split, _manifest_path(directory, split)
-                                                  .read_bytes()) for split in Split))
+        try:
+            publication = (directory / _CURRENT_CORPUS).read_text(encoding="ascii")
+        except FileNotFoundError:
+            # Legacy corpora published the manifests directly.
+            return cls._open_publication(directory, None)
+        if (not publication.startswith("generation-")
+                or Path(publication).name != publication):
+            raise ValueError("invalid correction corpus publication")
+        return cls._open_publication(directory / _PUBLICATIONS / publication, publication)
+
+    @classmethod
+    def _open_publication(cls, directory, publication):
+        return cls(tuple(CorrectionCorpusManifest(
+            split, _manifest_path(directory, split).read_bytes(), publication,
+        ) for split in Split))
 
     def manifest(self, split: Split) -> CorrectionCorpusManifest:
         if not isinstance(split, Split):
@@ -497,12 +527,13 @@ class CorrectionCorpus:
                                         for (_, raw), future in zip(jobs, futures)})
         return location.directory
 
-    def _write_receipts(self, location, names):
+    def _write_receipts(self, location, names, *, snapshot=None):
         """Admit the written starts of every root, one manifest's receipt at a time."""
         for manifest in self.manifests:
             admitted = json.loads(manifest.canonical_bytes)["admitted"]
             location.write_receipt(manifest.digest, {
-                row["root_file_sha256"]: names[row["root_file_sha256"]] for row in admitted})
+                row["root_file_sha256"]: names[row["root_file_sha256"]] for row in admitted},
+                snapshot=snapshot)
 
 
 class RootAdmissionReason(Enum):
@@ -998,6 +1029,11 @@ def _read_populations(directory):
         if (payload["schema"] not in (_POPULATION_SCHEMA, _LEGACY_POPULATION_SCHEMA)
                 or payload["split"] != split.value):
             raise ValueError("population manifest schema or split mismatch")
+        for fabric in payload["fabrics"]:
+            if "real_workload_fraction" in fabric or payload["schema"] == _POPULATION_SCHEMA:
+                fraction = fabric.get("real_workload_fraction")
+                _check_real_workload_fraction(tuple(fraction) if isinstance(fraction, list)
+                                              else fraction)
         populations.append((data, payload))
     payloads = [payload for _, payload in populations]
     _check_shared_config(payloads)
@@ -1027,10 +1063,10 @@ def select_population(directory: Path, selection: FabricSelection, output: Path)
         raise TypeError("select a typed FabricSelection")
     directory = Path(directory).resolve()
     populations, parent_selection = _read_populations(directory)
+    if parent_selection is not None:
+        raise FabricSelectionError("select from a full parent population")
     payloads = [payload for _, payload in populations]
     _check_fabric_dimensions(payloads, selection.dimensions)
-    if parent_selection is not None and not selection.dimensions <= parent_selection:
-        raise ValueError("Fabric selection must be within the parent selection")
 
     for data, payload in populations:
         payload["problems"] = list(_selected_problems(payload, selection.dimensions))
@@ -1091,22 +1127,14 @@ def _construct_problem(problem_row, split, view, config, counterpart, seed, list
     """
     problem = codec.decode_problem(problem_row)
     construction = core.RootConstruction()
-    try:
-        reason = construction.check_problem(view, problem, store)
-    except core.PreconditionError as error:
-        if error.reason is not core.Failure.PROBLEM_IMPORT:
-            raise
-        reason = error.reason
+    reason = construction.check_problem(view, problem, store)
     if reason is not None:
         return [], [((-1, 0), {"problem": problem_row, "reason": _native_reason(reason)})], {}
 
     admitted, rejected, names = [], [], {}
     try:
         witnesses = construction.counterpart_witnesses(view, problem, store, counterpart)
-    except (core.OwnerInternalError, core.PreconditionError) as error:
-        if (isinstance(error, core.PreconditionError)
-                and error.reason is not core.Failure.PROBLEM_IMPORT):
-            raise
+    except core.OwnerInternalError as error:
         kind = core.RecipeKind.ASSIGNMENT
         rejected.append(((kind.value, -1), {
             "problem": problem_row,
@@ -1236,7 +1264,8 @@ def construct_roots(
     roots.mkdir(exist_ok=True)
     synthetic_manifests = directory / _SYNTHETIC_MANIFESTS
     synthetic_manifests.mkdir(exist_ok=True)
-    store = ArtifactStore(str(directory / "artifact-store"))
+    store_directory = str(directory / "artifact-store")
+    store = ArtifactStore(store_directory)
 
     manifests, names = [], {}
     replay = core.Corpus.current_replay()
@@ -1252,6 +1281,10 @@ def construct_roots(
         "corpus_seed": seed,
         "replay": list(replay),
         "build_sha256": build_sha256(),
+        "python_implementation_sha256": construction_implementation(_construct_problem),
+        "construction_environment": construction_environment(),
+        "native_environment": core.construction_native_environment(),
+        "numpy_version": np.__version__,
         "environment_fingerprint": view.identity.fingerprint.hex(),
         "construction_work_limits": [[unit.name, limit] for unit, limit in limits],
     }
@@ -1265,6 +1298,8 @@ def construct_roots(
         return record_pool.get_or_construct(fields, lambda: _construct_problem(
             problem, split, view, config, counterpart, seed, listed, limits,
             store, roots, replay, location,
+        ), verify_inputs=lambda: core.verify_problem_inputs(
+            view, codec.decode_problem(problem), store_directory,
         ))
 
     schema = (_LEGACY_CORPUS_SCHEMA
@@ -1296,10 +1331,14 @@ def construct_roots(
             manifests.append(CorrectionCorpusManifest(split, codec.canonical_bytes(payload)))
 
     corpus = CorrectionCorpus(tuple(manifests))
+    publications = directory / _PUBLICATIONS
+    publications.mkdir(exist_ok=True)
+    snapshot = Path(tempfile.mkdtemp(dir=publications, prefix="generation-"))
     for manifest in corpus.manifests:
-        _write_atomically(_manifest_path(directory, manifest.split), manifest.canonical_bytes)
-    corpus._write_receipts(location, names)
-    return corpus
+        _write_atomically(_manifest_path(snapshot, manifest.split), manifest.canonical_bytes)
+    corpus._write_receipts(location, names, snapshot=snapshot)
+    _write_atomically(directory / _CURRENT_CORPUS, snapshot.name.encode("ascii"))
+    return CorrectionCorpus._open_publication(snapshot, snapshot.name)
 
 
 def build(config: CorpusConfig, real_inventory: Path, tools: SyntheticTools, output: Path,

@@ -68,6 +68,7 @@ class StartLocation:
     start_directory: Path | None
     environment_fingerprint: bytes
     replay: tuple[str, str]
+    receipt_snapshot: Path | None = None
 
     @property
     def directory(self):
@@ -88,10 +89,15 @@ class StartLocation:
             " with this build before training on this corpus"
         )
 
+    def _receipt_path(self, manifest_digest, snapshot=None):
+        snapshot = self.receipt_snapshot if snapshot is None else snapshot
+        directory = self.directory if snapshot is None else snapshot / self.directory.name
+        return directory / f"{manifest_digest}.json"
+
     def read(self, manifest_digest, roots):
         """Return the start of exactly the listed roots, checked against the receipt."""
         try:
-            data = (self.directory / f"{manifest_digest}.json").read_bytes()
+            data = self._receipt_path(manifest_digest).read_bytes()
         except FileNotFoundError:
             raise self._refuse("no correction start receipt admits this manifest for the "
                                "loaded build") from None
@@ -138,9 +144,10 @@ class StartLocation:
         _write_atomically(files / name, data)
         return name
 
-    def write_receipt(self, manifest_digest, names):
+    def write_receipt(self, manifest_digest, names, *, snapshot=None):
         """Admit written starts for one manifest. Only a complete verification calls this."""
         receipt = {"schema": RECEIPT_SCHEMA, "manifest_digest": manifest_digest,
                    "starts": dict(sorted(names.items()))}
-        self.directory.mkdir(parents=True, exist_ok=True)
-        _write_atomically(self.directory / f"{manifest_digest}.json", codec.canonical_bytes(receipt))
+        path = self._receipt_path(manifest_digest, snapshot)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_atomically(path, codec.canonical_bytes(receipt))

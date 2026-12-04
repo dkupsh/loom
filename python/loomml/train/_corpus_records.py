@@ -1,14 +1,34 @@
 """Publish and reuse completed correction construction jobs."""
 
 import hashlib
+import marshal
 import os
+import sys
+from pathlib import Path
+from types import CodeType
+
+import loomml
 
 from . import _corpus_codec as codec
 from ._corpus_starts import _write_atomically, start_name
 
 
-_SCHEMA = "loom.ml.correction_construction_record 1.0"
+_SCHEMA = "loom.ml.correction_construction_record 1.1"
 _RESULT_FIELDS = {"admitted", "rejected", "starts"}
+
+# Process-launch inputs read by index lowering, diagnostics, and Spatial PnR
+# construction. Product, simulator, and RLlib subprocess controls are outside
+# the root construction path.
+_CONSTRUCTION_ENVIRONMENT = (
+    "GLIBC_TUNABLES",
+    "LD_LIBRARY_PATH",
+    "LOOM_INDEX_WIDTH",
+    "LOOM_PNR_VERIFY_ACTION_DOMAIN",
+    "LOOM_PNR_VERIFY_TAG_CONTINUITY",
+    "LOOM_VERBOSE_LEVEL",
+    "PYTHONHASHSEED",
+)
+_INTERPOSERS = ("LD_PRELOAD", "LD_AUDIT")
 
 
 class ConstructionRecordError(ValueError):
@@ -19,8 +39,46 @@ class ConstructionRecordError(ValueError):
         super().__init__(f"correction construction record {record}: {reason}")
 
 
+class ConstructionEnvironmentError(ValueError):
+    """A construction environment input could not be identified."""
+
+
 def _sha256(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def _portable_code(code):
+    return code.replace(
+        co_filename="",
+        co_consts=tuple(_portable_code(value) if isinstance(value, CodeType) else value
+                        for value in code.co_consts),
+    )
+
+
+def construction_implementation(construct):
+    """Hash the installed source tree and the executing job's entry point."""
+    package = Path(loomml.__file__).parent
+    sources = {path.relative_to(package).as_posix(): _sha256(path.read_bytes())
+               for path in sorted(package.rglob("*.py"))}
+    code = construct.__code__
+    return _sha256(codec.canonical_bytes({
+        "python": sys.version,
+        "sources": sources,
+        "entry_point": _sha256(marshal.dumps(_portable_code(code), 2)),
+    }))
+
+
+def construction_environment():
+    environment = {name: os.environ.get(name) for name in _CONSTRUCTION_ENVIRONMENT}
+    for name in _INTERPOSERS:
+        paths = os.environ.get(name, "").replace(":", " ").split()
+        if any(not Path(path).is_absolute() for path in paths):
+            raise ConstructionEnvironmentError(f"{name} requires absolute library paths")
+        try:
+            environment[name] = [_sha256(Path(path).read_bytes()) for path in paths]
+        except OSError as error:
+            raise ConstructionEnvironmentError(f"cannot identify {name} library: {error}") from error
+    return environment
 
 
 def _link(source, target):
@@ -39,7 +97,7 @@ class ConstructionRecords:
         for path in (directory / "roots", directory / "starts", starts):
             path.mkdir(parents=True, exist_ok=True)
 
-    def get_or_construct(self, fields, construct):
+    def get_or_construct(self, fields, construct, *, verify_inputs=None):
         key = {"schema": _SCHEMA, **fields}
         path = self.directory / f"{_sha256(codec.canonical_bytes(key))}.json"
         try:
@@ -49,9 +107,15 @@ class ConstructionRecords:
         except OSError as error:
             raise ConstructionRecordError(path, error) from error
         else:
+            if verify_inputs is not None:
+                verify_inputs()
             return self._reuse(path, key)
 
         admitted, rejected, starts = construct()
+        # Owner-internal diagnostics still belong in the manifest, but the
+        # native owner gives no determinism guarantee for them.
+        if any(row["reason"]["code"] == "OWNER_INTERNAL" for _, row in rejected):
+            return admitted, rejected, starts
         result = {"admitted": admitted, "rejected": rejected, "starts": starts}
         data = codec.canonical_bytes({
             **key, **result, "result_sha256": _sha256(codec.canonical_bytes(result)),

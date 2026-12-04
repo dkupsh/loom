@@ -156,7 +156,7 @@ RESTORE_TIMEOUT_S = 10
 LATE_SEED = 7_777
 
 
-def prepare_corpus(directory, fixture, start_directory=None):
+def prepare_corpus(directory, fixture, start_directory=None, *, export_ready=False):
     store = directory / "artifact-store"
     roots = directory / "roots"
     roots.mkdir(parents=True)
@@ -209,6 +209,8 @@ def prepare_corpus(directory, fixture, start_directory=None):
             **common, "split": split.value, "admitted": rows,
             "problems": [{"problem": row["problem"]} for row in rows],
         }))
+    if export_ready:
+        make_validation(directory, fixture_data, config)
     corpus = CorrectionCorpus.open(directory)
     # Its roots were prepared in this process, so verification replays none.
     corpus.verify_starts(directory, workers=1, start_directory=start_directory)
@@ -216,6 +218,42 @@ def prepare_corpus(directory, fixture, start_directory=None):
     return config, codec.decode_config(fixture_data["unbounded_config"]), binding, tuple(
         bytes.fromhex(row["root_file_sha256"]) for row in admitted
     )
+
+
+def make_validation(directory, data, config):
+    # Partial assignments on the fixture's nine-anchor crossbar give different
+    # native observations, including bound realizations that can exchange.
+    store_path = directory / "artifact-store"
+    store = native.ArtifactStore(str(store_path))
+    problem = codec.decode_problem(data["crossbar"])
+    manifest_path = directory / "validation.manifest.json"
+    payload = codec.decode_json(manifest_path.read_bytes())
+    view = native.EnvironmentView.project(config)
+    counterpart = codec.decode_config(payload["counterpart_config"])
+    witness = native.counterpart_witnesses(view, problem, store, counterpart)[0]
+    assert len(witness.anchor_bindings) == 9
+    choices = itertools.islice(itertools.combinations(witness.anchor_bindings, 4), 63)
+    starts = [
+        (data["crossbar"], native.RootRecipe.assignment([witness.bindings[i] for i in keep], 0))
+        for keep in choices
+    ]
+    # Include a different Fabric and graph size in the learner's ragged input.
+    starts.append((data["feedback"], native.RootRecipe.empty(0)))
+    for problem_row, recipe in starts:
+        prepared = native.prepare_root(view, codec.decode_problem(problem_row), recipe, store, counterpart)
+        assert isinstance(prepared, native.PreparedRoot), prepared.reason
+        record = prepared.record(native.FeasibilityLabel.UNKNOWN)
+        raw = codec.encode_root(record)
+        digest = hashlib.sha256(raw).hexdigest()
+        (directory / "roots" / digest).write_bytes(raw)
+        payload["admitted"].append({
+            "root_file_sha256": digest, "problem": problem_row,
+            "source": codec.SOURCE_NAMES[recipe.kind],
+            "feasibility": codec.feasibility(record.feasibility),
+            **corpus_module._manifest_start_facts(prepared.facts),
+        })
+    payload["problems"] = [{"problem": data[name]} for name in ("crossbar", "feedback")]
+    manifest_path.write_bytes(codec.canonical_bytes(payload))
 
 
 def starts_of(directory):
@@ -826,7 +864,7 @@ def main(fixture, scratch):
     fd = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY)
     try:
         native_config, other_config, binding, roots = prepare_corpus(
-            scratch / "corpus", fixture, starts_of(scratch / "corpus"))
+            scratch / "corpus", fixture, starts_of(scratch / "corpus"), export_ready=True)
         ray.init(
             address="local", num_cpus=3, num_gpus=0, object_store_memory=100 * 1024 * 1024,
             include_dashboard=False, _temp_dir=f"/proc/{os.getpid()}/fd/{fd}/ray",
