@@ -1,1 +1,5 @@
-# RUN: %loom-spatial-memory-service-handshake-test
+# RUN: %loom-spatial-memory-service-handshake-test | FileCheck %s
+
+# CHECK: fully occupied exchange passed
+# CHECK: three-way-only occupied rotation passed
+# CHECK: shared-donor exchange draw domain passed

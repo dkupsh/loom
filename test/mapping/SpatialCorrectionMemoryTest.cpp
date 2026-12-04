@@ -21,6 +21,7 @@
 #include "Mapping/IR/MappingDialect.h"
 #include "Mapping/Tech/TechMappingConfig.h"
 #include "Mapping/Tech/TechMappingGenerator.h"
+#include "Placement/RealizationNeighborhood.h"
 #include "PnR/CorrectionObservation.h"
 #include "PnR/MappingObjective.h"
 #include "PnR/PnrConfig.h"
@@ -43,6 +44,7 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -458,6 +460,251 @@ void checkManagerDispatchRelocation(
   requireSuccess(restored->verify());
 }
 
+void discardAndCommitExchange(pnr::SpatialCandidateState &candidate,
+                              llvm::ArrayRef<pnr::SpatialMappingAction> actions,
+                              bool fullyOccupied) {
+  using namespace pnr;
+  const auto original = take(candidate.snapshot());
+  const auto encoded = [](const SpatialCandidateSnapshot &snapshot) {
+    std::vector<std::uint8_t> bytes;
+    snapshot.encode(bytes);
+    return bytes;
+  };
+  SpatialActionExecutorScratch executor;
+  requireSuccess(executor.prepare(candidate));
+  auto cold = take(SpatialCandidateState::materialize(original));
+  const auto verifyRollback = [&] {
+    if (encoded(take(candidate.snapshot())) !=
+            encoded(take(cold->snapshot())) ||
+        executor.currentObjective().codes() !=
+            take(cold->problem().objectiveProgram().evaluate(*cold)).codes())
+      fail(
+          "rejected memory exchange disagreed with independent reconstruction");
+    requireSuccess(candidate.verify());
+    requireSuccess(executor.verifyCandidateProjection());
+  };
+  if (fullyOccupied) {
+    auto refused =
+        executor.probeAnnealingBindings(candidate, actions.take_front(1));
+    if (refused)
+      fail("sampled destination admitted a single move without its donor");
+    requireSuccess(llvm::handleErrors(
+        refused.takeError(), [](const SpatialActionTransitionFailure &failure) {
+          if (failure.kind() !=
+              SpatialActionTransitionFailureKind::IntrinsicInvalid)
+            fail("occupied single move lost its typed rejection");
+        }));
+    verifyRollback();
+  }
+  auto discarded = take(executor.probeAnnealingBindings(candidate, actions));
+  if (discarded.isSemanticNoop())
+    fail("sampled memory exchange did not change the candidate");
+  requireSuccess(discarded.discard());
+  verifyRollback();
+  auto committed = take(executor.probeAnnealingBindings(candidate, actions));
+  requireSuccess(committed.commit());
+  for (const auto &action : actions) {
+    const auto &binding = std::get<SpatialMemoryBindingAction>(
+        std::get<SpatialRealizationBindingAction>(action));
+    if (candidate.memoryBinding(binding.realization).placement !=
+        binding.placement)
+      fail("subsequent exchange did not commit all sampled destinations");
+  }
+  requireSuccess(candidate.verify());
+  requireSuccess(executor.verifyCandidateProjection());
+}
+
+void checkMemoryNeighborhood(const pnr::FrozenSpatialPnrProblemHandle &problem,
+                             bool sharedDonor, bool ring) {
+  using namespace pnr;
+  auto candidate = take(createCanonicalSpatialCandidate(problem));
+  SpatialActionDomainScratch domain;
+  requireSuccess(domain.prepare(*problem));
+  requireSuccess(domain.rebuild(*candidate));
+  if ((!sharedDonor && !domain.view().realizationAnchors.empty()) ||
+      detail::spatialEligibleRealizationCount(
+          *problem, domain.currentRelationChoices()) != 3)
+    fail("memory fixture lost its occupied realization domain");
+  const auto placements = problem->realizations().memoryPlacements();
+  const auto donor = [&](PnrIndex owner) {
+    return placements[candidate->memoryBinding(owner).placement].memory;
+  };
+  constexpr std::array<PnrIndex, 3> owners{0, 1, 2};
+  const auto &algorithm =
+      problem->config().policy().search.spatialAnnealingOptions()->algorithm;
+  const SpatialAnnealingAlgorithm pairOnly =
+      SpatialSwapAnnealing{std::nullopt, false};
+  if (!sharedDonor && !ring) {
+    auto stream = DeterministicPnrRandomStream::create(
+        1925, 0, PnrRandomStreamPurpose::ActionProposal);
+    auto reference = stream;
+    const auto view = domain.view();
+    if (view.transportAnchors.empty())
+      fail("occupied fixture has no live transport fallback");
+    take(reference.nextBounded(1));
+    const auto range = view.transportAnchors[take(
+        reference.nextBounded(view.transportAnchors.size()))];
+    const auto choice =
+        range.choiceOffset + take(reference.nextBounded(range.choiceCount));
+    const auto routed = take(detail::proposeSpatialNeighborhood(
+        *problem, domain, {0, 1, 0}, &pairOnly, stream, {}));
+    if (!routed || routed->actions.size() != 1 ||
+        !(spatialActionKey(routed->actions.front()) ==
+          spatialActionKey(
+              SpatialMappingAction(view.transportChoices[choice]))) ||
+        stream.nextU64() != reference.nextU64())
+      fail("transport fallback changed its canonical anchor or choice draw");
+  }
+  std::optional<detail::SpatialAnnealingProposal> accepted;
+  unsigned blockedPairs = 0;
+  unsigned filteredDraws = 0;
+  for (std::uint64_t ordinal = 0; ordinal < 64; ++ordinal) {
+    auto stream = DeterministicPnrRandomStream::create(
+        1925, ordinal, PnrRandomStreamPurpose::ActionProposal);
+    auto reference = stream;
+    take(reference.nextBounded(1));
+    const auto arity = take(reference.nextBounded(ring ? 3 : 2)) + 1;
+    auto proposal = take(detail::proposeSpatialNeighborhood(
+        *problem, domain, {1, 0, 0}, ring ? &algorithm : &pairOnly, stream,
+        {}));
+    if (arity == 1) {
+      if (!sharedDonor && (proposal || stream.nextU64() != reference.nextU64()))
+        fail("occupied single-move draw escaped its empty choice domain");
+      continue;
+    }
+    const auto first = owners[take(reference.nextBounded(owners.size()))];
+    if (ring) {
+      if (arity == 2) {
+        if (proposal || stream.nextU64() != reference.nextU64())
+          fail("pairwise exchange escaped the directed memory ring");
+        ++blockedPairs;
+      } else if (proposal) {
+        if (proposal->actions.size() != owners.size())
+          fail("memory ring did not propose a three-way rotation");
+        accepted = std::move(proposal);
+      }
+      continue;
+    }
+
+    llvm::SmallVector<PnrIndex, 2> recipients;
+    for (PnrIndex owner : owners)
+      if (donor(first) != donor(owner))
+        recipients.push_back(owner);
+    if (recipients.empty())
+      fail("memory fixture has no distinct donor");
+    const auto second =
+        recipients[take(reference.nextBounded(recipients.size()))];
+    if (!proposal || proposal->actions.size() != 2 ||
+        stream.nextU64() != reference.nextU64())
+      fail("exchange did not consume the exact remaining donor domain");
+    for (const auto &action : proposal->actions) {
+      const auto &binding = std::get<SpatialMemoryBindingAction>(
+          std::get<SpatialRealizationBindingAction>(action));
+      const auto target = placements[binding.placement].memory;
+      if ((binding.realization != first || target != donor(second)) &&
+          (binding.realization != second || target != donor(first)))
+        fail("exchange did not use the sampled recipient-local choice");
+    }
+    if (sharedDonor && recipients.size() == 1)
+      ++filteredDraws;
+    accepted = std::move(proposal);
+  }
+  if (!accepted || (ring && !blockedPairs) || (sharedDonor && !filteredDraws))
+    fail("memory fixture did not exercise its intended exchange domain");
+  discardAndCommitExchange(*candidate, accepted->actions, !sharedDonor);
+  if (ring)
+    llvm::outs() << "three-way-only occupied rotation passed\n";
+  else if (sharedDonor)
+    llvm::outs() << "shared-donor exchange draw domain passed\n";
+  else
+    llvm::outs() << "fully occupied exchange passed\n";
+}
+
+void checkMemoryNeighborhoods(bool temporal) {
+  using namespace pnr;
+  TemporaryDirectory directory;
+  ArtifactStore store(directory.path());
+  auto context = makeContext();
+  const auto dataflow = buildMemoryDataflow(context, true);
+  take(::dataflow::publishCanonicalDataflow(dataflow, store));
+  const auto fabric = buildMemoryFabric(store, temporal, temporal ? 2 : 3,
+                                        temporal ? 2 : 1, true);
+  auto resolved = defaultResolvedConfig();
+  resolved.dse.techMapping.candidatePublicationLimit = 1;
+  auto &search = resolved.dse.spatialPnr.search;
+  auto &slot = std::get<ResolvedSpatialPnrAnnealingSearch>(
+      std::get<ResolvedSpatialPnrSlotSearch>(search.searchMode));
+  slot.options = ResolvedSpatialAnnealingOptions{
+      SpatialGreedyPlacement{}, SpatialSwapAnnealing{std::nullopt, true},
+      SpatialPathFinderRouting{}};
+  const auto config = take(projectResolvedSpatialPnrConfigView(resolved));
+  std::vector<::dataflow::GraphRef> covers;
+  for (const auto &graph : dataflow.view().graphs())
+    covers.push_back(graph.ref);
+  const auto generated = mapping::generateTechMappings(
+      {dataflow.view(), covers, fabric.view(),
+       take(mapping::projectResolvedTechMappingConfigView(resolved)), store});
+  const auto *techs = std::get_if<mapping::GeneratedTechMappings>(&generated);
+  if (!techs || techs->candidates.size() != 1)
+    fail("memory exchange fixture did not produce one TechMapping");
+  const auto tech =
+      take(mapping::importTechMapping(techs->candidates.front(), store));
+  const auto empty = take(mapping::finalizeEmptySpatialMappingConstraintSet(
+      dataflow.view(), tech.view(), fabric.view(), store));
+  const auto freeze = [&](const mapping::SpatialMappingConstraintSetView &set) {
+    return take(freezeSpatialPnrProblem(dataflow.view(), tech.view(),
+                                        fabric.view(), config, set));
+  };
+  const auto unrestricted = freeze(empty.view());
+  checkMemoryNeighborhood(unrestricted, temporal, false);
+  if (temporal)
+    return;
+
+  const auto bytes = [](llvm::ArrayRef<std::uint8_t> values) {
+    std::string text;
+    llvm::raw_string_ostream out(text);
+    out << '[';
+    llvm::interleaveComma(values, out, [&](std::uint8_t value) {
+      out << static_cast<int>(static_cast<std::int8_t>(value));
+    });
+    out << ']';
+    return text;
+  };
+  std::string text;
+  llvm::raw_string_ostream out(text);
+  out << "module { mapping.constraints.spatial dataflow("
+      << "#mapping.artifact_identity<"
+      << bytes(dataflow.view().identity().bytes())
+      << ">) tech_mapping(#mapping.artifact_identity<"
+      << bytes(tech.view().identity().bytes())
+      << ">) fabric(#mapping.artifact_identity<"
+      << bytes(fabric.view().identity().bytes()) << ">) { ";
+  const auto &realizations = unrestricted->realizations();
+  for (PnrIndex owner = 0; owner < 3; ++owner) {
+    const auto choices = unrestricted->bindingRelations().memoryChoices(owner);
+    if (choices.size() != 3)
+      fail("directed memory ring needs three physical destinations");
+    const auto occurrence = [&](PnrIndex value) {
+      return bytes(fabric::canonicalFabricBytes(
+          realizations.memoryPlacements()[choices[value].placement].memory));
+    };
+    out << "mapping.constraint.domain_restriction projection(memory_placement) "
+           "subject(#mapping.memory_realization_ref<"
+        << realizations.memoryRealizations()[owner].reference.entity
+        << ">) admissible_domain([#mapping.fabric_memory_occurrence_ref<"
+        << occurrence(owner) << ">, #mapping.fabric_memory_occurrence_ref<"
+        << occurrence((owner + 1) % 3) << ">]) ";
+  }
+  out << "} }";
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(text, &context);
+  if (!module)
+    fail("cannot parse directed memory ring constraints");
+  const auto constraints = take(mapping::finalizeSpatialMappingConstraintSet(
+      *module->getOps<::mapping::ConstraintsSpatialOp>().begin(),
+      dataflow.view(), tech.view(), fabric.view(), store));
+  checkMemoryNeighborhood(freeze(constraints.view()), false, true);
+}
+
 void checkResidentClaims(bool temporal, bool thirdOwner, bool episode = false,
                          bool managerOnly = false) {
   using namespace loom;
@@ -762,6 +1009,8 @@ void checkResidentClaims(bool temporal, bool thirdOwner, bool episode = false,
 } // namespace
 
 void checkSpatialCorrectionMemoryClaims() {
+  checkMemoryNeighborhoods(false);
+  checkMemoryNeighborhoods(true);
   checkResidentClaims(false, false);
   checkResidentClaims(true, true);
   checkResidentClaims(false, false, true);
