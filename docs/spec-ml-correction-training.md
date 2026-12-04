@@ -315,7 +315,9 @@ paths and readable bytes so construction can identify them by digest.
 LoomML pins its source tree at import and compiles its Python modules from
 those bytes. Construction checks that the installation still matches before
 reusing or writing a record. Changes raise `ConstructionSourceError` and
-require a new process.
+require a new process. An installation with LoomML modules that have no
+source, such as a bytecode-only package, also raises it, because their code
+cannot be pinned.
 
 When a problem finishes, construction hard-links its root and verified
 start files into the shared pool. It then atomically publishes the record
@@ -338,6 +340,9 @@ start directory, or a legacy corpus with top-level manifests, publishes its
 receipt set through a separate pointer scoped to the corpus digest and replay
 identity. File data and staged directory entries are synced before the
 pointer changes, and the pointer's directory is synced after the change.
+Publication also syncs the entries of directories it creates, and a retry
+that finds its generation already current syncs the pointer's directory
+before reporting success.
 
 An identical publication keeps the current generation. A failed publisher
 removes its private staging directory when it can handle the failure.

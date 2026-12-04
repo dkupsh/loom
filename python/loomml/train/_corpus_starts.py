@@ -48,6 +48,17 @@ def _sync_directory(directory):
         os.close(descriptor)
 
 
+def _make_durable_directories(directory):
+    """Create a directory and its missing parents, syncing each new entry."""
+    missing = []
+    while not directory.is_dir():
+        missing.append(directory)
+        directory = directory.parent
+    for path in reversed(missing):
+        path.mkdir(exist_ok=True)
+        _sync_directory(path.parent)
+
+
 def _write_atomically(path, data, *, exclusive=False, sync=True, sync_directory=True):
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
@@ -106,7 +117,7 @@ def _sync_directories(directories):
 def publish_generation(directory, files, *, manifests=None, require_current=False,
                        durable_directories=()):
     """Publish a complete immutable generation under one atomic pointer."""
-    directory.mkdir(parents=True, exist_ok=True)
+    _make_durable_directories(directory)
     with (directory / ".publication.lock").open("a") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         current = current_publication(directory)
@@ -115,7 +126,10 @@ def publish_generation(directory, files, *, manifests=None, require_current=Fals
         if require_current and not compatible:
             raise ValueError("verify the corpus published in this directory")
         if compatible and _contains_files(current, files):
+            # An earlier attempt may have switched the pointer and then failed
+            # to sync its directory.
             _sync_directories(durable_directories)
+            _sync_directory(directory)
             return current
 
         publications = directory / _PUBLICATIONS
@@ -247,7 +261,7 @@ class StartLocation:
         start as soon as it verifies.
         """
         files = self.directory / _STARTS
-        files.mkdir(parents=True, exist_ok=True)
+        _make_durable_directories(files)
         name = start_name(root, data)
         _write_atomically(files / name, data, sync_directory=False)
         return name

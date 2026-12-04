@@ -19,7 +19,15 @@ def _read_sources():
             for path in _PACKAGE.rglob("*.py")}
 
 
+def _sourceless_modules():
+    # A legacy .pyc beside its package imports without source, so its code
+    # cannot be pinned. Bytecode under __pycache__ never imports without source.
+    return sorted(path.relative_to(_PACKAGE).as_posix() for path in _PACKAGE.rglob("*.pyc")
+                  if path.parent.name != "__pycache__")
+
+
 _SOURCES = _read_sources()
+_SOURCELESS = _sourceless_modules()
 _DIGEST = hashlib.sha256(json.dumps({
     path: hashlib.sha256(source).hexdigest() for path, source in _SOURCES.items()
 }, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
@@ -64,9 +72,13 @@ sys.meta_path.insert(0, _LoomSourceFinder())
 def construction_source_digest():
     """Return the pinned identity after checking that the installation still matches."""
     try:
+        sourceless = _SOURCELESS or _sourceless_modules()
         unchanged = _read_sources() == _SOURCES
     except OSError as error:
         raise ConstructionSourceError(f"cannot verify installed LoomML sources: {error}") from error
+    if sourceless:
+        raise ConstructionSourceError(
+            f"LoomML modules without source cannot be pinned: {', '.join(sourceless)}")
     if not unchanged:
         raise ConstructionSourceError("LoomML sources changed after import. Start a new process.")
     return _DIGEST
