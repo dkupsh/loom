@@ -395,6 +395,7 @@ Recipe fields are RLlib PPO settings, except the one marked as an extension:
 | `grad_clip`, `grad_clip_by` | 40, `global_norm` |
 | `batch_mode` | `complete_episodes` |
 | `rollout_fragment_length` | 64, the minimum steps per env-runner sample |
+| `sample_timeout_s` | none, required: the driver waits for every sample call, see [Sampling](#sampling) |
 | `train_batch_size_per_learner` | 8192 |
 | `minibatch_size` | 4096 |
 
@@ -573,9 +574,86 @@ error.
 
 The collective timeout bounds how long a learner waits in a collective for
 a peer that stalls without failing. A stall in which no learner fails and
-none waits in a collective is bounded only by Tune's wall-clock budget,
+none waits in a collective ends only through Tune's wall-clock budget,
 `TuneConfig.time_budget_s`. Without it, such a stall can wait
 indefinitely, so `fit_correction_run` requires the budget.
+
+The budget bounds when Tune starts shutdown, not when `fit` returns. Tune
+checks the budget once per controller step, after that step's driver work,
+independent of trial results. A blocking driver callback, such as
+checkpoint verification, delays the check, and the estimate below excludes
+time spent in such callbacks. Once the budget expires, Tune requests a stop
+for every running trial. The budget does not distinguish a stall from
+healthy work that is slower than the budget; both are interrupted. Tune
+then performs a blocking final sync of the experiment state and result
+files to storage before it cleans up trial actors. The stop runs on the
+trial actor after its current call, so a stalled iteration never reaches
+it. Tune force-kills a trial actor that has not stopped 10 seconds after
+the request, and waits at most that long in its final cleanup. A budget
+stop does not report trial completion to callbacks, so the W&B callback
+never signals its logging actor to finish. Its experiment end waits the
+tracker's full `timeout` for that actor and then kills it without finishing
+the W&B run. History confirmation then takes up to another `timeout`. A
+budget stop therefore returns within roughly the budget, plus the final
+storage sync, plus 10 seconds, plus twice the tracker timeout. A restored
+experiment keeps the budget that remained when it was last saved.
+
+The budget is only a stall safeguard. `fit_correction_run` requires
+`RunConfig.stop` as a non-empty dict of metric thresholds, such as a
+training iteration count, and raises `TrainingRunStopCriterionError` for a
+`Stopper`, a callable, or no criterion. That criterion must end the run
+before the budget expires. With Tune's dict semantics, the criterion is met
+when any threshold is reached, `result[metric] >= threshold`, in the
+flattened result.
+`restore_correction_tuner` refuses an experiment saved with any other stop,
+which Tune records as an empty criterion; start a new run instead.
+
+Tune owns the stop decision: it decides on each result before any callback
+sees it, and marks the result done when it stops the trial. Tune also
+stops a trial on a result that the trainable or an RLlib callback reports
+as done, whether or not the criterion is met. `fit_correction_run` places a
+criterion stop capture before every other callback. When Tune stops an
+attempt on a result that meets the criterion, as that result reached Tune,
+the capture writes the result's training iteration to Tune's trial, so
+later callbacks that rewrite the result cannot create or erase it. Tune
+saves the iteration in the same experiment state as the trial status and
+last result. The capture uses Tune's threshold comparison on the
+available metrics. A missing metric or one reported as `None` leaves its
+threshold unmet, and any other satisfied threshold still counts. The
+capture sets the attribute to `None` when an attempt starts or fails, so
+a retry must satisfy the criterion again. The attribute identifies a
+tracked trial as soon as its first attempt starts.
+
+The tracker receipt certifies that Tune stopped the trial's final attempt
+on its criterion at the stopping iteration, that the W&B history ends
+there, and that the run record includes the latest checkpoint Tune saved
+by that iteration. The tracker state and the run record are saved apart
+from the trial. An inconsistency raises `TrainingRunRecordError` and
+prevents receipt publication. A terminated trial without a
+stopping iteration, such as one stopped by the budget, by a done result
+below the criterion, or skipped unfinished at restore, fails with
+`TrainingRunBudgetStopError`, which names the last training iteration and
+the criterion, and gets no receipt.
+
+The budget never stops a trial on its criterion, but a budget stop that
+comes after Tune's decision in the same session, for instance during the
+final save, can still qualify for a receipt. On restore, only a trial saved
+as terminated keeps its stopping iteration. Preflight replaces the
+experiment snapshot if it contains other trials with stopping iterations,
+clearing those iterations before Tune applies its resume flags or budget.
+A skipped trial or one stopped before its actor starts therefore has no
+stopping iteration.
+
+Before Tune reads any resume flag or budget, `restore_correction_tuner`
+treats a saved run as tracked when its saved callbacks include the run
+record callback or a previously started trial carries the attribute. A
+tracked run must restore the capture as the first callback and exactly
+one run record callback. After a trial starts, its attribute lets
+preflight detect callbacks overwritten by a run of the same name and path.
+
+After a budget stop the tracker usually fails first with
+`CorrectionTrackerDeliveryError`: W&B commits a row at the next step or at
+finish, so the unfinished W&B run lacks the last reported iteration.
 
 The host memory budget, `LEARNER_HOST_MEMORY`, guards the host memory of a
 learner batch. Before any shard is serialized, the driver projects the
@@ -786,6 +864,22 @@ learner uses the original mask for the outcome channels, including on a rank
 with an all-padding minibatch. RLlib's
 trained-transition counters, including the iteration stopping threshold,
 count only those valid rows.
+
+The driver waits for every sample call. The recipe sets RLlib's
+`sample_timeout_s` to none, and a finite value raises
+`CorrectionSampleTimeoutError` in validation. RLlib discards the episodes
+of a call that misses its timeout, although the runner still completes the
+call. A call returns at least `rollout_fragment_length` steps of whole
+episodes. Steps can take about a second each, so a call can outlast RLlib's
+60-second default, and an iteration whose calls all miss the timeout
+updates nothing. Resuming a checkpoint or Tune trial whose saved config has
+a finite `sample_timeout_s` raises the same error; start a new run instead.
+
+`fit_correction_run` is the supported training entry point. A runner that
+stalls without failing ends through its required Tune wall-clock budget
+and the shutdown that follows, as in [Learner Memory](#learner-memory). A
+direct `CorrectionPPO.train()` call has no wall-clock bound, and a stalled
+runner can block it indefinitely.
 
 An episode that shutdown, an actor crash, or a tail `InternalError` discards
 never reaches a learner. The algorithm owns a checkpointable reservation

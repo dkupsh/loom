@@ -64,6 +64,29 @@ def require_matching_sampling_identity(expected, saved):
         raise ValueError("checkpoint sampling seal differs from the running seal")
 
 
+class CorrectionSampleTimeoutError(ValueError):
+    """A correction run would let RLlib drop the episodes of late sample calls."""
+
+
+def require_untimed_sampling(sample_timeout_s, *, saved):
+    """Refuse an RLlib sample timeout in a new or a saved correction run.
+
+    RLlib drops the episodes of a call that misses the timeout, while the
+    runner still completes it. A saved run with a timeout is not resumed.
+    """
+    if sample_timeout_s is None:
+        return
+    if saved:
+        raise CorrectionSampleTimeoutError(
+            f"the saved correction run sets sample_timeout_s={sample_timeout_s!r}, which drops "
+            "late sample calls; start a new run instead of resuming it"
+        )
+    raise CorrectionSampleTimeoutError(
+        "correction sampling waits for every sample call: sample_timeout_s must be None, "
+        f"not {sample_timeout_s!r}; Tune's time_budget_s ends a stalled run"
+    )
+
+
 def adopt_sampling_source(identity, directory):
     binding = parse_sampling_identity(identity)
     corpus = CorrectionCorpus.open(directory)

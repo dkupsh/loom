@@ -30,7 +30,12 @@ from loomml.train import _corpus_codec as codec
 
 from .curriculum_callbacks import COMPONENT_CURRICULUM
 from .cursors import COMPONENT_EPISODE_CURSORS
-from .sampling import parse_sampling_identity, require_matching_sampling_identity
+from .sampling import (
+    CorrectionSampleTimeoutError,
+    parse_sampling_identity,
+    require_matching_sampling_identity,
+    require_untimed_sampling,
+)
 
 
 COMPONENT_TRAINING_STATE = "correction_training_state"
@@ -379,6 +384,7 @@ def _verify_checkpoint_states(root, files, seal, config, weights_digest, *, resu
         raise CorrectionCheckpointError("checkpoint learner weights differ from the published identity")
     learner_state = decoded[learner]
     if resume:
+        require_untimed_sampling(saved_config["sample_timeout_s"], saved=True)
         _require_resume_state(learner_state)
     return saved_config, weights, learner_state
 
@@ -416,7 +422,7 @@ def require_correction_checkpoint(path, filesystem=None, *, config=None, blob_st
         except BaseException:
             directory.cleanup()
             raise
-    except CorrectionCheckpointError:
+    except (CorrectionCheckpointError, CorrectionSampleTimeoutError):
         raise
     except Exception as error:
         raise CorrectionCheckpointError(f"cannot verify correction checkpoint: {error}") from error

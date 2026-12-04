@@ -81,6 +81,7 @@ from .sampling import (
     require_sampling_curriculum,
     require_sampling_identity,
     require_sampling_source,
+    require_untimed_sampling,
     rollout_fragment,
     runner_memory,
     sampling_identity_metadata,
@@ -668,6 +669,7 @@ class CorrectionPPOConfig(PPOConfig):
             gym_env_vectorize_mode="sync",
             batch_mode="complete_episodes",
             rollout_fragment_length=64,
+            sample_timeout_s=None,
         )
         self.learners(
             add_default_connectors_to_learner_pipeline=False,
@@ -768,6 +770,7 @@ class CorrectionPPOConfig(PPOConfig):
         super().validate()
         if self.in_evaluation:
             return
+        require_untimed_sampling(self.sample_timeout_s, saved=False)
         if (
             self.env_runner_cls is None
             or not issubclass(self.env_runner_cls, CorrectionEnvRunner)

@@ -10,7 +10,8 @@ from typing import TYPE_CHECKING
 
 from ray import tune
 from ray.tune.experiment import Trial
-from ray.tune.result import TRAINING_ITERATION
+from ray.tune.result import DONE, TRAINING_ITERATION
+from ray.tune.utils import flatten_dict
 
 from loomml._core.correction import ArtifactRootReference, ArtifactStore
 from loomml.train import _corpus_codec as codec
@@ -26,6 +27,77 @@ if TYPE_CHECKING:
 
 class TrainingRunRecordError(ValueError):
     """The run record or its checkpoint lineage could not be published."""
+
+
+class TrainingRunStopCriterionError(TrainingRunRecordError):
+    """A correction run's stop criterion is not a non-empty dict of metric thresholds."""
+
+
+class TrainingRunBudgetStopError(TrainingRunRecordError):
+    """The run ended, usually at Tune's time budget, before its stop criterion stopped it."""
+
+
+def require_stop_criterion(stop):
+    """Require Tune's dict form of the stop criterion, the one way a correction run ends."""
+    if (
+        type(stop) is not dict or not stop
+        or any(type(key) is not str or type(value) not in (int, float) for key, value in stop.items())
+    ):
+        raise TrainingRunStopCriterionError(
+            "correction training requires RunConfig.stop as a non-empty dict of "
+            f"metric thresholds, not {stop!r}"
+        )
+
+
+# Training iteration of the result Tune stopped the trial on by its
+# criterion. The capture sets the attribute to None at the start of every
+# attempt, so it also identifies a tracked trial.
+_CRITERION_STOP = "correction_criterion_stop"
+
+
+class _CriterionStopCapture(tune.Callback):
+    """Record the training iteration at which Tune stopped a trial attempt by its criterion.
+
+    It must be the first callback: Tune decides on a result before any
+    callback sees it, and later callbacks may rewrite the result.
+    """
+
+    def on_trial_result(self, *, trial, result, **kwargs):
+        if not result[DONE]:
+            return
+        # Tune's own threshold rule, without its done short-circuit. A
+        # missing or None metric does not meet its threshold.
+        available = {
+            key: value for key, value in flatten_dict(result).items()
+            if key != DONE and value is not None
+        }
+        if trial.should_stop(available):
+            self._save(trial, result[TRAINING_ITERATION])
+
+    def on_trial_start(self, *, trial, **kwargs):
+        self._save(trial, None)
+
+    on_trial_error = on_trial_recover = on_trial_start
+
+    def _save(self, trial, iteration):
+        setattr(trial, _CRITERION_STOP, iteration)
+        trial.invalidate_json_state()
+
+
+def require_tracked_restore(callbacks, saved_trials):
+    """Require the saved capture and recorder when restoring a tracked run.
+
+    `saved_trials` are the decoded trial states of the experiment snapshot.
+    """
+    callbacks = list(callbacks or ())
+    recorder_count = sum(isinstance(callback, _TrainingRunRecordCallback) for callback in callbacks)
+    if not recorder_count and not any(_CRITERION_STOP in trial for trial in saved_trials):
+        return
+    if recorder_count != 1 or not isinstance(callbacks[0], _CriterionStopCapture):
+        raise TrainingRunRecordError(
+            "the saved tracked correction run lacks its criterion stop capture and run "
+            "record callbacks; start a new run"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,10 +332,34 @@ class _TrainingRunRecordCallback(tune.Callback):
         if self._checkpoint_failure is not None:
             raise TrainingRunRecordError(f"checkpoint append failed: {self._checkpoint_failure}")
         if len(trials) == 1 and trials[0].status == Trial.TERMINATED:
+            trial, = trials
+            stop = getattr(trial, _CRITERION_STOP, None)
+            if stop is None:
+                iteration = trial.last_result.get(TRAINING_ITERATION, 0)
+                raise TrainingRunBudgetStopError(
+                    f"the run ended after training iteration {iteration} before its stop criterion "
+                    f"{trial.stopping_criterion} stopped it, as when the time budget stops a "
+                    "stalled or slow run"
+                )
             receipt = self.tracker.receipt
             if receipt is None:
                 raise TrainingRunRecordError("run record has no verified tracker receipt")
             record = TrainingRunRecord._read(self.path)
+            # The tracker state and the record may be saved apart from the trial.
+            if not receipt.history or receipt.history[-1].last_iteration != stop:
+                raise TrainingRunRecordError(
+                    f"the tracked history does not end at training iteration {stop}, "
+                    "where Tune stopped the run"
+                )
+            checkpoint = trial.latest_checkpoint_result
+            saved = checkpoint.metrics[TRAINING_ITERATION] if checkpoint is not None else None
+            lineage = record.checkpoint_lineage
+            recorded = lineage[-1].training_iteration if lineage else None
+            if recorded != saved:
+                raise TrainingRunRecordError(
+                    f"the recorded checkpoint iteration {recorded} does not match Tune's "
+                    f"checkpoint lineage at the stopping iteration {stop} (latest checkpoint: {saved})"
+                )
             replace(record, tracker_receipt=receipt).write(self.path)
 
     def get_state(self):
