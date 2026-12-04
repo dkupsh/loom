@@ -41,9 +41,11 @@ from ray.rllib.core.columns import Columns
 from ray.rllib.core.learner.learner_group import LearnerGroup
 from ray.rllib.core.rl_module.apis import ValueFunctionAPI
 from ray.rllib.core.rl_module.rl_module import RLModule, RLModuleSpec
+from ray.rllib.env.env_runner_group import EnvRunnerGroup
 from ray.rllib.execution import rollout_ops
 from ray.rllib.execution.rollout_ops import UnretiredSampleCallsError, synchronous_parallel_sample
 from ray.rllib.evaluation.postprocessing import Postprocessing
+from ray.rllib.utils import actor_manager
 from ray.rllib.utils.actor_manager import (
     FaultTolerantActorManager,
     RemoteCallResults,
@@ -395,6 +397,12 @@ def check_seal(config, directory, environment_config, other_config, binding):
         config.copy().env_runners(sample_timeout_s=600).validate,
         sampling.CorrectionSampleTimeoutError,
     )
+    # A checkpoint's config state drops a deprecated -1, and None would read
+    # as an unrecorded mode, so the sampling mode must be a bool.
+    for mode in (-1, None, 1):
+        assert "must be a bool" in expect_refusal(
+            config.copy().env_runners(continuous_sampling=mode).validate
+        )
     expect_refusal(config.copy().environment("CartPole-v1").build_learner_group)
     unchecked_start = config.copy().rl_module(rl_module_spec=RLModuleSpec(
         module_class=ActorWithTestValues, load_state_path="unchecked-module",
@@ -970,6 +978,11 @@ def check_partial_batch_refusal(config, storage, checkpoint, weights):
             lambda: require_correction_checkpoint(checkpoint, config=switched, resume=True),
             CorrectionCheckpointError,
         )
+        unrecorded = {key: value for key, value in switched.items() if key != "continuous_sampling"}
+        assert "does not record its sampling mode" in expect_refusal(
+            lambda: require_correction_checkpoint(checkpoint, config=unrecorded, resume=True),
+            CorrectionCheckpointError,
+        )
         cursor_state = {"run_seed": config.seed, "next_indices": [1, 3]}
         algo.episode_cursors.set_state(cursor_state)
         curriculum_state = algo.curriculum_state.get_state()
@@ -1059,8 +1072,6 @@ class SampleEvent(Enum):
     FAIL = auto()
     # (RAISE,): the fetch fails without retiring a call.
     RAISE = auto()
-    # (WAIT,): the fetch waits its whole timeout and nothing returns.
-    WAIT = auto()
 
 
 class ScriptedClock:
@@ -1113,9 +1124,6 @@ class ScriptedRunnerGroup:
         event, *args = self.events.pop(0)
         if event is SampleEvent.RAISE:
             raise RuntimeError("scripted driver-side fetch failure")
-        if event is SampleEvent.WAIT:
-            self.clock.sleep(timeout_seconds)
-            return []
         worker = args[0]
         ordinal = self.in_flight.pop((worker, tags))
         if event is SampleEvent.FAIL:
@@ -1124,34 +1132,58 @@ class ScriptedRunnerGroup:
         return [(worker, ([ScriptedSample(worker, ordinal, args[1])], None))]
 
 
-class SubmissionHandle:
-    """Actor handle whose `apply.remote` submits, or fails, without Ray."""
+class ScriptedCall:
+    """A submitted call, hashable like the ObjectRef it stands in for."""
 
-    def __init__(self, fails):
-        self.fails = fails
+    def __init__(self, outcome):
+        self.outcome = outcome
+
+
+class ScriptedActorHandle:
+    """Actor handle whose calls resolve to `outcome` through `ScriptedRay`.
+
+    An exception `outcome` is raised when the call's result is fetched, and a
+    `submission_error` fails the submission itself.
+    """
+
+    def __init__(self, outcome=None, submission_error=None):
+        self.outcome, self.submission_error = outcome, submission_error
         self.apply = SimpleNamespace(remote=self.submit)
 
     def submit(self, func, **kwargs):
-        if self.fails:
-            raise RuntimeError("scripted submission failure")
-        return object()
+        if self.submission_error is not None:
+            raise self.submission_error
+        return ScriptedCall(self.outcome)
+
+
+class ScriptedRay:
+    """Stands in for Ray inside the actor manager; every call is ready at once."""
+
+    @staticmethod
+    def wait(calls, *, num_returns, timeout, fetch_local):
+        return list(calls), []
+
+    @staticmethod
+    def get(call):
+        if isinstance(call.outcome, BaseException):
+            raise call.outcome
+        return call.outcome
 
 
 def check_continuous_dispatch():
-    RETURN, FAIL, RAISE, WAIT = SampleEvent
+    RETURN, FAIL, RAISE = SampleEvent
 
-    def sample(group, quota):
-        with patch.object(rollout_ops, "time", group.clock):
+    def sample(worker_set, clock, quota=10):
+        with patch.object(rollout_ops, "time", clock):
             return synchronous_parallel_sample(
-                worker_set=group, max_env_steps=quota, sample_timeout_s=None, continuous=True,
-                _uses_new_env_runners=True,
+                worker_set=worker_set, max_env_steps=quota, sample_timeout_s=None,
+                continuous=True, _uses_new_env_runners=True,
             )
 
-    def expect_sample_error(group, error_type):
+    def expect_sample_error(worker_set, clock, error_type):
         try:
-            sample(group, 10)
+            sample(worker_set, clock)
         except error_type as error:
-            assert group.events == [], group.events
             return error
         raise AssertionError(f"the sample must raise {error_type.__name__}")
 
@@ -1161,7 +1193,7 @@ def check_continuous_dispatch():
     group = ScriptedRunnerGroup((1, 2), (
         (RETURN, 1, 4), (RETURN, 1, 4), (RETURN, 1, 2), (RETURN, 2, 4),
     ))
-    samples = sample(group, 10)
+    samples = sample(group, group.clock)
     assert group.issued == [1, 2, 1, 1]
     assert [(e.ordinal, e.worker) for e in samples] == [(0, 1), (0, 2), (1, 1), (2, 1)]
 
@@ -1170,26 +1202,41 @@ def check_continuous_dispatch():
     group = ScriptedRunnerGroup((1, 2), (
         (RETURN, 1, 4), (RAISE,), (RAISE,), (RAISE,), (RETURN, 2, 4), (RETURN, 1, 4),
     ))
-    error = expect_sample_error(group, RuntimeError)
-    assert not isinstance(error, UnretiredSampleCallsError) and group.in_flight == {}, error
+    error = expect_sample_error(group, group.clock, RuntimeError)
+    assert not isinstance(error, UnretiredSampleCallsError), error
+    assert group.events == [] and group.in_flight == {}, (group.events, group.in_flight)
 
-    # One runner fails during cleanup while the other's call is still in
-    # flight when the deadline expires; the error names only the latter.
-    group = ScriptedRunnerGroup((1, 2), ((RETURN, 1, 4), (RAISE,), (FAIL, 2), (WAIT,)))
-    error = expect_sample_error(group, UnretiredSampleCallsError)
+    # Through the runner group and its actor manager: runner 0 returns,
+    # fetching runner 1's result fails on the driver, and runner 2 has died.
+    # Each fetch retires every call it processes before raising, so cleanup
+    # retries only runner 1's call until the deadline and names it alone.
+    manager = FaultTolerantActorManager([
+        ScriptedActorHandle(([ScriptedSample(0, 0, 4)], None)),
+        ScriptedActorHandle(OSError("scripted driver-side fetch failure")),
+        ScriptedActorHandle(ray.exceptions.RayActorError()),
+    ], max_remote_requests_in_flight_per_actor=1)
+    runners = object.__new__(EnvRunnerGroup)
+    runners._worker_manager, runners._local_env_runner = manager, None
+    runners._ignore_ray_errors_on_env_runners = True
+    with (
+        patch.object(actor_manager, "ray", ScriptedRay),
+        patch.object(rollout_ops, "_CONTINUOUS_CLEANUP_S", 0.3),
+    ):
+        error = expect_sample_error(runners, ScriptedClock(), UnretiredSampleCallsError)
     assert "1 sample calls" in str(error) and str(error).endswith("EnvRunners [1]"), error
-    assert isinstance(error.__context__, RuntimeError)
+    assert isinstance(error.__context__, OSError)
+    assert manager.healthy_actor_ids() == [0, 1]
 
     # Once every runner has failed, the sample holds what returned, below the quota.
     group = ScriptedRunnerGroup((1, 2), ((RETURN, 1, 3), (FAIL, 2), (FAIL, 1)))
-    samples = sample(group, 10)
+    samples = sample(group, group.clock)
     assert group.issued == [1, 2, 1]
     assert [(e.ordinal, e.worker, e.rows) for e in samples] == [(0, 1, 3)]
 
     # A submission that raises leaves the calls submitted before it tracked,
     # so the cleanup above still owns them.
     manager = FaultTolerantActorManager(
-        [SubmissionHandle(fails=False), SubmissionHandle(fails=True)],
+        [ScriptedActorHandle(), ScriptedActorHandle(submission_error=RuntimeError("submission"))],
         max_remote_requests_in_flight_per_actor=1,
     )
     try:

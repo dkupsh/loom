@@ -54,6 +54,8 @@ def fit_correction_run(config, *, run_config, time_budget_s, record_path, tracke
             or not math.isfinite(time_budget_s) or time_budget_s <= 0):
         raise ValueError("correction training requires a finite, positive wall-clock time budget")
     require_stop_criterion(run_config.stop)
+    # Validate before the record or Tune saves the config.
+    config.validate()
     record_path = Path(record_path).resolve()
     record = TrainingRunRecord.from_config(
         config, run_name=tracker.name, tracker_project=tracker.project,

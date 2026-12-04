@@ -785,8 +785,10 @@ sampler, which requires `sample_timeout_s` to be none and
 records `continuous_sampling`. Resuming a checkpoint or Tune trial whose
 saved config lacks it, because it was saved before the recipe recorded the
 sampling mode, is refused; start a new run instead. A resume whose
-effective config selects the other mode is refused before any state is
-restored, so a run keeps the mode it sampled with.
+effective config lacks the mode or selects the other one is refused before
+any state is restored, so a run keeps the mode it sampled with. Config
+validation accepts only a bool `continuous_sampling`, and a tracked run
+validates its config before writing its record or handing it to Tune.
 
 Each sampling call owns its sample requests: they carry a tag unique to the
 call, and the actor manager tracks each request as soon as it is submitted,
@@ -794,32 +796,34 @@ so a submission that raises leaves the earlier ones tracked. A call that
 meets its quota or loses every runner has no request in flight when it
 returns. A call that an exception ends waits a bounded time for its
 requests in flight to return or fail and discards their results, retrying a
-failed fetch within that time. If a request is still in flight when the
-wait ends, the call raises `UnretiredSampleCallsError` naming the runners
-that the actor manager still tracks a request for, chained to the original
-exception. No
-reply counts toward another call's quota. The row quota counts the rows of
-the returned episodes, while the sampling metrics of every returned call
-count once, separately from the quota. Refilling ends when the quota is met
-or when no call is in flight. A runner that fails receives no further call,
-so once every runner has failed, the sampler hands over the episodes it
-holds, which may be fewer rows than the quota or none. Runner exhaustion is
-not a separate shortage: the learner group's rule decides whether the
-handed-over batch is short. It refuses fewer episodes than learners before
-any learner starts, so an update may train on fewer rows than the quota,
-and PPO returns without an update when no runner returns an episode.
-Episodes carry no stamp of the weights that acted them, so every returned
-row counts toward the quota. A rule that marks returned episodes stale
-against a digest of the learners' weights read at the start of the attempt
-composes on the same terms: the quota counts only rows of current episodes,
-a runner that returns a stale episode receives no further call in that
-attempt while the other runners keep refilling, and once the quota is met
-or no runner is left issuing, the sampler hands every returned episode,
-stale ones included, to the learner group, which drops and counts the stale
-ones. The group's shortage rule and skip path then decide the attempt; the
-sampler adds no retry, wait, or shortage type of its own. Because every
-call has returned or failed before the sampler returns, no call is in
-flight while the training step installs weights.
+failed fetch within that time. A fetch retires every request it processes
+and raises a driver-side failure only after processing the others, so only
+the requests whose results cannot be fetched stay in flight. If a request
+is still in flight when the wait ends, the call raises
+`UnretiredSampleCallsError` naming the runners that the actor manager still
+tracks a request for, chained to the original exception. No reply counts
+toward another call's quota. The row quota counts the rows of the returned
+episodes, while the sampling metrics of every returned call count once,
+separately from the quota. Refilling ends when the quota is met or when no
+call is in flight. A runner that fails receives no further call, so once
+every runner has failed, the sampler hands over the episodes it holds,
+which may be fewer rows than the quota or none. Runner exhaustion is not a
+separate shortage: the learner group's rule decides whether the handed-over
+batch is short. It refuses fewer episodes than learners before any learner
+starts, so an update may train on fewer rows than the quota, and PPO
+returns without an update when no runner returns an episode. Episodes carry
+no stamp of the weights that acted them, so every returned row counts
+toward the quota. A rule that marks returned episodes stale against a
+digest of the learners' weights read at the start of the attempt composes
+on the same terms: the quota counts only rows of current episodes, a runner
+that returns a stale episode receives no further call in that attempt while
+the other runners keep refilling, and once the quota is met or no runner is
+left issuing, the sampler hands every returned episode, stale ones
+included, to the learner group, which drops and counts the stale ones. The
+group's shortage rule and skip path then decide the attempt; the sampler
+adds no retry, wait, or shortage type of its own. Because every call has
+returned or failed before the sampler returns, no call is in flight while
+the training step installs weights.
 
 Each slot's root draws form one stream keyed by its local episode index, so
 the root at a given slot and index depends only on that index and the stage

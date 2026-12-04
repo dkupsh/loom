@@ -99,8 +99,12 @@ def require_resumable_sampling(saved_config, restore_config=None):
             "the saved correction run predates its recorded sampling mode; "
             "start a new run instead of resuming it"
         )
+    if restore_config is None:
+        return
+    if "continuous_sampling" not in restore_config:
+        raise ValueError("the correction resume config does not record its sampling mode")
     saved_mode = saved_config["continuous_sampling"]
-    if restore_config is not None and restore_config.get("continuous_sampling") != saved_mode:
+    if restore_config["continuous_sampling"] != saved_mode:
         raise ValueError(
             f"the saved correction run sampled with continuous_sampling={saved_mode}; "
             "resume it under the same sampling mode"
