@@ -756,12 +756,36 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeApplicationGraphProvider(
                     spatialMemoryOccurrenceSupplyFailureKindSpelling(
                         admission->memoryFailure);
                 fields["disposition"] =
-                    admission->disposition ==
-                            ::loom::pnr::SpatialRootSupplyDisposition::
-                                ProvenInfeasible
-                        ? "proven_infeasible"
-                        : "admissible";
+                    ::loom::pnr::spatialRootSupplyDispositionSpelling(
+                        admission->disposition);
               });
+          if (admission->disposition ==
+              ::loom::pnr::SpatialRootSupplyDisposition::
+                  MemoryAssignmentBudgetExceeded) {
+            // An undecided candidate is neither admitted nor rejected, so the
+            // generator result cannot claim a complete frontier.
+            rememberIncomplete(
+                CandidateGeneratorIncompleteReason::ProofNotEstablished);
+            ::loom::mapping_debug::emit(
+                ::loom::mapping_debug::Level::Summary,
+                ::loom::mapping_debug::Stage::TechMapping,
+                ::loom::mapping_debug::Event::MappingFailure,
+                [&](llvm::json::Object &fields) {
+                  fields["failure_scope"] = "root_supply_admission";
+                  fields["closure_status"] = "proof_not_established";
+                  fields["tech_mapping"] =
+                      formatArtifactIdentityHex(candidate.artifact);
+                  fields["memory_demand_count"] = admission->memoryDemandCount;
+                  fields["memory_assignment_attempts"] =
+                      admission->memoryAssignmentAttempts;
+                  fields["memory_supply_failure"] = ::loom::mapping::
+                      spatialMemoryOccurrenceSupplyFailureKindSpelling(
+                          admission->memoryFailure);
+                  fields["diagnostic"] = admission->diagnostic;
+                });
+            return ::loom::mapping::TechMappingCandidateEnumerationControl::
+                Continue;
+          }
           if (admission->disposition ==
               ::loom::pnr::SpatialRootSupplyDisposition::ProvenInfeasible) {
             ++rootSupplyRejections;

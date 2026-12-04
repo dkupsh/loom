@@ -193,6 +193,18 @@ techMappingInterruptionStageSpelling(TechMappingInterruptionStage stage) {
   llvm_unreachable("unknown Tech Mapping interruption stage");
 }
 
+llvm::StringRef incompleteTechMappingGenerationReasonSpelling(
+    IncompleteTechMappingGenerationReason reason) {
+  switch (reason) {
+  case IncompleteTechMappingGenerationReason::ProofNotEstablished:
+    return "proof_not_established";
+  case IncompleteTechMappingGenerationReason::
+      MemoryOccurrenceAssignmentBudgetExceeded:
+    return "memory_occurrence_assignment_budget_exceeded";
+  }
+  llvm_unreachable("unknown incomplete Tech Mapping reason");
+}
+
 TechMappingGenerationOutcome
 generateTechMappings(const TechMappingGenerationInputs &inputs) {
   const ExecutionResourceTracker resources;
@@ -215,6 +227,7 @@ generateTechMappings(const TechMappingGenerationInputs &inputs) {
         mapping_debug::ClosureStatus::Internal;
     std::uint64_t publicationCount = 0;
     const TechMappingInterruptionSnapshot *interruption = nullptr;
+    std::optional<IncompleteTechMappingGenerationReason> incompleteReason;
     std::visit(
         [&](const auto &result) {
           using Result = std::decay_t<decltype(result)>;
@@ -230,6 +243,7 @@ generateTechMappings(const TechMappingGenerationInputs &inputs) {
           } else if constexpr (std::is_same_v<
                                    Result, IncompleteTechMappingGeneration>) {
             status = mapping_debug::ClosureStatus::ProofNotEstablished;
+            incompleteReason = result.reason;
           } else if constexpr (std::is_same_v<
                                    Result, InterruptedTechMappingGeneration>) {
             status = mapping_debug::ClosureStatus::CancelledOrTimeout;
@@ -246,6 +260,10 @@ generateTechMappings(const TechMappingGenerationInputs &inputs) {
         mapping_debug::Event::InvocationEnd, [&](llvm::json::Object &fields) {
           fields["closure_status"] =
               mapping_debug::closureStatusSpelling(status);
+          if (incompleteReason)
+            fields["incomplete_reason"] =
+                incompleteTechMappingGenerationReasonSpelling(
+                    *incompleteReason);
           fields["candidate_publications"] = publicationCount;
           fields["match_row_attempts"] = accounting.matchRowAttempts;
           fields["match_row_first_visits"] = accounting.matchRowFirstVisits;
@@ -348,6 +366,11 @@ generateTechMappings(const TechMappingGenerationInputs &inputs) {
     outcome.feedback = std::move(search.feedback);
     return finish(TechMappingGenerationOutcome(std::move(outcome)));
   }
+  if (search.memoryAssignmentBudgetExceeded)
+    return finish(TechMappingGenerationOutcome(IncompleteTechMappingGeneration{
+        IncompleteTechMappingGenerationReason::
+            MemoryOccurrenceAssignmentBudgetExceeded,
+        accounting, std::move(search.feedback)}));
   for (const auto &cover : search.covers) {
     if (inputs.executionControl.stopRequested()) {
       auto outcome =
@@ -447,6 +470,12 @@ enumerateTechMappingCandidates(
             TechMappingInterruptionStage::CoverSearch, accounting, std::nullopt,
             search.covers.empty() ? domain->actors.size() : 0, 0, resources),
         std::move(search.feedback)};
+  // A memory-occurrence budget stop leaves the stream incomplete without an
+  // infeasibility proof; no partial cover list is visited.
+  if (search.memoryAssignmentBudgetExceeded)
+    return TechMappingCandidateEnumerationResult{
+        TechMappingGenerationTermination::SemanticLimitReached, accounting, 0,
+        std::nullopt, std::move(search.feedback)};
   std::set<ArtifactRootReference, decltype(&artifactRootReferenceLess)> seen(
       artifactRootReferenceLess);
   std::uint64_t visited = 0;

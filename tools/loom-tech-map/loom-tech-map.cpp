@@ -232,7 +232,16 @@ outcomeReport(const loom::mapping::TechMappingGenerationOutcome &outcome,
     llvm::json::Object result;
     result["status"] = "incomplete";
     result["classification"] = "incomplete";
-    result["reason"] = "proof-not-established";
+    switch (incomplete->reason) {
+    case loom::mapping::IncompleteTechMappingGenerationReason::
+        ProofNotEstablished:
+      result["reason"] = "proof-not-established";
+      break;
+    case loom::mapping::IncompleteTechMappingGenerationReason::
+        MemoryOccurrenceAssignmentBudgetExceeded:
+      result["reason"] = "memory-occurrence-assignment-budget-exceeded";
+      break;
+    }
     result["accounting"] = accounting(incomplete->accounting);
     appendFeedback(result, incomplete->feedback);
     return result;

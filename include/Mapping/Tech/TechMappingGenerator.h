@@ -115,9 +115,18 @@ struct ProvenInfeasibleTechMapping final {
   TechMappingGenerationFeedback feedback = {};
 };
 
+/// Neither reason is an infeasibility proof.
+/// MemoryOccurrenceAssignmentBudgetExceeded records that one exact
+/// memory-occurrence supply check stopped at
+/// spatialMemoryOccurrenceAssignmentTrialBudget; the invocation then stops and
+/// publishes no candidate.
 enum class IncompleteTechMappingGenerationReason : std::uint8_t {
   ProofNotEstablished,
+  MemoryOccurrenceAssignmentBudgetExceeded,
 };
+
+llvm::StringRef incompleteTechMappingGenerationReasonSpelling(
+    IncompleteTechMappingGenerationReason reason);
 
 struct IncompleteTechMappingGeneration final {
   IncompleteTechMappingGenerationReason reason;

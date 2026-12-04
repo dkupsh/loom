@@ -473,11 +473,15 @@ materializeMapping(const ::dataflow::CanonicalDataflowProgramView &dataflow,
         std::move(retained), FuReverseSynthesisFailure::CancelledOrTimeout,
         "TechMapping was interrupted before coverage closure"};
   }
-  if (std::holds_alternative<::loom::mapping::IncompleteTechMappingGeneration>(
-          outcome))
+  if (const auto *incomplete =
+          std::get_if<::loom::mapping::IncompleteTechMappingGeneration>(
+              &outcome))
     return MappingMaterializationAttempt{
         std::nullopt, FuReverseSynthesisFailure::MappingIncomplete,
-        "TechMapping did not establish complete coverage"};
+        "TechMapping did not establish complete coverage: " +
+            ::loom::mapping::incompleteTechMappingGenerationReasonSpelling(
+                incomplete->reason)
+                .str()};
   if (const auto *invalid =
           std::get_if<::loom::mapping::InvalidTechMappingGeneration>(&outcome))
     return failure(FuReverseSynthesisFailure::MappingInvalid,

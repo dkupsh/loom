@@ -126,20 +126,37 @@ deriveSpatialMemoryOccurrenceDemands(
     const ::dataflow::CanonicalDataflowProgramView &dataflow,
     const ::loom::fabric::FabricArtifactView &fabric);
 
+/// Every failure kind except AssignmentSearchBudgetExceeded is an
+/// infeasibility proof. AssignmentSearchBudgetExceeded means the exact joint
+/// search stopped at its fixed work budget before it either found an
+/// assignment or exhausted the domain; it proves nothing about the demands.
 enum class SpatialMemoryOccurrenceSupplyFailureKind : std::uint8_t {
   None,
   EmptyOccurrenceDomain,
   ExclusiveResourceDeficit,
   ResidentCapacityDeficit,
   JointAssignmentInfeasible,
+  AssignmentSearchBudgetExceeded,
 };
 
 llvm::StringRef spatialMemoryOccurrenceSupplyFailureKindSpelling(
     SpatialMemoryOccurrenceSupplyFailureKind failure);
 
+/// Fixed work budget of the exact joint memory-occurrence assignment search,
+/// counted in assignment trials: one trial tentatively places one memory
+/// demand on one occurrence that is legal under the placements already made.
+/// The budget is a semantic constant rather than a resolved configuration, so
+/// every host and thread count stops the same search at the same trial. The
+/// largest search that finished over the lit, corpus-sample, and smoke-corpus
+/// pairs took 109600 trials (a 9-into-8 occurrence pigeonhole); 2^24 keeps
+/// more than a hundredfold margin above it.
+inline constexpr std::uint64_t spatialMemoryOccurrenceAssignmentTrialBudget =
+    std::uint64_t{1} << 24;
+
 /// Exact occurrence assignment closure for Memory root supply. The fast
 /// relation and capacity checks produce stable witnesses; a deterministic
-/// joint search closes interactions between those relations.
+/// joint search closes interactions between those relations within
+/// spatialMemoryOccurrenceAssignmentTrialBudget trials.
 struct SpatialMemoryOccurrenceSupplyAnalysis final {
   SpatialMemoryOccurrenceSupplyFailureKind failure =
       SpatialMemoryOccurrenceSupplyFailureKind::None;
@@ -158,6 +175,11 @@ struct SpatialMemoryOccurrenceSupplyAnalysis final {
   bool admissible() const {
     return failure == SpatialMemoryOccurrenceSupplyFailureKind::None;
   }
+  bool budgetExceeded() const {
+    return failure == SpatialMemoryOccurrenceSupplyFailureKind::
+                          AssignmentSearchBudgetExceeded;
+  }
+  bool provenInfeasible() const { return !admissible() && !budgetExceeded(); }
 };
 
 llvm::Expected<SpatialMemoryOccurrenceSupplyAnalysis>

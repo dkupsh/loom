@@ -98,11 +98,33 @@ analyzeMemoryOccurrenceSupply(llvm::ArrayRef<const TechMatchRow *> rows,
       llvm::cantFail(analyzeSpatialMemoryOccurrenceSupply(demands));
   accounting.memorySupplySearchWork = saturatingAdd(
       accounting.memorySupplySearchWork, analysis.deterministicWork);
-  if (!analysis.admissible()) {
+  if (analysis.budgetExceeded())
+    mapping_debug::emit(
+        mapping_debug::Level::Summary, mapping_debug::Stage::TechMapping,
+        mapping_debug::Event::MappingFailure, [&](llvm::json::Object &fields) {
+          fields["failure_scope"] = "tech_cover_memory_occurrence_supply";
+          fields["closure_status"] = mapping_debug::closureStatusSpelling(
+              mapping_debug::ClosureStatus::ProofNotEstablished);
+          fields["check_scope"] = scope == MemorySupplyCheckScope::PartialCover
+                                      ? "partial_cover"
+                                      : "full_cover";
+          fields["failure_kind"] =
+              spatialMemoryOccurrenceSupplyFailureKindSpelling(
+                  analysis.failure);
+          fields["memory_demand_count"] = analysis.demandCount;
+          fields["memory_occurrence_value_count"] =
+              analysis.occurrenceValueCount;
+          fields["memory_occurrence_choice_count"] =
+              analysis.occurrenceChoiceCount;
+          fields["memory_assignment_attempts"] = analysis.assignmentAttempts;
+        });
+  if (analysis.provenInfeasible()) {
     ++accounting.memorySupplyRejectedChecks;
     switch (analysis.failure) {
     case SpatialMemoryOccurrenceSupplyFailureKind::None:
-      llvm_unreachable("an admissible memory supply was classified rejected");
+    case SpatialMemoryOccurrenceSupplyFailureKind::
+        AssignmentSearchBudgetExceeded:
+      llvm_unreachable("only an infeasibility proof is classified rejected");
     case SpatialMemoryOccurrenceSupplyFailureKind::EmptyOccurrenceDomain:
       ++accounting.memorySupplyEmptyDomainRejections;
       break;
@@ -302,10 +324,16 @@ bool unavoidableComputeSupplyAdmissible(
   return false;
 }
 
-bool rootSupplyAdmissible(llvm::ArrayRef<const TechMatchRow *> rows,
-                          const TechMatchDomain &domain,
-                          TechMappingGenerationAccounting &accounting,
-                          TechMappingGenerationFeedback &feedback) {
+enum class RootSupplyVerdict : std::uint8_t {
+  Admissible,
+  ProvenInfeasible,
+  MemoryAssignmentBudgetExceeded,
+};
+
+RootSupplyVerdict rootSupplyVerdict(llvm::ArrayRef<const TechMatchRow *> rows,
+                                    const TechMatchDomain &domain,
+                                    TechMappingGenerationAccounting &accounting,
+                                    TechMappingGenerationFeedback &feedback) {
   const std::size_t computeCount = llvm::count_if(rows, [](const auto *row) {
     return std::holds_alternative<TechComputeRealizationView>(row->realization);
   });
@@ -316,16 +344,22 @@ bool rootSupplyAdmissible(llvm::ArrayRef<const TechMatchRow *> rows,
       retainTechMappingComputeContextHallFeedback(
           feedback.computeContextHall,
           projectComputeContextHallDeficit(rows, domain, analysis));
-      return false;
+      return RootSupplyVerdict::ProvenInfeasible;
     }
   }
   const std::size_t memoryCount = llvm::count_if(rows, [](const auto *row) {
     return std::holds_alternative<TechMemoryRealizationView>(row->realization);
   });
-  return memoryCount <= 1 ||
-         analyzeMemoryOccurrenceSupply(rows, accounting,
-                                       MemorySupplyCheckScope::PartialCover)
-             .admissible();
+  if (memoryCount <= 1)
+    return RootSupplyVerdict::Admissible;
+  const SpatialMemoryOccurrenceSupplyAnalysis analysis =
+      analyzeMemoryOccurrenceSupply(rows, accounting,
+                                    MemorySupplyCheckScope::PartialCover);
+  if (analysis.admissible())
+    return RootSupplyVerdict::Admissible;
+  return analysis.budgetExceeded()
+             ? RootSupplyVerdict::MemoryAssignmentBudgetExceeded
+             : RootSupplyVerdict::ProvenInfeasible;
 }
 
 std::size_t actorMaskWordCount(std::size_t actorCount) {
@@ -370,6 +404,7 @@ std::uint64_t saturatingMultiply(std::uint64_t lhs, std::uint64_t rhs) {
 struct ConstructiveCoverFrontier final {
   std::vector<std::vector<const TechMatchRow *>> covers;
   bool interrupted = false;
+  bool memoryAssignmentBudgetExceeded = false;
   bool exhausted = false;
 };
 
@@ -403,7 +438,7 @@ public:
 
   ConstructiveCoverFrontier run() {
     explore(0);
-    result_.exhausted = !searchLimited_ && !result_.interrupted;
+    result_.exhausted = !searchLimited_ && !stopped();
     llvm::sort(result_.covers, [](const auto &lhs, const auto &rhs) {
       if (lhs.size() != rhs.size())
         return lhs.size() < rhs.size();
@@ -427,6 +462,24 @@ public:
   }
 
 private:
+  bool stopped() const {
+    return result_.interrupted || result_.memoryAssignmentBudgetExceeded;
+  }
+
+  bool rootSupplyAdmissible() {
+    switch (
+        detail::rootSupplyVerdict(selected_, domain_, accounting_, feedback_)) {
+    case RootSupplyVerdict::Admissible:
+      return true;
+    case RootSupplyVerdict::ProvenInfeasible:
+      return false;
+    case RootSupplyVerdict::MemoryAssignmentBudgetExceeded:
+      result_.memoryAssignmentBudgetExceeded = true;
+      return false;
+    }
+    llvm_unreachable("unknown root-supply verdict");
+  }
+
   bool rowAvailable(std::size_t row) const {
     return llvm::none_of(domain_.rows[row].actorSlots,
                          [&](std::size_t actor) { return covered_[actor]; });
@@ -469,7 +522,7 @@ private:
   }
 
   void explore(std::size_t coveredCount) {
-    if (result_.interrupted)
+    if (stopped())
       return;
     if (result_.covers.size() >= coverLimit_ ||
         completedChecks_ >= config_.candidateEvaluationLimit()) {
@@ -483,8 +536,7 @@ private:
     if (coveredCount == covered_.size()) {
       ++completedChecks_;
       ++accounting_.constructiveCoverCompletedChecks;
-      if (!detail::rootSupplyAdmissible(selected_, domain_, accounting_,
-                                        feedback_))
+      if (!rootSupplyAdmissible())
         return;
       std::vector<const TechMatchRow *> cover = selected_;
       llvm::sort(cover, [](const TechMatchRow *lhs, const TechMatchRow *rhs) {
@@ -513,8 +565,7 @@ private:
     // from the rows already selected without authorizing another expansion.
     if ((options.size() > 1 ||
          accounting_.partialCoverExpansions >= expansionLimit_) &&
-        !detail::rootSupplyAdmissible(selected_, domain_, accounting_,
-                                      feedback_))
+        !rootSupplyAdmissible())
       return;
 
     for (const std::size_t row : options) {
@@ -528,7 +579,7 @@ private:
       selected_.pop_back();
       for (const std::size_t actor : candidate.actorSlots)
         covered_[actor] = false;
-      if (result_.interrupted || result_.covers.size() >= coverLimit_)
+      if (stopped() || result_.covers.size() >= coverLimit_)
         return;
     }
   }
@@ -581,6 +632,7 @@ enum class ComponentAdvanceKind : std::uint8_t {
   Cover,
   Exhausted,
   Interrupted,
+  MemoryAssignmentBudgetExceeded,
 };
 
 struct ComponentAdvance final {
@@ -656,6 +708,8 @@ public:
       initialize();
     if (executionControl_.stopRequested())
       return {ComponentAdvanceKind::Interrupted, {}};
+    if (memoryAssignmentBudgetExceeded_)
+      return {ComponentAdvanceKind::MemoryAssignmentBudgetExceeded, {}};
     if (exhausted_)
       return {ComponentAdvanceKind::Exhausted, {}};
     if (sealed_)
@@ -708,6 +762,8 @@ public:
         if (propagation == PropagationResult::Viable &&
             rootSupplyAdmissible(child) && setLowerBound(child))
           pending_.push(std::move(child));
+        if (memoryAssignmentBudgetExceeded_)
+          return {ComponentAdvanceKind::MemoryAssignmentBudgetExceeded, {}};
       }
     }
     exhausted_ = true;
@@ -747,12 +803,21 @@ private:
     mergeMask(state.covered, rowMasks_[row]);
   }
 
-  bool rootSupplyAdmissible(const ComponentSearchState &state) const {
+  bool rootSupplyAdmissible(const ComponentSearchState &state) {
     std::vector<const TechMatchRow *> rows;
     rows.reserve(state.selectedRows.size());
     for (const std::size_t row : state.selectedRows)
       rows.push_back(&domain_.rows[row]);
-    return detail::rootSupplyAdmissible(rows, domain_, accounting_, feedback_);
+    switch (detail::rootSupplyVerdict(rows, domain_, accounting_, feedback_)) {
+    case RootSupplyVerdict::Admissible:
+      return true;
+    case RootSupplyVerdict::ProvenInfeasible:
+      return false;
+    case RootSupplyVerdict::MemoryAssignmentBudgetExceeded:
+      memoryAssignmentBudgetExceeded_ = true;
+      return false;
+    }
+    llvm_unreachable("unknown root-supply verdict");
   }
 
   bool consumeExpansion() {
@@ -849,7 +914,7 @@ private:
     }
     if (propagation == PropagationResult::Infeasible ||
         !rootSupplyAdmissible(initial) || !setLowerBound(initial)) {
-      exhausted_ = true;
+      exhausted_ = !memoryAssignmentBudgetExceeded_;
       return;
     }
     pending_.push(std::move(initial));
@@ -919,6 +984,7 @@ private:
   bool exhausted_ = false;
   bool sealed_ = false;
   bool truncated_ = false;
+  bool memoryAssignmentBudgetExceeded_ = false;
   std::vector<std::vector<std::size_t>> sealedCovers_;
   std::size_t sealedCursor_ = 0;
 };
@@ -1112,6 +1178,11 @@ TechCoverSearchResult searchTechMatchCovers(
       result.interrupted = true;
       return result;
     }
+    if (frontier.memoryAssignmentBudgetExceeded) {
+      result.exhausted = false;
+      result.memoryAssignmentBudgetExceeded = true;
+      return result;
+    }
     if (!frontier.covers.empty()) {
       result.covers = std::move(frontier.covers);
       result.exhausted = false;
@@ -1138,6 +1209,11 @@ TechCoverSearchResult searchTechMatchCovers(
       result.interrupted = true;
       return result;
     }
+    if (first.kind == ComponentAdvanceKind::MemoryAssignmentBudgetExceeded) {
+      result.exhausted = false;
+      result.memoryAssignmentBudgetExceeded = true;
+      return result;
+    }
     if (lazy.cursor->truncated())
       result.exhausted = false;
     if (first.kind == ComponentAdvanceKind::Exhausted) {
@@ -1157,6 +1233,12 @@ TechCoverSearchResult searchTechMatchCovers(
         if (advance.kind == ComponentAdvanceKind::Interrupted) {
           result.exhausted = false;
           result.interrupted = true;
+          return result;
+        }
+        if (advance.kind ==
+            ComponentAdvanceKind::MemoryAssignmentBudgetExceeded) {
+          result.exhausted = false;
+          result.memoryAssignmentBudgetExceeded = true;
           return result;
         }
         if (component.cursor->truncated())
@@ -1222,6 +1304,11 @@ TechCoverSearchResult searchTechMatchCovers(
       const SpatialMemoryOccurrenceSupplyAnalysis supply =
           analyzeMemoryOccurrenceSupply(currentCover, accounting,
                                         MemorySupplyCheckScope::FullCover);
+      if (supply.budgetExceeded()) {
+        result.exhausted = false;
+        result.memoryAssignmentBudgetExceeded = true;
+        return result;
+      }
       supplyAdmissible = supply.admissible();
       if (!supplyAdmissible)
         emitMemorySupplyRejection(fullSupplyChecks - 1, currentCover, supply);
@@ -1242,6 +1329,12 @@ TechCoverSearchResult searchTechMatchCovers(
         if (advance.kind == ComponentAdvanceKind::Interrupted) {
           result.exhausted = false;
           result.interrupted = true;
+          return result;
+        }
+        if (advance.kind ==
+            ComponentAdvanceKind::MemoryAssignmentBudgetExceeded) {
+          result.exhausted = false;
+          result.memoryAssignmentBudgetExceeded = true;
           return result;
         }
         if (lazy.cursor->truncated())

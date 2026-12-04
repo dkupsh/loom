@@ -58,6 +58,7 @@ enum class Reason {
   SignatureMismatch,
   ProvenInfeasible,
   ProofNotEstablished,
+  MemoryOccurrenceAssignmentBudgetExceeded,
   Interrupted,
   EmptyGraphCover,
   ForeignGraphReference,
@@ -276,8 +277,18 @@ struct GraphResult {
 Failure techFailure(const tech::TechMappingGenerationOutcome &outcome) {
   if (std::holds_alternative<tech::ProvenInfeasibleTechMapping>(outcome))
     return {Owner::TechMapping, Reason::ProvenInfeasible, {}};
-  if (std::holds_alternative<tech::IncompleteTechMappingGeneration>(outcome))
-    return {Owner::TechMapping, Reason::ProofNotEstablished, {}};
+  if (const auto *incomplete =
+          std::get_if<tech::IncompleteTechMappingGeneration>(&outcome)) {
+    switch (incomplete->reason) {
+    case tech::IncompleteTechMappingGenerationReason::ProofNotEstablished:
+      return {Owner::TechMapping, Reason::ProofNotEstablished, {}};
+    case tech::IncompleteTechMappingGenerationReason::
+        MemoryOccurrenceAssignmentBudgetExceeded:
+      return {Owner::TechMapping,
+              Reason::MemoryOccurrenceAssignmentBudgetExceeded,
+              {}};
+    }
+  }
   if (const auto *interrupted =
           std::get_if<tech::InterruptedTechMappingGeneration>(&outcome))
     return {
@@ -407,6 +418,8 @@ void bindCorpus(nb::module_ &core) {
       .value("SignatureMismatch", Reason::SignatureMismatch)
       .value("ProvenInfeasible", Reason::ProvenInfeasible)
       .value("ProofNotEstablished", Reason::ProofNotEstablished)
+      .value("MemoryOccurrenceAssignmentBudgetExceeded",
+             Reason::MemoryOccurrenceAssignmentBudgetExceeded)
       .value("Interrupted", Reason::Interrupted)
       .value("EmptyGraphCover", Reason::EmptyGraphCover)
       .value("ForeignGraphReference", Reason::ForeignGraphReference)
