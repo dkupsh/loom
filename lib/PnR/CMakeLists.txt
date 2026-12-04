@@ -147,6 +147,7 @@ set_source_files_properties(SpatialAnnealingSearch.cpp PROPERTIES
   COMPILE_OPTIONS -fexceptions)
 
 add_subdirectory(CpSat)
+add_subdirectory(Placement)
 add_subdirectory(Generator)
 
 add_subdirectory(Observation)
