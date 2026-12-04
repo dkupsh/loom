@@ -33,8 +33,12 @@ owners:
     [Synthetic Workloads](spec-synthetic-workloads.md) are the only
     workloads Train and Validation use. The corpus configuration owns how
     archetypes, compositions, element types, and target sizes are sampled;
-    target sizes are set relative to the paired Fabric's capacity. A
-    workload's **size bin** is `ceil(log2(T))` of its target size `T`.
+    target sizes are set relative to the paired Fabric's capacity, but never
+    below the corpus configuration's **minimum target size**, the smallest
+    [compiled size](spec-synthetic-workloads.md#composition) the generator
+    reaches. A pairing whose capacity-relative target is smaller takes the
+    minimum target size instead. A workload's **size bin** is
+    `ceil(log2(T))` of its target size `T`.
   * **Real workloads**, the kernels of [LoomBench](spec-loombench.md), the
     CMSIS suites, and the
     [Real Application Portfolio](spec-application-portfolio.md), are used
@@ -56,7 +60,7 @@ owners:
   cell.
 * **Fabrics.** Fabrics are finalized through the `fabric_template` generator
   family. They vary in:
-  * array size, from 4x4 to 32x32 resident sites;
+  * array size, from 2x2 to 32x32 resident sites;
   * interconnect: the four interconnect variants, `v` from one through
     four, where variant `v` sets both `spatial_mesh_lanes_per_direction` and
     `temporal_mesh_lanes_per_direction` to `v`; corpus Fabrics use only
