@@ -1,5 +1,6 @@
 #include "Frontend/IR/StructuredProgramArtifact.h"
 #include "Dataflow/IR/DataflowDialect.h"
+#include "Dataflow/IR/DataflowGraphValidation.h"
 #include "Frontend/IR/HostSpecialMathStaging.h"
 #include "Frontend/IR/LoomDialect.h"
 #include "Frontend/Lowering/CanonicalDataflowLowering.h"
@@ -654,6 +655,56 @@ module {
           "a pruned motif still has a shape witness");
 }
 
+void validationBudgetExhaustionStaysTyped() {
+  const char *test = __func__;
+  // Every route reaches the same failed mux. Its selector keeps the routes
+  // out of the selector-free failure cache, so the search exhausts the real
+  // retirement-close budget before it can reject the close.
+  StructuredProgramCandidate structured = finalize(test, R"mlir(
+module {
+  dataflow.graph private @proof(
+      %start: none, %lb: i16, %ub: i16, %step: i16) -> ()
+      attributes {input_segments = array<i32: 3, 0, 0>,
+                  result_segments = array<i32: 0, 0, 0>} {
+    %iv, %phase = dataflow.stream %lb, %ub, %step step add while slt : i16
+    %selector = arith.cmpi slt, %lb, %ub : i16
+    %route = dataflow.mux %selector, %start, %start : (i1, none, none) -> none
+    %diamond0:8 = dataflow.sync %route, %route, %route, %route, %route, %route, %route, %route
+        : (none, none, none, none, none, none, none, none) -> (none, none, none, none, none, none, none, none)
+    %diamond1:8 = dataflow.sync %diamond0#0, %diamond0#0, %diamond0#0, %diamond0#0, %diamond0#0, %diamond0#0, %diamond0#0, %diamond0#0
+        : (none, none, none, none, none, none, none, none) -> (none, none, none, none, none, none, none, none)
+    %diamond2:8 = dataflow.sync %diamond1#0, %diamond1#0, %diamond1#0, %diamond1#0, %diamond1#0, %diamond1#0, %diamond1#0, %diamond1#0
+        : (none, none, none, none, none, none, none, none) -> (none, none, none, none, none, none, none, none)
+    %diamond3:8 = dataflow.sync %diamond2#0, %diamond2#0, %diamond2#0, %diamond2#0, %diamond2#0, %diamond2#0, %diamond2#0, %diamond2#0
+        : (none, none, none, none, none, none, none, none) -> (none, none, none, none, none, none, none, none)
+    %diamond4:8 = dataflow.sync %diamond3#0, %diamond3#0, %diamond3#0, %diamond3#0, %diamond3#0, %diamond3#0, %diamond3#0, %diamond3#0
+        : (none, none, none, none, none, none, none, none) -> (none, none, none, none, none, none, none, none)
+    %diamond5:8 = dataflow.sync %diamond4#0, %diamond4#0, %diamond4#0, %diamond4#0, %diamond4#0, %diamond4#0, %diamond4#0, %diamond4#0
+        : (none, none, none, none, none, none, none, none) -> (none, none, none, none, none, none, none, none)
+    %diamond6:8 = dataflow.sync %diamond5#0, %diamond5#0, %diamond5#0, %diamond5#0, %diamond5#0, %diamond5#0, %diamond5#0, %diamond5#0
+        : (none, none, none, none, none, none, none, none) -> (none, none, none, none, none, none, none, none)
+    %diamond7:8 = dataflow.sync %diamond6#0, %diamond6#0, %diamond6#0, %diamond6#0, %diamond6#0, %diamond6#0, %diamond6#0, %diamond6#0
+        : (none, none, none, none, none, none, none, none) -> (none, none, none, none, none, none, none, none)
+    %diamond8:4 = dataflow.sync %diamond7#0, %diamond7#0, %diamond7#0, %diamond7#0
+        : (none, none, none, none) -> (none, none, none, none)
+    dataflow.graph.return values() streams() memories()
+        complete(%diamond8#0 : none)
+  }
+}
+)mlir");
+  bool refused = false;
+  auto lowered =
+      loom::lowering::lowerStructuredProgramToCanonicalDataflow(structured);
+  require(test, !lowered, "budget exhaustion lowered to an artifact");
+  if (llvm::Error error = llvm::handleErrors(
+          lowered.takeError(),
+          [&](const dataflow::GraphValidationBudgetExceeded &) {
+            refused = true;
+          }))
+    fail(test, llvm::toString(std::move(error)));
+  require(test, refused, "budget exhaustion lost its typed refusal");
+}
+
 } // namespace
 
 int main() {
@@ -670,6 +721,7 @@ int main() {
   moveAssignmentKeepsContextAliveUntilModuleRelease();
   dataflowProvenancePreservesIdentityAndIsolatesInstances();
   dataflowProvenanceOmitsPrunedActors();
+  validationBudgetExhaustionStaysTyped();
   llvm::outs() << "structured program artifact anchors passed\n";
   return EXIT_SUCCESS;
 }

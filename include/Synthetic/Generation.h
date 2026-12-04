@@ -5,6 +5,8 @@
 
 #include "Dataflow/IR/DataflowCanonicalArtifact.h"
 
+#include "llvm/ADT/StringRef.h"
+
 #include <map>
 #include <optional>
 #include <string>
@@ -18,6 +20,14 @@ enum class SyntheticRejection : std::uint8_t {
   SizeOutOfRange,
   DuplicateTopology,
   ValidationBudgetExceeded,
+};
+
+/// The closed `SyntheticRejection` domain, spelled in enumerator order.
+/// Record validation, manifest decoding and the Python binding derive the
+/// member set from this table.
+inline constexpr llvm::StringLiteral syntheticRejectionNames[] = {
+    "CompileFailed",  "HostRunFailed",     "ShapeNotPreserved",
+    "SizeOutOfRange", "DuplicateTopology", "ValidationBudgetExceeded",
 };
 
 llvm::StringRef toString(SyntheticRejection rejection);

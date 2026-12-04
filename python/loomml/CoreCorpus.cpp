@@ -13,6 +13,8 @@
 #include "PnR/CorrectionRoot.h"
 #include "Synthetic/Generation.h"
 
+#include "llvm/ADT/STLExtras.h"
+
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
@@ -447,13 +449,9 @@ void bindCorpus(nb::module_ &core) {
                    });
   auto rejection =
       nb::enum_<syn::SyntheticRejection>(module, "SyntheticRejection");
-  for (auto reason : {syn::SyntheticRejection::CompileFailed,
-                      syn::SyntheticRejection::HostRunFailed,
-                      syn::SyntheticRejection::ShapeNotPreserved,
-                      syn::SyntheticRejection::SizeOutOfRange,
-                      syn::SyntheticRejection::DuplicateTopology,
-                      syn::SyntheticRejection::ValidationBudgetExceeded})
-    rejection.value(syn::toString(reason).data(), reason);
+  for (auto [index, name] : llvm::enumerate(syn::syntheticRejectionNames))
+    rejection.value(name.data(),
+                    static_cast<syn::SyntheticRejection>(index));
   nb::class_<SyntheticSelection>(module, "SyntheticSelection")
       .def_ro("name", &SyntheticSelection::name)
       .def_ro("identity", &SyntheticSelection::identity)

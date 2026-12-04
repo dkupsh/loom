@@ -1,5 +1,6 @@
 #include "Dataflow/IR/DataflowCanonicalArtifact.h"
 #include "Dataflow/IR/DataflowDialect.h"
+#include "Dataflow/IR/DataflowGraphValidation.h"
 #include "Dataflow/Transforms/DataflowRewrite.h"
 #include "DataflowRewriteTestSupport.h"
 
@@ -313,6 +314,70 @@ module {
         "completion phase splitting did not exhaust its matched domain");
 }
 
+void completionPhaseSplitBudgetExhaustionStaysLocal() {
+  // The parent's first completion witness covers the stream close directly.
+  // A split moves that witness to the cloned stream, so the original close
+  // must be proved through %other, whose first input is a failed cone that
+  // exhausts the retirement-close budget before %issue#0 is reached.
+  auto parent = finalize(R"mlir(
+module {
+  dataflow.graph private @split_parent(
+      %start: none, %lb: i16, %ub: i16, %step: i16) -> ()
+      attributes {input_segments = array<i32: 3, 0, 0>,
+                  result_segments = array<i32: 0, 0, 0>} {
+    %iv, %phase = dataflow.stream %lb, %ub, %step step add while slt : i16
+    %held = dataflow.invariant %phase, %start : none
+    %issue:2 = dataflow.demux %phase, %held : (i1, none) -> (none, none)
+    %collector = dataflow.carry %phase, %start, %issue#1 : none
+    %collect:2 = dataflow.demux %phase, %collector : (i1, none) -> (none, none)
+    %selector = arith.cmpi slt, %lb, %ub : i16
+    %route = dataflow.mux %selector, %start, %start : (i1, none, none) -> none
+    %diamond0:8 = dataflow.sync %route, %route, %route, %route, %route, %route, %route, %route
+        : (none, none, none, none, none, none, none, none) -> (none, none, none, none, none, none, none, none)
+    %diamond1:8 = dataflow.sync %diamond0#0, %diamond0#0, %diamond0#0, %diamond0#0, %diamond0#0, %diamond0#0, %diamond0#0, %diamond0#0
+        : (none, none, none, none, none, none, none, none) -> (none, none, none, none, none, none, none, none)
+    %diamond2:8 = dataflow.sync %diamond1#0, %diamond1#0, %diamond1#0, %diamond1#0, %diamond1#0, %diamond1#0, %diamond1#0, %diamond1#0
+        : (none, none, none, none, none, none, none, none) -> (none, none, none, none, none, none, none, none)
+    %diamond3:8 = dataflow.sync %diamond2#0, %diamond2#0, %diamond2#0, %diamond2#0, %diamond2#0, %diamond2#0, %diamond2#0, %diamond2#0
+        : (none, none, none, none, none, none, none, none) -> (none, none, none, none, none, none, none, none)
+    %diamond4:8 = dataflow.sync %diamond3#0, %diamond3#0, %diamond3#0, %diamond3#0, %diamond3#0, %diamond3#0, %diamond3#0, %diamond3#0
+        : (none, none, none, none, none, none, none, none) -> (none, none, none, none, none, none, none, none)
+    %diamond5:8 = dataflow.sync %diamond4#0, %diamond4#0, %diamond4#0, %diamond4#0, %diamond4#0, %diamond4#0, %diamond4#0, %diamond4#0
+        : (none, none, none, none, none, none, none, none) -> (none, none, none, none, none, none, none, none)
+    %diamond6:8 = dataflow.sync %diamond5#0, %diamond5#0, %diamond5#0, %diamond5#0, %diamond5#0, %diamond5#0, %diamond5#0, %diamond5#0
+        : (none, none, none, none, none, none, none, none) -> (none, none, none, none, none, none, none, none)
+    %diamond7:8 = dataflow.sync %diamond6#0, %diamond6#0, %diamond6#0, %diamond6#0, %diamond6#0, %diamond6#0, %diamond6#0, %diamond6#0
+        : (none, none, none, none, none, none, none, none) -> (none, none, none, none, none, none, none, none)
+    %diamond8:4 = dataflow.sync %diamond7#0, %diamond7#0, %diamond7#0, %diamond7#0
+        : (none, none, none, none) -> (none, none, none, none)
+    %other:2 = dataflow.sync %diamond8#0, %issue#0 : (none, none) -> (none, none)
+    dataflow.graph.return values() streams() memories()
+        complete(%collect#0, %other#0 : none, none)
+  }
+}
+)mlir");
+  auto decisions =
+      take(dataflow::enumerateFixedDataflowRewriteDecisions(parent));
+  for (const auto &decision : decisions)
+    require(
+        !std::holds_alternative<dataflow::StreamCompletionPhaseSplitRewrite>(
+            decision),
+        "an exhausted split proof produced a decision");
+  auto requested = dataflow::materializeDataflowRewrite(
+      parent, dataflow::StreamCompletionPhaseSplitRewrite{
+                  actorId<dataflow::StreamOp>(parent)});
+  bool refused = false;
+  if (requested)
+    fail("a requested split with an exhausted proof was not refused");
+  if (llvm::Error error = llvm::handleErrors(
+          requested.takeError(),
+          [&](const dataflow::GraphValidationBudgetExceeded &) {
+            refused = true;
+          }))
+    fail(llvm::toString(std::move(error)));
+  require(refused, "a requested split lost its typed budget refusal");
+}
+
 } // namespace
 
 int main() {
@@ -321,5 +386,6 @@ int main() {
   selectorFanoutPreservesCompletionProof();
   layeredSelectorFanoutPreservesCompletionProof();
   completionPhaseSplitPreservesMemoryAndTermination();
+  completionPhaseSplitBudgetExhaustionStaysLocal();
   return EXIT_SUCCESS;
 }

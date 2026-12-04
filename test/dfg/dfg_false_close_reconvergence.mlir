@@ -69,8 +69,11 @@ module {
 }
 
 //--- ambiguous.mlir
-// The candidate route commits %b to lane 0 and %c to lane 1. The lookup
-// of %a corresponds to both and must reject the inconsistent route.
+// %b and %c each correspond to %a but not to each other. Each completion
+// root commits them to opposite lanes before it asks for %a, one root in each
+// order. Taking the first corresponding commitment found would accept one of
+// the two roots whatever the lookup order; agreeing with every corresponding
+// commitment rejects both.
 module {
   dataflow.graph private @proof(
       %start: none, %lb: i16, %ub: i16, %step: i16) -> ()
@@ -83,10 +86,13 @@ module {
     %a = arith.cmpi slt, %lb, %ub : i16
     %b:2 = dataflow.sync %a, %start : (i1, none) -> (i1, none)
     %c = arith.cmpi slt, %lb, %ub : i16
-
     %a_check = dataflow.mux %a, %close#0, %start : (i1, none, none) -> none
-    %inner = dataflow.mux %c, %start, %a_check : (i1, none, none) -> none
-    %outer = dataflow.mux %b#0, %inner, %start : (i1, none, none) -> none
-    dataflow.graph.return values() streams() memories() complete(%outer : none)
+
+    %c_true = dataflow.mux %c, %start, %a_check : (i1, none, none) -> none
+    %b_false = dataflow.mux %b#0, %c_true, %start : (i1, none, none) -> none
+    %c_false = dataflow.mux %c, %a_check, %start : (i1, none, none) -> none
+    %b_true = dataflow.mux %b#0, %start, %c_false : (i1, none, none) -> none
+    dataflow.graph.return values() streams() memories()
+        complete(%b_false, %b_true : none, none)
   }
 }

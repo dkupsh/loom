@@ -9,6 +9,9 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/SHA256.h"
 
+#include <cassert>
+#include <cstddef>
+#include <iterator>
 #include <set>
 #include <tuple>
 
@@ -101,13 +104,10 @@ llvm::Expected<std::optional<SyntheticRejection>>
 decodeReason(const Object &object) {
   if (!object.get("reason"))
     return std::nullopt;
-  using R = SyntheticRejection;
   auto reason = object.getString("reason");
-  for (auto candidate :
-       {R::CompileFailed, R::HostRunFailed, R::ShapeNotPreserved,
-        R::SizeOutOfRange, R::DuplicateTopology, R::ValidationBudgetExceeded})
-    if (reason == toString(candidate))
-      return candidate;
+  for (auto [index, name] : llvm::enumerate(syntheticRejectionNames))
+    if (reason == name)
+      return static_cast<SyntheticRejection>(index);
   return malformed("rejection reason");
 }
 
@@ -238,21 +238,10 @@ llvm::Expected<WorkloadRecord> decodeRecord(const Value &value) {
 } // namespace
 
 llvm::StringRef toString(SyntheticRejection rejection) {
-  switch (rejection) {
-  case SyntheticRejection::CompileFailed:
-    return "CompileFailed";
-  case SyntheticRejection::HostRunFailed:
-    return "HostRunFailed";
-  case SyntheticRejection::ShapeNotPreserved:
-    return "ShapeNotPreserved";
-  case SyntheticRejection::SizeOutOfRange:
-    return "SizeOutOfRange";
-  case SyntheticRejection::DuplicateTopology:
-    return "DuplicateTopology";
-  case SyntheticRejection::ValidationBudgetExceeded:
-    return "ValidationBudgetExceeded";
-  }
-  llvm_unreachable("closed synthetic rejection");
+  auto index = static_cast<std::size_t>(rejection);
+  assert(index < std::size(syntheticRejectionNames) &&
+         "closed synthetic rejection");
+  return syntheticRejectionNames[index];
 }
 
 Object serializeSignatures(const WorkloadSignatures &signatures) {

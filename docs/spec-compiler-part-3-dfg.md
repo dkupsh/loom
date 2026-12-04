@@ -372,8 +372,13 @@ The eight rules have these exact legality boundaries:
   supplies the complete collector set and those demux selectors. The original
   and cloned streams must each retain a causal close witness at graph return.
   Enumeration validates the rewritten graph, including its output and
-  completion cardinality. A split that fails the graph proof yields no
-  candidate.
+  completion cardinality. A split that fails the graph proof, or whose proof
+  exhausts the retirement-close budget, yields no candidate; the other
+  decisions remain available. Each split is proved on its own candidate
+  graph: its two close checks and the validation of the rewritten graph each
+  start with a full budget, so the result depends neither on enumeration
+  order nor on other candidates. Materializing a requested split runs the same
+  proof and refuses with `validation budget exceeded` when the budget runs out.
   Identical recurrence operands, step kind, and predicate establish ordered
   phase cardinality, not interchangeable retirement evidence. This is an
   optional DSE candidate; ordinary lowering retains one stream, and runtime
@@ -567,7 +572,11 @@ each rule lands in IR.
    covers actor retirement under the selectors along each dependency path.
    A route must agree with the lane already committed for its exact SSA
    selector. If that selector has no exact commitment, the route must agree
-   with every corresponding selector already committed on the path.
+   with every corresponding selector already committed on the path. When
+   corresponding committed selectors disagree on the lane, the route does not
+   cover the close. An input whose verdict once depended on which
+   corresponding selector a hash-ordered lookup found first therefore
+   resolves to this conservative verdict.
    Retirement-close validation shares a fixed budget of witness expansions
    across the close queries for one graph. Reusing a cached result consumes no
    expansion. Exhausting the budget before the search can finish produces the

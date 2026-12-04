@@ -102,8 +102,14 @@ enumerateStreamCompletionPhaseSplitDecisions(
     if (!stream || collectCompletions(stream).carries.empty())
       continue;
     auto valid = hasValidCompletionSplit(stream);
-    if (!valid)
-      return valid.takeError();
+    if (!valid) {
+      // An optional split whose proof exhausts its budget yields no decision,
+      // like a split whose proof fails.
+      if (llvm::Error error = llvm::handleErrors(
+              valid.takeError(), [](const GraphValidationBudgetExceeded &) {}))
+        return std::move(error);
+      continue;
+    }
     if (*valid)
       decisions.emplace_back(
           StreamCompletionPhaseSplitRewrite{actor.ref.entity});
