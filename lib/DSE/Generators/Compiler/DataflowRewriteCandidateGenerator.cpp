@@ -126,7 +126,7 @@ llvm::Error validateDecisionPayload(
 const CandidateGeneratorDescriptor descriptor{
     dataflowRewriteCandidateGeneratorKind,
     "compiler.dataflow_rewrite",
-    "loom.compiler.dataflow_rewrite.generator.v6",
+    "loom.compiler.dataflow_rewrite.generator.v7",
     inputSlots,
     outputSlots,
     ResolvedDseConfigViewContract{descriptorBytes(), validateConfig},
@@ -365,7 +365,12 @@ invokeProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
                 ? CandidateGeneratorIncompleteReason::SemanticLimitReached
                 : CandidateGeneratorIncompleteReason::ProofNotEstablished,
             {std::move(output)},
-            std::move(retainedLineageEdges)},
+            std::move(retainedLineageEdges),
+            // An exhausted split-proof budget refines either reason.
+            proofNotEstablished
+                ? std::optional(
+                      CandidateGeneratorIncompleteCause::SearchBudgetExceeded)
+                : std::nullopt},
         {{CandidateGeneratorWorkUnitRef(0), expansions, expansions}}};
   return CandidateGeneratorProviderResult{
       CompletedCandidateGeneratorResult{{std::move(output)},

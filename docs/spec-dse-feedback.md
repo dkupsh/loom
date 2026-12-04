@@ -1889,11 +1889,13 @@ An enumeration that leaves a stream completion phase split unproven because
 its shared retirement-close budget ran out still offers its proved decisions.
 The generator then finishes its search and returns an incomplete result with
 `ProofNotEstablished`, unless a scope expansion or output limit already made it
-incomplete with `SemanticLimitReached`.
+incomplete with `SemanticLimitReached`. Either reason then carries the
+`SearchBudgetExceeded` cause.
 
 The provider for catalog and decision schema 2.1 has implementation semantic
-identity `loom.compiler.dataflow_rewrite.generator.v6`; v5 visited its inputs
-in ArtifactRootReference order. Its lineage validator
+identity `loom.compiler.dataflow_rewrite.generator.v7`; v6 searched every stream
+completion phase split proof without a budget and so never reported an
+unproven split, and v5 visited its inputs in ArtifactRootReference order. Its lineage validator
 replays the typed decision and requires the declared output's exact child
 identity; a legal child from another decision cannot borrow the payload. The
 exact current candidate-generator registry reference binds this contract in
@@ -3423,7 +3425,9 @@ exposes the incomplete Generate node's cause next to its reason. The
 root-complete and application-graph TechMapping adapters set
 `SearchBudgetExceeded` when a TechMapping memory-occurrence assignment check
 stopped at its trial budget, keeping their reason `ProofNotEstablished` or
-`SemanticLimitReached`.
+`SemanticLimitReached`. The Dataflow rewrite generator sets it when a stream
+completion phase split proof exhausted its enumeration's retirement-close
+budget, under the same two reasons.
 
 `owner_feedback` is optional, transient, and descriptor-owned. The central
 controller validates its canonical bytes against the exact typed invocation
