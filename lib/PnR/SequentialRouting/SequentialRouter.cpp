@@ -1,11 +1,13 @@
 #include "PnR/SpatialPathFinderRouter.h"
 
 #include "PnR/SpatialCandidateState.h"
+#include "PnR/SpatialCandidateTopologyPreference.h"
 #include "PnR/SpatialPathFinderRouterInternal.h"
 #include "PnR/SpatialRouteConstraintModel.h"
 #include "SequentialRoutingFacts.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/CheckedArithmetic.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -329,12 +331,30 @@ std::optional<std::uint64_t> loom::pnr::spatialSequentialRoutingScratchBound(
   }
   charge(1, 4096);
   const auto validation = total;
+
+  // Independent candidate verification materializes one handshake graph
+  // after the query and staged comparison have released their workspaces.
+  // Include both adjacency directions, the frozen-to-compact maps, and
+  // topological and cycle witness worklists, allowing for vector growth.
+  total = 0;
+  charge(handshakeNodes, 6 * sizeof(llvm::SmallVector<PnrIndex, 2>) +
+                             12 * sizeof(PnrIndex) +
+                             3 * sizeof(std::pair<PnrIndex, std::size_t>) + 3);
+  charge(handshakeArcs,
+         3 * sizeof(FrozenSpatialHandshakeArc) + 16 * sizeof(PnrIndex) + 3);
+  const auto verification = total;
+  // Topology preference runs before the endpoint query or staged comparison.
+  const auto topology =
+      detail::SpatialCandidateTopologyPreference::scratchBound(problem);
+
   const auto searchPeak =
       llvm::checkedAddUnsigned(search->labels, search->heap);
-  if (!shared || !baseline || !validation || !searchPeak)
+  if (!shared || !baseline || !validation || !verification || !topology ||
+      !searchPeak)
     return std::nullopt;
   const auto persistent = llvm::checkedAddUnsigned(*shared, *baseline);
   return persistent ? llvm::checkedAddUnsigned(
-                          *persistent, std::max(*searchPeak, *validation))
+                          *persistent, std::max({*searchPeak, *validation,
+                                                 *verification, *topology}))
                     : std::nullopt;
 }

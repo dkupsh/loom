@@ -4,6 +4,7 @@
 #include "StaticSchedulePressure.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/Support/CheckedArithmetic.h"
 #include "llvm/Support/Error.h"
 
 #include <algorithm>
@@ -22,6 +23,29 @@ llvm::Error topologyError(const llvm::Twine &message) {
 }
 
 } // namespace
+
+std::optional<std::uint64_t>
+detail::SpatialCandidateTopologyPreference::scratchBound(
+    const FrozenSpatialPnrProblem &problem) {
+  std::optional<std::uint64_t> total = 0;
+  const auto charge = [&](std::uint64_t count, std::uint64_t width) {
+    const auto bytes = llvm::checkedMulUnsigned(count, width);
+    total = total && bytes ? llvm::checkedAddUnsigned(*total, *bytes)
+                           : std::nullopt;
+  };
+  charge(problem.bindingRelations().realizationDecisionCount(),
+         sizeof(std::vector<Incidence>));
+  // At most two incidences per sink, including overlapping growth buffers.
+  charge(problem.transfers().logicalNetSinkBindings().size(),
+         6 * sizeof(Incidence));
+  // A traversal visits an endpoint once. Both the distances and worklist
+  // are local to this preference owner.
+  charge(problem.routing().routingEndpoints().size(),
+         sizeof(std::uint32_t) + 3 * sizeof(PnrIndex));
+  charge(problem.ports().attachmentOptions().size(),
+         3 * sizeof(FrozenSpatialAttachmentOption));
+  return total;
+}
 
 llvm::Expected<detail::SpatialCandidateTopologyPreference>
 detail::SpatialCandidateTopologyPreference::create(
