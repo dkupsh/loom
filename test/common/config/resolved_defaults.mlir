@@ -71,6 +71,7 @@
 // JSON-DAG: "temperature_level_limit": 16
 // JSON-DAG: "max_region_decisions": 256
 // JSON-DAG: "max_solver_calls": 1024
+// JSON-DAG: "max_route_expansions": 110000000
 // JSON-DAG: "selected_total_ordering": 0
 // JSON-DAG: "selected_search_energy": 11
 // JSON-DAG: "selected_total_ordering": 1

@@ -15,6 +15,7 @@ namespace {
 
 constexpr std::uint64_t builtinNoProgressIterationLimit = 8;
 constexpr std::uint64_t builtinNoProgressTrendWindow = 4;
+constexpr std::uint64_t builtinExactRepairRouteExpansionLimit = 110000000;
 
 struct BuiltinLimits final {
   std::uint32_t seeds;
@@ -226,8 +227,11 @@ resolvedBuiltinSpatialPnrPolicy(ResolvedProfilePreset preset) {
                limits.calibration, ResolvedExactRatio{3, 4},
                ResolvedExactRatio{4, 5}, 1024, 1, ResolvedExactRatio{19, 20},
                limits.temperatureLevels, limits.levelBase, limits.perMovable}}},
-       ResolvedPnrExactRepairPolicy{limits.repairKind, limits.repairDecisions,
-                                    limits.solverCalls},
+       ResolvedPnrExactRepairPolicy{
+           limits.repairKind, limits.repairDecisions, limits.solverCalls,
+           limits.repairKind == ResolvedPnrExactRepairKind::CpSat
+               ? builtinExactRepairRouteExpansionLimit
+               : 0},
        ResolvedPnrCompletionGoal::ExhaustConfiguredWork},
       ResolvedPnrDeterminismPolicy{
           0, ResolvedPnrPrngProtocol::Sha256SeededXoshiro256StarStar_1_0,
@@ -241,8 +245,8 @@ resolvedBuiltinSystemPnrPolicy(ResolvedProfilePreset preset) {
   ResolvedPnrPolicyConfig policy = resolvedBuiltinSpatialPnrPolicy(preset);
   const auto annealing = policy.search.annealingSearch();
   policy.search.searchMode = annealing;
-  policy.search.exactRepair =
-      ResolvedPnrExactRepairPolicy{ResolvedPnrExactRepairKind::Disabled, 0, 0};
+  policy.search.exactRepair = ResolvedPnrExactRepairPolicy{
+      ResolvedPnrExactRepairKind::Disabled, 0, 0, 0};
   policy.objectiveSelection = ResolvedPnrObjectiveSelection{1, 12};
   return policy;
 }
@@ -606,9 +610,11 @@ validateResolvedPnrPolicyConfig(const ResolvedPnrPolicyConfig &policy,
 
   const ResolvedPnrExactRepairPolicy &repair = policy.search.exactRepair;
   if (repair.kind == ResolvedPnrExactRepairKind::Disabled) {
-    if (repair.maxRegionDecisions != 0 || repair.maxSolverCalls != 0)
+    if (repair.maxRegionDecisions != 0 || repair.maxSolverCalls != 0 ||
+        repair.maxRouteExpansions != 0)
       return invalid("disabled exact repair has active fields");
-  } else if (repair.maxRegionDecisions == 0 || repair.maxSolverCalls == 0) {
+  } else if (repair.maxRegionDecisions == 0 || repair.maxSolverCalls == 0 ||
+             repair.maxRouteExpansions == 0) {
     return invalid("CP-SAT exact repair limits must be positive");
   }
   if (static_cast<std::uint32_t>(policy.search.completionGoal) >

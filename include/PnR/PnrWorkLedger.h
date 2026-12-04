@@ -2,6 +2,7 @@
 #define LOOM_PNR_PNRWORKLEDGER_H
 
 #include "llvm/Support/Error.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include <array>
 #include <cstddef>
@@ -38,6 +39,20 @@ struct PnrWorkCounterRef final {
   std::uint64_t *consumed = nullptr;
 };
 
+class EndpointExpansionBudgetExceeded final
+    : public llvm::ErrorInfo<EndpointExpansionBudgetExceeded> {
+public:
+  inline static char ID = 0;
+
+  void log(llvm::raw_ostream &stream) const override {
+    stream << "exact repair exhausted its route-expansion budget";
+  }
+
+  std::error_code convertToErrorCode() const override {
+    return std::make_error_code(std::errc::resource_unavailable_try_again);
+  }
+};
+
 /// Non-owning access to an invocation's canonical work counters. A semantic
 /// owner reserves a logical slot immediately before executing it and consumes
 /// that slot only after the owner boundary has run. Unbound views preserve the
@@ -49,18 +64,24 @@ public:
       std::array<PnrWorkCounterRef, pnrWorkKindCount> counters)
       : counters_(counters) {}
 
+  PnrWorkLedgerView
+  withEndpointExpansionBudget(std::uint64_t &remaining) const {
+    PnrWorkLedgerView view = *this;
+    view.remainingEndpointExpansions_ = &remaining;
+    return view;
+  }
+
   llvm::Error plan(PnrWorkKind kind, std::uint64_t amount = 1) const {
-    const PnrWorkCounterRef counter = counters_[ordinal(kind)];
-    if (!counter.planned && !counter.consumed)
+    if (kind == PnrWorkKind::EndpointExpansion &&
+        remainingEndpointExpansions_) {
+      if (amount > *remainingEndpointExpansions_)
+        return llvm::make_error<EndpointExpansionBudgetExceeded>();
+      if (llvm::Error error = planCounter(kind, amount))
+        return error;
+      *remainingEndpointExpansions_ -= amount;
       return llvm::Error::success();
-    if (!counter.planned || !counter.consumed)
-      return ledgerError(std::errc::invalid_argument,
-                         "work counter binding is incomplete");
-    if (amount > std::numeric_limits<std::uint64_t>::max() - *counter.planned)
-      return ledgerError(std::errc::value_too_large,
-                         "planned work counter overflows u64");
-    *counter.planned += amount;
-    return llvm::Error::success();
+    }
+    return planCounter(kind, amount);
   }
 
   llvm::Error consume(PnrWorkKind kind, std::uint64_t amount = 1) const {
@@ -79,6 +100,20 @@ public:
   }
 
 private:
+  llvm::Error planCounter(PnrWorkKind kind, std::uint64_t amount) const {
+    const PnrWorkCounterRef counter = counters_[ordinal(kind)];
+    if (!counter.planned && !counter.consumed)
+      return llvm::Error::success();
+    if (!counter.planned || !counter.consumed)
+      return ledgerError(std::errc::invalid_argument,
+                         "work counter binding is incomplete");
+    if (amount > std::numeric_limits<std::uint64_t>::max() - *counter.planned)
+      return ledgerError(std::errc::value_too_large,
+                         "planned work counter overflows u64");
+    *counter.planned += amount;
+    return llvm::Error::success();
+  }
+
   static constexpr std::size_t ordinal(PnrWorkKind kind) {
     return static_cast<std::size_t>(kind);
   }
@@ -89,6 +124,7 @@ private:
   }
 
   std::array<PnrWorkCounterRef, pnrWorkKindCount> counters_{};
+  std::uint64_t *remainingEndpointExpansions_ = nullptr;
 };
 
 } // namespace loom::pnr

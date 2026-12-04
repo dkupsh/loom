@@ -1,6 +1,7 @@
 #ifndef LOOM_PNR_SPATIALPNRSTAGES_H
 #define LOOM_PNR_SPATIALPNRSTAGES_H
 
+#include "Common/MappingDebugLog.h"
 #include "PnR/SpatialExactRepair.h"
 #include "PnR/SpatialGlobalRoutingClosure.h"
 #include "PnR/SpatialLocalTransferAdoption.h"
@@ -50,10 +51,16 @@ struct SpatialRestartTailResult final {
   std::string diagnostic;
   SpatialPnrInterruptionStage interruptionStage =
       SpatialPnrInterruptionStage::FinalClosure;
+  /// The typed budget stop, including when a verified fallback was kept.
+  std::optional<mapping_debug::ClosureStatus> terminationCause = std::nullopt;
 };
 
+/// Diagnostic observations of one restart tail. The route-expansion count is
+/// a reported copy of the tail's restart-wide budget total.
 struct SpatialRestartTailTiming final {
   std::uint64_t exactRepairNanoseconds = 0;
+  std::uint64_t exactRepairThreadCpuNanoseconds = 0;
+  std::uint64_t exactRepairRouteExpansions = 0;
   std::uint64_t finalClosureNanoseconds = 0;
   std::uint64_t verificationNanoseconds = 0;
 };

@@ -381,8 +381,9 @@ repairOnce(llvm::StringRef name, const RepairEnvironment &environment,
           pnr::PnrRandomStreamPurpose::ExactRepair);
   const pnr::SpatialExactRepairResult repaired = take(exactRepair.repair(
       *candidate, 0,
-      problem->config().policy().search.exactRepair.maxSolverCalls, stream, {},
-      clause));
+      problem->config().policy().search.exactRepair.maxSolverCalls,
+      problem->config().policy().search.exactRepair.maxRouteExpansions, stream,
+      {}, clause));
   if (repaired.kind != pnr::SpatialExactRepairResultKind::Repaired ||
       repaired.actionCount == 0)
     fail(name + ": exact repair did not commit a finite literal breaker " +
@@ -394,8 +395,9 @@ repairOnce(llvm::StringRef name, const RepairEnvironment &environment,
     fail(name + ": committed repair retained its primary no-good witness");
   const auto stale = take(exactRepair.repair(
       *candidate, 0,
-      problem->config().policy().search.exactRepair.maxSolverCalls, stream, {},
-      clause));
+      problem->config().policy().search.exactRepair.maxSolverCalls,
+      problem->config().policy().search.exactRepair.maxRouteExpansions, stream,
+      {}, clause));
   if (stale.kind != pnr::SpatialExactRepairResultKind::ProofNotEstablished ||
       stale.logicalSolverCalls != 0 || stale.solverCalls != 0 ||
       stale.actionCount != 0)
@@ -472,8 +474,10 @@ void requireBudgetRollback(
       pnr::DeterministicPnrRandomStream::create(
           problem->config().policy().determinism.masterSeed, 0,
           pnr::PnrRandomStreamPurpose::ExactRepair);
-  const auto outcome =
-      take(exactRepair.repair(*candidate, 0, 1, stream, {}, clause));
+  const auto outcome = take(exactRepair.repair(
+      *candidate, 0, 1,
+      problem->config().policy().search.exactRepair.maxRouteExpansions, stream,
+      {}, clause));
   if (outcome.kind !=
           pnr::SpatialExactRepairResultKind::UnknownBudgetExhausted ||
       outcome.logicalSolverCalls != 1)
@@ -1262,9 +1266,9 @@ void exerciseExhaustedHandshakeRepair(ArtifactStore &store,
       pinned->config().policy().determinism.masterSeed, 0,
       pnr::PnrRandomStreamPurpose::ExactRepair);
   pnr::SpatialExactRepairScratch repair;
-  const auto result = take(repair.repair(
-      candidate, 0, pinned->config().policy().search.exactRepair.maxSolverCalls,
-      stream));
+  const auto &policy = pinned->config().policy().search.exactRepair;
+  const auto result = take(repair.repair(candidate, 0, policy.maxSolverCalls,
+                                         policy.maxRouteExpansions, stream));
   if (result.kind != pnr::SpatialExactRepairResultKind::RoutingIncomplete ||
       result.logicalSolverCalls == 0 ||
       candidate.selectedHandshakeViolation() != 1)
@@ -1501,7 +1505,21 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
   if (!clause)
     fail("fixed-terminal cut fixture has no live runtime clause");
 
-  for (std::uint64_t limit : {3, 4}) {
+  using ResultKind = pnr::SpatialExactRepairResultKind;
+  struct BudgetCase {
+    std::uint64_t solverCalls;
+    std::uint64_t routeExpansions;
+    ResultKind expected;
+  };
+  const auto routeBudget =
+      config.policy().search.exactRepair.maxRouteExpansions;
+  const BudgetCase cases[] = {
+      {3, routeBudget, ResultKind::UnknownBudgetExhausted},
+      {4, routeBudget, ResultKind::RegionInfeasibleUnderFixedBoundary},
+      {4, 1, ResultKind::RouteExpansionBudgetExhausted},
+      {4, 1, ResultKind::RouteExpansionBudgetExhausted},
+  };
+  for (const auto &test : cases) {
     std::uint64_t planned = 0;
     std::uint64_t consumed = 0;
     std::uint64_t plannedEndpoints = 0;
@@ -1523,14 +1541,14 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
         config.policy().determinism.masterSeed, 0,
         pnr::PnrRandomStreamPurpose::ExactRepair);
     pnr::SpatialExactRepairScratch repair;
-    const auto result =
-        take(repair.repair(*repairCandidate, 0, limit, stream,
-                           pnr::SpatialPnrWorkLedgerView(counters), clause));
-    const auto expected =
-        limit == 3 ? pnr::SpatialExactRepairResultKind::UnknownBudgetExhausted
-                   : pnr::SpatialExactRepairResultKind::
-                         RegionInfeasibleUnderFixedBoundary;
-    if (result.kind != expected || result.logicalSolverCalls != limit ||
+    const auto result = take(repair.repair(
+        *repairCandidate, 0, test.solverCalls, test.routeExpansions, stream,
+        pnr::SpatialPnrWorkLedgerView(counters), clause));
+    const bool routeBudgetExceeded =
+        test.expected == ResultKind::RouteExpansionBudgetExhausted;
+    if (result.kind != test.expected ||
+        (routeBudgetExceeded ? result.endpointExpansions != test.routeExpansions
+                             : result.logicalSolverCalls != test.solverCalls) ||
         result.logicalSolverCalls != planned || planned != consumed ||
         result.endpointExpansions != consumedEndpoints ||
         result.negotiationIterations != consumedIterations ||
@@ -1538,8 +1556,9 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
         plannedIterations != consumedIterations ||
         !repairCandidate->runtimeCounterexampleClauseViolated(*clause) ||
         !take(parentSelectionsHold(parent.view(), *repairCandidate)))
-      fail("fixed-terminal expansion at " + llvm::Twine(limit) +
-           " logical calls returned inconsistent result or work: " +
+      fail("fixed-terminal repair returned inconsistent result or work: " +
+           llvm::Twine(result.logicalSolverCalls) + " logical calls, " +
+           llvm::Twine(result.endpointExpansions) + " expansions, " +
            result.detail);
     requireSuccess(repairCandidate->verify());
   }
@@ -1586,7 +1605,7 @@ void exerciseSpatialRegisterFifoRuntimeCounterexampleExactRepair() {
 
   ResolvedConfig pnrResolved = buildSpatialPnrTestResolvedConfig();
   pnrResolved.dse.spatialPnr.search.exactRepair = {
-      ResolvedPnrExactRepairKind::CpSat, 256, 1024};
+      ResolvedPnrExactRepairKind::CpSat, 256, 1024, UINT64_MAX};
   const auto pnrConfig =
       take(pnr::projectResolvedSpatialPnrConfigView(pnrResolved));
   auto problem = take(pnr::freezeSpatialPnrProblem(

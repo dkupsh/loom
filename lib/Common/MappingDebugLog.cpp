@@ -55,6 +55,8 @@ llvm::StringRef closureStatusSpelling(ClosureStatus status) {
     return "temporary_capacity";
   case ClosureStatus::IterationLimit:
     return "iteration_limit";
+  case ClosureStatus::RouteExpansionBudgetExhausted:
+    return "route_expansion_budget_exhausted";
   }
   llvm_unreachable("unknown Mapping closure status");
 }

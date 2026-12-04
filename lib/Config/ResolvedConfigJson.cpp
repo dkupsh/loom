@@ -129,7 +129,8 @@ llvm::json::Object pnrPolicyJson(const loom::ResolvedPnrPolicyConfig &policy) {
     exactRepair = llvm::json::Object{
         {"kind", "cp_sat"},
         {"max_region_decisions", search.exactRepair.maxRegionDecisions},
-        {"max_solver_calls", search.exactRepair.maxSolverCalls}};
+        {"max_solver_calls", search.exactRepair.maxSolverCalls},
+        {"max_route_expansions", search.exactRepair.maxRouteExpansions}};
   }
 
   llvm::json::Object searchJson{

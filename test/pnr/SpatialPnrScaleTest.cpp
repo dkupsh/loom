@@ -361,7 +361,8 @@ loom::pnr::ResolvedPnrConfigView scalePnrConfig() {
   search.annealingSearch().annealing.coolingRatio = {1, 2};
   search.annealingSearch().annealing.proposalsPerLevelBase = 1;
   search.annealingSearch().annealing.proposalsPerMovableDecision = 2;
-  search.exactRepair = {loom::ResolvedPnrExactRepairKind::CpSat, 256, 1024};
+  search.exactRepair = {loom::ResolvedPnrExactRepairKind::CpSat, 256, 1024,
+                        UINT64_MAX};
   return take(loom::pnr::projectResolvedSpatialPnrConfigView(resolved));
 }
 

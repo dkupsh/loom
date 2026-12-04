@@ -13,6 +13,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <chrono>
+#include <ctime>
 #include <limits>
 #include <system_error>
 #include <utility>
@@ -238,6 +239,13 @@ public:
           fields["seed_ns"] = seedNanoseconds;
           fields["annealing_ns"] = annealingNanoseconds;
           fields["exact_repair_ns"] = tailTiming.exactRepairNanoseconds;
+          fields["exact_repair_thread_cpu_ns"] =
+              tailTiming.exactRepairThreadCpuNanoseconds;
+          fields["exact_repair_route_expansions"] =
+              tailTiming.exactRepairRouteExpansions;
+          if (terminationCause)
+            fields["termination_cause"] =
+                mapping_debug::closureStatusSpelling(*terminationCause);
           fields["final_closure_ns"] = tailTiming.finalClosureNanoseconds;
           fields["verification_ns"] = tailTiming.verificationNanoseconds;
           if (!captured_)
@@ -356,6 +364,7 @@ public:
   std::uint64_t seedNanoseconds = 0;
   std::uint64_t annealingNanoseconds = 0;
   SpatialRestartTailTiming tailTiming;
+  std::optional<mapping_debug::ClosureStatus> terminationCause;
 
 private:
   std::uint32_t attempt_;
@@ -544,18 +553,26 @@ SpatialRestartResult runSpatialRestartImpl(
   SpatialRestartTailResult finished =
       tail.run(*seed->candidate, attempt, handoff, accounting, executionControl,
                &reporter.tailTiming);
+  reporter.terminationCause = finished.terminationCause;
   switch (finished.kind) {
-  case SpatialRestartTailResult::Kind::Candidate:
+  case SpatialRestartTailResult::Kind::Candidate: {
     reporter.capture(*seed->candidate, *problem);
-    return {SpatialRestartDisposition::Candidate, std::move(accounting),
-            std::move(seed->candidate)};
-  case SpatialRestartTailResult::Kind::Incomplete:
-    return {SpatialRestartDisposition::Incomplete,
-            std::move(accounting),
-            std::move(seed->candidate),
-            finished.semanticLimitReached,
-            finished.owner,
-            std::move(finished.diagnostic)};
+    SpatialRestartResult result{
+        SpatialRestartDisposition::Candidate, std::move(accounting),
+        std::move(seed->candidate), finished.semanticLimitReached};
+    result.terminationCause = finished.terminationCause;
+    return result;
+  }
+  case SpatialRestartTailResult::Kind::Incomplete: {
+    SpatialRestartResult result{SpatialRestartDisposition::Incomplete,
+                                std::move(accounting),
+                                std::move(seed->candidate),
+                                finished.semanticLimitReached,
+                                finished.owner,
+                                std::move(finished.diagnostic)};
+    result.terminationCause = finished.terminationCause;
+    return result;
+  }
   case SpatialRestartTailResult::Kind::Interrupted:
     return restartInterrupted(finished.interruptionStage, std::move(accounting),
                               std::move(seed->candidate),
@@ -583,6 +600,25 @@ SpatialRestartTailResult incomplete(InternalSpatialPnrGenerationReason owner,
                                     bool semanticLimit,
                                     const llvm::Twine &diagnostic) {
   return {TailKind::Incomplete, semanticLimit, owner, diagnostic.str()};
+}
+
+SpatialRestartTailResult
+routeExpansionBudgetExhausted(const llvm::Twine &diagnostic) {
+  SpatialRestartTailResult result = incomplete(
+      InternalSpatialPnrGenerationReason::ExactRepair, true, diagnostic);
+  result.terminationCause =
+      mapping_debug::ClosureStatus::RouteExpansionBudgetExhausted;
+  return result;
+}
+
+/// Diagnostic only: CPU time of the calling thread, which runs the restart's
+/// exact repair including its one-worker CP-SAT solves.
+std::uint64_t threadCpuNanoseconds() {
+  timespec now{};
+  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now) != 0)
+    return 0;
+  return static_cast<std::uint64_t>(now.tv_sec) * 1000000000u +
+         static_cast<std::uint64_t>(now.tv_nsec);
 }
 
 SpatialRestartTailResult
@@ -659,6 +695,9 @@ SpatialRestartTailResult SpatialRestartTailScratch::run(
           candidate.problem().config().policy().determinism.masterSeed, attempt,
           PnrRandomStreamPurpose::ExactRepair);
   bool transportRepairRequested = handoff == SpatialSlotHandoff::RepairReady;
+  std::uint64_t routeExpansions = 0;
+  bool keptFallbackAtRouteExpansionLimit = false;
+  const bool observeCpu = mapping_debug::enabled(mapping_debug::Level::Summary);
 
   while (true) {
     const bool hasAtomicCapacityOveruse =
@@ -678,6 +717,10 @@ SpatialRestartTailResult SpatialRestartTailScratch::run(
 
     if (hasAtomicCapacityOveruse || transportRepairRequested) {
       transportRepairRequested = false;
+      if (keptFallbackAtRouteExpansionLimit ||
+          routeExpansions == search.exactRepair.maxRouteExpansions)
+        return routeExpansionBudgetExhausted(
+            "restart exact repair exhausted its route-expansion budget");
       if (accounting.exactRepairSolverCalls >=
           search.exactRepair.maxSolverCalls)
         return incomplete(
@@ -690,14 +733,53 @@ SpatialRestartTailResult SpatialRestartTailScratch::run(
       const std::uint64_t priorSolverCalls = accounting.exactRepairSolverCalls;
       const std::uint64_t remainingSolverCalls =
           search.exactRepair.maxSolverCalls - priorSolverCalls;
+      const std::uint64_t remainingRouteExpansions =
+          search.exactRepair.maxRouteExpansions - routeExpansions;
       const auto begin = std::chrono::steady_clock::now();
-      auto repaired = repair_.repair(candidate, attempt, remainingSolverCalls,
-                                     exactRepairStream, workLedger,
-                                     std::nullopt, executionControl);
-      time.exactRepairNanoseconds += elapsed(begin);
+      const std::uint64_t cpuBegin = observeCpu ? threadCpuNanoseconds() : 0;
+      auto repaired = repair_.repair(
+          candidate, attempt, remainingSolverCalls, remainingRouteExpansions,
+          exactRepairStream, workLedger, std::nullopt, executionControl);
+      const std::uint64_t wallNanoseconds = elapsed(begin);
+      const std::uint64_t cpuEnd = observeCpu ? threadCpuNanoseconds() : 0;
+      const std::uint64_t cpuNanoseconds =
+          cpuBegin && cpuEnd >= cpuBegin ? cpuEnd - cpuBegin : 0;
+      time.exactRepairNanoseconds += wallNanoseconds;
+      time.exactRepairThreadCpuNanoseconds += cpuNanoseconds;
       if (!repaired)
         return internal(InternalSpatialPnrGenerationReason::ExactRepair,
                         repaired.takeError());
+      if (llvm::Error error = checkedSpatialPnrAdd(
+              repaired->endpointExpansions, routeExpansions,
+              "exact-repair route expansions"))
+        return internal(InternalSpatialPnrGenerationReason::AccountingOverflow,
+                        std::move(error));
+      if (routeExpansions > search.exactRepair.maxRouteExpansions)
+        return internal(InternalSpatialPnrGenerationReason::ExactRepair,
+                        "exact repair exceeded the route-expansion budget");
+      time.exactRepairRouteExpansions = routeExpansions;
+      keptFallbackAtRouteExpansionLimit =
+          repaired->keptFallbackAtRouteExpansionLimit;
+      mapping_debug::emit(
+          mapping_debug::Level::Summary, mapping_debug::Stage::SpatialPnr,
+          mapping_debug::Event::Statistics, [&](llvm::json::Object &fields) {
+            fields["statistics_kind"] = "spatial_exact_repair_invocation";
+            fields["restart"] = attempt;
+            fields["invocation"] = accounting.exactRepairInvocations;
+            if (keptFallbackAtRouteExpansionLimit ||
+                repaired->kind ==
+                    SpatialExactRepairResultKind::RouteExpansionBudgetExhausted)
+              fields["closure_status"] = mapping_debug::closureStatusSpelling(
+                  mapping_debug::ClosureStatus::RouteExpansionBudgetExhausted);
+            fields["logical_solver_calls"] = repaired->logicalSolverCalls;
+            fields["route_expansions"] = repaired->endpointExpansions;
+            fields["negotiation_iterations"] = repaired->negotiationIterations;
+            fields["restart_route_expansions"] = routeExpansions;
+            fields["max_route_expansions"] =
+                search.exactRepair.maxRouteExpansions;
+            fields["wall_ns"] = wallNanoseconds;
+            fields["thread_cpu_ns"] = cpuNanoseconds;
+          });
       if (repaired->kind == SpatialExactRepairResultKind::InternalError)
         return internal(InternalSpatialPnrGenerationReason::ExactRepair,
                         repaired->detail);
@@ -737,6 +819,8 @@ SpatialRestartTailResult SpatialRestartTailScratch::run(
       case SpatialExactRepairResultKind::RegionTooLarge:
         return incomplete(InternalSpatialPnrGenerationReason::ExactRepair, true,
                           std::move(repaired->detail));
+      case SpatialExactRepairResultKind::RouteExpansionBudgetExhausted:
+        return routeExpansionBudgetExhausted(repaired->detail);
       case SpatialExactRepairResultKind::RegionInfeasibleUnderFixedBoundary:
       case SpatialExactRepairResultKind::ProofNotEstablished:
       case SpatialExactRepairResultKind::UnsupportedEncoding:
@@ -833,7 +917,13 @@ SpatialRestartTailResult SpatialRestartTailScratch::run(
                       false, violationDiagnostic(**violation));
   if (executionControl.stopRequested())
     return interrupted(SpatialPnrInterruptionStage::CandidateVerification);
-  return {};
+  SpatialRestartTailResult completed;
+  if (keptFallbackAtRouteExpansionLimit) {
+    completed.semanticLimitReached = true;
+    completed.terminationCause =
+        mapping_debug::ClosureStatus::RouteExpansionBudgetExhausted;
+  }
+  return completed;
 }
 
 std::size_t SpatialRestartTailScratch::retainedStorageBytes() const {

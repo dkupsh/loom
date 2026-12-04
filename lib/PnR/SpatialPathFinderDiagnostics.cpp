@@ -129,6 +129,11 @@ llvm::Error classifyIterationFailure(llvm::Error failure, bool &completed) {
         completed = typed->kind() != EndpointRouteSearchFailureKind::Invalid;
         return llvm::Error(std::move(typed));
       },
+      [&](std::unique_ptr<EndpointExpansionBudgetExceeded> typed)
+          -> llvm::Error {
+        completed = true;
+        return llvm::Error(std::move(typed));
+      },
       [&](std::unique_ptr<RoutingNegotiationError> typed) -> llvm::Error {
         completed =
             typed->kind() == RoutingNegotiationError::Kind::ArithmeticOverflow;

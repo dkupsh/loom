@@ -10,7 +10,7 @@ The replay identity is the exact tuple of component descriptors and digests:
 
 ```text
 Spatial:
-  loom.spatial_pnr.config.16.0
+  loom.spatial_pnr.config.17.0
   loom.spatial_pnr.freeze.2.28
   loom.spatial_pnr.annealing 2.0
   loom.mapping.pnr.objective 3.5
@@ -31,7 +31,7 @@ arm. Version 2.0 introduces the fixed calibration reservation ceiling.
 
 ## Spatial Slot Search
 
-The Spatial search policy of `loom.spatial_pnr.config.16.0` holds a closed
+The Spatial search policy of `loom.spatial_pnr.config.17.0` holds a closed
 slot-search union. The slot search is the work a Spatial restart slot does
 from its start until the incumbent handoff:
 
@@ -57,10 +57,10 @@ The initializer record stays outside the union because both arms use it:
 `assignment_attempt_limit_per_seed` bounds relation initialization in the
 `Annealing` arm and every binding probe's dependency-closure reconciliation
 of attachments and logical memory bindings in both
-arms. In the canonical bytes of `loom.spatial_pnr.config.16.0`, the search
+arms. In the canonical bytes of `loom.spatial_pnr.config.17.0`, the search
 policy encodes the initializer record, then the routing record with its
-negotiation, then the slot-search union, then the remaining search fields in
-their 15.x order, from exact repair on. The union is its tag as a big-endian
+negotiation, then the slot-search union, then exact repair and the completion
+goal. The union is its tag as a big-endian
 `uint32`, then its arm: for `Annealing`, the action-proposal weights and then
 the annealing record, each in its 15.x field order; for `LearnedCorrection`,
 `step_limit_floor`, `steps_per_anchor`, and `no_progress_step_limit` as
@@ -784,12 +784,34 @@ Incomplete solves include the final response's branch, conflict, and
 propagation counts and solution information. These retain the work reported
 by the solver before termination, including whether it performed branching.
 
+The CP-SAT record requires a positive `max_route_expansions`. Its canonical
+encoding is a big-endian `uint64` after `max_solver_calls` in the enabled arm.
+The disabled arm carries only its tag. The restart spends this budget on
+every forward endpoint-search expansion executed by exact repair, including
+timing-label expansions and expansions during projected handshake-cycle route
+trials. The budget is shared across probes, expanded regions, and repair
+invocations. Ordinary endpoint limits apply to each search, and the
+negotiation limit applies to each probe. A negotiation can try several
+traversal omissions for one cycle, and a solver assignment can trigger an
+entire negotiation before the next solver call.
+
+The endpoint router stops before an expansion that would exceed the shared
+budget. The open probe rolls back and reports
+`RouteExpansionBudgetExhausted`. An already verified legal fallback is kept.
+The repair reserves its observed replay cost while it searches for a better
+assignment, or commits the active legal probe if there is insufficient credit
+to replay it later. Slots whose fallback closes may publish it after ordinary
+final verification. Summary mapping diagnostics report the per-restart count
+and exact-repair wall and calling-thread CPU times. Calls from runtime CEGAR
+use the same configured ceiling for each standalone exact repair.
+
 The result vocabulary is:
 
 ```text
 Repaired
 RegionInfeasibleUnderFixedBoundary
 UnknownBudgetExhausted
+RouteExpansionBudgetExhausted
 TimedOut             // execution control stopped repair
 RoutingIncomplete    // bounded assignments exhausted after a routing
                      // attempt met a selected handshake cycle
@@ -937,8 +959,9 @@ An incomplete restart **reaches a semantic limit**, for the reducer of
 [Generation Outcomes And Candidate Completeness](spec-pnr.md#generation-outcomes-and-candidate-completeness),
 when it ends by exhausting the restart's solver calls before a required
 repair, by a repair result of `UnknownBudgetExhausted`, `RoutingIncomplete`,
-or `RegionTooLarge`, or by a global-closure work limit, including a work
-limit met with repair disabled. It reaches none when it ends with
+`RegionTooLarge`, or `RouteExpansionBudgetExhausted`, by exhaustion of
+route expansions before a required repair, or by a global-closure work limit,
+including a work limit met with repair disabled. It reaches none when it ends with
 `RegionInfeasibleUnderFixedBoundary`, `ProofNotEstablished`, or
 `UnsupportedEncoding`, when atomic overuse or a violation left by a
 successful global closure meets disabled repair, or when the final check
@@ -1100,8 +1123,9 @@ of proposal slots or collapse every non-final level into the same hot regime.
 
 Spatial `report_only` disables repair. Other Spatial presets select CP-SAT
 with `(max_region_decisions, max_solver_calls)` of `(64,128)`, `(256,1024)`,
-`(512,4096)`, `(1024,8192)`, and `(2048,16384)` respectively. Every System
-preset disables repair while retaining its other limits.
+`(512,4096)`, `(1024,8192)`, and `(2048,16384)` respectively. Each enabled
+preset uses `max_route_expansions` of 110,000,000. Every System preset
+disables repair while retaining its other limits.
 
 ## Builtin Objective Closure
 

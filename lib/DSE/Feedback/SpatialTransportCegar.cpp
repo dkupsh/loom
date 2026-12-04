@@ -293,9 +293,10 @@ executeSpatialTransportCegar(
             pnr::PnrRandomStreamPurpose::ExactRepair);
     auto repaired = repair.repair(
         **candidate, iteration, policy.maximumSolverCallsPerIteration,
+        spatialConfig->policy().search.exactRepair.maxRouteExpansions,
         repairStream, {}, *clauseOrdinal,
-        ExecutionControlView{&policy, cegarStopRequested,
-                             cegarRemainingTime}, *preferredBindings);
+        ExecutionControlView{&policy, cegarStopRequested, cegarRemainingTime},
+        *preferredBindings);
     if (!repaired)
       return repaired.takeError();
     const ExecutionResourceStatistics repairWork = repairTracker.observe();

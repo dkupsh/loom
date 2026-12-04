@@ -196,7 +196,7 @@ compatible extension. The ResolvedConfig schema owns the canonical composition
 of component domains. Each domain owner defines its fields, types, units,
 defaults, validation rules, and semantic effect exactly once.
 
-The current schema is `loom.config.resolved 12.0`. Version 2.0 was an
+The current schema is `loom.config.resolved 12.1`. Version 2.0 was an
 incompatible replacement for the earlier provisional schema: it removed the
 authoring-only `config_id`, the free global `addr_bits`, `index_width`, and
 `mem_bus_width` knobs, the string `ranking_policy`, and the floating-point
@@ -427,6 +427,15 @@ timing level into a throughput level that precedes a latency level. The
 11.6 to 12.0 transition is explicit re-resolution, under which every builtin
 preset resolves to the `annealing` arm. Ordinary parsing does not accept an
 11.6 profile as current.
+
+Version 12.1 adds the required positive
+`search_policy.exact_repair.max_route_expansions` field to every `cp_sat`
+exact-repair record. It is the restart-wide route-expansion budget owned by
+[Exact Repair Profiles](spec-pnr-provider-builtin.md#exact-repair-profiles);
+a `disabled` record carries no such field. The 12.0 to 12.1 transition is
+explicit re-resolution under Spatial config descriptor 17.0, and ordinary
+parsing does not accept a 12.0 profile as current or insert the missing
+field.
 
 ResolvedConfig does not promote runtime feedback or duplicate its provenance.
 Feedback remains invocation-local until the Mapping owner verifies replayed

@@ -29,6 +29,8 @@ enum class SpatialExactRepairResultKind : std::uint8_t {
   RegionTooLarge,
   UnsupportedEncoding,
   InternalError,
+  /// The restart's route-expansion budget prevented further search.
+  RouteExpansionBudgetExhausted,
 };
 
 struct SpatialExactRepairResult final {
@@ -42,6 +44,9 @@ struct SpatialExactRepairResult final {
   /// Deterministic canonical solve work, including exact memo hits. Actual
   /// solver invocations remain in `solverCalls`.
   std::uint64_t logicalSolverCalls = 0;
+  /// A legal fallback was committed when the route-expansion budget stopped
+  /// assignment search.
+  bool keptFallbackAtRouteExpansionLimit = false;
 };
 
 /// Returns the exact reason that the selected repair provider cannot encode
@@ -64,6 +69,8 @@ public:
   llvm::Expected<SpatialExactRepairResult>
   repair(SpatialCandidateState &candidate, std::uint64_t restartOrdinal,
          std::uint64_t solverCallLimit,
+         /// Remaining endpoint expansions available to this invocation.
+         std::uint64_t routeExpansionLimit,
          DeterministicPnrRandomStream &exactRepairStream,
          SpatialPnrWorkLedgerView workLedger = {},
          /// Engaged only by a runtime CEGAR owner. It selects one exact live
@@ -84,19 +91,21 @@ private:
 
   llvm::Expected<SpatialExactRepairResult> repairTransportClosure(
       SpatialCandidateState &candidate, std::uint64_t restartOrdinal,
-      std::uint64_t solverCallLimit, std::int32_t solverSeed,
+      std::uint64_t solverCallLimit, std::uint64_t routeExpansionLimit,
+      std::int32_t solverSeed,
       std::optional<PnrIndex> runtimeCounterexampleClause,
       llvm::ArrayRef<PnrIndex> preferredBindingDecisions = {});
 
   llvm::Expected<SpatialExactRepairResult> repairTransportClosureRegion(
       SpatialCandidateState &candidate, std::uint64_t restartOrdinal,
-      std::uint64_t solverCallLimit, std::int32_t solverSeed,
+      std::uint64_t solverCallLimit, std::uint64_t routeExpansionLimit,
+      std::int32_t solverSeed,
       llvm::ArrayRef<SpatialFixedTerminalCutCertificate> certificates,
-      std::vector<PnrIndex> &handshakeCycleNets,
-      bool &requiresRegionExpansion,
+      std::vector<PnrIndex> &handshakeCycleNets, bool &requiresRegionExpansion,
       const detail::SpatialRuntimeCounterexampleBreaker *runtimeBreaker =
           nullptr);
 
+  std::uint64_t remainingRouteExpansions_ = 0;
   SpatialActionExecutorScratch actionExecutor_;
   std::vector<std::uint8_t> decisionIncluded_;
   std::vector<std::uint8_t> relationIncluded_;

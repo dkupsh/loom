@@ -143,7 +143,8 @@ loom::ResolvedConfig spatialGenerationConfig() {
   search.annealingSearch().annealing.coolingRatio = {1, 2};
   search.annealingSearch().annealing.proposalsPerLevelBase = 1;
   search.annealingSearch().annealing.proposalsPerMovableDecision = 0;
-  search.exactRepair = {loom::ResolvedPnrExactRepairKind::CpSat, 64, 1024};
+  search.exactRepair = {loom::ResolvedPnrExactRepairKind::CpSat, 64, 1024,
+                        UINT64_MAX};
   return resolved;
 }
 

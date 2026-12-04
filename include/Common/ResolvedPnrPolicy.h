@@ -116,6 +116,8 @@ struct ResolvedPnrExactRepairPolicy final {
   ResolvedPnrExactRepairKind kind;
   std::uint64_t maxRegionDecisions;
   std::uint64_t maxSolverCalls;
+  /// Restart-wide ceiling on endpoint expansions charged to exact repair.
+  std::uint64_t maxRouteExpansions = 0;
 };
 
 enum class ResolvedPnrCompletionGoal : std::uint32_t {

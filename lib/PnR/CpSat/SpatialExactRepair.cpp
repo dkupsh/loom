@@ -101,7 +101,7 @@ llvm::Error SpatialExactRepairScratch::consumePendingRegionDecisions() {
 
 llvm::Expected<SpatialExactRepairResult> SpatialExactRepairScratch::repair(
     SpatialCandidateState &candidate, std::uint64_t restartOrdinal,
-    std::uint64_t solverCallLimit,
+    std::uint64_t solverCallLimit, std::uint64_t routeExpansionLimit,
     DeterministicPnrRandomStream &exactRepairStream,
     SpatialPnrWorkLedgerView workLedger,
     std::optional<PnrIndex> runtimeCounterexampleClause,
@@ -123,6 +123,9 @@ llvm::Expected<SpatialExactRepairResult> SpatialExactRepairScratch::repair(
     return repairError("CpSat_3_0 is not selected by SearchPolicy");
   if (solverCallLimit == 0 || solverCallLimit > policy.maxSolverCalls)
     return repairError("solver-call limit exceeds SearchPolicy");
+  if (routeExpansionLimit == 0 ||
+      routeExpansionLimit > policy.maxRouteExpansions)
+    return repairError("route-expansion limit exceeds SearchPolicy");
   const std::int32_t solverSeed =
       detail::projectCpSatRandomSeed(exactRepairStream.nextU64());
   if (executionControl_.stopRequested())
@@ -142,7 +145,8 @@ llvm::Expected<SpatialExactRepairResult> SpatialExactRepairScratch::repair(
           "runtime-counterexample repair parent has an unrelated atomic "
           "capacity violation");
     return repairTransportClosure(candidate, restartOrdinal, solverCallLimit,
-                                  solverSeed, runtimeCounterexampleClause,
+                                  routeExpansionLimit, solverSeed,
+                                  runtimeCounterexampleClause,
                                   preferredRuntimeBindingDecisions);
   }
   if (candidate.progressProofDebtWitnessCount() != 0 &&
@@ -158,7 +162,8 @@ llvm::Expected<SpatialExactRepairResult> SpatialExactRepairScratch::repair(
   if (candidate.atomicCapacityOveruse() == 0 &&
       candidate.hasTransportClosureViolation())
     return repairTransportClosure(candidate, restartOrdinal, solverCallLimit,
-                                  solverSeed, std::nullopt);
+                                  routeExpansionLimit, solverSeed,
+                                  std::nullopt);
   if (candidate.atomicCapacityOveruse() == 0)
     return repairResult(SpatialExactRepairResultKind::UnsupportedEncoding, 0, 0,
                         0, "candidate has no supported exact-repair witness");
@@ -431,8 +436,11 @@ llvm::Expected<SpatialExactRepairResult> SpatialExactRepairScratch::repair(
     return solvedResult(SpatialExactRepairResultKind::InternalError, 0,
                         "exact repair produced an empty ActionBatch");
 
-  if (llvm::Error error =
-          actionExecutor_.prepare(candidate, workLedger_, executionControl_))
+  remainingRouteExpansions_ = routeExpansionLimit;
+  if (llvm::Error error = actionExecutor_.prepare(
+          candidate,
+          workLedger_.withEndpointExpansionBudget(remainingRouteExpansions_),
+          executionControl_))
     return solvedResult(SpatialExactRepairResultKind::InternalError,
                         actions_.size(), llvm::toString(std::move(error)));
   const auto executedResult = [&](SpatialExactRepairResultKind kind,
@@ -446,8 +454,12 @@ llvm::Expected<SpatialExactRepairResult> SpatialExactRepairScratch::repair(
   if (!probe) {
     std::string detail;
     std::optional<SpatialActionTransitionFailureKind> transitionFailure;
+    bool routeBudgetExceeded = false;
     llvm::Error error = llvm::handleErrors(
         probe.takeError(),
+        [&](const EndpointExpansionBudgetExceeded &) {
+          routeBudgetExceeded = true;
+        },
         [&](const SpatialActionTransitionFailure &failure) -> llvm::Error {
           llvm::raw_string_ostream stream(detail);
           failure.log(stream);
@@ -457,6 +469,10 @@ llvm::Expected<SpatialExactRepairResult> SpatialExactRepairScratch::repair(
     if (error)
       return executedResult(SpatialExactRepairResultKind::InternalError,
                             llvm::toString(std::move(error)));
+    if (routeBudgetExceeded)
+      return executedResult(
+          SpatialExactRepairResultKind::RouteExpansionBudgetExhausted,
+          "atomic exact repair exhausted its route-expansion budget");
     SpatialExactRepairResultKind kind =
         SpatialExactRepairResultKind::InternalError;
     if (transitionFailure) {

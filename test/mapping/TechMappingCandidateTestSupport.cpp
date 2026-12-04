@@ -610,6 +610,7 @@ void loom::test::exerciseCapacityOveruseCandidate(
   const pnr::SpatialExactRepairResult repaired = take(exactRepair.repair(
       *repairCandidate, 0,
       problem->config().policy().search.exactRepair.maxSolverCalls,
+      problem->config().policy().search.exactRepair.maxRouteExpansions,
       exactRepairStream));
   if (repaired.kind != pnr::SpatialExactRepairResultKind::Repaired ||
       repaired.regionDecisions == 0 || repaired.logicalSolverCalls == 0 ||
@@ -876,6 +877,7 @@ void loom::test::exerciseCapacityExactRepairNoMutation(
   const pnr::SpatialExactRepairResult outcome = take(repair.repair(
       *candidate, 0,
       problem->config().policy().search.exactRepair.maxSolverCalls,
+      problem->config().policy().search.exactRepair.maxRouteExpansions,
       exactRepairStream, pnr::SpatialPnrWorkLedgerView(workCounters)));
   if (outcome.kind != expected)
     fail("bounded exact repair returned the wrong non-repaired outcome");
@@ -1755,6 +1757,10 @@ void loom::test::exercisePathFinderFixedTerminalCutRejection(
   const pnr::SpatialExactRepairResult exactOutcome = take(exactRepair.repair(
       candidate, 0,
       candidate.problem().config().policy().search.exactRepair.maxSolverCalls,
+      candidate.problem()
+          .config()
+          .policy()
+          .search.exactRepair.maxRouteExpansions,
       exactRepairStream));
   if (exactOutcome.kind == pnr::SpatialExactRepairResultKind::InternalError ||
       exactOutcome.kind ==

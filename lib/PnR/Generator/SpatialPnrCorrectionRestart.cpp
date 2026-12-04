@@ -244,6 +244,7 @@ SpatialRestartResult runSpatialCorrectionRestart(
       tailBytes, std::numeric_limits<std::uint64_t>::max() -
                      result.workerScratchRetainedBytes);
   result.semanticLimitReached = completed.semanticLimitReached;
+  result.terminationCause = completed.terminationCause;
   result.internalReason = completed.owner;
   result.interruptionStage = completed.interruptionStage;
   result.diagnostic = completed.diagnostic;

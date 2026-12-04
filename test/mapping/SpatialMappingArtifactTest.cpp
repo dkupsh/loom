@@ -698,7 +698,7 @@ void completeCandidateRoundTrip(
   loom::ResolvedConfig pnrResolved =
       loom::test::buildSpatialPnrTestResolvedConfig();
   pnrResolved.dse.spatialPnr.search.exactRepair = {
-      loom::ResolvedPnrExactRepairKind::CpSat, 256, 1024};
+      loom::ResolvedPnrExactRepairKind::CpSat, 256, 1024, UINT64_MAX};
   if (forceTagConflict)
     std::get<loom::ResolvedPathFinderPolicy>(
         pnrResolved.dse.spatialPnr.search.routing.negotiation)

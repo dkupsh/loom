@@ -459,7 +459,8 @@ parsePnrPolicy(const ConfigSyntax *node, const llvm::Twine &key,
 
   auto repairProbeOrErr = ClosedMapping::parse(
       searchOrErr->at("exact_repair"), key + ".search_policy.exact_repair",
-      {"kind"}, {"max_region_decisions", "max_solver_calls"});
+      {"kind"},
+      {"max_region_decisions", "max_solver_calls", "max_route_expansions"});
   if (!repairProbeOrErr)
     return repairProbeOrErr.takeError();
   auto repairName = requireScalarString(
@@ -473,11 +474,12 @@ parsePnrPolicy(const ConfigSyntax *node, const llvm::Twine &key,
                              key + ".search_policy.exact_repair", {"kind"});
     if (!exactFields)
       return exactFields.takeError();
-    repair = {loom::ResolvedPnrExactRepairKind::Disabled, 0, 0};
+    repair = {loom::ResolvedPnrExactRepairKind::Disabled, 0, 0, 0};
   } else if (*repairName == "cp_sat") {
     auto exactFields = ClosedMapping::parse(
         searchOrErr->at("exact_repair"), key + ".search_policy.exact_repair",
-        {"kind", "max_region_decisions", "max_solver_calls"});
+        {"kind", "max_region_decisions", "max_solver_calls",
+         "max_route_expansions"});
     if (!exactFields)
       return exactFields.takeError();
     auto decisions =
@@ -486,11 +488,17 @@ parsePnrPolicy(const ConfigSyntax *node, const llvm::Twine &key,
     auto calls =
         requireU64(exactFields->at("max_solver_calls"),
                    key + ".search_policy.exact_repair.max_solver_calls");
+    auto expansions =
+        requireU64(exactFields->at("max_route_expansions"),
+                   key + ".search_policy.exact_repair.max_route_expansions");
     if (!decisions)
       return decisions.takeError();
     if (!calls)
       return calls.takeError();
-    repair = {loom::ResolvedPnrExactRepairKind::CpSat, *decisions, *calls};
+    if (!expansions)
+      return expansions.takeError();
+    repair = {loom::ResolvedPnrExactRepairKind::CpSat, *decisions, *calls,
+              *expansions};
   } else {
     return diagnostic("config_unknown_union",
                       key + ".search_policy.exact_repair.kind", *repairName);

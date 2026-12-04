@@ -90,10 +90,10 @@ bool insertCutCertificate(
 llvm::Expected<SpatialExactRepairResult>
 SpatialExactRepairScratch::repairTransportClosureRegion(
     SpatialCandidateState &candidate, std::uint64_t restartOrdinal,
-    std::uint64_t solverCallLimit, std::int32_t solverSeed,
+    std::uint64_t solverCallLimit, std::uint64_t routeExpansionLimit,
+    std::int32_t solverSeed,
     llvm::ArrayRef<SpatialFixedTerminalCutCertificate> certificates,
-    std::vector<PnrIndex> &handshakeCycleNets,
-    bool &requiresRegionExpansion,
+    std::vector<PnrIndex> &handshakeCycleNets, bool &requiresRegionExpansion,
     const detail::SpatialRuntimeCounterexampleBreaker *runtimeBreaker) {
   requiresRegionExpansion = false;
   const FrozenSpatialPnrProblem &problem = candidate.problem();
@@ -744,8 +744,11 @@ SpatialExactRepairScratch::repairTransportClosureRegion(
   accountedRegionDecisions_ = decisionIncluded_;
   accountedRegionNets_ = netIncluded_;
 
-  if (llvm::Error error =
-          actionExecutor_.prepare(candidate, workLedger_, executionControl_))
+  remainingRouteExpansions_ = routeExpansionLimit;
+  if (llvm::Error error = actionExecutor_.prepare(
+          candidate,
+          workLedger_.withEndpointExpansionBudget(remainingRouteExpansions_),
+          executionControl_))
     return repairResult(SpatialExactRepairResultKind::InternalError,
                         canonicalRegionDecisionCount, 0, 0,
                         llvm::toString(std::move(error)));
@@ -830,6 +833,8 @@ SpatialExactRepairScratch::repairTransportClosureRegion(
                             "route repair lost its legal fallback");
 
     actions_ = bestLegalFallbackActions;
+    remainingRouteExpansions_ =
+        routeExpansionLimit - actionExecutor_.endpointExpansionCount();
     auto fallbackProbe = actionExecutor_.probeBatch(
         candidate, actions_, SpatialActionExecutionContext::ExactRepair,
         policy.maxRegionDecisions - decisions_.size(), routeBreaker);
@@ -933,11 +938,26 @@ SpatialExactRepairScratch::repairTransportClosureRegion(
                           std::move(detail));
   };
 
+  const auto routeBudgetStop =
+      [&]() -> llvm::Expected<SpatialExactRepairResult> {
+    if (!bestLegalFallbackObjective)
+      return executedResult(
+          SpatialExactRepairResultKind::RouteExpansionBudgetExhausted,
+          "transport exact repair exhausted its route-expansion budget");
+    auto result = commitBestLegalFallback(
+        "committed the best legal route repair at the route-expansion budget");
+    if (result && result->kind == SpatialExactRepairResultKind::Repaired)
+      result->keptFallbackAtRouteExpansionLimit = true;
+    return result;
+  };
+
   while (logicalSolverCalls < solverCallLimit) {
     if (executionControl_.stopRequested())
       return executedResult(
           SpatialExactRepairResultKind::TimedOut,
           "route exact repair reached its deadline between assignments");
+    if (remainingRouteExpansions_ == 0)
+      return routeBudgetStop();
     auto solved =
         proveCurrentAssignment
             ? detail::solveFixedCpSatAssignment(
@@ -1212,6 +1232,8 @@ SpatialExactRepairScratch::repairTransportClosureRegion(
           fields["local_dispositions"] = std::move(selectedDispositions);
         });
 
+    const std::uint64_t expansionsBeforeProbe =
+        actionExecutor_.endpointExpansionCount();
     auto attemptedProbe = actionExecutor_.probeBatch(
         candidate, actions_, SpatialActionExecutionContext::ExactRepair,
         policy.maxRegionDecisions - decisions_.size(), routeBreaker);
@@ -1252,8 +1274,12 @@ SpatialExactRepairScratch::repairTransportClosureRegion(
     if (!attemptedProbe) {
       std::string detail;
       std::optional<SpatialActionTransitionFailureKind> transitionFailure;
+      bool routeBudgetExceeded = false;
       llvm::Error unhandled = llvm::handleErrors(
           attemptedProbe.takeError(),
+          [&](const EndpointExpansionBudgetExceeded &) {
+            routeBudgetExceeded = true;
+          },
           [&](const SpatialPathFinderClosureFailure &failure) -> llvm::Error {
             if (failure.kind() ==
                 SpatialPathFinderClosureFailure::Kind::RegionalLimit) {
@@ -1338,6 +1364,8 @@ SpatialExactRepairScratch::repairTransportClosureRegion(
       if (unhandled)
         return executedResult(SpatialExactRepairResultKind::InternalError,
                               llvm::toString(std::move(unhandled)));
+      if (routeBudgetExceeded)
+        return routeBudgetStop();
       if (transitionFailure &&
           *transitionFailure == SpatialActionTransitionFailureKind::Interrupted)
         return executedResult(SpatialExactRepairResultKind::TimedOut,
@@ -1533,72 +1561,85 @@ SpatialExactRepairScratch::repairTransportClosureRegion(
         if (llvm::Error error = probe->discard())
           return executedResult(SpatialExactRepairResultKind::InternalError,
                                 llvm::toString(std::move(error)));
-      } else if (*selectedRank <= 0) {
-        // Objective rank is a preference only. Equal-rank and improved legal
-        // closures can be committed immediately; neither is a no-good.
-        if (llvm::Error error = probe->commit())
-          return executedResult(SpatialExactRepairResultKind::InternalError,
-                                llvm::toString(std::move(error)));
-        if (llvm::Error error = candidate.verify())
-          return executedResult(SpatialExactRepairResultKind::InternalError,
-                                llvm::toString(std::move(error)));
-        auto committedWitness =
-            spatialTransportWitnessIsLive(candidate, **primaryWitness);
-        if (!committedWitness)
-          return executedResult(SpatialExactRepairResultKind::InternalError,
-                                llvm::toString(committedWitness.takeError()));
-        if (*committedWitness)
-          return executedResult(
-              SpatialExactRepairResultKind::InternalError,
-              "committed route repair restored its primary witness");
-        loom::mapping_debug::emit(
-            loom::mapping_debug::Level::Decision,
-            loom::mapping_debug::Stage::SpatialPnr,
-            loom::mapping_debug::Event::ActionOutcome,
-            [&](llvm::json::Object &fields) {
-              fields["search_scope"] = "route_exact_repair";
-              fields["restart"] = restartOrdinal;
-              fields["assignment"] = assignmentOrdinal;
-              fields["accepted"] = true;
-              fields["hard_transport_closed"] = globalTransportClosed;
-              fields["remaining_unrouted_obligations"] =
-                  candidate.unroutedObligationCount();
-              fields["witness_kind"] =
-                  static_cast<std::uint32_t>(primaryWitnessKind);
-              fields["witness_ordinal"] = primaryWitnessOrdinal;
-              fields["solver_calls"] = solverCalls;
-              fields["logical_solver_calls"] = logicalSolverCalls;
-            });
-        return executedResult(SpatialExactRepairResultKind::Repaired);
       } else {
-        // Keep QoR-worse legal closures as a deterministic fallback while the
-        // canonical model searches for a better legal assignment. The
-        // fallback is copied before the provisional probe is discarded.
-        bool replaceFallback = !bestLegalFallbackObjective;
-        if (bestLegalFallbackObjective) {
-          auto comparison =
-              candidate.problem().objectiveProgram().compareSelectedRank(
-                  probe->objective(), {}, *bestLegalFallbackObjective, {});
-          if (!comparison) {
-            llvm::Error error = comparison.takeError();
-            if (llvm::Error discardError = probe->discard())
-              error =
-                  llvm::joinErrors(std::move(error), std::move(discardError));
+        const std::uint64_t totalExpansions =
+            actionExecutor_.endpointExpansionCount();
+        const std::uint64_t probeExpansions =
+            totalExpansions - expansionsBeforeProbe;
+        // Retain replay capacity when keeping a legal fallback. Commit the
+        // active probe if it is better and would leave too little to replay.
+        bool replaceFallback = false;
+        if (*selectedRank > 0) {
+          replaceFallback = !bestLegalFallbackObjective;
+          if (bestLegalFallbackObjective) {
+            auto comparison =
+                candidate.problem().objectiveProgram().compareSelectedRank(
+                    probe->objective(), {}, *bestLegalFallbackObjective, {});
+            if (!comparison) {
+              llvm::Error error = comparison.takeError();
+              if (llvm::Error discardError = probe->discard())
+                error =
+                    llvm::joinErrors(std::move(error), std::move(discardError));
+              return executedResult(SpatialExactRepairResultKind::InternalError,
+                                    llvm::toString(std::move(error)));
+            }
+            replaceFallback = *comparison < 0;
+            if (*comparison == 0 &&
+                std::lexicographical_compare(
+                    solved->assignment.begin(), solved->assignment.end(),
+                    bestLegalFallbackAssignment.begin(),
+                    bestLegalFallbackAssignment.end()))
+              replaceFallback = true;
+          }
+        }
+        const bool commitAtRouteBudget =
+            replaceFallback &&
+            probeExpansions > routeExpansionLimit - totalExpansions;
+        if (*selectedRank <= 0 || commitAtRouteBudget) {
+          // Commit the legal closure before releasing its verified routes.
+          if (llvm::Error error = probe->commit())
             return executedResult(SpatialExactRepairResultKind::InternalError,
                                   llvm::toString(std::move(error)));
-          }
-          replaceFallback = *comparison < 0;
-          if (*comparison == 0 &&
-              std::lexicographical_compare(solved->assignment.begin(),
-                                           solved->assignment.end(),
-                                           bestLegalFallbackAssignment.begin(),
-                                           bestLegalFallbackAssignment.end()))
-            replaceFallback = true;
+          if (llvm::Error error = candidate.verify())
+            return executedResult(SpatialExactRepairResultKind::InternalError,
+                                  llvm::toString(std::move(error)));
+          auto committedWitness =
+              spatialTransportWitnessIsLive(candidate, **primaryWitness);
+          if (!committedWitness)
+            return executedResult(SpatialExactRepairResultKind::InternalError,
+                                  llvm::toString(committedWitness.takeError()));
+          if (*committedWitness)
+            return executedResult(
+                SpatialExactRepairResultKind::InternalError,
+                "committed route repair restored its primary witness");
+          loom::mapping_debug::emit(
+              loom::mapping_debug::Level::Decision,
+              loom::mapping_debug::Stage::SpatialPnr,
+              loom::mapping_debug::Event::ActionOutcome,
+              [&](llvm::json::Object &fields) {
+                fields["search_scope"] = "route_exact_repair";
+                fields["restart"] = restartOrdinal;
+                fields["assignment"] = assignmentOrdinal;
+                fields["accepted"] = true;
+                fields["hard_transport_closed"] = globalTransportClosed;
+                fields["remaining_unrouted_obligations"] =
+                    candidate.unroutedObligationCount();
+                fields["witness_kind"] =
+                    static_cast<std::uint32_t>(primaryWitnessKind);
+                fields["witness_ordinal"] = primaryWitnessOrdinal;
+                fields["solver_calls"] = solverCalls;
+                fields["logical_solver_calls"] = logicalSolverCalls;
+              });
+          auto result = executedResult(SpatialExactRepairResultKind::Repaired);
+          result.keptFallbackAtRouteExpansionLimit = commitAtRouteBudget;
+          return result;
         }
         if (replaceFallback) {
           bestLegalFallbackActions = actions_;
           bestLegalFallbackAssignment = solved->assignment;
           bestLegalFallbackObjective = probe->objective();
+          remainingRouteExpansions_ =
+              routeExpansionLimit - totalExpansions - probeExpansions;
         }
         objectiveOnlyRejection = true;
         rejectAssignment = true;

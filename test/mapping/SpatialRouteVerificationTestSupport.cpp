@@ -494,7 +494,8 @@ void exerciseSplitBoundarySearch(
         loom::pnr::PnrRandomStreamPurpose::ExactRepair);
     loom::pnr::SpatialExactRepairScratch exactRepair;
     const auto repaired = take(exactRepair.repair(
-        *repairCandidate, 0, policy.search.exactRepair.maxSolverCalls, stream));
+        *repairCandidate, 0, policy.search.exactRepair.maxSolverCalls,
+        policy.search.exactRepair.maxRouteExpansions, stream));
     if (repaired.kind !=
             loom::pnr::SpatialExactRepairResultKind::UnknownBudgetExhausted ||
         repaired.logicalSolverCalls == policy.search.exactRepair.maxSolverCalls)

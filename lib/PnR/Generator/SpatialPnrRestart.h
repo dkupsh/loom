@@ -1,6 +1,7 @@
 #ifndef LOOM_PNR_GENERATOR_SPATIALPNRRESTART_H
 #define LOOM_PNR_GENERATOR_SPATIALPNRRESTART_H
 
+#include "Common/MappingDebugLog.h"
 #include "PnR/SpatialCorrectionTrace.h"
 #include "PnR/SpatialPnrGenerator.h"
 
@@ -80,6 +81,8 @@ struct SpatialRestartResult final {
   std::uint64_t workerScratchReservationBytes = 0;
   std::optional<SpatialCorrectionRestartTransitions> correctionTransitions =
       std::nullopt;
+  /// The typed budget stop, including when a verified fallback was kept.
+  std::optional<mapping_debug::ClosureStatus> terminationCause = std::nullopt;
 };
 
 SpatialRestartResult

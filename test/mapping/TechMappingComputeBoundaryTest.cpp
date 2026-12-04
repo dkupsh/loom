@@ -342,15 +342,17 @@ void repairAtFirstCompletedLevel(
     const auto ledger = pnr::SpatialPnrWorkLedgerView(counters);
     const auto solverLimit =
         problem->config().policy().search.exactRepair.maxSolverCalls;
+    const auto expansionLimit =
+        problem->config().policy().search.exactRepair.maxRouteExpansions;
     if (!expectMemo) {
       auto interruptedStream = stream;
       const ExecutionControlView stopAfterOneCall(
           &consumed, [](const void *count) {
             return *static_cast<const std::uint64_t *>(count) == 1;
           });
-      const auto stopped =
-          take(repair.repair(*parent, 0, solverLimit, interruptedStream, ledger,
-                             std::nullopt, stopAfterOneCall));
+      const auto stopped = take(repair.repair(
+          *parent, 0, solverLimit, expansionLimit, interruptedStream, ledger,
+          std::nullopt, stopAfterOneCall));
       if (stopped.kind != pnr::SpatialExactRepairResultKind::TimedOut ||
           stopped.solverCalls != 1 || stopped.logicalSolverCalls != 1 ||
           planned != 1 || consumed != 1 || parent->atomicCapacityOveruse() != 1)
@@ -359,8 +361,8 @@ void repairAtFirstCompletedLevel(
       requireSuccess(parent->verify());
       planned = consumed = 0;
     }
-    const auto result =
-        take(repair.repair(*parent, 0, solverLimit, stream, ledger));
+    const auto result = take(
+        repair.repair(*parent, 0, solverLimit, expansionLimit, stream, ledger));
     if (result.kind != pnr::SpatialExactRepairResultKind::Repaired ||
         parent->atomicCapacityOveruse() != 0 || planned == 0 ||
         planned != consumed || consumed != result.logicalSolverCalls ||

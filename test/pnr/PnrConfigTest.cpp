@@ -61,7 +61,7 @@ void projectionAndAdoptionAreDomainTyped() {
   require(llvm::StringRef(reinterpret_cast<const char *>(
                               spatial.schemaDescriptorBytes().data()),
                           spatial.schemaDescriptorBytes().size()) ==
-              "loom.spatial_pnr.config.16.0",
+              "loom.spatial_pnr.config.17.0",
           "Spatial PnR view has the wrong schema descriptor");
   require(llvm::StringRef(reinterpret_cast<const char *>(
                               system.schemaDescriptorBytes().data()),
@@ -101,6 +101,20 @@ void projectionAndAdoptionAreDomainTyped() {
           "adoption changed canonical bytes");
   require(adopted.digest() == spatial.digest(),
           "adoption changed the component digest");
+
+  loom::ResolvedConfig changed = config;
+  ++changed.dse.spatialPnr.search.exactRepair.maxRouteExpansions;
+  const auto changedSpatial =
+      take(loom::pnr::projectResolvedSpatialPnrConfigView(changed));
+  require(changedSpatial.digest() != spatial.digest(),
+          "exact-repair route budget did not affect Spatial config identity");
+  require(
+      take(loom::pnr::projectResolvedSystemPnrConfigView(changed)).digest() ==
+          system.digest(),
+      "Spatial exact-repair route budget affected System config identity");
+  changed.dse.spatialPnr.search.exactRepair.maxRouteExpansions = 0;
+  requireRejected(loom::pnr::projectResolvedSpatialPnrConfigView(changed),
+                  "CP-SAT exact repair limits must be positive");
 
   requireRejected(loom::pnr::adoptResolvedSystemPnrConfigView(
                       spatial.schemaDescriptorBytes(),
@@ -522,7 +536,7 @@ void mappingObjectiveRegistryIsClosedAndTyped() {
 
 void resolvedConfigUsesTheIndependentViolationCatalog() {
   require(loom::ResolvedConfig::artifactSchema.version.major == 12 &&
-              loom::ResolvedConfig::artifactSchema.version.minor == 0,
+              loom::ResolvedConfig::artifactSchema.version.minor == 1,
           "ResolvedConfig has the wrong schema version");
   const std::string canonical =
       loom::canonicalResolvedConfigJson(loom::defaultResolvedConfig());
@@ -562,7 +576,7 @@ void domainCapabilitiesFailClosed() {
 
   config = loom::defaultResolvedConfig();
   config.dse.systemPnr.search.exactRepair = {
-      loom::ResolvedPnrExactRepairKind::CpSat, 8, 8};
+      loom::ResolvedPnrExactRepairKind::CpSat, 8, 8, UINT64_MAX};
   requireRejected(loom::pnr::projectResolvedSystemPnrConfigView(config),
                   "System PnR has no exact-repair provider");
 

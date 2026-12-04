@@ -607,6 +607,9 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
         netRouter_.endpointExpansionCount() - initialEndpointExpansions;
     debugStatistics.emit(loom::mapping_debug::Stage::SpatialPnr, status,
                          [&](llvm::json::Object &fields) {
+                           if (closureRequirement ==
+                               SpatialRoutingClosureRequirement::ExactRegional)
+                             fields["exact_repair"] = true;
                            fields["preserved_net_routes"] = preservedNetRoutes;
                            fields["selected_sink_routes"] = selectedSinkRoutes;
                            fields["whole_net_routes"] = wholeNetRoutes;
@@ -700,7 +703,10 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
       if (completed)
         if (llvm::Error error = consumeIteration())
           return llvm::joinErrors(std::move(classified), std::move(error));
-      if (status)
+      if (classified.isA<EndpointExpansionBudgetExceeded>())
+        emitStatistics(
+            loom::mapping_debug::ClosureStatus::RouteExpansionBudgetExhausted);
+      else if (status)
         emitStatistics(*status);
       return classified;
     };

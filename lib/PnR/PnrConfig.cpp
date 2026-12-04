@@ -33,7 +33,7 @@ struct ResolvedPnrConfigViewAccess final {
 namespace {
 
 constexpr llvm::StringLiteral spatialDescriptor =
-    "loom.spatial_pnr.config.16.0";
+    "loom.spatial_pnr.config.17.0";
 constexpr llvm::StringLiteral systemDescriptor = "loom.system_pnr.config.8.7";
 
 llvm::Error invalid(const llvm::Twine &detail) {
@@ -290,6 +290,7 @@ void encodePolicy(Encoder &encoder, PnrConfigDomain domain,
   if (search.exactRepair.kind == ResolvedPnrExactRepairKind::CpSat) {
     encoder.u64(search.exactRepair.maxRegionDecisions);
     encoder.u64(search.exactRepair.maxSolverCalls);
+    encoder.u64(search.exactRepair.maxRouteExpansions);
   }
   encoder.u32(static_cast<std::uint32_t>(search.completionGoal));
   encoder.u64(policy.determinism.masterSeed);
@@ -596,16 +597,20 @@ llvm::Expected<ResolvedPnrPolicyConfig> decodePolicy(Decoder &decoder,
       static_cast<std::uint32_t>(ResolvedPnrExactRepairKind::CpSat))
     return invalid("unknown exact-repair union tag");
   ResolvedPnrExactRepairPolicy repair{
-      static_cast<ResolvedPnrExactRepairKind>(*repairTag), 0, 0};
+      static_cast<ResolvedPnrExactRepairKind>(*repairTag), 0, 0, 0};
   if (repair.kind == ResolvedPnrExactRepairKind::CpSat) {
     auto decisions = decoder.u64();
     auto calls = decoder.u64();
+    auto expansions = decoder.u64();
     if (!decisions)
       return decisions.takeError();
     if (!calls)
       return calls.takeError();
+    if (!expansions)
+      return expansions.takeError();
     repair.maxRegionDecisions = *decisions;
     repair.maxSolverCalls = *calls;
+    repair.maxRouteExpansions = *expansions;
   }
 
   auto completionTag = decoder.u32();

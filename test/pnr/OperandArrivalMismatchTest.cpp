@@ -1226,7 +1226,7 @@ void partialCandidateWorkflow(
   auto repairStream = DeterministicPnrRandomStream::create(
       resolved.dse.spatialPnr.determinism.masterSeed, 0,
       PnrRandomStreamPurpose::ExactRepair);
-  requireFailureContains(repair.repair(original, 0, 1, repairStream),
+  requireFailureContains(repair.repair(original, 0, 1, 1, repairStream),
                          "requires a complete placement");
   SpatialRestartTailScratch tail;
   SpatialPnrGenerationAccounting tailWork;

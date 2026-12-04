@@ -193,6 +193,9 @@ void emitRestartFailure(std::uint32_t ordinal,
                 ? spatialPnrInterruptionStageSpelling(restart.interruptionStage)
                 : spelling(restart.internalReason);
         fields["semantic_limit_reached"] = restart.semanticLimitReached;
+        if (restart.terminationCause)
+          fields["termination_cause"] =
+              mapping_debug::closureStatusSpelling(*restart.terminationCause);
         fields["diagnostic"] = restart.diagnostic;
         fields["prepared_seeds"] = restart.accounting.preparedSeeds;
         fields["initializer_assignment_attempts"] =
@@ -1349,6 +1352,7 @@ runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
   for (SpatialRestartResult &restart : resultRestarts) {
     switch (restart.disposition) {
     case SpatialRestartDisposition::Candidate:
+      semanticLimitReached |= restart.semanticLimitReached;
       if (restart.finalized)
         candidates.push_back(restart.finalized->reference);
       continue;

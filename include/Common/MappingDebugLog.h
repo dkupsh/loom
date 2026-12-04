@@ -36,6 +36,7 @@ enum class ClosureStatus : std::uint8_t {
   NoProgress,
   TemporaryCapacity,
   IterationLimit,
+  RouteExpansionBudgetExhausted,
 };
 
 llvm::StringRef closureStatusSpelling(ClosureStatus status);
