@@ -922,16 +922,19 @@ std::optional<WorkloadTree> resize(llvm::ArrayRef<SizedAttempt> attempts,
   // A tree already attempted is never compiled again; its observation moves
   // the search beyond it while it falls short of the window on the last
   // attempt's side, and back toward the last attempt once it passes the
-  // window. The search stops when no unattempted tree remains on that path.
+  // window.
   const std::string lastKey = treeKey(*last.tree);
+  auto attempted = [&](const std::string &key) {
+    return llvm::find_if(attempts, [&](const SizedAttempt &a) {
+      return treeKey(*a.tree) == key;
+    });
+  };
   std::set<std::string> considered;
   while (true) {
     const std::string key = treeKey(candidate);
     if (key == lastKey || !considered.insert(key).second)
-      return std::nullopt;
-    const auto *seen = llvm::find_if(attempts, [&](const SizedAttempt &a) {
-      return treeKey(*a.tree) == key;
-    });
+      break;
+    const auto *seen = attempted(key);
     if (seen == attempts.end())
       return candidate;
     const bool beyond =
@@ -946,6 +949,25 @@ std::optional<WorkloadTree> resize(llvm::ArrayRef<SizedAttempt> attempts,
                                  : std::max(gridStep(p, false), p.reference),
                              p.bounds.minimum, p.bounds.maximum);
     });
+  }
+
+  // When moving every parameter together leaves no unattempted tree, the
+  // last attempt moves one parameter one grid step toward the window, in
+  // visiting order; the first unattempted such tree is next. Parameters left
+  // in place keep the bounds the moved one sets for them.
+  for (unsigned moved = 0;; ++moved) {
+    WorkloadTree single = *last.tree;
+    unsigned position = 0;
+    forEachSized(single, *last.tree, [&](SizedParameter p) {
+      p.value = position++ == moved
+                    ? gridStep(p, grow)
+                    : std::clamp(p.value, p.bounds.minimum, p.bounds.maximum);
+    });
+    if (moved >= position)
+      return std::nullopt;
+    const std::string key = treeKey(single);
+    if (key != lastKey && attempted(key) == attempts.end())
+      return single;
   }
 }
 

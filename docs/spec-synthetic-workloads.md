@@ -358,10 +358,16 @@ While it still falls short of the window on the last attempt's side, the
 candidate moves one grid step further, every parameter by one unit or one power
 of two toward the window. Once it is past the window, the candidate moves one
 grid step back toward the last attempt's parameters. The first candidate not
-yet attempted is the next attempt. The retries stop early, rejecting the
-workload, when the candidate returns to the last attempt or to a candidate
-already considered, so every attempt compiles a new tree. Each archetype's
-size parameters and degrees are:
+yet attempted is the next attempt. When the candidate instead returns to the
+last attempt or to a candidate already considered, parameters move one at a
+time: the last attempt with one parameter moved one grid step toward the
+window, trying the parameters in tree order (each node's parameters in the
+order of the table below, then its children in order), and keeping the others
+within the bounds the moved one sets. The first of these not yet attempted is
+the next attempt; this finds a mixed tree when moving every branch of a
+combinator together steps over the window. The retries stop early, rejecting
+the workload, when none remains, so every attempt compiles a new tree. Each
+archetype's size parameters and degrees are:
 
 | Archetype | Rescaled parameters (degree) |
 |---|---|

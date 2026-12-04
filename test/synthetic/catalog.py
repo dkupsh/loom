@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+import re
 import shlex
 import shutil
 import subprocess
@@ -207,6 +208,108 @@ for name, sizes in lane_sizes.items():
     assert all(sizes[lanes + 1] - sizes[lanes] >= 8 for lanes in (1, 2)), (name, sizes)
 
 
+def kernel_accesses(ir, regions):
+    """(kind, buffer, region) of every load and store in the optimized kernel
+    whose address is a kernel buffer at a constant region offset."""
+    header, body = re.search(r"^define [^\n]*@kernel\(([^\n]*)\{\n(.*?)^\}", ir, re.S | re.M).groups()
+    buffers = re.findall(r"%(\w+)(?=[,)])", header.split(" #")[0])
+    definitions = {}
+    for line in body.splitlines():
+        match = re.match(r"\s*%([\w.]+) = (.*)", line)
+        if match:
+            definitions[match.group(1)] = re.sub(r", (!|align ).*", "", match.group(2))
+    widths = {"i8": 1, "i16": 2, "i32": 4, "i64": 8, "half": 2, "float": 4, "double": 8}
+    length, element = re.search(r"@storage_out0 = [^\[]*\[(\d+) x (\w+)\]", ir).groups()
+    region_bytes = int(length) // regions * widths[element]
+
+    def width(kind):
+        array = re.fullmatch(r"\[(\d+) x (\w+)\]", kind)
+        return int(array.group(1)) * widths[array.group(2)] if array else widths[kind]
+
+    def offset(value, seen=()):
+        """The constant part of an integer index."""
+        if re.fullmatch(r"-?\d+", value):
+            return int(value)
+        if value in seen or value[1:] not in definitions:
+            return 0
+        seen += (value,)
+        match = re.match(
+            r"(\w+)(?: (?:nuw|nsw|disjoint|nneg))* i\d+ ([^,]+)(?:, ([^,]+))?(?: to .*)?$",
+            definitions[value[1:]])
+        if not match:
+            phi = re.match(r"phi \w+ \[ ([^,]+),", definitions[value[1:]])
+            return offset(phi.group(1), seen) if phi else 0
+        operation, left, right = match.groups()
+        if operation in ("add", "or") and right:
+            return offset(left, seen) + offset(right, seen)
+        if operation in ("zext", "sext", "trunc"):
+            return offset(left, seen)
+        if operation == "shl" and right and right.isdigit():
+            return offset(left, seen) << int(right)
+        if operation == "mul" and right and right.isdigit():
+            return offset(left, seen) * int(right)
+        return 0
+
+    def address(value, seen=()):
+        """The buffer and constant byte offset of a pointer."""
+        if value[1:] in buffers:
+            return value[1:], 0
+        if value in seen or value[1:] not in definitions:
+            return None
+        seen += (value,)
+        definition = definitions[value[1:]]
+        element = re.match(
+            r"getelementptr (?:inbounds |nuw |nusw )*(.+?), ptr (%[\w.]+)(?:, i\d+ ([^,]+))?",
+            definition)
+        if element:
+            base = address(element.group(2), seen)
+            index = element.group(3)
+            return base and (base[0], base[1] + (width(element.group(1)) * offset(index, seen) if index else 0))
+        phi = re.match(r"phi ptr \[ ([^,]+),", definition)
+        return address(phi.group(1), seen) if phi else None
+
+    accesses = set()
+    for line in body.splitlines():
+        pointers = []
+        load = re.search(r"= load \w+, ptr (%[\w.]+)", line)
+        if load:
+            pointers.append(("load", load.group(1)))
+        store = re.search(r"store \w+ [^,]+, ptr (%[\w.]+)", line)
+        if store:
+            pointers.append(("store", store.group(1)))
+        copy = re.search(r"@llvm\.mem(?:cpy|move|set)\.[\w.]+\(ptr [^%]*(%[\w.]+), (?:ptr [^%]*(%[\w.]+))?", line)
+        if copy:
+            pointers.append(("store", copy.group(1)))
+            if copy.group(2):
+                pointers.append(("load", copy.group(2)))
+        for kind, pointer in pointers:
+            target = address(pointer)
+            if target:
+                accesses.add((kind, target[0], target[1] // region_bytes))
+    return accesses
+
+
+# Each lane loads and stores its own region of every buffer after the
+# frontend. Only the loop exit of a data-dependent loop is shared control.
+shared_control = {("DataDependentLoop", "ix0")}
+flags = [flag for flag in json.loads((root / "lanes" / "manifest.json").read_text())["frontend"]["flags"]
+         if "<attempt-directory>" not in flag]
+for row in lane_rows:
+    tree = row["identity"]["tree"]
+    if tree["parameters"]["lanes"] != 3:
+        continue
+    source = root / "lanes" / row["outcome"]["attempts"][0]["files"]["workload.c"]["path"]
+    ir = subprocess.run([loom_cc, *flags, str(source), "-o", "-"],
+                        check=True, capture_output=True, text=True).stdout
+    regions = {}
+    for kind, buffer, region in kernel_accesses(ir, 3):
+        regions.setdefault((kind, buffer), set()).add(region)
+    assert any(kind == "store" for kind, _ in regions), (tree, regions)
+    for (kind, buffer), touched in regions.items():
+        lanes = {0} if (tree["archetype"], buffer) in shared_control else {0, 1, 2}
+        assert touched == lanes, (tree["archetype"], kind, buffer, touched)
+
+
 def window(target):
     return (4 * target + 4) // 5, 6 * target // 5
 
@@ -241,6 +344,14 @@ assert second == sized_lanes(first, first_size, None, None, 220), attempts
 secant = sized_lanes(second, second_size, first, first_size, 220)
 assert secant != sized_lanes(second, second_size, None, None, 220), attempts
 assert third == secant, attempts
+
+# Moving both branches together steps over the window, so a branch moves alone.
+butterfly = leaf("Butterfly", {"points": 8})
+mixed_rows, _ = successful("mixed", [request(dict(combinator="ForkJoin", children=[butterfly, butterfly]), 965)])
+mixed = mixed_rows[0]["outcome"]
+points = [tuple(child["parameters"]["points"] for child in a["realized_parameters"]["children"])
+          for a in mixed["attempts"]]
+assert mixed["kind"] == "Admitted" and points == [(8, 8), (16, 16), (8, 16)], (points, mixed)
 
 result, output = generate("bad-domain", [request(leaf("SerialChain", {"depth": 257}), 38)])
 assert result.returncode and "InvalidDomain" in result.stderr and not output.exists()
