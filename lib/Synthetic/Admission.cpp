@@ -357,6 +357,17 @@ attemptWorkload(const GenerationOptions &options, StringRef directory,
   return AdmittedWorkload{std::move(signatures), std::move(*witnesses)};
 }
 
+// The next attempt after a size rejection, sized from the last two attempts.
+WorkloadTree nextAttempt(llvm::ArrayRef<WorkloadAttempt> attempts,
+                         std::uint64_t target, std::uint64_t entropy) {
+  const auto &last = attempts.back();
+  std::optional<SizedAttempt> previous;
+  if (attempts.size() > 1)
+    previous.emplace(SizedAttempt{attempts.drop_back().back().realized,
+                                  *attempts.drop_back().back().observedSize});
+  return resize({last.realized, *last.observedSize}, previous, target, entropy);
+}
+
 llvm::Error generateOne(WorkloadRecord &record,
                         const GenerationOptions &options,
                         const ArtifactStore *store,
@@ -384,8 +395,8 @@ llvm::Error generateOne(WorkloadRecord &record,
     record.rejection = last.rejection;
     if (last.rejection != SyntheticRejection::SizeOutOfRange || ordinal == 4)
       return llvm::Error::success();
-    realized = resize(last.realized, *last.observedSize,
-                      record.request.targetSize, detail::nextRandom(entropy));
+    realized = nextAttempt(record.attempts, record.request.targetSize,
+                           detail::nextRandom(entropy));
     record.rejection.reset();
   }
   llvm_unreachable("bounded attempt count");
@@ -478,8 +489,9 @@ llvm::Error detail::validateRecord(const WorkloadRecord &record) {
     if (retry != (ordinal < 4 && reason == R::SizeOutOfRange))
       return invalid("incorrect workload size retry sequence");
     if (retry)
-      expected = resize(expected, *attempt.observedSize,
-                        record.request.targetSize, nextRandom(entropy));
+      expected =
+          nextAttempt(llvm::ArrayRef(record.attempts).take_front(ordinal + 1),
+                      record.request.targetSize, nextRandom(entropy));
   }
   if (!record.admitted)
     return llvm::Error::success();

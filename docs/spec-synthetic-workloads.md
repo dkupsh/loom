@@ -319,12 +319,23 @@ result are part of the identity's deterministic output. A workload still out of 
 rejected. Every other rejection is final; no workload is repaired.
 
 A retry rescales every archetype instance of the tree, including every
-combinator's children, by the ratio `r = T / observed size`. A size
-parameter of degree `k`, the number of factors it contributes to a product,
-moves to the integer nearest, in compiled size, to its value times the
-`k`-th root of `r`, within its domain. When that leaves a parameter
-unchanged, a bit drawn from the identity decides whether it steps by one
-toward `T` instead. Each archetype's size parameters and degrees are:
+combinator's children. Compiled size is modeled as affine in each size
+parameter raised to its degree `k`, the number of factors it contributes to a
+product, so a fixed infrastructure floor plus a power law is fitted exactly.
+With `u = v^k`, a parameter moves along the secant through the last attempt
+`(u, O)` and the attempt before it `(u', O')` to
+
+```text
+u_next = (u (T - O') - u' (T - O)) / (O - O')
+```
+
+and then to the integer value whose `k`-th power is nearest `u_next`, within
+its domain. Before the second attempt, or when the two attempts have the same
+size, the other point is the empty workload (`u' = 0`, `O' = 0`), which
+reduces the step to the value times the `k`-th root of `T / O`. When that
+leaves a parameter unchanged, a bit drawn from the identity decides whether it
+steps by one toward `T` instead. Each archetype's size parameters and degrees
+are:
 
 | Archetype | Rescaled parameters (degree) |
 |---|---|

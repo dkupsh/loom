@@ -7,6 +7,7 @@
 #include "llvm/Support/JSON.h"
 
 #include <cstdint>
+#include <optional>
 #include <variant>
 #include <vector>
 
@@ -194,9 +195,16 @@ llvm::json::Value serializeIdentity(const WorkloadRequest &request);
 llvm::json::Value serializeLineage(const WorkloadRequest &request);
 std::string canonicalJson(const llvm::json::Value &value);
 
-/// Resizes only structural sizes. Operation choice, rates, policies and tree
-/// structure remain part of the original request.
-WorkloadTree resize(const WorkloadTree &tree, std::uint64_t observed,
+/// A realized tree with its observed compiled size.
+struct SizedAttempt {
+  const WorkloadTree &tree;
+  std::uint64_t observed;
+};
+
+/// Derives the next attempt from the last one, and from the attempt before it
+/// when there is one. Resizes only structural sizes. Operation choice, rates,
+/// policies and tree structure remain part of the original request.
+WorkloadTree resize(SizedAttempt last, std::optional<SizedAttempt> previous,
                     std::uint64_t target, std::uint64_t entropy);
 
 } // namespace loom::synthetic

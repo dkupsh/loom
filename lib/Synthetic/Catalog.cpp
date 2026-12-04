@@ -529,28 +529,44 @@ void writeCanonical(llvm::raw_ostream &stream, const Value &value) {
   }
 }
 
-// One retry moves every size parameter toward the target. Compiled size grows
-// as a power of each parameter: a parameter of degree k (one factor of a
-// k-factor product) moves by the k-th root of target / observed.
+// One retry moves every size parameter toward the target along the secant
+// through the last two sized attempts. Compiled size is treated as affine in
+// each parameter raised to its degree (the number of factors it contributes
+// to a product), so the secant is exact for a fixed infrastructure floor plus
+// a power law. Before the second attempt the other point is the empty workload
+// (every parameter and the size zero), which reduces the step to the k-th root
+// of target / observed.
 struct Scale {
   std::uint64_t observed, target, entropy;
+  // The attempt before the last one, absent for the first retry or when that
+  // attempt has the same size and so defines no secant.
+  std::optional<std::uint64_t> previousSize;
 
-  unsigned operator()(unsigned v, unsigned minimum, unsigned maximum,
-                      unsigned degree = 1) {
+  unsigned operator()(unsigned v, unsigned previous, unsigned minimum,
+                      unsigned maximum, unsigned degree = 1) {
     if (observed == target)
       return v;
-    // Exact for the full u64 target domain: every value and candidate is at
-    // most 257 and the degree at most 3, so each product stays below 2^89.
+    // Exact for the full u64 size domain: every value and candidate is at most
+    // 257 and the degree at most 3, so each product stays below 2^90.
     auto raise = [&](std::uint64_t base) {
-      __uint128_t result = 1;
+      __int128 result = 1;
       for (unsigned i = 0; i < degree; ++i)
         result *= base;
       return result;
     };
-    const __uint128_t want = raise(v) * target;
-    const std::uint64_t denominator = std::max<std::uint64_t>(1, observed);
-    // The largest n <= maximum + 1 with n^degree * observed <= want, then the
-    // nearer of n and n + 1 in compiled size, rounding ties up.
+    const __int128 last = observed, goal = target;
+    const __int128 before = previousSize.value_or(0);
+    const __int128 prior = previousSize ? raise(previous) : 0;
+    // The secant reaches the target at u = want / denominator in the raised
+    // parameter u = v^degree.
+    __int128 want = raise(v) * (goal - before) - prior * (goal - last);
+    __int128 denominator = last - before;
+    if (denominator < 0) {
+      want = -want;
+      denominator = -denominator;
+    }
+    // The largest n <= maximum + 1 with n^degree * denominator <= want, then
+    // the nearer of n and n + 1, rounding ties up.
     std::uint64_t low = 0, high = std::uint64_t(maximum) + 1;
     while (low < high) {
       auto middle = (low + high + 1) / 2;
@@ -569,35 +585,45 @@ struct Scale {
         std::clamp<std::uint64_t>(next, minimum, maximum));
   }
 
-  unsigned power(unsigned v, unsigned minimum, unsigned maximum) {
-    auto next = (*this)(v, minimum, maximum);
+  unsigned power(unsigned v, unsigned previous, unsigned minimum,
+                 unsigned maximum) {
+    auto next = (*this)(v, previous, minimum, maximum);
     unsigned lower = llvm::bit_floor(next);
     if (lower == next || target < observed)
       return lower;
     return std::min(maximum, lower * 2);
   }
 
-  unsigned lanes(unsigned v) { return (*this)(v, 1, maximumLanes); }
+  unsigned lanes(unsigned v, unsigned previous) {
+    return (*this)(v, previous, 1, maximumLanes);
+  }
 
   // Every archetype has an explicit rule; none is silently left unscaled.
-  void operator()(SerialChainShape &p) { p.depth = (*this)(p.depth, 2, 256); }
-  void operator()(SimdBandParameters &p) { p.lanes = (*this)(p.lanes, 2, 256); }
-  void operator()(ReductionTreeShape &p) { p.lanes = (*this)(p.lanes, 2, 64); }
-  void operator()(AccumulateParameters &p) {
-    p.lanes = (*this)(p.lanes, 1, 64);
+  void operator()(SerialChainShape &p, const SerialChainShape &q) {
+    p.depth = (*this)(p.depth, q.depth, 2, 256);
   }
-  void operator()(BroadcastShape &p) {
-    p.consumers = (*this)(p.consumers, 2, 256);
+  void operator()(SimdBandParameters &p, const SimdBandParameters &q) {
+    p.lanes = (*this)(p.lanes, q.lanes, 2, 256);
   }
-  void operator()(ReconvergentShape &p) {
-    p.shortDepth = (*this)(p.shortDepth, 1, 127);
-    p.longDepth = (*this)(p.longDepth, p.shortDepth + 1, 128);
+  void operator()(ReductionTreeShape &p, const ReductionTreeShape &q) {
+    p.lanes = (*this)(p.lanes, q.lanes, 2, 64);
+  }
+  void operator()(AccumulateParameters &p, const AccumulateParameters &q) {
+    p.lanes = (*this)(p.lanes, q.lanes, 1, 64);
+  }
+  void operator()(BroadcastShape &p, const BroadcastShape &q) {
+    p.consumers = (*this)(p.consumers, q.consumers, 2, 256);
+  }
+  void operator()(ReconvergentShape &p, const ReconvergentShape &q) {
+    p.shortDepth = (*this)(p.shortDepth, q.shortDepth, 1, 127);
+    p.longDepth = (*this)(p.longDepth, q.longDepth, p.shortDepth + 1, 128);
   }
   // Only the profile length is sized: the profile repeats or truncates
   // cyclically, and its extreme fan-ins stay present so the witnessed maximum
   // and spread are those of the request.
-  void operator()(IrregularFanInParameters &p) {
-    const auto length = (*this)(p.fanIns.size(), 2, 64);
+  void operator()(IrregularFanInParameters &p,
+                  const IrregularFanInParameters &q) {
+    const auto length = (*this)(p.fanIns.size(), q.fanIns.size(), 2, 64);
     const auto [low, high] =
         std::minmax_element(p.fanIns.begin(), p.fanIns.end());
     const unsigned minimum = *low, maximum = *high;
@@ -614,40 +640,75 @@ struct Scale {
     p.fanIns = std::move(fanIns);
   }
   // A window covers (2 radius + 1)^dimensions points.
-  void operator()(StencilWindowParameters &p) {
-    p.radius = (*this)(p.radius, 1, 5, p.dimensions);
+  void operator()(StencilWindowParameters &p,
+                  const StencilWindowParameters &q) {
+    p.radius = (*this)(p.radius, q.radius, 1, 5, p.dimensions);
   }
-  void operator()(LoopCarriedShape &p) {
-    p.bodyDepth = (*this)(p.bodyDepth, 1, 64);
+  void operator()(LoopCarriedShape &p, const LoopCarriedShape &q) {
+    p.bodyDepth = (*this)(p.bodyDepth, q.bodyDepth, 1, 64);
   }
-  void operator()(ButterflyShape &p) { p.points = power(p.points, 4, 64); }
-  void operator()(SystolicShape &p) {
-    p.rows = (*this)(p.rows, 2, 32, 2);
-    p.columns = (*this)(p.columns, 2, 32, 2);
+  void operator()(ButterflyShape &p, const ButterflyShape &q) {
+    p.points = power(p.points, q.points, 4, 64);
   }
-  void operator()(SortNetworkShape &p) { p.width = power(p.width, 4, 32); }
-  void operator()(RandomDagParameters &p) {
-    p.nodes = (*this)(p.nodes, 4, 128);
+  void operator()(SystolicShape &p, const SystolicShape &q) {
+    p.rows = (*this)(p.rows, q.rows, 2, 32, 2);
+    p.columns = (*this)(p.columns, q.columns, 2, 32, 2);
   }
-  void operator()(PredicatedParameters &p) {
-    p.branches = (*this)(p.branches, 1, 32);
+  void operator()(SortNetworkShape &p, const SortNetworkShape &q) {
+    p.width = power(p.width, q.width, 4, 32);
   }
-  void operator()(DataDependentLoopParameters &p) { p.lanes = lanes(p.lanes); }
-  void operator()(BitSerialParameters &p) { p.lanes = lanes(p.lanes); }
-  void operator()(StridedParameters &p) { p.lanes = lanes(p.lanes); }
-  void operator()(GatherParameters &p) { p.lanes = lanes(p.lanes); }
-  void operator()(ScatterUpdateParameters &p) { p.lanes = lanes(p.lanes); }
-  void operator()(CompactionParameters &p) { p.lanes = lanes(p.lanes); }
-  void operator()(TableLookupParameters &p) { p.lanes = lanes(p.lanes); }
-  void operator()(MemoryCarriedParameters &p) { p.lanes = lanes(p.lanes); }
-  void operator()(WorklistParameters &p) { p.lanes = lanes(p.lanes); }
+  void operator()(RandomDagParameters &p, const RandomDagParameters &q) {
+    p.nodes = (*this)(p.nodes, q.nodes, 4, 128);
+  }
+  void operator()(PredicatedParameters &p, const PredicatedParameters &q) {
+    p.branches = (*this)(p.branches, q.branches, 1, 32);
+  }
+  void operator()(DataDependentLoopParameters &p,
+                  const DataDependentLoopParameters &q) {
+    p.lanes = lanes(p.lanes, q.lanes);
+  }
+  void operator()(BitSerialParameters &p, const BitSerialParameters &q) {
+    p.lanes = lanes(p.lanes, q.lanes);
+  }
+  void operator()(StridedParameters &p, const StridedParameters &q) {
+    p.lanes = lanes(p.lanes, q.lanes);
+  }
+  void operator()(GatherParameters &p, const GatherParameters &q) {
+    p.lanes = lanes(p.lanes, q.lanes);
+  }
+  void operator()(ScatterUpdateParameters &p,
+                  const ScatterUpdateParameters &q) {
+    p.lanes = lanes(p.lanes, q.lanes);
+  }
+  void operator()(CompactionParameters &p, const CompactionParameters &q) {
+    p.lanes = lanes(p.lanes, q.lanes);
+  }
+  void operator()(TableLookupParameters &p, const TableLookupParameters &q) {
+    p.lanes = lanes(p.lanes, q.lanes);
+  }
+  void operator()(MemoryCarriedParameters &p,
+                  const MemoryCarriedParameters &q) {
+    p.lanes = lanes(p.lanes, q.lanes);
+  }
+  void operator()(WorklistParameters &p, const WorklistParameters &q) {
+    p.lanes = lanes(p.lanes, q.lanes);
+  }
 };
 
-void rescale(WorkloadTree &tree, Scale &scale) {
+// Walks the last attempt's tree and, in step, the previous attempt's tree,
+// which has the same structure and archetypes because sizing changes neither.
+void rescale(WorkloadTree &tree, const WorkloadTree &previous, Scale &scale) {
   if (auto *instance = std::get_if<ArchetypeInstance>(&tree.node))
-    std::visit(scale, instance->parameters);
-  for (auto &child : tree.children)
-    rescale(child, scale);
+    std::visit(
+        [&](auto &parameters) {
+          using Parameters = std::decay_t<decltype(parameters)>;
+          scale(parameters,
+                std::get<Parameters>(
+                    std::get<ArchetypeInstance>(previous.node).parameters));
+        },
+        instance->parameters);
+  for (auto [child, prior] : llvm::zip_equal(tree.children, previous.children))
+    rescale(child, prior, scale);
 }
 
 } // namespace
@@ -744,11 +805,14 @@ std::string canonicalJson(const Value &value) {
   writeCanonical(stream, value);
   return result;
 }
-WorkloadTree resize(const WorkloadTree &tree, std::uint64_t observed,
+WorkloadTree resize(SizedAttempt last, std::optional<SizedAttempt> previous,
                     std::uint64_t target, std::uint64_t entropy) {
-  WorkloadTree result = tree;
-  Scale scale{observed, target, entropy};
-  rescale(result, scale);
+  if (previous && previous->observed == last.observed)
+    previous.reset();
+  WorkloadTree result = last.tree;
+  Scale scale{last.observed, target, entropy,
+              previous ? std::optional(previous->observed) : std::nullopt};
+  rescale(result, previous ? previous->tree : last.tree, scale);
   return result;
 }
 
