@@ -1067,8 +1067,10 @@ group call: the thread that holds the learner's state fails with
 A learner call that gives up waiting for the lock withdraws and wakes the
 requests queued behind it.
 A late request from a dead runner runs after
-the update, under one set of weights, and its result is dropped with its
-caller. Runners act only inside sample calls, and PPO updates only after
+the learner group call it waits behind, under one set of weights, and its
+result is dropped with its caller. The group's update makes two such calls,
+its weights digest read and then the update, and a late request can run
+between them. Runners act only inside sample calls, and PPO updates only after
 every sample call has returned, so in a healthy run the update waits for
 nothing. The recipe's refusal of a sample timeout also covers `LEARNER`: a
 timed-out call would keep its runner acting into the update. Each request reads the weights

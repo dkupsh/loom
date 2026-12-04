@@ -1151,7 +1151,8 @@ def check_learner_acting(scratch, native_config, binding, roots):
         .place_sampling_forward(SamplingForward.LEARNER)
     )
     config.seal_sampling(
-        corpus_directory=scratch / "corpus", environment_config=native_config, curriculum=binding
+        corpus_directory=scratch / "corpus", environment_config=native_config, curriculum=binding,
+        start_directory=starts_of(scratch / "corpus"),
     )
     assert "requires remote learners" in expect_refusal(config.copy().learners(num_learners=0).validate)
     assert "sample_timeout_s must be None" in expect_refusal(
@@ -1187,8 +1188,8 @@ def check_learner_acting(scratch, native_config, binding, roots):
                 for name, weight in weights.items() if name.startswith(prefix)
             })
         observations = {
-            key: torch.from_numpy(np.array(column))[None] if key == "global"
-            else RaggedBatch([torch.from_numpy(np.array(column))])
+            key: torch.from_numpy(np.array(whole(column)))[None] if key == "global"
+            else RaggedBatch([torch.from_numpy(np.array(whole(column)))])
             for key, column in episode.get_observations(1).items()
         }
         with torch.no_grad():
@@ -1377,7 +1378,8 @@ def check_acting_exclusion(scratch, native_config, binding, roots):
         .place_sampling_forward(SamplingForward.LEARNER)
     )
     config.seal_sampling(
-        corpus_directory=scratch / "corpus", environment_config=native_config, curriculum=binding
+        corpus_directory=scratch / "corpus", environment_config=native_config, curriculum=binding,
+        start_directory=starts_of(scratch / "corpus"),
     )
     storage = StorageContext(
         storage_path=str(scratch), experiment_dir_name="correction", trial_dir_name="exclusion"
@@ -1389,13 +1391,14 @@ def check_acting_exclusion(scratch, native_config, binding, roots):
             lambda runner: runner.sample(num_episodes=1)[0], remote_worker_ids=[worker]
         )
         episodes = sample(1) + sample(2)
+        learner_group_digest = algo.learner_group.weights_digest()
         pids = group.foreach_env_runner(lambda runner: os.getpid())
         (learner,) = [result.get() for result in algo.learner_group.foreach_learner(
             lambda learner: ray.get_runtime_context().current_actor
         )]
         arrays = observation_arrays({
-            key: torch.from_numpy(np.array(column))[None] if key == "global"
-            else RaggedBatch([torch.from_numpy(np.array(column))])
+            key: torch.from_numpy(np.array(whole(column)))[None] if key == "global"
+            else RaggedBatch([torch.from_numpy(np.array(whole(column)))])
             for key, column in episodes[0].get_observations(0).items()
         })
 
@@ -1414,6 +1417,10 @@ def check_acting_exclusion(scratch, native_config, binding, roots):
                 # Later requests run without being held.
                 hold.unlink()
                 os.kill(pids[1], signal.SIGKILL)
+                # The group's update reads the learners' weights digest in a
+                # learner call of its own before the update call. That read
+                # is answered here, so the update is the call that waits.
+                algo.learner_group.weights_digest = lambda: learner_group_digest
                 armed.touch()
                 update = pool.submit(
                     algo.learner_group.update, episodes=episodes,
