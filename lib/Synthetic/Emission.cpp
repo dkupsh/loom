@@ -12,7 +12,6 @@ namespace {
 using llvm::StringRef;
 using std::to_string;
 
-constexpr unsigned inputLength = arrayLength + 16;
 constexpr Element channelType{ElementType::I64,
                               OperationFamily::ModularArithmetic};
 
@@ -98,10 +97,12 @@ Channel TranslationUnit::emitLeaf(const ArchetypeInstance &instance,
        idxName = buffer("ix", id);
   auto outName = buffer("out", id);
   Element u32{ElementType::I32, OperationFamily::ModularArithmetic};
-  storage.push_back({aName, element, inputLength, false});
-  storage.push_back({bName, element, inputLength, false});
-  storage.push_back({idxName, u32, inputLength, false});
-  storage.push_back({outName, element, inputLength, true});
+  const unsigned regions = payloadRegions(instance.parameters);
+  const unsigned length = regions * inputLength;
+  storage.push_back({aName, element, length, false});
+  storage.push_back({bName, element, length, false});
+  storage.push_back({idxName, u32, length, false});
+  storage.push_back({outName, element, length, true});
 
   body.line("{");
   body.indent += 2;
@@ -110,17 +111,24 @@ Channel TranslationUnit::emitLeaf(const ArchetypeInstance &instance,
   if (input.shared || input.upstream) {
     const auto &primary = input.shared ? *input.shared : *input.upstream;
     if (primary.element.type == element.type &&
-        !(input.shared && input.upstream)) {
+        !(input.shared && input.upstream) && regions == 1) {
       data = primary.data;
     } else {
+      // Every payload region receives its own copy of the input channel.
       data = buffer("input", id);
-      storage.push_back({data, element, inputLength, false});
+      storage.push_back({data, element, length, false});
       body.line("for (unsigned j = 0; j < ", inputLength, "u; ++j) {");
       std::string expr = convert(element, primary, "j");
       if (input.shared && input.upstream)
         expr = element.add(expr, convert(element, *input.upstream,
                                          to_string(input.upstream->signal)));
-      body.line("  ", data, "[j] = ", expr, ";");
+      if (regions == 1) {
+        body.line("  ", data, "[j] = ", expr, ";");
+      } else {
+        body.line("  e_t v = ", expr, ";");
+        for (unsigned region = 0; region < regions; ++region)
+          body.line("  ", data, "[", regionIndex("j", region), "] = v;");
+      }
       body.line("}");
     }
   }
@@ -137,8 +145,15 @@ Channel TranslationUnit::emitLeaf(const ArchetypeInstance &instance,
     if (const auto *scatter =
             std::get_if<ScatterUpdateParameters>(&instance.parameters)) {
       body.line("/* Clear storage before this scatter invocation. */");
-      body.line("for (unsigned j = 0; j < ", scatter->bins,
-                "u; ++j) out[j] = 0;");
+      if (regions == 1) {
+        body.line("for (unsigned j = 0; j < ", scatter->bins,
+                  "u; ++j) out[j] = 0;");
+      } else {
+        body.line("for (unsigned j = 0; j < ", scatter->bins, "u; ++j) {");
+        for (unsigned region = 0; region < regions; ++region)
+          body.line("  out[", regionIndex("j", region), "] = 0;");
+        body.line("}");
+      }
     }
   }
   const unsigned firstLine = body.nextLine;
@@ -153,7 +168,8 @@ Channel TranslationUnit::emitLeaf(const ArchetypeInstance &instance,
   body.indent -= 2;
   body.line("}");
   motif.emitInputInitializer(initialization);
-  if (const auto *table = std::get_if<TableLookupShape>(&instance.parameters)) {
+  if (const auto *table =
+          std::get_if<TableLookupParameters>(&instance.parameters)) {
     Source decl(tables);
     decl.line("static const ", element.spelling(), " ", motif.table(), "[",
               table->entries, "] = {");
@@ -379,7 +395,8 @@ std::uint64_t nextRandom(std::uint64_t &state) {
 Motif::Motif(Source &code, const ArchetypeInstance &instance, unsigned id,
              std::uint64_t seed)
     : code(code), instance(instance),
-      element{instance.element, instance.operations}, id(id), seed(seed) {}
+      element{instance.element, instance.operations}, id(id), seed(seed),
+      regions(payloadRegions(instance.parameters)) {}
 std::string Motif::a(unsigned index) const {
   return "a[" + to_string(index) + "]";
 }
@@ -404,18 +421,38 @@ void Motif::emitInputInitializer(Source &target) const {
   target.indent += 2;
   target.line("u64 rng = ", seed, "ull;");
   target.line("u32 *ix = storage_", buffer("ix", id), ";");
-  target.line("for (unsigned k = 0; k < ", inputLength, "u; ++k) {");
+  target.line("for (unsigned k = 0; k < ", regions * inputLength, "u; ++k) {");
   target.line("  storage_", buffer("a", id),
               "[k] = ", element.fromBits("next(&rng)"), ";");
   target.line("  storage_", buffer("b", id),
               "[k] = ", element.fromBits("next(&rng)"), ";");
   target.line("  ix[k] = (u32)next(&rng);");
   target.line("}");
+  // Every payload region holds the motif's own index structure.
+  if (regions > 1 && !initializer.empty()) {
+    target.line("for (unsigned region = 0; region < ", regions,
+                "u; ++region) {");
+    target.indent += 2;
+    target.line("u32 *ix = storage_", buffer("ix", id), " + region * ",
+                inputLength, "u;");
+  }
   for (StringRef line : llvm::split(StringRef(initializer), '\n'))
     if (!line.empty())
       target.line(line);
+  if (regions > 1 && !initializer.empty()) {
+    target.indent -= 2;
+    target.line("}");
+  }
   target.indent -= 2;
   target.line("}");
+}
+std::string regionIndex(StringRef index, unsigned region) {
+  if (region == 0)
+    return index.str();
+  const bool simple =
+      llvm::all_of(index, [](char c) { return llvm::isAlnum(c) || c == '_'; });
+  const std::string operand = simple ? index.str() : "(" + index.str() + ")";
+  return operand + " + " + to_string(region * inputLength) + "u";
 }
 Emission emitWorkload(const WorkloadTree &tree, std::uint64_t seed) {
   return TranslationUnit(tree, seed).emit(tree);

@@ -7,7 +7,6 @@ namespace loom::synthetic::detail {
 
 llvm::Error validateRecord(const WorkloadRecord &record);
 std::string workloadName(const WorkloadRequest &request);
-bool sizeInRange(std::uint64_t observed, std::uint64_t target);
 
 } // namespace loom::synthetic::detail
 

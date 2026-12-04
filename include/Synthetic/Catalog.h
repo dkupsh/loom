@@ -7,6 +7,7 @@
 #include "llvm/Support/JSON.h"
 
 #include <cstdint>
+#include <optional>
 #include <variant>
 #include <vector>
 
@@ -89,21 +90,39 @@ struct PredicatedParameters {
   unsigned branches;
   PredicatedForm form;
 };
+// `lanes` counts independent copies of a loop motif's per-element work in
+// one loop body; it is the motif's compiled-size dimension.
 struct DataDependentLoopParameters {
   DynamicLoopForm form;
+  unsigned lanes;
+};
+struct BitSerialParameters {
+  unsigned bits, lanes;
+};
+struct StridedParameters {
+  unsigned stride, lanes;
 };
 struct GatherParameters {
   GatherPattern pattern;
+  unsigned lanes;
 };
 struct ScatterUpdateParameters {
-  unsigned bins, conflictRate;
+  unsigned bins, conflictRate, lanes;
 };
 struct CompactionParameters {
-  unsigned keepRate;
+  unsigned keepRate, lanes;
+};
+struct TableLookupParameters {
+  unsigned entries, lanes;
+};
+struct MemoryCarriedParameters {
+  unsigned distance;
+  SweepDirection direction;
+  unsigned lanes;
 };
 struct WorklistParameters {
   WorklistForm form;
-  unsigned capacity;
+  unsigned capacity, lanes;
 };
 
 using ArchetypeParameters =
@@ -112,10 +131,10 @@ using ArchetypeParameters =
                  IrregularFanInParameters, StencilWindowParameters,
                  LoopCarriedShape, ButterflyShape, SystolicShape,
                  SortNetworkShape, RandomDagParameters, PredicatedParameters,
-                 DataDependentLoopParameters, BitSerialShape, StridedShape,
-                 GatherParameters, ScatterUpdateParameters,
-                 CompactionParameters, TableLookupShape, MemoryCarriedShape,
-                 WorklistParameters>;
+                 DataDependentLoopParameters, BitSerialParameters,
+                 StridedParameters, GatherParameters, ScatterUpdateParameters,
+                 CompactionParameters, TableLookupParameters,
+                 MemoryCarriedParameters, WorklistParameters>;
 
 struct ArchetypeInstance {
   ArchetypeParameters parameters;
@@ -176,10 +195,29 @@ llvm::json::Value serializeIdentity(const WorkloadRequest &request);
 llvm::json::Value serializeLineage(const WorkloadRequest &request);
 std::string canonicalJson(const llvm::json::Value &value);
 
-/// Resizes only structural sizes. Operation choice, rates, policies and tree
-/// structure remain part of the original request.
-WorkloadTree resize(const WorkloadTree &tree, std::uint64_t observed,
-                    std::uint64_t target, std::uint64_t entropy);
+/// The compiled sizes admitted for a target size `T`: within 20% of it,
+/// [ceil(4 T / 5), floor(6 T / 5)].
+struct SizeWindow {
+  std::uint64_t lowest, highest;
+  bool contains(std::uint64_t size) const {
+    return lowest <= size && size <= highest;
+  }
+};
+SizeWindow sizeWindow(std::uint64_t target);
+
+/// A realized tree with its observed compiled size.
+struct SizedAttempt {
+  const WorkloadTree *tree;
+  std::uint64_t observed;
+};
+
+/// The next attempt after `attempts`, oldest first, whose last attempt
+/// missed the window of `target`; none when every tree the sizing rule
+/// reaches has already been attempted. Resizes only structural sizes.
+/// Operation choice, rates, policies and tree structure remain part of the
+/// original request.
+std::optional<WorkloadTree> resize(llvm::ArrayRef<SizedAttempt> attempts,
+                                   std::uint64_t target);
 
 } // namespace loom::synthetic
 

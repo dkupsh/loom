@@ -1,5 +1,6 @@
 #include "Synthetic/Catalog.h"
 
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <limits>
 #include <numeric>
+#include <set>
 
 namespace loom::synthetic {
 namespace {
@@ -61,68 +63,125 @@ llvm::Error unsupported(llvm::Twine detail) {
       RequestRejection::UnsupportedFrontend, detail.str());
 }
 
-template <typename T> constexpr bool between(T value, T min, T max) {
-  return min <= value && value <= max;
-}
+// A closed integer domain. Each code-owned bound of a request parameter is
+// defined once here; validation and size retries both read it.
+struct Bounds {
+  unsigned minimum, maximum;
+  constexpr bool contains(std::uint64_t value) const {
+    return minimum <= value && value <= maximum;
+  }
+  constexpr bool containsPower(unsigned value) const {
+    return contains(value) && llvm::isPowerOf2_32(value);
+  }
+};
 
-bool powerBetween(unsigned value, unsigned min, unsigned max) {
-  return between(value, min, max) && llvm::isPowerOf2_32(value);
-}
+constexpr Bounds serialDepths{2, 256};
+constexpr Bounds simdLanes{2, 256};
+constexpr Bounds reductionLanes{2, 64};
+constexpr Bounds accumulateLanes{1, 64};
+constexpr Bounds tripCounts{4, 1024};
+constexpr Bounds fanOuts{2, 256};
+constexpr Bounds reconvergentDepths{1, 128};
+constexpr Bounds fanInLengths{2, 64};
+constexpr Bounds fanIns{1, 32};
+constexpr Bounds stencilDimensions{1, 3};
+constexpr Bounds stencilRadii{1, 5};
+constexpr Bounds carryDistances{1, 8};
+constexpr Bounds bodyDepths{1, 64};
+constexpr Bounds butterflyPoints{4, 64};
+constexpr Bounds systolicExtents{2, 32};
+constexpr Bounds sortWidths{4, 32};
+constexpr Bounds dagNodes{4, 128};
+constexpr Bounds edgeDensities{1, 1000};
+constexpr Bounds predicatedBranches{1, 32};
+constexpr Bounds serialBits{8, 32};
+constexpr Bounds strides{2, 8};
+constexpr Bounds scatterBins{4, 256};
+constexpr Bounds conflictRates{0, 1000};
+constexpr Bounds keepRates{1, 999};
+constexpr Bounds tableEntries{16, 256};
+constexpr Bounds memoryDistances{1, 8};
+constexpr Bounds worklistCapacities{4, 64};
+// Loop motifs place each lane in its own region of the leaf's buffers.
+constexpr Bounds payloadLanes{1, 32};
+constexpr Bounds nestDepths{1, 6};
 
-bool domain(SerialChainShape p) { return between(p.depth, 2u, 64u); }
-bool domain(SimdBandParameters p) { return between(p.lanes, 2u, 64u); }
+bool domain(SerialChainShape p) { return serialDepths.contains(p.depth); }
+bool domain(SimdBandParameters p) { return simdLanes.contains(p.lanes); }
 bool domain(ReductionTreeShape p) {
-  return between(p.lanes, 2u, 64u) && valid(p.kind, reductions);
+  return reductionLanes.contains(p.lanes) && valid(p.kind, reductions);
 }
 bool domain(AccumulateParameters p) {
-  return between(p.lanes, 1u, 16u) && between(p.tripCount, 4u, 1024u);
+  return accumulateLanes.contains(p.lanes) && tripCounts.contains(p.tripCount);
 }
-bool domain(BroadcastShape p) { return between(p.consumers, 2u, 64u); }
+bool domain(BroadcastShape p) { return fanOuts.contains(p.consumers); }
 bool domain(ReconvergentShape p) {
-  return p.shortDepth < p.longDepth && between(p.shortDepth, 1u, 32u) &&
-         between(p.longDepth, 1u, 32u);
+  return p.shortDepth < p.longDepth &&
+         reconvergentDepths.contains(p.shortDepth) &&
+         reconvergentDepths.contains(p.longDepth);
 }
 bool domain(const IrregularFanInParameters &p) {
-  if (!between(p.fanIns.size(), std::size_t(2), std::size_t(64)))
+  if (!fanInLengths.contains(p.fanIns.size()))
     return false;
   auto [minimum, maximum] =
       std::minmax_element(p.fanIns.begin(), p.fanIns.end());
-  return *minimum >= 1 && *maximum <= 32 && *minimum < *maximum;
+  return fanIns.contains(*minimum) && fanIns.contains(*maximum) &&
+         *minimum < *maximum;
 }
 bool domain(StencilWindowParameters p) {
-  return between(p.dimensions, 1u, 3u) && between(p.radius, 1u, 3u) &&
-         valid(p.boundary, boundaries);
+  return stencilDimensions.contains(p.dimensions) &&
+         stencilRadii.contains(p.radius) && valid(p.boundary, boundaries);
 }
 bool domain(LoopCarriedShape p) {
-  return between(p.distance, 1u, 8u) && between(p.bodyDepth, 1u, 16u);
+  return carryDistances.contains(p.distance) &&
+         bodyDepths.contains(p.bodyDepth);
 }
-bool domain(ButterflyShape p) { return powerBetween(p.points, 4, 64); }
+bool domain(ButterflyShape p) {
+  return butterflyPoints.containsPower(p.points);
+}
 bool domain(SystolicShape p) {
-  return between(p.rows, 2u, 16u) && between(p.columns, 2u, 16u);
+  return systolicExtents.contains(p.rows) &&
+         systolicExtents.contains(p.columns);
 }
 bool domain(SortNetworkShape p) {
-  return powerBetween(p.width, 4, 32) && valid(p.kind, networks);
+  return sortWidths.containsPower(p.width) && valid(p.kind, networks);
 }
 bool domain(RandomDagParameters p) {
-  return between(p.nodes, 4u, 128u) && between(p.edgeDensity, 1u, 1000u);
+  return dagNodes.contains(p.nodes) && edgeDensities.contains(p.edgeDensity);
 }
 bool domain(PredicatedParameters p) {
-  return between(p.branches, 1u, 4u) && valid(p.form, predicates);
+  return predicatedBranches.contains(p.branches) && valid(p.form, predicates);
 }
-bool domain(DataDependentLoopParameters p) { return valid(p.form, dynamics); }
-bool domain(BitSerialShape p) { return between(p.bits, 8u, 32u); }
-bool domain(StridedShape p) { return between(p.stride, 2u, 8u); }
-bool domain(GatherParameters p) { return valid(p.pattern, gathers); }
+bool domain(DataDependentLoopParameters p) {
+  return valid(p.form, dynamics) && payloadLanes.contains(p.lanes);
+}
+bool domain(BitSerialParameters p) {
+  return serialBits.contains(p.bits) && payloadLanes.contains(p.lanes);
+}
+bool domain(StridedParameters p) {
+  return strides.contains(p.stride) && payloadLanes.contains(p.lanes);
+}
+bool domain(GatherParameters p) {
+  return valid(p.pattern, gathers) && payloadLanes.contains(p.lanes);
+}
 bool domain(ScatterUpdateParameters p) {
-  return between(p.bins, 4u, 256u) && p.conflictRate <= 1000;
+  return scatterBins.contains(p.bins) &&
+         conflictRates.contains(p.conflictRate) &&
+         payloadLanes.contains(p.lanes);
 }
-bool domain(CompactionParameters p) { return between(p.keepRate, 1u, 999u); }
-bool domain(TableLookupShape p) { return between(p.entries, 16u, 256u); }
-bool domain(MemoryCarriedShape p) {
-  return between(p.distance, 1u, 8u) && valid(p.direction, directions);
+bool domain(CompactionParameters p) {
+  return keepRates.contains(p.keepRate) && payloadLanes.contains(p.lanes);
+}
+bool domain(TableLookupParameters p) {
+  return tableEntries.contains(p.entries) && payloadLanes.contains(p.lanes);
+}
+bool domain(MemoryCarriedParameters p) {
+  return memoryDistances.contains(p.distance) &&
+         valid(p.direction, directions) && payloadLanes.contains(p.lanes);
 }
 bool domain(WorklistParameters p) {
-  return between(p.capacity, 4u, 64u) && valid(p.form, worklists);
+  return worklistCapacities.contains(p.capacity) && valid(p.form, worklists) &&
+         payloadLanes.contains(p.lanes);
 }
 
 bool integer(ElementType type) { return type <= ElementType::I64; }
@@ -263,28 +322,36 @@ Object parameters(PredicatedParameters p) {
   return Object{{"branches", p.branches}, {"form", spell(p.form, predicates)}};
 }
 Object parameters(DataDependentLoopParameters p) {
-  return Object{{"form", spell(p.form, dynamics)}};
+  return Object{{"form", spell(p.form, dynamics)}, {"lanes", p.lanes}};
 }
-Object parameters(BitSerialShape p) { return Object{{"bits", p.bits}}; }
-Object parameters(StridedShape p) { return Object{{"stride", p.stride}}; }
+Object parameters(BitSerialParameters p) {
+  return Object{{"bits", p.bits}, {"lanes", p.lanes}};
+}
+Object parameters(StridedParameters p) {
+  return Object{{"stride", p.stride}, {"lanes", p.lanes}};
+}
 Object parameters(GatherParameters p) {
-  return Object{{"pattern", spell(p.pattern, gathers)}};
+  return Object{{"pattern", spell(p.pattern, gathers)}, {"lanes", p.lanes}};
 }
 Object parameters(ScatterUpdateParameters p) {
-  return Object{{"bins", p.bins}, {"conflict_rate", p.conflictRate}};
+  return Object{
+      {"bins", p.bins}, {"conflict_rate", p.conflictRate}, {"lanes", p.lanes}};
 }
 Object parameters(CompactionParameters p) {
-  return Object{{"keep_rate", p.keepRate}};
+  return Object{{"keep_rate", p.keepRate}, {"lanes", p.lanes}};
 }
-Object parameters(TableLookupShape p) {
-  return Object{{"table_size", p.entries}};
+Object parameters(TableLookupParameters p) {
+  return Object{{"table_size", p.entries}, {"lanes", p.lanes}};
 }
-Object parameters(MemoryCarriedShape p) {
+Object parameters(MemoryCarriedParameters p) {
   return Object{{"distance", p.distance},
-                {"direction", spell(p.direction, directions)}};
+                {"direction", spell(p.direction, directions)},
+                {"lanes", p.lanes}};
 }
 Object parameters(WorklistParameters p) {
-  return Object{{"form", spell(p.form, worklists)}, {"capacity", p.capacity}};
+  return Object{{"form", spell(p.form, worklists)},
+                {"capacity", p.capacity},
+                {"lanes", p.lanes}};
 }
 
 struct Fields {
@@ -372,26 +439,29 @@ ArchetypeParameters decodeParameters(SyntheticArchetype archetype, Fields &f) {
         f.enumeration<PredicatedForm>("form", predicates)};
   case A::DataDependentLoop:
     return DataDependentLoopParameters{
-        f.enumeration<DynamicLoopForm>("form", dynamics)};
+        f.enumeration<DynamicLoopForm>("form", dynamics), f.number("lanes")};
   case A::BitSerial:
-    return BitSerialShape{f.number("bits")};
+    return BitSerialParameters{f.number("bits"), f.number("lanes")};
   case A::Strided:
-    return StridedShape{f.number("stride")};
+    return StridedParameters{f.number("stride"), f.number("lanes")};
   case A::Gather:
-    return GatherParameters{f.enumeration<GatherPattern>("pattern", gathers)};
+    return GatherParameters{f.enumeration<GatherPattern>("pattern", gathers),
+                            f.number("lanes")};
   case A::ScatterUpdate:
-    return ScatterUpdateParameters{f.number("bins"), f.number("conflict_rate")};
+    return ScatterUpdateParameters{f.number("bins"), f.number("conflict_rate"),
+                                   f.number("lanes")};
   case A::Compaction:
-    return CompactionParameters{f.number("keep_rate")};
+    return CompactionParameters{f.number("keep_rate"), f.number("lanes")};
   case A::TableLookup:
-    return TableLookupShape{f.number("table_size")};
+    return TableLookupParameters{f.number("table_size"), f.number("lanes")};
   case A::MemoryCarried:
-    return MemoryCarriedShape{
+    return MemoryCarriedParameters{
         f.number("distance"),
-        f.enumeration<SweepDirection>("direction", directions)};
+        f.enumeration<SweepDirection>("direction", directions),
+        f.number("lanes")};
   case A::Worklist:
     return WorklistParameters{f.enumeration<WorklistForm>("form", worklists),
-                              f.number("capacity")};
+                              f.number("capacity"), f.number("lanes")};
   }
   llvm_unreachable("closed archetype");
 }
@@ -458,7 +528,7 @@ llvm::Error validateTree(const WorkloadTree &tree) {
     return validateInstance(*instance);
   }
   if (const auto *nest = std::get_if<Nest>(&tree.node)) {
-    if (count != 1 || !between(nest->depth, 1u, 6u) ||
+    if (count != 1 || !nestDepths.contains(nest->depth) ||
         !valid(nest->bounds, bounds))
       return invalid("Nest requires one child, depth 1–6 and known bounds");
   } else {
@@ -499,73 +569,228 @@ void writeCanonical(llvm::raw_ostream &stream, const Value &value) {
   }
 }
 
-struct Scale {
-  std::uint64_t observed, target, entropy;
+// Size retries move the sized parameters of every archetype instance in the
+// tree. Each archetype names its sized parameters once, in `SizedParameters`;
+// every sizing step visits them through it.
+enum class Grid { Unit, PowerOfTwo };
 
-  unsigned operator()(unsigned v, unsigned minimum, unsigned maximum) {
-    if (observed == target)
-      return v;
-    // The product is exact even for the full u64 target domain.
-    auto numerator = static_cast<__uint128_t>(v) * target;
-    auto denominator = std::max<std::uint64_t>(1, observed);
-    numerator += denominator / 2;
-    auto next = numerator / denominator;
-    if (next == v && ((entropy++ & 1u) || minimum == maximum))
-      next = target > observed ? v + 1 : v - 1;
-    return static_cast<unsigned>(
-        std::clamp<__uint128_t>(next, minimum, maximum));
-  }
+struct SizedParameter {
+  unsigned &value;
+  // The same parameter in a reference tree of the same structure.
+  unsigned reference;
+  Bounds bounds;
+  // The number of factors the parameter contributes to the compiled size.
+  unsigned degree = 1;
+  Grid grid = Grid::Unit;
+};
 
-  unsigned power(unsigned v, unsigned minimum, unsigned maximum) {
-    auto next = (*this)(v, minimum, maximum);
-    unsigned lower = llvm::bit_floor(next);
-    if (lower == next || target < observed)
-      return lower;
-    return std::min(maximum, lower * 2);
+// The profile of `length` fan-ins repeating or truncating `profile`
+// cyclically, keeping its extreme fan-ins so its maximum and spread stay.
+std::vector<unsigned> cyclicProfile(const std::vector<unsigned> &profile,
+                                    unsigned length) {
+  const auto [low, high] = std::minmax_element(profile.begin(), profile.end());
+  const unsigned minimum = *low, maximum = *high;
+  std::vector<unsigned> result;
+  for (unsigned i = 0; i < length; ++i)
+    result.push_back(profile[i % profile.size()]);
+  if (!llvm::is_contained(result, maximum))
+    result.back() = maximum;
+  if (!llvm::is_contained(result, minimum)) {
+    const bool soleMaximumFirst =
+        result.front() == maximum && llvm::count(result, maximum) == 1;
+    result[soleMaximumFirst ? 1 : 0] = minimum;
   }
+  return result;
+}
 
-  template <typename T> void operator()(T &) {}
-  void operator()(SerialChainShape &p) { p.depth = (*this)(p.depth, 2, 64); }
-  void operator()(SimdBandParameters &p) { p.lanes = (*this)(p.lanes, 2, 64); }
-  void operator()(ReductionTreeShape &p) { p.lanes = (*this)(p.lanes, 2, 64); }
-  void operator()(AccumulateParameters &p) {
-    p.lanes = (*this)(p.lanes, 1, 16);
+template <typename Visit> struct SizedParameters {
+  Visit &visit;
+
+  void operator()(SerialChainShape &p, const SerialChainShape &q) {
+    visit({p.depth, q.depth, serialDepths});
   }
-  void operator()(BroadcastShape &p) {
-    p.consumers = (*this)(p.consumers, 2, 64);
+  void operator()(SimdBandParameters &p, const SimdBandParameters &q) {
+    visit({p.lanes, q.lanes, simdLanes});
   }
-  void operator()(ReconvergentShape &p) {
-    p.shortDepth = (*this)(p.shortDepth, 1, 31);
-    p.longDepth = (*this)(p.longDepth, p.shortDepth + 1, 32);
+  void operator()(ReductionTreeShape &p, const ReductionTreeShape &q) {
+    visit({p.lanes, q.lanes, reductionLanes});
   }
-  void operator()(StencilWindowParameters &p) {
-    p.radius = (*this)(p.radius, 1, 3);
+  void operator()(AccumulateParameters &p, const AccumulateParameters &q) {
+    visit({p.lanes, q.lanes, accumulateLanes});
   }
-  void operator()(LoopCarriedShape &p) {
-    p.bodyDepth = (*this)(p.bodyDepth, 1, 16);
+  void operator()(BroadcastShape &p, const BroadcastShape &q) {
+    visit({p.consumers, q.consumers, fanOuts});
   }
-  void operator()(ButterflyShape &p) { p.points = power(p.points, 4, 64); }
-  void operator()(SystolicShape &p) {
-    p.rows = (*this)(p.rows, 2, 16);
-    p.columns = (*this)(p.columns, 2, 16);
+  // The long path stays deeper than the short one.
+  void operator()(ReconvergentShape &p, const ReconvergentShape &q) {
+    visit({p.shortDepth,
+           q.shortDepth,
+           {reconvergentDepths.minimum, reconvergentDepths.maximum - 1}});
+    visit({p.longDepth,
+           q.longDepth,
+           {p.shortDepth + 1, reconvergentDepths.maximum}});
   }
-  void operator()(SortNetworkShape &p) { p.width = power(p.width, 4, 32); }
-  void operator()(RandomDagParameters &p) {
-    p.nodes = (*this)(p.nodes, 4, 128);
+  // Size follows the profile length; the fan-ins themselves are the
+  // requested shape.
+  void operator()(IrregularFanInParameters &p,
+                  const IrregularFanInParameters &q) {
+    unsigned length = p.fanIns.size();
+    visit({length, static_cast<unsigned>(q.fanIns.size()), fanInLengths});
+    if (length != p.fanIns.size())
+      p.fanIns = cyclicProfile(p.fanIns, length);
   }
-  void operator()(PredicatedParameters &p) {
-    p.branches = (*this)(p.branches, 1, 4);
+  // A window covers (2 radius + 1)^dimensions points.
+  void operator()(StencilWindowParameters &p,
+                  const StencilWindowParameters &q) {
+    visit({p.radius, q.radius, stencilRadii, p.dimensions});
   }
-  void operator()(TableLookupShape &p) {
-    p.entries = (*this)(p.entries, 16, 256);
+  void operator()(LoopCarriedShape &p, const LoopCarriedShape &q) {
+    visit({p.bodyDepth, q.bodyDepth, bodyDepths});
+  }
+  void operator()(ButterflyShape &p, const ButterflyShape &q) {
+    visit({p.points, q.points, butterflyPoints, 1, Grid::PowerOfTwo});
+  }
+  void operator()(SystolicShape &p, const SystolicShape &q) {
+    visit({p.rows, q.rows, systolicExtents, 2});
+    visit({p.columns, q.columns, systolicExtents, 2});
+  }
+  void operator()(SortNetworkShape &p, const SortNetworkShape &q) {
+    visit({p.width, q.width, sortWidths, 1, Grid::PowerOfTwo});
+  }
+  void operator()(RandomDagParameters &p, const RandomDagParameters &q) {
+    visit({p.nodes, q.nodes, dagNodes});
+  }
+  void operator()(PredicatedParameters &p, const PredicatedParameters &q) {
+    visit({p.branches, q.branches, predicatedBranches});
+  }
+  void operator()(DataDependentLoopParameters &p,
+                  const DataDependentLoopParameters &q) {
+    visit({p.lanes, q.lanes, payloadLanes});
+  }
+  void operator()(BitSerialParameters &p, const BitSerialParameters &q) {
+    visit({p.lanes, q.lanes, payloadLanes});
+  }
+  void operator()(StridedParameters &p, const StridedParameters &q) {
+    visit({p.lanes, q.lanes, payloadLanes});
+  }
+  void operator()(GatherParameters &p, const GatherParameters &q) {
+    visit({p.lanes, q.lanes, payloadLanes});
+  }
+  void operator()(ScatterUpdateParameters &p,
+                  const ScatterUpdateParameters &q) {
+    visit({p.lanes, q.lanes, payloadLanes});
+  }
+  void operator()(CompactionParameters &p, const CompactionParameters &q) {
+    visit({p.lanes, q.lanes, payloadLanes});
+  }
+  void operator()(TableLookupParameters &p, const TableLookupParameters &q) {
+    visit({p.lanes, q.lanes, payloadLanes});
+  }
+  void operator()(MemoryCarriedParameters &p,
+                  const MemoryCarriedParameters &q) {
+    visit({p.lanes, q.lanes, payloadLanes});
+  }
+  void operator()(WorklistParameters &p, const WorklistParameters &q) {
+    visit({p.lanes, q.lanes, payloadLanes});
   }
 };
 
-void rescale(WorkloadTree &tree, Scale &scale) {
-  if (auto *instance = std::get_if<ArchetypeInstance>(&tree.node))
-    std::visit(scale, instance->parameters);
-  for (auto &child : tree.children)
-    rescale(child, scale);
+// Visits every sized parameter of `tree` with the same parameter of
+// `reference`, which has the same structure because sizing changes neither
+// the combinators nor the archetypes.
+template <typename Visit>
+void forEachSized(WorkloadTree &tree, const WorkloadTree &reference,
+                  Visit visit) {
+  if (auto *instance = std::get_if<ArchetypeInstance>(&tree.node)) {
+    const auto &other = std::get<ArchetypeInstance>(reference.node).parameters;
+    std::visit(
+        [&](auto &parameters) {
+          using Parameters = std::decay_t<decltype(parameters)>;
+          SizedParameters<Visit>{visit}(parameters,
+                                        std::get<Parameters>(other));
+        },
+        instance->parameters);
+  }
+  for (auto [child, other] : llvm::zip_equal(tree.children, reference.children))
+    forEachSized(child, other, visit);
+}
+
+// A secant step moves a parameter at most this many times as far as the
+// proportional step would.
+constexpr unsigned maximumExtrapolation = 4;
+
+// Exact for the full u64 size domain: every signed product below stays under
+// 2^160.
+using Wide = llvm::APInt;
+constexpr unsigned wideBits = 256;
+Wide wide(std::uint64_t value) { return Wide(wideBits, value); }
+
+// The line the next attempt follows: through the last attempt and either the
+// attempt before it or, for the proportional step, the empty workload.
+struct SizeLine {
+  std::uint64_t goal, last, other;
+  bool proportional, grow;
+};
+
+// The value whose compiled size the line predicts to just reach the goal:
+// the smallest such value when growing, the largest when shrinking.
+unsigned sizedValue(const SizedParameter &p, const SizeLine &line) {
+  auto raise = [&](std::uint64_t base) {
+    Wide result = wide(1);
+    for (unsigned i = 0; i < p.degree; ++i)
+      result *= wide(base);
+    return result;
+  };
+  const Wide u = raise(p.value);
+  const Wide uOther = line.proportional ? wide(0) : raise(p.reference);
+  const Wide goal = wide(line.goal), last = wide(line.last),
+             other = wide(line.other);
+  // In u = value^degree, the line reaches the goal at numerator / denominator.
+  Wide numerator = u * (goal - other) - uOther * (goal - last);
+  Wide denominator = last - other;
+  if (denominator.isNegative()) {
+    numerator.negate();
+    denominator.negate();
+  }
+  // Bound the step by the proportional one: |numerator / denominator - u| <=
+  // maximumExtrapolation * u * |goal - last| / last.
+  const Wide step = numerator - u * denominator;
+  const Wide limit = wide(maximumExtrapolation) * u * (goal - last).abs();
+  if ((step.abs() * last).sgt(limit * denominator)) {
+    numerator = step.isNegative() ? u * last - limit : u * last + limit;
+    denominator = last;
+  }
+  // The largest n <= maximum + 1 with n^degree * denominator <= numerator,
+  // then one more when growing past an inexact root.
+  std::uint64_t low = 0, high = std::uint64_t(p.bounds.maximum) + 1;
+  while (low < high) {
+    auto middle = (low + high + 1) / 2;
+    if ((raise(middle) * denominator).sle(numerator))
+      low = middle;
+    else
+      high = middle - 1;
+  }
+  if (line.grow && (raise(low) * denominator).slt(numerator))
+    ++low;
+  auto next = static_cast<unsigned>(
+      std::clamp<std::uint64_t>(low, p.bounds.minimum, p.bounds.maximum));
+  if (p.grid == Grid::PowerOfTwo)
+    next = line.grow ? llvm::bit_ceil(next) : llvm::bit_floor(next);
+  return std::clamp(next, p.bounds.minimum, p.bounds.maximum);
+}
+
+// The parameter moved one grid step up or down, within its bounds.
+unsigned gridStep(const SizedParameter &p, bool up) {
+  unsigned next = p.value;
+  if (p.grid == Grid::PowerOfTwo)
+    next = up ? p.value * 2 : p.value / 2;
+  else
+    next = up ? p.value + 1 : p.value - 1;
+  return std::clamp(next, p.bounds.minimum, p.bounds.maximum);
+}
+
+std::string treeKey(const WorkloadTree &tree) {
+  return canonicalJson(serializeTree(tree));
 }
 
 } // namespace
@@ -662,12 +887,88 @@ std::string canonicalJson(const Value &value) {
   writeCanonical(stream, value);
   return result;
 }
-WorkloadTree resize(const WorkloadTree &tree, std::uint64_t observed,
-                    std::uint64_t target, std::uint64_t entropy) {
-  WorkloadTree result = tree;
-  Scale scale{observed, target, entropy};
-  rescale(result, scale);
-  return result;
+SizeWindow sizeWindow(std::uint64_t target) {
+  const auto t = static_cast<__uint128_t>(target);
+  const __uint128_t highest = 6 * t / 5;
+  return {static_cast<std::uint64_t>((4 * t + 4) / 5),
+          static_cast<std::uint64_t>(std::min<__uint128_t>(
+              highest, std::numeric_limits<std::uint64_t>::max()))};
+}
+
+std::optional<WorkloadTree> resize(llvm::ArrayRef<SizedAttempt> attempts,
+                                   std::uint64_t target) {
+  const SizeWindow window = sizeWindow(target);
+  const SizedAttempt &last = attempts.back();
+  const bool grow = last.observed < window.lowest;
+  SizeLine line{grow ? window.lowest : window.highest, last.observed, 0, true,
+                grow};
+  WorkloadTree reference = *last.tree;
+  if (attempts.size() > 1) {
+    // The secant applies when the size moved the way the parameters did,
+    // toward the window the attempt before missed.
+    const SizedAttempt &before = attempts[attempts.size() - 2];
+    const bool grew = before.observed < window.lowest;
+    if (before.observed != last.observed &&
+        (last.observed > before.observed) == grew) {
+      line.other = before.observed;
+      line.proportional = false;
+      reference = *before.tree;
+    }
+  }
+  WorkloadTree candidate = *last.tree;
+  forEachSized(candidate, reference,
+               [&](SizedParameter p) { p.value = sizedValue(p, line); });
+
+  // A tree already attempted is never compiled again; its observation moves
+  // the search beyond it while it falls short of the window on the last
+  // attempt's side, and back toward the last attempt once it passes the
+  // window.
+  const std::string lastKey = treeKey(*last.tree);
+  auto attempted = [&](const std::string &key) {
+    return llvm::find_if(attempts, [&](const SizedAttempt &a) {
+      return treeKey(*a.tree) == key;
+    });
+  };
+  std::set<std::string> considered;
+  while (true) {
+    const std::string key = treeKey(candidate);
+    if (key == lastKey || !considered.insert(key).second)
+      break;
+    const auto *seen = attempted(key);
+    if (seen == attempts.end())
+      return candidate;
+    const bool beyond =
+        grow ? seen->observed < window.lowest : seen->observed > window.highest;
+    const WorkloadTree towards = beyond ? candidate : *last.tree;
+    forEachSized(candidate, towards, [&](SizedParameter p) {
+      if (beyond)
+        p.value = gridStep(p, grow);
+      else if (p.value != p.reference)
+        p.value = std::clamp(p.value < p.reference
+                                 ? std::min(gridStep(p, true), p.reference)
+                                 : std::max(gridStep(p, false), p.reference),
+                             p.bounds.minimum, p.bounds.maximum);
+    });
+  }
+
+  // When moving every parameter together leaves no unattempted tree, the
+  // last attempt moves one parameter one grid step toward the window, in
+  // visiting order; the first unattempted such tree is next. Parameters left
+  // in place keep the bounds the moved one sets for them.
+  for (unsigned moved = 0;; ++moved) {
+    WorkloadTree single = *last.tree;
+    unsigned position = 0;
+    forEachSized(single, *last.tree, [&](SizedParameter p) {
+      p.value = position++ == moved
+                    ? gridStep(p, grow)
+                    : std::clamp(p.value, p.bounds.minimum, p.bounds.maximum);
+    });
+    if (moved >= position)
+      return std::nullopt;
+    const std::string key = treeKey(single);
+    if (key != lastKey && attempted(key) == attempts.end())
+      return single;
+  }
 }
 
 } // namespace loom::synthetic
