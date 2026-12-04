@@ -12,6 +12,7 @@ import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
+from unittest.mock import patch
 
 
 def arguments():
@@ -366,7 +367,8 @@ def assert_deterministic_reservation(work):
         for address_space, workers in ((low, 1), (high, 4)):
             resource.setrlimit(resource.RLIMIT_AS, (address_space, limits[1]))
             view.validate_counterpart(counterpart)
-            result = corpus.construct_roots(work, workers=workers)
+            result = corpus.construct_roots(work, workers=workers,
+                                            records=work / f"records-{address_space}")
             for manifest in result.manifests:
                 manifest.adopt(work)
             results.append(result)
@@ -395,9 +397,9 @@ def assert_resource_exhausted(invoke, owner):
         raise AssertionError("the selected resource fault did not stop native work")
 
 
-def assert_artifact_io(work, owner, diagnostic, detail):
+def assert_artifact_io(work, owner, diagnostic, detail, *, records=None):
     try:
-        corpus.construct_roots(work, workers=1)
+        corpus.construct_roots(work, workers=1, records=records)
     except core.ArtifactIOError as error:
         assert error.reason is core.Failure.ARTIFACT_IO
         assert error.owner is owner
@@ -459,7 +461,10 @@ def assert_incomplete_construction(work):
     )
 
     fault.loom_test_refuse_allocation(allocation)
-    assert_resource_exhausted(lambda: corpus.construct_roots(work, workers=1), annealing)
+    assert_resource_exhausted(
+        lambda: corpus.construct_roots(work, workers=1, records=work / "allocation-records"),
+        annealing,
+    )
     assert not list(work.glob("*.manifest.json"))
 
     for split, opening, code in (
@@ -472,15 +477,24 @@ def assert_incomplete_construction(work):
         path = work / "artifact-store" / artifact
         assert fault.loom_test_refuse_artifact_io(os.fsencode(path), code, opening) == 0
         assert_artifact_io(work, core.OwnerReason.FROZEN_MODEL_CONSTRUCTION,
-                           "artifact_store_lookup:", os.strerror(code))
-    fabric = settings["problems"][0]["problem"]["fabric"]["artifact"]
+                           "artifact_store_lookup:", os.strerror(code),
+                           records=work / f"records-{code}")
+    validation = json.loads((work / "validation.population.json").read_bytes())
+    fabric = validation["problems"][0]["problem"]["fabric"]["artifact"]
     path = work / "artifact-store" / fabric
     assert fault.loom_test_end_artifact_read(os.fsencode(path)) == 0
     assert_artifact_io(work, core.OwnerReason.FROZEN_MODEL_CONSTRUCTION,
                        "artifact_store_lookup:", "premature end")
     staged = {path.name: path.read_bytes() for path in (work / "roots").iterdir()}
     assert staged, "the earlier Train problem left no files to check on retry"
-    retry = corpus.construct_roots(work, workers=1)
+    record_pool = work / "construction-records"
+    completed = {json.loads(path.read_bytes())["split"] for path in record_pool.glob("*.json")}
+    assert "Train" in completed and "Validation" not in completed
+    with patch.object(corpus, "_construct_problem", wraps=corpus._construct_problem) as construct:
+        retry = corpus.construct_roots(work, workers=1)
+    assert {call.args[1].value for call in construct.call_args_list} == {
+        split.value for split in corpus.Split
+    } - completed
     assert retry.digest == reference.digest
     for digest, data in staged.items():
         assert (clean / "roots" / digest).read_bytes() == data
@@ -539,7 +553,9 @@ def main():
             subprocess.run([*command, "--order", order], check=True)
         serial, concurrent = (args.work / order for order in ("torch-first", "core-first"))
         # Persisted starts and receipts are also independent of worker count.
-        starts, = serial.glob("*/starts")
+        digest = hashlib.sha256((serial / "train.manifest.json").read_bytes()).hexdigest()
+        receipt, = serial.glob(f"*/{digest}.json")
+        starts = receipt.parent / "starts"
         paths = (
             *(path.relative_to(serial) for path in serial.glob("*.manifest.json")),
             *(path.relative_to(serial) for path in (serial / "roots").iterdir()),
@@ -555,6 +571,7 @@ def main():
         relocated = args.work / "relocated"
         shutil.copytree(serial, relocated, ignore=shutil.ignore_patterns(
             "*.population.json", "*-requests.json", "synthetic-store", "train", "validation", "test",
+            "construction-records",
         ))
         real_file = next((relocated / "roots").iterdir())
         extra = json.loads(real_file.read_bytes())

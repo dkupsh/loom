@@ -12,14 +12,17 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import math
 import os
 import resource
+import shutil
 import subprocess
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import Enum
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -34,8 +37,10 @@ from . import _corpus_codec as codec
 from ._corpus_codec import canonical_json as _json
 from ._corpus_codec import config as _config
 from ._corpus_codec import problem as _problem
-from ._corpus_starts import StartLocation
 from ._corpus_codec import reference as _reference
+from ._corpus_records import ConstructionRecordError as ConstructionRecordError
+from ._corpus_records import ConstructionRecords as _ConstructionRecords
+from ._corpus_starts import StartLocation, _write_atomically, build_sha256
 
 
 class Split(str, Enum):
@@ -73,6 +78,24 @@ class Fabric:
     interconnect: int
     temporal_sites: int
     expensive_site_permille: int
+    real_workload_fraction: tuple[int, int] = (1, 1)
+
+    def __post_init__(self):
+        fraction = self.real_workload_fraction
+        if (not isinstance(fraction, tuple) or len(fraction) != 2
+                or any(type(part) is not int for part in fraction)
+                or not 0 < fraction[0] <= fraction[1]):
+            raise ValueError("real_workload_fraction must be a rational in (0, 1]")
+
+
+@dataclass(frozen=True)
+class FabricSelection:
+    dimensions: frozenset[int]
+
+    def __post_init__(self):
+        if (not isinstance(self.dimensions, frozenset) or not self.dimensions
+                or any(type(value) is not int or value < 1 for value in self.dimensions)):
+            raise ValueError("select a nonempty frozenset of positive Fabric dimensions")
 
 
 @dataclass(frozen=True)
@@ -157,8 +180,10 @@ class SplitPopulation:
         return hashlib.sha256(self.canonical_bytes).hexdigest()
 
 
-_POPULATION_SCHEMA = "loom.ml.correction_problem_population 1.1"
-_CORPUS_SCHEMA = "loom.ml.correction_corpus 1.1"
+_POPULATION_SCHEMA = "loom.ml.correction_problem_population 1.2"
+_CORPUS_SCHEMA = "loom.ml.correction_corpus 1.2"
+_LEGACY_POPULATION_SCHEMA = "loom.ml.correction_problem_population 1.1"
+_LEGACY_CORPUS_SCHEMA = "loom.ml.correction_corpus 1.1"
 _ROOT_FILES = "roots"
 # Transitions of the fixed-action rollout that verification compares per root.
 _ROLLOUT_STEPS = 8
@@ -169,6 +194,10 @@ _SYNTHETIC_MANIFESTS = "synthetic-manifests"
 
 def _manifest_path(directory, split):
     return directory / f"{split.value.lower()}.manifest.json"
+
+
+def _population_path(directory, split):
+    return directory / f"{split.value.lower()}.population.json"
 
 
 def _manifest_replay(payload):
@@ -190,7 +219,8 @@ class CorrectionCorpusManifest:
 
     def __post_init__(self):
         payload = codec.decode_json(self.canonical_bytes)
-        if (payload["schema"] != _CORPUS_SCHEMA or not isinstance(self.split, Split)
+        if (payload["schema"] not in (_CORPUS_SCHEMA, _LEGACY_CORPUS_SCHEMA)
+                or not isinstance(self.split, Split)
                 or payload["split"] != self.split.value):
             raise ValueError("corpus manifest schema or split mismatch")
         core.Corpus.validate_replay(_manifest_replay(payload))
@@ -591,19 +621,26 @@ def _read_real(path, fabrics):
     if revision != native.generator_revision:
         raise StaleRealInventory(revision, native.generator_revision)
     rows = document["workloads"]
+    ranked = sorted(rows, key=lambda row: (
+        hashlib.sha256(row["identity"].encode("utf-8")).digest(), row["identity"],
+    ))
+    ranks = {row["identity"]: rank for rank, row in enumerate(ranked)}
+    limits = [(fabric.name, math.ceil(len(rows) * Fraction(*fabric.real_workload_fraction)))
+              for fabric in fabrics]
     identities = set()
     for row in sorted(rows, key=lambda row: row["identity"]):
         identity = row["identity"]
         if not identity or identity in identities:
             raise ValueError(f"invalid or duplicate real workload identity {identity!r}")
         identities.add(identity)
+        paired = tuple(name for name, limit in limits if ranks[identity] < limit)
         ref = WorkloadRef(identity, WorkloadKind.REAL, row.get("application"))
         report = row.get("failure", row.get("signature_failure"))
         if report is not None:
             failure = RealFailure(report["category"])
-            yield _Workload(ref, Split.TEST, fabrics, failure=failure)
+            yield _Workload(ref, Split.TEST, paired, failure=failure)
         elif "signatures" not in row:
-            yield _Workload(ref, Split.TEST, fabrics,
+            yield _Workload(ref, Split.TEST, paired,
                             failure=RealFailure.MISSING_SIGNATURES)
         else:
             signatures = _json(row["signatures"])
@@ -612,10 +649,10 @@ def _read_real(path, fabrics):
                 reference = native.decode_reference(selection["root"])
                 source = path.parent / selection["store"]
             except (KeyError, TypeError, ValueError):
-                yield _Workload(ref, Split.TEST, fabrics, signatures=signatures,
+                yield _Workload(ref, Split.TEST, paired, signatures=signatures,
                                 failure=RealFailure.INVALID_SELECTION)
             else:
-                yield _Workload(ref, Split.TEST, fabrics, reference, signatures, source)
+                yield _Workload(ref, Split.TEST, paired, reference, signatures, source)
 
 
 def _generate(split, requests, tools, directory, source, workers):
@@ -772,7 +809,8 @@ def populate(
     counterpart = (environment.counterpart_from_preset(config.counterpart)
                    if isinstance(config.counterpart, str) else config.counterpart)
     environment.validate_counterpart(counterpart)
-    test_fabrics = tuple(sorted(f.name for f in config.fabrics if f.split is Split.TEST))
+    test_fabrics = sorted((f for f in config.fabrics if f.split is Split.TEST),
+                          key=lambda fabric: fabric.name)
     workloads = list(_read_real(Path(real_inventory), test_fabrics))
     directory = Path(output).resolve()
     directory.mkdir()
@@ -809,7 +847,7 @@ def populate(
 
         failures = {split: [] for split in Split}
         selected = []
-        inputs = [w for w in workloads if w.failure is not None or w.ref in retained]
+        inputs = [w for w in workloads if w.fabrics and (w.failure is not None or w.ref in retained)]
         for workload, failure in zip(inputs, pool.map(import_workload, inputs), strict=True):
             if failure is None:
                 selected.append(workload)
@@ -874,6 +912,7 @@ def populate(
                 {"name": fabric.name, "dimension": fabric.dimension,
                  "interconnect": fabric.interconnect, "temporal_sites": fabric.temporal_sites,
                  "expensive_site_permille": fabric.expensive_site_permille,
+                 "real_workload_fraction": fabric.real_workload_fraction,
                  "capacity": fabric_specs[fabric.name].capacity,
                  "reference": _reference(fabrics[fabric.name].reference)
                  if isinstance(fabrics[fabric.name], native.Fabric) else None}
@@ -905,7 +944,7 @@ def populate(
         }
         canonical_bytes = _json(payload).encode("utf-8")
         populations[split] = SplitPopulation(split, split_problems, canonical_bytes)
-        path = directory / f"{split.value.lower()}.population.json"
+        path = _population_path(directory, split)
         pending = path.with_suffix(".json.next")
         pending.write_bytes(canonical_bytes)
         pending.replace(path)
@@ -916,10 +955,99 @@ def _check_shared_config(payloads):
     for row in payloads:
         _check_minimum_target_size(row["minimum_target_size"])
     first = payloads[0]
-    for key in ("config", "counterpart_config", "environment_descriptor_version",
+    for key in ("schema", "config", "counterpart_config", "environment_descriptor_version",
                 "generator_revision", "corpus_seed", "minimum_target_size"):
         if any(row[key] != first[key] for row in payloads[1:]):
             raise ValueError(f"corpus split manifests disagree on {key}")
+
+
+def _population_selection(payloads):
+    dimensions = None
+    selected = ["selection" in payload for payload in payloads]
+    if not any(selected):
+        return dimensions
+    if not all(selected):
+        raise ValueError("population split manifests disagree on Fabric selection")
+    for payload in payloads:
+        field = payload["selection"]
+        if (not isinstance(field, dict)
+                or field.keys() != {"fabric_dimensions", "population_sha256"}
+                or not isinstance(field["population_sha256"], str)
+                or not isinstance(field["fabric_dimensions"], list)
+                or any(type(value) is not int for value in field["fabric_dimensions"])):
+            raise ValueError("invalid population Fabric selection")
+        current = FabricSelection(frozenset(field["fabric_dimensions"])).dimensions
+        if sorted(current) != field["fabric_dimensions"]:
+            raise ValueError("population Fabric selection dimensions must be sorted and unique")
+        codec.hex_digest(field["population_sha256"])
+        if dimensions is not None and current != dimensions:
+            raise ValueError("population split manifests disagree on Fabric selection")
+        dimensions = current
+    _check_fabric_dimensions(payloads, dimensions)
+    for payload in payloads:
+        if any(_selected_problems(payload, dimensions, include_selected=False)):
+            raise ValueError("population has a problem outside its Fabric selection")
+    return dimensions
+
+
+def _read_populations(directory):
+    populations = []
+    for split in Split:
+        data = _population_path(directory, split).read_bytes()
+        payload = codec.decode_json(data)
+        if (payload["schema"] not in (_POPULATION_SCHEMA, _LEGACY_POPULATION_SCHEMA)
+                or payload["split"] != split.value):
+            raise ValueError("population manifest schema or split mismatch")
+        populations.append((data, payload))
+    payloads = [payload for _, payload in populations]
+    _check_shared_config(payloads)
+    return populations, _population_selection(payloads)
+
+
+def _check_fabric_dimensions(payloads, dimensions):
+    available = {fabric["dimension"] for payload in payloads for fabric in payload["fabrics"]}
+    if not dimensions <= available:
+        raise ValueError("Fabric selection names a dimension outside the population")
+
+
+def _selected_problems(payload, dimensions, *, include_selected=True):
+    fabric_dimensions = {_json(fabric["reference"]): fabric["dimension"]
+                         for fabric in payload["fabrics"] if fabric["reference"] is not None}
+    for row in payload["problems"]:
+        dimension = fabric_dimensions.get(_json(row["problem"]["fabric"]))
+        if dimension is None:
+            raise ValueError("population problem names a Fabric outside its split")
+        if (dimension in dimensions) == include_selected:
+            yield row
+
+
+def select_population(directory: Path, selection: FabricSelection, output: Path) -> None:
+    """Derive a Fabric subset and hard-link the parent inputs into a new directory."""
+    if not isinstance(selection, FabricSelection):
+        raise TypeError("select a typed FabricSelection")
+    directory = Path(directory).resolve()
+    populations, parent_selection = _read_populations(directory)
+    payloads = [payload for _, payload in populations]
+    _check_fabric_dimensions(payloads, selection.dimensions)
+    if parent_selection is not None and not selection.dimensions <= parent_selection:
+        raise ValueError("Fabric selection must be within the parent selection")
+
+    for data, payload in populations:
+        payload["problems"] = list(_selected_problems(payload, selection.dimensions))
+        payload["selection"] = {
+            "fabric_dimensions": sorted(selection.dimensions),
+            "population_sha256": hashlib.sha256(data).hexdigest(),
+        }
+    inputs = ("artifact-store", "synthetic-store", *(split.value.lower() for split in Split))
+    output = Path(output)
+    resolved = output.resolve()
+    if any(resolved.is_relative_to(directory / name) for name in inputs):
+        raise ValueError("selected population output must be outside the parent input trees")
+    output.mkdir()
+    for name in inputs:
+        shutil.copytree(directory / name, output / name, copy_function=os.link)
+    for split, payload in zip(Split, payloads, strict=True):
+        _write_atomically(_population_path(output, split), codec.canonical_bytes(payload))
 
 
 def _witness_assignments(seed, witness):
@@ -950,12 +1078,6 @@ def _native_reason(reason, owner=None):
 
 def _admission_reason(reason, **details):
     return {"kind": type(reason).__name__, "code": reason.value, **details}
-
-
-def _publish(path, data):
-    pending = path.with_suffix(path.suffix + ".next")
-    pending.write_bytes(data)
-    pending.replace(path)
 
 
 def _construct_problem(problem_row, split, view, config, counterpart, seed, listed, limits,
@@ -1034,7 +1156,7 @@ def _construct_problem(problem_row, split, view, config, counterpart, seed, list
             return
         data = codec.encode_root(root.record(label))
         digest = hashlib.sha256(data).hexdigest()
-        _publish(roots / digest, data)
+        _write_atomically(roots / digest, data)
         verified, _ = _verify_start(admit_files, view, split, bytes.fromhex(digest), data)
         names[digest] = location.write_start(digest, verified)
         seen[start] = digest
@@ -1071,11 +1193,13 @@ def construct_roots(
     directory: Path, *, assignments: Sequence[ListedAssignment] = (),
     construction_work_limits: Mapping[core.WorkUnit, int] | None = None,
     workers: int | None = None,
+    records: Path | None = None,
 ) -> CorrectionCorpus:
     """Construct, admit, and verify roots.
 
-    Each start is written as its root verifies. Manifests, then the
-    receipts that admit the starts, are published only for a complete build.
+    Each completed problem is recorded under `records`, which defaults to
+    `directory / "construction-records"`. Manifests and receipts publish
+    after every job completes.
     """
     directory = Path(directory).resolve()
     workers = _worker_count(workers)
@@ -1085,14 +1209,8 @@ def construct_roots(
         raise ValueError("construction limits are uint64 ceilings on named Spatial work units")
     limits = sorted(limits, key=lambda item: item[0].value)
 
-    populations = []
-    for split in Split:
-        path = directory / f"{split.value.lower()}.population.json"
-        payload = codec.decode_json(path.read_bytes())
-        if payload["schema"] != _POPULATION_SCHEMA or payload["split"] != split.value:
-            raise ValueError("population manifest schema or split mismatch")
-        populations.append(payload)
-    _check_shared_config(populations)
+    inputs, selection = _read_populations(directory)
+    populations = [payload for _, payload in inputs]
     settings = populations[0]
     config = codec.decode_config(settings["config"])
     view = core.EnvironmentView.project(config)
@@ -1106,9 +1224,9 @@ def construct_roots(
     for assignment in assignments:
         key = _json(_problem(assignment.problem))
         assignments_by_problem[key].append(core.RootRecipe.assignment(assignment.bindings, 0))
-    problems = [(split, row["problem"]) for split, population in zip(Split, populations)
+    problems = [(split, row) for split, population in zip(Split, populations, strict=True)
                 for row in population["problems"]]
-    problem_keys = {_json(problem) for _, problem in problems}
+    problem_keys = {_json(row["problem"]) for _, row in problems}
     if len(problem_keys) != len(problems):
         raise ValueError("corpus problems must be unique across the split populations")
     if assignments_by_problem.keys() - problem_keys:
@@ -1124,13 +1242,34 @@ def construct_roots(
     replay = core.Corpus.current_replay()
     correction_replay, annealing_replay = replay
     location = StartLocation(directory, None, view.identity.fingerprint, replay)
+    record_pool = _ConstructionRecords(
+        directory / "construction-records" if records is None else Path(records).resolve(),
+        roots, location.directory / "starts",
+    )
+    key_fields = {
+        "config_sha256": hashlib.sha256(config.canonical_bytes).hexdigest(),
+        "counterpart_sha256": hashlib.sha256(counterpart.canonical_bytes).hexdigest(),
+        "corpus_seed": seed,
+        "replay": list(replay),
+        "build_sha256": build_sha256(),
+        "environment_fingerprint": view.identity.fingerprint.hex(),
+        "construction_work_limits": [[unit.name, limit] for unit, limit in limits],
+    }
 
     def construct(job):
-        split, problem = job
-        return _construct_problem(problem, split, view, config, counterpart, seed,
-                                  assignments_by_problem.get(_json(problem), ()),
-                                  limits, store, roots, replay, location)
+        split, row = job
+        problem = row["problem"]
+        listed = assignments_by_problem.get(_json(problem), ())
+        fields = {**key_fields, "problem": row, "split": split.value,
+                  "listed_assignments": [codec.recipe(recipe) for recipe in listed]}
+        return record_pool.get_or_construct(fields, lambda: _construct_problem(
+            problem, split, view, config, counterpart, seed, listed, limits,
+            store, roots, replay, location,
+        ))
 
+    schema = (_LEGACY_CORPUS_SCHEMA
+              if settings["schema"] == _LEGACY_POPULATION_SCHEMA and selection is None
+              else _CORPUS_SCHEMA)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         results = pool.map(construct, problems)
         for split, payload in zip(Split, populations, strict=True):
@@ -1144,12 +1283,12 @@ def construct_roots(
             data = (directory / split.value.lower() / "manifest.json").read_bytes()
             if hashlib.sha256(data).digest() != codec.hex_digest(digest):
                 raise ValueError("synthetic manifest digest mismatch")
-            _publish(synthetic_manifests / digest, data)
+            _write_atomically(synthetic_manifests / digest, data)
             # Problem jobs are independent. The stable sort restores the
             # source and slot order without losing order inside a listing.
             for name in ("tech_mapping_config", "synthetic_pairings", "fabrics"):
                 del payload[name]
-            payload.update(schema=_CORPUS_SCHEMA,
+            payload.update(schema=schema,
                            correction_replay_descriptor=correction_replay,
                            annealing_replay_descriptor=annealing_replay,
                            admitted=[row for _, row in sorted(admitted, key=lambda entry: entry[0])],
@@ -1158,7 +1297,7 @@ def construct_roots(
 
     corpus = CorrectionCorpus(tuple(manifests))
     for manifest in corpus.manifests:
-        _publish(_manifest_path(directory, manifest.split), manifest.canonical_bytes)
+        _write_atomically(_manifest_path(directory, manifest.split), manifest.canonical_bytes)
     corpus._write_receipts(location, names)
     return corpus
 

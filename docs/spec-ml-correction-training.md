@@ -81,8 +81,16 @@ owners:
   The corpus configuration owns each split's Fabric list, sampled over these
   axes within the split's interconnect variants, and the pairing. Each
   synthetic identity is generated for one paired Fabric of its split, which
-  sets its target size from that Fabric's capacity. Each real workload is
-  paired with every Test Fabric.
+  sets its target size from that Fabric's capacity. Each Test Fabric carries a
+  real-workload fraction `f` from the corpus configuration, one by default. The
+  real workloads are ranked by the SHA-256 of their inventory identity, and
+  the Fabric is paired with those ranked below `ceil(R * f)`, where `R` is the
+  number of real workloads in the inventory. The population manifest records
+  each Fabric's `real_workload_fraction` as an integer numerator and denominator
+  pair in `(0, 1]`. All inventory rows participate in the ranking, including
+  rows without signatures, so the same ranking gives nested pairings across
+  Test Fabrics. Real signatures from the whole inventory remain collision
+  evidence for synthetic workloads.
 * **TechMapping.** Produced by the ordinary TechMapping owner under the
   TechMapping config the corpus configuration names, in one invocation per
   retained graph, each covering that graph alone. The retained graphs are
@@ -212,7 +220,7 @@ follows the level:
 ### Manifests
 
 ```text
-CorrectionCorpusManifest            // loom.ml.correction_corpus 1.1
+CorrectionCorpusManifest            // loom.ml.correction_corpus 1.2
 {
   split: Train | Validation | Test
   config: { descriptor, digest, canonical bytes }   // C
@@ -225,9 +233,10 @@ CorrectionCorpusManifest            // loom.ml.correction_corpus 1.1
   cell_coverage: [ { cell, target, admitted } ]
   excluded_workloads: [ { workload, graph | whole program, typed reason } ]
   failed_pairs: [ { workload, fabric, failing owner, typed reason } ]
+  selection?: { fabric_dimensions: [ dimension ], population_sha256 }
   problems: [ { problem: CorrectionProblemRef,
                 workloads: [ { workload identity, real | synthetic } ] } ]
-                                         // every generated problem of the
+                                         // every included problem of the
                                          // split, independent of roots, with
                                          // the workloads that produced it
   admitted: [ { root file SHA-256, problem, source, feasibility,
@@ -260,6 +269,49 @@ relocated corpus resolves each file by its recorded digest.
 Verification and adoption compare each admitted row's anchor, net,
 occupancy, unplaced, and violation counts with those of its start. A
 mismatch or a start with zero resident occurrences is refused.
+
+### Selected populations
+
+Population manifests use `loom.ml.correction_problem_population 1.2`.
+`select_population(directory, FabricSelection(dimensions), output)` derives
+three population manifests in a new directory and hard-links the parent
+artifact store, synthetic store, and generated split files. The selection
+names a nonempty set of the parent's Fabric dimensions. Each split
+manifest lists only problems whose Fabrics match those dimensions and
+adds `selection` with the sorted dimensions and the SHA-256 of that
+split's parent population manifest. Its other fields describe the parent
+pool, including the Fabric descriptions, coverage and failed pairs.
+
+Construction checks each problem against the declared Fabric dimensions
+and carries `selection` into the corpus manifests. A selected corpus has
+its own digest and uses the ordinary seal and sampling-source checks.
+Full-pool manifests omit `selection`. An unselected 1.1 population still
+produces 1.1 corpus manifests.
+
+### Construction records
+
+`construct_roots(directory, workers=N, records=path)` uses a pool of
+per-problem records, at `directory / "construction-records"` by default.
+Selections of the same population can share the parent's pool. The worker
+override is further bounded by available memory.
+
+A record is keyed by the SHA-256 of canonical JSON containing the
+construction record schema, the complete problem row and split, the
+correction and counterpart config byte digests, the corpus seed, both
+replay descriptors, the loaded native module's SHA-256, the environment
+fingerprint, the sorted construction work limits, and the problem's listed
+assignment recipes in order.
+
+When a problem finishes, construction hard-links its root and verified
+start files into the shared pool. It then atomically publishes the record
+with its key fields, ordered admitted and rejected rows, start names, and
+a digest covering those results. Reuse checks the key fields, result
+digest, and every root and start file digest before linking the files
+into the corpus. A corrupt or mismatched record raises
+`ConstructionRecordError`. Concurrent jobs can publish disjoint records,
+and identical concurrent publication of the same record succeeds.
+Completed records survive an interrupted build. The corpus manifests and
+receipts publish after all problem jobs complete.
 
 ### Persisted Starts
 

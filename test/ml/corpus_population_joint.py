@@ -108,7 +108,7 @@ def corpus_config(args, work):
         fabric("other-train", train, 4, 2, 4, 0),
         fabric("validation", validation, 11, 3, 24, 250),
         fabric("test", test, 11, 4, 20, 125),
-        fabric("small-test", test, 4, 4, 4, 0),
+        fabric("small-test", test, 4, 4, 4, 0, real_workload_fraction=(1, 2)),
     )
     capacities = {item.name: item.dimension**2 + item.temporal_sites for item in fabrics}
 
@@ -217,13 +217,17 @@ def check_population(serial, parallel, first, second, real):
                 workload = item["workload"]
                 if workload["kind"] == "real":
                     real_pairs.setdefault(workload["identity"], set()).add(item["fabric"]["name"])
+            assert {row["name"]: row["real_workload_fraction"] for row in data["fabrics"]} == {
+                "test": [1, 1], "small-test": [1, 2],
+            }
+            small = {"toolchain", "band", "scalar"}
             assert real_pairs == {
-                real[name]["identity"]: {"test", "small-test"}
+                real[name]["identity"]: {"test", "small-test"} if name in small else {"test"}
                 for name in ("band", "scalar", "arm", "unsigned", "toolchain")
             }
             failures = [(i["owner"], i["reason"]) for i in data["failed_pairs"]]
-            assert failures.count(("TargetProfile", "target-profile-unsupported")) == 2
-            assert failures.count(("RealInventory", "MissingSignatures")) == 2
+            assert failures.count(("TargetProfile", "target-profile-unsupported")) == 1
+            assert failures.count(("RealInventory", "MissingSignatures")) == 1
             assert failures.count(("Dataflow", "DataflowImportFailed")) == 2
             assert failures.count(("Toolchain", "ToolchainUnavailable")) == 2
         else:
@@ -352,6 +356,34 @@ def check_graph_siblings(config, work, real, tools):
     assert any(scalar_provenance in entry["workloads"] for entry in unfiltered)
 
 
+def check_selection(parent, output):
+    from loomml.train import _corpus_codec as codec, corpus
+
+    corpus.select_population(parent, corpus.FabricSelection(frozenset({4})), output)
+    for split in corpus.Split:
+        name = f"{split.value.lower()}.population.json"
+        upstream = (parent / name).read_bytes()
+        expected = json.loads(upstream)
+        fabrics = {codec.canonical_json(row["reference"]) for row in expected["fabrics"]
+                   if row["dimension"] == 4}
+        retained = [row for row in expected["problems"]
+                    if codec.canonical_json(row["problem"]["fabric"]) in fabrics]
+        expected.update(problems=retained, selection={
+            "fabric_dimensions": [4], "population_sha256": hashlib.sha256(upstream).hexdigest(),
+        })
+        assert (output / name).read_bytes() == codec.canonical_bytes(expected)
+    train_path = output / "train.population.json"
+    train = load(train_path)
+    train["problems"] = load(parent / train_path.name)["problems"]
+    train_path.write_bytes(codec.canonical_bytes(train))
+    try:
+        corpus.construct_roots(output, workers=1)
+    except ValueError as error:
+        assert "outside its Fabric selection" in str(error)
+    else:
+        raise AssertionError("construction accepted a problem outside the Fabric selection")
+
+
 def check_stale_inventory(config, inventory, tools, work):
     from loomml.real_inventory import StaleRealInventory
     from loomml.train import corpus
@@ -400,9 +432,16 @@ def main():
     check_stale_inventory(config, inventory, tools, work)
     serial, parallel = work / "serial", work / "parallel"
     populations = corpus.populate(config, inventory, tools, serial, workers=1)
+    reversed_inventory = inventory.with_name("reversed-inventory.json")
+    document = load(inventory)
+    document["workloads"].reverse()
+    reversed_inventory.write_text(json.dumps(document))
     reversed_config = replace(config, fabrics=config.fabrics[::-1], lineages=config.lineages[::-1])
-    parallel_populations = corpus.populate(reversed_config, inventory, tools, parallel, workers=4)
+    parallel_populations = corpus.populate(reversed_config, reversed_inventory, tools, parallel,
+                                           workers=4)
     check_population(serial, parallel, populations, parallel_populations, real)
+    if args.order == "core-first":
+        check_selection(serial, work / "selected")
     check_graph_siblings(config, work, real, tools)
     print(args.order, "verified corpus problems and serial/parallel manifests")
 

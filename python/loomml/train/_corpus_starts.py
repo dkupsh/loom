@@ -36,17 +36,19 @@ def build_sha256():
     return hashlib.sha256(Path(loomml._core.__file__).read_bytes()).hexdigest()
 
 
-def _write_atomically(path, data):
+def _write_atomically(path, data, *, exclusive=False):
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(descriptor, "wb") as stream:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    except BaseException:
+        if exclusive:
+            os.link(temporary, path)
+        else:
+            os.replace(temporary, path)
+    finally:
         Path(temporary).unlink(missing_ok=True)
-        raise
 
 
 @dataclass(frozen=True)
