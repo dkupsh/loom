@@ -46,7 +46,12 @@ public:
          const FrozenConstraintIndex &constraints,
          const FrozenSpatialTransferIndex &transfers,
          const FrozenSpatialPortIndex &ports,
-         const FrozenSpatialRoutingGraph &routing);
+         const FrozenSpatialRoutingGraph &routing,
+         const ::loom::fabric::FabricArtifactView *placementFabric = nullptr);
+
+  const ::loom::fabric::FabricArtifactView *placementFabric() const {
+    return placementFabric_ ? &*placementFabric_ : nullptr;
+  }
 
   const InitializerRelationModel &relations() const { return relations_; }
   PnrIndex computeDecisionCount() const {
@@ -93,6 +98,7 @@ public:
   bool relationIsConstraint(PnrIndex relation) const {
     return relationRoles_[relation] == SpatialBindingRelationRole::Constraint;
   }
+  bool relationAppliesToRealization(PnrIndex relation) const;
   bool relationIsStructural(PnrIndex relation) const {
     return relationRoles_[relation] == SpatialBindingRelationRole::Structural ||
            relationIsSpatialPeIngress(relation);
@@ -145,6 +151,7 @@ private:
         graphBoundaryEndpointRelation_(graphBoundaryEndpointRelation),
         graphBoundaryDirections_(std::move(graphBoundaryDirections)) {}
 
+  std::optional<::loom::fabric::FabricArtifactView> placementFabric_;
   InitializerRelationModel relations_;
   std::vector<PnrIndex> computeChoiceOffsets_;
   std::vector<SpatialComputeBindingChoice> computeChoices_;

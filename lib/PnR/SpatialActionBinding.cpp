@@ -144,6 +144,66 @@ llvm::Error SpatialActionExecutorScratch::applyUnbinding(
   llvm_unreachable("unknown Spatial realization kind");
 }
 
+llvm::Expected<SpatialActionProbe>
+SpatialActionExecutorScratch::probeAnnealingBindings(
+    SpatialCandidateState &candidate,
+    llvm::ArrayRef<SpatialMappingAction> actions) {
+  if (!candidate.isComplete())
+    return executorError(
+        "annealing binding overlay requires a complete placement");
+  if (llvm::Error error = validateCanonicalSpatialActionBatch(actions))
+    return error;
+  const auto &model = candidate.problem().bindingRelations();
+  auto overlay = candidate.bindingRelationChoices_;
+  llvm::SmallVector<PnrIndex> affectedRelations;
+  for (const SpatialMappingAction &action : actions) {
+    const auto *binding = std::get_if<SpatialRealizationBindingAction>(&action);
+    if (!binding)
+      return executorError(
+          "annealing binding overlay contains a foreign Action");
+    PnrIndex decision;
+    std::optional<PnrIndex> localChoice;
+    if (const auto *compute =
+            std::get_if<SpatialComputeBindingAction>(binding)) {
+      decision = compute->realization;
+      if (decision >= model.computeDecisionCount())
+        return executorError("compute binding anchor is out of range");
+      localChoice = model.computeChoiceOrdinal(decision, compute->placement,
+                                               compute->instructionContext);
+    } else if (const auto *memory =
+                   std::get_if<SpatialMemoryBindingAction>(binding)) {
+      if (memory->realization >= model.memoryDecisionCount())
+        return executorError("memory binding anchor is out of range");
+      decision = model.computeDecisionCount() + memory->realization;
+      localChoice =
+          model.memoryChoiceOrdinal(memory->realization, memory->placement);
+    } else {
+      return executorError(
+          "annealing binding overlay must bind each realization");
+    }
+    if (!localChoice)
+      return intrinsicTransitionFailure(
+          "annealing binding is outside its domain");
+    if (*localChoice == overlay[decision])
+      continue;
+    overlay[decision] = *localChoice;
+    for (PnrIndex relation : model.decisionRelations(decision))
+      if (model.relationAppliesToRealization(relation))
+        affectedRelations.push_back(relation);
+  }
+  llvm::sort(affectedRelations);
+  affectedRelations.erase(
+      std::unique(affectedRelations.begin(), affectedRelations.end()),
+      affectedRelations.end());
+  // Evaluate the complete overlay so every old claim has been released before
+  // the new claims are compared against disjointness or capacity.
+  for (PnrIndex relation : affectedRelations)
+    if (!model.relationSatisfied(relation, overlay))
+      return intrinsicTransitionFailure(
+          "annealing batch violates a binding relation");
+  return probeBatch(candidate, actions);
+}
+
 llvm::Error SpatialActionExecutorScratch::verifyRealizationOverlay(
     const SpatialCandidateState &candidate,
     llvm::ArrayRef<SpatialMappingAction> actions) const {

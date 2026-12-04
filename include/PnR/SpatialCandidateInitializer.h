@@ -1,6 +1,7 @@
 #ifndef LOOM_PNR_SPATIALCANDIDATEINITIALIZER_H
 #define LOOM_PNR_SPATIALCANDIDATEINITIALIZER_H
 
+#include "Common/ExecutionControl.h"
 #include "PnR/SpatialCandidateState.h"
 #include "PnR/SpatialPnrWorkLedger.h"
 
@@ -30,15 +31,15 @@ struct SpatialCandidateInitializerAttempt final {
   SpatialCandidateInitializerPreference preference;
 };
 
-/// Builds one exact fixed initializer-attempt slot. Attempt zero uses
-/// canonical choice order; every other slot uses only its domain-separated
-/// InitializerDiversification stream. The returned candidate leaves every
-/// RouteTree visibly unrouted for the explicit global routing Action.
+/// Builds one fixed initializer slot using the selected placement order and
+/// its domain-separated InitializerDiversification stream. The returned
+/// candidate leaves every RouteTree visibly unrouted for the explicit global
+/// routing Action.
 llvm::Expected<SpatialCandidateInitializerAttempt>
 createSpatialCandidateInitializerAttempt(
     FrozenSpatialPnrProblemHandle problem, std::uint32_t attemptOrdinal,
-    std::uint64_t &assignmentAttempts,
-    SpatialPnrWorkLedgerView workLedger = {});
+    std::uint64_t &assignmentAttempts, SpatialPnrWorkLedgerView workLedger = {},
+    ExecutionControlView executionControl = {});
 
 /// Builds the canonical assignment used by initializer attempt zero before
 /// the explicit global routing Action. The implementation walks factorized

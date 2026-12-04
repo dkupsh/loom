@@ -380,7 +380,8 @@ SpatialBindingRelationModel::create(
     const FrozenConstraintIndex &constraints,
     const FrozenSpatialTransferIndex &transfers,
     const FrozenSpatialPortIndex &ports,
-    const FrozenSpatialRoutingGraph &routing) {
+    const FrozenSpatialRoutingGraph &routing,
+    const ::loom::fabric::FabricArtifactView *placementFabric) {
   std::vector<PnrIndex> computeChoiceOffsets;
   std::vector<SpatialComputeBindingChoice> computeChoices;
   std::vector<PnrIndex> computeContextChoiceOrdinals(
@@ -1446,7 +1447,7 @@ SpatialBindingRelationModel::create(
   if (relationRoles.size() != relations->relations().size())
     return invalid(Projection::SpatialTransferAttachment,
                    "relation ownership projection is incomplete");
-  return std::shared_ptr<const SpatialBindingRelationModel>(
+  auto result = std::unique_ptr<SpatialBindingRelationModel>(
       new SpatialBindingRelationModel(
           std::move(*relations), std::move(computeChoiceOffsets),
           std::move(computeChoices), std::move(computeContextChoiceOrdinals),
@@ -1457,6 +1458,18 @@ SpatialBindingRelationModel::create(
           std::move(attachmentChoices),
           std::move(attachmentOptionChoiceOrdinals), std::move(relationRoles),
           graphBoundaryEndpointRelation, std::move(graphBoundaryDirections)));
+  if (placementFabric)
+    result->placementFabric_ = *placementFabric;
+  return std::shared_ptr<const SpatialBindingRelationModel>(std::move(result));
+}
+
+bool SpatialBindingRelationModel::relationAppliesToRealization(
+    PnrIndex relation) const {
+  return relationIsConstraint(relation) ||
+         llvm::all_of(relations_.members(relations_.relations()[relation]),
+                      [&](const InitializerRelationMember &member) {
+                        return member.decision < realizationDecisionCount();
+                      });
 }
 
 llvm::Expected<std::optional<SpatialGraphBoundaryHallProjection>>

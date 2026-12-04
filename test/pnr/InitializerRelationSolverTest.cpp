@@ -1,9 +1,11 @@
 #include "InitializerRelationSolver.h"
+#include "InitializerChoiceOrder.h"
 
 #include "PnR/DeterministicSearchProtocol.h"
 
 #include "llvm/Support/Error.h"
 
+#include <array>
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -106,6 +108,21 @@ void completeAssignmentValidationBacktracks() {
       });
   if (!observedWorkLimit)
     fail("complete-assignment work exhaustion became infeasibility");
+}
+
+void validatorErrorsRetainTheAttemptCount() {
+  auto model = makeModel({2}, {});
+  InitializerRelationSolver solver(model);
+  auto result = solver.solveCanonical(
+      8, [](llvm::ArrayRef<PnrIndex>) -> llvm::Expected<bool> {
+        return llvm::createStringError(std::errc::invalid_argument,
+                                       "validator unavailable");
+      });
+  if (result)
+    fail("ordinary validator error was converted to a complete solution");
+  llvm::consumeError(result.takeError());
+  if (solver.assignmentAttempts() != 1)
+    fail("ordinary validator error lost the admitted attempt");
 }
 
 void workLimitDoesNotBecomeInfeasibility() {
@@ -497,6 +514,85 @@ void independentRootDecisionsParticipateInMrvOrdering() {
     fail("independent root decision did not participate in exact MRV order");
 }
 
+void orderedPlacementBacktracksThroughAttachmentDomains() {
+  using namespace loom::pnr::detail;
+  // Placement 0 has a Hall deficit only after it is selected. Placement ties
+  // precede the smaller attachment domains and the full ranking supplies the
+  // next placement when that first branch fails.
+  auto model =
+      makeModel({3, 2, 2}, {{InitializerRelationKind::Disjoint,
+                             {{0, {0, 1, 3}}, {1, {0, 2}}, {2, {0, 2}}}}});
+  InitializerRelationSolver solver(model);
+  std::vector<std::vector<PnrIndex>> placements{{0, 2, 1}};
+  auto stream = DeterministicPnrRandomStream::create(
+      89, 5, PnrRandomStreamPurpose::InitializerDiversification);
+  auto expectedStream = stream;
+  const PnrIndex attachment = take(expectedStream.nextBounded(2));
+  const auto result =
+      take(solver.solveWithOrdering(8,
+                                    {.placementOrders = placements,
+                                     .stream = &stream,
+                                     .lazyAttachments = true},
+                                    {}));
+  if (result.choices != std::vector<PnrIndex>{2, attachment, 1 - attachment} ||
+      stream.nextU64() != expectedStream.nextU64())
+    fail("attachment visit did not use placement-first ranking and lazy draws");
+
+  std::vector<PnrIndex> canonical{2, 7};
+  std::vector<PnrIndex> fenwick(canonical.size());
+  stream = DeterministicPnrRandomStream::create(
+      4, 6, PnrRandomStreamPurpose::InitializerDiversification);
+  expectedStream = stream;
+  InitializerChoiceCursor cursor(canonical, &stream, fenwick);
+  const auto first = take(expectedStream.nextBounded(2));
+  take(expectedStream.nextBounded(1));
+  if (take(cursor.next()) != canonical[first] ||
+      take(cursor.next()) != canonical[1 - first] ||
+      stream.nextU64() != expectedStream.nextU64())
+    fail("a requested final attachment choice did not consume its singleton "
+         "draw");
+}
+
+void releasedOrderingPreservesTheStopFrontier() {
+  using namespace loom::pnr;
+  using namespace loom::pnr::detail;
+  auto model = makeModel(
+      {2, 2, 1}, {{InitializerRelationKind::Equal, {{0, {0, 1}}, {2, {0}}}}});
+  std::uint64_t planned = 0;
+  std::uint64_t consumed = 0;
+  std::array<SpatialPnrWorkCounterRef, spatialPnrWorkKindCount> counters{};
+  counters[static_cast<std::size_t>(
+      SpatialPnrWorkKind::InitializerAssignment)] = {&planned, &consumed};
+  InitializerRelationSolver solver(model, {},
+                                   SpatialPnrWorkLedgerView(counters));
+  const auto scope = [](PnrIndex) { return false; };
+  const auto released = {PnrIndex{0}, PnrIndex{1}};
+  const auto current = {PnrIndex{0}, PnrIndex{0}, PnrIndex{0}};
+  const auto result = take(
+      solver.solveReleasedWithCurrentLast(8, current, released, scope, {}));
+  if (result.choices != std::vector<PnrIndex>{1, 1, 0} ||
+      result.assignmentAttempts != 2 || planned != 2 || consumed != 2)
+    fail("released solve did not leave retained decisions fixed and try "
+         "current last");
+
+  planned = consumed = 0;
+  loom::ExecutionControlView stop(&planned, [](const void *context) {
+    return *static_cast<const std::uint64_t *>(context) == 2;
+  });
+  auto interrupted =
+      solver.solveReleasedWithCurrentLast(8, current, released, scope, stop);
+  if (interrupted)
+    fail("released search completed through an observed stop");
+  bool observedStop = false;
+  llvm::handleAllErrors(
+      interrupted.takeError(),
+      [&](const InitializerRelationInterrupted &) { observedStop = true; });
+  if (!observedStop)
+    fail("released search did not preserve the typed interruption");
+  if (planned != 2 || consumed != 0 || solver.assignmentAttempts() != 0)
+    fail("interrupted search consumed its admitted assignment frontier");
+}
+
 } // namespace
 
 int main() {
@@ -504,6 +600,7 @@ int main() {
   canonicalSearchBacktracksWithoutCopyingState();
   completeAssignmentValidationBacktracks();
   workLimitDoesNotBecomeInfeasibility();
+  validatorErrorsRetainTheAttemptCount();
   allDifferentCardinalityProvesInfeasibilityBeforeSearch();
   allDifferentHallContradictionProvesInfeasibilityBeforeSearch();
   repeatedChoicesDoNotCreateResidentContexts();
@@ -515,5 +612,7 @@ int main() {
   binaryEqualityIncidenceScalesWithAllDifferentDomains();
   diversifiedSearchUsesExactWithoutReplacementOrder();
   independentRootDecisionsParticipateInMrvOrdering();
+  orderedPlacementBacktracksThroughAttachmentDomains();
+  releasedOrderingPreservesTheStopFrontier();
   return 0;
 }

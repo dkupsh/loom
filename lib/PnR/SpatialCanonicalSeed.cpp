@@ -52,6 +52,12 @@ llvm::Error retainSeedFailure(llvm::Error error,
   bool sawInternalFailure = false;
   llvm::Error retained = llvm::handleErrors(
       std::move(error),
+      [&](const detail::InitializerRelationInterrupted &failure)
+          -> llvm::Error {
+        return llvm::make_error<SpatialPathFinderClosureFailure>(
+            SpatialPathFinderClosureFailure::Kind::Interrupted,
+            errorMessage(failure));
+      },
       [&](std::unique_ptr<detail::InitializerRelationSolveFailure> failure)
           -> llvm::Error {
         sawCompletedFailure = true;
@@ -133,8 +139,8 @@ llvm::Expected<SpatialPathFinderSeed> loom::pnr::createPathFinderSpatialSeed(
     return std::move(error);
   std::uint64_t initializerAssignmentAttempts = 0;
   auto initialized = createSpatialCandidateInitializerAttempt(
-      std::move(problem), attemptOrdinal, initializerAssignmentAttempts,
-      ledger);
+      std::move(problem), attemptOrdinal, initializerAssignmentAttempts, ledger,
+      executionControl);
   if (!initialized)
     return retainSeedFailure(initialized.takeError(), ledger);
   if (initializerAssignmentAttempts !=

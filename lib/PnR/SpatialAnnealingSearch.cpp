@@ -1,6 +1,8 @@
 #include "PnR/SpatialAnnealingSearch.h"
 
 #include "Common/MappingDebugLog.h"
+#include "Placement/PlacementDistance.h"
+#include "Placement/RealizationNeighborhood.h"
 #include "PnR/MappingObjective.h"
 #include "PnR/SpatialCanonicalSeed.h"
 
@@ -14,6 +16,7 @@
 #include <limits>
 #include <new>
 #include <optional>
+#include <set>
 #include <system_error>
 #include <type_traits>
 #include <utility>
@@ -296,9 +299,10 @@ llvm::StringRef differenceSign(dse::ObjectiveDifferenceSign sign) {
 }
 
 void emitSpatialActionEvent(
-    loom::mapping_debug::Event event, const SpatialMappingAction &action,
-    SpatialSearchScope scope, std::uint64_t seedAttemptOrdinal,
-    std::uint64_t proposalSlot, std::optional<std::uint64_t> temperatureLevel,
+    loom::mapping_debug::Event event,
+    const detail::SpatialAnnealingProposal &proposal, SpatialSearchScope scope,
+    std::uint64_t seedAttemptOrdinal, std::uint64_t proposalSlot,
+    std::optional<std::uint64_t> temperatureLevel,
     std::optional<std::uint64_t> temperature,
     const SpatialCandidateState *candidate = nullptr,
     std::optional<SpatialActionOutcome> outcome = std::nullopt,
@@ -316,9 +320,22 @@ void emitSpatialActionEvent(
           fields["temperature"] = *temperature;
         if (outcome)
           fields["outcome"] = spelling(*outcome);
-        encodeSpatialAction(fields, action);
-        if (candidate)
-          encodeSpatialActionEndpoints(fields, *candidate, action);
+        if (proposal.actions.size() == 1) {
+          const auto &action = proposal.actions.front();
+          encodeSpatialAction(fields, action);
+          if (candidate)
+            encodeSpatialActionEndpoints(fields, *candidate, action);
+        } else {
+          llvm::json::Array actions;
+          for (const auto &action : proposal.actions) {
+            llvm::json::Object member;
+            encodeSpatialAction(member, action);
+            if (candidate)
+              encodeSpatialActionEndpoints(member, *candidate, action);
+            actions.push_back(std::move(member));
+          }
+          fields["binding_batch"] = std::move(actions);
+        }
         if (difference &&
             loom::mapping_debug::enabled(loom::mapping_debug::Level::Detail)) {
           fields["energy_difference_sign"] = differenceSign(difference->sign);
@@ -333,7 +350,7 @@ void emitSpatialActionEvent(
 char SpatialAnnealingScratchExhausted::ID;
 
 void SpatialAnnealingScratchExhausted::log(llvm::raw_ostream &stream) const {
-  stream << "Spatial annealing could not reserve calibration samples";
+  stream << "Spatial annealing could not allocate search scratch";
 }
 
 std::error_code SpatialAnnealingScratchExhausted::convertToErrorCode() const {
@@ -391,7 +408,7 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
     std::uint64_t seedAttemptOrdinal,
     const ResolvedPnrAnnealingSearch &annealingSearch,
     ExecutionControlView executionControl,
-    SpatialPnrWorkLedgerView workLedger) noexcept {
+    SpatialPnrWorkLedgerView workLedger) noexcept try {
   if (!candidateHandle)
     return searchError("candidate owner is null");
   SpatialCandidateState &candidate = *candidateHandle;
@@ -429,27 +446,71 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
     return searchError(
         "Spatial annealing calibration reservation exceeds the scratch limit");
   positiveCalibrationDeltas_.clear();
-  try {
-    positiveCalibrationDeltas_.reserve(
-        static_cast<std::size_t>(annealing.calibrationProposalCount));
-  } catch (const std::bad_alloc &) {
-    return llvm::make_error<SpatialAnnealingScratchExhausted>();
+  positiveCalibrationDeltas_.reserve(
+      static_cast<std::size_t>(annealing.calibrationProposalCount));
+  const auto *options = policy.search.spatialAnnealingOptions();
+  const auto *algorithm = options ? &options->algorithm : nullptr;
+  std::optional<detail::SpatialPlacementDistance> placementDistance;
+  detail::SpatialPlacementDistanceFilter distanceFilter;
+  if (const auto maximumDistance = detail::spatialMovementDistance(algorithm);
+      maximumDistance &&
+      annealingSearch.actionProposal.realizationBindingWeight) {
+    auto distance = detail::SpatialPlacementDistance::create(problem);
+    if (!distance)
+      return distance.takeError();
+    placementDistance.emplace(std::move(*distance));
+    distanceFilter = {&*placementDistance, *maximumDistance};
   }
   if (llvm::Error error = actionDomain_.prepare(problem))
-    return std::move(error);
+    return error;
   if (llvm::Error error =
           actionExecutor_.prepare(candidate, workLedger, executionControl))
     return std::move(error);
   inactiveActionKeys_.clear();
 
-  const auto actionIsInactive = [&](const SpatialActionKey &key) {
-    return llvm::binary_search(inactiveActionKeys_, key);
-  };
-  const auto rememberInactiveAction = [&](const SpatialActionKey &key) {
-    const auto insertion = llvm::lower_bound(inactiveActionKeys_, key);
-    if (insertion == inactiveActionKeys_.end() || !(*insertion == key))
-      inactiveActionKeys_.insert(insertion, key);
-  };
+  std::optional<std::set<detail::SpatialBindingBatchKey>>
+      inactiveBindingBatches;
+  if (algorithm && std::holds_alternative<SpatialSwapAnnealing>(*algorithm) &&
+      annealingSearch.actionProposal.realizationBindingWeight)
+    inactiveBindingBatches.emplace();
+  const auto actionIsInactive =
+      [&](const detail::SpatialAnnealingProposal &proposal) {
+        if (proposal.releasedBindings)
+          return false;
+        if (proposal.actions.size() > 1)
+          return inactiveBindingBatches->find(detail::spatialBindingBatchKey(
+                     proposal.actions)) != inactiveBindingBatches->end();
+        return llvm::binary_search(inactiveActionKeys_,
+                                   spatialActionKey(proposal.actions.front()));
+      };
+  const auto rememberInactiveAction =
+      [&](const detail::SpatialAnnealingProposal &proposal) {
+        if (proposal.releasedBindings)
+          return;
+        if (proposal.actions.size() > 1) {
+          inactiveBindingBatches->insert(
+              detail::spatialBindingBatchKey(proposal.actions));
+          return;
+        }
+        const auto key = spatialActionKey(proposal.actions.front());
+        const auto insertion = llvm::lower_bound(inactiveActionKeys_, key);
+        if (insertion == inactiveActionKeys_.end() || !(*insertion == key))
+          inactiveActionKeys_.insert(insertion, key);
+      };
+  const auto isIdentity =
+      [&](const detail::SpatialAnnealingProposal &proposal) {
+        return llvm::all_of(proposal.actions,
+                            [&](const SpatialMappingAction &action) {
+                              return isIdentitySpatialAction(candidate, action);
+                            });
+      };
+  const auto probeAction =
+      [&](const detail::SpatialAnnealingProposal &proposal) {
+        if (proposal.releasedBindings || proposal.actions.size() > 1)
+          return actionExecutor_.probeAnnealingBindings(candidate,
+                                                        proposal.actions);
+        return actionExecutor_.probe(candidate, proposal.actions.front());
+      };
   const auto reserveInactiveActionCapacity = [&]() -> llvm::Error {
     const SpatialActionProposalDomain domain = actionDomain_.view();
     std::size_t count = domain.realizationChoices.size();
@@ -620,7 +681,7 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
       DeterministicPnrRandomStream::create(policy.determinism.masterSeed,
                                            seedAttemptOrdinal,
                                            PnrRandomStreamPurpose::Calibration);
-  if (llvm::Error error = actionDomain_.rebuild(candidate))
+  if (llvm::Error error = actionDomain_.rebuild(candidate, distanceFilter))
     return std::move(error);
   if (llvm::Error error = reserveInactiveActionCapacity())
     return std::move(error);
@@ -634,10 +695,17 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
     if (llvm::Error error =
             workLedger.plan(SpatialPnrWorkKind::CalibrationProposal))
       return std::move(error);
-    auto action = actionDomain_.propose(annealingSearch.actionProposal,
-                                        calibrationStream);
-    if (!action)
-      return action.takeError();
+    auto action = detail::proposeSpatialNeighborhood(
+        problem, actionDomain_, annealingSearch.actionProposal, algorithm,
+        calibrationStream, executionControl, distanceFilter.distance);
+    if (!action) {
+      auto failure = consumeTransitionFailure(action.takeError());
+      if (!failure)
+        return failure.takeError();
+      if (*failure == SpatialActionTransitionFailureKind::Interrupted)
+        return finishInterrupted();
+      return searchError("unexpected calibration proposal failure");
+    }
     if (llvm::Error error = addCount(statistics.calibrationProposalSlots, 1,
                                      "calibration proposal slot"))
       return std::move(error);
@@ -646,11 +714,10 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
       return std::move(error);
     if (!*action)
       continue;
-    const SpatialActionKey actionKey = spatialActionKey(**action);
     emitSpatialActionEvent(loom::mapping_debug::Event::ActionProposal, **action,
                            SpatialSearchScope::Calibration, seedAttemptOrdinal,
                            slot, std::nullopt, std::nullopt, &candidate);
-    if (actionIsInactive(actionKey)) {
+    if (actionIsInactive(**action)) {
       if (llvm::Error error = addCount(statistics.cachedInactiveActionCount, 1,
                                        "cached inactive Action"))
         return std::move(error);
@@ -661,12 +728,12 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
                              SpatialActionOutcome::CachedInactive);
       continue;
     }
-    if (isIdentitySpatialAction(candidate, **action)) {
+    if (isIdentity(**action)) {
       // A proven identity re-selection is the semantic no-op the probe would
       // have discovered after the full transaction and closure. It draws no
       // acceptance randomness either way, so pruning it here keeps the search
       // trajectory identical while skipping the transaction.
-      rememberInactiveAction(actionKey);
+      rememberInactiveAction(**action);
       if (llvm::Error error = addCount(statistics.semanticNoopActionCount, 1,
                                        "semantic no-op Action"))
         return std::move(error);
@@ -678,7 +745,7 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
       continue;
     }
 
-    auto probe = actionExecutor_.probe(candidate, **action);
+    auto probe = probeAction(**action);
     if (!probe) {
       auto consumed = consumeTransitionFailure(probe.takeError());
       if (!consumed)
@@ -687,7 +754,7 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
         return searchError("Action failure had no failure classification");
       if (**consumed == SpatialActionTransitionFailureKind::Interrupted)
         return finishInterrupted();
-      rememberInactiveAction(actionKey);
+      rememberInactiveAction(**action);
       if (llvm::Error error =
               addCount(statistics.calibrationTransitionFailureCount, 1,
                        "calibration transition failure"))
@@ -704,7 +771,7 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
       return std::move(error);
     const dse::ObjectiveSignedDifference difference = probe->energyDifference();
     if (probe->isSemanticNoop()) {
-      rememberInactiveAction(actionKey);
+      rememberInactiveAction(**action);
       if (llvm::Error error = addCount(statistics.semanticNoopActionCount, 1,
                                        "semantic no-op Action"))
         return std::move(error);
@@ -736,6 +803,7 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
       AnnealingTemperatureSchedule::create(annealing, *initialTemperature);
   if (!schedule)
     return schedule.takeError();
+  const std::uint64_t startTemperature = schedule->temperature();
 
   loom::mapping_debug::emit(
       loom::mapping_debug::Level::Summary,
@@ -766,7 +834,7 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
   do {
     if (executionControl.stopRequested())
       return finishInterrupted();
-    if (llvm::Error error = actionDomain_.rebuild(candidate))
+    if (llvm::Error error = actionDomain_.rebuild(candidate, distanceFilter))
       return std::move(error);
     bool domainCurrent = true;
     bool pendingDomainChangesValid = false;
@@ -792,9 +860,14 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
         actionExecutor_.arcCostValidationScanCount();
     const std::uint64_t levelPhysicalTimingValidationScanBegin =
         actionExecutor_.physicalTimingValidationScanCount();
+    std::optional<std::uint64_t> realizationCount;
+    if (detail::selectsCompositeRealizationNeighborhood(algorithm) &&
+        annealingSearch.actionProposal.realizationBindingWeight)
+      realizationCount = detail::spatialEligibleRealizationCount(
+          problem, actionDomain_.currentRelationChoices());
     const std::uint64_t movableDecisionCount =
         actionDomain_.selectableMovableDecisionCount(
-            annealingSearch.actionProposal);
+            annealingSearch.actionProposal, realizationCount);
     auto proposalCount =
         annealingProposalsPerLevel(annealing, movableDecisionCount);
     if (!proposalCount)
@@ -827,9 +900,11 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
       if (!domainCurrent) {
         if (pendingDomainChangesValid) {
           if (llvm::Error error = actionDomain_.applyCommitted(
-                  candidate, pendingDomainDecisions, pendingDomainNets))
+                  candidate, pendingDomainDecisions, pendingDomainNets,
+                  distanceFilter))
             return std::move(error);
-        } else if (llvm::Error error = actionDomain_.rebuild(candidate)) {
+        } else if (llvm::Error error =
+                       actionDomain_.rebuild(candidate, distanceFilter)) {
           return std::move(error);
         }
         pendingDomainChangesValid = false;
@@ -847,10 +922,19 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
         return std::move(error);
       if (llvm::Error error = workLedger.plan(workKind))
         return std::move(error);
-      auto action =
-          actionDomain_.propose(annealingSearch.actionProposal, proposalStream);
-      if (!action)
-        return action.takeError();
+      auto action = detail::proposeSpatialNeighborhood(
+          problem, actionDomain_, annealingSearch.actionProposal, algorithm,
+          proposalStream, executionControl, distanceFilter.distance,
+          schedule->temperature(), startTemperature,
+          annealing.minimumTemperature);
+      if (!action) {
+        auto failure = consumeTransitionFailure(action.takeError());
+        if (!failure)
+          return failure.takeError();
+        if (*failure == SpatialActionTransitionFailureKind::Interrupted)
+          return finishInterrupted();
+        return searchError("unexpected annealing proposal failure");
+      }
       if (llvm::Error error = addCount(statistics.annealingProposalSlots, 1,
                                        "annealing proposal slot"))
         return std::move(error);
@@ -863,14 +947,13 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
         return std::move(error);
       if (!*action)
         continue;
-      const SpatialActionKey actionKey = spatialActionKey(**action);
       const std::uint64_t temperatureLevel =
           statistics.temperatureLevelCount - 1;
       emitSpatialActionEvent(loom::mapping_debug::Event::ActionProposal,
                              **action, SpatialSearchScope::Annealing,
                              seedAttemptOrdinal, slot, temperatureLevel,
                              schedule->temperature(), &candidate);
-      if (actionIsInactive(actionKey)) {
+      if (actionIsInactive(**action)) {
         if (llvm::Error error = addCount(statistics.cachedInactiveActionCount,
                                          1, "cached inactive Action"))
           return std::move(error);
@@ -881,8 +964,8 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
                                SpatialActionOutcome::CachedInactive);
         continue;
       }
-      if (isIdentitySpatialAction(candidate, **action)) {
-        rememberInactiveAction(actionKey);
+      if (isIdentity(**action)) {
+        rememberInactiveAction(**action);
         if (llvm::Error error = addCount(statistics.semanticNoopActionCount, 1,
                                          "semantic no-op Action"))
           return std::move(error);
@@ -894,7 +977,7 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
         continue;
       }
 
-      auto probe = actionExecutor_.probe(candidate, **action);
+      auto probe = probeAction(**action);
       if (!probe) {
         auto consumed = consumeTransitionFailure(probe.takeError());
         if (!consumed)
@@ -903,7 +986,7 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
           return searchError("Action failure had no failure classification");
         if (**consumed == SpatialActionTransitionFailureKind::Interrupted)
           return finishInterrupted();
-        rememberInactiveAction(actionKey);
+        rememberInactiveAction(**action);
         if (llvm::Error error =
                 addCount(statistics.annealingTransitionFailureCount, 1,
                          "annealing transition failure"))
@@ -921,7 +1004,7 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
       const dse::ObjectiveSignedDifference difference =
           probe->energyDifference();
       if (probe->isSemanticNoop()) {
-        rememberInactiveAction(actionKey);
+        rememberInactiveAction(**action);
         if (llvm::Error error = addCount(statistics.semanticNoopActionCount, 1,
                                          "semantic no-op Action"))
           return std::move(error);
@@ -955,7 +1038,11 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
                            "accepted worsening Action"))
             return std::move(error);
         domainCurrent = false;
-        pendingDomainChangesValid = actionExecutor_.hasCommittedChanges();
+        // Rebuild from final bindings after a composite change. Incremental
+        // load updates may briefly place more than one donor on the same claim.
+        pendingDomainChangesValid = !(*action)->releasedBindings &&
+                                    (*action)->actions.size() == 1 &&
+                                    actionExecutor_.hasCommittedChanges();
         if (pendingDomainChangesValid) {
           pendingDomainDecisions.assign(
               actionExecutor_.committedDecisionChanges().begin(),
@@ -965,6 +1052,8 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
               actionExecutor_.committedLogicalNetChanges().end());
         }
         inactiveActionKeys_.clear();
+        if (inactiveBindingBatches)
+          inactiveBindingBatches->clear();
         if (llvm::Error error =
                 captureIncumbent(proposedObjective, *proposedClosure))
           return std::move(error);
@@ -1064,7 +1153,9 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
           fields["physical_timing_validation_scans"] =
               actionExecutor_.physicalTimingValidationScanCount() -
               levelPhysicalTimingValidationScanBegin;
-          fields["inactive_cache_size"] = inactiveActionKeys_.size();
+          fields["inactive_cache_size"] =
+              inactiveActionKeys_.size() +
+              (inactiveBindingBatches ? inactiveBindingBatches->size() : 0);
           const HandshakeActiveDemandStatistics handshakeStatistics =
               candidate.handshake().materializationStatistics();
           fields["handshake_transaction_closures"] =
@@ -1162,6 +1253,8 @@ llvm::Expected<SpatialAnnealingStatistics> SpatialAnnealingSearchScratch::run(
   emitProvisionalHandshakeProjectionStatistics(
       actionExecutor_.handshakeProjectionStatistics(), seedAttemptOrdinal);
   return statistics;
+} catch (const std::bad_alloc &) {
+  return llvm::make_error<SpatialAnnealingScratchExhausted>();
 }
 
 std::size_t SpatialAnnealingSearchScratch::retainedStorageBytes() const {
