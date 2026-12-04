@@ -1,5 +1,7 @@
 #include "SpatialPnrExecution.h"
 
+#include "../SpatialBindingRelationModel.h"
+#include "../SpatialTagAssignmentState.h"
 #include "Common/MappingDebugLog.h"
 #include "Placement/PlacementDistance.h"
 #include "Placement/PlacementOrdering.h"
@@ -21,8 +23,6 @@ boundSpatialAnnealingOptionScratch(const FrozenSpatialPnrProblem &problem) {
   const auto *options = search.spatialAnnealingOptions();
   if (!options)
     return 0;
-  const auto routing = spatialSequentialRoutingScratchBound(
-      problem, options->routing, search.routing.endpointExpansionLimit);
   const auto placement =
       spatialInitialPlacementScratchBound(problem, options->initialPlacement);
   auto distance = spatialPlacementDistanceScratchBytes(problem);
@@ -31,6 +31,31 @@ boundSpatialAnnealingOptionScratch(const FrozenSpatialPnrProblem &problem) {
   auto batches = spatialBindingBatchScratchBytes(problem);
   if (!batches)
     return batches.takeError();
+  // A changed realization can release the full attachment closure even when
+  // the proposal names only one binding. The retained executor solver's
+  // reduced model is temporary and lives before the routing query.
+  const auto &bindings = problem.bindingRelations();
+  const auto &model = bindings.relations();
+  const auto firstAttachment = bindings.portDecisionOffset();
+  const auto attachmentSolve =
+      search.annealingSearch().actionProposal.realizationBindingWeight
+          ? InitializerRelationSolver::releasedChoiceScratchBound(
+                model, firstAttachment, model.decisionCount(),
+                model.decisionCount() - firstAttachment,
+                search.initializer.assignmentAttemptLimitPerSeed,
+                [](PnrIndex) { return true; })
+          : std::optional<std::uint64_t>{0};
+  std::optional<std::uint64_t> routing;
+  if (attachmentSolve) {
+    if (std::holds_alternative<SpatialPathFinderRouting>(options->routing)) {
+      if (const auto tags = spatialTagVerificationScratchBound(problem))
+        routing = std::max(*tags, *attachmentSolve);
+    } else {
+      routing = spatialSequentialRoutingScratchBound(
+          problem, options->routing, search.routing.endpointExpansionLimit,
+          *attachmentSolve);
+    }
+  }
   auto total = llvm::checkedAddUnsigned<std::uint64_t>(*distance, *batches);
   if (total && routing)
     total = llvm::checkedAddUnsigned(*total, *routing);

@@ -21,6 +21,9 @@ namespace loom::pnr::detail {
 
 class SpatialTagConstraintModel;
 
+std::optional<std::uint64_t>
+spatialTagVerificationScratchBound(const FrozenSpatialPnrProblem &problem);
+
 /// Sorted-by-value occupancy of one match domain: the tag vertices resident
 /// under each Physical Tag value.
 using SpatialTagDomainOccupancy =

@@ -56,7 +56,8 @@ bool usesSequentialSpatialRouting(const ResolvedPnrSearchPolicy &search);
 std::optional<std::uint64_t>
 spatialSequentialRoutingScratchBound(const FrozenSpatialPnrProblem &problem,
                                      const SpatialAnnealingRouting &routing,
-                                     std::uint64_t endpointExpansionLimit);
+                                     std::uint64_t endpointExpansionLimit,
+                                     std::uint64_t attachmentSolveBytes = 0);
 
 struct SpatialFixedTerminalCutNet final {
   PnrIndex logicalNet = 0;

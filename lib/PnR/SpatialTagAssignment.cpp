@@ -1890,17 +1890,12 @@ llvm::Error SpatialTagAssignmentState::verify(
     rawRoutes.push_back(routes[logicalNet].get());
     continuity.push_back(&storage_->nets[logicalNet].continuity);
   }
-  auto expectedInterference = ::loom::pnr::detail::deriveSpatialTagInterference(
-      *storage_->problem, rawRoutes, continuity);
-  if (!expectedInterference)
-    return expectedInterference.takeError();
-  if (!llvm::equal(expectedInterference->netSegmentOffsets(),
-                   storage_->interference.netSegmentOffsets()) ||
-      !llvm::equal(expectedInterference->conflictOffsets(),
-                   storage_->interference.conflictOffsets()) ||
-      !llvm::equal(expectedInterference->conflicts(),
-                   storage_->interference.conflicts()) ||
-      !expectedInterference->equivalentDerivedState(storage_->interference))
+  bool interferenceMatches = false;
+  if (llvm::Error error = ::loom::pnr::detail::verifySpatialTagInterference(
+          *storage_->problem, rawRoutes, continuity, storage_->interference,
+          interferenceMatches))
+    return error;
+  if (!interferenceMatches)
     return invalid("cached Physical Tag interference has drifted");
   for (PnrIndex logicalNet = 0; logicalNet < storage_->nets.size();
        ++logicalNet) {
@@ -1925,7 +1920,7 @@ llvm::Error SpatialTagAssignmentState::verify(
         }
       }
       if (llvm::Error error = addAssignment(
-              expectedOccupancy, *expectedInterference,
+              expectedOccupancy, storage_->interference,
               segmentVertex(*storage_, logicalNet, segment), expectedUnassigned,
               expectedConflicts, domains, net.values[segment]))
         return error;

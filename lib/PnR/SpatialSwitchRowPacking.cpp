@@ -3,12 +3,14 @@
 #include "Fabric/Identity/FabricTemporalSwitchRoute.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/CheckedArithmetic.h"
 #include "llvm/Support/Error.h"
 
 #include <algorithm>
 #include <cassert>
 #include <limits>
 #include <map>
+#include <queue>
 #include <system_error>
 #include <tuple>
 #include <vector>
@@ -288,14 +290,6 @@ PnrIndex SpatialTagInterferenceProjection::vertexOrdinal(
   return static_cast<PnrIndex>(found - vertexRefs_.begin());
 }
 
-bool SpatialTagInterferenceProjection::equivalentDerivedState(
-    const SpatialTagInterferenceProjection &other) const {
-  return domainVertices_ == other.domainVertices_ &&
-         domainConflicts_ == other.domainConflicts_ &&
-         netDomains_ == other.netDomains_ &&
-         netSwitchDemands_ == other.netSwitchDemands_;
-}
-
 std::size_t SpatialTagInterferenceProjection::retainedStorageBytes() const {
   std::size_t bytes =
       netSegmentOffsets_.capacity() * sizeof(PnrIndex) +
@@ -364,22 +358,17 @@ std::size_t SpatialTagInterferenceUpdateScratch::retainedStorageBytes() const {
 bool loom::pnr::detail::compatibleSpatialTemporalSwitchDemands(
     const SpatialTemporalSwitchSegmentDemand &lhs,
     const SpatialTemporalSwitchSegmentDemand &rhs) {
-  if (lhs.domain != rhs.domain)
+  using SignatureView = ::loom::fabric::FabricTemporalSwitchRouteSignatureView;
+  if (lhs.domain != rhs.domain || lhs.signatures.empty() ||
+      rhs.signatures.empty())
     return false;
-  std::vector<::loom::fabric::FabricTemporalSwitchRouteSignatureView>
-      leftSignatures;
-  std::vector<::loom::fabric::FabricTemporalSwitchRouteSignatureView>
-      rightSignatures;
-  leftSignatures.reserve(lhs.signatures.size());
-  rightSignatures.reserve(rhs.signatures.size());
-  for (const auto &signature : lhs.signatures)
-    leftSignatures.push_back(
-        {signature.occurrence, signature.input, signature.outputs});
-  for (const auto &signature : rhs.signatures)
-    rightSignatures.push_back(
-        {signature.occurrence, signature.input, signature.outputs});
-  return ::loom::fabric::compatibleFabricTemporalSwitchRouteDemands(
-      {leftSignatures}, {rightSignatures});
+  return llvm::all_of(lhs.signatures, [&](const auto &left) {
+    const SignatureView leftView{left.occurrence, left.input, left.outputs};
+    return llvm::all_of(rhs.signatures, [&](const auto &right) {
+      return ::loom::fabric::compatibleFabricTemporalSwitchRouteSignatures(
+          leftView, {right.occurrence, right.input, right.outputs});
+    });
+  });
 }
 
 llvm::Expected<std::vector<SpatialTemporalSwitchSegmentDemand>>
@@ -662,6 +651,37 @@ struct loom::pnr::detail::SpatialTagInterferenceBuilder final {
                : &*found;
   }
 
+  static llvm::Expected<std::vector<const SpatialTemporalSwitchSegmentDemand *>>
+  gatherSwitchDemands(
+      const FrozenSpatialPnrProblem &problem, PnrIndex domain,
+      llvm::ArrayRef<const SpatialTagContinuityProjection *> continuity,
+      const SpatialTagInterferenceProjection &projection) {
+    std::vector<const SpatialTemporalSwitchSegmentDemand *> demands;
+    if (problem.routing().tagContinuity().matchDomains()[domain].kind !=
+        ::loom::fabric::FabricPhysicalTagMatchDomainKind::TemporalSwitchTable)
+      return demands;
+    const auto members = projection.domainVertices(domain);
+    demands.reserve(members.size());
+    for (auto member : members) {
+      const auto *demand = findDemand(projection, member, domain, continuity);
+      if (!demand)
+        return invalid("switch match-domain member has no row demand");
+      demands.push_back(demand);
+    }
+    return demands;
+  }
+
+  static llvm::Expected<SpatialTagInterferenceProjection> deriveInventory(
+      const FrozenSpatialPnrProblem &problem,
+      llvm::ArrayRef<const RouteTreeState *> routes,
+      llvm::ArrayRef<const SpatialTagContinuityProjection *> continuity);
+
+  static llvm::Error
+  verify(const FrozenSpatialPnrProblem &problem,
+         llvm::ArrayRef<const RouteTreeState *> routes,
+         llvm::ArrayRef<const SpatialTagContinuityProjection *> continuity,
+         const SpatialTagInterferenceProjection &cached, bool &matches);
+
   static llvm::Error rebuildDomain(
       const FrozenSpatialPnrProblem &problem, PnrIndex domain,
       llvm::ArrayRef<const SpatialTagContinuityProjection *> continuity,
@@ -675,26 +695,16 @@ struct loom::pnr::detail::SpatialTagInterferenceBuilder final {
     members.erase(std::unique(members.begin(), members.end()), members.end());
     auto &conflicts = result.domainConflicts_[domain];
     conflicts.clear();
-    std::vector<const SpatialTemporalSwitchSegmentDemand *> switchDemands;
-    if (domains[domain].kind ==
-        ::loom::fabric::FabricPhysicalTagMatchDomainKind::TemporalSwitchTable) {
-      switchDemands.reserve(members.size());
-      for (SpatialTagVertexRef member : members) {
-        const auto *demand = findDemand(result, member, domain, continuity);
-        if (!demand)
-          return invalid("switch match-domain member has no row demand");
-        switchDemands.push_back(demand);
-      }
-    }
+    auto switchDemands =
+        gatherSwitchDemands(problem, domain, continuity, result);
+    if (!switchDemands)
+      return switchDemands.takeError();
     for (std::size_t left = 0; left != members.size(); ++left)
-      for (std::size_t right = left + 1; right != members.size(); ++right) {
-        bool conflict = true;
-        if (!switchDemands.empty())
-          conflict = !compatibleSpatialTemporalSwitchDemands(
-              *switchDemands[left], *switchDemands[right]);
-        if (conflict)
+      for (std::size_t right = left + 1; right != members.size(); ++right)
+        if (switchDemands->empty() ||
+            !compatibleSpatialTemporalSwitchDemands(*(*switchDemands)[left],
+                                                    *(*switchDemands)[right]))
           conflicts.push_back({members[left], members[right]});
-      }
     return llvm::Error::success();
   }
 
@@ -753,7 +763,7 @@ struct loom::pnr::detail::SpatialTagInterferenceBuilder final {
 };
 
 llvm::Expected<SpatialTagInterferenceProjection>
-loom::pnr::detail::deriveSpatialTagInterference(
+SpatialTagInterferenceBuilder::deriveInventory(
     const FrozenSpatialPnrProblem &problem,
     llvm::ArrayRef<const RouteTreeState *> routes,
     llvm::ArrayRef<const SpatialTagContinuityProjection *> continuity) {
@@ -766,7 +776,6 @@ loom::pnr::detail::deriveSpatialTagInterference(
     return std::move(error);
   const auto domains = problem.routing().tagContinuity().matchDomains();
   result.domainVertices_.resize(domains.size());
-  result.domainConflicts_.resize(domains.size());
   result.netDomains_.resize(continuity.size());
   result.netSwitchDemands_.resize(continuity.size());
   for (PnrIndex logicalNet = 0; logicalNet < continuity.size(); ++logicalNet) {
@@ -799,15 +808,174 @@ loom::pnr::detail::deriveSpatialTagInterference(
       }
     }
   }
-  for (PnrIndex domain = 0; domain < domains.size(); ++domain)
+  for (auto &members : result.domainVertices_) {
+    llvm::sort(members);
+    members.erase(std::unique(members.begin(), members.end()), members.end());
+  }
+  return result;
+}
+
+llvm::Expected<SpatialTagInterferenceProjection>
+loom::pnr::detail::deriveSpatialTagInterference(
+    const FrozenSpatialPnrProblem &problem,
+    llvm::ArrayRef<const RouteTreeState *> routes,
+    llvm::ArrayRef<const SpatialTagContinuityProjection *> continuity) {
+  auto result = SpatialTagInterferenceBuilder::deriveInventory(problem, routes,
+                                                               continuity);
+  if (!result)
+    return result.takeError();
+  result->domainConflicts_.resize(result->domainVertices_.size());
+  for (PnrIndex domain = 0; domain < result->domainVertices_.size(); ++domain)
     if (llvm::Error error = SpatialTagInterferenceBuilder::rebuildDomain(
-            problem, domain, continuity, result))
-      return std::move(error);
+            problem, domain, continuity, *result))
+      return error;
   std::vector<PnrIndex> cursorScratch;
   if (llvm::Error error =
-          SpatialTagInterferenceBuilder::rebuildGlobal(result, cursorScratch))
-    return std::move(error);
+          SpatialTagInterferenceBuilder::rebuildGlobal(*result, cursorScratch))
+    return error;
   return result;
+}
+
+namespace {
+
+struct DomainConflictCursor final {
+  llvm::ArrayRef<SpatialTagVertexRef> members;
+  std::vector<const SpatialTemporalSwitchSegmentDemand *> switchDemands;
+  llvm::ArrayRef<SpatialTagConflictPair> cached;
+  std::size_t left = 0;
+  std::size_t right = 1;
+  std::size_t checked = 0;
+
+  std::optional<SpatialTagConflictPair> next(bool &matches) {
+    while (left + 1 < members.size()) {
+      if (right == members.size()) {
+        ++left;
+        right = left + 1;
+        continue;
+      }
+      const std::size_t peer = right++;
+      if (!switchDemands.empty() &&
+          compatibleSpatialTemporalSwitchDemands(*switchDemands[left],
+                                                 *switchDemands[peer]))
+        continue;
+      const SpatialTagConflictPair pair{members[left], members[peer]};
+      matches &= checked < cached.size() && cached[checked] == pair;
+      ++checked;
+      return pair;
+    }
+    matches &= checked == cached.size();
+    return std::nullopt;
+  }
+};
+
+} // namespace
+
+llvm::Error SpatialTagInterferenceBuilder::verify(
+    const FrozenSpatialPnrProblem &problem,
+    llvm::ArrayRef<const RouteTreeState *> routes,
+    llvm::ArrayRef<const SpatialTagContinuityProjection *> continuity,
+    const SpatialTagInterferenceProjection &cached, bool &matches) {
+  auto expected = deriveInventory(problem, routes, continuity);
+  if (!expected)
+    return expected.takeError();
+
+  matches = expected->netSegmentOffsets_ == cached.netSegmentOffsets_ &&
+            expected->vertexRefs_ == cached.vertexRefs_ &&
+            expected->domainVertices_ == cached.domainVertices_ &&
+            expected->netDomains_ == cached.netDomains_ &&
+            expected->netSwitchDemands_ == cached.netSwitchDemands_ &&
+            expected->domainVertices_.size() == cached.domainConflicts_.size();
+
+  // Stream each domain in canonical order, and merge the streams to verify
+  // the global union and symmetric CSR using only one cursor per domain and
+  // one cursor per vertex. A pair shared by multiple domains is checked in
+  // each domain but consumes only one edge in the union.
+  struct PendingPair final {
+    SpatialTagConflictPair pair;
+    std::size_t domain;
+  };
+  const auto later = [](const PendingPair &left, const PendingPair &right) {
+    return right.pair < left.pair;
+  };
+  const std::size_t domains = expected->domainVertices_.size();
+  std::vector<PendingPair> pending;
+  pending.reserve(domains);
+  std::vector<DomainConflictCursor> cursors;
+  cursors.reserve(domains);
+  for (PnrIndex domain = 0; domain < domains; ++domain) {
+    auto demands = gatherSwitchDemands(problem, domain, continuity, *expected);
+    if (!demands)
+      return demands.takeError();
+    const auto cachedPairs =
+        domain < cached.domainConflicts_.size()
+            ? llvm::ArrayRef(cached.domainConflicts_[domain])
+            : llvm::ArrayRef<SpatialTagConflictPair>{};
+    cursors.push_back(
+        {expected->domainVertices_[domain], std::move(*demands), cachedPairs});
+    if (auto pair = cursors.back().next(matches))
+      pending.push_back({*pair, domain});
+  }
+  std::priority_queue queue(later, std::move(pending));
+  std::vector<PnrIndex> checked(expected->vertexRefs_.size(), 0);
+  const auto offsets = cached.conflictOffsets();
+  const auto neighbors = cached.conflicts();
+  const auto checkNeighbor = [&](PnrIndex vertex, PnrIndex neighbor) {
+    if (vertex + 1 < offsets.size()) {
+      const auto position =
+          llvm::checkedAddUnsigned(offsets[vertex], checked[vertex]);
+      matches &= position && *position < offsets[vertex + 1] &&
+                 *position < neighbors.size() &&
+                 neighbors[*position] == neighbor;
+    } else {
+      matches = false;
+    }
+    ++checked[vertex];
+  };
+
+  std::optional<SpatialTagConflictPair> previous;
+  std::size_t uniquePairs = 0;
+  while (!queue.empty()) {
+    const auto [pair, domain] = queue.top();
+    queue.pop();
+    if (auto next = cursors[domain].next(matches))
+      queue.push({*next, domain});
+    if (previous && *previous == pair)
+      continue;
+    previous = pair;
+    matches &= uniquePairs < cached.globalConflicts_.size() &&
+               cached.globalConflicts_[uniquePairs] == pair;
+    ++uniquePairs;
+    const PnrIndex lhs = expected->vertexOrdinal(pair.lhs);
+    const PnrIndex rhs = expected->vertexOrdinal(pair.rhs);
+    if (lhs == getInvalidPnrIndex() || rhs == getInvalidPnrIndex() ||
+        lhs == rhs)
+      return invalid("tag conflict names an absent canonical vertex");
+    checkNeighbor(lhs, rhs);
+    checkNeighbor(rhs, lhs);
+  }
+  matches &= uniquePairs == cached.globalConflicts_.size();
+  matches &= offsets.size() == checked.size() + 1 && offsets.front() == 0;
+  std::size_t total = 0;
+  for (auto [vertex, degree] : llvm::enumerate(checked)) {
+    if (degree > std::numeric_limits<std::size_t>::max() - total)
+      return invalid("tag interference incidence size overflows");
+    total += degree;
+    auto offset = checkedIndex(total, "tag interference incidence inventory");
+    if (!offset)
+      return offset.takeError();
+    matches &= vertex + 1 < offsets.size() && offsets[vertex + 1] == *offset;
+  }
+  matches &= total == neighbors.size();
+  return llvm::Error::success();
+}
+
+llvm::Error loom::pnr::detail::verifySpatialTagInterference(
+    const FrozenSpatialPnrProblem &problem,
+    llvm::ArrayRef<const RouteTreeState *> routes,
+    llvm::ArrayRef<const SpatialTagContinuityProjection *> continuity,
+    const SpatialTagInterferenceProjection &cached, bool &matches) {
+  return SpatialTagInterferenceBuilder::verify(problem, routes, continuity,
+                                               cached, matches);
 }
 
 llvm::Error loom::pnr::detail::stageSpatialTagInterferenceUpdate(

@@ -1,5 +1,6 @@
 #include "PnR/SpatialPathFinderRouter.h"
 
+#include "../SpatialTagAssignmentState.h"
 #include "PnR/SpatialCandidateState.h"
 #include "PnR/SpatialCandidateTopologyPreference.h"
 #include "PnR/SpatialPathFinderRouterInternal.h"
@@ -153,7 +154,7 @@ llvm::Expected<RouteCost> SpatialPathFinderRouterScratch::routeSequentialInMove(
 std::optional<std::uint64_t> loom::pnr::spatialSequentialRoutingScratchBound(
     const FrozenSpatialPnrProblem &problem,
     const SpatialAnnealingRouting &routing,
-    std::uint64_t endpointExpansionLimit) {
+    std::uint64_t endpointExpansionLimit, std::uint64_t attachmentSolveBytes) {
   if (std::holds_alternative<SpatialPathFinderRouting>(routing))
     return 0;
   const auto &routingGraph = problem.routing();
@@ -347,14 +348,16 @@ std::optional<std::uint64_t> loom::pnr::spatialSequentialRoutingScratchBound(
   const auto topology =
       detail::SpatialCandidateTopologyPreference::scratchBound(problem);
 
+  const auto tags = detail::spatialTagVerificationScratchBound(problem);
   const auto searchPeak =
       llvm::checkedAddUnsigned(search->labels, search->heap);
   if (!shared || !baseline || !validation || !verification || !topology ||
-      !searchPeak)
+      !searchPeak || !tags)
     return std::nullopt;
   const auto persistent = llvm::checkedAddUnsigned(*shared, *baseline);
   return persistent ? llvm::checkedAddUnsigned(
-                          *persistent, std::max({*searchPeak, *validation,
-                                                 *verification, *topology}))
+                          *persistent,
+                          std::max({*searchPeak, *validation, *verification,
+                                    *topology, *tags, attachmentSolveBytes}))
                     : std::nullopt;
 }

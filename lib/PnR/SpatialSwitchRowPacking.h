@@ -159,8 +159,6 @@ public:
                   SpatialTagVertexRef rhs) const;
   SpatialTagVertexRef vertexRef(PnrIndex vertex) const;
   PnrIndex vertexOrdinal(SpatialTagVertexRef vertex) const;
-  bool
-  equivalentDerivedState(const SpatialTagInterferenceProjection &other) const;
   std::size_t retainedStorageBytes() const;
 
 private:
@@ -264,6 +262,12 @@ deriveSpatialTemporalSwitchSegmentDemands(
 bool compatibleSpatialTemporalSwitchDemands(
     const SpatialTemporalSwitchSegmentDemand &lhs,
     const SpatialTemporalSwitchSegmentDemand &rhs);
+
+llvm::Error verifySpatialTagInterference(
+    const FrozenSpatialPnrProblem &problem,
+    llvm::ArrayRef<const RouteTreeState *> routes,
+    llvm::ArrayRef<const SpatialTagContinuityProjection *> continuity,
+    const SpatialTagInterferenceProjection &cached, bool &matches);
 
 llvm::Expected<SpatialTagInterferenceProjection> deriveSpatialTagInterference(
     const FrozenSpatialPnrProblem &problem,
