@@ -2,7 +2,7 @@
 
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from copy import copy, deepcopy
 import hashlib
 import itertools
@@ -68,6 +68,7 @@ from loomml.env.correction import (
 )
 from loomml.rllib.correction.acting import (
     ACTING_GROUP,
+    LearnerStateExclusion,
     LearnerStateReentryError,
     SamplingForward,
     SamplingForwardError,
@@ -107,6 +108,10 @@ from loomml.train.corpus import CorrectionCorpus, CorrectionCorpusManifest, Spli
 
 
 EPISODE_INDEX = "episode_index"
+# A restore that waits this long for a runner's binding acknowledgement.
+RESTORE_TIMEOUT_S = 10
+# The seed of the acting request that arrives while an update waits.
+LATE_SEED = 7_777
 
 
 def prepare_corpus(directory, fixture):
@@ -527,6 +532,7 @@ def main(fixture, scratch):
     # Keep Ray's scratch directory local even when the checkout path would
     # exceed the length limit for Unix socket names.
     check_lossless_checkpoint_weights()
+    check_abandoned_writer()
     fd = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY)
     try:
         native_config, other_config, binding, roots = prepare_corpus(scratch / "corpus", fixture)
@@ -695,18 +701,91 @@ class ServingLearner(CorrectionPPOTorchLearner):
         return super().act(observations, seed)
 
 
+def check_abandoned_writer():
+    """A learner call that gives up waiting for the lock lets queued requests in.
+
+    One request holds the learner's lock and a learner call waits behind it.
+    A second request arrives and waits behind the call. Then only the call
+    is woken, and it gives up. The second request must then get in while the
+    first still holds the lock.
+    """
+    exclusion = LearnerStateExclusion()
+    gives_up = threading.Event()
+
+    class CountingCondition(threading.Condition):
+        waiting = 0
+
+        def wait(self, timeout=None):
+            self.waiting += 1
+            try:
+                woken = super().wait(timeout)
+            finally:
+                self.waiting -= 1
+            if gives_up.is_set() and threading.current_thread() is writer:
+                raise RuntimeError("the learner call gives up")
+            return woken
+
+    condition = exclusion._condition = CountingCondition()
+    holding, release, late = threading.Event(), threading.Event(), threading.Event()
+
+    def hold():
+        with exclusion.acting():
+            holding.set()
+            release.wait()
+
+    def write():
+        with suppress(RuntimeError), exclusion.changing_state():
+            pass
+
+    def arrive_late():
+        with exclusion.acting():
+            late.set()
+
+    def waiters(count):
+        deadline = monotonic() + 10
+        while condition.waiting != count:
+            assert monotonic() < deadline, f"expected {count} waiters"
+            sleep(0.001)
+
+    # Daemon threads: a request left blocked must not keep the check alive.
+    holder = threading.Thread(target=hold, daemon=True)
+    writer = threading.Thread(target=write, daemon=True)
+    queued = threading.Thread(target=arrive_late, daemon=True)
+    holder.start()
+    holding.wait()
+    writer.start()
+    waiters(1)
+    queued.start()
+    waiters(2)
+    gives_up.set()
+    with condition:
+        # Waiters wake in arrival order: this wakes only the learner call.
+        condition.notify(1)
+    writer.join(10)
+    try:
+        assert late.wait(10), "a request queued behind an abandoned learner call stayed blocked"
+    finally:
+        release.set()
+        holder.join(10)
+        queued.join(10)
+
+
 def check_learner_acting(scratch, native_config, binding, roots):
     """Runners act through their learner, and a restored runner is bound again."""
     seed, _, _ = choose_run_seed(scratch / "corpus", native_config, roots)
     blob_store = scratch / "acting_blobs"
     blob_store.mkdir()
     dies_when_bound = scratch / "acting_dies_when_bound"
+    binds_late = scratch / "acting_binds_late"
 
     class RestoredRunner(CorrectionEnvRunner):
         def bind_acting_learner(self, learner):
-            # A runner that dies again while the algorithm restores it.
+            # A runner that dies again, or acknowledges only after the restore
+            # timeout, while the algorithm restores it.
             if dies_when_bound.exists():
                 os._exit(3)
+            if binds_late.exists():
+                sleep(3 * RESTORE_TIMEOUT_S)
             return super().bind_acting_learner(learner)
 
     config = (
@@ -718,7 +797,8 @@ def check_learner_acting(scratch, native_config, binding, roots):
         .learners(learner_class=ServingLearner, num_learners=2, num_cpus_per_learner=1,
                   num_gpus_per_learner=0)
         .training(train_batch_size_per_learner=2, minibatch_size=2, num_epochs=1)
-        .fault_tolerance(restart_failed_env_runners=True, delay_between_env_runner_restarts_s=0)
+        .fault_tolerance(restart_failed_env_runners=True, delay_between_env_runner_restarts_s=0,
+                         env_runner_restore_timeout_s=RESTORE_TIMEOUT_S)
         .debugging(seed=seed)
         .checkpoint_provenance(blob_store=blob_store)
         .place_sampling_forward(SamplingForward.LEARNER)
@@ -776,21 +856,38 @@ def check_learner_acting(scratch, native_config, binding, roots):
         algo.train()
 
         # Ray restarts a crashed runner without its learner. It refuses to act
-        # until the algorithm restores it. A runner that dies again while it is
-        # restored stays out of service until a later restore.
+        # until the algorithm restores it and it acknowledges its binding. A
+        # runner that dies or does not acknowledge while it is restored is not
+        # reported as restored, and stays out of service until a later restore
+        # binds it.
+        def crash_runner_2():
+            assert group.foreach_env_runner(
+                lambda runner: os._exit(3), remote_worker_ids=[2], timeout_seconds=30
+            ) == []
+
         def restore_runner_2():
-            deadline = monotonic() + 45
+            deadline = monotonic() + 120
             while algo.restore_env_runners(group) != [2]:
-                assert monotonic() < deadline, "Ray did not restart the crashed runner"
+                assert monotonic() < deadline, "the algorithm did not restore the crashed runner"
                 sleep(0.1)
 
-        assert group.foreach_env_runner(
-            lambda runner: os._exit(3), remote_worker_ids=[2], timeout_seconds=30
-        ) == []
-        dies_when_bound.touch()
+        def restore_unbound(failure):
+            failure.touch()
+            restored = algo._counters["total_num_restored_workers"]
+            deadline = monotonic() + 120
+            while algo._counters["total_num_restored_workers"] == restored:
+                assert algo.restore_env_runners(group) == [], "an unbound runner was reported restored"
+                assert monotonic() < deadline, "Ray did not restart the crashed runner"
+                sleep(0.1)
+            failure.unlink()
+            assert group.num_healthy_remote_workers() == 1
+
+        crash_runner_2()
+        restore_unbound(dies_when_bound)
         restore_runner_2()
-        assert group.num_healthy_remote_workers() == 1
-        dies_when_bound.unlink()
+        crash_runner_2()
+        restore_unbound(binds_late)
+        # The late binding completes before the next restore's ping.
         restore_runner_2()
         assert group.num_healthy_remote_workers() == 2
         before = served()
@@ -833,17 +930,37 @@ def check_learner_acting(scratch, native_config, binding, roots):
 def check_acting_exclusion(scratch, native_config, binding, roots):
     """Two runners act inside one learner at once, and an update waits for both.
 
-    While the driver holds them, the learner keeps each acting request
-    inside its native candidate query until the driver releases that
-    request. Both runners' requests must be held at once. One runner is then
-    killed with its request still held, and an update is issued. Once the
-    update reaches the learner's lock, the driver releases the requests one
-    at a time. The update must begin only after the end of both protected
-    forwards, and not while one of them is still held.
+    Three runners share the learner, so it has three acting slots. While the
+    driver holds them, the learner keeps each acting request inside its
+    native candidate query until the driver releases that request. Runners 1
+    and 2 sample, and both their requests must be held at once. One runner is then
+    killed with its request still held, and an update is issued. The
+    learner's lock reports each thread that waits on it. Once the update
+    waits there, a new acting request arrives in the third slot and must
+    wait behind it. The
+    driver then releases the held requests one at a time. The update must
+    begin only after the end of both protected forwards, and the late
+    request only after the update.
     """
     directory = scratch / "acting_barrier"
     directory.mkdir()
     hold, armed = directory / "hold", directory / "armed"
+
+    def update_markers():
+        return sorted(path.name for path in directory.glob("update-*"))
+
+    class ReportingCondition(threading.Condition):
+        """The learner lock's condition, reporting each wait once armed."""
+
+        def __init__(self, role):
+            super().__init__()
+            self._role = role
+
+        def wait(self, timeout=None):
+            if armed.exists():
+                waiting = "writer" if getattr(self._role, "writer", False) else "reader"
+                (directory / f"{waiting}-waiting").touch()
+            return super().wait(timeout)
 
     class BarrierLearner(CorrectionPPOTorchLearner):
         def __init__(self, **kwargs):
@@ -869,13 +986,22 @@ def check_acting_exclusion(scratch, native_config, binding, roots):
                     (directory / f"done-{request}").touch()
                 return result
 
+            def reporting_forward(actor, observations, generator):
+                if generator.initial_seed() == LATE_SEED:
+                    (directory / f"late-after-{'-'.join(update_markers())}").touch()
+                return protected_forward(actor, observations, generator)
+
             correction_module._native_candidates = held_query
-            correction_learner.act = protected_forward
+            correction_learner.act = reporting_forward
+            self._role = threading.local()
+            self._state_exclusion._condition = ReportingCondition(self._role)
 
         def apply(self, func, *args, **kwargs):
-            if armed.exists():
-                (directory / "reached-lock").touch()
-            return super().apply(func, *args, **kwargs)
+            self._role.writer = True
+            try:
+                return super().apply(func, *args, **kwargs)
+            finally:
+                self._role.writer = False
 
         def update(self, **kwargs):
             inside = len(list(directory.glob("inside-*")))
@@ -888,11 +1014,11 @@ def check_acting_exclusion(scratch, native_config, binding, roots):
     blob_store.mkdir()
     config = (
         CorrectionPPOConfig()
-        .env_runners(num_env_runners=2, num_cpus_per_env_runner=0.5, rollout_fragment_length=1,
+        .env_runners(num_env_runners=3, num_cpus_per_env_runner=0.5, rollout_fragment_length=1,
                      sample_timeout_s=None)
         .learners(learner_class=BarrierLearner, num_learners=1, num_cpus_per_learner=1,
                   num_gpus_per_learner=0)
-        .training(train_batch_size_per_learner=2, minibatch_size=2, num_epochs=1)
+        .training(train_batch_size_per_learner=3, minibatch_size=3, num_epochs=1)
         .fault_tolerance(restart_failed_env_runners=True, delay_between_env_runner_restarts_s=0)
         .debugging(seed=seed)
         .checkpoint_provenance(blob_store=blob_store)
@@ -912,7 +1038,14 @@ def check_acting_exclusion(scratch, native_config, binding, roots):
         )
         episodes = sample(1) + sample(2)
         pids = group.foreach_env_runner(lambda runner: os.getpid())
-        update_markers = lambda: sorted(path.name for path in directory.glob("update-*"))
+        (learner,) = [result.get() for result in algo.learner_group.foreach_learner(
+            lambda learner: ray.get_runtime_context().current_actor
+        )]
+        arrays = observation_arrays({
+            key: torch.from_numpy(np.array(column))[None] if key == "global"
+            else RaggedBatch([torch.from_numpy(np.array(column))])
+            for key, column in episodes[0].get_observations(0).items()
+        })
 
         def wait_for(name, refusal):
             deadline = monotonic() + 60
@@ -934,7 +1067,9 @@ def check_acting_exclusion(scratch, native_config, binding, roots):
                     algo.learner_group.update, episodes=episodes,
                     timesteps={NUM_ENV_STEPS_SAMPLED_LIFETIME: 0}, num_epochs=1,
                 )
-                wait_for("reached-lock", "the update did not reach the learner")
+                wait_for("writer-waiting", "the update did not wait for the acting requests")
+                late = learner.act.remote(arrays, LATE_SEED)
+                wait_for("reader-waiting", "a request arriving after the update did not wait behind it")
                 for request in (0, 1):
                     assert update_markers() == [], (
                         f"the update ran while acting requests were inside act: {update_markers()}"
@@ -947,11 +1082,16 @@ def check_acting_exclusion(scratch, native_config, binding, roots):
                 for request in (0, 1):
                     (directory / f"release-{request}").touch()
             update.result(timeout=120)
+            ray.get(late, timeout=120)
             sampling[0].result(timeout=120)
             sampling[1].result(timeout=120)
         # update-{requests inside act}-{requests done} when the update began
         assert update_markers() == ["update-2-2"], (
             f"the update ran while acting requests were inside act: {update_markers()}"
+        )
+        late_markers = sorted(path.name for path in directory.glob("late-*"))
+        assert late_markers == ["late-after-update-2-2"], (
+            f"a request arriving after the waiting update ran before it: {late_markers}"
         )
     finally:
         algo.stop()

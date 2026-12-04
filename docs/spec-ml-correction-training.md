@@ -685,10 +685,13 @@ stays the canonical CPU `act`, so callbacks that call the module never
 reach a learner. The learner group owns device placement. The runner with
 worker index `i` is served by learner `(i - 1) mod L`. The algorithm binds
 every runner after it builds the learner group, and binds each runner
-again as part of restoring it, with RLlib's restore handling: a runner that
-fails its binding is taken out of service and restored again later. A
-runner without a binding refuses to act with `SamplingForwardError`, which
-takes it out of service the same way.
+again as part of restoring it. Each runner acknowledges its binding with its
+id. A runner that fails or does not acknowledge within the restore timeout
+is taken out of service, is not reported as restored, and is pinged and
+bound again by a later restore. The driver's calls run on a runner in
+order, so a late acknowledgement lands before that ping. A runner without a
+binding refuses to act with `SamplingForwardError`, which takes it out of
+service the same way.
 
 A learner serves acting requests in their own Ray concurrency group, with
 one slot per runner routed to it, `ceil(R / L)` for `R` runners. Each
@@ -706,6 +709,8 @@ therefore runs whole under one set of weights, even one whose runner died
 while an update was issued. `act` is never called from inside a learner
 group call: the thread that holds the learner's state fails with
 `LearnerStateReentryError` if it enters again, instead of waiting on itself.
+A learner call that gives up waiting for the lock withdraws and wakes the
+requests queued behind it.
 A late request from a dead runner runs after
 the update, under one set of weights, and its result is dropped with its
 caller. Runners act only inside sample calls, and PPO updates only after

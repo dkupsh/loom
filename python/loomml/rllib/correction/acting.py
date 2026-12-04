@@ -96,9 +96,14 @@ class LearnerStateExclusion:
         with self._condition:
             self._refuse_reentry()
             self._waiting_writers += 1
-            self._condition.wait_for(lambda: self._writer is None and not self._acting)
-            self._waiting_writers -= 1
-            self._writer = threading.get_ident()
+            try:
+                self._condition.wait_for(lambda: self._writer is None and not self._acting)
+                self._writer = threading.get_ident()
+            finally:
+                self._waiting_writers -= 1
+                if self._writer != threading.get_ident():
+                    # It gave up waiting: wake the readers queued behind it.
+                    self._condition.notify_all()
         try:
             yield
         finally:

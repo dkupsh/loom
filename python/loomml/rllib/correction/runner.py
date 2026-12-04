@@ -179,9 +179,13 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
         )
 
     def bind_acting_learner(self, learner):
-        """Act through `learner` from the next sampled forward on."""
+        """Act through `learner` from the next sampled forward on.
+
+        Returns this runner's worker index, its id in the runner group, as
+        the acknowledgement of the binding.
+        """
         self._acting = LearnerActing(learner)
-        return True
+        return self.worker_index
 
     def _policy_forward(self, forward, batch, **kwargs):
         # Only the sampler's own action forward acts through a learner.
@@ -540,29 +544,38 @@ class CorrectionPPO(PPO):
             self.episode_cursors.require_available()
         restored = super().restore_env_runners(env_runner_group)
         if restored and env_runner_group is self.env_runner_group:
-            self._bind_acting_learners(restored)
+            restored = self._bind_acting_learners(restored)
         return restored
 
     def _bind_acting_learners(self, runner_ids=None):
-        """Bind each runner to the learner that computes its forward.
+        """Bind runners to the learners that compute their forward.
 
-        Binding is part of restoring a runner, with RLlib's restore handling:
-        a runner that fails it is taken out of service and restored again
-        later. One left in service without a binding refuses to act, which
-        takes it out of service the same way.
+        Binding is part of restoring a runner. Each runner acknowledges its
+        binding with its id. A runner that fails or does not acknowledge
+        within the restore timeout is taken out of service, so a later
+        restore pings and binds it again. Ray runs the driver's calls on a
+        runner in submission order, so a timed-out binding that completes
+        late does so before that ping, and the new binding replaces it.
+        Returns the ids of the runners now bound and in service.
         """
+        runners = self.env_runner_group
+        expected = runners.healthy_env_runner_ids() if runner_ids is None else list(runner_ids)
         if self.config.sampling_forward is not SamplingForward.LEARNER:
-            return
+            return expected
         learners = [
             result.get() for result in self.learner_group.foreach_learner(
                 lambda learner: ray.get_runtime_context().current_actor
             )
         ]
-        self.env_runner_group.foreach_env_runner(
+        acknowledged = set(runners.foreach_env_runner(
             lambda runner: runner.bind_acting_learner(acting_learner(runner.worker_index, learners)),
-            local_env_runner=False, remote_worker_ids=runner_ids,
+            local_env_runner=False, remote_worker_ids=expected,
             timeout_seconds=self.config.env_runner_restore_timeout_s,
-        )
+        ))
+        for runner_id in set(expected) - acknowledged:
+            # RLlib has no public call that takes a runner out of service.
+            runners._worker_manager.set_actor_state(runner_id, healthy=False)
+        return [runner_id for runner_id in expected if runner_id in acknowledged]
 
     def training_step(self):
         self._require_usable_checkpoint_state()
