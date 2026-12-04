@@ -122,16 +122,16 @@ def corpus_config(args, work):
     chain = leaf("SerialChain", {"depth": 4})
     band = leaf("SimdBand", {"lanes": 4})
     lineages = (
-        lineage(train, "train", chain, 91),
-        lineage(train, "train", band, 121),
-        lineage(train, "train", leaf("ReductionTree", {"kind": "Sum", "lanes": 8}), 120, 129),
-        lineage(train, "train", dict(combinator="ForkJoin", children=[chain, band]), 221),
-        lineage(validation, "validation", leaf("SerialChain", {"depth": 4}, "I64"), 91),
-        lineage(validation, "validation", leaf("SimdBand", {"lanes": 4}, "I64"), 121),
+        lineage(train, "train", chain, 25),
+        lineage(train, "train", band, 38),
+        lineage(train, "train", leaf("ReductionTree", {"kind": "Sum", "lanes": 6}), 28, 34),
+        lineage(train, "train", dict(combinator="ForkJoin", children=[chain, band]), 119),
+        lineage(validation, "validation", leaf("SerialChain", {"depth": 4}, "I64"), 25),
+        lineage(validation, "validation", leaf("SimdBand", {"lanes": 4}, "I64"), 38),
         lineage(validation, "validation",
-                leaf("Reconvergent", {"short_depth": 2, "long_depth": 6}), 130),
-        lineage(test, "test", leaf("SimdBand", {"lanes": 4}, "F32", "FloatArithmetic"), 121),
-        lineage(test, "test", leaf("SerialChain", {"depth": 4}, "I32", "BitwiseAndShift"), 91),
+                leaf("Reconvergent", {"short_depth": 2, "long_depth": 6}), 47),
+        lineage(test, "test", leaf("SimdBand", {"lanes": 4}, "F32", "FloatArithmetic"), 38),
+        lineage(test, "test", leaf("SerialChain", {"depth": 4}, "I32", "BitwiseAndShift"), 27),
     )
     fixture_store = work / "config-store"
     fixture_store.mkdir()
@@ -233,14 +233,14 @@ def check_population(serial, parallel, first, second, real):
         if split is corpus.Split.TRAIN:
             earliest, later = [row for row in workloads if
                                row["identity"]["tree"].get("archetype") == "ReductionTree"]
-            assert earliest["identity"]["target_size"] == 120
-            assert later["identity"]["target_size"] == 129
+            assert earliest["identity"]["target_size"] == 28
+            assert later["identity"]["target_size"] == 34
             assert earliest["outcome"]["kind"] == "Admitted"
             assert later["outcome"]["reason"] == "DuplicateTopology"
             assert [(row["cell"]["size_bin"], row["admitted"], row["target"])
                     for row in data["cell_coverage"] if row["cell"]["name"] == "ReductionTree"
-                    ] == [(7, 1, 2), (8, 0, 2)]
-            assert {"cell": {"kind": "combinator", "name": "ForkJoin", "size_bin": 8},
+                    ] == [(5, 1, 2), (6, 0, 2)]
+            assert {"cell": {"kind": "combinator", "name": "ForkJoin", "size_bin": 7},
                     "admitted": 1, "target": 2} in data["cell_coverage"]
 
 

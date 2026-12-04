@@ -97,8 +97,10 @@ first = signatures("parallel", graph("g"))
 permuted = signatures("permuted", graph("g", reverse=True))
 changed_opcode = signatures("changed-opcode", graph("g", op="arith.xori"))
 changed_arcs = signatures("changed-arcs", graph("g", repeated=False))
+# Size counts graph-body actors: two constants, the add and the sync, not the
+# graph definition or its return.
 for result in (first, permuted, changed_opcode):
-    assert result["size"] == 6
+    assert result["size"] == 4
     assert result["opcode_free_topology_signature"] == reference_signature(5, parallel)
 assert first["dataflow_signature"] == permuted["dataflow_signature"]
 assert first["dataflow_signature"] != changed_opcode["dataflow_signature"]
@@ -107,7 +109,9 @@ assert changed_arcs["opcode_free_topology_signature"] == reference_signature(5, 
 bodies = graph("g") + graph("h", repeated=False)
 independent = signatures("independent", bodies + launches("c"))
 dependent = signatures("dependent", bodies + launches("da"))
-assert (independent["size"], dependent["size"]) == (20, 19)
+# Launch wiring, the thread and the host function are outside every graph
+# body, so programs that differ only there have the same size.
+assert (independent["size"], dependent["size"]) == (8, 8)
 for result in (independent, dependent):
     assert result["opcode_free_topology_signature"] == reference_signature(10, separate)
     assert {row["signature"] for row in result["graph_topology_signatures"]} == {

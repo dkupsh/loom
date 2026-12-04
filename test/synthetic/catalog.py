@@ -64,29 +64,29 @@ def successful(name, rows, workers=1, driver=loom_cc):
 
 
 catalog = [
-    ("Accumulate", 157, {"lanes": 3, "trip_count": 16}),
-    ("BitSerial", 260, {"bits": 32, "lanes": 2}),
-    ("Broadcast", 145, {"fan_out": 8}),
-    ("Butterfly", 294, {"points": 8}),
-    ("Compaction", 225, {"keep_rate": 777, "lanes": 2}),
-    ("DataDependentLoop", 171, {"form": "VariableBound", "lanes": 2}),
-    ("Gather", 244, {"pattern": "Csr", "lanes": 2}),
-    ("IrregularFanIn", 376, {"fan_ins": [12, 1, 3]}),
-    ("LoopCarried", 152, {"distance": 3, "body_depth": 4}),
-    ("MemoryCarried", 124, {"distance": 3, "direction": "Backward", "lanes": 2}),
-    ("Predicated", 179, {"branches": 3, "form": "IfElse"}),
-    ("RandomDag", 153, {"nodes": 8, "edge_density": 625}),
-    ("Reconvergent", 130, {"short_depth": 2, "long_depth": 6}),
-    ("ReductionTree", 106, {"kind": "Sum", "lanes": 8}),
-    ("ScatterUpdate", 179, {"bins": 8, "conflict_rate": 500, "lanes": 2}),
-    ("SerialChain", 91, {"depth": 4}),
-    ("SimdBand", 121, {"lanes": 4}),
-    ("SortNetwork", 175, {"width": 8, "network": "OddEven"}),
-    ("StencilWindow", 132, {"dimensions": 2, "radius": 1, "boundary": "None"}),
-    ("Strided", 149, {"stride": 7, "lanes": 2}),
-    ("Systolic", 239, {"rows": 3, "columns": 3}),
-    ("TableLookup", 171, {"table_size": 31, "lanes": 2}),
-    ("Worklist", 262, {"form": "Queue", "capacity": 13, "lanes": 2}),
+    ("Accumulate", 74, {"lanes": 3, "trip_count": 16}),
+    ("BitSerial", 163, {"bits": 32, "lanes": 2}),
+    ("Broadcast", 62, {"fan_out": 8}),
+    ("Butterfly", 211, {"points": 8}),
+    ("Compaction", 126, {"keep_rate": 777, "lanes": 2}),
+    ("DataDependentLoop", 74, {"form": "VariableBound", "lanes": 2}),
+    ("Gather", 142, {"pattern": "Csr", "lanes": 2}),
+    ("IrregularFanIn", 264, {"fan_ins": [12, 1, 3]}),
+    ("LoopCarried", 69, {"distance": 3, "body_depth": 4}),
+    ("MemoryCarried", 58, {"distance": 3, "direction": "Backward", "lanes": 2}),
+    ("Predicated", 82, {"branches": 3, "form": "IfElse"}),
+    ("RandomDag", 66, {"nodes": 8, "edge_density": 625}),
+    ("Reconvergent", 47, {"short_depth": 2, "long_depth": 6}),
+    ("ReductionTree", 40, {"kind": "Sum", "lanes": 8}),
+    ("ScatterUpdate", 75, {"bins": 8, "conflict_rate": 500, "lanes": 2}),
+    ("SerialChain", 25, {"depth": 4}),
+    ("SimdBand", 38, {"lanes": 4}),
+    ("SortNetwork", 104, {"width": 8, "network": "OddEven"}),
+    ("StencilWindow", 66, {"dimensions": 2, "radius": 1, "boundary": "None"}),
+    ("Strided", 66, {"stride": 7, "lanes": 2}),
+    ("Systolic", 156, {"rows": 3, "columns": 3}),
+    ("TableLookup", 85, {"table_size": 31, "lanes": 2}),
+    ("Worklist", 180, {"form": "Queue", "capacity": 13, "lanes": 2}),
 ]
 requests = [
     request(
@@ -98,7 +98,7 @@ requests = [
 ]
 chain = leaf("SerialChain", {"depth": 4})
 band = leaf("SimdBand", {"lanes": 4})
-requests.append(request(dict(combinator="ForkJoin", children=[chain, band]), 243))
+requests.append(request(dict(combinator="ForkJoin", children=[chain, band]), 119))
 requests.append(request(dict(
     combinator="Nest", depth=2, bounds="Triangular", perfect=False,
     children=[leaf("Compaction", {"keep_rate": 777, "lanes": 1})],
@@ -109,7 +109,7 @@ requests.extend(
         request(leaf("SerialChain", {"depth": 10}, "Q15", "IntegerArithmetic"), 90),
         request(leaf("IrregularFanIn", {"fan_ins": [1, 2]}), 200),
         request(leaf("SortNetwork", {"width": 8, "network": "OddEven"}, "I8"), 155),
-        request(band, 121, 700),
+        request(band, 38, 700),
     )
 )
 serial, serial_bytes = successful("serial", requests)
@@ -181,8 +181,8 @@ subprocess.run([str(sort_host)], check=True)
 memory_rows, _ = successful(
     "typed-memory",
     [
-        request(leaf("Gather", {"pattern": "Random", "lanes": 1}, "F32", "FloatArithmetic"), 130),
-        request(leaf("Compaction", {"keep_rate": 777, "lanes": 1}, "F32", "FloatArithmetic"), 169),
+        request(leaf("Gather", {"pattern": "Random", "lanes": 1}, "F32", "FloatArithmetic"), 44),
+        request(leaf("Compaction", {"keep_rate": 777, "lanes": 1}, "F32", "FloatArithmetic"), 72),
     ],
 )
 for row in memory_rows:
@@ -347,7 +347,7 @@ assert third == secant, attempts
 
 # Moving both branches together steps over the window, so a branch moves alone.
 butterfly = leaf("Butterfly", {"points": 8})
-mixed_rows, _ = successful("mixed", [request(dict(combinator="ForkJoin", children=[butterfly, butterfly]), 965)])
+mixed_rows, _ = successful("mixed", [request(dict(combinator="ForkJoin", children=[butterfly, butterfly]), 700)])
 mixed = mixed_rows[0]["outcome"]
 points = [tuple(child["parameters"]["points"] for child in a["realized_parameters"]["children"])
           for a in mixed["attempts"]]
@@ -393,8 +393,8 @@ assert "catalog controlled compilation failure" in attempt["diagnostic"], attemp
 assert set(attempt["files"]) == {"workload.c"}, attempt
 assert not list((root / "compile-failed").rglob("expected.txt"))
 
-xor = request(leaf("SimdBand", {"lanes": 4}), 121)
-add = request(leaf("SimdBand", {"lanes": 4}, operations="IntegerArithmetic"), 121)
+xor = request(leaf("SimdBand", {"lanes": 4}), 38)
+add = request(leaf("SimdBand", {"lanes": 4}, operations="IntegerArithmetic"), 38)
 xor_rows, _ = successful("xor", [xor])
 add_rows, _ = successful("add", [add])
 xor, add = xor_rows[0]["outcome"], add_rows[0]["outcome"]

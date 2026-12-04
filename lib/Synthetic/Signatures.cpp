@@ -101,8 +101,10 @@ std::string hexDigest(const Digest &digest) {
 
 WorkloadSignatures
 computeSignatures(const dataflow::CanonicalDataflowProgramView &program) {
+  // Size counts the Dataflow owner's actor catalog: the operations of the
+  // reachable graph bodies, without terminators or any host code.
   WorkloadSignatures result{
-      program.identity(), {}, {}, program.operationCount()};
+      program.identity(), {}, {}, program.actors().size()};
   std::vector<Vertex> all;
   // The Dataflow owner treats standalone graph definitions as workload roots.
   // Use its finalized inventory once per body, even for a multiply launched
