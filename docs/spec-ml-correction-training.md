@@ -944,9 +944,9 @@ any Inductor mode other than the default.
   Inductor's decomposition, which contends atomic additions into the node
   embeddings' few-row tables. On CUDA, a backward without a padding row or
   frequency scaling into a table of at most 64 rows is a grouped reduction.
-  Each program reduces a contiguous run of rows into every table row at once,
-  accumulating in float32, and the programs' partial sums are added in a fixed
-  order. The result is deterministic and needs no sorted indices. Every other
+  Each program reduces a contiguous run of rows into every table row at once:
+  each block of rows is a float32 one-hot product, and the blocks and then the
+  programs' partial sums are added in float64 in a fixed order. The result is deterministic and needs no sorted indices. Every other
   embedding backward, including every CPU one, is ATen's sorted segment
   reduction. The training backend maps the operator to that kernel in its
   local decomposition table and pins decomposition of every operator and

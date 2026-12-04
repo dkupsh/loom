@@ -3,10 +3,11 @@
 The policy's embedding tables have at most a hundred rows, while each
 backward reduces hundreds of thousands of node or arc gradients into them.
 ATen sorts the indices and reduces sorted segments on every call. Here each
-program instead reduces a contiguous run of rows into all table rows at once,
-as a one-hot product accumulated in float32, and the per-program partial sums
-are added in program order. The result is deterministic for a given device
-and row count, and needs no index preparation.
+program instead reduces a contiguous run of rows into all table rows at once.
+Each block of rows is a one-hot product in float32; the blocks of a program
+and then the per-program partial sums are added in float64, in a fixed order,
+so long runs do not accumulate float32 rounding. The result is deterministic
+for a given device and row count, and needs no index preparation.
 """
 
 from functools import cache
@@ -45,7 +46,7 @@ def _partial_sums(
     in_width = columns < width
     start = program.to(tl.int64) * rows_per_program
     stop = tl.minimum(start + rows_per_program, rows)
-    total = tl.zeros((ENTRIES, BLOCK_WIDTH), dtype=tl.float32)
+    total = tl.zeros((ENTRIES, BLOCK_WIDTH), dtype=tl.float64)
     for first in range(start, stop, BLOCK_ROWS):
         row = first + tl.arange(0, BLOCK_ROWS)
         live = row < stop
@@ -56,7 +57,7 @@ def _partial_sums(
             other=0.0,
         ).to(tl.float32)
         selected = (index[None, :] == entries[:, None]).to(tl.float32)
-        total = tl.dot(selected, values, total, input_precision="ieee")
+        total += tl.dot(selected, values, input_precision="ieee").to(tl.float64)
     tl.store(
         partials + (program * ENTRIES + entries[:, None]) * width + columns[None, :],
         total,
@@ -84,7 +85,7 @@ def grouped_embedding_backward(grad: Tensor, indices: Tensor, num_weights: int) 
     rows_per_program = triton.cdiv(triton.cdiv(rows, programs), _BLOCK_ROWS) * _BLOCK_ROWS
     programs = triton.cdiv(rows, rows_per_program)
     entries = max(16, triton.next_power_of_2(num_weights))
-    partials = grad.new_empty((programs, entries, width), dtype=torch.float32)
+    partials = grad.new_empty((programs, entries, width), dtype=torch.float64)
     with torch.cuda.device(grad.device):
         _partial_sums[(programs, triton.cdiv(width, _BLOCK_WIDTH))](
             grad,
