@@ -28,7 +28,7 @@ struct SpatialPathFinderSeedWorkSummary final {
   std::uint64_t consecutiveNoProgressIterations = 0;
   std::uint64_t plannedNoProgressTrendTransitions = 0;
   std::uint64_t noProgressTrendTransitions = 0;
-  std::uint64_t sequentialCandidateScratchBytes = 0;
+  std::uint64_t sequentialRoutingStorageBytes = 0;
 };
 
 struct SpatialPathFinderSeed final {

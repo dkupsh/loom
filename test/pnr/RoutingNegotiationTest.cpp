@@ -569,7 +569,7 @@ void sequentialRestartCompletion(
     if (work.seedAttempts != 1 || work.endpointExpansions == 0 ||
         work.negotiationIterations != 0)
       fail(__func__, "limited sweep lost seed ownership or endpoint work");
-    if (work.sequentialCandidateScratchBytes == 0)
+    if (work.sequentialRoutingStorageBytes == 0)
       fail(__func__, "limited sweep lost its seed scratch measurement");
     const auto outcome = generate(config, problem);
     const auto *failure = std::get_if<IncompleteSpatialPnrGeneration>(&outcome);

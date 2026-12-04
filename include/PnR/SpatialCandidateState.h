@@ -416,6 +416,7 @@ public:
   std::uint64_t routeCapacityOveruse() const {
     return routeResources_.totalCapacityOveruseRaw();
   }
+  std::uint64_t retainedRoutingStorageBytes() const;
   std::uint64_t hardProgressViolation() const {
     return progressState_.hardProgressViolation();
   }

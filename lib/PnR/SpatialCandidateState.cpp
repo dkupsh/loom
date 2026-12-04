@@ -1253,6 +1253,32 @@ SpatialCandidateState::recomputeAtomicCapacityOveruse() const {
   return total;
 }
 
+std::uint64_t SpatialCandidateState::retainedRoutingStorageBytes() const {
+  std::uint64_t bytes = 0;
+  const auto add = [&](std::uint64_t amount) {
+    bytes +=
+        std::min(amount, std::numeric_limits<std::uint64_t>::max() - bytes);
+  };
+  const auto addVector = [&]<typename T>(const std::vector<T> &values) {
+    add(values.capacity() * sizeof(T));
+  };
+  add(routeResources_.retainedStorageBytes());
+  add(tagAssignments_.retainedStorageBytes());
+  add(handshake_->materializationStatistics().retainedBytes);
+  addVector(routeTrees_);
+  for (const auto &tree : routeTrees_) {
+    add(sizeof(*tree));
+    addVector(tree->sinkBindings_);
+    addVector(tree->nodes_);
+    addVector(tree->freeSlots_);
+    addVector(tree->endpointSlots_);
+  }
+  addVector(switchHandshakeFragmentsByDomain_);
+  for (const auto &fragments : switchHandshakeFragmentsByDomain_)
+    addVector(fragments);
+  return bytes;
+}
+
 llvm::Error SpatialCandidateState::verifyCachedState() const {
   if (activeTransaction_)
     return candidateError("cannot verify cached state during a move");

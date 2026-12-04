@@ -179,6 +179,7 @@ public:
   std::uint64_t domainResidentCapacityOveruse(PnrIndex domain) const;
   bool segmentConflicts(PnrIndex logicalNet, PnrIndex segment) const;
   bool domainValueConflicts(PnrIndex domain, const llvm::APInt &value) const;
+  std::size_t retainedStorageBytes() const;
   llvm::Error captureSequentialFacts(detail::SequentialTagFacts &facts) const;
 
 private:

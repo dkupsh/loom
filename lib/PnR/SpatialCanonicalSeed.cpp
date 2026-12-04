@@ -178,15 +178,19 @@ createSeed(FrozenSpatialPnrProblemHandle problem, std::uint32_t attemptOrdinal,
   SpatialCandidateStateHandle candidate = std::move(initialized->candidate);
 
   SpatialCandidateScratch candidateScratch;
+  const SpatialCandidateState &seedCandidate = *candidate;
   std::uint64_t costBytes = 0;
   const auto recordCandidateScratch = llvm::scope_exit([&] {
     if (!std::holds_alternative<SpatialSequentialRouting>(selectedRouter))
       return;
-    workSummary.sequentialCandidateScratchBytes =
-        costBytes +
-        std::min<std::uint64_t>(
-            candidateScratch.retainedStorageBytes(),
-            std::numeric_limits<std::uint64_t>::max() - costBytes);
+    std::uint64_t bytes = seedCandidate.retainedRoutingStorageBytes();
+    const auto add = [&](std::uint64_t amount) {
+      bytes +=
+          std::min(amount, std::numeric_limits<std::uint64_t>::max() - bytes);
+    };
+    add(candidateScratch.retainedStorageBytes());
+    add(costBytes);
+    workSummary.sequentialRoutingStorageBytes = bytes;
   });
   if (llvm::Error error = candidateScratch.prepare(candidate->problem()))
     return std::move(error);

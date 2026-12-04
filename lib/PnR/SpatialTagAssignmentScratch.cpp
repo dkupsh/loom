@@ -8,6 +8,15 @@ namespace {
 
 using TagNetState = detail::SpatialTagNetState;
 
+std::size_t
+retainedTagValues(const std::vector<std::optional<llvm::APInt>> &values) {
+  std::size_t bytes = values.capacity() * sizeof(std::optional<llvm::APInt>);
+  for (const auto &value : values)
+    if (value && !value->isSingleWord())
+      bytes += value->getNumWords() * sizeof(std::uint64_t);
+  return bytes;
+}
+
 std::size_t retainedBytes(const TagNetState &net) {
   return net.continuity.retainedStorageBytes() +
          net.values.capacity() * sizeof(std::optional<llvm::APInt>);
@@ -36,6 +45,30 @@ retainedBytes(const ::loom::pnr::detail::SpatialTagColoringCache &cache) {
 }
 
 } // namespace
+
+std::size_t SpatialTagAssignmentState::retainedStorageBytes() const {
+  std::size_t bytes =
+      sizeof(*storage_) + storage_->nets.capacity() * sizeof(TagNetState) +
+      storage_->occupancy.capacity() *
+          sizeof(detail::SpatialTagDomainOccupancy) +
+      storage_->residentCounts.capacity() * sizeof(PnrIndex) +
+      storage_->classBuilt.capacity() + storage_->netReadiness.capacity() +
+      storage_->interference.retainedStorageBytes() +
+      retainedBytes(storage_->coloringCache);
+  for (const auto &net : storage_->nets)
+    bytes +=
+        net.continuity.retainedStorageBytes() + retainedTagValues(net.values);
+  for (const auto &domain : storage_->occupancy) {
+    bytes += domain.retainedBytes();
+    for (const auto &[tag, vertices] : domain)
+      bytes += vertices.capacity() * sizeof(detail::SpatialTagVertexRef);
+  }
+  for (const auto &component : storage_->coloringCache.components)
+    for (const auto &value : component.values)
+      if (value && !value->isSingleWord())
+        bytes += value->getNumWords() * sizeof(std::uint64_t);
+  return bytes;
+}
 
 SpatialTagAssignmentScratch::SpatialTagAssignmentScratch()
     : storage_(std::make_unique<detail::SpatialTagAssignmentScratchStorage>()) {
