@@ -109,20 +109,43 @@ def _require_supported_settings():
         )
 
 
+class _TrainingDecompositions(dict):
+    """Represent the stock decomposition selection and the local ATen override.
+
+    Inductor can hash its stock selector by reference. An explicit table also
+    needs a reference because its entries include unpicklable bindings.
+    """
+
+    def __init__(self, expected_settings=None):
+        from torch._inductor import config
+        from torch._inductor.decomposition import select_decomp_table
+
+        self._settings = (
+            config.fallback_random,
+            config.fallback_embedding_bag_byte_unpack,
+            config.emulate_precision_casts,
+        )
+        if expected_settings is not None and expected_settings != self._settings:
+            raise RuntimeError("correction decomposition settings changed during serialization")
+        super().__init__(select_decomp_table())
+        self[_EMBEDDING_BACKWARD.default] = _ATEN_EMBEDDING_BACKWARD
+
+    def __reduce__(self):
+        return type(self), (self._settings,)
+
+
 def _compile_training(graph, example_inputs):
     # Check before selecting a decomposition table or consulting either cache.
     _require_supported_settings()
 
     from torch._inductor.compile_fx import compile_fx
-    from torch._inductor.decomposition import select_decomp_table
 
     # Inductor decomposes the embedding backward into contended atomic adds.
     # The correction backend uses ATen's sorted segment reduction instead.
-    decompositions = {**select_decomp_table(), _EMBEDDING_BACKWARD.default: _ATEN_EMBEDDING_BACKWARD}
     return compile_fx(
         graph,
         example_inputs,
-        decompositions=decompositions,
+        decompositions=_TrainingDecompositions(),
         config_patches={
             "selective_decompose": False,
             "use_joint_graph_passes": True,

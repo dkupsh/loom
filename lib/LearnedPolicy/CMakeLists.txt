@@ -10,8 +10,9 @@ set(_torch_wheel_version "${CMAKE_MATCH_1}+${CMAKE_MATCH_2}")
 function(loom_add_policy_runtime target)
   add_library(${target} STATIC ScriptedPolicy.cpp ScriptedPolicyArchive.cpp
     ScriptedPolicyArchitecture.cpp ScriptedPolicyMemory.cpp)
+  # The locked libtorch headers require C++20.
   set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON
-    CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+    CXX_STANDARD 20 CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
   target_compile_options(${target} PRIVATE -fexceptions -frtti)
   target_compile_definitions(${target} PRIVATE _GLIBCXX_USE_CXX11_ABI=1)
   target_link_libraries(${target} PRIVATE LLVMSupport)
@@ -71,7 +72,9 @@ function(loom_add_cpu_policy_runtime)
   set(CMAKE_DISABLE_FIND_PACKAGE_MKLDNN TRUE)
   set(TORCH_LIBRARY "${_cpu_root}/lib/libtorch.so")
   set(c10_LIBRARY "${_cpu_root}/lib/libc10.so")
-  set(kineto_LIBRARY "${_cpu_root}/lib/libkineto.a")
+  # The locked distribution ships no kineto. An empty value skips
+  # TorchConfig's unpinned kineto search.
+  set(kineto_LIBRARY "")
   find_package(Torch "${_torch_release}" EXACT REQUIRED CONFIG NO_DEFAULT_PATH)
   loom_require_cpu_torch_path("${Torch_CONFIG}" "${_cpu_root}/share/cmake/Torch")
   loom_require_cpu_torch_path("${Caffe2_CONFIG}" "${_caffe2_dir}")
