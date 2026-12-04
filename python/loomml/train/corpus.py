@@ -16,11 +16,13 @@ import os
 import resource
 import subprocess
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
+
+import numpy as np
 
 from loomml._core import corpus as native
 from loomml._core import correction as core
@@ -32,6 +34,7 @@ from . import _corpus_codec as codec
 from ._corpus_codec import canonical_json as _json
 from ._corpus_codec import config as _config
 from ._corpus_codec import problem as _problem
+from ._corpus_starts import StartLocation
 from ._corpus_codec import reference as _reference
 
 
@@ -154,6 +157,10 @@ class SplitPopulation:
 _POPULATION_SCHEMA = "loom.ml.correction_problem_population 1.0"
 _CORPUS_SCHEMA = "loom.ml.correction_corpus 1.0"
 _ROOT_FILES = "roots"
+# Transitions of the fixed-action rollout that verification compares per root.
+_ROLLOUT_STEPS = 8
+# Failing roots a verification failure note names.
+_LISTED_FAILURES = 8
 _SYNTHETIC_MANIFESTS = "synthetic-manifests"
 
 
@@ -189,15 +196,8 @@ class CorrectionCorpusManifest:
     def digest(self) -> str:
         return hashlib.sha256(self.canonical_bytes).hexdigest()
 
-    def adopt(self, directory: Path) -> core.Corpus:
-        """Restore exactly the starts admitted by this split's manifest."""
-        directory = Path(directory)
-        payload = json.loads(self.canonical_bytes)
-        config = codec.decode_config(payload["config"])
-        counterpart = codec.decode_config(payload["counterpart_config"])
-        view = core.EnvironmentView.project(config)
-        if payload["environment_descriptor_version"] != view.identity.environment_descriptor:
-            raise ValueError("corpus environment descriptor mismatch")
+    def _read_admitted(self, directory, payload):
+        """Read every admitted root file and check it against its digest."""
         for digest in payload["synthetic_manifests"]:
             codec.read_digest_file(directory / _SYNTHETIC_MANIFESTS, digest)
         files, rows = [], {}
@@ -206,37 +206,185 @@ class CorrectionCorpusManifest:
             digest = row["root_file_sha256"]
             if _json(row["problem"]) not in problems:
                 raise ValueError("admitted root must name a problem of this split")
+            if digest in rows:
+                raise ValueError("corpus repeats an admitted root")
             rows[digest] = row
             files.append((codec.hex_digest(digest),
                           codec.read_digest_file(directory / _ROOT_FILES, digest)))
+        return rows, files
 
-        records = []
-
-        def decode(data):
-            record = codec.decode_root(data)
-            row = rows[hashlib.sha256(data).hexdigest()]
-            if (row["problem"] != codec.problem(record.problem)
-                    or row["source"] != codec.SOURCE_NAMES[record.recipe.kind]
-                    or row["feasibility"] != codec.feasibility(record.feasibility)):
-                raise ValueError("root file disagrees with its manifest row")
-            records.append((row, record))
-            return record
-
-        store = ArtifactStore(str(directory / "artifact-store"))
-        corpus = core.Corpus.adopt(
-            view, view.identity, config, counterpart, core.Split[self.split.name],
-            files, decode, store, _manifest_replay(payload),
+    def _inputs(self, directory, start_directory):
+        """Read this manifest's admitted rows and the native inputs that admit them."""
+        payload = json.loads(self.canonical_bytes)
+        config = codec.decode_config(payload["config"])
+        view = core.EnvironmentView.project(config)
+        if payload["environment_descriptor_version"] != view.identity.environment_descriptor:
+            raise ValueError("corpus environment descriptor mismatch")
+        rows, files = self._read_admitted(directory, payload)
+        location = StartLocation(
+            directory, None if start_directory is None else Path(start_directory).resolve(),
+            view.identity.fingerprint, _manifest_replay(payload),
         )
-        for row, record in records:
-            # Corpus adoption has already replayed this root in the native
-            # process cache. The binding returns the same prepared start.
-            facts = core.prepare_root(view, record.problem, record.recipe, store, counterpart).facts
-            if facts.resident_occurrences == 0:
-                raise ValueError("correction root occupancy fraction requires resident occurrences")
-            if any(_json(row.get(key)) != _json(value)
-                   for key, value in _manifest_start_facts(facts).items()):
-                raise ValueError("correction root facts disagree with its manifest row")
+        return _AdmissionInputs(
+            self, view, config, codec.decode_config(payload["counterpart_config"]),
+            rows, dict(files), ArtifactStore(str(directory / "artifact-store")), location,
+        )
+
+    def check_starts(self, directory: Path, start_directory: Path | None = None) -> None:
+        """Check every admitted root file and its persisted start without restoring it."""
+        inputs = self._inputs(Path(directory), start_directory)
+        for data in inputs.files.values():
+            _decode_admitted(inputs.rows, data)
+        inputs.location.read(self.digest, inputs.rows)
+
+    def adopt(self, directory: Path, start_directory: Path | None = None,
+              roots: Iterable[str] | None = None) -> core.Corpus:
+        """Restore the starts admitted by this split's manifest without replay.
+
+        `roots` names admitted root digests to restore; by default, every one.
+        """
+        inputs = self._inputs(Path(directory), start_directory)
+        starts = inputs.location.read(self.digest, inputs.rows)
+        restored = (inputs.files.keys() if roots is None
+                    else [codec.hex_digest(root) for root in roots])
+        corpus = inputs.admit(core.Corpus.adopt, [
+            (raw, inputs.files[raw], starts[raw.hex()]) for raw in restored
+        ])
+        for raw in restored:
+            _check_start_facts(inputs.rows[raw.hex()], corpus.root(raw).facts)
         return corpus
+
+
+@dataclass(frozen=True)
+class _AdmissionInputs:
+    manifest: CorrectionCorpusManifest
+    view: EnvironmentView
+    config: ConfigBytes
+    counterpart: ConfigBytes
+    rows: dict
+    files: dict
+    store: ArtifactStore
+    location: StartLocation
+
+    def admit(self, native_admission, files):
+        payload = json.loads(self.manifest.canonical_bytes)
+        return native_admission(
+            self.view, self.view.identity, self.config, self.counterpart,
+            core.Split[self.manifest.split.name], files,
+            lambda data: _decode_admitted(self.rows, data)[1], self.store,
+            _manifest_replay(payload),
+        )
+
+    def verify(self, raw):
+        """Verify one admitted root's start against its replay and manifest row."""
+        start, facts = _verify_start(self.admit, self.view, self.manifest.split,
+                                     raw, self.files[raw])
+        _check_start_facts(self.rows[raw.hex()], facts)
+        return start
+
+
+def _verify_start(admit, view, split, raw, data):
+    """Replay one root, restore its encoded start, and compare the two.
+
+    `admit(native_admission, files)` admits root files under the corpus
+    inputs. Returns the start and its restored facts.
+    """
+    files = [(raw, data)]
+    replayed = admit(core.Corpus.replay, files)
+    start = replayed.root(raw).start
+    restored = admit(core.Corpus.adopt, [(raw, data, start)])
+    if restored.root(raw).start != start:
+        raise _start_mismatch(raw, "its restored start encodes differently")
+    facts = restored.root(raw).facts
+    if _facts_record(facts) != _facts_record(replayed.root(raw).facts):
+        raise _start_mismatch(raw, "its restored start facts differ")
+    _compare_rollouts(view, split, replayed, restored, raw)
+    return start, facts
+
+
+def _start_mismatch(raw, reason):
+    return ValueError(f"persisted start of root {raw.hex()} differs from its replay: {reason}")
+
+
+def _facts_record(facts):
+    return (list(facts.assignment), facts.anchors, facts.nets, facts.unplaced,
+            dict(facts.violations), facts.resident_occurrences,
+            facts.occupied_resident_occurrences, list(facts.consumed_work))
+
+
+def _check_start_facts(row, facts):
+    if facts.resident_occurrences == 0:
+        raise ValueError("correction root occupancy fraction requires resident occurrences")
+    if any(_json(row.get(key)) != _json(value)
+           for key, value in _manifest_start_facts(facts).items()):
+        raise ValueError("correction root facts disagree with its manifest row")
+
+
+def _observed(observation):
+    return {name: values.copy() for name, values in observation.items()}
+
+
+def _transition_record(result):
+    observation, reward, terminated, truncated, info = result
+    terminal = info.terminal
+    return (
+        _observed(observation), reward, terminated, truncated, info.outcome,
+        info.resolution, info.energy_difference_sign, info.ending, info.handoff,
+        None if terminal is None else (terminal.objective, terminal.violations,
+                                       terminal.quality_target),
+    )
+
+
+def _same_records(left, right):
+    if type(left) is dict:
+        return (type(right) is dict and left.keys() == right.keys()
+                and all(left[name].dtype == right[name].dtype
+                        and np.array_equal(left[name], right[name]) for name in left))
+    if type(left) is tuple:
+        return (type(right) is tuple and len(left) == len(right)
+                and all(_same_records(a, b) for a, b in zip(left, right)))
+    return left == right
+
+
+def _rollout_action(observation, step):
+    """A fixed supported action that depends only on the observation and step."""
+    anchors = int(np.count_nonzero(observation["node_movable"] == 1))
+    for offset in range(anchors):
+        anchor = (step + offset) % anchors
+        supported = np.flatnonzero(core.candidate_set(observation, anchor)["supported"])
+        if supported.size:
+            return anchor, int(supported[(7 * step) % supported.size])
+    return None
+
+
+def _compare_rollouts(view, split, replayed, restored, raw):
+    """Reset both starts and take the same fixed actions, comparing every transition."""
+    environments = [core.Environment(view, corpus, core.Split[split.name],
+                                     core.EpisodeId(0, 0, 0, 0), view.identity)
+                    for corpus in (replayed, restored)]
+    observations = [_observed(environment.reset(raw)[0]) for environment in environments]
+    if not _same_records(*observations):
+        raise _start_mismatch(raw, "its reset observations differ")
+    for step in range(_ROLLOUT_STEPS):
+        action = _rollout_action(observations[0], step)
+        if action is None:
+            return
+        records = [_transition_record(environment.step(*action)) for environment in environments]
+        if not _same_records(*records):
+            raise _start_mismatch(raw, f"fixed-action step {step} differs")
+        observations = [record[0] for record in records]
+        if records[0][2]:
+            return
+
+
+def _decode_admitted(rows, data):
+    record = codec.decode_root(data)
+    row = rows[hashlib.sha256(data).hexdigest()]
+    if (row["problem"] != codec.problem(record.problem)
+            or row["source"] != codec.SOURCE_NAMES[record.recipe.kind]
+            or row["feasibility"] != codec.feasibility(record.feasibility)):
+        raise ValueError("root file disagrees with its manifest row")
+    return row, record
 
 
 def _manifest_start_facts(facts):
@@ -275,6 +423,53 @@ class CorrectionCorpus:
         if not isinstance(split, Split):
             raise ValueError("select a typed correction corpus split")
         return self.manifests[tuple(Split).index(split)]
+
+    def verify_starts(self, directory: Path, *, workers: int | None = None,
+                      start_directory: Path | None = None) -> Path:
+        """Replay every admitted root once and persist its start for the loaded build.
+
+        Each start is restored, compared with its replay through a fixed-action
+        rollout, and written as soon as it verifies. A manifest's receipt is
+        written only after every root of the corpus verifies. Construction
+        verifies a new corpus itself; this serves an existing corpus or a new
+        build.
+        """
+        directory = Path(directory).resolve(strict=True)
+        if CorrectionCorpus.open(directory) != self:
+            raise ValueError("verify the corpus published in this directory")
+        inputs = [manifest._inputs(directory, start_directory) for manifest in self.manifests]
+        workers = core.construction_worker_count(
+            inputs[0].view, inputs[0].counterpart, _worker_count(workers),
+            _available_worker_memory())
+        jobs = [(split, raw) for split in inputs for raw in split.files]
+        location = inputs[0].location
+
+        def verify(split, raw):
+            return location.write_start(raw.hex(), split.verify(raw))
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(verify, split, raw) for split, raw in jobs]
+        failures = [(raw, future.exception()) for (_, raw), future in zip(jobs, futures)
+                    if future.exception() is not None]
+        if failures:
+            # The first failure keeps its typed distinction; the note counts
+            # every failing root and names the first few.
+            first = failures[0][1]
+            listed = "; ".join(f"{raw.hex()}: {error}"
+                               for raw, error in failures[:_LISTED_FAILURES])
+            first.add_note(
+                f"{len(failures)} of {len(jobs)} roots fail start verification: {listed}")
+            raise first
+        self._write_receipts(location, {raw.hex(): future.result()
+                                        for (_, raw), future in zip(jobs, futures)})
+        return location.directory
+
+    def _write_receipts(self, location, names):
+        """Admit the written starts of every root, one manifest's receipt at a time."""
+        for manifest in self.manifests:
+            admitted = json.loads(manifest.canonical_bytes)["admitted"]
+            location.write_receipt(manifest.digest, {
+                row["root_file_sha256"]: names[row["root_file_sha256"]] for row in admitted})
 
 
 class RootAdmissionReason(Enum):
@@ -742,7 +937,15 @@ def _publish(path, data):
     pending.replace(path)
 
 
-def _construct_problem(problem_row, view, counterpart, seed, listed, limits, store, roots):
+def _construct_problem(problem_row, split, view, config, counterpart, seed, listed, limits,
+                       store, roots, replay, location):
+    """Construct, admit, and verify one problem's roots.
+
+    Returns the admitted and rejected rows and the name of each admitted
+    root's start. Each admitted root verifies by replaying from this job's
+    cache, so no root is constructed twice, and its start is written at
+    once. The cache releases each root once it is verified or rejected.
+    """
     problem = codec.decode_problem(problem_row)
     construction = core.RootConstruction()
     try:
@@ -752,9 +955,9 @@ def _construct_problem(problem_row, view, counterpart, seed, listed, limits, sto
             raise
         reason = error.reason
     if reason is not None:
-        return [], [((-1, 0), {"problem": problem_row, "reason": _native_reason(reason)})]
+        return [], [((-1, 0), {"problem": problem_row, "reason": _native_reason(reason)})], {}
 
-    admitted, rejected = [], []
+    admitted, rejected, names = [], [], {}
     try:
         witnesses = construction.counterpart_witnesses(view, problem, store, counterpart)
     except (core.OwnerInternalError, core.PreconditionError) as error:
@@ -774,7 +977,17 @@ def _construct_problem(problem_row, view, counterpart, seed, listed, limits, sto
                        for recipe in _witness_assignments(seed, witness))
     seen = {}
 
+    def admit_files(native_admission, files):
+        return native_admission(view, view.identity, config, counterpart, core.Split[split.name],
+                                files, codec.decode_root, store, replay, construction)
+
     def admit(recipe):
+        try:
+            consider(recipe)
+        finally:
+            construction.release_roots()
+
+    def consider(recipe):
         annealing = recipe.kind is core.RecipeKind.ANNEALING_FAILURE
         try:
             root = construction.prepare_root(view, problem, recipe, store,
@@ -801,6 +1014,8 @@ def _construct_problem(problem_row, view, counterpart, seed, listed, limits, sto
         data = codec.encode_root(root.record(label))
         digest = hashlib.sha256(data).hexdigest()
         _publish(roots / digest, data)
+        verified, _ = _verify_start(admit_files, view, split, bytes.fromhex(digest), data)
+        names[digest] = location.write_start(digest, verified)
         seen[start] = digest
         admitted.append((order, {
             "root_file_sha256": digest,
@@ -815,7 +1030,7 @@ def _construct_problem(problem_row, view, counterpart, seed, listed, limits, sto
             admit(make(ordinal))
     for recipe in itertools.chain(witness_recipes, listed):
         admit(recipe)
-    return admitted, rejected
+    return admitted, rejected, names
 
 
 def _candidate_rejection(root, limits):
@@ -836,7 +1051,11 @@ def construct_roots(
     construction_work_limits: Mapping[core.WorkUnit, int] | None = None,
     workers: int | None = None,
 ) -> CorrectionCorpus:
-    """Construct and admit roots, publishing manifests only for a complete build."""
+    """Construct, admit, and verify roots.
+
+    Each start is written as its root verifies. Manifests, then the
+    receipts that admit the starts, are published only for a complete build.
+    """
     directory = Path(directory).resolve()
     workers = _worker_count(workers)
     limits = tuple((construction_work_limits or {}).items())
@@ -854,7 +1073,8 @@ def construct_roots(
         populations.append(payload)
     _check_shared_config(populations)
     settings = populations[0]
-    view = core.EnvironmentView.project(codec.decode_config(settings["config"]))
+    config = codec.decode_config(settings["config"])
+    view = core.EnvironmentView.project(config)
     if settings["environment_descriptor_version"] != view.identity.environment_descriptor:
         raise ValueError("population environment descriptor mismatch")
     counterpart = codec.decode_config(settings["counterpart_config"])
@@ -865,8 +1085,9 @@ def construct_roots(
     for assignment in assignments:
         key = _json(_problem(assignment.problem))
         assignments_by_problem[key].append(core.RootRecipe.assignment(assignment.bindings, 0))
-    problems = [row["problem"] for population in populations for row in population["problems"]]
-    problem_keys = {_json(problem) for problem in problems}
+    problems = [(split, row["problem"]) for split, population in zip(Split, populations)
+                for row in population["problems"]]
+    problem_keys = {_json(problem) for _, problem in problems}
     if len(problem_keys) != len(problems):
         raise ValueError("corpus problems must be unique across the split populations")
     if assignments_by_problem.keys() - problem_keys:
@@ -878,21 +1099,26 @@ def construct_roots(
     synthetic_manifests.mkdir(exist_ok=True)
     store = ArtifactStore(str(directory / "artifact-store"))
 
-    def construct(problem):
-        return _construct_problem(problem, view, counterpart, seed,
-                                  assignments_by_problem.get(_json(problem), ()),
-                                  limits, store, roots)
+    manifests, names = [], {}
+    replay = core.Corpus.current_replay()
+    correction_replay, annealing_replay = replay
+    location = StartLocation(directory, None, view.identity.fingerprint, replay)
 
-    manifests = []
-    correction_replay, annealing_replay = core.Corpus.current_replay()
+    def construct(job):
+        split, problem = job
+        return _construct_problem(problem, split, view, config, counterpart, seed,
+                                  assignments_by_problem.get(_json(problem), ()),
+                                  limits, store, roots, replay, location)
+
     with ThreadPoolExecutor(max_workers=workers) as pool:
         results = pool.map(construct, problems)
         for split, payload in zip(Split, populations, strict=True):
             admitted, rejected = [], []
             for _ in payload["problems"]:
-                accepted, refused = next(results)
+                accepted, refused, written = next(results)
                 admitted.extend(accepted)
                 rejected.extend(refused)
+                names.update(written)
             digest, = payload["synthetic_manifests"]
             data = (directory / split.value.lower() / "manifest.json").read_bytes()
             if hashlib.sha256(data).digest() != codec.hex_digest(digest):
@@ -912,6 +1138,7 @@ def construct_roots(
     corpus = CorrectionCorpus(tuple(manifests))
     for manifest in corpus.manifests:
         _publish(_manifest_path(directory, manifest.split), manifest.canonical_bytes)
+    corpus._write_receipts(location, names)
     return corpus
 
 

@@ -188,7 +188,7 @@ boundRoutedSnapshot(const FrozenSpatialPnrProblem &p, const Dimensions &d) {
   ByteBound payload;
   addSelections(payload, p, d);
   payload.add(sizeof(PnrIndex), {d.nets});
-  payload.add(sizeof(SpatialFullyRoutedSnapshot::SinkPath), {d.sinks});
+  payload.add(sizeof(SpatialCandidateSnapshot::SinkPath), {d.sinks});
   // Each source-to-sink path is stored independently. A path cannot visit
   // an endpoint twice, even if many sinks share the same long prefix.
   payload.add(sizeof(PnrIndex), {d.sinks, d.endpoints});
@@ -199,7 +199,7 @@ boundRoutedSnapshot(const FrozenSpatialPnrProblem &p, const Dimensions &d) {
   if (!bytes)
     return bytes.takeError();
   ByteBound snapshot;
-  snapshot.add(sizeof(SpatialFullyRoutedSnapshot));
+  snapshot.add(sizeof(SpatialCandidateSnapshot));
   // The growing snapshot vectors can retain up to twice their logical size.
   snapshot.add(2, {*bytes});
   return snapshot.finish();

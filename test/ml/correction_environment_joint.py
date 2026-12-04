@@ -301,14 +301,28 @@ def decode_record(data, record_type=None):
     )
 
 
-def adopt(fixture, files):
-    return core.Corpus.adopt(
+def replay(fixture, files):
+    return core.Corpus.replay(
         fixture.view,
         fixture.view.identity,
         fixture.config,
         fixture.counterpart,
         core.Split.TRAIN,
         [(hashlib.sha256(data).digest(), data) for data in files],
+        decode_record,
+        fixture.store,
+        core.Corpus.current_replay(),
+    )
+
+
+def adopt(fixture, files, starts):
+    return core.Corpus.adopt(
+        fixture.view,
+        fixture.view.identity,
+        fixture.config,
+        fixture.counterpart,
+        core.Split.TRAIN,
+        [(hashlib.sha256(data).digest(), data, start) for data, start in zip(files, starts)],
         decode_record,
         fixture.store,
         core.Corpus.current_replay(),
@@ -325,23 +339,47 @@ def prepare(fixture):
     return roots
 
 
-def build(fixture, labels):
-    """Adopts Empty and RestartStart roots from encoded root files."""
-    files = [
-        encode_record(root.record(label))
-        for root, label in zip(prepare(fixture), labels)
-    ]
-    return adopt(fixture, files), [hashlib.sha256(data).digest() for data in files]
+LABELS = (core.FeasibilityLabel.UNKNOWN, core.FeasibilityLabel.WITNESS_KNOWN)
+
+
+def root_files(fixture, labels=LABELS):
+    return [encode_record(root.record(label)) for root, label in zip(prepare(fixture), labels)]
+
+
+def build(fixture, labels=LABELS):
+    """Adopts Empty and RestartStart roots from the starts their replay persists."""
+    files = root_files(fixture, labels)
+    roots = [hashlib.sha256(data).digest() for data in files]
+    replayed = replay(fixture, files)
+    return adopt(fixture, files, [replayed.root(root).start for root in roots]), roots
+
+
+def check_persisted_starts(fixture, corpus, roots):
+    """A restored start re-encodes to its bytes and resets to the replayed
+    observation; adoption refuses a start that does not restore its root."""
+    files = root_files(fixture)
+    replayed = replay(fixture, files)
+    starts = [corpus.root(root).start for root in roots]
+    assert starts == [replayed.root(root).start for root in roots]
+    for root in roots:
+        observations = [
+            snapshot(create(fixture, admitted).reset(root)[0]) for admitted in (replayed, corpus)
+        ]
+        assert same(*observations)
+    empty, restart = starts
+    for start in (restart[:-1], restart + b"\0", restart[:len(restart) // 2], empty):
+        raises(core.PreconditionError, core.Failure.MALFORMED_START,
+               lambda: adopt(fixture, files[1:], [start]))
 
 
 def check_persisted_records(fixture):
     """Adoption validates decoded records, not regenerated ones."""
     correction, annealing = core.Corpus.current_replay()
-    for replay in ((correction, ""), ("loom.spatial_pnr.correction 2.2", annealing)):
+    for descriptors in ((correction, ""), ("loom.spatial_pnr.correction 2.2", annealing)):
         raises(core.PreconditionError, core.Failure.REPLAY_DESCRIPTOR,
-               lambda: core.Corpus.adopt(
+               lambda: core.Corpus.replay(
                    fixture.view, fixture.view.identity, fixture.config,
-                   fixture.counterpart, core.Split.TRAIN, [], None, fixture.store, replay,
+                   fixture.counterpart, core.Split.TRAIN, [], None, fixture.store, descriptors,
                ))
 
     restart = prepare(fixture)[1].record(core.FeasibilityLabel.UNKNOWN)
@@ -355,7 +393,7 @@ def check_persisted_records(fixture):
          core.Failure.REPLAY_DESCRIPTOR),
     ):
         altered = json.dumps(record | {field: alter(record[field])}).encode()
-        raises(core.PreconditionError, reason, lambda: adopt(fixture, [altered]))
+        raises(core.PreconditionError, reason, lambda: replay(fixture, [altered]))
 
     class Unreadable(Exception):
         pass
@@ -364,7 +402,7 @@ def check_persisted_records(fixture):
         raise Unreadable
 
     try:
-        core.Corpus.adopt(
+        core.Corpus.replay(
             fixture.view, fixture.view.identity, fixture.config,
             fixture.counterpart, core.Split.TRAIN,
             [(hashlib.sha256(b"x").digest(), b"x")], refuse, fixture.store,
@@ -378,7 +416,7 @@ def check_persisted_records(fixture):
     for decoder, reason in ((42, core.Failure.PRECONDITION),
                             (None, core.Failure.PRECONDITION),
                             (lambda data: data, core.Failure.MALFORMED_ROOT)):
-        raises(core.PreconditionError, reason, lambda: core.Corpus.adopt(
+        raises(core.PreconditionError, reason, lambda: core.Corpus.replay(
             fixture.view, fixture.view.identity, fixture.config,
             fixture.counterpart, core.Split.TRAIN,
             [(hashlib.sha256(data).digest(), data) for data in files], decoder,
@@ -386,7 +424,7 @@ def check_persisted_records(fixture):
     raises(
         core.PreconditionError,
         core.Failure.ROOT_DIGEST,
-        lambda: core.Corpus.adopt(
+        lambda: core.Corpus.replay(
             fixture.view, fixture.view.identity, fixture.config,
             fixture.counterpart, core.Split.TRAIN,
             [(hashlib.sha256(b"y").digest(), b"x")], decode_record, fixture.store,
@@ -1158,7 +1196,7 @@ def check_fork(fixture, corpus, roots):
         def decode(data):
             fork()
             return decode_record(data)
-        core.Corpus.adopt(
+        core.Corpus.replay(
             fixture.view, fixture.view.identity, fixture.config,
             fixture.counterpart, core.Split.TRAIN,
             [(hashlib.sha256(record).digest(), record)], decode, fixture.store,
@@ -1169,7 +1207,7 @@ def check_fork(fixture, corpus, roots):
         def decode(data):
             fork()
             raise Refusal
-        core.Corpus.adopt(
+        core.Corpus.replay(
             fixture.view, fixture.view.identity, fixture.config,
             fixture.counterpart, core.Split.TRAIN,
             [(hashlib.sha256(record).digest(), record)], decode, fixture.store,
@@ -1200,7 +1238,7 @@ def check_fork_during_native_work(fixture, corpus, roots):
         return decode_record(data)
 
     adopted = {}
-    worker = threading.Thread(target=lambda: adopted.update(corpus=core.Corpus.adopt(
+    worker = threading.Thread(target=lambda: adopted.update(corpus=core.Corpus.replay(
         fixture.view, fixture.view.identity, fixture.config, fixture.counterpart,
         core.Split.TRAIN, [(hashlib.sha256(record).digest(), record)], decode,
         fixture.store, core.Corpus.current_replay())))
@@ -1284,7 +1322,7 @@ def check_fork_before_record_conversion(fixture):
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            result = outcome(lambda: core.Corpus.adopt(
+            result = outcome(lambda: core.Corpus.replay(
                 fixture.view, fixture.view.identity, fixture.config,
                 fixture.counterpart, core.Split.TRAIN,
                 [(hashlib.sha256(record).digest(), record)], decode,
@@ -1315,7 +1353,7 @@ def check_fork_in_decoded_finalizer(fixture):
         record_type = ForkingRecord if state["calls"] == 1 else None
         return decode_record(data, record_type)
 
-    result = outcome(lambda: core.Corpus.adopt(
+    result = outcome(lambda: core.Corpus.replay(
         fixture.view, fixture.view.identity, fixture.config,
         fixture.counterpart, core.Split.TRAIN,
         [(hashlib.sha256(data).digest(), data) for data in files], decode,
@@ -1392,9 +1430,8 @@ def main():
     check_owner_internal(fixture)
     check_outcomes_as_data(fixture)
     check_persisted_records(fixture)
-    corpus, roots = build(
-        fixture, (core.FeasibilityLabel.UNKNOWN, core.FeasibilityLabel.WITNESS_KNOWN)
-    )
+    corpus, roots = build(fixture)
+    check_persisted_starts(fixture, corpus, roots)
     observed = check_episodes(fixture, corpus, roots)
     check_hidden_labels(fixture, observed, roots)
     check_failures(fixture, corpus, roots)

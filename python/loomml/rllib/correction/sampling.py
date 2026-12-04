@@ -151,59 +151,116 @@ def require_resumable_sampling(saved_config, restore_config=None):
         )
 
 
-def adopt_sampling_source(identity, directory):
+class CorrectionRunFormatError(ValueError):
+    """A record from an earlier run format, which this build cannot resume or export.
+
+    No migration exists, so the only recovery is a new run.
+    """
+
+    def __init__(self, detail):
+        super().__init__(f"{detail}; start a new run")
+
+
+def _absolute_directory(directory, role):
+    if type(directory) is not str or not Path(directory).is_absolute():
+        raise ValueError(f"correction sampling requires an absolute {role} directory")
+    return directory
+
+
+def _sampling_source(identity, directory, start_directory):
+    """Check the shape of a sealed source: seal, corpus, and start directory."""
+    parse_sampling_identity(identity)
+    return (identity, _absolute_directory(directory, "corpus"),
+            _absolute_directory(start_directory, "start"))
+
+
+def saved_start_directory(config):
+    """The resolved start directory a saved run config records."""
+    start_directory = config.get("_sampling_start_directory")
+    if start_directory is None:
+        raise CorrectionRunFormatError("correction run config records no start directory")
+    return _absolute_directory(start_directory, "start")
+
+
+def saved_sampling_source(config):
+    """The sealed source a saved run config names."""
+    return _sampling_source(config.get("_sampling_seal"), config.get("_sampling_corpus_directory"),
+                            saved_start_directory(config))
+
+
+def _open_sealed_corpus(identity, directory):
+    """Read a corpus's manifests once, check them against the seal, and project Train's config."""
     binding = parse_sampling_identity(identity)
     corpus = CorrectionCorpus.open(directory)
     if corpus.digest != binding.corpus_digest:
         raise ValueError("correction sampling source differs from the sealed corpus digest")
-    manifest = corpus.manifest(Split.TRAIN)
     view = native.EnvironmentView.project(codec.decode_config(
-        codec.decode_json(manifest.canonical_bytes)["config"]
+        codec.decode_json(corpus.manifest(Split.TRAIN).canonical_bytes)["config"]
     ))
     if view.identity.fingerprint != binding.environment_fingerprint:
         raise ValueError("correction sampling source differs from the sealed environment fingerprint")
-    adopted = manifest.adopt(directory)
+    return view, corpus
+
+
+def adopt_sampling_source(identity, directory, start_directory):
+    """Restore the sealed Train starts that a receipt admits. Nothing is replayed."""
+    identity, directory, start_directory = _sampling_source(identity, directory, start_directory)
+    view, corpus = _open_sealed_corpus(identity, directory)
+    manifest = corpus.manifest(Split.TRAIN)
+    adopted = manifest.adopt(directory, start_directory)
     if view.identity != adopted.identity:
         raise ValueError("correction environment config differs from the adopted corpus")
     return view, adopted, manifest
 
 
-@dataclass(frozen=True)
-class VerifiedSource:
-    """What a process derives from one verified Train corpus."""
+# Each process caches the curriculum of a source whose manifests, root files,
+# and persisted starts match the seal.
+_sealed_curricula = {}
 
-    curriculum: CorrectionCurriculum
-    runner: RunnerFootprint
-
-
-# Each process verifies source bytes before caching what it derives from them.
-_verified_sources = {}
+# Training restores Train starts. Validation ranking and export restore
+# Validation starts, so a run's driver refuses a source missing either.
+_RUN_SPLITS = (Split.TRAIN, Split.VALIDATION)
 
 
-def register_sampling_source(identity, directory, *, environment_identity=None):
-    if type(directory) is not str or not Path(directory).is_absolute():
-        raise ValueError("correction sampling requires an absolute corpus directory")
-    view, corpus, manifest = adopt_sampling_source(identity, directory)
-    if environment_identity is not None and environment_identity != view.identity:
-        raise ValueError("correction environment config differs from the adopted corpus")
-    _verified_sources[identity, directory] = VerifiedSource(
-        CorrectionCurriculum(manifest), runner_footprint(view, corpus, manifest)
-    )
-    return manifest
+def check_sampling_source(identity, directory, start_directory, splits=(Split.TRAIN,)):
+    """Check a source's manifests, root files, and the start receipts of `splits`.
+
+    Every split is checked against the one manifest snapshot whose digest
+    matched the seal. Nothing is restored.
+    """
+    source = _sampling_source(identity, directory, start_directory)
+    view, corpus = _open_sealed_corpus(identity, directory)
+    for split in splits:
+        corpus.manifest(split).check_starts(directory, start_directory)
+    manifest = corpus.manifest(Split.TRAIN)
+    _sealed_curricula[source] = CorrectionCurriculum(manifest)
+    return view, manifest
 
 
-def runner_footprint(view, corpus, manifest):
+def check_run_source(identity, directory, start_directory):
+    """Check a run's whole source before its driver trains or resumes.
+
+    The source is re-read even if this process checked it earlier.
+    """
+    return check_sampling_source(identity, directory, start_directory, _RUN_SPLITS)
+
+
+def runner_footprint(identity, directory, start_directory):
     """The facts of a Train corpus that bound its env runners' memory.
 
     Roots of one problem share its graph up to the traversal nodes of their
-    routes, so one root per problem, the first by digest, measures it.
+    routes, so one root per problem, the first by digest, measures it. Only
+    those roots' starts are restored.
     """
+    view, corpus = _open_sealed_corpus(identity, directory)
+    manifest = corpus.manifest(Split.TRAIN)
     rows = codec.decode_json(manifest.canonical_bytes)["admitted"]
     roots = {}
     for row in sorted(rows, key=lambda row: row["root_file_sha256"]):
         roots.setdefault(codec.canonical_bytes(row["problem"]), row["root_file_sha256"])
+    adopted = manifest.adopt(directory, start_directory, roots=roots.values())
     environment = native.Environment(
-        view, corpus, native.Split.TRAIN, native.EpisodeId(0, 0, 0, 0), view.identity
+        view, adopted, native.Split.TRAIN, native.EpisodeId(0, 0, 0, 0), view.identity
     )
     nodes = {
         problem: len(environment.reset(codec.hex_digest(root))[0]["node_kind"])
@@ -226,14 +283,19 @@ def episode_steps(view, manifest):
     )
 
 
-def seal_sampling(corpus_directory, environment_config, curriculum):
+def seal_sampling(corpus_directory, environment_config, curriculum, start_directory=None):
+    """Seal a source. Starts default to the corpus directory, which the seal records."""
     if type(environment_config) is not native.ConfigBytes:
         raise TypeError("correction sampling requires native environment config bytes")
     identity = encode_sampling_identity(curriculum)
     environment_identity = native.EnvironmentView.project(environment_config).identity
     directory = str(Path(corpus_directory).resolve(strict=True))
-    manifest = register_sampling_source(identity, directory, environment_identity=environment_identity)
-    return identity, directory, manifest
+    start_directory = str(Path(
+        directory if start_directory is None else start_directory).resolve(strict=True))
+    view, manifest = check_run_source(identity, directory, start_directory)
+    if environment_identity != view.identity:
+        raise ValueError("correction environment config differs from the sealed corpus")
+    return identity, directory, start_directory, manifest
 
 
 def require_sampling_identity(config):
@@ -246,17 +308,22 @@ def require_sampling_identity(config):
     return identity
 
 
+def _config_source(config):
+    return _sampling_source(require_sampling_identity(config), config.sampling_corpus_directory,
+                            config.sampling_start_directory)
+
+
 def require_sampling_source(config):
-    identity = require_sampling_identity(config)
-    directory = config.sampling_corpus_directory
-    if type(directory) is not str or (identity, directory) not in _verified_sources:
-        register_sampling_source(identity, directory)
-    return directory
+    """Check the seal against the source's manifests, root files, and receipt once."""
+    source = _config_source(config)
+    if source not in _sealed_curricula:
+        check_sampling_source(*source)
+    return source[1]
 
 
 def require_sampling_curriculum(config):
-    directory = require_sampling_source(config)
-    return _verified_sources[config.sampling_seal, directory].curriculum
+    require_sampling_source(config)
+    return _sealed_curricula[_config_source(config)]
 
 
 def rollout_fragment(config, worker_index=1):
@@ -274,11 +341,17 @@ def rollout_fragment(config, worker_index=1):
     return fragment
 
 
+# Each process caches the env runner footprint of a source it checked.
+_runner_footprints = {}
+
+
 def runner_memory(config):
     """Ray `memory` bytes for each env runner of a sealed correction config."""
-    directory = require_sampling_source(config)
-    footprint = _verified_sources[config.sampling_seal, directory].runner
-    return RUNNER_MEMORY.reservation(footprint, rollout_fragment(config))
+    require_sampling_source(config)
+    source = _config_source(config)
+    if source not in _runner_footprints:
+        _runner_footprints[source] = runner_footprint(*source)
+    return RUNNER_MEMORY.reservation(_runner_footprints[source], rollout_fragment(config))
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,6 +360,7 @@ class TrainRunnerInputs:
 
     identity: str
     corpus_directory: str
+    start_directory: str
     cursor_handle: object
 
     def __call__(self, context):

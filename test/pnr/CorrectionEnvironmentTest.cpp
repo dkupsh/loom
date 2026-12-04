@@ -165,12 +165,12 @@ void checkReplay(const ResolvedCorrectionEnvironmentView &view,
                  const PreparedCorrectionRootHandle &root,
                  const ArtifactStore &store) {
   auto record = root->record(CorrectionFeasibilityLabel::WitnessKnown);
-  require(take(CorrectionRootCache::validate(view, view.identity(), record,
-                                             store)) == root,
+  require(take(CorrectionRootCache::process().validate(view, view.identity(),
+                                                       record, store)) == root,
           "validation reconstructed a cached root");
   const auto rejected = [&](const CorrectionRoot &altered, Failure failure) {
-    require(hasFailure(CorrectionRootCache::validate(view, view.identity(),
-                                                     altered, store),
+    require(hasFailure(CorrectionRootCache::process().validate(
+                           view, view.identity(), altered, store),
                        failure),
             "altered root did not fail with the expected typed reason");
   };
@@ -188,19 +188,19 @@ void checkReplay(const ResolvedCorrectionEnvironmentView &view,
   rejected(altered, Failure::QualityAnchor);
   auto foreign = view.identity();
   foreign.environmentDescriptor += ".changed";
-  require(
-      hasFailure(CorrectionRootCache::validate(view, foreign, record, store),
-                 Failure::FingerprintMismatch),
-      "foreign environment root record passed");
+  require(hasFailure(CorrectionRootCache::process().validate(view, foreign,
+                                                             record, store),
+                     Failure::FingerprintMismatch),
+          "foreign environment root record passed");
 }
 
 void checkReset(const ResolvedCorrectionEnvironmentView &view,
                 const ResolvedPnrConfigView &counterpart,
                 llvm::ArrayRef<CorrectionTestRootFile> files,
                 const ArtifactStore &store) {
-  const auto train = take(adoptTestCorpus(
+  const auto train = take(replayTestCorpus(
       view, counterpart, CorrectionSplit::Train, files.take_front(2), store));
-  const auto test = take(adoptTestCorpus(
+  const auto test = take(replayTestCorpus(
       view, counterpart, CorrectionSplit::Test, files.drop_front(2), store));
   const auto local = files[0].input().fileSha256;
   const auto foreign = files[2].input().fileSha256;
@@ -370,7 +370,7 @@ void checkCorrectionEnvironmentRoots(
   }};
   checkReset(view, counterpart, files, store);
   auto corpus = take(
-      adoptTestCorpus(view, counterpart, CorrectionSplit::Train, files, store));
+      replayTestCorpus(view, counterpart, CorrectionSplit::Train, files, store));
   auto env = take(CorrectionEnvironment::create(
       view, corpus, CorrectionSplit::Train, {3, 0, 0, 0}, view.identity()));
   const auto first = take(env->reset(files[0].input().fileSha256));
@@ -429,12 +429,11 @@ void checkCorrectionEnvironmentRoots(
                      Failure::CounterpartConfig),
           "AnnealingFailure accepted a counterpart with altered routing");
   require(
-      hasFailure(CorrectionCorpus::adopt(view, view.identity(),
-                                         configBytes(limitedView.config()),
-                                         configBytes(counterpart),
-                                         CorrectionSplit::Train,
-                                         CorrectionCorpusReplay::current(),
-                                         {}, {}, store),
+      hasFailure(CorrectionCorpus::adopt(
+                     view, view.identity(), configBytes(limitedView.config()),
+                     configBytes(counterpart), CorrectionSplit::Train,
+                     CorrectionCorpusReplay::current(), {}, {}, store,
+                     CorrectionRootCache::process()),
                  Failure::ConfigMismatch),
       "corpus under another exact C was admitted");
   const auto annealing = take(CorrectionRootCache::process().prepare(
@@ -444,7 +443,7 @@ void checkCorrectionEnvironmentRoots(
   require(
       annealing->facts().unplaced == 0 &&
           annealing->facts().violations[0] > 0 &&
-          take(CorrectionRootCache::validate(
+          take(CorrectionRootCache::process().validate(
               limitedView, limitedView.identity(), record, store,
               &limitedCounterpart)) == annealing,
       "ordinary annealing failure did not replay to a complete invalid root");
@@ -503,7 +502,7 @@ void checkCorrectionEnvironmentTail(const ResolvedConfig &annealingBase,
   const CorrectionTestRootFile file{
       {29}, root->record(CorrectionFeasibilityLabel::Unknown)};
   const auto corpus = take(
-      adoptTestCorpus(view, counterpart, CorrectionSplit::Train, file, store));
+      replayTestCorpus(view, counterpart, CorrectionSplit::Train, file, store));
   auto env = take(CorrectionEnvironment::create(
       view, corpus, CorrectionSplit::Train, {23, 3, 5, 29}, view.identity()));
   const auto initial = take(env->reset(file.input().fileSha256));

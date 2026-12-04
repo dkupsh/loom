@@ -80,19 +80,19 @@ struct CorrectionTestRootFile final {
   CorrectionRoot record;
 
   CorrectionAdmittedRootFile input() const {
-    return {llvm::SHA256::hash(bytes), bytes};
+    return {llvm::SHA256::hash(bytes), bytes, {}};
   }
 };
 
 inline llvm::Expected<std::shared_ptr<const CorrectionCorpus>>
-adoptTestCorpus(const ResolvedCorrectionEnvironmentView &view,
+replayTestCorpus(const ResolvedCorrectionEnvironmentView &view,
                 const ResolvedPnrConfigView &counterpart, CorrectionSplit split,
                 llvm::ArrayRef<CorrectionTestRootFile> files,
                 const ArtifactStore &store) {
   std::vector<CorrectionAdmittedRootFile> inputs;
   for (const auto &file : files)
     inputs.push_back(file.input());
-  return CorrectionCorpus::adopt(
+  return CorrectionCorpus::replay(
       view, view.identity(), configBytes(view.config()),
       configBytes(counterpart), split, CorrectionCorpusReplay::current(),
       inputs,
@@ -104,7 +104,7 @@ adoptTestCorpus(const ResolvedCorrectionEnvironmentView &view,
         return llvm::createStringError(std::errc::invalid_argument,
                                        "unrecognized test root file");
       },
-      store);
+      store, CorrectionRootCache::process());
 }
 
 void checkCorrectionEnvironmentRoots(

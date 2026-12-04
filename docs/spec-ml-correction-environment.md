@@ -511,11 +511,22 @@ After construction, the environment captures the constructed state through
 the profile's lossless
 [candidate capture](spec-pnr-provider-learned-correction.md#partial-candidate-states),
 the same mechanism that retains the provider's best complete state. During
-corpus construction, a problem job reuses its freeze and restart seeds and
-releases each prepared root after its admission decision. A
-`RestartStart` shares its unchanged seed capture. During environment
-adoption, each root is constructed at most once per process and every
-reset restores from its capture.
+corpus construction, each problem job owns a cache that retains its freeze
+and restart seeds until the job ends. It retains a prepared root only until
+the job verifies or rejects it, so verifying an admitted root replays it
+without constructing it again. A `RestartStart` shares its unchanged seed
+capture.
+
+A capture persists as a **start**: the capture's canonical encoding followed
+by the work its construction consumed. Only construction and verification,
+as [Persisted Starts](spec-ml-correction-training.md#persisted-starts)
+defines, construct a root, at most once per cache, and encode its start.
+Environment adoption never constructs a root. It freezes the root's problem,
+decodes the start, cold-recomputes the restored state's objective, and
+requires it to equal both the recorded objective and the restored run's
+incremental objective. A correction run started at the restored state must
+not end at run start. A start that does not decode or fails a check is
+refused as `MalformedStart`. Every reset restores from the adopted capture.
 
 ## Python Exposure
 
@@ -523,13 +534,20 @@ The environment follows the layering in
 [Python Boundary](spec-ml-boundary.md#python-boundary):
 
 ```text
-loomml._core.correction    problem cache, root construction, capture,
-                           correction stage, observation buffers, candidate
-                           set, reward
+loomml._core.correction    problem cache, root construction, capture and
+                           its start encoding, correction stage, observation
+                           buffers, candidate set, reward
 loomml.env.correction      gymnasium.Env over one native instance
 loomml.rllib.correction    RLlib extensions: env creator, RLModule, action
                            distribution, PPO learner, and callbacks
 ```
+
+`Corpus.replay` admits roots by constructing them and serves only
+verification. `Corpus.adopt` admits roots from their persisted starts. Both
+take an optional `RootConstruction` cache, a construction job's, and use the
+process cache otherwise. `RootConstruction.release_roots` drops the
+cache's prepared roots.
+`Corpus.root` returns an admitted root's facts, record, and encoded start.
 
 `info` carries the members listed in [Step](#step).
 

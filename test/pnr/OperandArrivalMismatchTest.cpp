@@ -3,6 +3,7 @@
 #include "CorrectionObservationTestSupport.h"
 
 #include "ADG/Builtin.h"
+#include "ADG/FuLibrary.h"
 #include "Common/BlobStore.h"
 #include "Config/ResolvedConfig.h"
 #include "Dataflow/IR/DataflowCanonicalArtifact.h"
@@ -18,11 +19,13 @@
 #include "PnR/Generator/SpatialPnrRestart.h"
 #include "PnR/MappingObjective.h"
 #include "PnR/SpatialBindingRelationModel.h"
+#include "PnR/SpatialCandidateInitializer.h"
 #include "PnR/SpatialCorrection.h"
 #include "PnR/SpatialCorrectionStart.h"
 #include "PnR/SpatialMappingMaterializer.h"
 #include "PnR/SpatialMappingWarmSeed.h"
 #include "PnR/SpatialOperandArrival.h"
+#include "PnR/SpatialOperandPairingPressure.h"
 #include "PnR/SpatialPnrStages.h"
 #include "PnR/SpatialRecurrenceTimingInternal.h"
 #include "PnR/System/SystemPnrGenerator.h"
@@ -264,7 +267,7 @@ buildLengtheningFabric(ArtifactStore &store, bool twoPlacements = false,
   return take(std::move(design).finalize()).roots().front();
 }
 
-llvm::ArrayRef<PnrIndex> sinkPath(const SpatialFullyRoutedSnapshot &snapshot,
+llvm::ArrayRef<PnrIndex> sinkPath(const SpatialCandidateSnapshot &snapshot,
                                   PnrIndex net, PnrIndex sink) {
   const auto found = llvm::find_if(snapshot.sinkPaths, [&](const auto &path) {
     return path.logicalNet == net && path.sink == sink;
@@ -357,7 +360,7 @@ void checkTaggedLengtheningDetour(
         candidate, MappingMeasureKind::OperandArrivalMismatchCycles));
   };
   const auto initialMismatch = mismatch();
-  const auto before = take(candidate.snapshotFullyRouted());
+  const auto before = take(candidate.snapshot());
   require(candidate.tagValues(first).empty(),
           "seed already selected the tagged detour");
   SpatialRestartTailScratch tail;
@@ -367,7 +370,7 @@ void checkTaggedLengtheningDetour(
   require(result.kind == SpatialRestartTailResult::Kind::Candidate,
           "tag relation violation on an optional detour failed the slot: " +
               result.diagnostic);
-  const auto after = take(candidate.snapshotFullyRouted());
+  const auto after = take(candidate.snapshot());
   for (PnrIndex sink = 0; sink < nets[first].sinks.size(); ++sink)
     require(sinkPath(after, first, sink) == sinkPath(before, first, sink),
             "declining a tagged detour changed the original tree");
@@ -431,7 +434,7 @@ void checkRouteLengthening(mlir::MLIRContext &context, ArtifactStore &store,
       positive.size() == 2,
       "lengthening fixture did not start with two early external operands: " +
           llvm::Twine(initialMismatch));
-  const auto before = take(seed.candidate->snapshotFullyRouted());
+  const auto before = take(seed.candidate->snapshot());
   auto rankBefore = take(problem->objectiveProgram().evaluate(*seed.candidate));
 
   SpatialRestartTailScratch tail;
@@ -440,7 +443,7 @@ void checkRouteLengthening(mlir::MLIRContext &context, ArtifactStore &store,
       tail.run(*seed.candidate, 0, SpatialSlotHandoff::Ordinary, accounting);
   require(result.kind == SpatialRestartTailResult::Kind::Candidate,
           "lengthening tail failed: " + result.diagnostic);
-  const auto after = take(seed.candidate->snapshotFullyRouted());
+  const auto after = take(seed.candidate->snapshot());
   auto rankAfter = take(problem->objectiveProgram().evaluate(*seed.candidate));
   llvm::outs() << "route-lengthening before=" << initialMismatch
                << " after=" << mismatch(*seed.candidate)
@@ -458,7 +461,7 @@ void checkRouteLengthening(mlir::MLIRContext &context, ArtifactStore &store,
   const auto published =
       take(take(projectFinalizedSpatialMappingWarmSeed(spatial, problem))
                .materializeCandidate());
-  require(take(published->snapshotFullyRouted()).arcPaths == after.arcPaths,
+  require(take(published->snapshot()).arcPaths == after.arcPaths,
           "ordinary generation did not publish the lengthened routes");
 
   const PnrIndex sharedNet = positive[0].first;
@@ -479,7 +482,7 @@ void checkRouteLengthening(mlir::MLIRContext &context, ArtifactStore &store,
       dataflow, tech.view(), module.view(), boundedConfig, constraints.view()));
   auto boundedSeed =
       take(createCanonicalPathFinderSpatialSeed(boundedProblem, work));
-  require(take(boundedSeed.candidate->snapshotFullyRouted()).arcPaths ==
+  require(take(boundedSeed.candidate->snapshot()).arcPaths ==
               before.arcPaths,
           "endpoint-limit fixture did not start from the same routes");
   SpatialPnrGenerationAccounting boundedWork;
@@ -487,7 +490,7 @@ void checkRouteLengthening(mlir::MLIRContext &context, ArtifactStore &store,
       *boundedSeed.candidate, 0, SpatialSlotHandoff::Ordinary, boundedWork);
   require(boundedResult.kind == SpatialRestartTailResult::Kind::Candidate,
           "endpoint work limit failed the slot: " + boundedResult.diagnostic);
-  const auto bounded = take(boundedSeed.candidate->snapshotFullyRouted());
+  const auto bounded = take(boundedSeed.candidate->snapshot());
   require(sinkPath(bounded, positive[0].first, positive[0].second) ==
                   sinkPath(after, positive[0].first, positive[0].second) &&
               sinkPath(bounded, positive[1].first, positive[1].second) ==
@@ -530,7 +533,7 @@ void checkRouteLengthening(mlir::MLIRContext &context, ArtifactStore &store,
       dataflow, tech.view(), module.view(), config, constrained.view()));
   auto constrainedSeed =
       take(createCanonicalPathFinderSpatialSeed(constrainedProblem, work));
-  require(take(constrainedSeed.candidate->snapshotFullyRouted()).arcPaths ==
+  require(take(constrainedSeed.candidate->snapshot()).arcPaths ==
               before.arcPaths,
           "the no-good changed the feasible start");
   SpatialPnrGenerationAccounting constrainedWork;
@@ -539,7 +542,7 @@ void checkRouteLengthening(mlir::MLIRContext &context, ArtifactStore &store,
                constrainedWork);
   require(constrainedResult.kind == SpatialRestartTailResult::Kind::Candidate,
           "a declined K alternative failed its slot");
-  const auto kept = take(constrainedSeed.candidate->snapshotFullyRouted());
+  const auto kept = take(constrainedSeed.candidate->snapshot());
   require(sinkPath(kept, sharedNet, positive[0].second) == oldPath &&
               sinkPath(kept, sharedNet, sharedSink) ==
                   sinkPath(before, sharedNet, sharedSink) &&
@@ -702,6 +705,191 @@ loom::fabric::FinalizedFabricRoot buildPartialJoinFabric(ArtifactStore &store) {
                 withoutTag.values().end());
   requireSuccess(core.close(egress));
   return take(std::move(design).finalize()).roots().front();
+}
+
+::dataflow::CanonicalDataflowArtifact
+buildChainedSyncs(mlir::MLIRContext &context) {
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(R"mlir(
+module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
+  dataflow.graph private @chain(%start: none, %value: i32) -> i32
+      attributes {input_segments = array<i32: 1, 0, 0>,
+                  result_segments = array<i32: 1, 0, 0>} {
+    %first:2 = dataflow.sync %start, %value : (none, i32) -> (none, i32)
+    %second:2 = dataflow.sync %first#0, %first#1 : (none, i32) -> (none, i32)
+    dataflow.graph.return values(%second#1 : i32) streams() memories()
+        complete(%second#0 : none)
+  }
+}
+)mlir",
+                                                        &context);
+  require(static_cast<bool>(module), "cannot parse chained sync Dataflow");
+  return take(::dataflow::finalizeCanonicalDataflow(*module));
+}
+
+/// A producer temporal PE fed by the module inputs drives, through a temporal
+/// switch, a consumer temporal PE whose operands share tagged ingresses.
+loom::fabric::FinalizedFabricRoot
+buildTemporalChainFabric(ArtifactStore &store) {
+  const auto bits = take(adg::PortType::bits(128));
+  const auto tagged = take(adg::PortType::taggedBits(128, 4));
+  constexpr unsigned peInputs = 5;
+  constexpr unsigned peOutputs = 4;
+  adg::DesignBuilder design(store);
+  auto core = take(design.createSpatialCore("temporal-chain",
+                                            std::vector(peInputs, tagged),
+                                            std::vector(peOutputs, tagged)));
+  const auto temporalPe = [&](const std::vector<adg::SpatialValue> &inputs) {
+    auto pe = take(core.addPe(
+        inputs, adg::PeSpec::temporal(
+                    std::vector(peInputs, bits), std::vector(peOutputs, tagged),
+                    adg::TemporalPeParameters{
+                        2, adg::FuConfigurationMode::PerInstruction,
+                        ::fabric::OperandBufferMode::PerInstruction, 2,
+                        std::nullopt})));
+    std::vector<adg::PeValue> fuInputs;
+    for (unsigned input = 0; input < peInputs; ++input)
+      fuInputs.push_back(take(pe.input(input)));
+    requireSuccess(adg::addTokenControlFu(
+        pe, fuInputs, adg::TokenControlFuParameters{128, 64}));
+    requireSuccess(pe.close());
+    std::vector<adg::SpatialValue> outputs;
+    for (unsigned output = 0; output < peOutputs; ++output)
+      outputs.push_back(take(pe.output(output)));
+    return outputs;
+  };
+  std::vector<adg::SpatialValue> inputs;
+  for (unsigned input = 0; input < peInputs; ++input)
+    inputs.push_back(take(core.input(input)));
+  const auto produced = temporalPe(inputs);
+  const std::vector<std::uint32_t> priorities{0, 1, 2, 3};
+  auto switched = take(core.addSwitch(
+      produced,
+      adg::SwitchSpec::temporal(
+          std::vector(peOutputs, tagged), std::vector(peInputs, tagged),
+          std::vector(peInputs, priorities), 8,
+          ::fabric::TemporalSwitchFixedPriority{priorities})));
+  requireSuccess(core.close(temporalPe(std::vector<adg::SpatialValue>(
+      switched.values().begin(), switched.values().end()))));
+  return take(std::move(design).finalize()).roots().front();
+}
+
+/// A placed consumer whose two operands share one tagged ingress while their
+/// producer is unplaced. A partial candidate counts operand ingress pressure
+/// only where the source is ready, so materializing its snapshot must not
+/// count the shared ingress.
+void partialOperandIngressRoundTrip(mlir::MLIRContext &context,
+                                    ArtifactStore &store) {
+  const auto artifact = buildChainedSyncs(context);
+  (void)take(::dataflow::publishCanonicalDataflow(artifact, store));
+  const auto &dataflow = artifact.view();
+  const auto fabric = buildTemporalChainFabric(store);
+  ResolvedConfig techResolved = defaultResolvedConfig();
+  techResolved.dse.techMapping.candidatePublicationLimit = 1;
+  const std::array<::dataflow::GraphRef, 1> covers = {
+      dataflow.graphs().front().ref};
+  auto generated = loom::mapping::generateTechMappings(
+      {dataflow, covers, fabric.view(),
+       take(loom::mapping::projectResolvedTechMappingConfigView(techResolved)),
+       store});
+  const auto *techCandidates =
+      std::get_if<loom::mapping::GeneratedTechMappings>(&generated);
+  require(techCandidates && techCandidates->candidates.size() == 1,
+          "chained temporal syncs did not produce one TechMapping");
+  const auto tech = take(loom::mapping::importTechMapping(
+      techCandidates->candidates.front(), store));
+  const auto empty =
+      take(loom::mapping::finalizeEmptySpatialMappingConstraintSet(
+          dataflow, tech.view(), fabric.view(), store));
+  const auto problem = take(freezeSpatialPnrProblem(
+      dataflow, tech.view(), fabric.view(),
+      take(projectResolvedSpatialPnrConfigView(
+          loom::pnr::test::buildSystemCandidateResolvedConfig())),
+      empty.view()));
+  auto candidate = take(createCanonicalSpatialCandidate(problem));
+  requireSuccess(candidate->enableUnbinding());
+
+  // The consumer's operand demands are sourced by the producer's results.
+  const auto demands = problem->ports().portDemands();
+  const auto sources = problem->transfers().logicalNetSourceBindings();
+  std::optional<PnrIndex> producer;
+  std::vector<PnrIndex> operands;
+  for (auto [ordinal, demand] : llvm::enumerate(demands)) {
+    const auto source = sources[demand.logicalNet];
+    if (source.kind == FrozenSpatialTerminalBindingKind::GraphBoundary ||
+        demands[source.index].realization == demand.realization)
+      continue;
+    producer = demands[source.index].realization;
+    operands.push_back(static_cast<PnrIndex>(ordinal));
+  }
+  require(producer && operands.size() == 2,
+          "chained syncs lost the consumer's two produced operands");
+  const auto options = problem->ports().attachmentOptions();
+  const auto domainOptions = [&](PnrIndex demand) {
+    const auto &record = demands[demand];
+    const auto placement =
+        candidate->computeBinding(record.realization).placement;
+    for (const auto &domain : problem->ports().placementDomains().slice(
+             record.placementDomainOffset, record.placementDomainCount))
+      if (domain.placement == placement)
+        return llvm::seq<PnrIndex>(domain.attachmentOptionOffset,
+                                   domain.attachmentOptionOffset +
+                                       domain.attachmentOptionCount);
+    fail("placed consumer demand has no placement domain");
+  };
+  std::optional<std::pair<PnrIndex, PnrIndex>> shared;
+  for (PnrIndex lhs : domainOptions(operands[0]))
+    for (PnrIndex rhs : domainOptions(operands[1]))
+      if (!shared && options[lhs].endpoint == options[rhs].endpoint &&
+          options[lhs].progressBoundary ==
+              loom::mapping::SpatialDurableProgressBoundaryKind::
+                  TemporalPeOperandQueue &&
+          options[rhs].progressBoundary == options[lhs].progressBoundary)
+        shared.emplace(lhs, rhs);
+  require(shared.has_value(),
+          "consumer operands have no shared tagged ingress");
+
+  SpatialCandidateScratch scratch;
+  requireSuccess(scratch.prepare(*problem));
+  auto move = take(candidate->beginMove(scratch));
+  requireSuccess(move.setPortAttachment(operands[0], shared->first));
+  requireSuccess(move.setPortAttachment(operands[1], shared->second));
+  requireSuccess(move.setComputeBinding(*producer, getInvalidPnrIndex(),
+                                        getInvalidPnrIndex()));
+  for (auto [ordinal, demand] : llvm::enumerate(demands))
+    if (demand.realization == *producer)
+      requireSuccess(move.setPortAttachment(static_cast<PnrIndex>(ordinal),
+                                            getInvalidPnrIndex()));
+  require(take(move.close()),
+          "unplacing the producer closed a handshake cycle");
+  requireSuccess(move.commit());
+
+  std::vector<PnrIndex> registerFifoTransfers(
+      problem->transfers().logicalNets().size());
+  for (PnrIndex net = 0; net < registerFifoTransfers.size(); ++net)
+    registerFifoTransfers[net] = candidate->registerFifoTransfer(net);
+  const auto everyAttachment = take(measureSpatialOperandIngressPressure(
+      *problem, candidate->portAttachmentSelections(), registerFifoTransfers));
+  llvm::outs() << "partial shared ingress ready="
+               << candidate->sharedOperandIngressPressure()
+               << " every=" << everyAttachment << '\n';
+  require(candidate->unplacedCount() == 1 &&
+              everyAttachment > candidate->sharedOperandIngressPressure(),
+          "the shared ingress of an unplaced producer was counted");
+
+  const auto partial = take(candidate->snapshot());
+  auto restored = take(SpatialCandidateState::materialize(partial));
+  std::vector<std::uint8_t> partialBytes;
+  std::vector<std::uint8_t> restoredBytes;
+  partial.encode(partialBytes);
+  take(restored->snapshot()).encode(restoredBytes);
+  require(
+      partialBytes == restoredBytes &&
+          restored->sharedOperandIngressPressure() ==
+              candidate->sharedOperandIngressPressure() &&
+          take(problem->objectiveProgram().evaluate(*restored)).codes() ==
+              take(problem->objectiveProgram().evaluate(*candidate)).codes(),
+      "materialization counted the shared ingress of an unplaced "
+      "producer");
 }
 
 void comparePartialState(const SpatialCandidateState &lhs,
@@ -988,7 +1176,25 @@ void partialCandidateWorkflow(
   requireColdObjective(original, originalExecutor);
   require(take(spatialMappingViolationsAreZero(original)),
           "unplaced realizations entered the objective's violation vector");
-  requireFailureContains(original.snapshotFullyRouted(), "incompletely routed");
+  // The partial start survives its snapshot: materialization reproduces its
+  // unbound decisions, bound sinks, objective, and canonical bytes.
+  const auto partial = take(original.snapshot());
+  auto restored = take(SpatialCandidateState::materialize(partial));
+  std::vector<std::uint8_t> partialBytes;
+  std::vector<std::uint8_t> restoredBytes;
+  partial.encode(partialBytes);
+  take(restored->snapshot()).encode(restoredBytes);
+  llvm::ArrayRef<std::uint8_t> encoded = partialBytes;
+  auto decoded = take(SpatialCandidateSnapshot::decode(problem, encoded));
+  require(encoded.empty() && partialBytes == restoredBytes &&
+              restored->unplacedCount() == 1 &&
+              restored->supportsUnbinding() &&
+              take(problem->objectiveProgram().evaluate(*restored)).codes() ==
+                  take(problem->objectiveProgram().evaluate(original))
+                      .codes() &&
+              decoded.arcPaths == partial.arcPaths,
+          "a partial candidate snapshot did not round-trip");
+  partialOperandIngressRoundTrip(context, store);
   requireFailureContains(
       finalizeSpatialMappingCandidate(original, dataflow, tech.view(),
                                       fabric.view(), empty.view(), store),

@@ -790,15 +790,16 @@ void exerciseSpatialPhysicalTagRuntimeCounterexampleNoGood(
 
   auto tagConstrainedProblem = take(pnr::freezeSpatialPnrProblem(
       dataflow, techMapping, fabric, pnrConfig, exactTagConstraint.view()));
-  auto tagConstrainedSnapshot = take(candidate.snapshotFullyRouted());
+  auto tagConstrainedSnapshot = take(candidate.snapshot());
   tagConstrainedSnapshot.problem = tagConstrainedProblem;
   auto tagConstrainedCandidate =
-      take(pnr::SpatialCandidateState::materializeFullyRouted(
+      take(pnr::SpatialCandidateState::materialize(
           tagConstrainedSnapshot));
   if (tagConstrainedCandidate->runtimeCounterexampleViolation() != 1)
     fail("warm candidate reconstruction lost an exact Physical Tag no-good "
          "violation");
-  auto tagConstrainedClone = take(tagConstrainedCandidate->cloneFullyRouted());
+  auto tagConstrainedClone = take(pnr::SpatialCandidateState::materialize(
+      take(tagConstrainedCandidate->snapshot())));
   if (tagConstrainedClone->runtimeCounterexampleViolation() != 1)
     fail("candidate cloning lost an exact Physical Tag no-good violation");
 

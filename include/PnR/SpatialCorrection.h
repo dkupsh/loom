@@ -188,7 +188,7 @@ public:
 
 private:
   struct RoutedIncumbent final {
-    std::shared_ptr<const SpatialFullyRoutedSnapshot> snapshot;
+    std::shared_ptr<const SpatialCandidateSnapshot> snapshot;
     dse::ObjectiveVector objective;
   };
   struct CompleteIncumbent final {

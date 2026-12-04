@@ -277,6 +277,11 @@ private:
   friend llvm::Expected<FinalizedTechMapping>
   importTechMapping(const ArtifactRootReference &reference,
                     const ArtifactStore &store);
+  friend llvm::Expected<FinalizedTechMapping>
+  importTechMapping(const ArtifactRootReference &reference,
+                    const ::dataflow::CanonicalDataflowProgramView &dataflow,
+                    const ::loom::fabric::FabricArtifactView &fabric,
+                    const ArtifactStore &store);
 };
 
 llvm::Expected<FinalizedTechMapping>
@@ -294,6 +299,15 @@ finalizeTechMapping(::mapping::TechOp source,
 
 llvm::Expected<FinalizedTechMapping>
 importTechMapping(const ArtifactRootReference &reference,
+                  const ArtifactStore &store);
+
+/// Imports like the store-only overload, reusing each given view whose identity
+/// the artifact binds instead of importing it again. Any other bound upstream
+/// is imported from `store`, so the result equals the store-only import.
+llvm::Expected<FinalizedTechMapping>
+importTechMapping(const ArtifactRootReference &reference,
+                  const ::dataflow::CanonicalDataflowProgramView &dataflow,
+                  const ::loom::fabric::FabricArtifactView &fabric,
                   const ArtifactStore &store);
 
 /// Rebinds an already verified Tech selection to one child Module while

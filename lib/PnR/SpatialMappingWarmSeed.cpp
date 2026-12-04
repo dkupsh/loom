@@ -1171,7 +1171,7 @@ mappedTag(const ::loom::mapping::SpatialMappingView &mapping,
 
 llvm::Error
 projectRoutesAndTags(const ::loom::mapping::SpatialMappingView &mapping,
-                     SpatialFullyRoutedSnapshot &snapshot,
+                     SpatialCandidateSnapshot &snapshot,
                      SpatialMappingWarmSeedAccounting &accounting) {
   const FrozenSpatialPnrProblem &problem = *snapshot.problem;
   const auto nets = problem.transfers().logicalNets();
@@ -1362,7 +1362,7 @@ projectFinalizedSpatialMappingWarmSeed(
       });
   accounting.relationAssignmentAttempts = roots->relationAssignmentAttempts;
 
-  SpatialFullyRoutedSnapshot projected;
+  SpatialCandidateSnapshot projected;
   projected.problem = problem;
   projected.computeBindings = std::move(*computeBindings);
   projected.memoryBindings = std::move(*memoryBindings);
@@ -1377,7 +1377,7 @@ projectFinalizedSpatialMappingWarmSeed(
   if (llvm::Error error = projectRoutesAndTags(mapping, projected, accounting))
     return std::move(error);
 
-  auto candidate = SpatialCandidateState::materializeFullyRouted(projected);
+  auto candidate = SpatialCandidateState::materialize(projected);
   if (!candidate)
     return failure<VerifiedSpatialMappingWarmSeed>(
         SpatialMappingWarmSeedFailureKind::CandidateVerificationFailed,
@@ -1410,7 +1410,7 @@ projectFinalizedSpatialMappingWarmSeed(
         SpatialMappingWarmSeedFailureKind::SelectionMismatch,
         "warm Candidate does not reproduce every parent Mapping selection");
 
-  auto canonicalSnapshot = (*candidate)->snapshotFullyRouted();
+  auto canonicalSnapshot = (*candidate)->snapshot();
   if (!canonicalSnapshot)
     return failure<VerifiedSpatialMappingWarmSeed>(
         SpatialMappingWarmSeedFailureKind::CandidateVerificationFailed,

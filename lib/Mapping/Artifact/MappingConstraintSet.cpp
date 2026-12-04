@@ -875,12 +875,18 @@ llvm::Error requirePublishedUpstreams(
   return llvm::Error::success();
 }
 
+/// A known upstream view is used when the root binds its identity; any other
+/// bound upstream is imported from `store`.
 llvm::Expected<SpatialMappingConstraintSetView>
 strictImport(const ArtifactIdentity &identity,
              const CanonicalSemanticBytes &canonicalBytes,
              const ArtifactStore &store,
              llvm::ArrayRef<SpatialMappingIdentityEqualsLiteral>
-                 importedMappingCache = {}) {
+                 importedMappingCache = {},
+             const ::dataflow::CanonicalDataflowProgramView *knownDataflow =
+                 nullptr,
+             const TechMappingView *knownTechMapping = nullptr,
+             const ::loom::fabric::FabricArtifactView *knownFabric = nullptr) {
   if (finalizeArtifactIdentity(mappingConstraintSetSchema, canonicalBytes) !=
       identity)
     return artifactContentError(
@@ -899,30 +905,43 @@ strictImport(const ArtifactIdentity &identity,
   if (!fabricIdentity)
     return artifactContentError(fabricIdentity.takeError());
 
-  ArtifactRootReference dataflowReference{
-      ::dataflow::canonicalDataflowSchema.identity.str(),
-      ::dataflow::canonicalDataflowSchema.version, *dataflowIdentity};
-  auto dataflow = ::dataflow::importCanonicalDataflow(dataflowReference, store);
-  if (!dataflow)
-    return dataflow.takeError();
-  const auto &dataflowView = dataflow->view();
+  std::optional<::dataflow::CanonicalDataflowArtifact> dataflow;
+  if (!knownDataflow || knownDataflow->identity() != *dataflowIdentity) {
+    ArtifactRootReference dataflowReference{
+        ::dataflow::canonicalDataflowSchema.identity.str(),
+        ::dataflow::canonicalDataflowSchema.version, *dataflowIdentity};
+    auto imported =
+        ::dataflow::importCanonicalDataflow(dataflowReference, store);
+    if (!imported)
+      return imported.takeError();
+    knownDataflow = &dataflow.emplace(std::move(*imported)).view();
+  }
 
-  ArtifactRootReference techMappingReference{
-      mappingArtifactSchema.identity.str(), mappingArtifactSchema.version,
-      *techMappingIdentity};
-  auto techMapping = importTechMapping(techMappingReference, store);
-  if (!techMapping)
-    return techMapping.takeError();
+  std::optional<FinalizedTechMapping> techMapping;
+  if (!knownTechMapping || knownTechMapping->identity() != *techMappingIdentity) {
+    ArtifactRootReference techMappingReference{
+        mappingArtifactSchema.identity.str(), mappingArtifactSchema.version,
+        *techMappingIdentity};
+    auto imported = importTechMapping(techMappingReference, store);
+    if (!imported)
+      return imported.takeError();
+    knownTechMapping = &techMapping.emplace(std::move(*imported)).view();
+  }
 
-  ArtifactRootReference fabricReference{
-      ::loom::fabric::fabricArtifactSchema.identity.str(),
-      ::loom::fabric::fabricArtifactSchema.version, *fabricIdentity};
-  auto fabric = ::loom::fabric::importEntireFabricRoot(fabricReference, store);
-  if (!fabric)
-    return fabric.takeError();
+  std::optional<::loom::fabric::FinalizedFabricRoot> fabric;
+  if (!knownFabric || knownFabric->identity() != *fabricIdentity) {
+    ArtifactRootReference fabricReference{
+        ::loom::fabric::fabricArtifactSchema.identity.str(),
+        ::loom::fabric::fabricArtifactSchema.version, *fabricIdentity};
+    auto imported =
+        ::loom::fabric::importEntireFabricRoot(fabricReference, store);
+    if (!imported)
+      return imported.takeError();
+    knownFabric = &fabric.emplace(std::move(*imported)).view();
+  }
 
   auto view = SpatialMappingConstraintSetView::import(
-      identity, parsed->root, dataflowView, techMapping->view(), fabric->view(),
+      identity, parsed->root, *knownDataflow, *knownTechMapping, *knownFabric,
       store, importedMappingCache);
   if (!view)
     return view.takeError();
@@ -1276,9 +1295,14 @@ finalizePromotedSpatialRuntimeCounterexampleConstraintSet(
       std::move(*view));
 }
 
-llvm::Expected<FinalizedSpatialMappingConstraintSet>
-importSpatialMappingConstraintSet(const ArtifactRootReference &reference,
-                                  const ArtifactStore &store) {
+namespace {
+
+llvm::Expected<std::pair<CanonicalSemanticBytes, SpatialMappingConstraintSetView>>
+importSpatialConstraintRoot(
+    const ArtifactRootReference &reference, const ArtifactStore &store,
+    const ::dataflow::CanonicalDataflowProgramView *knownDataflow,
+    const TechMappingView *knownTechMapping,
+    const ::loom::fabric::FabricArtifactView *knownFabric) {
   if (reference.schemaIdentity != mappingConstraintSetSchema.identity ||
       reference.schemaVersion != mappingConstraintSetSchema.version)
     return artifactContentError(
@@ -1286,11 +1310,39 @@ importSpatialMappingConstraintSet(const ArtifactRootReference &reference,
   auto canonicalBytes = store.get(reference);
   if (!canonicalBytes)
     return canonicalBytes.takeError();
-  auto view = strictImport(reference.artifact, *canonicalBytes, store);
+  auto view = strictImport(reference.artifact, *canonicalBytes, store, {},
+                           knownDataflow, knownTechMapping, knownFabric);
   if (!view)
     return view.takeError();
+  return std::pair(std::move(*canonicalBytes), std::move(*view));
+}
+
+} // namespace
+
+llvm::Expected<FinalizedSpatialMappingConstraintSet>
+importSpatialMappingConstraintSet(const ArtifactRootReference &reference,
+                                  const ArtifactStore &store) {
+  auto root =
+      importSpatialConstraintRoot(reference, store, nullptr, nullptr, nullptr);
+  if (!root)
+    return root.takeError();
   return FinalizedSpatialMappingConstraintSet(
-      reference, std::move(*canonicalBytes), std::move(*view));
+      reference, std::move(root->first), std::move(root->second));
+}
+
+llvm::Expected<FinalizedSpatialMappingConstraintSet>
+importSpatialMappingConstraintSet(
+    const ArtifactRootReference &reference,
+    const ::dataflow::CanonicalDataflowProgramView &dataflow,
+    const TechMappingView &techMapping,
+    const ::loom::fabric::FabricArtifactView &fabric,
+    const ArtifactStore &store) {
+  auto root = importSpatialConstraintRoot(reference, store, &dataflow,
+                                          &techMapping, &fabric);
+  if (!root)
+    return root.takeError();
+  return FinalizedSpatialMappingConstraintSet(
+      reference, std::move(root->first), std::move(root->second));
 }
 
 } // namespace loom::mapping

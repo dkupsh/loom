@@ -16,6 +16,7 @@ from loomml.train.corpus import CorrectionCorpus, Split, WorkloadKind
 from .bundle_export import CorrectionBundleExport, verify_correction_bundle_export
 from .cpu_scoring import ActorExportError, run_canonical_cpu_worker
 from .curriculum import CorrectionCurriculum
+from .sampling import CorrectionRunFormatError
 from .training_state import CheckpointIdentity, CheckpointProvenance
 
 
@@ -49,9 +50,38 @@ _EXHAUST = "exhaust_configured_work"
 _FIRST = "first_verified_candidate"
 
 
+def _verified_exports(exports, corpus_directory, checkpoint_store, export_store):
+    """Verify the export handoffs in the caller's process, before any worker starts.
+
+    The worker receives only verified handoffs and the corpus digest they
+    were verified against.
+    """
+    try:
+        if any(type(export) is not CorrectionBundleExport for export in exports):
+            raise CorrectionEvaluationError("evaluation requires a correction bundle export handoff")
+        corpus = CorrectionCorpus.open(Path(corpus_directory).resolve())
+        store = BlobStore(str(Path(export_store).resolve()))
+        verified = []
+        for export in exports:
+            verified.append(verify_correction_bundle_export(
+                export.identity, export_store=store,
+                checkpoint_store=str(Path(checkpoint_store).resolve()),
+                bundle_root=export.bundle_root, provenance=export.provenance,
+                corpus_digest=corpus.digest,
+            ))
+        for earlier, later in zip(verified, verified[1:]):
+            if earlier.provenance.chain[0] not in later.provenance.chain[1:]:
+                raise CorrectionEvaluationError(
+                    "Validation exports must be distinct and oldest first on one verified lineage"
+                )
+        return corpus.digest, tuple(verified)
+    except (CorrectionEvaluationError, CorrectionRunFormatError):
+        raise
+    except (OSError, KeyError, TypeError, ValueError, native.CorrectionError) as error:
+        raise CorrectionEvaluationError(str(error)) from error
+
+
 def _export_reference(export):
-    if type(export) is not CorrectionBundleExport:
-        raise CorrectionEvaluationError("evaluation requires a correction bundle export handoff")
     return {
         "export_identity": export.identity,
         "bundle_root": codec.reference(export.bundle_root),
@@ -59,6 +89,7 @@ def _export_reference(export):
             {"identity": entry.identity, "corpus_digest": entry.corpus_digest}
             for entry in export.provenance.chain
         ],
+        "start_directory": export.start_directory,
     }
 
 
@@ -68,11 +99,12 @@ def _request(exports, corpus_directory, checkpoint_store, export_store, bundle_b
         raise CorrectionEvaluationError("deadline_ms must be an unsigned 64-bit integer")
     if type(workers) is not int or not 1 <= workers < 2**32:
         raise CorrectionEvaluationError("workers must be a positive 32-bit integer")
-    return {
+    corpus_digest, exports = _verified_exports(exports, corpus_directory, checkpoint_store,
+                                               export_store)
+    return exports, {
         "exports": [_export_reference(export) for export in exports],
+        "corpus_digest": corpus_digest,
         "corpus_directory": str(Path(corpus_directory).resolve()),
-        "checkpoint_store": str(Path(checkpoint_store).resolve()),
-        "export_store": str(Path(export_store).resolve()),
         "bundle_blob_store": str(Path(bundle_blob_store).resolve()),
         "deadline_ms": deadline_ms,
         "workers": workers,
@@ -102,12 +134,14 @@ def rank_validation_checkpoints(
     The bundle roots must reside in the corpus's Artifact Store. The two
     trusted BlobStore locations come from the caller independently of the
     handoffs. The returned ranking is evidence for checkpoint selection.
+    Validation roots restore from the persisted starts of the start
+    directory the exports' checkpoint run used.
     """
     exports = tuple(exports)
     if not exports:
         raise CorrectionEvaluationError("Validation requires an exported checkpoint")
-    request = _request(exports, corpus_directory, checkpoint_store, export_store,
-                       bundle_blob_store, deadline_ms, workers)
+    exports, request = _request(exports, corpus_directory, checkpoint_store, export_store,
+                                bundle_blob_store, deadline_ms, workers)
     result, raw = _run_worker("Validation", request)
     return CorrectionValidationResult(exports[result["ranking"][0]["checkpoint_ordinal"]], raw)
 
@@ -124,32 +158,29 @@ def run_test_claim(
     mid-claim, the reservation records the attempt and the result remains
     incomplete.
     """
-    request = _request((export,), corpus_directory, checkpoint_store, export_store,
-                       bundle_blob_store, deadline_ms, workers)
+    _, request = _request((export,), corpus_directory, checkpoint_store, export_store,
+                          bundle_blob_store, deadline_ms, workers)
     request["claim_directory"] = str(Path(claim_directory).resolve())
     result, _ = _run_worker("Test", request)
     return CorrectionTestClaim(Path(result["path"]), result["digest"])
 
 
-def _verified_exports(request, corpus, artifacts):
-    store = BlobStore(request["export_store"])
-    exports = []
-    for row in request["exports"]:
-        root = codec.decode_reference(row["bundle_root"])
-        exports.append(verify_correction_bundle_export(
-            row["export_identity"], export_store=store,
-            checkpoint_store=request["checkpoint_store"], bundle_root=root,
-            provenance=CheckpointProvenance(tuple(
-                CheckpointIdentity(**entry) for entry in row["checkpoint_provenance"]
-            )),
-            corpus_digest=corpus.digest,
-        ))
-        artifacts.require_model_parameter_bundle_root(root)
-    for earlier, later in zip(exports, exports[1:]):
-        if earlier.provenance.chain[0] not in later.provenance.chain[1:]:
-            raise CorrectionEvaluationError(
-                "Validation exports must be distinct and oldest first on one verified lineage"
-            )
+def _request_exports(request, corpus, artifacts):
+    """Rebuild the handoffs the caller verified against this corpus.
+
+    Each bundle root must be present in this process's Artifact Store before
+    evaluation reserves anything.
+    """
+    if corpus.digest != request["corpus_digest"]:
+        raise CorrectionEvaluationError("corpus differs from the one its exports were verified against")
+    exports = [CorrectionBundleExport(
+        row["export_identity"], codec.decode_reference(row["bundle_root"]),
+        CheckpointProvenance(tuple(CheckpointIdentity(**entry)
+                                   for entry in row["checkpoint_provenance"])),
+        row["start_directory"],
+    ) for row in request["exports"]]
+    for export in exports:
+        artifacts.require_model_parameter_bundle_root(export.bundle_root)
     return exports
 
 
@@ -211,9 +242,9 @@ def _cut_values(model):
     return {"geometry": geometry, "burden": burden}
 
 
-def _root_diagnostics(manifest, directory, view, train, artifacts, blobs, exports):
+def _root_diagnostics(manifest, directory, starts, view, train, artifacts, blobs, exports):
     payload = codec.decode_json(manifest.canonical_bytes)
-    admitted = manifest.adopt(directory)
+    admitted = manifest.adopt(directory, starts)
     environment = native.Environment(
         view, admitted, native.Split.VALIDATION,
         native.EpisodeId(payload["corpus_seed"], 0, 0, 0), view.identity,
@@ -260,11 +291,17 @@ def _root_diagnostics(manifest, directory, view, train, artifacts, blobs, export
 
 def _validation(corpus, directory, problems, artifacts, blobs, exports, deadline_ms, workers):
     manifest = corpus.manifest(Split.VALIDATION)
+    # Every export's record carries its checkpoint run's start directory.
+    start_directories = {export.start_directory for export in exports}
+    if len(start_directories) != 1:
+        raise CorrectionEvaluationError("Validation exports name different start directories")
+    starts, = start_directories
     view, configs = _checked_configs(manifest)
     if not problems:
         raise CorrectionEvaluationError("Validation requires a nonempty problem population")
     train = CorrectionCurriculum(corpus.manifest(Split.TRAIN))
-    diagnostics = _root_diagnostics(manifest, directory, view, train, artifacts, blobs, exports)
+    diagnostics = _root_diagnostics(manifest, directory, starts, view, train, artifacts, blobs,
+                                    exports)
     ranking = []
     for index, (export, recovery) in enumerate(zip(exports, diagnostics, strict=True)):
         results = []
@@ -401,14 +438,14 @@ def _cpu_evaluation(mode):
         blobs = BlobStore(request["bundle_blob_store"])
         deadline_ms, workers = request["deadline_ms"], request["workers"]
         native.validate_spatial_deadline(deadline_ms)
-        exports = _verified_exports(request, corpus, artifacts)
+        exports = _request_exports(request, corpus, artifacts)
         problems = _problems(corpus)
         # Validation uses the Test manifest for corpus identity and split membership.
         # Test input artifacts and Validation root episodes are accessed only by
         # their respective drivers.
         if mode == "Validation":
-            result = _validation(corpus, directory, problems[Split.VALIDATION],
-                                 artifacts, blobs, exports, deadline_ms, workers)
+            result = _validation(corpus, directory, problems[Split.VALIDATION], artifacts,
+                                 blobs, exports, deadline_ms, workers)
         elif mode == "Test":
             manifest = corpus.manifest(Split.TEST)
             _, primary = _checked_configs(manifest)

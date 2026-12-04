@@ -1,5 +1,6 @@
 // loomml._core.correction: the correction environment's native boundary.
 
+#include "CoreCorrectionBoundary.h"
 #include "SpatialEvaluationPublications.h"
 
 #include "Common/ArtifactLocalReference.h"
@@ -18,6 +19,7 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/tuple.h>
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
@@ -38,265 +40,9 @@ void bindSpatialPnrOutcomes(nb::module_ &module);
 
 namespace {
 
-using namespace loom;
-using namespace loom::pnr;
-using Failure = CorrectionEnvironmentFailure;
-using Owner = InternalSpatialPnrGenerationReason;
-
-//===----------------------------------------------------------------------===//
-// Typed failures
-//===----------------------------------------------------------------------===//
-
-/// The boundary's failure discriminants. Root rejections are ordinary
-/// construction outcomes; any other operation that meets one was handed a
-/// root it may not use.
-enum class FailureFamily : std::uint8_t {
-  Precondition,
-  MalformedView,
-  FingerprintMismatch,
-  OwnerInternal,
-  ResourceExhausted,
-  ArtifactIO,
-  RootRejection,
-};
-
-FailureFamily familyOf(Failure reason) {
-  switch (reason) {
-  case Failure::Precondition:
-  case Failure::SplitMismatch:
-  case Failure::RootMembership:
-  case Failure::Distribution:
-  case Failure::EpisodeIndexExhausted:
-  case Failure::RootDigest:
-  case Failure::MalformedRoot:
-  case Failure::ProblemImport:
-    return FailureFamily::Precondition;
-  case Failure::MalformedView:
-  case Failure::PolicyContract:
-  case Failure::SlotSearch:
-  case Failure::CompletionGoal:
-  case Failure::MixedLevel:
-  case Failure::InterleavedLevels:
-  case Failure::UnweightedTemporaryViolation:
-  case Failure::ViolationCode:
-  case Failure::CounterpartConfig:
-    return FailureFamily::MalformedView;
-  case Failure::FingerprintMismatch:
-  case Failure::ConfigMismatch:
-    return FailureFamily::FingerprintMismatch;
-  case Failure::OwnerInternal:
-  case Failure::RewardCapacity:
-    return FailureFamily::OwnerInternal;
-  case Failure::ResourceExhausted:
-    return FailureFamily::ResourceExhausted;
-  case Failure::ArtifactIO:
-    return FailureFamily::ArtifactIO;
-  case Failure::ProblemRejected:
-  case Failure::RestartOrdinal:
-  case Failure::ReplayDescriptor:
-  case Failure::Objective:
-  case Failure::QualityAnchor:
-  case Failure::AssignmentKey:
-  case Failure::DuplicateAssignmentKey:
-  case Failure::AssignmentIntrinsicInvalid:
-  case Failure::AssignmentWorkLimit:
-  case Failure::AssignmentNoop:
-  case Failure::SeedProvenInfeasible:
-  case Failure::SeedRejected:
-  case Failure::SeedWorkLimit:
-  case Failure::AnnealingFeasible:
-  case Failure::UnplacedRealizations:
-  case Failure::RunStartEnding:
-    return FailureFamily::RootRejection;
-  }
-  return FailureFamily::OwnerInternal;
-}
-
-struct ExceptionTypes final {
-  PyObject *base = nullptr;
-  PyObject *precondition = nullptr;
-  PyObject *unsupportedAction = nullptr;
-  PyObject *malformedView = nullptr;
-  PyObject *fingerprintMismatch = nullptr;
-  PyObject *ownerInternal = nullptr;
-  PyObject *resourceExhausted = nullptr;
-  PyObject *artifactIO = nullptr;
-};
-
-/// Module-lifetime references, created once at import.
-ExceptionTypes exceptions;
-
-struct NativeFailure final {
-  std::optional<Failure> reason;
-  std::optional<Owner> owner;
-  std::optional<SpatialCorrectionAction> unsupported;
-  std::string message;
-};
-
-NativeFailure capture(llvm::Error error) {
-  NativeFailure failure;
-  llvm::handleAllErrors(
-      std::move(error),
-      [&](const CorrectionEnvironmentError &native) {
-        failure.reason = native.kind();
-        failure.owner = native.owner();
-        failure.message = native.message();
-      },
-      [&](const SpatialUnsupportedCorrectionAction &native) {
-        failure.unsupported = native.action();
-        failure.message = native.message();
-      },
-      [&](const llvm::ErrorInfoBase &native) {
-        failure.reason = Failure::OwnerInternal;
-        failure.message = native.message();
-      });
-  return failure;
-}
-
-PyObject *exceptionType(const NativeFailure &failure) {
-  if (failure.unsupported)
-    return exceptions.unsupportedAction;
-  switch (familyOf(*failure.reason)) {
-  case FailureFamily::Precondition:
-  case FailureFamily::RootRejection:
-    return exceptions.precondition;
-  case FailureFamily::MalformedView:
-    return exceptions.malformedView;
-  case FailureFamily::FingerprintMismatch:
-    return exceptions.fingerprintMismatch;
-  case FailureFamily::OwnerInternal:
-    return exceptions.ownerInternal;
-  case FailureFamily::ResourceExhausted:
-    return exceptions.resourceExhausted;
-  case FailureFamily::ArtifactIO:
-    return exceptions.artifactIO;
-  }
-  return exceptions.ownerInternal;
-}
-
-[[noreturn]] void raiseFailure(PyObject *type, const std::string &message,
-                               std::optional<Failure> reason,
-                               std::optional<Owner> owner = std::nullopt) {
-  nb::object error = nb::borrow(type)(message);
-  error.attr("reason") = reason ? nb::cast(*reason) : nb::none();
-  error.attr("owner") = owner ? nb::cast(*owner) : nb::none();
-  PyErr_SetObject(type, error.ptr());
-  throw nb::python_error();
-}
-
-[[noreturn]] void raiseFailure(const NativeFailure &failure) {
-  if (failure.unsupported) {
-    nb::object type = nb::borrow(exceptions.unsupportedAction);
-    nb::object error = type(failure.message);
-    error.attr("reason") = nb::none();
-    error.attr("owner") = nb::none();
-    error.attr("anchor") = failure.unsupported->anchor;
-    error.attr("value") = failure.unsupported->value;
-    PyErr_SetObject(type.ptr(), error.ptr());
-    throw nb::python_error();
-  }
-  raiseFailure(exceptionType(failure), failure.message, failure.reason,
-               failure.owner);
-}
-
-[[noreturn]] void raisePrecondition(const std::string &message) {
-  raiseFailure(exceptions.precondition, message, Failure::Precondition);
-}
-
-void check(llvm::Error error) {
-  if (error)
-    raiseFailure(capture(std::move(error)));
-}
-
-template <typename T> T take(llvm::Expected<T> value) {
-  if (!value)
-    raiseFailure(capture(value.takeError()));
-  return std::move(*value);
-}
-
-/// Native calls running without the interpreter lock. Only these can hold
-/// native locks while another thread forks.
-std::atomic<std::uint64_t> nativeCallsInFlight{0};
-
-/// Set in a child forked while native work was in flight: native locks and
-/// caches it inherited may be held by threads that do not exist in it.
-std::atomic<bool> forkedDuringNativeWork{false};
+using namespace correction;
 
 void afterForkInChild();
-
-/// Runs native work without the interpreter lock. Callbacks reacquire it.
-template <typename Work> auto unlocked(Work &&work) {
-  if (forkedDuringNativeWork.load())
-    raisePrecondition("this process forked while native correction work was "
-                      "in flight, so its native state is unusable");
-  struct InFlight final {
-    InFlight() { ++nativeCallsInFlight; }
-    ~InFlight() { --nativeCallsInFlight; }
-  } inFlight;
-  nb::gil_scoped_release release;
-  return work();
-}
-
-/// A Python exception raised by a callback crosses native code as an error
-/// and is rethrown unchanged once the native call returns.
-struct PendingException final {
-  std::exception_ptr exception;
-
-  llvm::Error hold() {
-    exception = std::current_exception();
-    return llvm::make_error<CorrectionEnvironmentError>(
-        Failure::Precondition, "a Python callback raised");
-  }
-  void discard() { exception = nullptr; }
-  void rethrow(llvm::Error error) {
-    if (!exception)
-      return check(std::move(error));
-    llvm::consumeError(std::move(error));
-    std::rethrow_exception(std::exchange(exception, nullptr));
-  }
-};
-
-//===----------------------------------------------------------------------===//
-// Values
-//===----------------------------------------------------------------------===//
-
-std::vector<std::uint8_t> bytesOf(const nb::bytes &value) {
-  const auto *data = static_cast<const std::uint8_t *>(value.data());
-  return {data, data + value.size()};
-}
-
-nb::bytes bytesOf(llvm::ArrayRef<std::uint8_t> value) {
-  return nb::bytes(value.data(), value.size());
-}
-
-std::array<std::uint8_t, 32> sha256Of(const nb::bytes &value) {
-  std::array<std::uint8_t, 32> digest;
-  if (value.size() != digest.size())
-    raisePrecondition("a digest has exactly 32 bytes");
-  std::memcpy(digest.data(), value.data(), digest.size());
-  return digest;
-}
-
-ComponentViewDigest viewDigestOf(const nb::bytes &value) {
-  return llvm::cantFail(ComponentViewDigest::fromBytes(sha256Of(value)));
-}
-
-ArtifactIdentity artifactOf(const nb::bytes &value) {
-  return llvm::cantFail(ArtifactIdentity::fromBytes(sha256Of(value)));
-}
-
-struct ConfigBytes final {
-  std::vector<std::uint8_t> descriptor;
-  std::vector<std::uint8_t> bytes;
-  ComponentViewDigest digest;
-
-  CorrectionConfigBytes view() const { return {descriptor, bytes, digest}; }
-
-  static ConfigBytes fromView(const ResolvedPnrConfigView &view) {
-    return {view.schemaDescriptorBytes().vec(), view.canonicalViewBytes().vec(),
-            view.digest()};
-  }
-};
 
 template <typename T> T takePolicy(llvm::Expected<T> value) {
   if (!value)
@@ -489,40 +235,6 @@ void verifySpatialTrace(const ArtifactRootReference &traceRef,
       publishedMappings(outcome) != llvm::ArrayRef(trace.candidates))
     throw nb::value_error("Spatial correction trace does not bind this run");
 }
-
-struct RootRecipe final {
-  CorrectionRootRecipe value;
-};
-
-/// The alternatives of CorrectionRootRecipe, in variant order.
-enum class RecipeKind : std::uint8_t {
-  Empty,
-  RestartStart,
-  AnnealingFailure,
-  Assignment,
-};
-static_assert(
-    std::variant_size_v<CorrectionRootRecipe> == 4 &&
-    std::is_same_v<std::variant_alternative_t<
-                       static_cast<std::size_t>(RecipeKind::Assignment),
-                       CorrectionRootRecipe>,
-                   CorrectionAssignment>);
-
-struct RootRecord final {
-  CorrectionRoot value;
-};
-
-struct RootRejection final {
-  Failure reason;
-};
-
-struct PreparedRoot final {
-  PreparedCorrectionRootHandle handle;
-};
-
-struct Corpus final {
-  std::shared_ptr<const CorrectionCorpus> handle;
-};
 
 //===----------------------------------------------------------------------===//
 // Observation buffers
@@ -1309,132 +1021,6 @@ void bindPolicy(nb::module_ &module) {
 }
 
 //===----------------------------------------------------------------------===//
-// Root construction and corpus adoption
-//===----------------------------------------------------------------------===//
-
-nb::object prepareRoot(CorrectionRootCache &cache,
-                       const ResolvedCorrectionEnvironmentView &view,
-                       const CorrectionProblemRef &problem,
-                       const RootRecipe &recipe, const ArtifactStore &store,
-                       const std::optional<ConfigBytes> &counterpart) {
-  std::optional<ResolvedPnrConfigView> annealing;
-  if (counterpart)
-    annealing = take(
-        unlocked([&] { return view.adoptCounterpart(counterpart->view()); }));
-  auto prepared = unlocked([&] {
-    return cache.prepare(view, problem, recipe.value, store,
-                         annealing ? &*annealing : nullptr);
-  });
-  if (!prepared) {
-    auto failure = capture(prepared.takeError());
-    if (failure.reason &&
-        familyOf(*failure.reason) == FailureFamily::RootRejection)
-      return nb::cast(RootRejection{*failure.reason});
-    raiseFailure(failure);
-  }
-  return nb::cast(PreparedRoot{std::move(*prepared)});
-}
-
-nb::object checkProblem(CorrectionRootCache &cache,
-                        const ResolvedCorrectionEnvironmentView &view,
-                        const CorrectionProblemRef &problem,
-                        const ArtifactStore &store) {
-  auto admission = take(
-      unlocked([&] { return cache.prepareProblem(view, problem, store); }));
-  const auto *rejected = std::get_if<SpatialPnrGenerationOutcome>(&admission);
-  if (!rejected)
-    return nb::none();
-  return std::visit(
-      [](const auto &failure) -> nb::object {
-        using Outcome = std::decay_t<decltype(failure)>;
-        if constexpr (std::is_same_v<Outcome, ProvenInfeasibleSpatialMapping>)
-          return nb::cast(failure.proofKind);
-        else if constexpr (std::is_same_v<Outcome, GeneratedSpatialMappings> ||
-                           std::is_same_v<Outcome,
-                                          InterruptedSpatialPnrGeneration>)
-          llvm_unreachable("unexpected uncontrolled pre-restart outcome");
-        else
-          return nb::cast(failure.reason);
-      },
-      *rejected);
-}
-
-template <typename Ref> Ref decodeAssignmentRef(const nb::bytes &value) {
-  auto decoded = loom::fabric::decodeFabricRef<Ref>(bytesOf(value));
-  if (!decoded) {
-    llvm::consumeError(decoded.takeError());
-    raisePrecondition("invalid canonical Fabric reference in assignment");
-  }
-  return std::move(*decoded);
-}
-
-Corpus adoptCorpus(const ResolvedCorrectionEnvironmentView &view,
-                   const CorrectionEnvironmentIdentity &identity,
-                   const ConfigBytes &config, const ConfigBytes &counterpart,
-                   CorrectionSplit split,
-                   const std::vector<std::pair<nb::bytes, nb::bytes>> &files,
-                   nb::object decode, const ArtifactStore &store,
-                   const std::pair<std::string, std::string> &replay) {
-  std::vector<std::vector<std::uint8_t>> contents;
-  std::vector<CorrectionAdmittedRootFile> admitted;
-  contents.reserve(files.size());
-  for (const auto &[digest, bytes] : files)
-    contents.push_back(bytesOf(bytes));
-  for (std::size_t i = 0; i != files.size(); ++i)
-    admitted.push_back({sha256Of(files[i].first), contents[i]});
-  if (!files.empty() && !PyCallable_Check(decode.ptr()))
-    raisePrecondition("a root decoder is callable");
-  PendingException pending;
-  // A decoder that forks leaves the child inside this in-flight adoption, so
-  // the child stops before any native work that may wait on inherited locks.
-  const auto forkedDuringDecode = [] {
-    return llvm::make_error<CorrectionEnvironmentError>(
-        Failure::Precondition, "the process forked during root decoding");
-  };
-  const auto decoder = [&](llvm::ArrayRef<std::uint8_t> bytes)
-      -> llvm::Expected<CorrectionRoot> {
-    nb::gil_scoped_acquire acquire;
-    std::optional<CorrectionRoot> root;
-    try {
-      // Every Python object of the call, and so every finalizer it may run,
-      // is released before the process is checked.
-      nb::object decoded = decode(bytesOf(bytes));
-      // Checked before conversion, which can itself run Python.
-      if (forkedDuringNativeWork.load())
-        return forkedDuringDecode();
-      const RootRecord *record = nullptr;
-      if (nb::try_cast(decoded, record) && record)
-        root = record->value;
-    } catch (...) {
-      if (forkedDuringNativeWork.load())
-        return forkedDuringDecode();
-      return pending.hold();
-    }
-    if (forkedDuringNativeWork.load())
-      return forkedDuringDecode();
-    if (!root)
-      return llvm::make_error<CorrectionEnvironmentError>(
-          Failure::MalformedRoot, "a root decoder returns a RootRecord");
-    return std::move(*root);
-  };
-  auto corpus = unlocked([&] {
-    return CorrectionCorpus::adopt(view, identity, config.view(),
-                                   counterpart.view(), split,
-                                   {replay.first, replay.second}, admitted,
-                                   decoder, store);
-  });
-  if (forkedDuringNativeWork.load()) {
-    if (!corpus)
-      llvm::consumeError(corpus.takeError());
-    pending.discard();
-    raisePrecondition("the process forked during corpus adoption");
-  }
-  if (!corpus)
-    pending.rethrow(corpus.takeError());
-  return Corpus{std::move(*corpus)};
-}
-
-//===----------------------------------------------------------------------===//
 // Registration
 //===----------------------------------------------------------------------===//
 
@@ -1485,6 +1071,7 @@ void bindEnums(nb::module_ &module) {
       .value("UNPLACED_REALIZATIONS", Failure::UnplacedRealizations)
       .value("RUN_START_ENDING", Failure::RunStartEnding)
       .value("MALFORMED_ROOT", Failure::MalformedRoot)
+      .value("MALFORMED_START", Failure::MalformedStart)
       .value("ROOT_DIGEST", Failure::RootDigest)
       .value("ROOT_MEMBERSHIP", Failure::RootMembership)
       .value("SPLIT_MISMATCH", Failure::SplitMismatch)
@@ -1762,293 +1349,11 @@ void bindValues(nb::module_ &module) {
              (void)take(unlocked([&] { return view.adoptCounterpart(config.view()); }));
            });
 
-  using Binding = CorrectionAssignmentBinding;
-  nb::class_<Binding>(module, "AssignmentBinding")
-      .def_static(
-          "compute",
-          [](std::uint64_t entity, nb::bytes occurrence, nb::bytes context) {
-            return Binding{
-                loom::mapping::TechComputeRealizationRef{entity},
-                CorrectionComputeValueKey{
-                    decodeAssignmentRef<loom::fabric::FabricFuOccurrenceRef>(
-                        occurrence),
-                    decodeAssignmentRef<loom::fabric::InstructionContextRef>(
-                        context)}};
-          },
-          nb::arg("entity"), nb::arg("occurrence"), nb::arg("context"))
-      .def_static(
-          "memory",
-          [](std::uint64_t entity, nb::bytes occurrence) {
-            return Binding{
-                loom::mapping::TechMemoryRealizationRef{entity},
-                decodeAssignmentRef<loom::fabric::FabricMemoryOccurrenceRef>(
-                    occurrence)};
-          },
-          nb::arg("entity"), nb::arg("occurrence"))
-      .def_prop_ro("entity",
-                   [](const Binding &binding) {
-                     return std::visit([](auto ref) { return ref.entity; },
-                                       binding.realization);
-                   })
-      .def_prop_ro(
-          "occurrence",
-          [](const Binding &binding) {
-            if (const auto *compute =
-                    std::get_if<CorrectionComputeValueKey>(&binding.value))
-              return bytesOf(
-                  loom::fabric::canonicalFabricBytes(compute->occurrence));
-            return bytesOf(loom::fabric::canonicalFabricBytes(
-                std::get<loom::fabric::FabricMemoryOccurrenceRef>(
-                    binding.value)));
-          })
-      .def_prop_ro(
-          "context",
-          [](const Binding &binding) -> nb::object {
-            if (const auto *compute =
-                    std::get_if<CorrectionComputeValueKey>(&binding.value))
-              return bytesOf(
-                  loom::fabric::canonicalFabricBytes(compute->context));
-            return nb::none();
-          })
-      .def(nb::self == nb::self);
-  nb::class_<CorrectionWitness>(module, "Witness")
-      .def_ro("reference", &CorrectionWitness::reference)
-      .def_ro("bindings", &CorrectionWitness::bindings)
-      .def_ro("anchor_bindings", &CorrectionWitness::anchorBindings);
-  nb::class_<RootRecipe>(module, "RootRecipe")
-      .def_static("empty",
-                  [](std::uint32_t ordinal) {
-                    return RootRecipe{CorrectionEmpty{ordinal}};
-                  })
-      .def_static("restart_start",
-                  [](std::uint32_t ordinal) {
-                    return RootRecipe{CorrectionRestartStart{ordinal}};
-                  })
-      .def_static("annealing_failure",
-                  [](std::uint32_t ordinal) {
-                    return RootRecipe{CorrectionAnnealingFailure{ordinal}};
-                  })
-      .def_static(
-          "assignment",
-          [](std::vector<Binding> bindings, std::uint32_t ordinal) {
-            return RootRecipe{
-                CorrectionAssignment{std::move(bindings), ordinal}};
-          },
-          nb::arg("bindings"), nb::arg("restart_ordinal"))
-      .def_prop_ro("bindings",
-                   [](const RootRecipe &recipe) {
-                     if (const auto *assignment =
-                             std::get_if<CorrectionAssignment>(&recipe.value))
-                       return assignment->bindings;
-                     return std::vector<Binding>{};
-                   })
-      .def_prop_ro("restart_ordinal",
-                   [](const RootRecipe &recipe) {
-                     return std::visit(
-                         [](const auto &value) { return value.restartOrdinal; },
-                         recipe.value);
-                   })
-      .def_prop_ro("kind",
-                   [](const RootRecipe &recipe) {
-                     return static_cast<RecipeKind>(recipe.value.index());
-                   })
-      .def("__eq__", [](const RootRecipe &a, const RootRecipe &b) {
-        return a.value == b.value;
-      });
-
-  nb::class_<CorrectionRootReplay>(module, "RootReplay")
-      .def(
-          "__init__",
-          [](CorrectionRootReplay *self, std::string spatialConfigDescriptor,
-             const nb::bytes &spatialConfigDigest, std::string freezeDescriptor,
-             std::string objectiveRegistry,
-             std::pair<std::uint32_t, std::uint32_t> objectiveRegistryVersion,
-             ArtifactRootReference physicalTimingProfile,
-             const nb::bytes &physicalTimingDigest,
-             std::string correctionDescriptor) {
-            new (self) CorrectionRootReplay{std::move(spatialConfigDescriptor),
-                                            viewDigestOf(spatialConfigDigest),
-                                            std::move(freezeDescriptor),
-                                            std::move(objectiveRegistry),
-                                            {objectiveRegistryVersion.first,
-                                             objectiveRegistryVersion.second},
-                                            std::move(physicalTimingProfile),
-                                            viewDigestOf(physicalTimingDigest),
-                                            std::move(correctionDescriptor)};
-          },
-          nb::arg("spatial_config_descriptor"),
-          nb::arg("spatial_config_digest"), nb::arg("freeze_descriptor"),
-          nb::arg("objective_registry"), nb::arg("objective_registry_version"),
-          nb::arg("physical_timing_profile"), nb::arg("physical_timing_digest"),
-          nb::arg("correction_descriptor"))
-      .def_ro("spatial_config_descriptor",
-              &CorrectionRootReplay::spatialConfigDescriptor)
-      .def_prop_ro("spatial_config_digest",
-                   [](const CorrectionRootReplay &replay) {
-                     return bytesOf(replay.spatialConfigDigest.bytes());
-                   })
-      .def_ro("freeze_descriptor", &CorrectionRootReplay::freezeDescriptor)
-      .def_ro("objective_registry", &CorrectionRootReplay::objectiveRegistry)
-      .def_prop_ro("objective_registry_version",
-                   [](const CorrectionRootReplay &replay) {
-                     return std::pair(replay.objectiveRegistryVersion.major,
-                                      replay.objectiveRegistryVersion.minor);
-                   })
-      .def_ro("physical_timing_profile",
-              &CorrectionRootReplay::physicalTimingProfile)
-      .def_prop_ro("physical_timing_digest",
-                   [](const CorrectionRootReplay &replay) {
-                     return bytesOf(replay.physicalTimingDigest.bytes());
-                   })
-      .def_ro("correction_descriptor",
-              &CorrectionRootReplay::correctionDescriptor);
-
-  // The corpus owner's codec reads and writes these fields; adoption
-  // validates every decoded record against a fresh construction.
-  nb::class_<RootRecord>(module, "RootRecord")
-      .def(
-          "__init__",
-          [](RootRecord *self, CorrectionProblemRef problem,
-             const RootRecipe &recipe, CorrectionRootReplay replay,
-             std::vector<std::uint64_t> objectiveCodes,
-             const std::vector<std::pair<std::uint64_t, std::uint64_t>>
-                 &qualityAnchor,
-             CorrectionFeasibilityLabel feasibility) {
-            std::vector<dse::ObjectiveWideValue> anchor;
-            for (const auto &[high, low] : qualityAnchor)
-              anchor.push_back({high, low});
-            new (self) RootRecord{{std::move(problem), recipe.value,
-                                   std::move(replay), std::move(objectiveCodes),
-                                   std::move(anchor), feasibility}};
-          },
-          nb::arg("problem"), nb::arg("recipe"), nb::arg("replay"),
-          nb::arg("objective_codes"), nb::arg("quality_anchor"),
-          nb::arg("feasibility"))
-      .def_prop_ro(
-          "problem",
-          [](const RootRecord &record) { return record.value.problem; })
-      .def_prop_ro("recipe",
-                   [](const RootRecord &record) {
-                     return RootRecipe{record.value.recipe};
-                   })
-      .def_prop_ro("replay",
-                   [](const RootRecord &record) { return record.value.replay; })
-      .def_prop_ro(
-          "objective_codes",
-          [](const RootRecord &record) { return record.value.objectiveCodes; })
-      .def_prop_ro(
-          "quality_anchor",
-          [](const RootRecord &record) {
-            std::vector<std::pair<std::uint64_t, std::uint64_t>> anchor;
-            for (const auto &value : record.value.qualityAnchor)
-              anchor.emplace_back(value.high, value.low);
-            return anchor;
-          })
-      .def_prop_ro("feasibility", [](const RootRecord &record) {
-        return record.value.feasibility;
-      });
-  nb::class_<RootRejection>(module, "RootRejection")
-      .def_ro("reason", &RootRejection::reason);
-  module.def(
-      "mapping_violation_keys",
-      [] {
-        std::array<std::string, resolvedPnrViolationKindCount> keys;
-        for (const auto &[kind, spelling] : mappingViolationDescriptors())
-          keys[static_cast<std::size_t>(kind)] = spelling.str();
-        return keys;
-      },
-      "Mapping violation keys indexed by their native ordinal.");
-  nb::class_<CorrectionRootFacts>(module, "RootFacts")
-      .def_ro("assignment", &CorrectionRootFacts::assignment)
-      .def_ro("anchors", &CorrectionRootFacts::anchors)
-      .def_ro("nets", &CorrectionRootFacts::nets)
-      .def_ro("unplaced", &CorrectionRootFacts::unplaced)
-      .def_ro("resident_occurrences", &CorrectionRootFacts::residentOccurrences)
-      .def_ro("occupied_resident_occurrences",
-              &CorrectionRootFacts::occupiedResidentOccurrences)
-      .def_prop_ro("violations",
-                   [](const CorrectionRootFacts &facts) {
-                     nb::dict counts;
-                     for (const auto &[kind, spelling] :
-                          mappingViolationDescriptors())
-                       counts[nb::str(spelling.data(), spelling.size())] =
-                           facts.violations[static_cast<std::size_t>(kind)];
-                     return counts;
-                   })
-      .def_ro("consumed_work", &CorrectionRootFacts::consumedWork);
-  nb::class_<PreparedRoot>(module, "PreparedRoot")
-      .def_prop_ro(
-          "facts",
-          [](const PreparedRoot &root) -> const CorrectionRootFacts & {
-            return root.handle->facts();
-          },
-          nb::rv_policy::reference_internal)
-      .def("record",
-           [](const PreparedRoot &root, CorrectionFeasibilityLabel label) {
-             return RootRecord{root.handle->record(label)};
-           });
-  nb::class_<Corpus>(module, "Corpus")
-      .def_static("adopt", &adoptCorpus, nb::arg("view"), nb::arg("identity"),
-                  nb::arg("config"), nb::arg("counterpart"), nb::arg("split"),
-                  nb::arg("files"), nb::arg("decode").none(), nb::arg("store"),
-                  nb::arg("replay"))
-      .def_static("current_replay", [] {
-        const auto replay = CorrectionCorpusReplay::current();
-        return std::pair(replay.correction.str(), replay.annealing.str());
-      })
-      .def_static("validate_replay",
-                  [](const std::pair<std::string, std::string> &replay) {
-                    check(CorrectionCorpusReplay{replay.first,
-                                                 replay.second}.validate());
-                  })
-      .def_prop_ro(
-          "identity",
-          [](const Corpus &corpus) { return corpus.handle->identity(); })
-      .def_prop_ro("split",
-                   [](const Corpus &corpus) { return corpus.handle->split(); });
   module.def("candidate_set", &candidateSet, nb::arg("observation").none(),
              nb::arg("anchor").none(),
              "The native candidate set of one anchor of an observation, such "
              "as a policy's copy, after checking the structure the native "
              "builder reads.");
-  nb::class_<CorrectionRootCache>(module, "RootConstruction")
-      .def(nb::init<>())
-      .def("prepare_root", &prepareRoot, nb::arg("view"), nb::arg("problem"),
-           nb::arg("recipe"), nb::arg("store"),
-           nb::arg("counterpart") = nb::none())
-      .def("check_problem", &checkProblem, nb::arg("view"), nb::arg("problem"),
-           nb::arg("store"))
-      .def(
-          "counterpart_witnesses",
-          [](CorrectionRootCache &cache,
-             const ResolvedCorrectionEnvironmentView &view,
-             const CorrectionProblemRef &problem, const ArtifactStore &store,
-             const ConfigBytes &counterpart) {
-            return take(unlocked(
-                [&]() -> llvm::Expected<std::vector<CorrectionWitness>> {
-                  auto config = view.adoptCounterpart(counterpart.view());
-                  if (!config)
-                    return config.takeError();
-                  return cache.counterpartWitnesses(view, problem, store,
-                                                    *config);
-                }));
-          },
-          nb::arg("view"), nb::arg("problem"), nb::arg("store"),
-          nb::arg("counterpart"));
-  module.def("construction_worker_count",
-             [](const ResolvedCorrectionEnvironmentView &view,
-                const ConfigBytes &counterpart, std::uint32_t workers,
-                std::uint64_t memoryBytes) {
-               auto config = take(unlocked(
-                   [&] { return view.adoptCounterpart(counterpart.view()); }));
-               return correctionConstructionWorkerCount(config, workers,
-                                                        memoryBytes);
-             });
-  auto process =
-      nb::cast(&CorrectionRootCache::process(), nb::rv_policy::reference);
-  for (const char *method :
-       {"prepare_root", "check_problem", "counterpart_witnesses"})
-    module.attr(method) = process.attr(method);
 }
 
 void bindEnvironment(nb::module_ &module) {
@@ -2168,12 +1473,12 @@ void bindEnvironment(nb::module_ &module) {
 /// The exception each native reason raises, and the reasons root
 /// construction returns as data, derived from the classification above.
 void bindFailureTable(nb::module_ &module) {
-  static_assert(static_cast<unsigned>(Failure::ArtifactIO) == 38,
+  static_assert(static_cast<unsigned>(Failure::ArtifactIO) == 39,
                 "bind every CorrectionEnvironmentFailure");
   nb::dict raised;
   nb::list rejections;
   nb::object members = module.attr("Failure").attr("__members__");
-  if (nb::len(members) != 39)
+  if (nb::len(members) != 40)
     throw std::runtime_error("the Failure enum binding is incomplete");
   for (nb::handle member : members.attr("values")()) {
     const auto reason = nb::cast<Failure>(member);
@@ -2218,6 +1523,7 @@ void bindCorrection(nb::module_ &core) {
     throw std::runtime_error("cannot register the fork handler");
   bindEnums(module);
   bindValues(module);
+  bindRoots(module);
   bindEnvironment(module);
   bindFailureTable(module);
   bindSpatialPnrOutcomes(module);

@@ -26,7 +26,11 @@ from loomml.rllib.correction.cursors import COMPONENT_EPISODE_CURSORS
 from loomml.rllib.correction.module import CorrectionRLModule
 from loomml.rllib.correction.outcome_targets import OUTCOME_PRIORS, outcome_priors_from_manifest
 from loomml.rllib.correction.runner import CorrectionPPO
-from loomml.rllib.correction.sampling import CorrectionCurriculumBinding, encode_sampling_identity
+from loomml.rllib.correction.sampling import (
+    CorrectionCurriculumBinding,
+    CorrectionRunFormatError,
+    encode_sampling_identity,
+)
 from loomml.rllib.correction.training_state import (
     CHECKPOINT_MANIFEST, COMPONENT_TRAINING_STATE, LEARNER_COMPONENT, MODULE_COMPONENT,
     CheckpointProvenance, CorrectionCheckpointError, checkpoint_payload_digests,
@@ -74,14 +78,15 @@ def make_validation(directory, fixture, config):
     return view
 
 
-def fixture_checkpoint(path, store, seal, weights):
+def fixture_checkpoint(path, store, seal, weights, start_directory):
     """Write a pinned RLlib payload fixture and publish its authenticated chain."""
     state = Checkpointable.STATE_FILE_NAME + ".pkl"
     module_state = RLModule.STATE_FILE_NAME + ".pkl"
     components = {
         Checkpointable.CLASS_AND_CTOR_ARGS_FILE_NAME: {
             "class": CorrectionPPO,
-            "ctor_args_and_kwargs": (({"_sampling_seal": seal},), {}),
+            "ctor_args_and_kwargs": (({"_sampling_seal": seal,
+                                       "_sampling_start_directory": str(start_directory.resolve())},), {}),
         },
         Algorithm.STATE_FILE_NAME + ".pkl": {},
         f"{COMPONENT_TRAINING_STATE}/{state}": {"sampling_identity": seal},
@@ -120,6 +125,7 @@ def main(fixture, work):
     empty_validation = validation_path.read_bytes()
     view = make_validation(directory, fixture, config)
     corpus = CorrectionCorpus.open(directory)
+    corpus.verify_starts(directory, workers=1)
     seal = encode_sampling_identity(CorrectionCurriculumBinding(
         corpus.digest, view.identity.fingerprint,
     ))
@@ -145,7 +151,7 @@ def main(fixture, work):
     export_store = BlobStore(str(export_path))
     artifact_store = native.ArtifactStore(str(artifacts))
     blob_store = BlobStore(str(blobs))
-    fixture_checkpoint(checkpoint, checkpoint_blobs, seal, module.get_state())
+    fixture_checkpoint(checkpoint, checkpoint_blobs, seal, module.get_state(), directory)
 
     def run(path=checkpoint):
         return export.export_correction_bundle(
@@ -212,6 +218,11 @@ def main(fixture, work):
     refusal("complete verified checkpoint chain", lambda: verify(provenance=CheckpointProvenance((head,))))
     refusal("cannot verify correction bundle export", lambda: verify(export_store=blob_store))
     record = codec.decode_json(export_store.get(handoff.identity, 4096))
+    assert record["start_directory"] == str(directory)
+    earlier = {key: value for key, value in record.items() if key != "start_directory"}
+    earlier["schema"] = "loom.ml.correction_bundle_export 1.0"
+    refusal("start a new run", lambda: verify(export_store.put(codec.canonical_bytes(earlier))),
+            CorrectionRunFormatError)
     record["foreign"] = True
     refusal("invalid correction bundle export record",
             lambda: verify(export_store.put(codec.canonical_bytes(record))))
@@ -239,7 +250,7 @@ def main(fixture, work):
 
 
 def _matching_checkpoint(path, store, seal, module):
-    fixture_checkpoint(path, store, seal, module.get_state())
+    fixture_checkpoint(path, store, seal, module.get_state(), path.parent / "corpus")
     return path
 
 

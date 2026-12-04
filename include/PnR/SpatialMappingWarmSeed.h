@@ -71,23 +71,23 @@ public:
   const ArtifactIdentity &parentMappingIdentity() const {
     return parentMappingIdentity_;
   }
-  const SpatialFullyRoutedSnapshot &snapshot() const { return snapshot_; }
+  const SpatialCandidateSnapshot &snapshot() const { return snapshot_; }
   const SpatialMappingWarmSeedAccounting &accounting() const {
     return accounting_;
   }
   llvm::Expected<SpatialCandidateStateHandle> materializeCandidate() const {
-    return SpatialCandidateState::materializeFullyRouted(snapshot_);
+    return SpatialCandidateState::materialize(snapshot_);
   }
 
 private:
   VerifiedSpatialMappingWarmSeed(ArtifactIdentity parentMappingIdentity,
-                                 SpatialFullyRoutedSnapshot snapshot,
+                                 SpatialCandidateSnapshot snapshot,
                                  SpatialMappingWarmSeedAccounting accounting)
       : parentMappingIdentity_(std::move(parentMappingIdentity)),
         snapshot_(std::move(snapshot)), accounting_(accounting) {}
 
   ArtifactIdentity parentMappingIdentity_;
-  SpatialFullyRoutedSnapshot snapshot_;
+  SpatialCandidateSnapshot snapshot_;
   SpatialMappingWarmSeedAccounting accounting_;
 
   friend llvm::Expected<VerifiedSpatialMappingWarmSeed>

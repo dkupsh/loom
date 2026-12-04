@@ -1140,10 +1140,15 @@ importView(const ArtifactIdentity &mappingIdentity, ::mapping::TechOp root,
       std::move(compute), std::move(memory), std::move(*residualLogicalNets)};
 }
 
+/// A known upstream view is used when the root binds its identity; any other
+/// bound upstream is imported from `store`.
 llvm::Expected<TechMappingView>
 strictImport(const ArtifactIdentity &mappingIdentity,
              const CanonicalSemanticBytes &canonicalBytes,
-             const ArtifactStore &store) {
+             const ArtifactStore &store,
+             const ::dataflow::CanonicalDataflowProgramView *knownDataflow =
+                 nullptr,
+             const ::loom::fabric::FabricArtifactView *knownFabric = nullptr) {
   if (finalizeArtifactIdentity(mappingArtifactSchema, canonicalBytes) !=
       mappingIdentity)
     return artifactContentError(
@@ -1155,26 +1160,35 @@ strictImport(const ArtifactIdentity &mappingIdentity,
   auto dataflowIdentity = decodeIdentity(parsed->root.getDataflow());
   if (!dataflowIdentity)
     return artifactContentError(dataflowIdentity.takeError());
-  ArtifactRootReference dataflowReference{
-      ::dataflow::canonicalDataflowSchema.identity.str(),
-      ::dataflow::canonicalDataflowSchema.version, *dataflowIdentity};
-  auto dataflow = ::dataflow::importCanonicalDataflow(dataflowReference, store);
-  if (!dataflow)
-    return dataflow.takeError();
-  const auto &dataflowView = dataflow->view();
+  std::optional<::dataflow::CanonicalDataflowArtifact> dataflow;
+  if (!knownDataflow || knownDataflow->identity() != *dataflowIdentity) {
+    ArtifactRootReference dataflowReference{
+        ::dataflow::canonicalDataflowSchema.identity.str(),
+        ::dataflow::canonicalDataflowSchema.version, *dataflowIdentity};
+    auto imported =
+        ::dataflow::importCanonicalDataflow(dataflowReference, store);
+    if (!imported)
+      return imported.takeError();
+    knownDataflow = &dataflow.emplace(std::move(*imported)).view();
+  }
 
   auto fabricIdentity = decodeIdentity(parsed->root.getFabric());
   if (!fabricIdentity)
     return artifactContentError(fabricIdentity.takeError());
-  ArtifactRootReference fabricReference{
-      ::loom::fabric::fabricArtifactSchema.identity.str(),
-      ::loom::fabric::fabricArtifactSchema.version, *fabricIdentity};
-  auto fabric = ::loom::fabric::importEntireFabricRoot(fabricReference, store);
-  if (!fabric)
-    return fabric.takeError();
+  std::optional<::loom::fabric::FinalizedFabricRoot> fabric;
+  if (!knownFabric || knownFabric->identity() != *fabricIdentity) {
+    ArtifactRootReference fabricReference{
+        ::loom::fabric::fabricArtifactSchema.identity.str(),
+        ::loom::fabric::fabricArtifactSchema.version, *fabricIdentity};
+    auto imported =
+        ::loom::fabric::importEntireFabricRoot(fabricReference, store);
+    if (!imported)
+      return imported.takeError();
+    knownFabric = &fabric.emplace(std::move(*imported)).view();
+  }
 
   auto view = TechMappingView::import(mappingIdentity, parsed->root,
-                                      dataflowView, fabric->view());
+                                      *knownDataflow, *knownFabric);
   if (!view)
     return artifactContentError(view.takeError());
   auto rewritten = writeCanonicalMappingAssembly(parsed->root);
@@ -1280,9 +1294,13 @@ finalizeTechMapping(::mapping::TechOp source,
                               std::move(*view));
 }
 
-llvm::Expected<FinalizedTechMapping>
-importTechMapping(const ArtifactRootReference &reference,
-                  const ArtifactStore &store) {
+namespace {
+
+llvm::Expected<std::pair<CanonicalSemanticBytes, TechMappingView>>
+importTechMappingRoot(
+    const ArtifactRootReference &reference, const ArtifactStore &store,
+    const ::dataflow::CanonicalDataflowProgramView *knownDataflow,
+    const ::loom::fabric::FabricArtifactView *knownFabric) {
   if (reference.schemaIdentity != mappingArtifactSchema.identity ||
       reference.schemaVersion != mappingArtifactSchema.version)
     return artifactContentError(
@@ -1290,11 +1308,35 @@ importTechMapping(const ArtifactRootReference &reference,
   auto canonicalBytes = store.get(reference);
   if (!canonicalBytes)
     return canonicalBytes.takeError();
-  auto view = strictImport(reference.artifact, *canonicalBytes, store);
+  auto view = strictImport(reference.artifact, *canonicalBytes, store,
+                           knownDataflow, knownFabric);
   if (!view)
     return view.takeError();
-  return FinalizedTechMapping(reference, std::move(*canonicalBytes),
-                              std::move(*view));
+  return std::pair(std::move(*canonicalBytes), std::move(*view));
+}
+
+} // namespace
+
+llvm::Expected<FinalizedTechMapping>
+importTechMapping(const ArtifactRootReference &reference,
+                  const ArtifactStore &store) {
+  auto root = importTechMappingRoot(reference, store, nullptr, nullptr);
+  if (!root)
+    return root.takeError();
+  return FinalizedTechMapping(reference, std::move(root->first),
+                              std::move(root->second));
+}
+
+llvm::Expected<FinalizedTechMapping>
+importTechMapping(const ArtifactRootReference &reference,
+                  const ::dataflow::CanonicalDataflowProgramView &dataflow,
+                  const ::loom::fabric::FabricArtifactView &fabric,
+                  const ArtifactStore &store) {
+  auto root = importTechMappingRoot(reference, store, &dataflow, &fabric);
+  if (!root)
+    return root.takeError();
+  return FinalizedTechMapping(reference, std::move(root->first),
+                              std::move(root->second));
 }
 
 llvm::Expected<FinalizedTechMapping> rebaseTechMapping(

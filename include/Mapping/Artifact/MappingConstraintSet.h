@@ -308,6 +308,13 @@ private:
   importSpatialMappingConstraintSet(const ArtifactRootReference &reference,
                                     const ArtifactStore &store);
   friend llvm::Expected<FinalizedSpatialMappingConstraintSet>
+  importSpatialMappingConstraintSet(
+      const ArtifactRootReference &reference,
+      const ::dataflow::CanonicalDataflowProgramView &dataflow,
+      const TechMappingView &techMapping,
+      const ::loom::fabric::FabricArtifactView &fabric,
+      const ArtifactStore &store);
+  friend llvm::Expected<FinalizedSpatialMappingConstraintSet>
   finalizePromotedSpatialRuntimeCounterexampleConstraintSet(
       const FinalizedSpatialMappingConstraintSet &parent,
       llvm::ArrayRef<SpatialNoGoodLiteral> literals,
@@ -420,6 +427,17 @@ finalizePromotedSpatialRuntimeCounterexampleConstraintSet(
 llvm::Expected<FinalizedSpatialMappingConstraintSet>
 importSpatialMappingConstraintSet(const ArtifactRootReference &reference,
                                   const ArtifactStore &store);
+
+/// Imports like the store-only overload, reusing each given view whose identity
+/// the artifact binds instead of importing it again. Any other bound upstream
+/// is imported from `store`, so the result equals the store-only import.
+llvm::Expected<FinalizedSpatialMappingConstraintSet>
+importSpatialMappingConstraintSet(
+    const ArtifactRootReference &reference,
+    const ::dataflow::CanonicalDataflowProgramView &dataflow,
+    const TechMappingView &techMapping,
+    const ::loom::fabric::FabricArtifactView &fabric,
+    const ArtifactStore &store);
 
 /// Independently evaluates one closed no-good literal against a sealed,
 /// base-valid SpatialMapping. This is the shared truth owner for causal-core

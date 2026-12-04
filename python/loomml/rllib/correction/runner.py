@@ -99,6 +99,7 @@ from .sampling import (
     rollout_fragment,
     runner_memory,
     sampling_identity_metadata,
+    saved_sampling_source,
     seal_sampling,
 )
 from .training_state import (
@@ -115,6 +116,7 @@ from .training_state import (
     read_saved_learner_weights,
     require_correction_checkpoint,
     require_empty_checkpoint_directory,
+    require_resume,
     resolve_checkpoint_path,
     verify_checkpoint_chain,
 )
@@ -245,7 +247,7 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
         _require_heap_retention()
         self._episode_cursors = env_creator.cursor_handle
         self._environment_view, self._corpus, manifest = adopt_sampling_source(
-            identity, env_creator.corpus_directory
+            identity, env_creator.corpus_directory, env_creator.start_directory
         )
         self.curriculum = CorrectionCurriculum(manifest)
         self._episode_steps = episode_steps(self._environment_view, manifest)
@@ -346,6 +348,10 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
 
 
 class CorrectionPPO(PPO):
+    # A snapshot that from_checkpoint or restore() verified for resume, held
+    # only until RLlib's nested restore_from_path of that snapshot.
+    _verified_load = None
+
     @classmethod
     def get_default_config(cls):
         return CorrectionPPOConfig(algo_class=cls)
@@ -353,6 +359,8 @@ class CorrectionPPO(PPO):
     @classmethod
     def default_resource_request(cls, config):
         config = cls.get_default_config().update_from_dict(config)
+        # A driver that did not seal this source checks its persisted starts
+        # before Tune places the trial.
         require_sampling_source(config)
         return super().default_resource_request(config)
 
@@ -370,7 +378,8 @@ class CorrectionPPO(PPO):
         # RLlib passes the creator only to the training runner group. The
         # live cursor handle never enters the config.
         self.env_creator = TrainRunnerInputs(
-            self.config.sampling_seal, directory, self.episode_cursors.handle
+            self.config.sampling_seal, directory, self.config.sampling_start_directory,
+            self.episode_cursors.handle,
         )
         try:
             super().setup(config)
@@ -382,25 +391,49 @@ class CorrectionPPO(PPO):
             raise
 
     @classmethod
-    def from_checkpoint(cls, path, filesystem=None, *, blob_store=None, **kwargs):
+    def from_checkpoint(cls, path, filesystem=None, *, blob_store, **kwargs):
         if isinstance(path, Checkpoint):
             path, filesystem = path.path, path.filesystem
-        config = kwargs.get("config")
-        if config is not None and not isinstance(config, dict):
-            config = config.get_state()
-        with require_correction_checkpoint(
-            path, filesystem, config=config, blob_store=blob_store, resume=True,
-        ) as verified:
-            if config is None:
-                config = verified.saved_config
-            if blob_store is not None:
-                config = {**config, "_checkpoint_blob_store": os.fspath(blob_store)}
-            kwargs["config"] = config
-            return super().from_checkpoint(str(verified.path), **kwargs)
+        # The explicit blob store is resolved once: it authenticates the
+        # snapshot, and the constructed algorithm records it.
+        blob_store = str(Path(blob_store).resolve(strict=True))
+        config = kwargs.pop("config", None)
+        with require_correction_checkpoint(path, filesystem, blob_store=blob_store) as verified:
+            # Like RLlib's from_checkpoint, construct the class the checkpoint
+            # was saved by, and only a subclass of this one.
+            algorithm_class = verified.saved_class
+            if not issubclass(algorithm_class, cls):
+                raise CorrectionCheckpointError(
+                    f"checkpoint algorithm {algorithm_class.__qualname__} is not a {cls.__qualname__}")
+            # One config, the caller's or else the saved one, prepared as the
+            # saved class's constructor prepares it, is the config the resume
+            # verification checks and the config the constructor receives.
+            prepared = algorithm_class._prepared_config(
+                verified.saved_config if config is None else config)
+            prepared.checkpoint_provenance(blob_store=blob_store)
+            verified = require_resume(verified, prepared.get_state())
+            algorithm = algorithm_class(prepared)
+            algorithm._resume_verified(verified, lambda: algorithm.restore_from_path(
+                verified.path, **kwargs))
+            return algorithm
+
+    @classmethod
+    def _prepared_config(cls, config):
+        """Translate a config dict or AlgorithmConfig with this class's
+        defaults, as RLlib's Algorithm constructor does. The constructor then
+        copies the prepared config's state unchanged."""
+        default = cls.get_default_config()
+        if isinstance(config, dict):
+            return default.from_state(config) if "class" in config else default.update_from_dict(config)
+        if isinstance(config, type(default)):
+            return default.from_state(config.get_state())
+        return default.update_from_dict(config.to_dict())
 
     def _restore_config(self):
         return {
             "_sampling_seal": self.config.sampling_seal,
+            "_sampling_corpus_directory": self.config.sampling_corpus_directory,
+            "_sampling_start_directory": self.config.sampling_start_directory,
             "num_env_runners": self.config.num_env_runners,
             "continuous_sampling": self.config.continuous_sampling,
             "_checkpoint_blob_store": self.config.checkpoint_blob_store,
@@ -416,12 +449,29 @@ class CorrectionPPO(PPO):
         with require_correction_checkpoint(
             checkpoint.path, checkpoint.filesystem, config=self._restore_config(), resume=True,
         ) as verified:
-            return super().restore(_TrainingResult(
-                checkpoint=Checkpoint.from_directory(str(verified.path)), metrics=checkpoint_path.metrics,
-            ))
+            # Trainable.restore resets the counters, then RLlib's
+            # load_checkpoint restores the snapshot through restore_from_path.
+            return self._resume_verified(verified, lambda: super(CorrectionPPO, self).restore(
+                _TrainingResult(checkpoint=Checkpoint.from_directory(str(verified.path)),
+                                metrics=checkpoint_path.metrics)))
+
+    def _resume_verified(self, verified, resume):
+        self._verified_load = verified
+        try:
+            return resume()
+        finally:
+            self._verified_load = None
 
     def restore_from_path(self, path, *, component=None, filesystem=None, **kwargs):
         path, filesystem = resolve_checkpoint_path(path, filesystem)
+        verified = self._verified_load
+        if verified is not None and component is None and path == verified.path:
+            self._verified_load = None
+            # Only a resume verification of this run's own source may feed
+            # a full restore; check that before changing any state.
+            if verified.resume_source != saved_sampling_source(self._restore_config()):
+                raise CorrectionCheckpointError("checkpoint was not verified to resume this run")
+            return self._restore_verified_checkpoint(verified, **kwargs)
         if component is not None:
             # Accept an RLlib component path when it names that component
             # under its original Algorithm checkpoint.
@@ -767,6 +817,7 @@ class CorrectionPPOConfig(PPOConfig):
         super().__init__(algo_class=algo_class or CorrectionPPO)
         self._sampling_seal = None
         self._sampling_corpus_directory = None
+        self._sampling_start_directory = None
         self._checkpoint_blob_store = None
         self.callbacks(_CORRECTION_CALLBACKS)
         self.training(
@@ -820,6 +871,10 @@ class CorrectionPPOConfig(PPOConfig):
         return self._sampling_corpus_directory
 
     @property
+    def sampling_start_directory(self):
+        return self._sampling_start_directory
+
+    @property
     def checkpoint_blob_store(self):
         return self._checkpoint_blob_store
 
@@ -845,18 +900,25 @@ class CorrectionPPOConfig(PPOConfig):
         self._checkpoint_blob_store = str(store)
         return self
 
-    def seal_sampling(self, *, corpus_directory, environment_config, curriculum):
-        """Adopt the corpus and bind the prepared curriculum before requesting resources."""
+    def seal_sampling(self, *, corpus_directory, environment_config, curriculum,
+                      start_directory=None):
+        """Check the corpus and its persisted starts and bind the prepared curriculum.
+
+        `start_directory` names where verification wrote the starts of a
+        read-only corpus; by default they live inside the corpus directory.
+        The config records the resolved absolute directory either way.
+        """
         if self.sampling_seal is not None:
             raise ValueError("correction sampling inputs are already sealed")
         rollout_fragment(self)
-        identity, directory, manifest = seal_sampling(
-            corpus_directory, environment_config, curriculum
+        identity, directory, start_directory, manifest = seal_sampling(
+            corpus_directory, environment_config, curriculum, start_directory
         )
         priors = outcome_priors_from_manifest(manifest)
         self.rl_module(model_config={**self.model_config, OUTCOME_PRIORS: priors})
         self._sampling_seal = identity
         self._sampling_corpus_directory = directory
+        self._sampling_start_directory = start_directory
         return self
 
     def get_default_learner_class(self):

@@ -9,9 +9,11 @@
 #include "PnR/SpatialPnrStages.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/Endian.h"
 
 #include <atomic>
 #include <map>
+#include <memory>
 #include <mutex>
 
 namespace loom::pnr {
@@ -74,13 +76,16 @@ template <typename Key, typename Value> class Memo final {
 public:
   template <typename Build>
   llvm::Expected<Value> get(const Key &key, Build build) {
-    Entry *entry;
+    std::shared_ptr<Entry> entry;
     {
       std::lock_guard<std::mutex> lock(mapMutex_);
-      entry = &entries_.try_emplace(key).first->second;
+      auto &slot = entries_[key];
+      if (!slot)
+        slot = std::make_shared<Entry>();
+      entry = slot;
     }
-    // Each identity is serialized independently. Unrelated problems can be
-    // prepared concurrently, and this table never erases an entry.
+    // Each identity is serialized independently, so unrelated problems can
+    // be prepared concurrently. A caller keeps its entry alive across clear.
     std::lock_guard<std::mutex> lock(entry->mutex);
     if (!entry->value) {
       auto result = build();
@@ -91,13 +96,18 @@ public:
     return *entry->value;
   }
 
+  void clear() {
+    std::lock_guard<std::mutex> lock(mapMutex_);
+    entries_.clear();
+  }
+
 private:
   struct Entry final {
     std::mutex mutex;
     std::optional<Value> value;
   };
   std::mutex mapMutex_;
-  std::map<Key, Entry> entries_;
+  std::map<Key, std::shared_ptr<Entry>> entries_;
 };
 
 struct RestartStart final {
@@ -156,14 +166,16 @@ auto withProblemInputs(const CorrectionProblemRef &problem,
   auto dataflow = ::dataflow::importCanonicalDataflow(problem.dataflow, store);
   if (!dataflow)
     return problemImportError(dataflow.takeError());
-  auto techMapping = mapping::importTechMapping(problem.techMapping, store);
-  if (!techMapping)
-    return problemImportError(techMapping.takeError());
   auto fabric = fabric::importEntireFabricRoot(problem.fabric, store);
   if (!fabric)
     return problemImportError(fabric.takeError());
-  auto constraints =
-      mapping::importSpatialMappingConstraintSet(problem.constraints, store);
+  auto techMapping = mapping::importTechMapping(
+      problem.techMapping, dataflow->view(), fabric->view(), store);
+  if (!techMapping)
+    return problemImportError(techMapping.takeError());
+  auto constraints = mapping::importSpatialMappingConstraintSet(
+      problem.constraints, dataflow->view(), techMapping->view(),
+      fabric->view(), store);
   if (!constraints)
     return problemImportError(constraints.takeError());
   auto timing = fabric::importFabricPhysicalTimingProfile(
@@ -400,32 +412,41 @@ correctionConstructionWorkerCount(const ResolvedPnrConfigView &counterpart,
 struct CorrectionRootCache::Storage final {
   Memo<ProblemKey, CorrectionProblemAdmission> problems;
   Memo<SeedKey, SeedResult> seeds;
-  std::optional<Memo<RootKey, RootResult>> roots;
+  Memo<RootKey, RootResult> roots;
   std::atomic<std::uint64_t> problemFreezes{0};
   std::atomic<std::uint64_t> rootConstructions{0};
   std::atomic<std::uint64_t> restartStartConstructions{0};
 };
 
-CorrectionRootCache::CorrectionRootCache() : CorrectionRootCache(false) {}
-
-CorrectionRootCache::CorrectionRootCache(bool retainRoots)
-    : storage_(std::make_unique<Storage>()) {
-  if (retainRoots)
-    storage_->roots.emplace();
-}
+CorrectionRootCache::CorrectionRootCache()
+    : storage_(std::make_unique<Storage>()) {}
 
 CorrectionRootCache::~CorrectionRootCache() = default;
 
 CorrectionRootCache &CorrectionRootCache::process() {
-  static CorrectionRootCache instance(true);
+  static CorrectionRootCache instance;
   return instance;
 }
+
+void CorrectionRootCache::releaseRoots() { storage_->roots.clear(); }
 
 CorrectionRoot
 PreparedCorrectionRoot::record(CorrectionFeasibilityLabel label) const {
   auto result = record_;
   result.feasibility = label;
   return result;
+}
+
+llvm::Expected<std::vector<std::uint8_t>> PreparedCorrectionRoot::start() const {
+  std::vector<std::uint8_t> bytes;
+  if (auto error = capture_.encode(bytes))
+    return ownerError(Owner::Correction, std::move(error));
+  for (const std::uint64_t consumed : facts_.consumedWork) {
+    std::uint8_t word[sizeof(consumed)];
+    llvm::support::endian::write64le(word, consumed);
+    llvm::append_range(bytes, word);
+  }
+  return bytes;
 }
 
 llvm::Expected<CorrectionProblemAdmission> CorrectionRootCache::prepareProblem(
@@ -620,9 +641,6 @@ llvm::Expected<PreparedCorrectionRootHandle> CorrectionRootCache::prepare(
          std::move(*anchor), CorrectionFeasibilityLabel::Unknown},
         std::move(*facts), view.identity(), std::move(*capture)));
   };
-  if (!storage_->roots)
-    return build();
-
   RootKey key{seedKey,
               recipe.index(),
               {},
@@ -630,7 +648,7 @@ llvm::Expected<PreparedCorrectionRootHandle> CorrectionRootCache::prepare(
                           : std::nullopt};
   for (const auto &binding : assignment)
     std::get<2>(key).emplace_back(binding.realization, binding.value);
-  auto result = storage_->roots->get(key, [&]() -> llvm::Expected<RootResult> {
+  auto result = storage_->roots.get(key, [&]() -> llvm::Expected<RootResult> {
     auto prepared = build();
     if (!prepared) {
       auto saved = CachedError::take(prepared.takeError());
@@ -656,8 +674,8 @@ llvm::Expected<PreparedCorrectionRootHandle> CorrectionRootCache::validate(
   if (!(record.replay == replayFor(view, record.problem)))
     return fail(Failure::ReplayDescriptor,
                 "recorded root replay does not match");
-  auto prepared = process().prepare(view, record.problem, record.recipe, store,
-                                    counterpart);
+  auto prepared =
+      prepare(view, record.problem, record.recipe, store, counterpart);
   if (!prepared)
     return prepared.takeError();
   if ((*prepared)->record_.objectiveCodes != record.objectiveCodes)
@@ -666,6 +684,62 @@ llvm::Expected<PreparedCorrectionRootHandle> CorrectionRootCache::validate(
     return fail(Failure::QualityAnchor,
                 "recorded root quality anchor does not match");
   return std::move(*prepared);
+}
+
+llvm::Expected<PreparedCorrectionRootHandle> CorrectionRootCache::restore(
+    const ResolvedCorrectionEnvironmentView &view,
+    const CorrectionEnvironmentIdentity &identity, const CorrectionRoot &record,
+    llvm::ArrayRef<std::uint8_t> start, const ArtifactStore &store) {
+  if (auto error = view.validateIdentity(identity))
+    return std::move(error);
+  if (!(record.replay == replayFor(view, record.problem)))
+    return fail(Failure::ReplayDescriptor,
+                "recorded root replay does not match");
+  auto admission = prepareProblem(view, record.problem, store);
+  if (!admission)
+    return admission.takeError();
+  const auto *problem = std::get_if<FrozenSpatialPnrProblemHandle>(&*admission);
+  if (!problem)
+    return fail(Failure::MalformedStart,
+                "persisted start names a problem that fails its checks");
+  const auto malformed = [](const llvm::Twine &reason) {
+    return fail(Failure::MalformedStart, "persisted start " + reason);
+  };
+
+  llvm::ArrayRef<std::uint8_t> bytes = start;
+  auto capture = SpatialCandidateCapture::decode(*problem, bytes);
+  if (!capture)
+    return malformed("does not decode: " +
+                     llvm::toString(capture.takeError()));
+  std::array<std::uint64_t, pnrWorkUnitCount> consumed;
+  if (bytes.size() != consumed.size() * sizeof(std::uint64_t))
+    return malformed("has a malformed work record");
+  for (auto [unit, value] : llvm::enumerate(consumed))
+    value = llvm::support::endian::read64le(bytes.data() +
+                                            unit * sizeof(std::uint64_t));
+
+  SpatialCorrectionRun run(restartOrdinal(record.recipe));
+  if (auto error = run.start(*capture))
+    return ownerError(Owner::Correction, std::move(error));
+  auto objective = coldObjective(run.candidate());
+  if (!objective)
+    return malformed("does not verify: " +
+                     llvm::toString(objective.takeError()));
+  if (objective->codes() != run.objective().codes())
+    return malformed("has differing cold and incremental objectives");
+  if (objective->codes() != llvm::ArrayRef(record.objectiveCodes))
+    return malformed("does not reproduce its recorded objective");
+  if (run.statistics().ending)
+    return malformed("ends at run start");
+  auto facts = rootFacts(run.candidate(), run.anchors().size(), RootWork{});
+  if (!facts)
+    return ownerError(Owner::Correction, facts.takeError());
+  facts->consumedWork = consumed;
+  auto saved = record;
+  saved.feasibility = CorrectionFeasibilityLabel::Unknown;
+  return PreparedCorrectionRootHandle(
+      new PreparedCorrectionRoot(std::move(saved), std::move(*facts),
+                                 view.identity(), std::move(*capture)));
 }
 
 CorrectionCacheStatistics CorrectionRootCache::statistics() const {

@@ -535,6 +535,12 @@ int main(int argc, char **argv) {
         .annealing.proposalsPerLevelBase = 16;
     output["limited_counterpart"] = encode(limited);
     output["limited_config"] = encode(learnedConfig(limited, 4));
+    // An AnnealingFailure root does not name its counterpart, so this
+    // counterpart admits the same root digests with different starts.
+    auto recalibrated = limited;
+    recalibrated.dse.spatialPnr.search.annealingSearch()
+        .annealing.calibrationProposalCount = 2;
+    output["recalibrated_counterpart"] = encode(recalibrated);
     auto unrepresentableCalibration = limited;
     unrepresentableCalibration.dse.spatialPnr.search.annealingSearch()
         .annealing.calibrationProposalCount =

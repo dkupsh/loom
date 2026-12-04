@@ -18,7 +18,7 @@ from .actor import script_actor
 from .distribution import CANDIDATE_SET
 from .module import CorrectionRLModule
 from .outcome_targets import OUTCOME_PRIORS, outcome_priors_from_manifest
-from .sampling import parse_sampling_identity
+from .sampling import CorrectionRunFormatError, parse_sampling_identity, saved_start_directory
 from .training_state import (
     CheckpointIdentity,
     CheckpointProvenance,
@@ -28,7 +28,8 @@ from .training_state import (
 )
 
 
-_SCHEMA = "loom.ml.correction_bundle_export 1.0"
+_SCHEMA = "loom.ml.correction_bundle_export 2.0"
+# The reader reads at most this many record bytes, so export refuses a larger record.
 _RECORD_LIMIT = 4096
 _PANEL_SIZE = 64
 _BATCH_SIZE = 8
@@ -41,20 +42,31 @@ class CorrectionBundleExportError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class CorrectionBundleExport:
-    """The content-addressed handoff to a claim consumer."""
+    """The content-addressed handoff to a claim consumer.
+
+    `start_directory` is the checkpoint run's resolved absolute start
+    directory, from which Validation restores its persisted starts.
+    """
 
     identity: str
     bundle_root: native.ArtifactRootReference
     provenance: CheckpointProvenance
+    start_directory: str
 
 
-def _record_bytes(bundle_root, checkpoint, sampling_identity):
-    return codec.canonical_bytes({
+def _record_bytes(bundle_root, checkpoint, sampling_identity, start_directory):
+    if type(start_directory) is not str or not Path(start_directory).is_absolute():
+        raise ValueError("correction bundle export requires an absolute start directory")
+    record = codec.canonical_bytes({
         "schema": _SCHEMA,
         "bundle_root": codec.reference(bundle_root),
         "checkpoint_identity": checkpoint,
         "sampling_identity": sampling_identity,
+        "start_directory": start_directory,
     })
+    if len(record) > _RECORD_LIMIT:
+        raise ValueError(f"correction bundle export record exceeds {_RECORD_LIMIT} bytes")
+    return record
 
 
 def verify_correction_bundle_export(
@@ -65,10 +77,14 @@ def verify_correction_bundle_export(
         codec.hex_digest(identity)
         raw = export_store.get(identity, _RECORD_LIMIT)
         record = codec.decode_json(raw)
+        schema = record.get("schema") if isinstance(record, dict) else None
+        if schema != _SCHEMA:
+            raise CorrectionRunFormatError(f"export record schema {schema!r} is not {_SCHEMA!r}")
         root = codec.decode_reference(record["bundle_root"])
         checkpoint = record["checkpoint_identity"]
         seal = record["sampling_identity"]
-        if raw != _record_bytes(root, checkpoint, seal):
+        start_directory = record["start_directory"]
+        if raw != _record_bytes(root, checkpoint, seal, start_directory):
             raise ValueError("invalid correction bundle export record")
         if root != bundle_root:
             raise ValueError("export record names a different bundle root")
@@ -84,7 +100,9 @@ def verify_correction_bundle_export(
         verified = verify_checkpoint_chain(store, checkpoint, seal)
         if provenance != verified:
             raise ValueError("export record requires the complete verified checkpoint chain")
-        return CorrectionBundleExport(identity, root, verified)
+        return CorrectionBundleExport(identity, root, verified, start_directory)
+    except CorrectionRunFormatError:
+        raise
     except (OSError, TypeError, KeyError, ValueError) as error:
         raise CorrectionBundleExportError(f"cannot verify correction bundle export: {error}") from error
 
@@ -122,13 +140,13 @@ def _exchange_anchor(environment, root, observation):
     return None
 
 
-def _validation_panel(directory, manifest, view, payload):
+def _validation_panel(directory, start_directory, manifest, view, payload):
     roots = sorted({codec.hex_digest(row["root_file_sha256"]) for row in payload["admitted"]})
     if len(roots) < _PANEL_SIZE:
         raise CorrectionBundleExportError(
             f"Validation manifest admits {len(roots)} roots, export requires {_PANEL_SIZE} distinct states"
         )
-    corpus = manifest.adopt(directory)
+    corpus = manifest.adopt(directory, start_directory)
     environment = native.Environment(
         view, corpus, native.Split.VALIDATION, native.EpisodeId(0, 0, 0, 0), view.identity,
     )
@@ -222,12 +240,17 @@ def export_correction_bundle(
     checkpoint, *, corpus_directory, checkpoint_store, export_store,
     artifact_store, bundle_blob_store, filesystem=None,
 ):
-    """Publish the actor and a trusted record only after Validation parity."""
+    """Publish the actor and a trusted record only after Validation parity.
+
+    Validation roots restore from the persisted starts of the checkpoint
+    run's start directory.
+    """
     directory = Path(corpus_directory)
     with require_correction_checkpoint(
         checkpoint, filesystem, blob_store=checkpoint_store,
     ) as verified:
         seal = verified.saved_config["_sampling_seal"]
+        start_directory = saved_start_directory(verified.saved_config)
         binding = parse_sampling_identity(seal)
         corpus = CorrectionCorpus.open(directory)
         if corpus.digest != binding.corpus_digest:
@@ -237,7 +260,7 @@ def export_correction_bundle(
         view = native.EnvironmentView.project(codec.decode_config(payload["config"]))
         if view.identity.fingerprint != binding.environment_fingerprint:
             raise CorrectionBundleExportError("Validation environment differs from the checkpoint fingerprint")
-        panel = _validation_panel(directory, validation, view, payload)
+        panel = _validation_panel(directory, start_directory, validation, view, payload)
 
         priors = outcome_priors_from_manifest(corpus.manifest(Split.TRAIN))
         with torch.device("cpu"):
@@ -255,8 +278,11 @@ def export_correction_bundle(
     adopted = native.adopt_policy(archive)
     _check_parity(module, adopted, panel)
     bundle_root = adopted.publish(artifact_store, bundle_blob_store)
-    record = _record_bytes(bundle_root, provenance.checkpoint_identity, seal)
+    try:
+        record = _record_bytes(bundle_root, provenance.checkpoint_identity, seal, start_directory)
+    except ValueError as error:
+        raise CorrectionBundleExportError(f"cannot record correction bundle export: {error}") from error
     identity = sha256(record).hexdigest()
     if export_store.put(record) != identity:
         raise CorrectionBundleExportError("BlobStore returned a different export record identity")
-    return CorrectionBundleExport(identity, bundle_root, provenance)
+    return CorrectionBundleExport(identity, bundle_root, provenance, start_directory)

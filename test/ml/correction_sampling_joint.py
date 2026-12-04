@@ -114,9 +114,11 @@ from loomml.rllib.correction.training_state import (
     MODULE_COMPONENT,
     CorrectionCheckpointError,
     learner_weights_digest,
+    optimizer_state_digest,
     require_correction_checkpoint,
 )
 from loomml.train import _corpus_codec as codec
+from loomml.train import corpus as corpus_module
 from loomml.train.corpus import CorrectionCorpus, CorrectionCorpusManifest, Split, read_correction_root
 
 
@@ -130,7 +132,7 @@ EPISODE_SLOT = "episode_slot"
 REFILL_DEADLINE_S = 60
 
 
-def prepare_corpus(directory, fixture):
+def prepare_corpus(directory, fixture, start_directory=None):
     store = directory / "artifact-store"
     roots = directory / "roots"
     roots.mkdir(parents=True)
@@ -183,16 +185,29 @@ def prepare_corpus(directory, fixture):
             "problems": [{"problem": row["problem"]} for row in rows],
         }))
     corpus = CorrectionCorpus.open(directory)
+    # Its roots were prepared in this process, so verification replays none.
+    corpus.verify_starts(directory, workers=1, start_directory=start_directory)
     binding = CorrectionCurriculumBinding(corpus.digest, view.identity.fingerprint)
     return config, codec.decode_config(fixture_data["unbounded_config"]), binding, tuple(
         bytes.fromhex(row["root_file_sha256"]) for row in admitted
     )
 
 
+def starts_of(directory):
+    """The explicit start directory this test verifies its corpus into."""
+    return directory.parent / f"{directory.name}-starts"
+
+
+def start_receipt(directory, split=Split.TRAIN):
+    digest = CorrectionCorpus.open(directory).manifest(split).digest
+    receipt, = starts_of(directory).glob(f"*/{digest}.json")
+    return receipt
+
+
 def choose_run_seed(directory, config, roots):
     view = native.EnvironmentView.project(config)
     manifest = CorrectionCorpus.open(directory).manifest(Split.TRAIN)
-    corpus = manifest.adopt(directory)
+    corpus = manifest.adopt(directory, starts_of(directory))
     curriculum = CorrectionCurriculum(manifest)
     def draw_sequence(seed, stage, *, start=0, count=20):
         probe = native.Environment(
@@ -349,7 +364,10 @@ def runner_reservations(algo, state):
     @ray.remote(num_cpus=0)
     def placement_in_trial(state):
         # A trial process derives placement from the saved config alone.
-        with patch.object(sampling, "_verified_sources", {}):
+        with (
+            patch.object(sampling, "_sealed_curricula", {}),
+            patch.object(sampling, "_runner_footprints", {}),
+        ):
             bundles = CorrectionPPO.default_resource_request(state).bundles
         return {bundle["memory"] for bundle in bundles if "memory" in bundle}
 
@@ -409,6 +427,28 @@ class AuditLearner(CorrectionPPOTorchLearner):
             )
 
 
+class SavedCorrectionPPO(CorrectionPPO):
+    """RLlib's Algorithm constructor, with defaults that differ from its base's."""
+
+    @classmethod
+    def get_default_config(cls):
+        return super().get_default_config().env_runners(num_env_runners=1)
+
+
+class SiblingCorrectionPPO(CorrectionPPO):
+    pass
+
+
+class CustomInitCorrectionPPO(SavedCorrectionPPO):
+    def __init__(self, config=None, **kwargs):
+        super().__init__(config, **kwargs)
+
+
+class CustomNewCorrectionPPO(SavedCorrectionPPO):
+    def __new__(cls, *args, **kwargs):
+        return super().__new__(cls)
+
+
 def expect_refusal(call, error_type=ValueError):
     try:
         call()
@@ -432,7 +472,8 @@ class UnpicklableFilter:
 def check_seal(config, directory, environment_config, other_config, binding):
     def seal(target, env_config=environment_config, curriculum=binding):
         return target.seal_sampling(
-            corpus_directory=directory, environment_config=env_config, curriculum=curriculum
+            corpus_directory=directory, environment_config=env_config, curriculum=curriculum,
+            start_directory=starts_of(directory),
         )
 
     gpu_config = config.copy().learners(num_gpus_per_learner=1)
@@ -758,7 +799,8 @@ def main(fixture, scratch):
     check_continuous_dispatch()
     fd = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        native_config, other_config, binding, roots = prepare_corpus(scratch / "corpus", fixture)
+        native_config, other_config, binding, roots = prepare_corpus(
+            scratch / "corpus", fixture, starts_of(scratch / "corpus"))
         ray.init(
             address="local", num_cpus=3, num_gpus=0, object_store_memory=100 * 1024 * 1024,
             include_dashboard=False, _temp_dir=f"/proc/{os.getpid()}/fd/{fd}/ray",
@@ -791,7 +833,7 @@ def check_training(scratch, native_config, other_config, binding, roots):
     storage = StorageContext(
         storage_path=str(scratch), experiment_dir_name="correction", trial_dir_name="cpu"
     )
-    algo = CorrectionPPO(config=config, storage=storage)
+    algo = SavedCorrectionPPO(config=config, storage=storage)
     reserved = sampling.runner_memory(config)
     try:
         assert runner_reservations(algo, config.to_dict()) == ({reserved}, {reserved})
@@ -867,18 +909,63 @@ def check_training(scratch, native_config, other_config, binding, roots):
         })
         check_checkpoint_authentication(algo, Path(checkpoint))
         check_reporting(algo, scratch / "corpus", roots[0])
+        check_source_verification(config, scratch / "corpus", roots[0])
         weights = algo.learner_group.get_weights()[DEFAULT_MODULE_ID]
         iteration = algo.training_iteration
         check_failed_learner_restore(algo, checkpoint)
+        # A successful restore clears the failed-restore flag. Then move the
+        # curriculum window away from the checkpoint's, so a refused resume
+        # that installed any saved state would change it.
+        algo.restore_from_path(checkpoint)
+        assert not algo._checkpoint_restore_failed
+        curriculum = algo.curriculum_state.get_state()
+        moved = [not success for success in curriculum["window"]] or [True]
+        algo.curriculum_state.set_state({**curriculum, "window": moved})
+        # Tune's Trainable.restore would reset this counter.
+        assert algo.iteration > 0
+        for resume in (lambda: algo.restore_from_path(checkpoint),
+                       lambda: algo.restore(str(checkpoint))):
+            check_resume_receipts(scratch / "corpus", resume, lambda: live_state(algo))
+        checked_once(lambda: algo.restore(str(checkpoint)))
+        checked_once(lambda: algo.restore_from_path(checkpoint))
+        check_constructor_contract(algo, scratch / "constructor_shapes", blob_store)
     finally:
         algo.stop()
 
     with patch("ray.tune.trainable.trainable.DEFAULT_STORAGE_PATH", str(scratch / "resumed")), patch.object(
-        sampling, "_verified_sources", {}
+        sampling, "_sealed_curricula", {}
     ):
-        resumed = CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store)
+        # A standalone restore checks the saved source's starts before it
+        # constructs the algorithm and RLlib builds runners, which would
+        # hide a runner's refusal.
+        with patch.object(CorrectionPPO, "setup",
+                          side_effect=AssertionError("constructed before its source check")):
+            check_resume_receipts(scratch / "corpus", lambda: CorrectionPPO.from_checkpoint(
+                checkpoint, blob_store=blob_store))
+            # Like RLlib, it constructs only a subclass of the class it is
+            # called on.
+            assert "SavedCorrectionPPO is not a SiblingCorrectionPPO" in expect_refusal(
+                lambda: SiblingCorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store),
+                CorrectionCheckpointError,
+            )
+            check_refused_configs(checkpoint, blob_store, config)
+        check_prepared_configs(checkpoint, blob_store, config)
+        # Without a caller config it resumes the saved one, and every caller
+        # keyword reaches the restore.
+        restored = []
+        restore_from_path = SavedCorrectionPPO.restore_from_path
+
+        def restore_with_option(self, path, *, restore_option=None, **kwargs):
+            restored.append(restore_option)
+            return restore_from_path(self, path, **kwargs)
+
+        with patch.object(SavedCorrectionPPO, "restore_from_path", restore_with_option):
+            resumed = checked_once(lambda: CorrectionPPO.from_checkpoint(
+                checkpoint, blob_store=blob_store, restore_option="reached"))
     try:
         assert runner_reservations(resumed, config.to_dict()) == ({reserved}, {reserved})
+        assert type(resumed) is SavedCorrectionPPO and restored == ["reached"]
+        assert Path(resumed.config.checkpoint_blob_store) == blob_store.resolve()
         assert resumed.training_iteration == iteration
         assert resumed.episode_cursors.get_state() == cursor_state[COMPONENT_EPISODE_CURSORS]
         assert resumed.curriculum_state.get_state() == curriculum_state
@@ -936,6 +1023,7 @@ def check_checkpoint_refuses_other_corpus(config, native_config, checkpoint, sto
         path.write_bytes(codec.canonical_bytes(manifest))
     expected = sampling.parse_sampling_identity(config.sampling_seal)
     corpus = CorrectionCorpus.open(directory)
+    corpus.verify_starts(directory, workers=1)
     other_config = config.copy().learners(num_learners=0)
     other_config._sampling_seal = None
     other_config.seal_sampling(
@@ -1058,33 +1146,36 @@ def check_checkpoint_authentication(algo, checkpoint):
         "corpus_digest": foreign_digest,
     }))
 
-    def refuse_before_decode(reason):
+    def refuse_before_decode(reason, unconfigured_reason=None):
+        """`unconfigured_reason` is from_checkpoint's, which authenticates the
+        snapshot before it prepares any run config."""
         with patch.object(pickle, "load", side_effect=AssertionError("decoded before authentication")) as load:
             calls = (
-                lambda: algo.restore_from_path(checkpoint),
-                lambda: algo.restore(str(checkpoint)),
-                lambda: CorrectionPPO.from_checkpoint(
+                (lambda: algo.restore_from_path(checkpoint), reason),
+                (lambda: algo.restore(str(checkpoint)), reason),
+                (lambda: CorrectionPPO.from_checkpoint(
                     checkpoint, config=algo.config, blob_store=store_path,
-                ),
-                lambda: algo.warm_start_from_checkpoint(checkpoint),
+                ), unconfigured_reason or reason),
+                (lambda: algo.warm_start_from_checkpoint(checkpoint), reason),
             )
-            for call in calls:
+            for call, expected in calls:
                 message = expect_refusal(call, CorrectionCheckpointError)
-                assert reason in message, (reason, message)
+                assert expected in message, (expected, message)
             load.assert_not_called()
         assert algo.training_state.provenance == provenance
 
-    for updates, publish, reason in (
-        ({"sampling_identity": foreign_seal}, False, "differs from the running seal"),
-        ({"parent_checkpoint_identity": foreign_parent}, False, "cannot verify correction checkpoint"),
-        ({"parent_checkpoint_identity": foreign_parent}, True, "lineage carries a different corpus"),
-        ({"parent_checkpoint_identity": foreign_digest}, True, foreign_digest),
+    for updates, publish, reason, unconfigured_reason in (
+        ({"sampling_identity": foreign_seal}, False, "differs from the running seal",
+         "cannot verify correction checkpoint"),
+        ({"parent_checkpoint_identity": foreign_parent}, False, "cannot verify correction checkpoint", None),
+        ({"parent_checkpoint_identity": foreign_parent}, True, "lineage carries a different corpus", None),
+        ({"parent_checkpoint_identity": foreign_digest}, True, foreign_digest, None),
     ):
         updated = codec.canonical_bytes({**manifest, **updates})
         if publish:
             store.put(updated)
         with edit_checkpoint_file(manifest_file, updated):
-            refuse_before_decode(reason)
+            refuse_before_decode(reason, unconfigured_reason)
 
     for relative_path in (
         Checkpointable.CLASS_AND_CTOR_ARGS_FILE_NAME,
@@ -1188,6 +1279,178 @@ def check_reporting(algo, directory, root):
             assert pickle.loads(pickle.dumps(result["config"]))["_sampling_seal"] == algo.config.sampling_seal
     finally:
         moved.rename(path)
+
+
+def checked_once(resume):
+    """A resume reads its source once, including the algorithm's own setup;
+    its nested RLlib restore adopts that verified snapshot."""
+    with patch.object(sampling, "_open_sealed_corpus",
+                      wraps=sampling._open_sealed_corpus) as read:
+        result = resume()
+    assert read.call_count == 1, read.call_count
+    return result
+
+
+def live_state(algo):
+    """The counters and state a refused resume must leave unchanged."""
+    optimizers = [result.get() for result in algo.learner_group.foreach_learner(
+        lambda learner: {name: optimizer_state_digest(optimizer.state_dict())
+                         for name, optimizer in learner._named_optimizers.items()},
+        healthy_only=False,
+    )]
+    return (algo.iteration, algo._time_total, algo._timesteps_total,
+            algo._checkpoint_restore_failed,
+            learner_weights_digest(algo.learner_group.get_weights()[DEFAULT_MODULE_ID]),
+            optimizers, algo.episode_cursors.get_state(), algo.curriculum_state.get_state(),
+            algo.training_state.get_state())
+
+
+def check_refused_configs(checkpoint, blob_store, config):
+    """from_checkpoint refuses, before it constructs the algorithm, a caller
+    config whose prepared form names a source without a receipt or other
+    logical runner slots."""
+    directory = Path(config.sampling_corpus_directory)
+    relocated = directory.parent / "relocated-starts"
+    shutil.copytree(starts_of(directory), relocated)
+    try:
+        receipt = start_receipt(directory, Split.VALIDATION)
+        (relocated / receipt.relative_to(starts_of(directory))).unlink()
+        message = expect_refusal(
+            lambda: CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store, config={
+                **config.get_state(), "_sampling_start_directory": str(relocated),
+            }))
+        assert "no correction start receipt" in message, message
+        assert f"--start-directory {relocated}" in message, message
+    finally:
+        shutil.rmtree(relocated)
+    # Preparing a dict resolves a deprecated alias before the slots compare.
+    plain = {key: value for key, value in config.get_state().items() if key != "class"}
+    assert "logical runner slots differ" in expect_refusal(
+        lambda: CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store, config={
+            **plain, "num_env_runners": 1, "num_workers": 2,
+        }))
+
+
+def check_prepared_configs(checkpoint, blob_store, config):
+    """A caller's dict or AlgorithmConfig is prepared once, with the saved
+    class's defaults and the explicit blob store, and the algorithm RLlib
+    initializes from it resumes the start directory and blob store that
+    verification checked."""
+    directory = Path(config.sampling_corpus_directory)
+    relocated = directory.parent / "relocated-starts"
+    store = blob_store.parent / "relocated-blobs"
+    shutil.copytree(starts_of(directory), relocated)
+    shutil.copytree(blob_store, store)
+    # A dict without its class or runner slots takes the saved class's
+    # defaults, which match the checkpoint's slots where its base's do not.
+    plain = {
+        key: value for key, value in config.get_state().items()
+        if key not in ("class", "num_env_runners")
+    }
+    moved = config.copy(copy_frozen=False)
+    moved._sampling_start_directory = str(relocated)
+    hidden = blob_store.with_suffix(".hidden")
+    blob_store.rename(hidden)
+    try:
+        for caller in ({**plain, "_sampling_start_directory": str(relocated)}, moved):
+            algorithm = CorrectionPPO.from_checkpoint(checkpoint, blob_store=store, config=caller)
+            try:
+                assert type(algorithm) is SavedCorrectionPPO
+                assert Path(algorithm.config.sampling_start_directory) == relocated
+                assert Path(algorithm.config.checkpoint_blob_store) == store.resolve()
+            finally:
+                algorithm.stop()
+    finally:
+        hidden.rename(blob_store)
+        shutil.rmtree(relocated)
+        shutil.rmtree(store)
+
+
+def check_constructor_contract(algo, directory, blob_store):
+    """Verification refuses any constructor other than RLlib Algorithm's
+    own, naming that contract."""
+    (config,), keywords = algo.get_ctor_args_and_kwargs()
+    assert keywords == {}
+
+    def refused(path):
+        return "RLlib's Algorithm constructor" in expect_refusal(
+            lambda: require_correction_checkpoint(path, blob_store=blob_store),
+            CorrectionCheckpointError)
+
+    for name, shape in (("keyword", ((config,), {"variant": "saved"})),
+                        ("positional", ((config, "saved"), {})),
+                        ("list", ([config], {}))):
+        with patch.object(SavedCorrectionPPO, "get_ctor_args_and_kwargs", return_value=shape):
+            assert refused(algo.save_to_path(directory / name))
+
+    # Save as each class with another constructor, without constructing one.
+    for constructor in (CustomInitCorrectionPPO, CustomNewCorrectionPPO):
+        algo.__class__ = constructor
+        try:
+            saved = algo.save_to_path(directory / constructor.__name__)
+        finally:
+            algo.__class__ = SavedCorrectionPPO
+        assert refused(saved)
+
+
+def check_resume_receipts(directory, resume, state=lambda: None):
+    """Like the seal, every resume requires the Train receipt and the
+    Validation receipt that ranking restores from, and refuses a missing one
+    before it changes any state."""
+    for split in (Split.TRAIN, Split.VALIDATION):
+        before = state()
+        receipt = start_receipt(directory, split)
+        hidden = receipt.with_suffix(".hidden")
+        receipt.rename(hidden)
+        try:
+            assert "loomml.train.verify_starts" in expect_refusal(resume)
+        finally:
+            hidden.rename(receipt)
+        assert state() == before
+
+
+def check_source_verification(config, directory, root):
+    """Every startup role refuses a changed root file, a changed start file,
+    and a missing receipt, naming the verify command, and none replays."""
+    receipt = start_receipt(directory)
+    start = receipt.parent / "starts" / json.loads(receipt.read_bytes())["starts"][root.hex()]
+    roles = (
+        # The trial's algorithm validates its config before RLlib builds
+        # runners, which would hide a runner's refusal.
+        lambda: config.copy(copy_frozen=False).validate(),
+        lambda: CorrectionPPO.default_resource_request(config.to_dict()),
+        lambda: sampling.adopt_sampling_source(
+            config.sampling_seal, config.sampling_corpus_directory,
+            config.sampling_start_directory),
+    )
+
+    def flip(path):
+        original = path.read_bytes()
+        path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        return lambda: path.write_bytes(original)
+
+    def hide(path):
+        hidden = path.with_suffix(".hidden")
+        path.rename(hidden)
+        return lambda: hidden.rename(path)
+
+    replayed = AssertionError("replayed")
+    with patch.object(sampling, "_sealed_curricula", {}), patch.object(
+        corpus_module._AdmissionInputs, "verify", side_effect=replayed
+    ), patch.object(native.Corpus, "replay", side_effect=replayed):
+        for change, expected in ((lambda: flip(directory / "roots" / root.hex()),
+                                  "does not match digest"),
+                                 (lambda: flip(start), "verify_starts"),
+                                 (lambda: hide(receipt), "verify_starts")):
+            undo = change()
+            try:
+                for role in roles:
+                    # Each role runs in a fresh process with nothing checked yet.
+                    sampling._sealed_curricula.clear()
+                    assert expected in expect_refusal(role)
+            finally:
+                undo()
+            config.copy(copy_frozen=False).validate()
 
 
 def check_partial_batch_refusal(config, storage, checkpoint, weights):

@@ -29,10 +29,18 @@ class SpatialMemoryConstraintScratch;
 
 class SpatialActionExecutorScratch;
 
-/// Immutable in-process capture of a candidate and its prepared router.
+/// Immutable capture of a candidate and its prepared router.
 class SpatialCandidateCapture final {
 public:
   const FrozenSpatialPnrProblem *problem() const;
+  /// Appends the canonical bytes of the captured candidate's snapshot followed
+  /// by the router pressure, history, and work counters a restore installs.
+  llvm::Error encode(std::vector<std::uint8_t> &bytes) const;
+  /// Reads one encoded capture from the front of `bytes`, advances it, and
+  /// materializes its verified candidate on `problem`.
+  static llvm::Expected<SpatialCandidateCapture>
+  decode(FrozenSpatialPnrProblemHandle problem,
+         llvm::ArrayRef<std::uint8_t> &bytes);
 
 private:
   struct Storage;

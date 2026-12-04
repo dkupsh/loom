@@ -40,6 +40,7 @@ enum class CorrectionEnvironmentFailure : std::uint8_t {
   UnplacedRealizations,
   RunStartEnding,
   MalformedRoot,
+  MalformedStart,
   RootDigest,
   RootMembership,
   SplitMismatch,

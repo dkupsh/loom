@@ -27,9 +27,11 @@ from .run_record import (
 )
 from .runner import CorrectionPPO
 from .sampling import (
+    CorrectionRunFormatError,
     CorrectionSampleTimeoutError,
-    register_sampling_source,
+    check_run_source,
     require_resumable_sampling,
+    saved_sampling_source,
 )
 from .tracking import CorrectionWandbCallback
 from .training_state import require_correction_checkpoint
@@ -137,9 +139,12 @@ def restore_correction_tuner(
             callbacks = cloudpickle.loads(stream.readall())["_run_config"].callbacks
         require_tracked_restore(callbacks, saved_trials)
 
-        verified = set()
+        # Every resumed checkpoint is verified, and each distinct source is
+        # checked once: by the first checkpoint verification that names it,
+        # or afterwards when no resumed checkpoint names it.
+        checked, unchecked = set(), {}
         for trial, (trial_json, runtime_metadata) in zip(saved_trials, trials, strict=True):
-            # Verify the plain JSON seal and source before decoding Tune objects.
+            # Verify the plain JSON seal and BlobStore before decoding Tune objects.
             context = f"trial {trial['trial_id']} in experiment {path}"
             config = trial["config"]
             # Tune saves a run that a Stopper or nothing ends with an empty criterion.
@@ -149,38 +154,38 @@ def restore_correction_tuner(
             saved_store = Path(config["_checkpoint_blob_store"]).resolve(strict=True)
             if saved_store != trusted_store:
                 raise ValueError("saved trial uses a different checkpoint BlobStore")
-            identity, directory = config["_sampling_seal"], config["_sampling_corpus_directory"]
-            source = (identity, directory)
-            if source not in verified:
-                # Re-read the corpus even if placement previously verified it
-                # in this process. Deduplicate only within this preflight.
-                register_sampling_source(identity, directory)
-                verified.add(source)
+            source = saved_sampling_source(config)
 
             status = trial["status"]
-            if status == Trial.TERMINATED or not (
+            checkpoint = None
+            if status != Trial.TERMINATED and (
                 resume_errored if status == Trial.ERROR else resume_unfinished
             ):
+                saved_trial = Trial.from_json_state(trial_json, stub=True)
+                saved_trial.restore_run_metadata(runtime_metadata)
+                if saved_trial.checkpoint is not None:
+                    # Apply the same storage relocation Tune will apply to the trial.
+                    storage = copy(saved_trial.storage)
+                    experiment = Path(fs_path)
+                    storage.storage_filesystem = filesystem
+                    storage.storage_fs_path = str(experiment.parent)
+                    storage.experiment_dir_name = experiment.name
+                    saved_trial.set_storage(storage)
+                    checkpoint = saved_trial.checkpoint
+            if checkpoint is None:
+                unchecked.setdefault(source, context)
                 continue
-            saved_trial = Trial.from_json_state(trial_json, stub=True)
-            saved_trial.restore_run_metadata(runtime_metadata)
-            if saved_trial.checkpoint is not None:
-                # Apply the same storage relocation Tune will apply to the trial.
-                storage = copy(saved_trial.storage)
-                experiment = Path(fs_path)
-                storage.storage_filesystem = filesystem
-                storage.storage_fs_path = str(experiment.parent)
-                storage.experiment_dir_name = experiment.name
-                saved_trial.set_storage(storage)
-                checkpoint = saved_trial.checkpoint
-                with require_correction_checkpoint(
-                    checkpoint.path, checkpoint.filesystem, config=config,
-                    blob_store=trusted_store, resume=True,
-                ):
-                    pass
+            with require_correction_checkpoint(
+                checkpoint.path, checkpoint.filesystem, config=config,
+                blob_store=trusted_store, resume=True, checked_sources=checked,
+            ):
+                pass
+        for source, context in unchecked.items():
+            if source not in checked:
+                check_run_source(*source)
         context = f"experiment {path}"
         _clear_unfinished_stops(filesystem, snapshot, state, saved_trials)
-    except CorrectionSampleTimeoutError:
+    except (CorrectionSampleTimeoutError, CorrectionRunFormatError):
         raise
     except Exception as error:
         raise CorrectionTuneRestoreError(f"cannot verify correction Tune {context}: {error}") from error
