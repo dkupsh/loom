@@ -17,6 +17,7 @@
 #include <optional>
 #include <string>
 #include <system_error>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -24,6 +25,9 @@
 namespace loom::pnr {
 
 class EndpointRouteInputRevisionOwner;
+struct FrozenSpatialCapacityDimension;
+struct FrozenSpatialRouteClaim;
+struct FrozenSpatialTraversal;
 
 /// Proof that one owner-backed EndpointRouter input is unchanged. The token
 /// observes stable owner control across moves without extending the lifetime
@@ -121,15 +125,50 @@ public:
   static char ID;
 
   EndpointRouteSearchFailure(EndpointRouteSearchFailureKind kind,
-                             std::string message);
+                             std::string message,
+                             bool rejectedCapacityExtension = false);
 
   EndpointRouteSearchFailureKind kind() const { return kind_; }
+  bool rejectedCapacityExtension() const { return rejectedCapacityExtension_; }
   void log(llvm::raw_ostream &stream) const override;
   std::error_code convertToErrorCode() const override;
 
 private:
   EndpointRouteSearchFailureKind kind_;
   std::string message_;
+  bool rejectedCapacityExtension_;
+};
+
+/// Exact installed occupancy and per-net deduplication state at the start of
+/// a branch. The traversal claim rows and dimensions are from the same freeze.
+struct EndpointRouteCapacityView final {
+  llvm::ArrayRef<FrozenSpatialTraversal> traversals;
+  llvm::ArrayRef<PnrIndex> traversalClaimKeys;
+  llvm::ArrayRef<FrozenSpatialRouteClaim> claims;
+  llvm::ArrayRef<FrozenSpatialCapacityDimension> dimensions;
+  llvm::ArrayRef<std::uint64_t> usage;
+  llvm::ArrayRef<std::uint64_t> selectedClaimBits;
+  /// Optional ordering from buildCanonicalClaimRanks(). The search derives
+  /// it once when the caller supplies only the frozen claims.
+  llvm::ArrayRef<PnrIndex> canonicalClaimRanks;
+
+  struct Claim final {
+    PnrIndex dimension;
+    PnrIndex rank;
+    PnrIndex ordinal;
+    friend bool operator==(const Claim &lhs, const Claim &rhs) {
+      return lhs.dimension == rhs.dimension && lhs.rank == rhs.rank &&
+             lhs.ordinal == rhs.ordinal;
+    }
+    friend bool operator<(const Claim &lhs, const Claim &rhs) {
+      return std::tie(lhs.dimension, lhs.rank, lhs.ordinal) <
+             std::tie(rhs.dimension, rhs.rank, rhs.ordinal);
+    }
+  };
+  /// Each claim contributes its frozen amount once, on first selection.
+  using Claims = std::vector<Claim>;
+  std::vector<PnrIndex> buildCanonicalClaimRanks() const;
+  llvm::Expected<bool> extend(PnrIndex traversal, Claims &branch) const;
 };
 
 struct EndpointRouteSearchRequest final {
@@ -181,6 +220,9 @@ struct EndpointRouteSearchRequest final {
   llvm::ArrayRef<std::uint64_t> targetTimingDelayQuanta;
   std::uint64_t requiredTimingQuanta = 0;
   std::uint64_t timingCriticality = 0;
+  /// Enables capacity-constrained timing labels and uses only lower-bound
+  /// resource costs. Empty for ordinary endpoint routing.
+  std::optional<EndpointRouteCapacityView> capacity;
 };
 
 struct EndpointRouteSearchResult final {
@@ -236,6 +278,10 @@ public:
   static std::optional<std::uint64_t>
   retainedStorageBound(EndpointRoutingGraphView graph,
                        std::uint64_t endpointExpansionLimit);
+  static std::optional<std::uint64_t>
+  sequentialLabelStorageBound(EndpointRoutingGraphView graph,
+                              std::uint64_t claimCount,
+                              std::uint64_t endpointExpansionLimit);
 
 private:
   friend class SpatialNetRouterScratch;

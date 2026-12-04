@@ -1,1 +1,25 @@
 # RUN: %loom-pnr-routing-negotiation-test
+# RUN: split-file %s %t/input
+# RUN: mkdir -p %t/store
+# RUN: loom-adg --builtin=large --artifact-store=%t/store --output=%t/large > %t.fabric
+# RUN: loom-tech-map --artifact-store=%t/store --fabric-reference-file=%t.fabric --report=%t/report.json %t/input/multicast.mlir
+# RUN: %loom-pnr-routing-negotiation-test %t/store %t/report.json
+
+#--- multicast.mlir
+module attributes {
+  dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>
+} {
+  dataflow.graph private @add(
+      %start: none, %lhs: i32, %rhs: i32) -> i32
+      attributes {
+        input_segments = array<i32: 2, 0, 0>,
+        result_segments = array<i32: 1, 0, 0>
+      } {
+    %sum = arith.addi %lhs, %rhs : i32
+    %combine = arith.addi %sum, %lhs : i32
+    %result:2 = dataflow.sync %start, %combine
+        : (none, i32) -> (none, i32)
+    dataflow.graph.return values(%result#1 : i32) streams() memories()
+        complete(%result#0 : none)
+  }
+}

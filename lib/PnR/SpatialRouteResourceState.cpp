@@ -1,6 +1,10 @@
 #include "PnR/SpatialRouteResourceState.h"
 
+#include "EndpointLabelSearch.h"
+#include "Fabric/Identity/FabricRefBytes.h"
+#include "PnR/EndpointRouter.h"
 #include "PnR/PnrIndex.h"
+#include "PnR/SpatialCandidateState.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Error.h"
@@ -15,6 +19,93 @@
 #include <vector>
 
 using namespace loom::pnr;
+
+std::vector<PnrIndex>
+EndpointRouteCapacityView::buildCanonicalClaimRanks() const {
+  struct Key final {
+    ::loom::fabric::FabricTraversalRequesterGroupKind kind;
+    ::loom::fabric::FabricOrdinal requester;
+    std::vector<std::uint8_t> owner;
+    PnrIndex ordinal;
+  };
+  std::vector<Key> keys;
+  keys.reserve(claims.size());
+  for (auto [ordinal, claim] : llvm::enumerate(claims))
+    keys.push_back(
+        {claim.requesterGroup.kind, claim.requesterGroup.ordinal,
+         ::loom::fabric::canonicalFabricBytes(claim.requesterGroup.owner),
+         static_cast<PnrIndex>(ordinal)});
+  llvm::sort(keys, [](const Key &lhs, const Key &rhs) {
+    return std::tie(lhs.kind, lhs.requester, lhs.owner, lhs.ordinal) <
+           std::tie(rhs.kind, rhs.requester, rhs.owner, rhs.ordinal);
+  });
+  std::vector<PnrIndex> ranks(claims.size());
+  for (auto [rank, key] : llvm::enumerate(keys))
+    ranks[key.ordinal] = rank;
+  return ranks;
+}
+
+llvm::Expected<bool> EndpointRouteCapacityView::extend(PnrIndex traversal,
+                                                       Claims &branch) const {
+  if (canonicalClaimRanks.size() != claims.size())
+    return endpoint_search::invalid("route claim ranks have the wrong domain");
+  if (traversal >= traversals.size())
+    return endpoint_search::invalid("route claim traversal is out of range");
+  const FrozenSpatialTraversal &record = traversals[traversal];
+  if (record.routeClaimOffset > traversalClaimKeys.size() ||
+      record.routeClaimCount >
+          traversalClaimKeys.size() - record.routeClaimOffset)
+    return endpoint_search::invalid("traversal claim range is invalid");
+  for (PnrIndex claim : traversalClaimKeys.slice(record.routeClaimOffset,
+                                                 record.routeClaimCount)) {
+    if (claim >= claims.size())
+      return endpoint_search::invalid("route claim is out of range");
+    if (selectedClaimBits[claim / 64] & (std::uint64_t{1} << (claim % 64)))
+      continue;
+    const auto &demand = claims[claim];
+    const auto dimension = demand.capacityDimension;
+    if (dimension >= usage.size())
+      return endpoint_search::invalid("route claim dimension is out of range");
+    const Claim key{dimension, canonicalClaimRanks[claim], claim};
+    const auto first = llvm::lower_bound(branch, Claim{dimension, 0, 0});
+    const auto position = std::lower_bound(first, branch.end(), key);
+    if (position != branch.end() && *position == key)
+      continue;
+    if (demand.amount != 0) {
+      const std::uint64_t capacity = dimensions[dimension].capacity;
+      std::uint64_t free =
+          capacity > usage[dimension] ? capacity - usage[dimension] : 0;
+      for (auto existing = first;
+           existing != branch.end() && existing->dimension == dimension;
+           ++existing) {
+        const auto amount = claims[existing->ordinal].amount;
+        assert(amount <= free && "admitted branch exceeded capacity");
+        free -= amount;
+      }
+      if (demand.amount > free)
+        return false;
+    }
+    branch.insert(position, key);
+  }
+  return true;
+}
+
+EndpointRouteCapacityView
+SpatialRouteResourceState::endpointRouteCapacity(PnrIndex logicalNet) const {
+  const FrozenSpatialRoutingGraph &routing = problem_->routing();
+  return {routing.traversals(),
+          routing.traversalClaimKeys(),
+          routing.routeClaims(),
+          problem_->resources().capacityDimensions(),
+          capacityUsageRaw_,
+          logicalNetRouteClaimBits(logicalNet),
+          {}};
+}
+
+EndpointRouteCapacityView
+SpatialCandidateState::endpointRouteCapacity(PnrIndex logicalNet) const {
+  return routeResources_.endpointRouteCapacity(logicalNet);
+}
 
 namespace {
 

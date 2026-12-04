@@ -1,3 +1,4 @@
+#include "SequentialRouting/SequentialRoutingFacts.h"
 #include "SpatialTagAssignmentState.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -310,6 +311,71 @@ llvm::Expected<SpatialTagAssignmentSummary>
 SpatialTagAssignmentState::summarizeCurrentState(
     bool includeDomainDetails) const {
   return detail::summarizeTagAssignmentState(*storage_, includeDomainDetails);
+}
+
+llvm::Error SpatialTagAssignmentState::captureSequentialFacts(
+    detail::SequentialTagFacts &facts) const {
+  namespace fabric = ::loom::fabric;
+  const auto domains =
+      storage_->problem->routing().tagContinuity().matchDomains();
+  facts.domains.resize(domains.size());
+  using Demand = SpatialTemporalSwitchSegmentDemand;
+  std::vector<std::vector<const Demand *>> domainDemands(domains.size());
+  for (PnrIndex net = 0; net < storage_->nets.size(); ++net) {
+    const auto segments = this->segments(net);
+    const auto values = this->values(net);
+    for (auto [segment, origin] : llvm::enumerate(segments)) {
+      if (!values[segment])
+        facts.unassigned.insert({net, origin.originKind, origin.origin});
+      for (PnrIndex domain : segmentDomains(net, segment)) {
+        auto &nets = facts.domains[domain].logicalNets;
+        if (nets.empty() || nets.back() != net)
+          nets.push_back(net);
+      }
+    }
+    for (const Demand &demand : storage_->interference.switchDemands(net))
+      domainDemands[demand.domain].push_back(&demand);
+  }
+
+  std::vector<fabric::FabricTemporalSwitchRouteSignatureView> signatures;
+  std::vector<fabric::FabricTemporalSwitchCandidateRouteDemandView> views;
+  for (auto [domain, owner] : llvm::enumerate(domains)) {
+    auto &fact = facts.domains[domain];
+    fact.residentOveruse = domainResidentCapacityOveruse(domain);
+    for (const auto &[tag, vertices] : storage_->occupancy[domain]) {
+      for (std::size_t lhs = 0; lhs != vertices.size(); ++lhs)
+        for (std::size_t rhs = lhs + 1; rhs != vertices.size(); ++rhs)
+          if (storage_->interference.interferes(domain, vertices[lhs],
+                                                vertices[rhs]))
+            facts.conflicts.insert({static_cast<PnrIndex>(domain),
+                                    {vertices[lhs], vertices[rhs]}});
+    }
+    if (!owner.residentEntryCapacity || domainDemands[domain].empty())
+      continue;
+    signatures.clear();
+    views.clear();
+    std::size_t signatureCount = 0;
+    for (const Demand *demand : domainDemands[domain])
+      signatureCount += demand->signatures.size();
+    signatures.reserve(signatureCount);
+    for (const Demand *demand : domainDemands[domain]) {
+      const auto begin = signatures.size();
+      for (const auto &signature : demand->signatures)
+        signatures.push_back(
+            {signature.occurrence, signature.input, signature.outputs});
+      const auto &value = values(demand->logicalNet)[demand->segment];
+      views.push_back(
+          {{llvm::ArrayRef(signatures).slice(begin, demand->signatures.size())},
+           value ? &*value : nullptr});
+    }
+    auto rows =
+        fabric::projectFabricTemporalSwitchCandidateRouteRowCount(views);
+    if (!rows)
+      return rows.takeError();
+    fact.packedRowOveruse =
+        tagDomainResidentOveruse(*rows, owner.residentEntryCapacity);
+  }
+  return llvm::Error::success();
 }
 
 llvm::Expected<SpatialTagAssignmentDelta>

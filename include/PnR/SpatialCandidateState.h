@@ -29,6 +29,7 @@ class SpatialSwitchHandshakeProjectionScratch;
 class SpatialMemoryConstraintScratch;
 class SpatialRouteConstraintScratch;
 struct OperandArrivalScratch;
+struct SequentialRoutingValidation;
 } // namespace detail
 
 struct SpatialComputeBindingSelection final {
@@ -521,6 +522,7 @@ public:
   std::uint64_t routeCapacityOveruseRaw(PnrIndex capacityDimension) const {
     return routeResources_.capacityOveruseRaw(capacityDimension);
   }
+  EndpointRouteCapacityView endpointRouteCapacity(PnrIndex logicalNet) const;
   llvm::ArrayRef<SpatialTagContinuitySegment>
   tagSegments(PnrIndex logicalNet) const {
     return tagAssignments_.segments(logicalNet);
@@ -830,6 +832,10 @@ public:
   /// `savepoint`. RouteTree transactions opened since then are released.
   llvm::Error restoreRoutes(SpatialMoveRouteSavepoint &&savepoint);
 
+  /// Capture the committed facts before an enclosing Action can release
+  /// incident routes or change their bindings.
+  llvm::Error captureSequentialRoutingBaseline();
+  llvm::Error stageSequentialRoutingValidation(llvm::ArrayRef<PnrIndex> nets);
   llvm::Expected<bool> close();
   /// Whether a closed move touched a RouteTree or rebuilt any tag segment
   /// automatically.
@@ -928,6 +934,7 @@ private:
   bool routeViolationApplied_ = false;
   bool runtimeCounterexampleStateStaged_ = false;
   bool explicitTagValueChange_ = false;
+  std::unique_ptr<detail::SequentialRoutingValidation> sequentialRouting_;
   std::vector<SpatialTagValueUpdate> physicalTagValueUpdates_;
   std::uint64_t initialUnroutedObligationCount_ = 0;
   std::uint64_t initialAtomicCapacityOveruse_ = 0;
