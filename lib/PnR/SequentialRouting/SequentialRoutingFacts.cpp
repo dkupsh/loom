@@ -6,6 +6,7 @@
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Errc.h"
+#include "llvm/Support/MathExtras.h"
 
 #include <algorithm>
 
@@ -104,7 +105,9 @@ loom::pnr::detail::classifySequentialRouteFailure(llvm::Error error) {
 llvm::Expected<SequentialRoutingFacts>
 SequentialRoutingFacts::capture(const SpatialCandidateState &candidate,
                                 const SpatialTagAssignmentState &tags,
-                                SpatialRouteConstraintScratch &constraints) {
+                                SpatialRouteConstraintScratch &constraints,
+                                llvm::ArrayRef<PnrIndex> sweptNets,
+                                const SequentialRoutingFacts *baseline) {
   SequentialRoutingFacts result;
   if (llvm::Error error = tags.captureSequentialFacts(result.tags))
     return error;
@@ -114,18 +117,106 @@ SequentialRoutingFacts::capture(const SpatialCandidateState &candidate,
   result.cyclicComponents = ::cyclicComponents(candidate.handshake());
   if (result.cyclicComponents.empty())
     return result;
-  auto summary = tags.summarizeCurrentState(true);
-  if (!summary)
-    return summary.takeError();
-  for (auto &group : result.cyclicComponents) {
-    auto routes = selectedHandshakeCycleRouteTraversals(candidate, *summary,
-                                                        group.arcs, {});
-    if (!routes)
-      return routes.takeError();
-    for (const auto &route : *routes)
-      group.routeTraversals.emplace_back(route.logicalNet, route.traversal);
-  }
+  const auto traversalCount = candidate.problem().routing().traversals().size();
+  const auto traversalWords = llvm::divideCeil(traversalCount, 64);
+  for (auto &group : result.cyclicComponents)
+    if (llvm::Error error = visitSelectedHandshakeCycleRouteTraversals(
+            candidate, [&](PnrIndex net) { return tags.values(net); },
+            group.arcs, sweptNets,
+            [&](PnrIndex net, PnrIndex traversal) {
+              group.hasSelectedRoutes = true;
+              const auto word = traversal / 64;
+              const auto bit = UINT64_C(1) << (traversal % 64);
+              if (baseline) {
+                const auto &rows = baseline->cyclicRouteTraversals;
+                const auto found = rows.find(net);
+                group.introducesSelectedRoute |=
+                    found == rows.end() || (found->second[word] & bit) == 0;
+                return;
+              }
+              auto &bits = result.cyclicRouteTraversals
+                               .try_emplace(net, traversalWords, 0)
+                               .first->second;
+              bits[word] |= bit;
+            }))
+      return error;
   return result;
+}
+
+bool SequentialTagFacts::Domain::conflict(const TaggedVertex &lhs,
+                                          const TaggedVertex &rhs) {
+  return lhs.vertex != rhs.vertex && lhs.tagGroup == rhs.tagGroup &&
+         (!lhs.switchDemand || !compatibleSpatialTemporalSwitchDemands(
+                                   *lhs.switchDemand, *rhs.switchDemand));
+}
+
+const SequentialTagFacts::TaggedVertex *
+SequentialTagFacts::Domain::find(SpatialTagVertexRef vertex) const {
+  const auto found = llvm::lower_bound(
+      taggedVertices, vertex,
+      [](const TaggedVertex &entry, auto key) { return entry.vertex < key; });
+  return found != taggedVertices.end() && found->vertex == vertex ? &*found
+                                                                  : nullptr;
+}
+
+bool SequentialRouteConstraintFacts::introducesViolation(
+    const SequentialRouteConstraintFacts &staged,
+    llvm::ArrayRef<PnrIndex> sweptNets) const {
+  const auto row = [](const Rows &rows,
+                      PnrIndex net) -> llvm::ArrayRef<std::uint64_t> {
+    const auto found = rows.find(net);
+    return found == rows.end() ? llvm::ArrayRef<std::uint64_t>()
+                               : llvm::ArrayRef(found->second);
+  };
+  const auto word = [](llvm::ArrayRef<std::uint64_t> bits, std::size_t index) {
+    return index < bits.size() ? bits[index] : UINT64_C(0);
+  };
+  const auto newDomainViolation = [&](const Rows &before, const Rows &after) {
+    for (PnrIndex net : sweptNets)
+      for (auto [index, bits] : llvm::enumerate(row(after, net)))
+        if (bits & ~word(row(before, net), index))
+          return true;
+    return false;
+  };
+  if (newDomainViolation(traversals.domainViolations,
+                         staged.traversals.domainViolations) ||
+      newDomainViolation(resourceStates.domainViolations,
+                         staged.resourceStates.domainViolations))
+    return true;
+
+  for (auto [before, after] : llvm::zip_equal(relations, staged.relations)) {
+    const auto &oldRows = after.resourceStates ? resourceStates : traversals;
+    const auto &newRows =
+        after.resourceStates ? staged.resourceStates : staged.traversals;
+    for (auto [index, leftNet] : llvm::enumerate(after.members))
+      for (PnrIndex rightNet : after.members.drop_front(index + 1)) {
+        if (!llvm::binary_search(sweptNets, leftNet) &&
+            !llvm::binary_search(sweptNets, rightNet))
+          continue;
+        const auto left = row(newRows.operands, leftNet);
+        const auto right = row(newRows.operands, rightNet);
+        const auto oldLeft = before.members.empty()
+                                 ? llvm::ArrayRef<std::uint64_t>()
+                                 : row(oldRows.operands, leftNet);
+        const auto oldRight = before.members.empty()
+                                  ? llvm::ArrayRef<std::uint64_t>()
+                                  : row(oldRows.operands, rightNet);
+        for (auto [i, lhs] : llvm::enumerate(left)) {
+          const auto rhs = right[i];
+          const auto oldLhs = word(oldLeft, i);
+          const auto oldRhs = word(oldRight, i);
+          // Equal violations retain the direction of the asymmetric
+          // difference, even when the same operand switches sides.
+          const auto added = after.equal
+                                 ? ((lhs & ~rhs) & ~(oldLhs & ~oldRhs)) |
+                                       ((rhs & ~lhs) & ~(oldRhs & ~oldLhs))
+                                 : (lhs & rhs) & ~(oldLhs & oldRhs);
+          if (added != 0)
+            return true;
+        }
+      }
+  }
+  return false;
 }
 
 llvm::Error SequentialRoutingFacts::rejectNewViolations(
@@ -155,22 +246,37 @@ llvm::Error SequentialRoutingFacts::rejectNewViolations(
     if (swept(vertex.logicalNet) && !tags.unassigned.count(vertex))
       return nonClosure(
           "sequential routing introduced an unassigned Physical Tag");
-  for (const auto &conflict : staged.tags.conflicts)
-    if ((swept(conflict.second.lhs.logicalNet) ||
-         swept(conflict.second.rhs.logicalNet)) &&
-        !tags.conflicts.count(conflict))
-      return nonClosure(
-          "sequential routing introduced a Physical Tag conflict");
-  for (const auto &violation : staged.routeConstraints)
-    if ((swept(std::get<2>(violation)) || swept(std::get<3>(violation))) &&
-        !routeConstraints.count(violation))
-      return nonClosure(
-          "sequential routing introduced a route relation violation");
+  std::vector<const SequentialTagFacts::TaggedVertex *> tagged;
+  for (auto [before, after] :
+       llvm::zip_equal(tags.domains, staged.tags.domains)) {
+    tagged.clear();
+    for (const auto &entry : after.taggedVertices)
+      tagged.push_back(&entry);
+    llvm::sort(tagged, [](const auto *lhs, const auto *rhs) {
+      return std::tie(lhs->tagGroup, lhs->vertex) <
+             std::tie(rhs->tagGroup, rhs->vertex);
+    });
+    for (auto [index, lhs] : llvm::enumerate(tagged))
+      for (const auto *rhs : llvm::ArrayRef(tagged).drop_front(index + 1)) {
+        if (lhs->tagGroup != rhs->tagGroup)
+          break;
+        if ((!swept(lhs->vertex.logicalNet) &&
+             !swept(rhs->vertex.logicalNet)) ||
+            !SequentialTagFacts::Domain::conflict(*lhs, *rhs))
+          continue;
+        const auto *oldLhs = before.find(lhs->vertex);
+        const auto *oldRhs = before.find(rhs->vertex);
+        if (!oldLhs || !oldRhs ||
+            !SequentialTagFacts::Domain::conflict(*oldLhs, *oldRhs))
+          return nonClosure(
+              "sequential routing introduced a Physical Tag conflict");
+      }
+  }
+  if (routeConstraints.introducesViolation(staged.routeConstraints, sweptNets))
+    return nonClosure(
+        "sequential routing introduced a route relation violation");
   for (const auto &group : staged.cyclicComponents) {
-    const bool attributable =
-        llvm::any_of(group.routeTraversals,
-                     [&](const auto &route) { return swept(route.first); });
-    if (!attributable)
+    if (!group.hasSelectedRoutes)
       continue;
     for (PnrIndex arc : group.arcs)
       if (llvm::none_of(cyclicComponents, [&](const auto &before) {
@@ -178,13 +284,9 @@ llvm::Error SequentialRoutingFacts::rejectNewViolations(
           }))
         return nonClosure(
             "sequential routing introduced a selected handshake cycle");
-    for (const auto &route : group.routeTraversals)
-      if (swept(route.first) &&
-          llvm::none_of(cyclicComponents, [&](const auto &before) {
-            return llvm::binary_search(before.routeTraversals, route);
-          }))
-        return nonClosure("sequential routing introduced a route on a selected "
-                          "handshake cycle");
+    if (group.introducesSelectedRoute)
+      return nonClosure("sequential routing introduced a route on a selected "
+                        "handshake cycle");
   }
   return llvm::Error::success();
 }

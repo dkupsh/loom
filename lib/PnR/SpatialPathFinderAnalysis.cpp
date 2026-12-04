@@ -848,13 +848,13 @@ llvm::Error SpatialPathFinderRouterScratch::buildCanonicalNetOrder(
   return llvm::Error::success();
 }
 
-llvm::Expected<std::vector<loom::pnr::detail::HandshakeCycleRouteTraversal>>
-loom::pnr::detail::selectedHandshakeCycleRouteTraversals(
+llvm::Error loom::pnr::detail::visitSelectedHandshakeCycleRouteTraversals(
     const SpatialCandidateState &candidate,
-    const SpatialTagAssignmentSummary &tagSummary,
+    llvm::function_ref<llvm::ArrayRef<std::optional<llvm::APInt>>(PnrIndex)>
+        tagValues,
     llvm::ArrayRef<PnrIndex> frozenWitness,
-    llvm::ArrayRef<PnrIndex> logicalNets) {
-  std::vector<HandshakeCycleRouteTraversal> result;
+    llvm::ArrayRef<PnrIndex> logicalNets,
+    llvm::function_ref<void(PnrIndex, PnrIndex)> visit) {
   const auto &problem = candidate.problem();
   const auto &handshake = problem.handshake();
   const auto &routing = problem.routing();
@@ -875,13 +875,10 @@ loom::pnr::detail::selectedHandshakeCycleRouteTraversals(
   // describe the routes that preceded this move and is not evidence here.
   std::vector<const RouteTreeState *> routes;
   std::vector<llvm::ArrayRef<std::optional<llvm::APInt>>> tags;
-  const auto values = llvm::ArrayRef(tagSummary.netTagValues);
   for (PnrIndex net = 0; net < problem.transfers().logicalNets().size();
        ++net) {
     routes.push_back(&candidate.routeTree(net));
-    const std::size_t begin = tagSummary.netTagValueOffsets[net];
-    tags.push_back(
-        values.slice(begin, tagSummary.netTagValueOffsets[net + 1] - begin));
+    tags.push_back(tagValues(net));
   }
   auto switchFragments =
       deriveSpatialTemporalSwitchHandshakeFragments(problem, routes, tags);
@@ -995,7 +992,7 @@ loom::pnr::detail::selectedHandshakeCycleRouteTraversals(
             fragmentIntersectsCycle);
       if (!cycleTraversals[traversal])
         continue;
-      result.push_back({logicalNet, traversal});
+      visit(logicalNet, traversal);
     }
     return llvm::Error::success();
   };
@@ -1003,12 +1000,35 @@ loom::pnr::detail::selectedHandshakeCycleRouteTraversals(
     for (PnrIndex logicalNet = 0;
          logicalNet < problem.transfers().logicalNets().size(); ++logicalNet)
       if (llvm::Error error = appendNet(logicalNet))
-        return std::move(error);
+        return error;
   } else {
     for (PnrIndex logicalNet : logicalNets)
       if (llvm::Error error = appendNet(logicalNet))
-        return std::move(error);
+        return error;
   }
+  return llvm::Error::success();
+}
+
+llvm::Expected<std::vector<loom::pnr::detail::HandshakeCycleRouteTraversal>>
+loom::pnr::detail::selectedHandshakeCycleRouteTraversals(
+    const SpatialCandidateState &candidate,
+    const SpatialTagAssignmentSummary &tagSummary,
+    llvm::ArrayRef<PnrIndex> frozenWitness,
+    llvm::ArrayRef<PnrIndex> logicalNets) {
+  std::vector<HandshakeCycleRouteTraversal> result;
+  const auto values = llvm::ArrayRef(tagSummary.netTagValues);
+  if (llvm::Error error = visitSelectedHandshakeCycleRouteTraversals(
+          candidate,
+          [&](PnrIndex net) {
+            const auto begin = tagSummary.netTagValueOffsets[net];
+            return values.slice(begin,
+                                tagSummary.netTagValueOffsets[net + 1] - begin);
+          },
+          frozenWitness, logicalNets,
+          [&](PnrIndex net, PnrIndex traversal) {
+            result.push_back({net, traversal});
+          }))
+    return error;
   llvm::sort(result, [](const HandshakeCycleRouteTraversal &left,
                         const HandshakeCycleRouteTraversal &right) {
     if (left.logicalNet != right.logicalNet)

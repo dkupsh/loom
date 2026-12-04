@@ -851,26 +851,38 @@ llvm::Error SpatialRouteConstraintScratch::verifyAll(
   return verifyBoundaryStreams(candidate);
 }
 
+std::pair<std::uint64_t, std::uint64_t>
+SpatialRouteConstraintModel::sequentialFactRowCounts() const {
+  std::uint64_t traversalRows = 0;
+  std::uint64_t stateRows = 0;
+  for (PnrIndex net = 0; net < traversalDomains_.size(); ++net) {
+    bool traversalOperand = false;
+    bool stateOperand = false;
+    for (PnrIndex ordinal : netRelations(net)) {
+      const auto projection = relations_[ordinal].projection;
+      traversalOperand |=
+          projection == SpatialRouteConstraintProjection::Traversal;
+      stateOperand |=
+          projection == SpatialRouteConstraintProjection::ResourceState;
+    }
+    traversalRows += traversalDomains_[net].restricted;
+    traversalRows += traversalOperand;
+    stateRows += resourceStateDomains_[net].restricted;
+    stateRows += stateOperand;
+  }
+  return {traversalRows, stateRows};
+}
+
 llvm::Error SpatialRouteConstraintScratch::captureSequentialFacts(
     const SpatialCandidateState &candidate,
-    std::set<SequentialRouteConstraintFact> &facts) {
+    SequentialRouteConstraintFacts &facts) {
   if (!problem_ || &candidate.problem() != problem_)
     return runtimeInvalid("verification candidate belongs to another freeze");
-  const auto appendSet = [&](SequentialRouteConstraintFactKind kind,
-                             PnrIndex identity, PnrIndex net, PnrIndex peer,
-                             std::size_t word, std::uint64_t bits) {
-    while (bits != 0) {
-      const PnrIndex selected = word * 64 + llvm::countr_zero(bits);
-      facts.emplace(kind, identity, net, peer, selected);
-      bits &= bits - 1;
-    }
-  };
-  const auto domains =
+  const auto captureDomains =
       [&](SpatialRouteConstraintProjection projection,
-          SequentialRouteConstraintFactKind kind,
           llvm::ArrayRef<SpatialRouteConstraintDomain> domains,
-          llvm::ArrayRef<PnrIndex> values,
-          std::vector<std::uint64_t> &selected) -> llvm::Error {
+          llvm::ArrayRef<PnrIndex> values, std::vector<std::uint64_t> &selected,
+          SequentialRouteConstraintFacts::Rows &violations) -> llvm::Error {
     for (auto [net, domain] : llvm::enumerate(domains)) {
       if (!domain.restricted)
         continue;
@@ -881,56 +893,47 @@ llvm::Error SpatialRouteConstraintScratch::captureSequentialFacts(
       for (PnrIndex value : values.slice(domain.valueOffset, domain.valueCount))
         setBit(referenceBits_, value);
       for (auto [word, bits] : llvm::enumerate(selected))
-        appendSet(kind, net, net, getInvalidPnrIndex(), word,
-                  bits & ~referenceBits_[word]);
+        bits &= ~referenceBits_[word];
+      if (llvm::any_of(selected, [](auto word) { return word != 0; }))
+        violations.emplace(net, selected);
     }
     return llvm::Error::success();
   };
-  if (llvm::Error error =
-          domains(SpatialRouteConstraintProjection::Traversal,
-                  SequentialRouteConstraintFactKind::TraversalDomain,
-                  model_->traversalDomains_, model_->traversalDomainValues_,
-                  selectedTraversalBits_))
+  if (llvm::Error error = captureDomains(
+          SpatialRouteConstraintProjection::Traversal,
+          model_->traversalDomains_, model_->traversalDomainValues_,
+          selectedTraversalBits_, facts.traversals.domainViolations))
     return error;
-  if (llvm::Error error = domains(
+  if (llvm::Error error = captureDomains(
           SpatialRouteConstraintProjection::ResourceState,
-          SequentialRouteConstraintFactKind::ResourceStateDomain,
           model_->resourceStateDomains_, model_->resourceStateDomainValues_,
-          selectedResourceStateBits_))
+          selectedResourceStateBits_, facts.resourceStates.domainViolations))
     return error;
 
-  std::vector<std::vector<std::uint64_t>> operands;
+  facts.relations.resize(model_->relations().size());
   for (auto [identity, relation] : llvm::enumerate(model_->relations())) {
     const auto members = model_->relationMembers(relation);
     if (!llvm::all_of(members, [&](PnrIndex net) {
           return candidate.netFullyReady(net);
         }))
       continue;
-    auto &selection =
-        relation.projection == SpatialRouteConstraintProjection::Traversal
-            ? selectedTraversalBits_
-            : selectedResourceStateBits_;
-    operands.resize(members.size());
-    for (auto [ordinal, net] : llvm::enumerate(members)) {
+    const bool states =
+        relation.projection == SpatialRouteConstraintProjection::ResourceState;
+    facts.relations[identity] = {members, states,
+                                 relation.kind ==
+                                     SpatialRouteConstraintRelationKind::Equal};
+    auto &operands =
+        states ? facts.resourceStates.operands : facts.traversals.operands;
+    auto &selected =
+        states ? selectedResourceStateBits_ : selectedTraversalBits_;
+    for (PnrIndex net : members) {
+      if (operands.count(net))
+        continue;
       if (llvm::Error error =
-              collectSelected(candidate, net, relation.projection, selection))
+              collectSelected(candidate, net, relation.projection, selected))
         return error;
-      operands[ordinal] = selection;
+      operands.emplace(net, selected);
     }
-    for (std::size_t lhs = 0; lhs < operands.size(); ++lhs)
-      for (std::size_t rhs = lhs + 1; rhs < operands.size(); ++rhs)
-        for (auto [word, left] : llvm::enumerate(operands[lhs])) {
-          const auto right = operands[rhs][word];
-          if (relation.kind == SpatialRouteConstraintRelationKind::Equal) {
-            appendSet(SequentialRouteConstraintFactKind::Equal, identity,
-                      members[lhs], members[rhs], word, left & ~right);
-            appendSet(SequentialRouteConstraintFactKind::Equal, identity,
-                      members[rhs], members[lhs], word, right & ~left);
-          } else {
-            appendSet(SequentialRouteConstraintFactKind::Disjoint, identity,
-                      members[lhs], members[rhs], word, left & right);
-          }
-        }
   }
   return llvm::Error::success();
 }

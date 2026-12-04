@@ -7,6 +7,7 @@
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/CheckedArithmetic.h"
+#include "llvm/Support/MathExtras.h"
 
 #include <algorithm>
 
@@ -144,85 +145,144 @@ std::optional<std::uint64_t> loom::pnr::spatialSequentialRoutingScratchBound(
     std::uint64_t endpointExpansionLimit) {
   if (std::holds_alternative<SpatialPathFinderRouting>(routing))
     return 0;
-  const auto graph = endpointRoutingGraphView(problem.routing().topology());
+  const auto &routingGraph = problem.routing();
+  const auto graph = endpointRoutingGraphView(routingGraph.topology());
   const auto search = EndpointRouteSearchScratch::sequentialSearchStorageBound(
-      graph, problem.routing().traversals(),
+      graph, routingGraph.traversals(),
       problem.activeRouting().activeTraversals(),
-      problem.routing().routeClaims().size(), endpointExpansionLimit);
+      routingGraph.routeClaims().size(), endpointExpansionLimit);
   if (!search)
     return std::nullopt;
   auto total = llvm::checkedAddUnsigned(search->labels, search->heap);
   const auto charge = [&](std::optional<std::uint64_t> count,
                           std::uint64_t width) {
-    if (!total || !count) {
-      total.reset();
-      return;
-    }
-    const auto bytes = llvm::checkedMulUnsigned(*count, width);
-    total = bytes ? llvm::checkedAddUnsigned(*total, *bytes) : std::nullopt;
+    const auto bytes =
+        count ? llvm::checkedMulUnsigned(*count, width) : std::nullopt;
+    total = total && bytes ? llvm::checkedAddUnsigned(*total, *bytes)
+                           : std::nullopt;
   };
+
   const auto &resources = problem.resources();
   const auto &transfers = problem.transfers();
+  const auto &constraints = problem.routeConstraints();
+  const auto &continuity = routingGraph.tagContinuity();
   const std::uint64_t endpoints = graph.endpointCount;
   const std::uint64_t nets = transfers.logicalNets().size();
   const std::uint64_t sinks = transfers.logicalNetSinkBindings().size();
-  const std::uint64_t domains =
-      problem.routing().tagContinuity().matchDomains().size();
-  const std::uint64_t traversals = problem.routing().traversals().size();
-  const std::uint64_t claims = problem.routing().routeClaims().size();
+  const std::uint64_t traversals = routingGraph.traversals().size();
+  const std::uint64_t claims = routingGraph.routeClaims().size();
   const std::uint64_t capacities = resources.capacityDimensions().size();
-  const auto relations = problem.routeConstraints().relations();
+  const std::uint64_t states = resources.resourceStates().size();
+  const std::uint64_t domains = continuity.matchDomains().size();
+  const std::uint64_t relations = constraints.relations().size();
 
-  // The seed-local router is destroyed before annealing and final closure.
-  // Their prepared workspaces can coexist. Sequential timing labels and the
-  // heap belong to the currently active query and are charged above.
-  charge(EndpointRouteSearchScratch::retainedStorageBound(graph, 0), 3);
-  // Bound the net/router indexed buffers even when restart zero never
-  // prepares an executor. These cover the seed router's prepared storage as
-  // well as the two longer-lived routers.
-  charge(3, sizeof(SpatialPathFinderRouterScratch));
-  constexpr std::uint64_t routerRowBytes = 3 * 32 * sizeof(std::uint64_t);
-  for (const auto count : {endpoints, nets, sinks, domains, traversals, claims,
-                           capacities, std::uint64_t{graph.arcs.size()},
-                           std::uint64_t{resources.resourceStates().size()},
-                           std::uint64_t{relations.size()}})
-    charge(count, routerRowBytes);
+  // The seed-local router is released before annealing and closure, which
+  // can retain their fixed workspaces together. The growing sequential
+  // labels, claim arena and heap belong to a single active query.
+  charge(EndpointRouteSearchScratch::retainedStorageBound(graph, 0), 2);
+  charge(2, sizeof(SpatialPathFinderRouterScratch));
+  // Prepared net, capacity, cut, pruning, timing, and continuity indexes.
+  // The per-owner widths include both retained routers and vector growth.
+  charge(endpoints, 640);
+  charge(graph.arcs.size(), 96);
+  charge(nets, 512);
+  charge(sinks, 256);
+  charge(domains, 160);
+  charge(traversals, 64);
+  charge(claims, 96);
+  charge(capacities, 96);
+  charge(states, 32);
+  charge(relations, 64);
+  charge(routingGraph.traversalResourceStates().size(), 16);
 
+  // One sweep owns the requests, sink lists, and provisional capacity.
   charge(nets, 2 * (sizeof(SpatialSequentialRouteRequest) +
                     sizeof(std::vector<PnrIndex>) + 3 * sizeof(PnrIndex)));
-  charge(sinks, 2 * sizeof(PnrIndex));
+  charge(sinks, 3 * sizeof(PnrIndex));
   charge(capacities, sizeof(std::uint64_t));
-  charge(claims, 16 * sizeof(PnrIndex) + 256);
-  const auto &handshake = problem.handshake();
-  charge(handshake.projectionNodeCount(), 16 * sizeof(PnrIndex) + 128);
-  charge(handshake.projectionArcs().size(), 12 * sizeof(PnrIndex) + 128);
-  const auto vertices = llvm::checkedMulUnsigned(nets, endpoints);
-  charge(vertices, 128);
-  charge(domains, 128);
-  if (!vertices)
-    return std::nullopt;
+  // Canonical claim ranks and the temporary sorted requester keys.
+  charge(claims, 256);
+
+  // Route-relation members share one word row per net and projection. The
+  // row width is defined by the corresponding frozen operand domain.
+  const auto chargeRows = [&](std::uint64_t rows, std::uint64_t operands,
+                              std::uint64_t copies) {
+    if (rows == 0)
+      return;
+    charge(rows, copies * 80);
+    charge(llvm::checkedMulUnsigned(rows, llvm::divideCeil(operands, 64)),
+           copies * sizeof(std::uint64_t));
+  };
+  const auto [traversalRows, stateRows] = constraints.sequentialFactRowCounts();
+  chargeRows(traversalRows, traversals, 2);
+  chargeRows(stateRows, states, 2);
+  charge(relations,
+         2 * sizeof(detail::SequentialRouteConstraintFacts::Relation));
+
+  // A tree can occupy a tagged endpoint at most once. Only endpoints with a
+  // match-domain owner can contribute domain incidence or occupancy, and only
+  // a tagged source or a boundary that emits a tag can start a segment.
+  const auto taggedEndpoints = llvm::count_if(
+      continuity.endpointMatchDomainOrdinals(),
+      [](PnrIndex domain) { return domain != getInvalidPnrIndex(); });
+  const auto boundaryOrigins =
+      llvm::count_if(continuity.points(), [](const auto &point) {
+        return point.outputTagWidthBits != 0;
+      });
+  const bool taggedSource =
+      llvm::any_of(routingGraph.routingEndpoints(), [](const auto &endpoint) {
+        return endpoint.dataPath.kind == ::fabric::DataPathKind::BitsTag;
+      });
   charge(llvm::checkedMulUnsigned(
-             static_cast<std::uint64_t>(handshake.projectionArcs().size()),
-             *vertices),
-         4 * sizeof(std::pair<PnrIndex, PnrIndex>));
-  const auto incidence = llvm::checkedMulUnsigned(*vertices, domains);
-  charge(incidence, 128);
-  // At most one conflicting pair per pair of continuity vertices per domain.
-  const auto tagPairs = incidence
-                            ? llvm::checkedMulUnsigned(*incidence, *vertices)
-                            : std::nullopt;
-  charge(tagPairs, 2 * (sizeof(detail::SequentialTagFacts::Conflict) +
-                        8 * sizeof(void *)));
-  const std::uint64_t operands =
-      std::max(traversals, std::uint64_t{resources.resourceStates().size()});
-  charge(llvm::checkedMulUnsigned(nets, operands), 128);
-  for (const auto &relation : relations) {
-    const auto pairs =
-        llvm::checkedMulUnsigned(std::uint64_t{relation.memberCount},
-                                 std::uint64_t{relation.memberCount});
-    charge(pairs ? llvm::checkedMulUnsigned(*pairs, operands) : std::nullopt,
-           2 * (sizeof(detail::SequentialRouteConstraintFact) +
-                8 * sizeof(void *)));
+             nets, static_cast<std::uint64_t>(boundaryOrigins) + taggedSource),
+         2 * 64);
+  charge(domains, 2 * sizeof(detail::SequentialTagFacts::Domain) +
+                      sizeof(std::vector<const void *>));
+  charge(llvm::checkedMulUnsigned(nets, std::uint64_t(taggedEndpoints)),
+         5 * sizeof(detail::SequentialTagFacts::TaggedVertex) +
+             5 * sizeof(void *) + 4 * sizeof(PnrIndex));
+
+  // Each selected switch crosspoint contributes at most one output to one
+  // signature and one demand. Count only endpoints that can be entered by
+  // a Temporal switch crosspoint with a frozen tag match-domain owner.
+  std::uint64_t switchEndpoints = 0;
+  for (PnrIndex endpoint = 0; endpoint < graph.endpointCount; ++endpoint) {
+    const auto begin = graph.reverseAdjacencyOffsets[endpoint];
+    const auto end = graph.reverseAdjacencyOffsets[endpoint + 1];
+    if (llvm::any_of(
+            graph.reverseArcOrdinals.slice(begin, end - begin),
+            [&](PnrIndex arc) {
+              const auto domain =
+                  continuity
+                      .endpointMatchDomainOrdinals()[graph.arcSources[arc]];
+              return domain != getInvalidPnrIndex() &&
+                     std::holds_alternative<
+                         ::loom::fabric::FabricSwitchTraversalPayload>(
+                         routingGraph.traversals()[graph.arcs[arc].traversal]
+                             .reference.payload);
+            }))
+      ++switchEndpoints;
+  }
+  charge(
+      llvm::checkedMulUnsigned(nets, switchEndpoints),
+      5 * (sizeof(detail::SpatialTemporalSwitchInputSignature) +
+           sizeof(::loom::fabric::FabricTemporalSwitchRouteSignatureView) +
+           sizeof(
+               ::loom::fabric::FabricTemporalSwitchCandidateRouteDemandView) +
+           4 * sizeof(PnrIndex)));
+
+  const auto &handshake = problem.handshake();
+  if (!handshake.projectionArcs().empty()) {
+    // SCC arcs are disjoint. Contributor rows are keyed by selected net and
+    // store one bit per traversal irrespective of its component count.
+    charge(handshake.projectionNodeCount(), 192);
+    charge(handshake.projectionArcs().size(), 64);
+    charge(handshake.fragments().size(), 64);
+    charge(handshake.switchContentionRelations().size(), 128);
+    charge(handshake.switchTraversalSelections().size(), 96);
+    charge(traversals, sizeof(std::uint8_t));
+    charge(nets, 4 * sizeof(void *));
+    chargeRows(nets, traversals, 1);
   }
   return total;
 }

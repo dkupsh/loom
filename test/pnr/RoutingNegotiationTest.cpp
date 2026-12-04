@@ -1294,17 +1294,23 @@ void sequentialCloseComparesOwnerFacts() {
   const SpatialTagVertexRef peer{1, Origin::BoundaryPoint, 3};
   const SpatialTagVertexRef replacement{1, Origin::BoundaryPoint, 4};
   SequentialRoutingFacts baseline;
-  baseline.tags.domains = {{2, 0, {0, 1}}, {0, 2, {0}}, {0, 0, {2}}};
-  baseline.tags.conflicts.insert({0, {swept, peer}});
+  baseline.tags.domains = {{2, 0, {0, 1}, {{swept, 0, {}}, {peer, 0, {}}}},
+                           {0, 2, {0}, {}},
+                           {0, 0, {2}, {}}};
   baseline.tags.unassigned.insert(swept);
-  baseline.routeConstraints.emplace(SequentialRouteConstraintFactKind::Disjoint,
-                                    0, 0, 1, 2);
-  baseline.cyclicComponents = {{{0, 1}, {{0, 1}, {1, 2}}}};
+  const PnrIndex relationMembers[] = {0, 1};
+  baseline.routeConstraints.relations = {{relationMembers, false, false}};
+  baseline.routeConstraints.traversals.operands = {{0, {4}}, {1, {4}}};
+  baseline.cyclicComponents = {{{0, 1}, true}};
+  baseline.cyclicRouteTraversals = {{0, {2}}, {1, {4}}};
 
   auto unrelated = baseline;
+  // Tag recoloring does not change an existing conflict's identity.
+  unrelated.tags.domains[0].taggedVertices[0].tagGroup = 2;
+  unrelated.tags.domains[0].taggedVertices[1].tagGroup = 2;
   unrelated.tags.domains[2].residentOveruse = 1;
   unrelated.tags.unassigned.insert({2, Origin::BoundaryPoint, 4});
-  unrelated.cyclicComponents.push_back({{2, 3}, {{2, 2}}});
+  unrelated.cyclicComponents.push_back({{2, 3}, false});
   expectValid(__func__, baseline.rejectNewViolations(unrelated, {0}));
 
   const auto rejects = [&](const SequentialRoutingFacts &staged) {
@@ -1328,21 +1334,29 @@ void sequentialCloseComparesOwnerFacts() {
   ++shifted.tags.domains[0].packedRowOveruse;
   rejects(shifted);
   shifted = baseline;
-  shifted.tags.conflicts.clear();
-  shifted.tags.conflicts.insert({0, {swept, replacement}});
+  shifted.tags.domains[0].taggedVertices[1].vertex = replacement;
   rejects(shifted);
   shifted = baseline;
   shifted.tags.unassigned.clear();
   shifted.tags.unassigned.insert({0, Origin::BoundaryPoint, 4});
   rejects(shifted);
   shifted = baseline;
-  shifted.routeConstraints.clear();
-  shifted.routeConstraints.emplace(SequentialRouteConstraintFactKind::Disjoint,
-                                   0, 0, 1, 3);
+  shifted.routeConstraints.traversals.operands = {{0, {8}}, {1, {8}}};
   rejects(shifted);
   shifted = baseline;
   shifted.cyclicComponents[0].arcs = {0, 2};
   rejects(shifted);
+  shifted = baseline;
+  shifted.cyclicComponents[0].introducesSelectedRoute = true;
+  rejects(shifted);
+
+  auto equal = baseline.routeConstraints;
+  equal.relations[0].equal = true;
+  equal.traversals.operands = {{0, {4}}, {1, {0}}};
+  auto reversed = equal;
+  reversed.traversals.operands = {{0, {0}}, {1, {4}}};
+  if (!equal.introducesViolation(reversed, {0}))
+    fail(__func__, "an Equal violation lost the side selecting its operand");
 }
 
 } // namespace

@@ -3,6 +3,7 @@
 
 #include "PnR/SpatialPathFinderRouter.h"
 
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Support/JSON.h"
 
@@ -49,6 +50,16 @@ selectedHandshakeCycleRouteTraversals(
     const SpatialTagAssignmentSummary &tagSummary,
     llvm::ArrayRef<PnrIndex> frozenWitness,
     llvm::ArrayRef<PnrIndex> logicalNets = {});
+
+/// Visits the selected RouteTree occurrences for one witness. A traversal can
+/// occur more than once in a net's tree.
+llvm::Error visitSelectedHandshakeCycleRouteTraversals(
+    const SpatialCandidateState &candidate,
+    llvm::function_ref<llvm::ArrayRef<std::optional<llvm::APInt>>(PnrIndex)>
+        tagValues,
+    llvm::ArrayRef<PnrIndex> frozenWitness,
+    llvm::ArrayRef<PnrIndex> logicalNets,
+    llvm::function_ref<void(PnrIndex logicalNet, PnrIndex traversal)> visit);
 
 /// Exact tag segments whose Temporal-switch demands include one selected
 /// repair traversal. The result is diagnostic evidence for an invocation-local

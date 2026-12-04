@@ -1504,7 +1504,8 @@ llvm::Expected<bool> SpatialMoveTransaction::close() {
       return closure.takeError();
     sequentialHandshakeClosure = *closure;
     auto staged = detail::SequentialRoutingFacts::capture(
-        *state_, state_->tagAssignments_, *scratch_->routeConstraintScratch_);
+        *state_, state_->tagAssignments_, *scratch_->routeConstraintScratch_,
+        sequentialRouting_->logicalNets, &sequentialRouting_->baseline);
     if (!staged)
       return staged.takeError();
     if (llvm::Error error = sequentialRouting_->baseline.rejectNewViolations(

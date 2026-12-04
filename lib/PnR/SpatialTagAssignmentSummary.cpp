@@ -342,14 +342,33 @@ llvm::Error SpatialTagAssignmentState::captureSequentialFacts(
   for (auto [domain, owner] : llvm::enumerate(domains)) {
     auto &fact = facts.domains[domain];
     fact.residentOveruse = domainResidentCapacityOveruse(domain);
-    for (const auto &[tag, vertices] : storage_->occupancy[domain]) {
-      for (std::size_t lhs = 0; lhs != vertices.size(); ++lhs)
-        for (std::size_t rhs = lhs + 1; rhs != vertices.size(); ++rhs)
-          if (storage_->interference.interferes(domain, vertices[lhs],
-                                                vertices[rhs]))
-            facts.conflicts.insert({static_cast<PnrIndex>(domain),
-                                    {vertices[lhs], vertices[rhs]}});
-    }
+    for (auto [group, entry] : llvm::enumerate(storage_->occupancy[domain]))
+      for (const auto vertex : entry.second) {
+        detail::SequentialTagFacts::TaggedVertex tagged{
+            vertex, static_cast<PnrIndex>(group), std::nullopt};
+        if (owner.kind ==
+            fabric::FabricPhysicalTagMatchDomainKind::TemporalSwitchTable) {
+          const auto &interference = storage_->interference;
+          const PnrIndex segment =
+              interference.vertexOrdinal(vertex) -
+              interference.netSegmentOffsets()[vertex.logicalNet];
+          const auto demands = interference.switchDemands(vertex.logicalNet);
+          const auto key = std::make_pair(domain, std::size_t{segment});
+          const auto found = llvm::lower_bound(
+              demands, key, [](const Demand &demand, auto target) {
+                return std::make_pair(std::size_t{demand.domain},
+                                      std::size_t{demand.segment}) < target;
+              });
+          if (found == demands.end() || found->domain != domain ||
+              found->segment != segment)
+            return invalid("tag occupancy has no switch row demand");
+          tagged.switchDemand = *found;
+        }
+        fact.taggedVertices.push_back(std::move(tagged));
+      }
+    llvm::sort(fact.taggedVertices, [](const auto &lhs, const auto &rhs) {
+      return lhs.vertex < rhs.vertex;
+    });
     if (!owner.residentEntryCapacity || domainDemands[domain].empty())
       continue;
     signatures.clear();

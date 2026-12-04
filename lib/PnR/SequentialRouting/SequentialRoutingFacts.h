@@ -7,6 +7,8 @@
 #include "llvm/Support/Error.h"
 
 #include <cstdint>
+#include <map>
+#include <optional>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -21,44 +23,69 @@ class SpatialRouteConstraintScratch;
 llvm::Error classifySequentialRouteFailure(llvm::Error error);
 
 struct SequentialTagFacts final {
+  struct TaggedVertex final {
+    SpatialTagVertexRef vertex;
+    PnrIndex tagGroup;
+    std::optional<SpatialTemporalSwitchSegmentDemand> switchDemand;
+  };
+
   struct Domain final {
     std::uint64_t residentOveruse = 0;
     std::uint64_t packedRowOveruse = 0;
     std::vector<PnrIndex> logicalNets;
+    // Equality within a tag group is local to this snapshot. A conflict's
+    // identity is still the two continuity origins in the same match domain.
+    std::vector<TaggedVertex> taggedVertices;
+
+    static bool conflict(const TaggedVertex &lhs, const TaggedVertex &rhs);
+    const TaggedVertex *find(SpatialTagVertexRef vertex) const;
   };
 
-  // A conflict belongs to the match domain and the two continuity origins.
-  // Rebuilding segments may renumber them or recolor the pair.
-  using Conflict = std::pair<PnrIndex, SpatialTagConflictPair>;
   std::vector<Domain> domains;
-  std::set<Conflict> conflicts;
   std::set<SpatialTagVertexRef> unassigned;
 };
 
-enum class SequentialRouteConstraintFactKind : std::uint8_t {
-  TraversalDomain,
-  ResourceStateDomain,
-  Equal,
-  Disjoint,
-};
+struct SequentialRouteConstraintFacts final {
+  using Rows = std::map<PnrIndex, std::vector<std::uint64_t>>;
 
-using SequentialRouteConstraintFact =
-    std::tuple<SequentialRouteConstraintFactKind, PnrIndex, PnrIndex, PnrIndex,
-               PnrIndex>;
+  struct Projection final {
+    Rows domainViolations;
+    Rows operands;
+  };
+  struct Relation final {
+    llvm::ArrayRef<PnrIndex> members;
+    bool resourceStates = false;
+    bool equal = false;
+  };
+
+  Projection traversals, resourceStates;
+  // Only ready relations have members here. Operands are shared by all
+  // relations that read the same net and projection.
+  std::vector<Relation> relations;
+
+  bool introducesViolation(const SequentialRouteConstraintFacts &staged,
+                           llvm::ArrayRef<PnrIndex> sweptNets) const;
+};
 
 struct SequentialRoutingFacts final {
   SequentialTagFacts tags;
-  std::set<SequentialRouteConstraintFact> routeConstraints;
+  SequentialRouteConstraintFacts routeConstraints;
   struct CyclicComponent final {
     std::vector<PnrIndex> arcs;
-    std::vector<std::pair<PnrIndex, PnrIndex>> routeTraversals;
+    bool hasSelectedRoutes = false;
+    bool introducesSelectedRoute = false;
   };
   std::vector<CyclicComponent> cyclicComponents;
+  // One traversal bitmap per participating net across all cyclic components.
+  // The staged snapshot compares its swept contributors as they are visited.
+  SequentialRouteConstraintFacts::Rows cyclicRouteTraversals;
 
   static llvm::Expected<SequentialRoutingFacts>
   capture(const SpatialCandidateState &candidate,
           const SpatialTagAssignmentState &tags,
-          SpatialRouteConstraintScratch &constraints);
+          SpatialRouteConstraintScratch &constraints,
+          llvm::ArrayRef<PnrIndex> sweptNets = {},
+          const SequentialRoutingFacts *baseline = nullptr);
 
   llvm::Error rejectNewViolations(const SequentialRoutingFacts &staged,
                                   llvm::ArrayRef<PnrIndex> sweptNets) const;
