@@ -30,6 +30,9 @@ struct SpatialPnrWorkerAllocation final {
   bool memoryCalibrated = false;
 };
 
+std::optional<std::uint64_t> spatialAttachmentReconciliationScratchBound(
+    const FrozenSpatialPnrProblem &problem);
+
 llvm::Expected<std::uint64_t>
 boundSpatialAnnealingOptionScratch(const FrozenSpatialPnrProblem &problem);
 

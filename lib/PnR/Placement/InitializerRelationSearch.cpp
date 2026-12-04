@@ -9,6 +9,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <system_error>
@@ -278,37 +279,50 @@ InitializerRelationSolver::releasedChoiceScratchBound(
         largestChoiceCount, offsets[decision + 1] - offsets[decision]);
 
   std::optional<std::uint64_t> bytes = 0;
-  const auto charge = [&](std::optional<std::uint64_t> count,
-                          std::uint64_t width) {
+  const auto charge = [](std::optional<std::uint64_t> &total,
+                         std::optional<std::uint64_t> count,
+                         std::uint64_t width) {
     const auto term =
         count ? llvm::checkedMulUnsigned(*count, width) : std::nullopt;
-    bytes =
-        bytes && term ? llvm::checkedAddUnsigned(*bytes, *term) : std::nullopt;
+    total =
+        total && term ? llvm::checkedAddUnsigned(*total, *term) : std::nullopt;
   };
   constexpr auto index = sizeof(PnrIndex);
   // Release marks and ordinals, fixed-to-reduced index and projected result.
-  charge(model.decisionCount(), sizeof(std::uint8_t) + 2 * index);
-  charge(releaseLimit, index);
+  charge(bytes, model.decisionCount(), sizeof(std::uint8_t) + 2 * index);
+  charge(bytes, releaseLimit, index);
   // Each decision can also own a model-incidence vector, a preferred
   // choice and a result choice. Singleton synthetic decisions use the
   // same storage in the reduced model and solver.
   constexpr auto decisionBytes = sizeof(std::vector<PnrIndex>) + 12 * index;
   constexpr auto choiceBytes =
       sizeof(std::uint8_t) + sizeof(RemovedChoice) + 3 * index;
-  charge(releaseLimit, decisionBytes);
-  charge(llvm::checkedMulUnsigned(releaseLimit, largestChoiceCount),
+  charge(bytes, releaseLimit, decisionBytes);
+  charge(bytes, llvm::checkedMulUnsigned(releaseLimit, largestChoiceCount),
          choiceBytes);
   // Search reuses the choice and journal arrays on backtracking. Only the
   // call stack grows with the attempt limit, and fixed roots add no branch.
-  charge(std::min(releaseLimit, assignmentLimit), 512);
-  charge(1, 4096); // Solver objects, outer search call and failure diagnostics.
+  charge(bytes, std::min(releaseLimit, assignmentLimit), 512);
+  charge(bytes, 1,
+         4096); // Solver objects, outer search call and failure diagnostics.
 
-  charge(model.relations().size(), sizeof(InitializerRelationInput));
+  charge(bytes, model.relations().size(), sizeof(InitializerRelationInput));
   const auto releasable = [&](PnrIndex decision) {
     return decision >= firstReleaseDecision && decision < endReleaseDecision;
   };
   std::vector<std::uint64_t> addedChoices(
       endReleaseDecision - firstReleaseDecision, 0);
+  const auto incidenceOffsets = model.decisionRelationOffsets();
+  std::uint64_t maxIncidence = 0;
+  for (PnrIndex decision = firstReleaseDecision; decision < endReleaseDecision;
+       ++decision)
+    maxIncidence =
+        std::max<std::uint64_t>(maxIncidence, incidenceOffsets[decision + 1] -
+                                                  incidenceOffsets[decision]);
+  const auto touchedRelations =
+      llvm::checkedMulUnsigned(releaseLimit, maxIncidence);
+  std::vector<std::uint64_t> reducedRelationBytes;
+  std::uint64_t retainedRelationCheck = 0;
   for (auto [ordinal, relation] : llvm::enumerate(model.relations())) {
     if (!includeRelation(ordinal))
       continue;
@@ -334,11 +348,22 @@ InitializerRelationSolver::releasedChoiceScratchBound(
       if (releasable(member.decision))
         addedChoices[member.decision - firstReleaseDecision] = 0;
 
-    // Checking a retained relation can still allocate a load/values buffer.
-    charge(relation.valueCapacityCount, 5 * sizeof(std::uint64_t));
-    charge(relation.memberCount, index);
-    if (!hasReleasedMember)
+    // Only one retained relation's load or value row is active at a time.
+    const auto capacities = llvm::checkedMulUnsigned<std::uint64_t>(
+        relation.valueCapacityCount, sizeof(std::uint64_t));
+    const auto membersBytes =
+        llvm::checkedMulUnsigned<std::uint64_t>(relation.memberCount, index);
+    if (!capacities || !membersBytes)
+      return std::nullopt;
+    retainedRelationCheck =
+        std::max({retainedRelationCheck, *capacities, *membersBytes});
+    if (!hasReleasedMember || releaseLimit == 0)
       continue;
+
+    std::optional<std::uint64_t> relationBytes = 0;
+    charge(relationBytes, relation.valueCapacityCount,
+           5 * sizeof(std::uint64_t));
+    charge(relationBytes, relation.memberCount, index);
 
     // One release can expand multiple members of the same relation. Use the
     // smaller of the whole relation and the cap times the largest expansion
@@ -349,27 +374,46 @@ InitializerRelationSolver::releasedChoiceScratchBound(
     const auto values = llvm::checkedAddUnsigned(
         members,
         std::min(projectedExtras, cappedExtras.value_or(projectedExtras)));
-    charge(1, sizeof(InitializerRelationRecord) + sizeof(BinaryEqualSupport) +
-                  sizeof(AllDifferentRelationSupport) + index + 2);
+    charge(relationBytes, 1,
+           sizeof(InitializerRelationRecord) + sizeof(BinaryEqualSupport) +
+               sizeof(AllDifferentRelationSupport) + index + 2);
     // Member input vectors, flattened model members and their incidence,
     // value lookup support, queues, cursors and Hall witnesses. A growing
     // vector can hold old and new buffers totaling three live row widths.
-    charge(members, 3 * (sizeof(InitializerRelationMemberInput) +
-                         sizeof(InitializerRelationMember) +
-                         sizeof(AllDifferentMemberSupport) + 8 * index));
-    charge(values, 3 * (sizeof(AllDifferentChoiceOccurrence) +
-                        2 * sizeof(BinaryEqualDepletedValue) +
-                        sizeof(AllDifferentForcedValue) +
-                        4 * sizeof(std::size_t) + 16 * index + 3));
+    charge(relationBytes, members,
+           3 * (sizeof(InitializerRelationMemberInput) +
+                sizeof(InitializerRelationMember) +
+                sizeof(AllDifferentMemberSupport) + 8 * index));
+    charge(relationBytes, values,
+           3 * (sizeof(AllDifferentChoiceOccurrence) +
+                2 * sizeof(BinaryEqualDepletedValue) +
+                sizeof(AllDifferentForcedValue) + 4 * sizeof(std::size_t) +
+                16 * index + 3));
     if (relation.kind != InitializerRelationKind::Capacity)
-      charge(members, decisionBytes + choiceBytes);
+      charge(relationBytes, members, decisionBytes + choiceBytes);
     if (relation.kind == InitializerRelationKind::Disjoint) {
-      charge(values ? llvm::checkedMulUnsigned(members, *values) : std::nullopt,
+      charge(relationBytes,
+             values ? llvm::checkedMulUnsigned(members, *values) : std::nullopt,
              3 * index);
       // Matching can recurse through at most the relation's member count.
-      charge(members, 256);
+      charge(relationBytes, members, 256);
     }
+    if (!relationBytes)
+      return std::nullopt;
+    reducedRelationBytes.push_back(*relationBytes);
   }
+
+  // Each released decision can touch only its incident relations. Keep the
+  // largest admissible costs, including when different releases share
+  // incidences.
+  llvm::sort(reducedRelationBytes, std::greater<>());
+  const auto largest = std::min<std::uint64_t>(
+      reducedRelationBytes.size(),
+      touchedRelations.value_or(std::numeric_limits<std::uint64_t>::max()));
+  charge(bytes, retainedRelationCheck, 1);
+  for (std::uint64_t cost :
+       llvm::ArrayRef(reducedRelationBytes).take_front(largest))
+    charge(bytes, cost, 1);
   return bytes;
 }
 

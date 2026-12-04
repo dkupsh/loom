@@ -9,13 +9,112 @@
 #include "PnR/SpatialPathFinderRouter.h"
 #include "PnR/SpatialPnrProblem.h"
 
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/CheckedArithmetic.h"
 
 #include <algorithm>
 #include <limits>
+#include <numeric>
 #include <system_error>
 
 namespace loom::pnr::detail {
+
+namespace {
+
+std::uint64_t
+attachmentReleaseLimit(const FrozenSpatialPnrProblem &problem,
+                       const SpatialAnnealingAlgorithm &algorithm) {
+  const auto &bindings = problem.bindingRelations();
+  const auto &model = bindings.relations();
+  const auto firstAttachment = bindings.portDecisionOffset();
+  const auto attachments = model.decisionCount() - firstAttachment;
+  const auto &search = problem.config().policy().search;
+  if (search.exactRepair.kind != ResolvedPnrExactRepairKind::Disabled)
+    return attachments;
+  // Reconciliation follows only nonstructural relations between attachments.
+  // Build their connected components once, then count the union of components
+  // reachable through each realization's incident port demands.
+  std::vector<PnrIndex> parents(attachments);
+  std::vector<PnrIndex> componentSizes(attachments, 1);
+  std::iota(parents.begin(), parents.end(), PnrIndex{0});
+  const auto findComponent = [&](PnrIndex decision) {
+    while (parents[decision] != decision) {
+      parents[decision] = parents[parents[decision]];
+      decision = parents[decision];
+    }
+    return decision;
+  };
+  for (auto [ordinal, relation] : llvm::enumerate(model.relations())) {
+    if (bindings.relationIsStructural(ordinal))
+      continue;
+    std::optional<PnrIndex> first;
+    for (const auto &member : model.members(relation)) {
+      if (member.decision < firstAttachment)
+        continue;
+      PnrIndex root = findComponent(member.decision - firstAttachment);
+      if (first && root != *first) {
+        if (componentSizes[root] < componentSizes[*first])
+          std::swap(root, *first);
+        parents[*first] = root;
+        componentSizes[root] += componentSizes[*first];
+      }
+      first = root;
+    }
+  }
+
+  // Annealing supplies at most one changed root per Action in the current
+  // neighborhood. Summing the largest reachable count per root is safe
+  // even when several changed roots can reach the same attachments.
+  std::uint64_t maxRoots = 1;
+  if (const auto *swap = std::get_if<SpatialSwapAnnealing>(&algorithm))
+    maxRoots = swap->allowThreeSwap ? 3 : 2;
+  if (const auto *unbinding =
+          std::get_if<SpatialUnbindingAnnealing>(&algorithm))
+    maxRoots = unbinding->maxUnbindings;
+  std::uint64_t maxPorts = 0;
+  std::vector<PnrIndex> components;
+  const auto countReachable = [&](llvm::ArrayRef<PnrIndex> offsets,
+                                  llvm::ArrayRef<PnrIndex> demands) {
+    for (std::size_t i = 1; i < offsets.size(); ++i) {
+      components.clear();
+      for (PnrIndex demand :
+           demands.slice(offsets[i - 1], offsets[i] - offsets[i - 1]))
+        components.push_back(findComponent(demand));
+      llvm::sort(components);
+      const auto end = std::unique(components.begin(), components.end());
+      std::uint64_t reachable = 0;
+      for (auto component = components.begin(); component != end; ++component)
+        reachable += componentSizes[*component];
+      maxPorts = std::max(maxPorts, reachable);
+    }
+  };
+  const auto &ports = problem.ports();
+  countReachable(ports.computeRealizationDemandOffsets(),
+                 ports.computeRealizationDemands());
+  countReachable(ports.memoryRealizationDemandOffsets(),
+                 ports.memoryRealizationDemands());
+  const auto released = llvm::checkedMulUnsigned(maxRoots, maxPorts);
+  return std::min<std::uint64_t>(attachments, released.value_or(attachments));
+}
+
+} // namespace
+
+std::optional<std::uint64_t> spatialAttachmentReconciliationScratchBound(
+    const FrozenSpatialPnrProblem &problem) {
+  const auto &search = problem.config().policy().search;
+  const auto *options = search.spatialAnnealingOptions();
+  if (!options ||
+      (!search.annealingSearch().actionProposal.realizationBindingWeight &&
+       search.exactRepair.kind == ResolvedPnrExactRepairKind::Disabled))
+    return 0;
+  const auto &bindings = problem.bindingRelations();
+  const auto &model = bindings.relations();
+  return InitializerRelationSolver::releasedChoiceScratchBound(
+      model, bindings.portDecisionOffset(), model.decisionCount(),
+      attachmentReleaseLimit(problem, options->algorithm),
+      search.initializer.assignmentAttemptLimitPerSeed,
+      [](PnrIndex) { return true; });
+}
 
 llvm::Expected<std::uint64_t>
 boundSpatialAnnealingOptionScratch(const FrozenSpatialPnrProblem &problem) {
@@ -34,17 +133,8 @@ boundSpatialAnnealingOptionScratch(const FrozenSpatialPnrProblem &problem) {
   // A changed realization can release the full attachment closure even when
   // the proposal names only one binding. The retained executor solver's
   // reduced model is temporary and lives before the routing query.
-  const auto &bindings = problem.bindingRelations();
-  const auto &model = bindings.relations();
-  const auto firstAttachment = bindings.portDecisionOffset();
   const auto attachmentSolve =
-      search.annealingSearch().actionProposal.realizationBindingWeight
-          ? InitializerRelationSolver::releasedChoiceScratchBound(
-                model, firstAttachment, model.decisionCount(),
-                model.decisionCount() - firstAttachment,
-                search.initializer.assignmentAttemptLimitPerSeed,
-                [](PnrIndex) { return true; })
-          : std::optional<std::uint64_t>{0};
+      spatialAttachmentReconciliationScratchBound(problem);
   std::optional<std::uint64_t> routing;
   if (attachmentSolve) {
     if (std::holds_alternative<SpatialPathFinderRouting>(options->routing)) {
