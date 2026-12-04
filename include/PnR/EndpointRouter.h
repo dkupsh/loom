@@ -278,13 +278,23 @@ public:
   static std::optional<std::uint64_t>
   retainedStorageBound(EndpointRoutingGraphView graph,
                        std::uint64_t endpointExpansionLimit);
-  static std::optional<std::uint64_t>
-  sequentialLabelStorageBound(EndpointRoutingGraphView graph,
-                              std::uint64_t claimCount,
-                              std::uint64_t endpointExpansionLimit);
+  struct SequentialSearchStorage final {
+    std::uint64_t labels;
+    std::uint64_t heap;
+  };
+  static std::optional<SequentialSearchStorage> sequentialSearchStorageBound(
+      EndpointRoutingGraphView graph,
+      llvm::ArrayRef<FrozenSpatialTraversal> traversals,
+      llvm::ArrayRef<std::uint8_t> activeTraversals, std::uint64_t claimCount,
+      std::uint64_t endpointExpansionLimit);
 
 private:
   friend class SpatialNetRouterScratch;
+  template <typename Labels> class CapacityLabelArena;
+  template <typename Labels, typename Heap>
+  llvm::Expected<EndpointRouteSearchResult>
+  searchTimingLabels(const EndpointRouteSearchRequest &request, Labels &labels,
+                     Heap &heap);
 
   void restoreExpansionCount(std::uint64_t count) {
     endpointExpansionCount_ = count;

@@ -145,8 +145,13 @@ std::optional<std::uint64_t> loom::pnr::spatialSequentialRoutingScratchBound(
   if (std::holds_alternative<SpatialPathFinderRouting>(routing))
     return 0;
   const auto graph = endpointRoutingGraphView(problem.routing().topology());
-  auto total = EndpointRouteSearchScratch::sequentialLabelStorageBound(
-      graph, problem.routing().routeClaims().size(), endpointExpansionLimit);
+  const auto search = EndpointRouteSearchScratch::sequentialSearchStorageBound(
+      graph, problem.routing().traversals(),
+      problem.activeRouting().activeTraversals(),
+      problem.routing().routeClaims().size(), endpointExpansionLimit);
+  if (!search)
+    return std::nullopt;
+  auto total = llvm::checkedAddUnsigned(search->labels, search->heap);
   const auto charge = [&](std::optional<std::uint64_t> count,
                           std::uint64_t width) {
     if (!total || !count) {
@@ -169,12 +174,9 @@ std::optional<std::uint64_t> loom::pnr::spatialSequentialRoutingScratchBound(
   const auto relations = problem.routeConstraints().relations();
 
   // The seed-local router is destroyed before annealing and final closure.
-  // Those two executors can retain search storage together. Include their
-  // complete endpoint workspaces, including timing labels and heap entries
-  // grown by expansions, plus room for one workspace to grow.
-  charge(EndpointRouteSearchScratch::retainedStorageBound(
-             graph, endpointExpansionLimit),
-         3);
+  // Their prepared workspaces can coexist. Sequential timing labels and the
+  // heap belong to the currently active query and are charged above.
+  charge(EndpointRouteSearchScratch::retainedStorageBound(graph, 0), 3);
   // Bound the net/router indexed buffers even when restart zero never
   // prepares an executor. These cover the seed router's prepared storage as
   // well as the two longer-lived routers.
