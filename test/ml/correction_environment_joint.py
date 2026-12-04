@@ -97,6 +97,7 @@ class Fixture:
         self.config = config_bytes(fixture["config"])
         self.counterpart = config_bytes(fixture["counterpart"])
         self.unbounded = config_bytes(fixture["unbounded_config"])
+        self.step_limited = config_bytes(fixture["step_limited_config"])
         problem = fixture["problem"]
         self.problem = core.ProblemRef(
             *(
@@ -603,6 +604,13 @@ def check_failure_table():
     assert core.Failure.ANNEALING_FEASIBLE in core.ROOT_REJECTION_REASONS
     assert all(table[reason] is core.PreconditionError
                for reason in core.ROOT_REJECTION_REASONS)
+
+
+def check_episode_steps(fixture):
+    """The fewest steps of an exhaustive run is the smaller ending threshold."""
+    # Step limit 4 and no-progress limit 3, then step limit 2.
+    assert fixture.view.episode_steps(2) == (3, 4)
+    assert core.EnvironmentView.project(fixture.step_limited).episode_steps(2) == (2, 2)
 
 
 def check_owner_internal(fixture):
@@ -1380,6 +1388,7 @@ def main():
     np.asarray = EXPORT_HOOK
     fixture = Fixture(ARGUMENTS.work.resolve() / ARGUMENTS.order)
     check_failure_table()
+    check_episode_steps(fixture)
     check_owner_internal(fixture)
     check_outcomes_as_data(fixture)
     check_persisted_records(fixture)

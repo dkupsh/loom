@@ -1025,8 +1025,11 @@ pinned dependencies:
     indefinitely;
   * chunked value computation, in which GAE computes the value function over
     consecutive parts of the batch that a connector argument supplies,
-    without gradients; and
-  * a configured timeout for the collectives between remote learners.
+    without gradients;
+  * a configured timeout for the collectives between remote learners; and
+  * a configured Ray runtime environment for remote env runners, whose
+    environment variables reach a runner process before it starts, and a
+    configured Ray `memory` reservation for each remote env runner.
 
   The fork gitlink is the sole version owner for Ray. Install the release
   wheel for Ray core at the version declared in

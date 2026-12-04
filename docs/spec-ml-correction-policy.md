@@ -414,11 +414,22 @@ Architecture digest generation and bundle export call `script_actor`,
 which launches its own fresh worker and returns the archive. Rollout
 runners use their configured thread and backend settings.
 
-Each CPU matrix panel uses the same GEMM shape, scalar readouts reduce each
-row, and segments reduce in original local arc or node order. The added
-panel rows are internal to the projection. The CUDA learner uses
-`F.linear` and `index_add_` for its forward computation. Other CPU settings
-and cross-device comparisons follow the
+On the canonical CPU path, each matrix panel uses the same GEMM shape,
+scalar readouts reduce each row, and segments reduce in original local arc
+or node order with `segment_reduce`. The added panel rows are internal to
+the projection. The scripted archive always computes this way, and so does
+every eager CPU forward unless its caller opts into rollout kernels. Only
+an env runner's sampler opts in: it enters the actor's `rollout_kernels`
+context around the RLModule forward that chooses its actions, through the
+RLlib fork's `_policy_forward` hook. Those forwards project each layer with
+one `F.linear` and reduce the same ordered segments with `index_add_` and
+`scatter_reduce`. Episode callbacks receive the same module, but RLlib calls
+them outside that forward, so a forward they run keeps the canonical path,
+as do bundle export's parity check and CPU learner and value forwards. A
+compiled forward never opts in. The CUDA learner uses `F.linear`,
+`index_add_` and `scatter_reduce` for its forward computation. All of these compute the same
+function of the same weights and differ only in floating-point summation
+order. Other CPU settings and cross-device comparisons follow the
 [bundle export tolerance](spec-ml-correction-training.md#bundle-export).
 
 The operation embedding's size comes from the canonical operation table

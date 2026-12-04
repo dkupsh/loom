@@ -494,6 +494,7 @@ int main(int argc, char **argv) {
       {"config", encode(learned)},
       {"counterpart", encode(annealing)},
       {"unbounded_config", encode(unbounded)},
+      {"step_limited_config", encode(learnedConfig(annealing, 2))},
       {"problem", problemJson(buildJoin(context),
                               buildTwoPlacementFabric(store), learned, store)}};
   if (trace) {

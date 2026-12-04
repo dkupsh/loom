@@ -1,5 +1,7 @@
 """CPU sampling and whole-episode PPO configuration for correction."""
 
+import ctypes
+import logging
 import os
 from copy import deepcopy
 from hashlib import sha256
@@ -40,6 +42,7 @@ from ray.train._internal.checkpoint_manager import _TrainingResult
 from ray.tune import Checkpoint
 from ray.tune.result import STDERR_FILE, STDOUT_FILE, TRIAL_INFO
 
+from .actor import rollout_kernels
 from .connectors import (
     BudgetedAdvantageEstimation,
     PadPPOEpoch,
@@ -73,10 +76,13 @@ from .sampling import (
     TrainRunnerInputs,
     _environment_inputs,
     adopt_sampling_source,
+    episode_steps,
     parse_sampling_identity,
     require_sampling_curriculum,
     require_sampling_identity,
     require_sampling_source,
+    rollout_fragment,
+    runner_memory,
     sampling_identity_metadata,
     seal_sampling,
 )
@@ -111,6 +117,56 @@ def _require_separate_validation(config):
         or config.offline_evaluation_interval is not None
     ):
         raise ValueError("correction evaluation uses the separate Validation path")
+
+
+# Each env runner process starts with glibc tunables that keep a freed
+# policy forward's pages for the next step: glibc serves every block from its
+# heap and never trims it. Otherwise each activation above glibc's mmap
+# threshold, at most 32 MiB, is freshly mapped and unmapped on free, so
+# every forward faults its activations in as zeroed pages, which costs more
+# than its arithmetic on large graphs. glibc reads tunables only at process
+# start. The runner memory reservation is measured for glibc with them;
+# glibc without them holds less. Other allocators ignore them: Ray preloads
+# jemalloc into workers under RAY_LD_PRELOAD_ON_WORKERS=1, and jemalloc
+# keeps such pages only with purging disabled, holding about twice glibc's
+# memory on the largest graphs. Runners refuse any malloc but glibc's.
+_GLIBC_TUNABLES = "GLIBC_TUNABLES"
+_HEAP_RETENTION = "glibc.malloc.mmap_max=0:glibc.malloc.trim_threshold=18446744073709551615"
+_GLIBC_LIBRARY_PREFIX = "libc.so"
+
+
+class _SymbolInfo(ctypes.Structure):
+    _fields_ = [("library", ctypes.c_char_p), ("base", ctypes.c_void_p),
+                ("symbol", ctypes.c_char_p), ("address", ctypes.c_void_p)]
+
+
+def _malloc_library():
+    """The file of the library whose malloc this process calls."""
+    process = ctypes.CDLL(None)
+    process.dladdr.argtypes = (ctypes.c_void_p, ctypes.POINTER(_SymbolInfo))
+    info = _SymbolInfo()
+    if not process.dladdr(ctypes.cast(process.malloc, ctypes.c_void_p), ctypes.byref(info)):
+        raise OSError("dladdr cannot locate malloc")
+    return Path(os.fsdecode(info.library))
+
+
+class CorrectionRunnerAllocatorError(RuntimeError):
+    """An env runner's malloc is not the glibc its memory reservation measures."""
+
+
+def _require_heap_retention():
+    """Refuse a non-glibc malloc and log when glibc started without retention."""
+    library = _malloc_library()
+    if not library.name.startswith(_GLIBC_LIBRARY_PREFIX):
+        raise CorrectionRunnerAllocatorError(
+            f"correction env runners require glibc malloc, but malloc comes from {library}"
+        )
+    if os.environ.get(_GLIBC_TUNABLES) != _HEAP_RETENTION:
+        logging.getLogger(__name__).warning(
+            "correction env runner heap retention is inactive: glibc started with "
+            "%s=%r, so each policy forward faults in its activations",
+            _GLIBC_TUNABLES, os.environ.get(_GLIBC_TUNABLES),
+        )
 
 
 _CORRECTION_CALLBACKS = (CorrectionCurriculumCallbacks, CorrectionDiagnosticsCallbacks)
@@ -148,11 +204,18 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
         # The fork can leave inherited visibility unchanged for zero-device
         # actors. Set it here in the isolated process before module creation.
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        _require_heap_retention()
         self._episode_cursors = env_creator.cursor_handle
         self._environment_view, self._corpus, manifest = adopt_sampling_source(
             identity, env_creator.corpus_directory
         )
         self.curriculum = CorrectionCurriculum(manifest)
+        self._episode_steps = episode_steps(self._environment_view, manifest)
+        # Ray sized this actor from the fragment of the config it was created
+        # with; a later change to the live config does not resize it.
+        self._reserved_observations = self._episode_steps.held_observations(
+            timesteps=rollout_fragment(config)
+        )
         super().__init__(config=config.copy(), **kwargs)
 
     def make_env(self):
@@ -167,6 +230,12 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
         finally:
             _environment_inputs.reset(token)
         self.env = _CopyObservations(self.env)
+
+    def _policy_forward(self, forward, batch, **kwargs):
+        # Callbacks get the same module outside this call and keep the
+        # canonical path.
+        with rollout_kernels():
+            return forward(batch, **kwargs)
 
     @property
     def next_episode(self):
@@ -191,24 +260,38 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
     ):
         if random_actions or (num_timesteps is not None and num_episodes is not None):
             raise ValueError("correction sampling requires policy actions and one sampling quota")
-        if num_episodes is not None:
-            episodes = super().sample(num_episodes=num_episodes, explore=explore)
-            require_complete_episodes(episodes)
-            return episodes
-
-        minimum = (
-            num_timesteps
-            if num_timesteps is not None
-            else self.config.get_rollout_fragment_length(self.worker_index)
+        if num_timesteps is None and num_episodes is None:
+            num_timesteps = rollout_fragment(self.config, self.worker_index)
+        quota = num_timesteps if num_episodes is None else num_episodes
+        if type(quota) is not int or quota < 0:
+            raise ValueError("a correction sampling quota must be a non-negative int")
+        held = self._episode_steps.held_observations(
+            timesteps=num_timesteps, episodes=num_episodes
         )
-        # A timestep quota on the base runner would cut in-progress episodes.
-        episodes, rows = [], 0
-        while rows < minimum:
-            complete = super().sample(explore=explore, force_reset=force_reset)
-            require_complete_episodes(complete)
-            episodes.extend(complete)
-            rows += sum(map(len, complete))
-        return episodes
+        if held > self._reserved_observations:
+            raise ValueError(
+                f"a sample call can hold {held} observations, but the runner's memory "
+                f"reservation covers {self._reserved_observations}"
+            )
+        try:
+            if num_episodes is not None:
+                episodes = super().sample(num_episodes=num_episodes, explore=explore)
+                require_complete_episodes(episodes)
+                return episodes
+            # A timestep quota on the base runner would cut in-progress episodes,
+            # and a quota-free call would read the live batch mode and fragment.
+            # Each episode sample resets the environment, as force_reset asks.
+            episodes, rows = [], 0
+            while rows < num_timesteps:
+                complete = super().sample(num_episodes=1, explore=explore)
+                require_complete_episodes(complete)
+                episodes.extend(complete)
+                rows += sum(map(len, complete))
+            return episodes
+        finally:
+            # Keep only the metrics of the returned episodes. The env-to-module
+            # cache keeps one observation until the next reset.
+            self._log_done_episodes()
 
 
 class CorrectionPPO(PPO):
@@ -578,6 +661,7 @@ class CorrectionPPOConfig(PPOConfig):
         )
         self.env_runners(
             env_runner_cls=CorrectionEnvRunner,
+            runtime_env_per_env_runner={"env_vars": {_GLIBC_TUNABLES: _HEAP_RETENTION}},
             create_local_env_runner=False,
             num_envs_per_env_runner=1,
             num_gpus_per_env_runner=0,
@@ -604,6 +688,20 @@ class CorrectionPPOConfig(PPOConfig):
     def checkpoint_blob_store(self):
         return self._checkpoint_blob_store
 
+    @property
+    def memory_per_env_runner(self):
+        # RLlib reads this for placement bundles and for every created,
+        # recreated, or restored runner, so each derives it from the sealed
+        # corpus and the current rollout fragment.
+        if self.sampling_seal is None:
+            return None
+        return runner_memory(self)
+
+    @memory_per_env_runner.setter
+    def memory_per_env_runner(self, value):
+        if value is not None:
+            raise ValueError("correction env runner memory derives from the sealed corpus")
+
     def checkpoint_provenance(self, *, blob_store):
         """Configure the independently provisioned Loom BlobStore for checkpoints."""
         store = Path(blob_store).resolve(strict=True)
@@ -616,6 +714,7 @@ class CorrectionPPOConfig(PPOConfig):
         """Adopt the corpus and bind the prepared curriculum before requesting resources."""
         if self.sampling_seal is not None:
             raise ValueError("correction sampling inputs are already sealed")
+        rollout_fragment(self)
         identity, directory, manifest = seal_sampling(
             corpus_directory, environment_config, curriculum
         )
@@ -652,6 +751,7 @@ class CorrectionPPOConfig(PPOConfig):
     def validate(self):
         validate_training_inputs(self)
         require_sampling_source(self)
+        rollout_fragment(self)
         _require_separate_validation(self)
         module_spec = self.rl_module_spec
         module_specs = (module_spec,) if isinstance(module_spec, RLModuleSpec) else (

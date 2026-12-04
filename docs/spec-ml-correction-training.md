@@ -645,10 +645,97 @@ device memory for the fragmentation of fixed-size allocator segments.
 Sampling is RLlib's. Env runners are CPU processes with accelerator devices
 hidden, and learners own the accelerators. `CorrectionEnvRunner` masks CUDA
 inside each Ray actor before module construction and uses the actor's
-configured CPU thread settings. Construction and recreation require exactly
-one environment per runner, so the pinned sampler's complete-episode quota
-cannot discard a sibling trajectory. The runner copies every member of each
-reset and transition observation before RLlib stores it in an episode.
+configured CPU thread settings. The recipe gives each runner, through
+`runtime_env_per_env_runner`, glibc tunables that the process reads when
+it starts: glibc then serves every allocation from its heap and never
+trims that heap. Each policy forward reuses the previous step's pages
+instead of faulting in freshly mapped activations, and a runner keeps the
+working set of its largest forward resident. The runner memory reservation
+below is measured for glibc with these tunables. A runner whose malloc does
+not come from glibc, such as the jemalloc that Ray preloads into workers
+under `RAY_LD_PRELOAD_ON_WORKERS=1`, refuses to start with
+`CorrectionRunnerAllocatorError`; jemalloc keeps freed pages only with
+purging disabled and then holds about twice glibc's memory. A glibc runner
+that started without the tunables logs that retention is inactive and
+holds less than its reservation. Construction and recreation require
+exactly one environment per runner, so the pinned sampler's
+complete-episode quota cannot discard a sibling trajectory. The runner
+copies every member of each reset and transition observation before RLlib
+stores it in an episode.
+
+Each runner reserves Ray `memory` for what one sample call leaves it
+holding: its largest forward's retained working set, every observation of
+the complete episodes the call returns, and its adopted corpus. Each
+process that verifies a sampling source derives the runner footprint of its
+Train corpus: the largest initial observation's node count, from one root
+of each problem, the first by root digest; the fewest and most steps of any
+completed episode, which the environment view derives from each admitted
+root's anchor count and the thresholds that the native ending rule of a
+correction run compares: one step under the first-verified goal, otherwise
+the smaller of the step limit and the no-progress limit; and the graph nodes summed over its problems
+and over its roots by problem. A sample adds complete episodes until it
+reaches the rollout fragment length F. With episodes of at least m and at
+most L steps, it returns at most (F - 1) + floor((F - 1) / m) + L + 1
+observations: fewer than F steps before its last episode, one observation
+more than steps per episode, then one episode of at most L steps. On the
+mid corpus, exhaustive search with step limit 4 and no-progress limit 3
+gives m = 3 and L = 4, so 89 observations at F = 64. `RUNNER_MEMORY` owns
+the measured bytes per node of the retained forward, per node of each
+held observation, and per problem node and per root node of the adopted
+corpus. `CorrectionPPOConfig.memory_per_env_runner` derives the reservation
+from the footprint and the first runner's fragment, which RLlib makes the
+largest, whenever RLlib reads it, so placement bundles and every created,
+recreated, or restored runner actor carry the same reservation; a
+configured value is refused. The number of runners that one node holds is
+then bounded by its Ray memory as well as by its CPUs.
+
+A runner's rollout fragment is its default sampling quota, and one
+validator refuses a fragment that is not a positive integer before anything
+acts on it: in config validation, before PPO's batch-size check, which never
+ends on a zero fragment; in sealing; in placement; at runner construction;
+and at the runner's own worker index in every sample call without a quota,
+so a runner whose live fragment is zero refuses rather than returning empty
+samples. The runner meets a timestep quota with one-episode samples of the
+base runner, which therefore never reads the live batch mode or fragment.
+The runner fixes the observations it may hold when it is
+constructed, from the fragment of the config that Ray sized it with, and
+refuses an explicit quota that is not a non-negative integer, and any quota
+whose bound exceeds those observations, including the default quota after a
+change to its live rollout fragment. PPO passes no quota, with or without
+continuous sampling, so only a caller that passes its own quota to
+`foreach_env_runner`, or changes a runner's live config, meets the refusal.
+That is a caller error: RLlib's fault-aware apply handles it as any other
+`sample()` error and exits the runner actor, which RLlib restores when
+failed runners restart.
+
+RLlib's sampler keeps each completed episode for `get_metrics()`; at the end
+of every sample call the runner logs those episodes' metrics and releases
+the metrics cache's references to them, and `get_metrics()` reports the same
+metrics. The env-to-module cache holds one observation between calls. After
+a call that completes an episode, it is the final observation of the call's
+last episode: the cache's ragged graph arrays, the observation's
+variable-length members, are that episode's arrays rather than copies, and
+only its fixed-length members are batched copies. A call with
+`num_timesteps=0` draws nothing and leaves the cache as it was; a call with
+`num_episodes=0` resets the environment and caches the reset observation
+without completing an episode. A call that samples resets the environment
+before it steps and only then replaces the cache, so the cached observation
+coexists only with that call's reset observation, which the reservation
+covers: it counts at least L + 1 >= 2 observations.
+
+The bound counts observations, each sized by the largest initial
+observation; route changes within an episode change an observation's
+traversal nodes, and the fitted coefficients absorb that, not the bound.
+The coefficients come from peaks of runners on the canonical CPU connector
+path. There the env-to-module cache and the episode's last-observation
+cache share the episode's arrays, native and Gymnasium buffers can overlap
+them, and each step also retains its candidate columns and logits. Delta
+transport of observations changes those lifetimes. Before the reservation
+is lowered for it, the bound must add one full ragged base observation per
+completed episode, up to L + 1 full observations of the episode in
+progress before encoding, the delta indices, values, and encoding scratch,
+and the terminal arrays that the env-to-module cache can still hold after
+encoding.
 
 When acting, the env runner's RLModule scores anchors, samples one, obtains
 that anchor's candidate set from `loomml._core` on the observation copy, and

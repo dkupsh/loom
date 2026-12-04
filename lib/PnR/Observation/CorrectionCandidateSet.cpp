@@ -1,5 +1,6 @@
 #include "PnR/CorrectionObservation.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 
 #include <algorithm>
@@ -84,25 +85,15 @@ struct Neighborhood final {
   std::vector<Value> occupied;
 };
 
-struct FeatureScratch final {
-  std::vector<Index> distances;
-  std::vector<Index> queue;
-  std::vector<Index> reachable;
-  std::vector<Index> adjacentLinks;
-};
-
-std::array<float, 4> reachFeatures(
-    const Neighborhood &graph, Index start, llvm::ArrayRef<Index> endpoints,
-    const std::vector<std::vector<Index>> &adjacency, FeatureScratch &scratch) {
-  if (endpoints.empty())
-    return {};
-  auto &distances = scratch.distances;
-  auto &queue = scratch.queue;
-  auto &reachable = scratch.reachable;
+/// Breadth-first distances from `source` along `adjacency`, -1 where
+/// unreachable.
+void distancesFrom(Index source,
+                   const std::vector<std::vector<Index>> &adjacency,
+                   std::vector<Index> &distances, std::vector<Index> &queue) {
   distances.assign(adjacency.size(), -1);
   queue.clear();
-  distances[start] = 0;
-  queue.push_back(start);
+  distances[source] = 0;
+  queue.push_back(source);
   for (std::size_t cursor = 0; cursor < queue.size(); ++cursor) {
     const auto node = queue[cursor];
     for (const auto successor : adjacency[node]) {
@@ -112,39 +103,106 @@ std::array<float, 4> reachFeatures(
       queue.push_back(successor);
     }
   }
-  reachable.clear();
+}
+
+/// Bytes of the starts x endpoint residents distance table that one reach
+/// measurement may hold. The table is transient scratch inside a runner's
+/// policy forward, whose memory reservation measures 16 kB per graph node
+/// (3.7 GB on the 234k-node Train graph). The Train corpora's tables stay
+/// below 6 MB, at most 1,224 starts, so this cap leaves them unchanged and
+/// only stops a wide domain from adding gigabytes outside that measurement.
+/// Above it, each start searches forward, which gives the same features.
+constexpr std::size_t reachTableByteLimit = std::size_t{64} << 20;
+
+/// Reach features from each start to one side's endpoint occurrences, in
+/// start order. Endpoints that share a resident share its search, and each
+/// side searches from whichever set is smaller, over `backward`, the reverse
+/// of `forward`, when it starts from the endpoint residents; both directions
+/// give the same distances. Searching from the endpoint residents keeps a
+/// starts x endpoint residents distance table, so it runs only while the
+/// endpoint residents are fewer than the starts, the anchor's distinct
+/// candidate residents, and the table fits in `reachTableByteLimit`;
+/// otherwise each start searches forward and keeps no table.
+std::vector<std::array<float, 4>>
+reachFeatures(const Neighborhood &graph, llvm::ArrayRef<Index> starts,
+              llvm::ArrayRef<Index> endpoints,
+              const std::vector<std::vector<Index>> &forward,
+              const std::vector<std::vector<Index>> &backward) {
+  if (endpoints.empty())
+    return std::vector<std::array<float, 4>>(starts.size());
+  std::vector<Index> targets;
+  std::vector<Index> slots;
+  llvm::DenseMap<Index, Index> slotOf;
   for (const auto endpoint : endpoints) {
     const auto resident = graph.resident(graph.binding[endpoint].first);
-    if (resident >= 0 && distances[resident] >= 0)
-      // Occurrence-to-occurrence paths alternate with traversal nodes.
-      reachable.push_back(distances[resident] / 2);
+    if (resident < 0) {
+      slots.push_back(-1);
+      continue;
+    }
+    const auto [found, inserted] =
+        slotOf.try_emplace(resident, static_cast<Index>(targets.size()));
+    slots.push_back(found->second);
+    if (inserted)
+      targets.push_back(resident);
   }
-  if (reachable.empty())
-    return {1, 0, 0, 0};
-  // Sum in distance order so the floating-point result depends only on the
-  // distances, even if the producer and consumer nodes were relabeled.
-  llvm::sort(reachable);
-  double sum = 0;
-  for (const auto hops : reachable)
-    sum += std::log1p(static_cast<double>(hops));
-  return {
-      1,
-      static_cast<float>(static_cast<double>(reachable.size()) /
-                         endpoints.size()),
-      static_cast<float>(sum / reachable.size()),
-      static_cast<float>(std::log1p(static_cast<double>(reachable.back())))};
+
+  std::vector<Index> reachable;
+  const auto measure = [&](auto distanceTo) -> std::array<float, 4> {
+    reachable.clear();
+    for (const auto slot : slots) {
+      if (slot < 0)
+        continue;
+      const auto hops = distanceTo(slot);
+      if (hops >= 0)
+        // Occurrence-to-occurrence paths alternate with traversal nodes.
+        reachable.push_back(hops / 2);
+    }
+    if (reachable.empty())
+      return {1, 0, 0, 0};
+    // Sum in distance order so the floating-point result depends only on the
+    // distances, even if the producer and consumer nodes were relabeled.
+    llvm::sort(reachable);
+    double sum = 0;
+    for (const auto hops : reachable)
+      sum += std::log1p(static_cast<double>(hops));
+    return {1,
+            static_cast<float>(static_cast<double>(reachable.size()) /
+                               endpoints.size()),
+            static_cast<float>(sum / reachable.size()),
+            static_cast<float>(std::log1p(static_cast<double>(reachable.back())))};
+  };
+
+  std::vector<std::array<float, 4>> result;
+  result.reserve(starts.size());
+  std::vector<Index> distances;
+  std::vector<Index> queue;
+  const auto width = targets.size();
+  if (width < starts.size() &&
+      width <= reachTableByteLimit / sizeof(Index) / starts.size()) {
+    std::vector<Index> table(starts.size() * width);
+    for (const auto &[slot, target] : llvm::enumerate(targets)) {
+      distancesFrom(target, backward, distances, queue);
+      for (const auto &[row, start] : llvm::enumerate(starts))
+        table[row * width + slot] = distances[start];
+    }
+    for (std::size_t row = 0; row < starts.size(); ++row)
+      result.push_back(
+          measure([&](Index slot) { return table[row * width + slot]; }));
+  } else {
+    for (const auto start : starts) {
+      distancesFrom(start, forward, distances, queue);
+      result.push_back(
+          measure([&](Index slot) { return distances[targets[slot]]; }));
+    }
+  }
+  return result;
 }
 
 std::array<float, 11> featuresFor(const CorrectionNodeColumns &nodes,
                                   const Neighborhood &graph, Index resident,
-                                  llvm::ArrayRef<Index> producers,
-                                  llvm::ArrayRef<Index> consumers,
-                                  FeatureScratch &scratch) {
-  const auto in =
-      reachFeatures(graph, resident, producers, graph.previous, scratch);
-  const auto out =
-      reachFeatures(graph, resident, consumers, graph.next, scratch);
-  auto &links = scratch.adjacentLinks;
+                                  const std::array<float, 4> &in,
+                                  const std::array<float, 4> &out,
+                                  std::vector<Index> &links) {
   links.assign(graph.next[resident].begin(), graph.next[resident].end());
   links.insert(links.end(), graph.previous[resident].begin(),
                graph.previous[resident].end());
@@ -205,9 +263,12 @@ buildCorrectionCandidateSet(const CorrectionObservation &observation,
   result.features.reserve(count);
   result.contextState.reserve(count);
   result.supported = std::make_unique<bool[]>(count);
-  FeatureScratch scratch;
-  Index lastResident = -1;
-  std::array<float, 11> features{};
+  // Features depend only on a value's resident, so each distinct resident is
+  // measured once after the values are listed.
+  std::vector<Index> starts;
+  llvm::DenseMap<Index, unsigned> startOf;
+  std::vector<unsigned> rowStart;
+  rowStart.reserve(count);
   std::size_t row = 0;
   for (const auto &[index, kind] : llvm::enumerate(nodes.kind)) {
     if (kind > static_cast<std::int8_t>(Kind::OtherOccurrence))
@@ -229,19 +290,30 @@ buildCorrectionCandidateSet(const CorrectionObservation &observation,
         ++skip;
         continue;
       }
-      if (resident != lastResident) {
-        features =
-            featuresFor(nodes, graph, resident, producers, consumers, scratch);
-        lastResident = resident;
-      }
+      const auto [slot, inserted] = startOf.try_emplace(resident, starts.size());
+      if (inserted)
+        starts.push_back(resident);
+      rowStart.push_back(slot->second);
       result.supported[result.occurrence.size()] = value != graph.binding[node];
       result.occurrence.push_back(occurrence);
       result.context.push_back(context);
-      result.features.push_back(features);
       result.contextState.push_back(
           static_cast<std::int8_t>(graph.contextState(resident, context)));
     }
   }
+
+  const auto in =
+      reachFeatures(graph, starts, producers, graph.previous, graph.next);
+  const auto out =
+      reachFeatures(graph, starts, consumers, graph.next, graph.previous);
+  std::vector<std::array<float, 11>> features;
+  features.reserve(starts.size());
+  std::vector<Index> scratch;
+  for (const auto &[start, resident] : llvm::enumerate(starts))
+    features.push_back(featuresFor(nodes, graph, resident, in[start],
+                                   out[start], scratch));
+  for (const auto start : rowStart)
+    result.features.push_back(features[start]);
   assert(result.occurrence.size() == static_cast<std::size_t>(count) &&
          skip == skipEnd);
   return result;

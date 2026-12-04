@@ -12,6 +12,7 @@ from loomml.train.corpus import CorrectionCorpus, Split
 
 from .curriculum import CorrectionCurriculum, CurriculumStage
 from .cursors import call_episode_cursor
+from .memory import RUNNER_MEMORY, EpisodeSteps, RunnerFootprint
 
 
 class CorrectionCurriculumBinding(
@@ -80,18 +81,62 @@ def adopt_sampling_source(identity, directory):
     return view, adopted, manifest
 
 
-# Each driver verifies source bytes before caching the derived curriculum.
+@dataclass(frozen=True)
+class VerifiedSource:
+    """What a process derives from one verified Train corpus."""
+
+    curriculum: CorrectionCurriculum
+    runner: RunnerFootprint
+
+
+# Each process verifies source bytes before caching what it derives from them.
 _verified_sources = {}
 
 
 def register_sampling_source(identity, directory, *, environment_identity=None):
     if type(directory) is not str or not Path(directory).is_absolute():
         raise ValueError("correction sampling requires an absolute corpus directory")
-    view, _, manifest = adopt_sampling_source(identity, directory)
+    view, corpus, manifest = adopt_sampling_source(identity, directory)
     if environment_identity is not None and environment_identity != view.identity:
         raise ValueError("correction environment config differs from the adopted corpus")
-    _verified_sources[identity, directory] = CorrectionCurriculum(manifest)
+    _verified_sources[identity, directory] = VerifiedSource(
+        CorrectionCurriculum(manifest), runner_footprint(view, corpus, manifest)
+    )
     return manifest
+
+
+def runner_footprint(view, corpus, manifest):
+    """The facts of a Train corpus that bound its env runners' memory.
+
+    Roots of one problem share its graph up to the traversal nodes of their
+    routes, so one root per problem, the first by digest, measures it.
+    """
+    rows = codec.decode_json(manifest.canonical_bytes)["admitted"]
+    roots = {}
+    for row in sorted(rows, key=lambda row: row["root_file_sha256"]):
+        roots.setdefault(codec.canonical_bytes(row["problem"]), row["root_file_sha256"])
+    environment = native.Environment(
+        view, corpus, native.Split.TRAIN, native.EpisodeId(0, 0, 0, 0), view.identity
+    )
+    nodes = {
+        problem: len(environment.reset(codec.hex_digest(root))[0]["node_kind"])
+        for problem, root in roots.items()
+    }
+    return RunnerFootprint(
+        nodes=max(nodes.values()),
+        episodes=episode_steps(view, manifest),
+        problem_nodes=sum(nodes.values()),
+        root_nodes=sum(nodes[codec.canonical_bytes(row["problem"])] for row in rows),
+    )
+
+
+def episode_steps(view, manifest):
+    """Step bounds of the completed episodes of a Train manifest's roots."""
+    rows = codec.decode_json(manifest.canonical_bytes)["admitted"]
+    bounds = [view.episode_steps(anchors) for anchors in {row["anchor_count"] for row in rows}]
+    return EpisodeSteps(
+        fewest=min(fewest for fewest, _ in bounds), most=max(most for _, most in bounds)
+    )
 
 
 def seal_sampling(corpus_directory, environment_config, curriculum):
@@ -124,7 +169,29 @@ def require_sampling_source(config):
 
 def require_sampling_curriculum(config):
     directory = require_sampling_source(config)
-    return _verified_sources[config.sampling_seal, directory]
+    return _verified_sources[config.sampling_seal, directory].curriculum
+
+
+def rollout_fragment(config, worker_index=1):
+    """An env runner's rollout fragment, which is its default sampling quota.
+
+    A fragment that is not a positive int is refused here, before PPO's batch
+    validation or a runner's quota-free sample can act on it. RLlib gives the
+    first runner the largest share of an automatic fragment, so its fragment
+    sizes every runner's memory reservation.
+    """
+    fragment = config.get_rollout_fragment_length(worker_index)
+    if type(fragment) is not int or fragment < 1:
+        raise ValueError(
+            f"a correction rollout fragment must be a positive int, not {fragment!r}")
+    return fragment
+
+
+def runner_memory(config):
+    """Ray `memory` bytes for each env runner of a sealed correction config."""
+    directory = require_sampling_source(config)
+    footprint = _verified_sources[config.sampling_seal, directory].runner
+    return RUNNER_MEMORY.reservation(footprint, rollout_fragment(config))
 
 
 @dataclass(frozen=True, slots=True)

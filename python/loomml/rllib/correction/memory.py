@@ -1,4 +1,4 @@
-"""Learner device memory for graph rows of different sizes."""
+"""Learner and env runner memory for graph rows of different sizes."""
 
 import os
 from collections.abc import Mapping
@@ -299,3 +299,76 @@ class ValueBatches:
         for part in self.budget.partition(observations, rows, LearnerPass.VALUE, self.device):
             self.current = graph_size(observations, part)
             yield select_rows({Columns.OBS: observations}, part, self.device)
+
+
+@dataclass(frozen=True)
+class EpisodeSteps:
+    """The fewest and most steps of any completed Train episode."""
+
+    fewest: int
+    most: int
+
+    def held_observations(self, *, timesteps=None, episodes=None):
+        """Observations of the complete episodes one sample call returns.
+
+        A timestep quota adds whole episodes until it is met: fewer than
+        `timesteps` steps before the last episode, in episodes of at least
+        `fewest` steps, each with one observation more than its steps, then
+        one episode of at most `most` steps. An episode quota returns that
+        many episodes.
+        """
+        if episodes is not None:
+            return episodes * (self.most + 1)
+        before = timesteps - 1
+        return before + before // self.fewest + self.most + 1
+
+
+@dataclass(frozen=True)
+class RunnerFootprint:
+    """The Train corpus facts that bound one env runner's host memory."""
+
+    # Graph nodes of the largest initial observation.
+    nodes: int
+    episodes: EpisodeSteps
+    # Graph nodes summed over the corpus's problems, and over its roots by
+    # each root's problem.
+    problem_nodes: int
+    root_nodes: int
+
+
+@dataclass(frozen=True)
+class RunnerMemory:
+    """Host memory that one CPU env runner holds.
+
+    A runner keeps its largest policy forward's pages between steps, holds
+    each observation of the episodes one sample returns, each at most the
+    largest graph, and holds its adopted corpus: each problem's frozen model
+    and each root's prepared start.
+    """
+
+    node_bytes: float
+    observation_node_bytes: float
+    problem_node_bytes: float
+    root_node_bytes: float
+
+    def reservation(self, footprint, fragment_steps):
+        """Ray `memory` bytes for a runner sampling `fragment_steps` steps per call."""
+        observations = footprint.episodes.held_observations(timesteps=fragment_steps)
+        return ceil(
+            footprint.nodes * (self.node_bytes + self.observation_node_bytes * observations)
+            + self.problem_node_bytes * footprint.problem_nodes
+            + self.root_node_bytes * footprint.root_nodes
+        )
+
+
+# Peak resident bytes of real two-thread env runner processes with retained
+# heap pages, over 234k- and 427k-node Train corpora at 10 to 84 held
+# observations, less each corpus's measured adoption, and the adoption of
+# one to eight roots of a 234k-node problem, scaled up so that no measured
+# runner or adoption exceeds its model.
+RUNNER_MEMORY = RunnerMemory(
+    node_bytes=16000.0,
+    observation_node_bytes=200.0,
+    problem_node_bytes=9000.0,
+    root_node_bytes=250.0,
+)

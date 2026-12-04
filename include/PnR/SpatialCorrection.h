@@ -114,6 +114,22 @@ llvm::Expected<std::uint64_t>
 spatialCorrectionStepLimit(const ResolvedPnrCorrectionPolicy &policy,
                            std::uint64_t count);
 
+/// The ending a correction step reaches after `steps` decisions of
+/// `stepLimit`, the last `nonImprovingSteps` of them not improving, given
+/// whether the step committed while a feasible incumbent is retained. The
+/// search must select learned correction.
+std::optional<SpatialCorrectionEnding>
+spatialCorrectionStepEnding(const ResolvedPnrSearchPolicy &search,
+                            std::uint64_t steps, std::uint64_t stepLimit,
+                            std::uint64_t nonImprovingSteps,
+                            bool committedFeasible);
+
+/// The fewest steps after which a run over `anchors` anchors can end under
+/// spatialCorrectionStepEnding, from the thresholds that rule compares.
+llvm::Expected<std::uint64_t>
+spatialCorrectionShortestRun(const ResolvedPnrSearchPolicy &search,
+                             std::uint64_t anchors);
+
 /// Provider input admission bounds this work before the first freeze.
 llvm::Expected<std::uint64_t>
 spatialCorrectionInputStepLimit(const ResolvedPnrCorrectionPolicy &policy,

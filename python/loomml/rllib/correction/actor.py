@@ -4,6 +4,8 @@ import io
 import json
 import math
 import sys
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Dict, List, NamedTuple, Tuple
 from zipfile import is_zipfile
@@ -52,7 +54,44 @@ def _groups(index: Tensor, size: int) -> _Groups:
     return _Groups(index, size, lengths)
 
 
+_ROLLOUT_KERNELS = ContextVar("correction_rollout_kernels", default=False)
+
+
+@contextmanager
+def rollout_kernels():
+    """Run eager CPU forwards in this context with parallel rollout kernels.
+
+    They compute the canonical path's function in another summation order.
+    Only an env runner's sampler opts in, around the forward that chooses its
+    actions; every other caller, including the runner's callbacks, bundle
+    export's parity check, learners, and value scoring, keeps the canonical
+    path.
+    """
+    token = _ROLLOUT_KERNELS.set(True)
+    try:
+        yield
+    finally:
+        _ROLLOUT_KERNELS.reset(token)
+
+
+def _rollout_cpu(rows: Tensor) -> bool:
+    # Callers test this inside `if not torch.jit.is_scripting()`, which
+    # TorchScript does not compile, so the archive's code records are
+    # unchanged. A compiled forward never opts in, and Dynamo folds the test
+    # before it would trace the context variable.
+    return (
+        not torch.compiler.is_compiling()
+        and rows.device.type == "cpu"
+        and _ROLLOUT_KERNELS.get()
+    )
+
+
 def _group_sum(rows: Tensor, groups: _Groups) -> Tensor:
+    if not torch.jit.is_scripting():
+        if _rollout_cpu(rows):
+            # CPU rows arrive in segment order, described by the lengths.
+            owners = _row_owners(groups.lengths, rows.size(0))
+            return rows.new_zeros((groups.size, rows.size(1))).index_add_(0, owners, rows)
     if rows.device.type == "cpu":
         return torch.segment_reduce(rows, "sum", lengths=groups.lengths, unsafe=True)
     return rows.new_zeros((groups.size, rows.size(1))).index_add_(0, groups.index, rows)
@@ -81,6 +120,13 @@ def _segment_max(rows: Tensor, groups: _Groups) -> Tensor:
     Without a gradient, the -inf initializer needs no presence mask.
     """
     rows = rows.detach()
+    if not torch.jit.is_scripting():
+        if _rollout_cpu(rows):
+            owners = _row_owners(groups.lengths, rows.size(0))
+            maxima = rows.new_full((groups.size, rows.size(1)), float("-inf"))
+            return maxima.scatter_reduce_(
+                0, owners[:, None].expand_as(rows), rows, "amax", include_self=True
+            )
     if rows.device.type == "cpu":
         return torch.segment_reduce(rows, "max", lengths=groups.lengths, unsafe=True)
     maxima = rows.new_full((groups.size, rows.size(1)), float("-inf"))
@@ -155,7 +201,7 @@ def _row_norm() -> nn.LayerNorm:
 
 
 class _RowLinear(nn.Linear):
-    """Project CPU rows with a batch-size-independent reduction."""
+    """Project canonical CPU rows with a batch-size-independent reduction."""
 
     __constants__ = ["projection_shape"]
     panel_rows: int
@@ -169,6 +215,9 @@ class _RowLinear(nn.Linear):
         rows = input.size(0)
         if input.device.type != "cpu" or rows == 0:
             return F.linear(input, self.weight, self.bias)
+        if not torch.jit.is_scripting():
+            if _rollout_cpu(input):
+                return F.linear(input, self.weight, self.bias)
         if self.projection_shape[1] == 1:
             output = (input * self.weight).sum(dim=-1, keepdim=True)
             bias = self.bias

@@ -3,6 +3,7 @@
 from collections import Counter
 from contextlib import contextmanager
 from copy import copy, deepcopy
+import faulthandler
 import hashlib
 import json
 import os
@@ -43,7 +44,8 @@ from ray.rllib.evaluation.postprocessing import Postprocessing
 from ray.rllib.utils.actor_manager import RemoteCallResults, ResultOrError
 from ray.rllib.utils.checkpoints import Checkpointable
 from ray.rllib.utils.metrics import (
-    ALL_MODULES, LEARNER_RESULTS, NUM_ENV_STEPS_TRAINED_LIFETIME, WEIGHTS_SEQ_NO,
+    ALL_MODULES, EPISODE_LEN_MEAN, LEARNER_RESULTS, NUM_ENV_STEPS_TRAINED_LIFETIME,
+    WEIGHTS_SEQ_NO,
 )
 from ray.rllib.utils.spaces.ragged import RaggedBatch
 from ray.train._internal.storage import StorageContext
@@ -58,6 +60,7 @@ from loomml.env.correction import (
     ROOT_SHA256,
     VIOLATIONS,
 )
+from loomml.rllib.correction import actor as correction_actor
 from loomml.rllib.correction.connectors import WholeEpisodeLearnerGroup, whole_episode_ppo_loss
 from loomml.rllib.correction.curriculum import CorrectionCurriculum, CurriculumBand, CurriculumStage
 from loomml.rllib.correction.curriculum_callbacks import (
@@ -180,6 +183,7 @@ class Audit(RLlibCallback):
         self.failed = False
         self.crash_on_draw = False
         self.native_draw = None
+        self.callback_kernel_choices = []
 
     def on_environment_created(self, *, env, env_runner, **kwargs):
         # Exercise Loom's copy with Gymnasium's defensive copy disabled.
@@ -253,6 +257,12 @@ class Audit(RLlibCallback):
         self.started.append((info[EPISODE_INDEX], info[ROOT_SHA256]))
         self.stages.append(episode.custom_data[EPISODE_CURRICULUM_STAGE])
 
+    def on_episode_step(self, *, env_runner, rl_module, **kwargs):
+        # A callback gets the sampler's module but not its rollout kernels.
+        with kernel_choices() as choices, torch.random.fork_rng():
+            rl_module.forward_inference(env_runner._cached_to_module)
+        self.callback_kernel_choices.append(choices)
+
     def on_episode_end(self, *, episode, **kwargs):
         self.finished.append(episode.get_infos(0)[EPISODE_INDEX])
 
@@ -265,6 +275,41 @@ class CpuMaskProbe(CorrectionEnvRunner):
 
 def runner_audit(runner):
     return next(callback for callback in runner._callbacks if isinstance(callback, Audit))
+
+
+_ROLLOUT_CPU = correction_actor._rollout_cpu
+
+
+@contextmanager
+def kernel_choices():
+    """The actor's rollout-kernel choices made in this context and outside any
+    nested one."""
+    choices = []
+
+    def record(rows):
+        choices.append(_ROLLOUT_CPU(rows))
+        return choices[-1]
+
+    with patch.object(correction_actor, "_rollout_cpu", record):
+        yield choices
+
+
+def runner_reservations(algo, state):
+    """Memory that a trial's placement requests from its saved config `state`, and
+    that each runner actor of `algo` holds."""
+
+    @ray.remote(num_cpus=0)
+    def placement_in_trial(state):
+        # A trial process derives placement from the saved config alone.
+        with patch.object(sampling, "_verified_sources", {}):
+            bundles = CorrectionPPO.default_resource_request(state).bundles
+        return {bundle["memory"] for bundle in bundles if "memory" in bundle}
+
+    placement = ray.get(placement_in_trial.remote(state))
+    actors = set(algo.env_runner_group.foreach_env_runner(
+        lambda runner: ray.get_runtime_context().get_assigned_resources()["memory"]
+    ))
+    return placement, actors
 
 
 class ActorWithTestValues(CorrectionRLModule, ValueFunctionAPI):
@@ -361,6 +406,9 @@ def check_seal(config, directory, environment_config, other_config, binding):
         assert "does not match digest" in expect_refusal(lambda: seal(config))
     finally:
         root_path.write_bytes(saved)
+    # The fragment is every runner's default quota, so sealing owns its int rule.
+    bool_fragment = config.copy().env_runners(rollout_fragment_length=True)
+    assert "positive int" in expect_refusal(lambda: seal(bool_fragment))
 
     seal(config)
     assert sampling.parse_sampling_identity(config.sampling_seal) == binding
@@ -370,6 +418,17 @@ def check_seal(config, directory, environment_config, other_config, binding):
     assert "invalid correction sampling seal identity" in expect_refusal(
         lambda: CorrectionPPO.default_resource_request(override)
     )
+    # A Tune override bypasses sealing; PPO's batch validation would loop
+    # forever on a zero fragment, so a regression fails within a deadline.
+    override = config.to_dict()
+    override["rollout_fragment_length"] = 0
+    faulthandler.dump_traceback_later(120, exit=True)
+    try:
+        assert "positive int" in expect_refusal(
+            lambda: CorrectionPPO.default_resource_request(override)
+        )
+    finally:
+        faulthandler.cancel_dump_traceback_later()
     gpu_config = config.copy().learners(num_gpus_per_learner=1)
     bundles = CorrectionPPO.default_resource_request(gpu_config).bundles
     assert sum(bundle.get("GPU", 0) for bundle in bundles) == 2
@@ -429,8 +488,15 @@ def sample_and_check_runner(runner):
     assert os.environ["CUDA_VISIBLE_DEVICES"] == ""
     assert torch.get_num_threads() == 2
     assert next(runner.module.parameters()).device.type == "cpu"
-    episodes = runner.sample(num_timesteps=6)
+    with kernel_choices() as sampler_choices:
+        episodes = runner.sample() + runner.sample() + runner.sample()
+    # The runner keeps no returned episode, only its metrics.
+    assert not runner._done_episodes_for_metrics
+    assert abs(runner.get_metrics()[EPISODE_LEN_MEAN] - 8 / 3) < 1e-12
     audit = runner_audit(runner)
+    assert sampler_choices and all(sampler_choices)
+    assert audit.callback_kernel_choices and all(audit.callback_kernel_choices)
+    assert not any(map(any, audit.callback_kernel_choices))
     draws = runner.config.env_config["test_draws"]
     assert audit.failed
     assert audit.started == list(enumerate(draws[:4]))
@@ -448,8 +514,35 @@ def sample_and_check_runner(runner):
         assert not env.closed
     finally:
         runner.config.env_runners(num_envs_per_env_runner=1)
-    runner.get_metrics()
     return episodes
+
+
+def check_quota_caller_errors(algo):
+    """A quota that is not an int or exceeds the one-step fragment Ray sized the
+    runner for, or a live fragment that is not positive, is a caller error:
+    RLlib's fault-aware apply exits the runner before it draws an episode."""
+    group = algo.env_runner_group
+
+    def live_fragment(length):
+        def call(runner):
+            runner.config.update_from_dict({"rollout_fragment_length": length})
+            return runner.sample()
+        return call
+
+    for call in (
+        lambda runner: runner.sample(num_timesteps=6),
+        lambda runner: runner.sample(num_episodes=0.5),
+        live_fragment(6),
+        live_fragment(0),
+    ):
+        assert group.num_healthy_remote_workers() == 1
+        assert group.foreach_env_runner(call, timeout_seconds=30) == []
+        assert group.num_healthy_remote_workers() == 0
+        # Ray restarts the actor; RLlib brings it back once it answers a probe.
+        deadline = monotonic() + 60
+        while not algo.restore_env_runners(group):
+            assert monotonic() < deadline
+            sleep(0.5)
 
 
 def check_batch(config, episodes):
@@ -545,7 +638,9 @@ def check_training(scratch, native_config, other_config, binding, roots):
         storage_path=str(scratch), experiment_dir_name="correction", trial_dir_name="cpu"
     )
     algo = CorrectionPPO(config=config, storage=storage)
+    reserved = sampling.runner_memory(config)
     try:
+        assert runner_reservations(algo, config.to_dict()) == ({reserved}, {reserved})
         check_evaluation_runner_refusal(algo)
         group = algo.env_runner_group
         episodes, = group.foreach_env_runner(sample_and_check_runner)
@@ -622,6 +717,7 @@ def check_training(scratch, native_config, other_config, binding, roots):
     ):
         resumed = CorrectionPPO.from_checkpoint(checkpoint, blob_store=blob_store)
     try:
+        assert runner_reservations(resumed, config.to_dict()) == ({reserved}, {reserved})
         assert resumed.training_iteration == iteration
         assert resumed.episode_cursors.get_state() == cursor_state[COMPONENT_EPISODE_CURSORS]
         assert resumed.curriculum_state.get_state() == curriculum_state
@@ -649,6 +745,8 @@ def check_training(scratch, native_config, other_config, binding, roots):
         assert stage is CurriculumStage.HARD and info[EPISODE_INDEX] == 20
         expected, = draw_sequence(seed, CurriculumStage.HARD, start=20, count=1)
         assert info[ROOT_SHA256] == expected
+        assert resumed.episode_cursors.get_state()["next_indices"] == [21]
+        check_quota_caller_errors(resumed)
         assert resumed.episode_cursors.get_state()["next_indices"] == [21]
 
         ray.kill(resumed.episode_cursors.handle)
@@ -928,9 +1026,17 @@ def check_reporting(algo, directory, root):
 
 
 def check_partial_batch_refusal(config, storage, checkpoint, weights):
-    target = config.copy().env_runners(num_env_runners=2).learners(num_learners=0)
+    target = (
+        config.copy()
+        .env_runners(num_env_runners=2, rollout_fragment_length=2)
+        .learners(num_learners=0)
+        .training(train_batch_size_per_learner=4)
+    )
     algo = CorrectionPPO(config=target, storage=storage)
     try:
+        reserved = sampling.runner_memory(target)
+        assert reserved != sampling.runner_memory(config)
+        assert runner_reservations(algo, target.to_dict()) == ({reserved}, {reserved})
         assert "logical runner slots differ" in expect_refusal(
             lambda: algo.restore_from_path(checkpoint)
         )

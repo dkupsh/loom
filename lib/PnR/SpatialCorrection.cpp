@@ -53,6 +53,39 @@ spatialCorrectionStepLimit(const ResolvedPnrCorrectionPolicy &policy,
   return std::max(policy.stepLimitFloor, *scaled);
 }
 
+std::optional<SpatialCorrectionEnding>
+spatialCorrectionStepEnding(const ResolvedPnrSearchPolicy &search,
+                            std::uint64_t steps, std::uint64_t stepLimit,
+                            std::uint64_t nonImprovingSteps,
+                            bool committedFeasible) {
+  if (committedFeasible &&
+      search.completionGoal == ResolvedPnrCompletionGoal::FirstVerifiedCandidate)
+    return SpatialCorrectionEnding::FirstFeasible;
+  if (steps == stepLimit)
+    return SpatialCorrectionEnding::StepLimitReached;
+  if (nonImprovingSteps == search.correctionPolicy()->noProgressStepLimit)
+    return SpatialCorrectionEnding::NoProgressLimitReached;
+  return std::nullopt;
+}
+
+llvm::Expected<std::uint64_t>
+spatialCorrectionShortestRun(const ResolvedPnrSearchPolicy &search,
+                             std::uint64_t anchors) {
+  const auto *policy = search.correctionPolicy();
+  if (!policy)
+    return correctionError("slot search does not select learned correction");
+  auto limit = spatialCorrectionStepLimit(*policy, anchors);
+  if (!limit)
+    return limit.takeError();
+  // The earliest step at which each ending of spatialCorrectionStepEnding
+  // can hold: a feasible commit ends the first step under the first-verified
+  // goal; otherwise the step limit, or a non-improving streak, which grows by
+  // at most one per step, reaching the no-progress limit.
+  if (search.completionGoal == ResolvedPnrCompletionGoal::FirstVerifiedCandidate)
+    return 1;
+  return std::min(*limit, policy->noProgressStepLimit);
+}
+
 llvm::Expected<std::uint64_t> spatialCorrectionInputStepLimit(
     const ResolvedPnrCorrectionPolicy &policy,
     const mapping::TechMappingView &techMapping) {
@@ -319,15 +352,10 @@ SpatialCorrectionRun::step(SpatialCorrectionAction action) {
   }
   nonImprovingSteps_ = result->improving ? 0 : nonImprovingSteps_ + 1;
 
-  const auto &search = candidate().problem().config().policy().search;
-  if (result->outcome == Outcome::Committed && feasible_ &&
-      search.completionGoal ==
-          ResolvedPnrCompletionGoal::FirstVerifiedCandidate)
-    statistics_.ending = SpatialCorrectionEnding::FirstFeasible;
-  else if (decisions_.size() == stepLimit_)
-    statistics_.ending = SpatialCorrectionEnding::StepLimitReached;
-  else if (nonImprovingSteps_ == search.correctionPolicy()->noProgressStepLimit)
-    statistics_.ending = SpatialCorrectionEnding::NoProgressLimitReached;
+  statistics_.ending = spatialCorrectionStepEnding(
+      candidate().problem().config().policy().search, decisions_.size(),
+      stepLimit_, nonImprovingSteps_,
+      result->outcome == Outcome::Committed && feasible_);
   return *result;
 }
 
