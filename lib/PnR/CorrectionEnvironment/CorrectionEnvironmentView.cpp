@@ -149,9 +149,13 @@ llvm::Error ResolvedCorrectionEnvironmentView::validateIdentity(
 
 llvm::Error ResolvedCorrectionEnvironmentView::validateCounterpart(
     const ResolvedPnrConfigView &counterpart) const {
-  if (counterpart.domain() != PnrConfigDomain::Spatial ||
-      counterpart.policy().search.correctionPolicy() ||
-      !sameSpatialPnrConfigOutsideSlotSearch(config(), counterpart))
+  if (counterpart.schemaDescriptorBytes() !=
+          resolvedSpatialPnrConfigSchemaDescriptorBytes() ||
+      counterpart.spatialAnnealingReplayDescriptor() !=
+          spatialAnnealingDescriptor)
+    return fail(Failure::CounterpartConfig,
+                "counterpart requires Spatial config 16.0 and annealing 2.0");
+  if (!sameSpatialPnrConfigOutsideSlotSearch(config(), counterpart))
     return fail(Failure::CounterpartConfig,
                 "counterpart must differ only in its Spatial slot search");
   return llvm::Error::success();

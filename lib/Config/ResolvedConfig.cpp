@@ -1407,8 +1407,16 @@ loom::resolveConfigProfileWithProvenance(
   return loadResolvedConfigWithProvenance(builtinPresetOrConfigPath);
 }
 
-llvm::Expected<loom::ResolvedConfig>
-loom::parseResolvedConfig(llvm::StringRef body, llvm::StringRef sourceName) {
+const loom::ArtifactSchemaDescriptor &
+loom::ResolvedConfig::artifactSchema() const {
+  return dse.spatialPnr.search.spatialAnnealingOptions()
+             ? extendedArtifactSchema
+             : baselineArtifactSchema;
+}
+
+static llvm::Expected<loom::ResolvedConfig>
+parseResolvedConfigText(llvm::StringRef body, llvm::StringRef sourceName,
+                        const loom::ArtifactSchemaDescriptor *schema) {
   llvm::SourceMgr sourceMgr;
   llvm::yaml::Stream stream(body, sourceMgr);
   auto it = stream.begin();
@@ -1454,10 +1462,42 @@ loom::parseResolvedConfig(llvm::StringRef body, llvm::StringRef sourceName) {
       !patch.techMappingCandidatePublicationLimit)
     return diagnostic("config_missing_required_profile", "dse",
                       "resolved semantic work limits must be explicit");
+  const bool hasOptions =
+      patch.spatialPnr && patch.spatialPnr->search.spatialAnnealingOptions();
+  if (schema &&
+      hasOptions != (*schema == loom::ResolvedConfig::extendedArtifactSchema))
+    return diagnostic(
+        "config_descriptor_mismatch", sourceName,
+        "annealing_options does not match the ResolvedConfig version");
   auto resolved = materializeResolvedConfig(std::move(*patchOrErr));
   if (!resolved)
     return resolved.takeError();
   return std::move(resolved->config);
+}
+
+llvm::Expected<loom::ResolvedConfig>
+loom::parseResolvedConfig(llvm::StringRef body, llvm::StringRef sourceName) {
+  return parseResolvedConfigText(body, sourceName, nullptr);
+}
+
+llvm::Expected<loom::ResolvedConfig>
+loom::adoptResolvedConfig(const ArtifactSchemaDescriptor &schema,
+                          llvm::ArrayRef<std::uint8_t> bytes) {
+  constexpr llvm::StringLiteral source = "stored ResolvedConfig";
+  if (schema != ResolvedConfig::baselineArtifactSchema &&
+      schema != ResolvedConfig::extendedArtifactSchema)
+    return diagnostic("config_descriptor_mismatch", source,
+                      "unsupported ResolvedConfig descriptor");
+  const llvm::StringRef text(reinterpret_cast<const char *>(bytes.data()),
+                             bytes.size());
+  auto config = parseResolvedConfigText(text, source, &schema);
+  if (!config)
+    return config.takeError();
+  if (config->artifactSchema() != schema ||
+      canonicalResolvedConfigBytes(*config).bytes() != bytes)
+    return diagnostic("config_noncanonical_profile", source,
+                      "payload does not re-encode to exact canonical bytes");
+  return config;
 }
 
 llvm::Expected<loom::ResolvedConfig>

@@ -34,6 +34,8 @@ namespace {
 
 constexpr llvm::StringLiteral spatialDescriptor =
     "loom.spatial_pnr.config.16.0";
+constexpr llvm::StringLiteral extendedSpatialDescriptor =
+    "loom.spatial_pnr.config.16.1";
 constexpr llvm::StringLiteral systemDescriptor = "loom.system_pnr.config.8.7";
 
 llvm::Error invalid(const llvm::Twine &detail) {
@@ -78,9 +80,12 @@ validateDomainCapabilities(PnrConfigDomain domain,
   return llvm::Error::success();
 }
 
-llvm::ArrayRef<std::uint8_t> descriptorBytes(PnrConfigDomain domain) {
+llvm::ArrayRef<std::uint8_t> descriptorBytes(PnrConfigDomain domain,
+                                             bool extended = false) {
   const llvm::StringRef descriptor =
-      domain == PnrConfigDomain::Spatial ? spatialDescriptor : systemDescriptor;
+      domain == PnrConfigDomain::System
+          ? systemDescriptor
+          : (extended ? extendedSpatialDescriptor : spatialDescriptor);
   return {reinterpret_cast<const std::uint8_t *>(descriptor.data()),
           descriptor.size()};
 }
@@ -112,6 +117,8 @@ canonicalPartitionIntent(
 
 class Encoder final {
 public:
+  void flag(bool value) { bytes_.push_back(value ? 1 : 0); }
+
   void u32(std::uint32_t value) {
     bytes_.push_back(static_cast<std::uint8_t>(value >> 24));
     bytes_.push_back(static_cast<std::uint8_t>(value >> 16));
@@ -145,6 +152,15 @@ private:
 class Decoder final {
 public:
   explicit Decoder(llvm::ArrayRef<std::uint8_t> bytes) : bytes_(bytes) {}
+
+  llvm::Expected<bool> flag() {
+    if (remaining() == 0)
+      return invalid("truncated Boolean flag");
+    const auto value = bytes_[offset_++];
+    if (value > 1)
+      return invalid("noncanonical Boolean flag");
+    return value == 1;
+  }
 
   llvm::Expected<std::uint32_t> u32() {
     if (remaining() < 4)
@@ -259,6 +275,33 @@ void encodeAnnealing(Encoder &encoder,
   encoder.u64(annealing.proposalsPerMovableDecision);
 }
 
+void encodeAnnealingOptions(Encoder &encoder,
+                            const ResolvedSpatialAnnealingOptions &options) {
+  encoder.u32(static_cast<std::uint32_t>(options.initialPlacement.index()));
+  if (const auto *force =
+          std::get_if<SpatialForceDirectedPlacement>(&options.initialPlacement))
+    encoder.u32(force->forceIterations);
+
+  const auto encodeDistance = [&](std::optional<std::uint32_t> distance) {
+    encoder.flag(distance.has_value());
+    if (distance)
+      encoder.u32(*distance);
+  };
+  encoder.u32(static_cast<std::uint32_t>(options.algorithm.index()));
+  if (const auto *movement =
+          std::get_if<SpatialMovementAnnealing>(&options.algorithm)) {
+    encodeDistance(movement->maximumDistance);
+  } else if (const auto *swap =
+                 std::get_if<SpatialSwapAnnealing>(&options.algorithm)) {
+    encodeDistance(swap->maximumDistance);
+    encoder.flag(swap->allowThreeSwap);
+  } else {
+    encoder.u32(
+        std::get<SpatialUnbindingAnnealing>(options.algorithm).maxUnbindings);
+  }
+  encoder.u32(static_cast<std::uint32_t>(options.routing.index()));
+}
+
 void encodePolicy(Encoder &encoder, PnrConfigDomain domain,
                   const ResolvedPnrPolicyConfig &policy) {
   const ResolvedPnrSearchPolicy &search = policy.search;
@@ -285,6 +328,8 @@ void encodePolicy(Encoder &encoder, PnrConfigDomain domain,
     const auto &annealingSearch = search.annealingSearch();
     encodeActionProposal(encoder, annealingSearch.actionProposal);
     encodeAnnealing(encoder, annealingSearch.annealing);
+    if (const auto *options = search.spatialAnnealingOptions())
+      encodeAnnealingOptions(encoder, *options);
   }
   encoder.u32(static_cast<std::uint32_t>(search.exactRepair.kind));
   if (search.exactRepair.kind == ResolvedPnrExactRepairKind::CpSat) {
@@ -508,8 +553,91 @@ llvm::Expected<ResolvedPnrAnnealingPolicy> decodeAnnealing(Decoder &decoder) {
                                     *perMovable};
 }
 
+llvm::Expected<ResolvedSpatialAnnealingOptions>
+decodeAnnealingOptions(Decoder &decoder) {
+  ResolvedSpatialAnnealingOptions options;
+  auto placement = decoder.u32();
+  if (!placement)
+    return placement.takeError();
+  switch (*placement) {
+  case 0:
+    options.initialPlacement = SpatialGreedyPlacement{};
+    break;
+  case 1: {
+    auto iterations = decoder.u32();
+    if (!iterations)
+      return iterations.takeError();
+    options.initialPlacement = SpatialForceDirectedPlacement{*iterations};
+    break;
+  }
+  case 2:
+    options.initialPlacement = SpatialRandomPlacement{};
+    break;
+  default:
+    return invalid("unknown Spatial initial-placement tag");
+  }
+
+  const auto decodeDistance =
+      [&]() -> llvm::Expected<std::optional<std::uint32_t>> {
+    auto present = decoder.flag();
+    if (!present)
+      return present.takeError();
+    if (!*present)
+      return std::optional<std::uint32_t>{};
+    auto distance = decoder.u32();
+    if (!distance)
+      return distance.takeError();
+    return std::optional{*distance};
+  };
+  auto algorithm = decoder.u32();
+  if (!algorithm)
+    return algorithm.takeError();
+  switch (*algorithm) {
+  case 0: {
+    auto distance = decodeDistance();
+    if (!distance)
+      return distance.takeError();
+    options.algorithm = SpatialMovementAnnealing{*distance};
+    break;
+  }
+  case 1: {
+    auto distance = decodeDistance();
+    if (!distance)
+      return distance.takeError();
+    auto allowThree = decoder.flag();
+    if (!allowThree)
+      return allowThree.takeError();
+    options.algorithm = SpatialSwapAnnealing{*distance, *allowThree};
+    break;
+  }
+  case 2: {
+    auto count = decoder.u32();
+    if (!count)
+      return count.takeError();
+    options.algorithm = SpatialUnbindingAnnealing{*count};
+    break;
+  }
+  default:
+    return invalid("unknown Spatial annealing-algorithm tag");
+  }
+  auto routing = decoder.u32();
+  if (!routing)
+    return routing.takeError();
+  switch (*routing) {
+  case 0:
+    options.routing = SpatialPathFinderRouting{};
+    break;
+  case 1:
+    options.routing = SpatialSequentialRouting{};
+    break;
+  default:
+    return invalid("unknown Spatial annealing-routing tag");
+  }
+  return options;
+}
+
 llvm::Expected<ResolvedSpatialPnrSlotSearch>
-decodeSpatialSlotSearch(Decoder &decoder) {
+decodeSpatialSlotSearch(Decoder &decoder, bool extended) {
   auto tag = decoder.u32();
   if (!tag)
     return tag.takeError();
@@ -521,10 +649,19 @@ decodeSpatialSlotSearch(Decoder &decoder) {
     auto annealing = decodeAnnealing(decoder);
     if (!annealing)
       return annealing.takeError();
+    std::optional<ResolvedSpatialAnnealingOptions> options;
+    if (extended) {
+      auto parsed = decodeAnnealingOptions(decoder);
+      if (!parsed)
+        return parsed.takeError();
+      options = *parsed;
+    }
     return ResolvedSpatialPnrSlotSearch{
-        ResolvedPnrAnnealingSearch{*action, *annealing}};
+        ResolvedSpatialPnrAnnealingSearch{{*action, *annealing}, options}};
   }
   case ResolvedSpatialPnrSlotSearchKind::LearnedCorrection: {
+    if (extended)
+      return invalid("Spatial 16.1 requires an annealing slot");
     if (decoder.remaining() < 3 * sizeof(std::uint64_t))
       return invalid("truncated correction policy");
     auto floor = decoder.u64();
@@ -543,8 +680,8 @@ decodeSpatialSlotSearch(Decoder &decoder) {
   return invalid("unknown Spatial slot-search union tag");
 }
 
-llvm::Expected<ResolvedPnrPolicyConfig> decodePolicy(Decoder &decoder,
-                                                     PnrConfigDomain domain) {
+llvm::Expected<ResolvedPnrPolicyConfig>
+decodePolicy(Decoder &decoder, PnrConfigDomain domain, bool extended) {
   auto seeds = decoder.u32();
   if (!seeds)
     return seeds.takeError();
@@ -578,7 +715,7 @@ llvm::Expected<ResolvedPnrPolicyConfig> decodePolicy(Decoder &decoder,
 
   decltype(ResolvedPnrSearchPolicy::searchMode) searchMode;
   if (domain == PnrConfigDomain::Spatial) {
-    auto slotSearch = decodeSpatialSlotSearch(decoder);
+    auto slotSearch = decodeSpatialSlotSearch(decoder, extended);
     if (!slotSearch)
       return slotSearch.takeError();
     searchMode = *slotSearch;
@@ -799,9 +936,10 @@ struct DecodedPnrConfigView final {
 };
 
 llvm::Expected<DecodedPnrConfigView>
-decodeView(PnrConfigDomain domain, llvm::ArrayRef<std::uint8_t> bytes) {
+decodeView(PnrConfigDomain domain, bool extended,
+           llvm::ArrayRef<std::uint8_t> bytes) {
   Decoder decoder(bytes);
-  auto policy = decodePolicy(decoder, domain);
+  auto policy = decodePolicy(decoder, domain, extended);
   if (!policy)
     return policy.takeError();
   auto closure = decodeClosure(decoder);
@@ -924,7 +1062,9 @@ makeProjectedView(PnrConfigDomain domain, const ResolvedPnrPolicyConfig &policy,
   std::vector<SystemBindingPartitionIntent> partitions;
   std::vector<std::uint8_t> bytes =
       encodeView(domain, selected->first, selected->second, partitions);
-  auto digest = computeComponentViewDigest(descriptorBytes(domain), bytes);
+  auto digest = computeComponentViewDigest(
+      descriptorBytes(domain, selected->first.search.spatialAnnealingOptions()),
+      bytes);
   if (!digest)
     return digest.takeError();
   return ResolvedPnrConfigViewAccess::create(
@@ -937,16 +1077,21 @@ adoptView(PnrConfigDomain domain,
           llvm::ArrayRef<std::uint8_t> suppliedDescriptor,
           llvm::ArrayRef<std::uint8_t> suppliedBytes,
           const ComponentViewDigest &suppliedDigest) {
-  if (suppliedDescriptor != descriptorBytes(domain))
+  const bool extended = domain == PnrConfigDomain::Spatial &&
+                        suppliedDescriptor == descriptorBytes(domain, true);
+  if (!extended && suppliedDescriptor != descriptorBytes(domain))
     return llvm::createStringError(
         llvm::inconvertibleErrorCode(),
         "pnr_config_descriptor_mismatch: expected exact domain descriptor");
   if (llvm::Error error = validateComponentViewDigest(
           suppliedDescriptor, suppliedBytes, suppliedDigest))
     return std::move(error);
-  auto decoded = decodeView(domain, suppliedBytes);
+  auto decoded = decodeView(domain, extended, suppliedBytes);
   if (!decoded)
     return decoded.takeError();
+  if (suppliedDescriptor !=
+      descriptorBytes(domain, decoded->policy.search.spatialAnnealingOptions()))
+    return invalid("decoded Spatial policy does not match its descriptor");
   if (llvm::Error error = validateDomainCapabilities(domain, decoded->policy,
                                                      decoded->catalogs))
     return std::move(error);
@@ -963,7 +1108,16 @@ adoptView(PnrConfigDomain domain,
 
 llvm::ArrayRef<std::uint8_t>
 ResolvedPnrConfigView::schemaDescriptorBytes() const {
-  return descriptorBytes(domain_);
+  return descriptorBytes(domain_, policy_.search.spatialAnnealingOptions());
+}
+
+llvm::StringRef
+ResolvedPnrConfigView::spatialAnnealingReplayDescriptor() const {
+  if (domain_ != PnrConfigDomain::Spatial || policy_.search.correctionPolicy())
+    return {};
+  return policy_.search.spatialAnnealingOptions()
+             ? "loom.spatial_pnr.annealing 2.1"
+             : spatialAnnealingDescriptor;
 }
 
 llvm::ArrayRef<std::uint8_t> resolvedSpatialPnrConfigSchemaDescriptorBytes() {

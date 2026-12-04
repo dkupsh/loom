@@ -211,7 +211,7 @@ executeJointPlan(const JointDesignExplorationPlan &plan,
                  const BlobStore &blobs,
                  const PlanExecutionPolicy *executionPolicy) {
   const ResolvedConfig &config = plan.resolvedConfig;
-  auto publishedConfig = artifacts.put(ResolvedConfig::artifactSchema,
+  auto publishedConfig = artifacts.put(config.artifactSchema(),
                                        canonicalResolvedConfigBytes(config));
   if (!publishedConfig)
     return publishedConfig.takeError();

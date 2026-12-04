@@ -1,2 +1,4 @@
 # RUN: rm -rf %t.store
-# RUN: loom-dse-invocation-manifest-test %t.store %S/Inputs/resolved-config-11.5.json %S/../common/config/resolved_inherit_quick.yaml
+# RUN: loom-dse-invocation-manifest-test %t.store %S/Inputs/resolved-config-11.5.json %S/../common/config/resolved_inherit_quick.yaml | FileCheck %s
+
+# CHECK: extended ResolvedConfig 12.1 recovered with exact unrelated binding

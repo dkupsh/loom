@@ -382,9 +382,9 @@ loom::ResolvedConfig qualificationConfig() {
 
 loom::ArtifactRootReference publishConfig(const loom::ResolvedConfig &config,
                                           loom::ArtifactStore &artifacts) {
-  return {loom::ResolvedConfig::artifactSchema.identity.str(),
-          loom::ResolvedConfig::artifactSchema.version,
-          take(artifacts.put(loom::ResolvedConfig::artifactSchema,
+  return {config.artifactSchema().identity.str(),
+          config.artifactSchema().version,
+          take(artifacts.put(config.artifactSchema(),
                              loom::canonicalResolvedConfigBytes(config)))};
 }
 

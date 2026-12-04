@@ -474,7 +474,7 @@ executeResolvedGeneratePlan(
                         request.invocationSemanticInputs.begin(),
                         request.invocationSemanticInputs.end());
   canonicalizeRoots(semanticInputs);
-  auto publishedConfig = artifacts.put(ResolvedConfig::artifactSchema,
+  auto publishedConfig = artifacts.put(config.artifactSchema(),
                                        canonicalResolvedConfigBytes(config));
   if (!publishedConfig)
     return publishedConfig.takeError();

@@ -480,14 +480,13 @@ rootReferenceArray(llvm::ArrayRef<ArtifactRootReference> references) {
 llvm::Expected<ArtifactRootReference>
 publishResolvedConfigReference(const ResolvedConfig &config,
                                const ArtifactStore &artifacts) {
-  auto identity = artifacts.put(ResolvedConfig::artifactSchema,
-                                canonicalResolvedConfigBytes(config));
+  const auto &schema = config.artifactSchema();
+  auto identity = artifacts.put(schema, canonicalResolvedConfigBytes(config));
   if (!identity)
     return identity.takeError();
   if (*identity != resolvedConfigIdentity(config))
     return invalid("ResolvedConfig publication changed its identity");
-  return ArtifactRootReference{ResolvedConfig::artifactSchema.identity.str(),
-                               ResolvedConfig::artifactSchema.version,
+  return ArtifactRootReference{schema.identity.str(), schema.version,
                                std::move(*identity)};
 }
 

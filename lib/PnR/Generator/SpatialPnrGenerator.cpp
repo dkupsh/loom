@@ -703,6 +703,11 @@ runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
                               std::nullopt, accounting, {}, {}, resources);
 
   const auto &search = inputs.config.policy().search;
+  if (search.spatialAnnealingOptions())
+    return UnsupportedSpatialPnrGeneration{
+        UnsupportedSpatialPnrGenerationReason::SlotSearchCapability, accounting,
+        "extended Spatial annealing selectors require unavailable search "
+        "support"};
   const auto *policy = search.correctionPolicy();
   const auto *correction = inputs.correction;
   const bool hasBundle = correction && correction->policyBundle;

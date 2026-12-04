@@ -17,9 +17,6 @@
 
 namespace loom::pnr {
 
-inline constexpr llvm::StringLiteral spatialAnnealingDescriptor =
-    "loom.spatial_pnr.annealing 2.0";
-
 struct SpatialPathFinderSeed;
 
 class SpatialAnnealingScratchExhausted final

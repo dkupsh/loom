@@ -300,25 +300,177 @@ parseAnnealingSearch(const ClosedMapping &mapping, const llvm::Twine &key) {
   return ResolvedPnrAnnealingSearch{*action, *annealing};
 }
 
+llvm::Expected<std::uint32_t> positiveOption(const ConfigSyntax *node,
+                                             const llvm::Twine &key) {
+  auto value = requireU32(node, key);
+  if (!value)
+    return value.takeError();
+  if (*value == 0)
+    return diagnostic("config_range_violation", key, "must be positive");
+  return *value;
+}
+
+llvm::Expected<SpatialInitialPlacement>
+parseInitialPlacement(const ConfigSyntax *node, const llvm::Twine &key) {
+  auto record = ClosedMapping::parse(node, key, {"kind"}, {"force_iterations"});
+  if (!record)
+    return record.takeError();
+  auto kind = requireScalarString(record->at("kind"), key + ".kind");
+  if (!kind)
+    return kind.takeError();
+  const auto *iterations = record->at("force_iterations");
+  if (*kind == "force_directed") {
+    auto count = positiveOption(iterations, key + ".force_iterations");
+    if (!count)
+      return count.takeError();
+    return SpatialForceDirectedPlacement{*count};
+  }
+  if (iterations)
+    return diagnostic("config_inactive_union_field", key + ".force_iterations");
+  if (*kind == "greedy")
+    return SpatialGreedyPlacement{};
+  if (*kind == "random")
+    return SpatialRandomPlacement{};
+  return diagnostic("config_unknown_union", key + ".kind", *kind);
+}
+
+llvm::Expected<SpatialAnnealingAlgorithm>
+parseAnnealingAlgorithm(const ConfigSyntax *node, const llvm::Twine &key,
+                        bool authoring) {
+  auto record = ClosedMapping::parse(
+      node, key, {"kind"},
+      {"maximum_distance", "allow_3_swap", "max_unbindings"});
+  if (!record)
+    return record.takeError();
+  auto kind = requireScalarString(record->at("kind"), key + ".kind");
+  if (!kind)
+    return kind.takeError();
+
+  const auto *distance = record->at("maximum_distance");
+  const auto *allowThree = record->at("allow_3_swap");
+  const auto *unbindings = record->at("max_unbindings");
+  if (*kind == "unbinding_based") {
+    if (distance || allowThree)
+      return diagnostic("config_inactive_union_field", key,
+                        distance ? "maximum_distance" : "allow_3_swap");
+    auto count = positiveOption(unbindings, key + ".max_unbindings");
+    if (!count)
+      return count.takeError();
+    return SpatialUnbindingAnnealing{*count};
+  }
+  const bool swap = *kind == "swap_based";
+  if (!swap && *kind != "movement_based")
+    return diagnostic("config_unknown_union", key + ".kind", *kind);
+  if (unbindings || (!swap && allowThree))
+    return diagnostic("config_inactive_union_field", key,
+                      unbindings ? "max_unbindings" : "allow_3_swap");
+  if (!authoring && (!distance || (swap && !allowThree)))
+    return diagnostic("config_missing_required_profile", key,
+                      !distance ? "maximum_distance" : "allow_3_swap");
+
+  std::optional<std::uint32_t> maximumDistance;
+  if (distance && distance->kind != ConfigSyntax::Kind::Null) {
+    auto parsed = requireU32(distance, key + ".maximum_distance");
+    if (!parsed)
+      return parsed.takeError();
+    maximumDistance = *parsed;
+  }
+  if (!swap)
+    return SpatialMovementAnnealing{maximumDistance};
+  if (allowThree &&
+      (allowThree->kind != ConfigSyntax::Kind::Scalar || allowThree->quoted ||
+       (allowThree->scalar != "true" && allowThree->scalar != "false")))
+    return diagnostic("config_type_mismatch", key + ".allow_3_swap",
+                      "expected Boolean");
+  return SpatialSwapAnnealing{maximumDistance,
+                              allowThree && allowThree->scalar == "true"};
+}
+
+llvm::Expected<SpatialAnnealingRouting>
+parseAnnealingRouting(const ConfigSyntax *node, const llvm::Twine &key) {
+  auto record = ClosedMapping::parse(node, key, {"kind"});
+  if (!record)
+    return record.takeError();
+  auto kind = requireScalarString(record->at("kind"), key + ".kind");
+  if (!kind)
+    return kind.takeError();
+  if (*kind == "pathfinder")
+    return SpatialPathFinderRouting{};
+  if (*kind == "sequential_capacity_constrained")
+    return SpatialSequentialRouting{};
+  return diagnostic("config_unknown_union", key + ".kind", *kind);
+}
+
+llvm::Expected<std::optional<ResolvedSpatialAnnealingOptions>>
+parseAnnealingOptions(const ConfigSyntax *node, const llvm::Twine &key,
+                      ConfigInputKind inputKind) {
+  const bool authoring = inputKind == ConfigInputKind::Authoring;
+  const std::initializer_list<llvm::StringRef> selectors{
+      "initial_placement", "algorithm", "routing"};
+  auto record = authoring ? ClosedMapping::parse(node, key, {}, selectors)
+                          : ClosedMapping::parse(node, key, selectors);
+  if (!record)
+    return record.takeError();
+
+  ResolvedSpatialAnnealingOptions options;
+  if (const auto *placement = record->at("initial_placement")) {
+    auto value = parseInitialPlacement(placement, key + ".initial_placement");
+    if (!value)
+      return value.takeError();
+    options.initialPlacement = *value;
+  }
+  if (const auto *algorithm = record->at("algorithm")) {
+    auto value =
+        parseAnnealingAlgorithm(algorithm, key + ".algorithm", authoring);
+    if (!value)
+      return value.takeError();
+    options.algorithm = *value;
+  }
+  if (const auto *routing = record->at("routing")) {
+    auto value = parseAnnealingRouting(routing, key + ".routing");
+    if (!value)
+      return value.takeError();
+    options.routing = *value;
+  }
+  if (options.isBaseline()) {
+    if (authoring)
+      return std::optional<ResolvedSpatialAnnealingOptions>{};
+    return diagnostic("config_noncanonical_profile", key,
+                      "baseline Spatial annealing options must be omitted");
+  }
+  return std::optional{options};
+}
+
 llvm::Expected<ResolvedSpatialPnrSlotSearch>
 parseSpatialSlotSearch(const ConfigSyntax *node, const llvm::Twine &key,
                        ConfigInputKind inputKind) {
   auto probe = ClosedMapping::parse(
-      node, key, {"kind"}, {"action_proposal", "annealing", "correction"});
+      node, key, {"kind"},
+      {"action_proposal", "annealing", "correction", "annealing_options"});
   if (!probe)
     return probe.takeError();
   auto kind = requireScalarString(probe->at("kind"), key + ".kind");
   if (!kind)
     return kind.takeError();
   if (*kind == "annealing") {
-    auto fields = ClosedMapping::parse(
-        node, key, {"kind", "action_proposal", "annealing"});
+    auto fields = ClosedMapping::parse(node, key,
+                                       {"kind", "action_proposal", "annealing"},
+                                       {"annealing_options"});
     if (!fields)
       return fields.takeError();
     auto annealing = parseAnnealingSearch(*fields, key);
     if (!annealing)
       return annealing.takeError();
-    return ResolvedSpatialPnrSlotSearch{*annealing};
+    std::optional<ResolvedSpatialAnnealingOptions> options;
+    if (const auto *record = fields->at("annealing_options")) {
+      auto parsed =
+          parseAnnealingOptions(record, key + ".annealing_options", inputKind);
+      if (!parsed)
+        return parsed.takeError();
+      options = *parsed;
+    }
+    return ResolvedSpatialPnrSlotSearch{
+        ResolvedSpatialPnrAnnealingSearch{*annealing, options}};
   }
   if (*kind != "learned_correction")
     return diagnostic("config_unknown_union", key + ".kind", *kind);

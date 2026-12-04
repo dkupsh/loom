@@ -313,8 +313,8 @@ makeFixture(const ArtifactStore &store, const BlobStore &blobs,
   for (std::size_t node = 0; node != planNodeCount; ++node)
     config.dse.planNodes.push_back(GeneratePlanNodeDefinition{
         generator.reference(), {ExactPlanArtifacts{{source}}}, {0x01}, digest});
-  const ArtifactIdentity storedConfig = take(store.put(
-      ResolvedConfig::artifactSchema, canonicalResolvedConfigBytes(config)));
+  const ArtifactIdentity storedConfig = take(
+      store.put(config.artifactSchema(), canonicalResolvedConfigBytes(config)));
   if (storedConfig != resolvedConfigIdentity(config))
     fail("resolved config publication changed its identity");
 
@@ -481,8 +481,64 @@ void testHistoricalResolvedConfigReferences(const ArtifactStore &store,
       fail("current invocation imported a historical ResolvedConfig reference");
     requireErrorContains(
         rejected.takeError(),
-        "manifest reference names a non-ResolvedConfig Artifact");
+        "manifest reference names an unsupported ResolvedConfig Artifact");
   }
+}
+
+void testExtendedResolvedConfigReference(const ArtifactStore &store,
+                                         const BlobStore &blobs) {
+  Fixture fixture = makeFixture(store, blobs);
+  const auto baselineView = take(projectResolvedDseConfigView(fixture.config));
+  const auto baselineClosure = makeClosure(fixture, store, {fixture.source});
+  auto &search = fixture.config.dse.spatialPnr.search;
+  search.searchMode =
+      ResolvedSpatialPnrSlotSearch{ResolvedSpatialPnrAnnealingSearch{
+          search.annealingSearch(),
+          ResolvedSpatialAnnealingOptions{SpatialRandomPlacement{},
+                                          SpatialMovementAnnealing{},
+                                          SpatialPathFinderRouting{}}}};
+  const auto bytes = canonicalResolvedConfigBytes(fixture.config);
+  take(store.put(fixture.config.artifactSchema(), bytes));
+  const auto extendedView = take(projectResolvedDseConfigView(fixture.config));
+  auto extendedClosure = makeClosure(fixture, store, {fixture.source});
+  if (baselineView.digest() != extendedView.digest() ||
+      baselineView.canonicalViewBytes() != extendedView.canonicalViewBytes() ||
+      baselineClosure.runKey() == extendedClosure.runKey())
+    fail("strict 12.1 profile did not preserve the unrelated plan identity");
+
+  auto manifest = take(InvocationManifest::get(
+      std::move(extendedClosure), 0, std::nullopt, fixture.config,
+      fixture.records,
+      InvocationCompletedSelection{{fixture.selected},
+                                   {fixture.preexistingEvidence}},
+      store, blobs));
+  const auto ref =
+      take(publishInvocationManifest(manifest, fixture.config, store, blobs));
+  const auto recovered = take(importInvocationManifest(ref, store, blobs));
+  const auto &binding =
+      manifest.generateRecords().front().invocation.generatorBinding;
+  const auto &recoveredBinding =
+      recovered.generateRecords().front().invocation.generatorBinding;
+  if (ref.resolvedConfig().schemaVersion != SchemaVersion{12, 1} ||
+      ref.resolvedConfig().artifact != resolvedConfigIdentity(fixture.config) ||
+      take(store.get(ref.resolvedConfig())).bytes() != bytes.bytes() ||
+      recovered.canonicalBytes() != manifest.canonicalBytes() ||
+      recoveredBinding.descriptorRef() != binding.descriptorRef() ||
+      recoveredBinding.configDigest() != binding.configDigest() ||
+      recoveredBinding.canonicalConfigBytes() != binding.canonicalConfigBytes())
+    fail("manifest did not recover the exact extended profile and binding");
+
+  const auto &wrong = ResolvedConfig::baselineArtifactSchema;
+  auto wrongReference = ref.resolvedConfig();
+  wrongReference.schemaVersion = wrong.version;
+  wrongReference.artifact = take(store.put(wrong, bytes));
+  auto mislabeled = InvocationManifestReference::get(
+      wrongReference, ref.blob(), ref.occurrence(), store, blobs);
+  if (mislabeled)
+    fail("manifest imported an extended profile under 12.0");
+  requireErrorContains(mislabeled.takeError(), "config_descriptor_mismatch");
+  std::cout << "extended ResolvedConfig 12.1 recovered with exact unrelated "
+               "binding\n";
 }
 
 void testIncompleteWorkPreservation(const ArtifactStore &store,
@@ -880,6 +936,7 @@ int main(int argc, char **argv) {
   const BlobStore blobs(blobPath);
   testRunKeyAndRoundTrip(store, blobs);
   testHistoricalResolvedConfigReferences(store, blobs, argv[2], argv[3]);
+  testExtendedResolvedConfigReference(store, blobs);
   testIncompleteWorkPreservation(store, blobs);
   testIncompleteReasonRoundTripCoverage(store, blobs);
   testOperationalObservationCompatibility(store, blobs);

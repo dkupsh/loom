@@ -122,7 +122,7 @@ void explicitResolvedConfigRemainsTheProductPolicyOwner() {
   loom::ArtifactStore artifacts(
       (std::filesystem::path(workspace) / "artifacts").string());
   const loom::CanonicalSemanticBytes published =
-      take(artifacts.get(loom::ResolvedConfig::artifactSchema,
+      take(artifacts.get(loom::ResolvedConfig::baselineArtifactSchema,
                          loom::resolvedConfigIdentity(config)));
   require(published.bytes() ==
               loom::canonicalResolvedConfigBytes(config).bytes(),
@@ -139,8 +139,9 @@ void explicitResolvedConfigRemainsTheProductPolicyOwner() {
                   loom::ResolvedPnrCompletionGoal::ExhaustConfiguredWork,
           "product target replaced exhaustive PnR with a prefix search");
 
-  auto hiddenRewrite = artifacts.get(loom::ResolvedConfig::artifactSchema,
-                                     loom::resolvedConfigIdentity(rewritten));
+  auto hiddenRewrite =
+      artifacts.get(loom::ResolvedConfig::baselineArtifactSchema,
+                    loom::resolvedConfigIdentity(rewritten));
   if (hiddenRewrite)
     fail("product target published a second rewritten ResolvedConfig");
   llvm::consumeError(hiddenRewrite.takeError());
