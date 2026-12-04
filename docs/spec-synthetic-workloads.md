@@ -457,7 +457,10 @@ Dataflow through the artifact owner before computing signatures. Every
 real workload must have all three signatures. The tool preserves failed
 rows and returns a failure when coverage is incomplete. Each signed row
 carries its exact selected Dataflow root reference and an ArtifactStore
-path relative to the inventory document. `--corpus-report`
+path relative to the inventory document. The inventory records the
+generator revision that signed it. That revision versions the size measure
+and signatures of every signed row, so a consumer refuses an inventory
+signed under any other revision as a whole. `--corpus-report`
 resumes from a complete ordinary `d0` gate report whose source selection,
 ordered effective operator protocol, input and compiler runtime provenance,
 and selected artifacts match the current authoritative inventory.

@@ -62,6 +62,7 @@ def compile_inventory(args, work):
     import corpus_target_profile
     from corpus_inventory import SourceTranslationUnit
     from loomml.real_inventory import RealFailure
+    from loomml.train import corpus
 
     arm = corpus_target_profile.resolve_target_profile("cmsis-nn", "mve", "riscv64-unknown-elf")
     assert arm.disposition is corpus_target_profile.TargetProfileDisposition.INCOMPATIBLE_ISA
@@ -89,9 +90,11 @@ def compile_inventory(args, work):
         **rows["band"]["dataflow"], "store": "unavailable-store",
     }}
     inventory = work / "inventory.json"
-    inventory.write_text(json.dumps({"workloads": [
-        unavailable_band, rows["scalar"], rows["arm"], rows["unsigned"], rows["toolchain"],
-    ]}))
+    inventory.write_text(json.dumps({
+        "generator_revision": corpus.native.generator_revision,
+        "workloads": [unavailable_band, rows["scalar"], rows["arm"], rows["unsigned"],
+                      rows["toolchain"]],
+    }))
     return inventory, rows
 
 
@@ -288,7 +291,8 @@ def check_graph_siblings(config, work, real, tools):
             rows.append(real["scalar"])
         else:
             generated.insert(0, selected("scalar", synthetic_split))
-        path.write_text(json.dumps({"workloads": rows}))
+        path.write_text(json.dumps({"generator_revision": corpus.native.generator_revision,
+                                    "workloads": rows}))
 
         def generate(split, *_):
             selections = [workload for workload in generated if workload.split is split]
@@ -348,6 +352,24 @@ def check_graph_siblings(config, work, real, tools):
     assert any(scalar_provenance in entry["workloads"] for entry in unfiltered)
 
 
+def check_stale_inventory(config, inventory, tools, work):
+    from loomml.real_inventory import StaleRealInventory
+    from loomml.train import corpus
+
+    # An inventory signed under another size measure is refused as a whole
+    # before any output exists, instead of losing its rows one by one.
+    stale = work / "stale-inventory.json"
+    stale.write_text(json.dumps({**json.loads(inventory.read_text()),
+                                 "generator_revision": "loom.synthetic_workload.generator 1.0-pre.16"}))
+    try:
+        corpus.populate(config, stale, tools, work / "stale", workers=1)
+    except StaleRealInventory as error:
+        assert error.current == corpus.native.generator_revision
+    else:
+        raise AssertionError("a stale real inventory was accepted")
+    assert not (work / "stale").exists()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("site", "config_fixture", "generator", "clang", "loom_cc", "pre_mapping", "work"):
@@ -375,6 +397,7 @@ def main():
     inventory, real = compile_inventory(args, work)
     config = corpus_config(args, work)
     tools = corpus.SyntheticTools(args.generator, args.clang, args.loom_cc)
+    check_stale_inventory(config, inventory, tools, work)
     serial, parallel = work / "serial", work / "parallel"
     populations = corpus.populate(config, inventory, tools, serial, workers=1)
     reversed_config = replace(config, fabrics=config.fabrics[::-1], lineages=config.lineages[::-1])

@@ -388,6 +388,7 @@ def portfolio_row(args, binary: Path, externals: Path, selection: dict) -> dict:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("generator_revision", help=argparse.SUPPRESS)
     parser.add_argument("output", type=Path)
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--riscv-gcc")
@@ -429,7 +430,10 @@ def main(argv: list[str]) -> int:
         )
     rows.sort(key=lambda row: row["identity"])
     output = args.output / "inventory.json"
-    output.write_text(json.dumps({"workloads": rows}, sort_keys=True, separators=(",", ":")))
+    output.write_text(json.dumps(
+        {"generator_revision": args.generator_revision, "workloads": rows},
+        sort_keys=True, separators=(",", ":"),
+    ))
     signed = sum("signatures" in row for row in rows)
     print(f"{len(rows)} workloads, {signed} signed, {len(rows) - signed} unsigned: {output}")
     return int(signed != len(rows))

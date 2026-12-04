@@ -28,7 +28,7 @@ from loomml._core import corpus as native
 from loomml._core import correction as core
 from loomml._core.correction import ArtifactRootReference, ArtifactStore, ConfigBytes
 from loomml._core.correction import EnvironmentView, ProblemRef
-from loomml.real_inventory import RealFailure
+from loomml.real_inventory import RealFailure, StaleRealInventory
 
 from . import _corpus_codec as codec
 from ._corpus_codec import canonical_json as _json
@@ -586,7 +586,11 @@ def _plan(config):
 
 
 def _read_real(path, fabrics):
-    rows = json.loads(path.read_bytes())["workloads"]
+    document = json.loads(path.read_bytes())
+    revision = document.get("generator_revision")
+    if revision != native.generator_revision:
+        raise StaleRealInventory(revision, native.generator_revision)
+    rows = document["workloads"]
     identities = set()
     for row in sorted(rows, key=lambda row: row["identity"]):
         identity = row["identity"]

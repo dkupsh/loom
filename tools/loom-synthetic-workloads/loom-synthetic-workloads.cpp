@@ -137,8 +137,10 @@ int inventory(StringRef self, llvm::ArrayRef<StringRef> args) {
         << "cannot find python3 for the canonical corpus inventory owner\n";
     return 2;
   }
+  // The generator revision versions the size measure and signatures that the
+  // inventory records for every signed row.
   llvm::SmallVector<StringRef> command{*python, LOOM_SYNTHETIC_INVENTORY_SCRIPT,
-                                       self};
+                                       self, generatorVersion};
   llvm::append_range(command, args);
   return llvm::sys::ExecuteAndWait(*python, command);
 }

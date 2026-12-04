@@ -58,3 +58,20 @@ class RealFailure(Enum):
     SIGNATURE = ("SignatureFailed", RealFailureOwner.SYNTHETIC_SIGNATURES)
     MISSING_SIGNATURES = ("MissingSignatures", RealFailureOwner.REAL_INVENTORY)
     INVALID_SELECTION = ("InvalidDataflowSelection", RealFailureOwner.REAL_INVENTORY)
+
+
+class StaleRealInventory(ValueError):
+    """An inventory signed under another synthetic generator revision.
+
+    The generator revision versions the size measure and signatures of every
+    signed row, so a consumer refuses the whole inventory instead of letting
+    each row fail its signature check.
+    """
+
+    def __init__(self, recorded: object, current: str):
+        super().__init__(
+            f"the real inventory was signed by generator revision {recorded!r}, "
+            f"not the current {current!r}; regenerate the inventory"
+        )
+        self.recorded = recorded
+        self.current = current
