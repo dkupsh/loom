@@ -4,11 +4,14 @@
 #include "PnR/SpatialCandidateInitializer.h"
 #include "PnR/SpatialRouteCostState.h"
 
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Errc.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <algorithm>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -175,12 +178,26 @@ createSeed(FrozenSpatialPnrProblemHandle problem, std::uint32_t attemptOrdinal,
   SpatialCandidateStateHandle candidate = std::move(initialized->candidate);
 
   SpatialCandidateScratch candidateScratch;
+  std::uint64_t costBytes = 0;
+  const auto recordCandidateScratch = llvm::scope_exit([&] {
+    if (!std::holds_alternative<SpatialSequentialRouting>(selectedRouter))
+      return;
+    workSummary.sequentialCandidateScratchBytes =
+        costBytes +
+        std::min<std::uint64_t>(
+            candidateScratch.retainedStorageBytes(),
+            std::numeric_limits<std::uint64_t>::max() - costBytes);
+  });
   if (llvm::Error error = candidateScratch.prepare(candidate->problem()))
     return std::move(error);
 
   auto costs = SpatialRouteCostState::create(*candidate);
   if (!costs)
     return costs.takeError();
+  const auto recordCostScratch = llvm::scope_exit([&] {
+    if (std::holds_alternative<SpatialSequentialRouting>(selectedRouter))
+      costBytes = costs->retainedStorageBytes();
+  });
 
   SpatialPathFinderRouterScratch router;
   if (llvm::Error error =

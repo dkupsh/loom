@@ -368,6 +368,7 @@ SpatialRestartResult runSpatialRestartImpl(
     const FrozenSpatialPnrProblemHandle &problem, std::uint32_t attempt,
     ExecutionControlView executionControl,
     SpatialAnnealingSearchScratch &annealing, SpatialRestartTailScratch &tail,
+    std::uint64_t &seedCandidateScratchBytes,
     SpatialPathFinderSeedHandoffHandle preparedSeedHandoff = nullptr) {
   SpatialPnrGenerationAccounting accounting;
   if (!preparedSeedHandoff && executionControl.stopRequested())
@@ -408,6 +409,7 @@ SpatialRestartResult runSpatialRestartImpl(
         std::make_error_code(std::errc::invalid_argument),
         "Spatial seed handoff contains neither a seed nor a failure"));
   }();
+  seedCandidateScratchBytes = seedWork.sequentialCandidateScratchBytes;
   SpatialRestartReporter reporter(attempt);
   reporter.seedNanoseconds =
       std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -855,8 +857,10 @@ SpatialRestartResult detail::runSpatialRestart(
     SpatialPathFinderSeedHandoffHandle preparedSeedHandoff) {
   SpatialAnnealingSearchScratch annealing;
   SpatialRestartTailScratch tail;
+  std::uint64_t seedCandidateScratchBytes = 0;
   SpatialRestartResult result =
       runSpatialRestartImpl(problem, attempt, executionControl, annealing, tail,
+                            seedCandidateScratchBytes,
                             std::move(preparedSeedHandoff));
   const std::uint64_t tailBytes = tail.retainedStorageBytes();
   const auto withTail = [tailBytes](std::uint64_t searchBytes) {
@@ -864,11 +868,14 @@ SpatialRestartResult detail::runSpatialRestart(
            std::min(searchBytes,
                     std::numeric_limits<std::uint64_t>::max() - tailBytes);
   };
-  result.workerScratchRetainedBytes =
-      withTail(annealing.retainedStorageBytes());
-  result.workerScratchReservationBytes =
+  // Seed-local candidate and cost scratch are gone before annealing begins.
+  // A restart that ends during seed construction may never prepare its tail.
+  result.workerScratchRetainedBytes = std::max(
+      seedCandidateScratchBytes, withTail(annealing.retainedStorageBytes()));
+  result.workerScratchReservationBytes = std::max(
+      seedCandidateScratchBytes,
       withTail(annealing.reservedStorageBytes(
-          problem->config().policy().search.annealingSearch().annealing));
+          problem->config().policy().search.annealingSearch().annealing)));
   return result;
 }
 
