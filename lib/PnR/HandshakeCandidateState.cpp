@@ -1127,6 +1127,13 @@ HandshakeCandidateState::activeArcs() const {
   return graph_->arcs;
 }
 
+llvm::ArrayRef<PnrIndex>
+HandshakeCandidateState::activeFrozenArcOrdinals() const {
+  if (activeTransaction_ && activeTransaction_->pendingGraph_)
+    return activeTransaction_->pendingGraph_->arcFrozenIds;
+  return graph_->arcFrozenIds;
+}
+
 std::vector<PnrIndex>
 HandshakeCandidateState::activeArcContributors(PnrIndex arc) const {
   const detail::MaterializedHandshakeGraph &visible =

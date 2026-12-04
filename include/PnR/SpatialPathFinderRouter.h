@@ -42,6 +42,20 @@ struct SpatialPathFinderClosureResult final {
   bool capacityClosed = false;
 };
 
+struct SpatialSequentialRouteRequest final {
+  PnrIndex logicalNet;
+  SpatialSequentialRouteScope scope;
+  std::optional<SpatialTraversalRouteCut> cut;
+  llvm::ArrayRef<PnrIndex> omittedTraversals;
+};
+
+/// Additional peak worker storage beyond ordinary endpoint and move scratch.
+/// Overflow is reported before the caller reserves restart workers.
+std::optional<std::uint64_t>
+spatialSequentialRoutingScratchBound(const FrozenSpatialPnrProblem &problem,
+                                     const SpatialAnnealingRouting &routing,
+                                     std::uint64_t endpointExpansionLimit);
+
 struct SpatialFixedTerminalCutNet final {
   PnrIndex logicalNet = 0;
   PnrIndex unreachableSink = 0;
@@ -201,6 +215,17 @@ public:
                         const SpatialTraversalRouteCut &cut) const {
     return netRouter_.internalRouteCutHolds(candidate, cut);
   }
+
+  /// Release the requested portions, then rebuild them once in canonical
+  /// logical-net order. On success the enclosing move still owns close and
+  /// admission. Scoped close violations and unsuccessful searches roll it back.
+  /// An enclosing Action calls captureSequentialRoutingBaseline before setters.
+  llvm::Expected<RouteCost>
+  routeSequentialInMove(SpatialMoveTransaction &move,
+                        const SpatialCandidateState &candidate,
+                        SpatialRouteCostState &costs,
+                        llvm::ArrayRef<SpatialSequentialRouteRequest> requests,
+                        std::uint64_t endpointExpansionLimit);
 
   llvm::Expected<RouteCost> routeWholeNetInMove(
       SpatialMoveTransaction &move, const SpatialCandidateState &candidate,

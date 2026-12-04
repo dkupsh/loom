@@ -1,13 +1,24 @@
 #include "PnR/RoutingNegotiation.h"
 
+#include "../../lib/PnR/SequentialRouting/SequentialRoutingFacts.h"
+#include "Common/ArtifactText.h"
 #include "Common/ResolvedPnrPolicy.h"
+#include "Config/ResolvedConfig.h"
+#include "Mapping/Artifact/MappingConstraintSet.h"
+#include "PnR/PnrConfig.h"
+#include "PnR/SpatialCandidateInitializer.h"
+#include "PnR/SpatialPathFinderRouter.h"
 
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/JSON.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <numeric>
 #include <string>
 #include <system_error>
 #include <type_traits>
@@ -87,7 +98,7 @@ void requireEqualSigned(const char *test, const char *what, std::int64_t actual,
 template <typename T> T takeValue(const char *test, llvm::Expected<T> result) {
   if (!result)
     fail(test, llvm::toString(result.takeError()));
-  return *result;
+  return std::move(*result);
 }
 
 void expectValid(const char *test, llvm::Error error) {
@@ -474,9 +485,292 @@ void dualPriceUpdateVectors() {
                 dualPriceUpdate(u64Max, 2, 1), Kind::ArithmeticOverflow);
 }
 
+void transactionalSequentialSweep(llvm::StringRef storePath,
+                                  llvm::StringRef reportPath) {
+  auto buffer = llvm::MemoryBuffer::getFile(reportPath);
+  if (!buffer)
+    fail(__func__, buffer.getError().message());
+  const auto json =
+      takeValue(__func__, llvm::json::parse((*buffer)->getBuffer()));
+  const auto &report = *json.getAsObject();
+  const auto &fabricReport = *report.getArray("fabrics")->front().getAsObject();
+  const auto artifactRef = [&](llvm::StringRef hash,
+                               ArtifactSchemaDescriptor schema) {
+    return ArtifactRootReference{
+        schema.identity.str(), schema.version,
+        takeValue(__func__, parseArtifactIdentityHex(hash))};
+  };
+  const ArtifactStore store(storePath);
+  const auto dataflow = takeValue(
+      __func__, ::dataflow::importCanonicalDataflow(
+                    artifactRef(*report.getString("canonical_dataflow"),
+                                ::dataflow::canonicalDataflowSchema),
+                    store));
+  const auto fabric =
+      takeValue(__func__, ::loom::fabric::importEntireFabricRoot(
+                              artifactRef(*fabricReport.getString("fabric"),
+                                          ::loom::fabric::fabricArtifactSchema),
+                              store));
+  const auto tech = takeValue(
+      __func__,
+      ::loom::mapping::importTechMapping(
+          artifactRef(
+              *fabricReport.getArray("candidates")->front().getAsString(),
+              ::loom::mapping::mappingArtifactSchema),
+          dataflow.view(), fabric.view(), store));
+  const auto constraints = takeValue(
+      __func__, ::loom::mapping::finalizeEmptySpatialMappingConstraintSet(
+                    dataflow.view(), tech.view(), fabric.view(), store));
+  const auto config = takeValue(
+      __func__, projectResolvedSpatialPnrConfigView(defaultResolvedConfig()));
+  const auto problem =
+      takeValue(__func__, freezeSpatialPnrProblem(dataflow.view(), tech.view(),
+                                                  fabric.view(), config,
+                                                  constraints.view()));
+  const auto baselineBound = spatialSequentialRoutingScratchBound(
+      *problem, SpatialPathFinderRouting{}, u64Max);
+  const auto sequentialBound = spatialSequentialRoutingScratchBound(
+      *problem, SpatialSequentialRouting{}, 100);
+  if (!baselineBound || *baselineBound != 0 || !sequentialBound ||
+      *sequentialBound == 0 ||
+      spatialSequentialRoutingScratchBound(*problem, SpatialSequentialRouting{},
+                                           u64Max))
+    fail(__func__, "sequential scratch bound lost mode or overflow handling");
+  auto candidate =
+      takeValue(__func__, createCanonicalSpatialCandidate(problem));
+  SpatialCandidateScratch candidateScratch;
+  expectValid(__func__, candidateScratch.prepare(*problem));
+
+  std::vector<SpatialSequentialRouteRequest> requests;
+  for (PnrIndex net = 0; net < problem->transfers().logicalNets().size(); ++net)
+    if (!candidate->usesRegisterFifo(net) && candidate->netFullyReady(net))
+      requests.push_back(
+          {static_cast<PnrIndex>(net), SpatialSequentialWholeNet{}, {}, {}});
+  if (requests.size() < 2)
+    fail(__func__, "fixture must supply multiple ready external routes");
+  std::reverse(requests.begin(), requests.end());
+  auto costs = takeValue(__func__, SpatialRouteCostState::create(*candidate));
+
+  std::array<std::uint64_t, pnrWorkKindCount> planned{}, consumed{};
+  std::array<PnrWorkCounterRef, pnrWorkKindCount> counters{};
+  for (std::size_t kind = 0; kind < counters.size(); ++kind)
+    counters[kind] = {&planned[kind], &consumed[kind]};
+  const PnrWorkLedgerView ledger(counters);
+  constexpr auto endpoint =
+      static_cast<unsigned>(PnrWorkKind::EndpointExpansion);
+  const auto requireNoNegotiation = [&] {
+    for (auto kind : {PnrWorkKind::NegotiationIteration,
+                      PnrWorkKind::ConsecutiveNoProgressIteration,
+                      PnrWorkKind::NoProgressTrendTransition}) {
+      requireEqual(__func__, "planned negotiation work",
+                   planned[static_cast<unsigned>(kind)], 0);
+      requireEqual(__func__, "consumed negotiation work",
+                   consumed[static_cast<unsigned>(kind)], 0);
+    }
+  };
+  constexpr std::uint64_t limit = 10000;
+  struct StopState {
+    const SpatialCandidateState &candidate;
+    PnrIndex firstNet;
+    mutable bool sawCanonicalFirstNet = false;
+    mutable unsigned queries = 0;
+  } stop{*candidate, requests.back().logicalNet};
+  SpatialPathFinderRouterScratch interrupted;
+  expectValid(__func__,
+              interrupted.prepare(
+                  *problem, ledger,
+                  ExecutionControlView(&stop, [](const void *context) {
+                    const auto &state =
+                        *static_cast<const StopState *>(context);
+                    if (++state.queries != 2)
+                      return false;
+                    state.sawCanonicalFirstNet =
+                        state.candidate.routeTree(state.firstNet).isRouted();
+                    return true;
+                  })));
+  const auto before = candidate->unroutedObligationCount();
+  auto interruptedMove =
+      takeValue(__func__, candidate->beginMove(candidateScratch));
+  auto outcome = interrupted.routeSequentialInMove(interruptedMove, *candidate,
+                                                   costs, requests, limit);
+  if (outcome)
+    fail(__func__, "stop between nets allowed the sweep to finish");
+  llvm::handleAllErrors(
+      outcome.takeError(), [&](const SpatialPathFinderClosureFailure &failure) {
+        if (failure.kind() !=
+            SpatialPathFinderClosureFailure::Kind::Interrupted)
+          fail(__func__, "stop returned another closure outcome");
+      });
+  requireEqual(__func__, "boundary stop queries", stop.queries, 2);
+  if (!stop.sawCanonicalFirstNet)
+    fail(__func__,
+         "sweep followed request order instead of canonical net order");
+  requireEqual(__func__, "preserved endpoint work", consumed[endpoint],
+               interrupted.endpointExpansionCount());
+  if (!consumed[endpoint])
+    fail(__func__, "interruption did not preserve a completed endpoint search");
+  requireEqual(__func__, "rolled-back unrouted obligations",
+               candidate->unroutedObligationCount(), before);
+  expectValid(__func__, candidate->verify());
+  requireNoNegotiation();
+
+  SpatialPathFinderRouterScratch router;
+  expectValid(__func__, router.prepare(*problem, ledger));
+  const auto route =
+      [&](llvm::ArrayRef<SpatialSequentialRouteRequest> requests) {
+        auto move = takeValue(__func__, candidate->beginMove(candidateScratch));
+        const auto cost =
+            takeValue(__func__, router.routeSequentialInMove(
+                                    move, *candidate, costs, requests, limit));
+        if (!takeValue(__func__, move.close()))
+          fail(__func__,
+               "sequential sweep did not close the handshake selection");
+        expectValid(__func__, move.commit());
+        expectValid(__func__, candidate->verify());
+        return cost;
+      };
+  (void)route(requests);
+  requireEqual(__func__, "routed obligations",
+               candidate->unroutedObligationCount(), 0);
+  requireEqual(__func__, "raw route capacity overflow",
+               candidate->routeCapacityOveruse(), 0);
+
+  const auto single = SpatialSequentialRouteRequest{
+      requests.back().logicalNet, SpatialSequentialSingleSink{0}, {}, {}};
+  const auto selectedArcs = [&] {
+    std::vector<PnrIndex> arcs;
+    for (const auto &node :
+         candidate->routeTree(single.logicalNet).nodeStorage())
+      if (node.isActive() && node.parentArc != getInvalidPnrIndex())
+        arcs.push_back(node.parentArc);
+    llvm::sort(arcs);
+    return arcs;
+  };
+  const auto firstCost = route(single);
+  const auto firstArcs = selectedArcs();
+  // Advance negotiated prices from the exact committed occupancy before
+  // repeating the probe. Sequential costs use the same unpriced branch cost.
+  auto priced = takeValue(__func__, SpatialRouteCostState::create(*candidate));
+  expectValid(__func__, priced.advancePathFinderIteration());
+  auto pricedMove = takeValue(__func__, candidate->beginMove(candidateScratch));
+  const auto secondCost =
+      takeValue(__func__, router.routeSequentialInMove(pricedMove, *candidate,
+                                                       priced, single, limit));
+  requireEqual(__func__, "unpriced reroute cost", firstCost, secondCost);
+  if (selectedArcs() != firstArcs)
+    fail(__func__, "negotiated prices changed the sequential branch ranking");
+  pricedMove.rollback();
+  expectValid(__func__, candidate->verify());
+
+  const RouteTreeState &tree = candidate->routeTree(single.logicalNet);
+  const auto leaf = tree.sinkEndpoint(0);
+  if (!leaf || leaf == tree.sourceEndpoint())
+    fail(__func__, "fixture must supply a routed subtree");
+  (void)route(SpatialSequentialRouteRequest{
+      single.logicalNet, SpatialSequentialRootedSubtree{*leaf}, {}, {}});
+
+  auto limitedMove =
+      takeValue(__func__, candidate->beginMove(candidateScratch));
+  auto limited =
+      router.routeSequentialInMove(limitedMove, *candidate, priced, single, 1);
+  if (limited)
+    fail(__func__, "endpoint work limit allowed a complete branch");
+  llvm::handleAllErrors(
+      limited.takeError(), [&](const EndpointRouteSearchFailure &failure) {
+        if (failure.kind() != EndpointRouteSearchFailureKind::WorkLimit)
+          fail(__func__, "sequential sweep lost the endpoint work-limit type");
+      });
+  expectValid(__func__, candidate->verify());
+
+  std::vector<PnrIndex> omitted(problem->routing().traversals().size());
+  std::iota(omitted.begin(), omitted.end(), PnrIndex{0});
+  auto blocked = requests.back();
+  blocked.omittedTraversals = omitted;
+  auto rejectedMove =
+      takeValue(__func__, candidate->beginMove(candidateScratch));
+  auto rejected = router.routeSequentialInMove(rejectedMove, *candidate, priced,
+                                               blocked, limit);
+  if (rejected)
+    fail(__func__, "temporary omissions did not exhaust the route");
+  llvm::handleAllErrors(
+      rejected.takeError(),
+      [&](const SpatialPathFinderClosureFailure &failure) {
+        if (failure.kind() != SpatialPathFinderClosureFailure::Kind::NonClosure)
+          fail(__func__,
+               "temporary omissions supplied fixed-constraint evidence");
+      });
+  expectValid(__func__, candidate->verify());
+  (void)route(single);
+  requireNoNegotiation();
+  requireEqual(__func__, "completed endpoint work", planned[endpoint],
+               consumed[endpoint]);
+}
+
+void sequentialCloseComparesOwnerFacts() {
+  using namespace loom::pnr::detail;
+  using Origin = SpatialTagContinuityOriginKind;
+  const SpatialTagVertexRef swept{0, Origin::RouteSource, 2};
+  const SpatialTagVertexRef peer{1, Origin::BoundaryPoint, 3};
+  const SpatialTagVertexRef replacement{1, Origin::BoundaryPoint, 4};
+  SequentialRoutingFacts baseline;
+  baseline.tags.domains = {{2, 0, {0, 1}}, {0, 2, {0}}, {0, 0, {2}}};
+  baseline.tags.conflicts.insert({0, {swept, peer}});
+  baseline.tags.unassigned.insert(swept);
+  baseline.routeConstraints.emplace(SequentialRouteConstraintFactKind::Disjoint,
+                                    0, 0, 1, 2);
+  baseline.cyclicComponents = {{{0, 1}, {{0, 1}, {1, 2}}}};
+
+  auto unrelated = baseline;
+  unrelated.tags.domains[2].residentOveruse = 1;
+  unrelated.tags.unassigned.insert({2, Origin::BoundaryPoint, 4});
+  unrelated.cyclicComponents.push_back({{2, 3}, {{2, 2}}});
+  expectValid(__func__, baseline.rejectNewViolations(unrelated, {0}));
+
+  const auto rejects = [&](const SequentialRoutingFacts &staged) {
+    auto error = baseline.rejectNewViolations(staged, {0});
+    if (!error)
+      fail(__func__, "close omitted a new swept owner fact");
+    llvm::handleAllErrors(
+        std::move(error), [&](const SpatialPathFinderClosureFailure &failure) {
+          if (failure.kind() !=
+              SpatialPathFinderClosureFailure::Kind::NonClosure)
+            fail(__func__,
+                 "new swept owner fact returned another close outcome");
+        });
+  };
+  auto shifted = baseline;
+  --shifted.tags.domains[0].residentOveruse;
+  ++shifted.tags.domains[1].residentOveruse;
+  rejects(shifted);
+  shifted = baseline;
+  --shifted.tags.domains[1].packedRowOveruse;
+  ++shifted.tags.domains[0].packedRowOveruse;
+  rejects(shifted);
+  shifted = baseline;
+  shifted.tags.conflicts.clear();
+  shifted.tags.conflicts.insert({0, {swept, replacement}});
+  rejects(shifted);
+  shifted = baseline;
+  shifted.tags.unassigned.clear();
+  shifted.tags.unassigned.insert({0, Origin::BoundaryPoint, 4});
+  rejects(shifted);
+  shifted = baseline;
+  shifted.routeConstraints.clear();
+  shifted.routeConstraints.emplace(SequentialRouteConstraintFactKind::Disjoint,
+                                   0, 0, 1, 3);
+  rejects(shifted);
+  shifted = baseline;
+  shifted.cyclicComponents[0].arcs = {0, 2};
+  rejects(shifted);
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+  if (argc == 3) {
+    transactionalSequentialSweep(argv[1], argv[2]);
+    return 0;
+  }
   routeCostInfinityBoundary();
   deterministicRounding();
   signedOverflowBoundaries();
@@ -486,5 +780,6 @@ int main() {
   dualStepScheduleContract();
   publicValidationBoundary();
   dualPriceUpdateVectors();
+  sequentialCloseComparesOwnerFacts();
   return 0;
 }

@@ -103,8 +103,10 @@ llvm::StringRef loom::pnr::stringifyEndpointRouteSearchFailureKind(
 }
 
 EndpointRouteSearchFailure::EndpointRouteSearchFailure(
-    EndpointRouteSearchFailureKind kind, std::string message)
-    : kind_(kind), message_(std::move(message)) {}
+    EndpointRouteSearchFailureKind kind, std::string message,
+    bool rejectedCapacityExtension)
+    : kind_(kind), message_(std::move(message)),
+      rejectedCapacityExtension_(rejectedCapacityExtension) {}
 
 void EndpointRouteSearchFailure::log(llvm::raw_ostream &stream) const {
   stream << message_;
@@ -1018,10 +1020,23 @@ EndpointRouteSearchScratch::search(const EndpointRouteSearchRequest &request) {
   if (!request.excludedAttachmentEndpoints.empty() &&
       request.excludedAttachmentEndpoints.back() >= graph_.endpointCount)
     return invalid("excluded attachment endpoint is out of range");
+  const auto currentCosts =
+      request.capacity ? request.lowerBoundArcCosts : request.currentArcCosts;
   if (request.lowerBoundArcCosts.size() != graph_.arcs.size() ||
-      request.currentArcCosts.size() != graph_.arcs.size())
+      currentCosts.size() != graph_.arcs.size())
     return invalid("lower-bound and current cost arrays must contain E rows");
   const bool timingAware = request.physicalTimingEnabled;
+  if (request.capacity &&
+      (!timingAware ||
+       request.capacity->traversals.size() !=
+           graph_.traversalReplicationGroups.size() ||
+       request.capacity->dimensions.size() != request.capacity->usage.size() ||
+       (!request.capacity->canonicalClaimRanks.empty() &&
+        request.capacity->canonicalClaimRanks.size() !=
+            request.capacity->claims.size()) ||
+       request.capacity->selectedClaimBits.size() !=
+           (request.capacity->claims.size() + 63) / 64))
+    return invalid("capacity search arrays have the wrong domain");
   if (!timingAware &&
       (!request.arcTimingDelayQuanta.empty() ||
        !request.arcTimingRegisteredDestination.empty() ||
@@ -1104,18 +1119,22 @@ EndpointRouteSearchScratch::search(const EndpointRouteSearchRequest &request) {
       return invalid("target endpoint is out of range: ", endpoint);
   // The scan is owed once per revision pair unless both owners certified
   // their current revisions, in which case the writer already validated it.
-  if (!arcCostsAlreadyValidated(request) && !arcCostsCertified(request)) {
+  if (request.capacity
+          ? !(request.lowerBoundArcCostRevision &&
+              revisionIsCertified(*request.lowerBoundArcCostRevision))
+          : !arcCostsAlreadyValidated(request) && !arcCostsCertified(request)) {
     validatedArcCosts_ = {};
     saturatingIncrement(arcCostValidationScanCount_);
     for (PnrIndex arc = 0; arc < graph_.arcs.size(); ++arc) {
       const RouteCost lower = request.lowerBoundArcCosts[arc];
-      const RouteCost current = request.currentArcCosts[arc];
+      const RouteCost current = currentCosts[arc];
       if (lower == routeCostInfinity || current == routeCostInfinity)
         return invalid("arc costs must be finite");
       if (current < lower)
         return invalid("current arc cost is below its admissible lower bound");
     }
-    if (request.lowerBoundArcCostRevision && request.currentArcCostRevision &&
+    if (!request.capacity && request.lowerBoundArcCostRevision &&
+        request.currentArcCostRevision &&
         revisionIsCurrent(*request.lowerBoundArcCostRevision) &&
         revisionIsCurrent(*request.currentArcCostRevision))
       rememberValidatedArcCosts(request);

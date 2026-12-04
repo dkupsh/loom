@@ -20,6 +20,9 @@ add_mlir_library(LoomPnR
   PnrDerivedContext.cpp
   RouteTreeState.cpp
   RoutingNegotiation.cpp
+  SequentialRouting/SequentialNetRouter.cpp
+  SequentialRouting/SequentialRouter.cpp
+  SequentialRouting/SequentialRoutingFacts.cpp
   SpatialAction.cpp
   SpatialActionDomain.cpp
   SpatialActionExecutor.cpp

@@ -178,6 +178,8 @@ public:
   PnrIndex traversalRefcount(PnrIndex traversal) const;
   bool isTraversalSelected(PnrIndex traversal) const;
   llvm::ArrayRef<FrozenSpatialHandshakeArc> activeArcs() const;
+  /// Frozen identities parallel to the visible compact active arc list.
+  llvm::ArrayRef<PnrIndex> activeFrozenArcOrdinals() const;
   std::vector<PnrIndex> activeArcContributors(PnrIndex arc) const;
   /// Whether one of `fragments` is active and contributes to the compact arc.
   /// This is the allocation-free form of the contributor query for hot

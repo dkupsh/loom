@@ -17,6 +17,7 @@ namespace loom::pnr {
 
 class SpatialCandidateState;
 class SpatialMoveTransaction;
+struct EndpointRouteCapacityView;
 
 /// Worker-local exact occupancy induced by selected RouteTrees. One dense
 /// net-by-claim refcount matrix normalizes shared prefixes and owner-defined
@@ -37,6 +38,7 @@ public:
   logicalNetRouteClaimBits(PnrIndex logicalNet) const;
   std::uint64_t capacityUsageRaw(PnrIndex capacityDimension) const;
   std::uint64_t capacityOveruseRaw(PnrIndex capacityDimension) const;
+  EndpointRouteCapacityView endpointRouteCapacity(PnrIndex logicalNet) const;
   std::uint64_t totalCapacityOveruseRaw() const {
     return totalCapacityOveruseRaw_;
   }

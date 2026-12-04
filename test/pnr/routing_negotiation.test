@@ -1,1 +1,5 @@
 # RUN: %loom-pnr-routing-negotiation-test
+# RUN: mkdir -p %t/store
+# RUN: loom-adg --builtin=large --artifact-store=%t/store --output=%t/large > %t.fabric
+# RUN: loom-tech-map --artifact-store=%t/store --fabric-reference-file=%t.fabric --report=%t/report.json %S/../mapping/Inputs/tech-map-addi.mlir.in
+# RUN: %loom-pnr-routing-negotiation-test %t/store %t/report.json

@@ -4,6 +4,7 @@
 #include "Mapping/Artifact/SpatialRouteStreamVerification.h"
 #include "PnR/FrozenConstraintIndex.h"
 #include "PnR/PnrIndex.h"
+#include "SequentialRouting/SequentialRoutingFacts.h"
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
@@ -157,6 +158,9 @@ public:
   llvm::Error verifyAll(const SpatialCandidateState &candidate);
   llvm::Error verifyAffected(const SpatialCandidateState &candidate,
                              llvm::ArrayRef<PnrIndex> logicalNets);
+  llvm::Error
+  captureSequentialFacts(const SpatialCandidateState &candidate,
+                         std::set<SequentialRouteConstraintFact> &facts);
   std::size_t retainedStorageBytes() const;
 
 private:
