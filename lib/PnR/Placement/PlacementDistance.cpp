@@ -56,7 +56,6 @@ SpatialPlacementDistance::create(const FrozenSpatialPnrProblem &problem) {
           "Spatial placement vertex count exceeds PnrIndex");
     const auto index = static_cast<PnrIndex>(vertices.size());
     vertices.emplace(std::move(key), index);
-    result.neighbors_.emplace_back();
     return index;
   };
   const auto insertOccurrences = [&](auto occurrences) -> llvm::Error {
@@ -113,15 +112,27 @@ SpatialPlacementDistance::create(const FrozenSpatialPnrProblem &problem) {
     endpointVertices.push_back(*index);
   }
 
-  for (auto [source, arc] :
-       llvm::zip_equal(routing.arcSources(), routing.routingArcs())) {
-    const PnrIndex from = endpointVertices[source];
-    const PnrIndex to = endpointVertices[arc.target];
-    if (from == to)
-      continue;
+  const auto forEachProjectedArc = [&](auto &&visit) {
+    for (auto [source, arc] :
+         llvm::zip_equal(routing.arcSources(), routing.routingArcs())) {
+      const PnrIndex from = endpointVertices[source];
+      const PnrIndex to = endpointVertices[arc.target];
+      if (from != to)
+        visit(from, to);
+    }
+  };
+  result.neighbors_.resize(vertices.size());
+  std::vector<std::size_t> degrees(vertices.size());
+  forEachProjectedArc([&](PnrIndex from, PnrIndex to) {
+    ++degrees[from];
+    ++degrees[to];
+  });
+  for (auto [neighbors, degree] : llvm::zip_equal(result.neighbors_, degrees))
+    neighbors.reserve(degree);
+  forEachProjectedArc([&](PnrIndex from, PnrIndex to) {
     result.neighbors_[from].push_back(to);
     result.neighbors_[to].push_back(from);
-  }
+  });
   for (auto &neighbors : result.neighbors_) {
     llvm::sort(neighbors);
     neighbors.erase(std::unique(neighbors.begin(), neighbors.end()),
@@ -224,10 +235,10 @@ loom::pnr::detail::spatialPlacementDistanceScratchBytes(
     addStorage(*rows, sizeof(PnrIndex));
   else
     overflow = true;
-  // Vector headers, frontier and the transient occurrence lookup tree.
-  addStorage(vertices,
-             2 * sizeof(std::vector<PnrIndex>) + sizeof(PnrIndex) + 128);
-  addStorage(problem.routing().routingArcs().size(), 4 * sizeof(PnrIndex));
+  // Vector headers, frontier, projected degrees, and the occurrence tree.
+  addStorage(vertices, 2 * sizeof(std::vector<PnrIndex>) + sizeof(PnrIndex) +
+                           sizeof(std::size_t) + 128);
+  addStorage(problem.routing().routingArcs().size(), 2 * sizeof(PnrIndex));
   addStorage(endpoints, sizeof(PnrIndex));
   addStorage(problem.realizations().computePlacements().size(),
              sizeof(PnrIndex));
