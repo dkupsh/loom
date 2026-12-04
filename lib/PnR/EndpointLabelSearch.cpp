@@ -14,33 +14,125 @@
 #include <deque>
 #include <limits>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 
 using namespace loom::pnr;
 using namespace loom::pnr::endpoint_search;
 
+class EndpointRouteSearchScratch::CompactTimingLabels final {
+public:
+  // A predecessor arc also identifies the endpoint of a non-source label.
+  // The same word holds the two flags and a mask into that arc's frozen
+  // traversal claim row. The heap and state-list links keep full ordinals.
+  static constexpr unsigned indexBits = 22;
+  static constexpr std::uint32_t indexMask = (1u << indexBits) - 1;
+  static constexpr std::uint32_t requirementBit = 1u << 30;
+  static constexpr std::uint32_t activeBit = 1u << 31;
+  static constexpr PnrIndex maxClaimCount = 8;
+
+  struct Record final {
+    std::uint64_t arrival;
+    RouteCost priority;
+    std::uint32_t parent;
+    std::uint32_t nextStateLabel;
+    std::uint32_t arcOrSource;
+    std::uint32_t fingerprint;
+  };
+  static_assert(sizeof(Record) == 32);
+
+  static bool supports(EndpointRoutingGraphView graph,
+                       llvm::ArrayRef<FrozenSpatialTraversal> traversals) {
+    return sizeof(PnrIndex) == sizeof(std::uint32_t) &&
+           graph.endpointCount <= indexMask + 1 &&
+           graph.arcs.size() <= indexMask + 1 &&
+           llvm::all_of(traversals, [](const auto &traversal) {
+             return traversal.routeClaimCount <= maxClaimCount;
+           });
+  }
+
+  explicit CompactTimingLabels(EndpointRoutingGraphView graph)
+      : graph_(graph) {}
+
+  std::size_t size() const { return records_.size(); }
+  void clear() { records_.clear(); }
+
+  TimingSearchLabel operator[](PnrIndex ordinal) const {
+    const Record &record = records_[ordinal];
+    const auto location = record.arcOrSource & indexMask;
+    const bool source = record.parent == getInvalidPnrIndex();
+    return {source ? location : graph_.arcs[location].target,
+            record.parent,
+            source ? getInvalidPnrIndex() : location,
+            record.nextStateLabel,
+            record.arrival,
+            0,
+            record.priority,
+            (record.arcOrSource & requirementBit) != 0,
+            (record.arcOrSource & activeBit) != 0};
+  }
+
+  void push_back(const TimingSearchLabel &label) {
+    const PnrIndex location = label.predecessorArc == getInvalidPnrIndex()
+                                  ? label.endpoint
+                                  : label.predecessorArc;
+    const std::uint32_t flags =
+        activeBit | (label.requirementMet ? requirementBit : 0);
+    records_.push_back({label.arrivalQuanta, label.priority,
+                        static_cast<std::uint32_t>(label.predecessorLabel),
+                        static_cast<std::uint32_t>(label.nextStateLabel),
+                        static_cast<std::uint32_t>(location) | flags, 0});
+  }
+
+  void deactivate(PnrIndex label) { records_[label].arcOrSource &= ~activeBit; }
+
+  void setClaims(std::uint32_t fingerprint, std::uint8_t mask) {
+    records_.back().fingerprint = fingerprint;
+    records_.back().arcOrSource |= std::uint32_t{mask} << indexBits;
+  }
+
+  std::uint32_t fingerprint(PnrIndex label) const {
+    return records_[label].fingerprint;
+  }
+
+  std::uint8_t claimMask(PnrIndex label) const {
+    return static_cast<std::uint8_t>(records_[label].arcOrSource >> indexBits);
+  }
+
+private:
+  EndpointRoutingGraphView graph_;
+  std::deque<Record> records_;
+};
+
 template <typename Labels>
 class EndpointRouteSearchScratch::CapacityLabelArena final {
 public:
+  static constexpr bool compact = std::is_same_v<Labels, CompactTimingLabels>;
+
   struct Delta final {
     std::size_t claimOffset = 0;
-    std::uint64_t claimHash = 0;
-    std::uint32_t claimCount = 0;
-    std::uint32_t endpointHash = 0;
+    PnrIndex claimCount = 0;
+    std::uint32_t fingerprint = 0;
+    std::uint8_t claimMask = 0;
   };
 
-  CapacityLabelArena(const Labels &labels, EndpointRoutingGraphView graph,
+  CapacityLabelArena(Labels &labels, EndpointRoutingGraphView graph,
                      const EndpointRouteCapacityView &capacity)
       : labels_(labels), graph_(graph), capacity_(capacity),
         expandedPath_(graph.endpointCount) {}
 
   static Delta sourceDelta(PnrIndex endpoint) {
     Delta delta;
-    delta.endpointHash = llvm::hash_value(endpoint);
+    delta.fingerprint = llvm::hash_value(endpoint);
     return delta;
   }
 
-  void push(Delta delta) { deltas_.push_back(delta); }
+  void push(Delta delta) {
+    if constexpr (compact)
+      labels_.setClaims(delta.fingerprint, delta.claimMask);
+    else
+      deltas_.push_back(delta);
+  }
 
   bool containsEndpoint(PnrIndex endpoint) const {
     return expandedPath_.test(endpoint);
@@ -63,26 +155,36 @@ public:
     return capacity_.extend(traversal, branchClaims_);
   }
 
-  Delta appendDelta(PnrIndex parent, PnrIndex endpoint) {
-    const auto &ancestor = deltas_[parent];
-    Delta delta{claims_.size(), ancestor.claimHash, 0,
-                ancestor.endpointHash ^
-                    static_cast<std::uint32_t>(llvm::hash_value(endpoint))};
+  Delta appendDelta(PnrIndex parent, PnrIndex endpoint, PnrIndex traversal) {
+    Delta delta;
+    delta.claimOffset = claims_.size();
+    delta.fingerprint = ref(parent).delta.fingerprint ^
+                        static_cast<std::uint32_t>(llvm::hash_value(endpoint));
     auto previous = parentClaims_.begin();
     for (const auto &claim : branchClaims_) {
       if (previous != parentClaims_.end() && *previous == claim) {
         ++previous;
         continue;
       }
-      claims_.push_back(claim.ordinal);
-      delta.claimHash ^=
-          static_cast<std::uint64_t>(llvm::hash_value(claim.ordinal));
-      ++delta.claimCount;
+      if constexpr (compact) {
+        const auto keys = traversalClaims(traversal);
+        const auto key = llvm::find(keys, claim.ordinal);
+        assert(key != keys.end());
+        delta.claimMask |= 1u << (key - keys.begin());
+      } else {
+        claims_.push_back(claim.ordinal);
+        ++delta.claimCount;
+      }
+      delta.fingerprint ^=
+          static_cast<std::uint32_t>(llvm::hash_combine(claim.ordinal, true));
     }
     return delta;
   }
 
-  void discard(Delta delta) { claims_.resize(delta.claimOffset); }
+  void discard(Delta delta) {
+    if constexpr (!compact)
+      claims_.resize(delta.claimOffset);
+  }
 
   int compare(PnrIndex lhs, PnrIndex rhs) {
     return compare(ref(lhs), ref(rhs));
@@ -95,21 +197,26 @@ public:
   bool compatible(PnrIndex lhs, const TimingSearchLabel &rhs,
                   const Delta &delta) {
     const auto left = ref(lhs);
-    if (left.delta.claimHash != delta.claimHash ||
-        left.delta.endpointHash != delta.endpointHash)
+    if (left.delta.fingerprint != delta.fingerprint)
       return false;
     // Extensions of the same prefix at this endpoint can differ only in
     // their new claim keys. Hash matches still need an exact comparison.
     if (left.label.predecessorLabel == rhs.predecessorLabel) {
-      const auto first = claims_.begin() + left.delta.claimOffset;
-      return left.delta.claimCount == delta.claimCount &&
-             std::equal(first, first + left.delta.claimCount,
-                        claims_.begin() + delta.claimOffset);
+      if constexpr (compact) {
+        if (left.label.predecessorArc == rhs.predecessorArc)
+          return left.delta.claimMask == delta.claimMask;
+      } else {
+        const auto first = claims_.begin() + left.delta.claimOffset;
+        return left.delta.claimCount == delta.claimCount &&
+               std::equal(first, first + left.delta.claimCount,
+                          claims_.begin() + delta.claimOffset);
+      }
+    } else {
+      collectEndpoints(left, leftPath_);
+      collectEndpoints({rhs, delta}, rightPath_);
+      if (leftPath_ != rightPath_)
+        return false;
     }
-    collectEndpoints(left, leftPath_);
-    collectEndpoints({rhs, delta}, rightPath_);
-    if (leftPath_ != rightPath_)
-      return false;
     collectClaims(left, leftClaims_);
     collectClaims({rhs, delta}, rightClaims_);
     return leftClaims_ == rightClaims_;
@@ -117,12 +224,25 @@ public:
 
 private:
   struct LabelRef final {
-    const TimingSearchLabel &label;
-    const Delta &delta;
+    TimingSearchLabel label;
+    Delta delta;
   };
 
   LabelRef ref(PnrIndex ordinal) const {
-    return {labels_[ordinal], deltas_[ordinal]};
+    if constexpr (compact) {
+      Delta delta;
+      delta.fingerprint = labels_.fingerprint(ordinal);
+      delta.claimMask = labels_.claimMask(ordinal);
+      return {labels_[ordinal], delta};
+    } else {
+      return {labels_[ordinal], deltas_[ordinal]};
+    }
+  }
+
+  llvm::ArrayRef<PnrIndex> traversalClaims(PnrIndex traversal) const {
+    const auto &row = capacity_.traversals[traversal];
+    return capacity_.traversalClaimKeys.slice(row.routeClaimOffset,
+                                              row.routeClaimCount);
   }
 
   template <typename Visit> void visitPath(LabelRef head, Visit visit) const {
@@ -137,10 +257,21 @@ private:
                      EndpointRouteCapacityView::Claims &claims) const {
     claims.clear();
     visitPath(head, [&](LabelRef entry) {
-      for (std::size_t i = 0; i < entry.delta.claimCount; ++i) {
-        const PnrIndex claim = claims_[entry.delta.claimOffset + i];
+      const auto append = [&](PnrIndex claim) {
         claims.push_back({capacity_.claims[claim].capacityDimension,
                           capacity_.canonicalClaimRanks[claim], claim});
+      };
+      if constexpr (compact) {
+        if (!entry.delta.claimMask)
+          return;
+        const auto traversal =
+            graph_.arcs[entry.label.predecessorArc].traversal;
+        for (auto [bit, claim] : llvm::enumerate(traversalClaims(traversal)))
+          if (entry.delta.claimMask & (1u << bit))
+            append(claim);
+      } else {
+        for (std::size_t i = 0; i < entry.delta.claimCount; ++i)
+          append(claims_[entry.delta.claimOffset + i]);
       }
     });
     llvm::sort(claims);
@@ -156,9 +287,9 @@ private:
   void collectTraversals(const TimingSearchLabel &head,
                          std::vector<PnrIndex> &path) const {
     path.clear();
-    for (auto *label = &head; label->predecessorArc != getInvalidPnrIndex();
-         label = &labels_[label->predecessorLabel])
-      path.push_back(graph_.arcs[label->predecessorArc].traversal);
+    for (auto label = head; label.predecessorArc != getInvalidPnrIndex();
+         label = labels_[label.predecessorLabel])
+      path.push_back(graph_.arcs[label.predecessorArc].traversal);
     std::reverse(path.begin(), path.end());
   }
 
@@ -178,7 +309,7 @@ private:
     return comparePaths(lhs.label, rhs.label);
   }
 
-  const Labels &labels_;
+  Labels &labels_;
   EndpointRoutingGraphView graph_;
   const EndpointRouteCapacityView &capacity_;
   std::deque<Delta> deltas_;
@@ -199,8 +330,12 @@ EndpointRouteSearchScratch::searchTimingAware(
   // Capacity search can produce many more labels than a timing-only query.
   // Keep its segmented storage local to the active query so idle routers do
   // not retain independent copies of its full high-water mark.
-  std::deque<TimingSearchLabel> labels;
   std::deque<PnrIndex> heap;
+  if (CompactTimingLabels::supports(graph_, request.capacity->traversals)) {
+    CompactTimingLabels labels(graph_);
+    return searchTimingLabels(request, labels, heap);
+  }
+  std::deque<TimingSearchLabel> labels;
   return searchTimingLabels(request, labels, heap);
 }
 
@@ -218,17 +353,29 @@ EndpointRouteSearchScratch::searchTimingLabels(
   if (request.capacity)
     capacityLabels.emplace(labels, graph_, *request.capacity);
 
+  const auto labelDistance = [&](const TimingSearchLabel &label) {
+    if constexpr (CapacityLabelArena<Labels>::compact)
+      return label.priority - heuristic(label.endpoint);
+    else
+      return label.distance;
+  };
   const auto key = [&](PnrIndex label) {
     const TimingSearchLabel &value = labels[label];
-    // Labels retain the checked sum of distance and this query's fixed
-    // heuristic. Derive the tie-breaker without another cached-row lookup.
-    return std::make_tuple(value.priority, value.priority - value.distance,
-                           value.endpoint, value.requirementMet,
-                           value.arrivalQuanta, value.distance);
+    // Keep the exact heuristic tie-breaker for both storage layouts.
+    RouteCost lowerBound;
+    if constexpr (CapacityLabelArena<Labels>::compact)
+      lowerBound = heuristic(value.endpoint);
+    else
+      lowerBound = value.priority - value.distance;
+    return std::make_tuple(value.priority, lowerBound, value.endpoint,
+                           value.requirementMet, value.arrivalQuanta,
+                           value.priority - lowerBound);
   };
   const auto heapWorse = [&](PnrIndex lhs, PnrIndex rhs) {
-    if (key(lhs) != key(rhs))
-      return key(lhs) > key(rhs);
+    const auto left = key(lhs);
+    const auto right = key(rhs);
+    if (left != right)
+      return left > right;
     if (request.capacity)
       if (const auto order = capacityLabels->compare(lhs, rhs); order != 0)
         return order > 0;
@@ -268,11 +415,12 @@ EndpointRouteSearchScratch::searchTimingLabels(
     for (; existingOrdinal != invalidLabel;
          existingOrdinal = labels[existingOrdinal].nextStateLabel) {
       const TimingSearchLabel &existing = labels[existingOrdinal];
+      const auto existingDistance = labelDistance(existing);
       if (existing.active && existing.arrivalQuanta <= arrival &&
-          existing.distance <= distance &&
+          existingDistance <= distance &&
           (!request.capacity ||
            (capacityLabels->compatible(existingOrdinal, proposed, delta) &&
-            (existing.distance < distance ||
+            (existingDistance < distance ||
              capacityLabels->comparePaths(existingOrdinal, proposed) <= 0))))
         return std::optional<PnrIndex>();
     }
@@ -281,14 +429,19 @@ EndpointRouteSearchScratch::searchTimingLabels(
                           : invalidLabel;
     for (; existingOrdinal != invalidLabel;
          existingOrdinal = labels[existingOrdinal].nextStateLabel) {
-      TimingSearchLabel &existing = labels[existingOrdinal];
+      const TimingSearchLabel &existing = labels[existingOrdinal];
+      const auto existingDistance = labelDistance(existing);
       if (existing.active && arrival <= existing.arrivalQuanta &&
-          distance <= existing.distance &&
+          distance <= existingDistance &&
           (!request.capacity ||
            (capacityLabels->compatible(existingOrdinal, proposed, delta) &&
-            (distance < existing.distance ||
-             capacityLabels->comparePaths(existingOrdinal, proposed) > 0))))
-        existing.active = false;
+            (distance < existingDistance ||
+             capacityLabels->comparePaths(existingOrdinal, proposed) > 0)))) {
+        if constexpr (CapacityLabelArena<Labels>::compact)
+          labels.deactivate(existingOrdinal);
+        else
+          labels[existingOrdinal].active = false;
+      }
     }
     if (labels.size() >= std::numeric_limits<PnrIndex>::max())
       return overflow("physical timing label domain exceeds PnrIndex");
@@ -383,6 +536,7 @@ EndpointRouteSearchScratch::searchTimingLabels(
     const TimingSearchLabel label = labels[labelOrdinal];
     if (!label.active)
       continue;
+    const RouteCost labelCost = labelDistance(label);
     if (llvm::Error error =
             workLedger_.plan(SpatialPnrWorkKind::EndpointExpansion))
       return std::move(error);
@@ -426,8 +580,7 @@ EndpointRouteSearchScratch::searchTimingLabels(
       if (!terminalPenalty)
         return completeEndpointExpansionFailure(workLedger_,
                                                 terminalPenalty.takeError());
-      const auto targetCost =
-          representableSum(label.distance, *terminalPenalty);
+      const auto targetCost = representableSum(labelCost, *terminalPenalty);
       costRangePruned |= !targetCost;
       if (targetCost && (*targetCost < bestCost ||
                          (*targetCost == bestCost &&
@@ -492,7 +645,7 @@ EndpointRouteSearchScratch::searchTimingLabels(
       if (!arcCost)
         return completeEndpointExpansionFailure(workLedger_,
                                                 arcCost.takeError());
-      auto distance = representableSum(label.distance, *arcCost);
+      auto distance = representableSum(labelCost, *arcCost);
       if (distance)
         distance = representableSum(*distance, *penalty);
       if (!distance) {
@@ -508,7 +661,7 @@ EndpointRouteSearchScratch::searchTimingLabels(
           request.arcTimingRegisteredDestination[arc] ? 0 : reached;
       typename CapacityLabelArena<Labels>::Delta delta;
       if (request.capacity)
-        delta = capacityLabels->appendDelta(labelOrdinal, successor);
+        delta = capacityLabels->appendDelta(labelOrdinal, successor, traversal);
       auto inserted =
           addLabel(successor, label.requirementMet || selectsRequired,
                    successorArrival, *distance, labelOrdinal, arc, delta);
@@ -558,6 +711,7 @@ EndpointRouteSearchScratch::sequentialSearchStorageBound(
     llvm::ArrayRef<FrozenSpatialTraversal> traversals,
     llvm::ArrayRef<std::uint8_t> activeTraversals, std::uint64_t claimCount,
     std::uint64_t endpointExpansionLimit) {
+  const bool compact = CompactTimingLabels::supports(graph, traversals);
   std::uint64_t fanout = 0;
   std::uint64_t claimsPerExpansion = 0;
   for (std::size_t index = 1; index < graph.adjacencyOffsets.size(); ++index) {
@@ -566,7 +720,7 @@ EndpointRouteSearchScratch::sequentialSearchStorageBound(
     std::uint64_t activeArcs = 0;
     std::uint64_t claims = 0;
     for (const auto &arc : graph.arcs.slice(begin, end - begin)) {
-      if (!activeTraversals[arc.traversal])
+      if (!activeTraversals[arc.traversal] || arc.target == index - 1)
         continue;
       ++activeArcs;
       const auto next = llvm::checkedAddUnsigned(
@@ -580,13 +734,14 @@ EndpointRouteSearchScratch::sequentialSearchStorageBound(
   }
   const auto successors =
       llvm::checkedMulUnsigned(endpointExpansionLimit, fanout);
-  const auto labels =
-      successors ? llvm::checkedAddUnsigned(std::uint64_t{graph.endpointCount},
-                                            *successors)
-                 : std::nullopt;
-  const auto addedClaims =
-      llvm::checkedMulUnsigned(endpointExpansionLimit, claimsPerExpansion);
-  if (!labels || !addedClaims)
+  if (!successors)
+    return std::nullopt;
+  const auto sources = std::uint64_t{graph.endpointCount};
+  const auto labels = llvm::checkedAddUnsigned(sources, *successors);
+  // Each expansion removes one label before it can enqueue its successors.
+  const auto queued = llvm::checkedAddUnsigned(
+      sources, fanout ? *successors - endpointExpansionLimit : 0);
+  if (!labels || !queued)
     return std::nullopt;
 
   // The deque values never move. Allow for partially occupied end blocks
@@ -603,22 +758,28 @@ EndpointRouteSearchScratch::sequentialSearchStorageBound(
     return total ? llvm::checkedAddUnsigned(*total, UINT64_C(16384))
                  : std::nullopt;
   };
-  const auto metadata = dequeBytes(
-      *labels,
-      sizeof(
-          typename CapacityLabelArena<std::deque<TimingSearchLabel>>::Delta));
-  const auto timing = dequeBytes(*labels, sizeof(TimingSearchLabel));
-  const auto arena = dequeBytes(*addedClaims, sizeof(PnrIndex));
-  const auto heap = dequeBytes(*labels, sizeof(PnrIndex));
-  if (!metadata || !timing || !arena || !heap)
+  const auto timing =
+      dequeBytes(*labels, compact ? sizeof(CompactTimingLabels::Record)
+                                  : sizeof(TimingSearchLabel));
+  const auto heap = dequeBytes(*queued, sizeof(PnrIndex));
+  if (!timing || !heap)
     return std::nullopt;
-  auto labelBytes = llvm::checkedAddUnsigned(*metadata, *timing);
+  auto labelBytes = timing;
   const auto charge = [&](std::optional<std::uint64_t> bytes) {
     labelBytes = labelBytes && bytes
                      ? llvm::checkedAddUnsigned(*labelBytes, *bytes)
                      : std::nullopt;
   };
-  charge(arena);
+  if (!compact) {
+    charge(dequeBytes(
+        *labels,
+        sizeof(CapacityLabelArena<std::deque<TimingSearchLabel>>::Delta)));
+    const auto addedClaims =
+        llvm::checkedMulUnsigned(endpointExpansionLimit, claimsPerExpansion);
+    if (!addedClaims)
+      return std::nullopt;
+    charge(dequeBytes(*addedClaims, sizeof(PnrIndex)));
+  }
   // Four temporary claim views and two endpoint/traversal views can hold
   // their old and new vector buffers during growth.
   charge(llvm::checkedMulUnsigned(

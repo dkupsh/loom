@@ -884,6 +884,14 @@ void capacityLabelsRetainTheFeasibleReconvergingPrefix() {
   query.requiredTraversalBits = bufferedTraversal;
   requirePath(__func__, take(__func__, scratch.search(query)), 0, 4,
               4 + 3 * arcTiming, {1, 3, 4});
+
+  // A claim row wider than the packed mask uses the general label store.
+  // Repeating an already acquired key still leaves its increment at zero.
+  const std::array<PnrIndex, 12> wideRow{0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+  traversals[4].routeClaimCount = 10;
+  query.capacity->traversalClaimKeys = wideRow;
+  requirePath(__func__, take(__func__, scratch.search(query)), 0, 4,
+              4 + 3 * arcTiming, {1, 3, 4});
 }
 
 } // namespace

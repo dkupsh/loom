@@ -290,6 +290,7 @@ public:
 
 private:
   friend class SpatialNetRouterScratch;
+  class CompactTimingLabels;
   template <typename Labels> class CapacityLabelArena;
   template <typename Labels, typename Heap>
   llvm::Expected<EndpointRouteSearchResult>
