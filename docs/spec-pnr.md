@@ -285,10 +285,15 @@ input as [Objective Projection](#objective-projection) requires; the tuple
 leaves it implicit. All upstream identities must
 match exactly. The empty constraint set is a real Artifact; absence is invalid.
 
-The current in-tree Spatial config descriptor is
-`loom.spatial_pnr.config.16.0`. A config digest from another domain or version
-cannot be adopted. The config is invocation input and does not enter the
-semantic identity of a published SpatialMapping.
+The in-tree provider adopts `loom.spatial_pnr.config.16.0` for baseline
+Annealing and LearnedCorrection. Direct Spatial PnR also adopts
+`loom.spatial_pnr.config.16.1` for extended Annealing. Adoption requires the
+exact descriptor and digest of an admitted view. The config is invocation
+input and does not enter the semantic identity of a published SpatialMapping.
+[Candidate Generators](spec-dse-feedback.md#candidate-generators) defines
+the DSE admission boundary.
+[Spatial Slot Search](spec-pnr-provider-builtin.md#spatial-slot-search)
+owns the config and replay descriptor pairs.
 
 When `C` selects the `LearnedCorrection` slot search, the invocation
 carries exactly one more exact input, in one of two forms:
