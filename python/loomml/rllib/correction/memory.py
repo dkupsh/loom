@@ -11,6 +11,8 @@ import torch
 from ray.rllib.utils.spaces import graph_space_utils
 from ray.rllib.utils.spaces.ragged import RaggedBatch
 
+from .observation_deltas import ColumnDelta
+
 
 # The learner process allocates CUDA memory in expandable segments. A
 # training pass over one of the largest graphs leaves too little device
@@ -51,7 +53,8 @@ class LearnerMemoryBudget:
     row above the allocator's limit, less what the learner holds, as a
     `LearnerMemoryError`, before the update starts. A pass plans for
     `planned_fraction` of the device, less what the learner holds; an
-    admitted row above that plan runs alone.
+    admitted row above that plan runs alone. On a device without a memory
+    bound, the host, a pass holds at most `host_rows` rows.
     """
 
     row: RowMemory
@@ -80,12 +83,12 @@ class LearnerMemoryBudget:
                         "bytes left beside the update's parameter gradients and optimizer state"
                     )
 
-    def partition(self, observations, rows, device, optimizers):
+    def partition(self, observations, rows, device, optimizers, host_rows):
         """Split admitted `rows`, in order, into consecutive parts for one pass each."""
         rows = list(rows)
         capacity = _update_capacity(device, optimizers)
         if capacity is None:
-            return [rows]
+            return [rows[start:start + host_rows] for start in range(0, len(rows), host_rows)]
         total, held = capacity
         planned = self.planned_fraction * total - held
         parts, part, used = [], [], 0.0
@@ -179,20 +182,32 @@ class HostMemoryBudget:
     whole, however many views of it the observations hold. The projection
     may use at most `held_fraction` of the host memory available to the
     batch: what is free now plus what the driver already holds.
+
+    Episodes store their later observations as deltas against their first,
+    so an episode's first observation counts once in each copy, and each
+    later row adds only its delta. Each learner also holds the rebuilt rows
+    of one pass at a time, `pass_rows` of them at most; the projection adds
+    the rebuilt bytes of each learner's largest such rows. A local learner
+    works in the driver, over the whole batch.
     """
 
     held_fraction: float
 
-    def check(self, episodes, shards):
+    def check(self, episodes, shards, pass_rows):
         driver = resident_observation_bytes(episodes)
         serialized = sum(serialized_observation_bytes(shard) for shard in shards)
-        projected = driver + _REMOTE_SHARD_COPIES * serialized
+        rebuilt = sum(
+            rebuilt_pass_bytes(learner_episodes, pass_rows)
+            for learner_episodes in (shards or (episodes,))
+        )
+        projected = driver + _REMOTE_SHARD_COPIES * serialized + rebuilt
         limit = self.held_fraction * (psutil.virtual_memory().available + driver)
         if projected > limit:
             raise LearnerMemoryError(
                 f"the learner batch would hold {projected:.0f} host bytes "
-                f"({driver:.0f} observation bytes in the driver and {serialized:.0f} "
-                f"serialized for {len(shards)} remote learners, held twice), "
+                f"({driver:.0f} observation bytes in the driver, {serialized:.0f} "
+                f"serialized for {len(shards)} remote learners and held twice, and "
+                f"{rebuilt:.0f} rebuilt for one pass of each learner), "
                 f"above the host memory budget of {limit:.0f} bytes"
             )
 
@@ -204,6 +219,33 @@ _REMOTE_SHARD_COPIES = 2
 LEARNER_HOST_MEMORY = HostMemoryBudget(held_fraction=0.8)
 
 
+def rebuilt_pass_rows(config):
+    """The most rows whose observations one learner pass holds rebuilt on the host.
+
+    A CUDA learner rebuilds each row just before copying it to the device.
+    On a CPU learner, a pass computes the rebuilt rows themselves, and its
+    passes hold at most one minibatch.
+    """
+    return 1 if config.num_gpus_per_learner else config.minibatch_size
+
+
+def rebuilt_row_bytes(episode):
+    """The bytes of each of an episode's observations, rebuilt whole."""
+    sizes = np.zeros(len(episode.observations), dtype=np.int64)
+    for column in episode.observations.data.values():
+        if isinstance(column, RaggedBatch):
+            sizes += [row.nbytes for row in column]
+        else:
+            sizes += column[0].nbytes
+    return sizes
+
+
+def rebuilt_pass_bytes(episodes, pass_rows):
+    """The rebuilt bytes of the `pass_rows` largest observations of the episodes."""
+    sizes = np.concatenate([rebuilt_row_bytes(episode) for episode in episodes])
+    return int(np.sort(sizes)[::-1][:pass_rows].sum())
+
+
 def _stored_observation_arrays(episode):
     """Yield the array objects that store an episode's observations."""
     pending = [episode.observations.data]
@@ -211,6 +253,8 @@ def _stored_observation_arrays(episode):
         value = pending.pop()
         if isinstance(value, np.ndarray):
             yield value
+        elif isinstance(value, ColumnDelta):
+            pending.extend((value.base, value.positions, value.values))
         elif isinstance(value, Mapping):
             pending.extend(value.values())
         elif isinstance(value, (list, tuple, RaggedBatch)):
@@ -293,7 +337,7 @@ def configure_learner_allocator():
 
 
 def select_rows(batch, rows):
-    """Select the given rows of a host column batch."""
+    """Select the given rows of a host column batch, in their stored form."""
     index = torch.as_tensor(rows, dtype=torch.long)
 
     def select(column):

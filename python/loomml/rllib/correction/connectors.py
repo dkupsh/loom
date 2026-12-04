@@ -1,5 +1,6 @@
 """Correction's learner-side episode and batch boundary."""
 
+from copy import copy
 from dataclasses import dataclass
 from math import ceil
 
@@ -13,9 +14,68 @@ from ray.rllib.utils.spaces import graph_space_utils
 from ray.rllib.utils.spaces.ragged import RaggedBatch
 
 from .diagnostics import STALE_EPISODES
-from .memory import LEARNER_HOST_MEMORY, collective_timeout_s, episode_work
+from .memory import (
+    LEARNER_HOST_MEMORY,
+    collective_timeout_s,
+    episode_work,
+    rebuilt_pass_rows,
+)
 from .sampling import require_sampling_source
 from .training_state import learner_weights_digest
+
+
+class CorrectionTrainingInputError(ValueError):
+    """A training setting that correction training refuses."""
+
+
+def require_no_policies_to_train(policies_to_train):
+    """Correction trains its single module and supports no policies_to_train.
+
+    Validation and the config's learner and learner group builders run this
+    rule before they copy anything.
+    """
+    if policies_to_train is not None:
+        raise CorrectionTrainingInputError(
+            "correction training trains its single module and does not support "
+            "policies_to_train"
+        )
+
+
+def refuse_module_change():
+    """Correction trains exactly one module, the default one: the learner and
+    the learner group refuse to add or remove a module."""
+    raise CorrectionTrainingInputError(
+        "correction training trains its single default module and does not support "
+        "adding or removing modules"
+    )
+
+
+def without_policies_to_train(config):
+    """A deep copy of the config without the policies_to_train correction ignores.
+
+    The filter is cleared on a shallow snapshot first, so the deep copy never
+    reaches it.
+    """
+    if config.policies_to_train is None:
+        return config
+    snapshot = copy(config)
+    # Bypass the frozen-config gate: the snapshot is private to this copy.
+    object.__setattr__(snapshot, "policies_to_train", None)
+    return snapshot.copy()
+
+
+def configured_minibatch_size(config, minibatch_size=None):
+    """The configured minibatch size, which no update may override.
+
+    The learner passes, the epoch padding, and the host memory plan all count
+    rows per configured minibatch.
+    """
+    if minibatch_size is not None and minibatch_size != config.minibatch_size:
+        raise CorrectionTrainingInputError(
+            f"correction PPO minibatches use the configured size {config.minibatch_size}, "
+            f"not {minibatch_size}"
+        )
+    return config.minibatch_size
 
 
 def require_complete_episodes(episodes):
@@ -55,9 +115,6 @@ class PadPPOEpoch(ConnectorV2):
         self.padded_rows = None
 
     def __call__(self, *, batch, **kwargs):
-        if not self.minibatch_size:
-            return batch
-
         # One trainable module per rank. Pad after GAE and any outcome
         # connectors so synthetic rows never enter trajectory computations.
         module_id, = batch
@@ -118,7 +175,7 @@ def balanced_shards(episodes, num_shards):
 
 def epoch_rows(rows, minibatch_size):
     """The next multiple of the minibatch size that holds `rows` rows."""
-    return ceil(rows / minibatch_size) * minibatch_size if minibatch_size else rows
+    return ceil(rows / minibatch_size) * minibatch_size
 
 
 @dataclass
@@ -175,27 +232,36 @@ class WholeEpisodeLearnerGroup(LearnerGroup):
         )
         super().__init__(config=config, **kwargs)
 
+    def get_ctor_args_and_kwargs(self):
+        args, kwargs = super().get_ctor_args_and_kwargs()
+        return args, {**kwargs, "config": without_policies_to_train(kwargs["config"])}
+
+    def add_module(self, **kwargs):
+        refuse_module_change()
+
+    def remove_module(self, module_id, **kwargs):
+        refuse_module_change()
+
     def update(self, *, episodes=None, minibatch_size=None, **kwargs):
         if episodes is None:
             raise ValueError("correction PPO updates require sampled episodes")
-        if minibatch_size is not None and minibatch_size != self.config.minibatch_size:
-            raise ValueError("correction PPO minibatches must use the configured size")
+        minibatch_size = configured_minibatch_size(self.config, minibatch_size)
         if self.check_cursor_available is not None:
             self.check_cursor_available()
         require_complete_episodes(episodes)
         episodes = self._current_episodes(episodes)
         shards = () if self.is_local else tuple(balanced_shards(episodes, len(self)))
         # Refuse before any shard is serialized, so that no learner starts.
-        LEARNER_HOST_MEMORY.check(episodes, shards)
+        LEARNER_HOST_MEMORY.check(episodes, shards, rebuilt_pass_rows(self.config))
         padded_rows = max(
-            (epoch_rows(sum(map(len, shard)), self.config.minibatch_size) for shard in shards),
+            (epoch_rows(sum(map(len, shard)), minibatch_size) for shard in shards),
             default=0,
         )
         return super().update(
             training_data=_WholeEpisodeTrainingData(
                 episodes=episodes, shards=shards, padded_rows=padded_rows
             ),
-            minibatch_size=self.config.minibatch_size,
+            minibatch_size=minibatch_size,
             **kwargs,
         )
 

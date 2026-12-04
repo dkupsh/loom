@@ -12,6 +12,7 @@ import pickle
 import shutil
 import subprocess
 import sys
+from threading import Lock
 from time import monotonic, sleep
 from unittest.mock import patch
 
@@ -48,6 +49,7 @@ from ray.rllib.utils.metrics import (
     WEIGHTS_SEQ_NO,
 )
 from ray.rllib.utils.spaces.ragged import RaggedBatch
+from ray.rllib.utils.torch_utils import materialize_on_device
 from ray.train._internal.storage import StorageContext
 
 from loomml._core import BlobStore, correction as native
@@ -85,6 +87,7 @@ from loomml.rllib.correction.learner import (
     PartialUpdateError,
 )
 from loomml.rllib.correction.module import CorrectionRLModule
+from loomml.rllib.correction.observation_deltas import ColumnDelta
 from loomml.rllib.correction.runner import (
     SAMPLE_SHORTAGE_RETRIES,
     CorrectionEnvRunner,
@@ -203,6 +206,8 @@ class Audit(RLlibCallback):
         self.crash_on_draw = False
         self.native_draw = None
         self.callback_kernel_choices = []
+        # Each observation's bytes as the environment emitted it.
+        self.emitted = {}
 
     def on_environment_created(self, *, env, env_runner, **kwargs):
         # Exercise Loom's copy with Gymnasium's defensive copy disabled.
@@ -231,6 +236,7 @@ class Audit(RLlibCallback):
                     columns[key] = array.copy()
             columns["global"][:2] = (episode_index, t)
             columns["node_fan_in"][-1] = t
+            self.emitted[episode_index, t] = {key: array.copy() for key, array in columns.items()}
             views = {key: array.view() for key, array in columns.items()}
             for view in views.values():
                 view.setflags(write=False)
@@ -396,6 +402,18 @@ def expect_refusal(call, error_type=ValueError):
     raise AssertionError("expected a refusal")
 
 
+class UnpicklableFilter:
+    """A policies_to_train filter that owns a lock, so that neither pickle nor
+    deepcopy can copy it, and that fails if a learner consults it."""
+
+    def __init__(self):
+        self.lock = Lock()
+
+    def __call__(self, *args):
+        with self.lock:
+            raise AssertionError("a correction learner consulted policies_to_train")
+
+
 def check_seal(config, directory, environment_config, other_config, binding):
     def seal(target, env_config=environment_config, curriculum=binding):
         return target.seal_sampling(
@@ -487,6 +505,31 @@ def check_seal(config, directory, environment_config, other_config, binding):
         config.copy().fault_tolerance(env_runner_health_probe_timeout_s=0).validate,
         sampling.CorrectionWeightSyncError,
     )
+    # Only the correction pipeline reads the delta-stored observations.
+    list_episodes = config.copy().env_runners(episodes_to_numpy=False)
+    assert "require episodes_to_numpy" in expect_refusal(lambda: CorrectionEnvRunner(config=list_episodes))
+    custom_connector = config.copy().training(learner_connector=lambda *args: [])
+    assert "custom learner connectors" in expect_refusal(
+        lambda: custom_connector.build_learner_connector(OBSERVATION_SPACE, ACTION_SPACE)
+    )
+    # Validation and every construction refuse policies_to_train before they
+    # copy the config, which a filter that owns a lock would break, and refuse
+    # a per-module config: the single module's config is the top-level one.
+    with_filter = config.copy().multi_agent(policies_to_train=UnpicklableFilter())
+    with_override = config.copy().rl_module(
+        algorithm_config_overrides_per_module={DEFAULT_MODULE_ID: {"gamma": 0.99}}
+    )
+    spaces = {DEFAULT_MODULE_ID: (OBSERVATION_SPACE, ACTION_SPACE)}
+    for refused, rule in (
+        (with_filter, "policies_to_train"),
+        (with_override, "algorithm_config_overrides_per_module"),
+    ):
+        for construct in (
+            refused.validate,
+            lambda: refused.build_learner(spaces=spaces),
+            lambda: refused.build_learner_group(spaces=spaces),
+        ):
+            assert rule in expect_refusal(construct)
     expect_refusal(config.copy().environment("CartPole-v1").build_learner_group)
     unchecked_start = config.copy().rl_module(rl_module_spec=RLModuleSpec(
         module_class=ActorWithTestValues, load_state_path="unchecked-module",
@@ -551,6 +594,8 @@ def sample_and_check_runner(runner):
     assert audit.failed
     assert audit.started == list(enumerate(draws[:4]))
     assert audit.finished == [1, 2, 3]
+    for episode in episodes:
+        check_stored_observations(episode, audit.emitted)
     cursor = runner.next_episode
     assert (cursor.run_seed, cursor.env_runner_index, cursor.vector_index) == (
         runner.config.seed, 1, 0
@@ -595,6 +640,41 @@ def check_quota_caller_errors(algo):
             sleep(0.5)
 
 
+def whole(row):
+    """A stored or batched observation row as a whole array."""
+    return np.asarray(row.materialize() if isinstance(row, ColumnDelta) else row)
+
+
+def check_stored_observations(episode, emitted):
+    """The runner's stored deltas restore every observation's emitted bytes.
+
+    A later ragged column equal to the first observation's is that stored
+    array itself, and only a column that differs is a delta.
+    """
+    index = episode.get_infos(0)[EPISODE_INDEX]
+    columns = episode.observations.data
+    rows = {key: list(column) for key, column in columns.items()}
+    deltas = 0
+    for t in range(len(episode) + 1):
+        assert rows.keys() == emitted[index, t].keys()
+        for key, expected in emitted[index, t].items():
+            stored = rows[key][t]
+            actual = whole(stored)
+            assert actual.dtype == expected.dtype and actual.shape == expected.shape, key
+            assert actual.tobytes() == expected.tobytes(), key
+            if t and isinstance(columns[key], RaggedBatch):
+                initial = emitted[index, 0][key]
+                if expected.shape == initial.shape and expected.tobytes() == initial.tobytes():
+                    assert stored is rows[key][0], (key, t)
+                else:
+                    assert isinstance(stored, ColumnDelta), (key, t)
+                    deltas += 1
+    # The fixture's audit changes a node column at every step.
+    assert deltas >= len(episode)
+    # The cache of the last observation would carry a whole copy of it.
+    assert episode._last_added_observation is None
+
+
 def check_batch(config, episodes):
     assert [len(episode) for episode in episodes] == [3, 2, 3]
     for episode in episodes:
@@ -602,7 +682,9 @@ def check_batch(config, episodes):
         assert episode.get_infos(0)[EPISODE_INDEX] > 0
         observations = episode.get_observations()
         np.testing.assert_array_equal(observations["global"][:, 1], np.arange(len(episode) + 1))
-        assert [row[-1] for row in observations["node_fan_in"]] == list(range(len(episode) + 1))
+        assert [
+            whole(row)[-1] for row in observations["node_fan_in"]
+        ] == list(range(len(episode) + 1))
 
     module = config.get_multi_rl_module_spec(spaces={
         DEFAULT_MODULE_ID: (OBSERVATION_SPACE, ACTION_SPACE)
@@ -614,7 +696,7 @@ def check_batch(config, episodes):
 
     with patch.object(native, "candidate_set", side_effect=AssertionError("learner rebuilt support")):
         batch = connector(rl_module=module, batch={}, episodes=episodes)[DEFAULT_MODULE_ID]
-        module[DEFAULT_MODULE_ID].forward_train(batch)
+        module[DEFAULT_MODULE_ID].forward_train(materialize_on_device(batch))
     assert all(batch[Columns.LOSS_MASK])
     inputs = batch[Columns.ACTION_DIST_INPUTS]
     assert isinstance(inputs["anchor"], RaggedBatch)
@@ -632,10 +714,10 @@ def check_batch(config, episodes):
         for t in range(n):
             anchor, value = batch[Columns.ACTIONS][row].tolist()
             recorded = episode.get_extra_model_outputs(Columns.ACTION_DIST_INPUTS, t)
-            raw = {key: np.asarray(column[t]) for key, column in obs.items()}
+            raw = {key: whole(column[t]) for key, column in obs.items()}
             expected = native.candidate_set(raw, anchor)
             assert inputs["anchor"][row].dtype == inputs["value"][row].dtype == torch.float32
-            assert inputs["anchor"][row].numel() == np.count_nonzero(obs["node_movable"][t] == 1)
+            assert inputs["anchor"][row].numel() == np.count_nonzero(raw["node_movable"] == 1)
             for factor in ("anchor", "value"):
                 np.testing.assert_array_equal(inputs[factor][row], recorded[factor])
             for key, column in inputs[CANDIDATE_SET].items():
@@ -1404,6 +1486,7 @@ def check_restart(algo, scratch, draws):
     def sample_in_replacement(runner):
         assert runner.next_episode.local_episode_index == 13
         episode, = runner.sample(num_episodes=1)
+        check_stored_observations(episode, runner_audit(runner).emitted)
         return os.getpid(), episode.get_infos(0)
 
     (replacement_pid, info), = group.foreach_env_runner(sample_in_replacement)

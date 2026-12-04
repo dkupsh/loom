@@ -19,7 +19,14 @@ from torch.nn import functional as F
 
 from loomml.env.correction import QUALITY_TARGET_PRESENT
 
-from .connectors import PadPPOEpoch
+from .connectors import (
+    CorrectionTrainingInputError,
+    PadPPOEpoch,
+    configured_minibatch_size,
+    refuse_module_change,
+    require_no_policies_to_train,
+    without_policies_to_train,
+)
 from .diagnostics import GRADIENT_ROWS, log_memory
 from .gradient_channels import OUTCOME_CHANNELS, project_outcome_channels
 from .learner_diagnostics import log_learner_rows
@@ -44,6 +51,8 @@ _FAST_LEARNING_RATE_MULTIPLIER = 10
 _KL_COEFFICIENT_FLOOR = 0.2
 _QUALITY = OutcomeChannel.QUALITY
 PPO_LOSS_WEIGHTING = "correction_ppo_loss_weighting"
+# The learner state field in which RLlib saves policies_to_train.
+_POLICIES_TO_TRAIN_STATE = "should_module_be_updated"
 
 
 class PartialUpdateError(RuntimeError):
@@ -51,16 +60,30 @@ class PartialUpdateError(RuntimeError):
 
 
 def validate_training_inputs(config):
+    require_no_policies_to_train(config.policies_to_train)
+    # The single module's config is the top-level config.
+    if config.algorithm_config_overrides_per_module:
+        raise CorrectionTrainingInputError(
+            "correction training configures its single module by the top-level config "
+            "and does not support algorithm_config_overrides_per_module"
+        )
     if config.gamma != 1:
-        raise ValueError("correction training requires gamma = 1")
+        raise CorrectionTrainingInputError("correction training requires gamma = 1")
     if config._torch_lr_scheduler_classes is not None:
-        raise ValueError("correction training requires the RLlib learning-rate schedule")
+        raise CorrectionTrainingInputError(
+            "correction training requires the RLlib learning-rate schedule"
+        )
     if (
         config.input_ != "sampler"
         or config.input_config
         or config.off_policy_estimation_methods
     ):
-        raise ValueError("correction training requires online sampler input")
+        raise CorrectionTrainingInputError("correction training requires online sampler input")
+    if type(config.minibatch_size) is not int or config.minibatch_size < 1:
+        raise CorrectionTrainingInputError(
+            "correction training requires a positive minibatch size: its passes, "
+            "padding, and host memory are planned per minibatch"
+        )
 
 
 class MinibatchScale(NamedTuple):
@@ -194,6 +217,22 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
             self.curr_kl_coeffs_per_module[module_id]
             self.entropy_coeff_schedulers_per_module[module_id]
 
+    # Correction trains its single module. The learner never consults
+    # policies_to_train, so no filter reads the delta-stored batch, and its
+    # state and constructor arguments never carry one.
+    def should_module_be_updated(self, module_id, multi_agent_batch=None):
+        return module_id == DEFAULT_MODULE_ID
+
+    def get_ctor_args_and_kwargs(self):
+        args, kwargs = super().get_ctor_args_and_kwargs()
+        return args, {**kwargs, "config": without_policies_to_train(kwargs["config"])}
+
+    def add_module(self, **kwargs):
+        refuse_module_change()
+
+    def remove_module(self, module_id, **kwargs):
+        refuse_module_change()
+
     def _require_complete_update(self):
         if self._partial_update is not None:
             raise PartialUpdateError(
@@ -204,8 +243,9 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
     def get_state(self, *args, **kwargs):
         # A checkpoint of a partial update would resume from it.
         self._require_complete_update()
-        return super().get_state(*args, **kwargs)
-
+        state = super().get_state(*args, **kwargs)
+        state.pop(_POLICIES_TO_TRAIN_STATE, None)
+        return state
 
     def install_checkpoint(self, state, weights, weights_digest):
         """Install verified checkpoint weights, with the learner state of a full restore.
@@ -275,6 +315,7 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
         padded_rows=None,
         _no_metrics_reduce=False,
     ):
+        minibatch_size = configured_minibatch_size(self.config, minibatch_size)
         # The learner group sends every remote learner the same padded row
         # count, so their epochs hold equal numbers of minibatches.
         (padding,) = self._learner_connector[PadPPOEpoch]
@@ -336,14 +377,16 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
 
     def micro_batches(self, batch):
         # The minibatch stays on the host. Split its real transitions into
-        # micro-batches that fit the learner device; RLlib copies each one
-        # there just before computing it.
+        # micro-batches that fit the learner device; RLlib materializes each
+        # one's observation rows and copies them there just before computing
+        # it.
         (module_id, data), = batch.items()
         # A rank with only padding still runs one masked row, so that it
         # reduces its gradients with the other ranks.
         rows = data[Columns.LOSS_MASK].nonzero().flatten().tolist() or [0]
         parts = LEARNER_MEMORY.partition(
-            data[Columns.OBS], rows, self._device, self._named_optimizers.values()
+            data[Columns.OBS], rows, self._device, self._named_optimizers.values(),
+            self.config.minibatch_size,
         )
         self._minibatch_rows = int(data[Columns.LOSS_MASK].sum())
         self._minibatch_counts = minibatch_counts(data, self._device)
@@ -365,7 +408,7 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
             )
             flats = flatten_channels(channels, active, encoder)
             kl = None
-            if self.distributed and self.config.get_config_for_module(module_id).use_kl_loss:
+            if self.distributed and self.config.use_kl_loss:
                 rows = self.minibatch_scale.rows
                 kl = torch.zeros(2, dtype=torch.float64, device=self._device)
                 kl[0] = rows
@@ -398,7 +441,6 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
             optimizer.zero_grad(set_to_none=True)
 
     def configure_optimizers_for_module(self, module_id, config=None):
-        validate_training_inputs(config)
         module = self.module[module_id].unwrapped()
         outcome_params = list(module.outcomes.parameters())
         compatibility_params = list(module.actor.core.hardware_compatibility.parameters())

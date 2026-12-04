@@ -48,6 +48,7 @@ from ray.tune.result import STDERR_FILE, STDOUT_FILE, TRIAL_INFO
 from .actor import rollout_kernels
 from .connectors import (
     ACTING_WEIGHTS,
+    CorrectionTrainingInputError,
     PadPPOEpoch,
     EpisodeShortageError,
     WholeEpisodeLearnerGroup,
@@ -75,6 +76,7 @@ from .learner import (
     validate_training_inputs,
 )
 from .module import CorrectionRLModule
+from .observation_deltas import encode_episode_observations
 from .outcome_targets import (
     OUTCOME_PRIORS,
     AddCorrectionOutcomeTargets,
@@ -206,6 +208,15 @@ class _CopyObservations(VectorObservationWrapper):
         return deepcopy(observations)
 
 
+def _stored_episodes(episodes):
+    # Complete episodes leave the runner with their later observations stored
+    # as deltas against their first.
+    require_complete_episodes(episodes)
+    for episode in episodes:
+        encode_episode_observations(episode)
+    return episodes
+
+
 class CorrectionEnvRunner(SingleAgentEnvRunner):
     """Sample correction trajectories in a CPU-only Ray actor."""
 
@@ -214,6 +225,11 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
             raise ValueError("correction evaluation uses the separate Validation path")
         if config.num_envs_per_env_runner != 1:
             raise ValueError("correction sampling requires one environment per runner")
+        if not config.episodes_to_numpy:
+            raise CorrectionTrainingInputError(
+                "correction env runners store each complete episode's observations as "
+                "NumPy deltas, so they require episodes_to_numpy"
+            )
         identity = require_sampling_identity(config)
         if type(env_creator) is not TrainRunnerInputs or env_creator.identity != identity:
             raise ValueError("correction sampling requires verified Train runner inputs")
@@ -311,16 +327,13 @@ class CorrectionEnvRunner(SingleAgentEnvRunner):
     def _sample_complete_episodes(self, *, num_timesteps, num_episodes, explore):
         try:
             if num_episodes is not None:
-                episodes = super().sample(num_episodes=num_episodes, explore=explore)
-                require_complete_episodes(episodes)
-                return episodes
+                return _stored_episodes(super().sample(num_episodes=num_episodes, explore=explore))
             # A timestep quota on the base runner would cut in-progress episodes,
             # and a quota-free call would read the live batch mode and fragment.
             # Each episode sample resets the environment, as force_reset asks.
             episodes, rows = [], 0
             while rows < num_timesteps:
-                complete = super().sample(num_episodes=1, explore=explore)
-                require_complete_episodes(complete)
+                complete = _stored_episodes(super().sample(num_episodes=1, explore=explore))
                 episodes.extend(complete)
                 rows += sum(map(len, complete))
             return episodes
@@ -908,6 +921,8 @@ class CorrectionPPOConfig(PPOConfig):
     def build_learner_group(
         self, *, env=None, spaces=None, rl_module_spec=None, placement_group=None
     ):
+        # Before the module spec or the group copies the config.
+        validate_training_inputs(self)
         require_sampling_source(self)
         if rl_module_spec is None:
             rl_module_spec = self.get_multi_rl_module_spec(env=env, spaces=spaces)
@@ -916,10 +931,18 @@ class CorrectionPPOConfig(PPOConfig):
         )
 
     def build_learner(self, **kwargs):
+        # Before the module spec copies the config.
+        validate_training_inputs(self)
         require_sampling_source(self)
         return super().build_learner(**kwargs)
 
     def build_learner_connector(self, input_observation_space, input_action_space, device=None):
+        # Every learner builds its connector here.
+        if self._learner_connector is not None:
+            raise CorrectionTrainingInputError(
+                "correction PPO refuses custom learner connectors: only its own "
+                "learner pipeline reads the delta-stored episode observations"
+            )
         pipeline = super().build_learner_connector(
             input_observation_space, input_action_space, device=device
         )

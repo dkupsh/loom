@@ -557,7 +557,12 @@ including its weights sequence number and learning rates.
 Each minibatch's partition then splits its admitted rows in order into
 parts whose modeled bytes fit the planned fraction, less what the learner
 holds. Small rows share a part. A row above the plan runs alone. A learner
-without a CUDA device computes a minibatch at once.
+without a CUDA device computes a minibatch at once. Correction training
+refuses a minibatch size below one, which RLlib would read as one minibatch
+of the whole batch: the passes, the epoch padding, and the host memory plan
+all count rows per minibatch. For the same reason, an update of the learner
+group or of one correction learner uses the configured minibatch size and
+refuses any other.
 Micro-batches hold only real transitions; padding rows contribute no loss
 and are never computed, except one masked row on a rank that holds only
 padding, so that its distributed gradient reduction still runs.
@@ -687,12 +692,22 @@ distinct view of a buffer, and the projection counts them the same way. A
 projection above a fixed fraction of the host memory available to the
 batch, what is free plus what the driver already holds, is a
 `LearnerMemoryError` with a host memory reason. The refusal comes before any
-learner receives work, so every learner refuses together. Episodes from the
-environment share no observation buffers, so a batch of largest Train graphs
-costs about 42 MB per row in each copy, and a recipe batch drawn only from
-them is refused on a 503 GiB host. The host residency of the real curriculum
-mix is measured together with its training throughput, before the training
-run is sized.
+learner receives work, so every learner refuses together. Episodes store
+their later observations as deltas against their first, as in
+[Sampling](#sampling), so an episode's first observation counts once in each
+copy and each later observation adds only its delta arrays. Each learner
+also holds the rebuilt rows of one pass at a time, and the projection adds,
+for each learner, the rebuilt bytes of its largest rows that one pass can
+hold: one row for a CUDA learner, which rebuilds each row on the host just
+before copying it to the device, and one minibatch for a learner without a
+CUDA device, whose pass computes the rebuilt rows themselves. A local
+learner works in the driver over the whole batch. A largest Train graph observation is about 42 MB, and its episodes average
+about 3.7 transitions, so a batch drawn only from them costs about 11.5 MB
+per row in each copy instead of 42 MB. A recipe batch for two learners drawn
+only from them still projects above the budget of a 503 GiB host, because
+the driver, the object store, and the learners each hold a copy. The
+smoke curriculum's rows, about 7.5 MB each in episodes of 64 to 106
+transitions, cost about 0.19 MB per row in each copy.
 
 The learner group shards each batch by whole episodes, balancing the
 modeled training bytes of their rows rather than their row counts, so the
@@ -836,6 +851,51 @@ completed episode, up to L + 1 full observations of the episode in
 progress before encoding, the delta indices, values, and encoding scratch,
 and the terminal arrays that the env-to-module cache can still hold after
 encoding.
+
+Sampling owns the stored form of an episode's observations. When an episode
+completes, the runner stores each later observation against the episode's
+first. A ragged column equal to the first observation's column is that same
+array. A column that differs is a `ColumnDelta`: its length, the positions
+whose values differ within the shorter of the two lengths together with
+every position past the end of the first observation's column, and the
+values at those positions. Ragged observation columns hold integers, so
+equality is bitwise and a materialized row is byte-identical to the copy
+the runner took. The fixed-width `global` column stays whole. Consecutive
+observations differ in a few node-state entries and in the placement arcs
+at the end of the arc columns, so a later observation adds kilobytes
+rather than a full copy. The runner also drops the episode's cache of its
+last added observation, which shares no arrays with a stored delta and
+would otherwise carry a full copy.
+
+Episodes keep this form from the runner through the driver and the object
+store to the learners. A row is whole only while one learner pass computes
+it. The fork's `materialize_on_device` is the one place that materializes a
+deferred row, on any device or on the host. The training micro-batches keep
+their rows encoded until the learner copies one micro-batch to its device,
+just before computing it. GAE reads the recorded critic values and
+materializes no row. The learner releases each micro-batch's copy before
+the next one is built, so a learner holds the rebuilt rows of at most one
+pass. The fork's ragged batch carries an
+encoded row as a `DeferredRow`, which batching, slicing, and tensor
+conversion pass through unchanged; tensor conversion refuses a deferred row
+outside a ragged batch. Row sizes for the memory plans and the
+work-balanced shards come from the stored lengths without materializing a
+row. The first observation's ragged arrays become read-only when the runner
+encodes the episode, since its later rows read them.
+
+Only the correction pipeline reads the encoded observations. A correction
+env runner refuses `episodes_to_numpy=False`, whose episodes it would not
+encode. Where every learner builds its connector, the configuration refuses
+a custom learner connector. Correction trains exactly one module, the
+default one, configured only by the top-level configuration. The learner
+and the learner group refuse to add or remove a module. When a
+configuration is validated or builds a learner or learner group, one rule
+refuses a `policies_to_train` filter and another refuses
+`algorithm_config_overrides_per_module`, each before anything is copied.
+The learner decides from its fixed module which modules an update trains,
+so a filter set on a live learner is never consulted and never reads the
+delta-stored batch, and no learner state, weight synchronization, or
+learner or learner group constructor arguments carry one.
 
 When acting, the env runner's RLModule scores anchors, samples one, obtains
 that anchor's candidate set from `loomml._core` on the observation copy, and

@@ -1,10 +1,14 @@
 """Compare the shipped two-rank correction update with unpadded PPO."""
 
 from collections import Counter
+from contextlib import contextmanager
+import gc
 import os
 import time
 from pathlib import Path
+import pickle
 import sys
+import weakref
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -16,12 +20,16 @@ if __name__ == "__main__":
     main(*(Path(arg).resolve(strict=True) for arg in sys.argv[2:]))
     raise SystemExit(0)
 
+import numpy as np
 import psutil
 import ray
 import torch
+import tree
+import ray.rllib.core.learner.torch.torch_learner as torch_learner
 from ray.rllib.algorithms.ppo.torch.ppo_torch_learner import PPOTorchLearner
-from ray.rllib.core import DEFAULT_MODULE_ID
+from ray.rllib.core import COMPONENT_LEARNER, COMPONENT_RL_MODULE, DEFAULT_MODULE_ID
 from ray.rllib.core.columns import Columns
+from ray.rllib.utils.checkpoints import Checkpointable
 from ray.rllib.utils.metrics.metrics_logger import MetricsLogger
 from ray.rllib.utils.spaces import graph_space_utils
 from ray.rllib.utils.spaces.ragged import RaggedBatch
@@ -29,11 +37,15 @@ from torch.nn import functional as F
 
 from correction_actor_joint import actor_cases
 from correction_learner_joint import recipe, sample_episode
+from correction_sampling_joint import UnpicklableFilter
 from loomml.env.correction import ACTION_SPACE, OBSERVATION_SPACE, QUALITY_TARGET_PRESENT
 from loomml.rllib.correction.connectors import ACTING_WEIGHTS, EpisodeShortageError
 from loomml.rllib.correction.diagnostics import STALE_EPISODES
 from loomml.rllib.correction.gradient_channels import OUTCOME_CHANNELS
+from loomml.rllib.correction import memory
+from loomml.rllib.correction.connectors import CorrectionTrainingInputError, balanced_shards
 from loomml.rllib.correction.memory import HostMemoryBudget, LearnerMemoryError
+from loomml.rllib.correction.observation_deltas import ColumnDelta, encode_episode_observations
 from loomml.rllib.correction.learner import (
     PPO_LOSS_WEIGHTING,
     CorrectionPPOTorchLearner,
@@ -265,16 +277,51 @@ def check_update(config):
         assert len(installed) == 2
         module = config.get_rl_module_spec(spaces=_SPACES).build()
         module.set_state(group.get_weights()[DEFAULT_MODULE_ID])
-        episodes = []
+        episodes, whole_bytes = [], {}
         for index, (obs, rewards, quality) in enumerate(zip(
             actor_cases(), ([0.2, -0.6, 1.5], [0.8, -0.2]), (None, 0.75), strict=True
         )):
-            episodes.append(sample_episode(module, obs, rewards, quality, episode_index=index))
+            episode = sample_episode(module, obs, rewards, quality, episode_index=index)
+            # Each observation's size as the environment emitted it, whole.
+            whole_bytes[id(episode)] = [
+                sum(np.asarray(leaf).nbytes for leaf in tree.flatten(episode.get_observations(t)))
+                for t in range(len(episode.observations))
+            ]
+            # Train on episodes in the form the env runners store.
+            encode_episode_observations(episode)
+            episodes.append(episode)
 
-        # A batch above the host memory budget is refused before any shard is
-        # built, so neither learner computes anything.
-        with patch("loomml.rllib.correction.connectors.LEARNER_HOST_MEMORY",
-                   HostMemoryBudget(held_fraction=1e-9)):
+        assert any(
+            isinstance(row, ColumnDelta)
+            for episode in episodes for row in episode.observations.data["node_overuse"]
+        )
+
+        # The host budget holds the stored batch's copies and one rebuilt pass
+        # per learner. One byte less is refused before any shard is built, so
+        # neither learner computes anything; the exact budget trains.
+        shards = balanced_shards(episodes, 2)
+        driver = memory.resident_observation_bytes(episodes)
+        stored = driver + 2 * sum(map(memory.serialized_observation_bytes, shards))
+        # A CPU learner's pass holds one minibatch of observations rebuilt whole.
+        rebuilt = sum(
+            sum(sorted(
+                (size for episode in shard for size in whole_bytes[id(episode)]), reverse=True
+            )[:config.minibatch_size])
+            for shard in shards
+        )
+        assert rebuilt > 0
+
+        @contextmanager
+        def host_budget(limit):
+            available = SimpleNamespace(available=limit - driver)
+            with (
+                patch("loomml.rllib.correction.connectors.LEARNER_HOST_MEMORY",
+                      HostMemoryBudget(held_fraction=1.0)),
+                patch.object(memory, "psutil", SimpleNamespace(virtual_memory=lambda: available)),
+            ):
+                yield
+
+        with host_budget(stored + rebuilt - 1):
             try:
                 group.update(episodes=episodes, num_epochs=2, shuffle_batch_per_epoch=False)
             except LearnerMemoryError as error:
@@ -316,7 +363,8 @@ def check_update(config):
         else:
             raise AssertionError("the learner group trained episodes acted with other weights")
         group.set_weights(weights)
-        group.update(episodes=episodes + [stale], num_epochs=2, shuffle_batch_per_epoch=False)
+        with host_budget(stored + rebuilt):
+            group.update(episodes=episodes + [stale], num_epochs=2, shuffle_batch_per_epoch=False)
         assert group.metrics.peek(STALE_EPISODES) == 5
         receipts = [result.get() for result in group.foreach_learner(_receipt)]
         assert sorted([len(rows) for rows in visits] for visits, _, _ in receipts) == [
@@ -332,6 +380,202 @@ def check_update(config):
         return episodes
     finally:
         group.shutdown()
+
+
+def _install_filter(learner):
+    learner.config.multi_agent(policies_to_train=UnpicklableFilter())
+
+
+def _refused_module_changes(owner, module_id):
+    """Adding a module and removing the trained one, each refused."""
+    refusals = []
+    for change in (
+        lambda: owner.add_module(module_id=f"{module_id}_added", module_spec=None),
+        lambda: owner.remove_module(module_id),
+    ):
+        try:
+            change()
+        except CorrectionTrainingInputError as error:
+            refusals.append(str(error))
+    return len(refusals) == 2 and all("adding or removing modules" in refusal for refusal in refusals)
+
+
+def _without_filter(learner):
+    """The learner's state and constructor arguments omit its installed filter,
+    and a module change is refused before it changes the learner."""
+    _, kwargs = learner.get_ctor_args_and_kwargs()
+    return (
+        learner.config.policies_to_train is not None,
+        "should_module_be_updated" not in learner.get_state(),
+        kwargs["config"].policies_to_train is None,
+        _refused_module_changes(learner, DEFAULT_MODULE_ID),
+        set(learner.module.keys()) == {DEFAULT_MODULE_ID},
+    )
+
+
+def _saved_policies_to_train(checkpoint):
+    """policies_to_train in each constructor config a checkpoint saved."""
+    saved = []
+    for path in sorted(checkpoint.rglob(Checkpointable.CLASS_AND_CTOR_ARGS_FILE_NAME)):
+        _, kwargs = pickle.loads(path.read_bytes())["ctor_args_and_kwargs"]
+        if "config" in kwargs:
+            saved.append(kwargs["config"].policies_to_train)
+    return saved
+
+
+def _direct_updates(episodes):
+    """On one learner, called directly: an update with another minibatch size
+    is refused before its weights change, and an update with an installed
+    filter trains without consulting it."""
+
+    def updates(learner):
+        module = learner.module[DEFAULT_MODULE_ID].unwrapped()
+
+        def weights():
+            return {name: value.clone() for name, value in module.state_dict().items()}
+
+        def changed(before):
+            return any(not torch.equal(value, before[name]) for name, value in module.state_dict().items())
+
+        before = weights()
+        try:
+            learner.update(episodes=episodes, minibatch_size=learner.config.minibatch_size + 1)
+        except CorrectionTrainingInputError as error:
+            refusal = str(error)
+        else:
+            refusal = None
+        refused_unchanged = not changed(before)
+        before = weights()
+        learner.update(episodes=episodes)
+        return refusal, refused_unchanged, changed(before)
+
+    return updates
+
+
+class _PassLifetimes:
+    """Record, on one learner, rebuilt rows and device copies that outlive their pass.
+
+    Each materialized row, and each tensor a training micro-batch's device
+    copy made, is weakly referenced with its pass. When a pass starts, one of
+    an earlier pass still alive is recorded. Cyclic garbage collection is
+    disabled during the update, so one that a reference cycle keeps counts as
+    alive.
+    """
+
+    def __init__(self):
+        self.passes = 0
+        self.rebuilding = set()
+        self.live = []
+        self.outlived = []
+        self.current = None
+
+    def start(self):
+        self.live = [(owner, rebuilt) for owner, rebuilt in self.live if rebuilt() is not None]
+        if self.live:
+            self.outlived.append((self.passes + 1, sorted({owner for owner, _ in self.live})))
+        self.passes += 1
+        self.current = self.passes
+
+    def record(self, rebuilt):
+        self.rebuilding.add(self.current)
+        self.live.append((self.current, weakref.ref(rebuilt)))
+
+
+def _track_pass_lifetimes(learner):
+    tracker = learner.pass_lifetimes = _PassLifetimes()
+    materialize = ColumnDelta.materialize
+
+    def recorded(delta):
+        row = materialize(delta)
+        tracker.record(row)
+        return row
+
+    def items(batch):
+        for leaf in tree.flatten(batch):
+            yield from leaf if isinstance(leaf, RaggedBatch) else (leaf,)
+
+    def starting(copy):
+        def start(batch, device=None):
+            tracker.start()
+            stored = {id(item) for item in items(batch)}
+            copied = copy(batch, device)
+            # On a CUDA learner every copied tensor is new; on a CPU learner
+            # only the rebuilt rows are.
+            for item in items(copied):
+                if torch.is_tensor(item) and id(item) not in stored:
+                    tracker.record(item)
+            return copied
+        return start
+
+    ColumnDelta.materialize = recorded
+    torch_learner.materialize_on_device = starting(torch_learner.materialize_on_device)
+    # One row per part: a minibatch is several training micro-batches, so a
+    # part that outlives its pass is still alive when the next one starts.
+    memory.LearnerMemoryBudget.partition = lambda self, observations, rows, *args: [[row] for row in rows]
+    update = learner.update
+
+    def collected_after(*args, **kwargs):
+        enabled = gc.isenabled()
+        gc.disable()
+        try:
+            return update(*args, **kwargs)
+        finally:
+            if enabled:
+                gc.enable()
+
+    learner.update = collected_after
+
+
+def _pass_lifetimes(learner):
+    tracker = learner.pass_lifetimes
+    return len(tracker.rebuilding), tracker.outlived
+
+
+def check_one_pass_rebuilt(config, episodes, scratch):
+    """Each learner releases a training micro-batch, its device copy, and the
+    rows it rebuilt, before it builds the next."""
+    # One minibatch per rank, in episode order: the longer shard's later rows
+    # are consecutive micro-batches, each with rows to rebuild.
+    group = config.copy(copy_frozen=False).training(minibatch_size=4).build_learner_group(
+        spaces=_SPACES
+    )
+    try:
+        # The filter stays installed through every update and weight fetch below.
+        for result in group.foreach_learner(_install_filter):
+            result.get()
+        updates = [result.get() for result in group.foreach_learner(_direct_updates(episodes))]
+        for refusal, refused_unchanged, trained in updates:
+            assert refusal and "configured size" in refusal and refused_unchanged, updates
+            assert trained, updates
+        weights = group.get_state(
+            components=f"{COMPONENT_LEARNER}/{COMPONENT_RL_MODULE}/{DEFAULT_MODULE_ID}", inference_only=True,
+        )[COMPONENT_LEARNER][COMPONENT_RL_MODULE][DEFAULT_MODULE_ID]
+        assert weights
+        omitted = [result.get() for result in group.foreach_learner(_without_filter)]
+        assert omitted and all(all(receipt) for receipt in omitted), omitted
+        print("Each learner refused another minibatch size and ignored an installed filter", flush=True)
+        for result in group.foreach_learner(_track_pass_lifetimes):
+            result.get()
+        group.update(episodes=episodes, shuffle_batch_per_epoch=False)
+        receipts = [result.get() for result in group.foreach_learner(_pass_lifetimes)]
+
+        # A checkpoint saved with a filter on the group and on its learners
+        # carries none, and the group refuses a module change.
+        assert _refused_module_changes(group, DEFAULT_MODULE_ID)
+        group.config.multi_agent(policies_to_train=UnpicklableFilter())
+        try:
+            checkpoint = Path(group.save_to_path(scratch / "learner-group-checkpoint"))
+        finally:
+            group.config.multi_agent(policies_to_train=None)
+        saved = _saved_policies_to_train(checkpoint)
+        assert len(saved) == 2 and saved == [None, None], saved
+        print("A checkpoint saved with filters installed carries none", flush=True)
+    finally:
+        group.shutdown()
+    for _, outlived in receipts:
+        assert not outlived, outlived
+    assert any(rebuilding >= 2 for rebuilding, _ in receipts), receipts
+    print("Each learner held the rebuilt rows and device copies of one pass at a time", flush=True)
 
 
 _INJECTED = "injected on rank 0"
@@ -401,6 +645,7 @@ def main(fixture, scratch):
             include_dashboard=False, _temp_dir=f"/proc/{os.getpid()}/fd/{fd}/ray",
         )
         episodes = check_update(config)
+        check_one_pass_rebuilt(config, episodes, scratch)
         check_failures_end_the_learner_group(config, episodes)
     finally:
         ray.shutdown()
