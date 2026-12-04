@@ -167,7 +167,8 @@ module {
 std::optional<dataflow::GraphDefinitionSplitRewrite>
 findSplit(const dataflow::CanonicalDataflowArtifact &artifact) {
   auto decisions =
-      take(dataflow::enumerateFixedDataflowRewriteDecisions(artifact));
+      take(dataflow::enumerateFixedDataflowRewriteDecisions(artifact))
+          .decisions;
   std::optional<dataflow::GraphDefinitionSplitRewrite> found;
   for (const dataflow::DataflowRewriteDecision &decision : decisions) {
     const auto *split =
@@ -184,7 +185,8 @@ findSplit(const dataflow::CanonicalDataflowArtifact &artifact) {
 std::optional<dataflow::GraphDefinitionMergeRewrite>
 findMerge(const dataflow::CanonicalDataflowArtifact &artifact) {
   auto decisions =
-      take(dataflow::enumerateFixedDataflowRewriteDecisions(artifact));
+      take(dataflow::enumerateFixedDataflowRewriteDecisions(artifact))
+          .decisions;
   std::optional<dataflow::GraphDefinitionMergeRewrite> found;
   for (const dataflow::DataflowRewriteDecision &decision : decisions) {
     const auto *merge =

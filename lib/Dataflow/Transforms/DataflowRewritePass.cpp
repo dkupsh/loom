@@ -640,7 +640,7 @@ dataflow::createDataflowRewritePass(DataflowRewriteKind kind) {
   return std::make_unique<DataflowRewritePass>(kind);
 }
 
-llvm::Expected<std::vector<dataflow::DataflowRewriteDecision>>
+llvm::Expected<dataflow::DataflowRewriteEnumeration>
 dataflow::enumerateFixedDataflowRewriteDecisions(
     const CanonicalDataflowArtifact &parent) {
   auto sync = detail::enumerateSyncRendezvousDecisions(parent);
@@ -683,10 +683,12 @@ dataflow::enumerateFixedDataflowRewriteDecisions(
   auto streams = detail::enumerateStreamCompletionPhaseSplitDecisions(parent);
   if (!streams)
     return streams.takeError();
-  decisions.insert(decisions.end(), std::make_move_iterator(streams->begin()),
-                   std::make_move_iterator(streams->end()));
+  decisions.insert(decisions.end(),
+                   std::make_move_iterator(streams->decisions.begin()),
+                   std::make_move_iterator(streams->decisions.end()));
   llvm::sort(decisions, dataflowRewriteDecisionLess);
-  return decisions;
+  return DataflowRewriteEnumeration{std::move(decisions),
+                                    streams->unprovenSplits};
 }
 
 llvm::Expected<std::optional<dataflow::MaterializedDataflowRewriteProjection>>

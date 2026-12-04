@@ -372,8 +372,16 @@ The eight rules have these exact legality boundaries:
   supplies the complete collector set and those demux selectors. The original
   and cloned streams must each retain a causal close witness at graph return.
   Enumeration validates the rewritten graph, including its output and
-  completion cardinality. A split that fails the graph proof yields no
-  candidate.
+  completion cardinality; a split that fails this proof yields no candidate.
+  All split proofs of one enumeration share one retirement-close budget, the
+  same fixed budget that validating one graph uses, spent on eligible streams
+  in canonical actor order. When it runs out, the splits already proved remain
+  candidates, while the split whose proof ran out and every later eligible
+  split yield no candidate and are counted as unproven. An enumeration with
+  unproven splits is incomplete, not an error; the other decisions remain
+  available. Materializing a requested split proves its own candidate graph
+  with one full budget and refuses with `validation budget exceeded` when that
+  budget runs out.
   Identical recurrence operands, step kind, and predicate establish ordered
   phase cardinality, not interchangeable retirement evidence. This is an
   optional DSE candidate; ordinary lowering retains one stream, and runtime
@@ -565,6 +573,17 @@ each rule lands in IR.
    Each value result and each completion witness must have exactly one token
    per invocation. The verifier also checks that the completion frontier
    covers actor retirement under the selectors along each dependency path.
+   A route must agree with the lane already committed for its exact SSA
+   selector. If that selector has no exact commitment, the route must agree
+   with every corresponding selector already committed on the path. When
+   corresponding committed selectors disagree on the lane, the route does not
+   cover the close. An input whose verdict once depended on which
+   corresponding selector a hash-ordered lookup found first therefore
+   resolves to this conservative verdict.
+   Retirement-close validation shares a fixed budget of witness expansions
+   across the close queries for one graph. Reusing a cached result consumes no
+   expansion. Exhausting the budget before the search can finish produces the
+   distinct `validation budget exceeded` diagnostic.
 4. The HostCore-to-AccCore data plane is the explicit ordinary-operand segment
    of `dataflow.thread.launch`. Values, memrefs, dynamic source lower bounds,
    source steps, and other launch parameters cross directly as typed SSA

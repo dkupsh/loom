@@ -1,5 +1,6 @@
 #include "Dataflow/IR/DataflowCanonicalArtifact.h"
 #include "Dataflow/IR/DataflowDialect.h"
+#include "Dataflow/IR/DataflowGraphValidation.h"
 #include "Dataflow/Transforms/DataflowRewrite.h"
 #include "DataflowRewriteTestSupport.h"
 
@@ -16,6 +17,8 @@
 #include <array>
 #include <cstdlib>
 #include <optional>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -155,7 +158,8 @@ dataflow::ActorId actorId(const dataflow::CanonicalDataflowArtifact &artifact) {
 std::optional<dataflow::PureComputeFanoutReplicateRewrite>
 findReplicate(const dataflow::CanonicalDataflowArtifact &artifact) {
   auto decisions =
-      take(dataflow::enumerateFixedDataflowRewriteDecisions(artifact));
+      take(dataflow::enumerateFixedDataflowRewriteDecisions(artifact))
+          .decisions;
   std::optional<dataflow::PureComputeFanoutReplicateRewrite> found;
   for (const dataflow::DataflowRewriteDecision &decision : decisions) {
     const auto *replicate =
@@ -172,7 +176,8 @@ findReplicate(const dataflow::CanonicalDataflowArtifact &artifact) {
 std::optional<dataflow::PureComputeFanoutFactorRewrite>
 findFactor(const dataflow::CanonicalDataflowArtifact &artifact) {
   auto decisions =
-      take(dataflow::enumerateFixedDataflowRewriteDecisions(artifact));
+      take(dataflow::enumerateFixedDataflowRewriteDecisions(artifact))
+          .decisions;
   std::optional<dataflow::PureComputeFanoutFactorRewrite> found;
   for (const dataflow::DataflowRewriteDecision &decision : decisions) {
     const auto *factor =
@@ -277,7 +282,7 @@ module {
 }
 )mlir");
   auto decisions =
-      take(dataflow::enumerateFixedDataflowRewriteDecisions(parent));
+      take(dataflow::enumerateFixedDataflowRewriteDecisions(parent)).decisions;
   std::optional<dataflow::DataflowRewriteDecision> selected;
   for (const auto &decision : decisions)
     if (std::holds_alternative<dataflow::StreamCompletionPhaseSplitRewrite>(
@@ -306,11 +311,116 @@ module {
             "phase split changed memory or activation termination");
   }
   for (const auto &decision :
-       take(dataflow::enumerateFixedDataflowRewriteDecisions(*child)))
+       take(dataflow::enumerateFixedDataflowRewriteDecisions(*child)).decisions)
     require(
         !std::holds_alternative<dataflow::StreamCompletionPhaseSplitRewrite>(
             decision),
         "completion phase splitting did not exhaust its matched domain");
+}
+
+void completionPhaseSplitProofsShareOneBudget() {
+  // Three splittable streams in canonical actor order. A split moves each
+  // stream's collector witness to its cloned stream, so the original close
+  // must be proved through another witness. %issue_first#0 and %issue_last#0
+  // prove it directly. %issue_costly#0 is reachable only through %other,
+  // whose first input is a failed cone that exhausts the retirement-close
+  // budget before %issue_costly#0 is reached.
+  auto parent = finalize(R"mlir(
+module {
+  dataflow.graph private @split_parent(
+      %start: none, %lb: i16, %step: i16,
+      %ub_first: i16, %ub_costly: i16, %ub_last: i16) -> ()
+      attributes {input_segments = array<i32: 5, 0, 0>,
+                  result_segments = array<i32: 0, 0, 0>} {
+    %iv_first, %phase_first = dataflow.stream %lb, %ub_first, %step step add while slt : i16
+    %held_first = dataflow.invariant %phase_first, %start : none
+    %issue_first:2 = dataflow.demux %phase_first, %held_first : (i1, none) -> (none, none)
+    %collector_first = dataflow.carry %phase_first, %start, %issue_first#1 : none
+    %collect_first:2 = dataflow.demux %phase_first, %collector_first : (i1, none) -> (none, none)
+    %iv_costly, %phase_costly = dataflow.stream %lb, %ub_costly, %step step add while slt : i16
+    %held_costly = dataflow.invariant %phase_costly, %start : none
+    %issue_costly:2 = dataflow.demux %phase_costly, %held_costly : (i1, none) -> (none, none)
+    %collector_costly = dataflow.carry %phase_costly, %start, %issue_costly#1 : none
+    %collect_costly:2 = dataflow.demux %phase_costly, %collector_costly : (i1, none) -> (none, none)
+    %iv_last, %phase_last = dataflow.stream %lb, %ub_last, %step step add while sle : i16
+    %held_last = dataflow.invariant %phase_last, %start : none
+    %issue_last:2 = dataflow.demux %phase_last, %held_last : (i1, none) -> (none, none)
+    %collector_last = dataflow.carry %phase_last, %start, %issue_last#1 : none
+    %collect_last:2 = dataflow.demux %phase_last, %collector_last : (i1, none) -> (none, none)
+    %selector = arith.cmpi slt, %lb, %ub_costly : i16
+    %route = dataflow.mux %selector, %start, %start : (i1, none, none) -> none
+    %diamond0:8 = dataflow.sync %route, %route, %route, %route, %route, %route, %route, %route
+        : (none, none, none, none, none, none, none, none) -> (none, none, none, none, none, none, none, none)
+    %diamond1:8 = dataflow.sync %diamond0#0, %diamond0#0, %diamond0#0, %diamond0#0, %diamond0#0, %diamond0#0, %diamond0#0, %diamond0#0
+        : (none, none, none, none, none, none, none, none) -> (none, none, none, none, none, none, none, none)
+    %diamond2:8 = dataflow.sync %diamond1#0, %diamond1#0, %diamond1#0, %diamond1#0, %diamond1#0, %diamond1#0, %diamond1#0, %diamond1#0
+        : (none, none, none, none, none, none, none, none) -> (none, none, none, none, none, none, none, none)
+    %diamond3:8 = dataflow.sync %diamond2#0, %diamond2#0, %diamond2#0, %diamond2#0, %diamond2#0, %diamond2#0, %diamond2#0, %diamond2#0
+        : (none, none, none, none, none, none, none, none) -> (none, none, none, none, none, none, none, none)
+    %diamond4:8 = dataflow.sync %diamond3#0, %diamond3#0, %diamond3#0, %diamond3#0, %diamond3#0, %diamond3#0, %diamond3#0, %diamond3#0
+        : (none, none, none, none, none, none, none, none) -> (none, none, none, none, none, none, none, none)
+    %diamond5:8 = dataflow.sync %diamond4#0, %diamond4#0, %diamond4#0, %diamond4#0, %diamond4#0, %diamond4#0, %diamond4#0, %diamond4#0
+        : (none, none, none, none, none, none, none, none) -> (none, none, none, none, none, none, none, none)
+    %diamond6:8 = dataflow.sync %diamond5#0, %diamond5#0, %diamond5#0, %diamond5#0, %diamond5#0, %diamond5#0, %diamond5#0, %diamond5#0
+        : (none, none, none, none, none, none, none, none) -> (none, none, none, none, none, none, none, none)
+    %diamond7:8 = dataflow.sync %diamond6#0, %diamond6#0, %diamond6#0, %diamond6#0, %diamond6#0, %diamond6#0, %diamond6#0, %diamond6#0
+        : (none, none, none, none, none, none, none, none) -> (none, none, none, none, none, none, none, none)
+    %diamond8:4 = dataflow.sync %diamond7#0, %diamond7#0, %diamond7#0, %diamond7#0
+        : (none, none, none, none) -> (none, none, none, none)
+    %other:2 = dataflow.sync %diamond8#0, %issue_costly#0 : (none, none) -> (none, none)
+    dataflow.graph.return values() streams() memories()
+        complete(%collect_first#0, %issue_first#0, %collect_costly#0,
+                 %collect_last#0, %issue_last#0, %other#0
+                 : none, none, none, none, none, none)
+  }
+}
+)mlir");
+  // Streams are named by their limit argument. The last stream's predicate
+  // only places it after the costly stream in canonical actor order.
+  constexpr unsigned firstLimit = 3, costlyLimit = 4, lastLimit = 5;
+  std::vector<std::pair<unsigned, dataflow::ActorId>> streams;
+  for (const dataflow::CanonicalActorView &actor : parent.view().actors())
+    if (auto stream = llvm::dyn_cast<dataflow::StreamOp>(actor.op))
+      streams.emplace_back(
+          llvm::cast<mlir::BlockArgument>(stream.getLimit()).getArgNumber(),
+          actor.ref.entity);
+  require(streams.size() == 3 && streams[0].first == firstLimit &&
+              streams[1].first == costlyLimit && streams[2].first == lastLimit,
+          "fixture streams are not in the intended canonical order");
+
+  // One enumeration spends one budget in canonical order: the split proved
+  // before the budget runs out survives, every later split stays unproven.
+  auto enumeration =
+      take(dataflow::enumerateFixedDataflowRewriteDecisions(parent));
+  std::vector<dataflow::ActorId> split;
+  for (const auto &decision : enumeration.decisions)
+    if (const auto *phase =
+            std::get_if<dataflow::StreamCompletionPhaseSplitRewrite>(&decision))
+      split.push_back(phase->stream);
+  require(split.size() == 1 && split.front() == streams[0].second,
+          "only the split proved before the budget ran out may survive");
+  require(enumeration.unprovenSplits == 2,
+          "the enumeration was not marked incomplete for its unproven splits");
+
+  // An explicitly requested split is proved with its own full budget.
+  auto requested = dataflow::materializeDataflowRewrite(
+      parent, dataflow::StreamCompletionPhaseSplitRewrite{streams[1].second});
+  bool refused = false;
+  if (requested)
+    fail("a requested split with an exhausted proof was not refused");
+  if (llvm::Error error = llvm::handleErrors(
+          requested.takeError(),
+          [&](const dataflow::GraphValidationBudgetExceeded &) {
+            refused = true;
+          }))
+    fail(llvm::toString(std::move(error)));
+  require(refused, "a requested split lost its typed budget refusal");
+  require(
+      take(dataflow::materializeDataflowRewrite(
+               parent,
+               dataflow::StreamCompletionPhaseSplitRewrite{streams[2].second}))
+          .has_value(),
+      "a requested split after an exhausted one was not proved");
 }
 
 } // namespace
@@ -321,5 +431,6 @@ int main() {
   selectorFanoutPreservesCompletionProof();
   layeredSelectorFanoutPreservesCompletionProof();
   completionPhaseSplitPreservesMemoryAndTermination();
+  completionPhaseSplitProofsShareOneBudget();
   return EXIT_SUCCESS;
 }

@@ -183,9 +183,18 @@ adoptDataflowRewriteDecision(llvm::ArrayRef<std::uint8_t> canonicalBytes);
 bool dataflowRewriteDecisionLess(const DataflowRewriteDecision &lhs,
                                  const DataflowRewriteDecision &rhs);
 
+/// The legal decisions found for one parent, in canonical catalog order.
+/// Stream completion phase split proofs share one retirement-close budget per
+/// enumeration; a split still unproven when it runs out yields no decision and
+/// is counted in `unprovenSplits`.
+struct DataflowRewriteEnumeration final {
+  std::vector<DataflowRewriteDecision> decisions;
+  std::uint64_t unprovenSplits = 0;
+};
+
 /// Enumerates every legal normalized non-decomposition decision for one
-/// exact parent artifact, in canonical catalog order.
-llvm::Expected<std::vector<DataflowRewriteDecision>>
+/// exact parent artifact.
+llvm::Expected<DataflowRewriteEnumeration>
 enumerateFixedDataflowRewriteDecisions(const CanonicalDataflowArtifact &parent);
 
 /// Enumerates the finite kind-7 domain for one exact actor. The input carries

@@ -203,6 +203,7 @@ invokeProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
   std::uint64_t expansions = 0;
   bool semanticLimitReached = false;
   bool outputLimitReached = false;
+  bool proofNotEstablished = false;
   const std::optional<std::uint64_t> maximumOutputs =
       invocationView.maximumOutputArtifacts(CandidateGeneratorOutputSlotRef(0));
 
@@ -284,8 +285,9 @@ invokeProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
         dataflow::enumerateFixedDataflowRewriteDecisions(parent.artifact);
     if (!fixed)
       return fixed.takeError();
+    proofNotEstablished |= fixed->unprovenSplits != 0;
     std::vector<dataflow::DataflowRewriteDecision> decisions =
-        std::move(*fixed);
+        std::move(fixed->decisions);
     if (*miss) {
       auto vectorDecisions =
           dataflow::enumerateElementwiseVectorDecompositionDecisions(
@@ -356,10 +358,12 @@ invokeProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
       requiredTargets.insert(parent);
   }
   std::reverse(retainedLineageEdges.begin(), retainedLineageEdges.end());
-  if (semanticLimitReached || outputLimitReached)
+  if (semanticLimitReached || outputLimitReached || proofNotEstablished)
     return CandidateGeneratorProviderResult{
         IncompleteCandidateGeneratorResult{
-            CandidateGeneratorIncompleteReason::SemanticLimitReached,
+            semanticLimitReached || outputLimitReached
+                ? CandidateGeneratorIncompleteReason::SemanticLimitReached
+                : CandidateGeneratorIncompleteReason::ProofNotEstablished,
             {std::move(output)},
             std::move(retainedLineageEdges)},
         {{CandidateGeneratorWorkUnitRef(0), expansions, expansions}}};

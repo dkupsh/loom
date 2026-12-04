@@ -10,16 +10,45 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Error.h"
 
+#include <cstdint>
 #include <optional>
 
 namespace dataflow {
 
+/// Retirement-close validation exhausted the graph's witness search budget.
+class GraphValidationBudgetExceeded final
+    : public llvm::ErrorInfo<GraphValidationBudgetExceeded> {
+public:
+  static char ID;
+  void log(llvm::raw_ostream &stream) const override;
+  std::error_code convertToErrorCode() const override;
+};
+
+/// Witness expansions spent by retirement-close searches against one fixed
+/// cap. Validating one graph uses a fresh budget; a caller that proves several
+/// candidates may share one budget to bound their total work.
+class RetirementCloseBudget final {
+public:
+  /// Charges one witness expansion. Returns false once the cap is spent, after
+  /// which the budget stays exhausted.
+  bool charge();
+  bool exhausted() const;
+
+private:
+  std::uint64_t expansions = 0;
+};
+
 /// Whether the completion events causally cover this phase's false close.
 /// Ordered phase cardinality alone is not a close witness for another instance.
-bool retirementCoversClose(mlir::Value closeSignal,
-                           mlir::ValueRange completion);
+/// Returns a typed error if the search exhausts the budget.
+llvm::Expected<bool> retirementCoversClose(mlir::Value closeSignal,
+                                           mlir::ValueRange completion,
+                                           RetirementCloseBudget &budget);
 
 llvm::Error validateFinalizedGraph(GraphOp graph);
+/// Validates a graph whose retirement-close searches charge `budget`.
+llvm::Error validateFinalizedGraph(GraphOp graph,
+                                   RetirementCloseBudget &budget);
 llvm::Error validateFinalizedProgram(::mlir::ModuleOp module);
 
 /// Whether a pointer is directly defined by an undef or poison operation.

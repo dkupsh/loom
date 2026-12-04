@@ -447,12 +447,9 @@ void bindCorpus(nb::module_ &core) {
                    });
   auto rejection =
       nb::enum_<syn::SyntheticRejection>(module, "SyntheticRejection");
-  for (auto reason : {syn::SyntheticRejection::CompileFailed,
-                      syn::SyntheticRejection::HostRunFailed,
-                      syn::SyntheticRejection::ShapeNotPreserved,
-                      syn::SyntheticRejection::SizeOutOfRange,
-                      syn::SyntheticRejection::DuplicateTopology})
-    rejection.value(syn::toString(reason).data(), reason);
+  for (const syn::SyntheticRejectionSpelling &entry :
+       syn::syntheticRejectionSpellings)
+    rejection.value(entry.spelling.data(), entry.rejection);
   nb::class_<SyntheticSelection>(module, "SyntheticSelection")
       .def_ro("name", &SyntheticSelection::name)
       .def_ro("identity", &SyntheticSelection::identity)

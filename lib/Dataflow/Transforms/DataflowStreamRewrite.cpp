@@ -57,49 +57,73 @@ StreamOp splitCompletionPhase(StreamOp stream,
   return completion;
 }
 
-bool applyValidCompletionSplit(StreamOp source,
-                               const CompletionCollectors &collectors) {
+llvm::Expected<bool>
+applyValidCompletionSplit(StreamOp source,
+                          const CompletionCollectors &collectors,
+                          RetirementCloseBudget &budget) {
   auto completion = splitCompletionPhase(source, collectors);
   auto graph = source->getParentOfType<GraphOp>();
   auto ret = llvm::cast<GraphReturnOp>(graph.getBody().front().getTerminator());
-  if (!retirementCoversClose(source.getPhase(), ret.getComplete()) ||
-      !retirementCoversClose(completion.getPhase(), ret.getComplete()))
-    return false;
+  for (mlir::Value phase : {source.getPhase(), completion.getPhase()}) {
+    auto covered = retirementCoversClose(phase, ret.getComplete(), budget);
+    if (!covered)
+      return covered.takeError();
+    if (!*covered)
+      return false;
+  }
 
   // The split changes the alignment of the collectors and can invalidate
   // cardinality even when both streams have causal close witnesses.
-  if (llvm::Error error = validateFinalizedGraph(graph)) {
+  if (llvm::Error error = validateFinalizedGraph(graph, budget)) {
+    if (error.isA<GraphValidationBudgetExceeded>())
+      return std::move(error);
     llvm::consumeError(std::move(error));
     return false;
   }
   return true;
 }
 
-bool hasValidCompletionSplit(StreamOp stream) {
+llvm::Expected<bool> hasValidCompletionSplit(StreamOp stream,
+                                             RetirementCloseBudget &budget) {
   auto graph = stream->getParentOfType<GraphOp>();
   mlir::IRMapping mapping;
   mlir::OwningOpRef<GraphOp> candidate(
       llvm::cast<GraphOp>(graph->clone(mapping)));
   auto source = llvm::cast<StreamOp>(mapping.lookup(stream.getOperation()));
-  return applyValidCompletionSplit(source, collectCompletions(source));
+  return applyValidCompletionSplit(source, collectCompletions(source), budget);
 }
 
 } // namespace
 
-llvm::Expected<std::vector<DataflowRewriteDecision>>
+llvm::Expected<DataflowRewriteEnumeration>
 enumerateStreamCompletionPhaseSplitDecisions(
     const CanonicalDataflowArtifact &parent) {
-  std::vector<DataflowRewriteDecision> decisions;
+  DataflowRewriteEnumeration result;
+  // Every split proof charges one budget in canonical actor order. A split
+  // still unproven when it runs out yields no decision.
+  RetirementCloseBudget budget;
   for (const CanonicalActorView &actor : parent.view().actors()) {
     auto stream = llvm::dyn_cast<StreamOp>(actor.op);
     if (!stream || collectCompletions(stream).carries.empty())
       continue;
-    if (hasValidCompletionSplit(stream))
-      decisions.emplace_back(
+    if (budget.exhausted()) {
+      ++result.unprovenSplits;
+      continue;
+    }
+    auto valid = hasValidCompletionSplit(stream, budget);
+    if (!valid) {
+      if (llvm::Error error = llvm::handleErrors(
+              valid.takeError(), [](const GraphValidationBudgetExceeded &) {}))
+        return std::move(error);
+      ++result.unprovenSplits;
+      continue;
+    }
+    if (*valid)
+      result.decisions.emplace_back(
           StreamCompletionPhaseSplitRewrite{actor.ref.entity});
   }
-  llvm::sort(decisions, dataflowRewriteDecisionLess);
-  return decisions;
+  llvm::sort(result.decisions, dataflowRewriteDecisionLess);
+  return result;
 }
 
 llvm::Expected<std::optional<MaterializedDataflowRewriteProjection>>
@@ -121,7 +145,13 @@ materializeStreamCompletionPhaseSplitProjection(
   mlir::OwningOpRef<mlir::ModuleOp> candidate(
       llvm::cast<mlir::ModuleOp>(parent.module()->clone(mapping)));
   auto source = llvm::cast<StreamOp>(mapping.lookup(stream.getOperation()));
-  if (!applyValidCompletionSplit(source, collectCompletions(source)))
+  // A requested split is proved on its candidate graph with a full budget.
+  RetirementCloseBudget budget;
+  auto valid =
+      applyValidCompletionSplit(source, collectCompletions(source), budget);
+  if (!valid)
+    return valid.takeError();
+  if (!*valid)
     return std::optional<MaterializedDataflowRewriteProjection>{};
   return finalizeDataflowRewriteCandidate(parent, *candidate, mapping,
                                           trackedStaticGraphLaunches);

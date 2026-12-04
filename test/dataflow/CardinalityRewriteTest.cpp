@@ -156,7 +156,8 @@ findDecision(const dataflow::CanonicalDataflowArtifact &artifact,
              dataflow::CardinalityCommuteDirection direction,
              std::optional<std::size_t> adapterCount = std::nullopt) {
   auto decisions =
-      take(dataflow::enumerateFixedDataflowRewriteDecisions(artifact));
+      take(dataflow::enumerateFixedDataflowRewriteDecisions(artifact))
+          .decisions;
   std::optional<dataflow::ElementwiseCardinalityCommuteRewrite> found;
   for (const dataflow::DataflowRewriteDecision &decision : decisions) {
     const auto *commute =

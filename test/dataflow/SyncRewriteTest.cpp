@@ -97,7 +97,8 @@ std::optional<dataflow::SyncRendezvousRewrite>
 findSyncDecision(const dataflow::CanonicalDataflowArtifact &artifact,
                  dataflow::SyncRendezvousDirection direction) {
   auto decisions =
-      take(dataflow::enumerateFixedDataflowRewriteDecisions(artifact));
+      take(dataflow::enumerateFixedDataflowRewriteDecisions(artifact))
+          .decisions;
   std::optional<dataflow::SyncRendezvousRewrite> found;
   for (const dataflow::DataflowRewriteDecision &decision : decisions) {
     const auto *sync = std::get_if<dataflow::SyncRendezvousRewrite>(&decision);

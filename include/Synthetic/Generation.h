@@ -5,6 +5,8 @@
 
 #include "Dataflow/IR/DataflowCanonicalArtifact.h"
 
+#include "llvm/ADT/StringRef.h"
+
 #include <map>
 #include <optional>
 #include <string>
@@ -12,11 +14,21 @@
 namespace loom::synthetic {
 
 enum class SyntheticRejection : std::uint8_t {
-  CompileFailed,
-  HostRunFailed,
-  ShapeNotPreserved,
-  SizeOutOfRange,
-  DuplicateTopology,
+#define LOOM_SYNTHETIC_REJECTION(Name, Ordinal, Spelling) Name = Ordinal,
+#include "Synthetic/SyntheticRejections.def"
+};
+
+struct SyntheticRejectionSpelling {
+  SyntheticRejection rejection;
+  llvm::StringLiteral spelling;
+};
+
+/// The closed `SyntheticRejection` domain. Record validation, manifest
+/// decoding and the Python binding derive the member set from this table.
+inline constexpr SyntheticRejectionSpelling syntheticRejectionSpellings[] = {
+#define LOOM_SYNTHETIC_REJECTION(Name, Ordinal, Spelling)                      \
+  {SyntheticRejection::Name, Spelling},
+#include "Synthetic/SyntheticRejections.def"
 };
 
 llvm::StringRef toString(SyntheticRejection rejection);

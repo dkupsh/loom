@@ -7,6 +7,7 @@
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/SHA256.h"
 
 #include <set>
@@ -101,13 +102,10 @@ llvm::Expected<std::optional<SyntheticRejection>>
 decodeReason(const Object &object) {
   if (!object.get("reason"))
     return std::nullopt;
-  using R = SyntheticRejection;
   auto reason = object.getString("reason");
-  for (auto candidate :
-       {R::CompileFailed, R::HostRunFailed, R::ShapeNotPreserved,
-        R::SizeOutOfRange, R::DuplicateTopology})
-    if (reason == toString(candidate))
-      return candidate;
+  for (const SyntheticRejectionSpelling &entry : syntheticRejectionSpellings)
+    if (reason == entry.spelling)
+      return entry.rejection;
   return malformed("rejection reason");
 }
 
@@ -239,16 +237,10 @@ llvm::Expected<WorkloadRecord> decodeRecord(const Value &value) {
 
 llvm::StringRef toString(SyntheticRejection rejection) {
   switch (rejection) {
-  case SyntheticRejection::CompileFailed:
-    return "CompileFailed";
-  case SyntheticRejection::HostRunFailed:
-    return "HostRunFailed";
-  case SyntheticRejection::ShapeNotPreserved:
-    return "ShapeNotPreserved";
-  case SyntheticRejection::SizeOutOfRange:
-    return "SizeOutOfRange";
-  case SyntheticRejection::DuplicateTopology:
-    return "DuplicateTopology";
+#define LOOM_SYNTHETIC_REJECTION(Name, Ordinal, Spelling)                      \
+  case SyntheticRejection::Name:                                               \
+    return Spelling;
+#include "Synthetic/SyntheticRejections.def"
   }
   llvm_unreachable("closed synthetic rejection");
 }

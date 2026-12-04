@@ -1146,6 +1146,8 @@ struct LowerForToGraphPass
       ::llvm::Error error = ::dataflow::validateFinalizedGraph(graph);
       if (!error)
         continue;
+      if (error.isA<::dataflow::GraphValidationBudgetExceeded>())
+        return reportValidationBudgetExceeded(graph, std::move(error));
       ::llvm::consumeError(std::move(error));
       pending.push_back(graph);
     }
@@ -1208,11 +1210,22 @@ struct LowerForToGraphPass
     }
 
     if (auto error = ::dataflow::validateFinalizedProgram(module)) {
+      if (error.isA<::dataflow::GraphValidationBudgetExceeded>())
+        return reportValidationBudgetExceeded(module, std::move(error));
       module.emitError("canonical Dataflow publication failed: ")
           << ::llvm::toString(std::move(error));
       return ::mlir::failure();
     }
     return ::mlir::success();
+  }
+
+  ::mlir::LogicalResult
+  reportValidationBudgetExceeded(::mlir::Operation *op, ::llvm::Error error) {
+    if (refusal)
+      refusal->emplace(std::move(error));
+    else
+      op->emitError() << ::llvm::toString(std::move(error));
+    return ::mlir::failure();
   }
 
   ::mlir::LogicalResult lowerPendingGraphs(

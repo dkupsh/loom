@@ -1885,6 +1885,12 @@ are additionally enumerated only for the first missing actor in canonical
 Dataflow actor order, so Fabric affects candidate generation but never the
 rewrite's software legality.
 
+An enumeration that leaves a stream completion phase split unproven because
+its shared retirement-close budget ran out still offers its proved decisions.
+The generator then finishes its search and returns an incomplete result with
+`ProofNotEstablished`, unless a scope expansion or output limit already made it
+incomplete with `SemanticLimitReached`.
+
 The provider for catalog and decision schema 2.1 has implementation semantic
 identity `loom.compiler.dataflow_rewrite.generator.v6`; v5 visited its inputs
 in ArtifactRootReference order. Its lineage validator
