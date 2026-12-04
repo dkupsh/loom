@@ -117,6 +117,9 @@ class CorpusConfig:
     tech_mapping: native.TechMappingConfig
     correction: ConfigBytes
     counterpart: ConfigBytes | str
+    # The smallest compiled size the synthetic generator reaches; no pairing
+    # targets a smaller workload.
+    minimum_target_size: int
     cell_target: int = 100
     cell_targets: tuple[CellTarget, ...] = ()
     construction_work_limits: Mapping[core.WorkUnit, int] = field(default_factory=dict)
@@ -154,8 +157,8 @@ class SplitPopulation:
         return hashlib.sha256(self.canonical_bytes).hexdigest()
 
 
-_POPULATION_SCHEMA = "loom.ml.correction_problem_population 1.0"
-_CORPUS_SCHEMA = "loom.ml.correction_corpus 1.0"
+_POPULATION_SCHEMA = "loom.ml.correction_problem_population 1.1"
+_CORPUS_SCHEMA = "loom.ml.correction_corpus 1.1"
 _ROOT_FILES = "roots"
 # Transitions of the fixed-action rollout that verification compares per root.
 _ROLLOUT_STEPS = 8
@@ -508,9 +511,16 @@ def _cells(tree, size_bin):
             yield from _cells(child, size_bin)
 
 
+def _target_size(capacity, capacity_permille, minimum_target_size):
+    # Round a nonzero fraction up to a whole resident compute slot.
+    return max((capacity * capacity_permille + 999) // 1000, minimum_target_size)
+
+
 def _plan(config):
     if not 0 <= config.seed < 2**64 or config.cell_target < 0:
         raise ValueError("the corpus seed must be uint64 and the cell target nonnegative")
+    if type(config.minimum_target_size) is not int or config.minimum_target_size < 1:
+        raise ValueError("the minimum target size must be a positive integer")
     fabrics = {}
     variants = {}
     for fabric in config.fabrics:
@@ -535,8 +545,8 @@ def _plan(config):
                 raise ValueError("a pairing must name a Fabric of the lineage split")
             if not 1 <= pair.capacity_permille <= 1000 or not 0 <= pair.seed_offset < 2**64:
                 raise ValueError("invalid capacity fraction or seed offset")
-            # Round a nonzero fraction up to a whole resident compute slot.
-            target = (fabrics[pair.fabric].capacity * pair.capacity_permille + 999) // 1000
+            target = _target_size(fabrics[pair.fabric].capacity, pair.capacity_permille,
+                                  config.minimum_target_size)
             identity, lineage_id = native.canonical_request(_json({
                 "tree": lineage.tree,
                 "target_size": target,
@@ -883,6 +893,7 @@ def populate(
             ],
             "generator_revision": native.generator_revision,
             "corpus_seed": config.seed,
+            "minimum_target_size": config.minimum_target_size,
         }
         canonical_bytes = _json(payload).encode("utf-8")
         populations[split] = SplitPopulation(split, split_problems, canonical_bytes)
@@ -896,7 +907,7 @@ def populate(
 def _check_shared_config(payloads):
     first = payloads[0]
     for key in ("config", "counterpart_config", "environment_descriptor_version",
-                "generator_revision", "corpus_seed"):
+                "generator_revision", "corpus_seed", "minimum_target_size"):
         if any(row[key] != first[key] for row in payloads[1:]):
             raise ValueError(f"corpus split manifests disagree on {key}")
 

@@ -59,10 +59,11 @@ def write_populations(work, fixture, config_name, counterpart_name):
         generated = (work / directory / "manifest.json").read_bytes()
         rows = json.loads(generated)["workloads"]
         (work / f"{directory}.population.json").write_bytes(codec.canonical_bytes({
-            "schema": "loom.ml.correction_problem_population 1.0", "split": split.value,
+            "schema": "loom.ml.correction_problem_population 1.1", "split": split.value,
             "config": config, "counterpart_config": fixture[counterpart_name],
             "environment_descriptor_version": view.identity.environment_descriptor,
             "generator_revision": corpus.native.generator_revision, "corpus_seed": 432,
+            "minimum_target_size": 10,
             "tech_mapping_config": {}, "synthetic_pairings": [], "fabrics": [],
             "synthetic_manifests": [hashlib.sha256(generated).hexdigest()],
             "lineages": [row["lineage"] for row in rows], "cell_coverage": [],

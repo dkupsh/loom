@@ -43,7 +43,7 @@ from loomml.train.corpus import CorrectionCorpusManifest, Split
 def correction_manifest(split, starts):
     correction, annealing = native.Corpus.current_replay()
     return CorrectionCorpusManifest(split, canonical_bytes({
-        "schema": "loom.ml.correction_corpus 1.0",
+        "schema": "loom.ml.correction_corpus 1.1",
         "split": split.value,
         "correction_replay_descriptor": correction,
         "annealing_replay_descriptor": annealing,

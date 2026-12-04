@@ -210,7 +210,7 @@ follows the level:
 ### Manifests
 
 ```text
-CorrectionCorpusManifest            // loom.ml.correction_corpus 1.0
+CorrectionCorpusManifest            // loom.ml.correction_corpus 1.1
 {
   split: Train | Validation | Test
   config: { descriptor, digest, canonical bytes }   // C
@@ -234,7 +234,7 @@ CorrectionCorpusManifest            // loom.ml.correction_corpus 1.0
                 start unplaced count,
                 start violation counts } ]
   rejected: [ { candidate root or problem, optional source, typed reason } ]
-  generator revision, corpus seed
+  generator revision, corpus seed, minimum target size
 }
 ```
 

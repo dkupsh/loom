@@ -170,7 +170,7 @@ def prepare_corpus(directory, fixture, start_directory=None):
     artifact_store = native.ArtifactStore(str(store))
     correction_replay, annealing_replay = native.Corpus.current_replay()
     common = {
-        "schema": "loom.ml.correction_corpus 1.0",
+        "schema": "loom.ml.correction_corpus 1.1",
         "config": fixture_data["config"],
         "counterpart_config": fixture_data["counterpart"],
         "environment_descriptor_version": view.identity.environment_descriptor,
@@ -178,6 +178,7 @@ def prepare_corpus(directory, fixture, start_directory=None):
         "annealing_replay_descriptor": annealing_replay,
         "generator_revision": "",
         "corpus_seed": 7,
+        "minimum_target_size": 10,
         "synthetic_manifests": [],
         "rejected": [],
     }

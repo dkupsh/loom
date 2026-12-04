@@ -151,7 +151,7 @@ def corpus_config(args, work):
 
     return corpus.CorpusConfig(
         432, fabrics, lineages, corpus.native.tech_mapping_config(str(tech_profile)),
-        exact("config"), exact("counterpart"), 2,
+        exact("config"), exact("counterpart"), 10, 2,
     )
 
 
@@ -250,6 +250,16 @@ def check_graph_siblings(config, work, real, tools):
     config = replace(config, fabrics=tuple(
         replace(fabric, dimension=4, temporal_sites=4) for fabric in config.fabrics
     ))
+    # On these Fabrics every capacity-relative target except ForkJoin's falls
+    # below the minimum target size, so placements and size bins take the floor.
+    _, requests, _, _ = corpus._plan(replace(config, lineages=tuple(
+        replace(lineage, pairings=lineage.pairings[:1]) for lineage in config.lineages
+    )))
+    assert sorted(json.loads(identity)["target_size"] for identity in requests) == [10] * 8 + [11]
+    assert {cell.size_bin for request in requests.values() for cell in request.cells} == {4}
+    # Generation is supplied below, so lift the floor that would merge the
+    # ReductionTree pairings onto one identity.
+    config = replace(config, minimum_target_size=1)
 
     def selected(name, split):
         item = real[name]

@@ -91,9 +91,17 @@ struct FabricSpec {
   }
 };
 
+// Corpus Fabrics run from 2x2 to 32x32 resident sites. Every corpus Fabric
+// keeps at least one Spatial and one Temporal site, so the temporal site count
+// lies in [1, dimension^2 - 1]; the smallest dimension is the smallest mesh
+// that holds both.
+constexpr unsigned minimumCorpusFabricDimension = 2;
+constexpr unsigned maximumCorpusFabricDimension = 32;
+
 FabricSpec fabricSpec(unsigned dimension, unsigned variant,
                       unsigned temporalSites, unsigned expensivePermille) {
-  if (dimension < 4 || dimension > 32 || variant < 1 || variant > 4 ||
+  if (dimension < minimumCorpusFabricDimension ||
+      dimension > maximumCorpusFabricDimension || variant < 1 || variant > 4 ||
       !temporalSites || temporalSites >= dimension * dimension ||
       expensivePermille > 1000)
     throw std::invalid_argument("invalid corpus Fabric axes");
