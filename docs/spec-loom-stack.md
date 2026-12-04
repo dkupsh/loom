@@ -1023,9 +1023,9 @@ pinned dependencies:
     only at Tune's wall-clock budget, `TuneConfig.time_budget_s`, which
     correction training requires; without it, the stall can wait
     indefinitely;
-  * chunked value computation, in which GAE computes the value function over
-    consecutive parts of the batch that a connector argument supplies,
-    without gradients;
+  * GAE over recorded values, in which GAE reads the value predictions that
+    env runners recorded while acting instead of computing the value
+    function, and refuses any episode that is not terminated;
   * a configured timeout for the collectives between remote learners; and
   * a configured Ray runtime environment for remote env runners, whose
     environment variables reach a runner process before it starts, and a

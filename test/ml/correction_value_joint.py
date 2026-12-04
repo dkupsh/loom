@@ -116,7 +116,8 @@ def check_setup(priors):
             raise AssertionError("accepted training configuration without manifest priors")
     inference = CorrectionRLModule(**spaces, model_config={}, inference_only=True)
     assert set(inference.state_dict()) == {
-        f"actor.{name}" for name in inference.actor.state_dict()
+        *(f"actor.{name}" for name in inference.actor.state_dict()),
+        *(f"critic.{name}" for name in inference.critic.state_dict()),
     }
     config = cloudpickle.loads(cloudpickle.dumps({OUTCOME_PRIORS: priors}))
     return CorrectionRLModule(**spaces, model_config=config)
@@ -124,6 +125,8 @@ def check_setup(priors):
 
 def check_heads(module, batch, priors):
     acting = module.forward_exploration(batch)
+    # The acting forward records the learner's value of each observation.
+    torch.testing.assert_close(acting[Columns.VF_PREDS], module.compute_values(batch))
     with patch.object(module.actor.core, "encode", wraps=module.actor.core.encode) as encode:
         output = module.forward_train({**batch, **acting})
         pooled = output[Columns.EMBEDDINGS]
@@ -238,28 +241,81 @@ def check_targets_and_gae(module, observations):
     )
     multi_module = module.as_multi_rl_module()
     gae_module = multi_module[DEFAULT_MODULE_ID]
-    gae = GeneralAdvantageEstimation(gamma=1, lambda_=0.97)
+    gae = GeneralAdvantageEstimation(gamma=1, lambda_=0.97, recorded_values=True)
 
-    def value_targets():
+    def record():
+        # The acting forward records the critic's value of each observation.
         with torch.no_grad():
-            result = gae(rl_module=multi_module, batch={DEFAULT_MODULE_ID: batch},
-                         episodes=episodes)[DEFAULT_MODULE_ID]
-        return result[Postprocessing.VALUE_TARGETS][batch[Columns.LOSS_MASK]]
+            return gae_module.forward_exploration(_batch(tensor_rows))[Columns.VF_PREDS]
 
-    baseline = value_targets()
+    def estimate(values):
+        with torch.no_grad():
+            result = gae(rl_module=multi_module,
+                         batch={DEFAULT_MODULE_ID: {**batch, Columns.VF_PREDS: values}},
+                         episodes=episodes)[DEFAULT_MODULE_ID]
+        mask = batch[Columns.LOSS_MASK]
+        return result[Postprocessing.VALUE_TARGETS][mask], result[Postprocessing.ADVANTAGES][mask]
+
+    recorded = record()
+    baseline = estimate(recorded)
     with torch.no_grad():
         for head in gae_module.outcomes.heads.values():
             head[-1].bias.add_(50)
-    torch.testing.assert_close(value_targets(), baseline, rtol=0, atol=0)
+    assert torch.equal(record(), recorded)
     with torch.no_grad():
         gae_module.critic.network[-1].bias.add_(50)
-    assert not torch.equal(value_targets(), baseline)
+    # GAE reads the recorded values, not the learner's critic after acting.
+    torch.testing.assert_close(estimate(recorded), baseline, rtol=0, atol=0)
+    assert not torch.equal(estimate(record())[0], baseline[0])
+    # A terminated trajectory with nonuniform recorded values, against GAE
+    # computed directly: the terminal step bootstraps from zero, and the
+    # advantages are standardized over the transitions in the loss.
+    values, rewards = np.array([0.5, -0.25, 1.0]), np.array([0.2, -0.6, 1.5])
+    raw, following = np.zeros(3), 0.0
+    for t in reversed(range(3)):
+        next_value = values[t + 1] if t + 1 < 3 else 0.0
+        following = rewards[t] + next_value - values[t] + 0.97 * following
+        raw[t] = following
+    columns = {
+        Columns.VF_PREDS: torch.tensor(values, dtype=torch.float32),
+        Columns.REWARDS: torch.tensor(rewards, dtype=torch.float32),
+        Columns.TERMINATEDS: torch.tensor([False, False, True]),
+        Columns.TRUNCATEDS: torch.zeros(3, dtype=torch.bool),
+        Columns.LOSS_MASK: torch.ones(3, dtype=torch.bool),
+    }
+    with torch.no_grad():
+        result = gae(rl_module=multi_module, batch={DEFAULT_MODULE_ID: columns},
+                     episodes=[episode(feasible, 3, (0,) * 8, 0.5, terminated=True)])
+    result = result[DEFAULT_MODULE_ID]
+    torch.testing.assert_close(result[Postprocessing.VALUE_TARGETS].double(),
+                               torch.from_numpy(raw + values), rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(result[Postprocessing.ADVANTAGES].double(),
+                               torch.from_numpy((raw - raw.mean()) / raw.std()),
+                               rtol=1e-5, atol=1e-5)
+    # A recorded chunk holds no value for the observation after its last step.
+    for truncated in (False, True):
+        unfinished = episode(feasible, 1, (0,) * 8, None, truncated=truncated)
+        columns = {
+            Columns.VF_PREDS: torch.zeros(1),
+            Columns.REWARDS: torch.ones(1),
+            Columns.TERMINATEDS: torch.tensor([False]),
+            Columns.TRUNCATEDS: torch.tensor([truncated]),
+            Columns.LOSS_MASK: torch.tensor([True]),
+        }
+        try:
+            gae(rl_module=multi_module, batch={DEFAULT_MODULE_ID: columns}, episodes=[unfinished])
+        except ValueError as error:
+            assert "requires terminated episodes" in str(error)
+        else:
+            raise AssertionError("GAE over recorded values accepted an unfinished episode")
 
 
 def check_export(module):
     actor_state = module.actor.state_dict()
+    # Env runners receive the critic with the actor; the archive holds only the actor.
     assert set(module.get_state(inference_only=True)) == {
-        f"actor.{name}" for name in actor_state
+        *(f"actor.{name}" for name in actor_state),
+        *(f"critic.{name}" for name in module.critic.state_dict()),
     }
     assert any(name.startswith("outcomes.") for name in module.state_dict())
     assert any(name.startswith("critic.") for name in module.state_dict())

@@ -61,7 +61,12 @@ from loomml.env.correction import (
     VIOLATIONS,
 )
 from loomml.rllib.correction import actor as correction_actor
-from loomml.rllib.correction.connectors import WholeEpisodeLearnerGroup, whole_episode_ppo_loss
+from loomml.rllib.correction.connectors import (
+    ACTING_WEIGHTS,
+    EpisodeShortageError,
+    WholeEpisodeLearnerGroup,
+    whole_episode_ppo_loss,
+)
 from loomml.rllib.correction.curriculum import CorrectionCurriculum, CurriculumBand, CurriculumStage
 from loomml.rllib.correction.curriculum_callbacks import (
     COMPONENT_CURRICULUM,
@@ -72,10 +77,20 @@ from loomml.rllib.correction.cursors import (
     CorrectionCursorServiceError,
     CorrectionEpisodeCursors,
 )
+from loomml.rllib.correction.diagnostics import SKIPPED_UPDATES, STALE_EPISODES
 from loomml.rllib.correction.distribution import CANDIDATE_SET, CorrectionActionDistribution
-from loomml.rllib.correction.learner import PPO_LOSS_WEIGHTING, CorrectionPPOTorchLearner
+from loomml.rllib.correction.learner import (
+    PPO_LOSS_WEIGHTING,
+    CorrectionPPOTorchLearner,
+    PartialUpdateError,
+)
 from loomml.rllib.correction.module import CorrectionRLModule
-from loomml.rllib.correction.runner import CorrectionEnvRunner, CorrectionPPO, CorrectionPPOConfig
+from loomml.rllib.correction.runner import (
+    SAMPLE_SHORTAGE_RETRIES,
+    CorrectionEnvRunner,
+    CorrectionPPO,
+    CorrectionPPOConfig,
+)
 from loomml.rllib.correction import sampling
 from loomml.rllib.correction.sampling import CorrectionCurriculumBinding
 from loomml.rllib.correction.training_state import (
@@ -92,6 +107,10 @@ from loomml.train.corpus import CorrectionCorpus, CorrectionCorpusManifest, Spli
 
 
 EPISODE_INDEX = "episode_index"
+# The runners' health probe timeout in the restoration scenarios.
+PROBE_S = 2.0
+# How long a test runner holds its pings while it stands in for a restart.
+HELD_PING_S = 30 * PROBE_S
 
 
 def prepare_corpus(directory, fixture):
@@ -252,10 +271,18 @@ class Audit(RLlibCallback):
         native_env.reset = reset_observation
         native_env.step = transition
 
-    def on_episode_start(self, *, episode, **kwargs):
+    def on_episode_start(self, *, episode, env_runner, **kwargs):
         info = episode.get_infos(0)
         self.started.append((info[EPISODE_INDEX], info[ROOT_SHA256]))
         self.stages.append(episode.custom_data[EPISODE_CURRICULUM_STAGE])
+        if env_runner.__dict__.pop("install_on_episode_start", False):
+            # Stand in for a weight install that reaches the module after the
+            # sample call has started and before the episode's first action.
+            weights = env_runner.module.get_state()
+            env_runner.set_state({COMPONENT_RL_MODULE: {
+                name: weight + 1 if name.startswith("critic.") else weight
+                for name, weight in weights.items()
+            }})
 
     def on_episode_step(self, *, env_runner, rl_module, **kwargs):
         # A callback gets the sampler's module but not its rollout kernels.
@@ -441,6 +468,24 @@ def check_seal(config, directory, environment_config, other_config, binding):
     assert "waits for every sample call" in expect_refusal(
         config.copy().env_runners(sample_timeout_s=600).validate,
         sampling.CorrectionSampleTimeoutError,
+    )
+    # Without either, RLlib skips the startup sync of the learner's weights.
+    assert "must stay enabled" in expect_refusal(
+        config.copy().env_runners(
+            merge_env_runner_states=False, broadcast_env_runner_states=False
+        ).validate,
+        sampling.CorrectionWeightSyncError,
+    )
+    # Without an in-flight request, RLlib drops every weight sync.
+    assert "must be at least 1" in expect_refusal(
+        config.copy().env_runners(max_requests_in_flight_per_env_runner=0).validate,
+        sampling.CorrectionWeightSyncError,
+    )
+    # Without a window for the acknowledgement, a training step's own weight
+    # install would take every runner out of service.
+    assert "must be positive" in expect_refusal(
+        config.copy().fault_tolerance(env_runner_health_probe_timeout_s=0).validate,
+        sampling.CorrectionWeightSyncError,
     )
     expect_refusal(config.copy().environment("CartPole-v1").build_learner_group)
     unchecked_start = config.copy().rl_module(rl_module_spec=RLModuleSpec(
@@ -720,7 +765,7 @@ def check_training(scratch, native_config, other_config, binding, roots):
         check_reporting(algo, scratch / "corpus", roots[0])
         weights = algo.learner_group.get_weights()[DEFAULT_MODULE_ID]
         iteration = algo.training_iteration
-        check_failed_learner_restore(algo, checkpoint, learner_weights_digest(weights))
+        check_failed_learner_restore(algo, checkpoint)
     finally:
         algo.stop()
 
@@ -1004,12 +1049,15 @@ def check_checkpoint_authentication(algo, checkpoint):
     assert algo.training_state.provenance == provenance
 
 
-def check_failed_learner_restore(algo, checkpoint, digest):
+def check_failed_learner_restore(algo, checkpoint):
     provenance = algo.training_state.provenance
     differing = RemoteCallResults()
-    differing.add_result(1, ResultOrError(result=digest), None)
-    differing.add_result(2, ResultOrError(result="0" * 64), None)
-    # A learner group raises a learner's error and returns only results.
+    differing.add_result(1, ResultOrError(result=True), None)
+    differing.add_result(2, ResultOrError(result=CorrectionCheckpointError(
+        "restored learner weights differ from the checkpoint"
+    )), None)
+    # A learner group raises a learner's error. A learner returns its own
+    # refusal, so that a valid full restore can still recover the group.
     for learners_call, restore, reason in (
         ({"side_effect": ValueError("state shape mismatch")}, algo.warm_start_from_checkpoint,
          "state shape mismatch"),
@@ -1038,11 +1086,13 @@ def check_reporting(algo, directory, root):
 
 
 def check_partial_batch_refusal(config, storage, checkpoint, weights):
+    # The audit learner reduces across two ranks; this run trains on one.
     target = (
         config.copy()
         .env_runners(num_env_runners=2, rollout_fragment_length=2)
-        .learners(num_learners=0)
+        .learners(num_learners=0, learner_class=CorrectionPPOTorchLearner)
         .training(train_batch_size_per_learner=4)
+        .fault_tolerance(env_runner_health_probe_timeout_s=PROBE_S)
     )
     algo = CorrectionPPO(config=target, storage=storage)
     try:
@@ -1057,12 +1107,21 @@ def check_partial_batch_refusal(config, storage, checkpoint, weights):
         curriculum_state = algo.curriculum_state.get_state()
         corpus = sampling.parse_sampling_identity(config.sampling_seal).corpus_digest
         def stale_runner_weights(runner):
-            runner.set_state({WEIGHTS_SEQ_NO: 10_000})
-            return runner.module.get_state()
+            weights = runner.module.get_state()
+            runner.set_state({COMPONENT_RL_MODULE: weights, WEIGHTS_SEQ_NO: 10_000})
+            assert runner._weights_seq_no == 10_000
+            return weights
 
         before = algo.env_runner_group.foreach_env_runner(stale_runner_weights)
         algo.warm_start_from_checkpoint(checkpoint)
         after = algo.env_runner_group.foreach_env_runner(lambda runner: runner.module.get_state())
+        # The runners adopt the learners' lower sequence number with their weights.
+        learner_seq, = (result.get() for result in algo.learner_group.foreach_learner(
+            lambda learner: learner._weights_seq_no
+        ))
+        assert algo.env_runner_group.foreach_env_runner(
+            lambda runner: runner._weights_seq_no
+        ) == [learner_seq] * 2
         assert len(before) == len(after) == 2
         for old, installed in zip(before, after, strict=True):
             assert any(not np.array_equal(old[name], weight) for name, weight in installed.items())
@@ -1085,12 +1144,216 @@ def check_partial_batch_refusal(config, storage, checkpoint, weights):
         assert "use warm_start_from_checkpoint" in expect_refusal(
             lambda: algo.restore_from_path(restored_checkpoint, component=COMPONENT_LEARNER_GROUP)
         )
+        # The warm-started runners' episodes train without a skipped update.
+        trained_metric = (LEARNER_RESULTS, ALL_MODULES, NUM_ENV_STEPS_TRAINED_LIFETIME)
+        result = algo.train()
+        assert algo.metrics.peek(trained_metric) > 0
+        assert result.get(STALE_EPISODES, 0) == 0 and SKIPPED_UPDATES not in result
+
+        runners = algo.env_runner_group
+        manager = runners._worker_manager
+
+        def record_samples(runner):
+            sample = runner.sample
+            runner.sampled_with = []
+
+            def recorded(**kwargs):
+                episodes = sample(**kwargs)
+                runner.sampled_with.extend(episode.custom_data[ACTING_WEIGHTS] for episode in episodes)
+                return episodes
+
+            runner.sample = recorded
+
+        def take_samples(runner):
+            sampled, runner.sampled_with = runner.sampled_with, []
+            return runner.worker_index, sampled
+
+        def acted_with_current(digest):
+            # Which runners sampled episodes with the learners' weights.
+            return {
+                index: digest in sampled
+                for index, sampled in runners.foreach_env_runner(take_samples, healthy_only=False)
+            }
+
+        # Runners that Ray restarted after a weight sync act with their
+        # constructor weights.
+        def restarted(runner):
+            with torch.no_grad():
+                for param in runner.module.critic.parameters():
+                    param.add_(1.0)
+            runner._weights_seq_no = 0
+
+        def counts():
+            # Skipped updates and stale episodes since the last reduced
+            # iteration, whose sums read as NaN.
+            return [
+                np.nan_to_num(algo.metrics.peek(key, default=0))
+                for key in (SKIPPED_UPDATES, STALE_EPISODES)
+            ]
+
+        def train_one_step():
+            # One training step, without the restorations of RLlib's other
+            # steps in the same iteration.
+            before = counts()
+            algo.training_step()
+            return [after - previous for after, previous in zip(counts(), before)]
+
+        runners.foreach_env_runner(record_samples)
+        # An install that races a sample call leaves episodes that name no
+        # weights. The step skips its update for the shortage, installs the
+        # learners' weights and resamples.
+        def install_on_episode_start(runner):
+            runner.install_on_episode_start = True
+
+        trained = algo.metrics.peek(trained_metric)
+        runners.foreach_env_runner(install_on_episode_start)
+        result = algo.train()
+        assert result[SKIPPED_UPDATES] == 1 and result[STALE_EPISODES] > 0
+        trained, previous = algo.metrics.peek(trained_metric), trained
+        assert trained > previous
+
+        # A runner that does not acknowledge the retry's install within a
+        # health probe sits out the attempt, so no sample queues behind the
+        # install, and the other runner serves the learners.
+        def install_slowly(runner):
+            def install(*args):
+                del runner.install_learner_weights
+                sleep(2 * PROBE_S)
+                return runner.install_learner_weights(*args)
+
+            runner.install_learner_weights = install
+
+        current = algo.learner_group.weights_digest()
+        runners.foreach_env_runner(restarted)
+        runners.foreach_env_runner(install_slowly, remote_worker_ids=[1])
+        skipped, stale = train_one_step()
+        assert skipped == 1 and stale > 0
+        assert runners.healthy_env_runner_ids() == [2]
+        assert acted_with_current(current) == {1: False, 2: True}
+        trained, previous = algo.metrics.peek(trained_metric), trained
+        assert trained > previous
+        assert algo.restore_env_runners(runners) == [1]
+
+        # Runners that Ray is still restarting leave PPO nothing to sample.
+        # The retry probes them until one answers, and RLlib's restoration
+        # then syncs it without waiting on another probe of the one still
+        # restarting.
+        restarting_until = checkpoint.parent / "runner_restarted"
+
+        def restart(ready):
+            def restart_runner(runner):
+                restarted(runner)
+                runner.pings = 0
+                # The held pings release on their own deadline too, so a
+                # failing scenario cannot hold the runner and the run's
+                # shutdown.
+                released_at = monotonic() + HELD_PING_S
+
+                def ping():
+                    runner.pings += 1
+                    while not ready() and monotonic() < released_at:
+                        sleep(0.05)
+                    return "pong"
+
+                runner.ping = ping
+
+            return restart_runner
+
+        answers_at = monotonic() + 2.5 * PROBE_S
+        runners.foreach_env_runner(restart(lambda: monotonic() >= answers_at), remote_worker_ids=[2])
+        runners.foreach_env_runner(restart(restarting_until.exists), remote_worker_ids=[1])
+        for index in (1, 2):
+            manager.set_actor_state(index, healthy=False)
+        restorations = algo._counters["total_num_restored_workers"]
+        restore = algo.restore_env_runners
+        durations = []
+
+        def timed_restore(*args, **kwargs):
+            start = monotonic()
+            try:
+                return restore(*args, **kwargs)
+            finally:
+                durations.append(monotonic() - start)
+
+        current = algo.learner_group.weights_digest()
+        try:
+            with patch.object(algo, "restore_env_runners", timed_restore):
+                skipped, _ = train_one_step()
+        finally:
+            # The runner still restarting answers once the step has returned.
+            restarting_until.touch()
+        assert skipped == 1
+        assert algo._counters["total_num_restored_workers"] == restorations + 1
+        assert runners.healthy_env_runner_ids() == [2]
+        assert durations and all(duration < PROBE_S / 2 for duration in durations)
+        pings = dict(runners.foreach_env_runner(
+            lambda runner: (runner.worker_index, runner.pings), healthy_only=False,
+        ))
+        # The answering runner's restart outlasted a probe. The other one
+        # received the same probes and one more from RLlib's restoration,
+        # which did not wait for it.
+        assert pings[2] >= 2 and pings[1] == pings[2] + 1
+        trained, previous = algo.metrics.peek(trained_metric), trained
+        assert trained > previous
+        assert acted_with_current(current) == {1: False, 2: True}
+        assert algo.restore_env_runners(runners) == [1]
+
+        # Without an install that reaches the restarted runners, the step
+        # raises the shortage after its retries.
+        runners.foreach_env_runner(restarted)
+        skipped, _ = counts()
+        with patch.object(
+            algo, "_install_learner_weights",
+            side_effect=lambda **kwargs: set(runners.healthy_env_runner_ids()),
+        ) as install:
+            assert f"after {SAMPLE_SHORTAGE_RETRIES} runner restorations" in expect_refusal(
+                algo.train, EpisodeShortageError
+            )
+        assert install.call_count == SAMPLE_SHORTAGE_RETRIES
+        assert counts()[0] - skipped == SAMPLE_SHORTAGE_RETRIES + 1
+        assert algo.metrics.peek(trained_metric) == trained
+    finally:
+        algo.stop()
+
+    # Without Ray's restarts, runners that missed an install acknowledgement
+    # are still alive, and the next retry's probes bring them back.
+    algo = CorrectionPPO(
+        config=target.copy().fault_tolerance(restart_failed_env_runners=False), storage=storage,
+    )
+    try:
+        runners = algo.env_runner_group
+        runners.foreach_env_runner(restarted)
+        runners.foreach_env_runner(install_slowly)
+        skipped, stale = train_one_step()
+        assert skipped == 2 and stale > 0
+        assert algo.metrics.peek(trained_metric) > 0
     finally:
         algo.stop()
 
     algo = CorrectionPPO(config=target, storage=storage)
     try:
         assert algo.episode_cursors.get_state()["next_indices"] == [0, 0]
+        # A learner holding a partial update has no checkpoint. Only a full
+        # verified restore replaces its state, after which it saves again.
+        def hold_partial_update(learner):
+            learner._partial_update = "RuntimeError: injected after an optimizer step"
+
+        algo.learner_group.foreach_learner(hold_partial_update)
+        refused = checkpoint.parent / "partial_update_checkpoint"
+        assert "injected after an optimizer step" in expect_refusal(
+            lambda: algo.save_to_path(refused), PartialUpdateError
+        )
+        assert not refused.exists()
+        # A warm start keeps the partial update's optimizer state, so it
+        # refuses before installing any weights.
+        def module_digest(learner):
+            return learner_weights_digest(learner.module[DEFAULT_MODULE_ID].unwrapped().state_dict())
+
+        held = [result.get() for result in algo.learner_group.foreach_learner(module_digest)]
+        assert "partial update" in expect_refusal(
+            lambda: algo.warm_start_from_checkpoint(restored_checkpoint), CorrectionCheckpointError
+        )
+        assert [result.get() for result in algo.learner_group.foreach_learner(module_digest)] == held
         algo.restore_from_path(restored_checkpoint)
         assert algo.training_state.provenance.chain == chain
 

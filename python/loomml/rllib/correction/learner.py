@@ -10,8 +10,9 @@ from ray.rllib.algorithms.ppo.ppo import (
     LEARNER_RESULTS_KL_KEY,
 )
 from ray.rllib.algorithms.ppo.torch.ppo_torch_learner import PPOTorchLearner
-from ray.rllib.core import DEFAULT_AGENT_ID, DEFAULT_MODULE_ID
+from ray.rllib.core import COMPONENT_OPTIMIZER, DEFAULT_AGENT_ID, DEFAULT_MODULE_ID
 from ray.rllib.core.columns import Columns
+from ray.rllib.core.learner.training_data import TrainingData
 from ray.rllib.policy.sample_batch import MultiAgentBatch, SampleBatch
 from ray.rllib.utils.metrics import NUM_AGENT_STEPS_TRAINED, NUM_AGENT_STEPS_TRAINED_LIFETIME
 from torch.nn import functional as F
@@ -26,19 +27,27 @@ from .memory import (
     LEARNER_MEMORY,
     LearnerMemoryError,
     NODE_COLUMN,
-    LearnerPass,
     configure_learner_allocator,
     graph_size,
     select_rows,
 )
 from .outcome_targets import COUNT_CHANNELS, OUTCOME_TARGETS, OutcomeChannel
 from .sampling import require_sampling_source
+from .training_state import (
+    CorrectionCheckpointError,
+    learner_weights_digest,
+    optimizer_state_digest,
+)
 
 
 _FAST_LEARNING_RATE_MULTIPLIER = 10
 _KL_COEFFICIENT_FLOOR = 0.2
 _QUALITY = OutcomeChannel.QUALITY
 PPO_LOSS_WEIGHTING = "correction_ppo_loss_weighting"
+
+
+class PartialUpdateError(RuntimeError):
+    """An earlier update failed after an optimizer step, so the learner holds a partial update."""
 
 
 def validate_training_inputs(config):
@@ -172,6 +181,8 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
         self._minibatch_counts = None
         self._minibatch_scale = None
         self._summed = {}
+        self._stepped = False
+        self._partial_update = None
 
     def build(self):
         validate_training_inputs(self.config)
@@ -182,6 +193,58 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
         for module_id in self.module.keys():
             self.curr_kl_coeffs_per_module[module_id]
             self.entropy_coeff_schedulers_per_module[module_id]
+
+    def _require_complete_update(self):
+        if self._partial_update is not None:
+            raise PartialUpdateError(
+                f"the learner holds a partial update after {self._partial_update}; "
+                "restore the run from its last checkpoint"
+            )
+
+    def get_state(self, *args, **kwargs):
+        # A checkpoint of a partial update would resume from it.
+        self._require_complete_update()
+        return super().get_state(*args, **kwargs)
+
+
+    def install_checkpoint(self, state, weights, weights_digest):
+        """Install verified checkpoint weights, with the learner state of a full restore.
+
+        A full restore adopts the checkpoint's weights sequence number and a
+        warm start keeps the learner's; the algorithm then installs the weights
+        with that number on every runner, so RLlib's later syncs reach them. A
+        warm start keeps the optimizer state of a partial update, so it refuses
+        one before changing anything. A full restore replaces a partial update
+        once every check has passed.
+        """
+        if state is None:
+            self._require_complete_update()
+        else:
+            saved = state[COMPONENT_OPTIMIZER]
+            if saved.keys() != self._named_optimizers.keys():
+                raise CorrectionCheckpointError("checkpoint optimizer names differ from the live learner")
+            for name, entry in saved.items():
+                if entry["module_id"] != self._optimizer_name_to_module.get(name):
+                    raise CorrectionCheckpointError(f"checkpoint optimizer {name!r} has a different module")
+            expected = {name: optimizer_state_digest(entry["state"]) for name, entry in saved.items()}
+            registrations = {
+                module_id: tuple(names) for module_id, names in self._module_optimizers.items()
+            }
+            # RLlib's own rule, which keeps the module of a state whose
+            # weights sequence number is not above the learner's.
+            super().set_state(state)
+            if registrations != {
+                module_id: tuple(names) for module_id, names in self._module_optimizers.items()
+            }:
+                raise CorrectionCheckpointError("restoring optimizer state changed learner registrations")
+            for name, digest in expected.items():
+                if optimizer_state_digest(self._named_optimizers[name].state_dict()) != digest:
+                    raise CorrectionCheckpointError(f"restored optimizer {name!r} differs from the checkpoint")
+        module = self.module[DEFAULT_MODULE_ID].unwrapped()
+        module.set_state(weights)
+        if learner_weights_digest(module.state_dict()) != weights_digest:
+            raise CorrectionCheckpointError("restored learner weights differ from the checkpoint")
+        self._partial_update = None
 
     def _get_optimizer_state(self):
         # Keep the dtype and shape of every buffer, including Adam's scalar step tensor.
@@ -224,21 +287,33 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
             )
         if batch is not None or not has_episodes:
             raise ValueError("correction learner updates require sampled episodes")
+        self._require_complete_update()
+        if training_data is None:
+            training_data = TrainingData(episodes=episodes, episodes_refs=episodes_refs)
+        training_data.validate()
+        training_data.solve_refs()
+        # Admit every row before RLlib starts the update, so a refused update
+        # leaves the learner unchanged, its weights sequence number included.
+        LEARNER_MEMORY.admit(training_data.episodes, self._device, self._named_optimizers.values())
         device = self._device
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
-        result = super().update(
-            episodes=episodes,
-            episodes_refs=episodes_refs,
-            training_data=training_data,
-            timesteps=timesteps,
-            num_total_minibatches=num_total_minibatches,
-            num_epochs=num_epochs,
-            minibatch_size=minibatch_size,
-            shuffle_batch_per_epoch=shuffle_batch_per_epoch,
-            return_state=return_state,
-            _no_metrics_reduce=True,
-        )
+        self._stepped = False
+        try:
+            result = super().update(
+                training_data=training_data,
+                timesteps=timesteps,
+                num_total_minibatches=num_total_minibatches,
+                num_epochs=num_epochs,
+                minibatch_size=minibatch_size,
+                shuffle_batch_per_epoch=shuffle_batch_per_epoch,
+                return_state=return_state,
+                _no_metrics_reduce=True,
+            )
+        except BaseException as error:
+            if self._stepped:
+                self._partial_update = f"{type(error).__name__}: {error}"
+            raise
         log_memory(
             self.metrics, key=DEFAULT_MODULE_ID,
             gpu_bytes=torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None,
@@ -267,15 +342,14 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
         # A rank with only padding still runs one masked row, so that it
         # reduces its gradients with the other ranks.
         rows = data[Columns.LOSS_MASK].nonzero().flatten().tolist() or [0]
-        # RLlib raises a refusal on every learner before its next collective.
         parts = LEARNER_MEMORY.partition(
-            data[Columns.OBS], rows, LearnerPass.TRAINING, self._device
+            data[Columns.OBS], rows, self._device, self._named_optimizers.values()
         )
         self._minibatch_rows = int(data[Columns.LOSS_MASK].sum())
         self._minibatch_counts = minibatch_counts(data, self._device)
         self._minibatch_scale = None
         self._outcome_gradients.pop(module_id, None)
-        return [{module_id: select_rows(data, part, None)} for part in parts]
+        return [{module_id: select_rows(data, part)} for part in parts]
 
     def minibatch_sums(self):
         return [self._minibatch_counts]
@@ -313,6 +387,15 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
                 "ran out of device memory"
             )
         return super().micro_batch_error(error, micro_batch)
+
+    def apply_gradients(self, gradients_dict):
+        self._stepped = True
+        super().apply_gradients(gradients_dict)
+        # Release the step's gradients before the next forward pass. Across
+        # learners they are views of one reduced buffer, which a replaced
+        # encoder gradient would otherwise keep alive beside its replacement.
+        for optimizer in self._named_optimizers.values():
+            optimizer.zero_grad(set_to_none=True)
 
     def configure_optimizers_for_module(self, module_id, config=None):
         validate_training_inputs(config)

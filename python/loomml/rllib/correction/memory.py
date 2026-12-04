@@ -4,13 +4,10 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from math import ceil
-from enum import Enum
-from types import MappingProxyType
 
 import numpy as np
 import psutil
 import torch
-from ray.rllib.core.columns import Columns
 from ray.rllib.utils.spaces import graph_space_utils
 from ray.rllib.utils.spaces.ragged import RaggedBatch
 
@@ -26,21 +23,14 @@ ARC_COLUMN = "arc_source"
 
 
 class LearnerMemoryError(MemoryError):
-    """One graph row needs more device memory than a learner pass can use."""
-
-
-class LearnerPass(Enum):
-    """A learner computation whose device memory grows with its rows."""
-
-    # GAE's value computation over the whole batch, without gradients.
-    VALUE = "value"
-    # The training forward, the outcome-channel VJPs, and the PPO backward.
-    TRAINING = "training"
+    """One graph row needs more device memory than a training pass can use."""
 
 
 @dataclass(frozen=True)
 class RowMemory:
-    """Peak device bytes that one row adds to a pass, linear in its graph."""
+    """Peak device bytes that one row adds to a training pass, linear in its
+    graph. A training pass is one micro-batch's forward, outcome-channel VJPs,
+    and PPO backward."""
 
     node_bytes: float
     arc_bytes: float
@@ -51,16 +41,20 @@ class RowMemory:
 
 @dataclass(frozen=True)
 class LearnerMemoryBudget:
-    """Partition rows into passes that fit the learner's device.
+    """Admit and partition rows into training passes that fit the learner's device.
 
     The learner's CUDA allocator may reserve at most `device_fraction` of the
     device; beyond it, the allocator releases its cached segments before it
-    reserves more. A pass plans for `planned_fraction` of the device, less
-    what the learner already holds. A row above that plan runs alone if it
-    fits the allocator's limit. A row that does not is a `LearnerMemoryError`.
+    reserves more. The learner holds what is allocated now plus the bytes of
+    the update's parameter state that do not exist yet: each trainable
+    parameter's gradient and Adam moments. Admission refuses an update's episodes with a
+    row above the allocator's limit, less what the learner holds, as a
+    `LearnerMemoryError`, before the update starts. A pass plans for
+    `planned_fraction` of the device, less what the learner holds; an
+    admitted row above that plan runs alone.
     """
 
-    rows: MappingProxyType
+    row: RowMemory
     planned_fraction: float
     device_fraction: float
 
@@ -69,26 +63,34 @@ class LearnerMemoryBudget:
         if _device_capacity(device) is not None:
             torch.cuda.set_per_process_memory_fraction(self.device_fraction, device)
 
-    def admit(self, observations, device):
-        """Refuse rows that no pass of either kind can hold on the device."""
-        capacity = _device_capacity(device)
+    def admit(self, episodes, device, optimizers):
+        """Refuse episodes with a row that no training pass of their update can hold."""
+        capacity = _update_capacity(device, optimizers)
         if capacity is None:
             return
-        rows = range(len(observations[NODE_COLUMN]))
-        for learner_pass in LearnerPass:
-            self._check(observations, rows, learner_pass, capacity)
+        total, held = capacity
+        limit = self.device_fraction * total - held
+        for episode in episodes:
+            for nodes, arcs in episode_graph_sizes(episode):
+                size = self.row.row_bytes(nodes, arcs)
+                if size > limit:
+                    raise LearnerMemoryError(
+                        f"a training pass over a row of {nodes} graph nodes and {arcs} arcs "
+                        f"needs {size:.0f} bytes, but the learner allocator has {limit:.0f} "
+                        "bytes left beside the update's parameter gradients and optimizer state"
+                    )
 
-    def partition(self, observations, rows, learner_pass, device):
-        """Split `rows`, in order, into consecutive parts for one pass each."""
+    def partition(self, observations, rows, device, optimizers):
+        """Split admitted `rows`, in order, into consecutive parts for one pass each."""
         rows = list(rows)
-        capacity = _device_capacity(device)
+        capacity = _update_capacity(device, optimizers)
         if capacity is None:
             return [rows]
-        sizes = self._check(observations, rows, learner_pass, capacity)
         total, held = capacity
         planned = self.planned_fraction * total - held
         parts, part, used = [], [], 0.0
-        for row, size in zip(rows, sizes, strict=True):
+        for row in rows:
+            size = row_bytes(observations, row, self.row)
             if part and used + size > planned:
                 parts.append(part)
                 part, used = [], 0.0
@@ -97,18 +99,40 @@ class LearnerMemoryBudget:
         parts.append(part)
         return parts
 
-    def _check(self, observations, rows, learner_pass, capacity):
-        total, held = capacity
-        limit = self.device_fraction * total - held
-        sizes = [row_bytes(observations, row, self.rows[learner_pass]) for row in rows]
-        for row, size in zip(rows, sizes, strict=True):
-            if size > limit:
-                raise LearnerMemoryError(
-                    f"a {learner_pass.value} pass over row {row} "
-                    f"({graph_size(observations, [row])}) needs {size:.0f} bytes, "
-                    f"but the learner allocator has {limit:.0f} bytes left"
+
+# Adam keeps two moments in each trainable parameter's shape and dtype.
+_ADAM_MOMENTS = ("exp_avg", "exp_avg_sq")
+
+
+def unallocated_update_bytes(optimizers):
+    """The bytes of an update's parameter state that do not exist yet.
+
+    Each trainable parameter holds a gradient while a minibatch computes,
+    until the learner releases it after the minibatch's step, and keeps its
+    Adam moments from its first step on. What already exists counts as
+    allocated.
+    """
+    pending = 0
+    for optimizer in optimizers:
+        for group in optimizer.param_groups:
+            for param in group["params"]:
+                if not param.requires_grad:
+                    continue
+                size = param.numel() * param.element_size()
+                state = optimizer.state.get(param, {})
+                pending += size * (
+                    (param.grad is None) + sum(moment not in state for moment in _ADAM_MOMENTS)
                 )
-        return sizes
+    return pending
+
+
+def _update_capacity(device, optimizers):
+    """The device's total bytes and those an update holds, if the device is bounded."""
+    capacity = _device_capacity(device)
+    if capacity is None:
+        return None
+    total, allocated = capacity
+    return total, allocated + unallocated_update_bytes(optimizers)
 
 
 def row_bytes(observations, row, cost):
@@ -130,16 +154,13 @@ def _device_capacity(device):
     return total, torch.cuda.memory_allocated(device)
 
 
-# Least-squares fits of the peak bytes per row on an RTX 4090, over rows of
+# A least-squares fit of the peak bytes per row on an RTX 4090, over rows of
 # 104k to 427k graph nodes up to the largest Train size class (32x32
-# Fabric), scaled up so that no measured row exceeds its model. One training
-# row of the largest graphs exceeds the plan and runs alone. Without the
-# allocator limit, its passes fragment the reserve above 90% of the device.
+# Fabric), scaled up so that no measured row exceeds its model. One row of
+# the largest graphs exceeds the plan and runs alone. Without the allocator
+# limit, its passes fragment the reserve above 90% of the device.
 LEARNER_MEMORY = LearnerMemoryBudget(
-    rows=MappingProxyType({
-        LearnerPass.VALUE: RowMemory(node_bytes=3920.0, arc_bytes=1650.0),
-        LearnerPass.TRAINING: RowMemory(node_bytes=21700.0, arc_bytes=7650.0),
-    }),
+    row=RowMemory(node_bytes=21700.0, arc_bytes=7650.0),
     planned_fraction=0.8,
     device_fraction=0.88,
 )
@@ -239,7 +260,7 @@ def collective_timeout_s(minibatch_size):
     """The learner process-group timeout for minibatches of this size.
 
     Between two collectives a learner computes at most one minibatch, or
-    GAE's value passes over its shard, which take less. Work-balanced shards
+    its shard's connectors, which take less. Work-balanced shards
     and shuffled minibatches keep the learners close, but a minibatch drawn
     entirely from the largest Train graphs bounds a peer's wait. Twice its
     measured time leaves room for host contention.
@@ -247,13 +268,16 @@ def collective_timeout_s(minibatch_size):
     return ceil(2 * minibatch_size * _LARGEST_TRAINING_SECONDS_PER_ROW)
 
 
+def episode_graph_sizes(episode):
+    """Yield the graph nodes and arcs of each of an episode's rows."""
+    for t in range(len(episode)):
+        observation = episode.get_observations(t)
+        yield len(observation[NODE_COLUMN]), len(observation[ARC_COLUMN])
+
+
 def episode_work(episode):
     """Estimate an episode's training work by its rows' modeled pass bytes."""
-    cost = LEARNER_MEMORY.rows[LearnerPass.TRAINING]
-    return sum(
-        cost.row_bytes(len(observation[NODE_COLUMN]), len(observation[ARC_COLUMN]))
-        for observation in (episode.get_observations(t) for t in range(len(episode)))
-    )
+    return sum(LEARNER_MEMORY.row.row_bytes(*sizes) for sizes in episode_graph_sizes(episode))
 
 
 def configure_learner_allocator():
@@ -268,37 +292,18 @@ def configure_learner_allocator():
     os.environ[ALLOCATOR_ENVIRONMENT] = ALLOCATOR_SETTING
 
 
-def select_rows(batch, rows, device):
-    """Copy the given rows of a column batch to `device`, if one is given."""
+def select_rows(batch, rows):
+    """Select the given rows of a host column batch."""
     index = torch.as_tensor(rows, dtype=torch.long)
-
-    def place(tensor):
-        return tensor if device is None else tensor.to(device)
 
     def select(column):
         if column is None:
             return None
         if isinstance(column, RaggedBatch):
-            return column[rows].map(place)
-        return place(column[index.to(column.device)])
+            return column[rows]
+        return column[index]
 
     return {key: graph_space_utils.map_structure(select, value) for key, value in batch.items()}
-
-
-class ValueBatches:
-    """Split GAE's value computation into passes that fit the learner device."""
-
-    def __init__(self, device, budget=LEARNER_MEMORY):
-        self.device = device
-        self.budget = budget
-        self.current = None
-
-    def __call__(self, batch):
-        observations = batch[Columns.OBS]
-        rows = range(len(observations[NODE_COLUMN]))
-        for part in self.budget.partition(observations, rows, LearnerPass.VALUE, self.device):
-            self.current = graph_size(observations, part)
-            yield select_rows({Columns.OBS: observations}, part, self.device)
 
 
 @dataclass(frozen=True)

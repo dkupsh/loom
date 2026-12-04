@@ -402,7 +402,10 @@ Recipe fields are RLlib PPO settings, except the one marked as an extension:
 The KL floor is applied after RLlib's own coefficient update, and only bounds
 it from below. The recipe validates `gamma` and the online sampler input
 before training. A learner update accepts sampled episodes through the
-learner connector. The recipe uses RLlib's `lr` setting and rejects PyTorch
+learner connector. Training reaches the learners only through the learner
+group's `update`, which owns the episode checks, the stale-episode filter,
+and the host-memory admission; a learner's own `update` is internal to the
+group. The recipe uses RLlib's `lr` setting and rejects PyTorch
 learning-rate scheduler overrides before startup.
 
 The action distribution's `kl` is the chain-rule sum along the taken action's
@@ -418,7 +421,8 @@ encoder:
 
 * **Scalar critic.** It owns the value trunk and its readout, reads the
   encoder output through a stop-gradient, and is the only value that enters
-  GAE.
+  GAE. Env runners record its value of each observation they act on, and
+  GAE reads those recorded values.
 * **Outcome heads.** These predict the terminal outcome in the same three
   violation groups as the shaping potential, plus quality:
   * **overuse:** the `CapacityOveruse` count;
@@ -458,7 +462,10 @@ head's bias is the fixed value `1/2`.
 
 Training module setup requires priors computed from the admitted Train
 manifest. Each start row must carry the exact Mapping violation registry keys.
-Inference-only modules construct the actor without the training heads.
+Inference-only modules, which env runners hold, construct the actor and the
+scalar critic without the outcome heads. The critic's initialization there
+draws from an isolated random stream, because weight synchronization always
+replaces it, so a seeded runner samples the same actions as without it.
 
 ### Gradient Channels
 
@@ -520,36 +527,44 @@ initial rate and when its schedule advances.
 A recipe minibatch of the largest Train graphs does not fit a learner
 device at once, so the learner declares that it accumulates gradients and
 computes the minibatch in micro-batches through the fork's gradient
-accumulation and chunked value computation. The learner
-batch stays in host memory. Only the rows of one pass are on the device.
+accumulation. The learner batch stays in host memory. Only the rows of one
+pass are on the device.
 
 The learner memory budget, `LEARNER_MEMORY`, owns the device plan. It holds
-a measured linear model of the peak device bytes that one row adds to each
+a measured linear model of the peak device bytes that one row adds to a
 pass, per graph node and per graph arc, the fraction of device memory a pass
 plans to use, and the fraction the learner's CUDA allocator may reserve.
 Beyond that limit the allocator releases its cached segments before it
 reserves more, which keeps fragmentation from growing the reserve across
-passes. The passes are:
+passes. A pass is one micro-batch's forward pass, outcome-channel
+vector-Jacobian products, and PPO backward pass. GAE needs no pass: it reads
+the critic values that the env runners recorded.
 
-* **Value pass.** GAE computes the critic's values over consecutive parts of
-  the batch, without gradients, and concatenates them.
-* **Training pass.** One micro-batch's forward pass, outcome-channel
-  vector-Jacobian products, and PPO backward pass.
-
-The budget splits rows in order into parts whose modeled bytes fit the
-planned fraction, less what the learner already holds. Small rows share a
-part. A row above the plan runs alone. A row whose modeled bytes exceed the
-allocator's limit, less what the learner holds, is a `LearnerMemoryError`.
-The learner admits every row of its batch for both passes before the first
-value pass, and checks each minibatch's partition before its first
-micro-batch. A learner without a CUDA device computes a minibatch at once.
+What the learner holds is its allocated device memory plus the bytes of
+its parameter state that do not exist yet: each trainable parameter's
+gradient and Adam moments. The moments persist from their first step; a
+gradient lives while a minibatch computes, and the learner releases every
+gradient after the minibatch's optimizer step, before the next forward
+pass. Distributed learners reduce gradients into one buffer whose views
+become the parameters' gradients; the release frees it with them, even
+after the outcome projection has replaced the encoder's gradients. Counting
+this state before it exists, and as allocated once it does, keeps what the
+learner holds from growing during the update. Before RLlib starts an
+update, the learner admits every row of its episodes: a row whose modeled
+bytes exceed the allocator's limit, less what the learner holds, is a
+`LearnerMemoryError`, and the refused update leaves the learner unchanged,
+including its weights sequence number and learning rates.
+Each minibatch's partition then splits its admitted rows in order into
+parts whose modeled bytes fit the planned fraction, less what the learner
+holds. Small rows share a part. A row above the plan runs alone. A learner
+without a CUDA device computes a minibatch at once.
 Micro-batches hold only real transitions; padding rows contribute no loss
 and are never computed, except one masked row on a rank that holds only
 padding, so that its distributed gradient reduction still runs.
 
-The learner's own steps run no collectives: the connectors, including the
-value passes and the epoch padding, and the micro-batch, loss, and
-postprocessing hooks are rank-local. The minibatch counts, the KL, and the
+The learner's own steps run no collectives: the admission, the
+connectors, including GAE and the epoch padding, and the micro-batch, loss,
+and postprocessing hooks are rank-local. The minibatch counts, the KL, and the
 outcome-channel gradients are summed by the fork's sum hooks. The learner
 group sends every remote learner the same padded row count, so their
 epochs hold equal numbers of minibatches.
@@ -559,11 +574,18 @@ supervises every synchronous call to its remote learners: startup and the
 process-group setup, the build, the update, state and weight transfers,
 module changes, and checkpoint saves and restores. On the first failure it
 kills every learner, so no peer waits in a collective, and raises the
-failing learner's error: a refused admission or partition, a failed value
-or training pass, or any other error. A runtime device out-of-memory error
-in a pass becomes a `LearnerMemoryError` that names its pass and the rows,
-graph nodes, and arcs it held. The failure is terminal for the learner
-group and fails the training run. The run resumes from its last checkpoint
+failing learner's error: a refused admission, a failed training pass, or
+any other error. A runtime device out-of-memory error in a pass becomes a
+`LearnerMemoryError` that names its pass and the rows, graph nodes, and
+arcs it held; unlike a refused admission, it can follow the optimizer steps
+of earlier minibatches. The failure is terminal for the learner
+group and fails the training run. A local learner whose update fails after
+an optimizer step holds a partial update, which the iteration's weight
+sync never sent to the env runners; every later update of that learner,
+and every read of its state, including a checkpoint save, raises a
+`PartialUpdateError`. Only a full verified checkpoint restore replaces the
+partial update; a warm start keeps its optimizer state and is refused
+before it changes the learner. The run resumes from its last checkpoint
 through `restore_correction_tuner`, as in [Checkpoints](#checkpoints); each
 restored learner owns its optimizer state. The correction learner refuses
 asynchronous updates and learner calls with a timeout or returning object
@@ -819,6 +841,9 @@ When acting, the env runner's RLModule scores anchors, samples one, obtains
 that anchor's candidate set from `loomml._core` on the observation copy, and
 samples its value, as the contract's
 [Module Interface](spec-ml-correction-policy.md#module-interface) defines.
+It also records, under RLlib's value-prediction column, the scalar critic's
+value of the observation, read from the same encoding. The action path does
+not read it.
 The env-runner connector records in the episode, at contract widths, the
 taken anchor's candidate set and the behavior policy's distribution inputs:
 its anchor logits and the taken anchor's masked value logits. These are
@@ -841,8 +866,149 @@ the manifests, roots, and artifact store and must be accessible to Tune drivers
 and workers. A fresh driver verifies that source before Tune placement and
 caches the verified identity and location. The correction learner checks the
 seal during construction, before Torch selects its device. RLlib reports the
-identity under `correction_sampling_identity` and synchronizes weights to env
-runners after each update.
+identity under `correction_sampling_identity` and synchronizes the actor and
+critic weights to env runners after each update, and at startup, restore,
+warm start, and runner recreation, before the runners sample again. Every
+sample call runs between two synchronizations and collects only episodes
+that it starts, so the recorded values come from exactly the weights that
+the next update starts from. A lagged runner would record stale values.
+RLlib's startup synchronization runs only while env runner states merge or
+broadcast. Each synchronization is an asynchronous `set_state` request per
+runner, which RLlib issues after collecting the runner's finished requests
+and drops at the runner's in-flight request limit. Correction PPO refuses,
+with a `CorrectionWeightSyncError`, a configuration that disables both state
+merging and broadcasting, sets `max_requests_in_flight_per_env_runner`
+below 1, or sets `env_runner_health_probe_timeout_s` to zero or below, which
+is the window in which a runner acknowledges a training step's own weight
+install. Every runner then receives each synchronization: its previous
+`set_state` finished before the sample call it has since returned, and its
+next sample call follows the new one in the actor's call order.
+
+Ray can still restart a runner under the same handle after a
+synchronization and before its next sample call. RLlib's actor manager has
+seen no failed request, so it does not restore that runner, which acts
+with its constructor weights until the next synchronization. The learners
+therefore accept episodes by the content of the weights that acted them.
+A runner's acting state changes only through weight installs: the
+synchronizations above, the restoration sync, and the training step's own
+install. Callbacks must not change module or connector state. At the start
+and the end of each sample call a runner hashes its module's state; a
+sample call collects only episodes that it starts. When both digests agree,
+the runner stamps every episode the call collects with that digest under
+the episode's `correction_acting_weights` custom data. Otherwise an install
+reached the module during the call, and the runner stamps the episodes with
+no digest, which matches no weights, so the learners drop them as stale.
+The two digests detect an install that races a sample call. They do not
+guard against arbitrary in-process mutation: a change that is made and
+undone within one call leaves them equal. The digest is
+`learner_weights_digest` of the module's inference-only state: the names,
+dtypes, shapes, and bytes of the actor and critic tensors, in name order.
+A runner's module holds exactly the learner module's inference-only state,
+so both sides hash the same tensors. RLlib's `weights_seq_no` keeps only
+its role in RLlib's own weight sync.
+
+The learner group's `weights_digest` is the one query for the digest of
+the weights that every learner holds. Before sharding a batch, the group
+reads it once and keeps only the episodes stamped with it. It counts the rest under `correction_stale_episodes`; the group is
+that counter's only owner. An episode thus trains only against the weights
+that produced its recorded critic values, whatever changed the learners'
+weights since: an update, a checkpoint restore or warm start, RLlib's
+`set_weights`, `restore_from_path`, or `load_module_state`, a module
+change, or a failed install that left part of a state behind. A restarted
+runner's episodes are dropped, and the update's weight sync repairs the
+runner. The digest costs one copy of the 2.8 MB inference-only state to
+the host and about 4 ms of hashing on a CPU, once per update on each
+learner and twice per sample call on each runner. Fewer current episodes
+than learners, at least one with a local learner, is a shortage, whatever
+its cause: dropped stale episodes, a sampled batch that was already short,
+or an empty one. The group raises an `EpisodeShortageError` before any
+learner starts. PPO returns without an update when no runner returns an
+episode, and the training step treats a step that did not advance the
+learners' weights sequence number, which every update advances, as the
+same shortage.
+
+The verified checkpoint restore and warm start install through each
+learner's `install_checkpoint`, which checks the optimizer state of a full
+restore and the digest of the installed weights before it clears a partial
+update. A warm start refuses a learner that holds a partial update before
+changing anything. A full restore adopts the checkpoint's weights sequence
+number and a warm start keeps the learner's; both then install the weights
+with that number on every runner and wait for it, so that RLlib's later
+syncs, which install a state only above a runner's number, reach the
+runners.
+
+On a shortage the training step skips its update and counts it under
+`correction_skipped_updates`. It then restores the sampling runners and
+samples again, up to `SAMPLE_SHORTAGE_RETRIES` times; a shortage after the
+last retry fails the step with `EpisodeShortageError`, and the run resumes
+from its last checkpoint through `restore_correction_tuner`. Restoration
+has three parts. First, while fewer healthy runners remain than the
+learners need, at least one and no more than the configured runners, it
+pings the runners out of service until enough answer, none can still
+answer, or `env_runner_restore_timeout_s` passes, and marks each runner
+that answers healthy. A runner is out of service while Ray restarts it, or
+after it missed an earlier retry's install acknowledgement, which the
+probes recover whether or not Ray restarts failed runners. Each ping waits
+at most the lesser of `env_runner_health_probe_timeout_s` and the time
+left. A ping to a runner that died for good fails at once, and a runner
+that Ray is still restarting, which can include the
+`delay_between_env_runner_restarts_s` pause of a runner whose call raised,
+answers once it is back. Second, RLlib's own restoration, which also runs
+before every training step, brings each runner that answered back with the
+learners' state and fires the recreation callbacks. The fork's
+`restore_env_runners` takes the probe timeout, and the retry passes zero,
+so its restoration probes no runner again, and the wait stays within the
+restore timeout. Third, the step installs the learners' weights and
+sequence number on every healthy runner and waits up to
+`env_runner_health_probe_timeout_s` for each runner's acknowledgement.
+RLlib's own weight sync is asynchronous and drops a request behind one
+still in flight, so it cannot repair a runner that Ray restarted while
+RLlib still counts it healthy; the blocking install does, and the runner's
+next sample call follows it. A runner that does not acknowledge the
+install in time may still be installing, and a sample call would queue
+behind it, so the step marks it out of service for the attempt; the next
+retry's probes, or RLlib's restoration before the next step, bring it back. Too few runners left to serve the
+learners is then a shortage of the resample like any other. The first
+retry thus repairs a runner that Ray restarted after the last
+synchronization. The second covers a runner that fails during the first
+resample, or a restart that outlasts the timeout. A shortage that outlasts
+both is persistent.
+
+A skipped attempt still consumed its samples. Its sampling metrics count
+once, stale rows included, so `num_env_steps_sampled_lifetime` counts
+every attempt. PPO passes that count to the learners as their timesteps,
+so the learning-rate warmup and the entropy schedule advance through
+skipped attempts as through trained ones. Its episode identifiers stay
+reserved. Each runner recorded the curriculum outcome of every eligible
+episode when the episode ended, before the learner group filtered the
+batch, so a stale completion can advance the stage and the episode
+cursors, and a later checkpoint keeps that progress. The attempt's current
+episodes are discarded and never reach a later attempt. A training step
+returns only after an update, and RLlib and Tune evaluate stop criteria
+only after the step returns, so a run that stops on sampled steps never
+ends on a skipped attempt. It may end with more sampled than trained
+steps. Sampled steps keep counting skipped attempts because they measure
+consumed episodes, which the cursors and the curriculum record too;
+excluding them would make the metric disagree with that state.
+
+A sampler other than RLlib's synchronous one, such as continuous sampling
+that keeps runner calls in flight, composes with these rules through the
+learner group and the training step. At the start of an attempt it reads
+the learners' digest from the group's `weights_digest`, and an episode is
+current when its stamp equals it.
+Its row quota counts only rows of current episodes, while the sampling
+metrics of every returned call count once, as above. A runner whose call
+returns a stale episode receives no further calls in that attempt; the
+sampler keeps issuing to the other runners and counting their current
+rows. When the quota is met or no runner is left to issue to, and every
+call in flight has returned or failed, it hands every returned episode,
+stale ones included, to the learner group, as RLlib's synchronous sampler
+returns when no runner is healthy. The group drops and counts the stale
+episodes, and its shortage rule decides, so an update may train on fewer
+rows than the quota, as a synchronous attempt does after dropping stale
+episodes. A shortage, an empty batch included, takes the same skip,
+restoration, and resample path under the same `SAMPLE_SHORTAGE_RETRIES`.
+No call is in flight across a restoration's weight install.
 
 Use `loomml.rllib.correction.tuner.restore_correction_tuner` to resume a
 correction Tune experiment. This is the supported restore entry point. It
@@ -855,7 +1021,9 @@ Learners receive only complete, terminated episodes. The recipe sets RLlib's
 `batch_mode` to `complete_episodes`. The runner meets the transition quota by
 collecting whole episodes, and the LearnerGroup balances transition counts
 across learners without splitting episodes. The learner connector uses
-RLlib's terminal flags and GAE over the real transitions of each episode.
+RLlib's terminal flags and the fork's GAE over the recorded values of the
+real transitions of each episode. A terminal transition needs no value of
+the final observation.
 Outcome targets are broadcast before batching. After GAE, learners pad epochs
 to equal minibatch counts across ranks.
 Each real transition contributes once per epoch. PPO masks padding and

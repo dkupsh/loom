@@ -1,6 +1,7 @@
 """RLlib ownership and ragged batch adaptation for the correction policy."""
 
 from collections.abc import Mapping
+from contextlib import nullcontext
 from pathlib import Path
 
 import torch
@@ -102,11 +103,20 @@ class CorrectionTrainingConfigError(ValueError):
 
 
 class CorrectionRLModule(TorchRLModule, ValueFunctionAPI, InferenceOnlyAPI):
-    """Own the actor and the training-only value side."""
+    """Own the actor and the value side.
+
+    Env runners hold the actor and the scalar critic, and record the critic's
+    value of each observation they act on for GAE. Only learners hold the
+    outcome heads.
+    """
 
     def setup(self):
         table = Path(__file__).with_name(OPERATION_TABLE_FILENAME)
         self.actor = CorrectionActor(table)
+        # A runner's critic weights always arrive by weight sync. Its
+        # initialization leaves the runner's seeded sampling stream unchanged.
+        with torch.random.fork_rng(devices=[]) if self.inference_only else nullcontext():
+            self.critic = ScalarCritic()
         if self.inference_only:
             return
         config = self.model_config
@@ -115,11 +125,10 @@ class CorrectionRLModule(TorchRLModule, ValueFunctionAPI, InferenceOnlyAPI):
             raise CorrectionTrainingConfigError(
                 "correction training requires outcome_priors_from_manifest(Train manifest)"
             )
-        self.critic = ScalarCritic()
         self.outcomes = OutcomeHeads(priors)
 
     def get_non_inference_attributes(self):
-        return ["critic", "outcomes"]
+        return ["outcomes"]
 
     def get_state(self, components=None, *, not_components=None, inference_only=False, **kwargs):
         # RLlib's default conversion narrows integer buffers and floating-point
@@ -173,6 +182,10 @@ class CorrectionRLModule(TorchRLModule, ValueFunctionAPI, InferenceOnlyAPI):
             Columns.ACTIONS: actions,
             Columns.ACTION_LOGP: logp,
             Columns.ACTION_DIST_INPUTS: logits,
+            # GAE's value of this observation, read from the acting encoding.
+            Columns.VF_PREDS: self.compute_values(
+                batch, embeddings=pool_nodes(graphs, encoding.nodes)
+            ),
         }
 
     def _forward_train(self, batch, **kwargs):

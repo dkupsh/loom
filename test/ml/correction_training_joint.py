@@ -22,6 +22,7 @@ import torch
 from ray.rllib.algorithms.ppo.torch.ppo_torch_learner import PPOTorchLearner
 from ray.rllib.core import DEFAULT_MODULE_ID
 from ray.rllib.core.columns import Columns
+from ray.rllib.utils.metrics.metrics_logger import MetricsLogger
 from ray.rllib.utils.spaces import graph_space_utils
 from ray.rllib.utils.spaces.ragged import RaggedBatch
 from torch.nn import functional as F
@@ -29,6 +30,8 @@ from torch.nn import functional as F
 from correction_actor_joint import actor_cases
 from correction_learner_joint import recipe, sample_episode
 from loomml.env.correction import ACTION_SPACE, OBSERVATION_SPACE, QUALITY_TARGET_PRESENT
+from loomml.rllib.correction.connectors import ACTING_WEIGHTS, EpisodeShortageError
+from loomml.rllib.correction.diagnostics import STALE_EPISODES
 from loomml.rllib.correction.gradient_channels import OUTCOME_CHANNELS
 from loomml.rllib.correction.memory import HostMemoryBudget, LearnerMemoryError
 from loomml.rllib.correction.learner import (
@@ -281,7 +284,40 @@ def check_update(config):
         assert all(not visits for visits, _, _ in
                    (result.get() for result in group.foreach_learner(_receipt)))
 
-        group.update(episodes=episodes, num_epochs=2, shuffle_batch_per_epoch=False)
+        # A runner that Ray restarted after the weight sync acts with its
+        # constructor weights. Its episodes never reach GAE. Fewer current
+        # episodes than learners is one shortage, whether dropping stale
+        # episodes leaves them or the sampled batch was already short.
+        restarted = config.get_rl_module_spec(spaces=_SPACES).build()
+        stale = sample_episode(restarted, actor_cases()[0], [0.4, 0.1], 0.5, episode_index=2)
+        assert stale.custom_data[ACTING_WEIGHTS] != episodes[0].custom_data[ACTING_WEIGHTS]
+        group.metrics = MetricsLogger()
+        for short, accepted in (([episodes[0], stale], "1 of 2"), ([stale], "0 of 1")):
+            try:
+                group.update(episodes=short, num_epochs=2, shuffle_batch_per_epoch=False)
+            except EpisodeShortageError as error:
+                assert f"{accepted} sampled episodes" in str(error), error
+            else:
+                raise AssertionError("the learner group trained without one current episode per learner")
+        assert all(not visits for visits, _, _ in
+                   (result.get() for result in group.foreach_learner(_receipt)))
+        # Episodes are current by the content of the weights that acted them,
+        # so a change to the learners' critic through any install, here
+        # RLlib's `set_weights`, which keeps the weights sequence number,
+        # leaves them stale until the same weights return.
+        weights = group.get_weights()
+        changed = {name: value + 1 if name.startswith("critic.") else value
+                   for name, value in weights[DEFAULT_MODULE_ID].items()}
+        group.set_weights({DEFAULT_MODULE_ID: changed})
+        try:
+            group.update(episodes=episodes, num_epochs=2, shuffle_batch_per_epoch=False)
+        except EpisodeShortageError as error:
+            assert "0 of 2 sampled episodes" in str(error), error
+        else:
+            raise AssertionError("the learner group trained episodes acted with other weights")
+        group.set_weights(weights)
+        group.update(episodes=episodes + [stale], num_epochs=2, shuffle_batch_per_epoch=False)
+        assert group.metrics.peek(STALE_EPISODES) == 5
         receipts = [result.get() for result in group.foreach_learner(_receipt)]
         assert sorted([len(rows) for rows in visits] for visits, _, _ in receipts) == [
             [2, 0, 2, 0], [2, 1, 2, 1],
@@ -309,7 +345,7 @@ def _inject(learner, *, where):
         def oom(*args, **kwargs):
             raise torch.OutOfMemoryError(_INJECTED)
 
-        if where == "value":
+        if where == "training":
             learner.module[DEFAULT_MODULE_ID].unwrapped().compute_values = oom
         elif where == "channels":
             learner_module.flatten_channels = oom
@@ -317,17 +353,17 @@ def _inject(learner, *, where):
             def refuse(*args, **kwargs):
                 raise LearnerMemoryError(_INJECTED)
 
-            learner_module.LEARNER_MEMORY = SimpleNamespace(partition=refuse)
+            learner_module.LEARNER_MEMORY = SimpleNamespace(admit=refuse)
     return os.getpid()
 
 
 def check_failures_end_the_learner_group(config, episodes):
-    """A failure in one rank's value pass, outcome-channel buffers, or partition
+    """A failure in one rank's training pass, outcome-channel buffers, or admission
     ends the learner group: the driver raises it promptly and no learner survives."""
     expected = {
-        "value": (LearnerMemoryError, "a value pass over"),
+        "training": (LearnerMemoryError, "a training pass over"),
         "channels": (torch.OutOfMemoryError, _INJECTED),
-        "partition": (LearnerMemoryError, _INJECTED),
+        "admission": (LearnerMemoryError, _INJECTED),
     }
     for where, (kind, message) in expected.items():
         group = config.build_learner_group(spaces=_SPACES)
