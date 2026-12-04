@@ -30,6 +30,7 @@
 #include "PnR/SpatialAnnealingSearch.h"
 #include "PnR/SpatialCanonicalSeed.h"
 #include "PnR/SpatialExactRepair.h"
+#include "PnR/SpatialGlobalRoutingClosure.h"
 #include "PnR/SpatialLocalTransferAdoption.h"
 #include "PnR/SpatialMappingMaterializer.h"
 #include "PnR/SpatialMappingSelectionProjection.h"
@@ -404,6 +405,20 @@ repairOnce(llvm::StringRef name, const RepairEnvironment &environment,
     fail(name + ": repaired candidate is a semantic no-op");
   requireSuccess(candidate->verify());
 
+  std::array<std::uint64_t, pnr::spatialPnrWorkKindCount> planned{}, consumed{};
+  std::array<pnr::SpatialPnrWorkCounterRef, pnr::spatialPnrWorkKindCount>
+      counters{};
+  for (std::size_t kind = 0; kind < counters.size(); ++kind)
+    counters[kind] = {&planned[kind], &consumed[kind]};
+  pnr::SpatialGlobalRoutingClosureScratch finalClosure;
+  requireSuccess(
+      finalClosure.run(*candidate, pnr::SpatialPnrWorkLedgerView(counters)));
+  if (planned[static_cast<unsigned>(
+          pnr::SpatialPnrWorkKind::EndpointExpansion)] != 0 ||
+      planned[static_cast<unsigned>(
+          pnr::SpatialPnrWorkKind::NegotiationIteration)] != 0)
+    fail(name + ": final global closure searched after a completed repair");
+
   auto finalized = take(pnr::finalizeSpatialMappingCandidate(
       *candidate, environment.dataflow, environment.techMapping,
       environment.fabric, constraints.view(), environment.store));
@@ -768,6 +783,32 @@ void exerciseSpatialRuntimeCounterexampleExactRepair(
     fail("traversal.whole-tree: real parent has no selected traversal");
   exerciseTraversalCase("traversal.whole-tree", environment, *wholeTree);
 
+  ResolvedConfig sequentialResolved = buildSpatialPnrTestResolvedConfig();
+  auto &sequentialSearch = sequentialResolved.dse.spatialPnr.search;
+  sequentialSearch.exactRepair = pnrConfig.policy().search.exactRepair;
+  auto &slot = std::get<ResolvedSpatialPnrAnnealingSearch>(
+      std::get<ResolvedSpatialPnrSlotSearch>(sequentialSearch.searchMode));
+  slot.options = ResolvedSpatialAnnealingOptions{
+      SpatialGreedyPlacement{}, SpatialMovementAnnealing{std::nullopt},
+      SpatialSequentialRouting{}};
+  const auto sequentialConfig =
+      take(pnr::projectResolvedSpatialPnrConfigView(sequentialResolved));
+  const RepairEnvironment sequential{
+      dataflow,
+      techMapping,
+      fabric,
+      parentConstraints,
+      parentMapping,
+      sequentialConfig,
+      store,
+      [&](const mapping::SpatialMappingConstraintSetView &constraints) {
+        return pnr::freezeSpatialPnrProblem(dataflow, techMapping, fabric,
+                                            physicalTiming, sequentialConfig,
+                                            constraints);
+      }};
+  exerciseTraversalCase("traversal.sequential-final-closure", sequential,
+                        *wholeTree);
+
   auto source = findAttachmentAnchor(
       parentMapping.view(), *baseProblem,
       pnr::FrozenSpatialTerminalBindingKind::GraphBoundary, true);
@@ -1026,7 +1067,7 @@ void exerciseAdmittedRegisterFifoAdoption(
   {
     const auto problem = freeze(pnrResolved);
     pnr::SpatialPathFinderSeedWorkSummary work;
-    auto seed = take(pnr::createCanonicalPathFinderSpatialSeed(problem, work));
+    auto seed = take(pnr::createSpatialRestartSeed(problem, 0, work));
     pnr::SpatialCandidateState &candidate = *seed.candidate;
     const auto [pairedNet, pairedOption] =
         routeSeededRegisterFifoNetExternally(problem, candidate);
@@ -1059,7 +1100,7 @@ void exerciseAdmittedRegisterFifoAdoption(
     tie.dse.objectiveCatalogs.weightedLevels = {{{{0, 1}, {1, 1}}}};
     const auto problem = freeze(tie);
     pnr::SpatialPathFinderSeedWorkSummary work;
-    auto seed = take(pnr::createCanonicalPathFinderSpatialSeed(problem, work));
+    auto seed = take(pnr::createSpatialRestartSeed(problem, 0, work));
     pnr::SpatialCandidateState &candidate = *seed.candidate;
     const auto [pairedNet, pairedOption] =
         routeSeededRegisterFifoNetExternally(problem, candidate);
@@ -1593,6 +1634,15 @@ void exerciseSpatialRegisterFifoRuntimeCounterexampleExactRepair() {
       dataflow, tech.view(), fabric.view(), pnrConfig, constraints.view()));
   exerciseAdmittedRegisterFifoAdoption(dataflow, tech.view(), fabric.view(),
                                        constraints.view(), pnrResolved);
+  auto sequentialResolved = pnrResolved;
+  auto &slot = std::get<ResolvedSpatialPnrAnnealingSearch>(
+      std::get<ResolvedSpatialPnrSlotSearch>(
+          sequentialResolved.dse.spatialPnr.search.searchMode));
+  slot.options = ResolvedSpatialAnnealingOptions{
+      SpatialGreedyPlacement{}, SpatialMovementAnnealing{std::nullopt},
+      SpatialSequentialRouting{}};
+  exerciseAdmittedRegisterFifoAdoption(dataflow, tech.view(), fabric.view(),
+                                       constraints.view(), sequentialResolved);
   pnr::SpatialPathFinderSeedWorkSummary work;
   auto seed = take(pnr::createCanonicalPathFinderSpatialSeed(problem, work));
   pnr::PnrIndex selectedNet = pnr::getInvalidPnrIndex();

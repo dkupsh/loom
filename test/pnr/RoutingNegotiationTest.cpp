@@ -6,10 +6,14 @@
 #include "Common/ResolvedPnrPolicy.h"
 #include "Config/ResolvedConfig.h"
 #include "Fabric/Identity/FabricPhysicalTiming.h"
+#include "Mapping/Artifact/MappingArtifact.h"
 #include "Mapping/Artifact/MappingConstraintSet.h"
 #include "PnR/PnrConfig.h"
+#include "PnR/SpatialActionExecutor.h"
 #include "PnR/SpatialCandidateInitializer.h"
+#include "PnR/SpatialCanonicalSeed.h"
 #include "PnR/SpatialPathFinderRouter.h"
+#include "PnR/SpatialPnrGenerator.h"
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Error.h"
@@ -487,6 +491,243 @@ void dualPriceUpdateVectors() {
                 dualPriceUpdate(u64Max, 2, 1), Kind::ArithmeticOverflow);
 }
 
+void sequentialRestartCompletion(
+    const ::dataflow::CanonicalDataflowProgramView &dataflow,
+    const ::loom::mapping::TechMappingView &tech,
+    const ::loom::fabric::FabricArtifactView &fabric,
+    const ::loom::fabric::FabricPhysicalTimingProfileView &timing,
+    const ::loom::mapping::SpatialMappingConstraintSetView &constraints,
+    const ArtifactStore &store) {
+  auto resolved = defaultResolvedConfig();
+  auto &policy = resolved.dse.spatialPnr;
+  auto &search = policy.search;
+  auto &slot = std::get<ResolvedSpatialPnrAnnealingSearch>(
+      std::get<ResolvedSpatialPnrSlotSearch>(search.searchMode));
+  slot.options = ResolvedSpatialAnnealingOptions{
+      SpatialGreedyPlacement{}, SpatialMovementAnnealing{std::nullopt},
+      SpatialSequentialRouting{}};
+  search.initializer.seedAttemptCount = 1;
+  search.exactRepair = {ResolvedPnrExactRepairKind::Disabled, 0, 0};
+  search.routing.endpointExpansionLimit = 1;
+  slot.search.annealing.calibrationProposalCount = 1;
+  slot.search.annealing.minimumTemperature = 1;
+  slot.search.annealing.fallbackTemperature = 1;
+  slot.search.annealing.proposalsPerLevelBase = 1;
+  slot.search.annealing.proposalsPerMovableDecision = 0;
+
+  unsigned published = 0;
+  const auto observe = [&](const auto &, const auto &, auto) { ++published; };
+  const auto generate =
+      [&](const auto &config, const auto &problem,
+          SpatialPathFinderSeedHandoffHandle handoff = {},
+          const ::loom::fabric::FabricPhysicalTimingProfileView *boundTiming =
+              nullptr) {
+        SpatialPnrGenerationInputs inputs{
+            dataflow, tech,        fabric, boundTiming ? *boundTiming : timing,
+            config,   constraints, store};
+        inputs.preparedActiveProblem = problem;
+        inputs.preparedCanonicalSeed = std::move(handoff);
+        inputs.observePublication = observe;
+        return generateSpatialMappings(inputs);
+      };
+  for (const bool admitsUnrouted : {true, false}) {
+    policy.temporaryViolations.admitted.clear();
+    if (admitsUnrouted)
+      policy.temporaryViolations.admitted.push_back(
+          ResolvedPnrViolationKind::UnroutedObligation);
+    const auto config =
+        takeValue(__func__, projectResolvedSpatialPnrConfigView(resolved));
+    const auto problem = takeValue(
+        __func__, freezeSpatialPnrProblem(dataflow, tech, fabric, timing,
+                                          config, constraints));
+    SpatialPathFinderSeedWorkSummary work;
+    auto seed = createSpatialRestartSeed(problem, 0, work);
+    if (admitsUnrouted) {
+      const auto retained = takeValue(__func__, std::move(seed));
+      auto initializer =
+          takeValue(__func__, createCanonicalSpatialCandidate(problem));
+      const auto before = takeValue(__func__, initializer->snapshot());
+      const auto after = takeValue(__func__, retained.candidate->snapshot());
+      std::vector<std::uint8_t> beforeBytes, afterBytes;
+      before.encode(beforeBytes);
+      after.encode(afterBytes);
+      if (beforeBytes != afterBytes)
+        fail(__func__, "limited seed committed a partial route sweep");
+      if (initializer->unroutedObligationCount() == 0)
+        fail(__func__, "fixture lacks unrouted seed obligations");
+      expectValid(__func__, retained.candidate->verify());
+    } else {
+      if (seed)
+        fail(__func__, "limited sweep retained an unadmitted initializer");
+      llvm::handleAllErrors(
+          seed.takeError(), [&](const EndpointRouteSearchFailure &failure) {
+            if (failure.kind() != EndpointRouteSearchFailureKind::WorkLimit)
+              fail(__func__, "limited seed lost the endpoint limit type");
+          });
+    }
+    if (work.seedAttempts != 1 || work.endpointExpansions == 0 ||
+        work.negotiationIterations != 0)
+      fail(__func__, "limited sweep lost seed ownership or endpoint work");
+    const auto outcome = generate(config, problem);
+    const auto *failure = std::get_if<IncompleteSpatialPnrGeneration>(&outcome);
+    if (!failure ||
+        failure->reason !=
+            IncompleteSpatialPnrGenerationReason::SemanticLimitReached ||
+        failure->accounting.seedAttemptSlots != 1 ||
+        failure->accounting.preparedSeeds !=
+            static_cast<unsigned>(admitsUnrouted) ||
+        failure->accounting.publicationSlots != 0 || published != 0)
+      fail(__func__,
+           "limited restart reached invalid publication or lost its outcome");
+  }
+
+  search.routing.endpointExpansionLimit = 10000;
+  const auto config =
+      takeValue(__func__, projectResolvedSpatialPnrConfigView(resolved));
+  const auto problem =
+      takeValue(__func__, freezeSpatialPnrProblem(dataflow, tech, fabric,
+                                                  timing, config, constraints));
+  auto handoff = std::make_shared<SpatialPathFinderSeedHandoff>();
+  handoff->problemCacheKey = problem->cacheKey();
+  auto stopped = createSpatialRestartSeed(
+      problem, 0, handoff->workSummary,
+      {&handoff->workSummary, [](const void *context) {
+         return static_cast<const SpatialPathFinderSeedWorkSummary *>(context)
+                    ->endpointExpansions != 0;
+       }});
+  if (stopped)
+    fail(__func__, "fixture did not interrupt between seeded routes");
+  handoff->failure = stopped.takeError();
+  const auto stoppedOutcome = generate(config, problem, handoff);
+  const auto *interrupted =
+      std::get_if<InterruptedSpatialPnrGeneration>(&stoppedOutcome);
+  if (!handoff->consumed || !interrupted ||
+      interrupted->accounting.plannedSeedAttemptSlots != 1 ||
+      interrupted->accounting.seedAttemptSlots != 0 ||
+      interrupted->accounting.endpointExpansionSlots == 0 ||
+      interrupted->accounting.negotiationIterationSlots != 0 ||
+      interrupted->snapshot.stage !=
+          SpatialPnrInterruptionStage::SeedConstruction ||
+      !interrupted->candidates.empty() || published != 0)
+    fail(__func__, "interrupted seed lost the unconsumed seed frontier");
+
+  // A coupled adoption probe must route its requested scope and leave the
+  // other external trees in place.
+  SpatialPathFinderSeedWorkSummary successfulWork;
+  auto seed =
+      takeValue(__func__, createSpatialRestartSeed(problem, 0, successfulWork));
+  auto &candidate = *seed.candidate;
+  std::vector<PnrIndex> external;
+  for (PnrIndex net = 0; net < problem->transfers().logicalNets().size(); ++net)
+    if (candidate.routeTree(net).isRouted())
+      external.push_back(net);
+  if (external.size() < 2)
+    fail(__func__, "adoption fixture requires two routed external nets");
+  const auto &retained = candidate.routeTree(external.back());
+  const std::vector<RouteTreeNode> untouched(retained.nodeStorage().begin(),
+                                             retained.nodeStorage().end());
+  SpatialActionExecutorScratch executor;
+  expectValid(__func__, executor.prepare(candidate));
+  auto probe = takeValue(
+      __func__,
+      executor.probe(
+          candidate,
+          SpatialTransportRoutingAction{SpatialWholeNetRoutingAction{
+              external.front(), SpatialWholeNetDispositionKind::External}},
+          SpatialActionExecutionContext::LocalTransferAdoption));
+  expectValid(__func__, probe.commit());
+  if (executor.endpointExpansionCount() == 0 ||
+      executor.negotiationIterationCount() != 0 ||
+      !llvm::equal(untouched, retained.nodeStorage()) ||
+      llvm::is_contained(executor.committedLogicalNetChanges(),
+                         external.back()))
+    fail(__func__, "adoption probe routed outside its incident scope");
+  expectValid(__func__, candidate.verify());
+  expectValid(__func__, executor.verifyCandidateProjection());
+
+  std::vector<::loom::fabric::FabricTraversalPhysicalTiming> slowTraversals(
+      timing.traversals().begin(), timing.traversals().end());
+  // One traversal fits the timing budget, but a combinational pair overflows
+  // the accumulated arrival while its normalized route cost stays finite.
+  for (auto &traversal : slowTraversals)
+    traversal.delayQuanta = u64Max / 2 + 1;
+  const auto slowTiming =
+      takeValue(__func__, ::loom::fabric::createFabricPhysicalTimingProfile(
+                              fabric,
+                              ::loom::fabric::FabricPhysicalTimingProfileKind::
+                                  TargetCharacterization,
+                              "routing fixture", "routing fixture",
+                              "slow traversals", u64Max, slowTraversals));
+  const auto slowProblem = takeValue(
+      __func__, freezeSpatialPnrProblem(dataflow, tech, fabric, slowTiming,
+                                        config, constraints));
+  const auto failedSeed = generate(config, slowProblem, {}, &slowTiming);
+  const auto *arithmetic =
+      std::get_if<InternalSpatialPnrGeneration>(&failedSeed);
+  if (!arithmetic ||
+      arithmetic->reason !=
+          InternalSpatialPnrGenerationReason::SeedConstruction ||
+      !llvm::StringRef(arithmetic->diagnostic)
+           .contains("timing arrival exceeds u64") ||
+      arithmetic->accounting.plannedSeedAttemptSlots != 1 ||
+      arithmetic->accounting.seedAttemptSlots != 0 || published != 0)
+    fail(__func__, "seed arithmetic overflow changed the internal outcome or "
+                   "work frontier");
+
+  search.routing.endpointExpansionLimit = u64Max;
+  const auto overflowingConfig =
+      takeValue(__func__, projectResolvedSpatialPnrConfigView(resolved));
+  const auto overflowing =
+      generate(overflowingConfig, FrozenSpatialPnrProblemHandle{});
+  const auto *internal =
+      std::get_if<InternalSpatialPnrGeneration>(&overflowing);
+  if (!internal ||
+      internal->reason !=
+          InternalSpatialPnrGenerationReason::AccountingOverflow ||
+      internal->accounting.plannedSeedAttemptSlots != 0 || published != 0)
+    fail(__func__, "scratch overflow passed restart admission");
+
+  search.routing.endpointExpansionLimit = 10000;
+  search.initializer.seedAttemptCount = 4;
+  search.completionGoal = ResolvedPnrCompletionGoal::FirstVerifiedCandidate;
+  const auto earlyConfig =
+      takeValue(__func__, projectResolvedSpatialPnrConfigView(resolved));
+  const auto earlyProblem = takeValue(
+      __func__, freezeSpatialPnrProblem(dataflow, tech, fabric, timing,
+                                        earlyConfig, constraints));
+  const auto allowance = spatialSequentialRoutingScratchBound(
+      *earlyProblem, slot.options->routing,
+      search.routing.endpointExpansionLimit);
+  if (!allowance || *allowance == 0)
+    fail(__func__, "early seed fixture needs a positive routing allowance");
+  SpatialPnrGenerationInputs earlyInputs{
+      dataflow, tech, fabric, timing, earlyConfig, constraints, store};
+  earlyInputs.preparedActiveProblem = earlyProblem;
+  earlyInputs.candidateWorkerCount = 4;
+  earlyInputs.observePublication = observe;
+  earlyInputs.executionBudget.memoryBytes =
+      earlyProblem->statistics().context.retainedBytes + *allowance;
+  llvm::errs() << "sequential early seed grant allowance=" << *allowance
+               << '\n';
+  const auto earlyOutcome = generateSpatialMappings(earlyInputs);
+  const auto *early = std::get_if<GeneratedSpatialMappings>(&earlyOutcome);
+  if (!early || early->candidates.size() != 1 || published != 1 ||
+      early->accounting.seedAttemptSlots != 1 ||
+      early->accounting.calibrationProposalSlots != 0 ||
+      early->accounting.finalClosureAttempts != 1 ||
+      early->accounting.endpointExpansionSlots !=
+          successfulWork.endpointExpansions)
+    fail(
+        __func__,
+        "closed restart zero entered calibration or rerouted at final closure");
+  const auto verified = takeValue(
+      __func__,
+      ::loom::mapping::importSpatialMapping(early->candidates.front(), store));
+  expectValid(__func__,
+              ::loom::mapping::admitSpatialMappingConstraints(
+                  dataflow, tech, fabric, constraints, verified.view()));
+}
+
 void transactionalSequentialSweep(llvm::StringRef storePath,
                                   llvm::StringRef reportPath) {
   auto buffer = llvm::MemoryBuffer::getFile(reportPath);
@@ -784,6 +1025,8 @@ void transactionalSequentialSweep(llvm::StringRef storePath,
   const auto normalized = takeValue(
       __func__, ::loom::fabric::projectNormalizedFabricPhysicalTimingProfile(
                     fabric.view()));
+  sequentialRestartCompletion(dataflow.view(), tech.view(), fabric.view(),
+                              normalized, constraints.view(), store);
   std::vector<::loom::fabric::FabricTraversalPhysicalTiming> expensive(
       normalized.traversals().begin(), normalized.traversals().end());
   for (auto &traversal : expensive)

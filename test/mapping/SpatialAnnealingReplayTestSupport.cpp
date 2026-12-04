@@ -1,9 +1,13 @@
 #include "TechMappingCandidateTestSupport.h"
 
+#include "Generator/SpatialPnrExecution.h"
+#include "Mapping/Artifact/MappingArtifact.h"
+#include "Mapping/Artifact/MappingConstraintSet.h"
 #include "PnR/MappingObjective.h"
 #include "PnR/SpatialAnnealingSearch.h"
 #include "PnR/SpatialCandidateInitializer.h"
 #include "PnR/SpatialCandidateState.h"
+#include "PnR/SpatialCanonicalSeed.h"
 #include "PnR/SpatialPnrGenerator.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -181,28 +185,54 @@ void loom::test::exerciseSpatialDirectReplay(
   };
   inputs.observePublication = observe;
   const auto &search = inputs.config.policy().search;
+  const bool extended = search.spatialAnnealingOptions() != nullptr;
   const bool firstVerified = search.completionGoal ==
                              ResolvedPnrCompletionGoal::FirstVerifiedCandidate;
-  const std::uint64_t expectedSeeds =
-      firstVerified ? 1 : search.initializer.seedAttemptCount;
   const auto recorded = generateSpatialMappings(inputs);
   const auto result = describeSpatialPnrReplayResult(recorded);
-  if (!result || result->candidates.empty() || observed.empty() ||
-      result->formalAccounting.seedAttemptSlots != expectedSeeds)
+  if (!result || result->candidates.empty() || observed.empty())
     fail("direct Spatial recording did not publish a verified candidate");
+  const auto expectedSeeds = result->formalAccounting.seedAttemptSlots;
+  if (expectedSeeds == 0 ||
+      expectedSeeds > search.initializer.seedAttemptCount ||
+      (!firstVerified &&
+       expectedSeeds != search.initializer.seedAttemptCount) ||
+      (firstVerified && !extended && expectedSeeds != 1))
+    fail("direct Spatial recording completed an unexpected seed prefix");
+  if (extended) {
+    const auto &work = result->formalAccounting;
+    if (work.endpointExpansionSlots == 0 ||
+        work.plannedNegotiationIterationSlots != 0 ||
+        work.negotiationIterationSlots != 0 ||
+        work.finalClosureAttempts != expectedSeeds ||
+        (!firstVerified && (work.calibrationProposalSlots == 0 ||
+                            work.annealingBaseProposalSlots == 0)))
+      fail("composed Spatial run did not use the selected restart work");
+    for (const auto &ref : result->candidates) {
+      const auto mapping =
+          take(loom::mapping::importSpatialMapping(ref, inputs.store));
+      requireSuccess(loom::mapping::admitSpatialMappingConstraints(
+          inputs.dataflow, inputs.techMapping, inputs.fabric,
+          inputs.constraints, mapping.view()));
+    }
+  }
   const auto recordedPublications = std::exchange(observed, {});
   const SpatialPnrReplayExpectation expectation{
       describeSpatialPnrReplayInvocation(inputs), *result};
-  if (expectation.invocation.configDescriptor !=
-          "loom.spatial_pnr.config.16.0" ||
-      expectation.invocation.annealingDescriptor != spatialAnnealingDescriptor)
-    fail("direct Spatial recording did not use the baseline descriptor pair");
+  const llvm::StringRef expectedConfig = extended
+                                             ? "loom.spatial_pnr.config.16.1"
+                                             : "loom.spatial_pnr.config.16.0";
+  const llvm::StringRef expectedAnnealing =
+      extended ? llvm::StringRef("loom.spatial_pnr.annealing 2.1")
+               : llvm::StringRef(spatialAnnealingDescriptor);
+  if (expectation.invocation.configDescriptor != expectedConfig ||
+      expectation.invocation.annealingDescriptor != expectedAnnealing)
+    fail("direct Spatial recording did not use the selected descriptor pair");
 
   if (warmProblem)
     inputs.preparedActiveProblem = problem;
   inputs.replayExpectation = &expectation;
-  for (std::uint32_t workers : {1U, 4U}) {
-    inputs.candidateWorkerCount = workers;
+  const auto requireReplay = [&] {
     const auto replayed = generateSpatialMappings(inputs);
     const auto *generated = std::get_if<GeneratedSpatialMappings>(&replayed);
     const auto replayResult = describeSpatialPnrReplayResult(replayed);
@@ -216,6 +246,40 @@ void loom::test::exerciseSpatialDirectReplay(
             result->formalAccounting.seedAttemptSlots ||
         std::exchange(observed, {}) != recordedPublications)
       fail("direct Spatial replay changed formal results or publication order");
+  };
+  for (std::uint32_t workers : {1U, 4U}) {
+    inputs.candidateWorkerCount = workers;
+    requireReplay();
+  }
+  if (extended && warmProblem) {
+    const auto allowance =
+        take(detail::boundSpatialAnnealingOptionScratch(*problem));
+    if (allowance == 0)
+      fail("extended Spatial invocation has no option scratch allowance");
+    const auto shared = problem->statistics().context.retainedBytes;
+    if (!firstVerified)
+      llvm::errs() << "extended replay reduced grant\n";
+    inputs.executionBudget.memoryBytes = shared + 3 * allowance;
+    requireReplay();
+    if (!firstVerified) {
+      llvm::errs() << "extended replay undersized grant\n";
+      inputs.executionBudget.memoryBytes = 1;
+      requireReplay();
+      inputs.executionBudget.memoryBytes.reset();
+
+      auto handoff = std::make_shared<SpatialPathFinderSeedHandoff>();
+      handoff->problemCacheKey = problem->cacheKey();
+      handoff->seed =
+          take(createSpatialRestartSeed(problem, 0, handoff->workSummary));
+      inputs.preparedCanonicalSeed = handoff;
+      requireReplay();
+      if (!handoff->consumed || handoff->seed ||
+          handoff->workSummary.seedAttempts != 1 ||
+          handoff->workSummary.endpointExpansions == 0 ||
+          handoff->workSummary.negotiationIterations != 0)
+        fail("Spatial replay did not consume the exact prepared seed once");
+      inputs.preparedCanonicalSeed.reset();
+    }
   }
   if (!warmProblem || firstVerified)
     return;
@@ -242,13 +306,17 @@ void loom::test::exerciseSpatialDirectReplay(
       },
       false);
   requireMismatch(
-      [](auto &wrong) {
-        wrong.invocation.configDescriptor = "loom.spatial_pnr.config.16.1";
+      [extended](auto &wrong) {
+        wrong.invocation.configDescriptor =
+            extended ? "loom.spatial_pnr.config.16.0"
+                     : "loom.spatial_pnr.config.16.1";
       },
       false);
   requireMismatch(
-      [](auto &wrong) {
-        wrong.invocation.annealingDescriptor = "loom.spatial_pnr.annealing 2.1";
+      [extended](auto &wrong) {
+        wrong.invocation.annealingDescriptor =
+            extended ? "loom.spatial_pnr.annealing 2.0"
+                     : "loom.spatial_pnr.annealing 2.1";
       },
       false);
   requireMismatch([](auto &wrong) { wrong.invocation.configBytes.clear(); },
@@ -286,6 +354,8 @@ void loom::test::exerciseSpatialDirectReplay(
       inputs.dataflow,       inputs.techMapping, inputs.fabric,
       inputs.physicalTiming, inputs.config,      inputs.constraints,
       interruptedStore};
+  stoppedInputs.maximumCandidatePublications =
+      inputs.maximumCandidatePublications;
   const auto stopWhenPublished = [&] {
     auto stored = interruptedStore.get(recordedPublications.front().first);
     if (stored)
@@ -305,7 +375,9 @@ void loom::test::exerciseSpatialDirectReplay(
   if (!interrupted || !observed.empty() ||
       interrupted->candidates.size() != 1 ||
       interrupted->candidates.front() != recordedPublications.front().first ||
-      interrupted->accounting.seedAttemptSlots != 1 ||
+      (extended ? (interrupted->accounting.seedAttemptSlots == 0 ||
+                   interrupted->accounting.seedAttemptSlots > expectedSeeds)
+                : interrupted->accounting.seedAttemptSlots != 1) ||
       interrupted->snapshot.frontier.publicationSlots != 1)
     fail("interrupted Spatial replay lost its actual publication frontier");
 }

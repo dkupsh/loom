@@ -3,7 +3,10 @@
 # RUN: mkdir -p %t/store
 # RUN: loom-adg --builtin=large --artifact-store=%t/store --output=%t/large > %t.fabric
 # RUN: loom-tech-map --artifact-store=%t/store --fabric-reference-file=%t.fabric --report=%t/report.json %t/input/multicast.mlir
-# RUN: %loom-pnr-routing-negotiation-test %t/store %t/report.json
+# RUN: env LOOM_VERBOSE_LEVEL=1 %loom-pnr-routing-negotiation-test %t/store %t/report.json 2>&1 | FileCheck %s
+
+# CHECK: sequential early seed grant allowance={{[1-9][0-9]*}}
+# CHECK: "configured_worker_count":4{{.*}}"memory_calibrated":true{{.*}}"memory_limited_worker_count":1,{{.*}}"statistics_kind":"spatial_pnr_execution"{{.*}}"worker_count":1
 
 #--- multicast.mlir
 module attributes {
