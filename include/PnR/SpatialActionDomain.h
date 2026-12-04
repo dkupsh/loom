@@ -17,6 +17,7 @@ namespace loom::pnr {
 
 namespace detail {
 class SpatialMemoryConstraintScratch;
+class SpatialPlacementDistance;
 }
 
 class FrozenSpatialPnrProblem;
@@ -30,7 +31,9 @@ public:
   SpatialActionDomainScratch();
   ~SpatialActionDomainScratch();
 
-  llvm::Error prepare(const FrozenSpatialPnrProblem &problem);
+  llvm::Error
+  prepare(const FrozenSpatialPnrProblem &problem,
+          std::optional<std::uint32_t> maximumDistance = std::nullopt);
   llvm::Error rebuild(const SpatialCandidateState &candidate);
   /// Rebuilds only the projection state one committed Action can invalidate:
   /// the relation loads and realization segments the changed decisions'
@@ -49,8 +52,15 @@ public:
   propose(const ResolvedPnrActionProposalPolicy &policy,
           DeterministicPnrRandomStream &proposalStream) const;
   std::uint64_t movableDecisionCount() const;
+  llvm::ArrayRef<PnrIndex> currentRelationChoices() const {
+    return relationChoices_;
+  }
+  detail::SpatialPlacementDistance *placementDistance() const {
+    return placementDistance_.get();
+  }
   std::uint64_t selectableMovableDecisionCount(
-      const ResolvedPnrActionProposalPolicy &policy) const;
+      const ResolvedPnrActionProposalPolicy &policy,
+      std::optional<std::uint64_t> realizationCount = std::nullopt) const;
   std::uint64_t examinedRealizationChoiceCount() const {
     return examinedRealizationChoiceCount_;
   }
@@ -95,7 +105,7 @@ private:
   std::vector<PnrIndex> relationValues_;
   std::vector<std::uint64_t> relationValueLoads_;
   std::vector<PnrIndex> relationDistinctValueCounts_;
-  std::vector<std::uint8_t> rootClosedRelations_;
+  std::vector<std::uint8_t> realizationRelations_;
   std::vector<std::size_t> relationDecisionMemberOffsets_;
   std::vector<RelationDecisionMember> relationDecisionMembers_;
   std::vector<PnrIndex> relationDecisionMemberChoiceValueOrdinals_;
@@ -130,6 +140,8 @@ private:
   std::uint64_t affectedEpoch_ = 0;
   bool segmentsValid_ = false;
   const FrozenSpatialPnrProblem *preparedProblem_ = nullptr;
+  std::unique_ptr<detail::SpatialPlacementDistance> placementDistance_;
+  std::optional<std::uint32_t> maximumDistance_;
 };
 
 } // namespace loom::pnr

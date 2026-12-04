@@ -3,6 +3,7 @@
 #include "Common/MappingDebugLog.h"
 #include "InitializerChoiceOrder.h"
 #include "InitializerRelationSolver.h"
+#include "Placement/PlacementOrdering.h"
 #include "Placement/RootPreference.h"
 #include "SpatialBindingRelationModel.h"
 #include "SpatialLocalTransferIndex.h"
@@ -28,10 +29,12 @@
 #include <variant>
 #include <vector>
 
+using loom::ExecutionControlView;
 using namespace loom::pnr;
 
 namespace {
 
+using loom::pnr::detail::InitializerRelationInterrupted;
 using loom::pnr::detail::InitializerRelationSolveFailure;
 using loom::pnr::detail::InitializerRelationSolveFailureKind;
 
@@ -101,6 +104,7 @@ public:
       DeterministicPnrRandomStream *diversificationStream,
       std::uint64_t assignmentLimit, std::uint64_t assignmentAttempts,
       SpatialPnrWorkLedgerView workLedger,
+      ExecutionControlView executionControl,
       std::vector<SpatialComputeBindingSelection> computeBindings,
       std::vector<SpatialMemoryBindingSelection> memoryBindings,
       std::vector<PnrIndex> portAttachments,
@@ -108,6 +112,7 @@ public:
       : problem_(problem), diversificationStream_(diversificationStream),
         assignmentLimit_(assignmentLimit),
         assignmentAttempts_(assignmentAttempts), workLedger_(workLedger),
+        executionControl_(executionControl),
         computeBindings_(std::move(computeBindings)),
         memoryBindings_(std::move(memoryBindings)),
         portAttachments_(std::move(portAttachments)),
@@ -267,6 +272,8 @@ private:
     if (llvm::Error error =
             workLedger_.plan(SpatialPnrWorkKind::InitializerAssignment))
       return std::move(error);
+    if (executionControl_.stopRequested())
+      return llvm::make_error<InitializerRelationInterrupted>();
     ++assignmentAttempts_;
     return true;
   }
@@ -546,6 +553,8 @@ private:
   }
 
   llvm::Expected<DependentSearchResult> search() {
+    if (executionControl_.stopRequested())
+      return llvm::make_error<InitializerRelationInterrupted>();
     while (true) {
       bool allAssigned = true;
       bool propagated = false;
@@ -617,8 +626,11 @@ private:
       const std::size_t journalMark = assignmentJournal_.size();
       assignDecision(selected, choice);
       auto completed = search();
-      if (!completed)
+      if (!completed) {
+        --assignmentAttempts_;
+        rollback(journalMark);
         return completed.takeError();
+      }
       if (llvm::Error error = finishAssignmentAttempt())
         return std::move(error);
       if (*completed != DependentSearchResult::Contradiction)
@@ -633,6 +645,7 @@ private:
   std::uint64_t assignmentLimit_ = 0;
   std::uint64_t assignmentAttempts_ = 0;
   SpatialPnrWorkLedgerView workLedger_;
+  ExecutionControlView executionControl_;
   std::vector<SpatialComputeBindingSelection> computeBindings_;
   std::vector<SpatialMemoryBindingSelection> memoryBindings_;
   std::vector<PnrIndex> portAttachments_;
@@ -657,7 +670,8 @@ private:
 llvm::Expected<SpatialCandidateInitializerAttempt>
 loom::pnr::createSpatialCandidateInitializerAttempt(
     FrozenSpatialPnrProblemHandle problem, std::uint32_t attemptOrdinal,
-    std::uint64_t &assignmentAttempts, SpatialPnrWorkLedgerView workLedger) {
+    std::uint64_t &assignmentAttempts, SpatialPnrWorkLedgerView workLedger,
+    ExecutionControlView executionControl) {
   assignmentAttempts = 0;
   if (!problem)
     return initializerError("FrozenSpatialPnrProblem owner is null");
@@ -669,28 +683,43 @@ loom::pnr::createSpatialCandidateInitializerAttempt(
       problem->bindingRelations();
   detail::InitializerRelationSolver relationSolver(bindingRelations.relations(),
                                                    {}, workLedger);
-  std::optional<DeterministicPnrRandomStream> diversificationStream;
-  if (attemptOrdinal != 0)
-    diversificationStream.emplace(DeterministicPnrRandomStream::create(
-        policy.determinism.masterSeed, attemptOrdinal,
-        PnrRandomStreamPurpose::InitializerDiversification));
-  auto relationChoices =
-      diversificationStream
-          ? relationSolver.solveDiversified(
-                policy.search.initializer.assignmentAttemptLimitPerSeed,
-                *diversificationStream)
-          : relationSolver.solveCanonical(
-                policy.search.initializer.assignmentAttemptLimitPerSeed);
-  assignmentAttempts = relationSolver.assignmentAttempts();
+  const auto *options = policy.search.spatialAnnealingOptions();
+  const bool orderedPlacement =
+      options && !std::holds_alternative<SpatialGreedyPlacement>(
+                     options->initialPlacement);
+  if (!options)
+    executionControl = {};
+  DeterministicPnrRandomStream stream = DeterministicPnrRandomStream::create(
+      policy.determinism.masterSeed, attemptOrdinal,
+      PnrRandomStreamPurpose::InitializerDiversification);
+  auto *diversification = attemptOrdinal != 0 ? &stream : nullptr;
+  const std::uint64_t limit =
+      policy.search.initializer.assignmentAttemptLimitPerSeed;
+  detail::InitializerChoiceOrdering ordering{.stream = diversification};
+  std::vector<std::vector<PnrIndex>> placementOrders;
+  if (orderedPlacement) {
+    auto ranked = detail::orderInitialPlacements(
+        *problem, options->initialPlacement, attemptOrdinal != 0, stream, limit,
+        assignmentAttempts, workLedger, executionControl);
+    if (!ranked)
+      return ranked.takeError();
+    placementOrders = std::move(*ranked);
+    ordering.placementOrders = placementOrders;
+    ordering.lazyAttachments = true;
+  }
+
+  auto relationChoices = relationSolver.solveWithOrdering(
+      limit - assignmentAttempts, ordering, executionControl);
+  assignmentAttempts += relationSolver.assignmentAttempts();
   if (!relationChoices)
     return relationChoices.takeError();
+  relationChoices->assignmentAttempts = assignmentAttempts;
 
   auto preferred = preferScheduleAwareRootPlacements(
       *problem, attemptOrdinal, relationSolver, std::move(*relationChoices),
-      policy.search.initializer.assignmentAttemptLimitPerSeed);
+      limit, assignmentAttempts, orderedPlacement, executionControl);
   if (!preferred)
     return preferred.takeError();
-  assignmentAttempts = preferred->assignmentAttempts;
   const std::vector<PnrIndex> &rootChoices = preferred->choices;
 
   const FrozenSpatialRealizationIndex &realizations = problem->realizations();
@@ -837,11 +866,11 @@ loom::pnr::createSpatialCandidateInitializerAttempt(
   }
 
   SpatialInitializerAttemptBuilder builder(
-      *problem, diversificationStream ? &*diversificationStream : nullptr,
+      *problem, diversification,
       policy.search.initializer.assignmentAttemptLimitPerSeed,
-      preferred->assignmentAttempts, workLedger, std::move(computeBindings),
-      std::move(memoryBindings), std::move(portAttachments),
-      std::move(graphBoundaryAttachments));
+      assignmentAttempts, workLedger, executionControl,
+      std::move(computeBindings), std::move(memoryBindings),
+      std::move(portAttachments), std::move(graphBoundaryAttachments));
   llvm::Error buildError = builder.build();
   assignmentAttempts = builder.assignmentAttempts();
   if (buildError)

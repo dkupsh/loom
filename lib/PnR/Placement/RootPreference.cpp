@@ -44,14 +44,15 @@ loom::pnr::detail::preferScheduleAwareRootPlacements(
     const FrozenSpatialPnrProblem &problem, std::uint32_t attemptOrdinal,
     detail::InitializerRelationSolver &solver,
     detail::InitializerRelationSolveResult baseline,
-    std::uint64_t assignmentLimit) {
+    std::uint64_t assignmentLimit, std::uint64_t &assignmentAttempts,
+    bool fixedPlacement, ExecutionControlView executionControl) {
   PreferredRootAssignment result;
   result.choices = std::move(baseline.choices);
-  result.assignmentAttempts = baseline.assignmentAttempts;
+  assignmentAttempts = baseline.assignmentAttempts;
   const detail::SpatialBindingRelationModel &bindings =
       problem.bindingRelations();
   if (result.choices.size() != bindings.decisionCount() ||
-      result.assignmentAttempts > assignmentLimit)
+      assignmentAttempts > assignmentLimit)
     return initializerError("root relation baseline has invalid accounting");
 
   const auto emitPreference = [&] {
@@ -102,7 +103,7 @@ loom::pnr::detail::preferScheduleAwareRootPlacements(
               result.localTransferRefinedComputeRoots;
           fields["maximum_endpoint_selections"] =
               result.maximumEndpointSelections;
-          fields["assignment_attempts"] = result.assignmentAttempts;
+          fields["assignment_attempts"] = assignmentAttempts;
           fields["status"] = result.status;
         });
   };
@@ -119,14 +120,6 @@ loom::pnr::detail::preferScheduleAwareRootPlacements(
   auto topology = detail::SpatialCandidateTopologyPreference::create(problem);
   if (!topology)
     return topology.takeError();
-  auto localTransfers =
-      detail::SpatialCandidateLocalTransferPreference::create(problem);
-  if (!localTransfers)
-    return localTransfers.takeError();
-  std::vector<PnrIndex> selectedChoiceOrdinals(
-      bindings.computeDecisionCount() + bindings.memoryDecisionCount(),
-      getInvalidPnrIndex());
-  std::vector<PnrIndex> choicePlacementScratch;
   std::vector<FrozenSpatialAttachmentOption> fixedOptionScratch;
   const auto contextKey = [&](const detail::SpatialComputeBindingChoice &choice)
       -> llvm::Expected<ContextKey> {
@@ -176,294 +169,6 @@ loom::pnr::detail::preferScheduleAwareRootPlacements(
         std::max(result.maximumComputeOccurrenceSelections, ++count);
     return llvm::Error::success();
   };
-  const auto releaseComputeOccurrence =
-      [&](const detail::SpatialComputeBindingChoice &choice) -> llvm::Error {
-    auto placement = computePlacement(choice);
-    if (!placement)
-      return placement.takeError();
-    auto found = selectedOccurrenceCounts.find((*placement)->parentPe.id());
-    if (found == selectedOccurrenceCounts.end() || found->second == 0)
-      return initializerError(
-          "topology refinement lost its current compute occurrence");
-    --found->second;
-    return llvm::Error::success();
-  };
-  const auto computeOccurrenceLoad =
-      [&](const detail::SpatialComputeBindingChoice &choice)
-      -> llvm::Expected<std::uint64_t> {
-    auto placement = computePlacement(choice);
-    if (!placement)
-      return placement.takeError();
-    const auto found =
-        selectedOccurrenceCounts.find((*placement)->parentPe.id());
-    return found == selectedOccurrenceCounts.end() ? std::uint64_t{0}
-                                                   : found->second;
-  };
-  const auto pricedDistance =
-      [&](std::uint64_t distance,
-          std::uint64_t load) -> llvm::Expected<std::uint64_t> {
-    const std::uint64_t price = load + 1;
-    if (distance != 0 &&
-        price > std::numeric_limits<std::uint64_t>::max() / distance)
-      return initializerError("occurrence-priced distance exceeds u64");
-    return distance * price;
-  };
-  const auto preferenceOrigin = [&](PnrIndex baselineChoice) {
-    return attemptOrdinal == 0 ? PnrIndex{0} : baselineChoice;
-  };
-
-  for (PnrIndex realization = 0; realization < bindings.computeDecisionCount();
-       ++realization) {
-    const auto choices = bindings.computeChoices(realization);
-    const PnrIndex baselineChoice = result.choices[realization];
-    if (choices.empty() || baselineChoice >= choices.size())
-      return initializerError(
-          "root relation baseline selected a foreign compute choice");
-
-    choicePlacementScratch.clear();
-    for (const detail::SpatialComputeBindingChoice &choice : choices)
-      choicePlacementScratch.push_back(choice.placement);
-    auto topologyScores = topology->scoreChoices(
-        realization, choicePlacementScratch, selectedChoiceOrdinals);
-    if (!topologyScores)
-      return topologyScores.takeError();
-    auto localTransferScores = localTransfers->scoreChoices(
-        realization, choicePlacementScratch, selectedChoiceOrdinals);
-    if (!localTransferScores)
-      return localTransferScores.takeError();
-    if (topologyScores->activeIncidences != 0) {
-      if (result.topologyScoredRoots ==
-          std::numeric_limits<std::uint64_t>::max())
-        return initializerError("topology-scored root count exceeds u64");
-      ++result.topologyScoredRoots;
-    }
-    if (topologyScores->activeBoundaryAnchorIncidences >
-        std::numeric_limits<std::uint64_t>::max() -
-            result.topologyBoundaryAnchorIncidences)
-      return initializerError(
-          "topology boundary-anchor incidence total exceeds u64");
-    result.topologyBoundaryAnchorIncidences +=
-        topologyScores->activeBoundaryAnchorIncidences;
-
-    PnrIndex selected = baselineChoice;
-    auto selectedScore = std::make_tuple(
-        std::numeric_limits<std::uint64_t>::max(),
-        std::numeric_limits<std::uint64_t>::max(), true,
-        std::numeric_limits<std::uint64_t>::max(),
-        std::numeric_limits<std::uint64_t>::max(),
-        std::numeric_limits<std::uint64_t>::max(),
-        std::numeric_limits<std::uint8_t>::max(), choices.size());
-    std::uint64_t selectedDistance = std::numeric_limits<std::uint64_t>::max();
-    bool selectedUnreachable = true;
-    std::uint64_t selectedCount = std::numeric_limits<std::uint64_t>::max();
-    std::uint64_t selectedOccurrenceLoad =
-        std::numeric_limits<std::uint64_t>::max();
-    std::uint64_t selectedSchedulePressure =
-        std::numeric_limits<std::uint64_t>::max();
-    bool selectedTemporal = false;
-    const PnrIndex origin = preferenceOrigin(baselineChoice);
-    for (std::size_t rank = 0; rank != choices.size(); ++rank) {
-      const PnrIndex local = static_cast<PnrIndex>(
-          (static_cast<std::size_t>(origin) + rank) % choices.size());
-      auto key = contextKey(choices[local]);
-      if (!key)
-        return key.takeError();
-      const auto found = selectedCounts.find(*key);
-      const std::uint64_t count =
-          found == selectedCounts.end() ? 0 : found->second;
-      auto occurrenceLoad = computeOccurrenceLoad(choices[local]);
-      if (!occurrenceLoad)
-        return occurrenceLoad.takeError();
-      const bool unreachable = topologyScores->unreachable[local] != 0;
-      const std::uint64_t distance = topologyScores->distances[local];
-      auto locality = pricedDistance(distance, *occurrenceLoad);
-      if (!locality)
-        return locality.takeError();
-      auto schedule = computeSchedule(choices[local]);
-      if (!schedule)
-        return schedule.takeError();
-      const bool temporal = *schedule == ::fabric::Schedule::Temporal;
-      const std::uint64_t schedulePressure =
-          problem.schedulePressure().computePlacementContribution(
-              choices[local].placement);
-      const auto score = std::make_tuple(
-          localTransferScores->unmatchedNets[local], count, unreachable,
-          unreachable ? std::uint64_t{0} : *locality, *occurrenceLoad,
-          schedulePressure, static_cast<std::uint8_t>(temporal ? 0 : 1), rank);
-      if (score < selectedScore) {
-        selected = local;
-        selectedScore = score;
-        selectedCount = count;
-        selectedOccurrenceLoad = *occurrenceLoad;
-        selectedSchedulePressure = schedulePressure;
-        selectedDistance = distance;
-        selectedUnreachable = unreachable;
-        selectedTemporal = temporal;
-      }
-    }
-    fixedChoices[realization] = selected;
-    selectedChoiceOrdinals[realization] = selected;
-    auto key = contextKey(choices[selected]);
-    if (!key)
-      return key.takeError();
-    std::uint64_t &count = selectedCounts[*key];
-    if (count == std::numeric_limits<std::uint64_t>::max())
-      return initializerError("compute preference count overflows u64");
-    result.maximumContextSelections =
-        std::max(result.maximumContextSelections, ++count);
-    if (llvm::Error error = countComputeOccurrence(choices[selected]))
-      return std::move(error);
-    result.changedComputeRoots += selected != baselineChoice;
-    result.selectedTemporalComputeRoots += selectedTemporal;
-    if (topologyScores->activeIncidences != 0) {
-      if (selectedUnreachable) {
-        if (result.topologyUnreachableSelections ==
-            std::numeric_limits<std::uint64_t>::max())
-          return initializerError(
-              "topology-unreachable selection count exceeds u64");
-        ++result.topologyUnreachableSelections;
-      } else {
-        if (selectedDistance >
-            std::numeric_limits<std::uint64_t>::max() - result.topologyHopSum)
-          return initializerError("topology preference hop sum exceeds u64");
-        result.topologyHopSum += selectedDistance;
-      }
-    }
-    loom::mapping_debug::emit(
-        loom::mapping_debug::Level::Detail,
-        loom::mapping_debug::Stage::SpatialPnr,
-        loom::mapping_debug::Event::ContextChoice,
-        [&](llvm::json::Object &fields) {
-          const auto &context = contexts[choices[selected].instructionContext];
-          const auto &placement =
-              realizations.computePlacements()[choices[selected].placement];
-          fields["operation"] = "initializer_compute_root_choice";
-          fields["attempt"] = attemptOrdinal;
-          fields["realization"] = realization;
-          fields["baseline_choice"] = baselineChoice;
-          fields["selected_choice"] = selected;
-          fields["selected_count_before"] = selectedCount;
-          fields["selected_occurrence_load_before"] = selectedOccurrenceLoad;
-          fields["pe_ref"] = loom::fabric::printFabricRef(placement.parentPe);
-          fields["selected_static_schedule_pressure"] =
-              selectedSchedulePressure;
-          fields["selected_temporal"] = selectedTemporal;
-          fields["local_transfer_active_net_count"] =
-              localTransferScores->activeNets;
-          fields["selected_local_transfer_match_count"] =
-              localTransferScores->matchedNets[selected];
-          fields["selected_local_transfer_miss_count"] =
-              localTransferScores->unmatchedNets[selected];
-          fields["topology_incidence_count"] = topologyScores->activeIncidences;
-          fields["topology_boundary_anchor_incidence_count"] =
-              topologyScores->activeBoundaryAnchorIncidences;
-          fields["topology_reachable"] = !selectedUnreachable;
-          fields["topology_hops"] = selectedUnreachable ? 0 : selectedDistance;
-          fields["instruction_context_ref"] =
-              loom::fabric::printFabricRef(context);
-          fields["fu_ref"] = loom::fabric::printFabricRef(placement.fu);
-        });
-  }
-
-  for (PnrIndex realization = 0; realization < bindings.computeDecisionCount();
-       ++realization) {
-    const auto choices = bindings.computeChoices(realization);
-    const PnrIndex current = fixedChoices[realization];
-    if (current >= choices.size())
-      return initializerError(
-          "topology refinement has a foreign compute choice");
-    auto currentKey = contextKey(choices[current]);
-    if (!currentKey)
-      return currentKey.takeError();
-    auto count = selectedCounts.find(*currentKey);
-    if (count == selectedCounts.end() || count->second == 0)
-      return initializerError(
-          "topology refinement lost its current instruction context");
-    --count->second;
-    if (llvm::Error error = releaseComputeOccurrence(choices[current]))
-      return std::move(error);
-
-    auto currentSchedule = computeSchedule(choices[current]);
-    if (!currentSchedule)
-      return currentSchedule.takeError();
-    choicePlacementScratch.clear();
-    for (const detail::SpatialComputeBindingChoice &choice : choices)
-      choicePlacementScratch.push_back(choice.placement);
-    auto topologyScores = topology->scoreChoices(
-        realization, choicePlacementScratch, selectedChoiceOrdinals);
-    if (!topologyScores)
-      return topologyScores.takeError();
-    auto localTransferScores = localTransfers->scoreChoices(
-        realization, choicePlacementScratch, selectedChoiceOrdinals);
-    if (!localTransferScores)
-      return localTransferScores.takeError();
-    PnrIndex selected = current;
-    auto selectedScore = std::make_tuple(
-        std::numeric_limits<std::uint64_t>::max(),
-        std::numeric_limits<std::uint64_t>::max(), true,
-        std::numeric_limits<std::uint64_t>::max(),
-        std::numeric_limits<std::uint64_t>::max(), choices.size());
-    std::uint64_t selectedDistance = 0;
-    bool selectedUnreachable = false;
-    const PnrIndex origin = preferenceOrigin(current);
-    for (std::size_t rank = 0; rank != choices.size(); ++rank) {
-      const PnrIndex local = static_cast<PnrIndex>(
-          (static_cast<std::size_t>(origin) + rank) % choices.size());
-      auto schedule = computeSchedule(choices[local]);
-      if (!schedule)
-        return schedule.takeError();
-      if (*schedule != *currentSchedule)
-        continue;
-      auto key = contextKey(choices[local]);
-      if (!key)
-        return key.takeError();
-      const auto found = selectedCounts.find(*key);
-      const std::uint64_t selectedCount =
-          found == selectedCounts.end() ? 0 : found->second;
-      auto occurrenceLoad = computeOccurrenceLoad(choices[local]);
-      if (!occurrenceLoad)
-        return occurrenceLoad.takeError();
-      const bool unreachable = topologyScores->unreachable[local] != 0;
-      const std::uint64_t distance = topologyScores->distances[local];
-      auto locality = pricedDistance(distance, *occurrenceLoad);
-      if (!locality)
-        return locality.takeError();
-      const auto score = std::make_tuple(
-          localTransferScores->unmatchedNets[local], selectedCount, unreachable,
-          unreachable ? std::uint64_t{0} : *locality, *occurrenceLoad, rank);
-      if (score < selectedScore) {
-        selected = local;
-        selectedScore = score;
-        selectedDistance = distance;
-        selectedUnreachable = unreachable;
-      }
-    }
-    fixedChoices[realization] = selected;
-    selectedChoiceOrdinals[realization] = selected;
-    auto selectedKey = contextKey(choices[selected]);
-    if (!selectedKey)
-      return selectedKey.takeError();
-    std::uint64_t &selectedCount = selectedCounts[*selectedKey];
-    if (selectedCount == std::numeric_limits<std::uint64_t>::max())
-      return initializerError("topology refinement count overflows u64");
-    ++selectedCount;
-    if (llvm::Error error = countComputeOccurrence(choices[selected]))
-      return std::move(error);
-    result.topologyRefinedComputeRoots += selected != current;
-    result.topologyRefinementUnreachableSelections += selectedUnreachable;
-    if (!selectedUnreachable) {
-      if (selectedDistance > std::numeric_limits<std::uint64_t>::max() -
-                                 result.topologyRefinementHopSum)
-        return initializerError("topology refinement hop sum exceeds u64");
-      result.topologyRefinementHopSum += selectedDistance;
-    }
-  }
-  result.changedComputeRoots = 0;
-  for (PnrIndex realization = 0; realization < bindings.computeDecisionCount();
-       ++realization)
-    result.changedComputeRoots +=
-        fixedChoices[realization] != result.choices[realization];
-
   const PnrIndex memoryOffset = bindings.computeDecisionCount();
   using MemoryKey = ::loom::fabric::FabricEntityId;
   std::map<MemoryKey, std::uint64_t> selectedMemoryCounts;
@@ -486,261 +191,575 @@ loom::pnr::detail::preferScheduleAwareRootPlacements(
     return llvm::Error::success();
   };
 
-  for (PnrIndex memory = 0; memory < bindings.memoryDecisionCount(); ++memory) {
-    const PnrIndex decision = memoryOffset + memory;
-    const auto choices = bindings.memoryChoices(memory);
-    const PnrIndex baselineChoice = result.choices[decision];
-    if (choices.empty() || baselineChoice >= choices.size())
-      return initializerError(
-          "root relation baseline selected a foreign memory choice");
-
-    choicePlacementScratch.clear();
-    for (const detail::SpatialMemoryBindingChoice &choice : choices)
-      choicePlacementScratch.push_back(choice.placement);
-    auto topologyScores = topology->scoreChoices(
-        decision, choicePlacementScratch, selectedChoiceOrdinals);
-    if (!topologyScores)
-      return topologyScores.takeError();
-
-    PnrIndex selected = baselineChoice;
-    auto selectedScore = std::make_tuple(
-        std::numeric_limits<std::uint64_t>::max(), true,
-        std::numeric_limits<std::uint64_t>::max(),
-        std::numeric_limits<std::uint64_t>::max(),
-        std::numeric_limits<std::uint8_t>::max(), choices.size());
-    std::uint64_t selectedCount = std::numeric_limits<std::uint64_t>::max();
-    std::uint64_t selectedSchedulePressure =
-        std::numeric_limits<std::uint64_t>::max();
-    bool selectedTemporal = false;
-    const PnrIndex origin = preferenceOrigin(baselineChoice);
-    for (std::size_t rank = 0; rank != choices.size(); ++rank) {
-      const PnrIndex local = static_cast<PnrIndex>(
-          (static_cast<std::size_t>(origin) + rank) % choices.size());
-      auto placement = memoryPlacement(choices[local]);
-      if (!placement)
-        return placement.takeError();
-      const auto found = selectedMemoryCounts.find((*placement)->memory.id());
-      const std::uint64_t count =
-          found == selectedMemoryCounts.end() ? 0 : found->second;
-      const bool temporal =
-          (*placement)->schedule == ::fabric::Schedule::Temporal;
-      const std::uint64_t schedulePressure =
-          problem.schedulePressure().memoryPlacementContribution(
-              choices[local].placement);
-      const bool unreachable = topologyScores->unreachable[local] != 0;
-      auto locality = pricedDistance(topologyScores->distances[local], count);
-      if (!locality)
-        return locality.takeError();
-      // A Spatial memory occurrence serves one static realization per
-      // operation port, so occurrence load prices this root's distance to its
-      // already placed neighbours exactly as it does for a compute root.
-      const auto score = std::make_tuple(
-          unreachable, unreachable ? std::uint64_t{0} : *locality, count,
-          schedulePressure, static_cast<std::uint8_t>(temporal ? 0 : 1), rank);
-      if (score < selectedScore) {
-        selected = local;
-        selectedScore = score;
-        selectedCount = count;
-        selectedSchedulePressure = schedulePressure;
-        selectedTemporal = temporal;
-      }
-    }
-    auto placement = memoryPlacement(choices[selected]);
-    if (!placement)
-      return placement.takeError();
-    fixedChoices[decision] = selected;
-    selectedChoiceOrdinals[decision] = selected;
-    result.changedMemoryRoots += selected != baselineChoice;
-    if (llvm::Error error = countMemory(**placement))
-      return std::move(error);
-    loom::mapping_debug::emit(
-        loom::mapping_debug::Level::Detail,
-        loom::mapping_debug::Stage::SpatialPnr,
-        loom::mapping_debug::Event::ContextChoice,
-        [&](llvm::json::Object &fields) {
-          fields["operation"] = "initializer_memory_root_choice";
-          fields["attempt"] = attemptOrdinal;
-          fields["realization"] = memory;
-          fields["baseline_choice"] = baselineChoice;
-          fields["selected_choice"] = selected;
-          fields["selected_count_before"] = selectedCount;
-          fields["selected_static_schedule_pressure"] =
-              selectedSchedulePressure;
-          fields["selected_temporal"] = selectedTemporal;
-          fields["memory_ref"] =
-              loom::fabric::printFabricRef((*placement)->memory);
-        });
-  }
+  const auto preferenceOrigin = [&](PnrIndex baselineChoice) {
+    return attemptOrdinal == 0 ? PnrIndex{0} : baselineChoice;
+  };
 
   std::vector<PnrIndex> structurallyFeasibleChoices = result.choices;
-  const bool proposedRootChange =
-      llvm::any_of(llvm::seq<PnrIndex>(0, bindings.realizationDecisionCount()),
-                   [&](PnrIndex decision) {
-                     return fixedChoices[decision] != result.choices[decision];
-                   });
-  if (proposedRootChange) {
-    const std::uint64_t remaining = assignmentLimit - result.assignmentAttempts;
-    if (remaining == 0) {
-      result.status = "root_preference_work_limit";
-      emitPreference();
-      return result;
-    }
-    auto feasible =
-        solver.solveCanonicalWithPreferredChoices(remaining, fixedChoices);
-    const std::uint64_t preferenceAttempts = solver.assignmentAttempts();
-    if (preferenceAttempts > remaining)
-      return initializerError(
-          "root preference exceeded its remaining assignment work");
-    result.assignmentAttempts += preferenceAttempts;
-    if (!feasible) {
-      bool workLimit = false;
-      llvm::Error unhandled = llvm::handleErrors(
-          feasible.takeError(),
-          [&](const InitializerRelationSolveFailure &failure) -> llvm::Error {
-            if (failure.kind() ==
-                InitializerRelationSolveFailureKind::WorkLimit) {
-              workLimit = true;
-              return llvm::Error::success();
-            }
-            std::string message;
-            llvm::raw_string_ostream stream(message);
-            failure.log(stream);
-            return llvm::make_error<InitializerRelationSolveFailure>(
-                failure.kind(), std::move(message));
-          });
-      if (unhandled)
-        return std::move(unhandled);
-      if (!workLimit)
+  if (fixedPlacement) {
+    llvm::copy(llvm::ArrayRef(result.choices)
+                   .take_front(bindings.realizationDecisionCount()),
+               fixedChoices.begin());
+  } else {
+    auto localTransfers =
+        detail::SpatialCandidateLocalTransferPreference::create(problem);
+    if (!localTransfers)
+      return localTransfers.takeError();
+    std::vector<PnrIndex> selectedChoiceOrdinals(
+        bindings.computeDecisionCount() + bindings.memoryDecisionCount(),
+        getInvalidPnrIndex());
+    std::vector<PnrIndex> choicePlacementScratch;
+    const auto releaseComputeOccurrence =
+        [&](const detail::SpatialComputeBindingChoice &choice) -> llvm::Error {
+      auto placement = computePlacement(choice);
+      if (!placement)
+        return placement.takeError();
+      auto found = selectedOccurrenceCounts.find((*placement)->parentPe.id());
+      if (found == selectedOccurrenceCounts.end() || found->second == 0)
         return initializerError(
-            "soft root preferences failed without work exhaustion");
-      result.status = "root_preference_work_limit";
-      emitPreference();
-      return result;
-    }
-    structurallyFeasibleChoices = std::move(feasible->choices);
-  }
+            "topology refinement lost its current compute occurrence");
+      --found->second;
+      return llvm::Error::success();
+    };
+    const auto computeOccurrenceLoad =
+        [&](const detail::SpatialComputeBindingChoice &choice)
+        -> llvm::Expected<std::uint64_t> {
+      auto placement = computePlacement(choice);
+      if (!placement)
+        return placement.takeError();
+      const auto found =
+          selectedOccurrenceCounts.find((*placement)->parentPe.id());
+      return found == selectedOccurrenceCounts.end() ? std::uint64_t{0}
+                                                     : found->second;
+    };
+    const auto pricedDistance =
+        [&](std::uint64_t distance,
+            std::uint64_t load) -> llvm::Expected<std::uint64_t> {
+      const std::uint64_t price = load + 1;
+      if (distance != 0 &&
+          price > std::numeric_limits<std::uint64_t>::max() / distance)
+        return initializerError("occurrence-priced distance exceeds u64");
+      return distance * price;
+    };
+    for (PnrIndex realization = 0;
+         realization < bindings.computeDecisionCount(); ++realization) {
+      const auto choices = bindings.computeChoices(realization);
+      const PnrIndex baselineChoice = result.choices[realization];
+      if (choices.empty() || baselineChoice >= choices.size())
+        return initializerError(
+            "root relation baseline selected a foreign compute choice");
 
-  std::vector<PnrIndex> adjustedComputeRoots;
-  for (PnrIndex decision = 0; decision < bindings.realizationDecisionCount();
-       ++decision) {
-    const bool adjusted =
-        structurallyFeasibleChoices[decision] != fixedChoices[decision];
-    result.structurallyAdjustedRootPreferences += adjusted;
-    if (adjusted && decision < bindings.computeDecisionCount())
-      adjustedComputeRoots.push_back(decision);
-    fixedChoices[decision] = structurallyFeasibleChoices[decision];
-    selectedChoiceOrdinals[decision] = structurallyFeasibleChoices[decision];
-  }
+      choicePlacementScratch.clear();
+      for (const detail::SpatialComputeBindingChoice &choice : choices)
+        choicePlacementScratch.push_back(choice.placement);
+      auto topologyScores = topology->scoreChoices(
+          realization, choicePlacementScratch, selectedChoiceOrdinals);
+      if (!topologyScores)
+        return topologyScores.takeError();
+      auto localTransferScores = localTransfers->scoreChoices(
+          realization, choicePlacementScratch, selectedChoiceOrdinals);
+      if (!localTransferScores)
+        return localTransferScores.takeError();
+      if (topologyScores->activeIncidences != 0) {
+        if (result.topologyScoredRoots ==
+            std::numeric_limits<std::uint64_t>::max())
+          return initializerError("topology-scored root count exceeds u64");
+        ++result.topologyScoredRoots;
+      }
+      if (topologyScores->activeBoundaryAnchorIncidences >
+          std::numeric_limits<std::uint64_t>::max() -
+              result.topologyBoundaryAnchorIncidences)
+        return initializerError(
+            "topology boundary-anchor incidence total exceeds u64");
+      result.topologyBoundaryAnchorIncidences +=
+          topologyScores->activeBoundaryAnchorIncidences;
 
-  // The relation solver falls back in canonical choice order when a preferred
-  // root is structurally infeasible, so an adjusted root lands on the first
-  // feasible FU of its PE regardless of the register-FIFO pairings its
-  // selected peers admit. With every peer now selected, move each adjusted
-  // compute root to the choice on the same PE occurrence and resident context
-  // that leaves the fewest local-transfer nets unmatched, and keep the move
-  // only when the relation solver accepts the complete assignment.
-  for (PnrIndex realization : adjustedComputeRoots) {
-    const auto choices = bindings.computeChoices(realization);
-    const PnrIndex current = fixedChoices[realization];
-    choicePlacementScratch.clear();
-    for (const detail::SpatialComputeBindingChoice &choice : choices)
-      choicePlacementScratch.push_back(choice.placement);
-    auto localTransferScores = localTransfers->scoreChoices(
-        realization, choicePlacementScratch, selectedChoiceOrdinals);
-    if (!localTransferScores)
-      return localTransferScores.takeError();
-    auto currentPlacement = computePlacement(choices[current]);
-    if (!currentPlacement)
-      return currentPlacement.takeError();
-    auto currentKey = contextKey(choices[current]);
-    if (!currentKey)
-      return currentKey.takeError();
-    PnrIndex best = current;
-    bool accepted = false;
-    const auto emitRefinement = [&]() {
+      PnrIndex selected = baselineChoice;
+      auto selectedScore = std::make_tuple(
+          std::numeric_limits<std::uint64_t>::max(),
+          std::numeric_limits<std::uint64_t>::max(), true,
+          std::numeric_limits<std::uint64_t>::max(),
+          std::numeric_limits<std::uint64_t>::max(),
+          std::numeric_limits<std::uint64_t>::max(),
+          std::numeric_limits<std::uint8_t>::max(), choices.size());
+      std::uint64_t selectedDistance =
+          std::numeric_limits<std::uint64_t>::max();
+      bool selectedUnreachable = true;
+      std::uint64_t selectedCount = std::numeric_limits<std::uint64_t>::max();
+      std::uint64_t selectedOccurrenceLoad =
+          std::numeric_limits<std::uint64_t>::max();
+      std::uint64_t selectedSchedulePressure =
+          std::numeric_limits<std::uint64_t>::max();
+      bool selectedTemporal = false;
+      const PnrIndex origin = preferenceOrigin(baselineChoice);
+      for (std::size_t rank = 0; rank != choices.size(); ++rank) {
+        const PnrIndex local = static_cast<PnrIndex>(
+            (static_cast<std::size_t>(origin) + rank) % choices.size());
+        auto key = contextKey(choices[local]);
+        if (!key)
+          return key.takeError();
+        const auto found = selectedCounts.find(*key);
+        const std::uint64_t count =
+            found == selectedCounts.end() ? 0 : found->second;
+        auto occurrenceLoad = computeOccurrenceLoad(choices[local]);
+        if (!occurrenceLoad)
+          return occurrenceLoad.takeError();
+        const bool unreachable = topologyScores->unreachable[local] != 0;
+        const std::uint64_t distance = topologyScores->distances[local];
+        auto locality = pricedDistance(distance, *occurrenceLoad);
+        if (!locality)
+          return locality.takeError();
+        auto schedule = computeSchedule(choices[local]);
+        if (!schedule)
+          return schedule.takeError();
+        const bool temporal = *schedule == ::fabric::Schedule::Temporal;
+        const std::uint64_t schedulePressure =
+            problem.schedulePressure().computePlacementContribution(
+                choices[local].placement);
+        const auto score = std::make_tuple(
+            localTransferScores->unmatchedNets[local], count, unreachable,
+            unreachable ? std::uint64_t{0} : *locality, *occurrenceLoad,
+            schedulePressure, static_cast<std::uint8_t>(temporal ? 0 : 1),
+            rank);
+        if (score < selectedScore) {
+          selected = local;
+          selectedScore = score;
+          selectedCount = count;
+          selectedOccurrenceLoad = *occurrenceLoad;
+          selectedSchedulePressure = schedulePressure;
+          selectedDistance = distance;
+          selectedUnreachable = unreachable;
+          selectedTemporal = temporal;
+        }
+      }
+      fixedChoices[realization] = selected;
+      selectedChoiceOrdinals[realization] = selected;
+      auto key = contextKey(choices[selected]);
+      if (!key)
+        return key.takeError();
+      std::uint64_t &count = selectedCounts[*key];
+      if (count == std::numeric_limits<std::uint64_t>::max())
+        return initializerError("compute preference count overflows u64");
+      result.maximumContextSelections =
+          std::max(result.maximumContextSelections, ++count);
+      if (llvm::Error error = countComputeOccurrence(choices[selected]))
+        return std::move(error);
+      result.changedComputeRoots += selected != baselineChoice;
+      result.selectedTemporalComputeRoots += selectedTemporal;
+      if (topologyScores->activeIncidences != 0) {
+        if (selectedUnreachable) {
+          if (result.topologyUnreachableSelections ==
+              std::numeric_limits<std::uint64_t>::max())
+            return initializerError(
+                "topology-unreachable selection count exceeds u64");
+          ++result.topologyUnreachableSelections;
+        } else {
+          if (selectedDistance >
+              std::numeric_limits<std::uint64_t>::max() - result.topologyHopSum)
+            return initializerError("topology preference hop sum exceeds u64");
+          result.topologyHopSum += selectedDistance;
+        }
+      }
       loom::mapping_debug::emit(
           loom::mapping_debug::Level::Detail,
           loom::mapping_debug::Stage::SpatialPnr,
           loom::mapping_debug::Event::ContextChoice,
           [&](llvm::json::Object &fields) {
-            fields["operation"] = "initializer_local_transfer_refinement";
+            const auto &context =
+                contexts[choices[selected].instructionContext];
+            const auto &placement =
+                realizations.computePlacements()[choices[selected].placement];
+            fields["operation"] = "initializer_compute_root_choice";
             fields["attempt"] = attemptOrdinal;
             fields["realization"] = realization;
-            fields["adjusted_choice"] = current;
-            fields["adjusted_fu_ref"] =
-                loom::fabric::printFabricRef((*currentPlacement)->fu);
-            fields["instruction_context_ref"] = loom::fabric::printFabricRef(
-                contexts[choices[current].instructionContext]);
-            fields["refined_choice"] = best;
-            fields["refined_fu_ref"] = loom::fabric::printFabricRef(
-                realizations.computePlacements()[choices[best].placement].fu);
+            fields["baseline_choice"] = baselineChoice;
+            fields["selected_choice"] = selected;
+            fields["selected_count_before"] = selectedCount;
+            fields["selected_occurrence_load_before"] = selectedOccurrenceLoad;
+            fields["pe_ref"] = loom::fabric::printFabricRef(placement.parentPe);
+            fields["selected_static_schedule_pressure"] =
+                selectedSchedulePressure;
+            fields["selected_temporal"] = selectedTemporal;
             fields["local_transfer_active_net_count"] =
                 localTransferScores->activeNets;
-            fields["unmatched_local_transfer_nets_before"] =
-                localTransferScores->unmatchedNets[current];
-            fields["unmatched_local_transfer_nets_after"] =
-                localTransferScores->unmatchedNets[best];
-            fields["accepted"] = accepted;
+            fields["selected_local_transfer_match_count"] =
+                localTransferScores->matchedNets[selected];
+            fields["selected_local_transfer_miss_count"] =
+                localTransferScores->unmatchedNets[selected];
+            fields["topology_incidence_count"] =
+                topologyScores->activeIncidences;
+            fields["topology_boundary_anchor_incidence_count"] =
+                topologyScores->activeBoundaryAnchorIncidences;
+            fields["topology_reachable"] = !selectedUnreachable;
+            fields["topology_hops"] =
+                selectedUnreachable ? 0 : selectedDistance;
+            fields["instruction_context_ref"] =
+                loom::fabric::printFabricRef(context);
+            fields["fu_ref"] = loom::fabric::printFabricRef(placement.fu);
           });
-    };
-    if (localTransferScores->activeNets == 0 ||
-        localTransferScores->unmatchedNets[current] == 0) {
-      emitRefinement();
-      continue;
     }
-    for (auto [local, choice] : llvm::enumerate(choices)) {
-      auto key = contextKey(choice);
-      if (!key)
-        return key.takeError();
-      if (*key != *currentKey)
-        continue;
-      auto placement = computePlacement(choice);
+
+    for (PnrIndex realization = 0;
+         realization < bindings.computeDecisionCount(); ++realization) {
+      const auto choices = bindings.computeChoices(realization);
+      const PnrIndex current = fixedChoices[realization];
+      if (current >= choices.size())
+        return initializerError(
+            "topology refinement has a foreign compute choice");
+      auto currentKey = contextKey(choices[current]);
+      if (!currentKey)
+        return currentKey.takeError();
+      auto count = selectedCounts.find(*currentKey);
+      if (count == selectedCounts.end() || count->second == 0)
+        return initializerError(
+            "topology refinement lost its current instruction context");
+      --count->second;
+      if (llvm::Error error = releaseComputeOccurrence(choices[current]))
+        return std::move(error);
+
+      auto currentSchedule = computeSchedule(choices[current]);
+      if (!currentSchedule)
+        return currentSchedule.takeError();
+      choicePlacementScratch.clear();
+      for (const detail::SpatialComputeBindingChoice &choice : choices)
+        choicePlacementScratch.push_back(choice.placement);
+      auto topologyScores = topology->scoreChoices(
+          realization, choicePlacementScratch, selectedChoiceOrdinals);
+      if (!topologyScores)
+        return topologyScores.takeError();
+      auto localTransferScores = localTransfers->scoreChoices(
+          realization, choicePlacementScratch, selectedChoiceOrdinals);
+      if (!localTransferScores)
+        return localTransferScores.takeError();
+      PnrIndex selected = current;
+      auto selectedScore = std::make_tuple(
+          std::numeric_limits<std::uint64_t>::max(),
+          std::numeric_limits<std::uint64_t>::max(), true,
+          std::numeric_limits<std::uint64_t>::max(),
+          std::numeric_limits<std::uint64_t>::max(), choices.size());
+      std::uint64_t selectedDistance = 0;
+      bool selectedUnreachable = false;
+      const PnrIndex origin = preferenceOrigin(current);
+      for (std::size_t rank = 0; rank != choices.size(); ++rank) {
+        const PnrIndex local = static_cast<PnrIndex>(
+            (static_cast<std::size_t>(origin) + rank) % choices.size());
+        auto schedule = computeSchedule(choices[local]);
+        if (!schedule)
+          return schedule.takeError();
+        if (*schedule != *currentSchedule)
+          continue;
+        auto key = contextKey(choices[local]);
+        if (!key)
+          return key.takeError();
+        const auto found = selectedCounts.find(*key);
+        const std::uint64_t selectedCount =
+            found == selectedCounts.end() ? 0 : found->second;
+        auto occurrenceLoad = computeOccurrenceLoad(choices[local]);
+        if (!occurrenceLoad)
+          return occurrenceLoad.takeError();
+        const bool unreachable = topologyScores->unreachable[local] != 0;
+        const std::uint64_t distance = topologyScores->distances[local];
+        auto locality = pricedDistance(distance, *occurrenceLoad);
+        if (!locality)
+          return locality.takeError();
+        const auto score = std::make_tuple(
+            localTransferScores->unmatchedNets[local], selectedCount,
+            unreachable, unreachable ? std::uint64_t{0} : *locality,
+            *occurrenceLoad, rank);
+        if (score < selectedScore) {
+          selected = local;
+          selectedScore = score;
+          selectedDistance = distance;
+          selectedUnreachable = unreachable;
+        }
+      }
+      fixedChoices[realization] = selected;
+      selectedChoiceOrdinals[realization] = selected;
+      auto selectedKey = contextKey(choices[selected]);
+      if (!selectedKey)
+        return selectedKey.takeError();
+      std::uint64_t &selectedCount = selectedCounts[*selectedKey];
+      if (selectedCount == std::numeric_limits<std::uint64_t>::max())
+        return initializerError("topology refinement count overflows u64");
+      ++selectedCount;
+      if (llvm::Error error = countComputeOccurrence(choices[selected]))
+        return std::move(error);
+      result.topologyRefinedComputeRoots += selected != current;
+      result.topologyRefinementUnreachableSelections += selectedUnreachable;
+      if (!selectedUnreachable) {
+        if (selectedDistance > std::numeric_limits<std::uint64_t>::max() -
+                                   result.topologyRefinementHopSum)
+          return initializerError("topology refinement hop sum exceeds u64");
+        result.topologyRefinementHopSum += selectedDistance;
+      }
+    }
+    result.changedComputeRoots = 0;
+    for (PnrIndex realization = 0;
+         realization < bindings.computeDecisionCount(); ++realization)
+      result.changedComputeRoots +=
+          fixedChoices[realization] != result.choices[realization];
+
+    for (PnrIndex memory = 0; memory < bindings.memoryDecisionCount();
+         ++memory) {
+      const PnrIndex decision = memoryOffset + memory;
+      const auto choices = bindings.memoryChoices(memory);
+      const PnrIndex baselineChoice = result.choices[decision];
+      if (choices.empty() || baselineChoice >= choices.size())
+        return initializerError(
+            "root relation baseline selected a foreign memory choice");
+
+      choicePlacementScratch.clear();
+      for (const detail::SpatialMemoryBindingChoice &choice : choices)
+        choicePlacementScratch.push_back(choice.placement);
+      auto topologyScores = topology->scoreChoices(
+          decision, choicePlacementScratch, selectedChoiceOrdinals);
+      if (!topologyScores)
+        return topologyScores.takeError();
+
+      PnrIndex selected = baselineChoice;
+      auto selectedScore = std::make_tuple(
+          std::numeric_limits<std::uint64_t>::max(), true,
+          std::numeric_limits<std::uint64_t>::max(),
+          std::numeric_limits<std::uint64_t>::max(),
+          std::numeric_limits<std::uint8_t>::max(), choices.size());
+      std::uint64_t selectedCount = std::numeric_limits<std::uint64_t>::max();
+      std::uint64_t selectedSchedulePressure =
+          std::numeric_limits<std::uint64_t>::max();
+      bool selectedTemporal = false;
+      const PnrIndex origin = preferenceOrigin(baselineChoice);
+      for (std::size_t rank = 0; rank != choices.size(); ++rank) {
+        const PnrIndex local = static_cast<PnrIndex>(
+            (static_cast<std::size_t>(origin) + rank) % choices.size());
+        auto placement = memoryPlacement(choices[local]);
+        if (!placement)
+          return placement.takeError();
+        const auto found = selectedMemoryCounts.find((*placement)->memory.id());
+        const std::uint64_t count =
+            found == selectedMemoryCounts.end() ? 0 : found->second;
+        const bool temporal =
+            (*placement)->schedule == ::fabric::Schedule::Temporal;
+        const std::uint64_t schedulePressure =
+            problem.schedulePressure().memoryPlacementContribution(
+                choices[local].placement);
+        const bool unreachable = topologyScores->unreachable[local] != 0;
+        auto locality = pricedDistance(topologyScores->distances[local], count);
+        if (!locality)
+          return locality.takeError();
+        // A Spatial memory occurrence serves one static realization per
+        // operation port, so occurrence load prices this root's distance to its
+        // already placed neighbours exactly as it does for a compute root.
+        const auto score = std::make_tuple(
+            unreachable, unreachable ? std::uint64_t{0} : *locality, count,
+            schedulePressure, static_cast<std::uint8_t>(temporal ? 0 : 1),
+            rank);
+        if (score < selectedScore) {
+          selected = local;
+          selectedScore = score;
+          selectedCount = count;
+          selectedSchedulePressure = schedulePressure;
+          selectedTemporal = temporal;
+        }
+      }
+      auto placement = memoryPlacement(choices[selected]);
       if (!placement)
         return placement.takeError();
-      if ((*placement)->parentPe != (*currentPlacement)->parentPe)
+      fixedChoices[decision] = selected;
+      selectedChoiceOrdinals[decision] = selected;
+      result.changedMemoryRoots += selected != baselineChoice;
+      if (llvm::Error error = countMemory(**placement))
+        return std::move(error);
+      loom::mapping_debug::emit(
+          loom::mapping_debug::Level::Detail,
+          loom::mapping_debug::Stage::SpatialPnr,
+          loom::mapping_debug::Event::ContextChoice,
+          [&](llvm::json::Object &fields) {
+            fields["operation"] = "initializer_memory_root_choice";
+            fields["attempt"] = attemptOrdinal;
+            fields["realization"] = memory;
+            fields["baseline_choice"] = baselineChoice;
+            fields["selected_choice"] = selected;
+            fields["selected_count_before"] = selectedCount;
+            fields["selected_static_schedule_pressure"] =
+                selectedSchedulePressure;
+            fields["selected_temporal"] = selectedTemporal;
+            fields["memory_ref"] =
+                loom::fabric::printFabricRef((*placement)->memory);
+          });
+    }
+
+    const bool proposedRootChange = llvm::any_of(
+        llvm::seq<PnrIndex>(0, bindings.realizationDecisionCount()),
+        [&](PnrIndex decision) {
+          return fixedChoices[decision] != result.choices[decision];
+        });
+    if (proposedRootChange) {
+      const std::uint64_t remaining = assignmentLimit - assignmentAttempts;
+      if (remaining == 0) {
+        result.status = "root_preference_work_limit";
+        emitPreference();
+        return result;
+      }
+      std::vector<PnrIndex> unfixed(bindings.decisionCount(),
+                                    getInvalidPnrIndex());
+      auto feasible = solver.solveWithOrdering(
+          remaining, {.preferredChoices = fixedChoices}, executionControl,
+          unfixed);
+      const std::uint64_t preferenceAttempts = solver.assignmentAttempts();
+      if (preferenceAttempts > remaining)
+        return initializerError(
+            "root preference exceeded its remaining assignment work");
+      assignmentAttempts += preferenceAttempts;
+      if (!feasible) {
+        bool workLimit = false;
+        llvm::Error unhandled = llvm::handleErrors(
+            feasible.takeError(),
+            [&](const InitializerRelationSolveFailure &failure) -> llvm::Error {
+              if (failure.kind() ==
+                  InitializerRelationSolveFailureKind::WorkLimit) {
+                workLimit = true;
+                return llvm::Error::success();
+              }
+              std::string message;
+              llvm::raw_string_ostream stream(message);
+              failure.log(stream);
+              return llvm::make_error<InitializerRelationSolveFailure>(
+                  failure.kind(), std::move(message));
+            });
+        if (unhandled)
+          return std::move(unhandled);
+        if (!workLimit)
+          return initializerError(
+              "soft root preferences failed without work exhaustion");
+        result.status = "root_preference_work_limit";
+        emitPreference();
+        return result;
+      }
+      structurallyFeasibleChoices = std::move(feasible->choices);
+    }
+
+    std::vector<PnrIndex> adjustedComputeRoots;
+    for (PnrIndex decision = 0; decision < bindings.realizationDecisionCount();
+         ++decision) {
+      const bool adjusted =
+          structurallyFeasibleChoices[decision] != fixedChoices[decision];
+      result.structurallyAdjustedRootPreferences += adjusted;
+      if (adjusted && decision < bindings.computeDecisionCount())
+        adjustedComputeRoots.push_back(decision);
+      fixedChoices[decision] = structurallyFeasibleChoices[decision];
+      selectedChoiceOrdinals[decision] = structurallyFeasibleChoices[decision];
+    }
+
+    // The relation solver falls back in canonical choice order when a preferred
+    // root is structurally infeasible, so an adjusted root lands on the first
+    // feasible FU of its PE regardless of the register-FIFO pairings its
+    // selected peers admit. With every peer now selected, move each adjusted
+    // compute root to the choice on the same PE occurrence and resident context
+    // that leaves the fewest local-transfer nets unmatched, and keep the move
+    // only when the relation solver accepts the complete assignment.
+    for (PnrIndex realization : adjustedComputeRoots) {
+      const auto choices = bindings.computeChoices(realization);
+      const PnrIndex current = fixedChoices[realization];
+      choicePlacementScratch.clear();
+      for (const detail::SpatialComputeBindingChoice &choice : choices)
+        choicePlacementScratch.push_back(choice.placement);
+      auto localTransferScores = localTransfers->scoreChoices(
+          realization, choicePlacementScratch, selectedChoiceOrdinals);
+      if (!localTransferScores)
+        return localTransferScores.takeError();
+      auto currentPlacement = computePlacement(choices[current]);
+      if (!currentPlacement)
+        return currentPlacement.takeError();
+      auto currentKey = contextKey(choices[current]);
+      if (!currentKey)
+        return currentKey.takeError();
+      PnrIndex best = current;
+      bool accepted = false;
+      const auto emitRefinement = [&]() {
+        loom::mapping_debug::emit(
+            loom::mapping_debug::Level::Detail,
+            loom::mapping_debug::Stage::SpatialPnr,
+            loom::mapping_debug::Event::ContextChoice,
+            [&](llvm::json::Object &fields) {
+              fields["operation"] = "initializer_local_transfer_refinement";
+              fields["attempt"] = attemptOrdinal;
+              fields["realization"] = realization;
+              fields["adjusted_choice"] = current;
+              fields["adjusted_fu_ref"] =
+                  loom::fabric::printFabricRef((*currentPlacement)->fu);
+              fields["instruction_context_ref"] = loom::fabric::printFabricRef(
+                  contexts[choices[current].instructionContext]);
+              fields["refined_choice"] = best;
+              fields["refined_fu_ref"] = loom::fabric::printFabricRef(
+                  realizations.computePlacements()[choices[best].placement].fu);
+              fields["local_transfer_active_net_count"] =
+                  localTransferScores->activeNets;
+              fields["unmatched_local_transfer_nets_before"] =
+                  localTransferScores->unmatchedNets[current];
+              fields["unmatched_local_transfer_nets_after"] =
+                  localTransferScores->unmatchedNets[best];
+              fields["accepted"] = accepted;
+            });
+      };
+      if (localTransferScores->activeNets == 0 ||
+          localTransferScores->unmatchedNets[current] == 0) {
+        emitRefinement();
         continue;
-      if (localTransferScores->unmatchedNets[local] <
-          localTransferScores->unmatchedNets[best])
-        best = static_cast<PnrIndex>(local);
-    }
-    if (best == current) {
+      }
+      for (auto [local, choice] : llvm::enumerate(choices)) {
+        auto key = contextKey(choice);
+        if (!key)
+          return key.takeError();
+        if (*key != *currentKey)
+          continue;
+        auto placement = computePlacement(choice);
+        if (!placement)
+          return placement.takeError();
+        if ((*placement)->parentPe != (*currentPlacement)->parentPe)
+          continue;
+        if (localTransferScores->unmatchedNets[local] <
+            localTransferScores->unmatchedNets[best])
+          best = static_cast<PnrIndex>(local);
+      }
+      if (best == current) {
+        emitRefinement();
+        continue;
+      }
+      std::vector<PnrIndex> trial = fixedChoices;
+      trial[realization] = best;
+      auto feasible = solver.solveWithOrdering(
+          assignmentLimit - assignmentAttempts, {}, executionControl, trial);
+      assignmentAttempts += solver.assignmentAttempts();
+      if (!feasible) {
+        llvm::Error unhandled =
+            llvm::handleErrors(feasible.takeError(),
+                               [](const InitializerRelationSolveFailure &) {});
+        if (unhandled)
+          return std::move(unhandled);
+        emitRefinement();
+        continue;
+      }
+      for (PnrIndex decision = 0;
+           decision < bindings.realizationDecisionCount(); ++decision) {
+        fixedChoices[decision] = feasible->choices[decision];
+        selectedChoiceOrdinals[decision] = feasible->choices[decision];
+        structurallyFeasibleChoices[decision] = feasible->choices[decision];
+      }
+      accepted = true;
+      ++result.localTransferRefinedComputeRoots;
       emitRefinement();
-      continue;
     }
-    std::vector<PnrIndex> trial = fixedChoices;
-    trial[realization] = best;
-    auto feasible = solver.solveCanonicalWithFixedChoices(
-        assignmentLimit - result.assignmentAttempts, trial);
-    result.assignmentAttempts += solver.assignmentAttempts();
-    if (!feasible) {
-      llvm::Error unhandled = llvm::handleErrors(
-          feasible.takeError(),
-          [](const InitializerRelationSolveFailure &) {});
-      if (unhandled)
-        return std::move(unhandled);
-      emitRefinement();
-      continue;
+    result.changedComputeRoots = 0;
+    result.changedMemoryRoots = 0;
+    for (PnrIndex realization = 0;
+         realization < bindings.computeDecisionCount(); ++realization)
+      result.changedComputeRoots +=
+          fixedChoices[realization] != result.choices[realization];
+    for (PnrIndex memory = 0; memory < bindings.memoryDecisionCount();
+         ++memory) {
+      const PnrIndex decision = memoryOffset + memory;
+      result.changedMemoryRoots +=
+          fixedChoices[decision] != result.choices[decision];
     }
-    for (PnrIndex decision = 0;
-         decision < bindings.realizationDecisionCount(); ++decision) {
-      fixedChoices[decision] = feasible->choices[decision];
-      selectedChoiceOrdinals[decision] = feasible->choices[decision];
-      structurallyFeasibleChoices[decision] = feasible->choices[decision];
-    }
-    accepted = true;
-    ++result.localTransferRefinedComputeRoots;
-    emitRefinement();
-  }
-  result.changedComputeRoots = 0;
-  result.changedMemoryRoots = 0;
-  for (PnrIndex realization = 0; realization < bindings.computeDecisionCount();
-       ++realization)
-    result.changedComputeRoots +=
-        fixedChoices[realization] != result.choices[realization];
-  for (PnrIndex memory = 0; memory < bindings.memoryDecisionCount(); ++memory) {
-    const PnrIndex decision = memoryOffset + memory;
-    result.changedMemoryRoots +=
-        fixedChoices[decision] != result.choices[decision];
   }
 
   selectedCounts.clear();
@@ -1142,7 +1161,9 @@ loom::pnr::detail::preferScheduleAwareRootPlacements(
     return llvm::Error::success();
   };
 
-  const std::uint64_t remaining = assignmentLimit - result.assignmentAttempts;
+  if (executionControl.stopRequested())
+    return llvm::make_error<InitializerRelationInterrupted>();
+  const std::uint64_t remaining = assignmentLimit - assignmentAttempts;
   if (remaining == 0) {
     if (llvm::Error error = adoptFeasibleAssignment(
             structurallyFeasibleChoices, "attachment_preference_work_limit"))
@@ -1156,13 +1177,14 @@ loom::pnr::detail::preferScheduleAwareRootPlacements(
   for (PnrIndex decision = 0; decision < bindings.realizationDecisionCount();
        ++decision)
     rootFixedChoices[decision] = structurallyFeasibleChoices[decision];
-  auto preferred = solver.solveCanonicalWithFixedAndPreferredChoices(
-      remaining, rootFixedChoices, fixedChoices);
+  auto preferred =
+      solver.solveWithOrdering(remaining, {.preferredChoices = fixedChoices},
+                               executionControl, rootFixedChoices);
   const std::uint64_t preferenceAttempts = solver.assignmentAttempts();
   if (preferenceAttempts > remaining)
     return initializerError(
         "attachment preference exceeded its remaining assignment work");
-  result.assignmentAttempts += preferenceAttempts;
+  assignmentAttempts += preferenceAttempts;
   if (!preferred) {
     bool workLimit = false;
     llvm::Error unhandled = llvm::handleErrors(

@@ -162,6 +162,12 @@ public:
              std::optional<SpatialRuntimeLiteralBreaker> runtimeBreaker =
                  std::nullopt);
 
+  /// Applies a complete realization neighborhood proposal after checking its
+  /// joint caller constraints and root-closed relations.
+  llvm::Expected<SpatialActionProbe>
+  probeAnnealingBindings(SpatialCandidateState &candidate,
+                         llvm::ArrayRef<SpatialMappingAction> actions);
+
   /// Checks decidable realization root relations on the complete batch
   /// overlay before starting a candidate transaction or charging probe work.
   llvm::Error

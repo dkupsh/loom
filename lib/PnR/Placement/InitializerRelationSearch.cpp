@@ -15,6 +15,16 @@
 using namespace loom::pnr;
 using namespace loom::pnr::detail;
 
+char InitializerRelationInterrupted::ID;
+
+void InitializerRelationInterrupted::log(llvm::raw_ostream &stream) const {
+  stream << "Spatial initializer assignment interrupted";
+}
+
+std::error_code InitializerRelationInterrupted::convertToErrorCode() const {
+  return std::make_error_code(std::errc::operation_canceled);
+}
+
 namespace {
 
 llvm::Error modelError(const llvm::Twine &message) {
@@ -78,22 +88,27 @@ void InitializerRelationSolver::rollback(std::size_t journalMark) {
 
 llvm::Expected<InitializerRelationSolver::SearchResult>
 InitializerRelationSolver::search(
-    std::uint64_t assignmentLimit,
-    DeterministicPnrRandomStream *diversificationStream,
-    llvm::ArrayRef<PnrIndex> preferredChoices,
+    std::uint64_t assignmentLimit, const InitializerChoiceOrdering &ordering,
+    ExecutionControlView executionControl,
     llvm::function_ref<llvm::Expected<bool>(llvm::ArrayRef<PnrIndex>)>
         validateCompleteAssignment) {
+  if (executionControl.stopRequested())
+    return llvm::make_error<InitializerRelationInterrupted>();
   if (!propagate())
     return SearchResult::Contradiction;
 
   PnrIndex selected = getInvalidPnrIndex();
   PnrIndex selectedCount = getInvalidPnrIndex();
-  for (PnrIndex decision = 0; decision < domainCounts_.size(); ++decision)
+  for (PnrIndex decision = 0; decision < domainCounts_.size(); ++decision) {
+    if (decision == ordering.placementOrders.size() &&
+        selected != getInvalidPnrIndex())
+      break;
     if (domainCounts_[decision] > 1 &&
         domainCounts_[decision] < selectedCount) {
       selected = decision;
       selectedCount = domainCounts_[decision];
     }
+  }
   if (selected == getInvalidPnrIndex()) {
     for (const InitializerRelationRecord &relation : model_->relations())
       if (!activeRelationSatisfied(relation))
@@ -106,32 +121,45 @@ InitializerRelationSolver::search(
     return *accepted ? SearchResult::Solved : SearchResult::Contradiction;
   }
 
+  const PnrIndex choiceOffset = decisionChoiceOffsets_[selected];
   const PnrIndex choiceCount =
-      decisionChoiceOffsets_[selected + 1] - decisionChoiceOffsets_[selected];
-  const llvm::ArrayRef<PnrIndex> choiceOrder =
-      buildChoiceOrder(selected, diversificationStream, preferredChoices);
-  for (PnrIndex selectedChoice : choiceOrder) {
+      decisionChoiceOffsets_[selected + 1] - choiceOffset;
+  const bool lazy =
+      ordering.lazyAttachments && selected >= ordering.placementOrders.size();
+  const auto choiceOrder = buildChoiceOrder(selected, ordering, lazy);
+  InitializerChoiceCursor cursor(
+      choiceOrder, lazy ? ordering.stream : nullptr,
+      llvm::MutableArrayRef(choiceFenwick_).slice(choiceOffset, selectedCount));
+  for (PnrIndex position = 0; position < selectedCount; ++position) {
     if (assignmentAttempts_ == assignmentLimit)
       return SearchResult::WorkLimit;
     if (llvm::Error error =
             workLedger_.plan(SpatialPnrWorkKind::InitializerAssignment))
-      return std::move(error);
+      return error;
+    if (executionControl.stopRequested())
+      return llvm::make_error<InitializerRelationInterrupted>();
+    auto selectedChoice = cursor.next();
+    if (!selectedChoice)
+      return selectedChoice.takeError();
     const std::size_t journalMark = removalJournal_.size();
     bool retainedChoice = true;
     for (PnrIndex choice = 0; choice < choiceCount; ++choice)
-      if (choice != selectedChoice && choiceActive(selected, choice))
+      if (choice != *selectedChoice && choiceActive(selected, choice))
         retainedChoice &= removeChoice(selected, choice);
     ++assignmentAttempts_;
     auto result =
         retainedChoice
-            ? search(assignmentLimit, diversificationStream, preferredChoices,
+            ? search(assignmentLimit, ordering, executionControl,
                      validateCompleteAssignment)
             : llvm::Expected<SearchResult>(SearchResult::Contradiction);
-    if (!result)
+    if (!result) {
+      --assignmentAttempts_;
+      rollback(journalMark);
       return result.takeError();
+    }
     if (llvm::Error error =
             workLedger_.consume(SpatialPnrWorkKind::InitializerAssignment))
-      return std::move(error);
+      return error;
     if (*result != SearchResult::Contradiction)
       return *result;
     rollback(journalMark);
@@ -140,37 +168,49 @@ InitializerRelationSolver::search(
 }
 
 llvm::ArrayRef<PnrIndex> InitializerRelationSolver::buildChoiceOrder(
-    PnrIndex decision, DeterministicPnrRandomStream *diversificationStream,
-    llvm::ArrayRef<PnrIndex> preferredChoices) {
+    PnrIndex decision, const InitializerChoiceOrdering &ordering, bool lazy) {
   const PnrIndex choiceOffset = decisionChoiceOffsets_[decision];
   const PnrIndex choiceCount =
       decisionChoiceOffsets_[decision + 1] - choiceOffset;
   PnrIndex activeCount = 0;
+  if (decision < ordering.placementOrders.size()) {
+    for (PnrIndex choice : ordering.placementOrders[decision])
+      if (choiceActive(decision, choice))
+        choiceOrder_[choiceOffset + activeCount++] = choice;
+    assert(activeCount == domainCounts_[decision]);
+    return llvm::ArrayRef(choiceOrder_).slice(choiceOffset, activeCount);
+  }
   for (PnrIndex choice = 0; choice < choiceCount; ++choice)
     if (choiceActive(decision, choice))
       canonicalActiveChoices_[choiceOffset + activeCount++] = choice;
   assert(activeCount == domainCounts_[decision]);
+  const auto canonical =
+      llvm::ArrayRef(canonicalActiveChoices_).slice(choiceOffset, activeCount);
+  if (lazy)
+    return canonical;
 
+  auto order =
+      llvm::MutableArrayRef(choiceOrder_).slice(choiceOffset, activeCount);
   llvm::cantFail(buildInitializerChoiceOrder(
-      llvm::ArrayRef(canonicalActiveChoices_).slice(choiceOffset, activeCount),
-      diversificationStream,
-      llvm::MutableArrayRef(choiceOrder_).slice(choiceOffset, activeCount),
+      canonical, ordering.stream, order,
       llvm::MutableArrayRef(choiceFenwick_).slice(choiceOffset, activeCount)));
-  if (!diversificationStream && !preferredChoices.empty()) {
-    const PnrIndex preferred = preferredChoices[decision];
-    auto order =
-        llvm::MutableArrayRef(choiceOrder_).slice(choiceOffset, activeCount);
+  if (!ordering.stream && !ordering.preferredChoices.empty()) {
+    const PnrIndex preferred = ordering.preferredChoices[decision];
     const auto found = llvm::find(order, preferred);
-    if (preferred != getInvalidPnrIndex() && found != order.end())
-      std::rotate(order.begin(), found, std::next(found));
+    if (preferred != getInvalidPnrIndex() && found != order.end()) {
+      if (ordering.preference == InitializerChoicePreference::First)
+        std::rotate(order.begin(), found, std::next(found));
+      else
+        std::rotate(found, std::next(found), order.end());
+    }
   }
-  return llvm::ArrayRef(choiceOrder_).slice(choiceOffset, activeCount);
+  return order;
 }
 
 llvm::Expected<InitializerRelationSolveResult>
 InitializerRelationSolver::solveCanonical(std::uint64_t assignmentLimit) {
   return solve(
-      assignmentLimit, nullptr, {},
+      assignmentLimit, {}, {}, {},
       [](llvm::ArrayRef<PnrIndex>) -> llvm::Expected<bool> { return true; });
 }
 
@@ -179,7 +219,7 @@ InitializerRelationSolver::solveCanonical(
     std::uint64_t assignmentLimit,
     llvm::function_ref<llvm::Expected<bool>(llvm::ArrayRef<PnrIndex>)>
         validateCompleteAssignment) {
-  return solve(assignmentLimit, nullptr, {}, validateCompleteAssignment);
+  return solve(assignmentLimit, {}, {}, {}, validateCompleteAssignment);
 }
 
 llvm::Expected<InitializerRelationSolveResult>
@@ -221,12 +261,26 @@ InitializerRelationSolver::solvePartialWithReleasedChoices(
 }
 
 llvm::Expected<InitializerRelationSolveResult>
+InitializerRelationSolver::solveReleasedWithCurrentLast(
+    std::uint64_t assignmentLimit, llvm::ArrayRef<PnrIndex> currentChoices,
+    llvm::ArrayRef<PnrIndex> releasedDecisions,
+    llvm::function_ref<bool(PnrIndex)> includeRelation,
+    ExecutionControlView executionControl) {
+  return solveReleasedChoices(
+      assignmentLimit, currentChoices, releasedDecisions,
+      [](llvm::ArrayRef<PnrIndex>) -> llvm::Expected<bool> { return true; },
+      nullptr, includeRelation, executionControl);
+}
+
+llvm::Expected<InitializerRelationSolveResult>
 InitializerRelationSolver::solveReleasedChoices(
     std::uint64_t assignmentLimit, llvm::ArrayRef<PnrIndex> fixedChoices,
     llvm::ArrayRef<PnrIndex> releasedDecisions,
     llvm::function_ref<llvm::Expected<bool>(llvm::ArrayRef<PnrIndex>)>
         validateCompleteAssignment,
-    llvm::function_ref<bool(PnrIndex)> checkBoundSubset) {
+    llvm::function_ref<bool(PnrIndex)> checkBoundSubset,
+    llvm::function_ref<bool(PnrIndex)> includeRelation,
+    ExecutionControlView executionControl) {
   assignmentAttempts_ = 0;
   if (fixedChoices.size() != domainCounts_.size())
     return assignmentError(
@@ -299,6 +353,8 @@ InitializerRelationSolver::solveReleasedChoices(
       fixedChoices.take_front(model_->decisionCount());
   for (PnrIndex relationOrdinal = 0;
        relationOrdinal < model_->relations().size(); ++relationOrdinal) {
+    if (includeRelation && !includeRelation(relationOrdinal))
+      continue;
     const InitializerRelationRecord &record =
         model_->relations()[relationOrdinal];
     const auto members = model_->members(record);
@@ -391,8 +447,17 @@ InitializerRelationSolver::solveReleasedChoices(
     return projected;
   };
   InitializerRelationSolver reducedSolver(*reducedModel, {}, workLedger_);
-  auto reducedResult = reducedSolver.solveCanonical(
+  std::vector<PnrIndex> currentChoices;
+  if (includeRelation) {
+    currentChoices.assign(reducedModel->decisionCount(), getInvalidPnrIndex());
+    for (auto [local, decision] : llvm::enumerate(released))
+      currentChoices[local] = fixedChoices[decision];
+  }
+  auto reducedResult = reducedSolver.solve(
       assignmentLimit,
+      {.preferredChoices = currentChoices,
+       .preference = InitializerChoicePreference::Last},
+      executionControl, {},
       [&](llvm::ArrayRef<PnrIndex> reducedChoices) -> llvm::Expected<bool> {
         return validateCompleteAssignment(projectChoices(reducedChoices));
       });
@@ -415,7 +480,7 @@ InitializerRelationSolver::solveReleasedChoices(
 
   InitializerRelationSolveResult solved;
   solved.choices = projectChoices(reducedResult->choices);
-  if (!checkBoundSubset)
+  if (!checkBoundSubset && !includeRelation)
     if (llvm::Error error = model_->verifyChoices(
             llvm::ArrayRef(solved.choices).take_front(model_->decisionCount())))
       return std::move(error);
@@ -465,68 +530,19 @@ InitializerRelationSolver::solveCanonicalWithFixedAndPreferredChoices(
     llvm::ArrayRef<PnrIndex> preferredChoices,
     llvm::function_ref<llvm::Expected<bool>(llvm::ArrayRef<PnrIndex>)>
         validateCompleteAssignment) {
-  if (fixedChoices.size() != domainCounts_.size())
-    return assignmentError(
-        "fixed choice count does not match the decision domain");
-  if (!preferredChoices.empty() &&
-      preferredChoices.size() != domainCounts_.size())
-    return assignmentError(
-        "preferred choice count does not match the decision domain");
-  for (PnrIndex decision = 0; decision < preferredChoices.size(); ++decision) {
-    const PnrIndex preferred = preferredChoices[decision];
-    if (preferred != getInvalidPnrIndex() &&
-        preferred >= decisionChoiceOffsets_[decision + 1] -
-                         decisionChoiceOffsets_[decision])
-      return assignmentError(
-          "a preferred choice is outside its decision domain");
-  }
-  if (rootCardinalityContradiction_) {
-    assignmentAttempts_ = 0;
-    return llvm::make_error<InitializerRelationSolveFailure>(
-        InitializerRelationSolveFailureKind::ProvenInfeasible,
-        "initializer all-different relation has fewer values than members",
-        rootCardinalityFailure_);
-  }
-  reset();
-  for (PnrIndex decision = 0; decision < fixedChoices.size(); ++decision) {
-    const PnrIndex fixed = fixedChoices[decision];
-    if (fixed == getInvalidPnrIndex())
-      continue;
-    const PnrIndex choiceCount =
-        decisionChoiceOffsets_[decision + 1] - decisionChoiceOffsets_[decision];
-    if (fixed >= choiceCount)
-      return assignmentError("a fixed choice is outside its decision domain");
-    for (PnrIndex choice = 0; choice < choiceCount; ++choice)
-      if (choice != fixed && !removeChoice(decision, choice))
-        return llvm::make_error<InitializerRelationSolveFailure>(
-            InitializerRelationSolveFailureKind::FixedRootInfeasible,
-            "Spatial initializer fixed choices are infeasible");
-  }
+  return solve(assignmentLimit, {.preferredChoices = preferredChoices}, {},
+               fixedChoices, validateCompleteAssignment, true);
+}
 
-  auto result = search(assignmentLimit, nullptr, preferredChoices,
-                       validateCompleteAssignment);
-  if (!result)
-    return result.takeError();
-  if (*result == SearchResult::WorkLimit)
-    return llvm::make_error<InitializerRelationSolveFailure>(
-        InitializerRelationSolveFailureKind::WorkLimit,
-        "Spatial initializer exhausted its assignment work limit");
-  if (*result == SearchResult::Contradiction) {
-    if (allDifferentFailureAtInitialPropagation_)
-      return llvm::make_error<InitializerRelationSolveFailure>(
-          InitializerRelationSolveFailureKind::FixedRootInfeasible,
-          allDifferentHallFailureMessage(), allDifferentHallFailureWitness());
-    return llvm::make_error<InitializerRelationSolveFailure>(
-        InitializerRelationSolveFailureKind::FixedRootInfeasible,
-        "Spatial initializer fixed choices are infeasible");
-  }
-
-  InitializerRelationSolveResult solved;
-  solved.choices.reserve(domainCounts_.size());
-  for (PnrIndex decision = 0; decision < domainCounts_.size(); ++decision)
-    solved.choices.push_back(soleChoice(decision));
-  solved.assignmentAttempts = assignmentAttempts_;
-  return solved;
+llvm::Expected<InitializerRelationSolveResult>
+InitializerRelationSolver::solveWithOrdering(
+    std::uint64_t assignmentLimit, const InitializerChoiceOrdering &ordering,
+    ExecutionControlView executionControl,
+    llvm::ArrayRef<PnrIndex> fixedChoices) {
+  return solve(
+      assignmentLimit, ordering, executionControl, fixedChoices,
+      [](llvm::ArrayRef<PnrIndex>) -> llvm::Expected<bool> { return true; },
+      !fixedChoices.empty());
 }
 
 llvm::Expected<InitializerRelationSolveResult>
@@ -544,25 +560,75 @@ InitializerRelationSolver::solveDiversified(
     DeterministicPnrRandomStream &diversificationStream,
     llvm::function_ref<llvm::Expected<bool>(llvm::ArrayRef<PnrIndex>)>
         validateCompleteAssignment) {
-  return solve(assignmentLimit, &diversificationStream, {},
+  return solve(assignmentLimit, {.stream = &diversificationStream}, {}, {},
                validateCompleteAssignment);
 }
 
 llvm::Expected<InitializerRelationSolveResult> InitializerRelationSolver::solve(
-    std::uint64_t assignmentLimit,
-    DeterministicPnrRandomStream *diversificationStream,
-    llvm::ArrayRef<PnrIndex> preferredChoices,
+    std::uint64_t assignmentLimit, const InitializerChoiceOrdering &ordering,
+    ExecutionControlView executionControl,
+    llvm::ArrayRef<PnrIndex> fixedChoices,
     llvm::function_ref<llvm::Expected<bool>(llvm::ArrayRef<PnrIndex>)>
-        validateCompleteAssignment) {
-  if (rootCardinalityContradiction_) {
-    assignmentAttempts_ = 0;
+        validateCompleteAssignment,
+    bool fixedRoot) {
+  assignmentAttempts_ = 0;
+  if (fixedRoot && fixedChoices.size() != domainCounts_.size())
+    return assignmentError(
+        "fixed choice count does not match the decision domain");
+  if (ordering.placementOrders.size() > domainCounts_.size())
+    return assignmentError("placement ordering exceeds the decision domain");
+  std::vector<std::uint8_t> seen;
+  for (auto [decision, order] : llvm::enumerate(ordering.placementOrders)) {
+    const PnrIndex count =
+        decisionChoiceOffsets_[decision + 1] - decisionChoiceOffsets_[decision];
+    if (order.size() != count)
+      return assignmentError(
+          "placement ordering does not cover the choice domain");
+    seen.assign(count, 0);
+    for (PnrIndex choice : order) {
+      if (choice >= count || seen[choice])
+        return assignmentError(
+            "placement ordering repeats or has a foreign choice");
+      seen[choice] = 1;
+    }
+  }
+  const auto preferredChoices = ordering.preferredChoices;
+  if (!preferredChoices.empty() &&
+      preferredChoices.size() != domainCounts_.size())
+    return assignmentError(
+        "preferred choice count does not match the decision domain");
+  for (PnrIndex decision = 0; decision < preferredChoices.size(); ++decision) {
+    const PnrIndex preferred = preferredChoices[decision];
+    if (preferred != getInvalidPnrIndex() &&
+        preferred >= decisionChoiceOffsets_[decision + 1] -
+                         decisionChoiceOffsets_[decision])
+      return assignmentError(
+          "a preferred choice is outside its decision domain");
+  }
+  if (executionControl.stopRequested())
+    return llvm::make_error<InitializerRelationInterrupted>();
+  if (rootCardinalityContradiction_)
     return llvm::make_error<InitializerRelationSolveFailure>(
         InitializerRelationSolveFailureKind::ProvenInfeasible,
         "initializer all-different relation has fewer values than members",
         rootCardinalityFailure_);
-  }
+
   reset();
-  auto result = search(assignmentLimit, diversificationStream, preferredChoices,
+  for (PnrIndex decision = 0; decision < fixedChoices.size(); ++decision) {
+    const PnrIndex fixed = fixedChoices[decision];
+    if (fixed == getInvalidPnrIndex())
+      continue;
+    const PnrIndex choiceCount =
+        decisionChoiceOffsets_[decision + 1] - decisionChoiceOffsets_[decision];
+    if (fixed >= choiceCount)
+      return assignmentError("a fixed choice is outside its decision domain");
+    for (PnrIndex choice = 0; choice < choiceCount; ++choice)
+      if (choice != fixed && !removeChoice(decision, choice))
+        return llvm::make_error<InitializerRelationSolveFailure>(
+            InitializerRelationSolveFailureKind::FixedRootInfeasible,
+            "Spatial initializer fixed choices are infeasible");
+  }
+  auto result = search(assignmentLimit, ordering, executionControl,
                        validateCompleteAssignment);
   if (!result)
     return result.takeError();
@@ -571,13 +637,16 @@ llvm::Expected<InitializerRelationSolveResult> InitializerRelationSolver::solve(
         InitializerRelationSolveFailureKind::WorkLimit,
         "Spatial initializer exhausted its assignment work limit");
   if (*result == SearchResult::Contradiction) {
+    const auto kind =
+        fixedRoot ? InitializerRelationSolveFailureKind::FixedRootInfeasible
+                  : InitializerRelationSolveFailureKind::ProvenInfeasible;
     if (allDifferentFailureAtInitialPropagation_)
       return llvm::make_error<InitializerRelationSolveFailure>(
-          InitializerRelationSolveFailureKind::ProvenInfeasible,
-          allDifferentHallFailureMessage(), allDifferentHallFailureWitness());
+          kind, allDifferentHallFailureMessage(),
+          allDifferentHallFailureWitness());
     return llvm::make_error<InitializerRelationSolveFailure>(
-        InitializerRelationSolveFailureKind::ProvenInfeasible,
-        "initializer assignment domain is infeasible");
+        kind, fixedRoot ? "Spatial initializer fixed choices are infeasible"
+                        : "initializer assignment domain is infeasible");
   }
 
   InitializerRelationSolveResult solved;

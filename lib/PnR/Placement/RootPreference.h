@@ -14,7 +14,6 @@ llvm::Error initializerError(const llvm::Twine &message);
 
 struct PreferredRootAssignment final {
   std::vector<PnrIndex> choices;
-  std::uint64_t assignmentAttempts = 0;
   std::uint64_t changedComputeRoots = 0;
   std::uint64_t selectedTemporalComputeRoots = 0;
   std::uint64_t maximumContextSelections = 0;
@@ -46,7 +45,8 @@ llvm::Expected<PreferredRootAssignment> preferScheduleAwareRootPlacements(
     const FrozenSpatialPnrProblem &problem, std::uint32_t attemptOrdinal,
     detail::InitializerRelationSolver &solver,
     detail::InitializerRelationSolveResult baseline,
-    std::uint64_t assignmentLimit);
+    std::uint64_t assignmentLimit, std::uint64_t &assignmentAttempts,
+    bool fixedPlacement, ExecutionControlView executionControl);
 
 } // namespace detail
 } // namespace loom::pnr
