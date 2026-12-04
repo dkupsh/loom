@@ -1264,6 +1264,7 @@ std::uint64_t SpatialCandidateState::retainedRoutingStorageBytes() const {
   };
   add(routeResources_.retainedStorageBytes());
   add(tagAssignments_.retainedStorageBytes());
+  add(progressState_.retainedStorageBytes());
   add(handshake_->materializationStatistics().retainedBytes);
   addVector(routeTrees_);
   for (const auto &tree : routeTrees_) {

@@ -438,8 +438,15 @@ std::size_t SpatialProgressState::retainedStorageBytes() const {
                       retainedBytes(ownerRouteAnchorCounts_) +
                       retainedBytes(capacityProofDebtOwnerBits_);
   for (const SpatialProgressNetCapacityProjection &projection :
-       netCapacityProjections_)
+       netCapacityProjections_) {
     bytes += retainedBytes(projection.owners);
+    for (const auto &owner : projection.owners) {
+      bytes += retainedBytes(owner.queueClasses);
+      for (const llvm::APInt &tag : owner.queueClasses)
+        if (!tag.isSingleWord())
+          bytes += tag.getNumWords() * sizeof(std::uint64_t);
+    }
+  }
   for (const auto &classes : ownerQueueClassRefcounts_)
     bytes += classes.retainedBytes();
   return bytes;
