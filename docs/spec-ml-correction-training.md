@@ -962,6 +962,39 @@ so a filter set on a live learner is never consulted and never reads the
 delta-stored batch, and no learner state, weight synchronization, or
 learner or learner group constructor arguments carry one.
 
+Each node's declared Ray CPUs are its env runner budget. The process that
+starts Ray declares them, once per node: `ray.init(num_cpus=...)` on a
+single host, or `ray start --num-cpus` on each node of a cluster, after
+excluding the cores other work on that host uses. The recipe gives learners
+and the driver zero CPUs. This assumes that acting and the learner update
+rarely contend for CPUs: learners and the driver mostly wait while runners
+sample, and runners mostly wait for each update. A sample call that outlasts
+the sample timeout keeps acting during the update and the steps after it,
+and so can overlap them. The driver's and each learner's bundle instead hold
+a small share of Ray's head-node resource, so the Tune trainable and the
+learners run on the head node, where Tune starts and the accelerators are;
+the share also keeps a learner bundle without devices from being empty,
+which Ray refuses. `CorrectionPPOConfig.validate` checks the effective
+driver and learner bundles: each holds the head-node share and no CPUs. A
+learner or driver process with no CPU bundle still runs one intra-op thread.
+Each runner's bundle requests `num_cpus_per_env_runner` CPUs, which Ray also
+sets as the runner's thread count. Ray owns placement: the operator sizes
+`num_env_runners` to the declared CPUs, and a run whose runners do not fit
+waits in placement until its time budget ends. The configured runner count
+fixes the logical slots of the run, see below.
+
+The recipe makes no bit-reproducibility guarantee. Curriculum stage
+assignment depends on the order in which slots complete episodes, so neither
+one host nor a fixed thread count makes two runs identical. As an
+observation: on one host, two runs of two iterations with two runners at two
+threads each, one remote learner and the same seed produced the same 200
+episodes and trained weights. The rollout forward's floating-point results
+depend on the CPU kernel set and the thread count. Runners on hosts with
+different kernel sets (for example AVX-512 and AVX2), or at another thread
+count, can therefore differ in logits, so occasionally in sampled actions
+and in the behaviour log-probabilities PPO trains against; the sampled
+actions matched in every probe.
+
 When acting, the env runner's RLModule scores anchors, samples one, obtains
 that anchor's candidate set from `loomml._core` on the observation copy, and
 samples its value, as the contract's

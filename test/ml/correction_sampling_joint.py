@@ -819,8 +819,7 @@ def check_training(scratch, native_config, other_config, binding, roots):
         CorrectionPPOConfig()
         .environment(env_config={"test_draws": draws})
         .env_runners(env_runner_cls=CpuMaskProbe, num_env_runners=1, rollout_fragment_length=1)
-        .learners(learner_class=AuditLearner, num_learners=2, num_cpus_per_learner=1,
-                  num_gpus_per_learner=0)
+        .learners(learner_class=AuditLearner, num_learners=2, num_gpus_per_learner=0)
         .rl_module(rl_module_spec=RLModuleSpec(module_class=ActorWithTestValues))
         .training(train_batch_size_per_learner=2, minibatch_size=2, num_epochs=2, lambda_=1.0)
         .reporting(min_train_timesteps_per_iteration=11)
