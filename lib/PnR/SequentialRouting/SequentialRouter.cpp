@@ -153,7 +153,7 @@ std::optional<std::uint64_t> loom::pnr::spatialSequentialRoutingScratchBound(
       routingGraph.routeClaims().size(), endpointExpansionLimit);
   if (!search)
     return std::nullopt;
-  auto total = llvm::checkedAddUnsigned(search->labels, search->heap);
+  std::optional<std::uint64_t> total = 0;
   const auto charge = [&](std::optional<std::uint64_t> count,
                           std::uint64_t width) {
     const auto bytes =
@@ -202,22 +202,30 @@ std::optional<std::uint64_t> loom::pnr::spatialSequentialRoutingScratchBound(
   charge(capacities, sizeof(std::uint64_t));
   // Canonical claim ranks and the temporary sorted requester keys.
   charge(claims, 256);
+  // Boundary stream validation has one map entry per selected split owner,
+  // with an initial bucket allocation and room for rehashing.
+  const auto boundaryStreams = constraints.boundaryStreamTraversals().size();
+  if (boundaryStreams != 0) {
+    charge(1, 4096);
+    charge(boundaryStreams, 256);
+  }
+  charge(1, sizeof(detail::SequentialRoutingValidation));
+  const auto shared = total;
+  total = 0;
 
   // Route-relation members share one word row per net and projection. The
   // row width is defined by the corresponding frozen operand domain.
-  const auto chargeRows = [&](std::uint64_t rows, std::uint64_t operands,
-                              std::uint64_t copies) {
+  const auto chargeRows = [&](std::uint64_t rows, std::uint64_t operands) {
     if (rows == 0)
       return;
-    charge(rows, copies * 80);
+    charge(rows, 80);
     charge(llvm::checkedMulUnsigned(rows, llvm::divideCeil(operands, 64)),
-           copies * sizeof(std::uint64_t));
+           sizeof(std::uint64_t));
   };
   const auto [traversalRows, stateRows] = constraints.sequentialFactRowCounts();
-  chargeRows(traversalRows, traversals, 2);
-  chargeRows(stateRows, states, 2);
-  charge(relations,
-         2 * sizeof(detail::SequentialRouteConstraintFacts::Relation));
+  chargeRows(traversalRows, traversals);
+  chargeRows(stateRows, states);
+  charge(relations, sizeof(detail::SequentialRouteConstraintFacts::Relation));
 
   // A tree can occupy a tagged endpoint at most once. Only endpoints with a
   // match-domain owner can contribute domain incidence or occupancy, and only
@@ -235,12 +243,12 @@ std::optional<std::uint64_t> loom::pnr::spatialSequentialRoutingScratchBound(
       });
   charge(llvm::checkedMulUnsigned(
              nets, static_cast<std::uint64_t>(boundaryOrigins) + taggedSource),
-         2 * 64);
-  charge(domains, 2 * sizeof(detail::SequentialTagFacts::Domain) +
-                      sizeof(std::vector<const void *>));
-  charge(llvm::checkedMulUnsigned(nets, std::uint64_t(taggedEndpoints)),
-         5 * sizeof(detail::SequentialTagFacts::TaggedVertex) +
-             5 * sizeof(void *) + 4 * sizeof(PnrIndex));
+         64);
+  charge(domains, sizeof(detail::SequentialTagFacts::Domain));
+  const auto tagIncidence =
+      llvm::checkedMulUnsigned(nets, std::uint64_t(taggedEndpoints));
+  charge(tagIncidence, 2 * (sizeof(detail::SequentialTagFacts::TaggedVertex) +
+                            sizeof(PnrIndex)));
 
   // Each selected switch crosspoint contributes at most one output to one
   // signature and one demand. Count only endpoints that can be entered by
@@ -263,26 +271,61 @@ std::optional<std::uint64_t> loom::pnr::spatialSequentialRoutingScratchBound(
             }))
       ++switchEndpoints;
   }
-  charge(
-      llvm::checkedMulUnsigned(nets, switchEndpoints),
-      5 * (sizeof(detail::SpatialTemporalSwitchInputSignature) +
-           sizeof(::loom::fabric::FabricTemporalSwitchRouteSignatureView) +
-           sizeof(
-               ::loom::fabric::FabricTemporalSwitchCandidateRouteDemandView) +
-           4 * sizeof(PnrIndex)));
+  const auto switchIncidence = llvm::checkedMulUnsigned(nets, switchEndpoints);
+  charge(switchIncidence, sizeof(detail::SpatialTemporalSwitchInputSignature) +
+                              sizeof(::loom::fabric::FabricOrdinal) +
+                              sizeof(PnrIndex));
 
   const auto &handshake = problem.handshake();
-  if (!handshake.projectionArcs().empty()) {
-    // SCC arcs are disjoint. Contributor rows are keyed by selected net and
-    // store one bit per traversal irrespective of its component count.
-    charge(handshake.projectionNodeCount(), 192);
-    charge(handshake.projectionArcs().size(), 64);
-    charge(handshake.fragments().size(), 64);
-    charge(handshake.switchContentionRelations().size(), 128);
-    charge(handshake.switchTraversalSelections().size(), 96);
-    charge(traversals, sizeof(std::uint8_t));
-    charge(nets, 4 * sizeof(void *));
-    chargeRows(nets, traversals, 1);
+  const std::uint64_t handshakeNodes = handshake.projectionNodeCount();
+  const std::uint64_t handshakeArcs = handshake.projectionArcs().size();
+  if (handshakeArcs != 0) {
+    charge(handshakeNodes,
+           2 * sizeof(detail::SequentialRoutingFacts::CyclicComponent));
+    charge(handshakeArcs, 2 * sizeof(PnrIndex));
   }
-  return total;
+  const auto snapshot = total;
+  if (handshakeArcs != 0)
+    chargeRows(nets, traversals);
+  const auto baseline = total;
+
+  // Capture and compare one staged snapshot after the last endpoint query
+  // has released its label and heap blocks. The baseline snapshot spans
+  // both operations and retains the sole set of contributor bitmaps.
+  total = snapshot;
+  charge(tagIncidence, sizeof(detail::SequentialTagFacts::TaggedVertex) +
+                           sizeof(PnrIndex) + 3 * sizeof(void *));
+  charge(domains, sizeof(std::vector<const void *>));
+  // Grouped demands, signature views, and Fabric's flat row/member storage.
+  charge(
+      switchIncidence,
+      3 * (sizeof(::loom::fabric::FabricTemporalSwitchRouteSignatureView) +
+           sizeof(
+               ::loom::fabric::FabricTemporalSwitchCandidateRouteDemandView) +
+           sizeof(void *)) +
+          128);
+  if (handshakeArcs != 0) {
+    // SCC adjacency, visitation, worklists, and transient vector growth.
+    charge(handshakeNodes, 160);
+    charge(handshakeArcs, 6 * sizeof(PnrIndex));
+    // Selected switch fragment ordinals come from the live closure. The
+    // witness scans one component at a time; its Fabric contention scratch
+    // can grow with the exact crosspoint fragments of that component.
+    charge(handshake.switchTraversalFragments().size(), 512);
+    charge(
+        handshake.switchContentionRelations().size(),
+        128 + 3 * sizeof(
+                      ::loom::fabric::FabricSwitchHandshakeContentionRelation));
+    charge(traversals, sizeof(std::uint8_t));
+  }
+  charge(1, 4096);
+  const auto validation = total;
+  const auto searchPeak =
+      llvm::checkedAddUnsigned(search->labels, search->heap);
+  if (!shared || !baseline || !validation || !searchPeak)
+    return std::nullopt;
+  const auto persistent = llvm::checkedAddUnsigned(*shared, *baseline);
+  return persistent ? llvm::checkedAddUnsigned(
+                          *persistent, std::max(*searchPeak, *validation))
+                    : std::nullopt;
 }
