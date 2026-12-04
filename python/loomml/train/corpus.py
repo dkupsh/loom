@@ -119,7 +119,7 @@ class CorpusConfig:
     counterpart: ConfigBytes | str
     # The smallest compiled size the synthetic generator reaches; no pairing
     # targets a smaller workload.
-    minimum_target_size: int
+    minimum_target_size: int = field(kw_only=True)
     cell_target: int = 100
     cell_targets: tuple[CellTarget, ...] = ()
     construction_work_limits: Mapping[core.WorkUnit, int] = field(default_factory=dict)
@@ -511,6 +511,11 @@ def _cells(tree, size_bin):
             yield from _cells(child, size_bin)
 
 
+def _check_minimum_target_size(value):
+    if type(value) is not int or value < 1:
+        raise ValueError("the minimum target size must be a positive integer")
+
+
 def _target_size(capacity, capacity_permille, minimum_target_size):
     # Round a nonzero fraction up to a whole resident compute slot.
     return max((capacity * capacity_permille + 999) // 1000, minimum_target_size)
@@ -519,8 +524,7 @@ def _target_size(capacity, capacity_permille, minimum_target_size):
 def _plan(config):
     if not 0 <= config.seed < 2**64 or config.cell_target < 0:
         raise ValueError("the corpus seed must be uint64 and the cell target nonnegative")
-    if type(config.minimum_target_size) is not int or config.minimum_target_size < 1:
-        raise ValueError("the minimum target size must be a positive integer")
+    _check_minimum_target_size(config.minimum_target_size)
     fabrics = {}
     variants = {}
     for fabric in config.fabrics:
@@ -905,6 +909,8 @@ def populate(
 
 
 def _check_shared_config(payloads):
+    for row in payloads:
+        _check_minimum_target_size(row["minimum_target_size"])
     first = payloads[0]
     for key in ("config", "counterpart_config", "environment_descriptor_version",
                 "generator_revision", "corpus_seed", "minimum_target_size"):

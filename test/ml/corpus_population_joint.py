@@ -151,7 +151,7 @@ def corpus_config(args, work):
 
     return corpus.CorpusConfig(
         432, fabrics, lineages, corpus.native.tech_mapping_config(str(tech_profile)),
-        exact("config"), exact("counterpart"), 10, 2,
+        exact("config"), exact("counterpart"), 2, minimum_target_size=10,
     )
 
 
