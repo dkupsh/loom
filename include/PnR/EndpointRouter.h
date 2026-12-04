@@ -148,6 +148,8 @@ struct EndpointRouteCapacityView final {
   llvm::ArrayRef<FrozenSpatialCapacityDimension> dimensions;
   llvm::ArrayRef<std::uint64_t> usage;
   llvm::ArrayRef<std::uint64_t> selectedClaimBits;
+  /// Optional ordering from buildCanonicalClaimRanks(). The search derives
+  /// it once when the caller supplies only the frozen claims.
   llvm::ArrayRef<PnrIndex> canonicalClaimRanks;
 
   struct Claim final {

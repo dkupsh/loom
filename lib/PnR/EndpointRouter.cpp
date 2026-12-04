@@ -1160,8 +1160,15 @@ EndpointRouteSearchScratch::search(const EndpointRouteSearchRequest &request) {
       storeCachedHeuristic(request);
     }
   }
-  if (timingAware)
-    return searchTimingAware(request);
+  if (timingAware) {
+    if (!request.capacity || request.capacity->claims.empty() ||
+        !request.capacity->canonicalClaimRanks.empty())
+      return searchTimingAware(request);
+    const auto ranks = request.capacity->buildCanonicalClaimRanks();
+    auto canonicalRequest = request;
+    canonicalRequest.capacity->canonicalClaimRanks = ranks;
+    return searchTimingAware(canonicalRequest);
+  }
 
   resetRouteQueue();
   heapMode_ = HeapMode::ForwardAStar;

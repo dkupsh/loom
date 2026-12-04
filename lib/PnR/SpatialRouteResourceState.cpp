@@ -47,6 +47,8 @@ EndpointRouteCapacityView::buildCanonicalClaimRanks() const {
 
 llvm::Expected<bool> EndpointRouteCapacityView::extend(PnrIndex traversal,
                                                        Claims &branch) const {
+  if (canonicalClaimRanks.size() != claims.size())
+    return endpoint_search::invalid("route claim ranks have the wrong domain");
   if (traversal >= traversals.size())
     return endpoint_search::invalid("route claim traversal is out of range");
   const FrozenSpatialTraversal &record = traversals[traversal];
@@ -64,10 +66,7 @@ llvm::Expected<bool> EndpointRouteCapacityView::extend(PnrIndex traversal,
     const auto dimension = demand.capacityDimension;
     if (dimension >= usage.size())
       return endpoint_search::invalid("route claim dimension is out of range");
-    const Claim key{dimension,
-                    canonicalClaimRanks.empty() ? claim
-                                                : canonicalClaimRanks[claim],
-                    claim};
+    const Claim key{dimension, canonicalClaimRanks[claim], claim};
     const auto first = llvm::lower_bound(branch, Claim{dimension, 0, 0});
     const auto position = std::lower_bound(first, branch.end(), key);
     if (position != branch.end() && *position == key)

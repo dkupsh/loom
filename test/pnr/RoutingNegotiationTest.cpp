@@ -900,6 +900,48 @@ void transactionalSequentialSweep(llvm::StringRef storePath,
     expectValid(__func__, candidate->verify());
     (void)route(SpatialSequentialRouteRequest{
         multicast->logicalNet, SpatialSequentialSingleSink{0}, {}, {}});
+
+    const auto pathToSibling = [&] {
+      std::vector<PnrIndex> arcs;
+      for (auto node = tree.sinkNode(1); node;
+           node = tree.parentNodeSlot(*node)) {
+        const PnrIndex arc = tree.node(*node).parentArc;
+        if (arc != getInvalidPnrIndex())
+          arcs.push_back(arc);
+      }
+      return arcs;
+    };
+    const auto siblingArcs = pathToSibling();
+    const auto root = tree.sinkEndpoint(0);
+    if (!root || siblingArcs.empty())
+      fail(__func__, "multicast fixture must supply two selected branches");
+    struct SubtreeRelease {
+      const RouteTreeState &tree;
+      mutable bool retainedSibling = false;
+    } release{tree};
+    SpatialPathFinderRouterScratch subtreeRouter;
+    expectValid(__func__,
+                subtreeRouter.prepare(
+                    *problem, ledger,
+                    ExecutionControlView(&release, [](const void *context) {
+                      const auto &state =
+                          *static_cast<const SubtreeRelease *>(context);
+                      state.retainedSibling =
+                          !state.tree.sinkEndpoint(0) &&
+                          state.tree.sinkEndpoint(1).has_value();
+                      return false;
+                    })));
+    const SpatialSequentialRouteRequest subtree{
+        multicast->logicalNet, SpatialSequentialRootedSubtree{*root}, {}, {}};
+    auto subtreeMove =
+        takeValue(__func__, candidate->beginMove(candidateScratch));
+    (void)takeValue(__func__,
+                    subtreeRouter.routeSequentialInMove(subtreeMove, *candidate,
+                                                        costs, subtree, limit));
+    if (!release.retainedSibling || pathToSibling() != siblingArcs)
+      fail(__func__, "rooted rebuild did not preserve its multicast sibling");
+    expectValid(__func__, subtreeMove.commit());
+    expectValid(__func__, candidate->verify());
   }
 
   {

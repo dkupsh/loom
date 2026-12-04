@@ -764,6 +764,8 @@ void capacityLabelsRetainTheFeasibleReconvergingPrefix() {
   std::array<FrozenSpatialRouteClaim, 2> claims{};
   claims[0].amount = 1;
   claims[1].amount = 1;
+  claims[0].requesterGroup.ordinal = 2;
+  claims[1].requesterGroup.ordinal = 1;
   std::array<FrozenSpatialCapacityDimension, 2> dimensions{{{1, 0}, {1, 0}}};
   std::array<std::uint64_t, 2> usage{0, 0};
   std::array<std::uint64_t, 1> selected{0};
@@ -820,6 +822,9 @@ void capacityLabelsRetainTheFeasibleReconvergingPrefix() {
   selected[0] = 0;
   dimensions[0].capacity = 2;
   cost[1] = 1;
+  requirePath(__func__, take(__func__, scratch.search(query)), 0, 4,
+              3 + 3 * arcTiming, {1, 3, 4});
+  query.capacity->canonicalClaimRanks = {};
   requirePath(__func__, take(__func__, scratch.search(query)), 0, 4,
               3 + 3 * arcTiming, {1, 3, 4});
   traversalClaims[0] = 1;
