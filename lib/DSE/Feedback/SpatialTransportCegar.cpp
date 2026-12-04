@@ -1,5 +1,7 @@
 #include "DSE/SpatialTransportCegar.h"
 
+#include "DSE/SpatialPnrConfig.h"
+
 #include "DSE/SpatialRuntimeFeedback.h"
 
 #include "Common/ArtifactStore.h"
@@ -192,7 +194,7 @@ executeSpatialTransportCegar(
   if (llvm::Error error = fabric::validateFabricPhysicalTimingProfile(
           fabricArtifact->view(), physicalTiming))
     return error;
-  auto spatialConfig = pnr::projectResolvedSpatialPnrConfigView(config);
+  auto spatialConfig = projectDseSpatialPnrConfigView(config);
   if (!spatialConfig)
     return spatialConfig.takeError();
 

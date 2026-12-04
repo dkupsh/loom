@@ -157,6 +157,24 @@ void canonicalRoundTripOwnsThePlanPolicy() {
   if (resolvedConfigIdentity(hardwareChange) == resolvedConfigIdentity(config))
     fail("hardware target change did not affect ResolvedConfig identity");
 
+  auto extended = config;
+  auto &search = extended.dse.spatialPnr.search;
+  search.searchMode =
+      ResolvedSpatialPnrSlotSearch{ResolvedSpatialPnrAnnealingSearch{
+          search.annealingSearch(),
+          ResolvedSpatialAnnealingOptions{SpatialRandomPlacement{},
+                                          SpatialMovementAnnealing{},
+                                          SpatialPathFinderRouting{}}}};
+  const auto extendedBytes = canonicalResolvedConfigBytes(extended);
+  const auto recovered = take(
+      adoptResolvedConfig(extended.artifactSchema(), extendedBytes.bytes()));
+  const auto recoveredView = take(projectResolvedDseConfigView(recovered));
+  if (recovered.artifactSchema().version != SchemaVersion{12, 1} ||
+      resolvedConfigIdentity(recovered) == resolvedConfigIdentity(config) ||
+      recoveredView.canonicalViewBytes() != view.canonicalViewBytes() ||
+      recoveredView.digest() != view.digest())
+    fail("extended profile changed the unrelated Promote view");
+
   ResolvedConfig policyChange = config;
   policyChange.dse.planNodes.clear();
   if (take(projectResolvedDseConfigView(policyChange)).digest() ==

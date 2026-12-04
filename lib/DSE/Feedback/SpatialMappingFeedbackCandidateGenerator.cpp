@@ -1,5 +1,7 @@
 #include "DSE/SpatialMappingFeedbackCandidateGenerator.h"
 
+#include "DSE/SpatialPnrConfig.h"
+
 #include "DSE/DataflowRewriteCandidateGenerator.h"
 #include "DSE/StructuredOwnershipInvocationInternal.h"
 
@@ -87,25 +89,13 @@ llvm::Error invalid(const llvm::Twine &message) {
       "spatial_mapping_feedback_generator_invalid: " + message);
 }
 
-llvm::Error validateConfig(llvm::ArrayRef<std::uint8_t> bytes,
-                           const ComponentViewDigest &digest) {
-  auto adopted = ::loom::pnr::adoptResolvedSpatialPnrConfigView(
-      ::loom::pnr::resolvedSpatialPnrConfigSchemaDescriptorBytes(), bytes,
-      digest);
-  if (!adopted)
-    return adopted.takeError();
-  return llvm::Error::success();
-}
-
 const CandidateGeneratorDescriptor descriptor{
     spatialMappingFeedbackCandidateGeneratorKind,
     "mapping.spatial_feedback",
     "loom.mapping.spatial_feedback.generator.v3",
     inputSlots,
     outputSlots,
-    ResolvedDseConfigViewContract{
-        ::loom::pnr::resolvedSpatialPnrConfigSchemaDescriptorBytes(),
-        validateConfig},
+    dseSpatialPnrConfigViewContract(),
     CandidateGeneratorDeterminism::Deterministic,
     workUnits,
     &dataflowRewriteCandidateLineagePayloadContract(),
@@ -464,9 +454,8 @@ invokeProvider(llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
                const ResolvedCandidateGeneratorBinding &binding,
                const ArtifactStore &store, const BlobStore &blobs,
                const CandidateGeneratorInvocationView &) {
-  auto config = ::loom::pnr::adoptResolvedSpatialPnrConfigView(
-      ::loom::pnr::resolvedSpatialPnrConfigSchemaDescriptorBytes(),
-      binding.canonicalConfigBytes(), binding.configDigest());
+  auto config = adoptDseSpatialPnrConfigView(binding.canonicalConfigBytes(),
+                                             binding.configDigest());
   if (!config)
     return config.takeError();
 

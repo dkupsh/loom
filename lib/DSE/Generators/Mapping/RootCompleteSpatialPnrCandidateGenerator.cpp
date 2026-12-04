@@ -1,5 +1,7 @@
 #include "DSE/RootCompleteSpatialPnrCandidateGenerator.h"
 
+#include "DSE/SpatialPnrConfig.h"
+
 #include "DSE/MappingCandidateGenerator.h"
 
 #include "Common/ArtifactLocalReference.h"
@@ -78,16 +80,6 @@ const std::array<CandidateGeneratorOutputSlotDescriptor, 2> outputSlots = {
      spatialCorrectionTraceOutputSlotDescriptor(
          PlanValueCardinality::FiniteSet)}};
 
-llvm::Error validateConfig(llvm::ArrayRef<std::uint8_t> bytes,
-                           const ComponentViewDigest &digest) {
-  auto adopted = ::loom::pnr::adoptResolvedSpatialPnrConfigView(
-      ::loom::pnr::resolvedSpatialPnrConfigSchemaDescriptorBytes(), bytes,
-      digest);
-  if (!adopted)
-    return adopted.takeError();
-  return llvm::Error::success();
-}
-
 llvm::Error validateGraphBoundaryFeedback(
     llvm::ArrayRef<std::uint8_t> bytes,
     llvm::ArrayRef<CandidateGeneratorInputBinding> inputs,
@@ -116,9 +108,7 @@ const CandidateGeneratorDescriptor descriptor{
     "loom.mapping.root_complete_spatial_pnr.generator.v36",
     inputSlots,
     outputSlots,
-    ResolvedDseConfigViewContract{
-        ::loom::pnr::resolvedSpatialPnrConfigSchemaDescriptorBytes(),
-        validateConfig},
+    dseSpatialPnrConfigViewContract(),
     CandidateGeneratorDeterminism::Deterministic,
     pnrCandidateGeneratorWorkUnits,
     nullptr,
@@ -1703,9 +1693,8 @@ llvm::Expected<CandidateGeneratorProviderResult> runRootCompleteProvider(
 
 llvm::Expected<::loom::pnr::ResolvedPnrConfigView>
 adoptConfig(const ResolvedCandidateGeneratorBinding &binding) {
-  return ::loom::pnr::adoptResolvedSpatialPnrConfigView(
-      ::loom::pnr::resolvedSpatialPnrConfigSchemaDescriptorBytes(),
-      binding.canonicalConfigBytes(), binding.configDigest());
+  return adoptDseSpatialPnrConfigView(binding.canonicalConfigBytes(),
+                                      binding.configDigest());
 }
 
 llvm::Expected<CandidateGeneratorProviderResult> invokeRootCompleteProvider(

@@ -1,1 +1,2 @@
 # RUN: %loom-root-complete-spatial-pnr-generator-test descriptor-and-empty-set
+# RUN: %loom-root-complete-spatial-pnr-generator-test spatial-config-boundary
