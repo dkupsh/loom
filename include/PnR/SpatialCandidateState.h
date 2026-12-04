@@ -822,6 +822,7 @@ public:
   llvm::Error ripUpRouteSubtree(PnrIndex logicalNet,
                                 PnrIndex subtreeRootEndpoint);
   llvm::Error ripUpWholeRoute(PnrIndex logicalNet);
+  llvm::Expected<bool> unchangedRoutingIsClosed() const;
   llvm::Expected<SpatialCandidateRouteProjection> projectCurrentRoutes();
   llvm::Expected<SpatialCandidateRouteProjection>
   projectCurrentRoutes(SpatialTagAssignmentSummary &tagSummary,

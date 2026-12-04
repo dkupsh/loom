@@ -27,6 +27,19 @@ bool loom::pnr::usesSequentialSpatialRouting(
          std::holds_alternative<SpatialSequentialRouting>(options->routing);
 }
 
+llvm::Expected<bool> SpatialMoveTransaction::unchangedRoutingIsClosed() const {
+  if (llvm::Error error = ensureCollecting())
+    return error;
+  // Committed routes already agree with their terminals. A move with pending
+  // changes goes through the sweep and the usual staged validation.
+  return !hasPreparedSemanticChange() &&
+         state_->unroutedObligationCount() == 0 &&
+         state_->routeCapacityOveruse() == 0 &&
+         state_->tagResidentCapacityOveruse() == 0 &&
+         state_->tagUnassignedCount() == 0 && state_->tagConflictCount() == 0 &&
+         state_->selectedHandshakeViolation() == 0;
+}
+
 llvm::Error SpatialPathFinderRouterScratch::routeSequentialToClosureInMove(
     SpatialMoveTransaction &move, const SpatialCandidateState &candidate,
     SpatialRouteCostState &costs, std::uint64_t endpointExpansionLimit) {
@@ -34,14 +47,10 @@ llvm::Error SpatialPathFinderRouterScratch::routeSequentialToClosureInMove(
       endpointExpansionLimit == 0)
     return invalid(
         "sequential closure inputs do not share the prepared domain");
-  auto projection = move.projectCurrentRoutes();
-  if (!projection)
-    return detail::classifyRoutedRelationFailure(projection.takeError());
-  const RoutingRegionState region{
-      projection->unroutedObligationCount, projection->routeCapacityOveruse,
-      projection->tagResidentCapacityOveruse, projection->tagUnassignedCount,
-      projection->tagConflictCount};
-  if (routingClosureSatisfied(*projection, region, false, false))
+  auto closed = move.unchangedRoutingIsClosed();
+  if (!closed)
+    return closed.takeError();
+  if (*closed)
     return llvm::Error::success();
 
   std::vector<SpatialSequentialRouteRequest> requests;
