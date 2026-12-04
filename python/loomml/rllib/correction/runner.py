@@ -935,6 +935,8 @@ class CorrectionPPOConfig(PPOConfig):
             num_cpus_for_main_process=0,
             custom_resources_for_main_process={HEAD_NODE_RESOURCE_NAME: _HEAD_NODE_SHARE},
         )
+        # Unset: the learner resolves it against its device.
+        self.framework(torch_compile_learner=None)
         self.fault_tolerance(restart_failed_sub_environments=True)
         self.rl_module(rl_module_spec=RLModuleSpec(module_class=CorrectionRLModule))
 

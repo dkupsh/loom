@@ -6,6 +6,7 @@ import numpy as np
 import ray
 import torch
 import tree
+from ray.rllib.algorithms.algorithm_config import TorchCompileWhatToCompile
 from ray.rllib.algorithms.ppo.ppo import (
     LEARNER_RESULTS_CURR_KL_COEFF_KEY,
     LEARNER_RESULTS_KL_KEY,
@@ -49,6 +50,7 @@ from .memory import (
 from .module import act
 from .outcome_targets import COUNT_CHANNELS, OUTCOME_TARGETS, OutcomeChannel
 from .sampling import require_sampling_source
+from .training_compile import learner_compiles, training_settings
 from .training_state import (
     CorrectionCheckpointError,
     learner_weights_digest,
@@ -88,6 +90,18 @@ def validate_training_inputs(config):
         or config.off_policy_estimation_methods
     ):
         raise CorrectionTrainingInputError("correction training requires online sampler input")
+    compiles = learner_compiles(config)
+    if config.torch_compile_worker or (
+        compiles
+        and config.torch_compile_learner_what_to_compile != TorchCompileWhatToCompile.FORWARD_TRAIN
+    ):
+        raise ValueError("correction training compiles only the learner's training forward")
+    if compiles and config.torch_compile_learner_dynamo_backend != "inductor":
+        raise ValueError("correction training compiles its training forward with Inductor")
+    if compiles and config.torch_compile_learner_dynamo_mode is not None:
+        raise ValueError(
+            "correction training compiles its training forward in Inductor's default mode"
+        )
     if type(config.minibatch_size) is not int or config.minibatch_size < 1:
         raise CorrectionTrainingInputError(
             "correction training requires a positive minibatch size: its passes, "
@@ -207,6 +221,11 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
     def __init__(self, *, config, **kwargs):
         require_sampling_source(config)
         configure_learner_allocator()
+        if config.torch_compile_learner is None:
+            # RLlib reads the setting while it constructs the learner.
+            config = config.copy(copy_frozen=False).framework(
+                torch_compile_learner=learner_compiles(config)
+            )
         super().__init__(config=config, **kwargs)
         self._state_exclusion = LearnerStateExclusion()
         self._outcome_gradients = {}
@@ -351,16 +370,17 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
             torch.cuda.reset_peak_memory_stats(device)
         self._stepped = False
         try:
-            result = super().update(
-                training_data=training_data,
-                timesteps=timesteps,
-                num_total_minibatches=num_total_minibatches,
-                num_epochs=num_epochs,
-                minibatch_size=minibatch_size,
-                shuffle_batch_per_epoch=shuffle_batch_per_epoch,
-                return_state=return_state,
-                _no_metrics_reduce=True,
-            )
+            with training_settings(enabled=self.config.torch_compile_learner):
+                result = super().update(
+                    training_data=training_data,
+                    timesteps=timesteps,
+                    num_total_minibatches=num_total_minibatches,
+                    num_epochs=num_epochs,
+                    minibatch_size=minibatch_size,
+                    shuffle_batch_per_epoch=shuffle_batch_per_epoch,
+                    return_state=return_state,
+                    _no_metrics_reduce=True,
+                )
         except BaseException as error:
             if self._stepped:
                 self._partial_update = f"{type(error).__name__}: {error}"

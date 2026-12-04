@@ -12,9 +12,16 @@ from ray.rllib.utils.spaces.ragged import RaggedBatch
 
 from loomml._core import correction as native
 
-from .actor import OPERATION_TABLE_FILENAME, CorrectionActor, _row_owners, disjoint_union
+from .actor import (
+    OPERATION_TABLE_FILENAME,
+    CorrectionActor,
+    CorrectionActorCore,
+    _row_owners,
+    disjoint_union,
+)
 from .distribution import CANDIDATE_SET, CorrectionActionDistribution, action_inputs
 from .outcome_targets import OUTCOME_PRIORS, _OutcomePriors
+from .training_compile import training_backend, training_settings
 from .value import OutcomeHeads, ScalarCritic, pool_nodes
 
 
@@ -152,6 +159,10 @@ class CorrectionRLModule(TorchRLModule, ValueFunctionAPI, InferenceOnlyAPI):
     outcome heads.
     """
 
+    # The training forward's tensor computation, called with the actor core.
+    # Only a learner compiles it.
+    score_training = staticmethod(CorrectionActorCore.forward)
+
     def setup(self):
         table = Path(__file__).with_name(OPERATION_TABLE_FILENAME)
         self.actor = CorrectionActor(table)
@@ -168,6 +179,19 @@ class CorrectionRLModule(TorchRLModule, ValueFunctionAPI, InferenceOnlyAPI):
                 "correction training requires outcome_priors_from_manifest(Train manifest)"
             )
         self.outcomes = OutcomeHeads(priors)
+
+    def compile(self, compile_config):
+        """Compile the training forward's tensor computation for a learner.
+
+        Graph sizes vary with every batch, so its shapes are dynamic. The
+        learner compiles it under the training compile settings. Sampling,
+        values, export, and inference stay eager.
+        """
+        with training_settings():
+            score = torch.compile(
+                CorrectionActorCore.forward, dynamic=True, backend=training_backend()
+            )
+        self.score_training = training_settings()(score)
 
     def get_non_inference_attributes(self):
         return ["outcomes"]
@@ -211,10 +235,12 @@ class CorrectionRLModule(TorchRLModule, ValueFunctionAPI, InferenceOnlyAPI):
     def _forward_train(self, batch, **kwargs):
         graphs = _observation_union(batch[Columns.OBS])
         candidates = batch[Columns.ACTION_DIST_INPUTS][CANDIDATE_SET]
-        anchors = batch[Columns.ACTIONS][:, 0]
+        # One layout for every batch: a strided column would make the compiled
+        # training forward recompile when the layout changes.
+        anchors = batch[Columns.ACTIONS][:, 0].contiguous()
         flat, owners, lengths = _candidate_union(candidates, anchors)
-        encoding, anchor_logits, value_logits = self.actor.core(
-            graphs, anchors.long(), flat, owners
+        encoding, anchor_logits, value_logits = self.score_training(
+            self.actor.core, graphs, anchors.long(), flat, owners
         )
         logits = action_inputs(
             _anchor_rows(anchor_logits, graphs),

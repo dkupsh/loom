@@ -779,7 +779,8 @@ modeled training bytes of their rows rather than their row counts, so the
 learners reach each collective at nearly the same time. The collective
 timeout of the learner process group is twice the measured time of a
 minibatch drawn entirely from the largest Train graphs, the longest any
-learner computes between two collectives.
+learner computes between two collectives, plus the measured time to compile
+the training forward when the learner compiles it.
 
 Accumulation leaves every quantity that enters the projection at its
 undivided value, up to floating-point summation order:
@@ -806,6 +807,68 @@ The learner process sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`
 before CUDA initializes, and refuses to start if CUDA already initialized
 without it. One training pass over a largest Train graph leaves too little
 device memory for the fragmentation of fixed-size allocator segments.
+
+### Learner Compilation
+
+The recipe leaves RLlib's `torch_compile_learner` unset, and each learner
+resolves an unset value against its device: CUDA learners compile and CPU
+learners train eagerly. An explicit `True` or `False` applies to either
+device, and serialized configurations keep the value exactly, unset
+included. A compiling learner compiles only the tensor computation of its
+training forward: the encoder, the anchor scores, and the sampled anchors'
+domain scores over a disjoint union. Sampling, GAE's value passes, export,
+its parity check, and inference run eagerly. The learner refuses worker
+compilation, any other compile target, a backend other than Inductor, and
+any Inductor mode other than the default.
+
+* Shapes are dynamic, since every micro-batch is a different union. A pass
+  that would compile beyond Dynamo's recompile limit fails rather than
+  training eagerly. Every learner module that one process builds reuses the
+  same compiled graphs. Over the measured curriculum mix a CUDA learner
+  process compiled two graphs, one for single-row passes and one for larger
+  passes; that count is an observation, not a guarantee.
+* A CPU learner's group reductions count each group's rows, an output whose
+  shape depends on data, so a CPU learner that compiles splits its training
+  forward into several graphs at those counts. No CUDA learner runs those
+  graphs, and compiling them costs more than eager CPU training, so a CPU
+  learner compiles only when its configuration asks for it.
+* The compiled backward leaves the embedding backward to ATen, which reduces
+  sorted segments instead of contending atomic additions into the node
+  embeddings' few-row tables. The training backend maps the operator to
+  ATen's kernel in its local decomposition table and pins decomposition of
+  every operator and joint graph passes. Its guard refuses all raw overloads
+  of the embedding backward and any node decomposed from one. Inductor's and
+  AOTAutograd's caches key the training graphs by the backend's definition.
+* The backend refuses pass disabling, compiler bisection, Dynamo error
+  suppression, and the embedding-bag fallback configuration that mutates the
+  shared decomposition table. It checks these settings before handing the
+  backend to `torch.compile` and again before selecting decompositions and
+  consulting either cache.
+* A compiling correction learner disables AOTAutograd's donated buffers,
+  enables Dynamo's recompile-limit failure, and disables Dynamo's error
+  suppression while it sets up or runs a compiled forward and throughout each
+  update. It applies the settings in the executing thread's context and
+  restores the caller's values on exit. AOTAutograd chooses donation when it
+  compiles and checks it during the retained outcome-channel backward calls.
+  Dynamo checks its recompile limit before it calls the backend and surfaces
+  backend refusals.
+* Compilation changes no parameter, state-dict entry, or dtype.
+
+Measured against eager learning on the curriculum mix, compiled learning
+agrees closely on raw encoder, channel, and applied gradients, keeps the
+projection invariants, and keeps short training trajectories within the
+eager repeat bounds. It does not meet the literal final-contribution gate:
+after four updates the projected overuse contribution has cosine 0.208 to
+eager's, below the 0.95 floor, and the median cosine is 0.953, below 0.99.
+A second eager run misses the same gate against the first, at 0.195 for
+overuse, so the gate does not separate compiled from eager learning. Over
+six eager references, compiled learning's mean contribution cosine lies
+within the range between eager runs.
+
+On an RTX 4090 the compiled training passes run about 1.45 to 1.55 times
+as many rows per second as eager ones, from 104k-node rows through the
+largest Train graphs and over the curriculum mix, with no more peak device
+memory. A learner process spends about one and a half minutes compiling.
 
 ### Initialization
 
@@ -1791,6 +1854,16 @@ Retained evidence must cover:
 * after projection and capping, an outcome channel has no negative inner
   product with the main gradient or a higher channel on any encoder tensor,
   including with nearly parallel references;
+* a second learner module in one process reuses the compiled training
+  forward without recompiling;
+* the training backend, under global Inductor settings that would skip its
+  routing, calls ATen's embedding backward, never reuses a training graph
+  that stock Inductor or another backend identity cached in either cache,
+  and reuses its own with or without the AOTAutograd cache;
+* the guard refuses each raw embedding backward overload and decomposed
+  provenance, and accepts the ATen wrapper;
+* the backend refuses incompatible settings before compilation, and the
+  compiling learner installs its process's settings when built;
 * curriculum normalization over populated cells, with renormalization inside a
   size class when a source is absent;
 * complete iteration diagnostics preserve real transition counts and exact

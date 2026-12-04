@@ -1026,10 +1026,12 @@ pinned dependencies:
   * GAE over recorded values, in which GAE reads the value predictions that
     env runners recorded while acting instead of computing the value
     function, and refuses any episode that is not terminated;
-  * a configured timeout for the collectives between remote learners; and
+  * a configured timeout for the collectives between remote learners;
   * a configured Ray runtime environment for remote env runners, whose
     environment variables reach a runner process before it starts, and a
-    configured Ray `memory` reservation for each remote env runner.
+    configured Ray `memory` reservation for each remote env runner; and
+  * learner compilation of every Torch module of a multi-module learner when
+    the learner compiles its training forward.
 
   The fork gitlink is the sole version owner for Ray. Install the release
   wheel for Ray core at the version declared in
