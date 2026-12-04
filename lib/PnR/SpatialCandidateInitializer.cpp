@@ -627,9 +627,12 @@ private:
       assignDecision(selected, choice);
       auto completed = search();
       if (!completed) {
-        --assignmentAttempts_;
-        rollback(journalMark);
-        return completed.takeError();
+        auto error = completed.takeError();
+        if (error.isA<InitializerRelationInterrupted>()) {
+          --assignmentAttempts_;
+          rollback(journalMark);
+        }
+        return error;
       }
       if (llvm::Error error = finishAssignmentAttempt())
         return std::move(error);

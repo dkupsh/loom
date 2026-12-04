@@ -153,9 +153,12 @@ InitializerRelationSolver::search(
                      validateCompleteAssignment)
             : llvm::Expected<SearchResult>(SearchResult::Contradiction);
     if (!result) {
-      --assignmentAttempts_;
-      rollback(journalMark);
-      return result.takeError();
+      auto error = result.takeError();
+      if (error.isA<InitializerRelationInterrupted>()) {
+        --assignmentAttempts_;
+        rollback(journalMark);
+      }
+      return error;
     }
     if (llvm::Error error =
             workLedger_.consume(SpatialPnrWorkKind::InitializerAssignment))

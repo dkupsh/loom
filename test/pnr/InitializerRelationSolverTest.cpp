@@ -110,6 +110,21 @@ void completeAssignmentValidationBacktracks() {
     fail("complete-assignment work exhaustion became infeasibility");
 }
 
+void validatorErrorsRetainTheAttemptCount() {
+  auto model = makeModel({2}, {});
+  InitializerRelationSolver solver(model);
+  auto result = solver.solveCanonical(
+      8, [](llvm::ArrayRef<PnrIndex>) -> llvm::Expected<bool> {
+        return llvm::createStringError(std::errc::invalid_argument,
+                                       "validator unavailable");
+      });
+  if (result)
+    fail("ordinary validator error was converted to a complete solution");
+  llvm::consumeError(result.takeError());
+  if (solver.assignmentAttempts() != 1)
+    fail("ordinary validator error lost the admitted attempt");
+}
+
 void workLimitDoesNotBecomeInfeasibility() {
   InitializerRelationModel model =
       makeModel({2, 2, 2}, {{InitializerRelationKind::Disjoint,
@@ -585,6 +600,7 @@ int main() {
   canonicalSearchBacktracksWithoutCopyingState();
   completeAssignmentValidationBacktracks();
   workLimitDoesNotBecomeInfeasibility();
+  validatorErrorsRetainTheAttemptCount();
   allDifferentCardinalityProvesInfeasibilityBeforeSearch();
   allDifferentHallContradictionProvesInfeasibilityBeforeSearch();
   repeatedChoicesDoNotCreateResidentContexts();

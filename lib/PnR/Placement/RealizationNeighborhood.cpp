@@ -2,6 +2,7 @@
 
 #include "../SpatialActionProposalInternal.h"
 #include "../SpatialBindingRelationModel.h"
+#include "../SpatialProgressIndex.h"
 #include "PlacementDistance.h"
 
 #include "PnR/SpatialActionExecutor.h"
@@ -403,9 +404,8 @@ llvm::Expected<std::size_t> loom::pnr::detail::spatialBindingBatchScratchBytes(
   if (participants < 2)
     return 0;
 
-  // A batch key can be retained for each admitted proposal. Every level's
-  // transport anchor count is bounded by nets, and its allocation anchor
-  // count by the frozen typed resource decision inventory.
+  // A batch key can be retained for each admitted proposal. Bound the
+  // movable counts using the frozen net, witness, and allocation inventories.
   const auto &ports = problem.ports();
   const auto &memory = problem.memory();
   std::uint64_t movable = participants;
@@ -421,9 +421,17 @@ llvm::Expected<std::size_t> loom::pnr::detail::spatialBindingBatchScratchBytes(
         std::errc::value_too_large,
         "Spatial binding batch scratch overflows size_t");
   };
-  if (annealing.actionProposal.transportRoutingWeight &&
-      !addCount(problem.transfers().logicalNets().size()))
-    return overflow();
+  if (annealing.actionProposal.transportRoutingWeight) {
+    const auto owners = problem.progressIndex().finiteBufferOwners().size();
+    // Each finite buffer can contribute a shortfall and a proof-debt witness.
+    // A violated no-good contributes one witness, and the elected handshake
+    // cut contributes at most one.
+    if (!addCount(problem.transfers().logicalNets().size()) ||
+        !addCount(owners) || !addCount(owners) ||
+        !addCount(problem.constraints().resolvedNoGoods().size()) ||
+        !addCount(1))
+      return overflow();
+  }
   if (annealing.actionProposal.resourceAllocationWeight &&
       (!addCount(ports.portDemands().size()) ||
        !addCount(ports.graphBoundaries().size()) ||
