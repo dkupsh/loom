@@ -160,13 +160,37 @@ std::optional<std::uint64_t> loom::pnr::spatialSequentialRoutingScratchBound(
   const auto &transfers = problem.transfers();
   const std::uint64_t endpoints = graph.endpointCount;
   const std::uint64_t nets = transfers.logicalNets().size();
+  const std::uint64_t sinks = transfers.logicalNetSinkBindings().size();
   const std::uint64_t domains =
       problem.routing().tagContinuity().matchDomains().size();
+  const std::uint64_t traversals = problem.routing().traversals().size();
+  const std::uint64_t claims = problem.routing().routeClaims().size();
+  const std::uint64_t capacities = resources.capacityDimensions().size();
+  const auto relations = problem.routeConstraints().relations();
+
+  // The seed-local router is destroyed before annealing and final closure.
+  // Those two executors can retain search storage together. Include their
+  // complete endpoint workspaces, including timing labels and heap entries
+  // grown by expansions, plus room for one workspace to grow.
+  charge(EndpointRouteSearchScratch::retainedStorageBound(
+             graph, endpointExpansionLimit),
+         3);
+  // Bound the net/router indexed buffers even when restart zero never
+  // prepares an executor. These cover the seed router's prepared storage as
+  // well as the two longer-lived routers.
+  charge(3, sizeof(SpatialPathFinderRouterScratch));
+  constexpr std::uint64_t routerRowBytes = 3 * 32 * sizeof(std::uint64_t);
+  for (const auto count : {endpoints, nets, sinks, domains, traversals, claims,
+                           capacities, std::uint64_t{graph.arcs.size()},
+                           std::uint64_t{resources.resourceStates().size()},
+                           std::uint64_t{relations.size()}})
+    charge(count, routerRowBytes);
+
   charge(nets, 2 * (sizeof(SpatialSequentialRouteRequest) +
                     sizeof(std::vector<PnrIndex>) + 3 * sizeof(PnrIndex)));
-  charge(transfers.logicalNetSinkBindings().size(), 2 * sizeof(PnrIndex));
-  charge(resources.capacityDimensions().size(), sizeof(std::uint64_t));
-  charge(problem.routing().routeClaims().size(), 16 * sizeof(PnrIndex) + 256);
+  charge(sinks, 2 * sizeof(PnrIndex));
+  charge(capacities, sizeof(std::uint64_t));
+  charge(claims, 16 * sizeof(PnrIndex) + 256);
   const auto &handshake = problem.handshake();
   charge(handshake.projectionNodeCount(), 16 * sizeof(PnrIndex) + 128);
   charge(handshake.projectionArcs().size(), 12 * sizeof(PnrIndex) + 128);
@@ -187,10 +211,10 @@ std::optional<std::uint64_t> loom::pnr::spatialSequentialRoutingScratchBound(
                             : std::nullopt;
   charge(tagPairs, 2 * (sizeof(detail::SequentialTagFacts::Conflict) +
                         8 * sizeof(void *)));
-  const std::uint64_t operands = std::max(problem.routing().traversals().size(),
-                                          resources.resourceStates().size());
+  const std::uint64_t operands =
+      std::max(traversals, std::uint64_t{resources.resourceStates().size()});
   charge(llvm::checkedMulUnsigned(nets, operands), 128);
-  for (const auto &relation : problem.routeConstraints().relations()) {
+  for (const auto &relation : relations) {
     const auto pairs =
         llvm::checkedMulUnsigned(std::uint64_t{relation.memberCount},
                                  std::uint64_t{relation.memberCount});

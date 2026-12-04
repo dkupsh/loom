@@ -1,5 +1,6 @@
 #include "PnR/RoutingNegotiation.h"
 
+#include "../../lib/PnR/Generator/SpatialPnrExecution.h"
 #include "../../lib/PnR/SequentialRouting/SequentialRoutingFacts.h"
 #include "../../lib/PnR/SpatialProgressAnalysis.h"
 #include "Common/ArtifactText.h"
@@ -774,8 +775,10 @@ void transactionalSequentialSweep(llvm::StringRef storePath,
       *problem, SpatialPathFinderRouting{}, u64Max);
   const auto sequentialBound = spatialSequentialRoutingScratchBound(
       *problem, SpatialSequentialRouting{}, 100);
-  if (!baselineBound || *baselineBound != 0 || !sequentialBound ||
-      *sequentialBound == 0 ||
+  const auto optionBound =
+      takeValue(__func__, detail::boundSpatialAnnealingOptionScratch(*problem));
+  if (!baselineBound || *baselineBound != 0 || optionBound != 0 ||
+      !sequentialBound || *sequentialBound == 0 ||
       spatialSequentialRoutingScratchBound(*problem, SpatialSequentialRouting{},
                                            u64Max))
     fail(__func__, "sequential scratch bound lost mode or overflow handling");

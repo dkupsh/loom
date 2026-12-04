@@ -397,11 +397,15 @@ EndpointRouteSearchScratch::sequentialLabelStorageBound(
       llvm::checkedAddUnsigned(*endpointsBytes, *claimsBytes);
   if (!elementBytes)
     return std::nullopt;
-  const auto labelBytes = llvm::checkedAddUnsigned(
-      *elementBytes, std::uint64_t{2 * sizeof(CapacityLabelState)});
-  // Account for vector growth and one tentative extension alongside the labels.
-  const auto slots = llvm::checkedAddUnsigned(*labelCount, UINT64_C(1));
-  if (!labelBytes || !slots)
+  // The outer vector can hold its old and new buffers during growth. Moving
+  // a state transfers the ownership of its claim, endpoint and path buffers.
+  const auto stateBytes = llvm::checkedMulUnsigned(
+      *labelCount, std::uint64_t{3 * sizeof(CapacityLabelState)});
+  // Also allow for the temporary extension and a buffer it is growing.
+  const auto slots = llvm::checkedAddUnsigned(*labelCount, UINT64_C(2));
+  if (!stateBytes || !slots)
     return std::nullopt;
-  return llvm::checkedMulUnsigned(*labelBytes, *slots);
+  const auto payloadBytes = llvm::checkedMulUnsigned(*elementBytes, *slots);
+  return payloadBytes ? llvm::checkedAddUnsigned(*stateBytes, *payloadBytes)
+                      : std::nullopt;
 }
