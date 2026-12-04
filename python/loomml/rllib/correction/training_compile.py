@@ -1,6 +1,7 @@
 """The compile backend of the correction learner's training forward."""
 
 from contextlib import contextmanager
+from pathlib import Path
 
 import torch
 from torch import Tensor
@@ -13,6 +14,8 @@ from torch._inductor.custom_graph_pass import CustomGraphPass, get_hash_for_file
 TRAINING_COMPILE_SECONDS = 100
 
 _EMBEDDING_BACKWARD = torch.ops.aten.embedding_dense_backward
+# The grouped CUDA reduction, imported only by a CUDA backward.
+_GROUPED_EMBEDDING_BACKWARD = Path(__file__).with_name("embedding_backward.py")
 
 
 def learner_compiles(config):
@@ -30,40 +33,51 @@ def learner_compiles(config):
 
 
 @torch.library.custom_op("loom_correction::embedding_dense_backward", mutates_args=())
-def _aten_embedding_backward(
+def _training_embedding_backward(
     grad: Tensor, indices: Tensor, num_weights: int, padding_idx: int, scale_grad_by_freq: bool
 ) -> Tensor:
-    """ATen's embedding backward, which Inductor calls as an opaque kernel."""
+    """The training graphs' embedding backward, which Inductor calls as an opaque kernel.
+
+    On CUDA, a backward without a padding row or frequency scaling into a
+    table the grouped reduction serves is that reduction. Any other backward,
+    including every CPU one, is ATen's sorted segment reduction.
+    """
+    if grad.is_cuda and padding_idx == -1 and not scale_grad_by_freq:
+        from .embedding_backward import GROUPED_TABLE_ROWS, grouped_embedding_backward
+
+        if num_weights <= GROUPED_TABLE_ROWS:
+            return grouped_embedding_backward(grad, indices, num_weights)
     return _EMBEDDING_BACKWARD.default(grad, indices, num_weights, padding_idx, scale_grad_by_freq)
 
 
-@_aten_embedding_backward.register_fake
+@_training_embedding_backward.register_fake
 def _(grad, indices, num_weights, padding_idx, scale_grad_by_freq):
     return grad.new_empty((num_weights, *grad.shape[indices.dim():]))
 
 
-_ATEN_EMBEDDING_BACKWARD = torch.ops.loom_correction.embedding_dense_backward.default
+_TRAINING_EMBEDDING_BACKWARD = torch.ops.loom_correction.embedding_dense_backward.default
 
 
-class _KeepAtenEmbeddingBackward(CustomGraphPass):
-    """Refuse a joint training graph whose embedding backward is not ATen's.
+class _KeepTrainingEmbeddingBackward(CustomGraphPass):
+    """Refuse a joint training graph whose embedding backward is not the backend's.
 
     Every node traced from the embedding backward records that operator as its
-    original ATen operator, and the backend maps the operator to the ATen
-    kernel. Any other node traced from it is a decomposition, and the operator
-    itself left in the graph is one that Inductor would lower. A graph without
-    an embedding gradient has neither.
+    original ATen operator, and the backend maps the operator to its own
+    opaque kernel. Any other node traced from it is a decomposition, and the
+    operator itself left in the graph is one that Inductor would lower. A
+    graph without an embedding gradient has neither.
 
     Inductor and AOTAutograd key their caches by this pass's identity, a hash
-    of this file, which defines the backend. A cached graph that stock
-    Inductor or another version of this backend compiled is never reused.
+    of this file and the grouped reduction's, which define the backend. A
+    cached graph that stock Inductor or another version of this backend
+    compiled is never reused.
     """
 
     def __call__(self, graph):
         # Graph copies copy each node's operators, so operators compare by name.
         family = str(_EMBEDDING_BACKWARD)
         overload_prefix = f"{family}."
-        wrapper = str(_ATEN_EMBEDDING_BACKWARD)
+        wrapper = str(_TRAINING_EMBEDDING_BACKWARD)
         for node in graph.nodes:
             target = str(node.target)
             operators = (target, str(node.meta.get("original_aten")))
@@ -71,11 +85,11 @@ class _KeepAtenEmbeddingBackward(CustomGraphPass):
                 name == family or name.startswith(overload_prefix) for name in operators
             ):
                 raise RuntimeError(
-                    "the compiled training backward does not call ATen's embedding backward"
+                    "the compiled training backward does not call the backend's embedding backward"
                 )
 
     def uuid(self):
-        return get_hash_for_files((__file__,))
+        return get_hash_for_files((__file__, str(_GROUPED_EMBEDDING_BACKWARD)))
 
 
 @contextmanager
@@ -129,7 +143,7 @@ def _require_supported_settings():
 
 
 class _TrainingDecompositions(dict):
-    """Represent the stock decomposition selection and the local ATen override.
+    """Represent the stock decomposition selection and the local embedding override.
 
     Inductor can hash its stock selector by reference. An explicit table also
     needs a reference because its entries include unpicklable bindings.
@@ -147,7 +161,7 @@ class _TrainingDecompositions(dict):
         if expected_settings is not None and expected_settings != self._settings:
             raise RuntimeError("correction decomposition settings changed during serialization")
         super().__init__(select_decomp_table())
-        self[_EMBEDDING_BACKWARD.default] = _ATEN_EMBEDDING_BACKWARD
+        self[_EMBEDDING_BACKWARD.default] = _TRAINING_EMBEDDING_BACKWARD
 
     def __reduce__(self):
         return type(self), (self._settings,)
@@ -160,7 +174,7 @@ def _compile_training(graph, example_inputs):
     from torch._inductor.compile_fx import compile_fx
 
     # Inductor decomposes the embedding backward into contended atomic adds.
-    # The correction backend uses ATen's sorted segment reduction instead.
+    # The correction backend calls its own embedding backward instead.
     return compile_fx(
         graph,
         example_inputs,
@@ -168,7 +182,7 @@ def _compile_training(graph, example_inputs):
         config_patches={
             "selective_decompose": False,
             "use_joint_graph_passes": True,
-            "joint_custom_pre_pass": _KeepAtenEmbeddingBackward(),
+            "joint_custom_pre_pass": _KeepTrainingEmbeddingBackward(),
         },
     )
 

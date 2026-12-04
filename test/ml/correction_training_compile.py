@@ -3,7 +3,7 @@
 Each case runs in a fresh process over one persistent cache. Stock Inductor
 first caches a training graph whose backward decomposes the embedding
 backward. The backend then compiles under global Inductor settings that would
-skip its guard and its routing, and it must miss both caches and call ATen's
+skip its guard and its routing, and it must miss both caches and call its own
 embedding backward. The backend under another identity, with only the FX
 graph cache enabled, must miss that cache too. Later processes must reuse
 those graphs through the FX cache alone and through both caches.
@@ -18,7 +18,7 @@ from enum import Enum
 from pathlib import Path
 from unittest.mock import patch
 
-_ATEN_EMBEDDING_BACKWARD = "loom_correction::embedding_dense_backward"
+_TRAINING_EMBEDDING_BACKWARD = "loom_correction::embedding_dense_backward"
 
 
 class Case(Enum):
@@ -44,7 +44,7 @@ def check_guard():
 
     from loomml.rllib.correction import training_compile
 
-    guard = training_compile._KeepAtenEmbeddingBackward()
+    guard = training_compile._KeepTrainingEmbeddingBackward()
     raw = torch.ops.aten.embedding_dense_backward
     wrapper = torch.ops.loom_correction.embedding_dense_backward.default
 
@@ -165,13 +165,13 @@ def compile_once(case):
     if case in (Case.OTHER, Case.WARM_FX):
         torch._functorch.config.enable_autograd_cache = False
     if case is Case.OTHER:
-        training_compile._KeepAtenEmbeddingBackward.uuid = lambda self: "another backend"
+        training_compile._KeepTrainingEmbeddingBackward.uuid = lambda self: "another backend"
     table = torch.ones(8, 3, requires_grad=True)
     with training_compile.training_settings(), profile(activities=[ProfilerActivity.CPU]) as trace:
         backend = "inductor" if case is Case.STOCK else training_compile.training_backend()
         torch.compile(score, dynamic=True, backend=backend)(torch.arange(6), table).backward()
-    calls = sum(event.name == _ATEN_EMBEDDING_BACKWARD for event in trace.events())
-    print(json.dumps({**counters["aot_autograd"], **counters["inductor"], "aten_calls": calls}))
+    calls = sum(event.name == _TRAINING_EMBEDDING_BACKWARD for event in trace.events())
+    print(json.dumps({**counters["aot_autograd"], **counters["inductor"], "backend_calls": calls}))
 
 
 def run(site, case):
@@ -198,10 +198,10 @@ if __name__ == "__main__":
     run(site, Case.CHECKS)
     stock = run(site, Case.STOCK)
     assert stock.get("autograd_cache_saved") == 1 and stock.get("fxgraph_cache_miss"), stock
-    assert not stock["aten_calls"], stock
+    assert not stock["backend_calls"], stock
     first = run(site, Case.TRAINING)
     assert first.get("autograd_cache_miss") == 1 and first.get("fxgraph_cache_miss"), first
-    assert not first.get("fxgraph_cache_hit") and first["aten_calls"], first
+    assert not first.get("fxgraph_cache_hit") and first["backend_calls"], first
     other = run(site, Case.OTHER)
     assert not other.get("autograd_cache_miss") and not other.get("autograd_cache_hit"), other
     assert other.get("fxgraph_cache_miss") and not other.get("fxgraph_cache_hit"), other
@@ -212,4 +212,4 @@ if __name__ == "__main__":
     for warm in (warm_fx, again):
         assert not warm.get("fxgraph_cache_bypass"), warm
         assert warm.get("fxgraph_cache_hit") == 2 and not warm.get("fxgraph_cache_miss"), warm
-        assert warm["aten_calls"], warm
+        assert warm["backend_calls"], warm

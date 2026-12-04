@@ -940,13 +940,20 @@ any Inductor mode other than the default.
   forward into several graphs at those counts. No CUDA learner runs those
   graphs, and compiling them costs more than eager CPU training, so a CPU
   learner compiles only when its configuration asks for it.
-* The compiled backward leaves the embedding backward to ATen, which reduces
-  sorted segments instead of contending atomic additions into the node
-  embeddings' few-row tables. The training backend maps the operator to
-  ATen's kernel in its local decomposition table and pins decomposition of
-  every operator and joint graph passes. Its guard refuses all raw overloads
-  of the embedding backward and any node decomposed from one. Inductor's and
-  AOTAutograd's caches key the training graphs by the backend's definition.
+* The compiled backward calls the backend's own embedding backward instead of
+  Inductor's decomposition, which contends atomic additions into the node
+  embeddings' few-row tables. On CUDA, a backward without a padding row or
+  frequency scaling into a table of at most 64 rows is a grouped reduction.
+  Each program reduces a contiguous run of rows into every table row at once,
+  accumulating in float32, and the programs' partial sums are added in a fixed
+  order. The result is deterministic and needs no sorted indices. Every other
+  embedding backward, including every CPU one, is ATen's sorted segment
+  reduction. The training backend maps the operator to that kernel in its
+  local decomposition table and pins decomposition of every operator and
+  joint graph passes. Its guard refuses all raw overloads of the embedding
+  backward and any node decomposed from one. Inductor's and AOTAutograd's
+  caches key the training graphs by the backend's definition and the grouped
+  reduction's.
 * The backend refuses pass disabling, compiler bisection, Dynamo error
   suppression, and the embedding-bag fallback configuration that mutates the
   shared decomposition table. It checks these settings before handing the
@@ -1982,11 +1989,11 @@ Retained evidence must cover:
 * a second learner module in one process reuses the compiled training
   forward without recompiling;
 * the training backend, under global Inductor settings that would skip its
-  routing, calls ATen's embedding backward, never reuses a training graph
+  routing, calls its own embedding backward, never reuses a training graph
   that stock Inductor or another backend identity cached in either cache,
   and reuses its own with or without the AOTAutograd cache;
 * the guard refuses each raw embedding backward overload and decomposed
-  provenance, and accepts the ATen wrapper;
+  provenance, and accepts the backend's own embedding backward;
 * the backend refuses incompatible settings before compilation, and the
   compiling learner installs its process's settings when built;
 * curriculum normalization over populated cells, with renormalization inside a
