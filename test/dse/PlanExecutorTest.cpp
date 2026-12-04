@@ -10,10 +10,12 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <future>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -172,6 +174,57 @@ void testParallelExecutionAndTerminalReplay(const ArtifactStore &store,
         recoveredRecords[index].finalizedOutputs !=
             records[index].finalizedOutputs)
       fail("reopen changed a finalized work key or root set");
+
+  // An incomplete record carries its optional cause as a trailing spelling:
+  // without one it ends at the work summary, with one it extends those bytes,
+  // and both re-encode byte-exactly to the cause they were published with.
+  const CandidateGeneratorProviderResult firstResult =
+      take(importCandidateGeneratorFinalizedWorkRecord(
+          candidateGeneratorFinalizedWorkRecordSchemaVersion,
+          records.front().finalizedWorkRecord->payloadDigest, reopened.runKey(),
+          records.front().key, firstInvocation.inputBindings,
+          firstInvocation.generatorBinding, store, blobs));
+  const auto &firstOutcome =
+      std::get<CompletedCandidateGeneratorResult>(firstResult.outcome);
+  const CandidateGeneratorAdoptedInputs adopted =
+      take(adoptCandidateGeneratorInputs(firstInvocation.inputBindings,
+                                         firstInvocation.generatorBinding,
+                                         store, blobs));
+  const auto publish = [&](const CandidateGeneratorProviderResult &result) {
+    return take(publishCandidateGeneratorFinalizedWorkRecord(
+        reopened.runKey(), records.front().key, firstInvocation.inputBindings,
+        firstInvocation.generatorBinding, adopted, result, store, blobs));
+  };
+  const auto roundTrip =
+      [&](std::optional<CandidateGeneratorIncompleteCause> cause) {
+        const BlobDigest digest = publish(CandidateGeneratorProviderResult{
+            IncompleteCandidateGeneratorResult{
+                CandidateGeneratorIncompleteReason::ProofNotEstablished,
+                firstOutcome.outputBindings, firstOutcome.lineageEdges, cause},
+            firstResult.workSummary});
+        const CandidateGeneratorProviderResult imported =
+            take(importCandidateGeneratorFinalizedWorkRecord(
+                candidateGeneratorFinalizedWorkRecordSchemaVersion, digest,
+                reopened.runKey(), records.front().key,
+                firstInvocation.inputBindings, firstInvocation.generatorBinding,
+                store, blobs));
+        const auto *incomplete =
+            std::get_if<IncompleteCandidateGeneratorResult>(&imported.outcome);
+        if (!incomplete ||
+            incomplete->reason !=
+                CandidateGeneratorIncompleteReason::ProofNotEstablished ||
+            incomplete->cause != cause)
+          fail("recovery changed an incomplete reason or cause");
+        if (!(publish(imported) == digest))
+          fail("recovered incomplete record did not re-encode byte-exactly");
+        return take(blobs.get(digest));
+      };
+  const std::vector<std::uint8_t> bare = roundTrip(std::nullopt);
+  const std::vector<std::uint8_t> caused =
+      roundTrip(CandidateGeneratorIncompleteCause::SearchBudgetExceeded);
+  if (caused.size() <= bare.size() ||
+      !std::equal(bare.begin(), bare.end(), caused.begin()))
+    fail("an incomplete cause did not extend the causeless record bytes");
 }
 
 void testStopAndResumeMissingKeys(const ArtifactStore &store,

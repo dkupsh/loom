@@ -1303,6 +1303,15 @@ replayCandidateGeneratorInvocation(
   };
   if (lineage(replayed) != lineage(recorded))
     return invalid("replayed lineage differs from the recorded lineage");
+  const auto incompleteCause =
+      [](const CandidateGeneratorProviderResult &provided)
+      -> std::optional<CandidateGeneratorIncompleteCause> {
+    const auto *incomplete =
+        std::get_if<IncompleteCandidateGeneratorResult>(&provided.outcome);
+    return incomplete ? incomplete->cause : std::nullopt;
+  };
+  if (incompleteCause(replayed) != incompleteCause(recorded))
+    return invalid("replayed incomplete cause differs from the recorded cause");
   replayed.dispatched = true;
   return result;
 }

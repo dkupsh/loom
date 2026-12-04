@@ -708,10 +708,10 @@ public:
       initialize();
     if (executionControl_.stopRequested())
       return {ComponentAdvanceKind::Interrupted, {}};
-    if (memoryAssignmentBudgetExceeded_)
-      return {ComponentAdvanceKind::MemoryAssignmentBudgetExceeded, {}};
     if (exhausted_)
       return {ComponentAdvanceKind::Exhausted, {}};
+    if (memoryAssignmentBudgetExceeded_)
+      drainCompleteCovers();
     if (sealed_)
       return nextSealed();
 
@@ -762,8 +762,12 @@ public:
         if (propagation == PropagationResult::Viable &&
             rootSupplyAdmissible(child) && setLowerBound(child))
           pending_.push(std::move(child));
-        if (memoryAssignmentBudgetExceeded_)
-          return {ComponentAdvanceKind::MemoryAssignmentBudgetExceeded, {}};
+        if (memoryAssignmentBudgetExceeded_) {
+          // Complete covers already queued passed their supply checks; they
+          // are yielded before the budget stop is reported.
+          drainCompleteCovers();
+          return nextSealed();
+        }
       }
     }
     exhausted_ = true;
@@ -923,8 +927,16 @@ private:
   void seal() {
     if (sealed_)
       return;
-    sealed_ = true;
     truncated_ = true;
+    drainCompleteCovers();
+  }
+
+  // Stops expansion and keeps the queued complete covers, which already
+  // passed their supply checks, in canonical cover order.
+  void drainCompleteCovers() {
+    if (sealed_)
+      return;
+    sealed_ = true;
     while (!pending_.empty()) {
       ComponentSearchState state = pending_.top();
       pending_.pop();
@@ -958,6 +970,8 @@ private:
     if (executionControl_.stopRequested())
       return {ComponentAdvanceKind::Interrupted, {}};
     if (sealedCursor_ == sealedCovers_.size()) {
+      if (memoryAssignmentBudgetExceeded_)
+        return {ComponentAdvanceKind::MemoryAssignmentBudgetExceeded, {}};
       exhausted_ = true;
       return {ComponentAdvanceKind::Exhausted, {}};
     }

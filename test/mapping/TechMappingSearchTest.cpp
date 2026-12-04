@@ -516,26 +516,15 @@ pigeonholeBeyondAssignmentBudget() {
   return demands;
 }
 
-void memoryAssignmentBudgetIsNotAProof() {
-  const auto demands = pigeonholeBeyondAssignmentBudget();
-  std::vector<const loom::mapping::SpatialMemoryOccurrenceDemandView *>
-      pointers;
-  for (const auto &demand : demands)
-    pointers.push_back(&demand);
-  const auto supply =
-      take(loom::mapping::analyzeSpatialMemoryOccurrenceSupply(pointers));
-  if (!supply.budgetExceeded() || supply.provenInfeasible() ||
-      supply.assignmentAttempts !=
-          loom::mapping::spatialMemoryOccurrenceAssignmentTrialBudget)
-    fail("the memory assignment search did not stop exactly at its budget");
-
-  // One memory row covers every actor on its own occurrence and needs no
-  // joint check. Every other cover takes, for each actor pair, one of two
-  // pair rows whose two-row demand fits one pigeonhole alone; one pair more
-  // than holes refutes only past the budget, though the aggregate capacity
-  // fits.
+// One memory row covers every actor on its own occurrence and needs no joint
+// check. Every other cover takes, for each actor pair, one of
+// `optionsPerPair` pair rows whose two-row demand fits one pigeonhole alone;
+// one pair more than holes refutes only past the budget, though the aggregate
+// capacity fits.
+loom::mapping::detail::TechMatchDomain
+wholeOrPigeonholePairs(const loom::ArtifactIdentity &owner,
+                       std::uint64_t optionsPerPair) {
   const std::uint64_t pairs = pigeonholeHolesBeyondAssignmentBudget() + 1;
-  const loom::ArtifactIdentity owner = identity();
   loom::mapping::detail::TechMatchDomain domain;
   loom::mapping::SpatialMemoryOccurrenceDemandView pairDemand;
   pairDemand.engine = loom::fabric::FabricMemoryEngineTemplateRef(0);
@@ -555,7 +544,7 @@ void memoryAssignmentBudgetIsNotAProof() {
   }
   domain.rows.push_back(std::move(whole));
   for (std::uint64_t pair = 0; pair != pairs; ++pair)
-    for (std::uint64_t option = 0; option != 2; ++option) {
+    for (std::uint64_t option = 0; option != optionsPerPair; ++option) {
       const auto ingress = static_cast<std::uint8_t>(pair * 2 + option);
       auto demand = pairDemand;
       demand.exclusiveResources.push_back(
@@ -569,6 +558,24 @@ void memoryAssignmentBudgetIsNotAProof() {
           {},
           std::move(demand)});
     }
+  return domain;
+}
+
+void memoryAssignmentBudgetIsNotAProof() {
+  const auto demands = pigeonholeBeyondAssignmentBudget();
+  std::vector<const loom::mapping::SpatialMemoryOccurrenceDemandView *>
+      pointers;
+  for (const auto &demand : demands)
+    pointers.push_back(&demand);
+  const auto supply =
+      take(loom::mapping::analyzeSpatialMemoryOccurrenceSupply(pointers));
+  if (!supply.budgetExceeded() || supply.provenInfeasible() ||
+      supply.assignmentAttempts !=
+          loom::mapping::spatialMemoryOccurrenceAssignmentTrialBudget)
+    fail("the memory assignment search did not stop exactly at its budget");
+
+  const loom::ArtifactIdentity owner = identity();
+  const auto domain = wholeOrPigeonholePairs(owner, 2);
 
   // Below the quota, the verified cover survives the stop, which reports the
   // rest of the stream as undecided rather than infeasible.
@@ -591,6 +598,17 @@ void memoryAssignmentBudgetIsNotAProof() {
       filledAccounting.memorySupplySearchWork !=
           accounting.memorySupplySearchWork)
     fail("a memory assignment budget stop past a filled quota was reported");
+
+  // With one row per pair, the whole-row cover is queued complete while its
+  // sibling expansion forces every pair row and stops at the budget; the
+  // queued cover still comes first.
+  loom::mapping::TechMappingGenerationAccounting siblingAccounting;
+  const auto sibling = loom::mapping::detail::searchTechMatchCovers(
+      wholeOrPigeonholePairs(owner, 1), config(65536, 2), siblingAccounting);
+  if (sibling.covers.size() != 1 || sibling.covers.front().size() != 1 ||
+      !sibling.memoryAssignmentBudgetExceeded || sibling.exhausted ||
+      siblingAccounting.memorySupplyRejectedChecks != 0)
+    fail("a memory assignment budget stop dropped a queued verified cover");
 }
 
 void prospectiveSeedHasOneKeyedOutcome() {

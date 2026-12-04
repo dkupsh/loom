@@ -348,7 +348,8 @@ void emitFeedback(
       ::loom::mapping_debug::Event::MappingFailure,
       [&](llvm::json::Object &fields) {
         fields["failure_scope"] = "tech_cover_compute_context_hall_demand";
-        fields["closure_status"] = "proven_infeasible";
+        fields["closure_status"] = ::loom::mapping_debug::closureStatusSpelling(
+            ::loom::mapping_debug::ClosureStatus::ProvenInfeasible);
         fields["proof_scope"] = "checked_compute_demand_relation";
         fields["cover_compute_demand_count"] = feedback->coverDemandCount();
         fields["cover_compute_maximum_matching"] =
@@ -793,7 +794,10 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeApplicationGraphProvider(
                 ::loom::mapping_debug::Event::MappingFailure,
                 [&](llvm::json::Object &fields) {
                   fields["failure_scope"] = "root_supply_admission";
-                  fields["closure_status"] = "proof_not_established";
+                  fields["closure_status"] =
+                      ::loom::mapping_debug::closureStatusSpelling(
+                          ::loom::mapping_debug::ClosureStatus::
+                              ProofNotEstablished);
                   fields["tech_mapping"] =
                       formatArtifactIdentityHex(candidate.artifact);
                   fields["memory_demand_count"] = admission->memoryDemandCount;
@@ -816,7 +820,10 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeApplicationGraphProvider(
                 ::loom::mapping_debug::Event::MappingFailure,
                 [&](llvm::json::Object &fields) {
                   fields["failure_scope"] = "root_supply_admission";
-                  fields["closure_status"] = "proven_infeasible";
+                  fields["closure_status"] =
+                      ::loom::mapping_debug::closureStatusSpelling(
+                          ::loom::mapping_debug::ClosureStatus::
+                              ProvenInfeasible);
                   fields["tech_mapping"] =
                       formatArtifactIdentityHex(candidate.artifact);
                   fields["compute_demand_count"] =
@@ -881,9 +888,13 @@ llvm::Expected<CandidateGeneratorProviderResult> invokeApplicationGraphProvider(
           ::loom::mapping_debug::Event::MappingFailure,
           [&](llvm::json::Object &fields) {
             fields["failure_scope"] = "graph_root_supply_frontier";
-            fields["closure_status"] = enumeration->interruption
-                                           ? "cancelled_or_timeout"
-                                           : "proof_not_established";
+            fields["closure_status"] =
+                ::loom::mapping_debug::closureStatusSpelling(
+                    enumeration->interruption
+                        ? ::loom::mapping_debug::ClosureStatus::
+                              CancelledOrTimeout
+                        : ::loom::mapping_debug::ClosureStatus::
+                              ProofNotEstablished);
             fields["graph"] = graph.entity.value();
             fields["candidate_evaluations"] =
                 enumeration->accounting.candidateEvaluations;
