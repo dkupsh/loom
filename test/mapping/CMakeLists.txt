@@ -21,6 +21,7 @@ add_library(loom-tech-mapping-artifact-test-support STATIC
   SpatialProgressWitnessTestSupport.cpp
   TemporalComputeFabricTestSupport.cpp
   TechMappingArtifactTest.cpp
+  SpatialAnnealingReplayTestSupport.cpp
   TechMappingCandidateTestSupport.cpp
   SpatialRouteConstraintTestSupport.cpp
 )
