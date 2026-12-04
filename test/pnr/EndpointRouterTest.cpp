@@ -866,6 +866,19 @@ void capacityLabelsRetainTheFeasibleReconvergingPrefix() {
   query.sourceEndpoints = llvm::ArrayRef(sources).take_front();
   requirePath(__func__, take(__func__, scratch.search(query)), 0, 3,
               3 + 2 * arcTiming, {1, 3});
+
+  const std::array<PnrIndex, 2> readyTargets{3, 4}, readyRanks{0, 1};
+  const std::array<std::uint8_t, 2> needsBufferedTraversal{1, 0};
+  const std::array<std::uint64_t, 1> bufferedTraversal{std::uint64_t{1} << 4};
+  const std::array<std::uint64_t, 2> terminalDelays{0, 0};
+  cost[4] = 1;
+  query.targetEndpoints = readyTargets;
+  query.targetPreferenceRanks = readyRanks;
+  query.targetTimingDelayQuanta = terminalDelays;
+  query.targetRequiresTraversal = needsBufferedTraversal;
+  query.requiredTraversalBits = bufferedTraversal;
+  requirePath(__func__, take(__func__, scratch.search(query)), 0, 4,
+              4 + 3 * arcTiming, {1, 3, 4});
 }
 
 } // namespace
