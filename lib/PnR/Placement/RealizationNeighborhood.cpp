@@ -92,6 +92,12 @@ struct ComputeDonor final {
 using Donor =
     std::variant<ComputeDonor, loom::fabric::FabricMemoryOccurrenceRef>;
 
+struct ExchangeParticipant final {
+  PnrIndex decision;
+  PnrIndex previousChoice;
+  std::optional<PnrIndex> closingChoice;
+};
+
 Donor donorOf(const FrozenSpatialPnrProblem &problem, PnrIndex decision,
               PnrIndex localChoice) {
   const auto &bindings = problem.bindingRelations();
@@ -173,12 +179,7 @@ sampleExchange(const FrozenSpatialPnrProblem &problem,
   llvm::SmallVector<Donor, 3> donors{firstDonor};
   PnrIndex previous = first;
   llvm::SmallVector<std::pair<PnrIndex, PnrIndex>, 3> replacements;
-  struct NextParticipant final {
-    PnrIndex decision;
-    PnrIndex previousChoice;
-    std::optional<PnrIndex> closingChoice;
-  };
-  std::vector<NextParticipant> next;
+  std::vector<ExchangeParticipant> next;
   next.reserve(eligible.size());
   for (unsigned position = 1; position < arity; ++position) {
     next.clear();
@@ -401,8 +402,23 @@ llvm::Expected<std::size_t> loom::pnr::detail::spatialBindingBatchScratchBytes(
   for (PnrIndex decision = 0; decision < bindings.realizationDecisionCount();
        ++decision)
     participants += offsets[decision + 1] - offsets[decision] > 1;
+  const auto overflow = [] {
+    return llvm::createStringError(
+        std::errc::value_too_large,
+        "Spatial binding batch scratch overflows size_t");
+  };
+  // One exchange proposal holds the eligible list and one list of donors.
+  const auto eligibleBytes = llvm::checkedMulUnsigned<std::uint64_t>(
+      bindings.realizationDecisionCount(), sizeof(PnrIndex));
+  const auto donorBytes = llvm::checkedMulUnsigned<std::uint64_t>(
+      participants, sizeof(ExchangeParticipant));
+  const auto sampling = eligibleBytes && donorBytes
+                            ? llvm::checkedAddUnsigned(*eligibleBytes, *donorBytes)
+                            : std::nullopt;
+  if (!sampling || *sampling > std::numeric_limits<std::size_t>::max())
+    return overflow();
   if (participants < 2)
-    return 0;
+    return static_cast<std::size_t>(*sampling);
 
   // A batch key can be retained for each admitted proposal. Bound the
   // movable counts using the frozen net, witness, and allocation inventories.
@@ -415,11 +431,6 @@ llvm::Expected<std::size_t> loom::pnr::detail::spatialBindingBatchScratchBytes(
     if (sum)
       movable = *sum;
     return sum.has_value();
-  };
-  const auto overflow = [] {
-    return llvm::createStringError(
-        std::errc::value_too_large,
-        "Spatial binding batch scratch overflows size_t");
   };
   if (annealing.actionProposal.transportRoutingWeight) {
     const auto owners = problem.progressIndex().finiteBufferOwners().size();
@@ -453,7 +464,9 @@ llvm::Expected<std::size_t> loom::pnr::detail::spatialBindingBatchScratchBytes(
     return overflow();
   constexpr std::uint64_t nodeBytes =
       sizeof(SpatialBindingBatchKey) + 4 * sizeof(void *);
-  const auto bytes = llvm::checkedMulUnsigned(*slots, nodeBytes);
+  const auto keys = llvm::checkedMulUnsigned(*slots, nodeBytes);
+  const auto bytes = keys ? llvm::checkedAddUnsigned(*keys, *sampling)
+                          : std::nullopt;
   if (!bytes || *bytes > std::numeric_limits<std::size_t>::max())
     return overflow();
   return static_cast<std::size_t>(*bytes);

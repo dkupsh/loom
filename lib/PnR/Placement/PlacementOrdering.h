@@ -10,6 +10,10 @@ class FrozenSpatialPnrProblem;
 
 namespace detail {
 
+std::optional<std::uint64_t>
+spatialInitialPlacementScratchBound(const FrozenSpatialPnrProblem &problem,
+                                    const SpatialInitialPlacement &placement);
+
 llvm::Error addForcePlacementScore(std::uint64_t &score, std::uint64_t amount);
 
 llvm::Expected<std::vector<std::vector<PnrIndex>>> orderInitialPlacements(

@@ -2,6 +2,7 @@
 
 #include "Common/MappingDebugLog.h"
 #include "Placement/PlacementDistance.h"
+#include "Placement/PlacementOrdering.h"
 #include "Placement/RealizationNeighborhood.h"
 #include "PnR/SpatialPathFinderRouter.h"
 #include "PnR/SpatialPnrProblem.h"
@@ -22,6 +23,8 @@ boundSpatialAnnealingOptionScratch(const FrozenSpatialPnrProblem &problem) {
     return 0;
   const auto routing = spatialSequentialRoutingScratchBound(
       problem, options->routing, search.routing.endpointExpansionLimit);
+  const auto placement =
+      spatialInitialPlacementScratchBound(problem, options->initialPlacement);
   auto distance = spatialPlacementDistanceScratchBytes(problem);
   if (!distance)
     return distance.takeError();
@@ -31,7 +34,9 @@ boundSpatialAnnealingOptionScratch(const FrozenSpatialPnrProblem &problem) {
   auto total = llvm::checkedAddUnsigned<std::uint64_t>(*distance, *batches);
   if (total && routing)
     total = llvm::checkedAddUnsigned(*total, *routing);
-  if (!total || !routing)
+  if (total && placement)
+    total = llvm::checkedAddUnsigned(*total, *placement);
+  if (!total || !routing || !placement)
     return llvm::createStringError(
         std::errc::value_too_large,
         "Spatial annealing option scratch reservation overflows u64");

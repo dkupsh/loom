@@ -14,6 +14,8 @@ using namespace loom::pnr::detail;
 
 namespace {
 
+using ForcePlacementScore = std::tuple<std::uint64_t, std::uint64_t, PnrIndex>;
+
 std::vector<std::vector<PnrIndex>>
 incidentPlacements(const FrozenSpatialPnrProblem &problem) {
   const auto &bindings = problem.bindingRelations();
@@ -47,6 +49,40 @@ incidentPlacements(const FrozenSpatialPnrProblem &problem) {
 }
 
 } // namespace
+
+std::optional<std::uint64_t> loom::pnr::detail::spatialInitialPlacementScratchBound(
+    const FrozenSpatialPnrProblem &problem,
+    const SpatialInitialPlacement &placement) {
+  if (std::holds_alternative<SpatialGreedyPlacement>(placement))
+    return 0;
+
+  const auto &bindings = problem.bindingRelations();
+  const std::uint64_t realizations = bindings.realizationDecisionCount();
+  const auto offsets = bindings.relations().decisionChoiceOffsets();
+  const bool force = std::holds_alternative<SpatialForceDirectedPlacement>(placement);
+  std::optional<std::uint64_t> total = 0;
+  const auto charge = [&](std::uint64_t count, std::uint64_t width) {
+    const auto bytes = llvm::checkedMulUnsigned(count, width);
+    total = total && bytes ? llvm::checkedAddUnsigned(*total, *bytes)
+                           : std::nullopt;
+  };
+  charge(realizations, sizeof(std::vector<PnrIndex>));
+  charge(offsets[realizations], sizeof(PnrIndex));
+  if (force) {
+    charge(realizations, sizeof(std::vector<PnrIndex>) + sizeof(PnrIndex));
+    // Each sink can add two incidences. A growing row can retain its old
+    // buffer until the replacement is installed.
+    charge(problem.transfers().logicalNetSinkBindings().size(),
+           6 * sizeof(PnrIndex));
+    std::uint64_t largestDomain = 0;
+    for (std::uint64_t decision = 0; decision < realizations; ++decision)
+      largestDomain =
+          std::max(largestDomain, std::uint64_t(offsets[decision + 1] -
+                                                offsets[decision]));
+    charge(largestDomain, 3 * sizeof(ForcePlacementScore));
+  }
+  return total;
+}
 
 llvm::Error loom::pnr::detail::addForcePlacementScore(std::uint64_t &score,
                                                       std::uint64_t amount) {
@@ -110,8 +146,7 @@ loom::pnr::detail::orderInitialPlacements(
     previous.push_back(vertex(decision, order.front()));
   }
 
-  using Score = std::tuple<std::uint64_t, std::uint64_t, PnrIndex>;
-  std::vector<Score> scores;
+  std::vector<ForcePlacementScore> scores;
   std::vector<std::uint64_t> occupancy(distance->vertexCount());
   for (std::uint32_t iteration = 0; iteration < force->forceIterations;
        ++iteration) {

@@ -177,8 +177,8 @@ bool SpatialPlacementDistance::within(PnrIndex from, PnrIndex to,
 llvm::Expected<std::size_t>
 loom::pnr::detail::spatialPlacementDistanceScratchBytes(
     const FrozenSpatialPnrProblem &problem) {
-  if (!usesSpatialPlacementDistance(
-          problem.config().policy().search.spatialAnnealingOptions()))
+  const auto *options = problem.config().policy().search.spatialAnnealingOptions();
+  if (!usesSpatialPlacementDistance(options))
     return 0;
   const auto *fabric = problem.bindingRelations().placementFabric();
   if (!fabric)
@@ -238,6 +238,8 @@ loom::pnr::detail::spatialPlacementDistanceScratchBytes(
   // Vector headers, frontier, projected degrees, and the occurrence tree.
   addStorage(vertices, 2 * sizeof(std::vector<PnrIndex>) + sizeof(PnrIndex) +
                            sizeof(std::size_t) + 128);
+  if (std::holds_alternative<SpatialForceDirectedPlacement>(options->initialPlacement))
+    addStorage(vertices, sizeof(std::uint64_t));
   addStorage(problem.routing().routingArcs().size(), 2 * sizeof(PnrIndex));
   addStorage(endpoints, sizeof(PnrIndex));
   addStorage(problem.realizations().computePlacements().size(),
