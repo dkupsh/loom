@@ -348,6 +348,77 @@ loom::pnr::detail::spatialTagVerificationScratchBound(
 
 namespace {
 
+// Independent coloring flattens each net's frozen restriction into an
+// interval row for each of its vertices. Cache components copy those rows.
+std::optional<std::uint64_t> boundTagColoringIntervals(
+    const FrozenSpatialPnrProblem &problem,
+    llvm::ArrayRef<std::uint64_t> origins, std::uint64_t vertices) {
+  const auto &restrictions = problem.constraints().shard(
+      ::mapping::SpatialConstraintProjection::NetAssignedTagValues);
+  std::uint64_t bytes = 0;
+  for (auto [net, originCount] :
+       llvm::zip_equal(problem.transfers().logicalNets(), origins)) {
+    if (originCount == 0)
+      continue;
+    const auto restriction = restrictions.restrictedDomain(
+        ::loom::mapping::SpatialConstraintSubject{net.producer});
+    if (!restriction)
+      continue;
+    for (const auto &value : *restriction) {
+      const auto *interval =
+          std::get_if<::loom::mapping::SpatialConstraintUnsignedInterval>(
+              &value);
+      if (!interval)
+        continue;
+      const auto words = llvm::divideCeil(interval->lower.getBitWidth(), 64) +
+                         llvm::divideCeil(interval->upper.getBitWidth(), 64);
+      const auto rowBytes = llvm::checkedMulUnsigned(
+          std::min(originCount, vertices),
+          sizeof(detail::SpatialTagColoringInterval) +
+              words * sizeof(std::uint64_t));
+      const auto total =
+          rowBytes ? llvm::checkedAddUnsigned(bytes, *rowBytes) : std::nullopt;
+      if (!total)
+        return std::nullopt;
+      bytes = *total;
+    }
+  }
+  return bytes;
+}
+
+// Only one exact component keeps candidates at a time. The colorer uses
+// at most one candidate per component member in each vertex's list.
+std::optional<std::uint64_t>
+boundExactTagColoringCandidates(std::uint64_t vertices, std::uint64_t tagBytes) {
+  const auto local = std::min<std::uint64_t>(
+      vertices, detail::spatialTagExactColoringVertexLimit);
+  const auto valueBytes = sizeof(std::optional<llvm::APInt>) + tagBytes;
+  const auto lists = llvm::checkedMulUnsigned(
+      local, sizeof(std::vector<llvm::APInt>) + 4 * valueBytes);
+  const auto values =
+      llvm::checkedMulUnsigned(local * local, sizeof(llvm::APInt) + tagBytes);
+  return lists && values ? llvm::checkedAddUnsigned(*lists, *values)
+                         : std::nullopt;
+}
+
+std::optional<std::uint64_t>
+boundTagRelationWorkspace(const FrozenSpatialPnrProblem &problem,
+                          std::uint64_t vertices, std::uint64_t tagBytes) {
+  if (!problem.tagConstraints().hasRelations())
+    return 0;
+  // Rebuild uses one peer-mark row and gathers at most one value per
+  // assigned vertex. Verification keeps one projected set per class and
+  // checks one group at a time. Include the value buffers during growth.
+  const auto classes = llvm::checkedMulUnsigned<std::uint64_t>(
+      problem.tagConstraints().classCount(),
+      sizeof(std::vector<llvm::APInt>) + sizeof(PnrIndex));
+  const auto values = llvm::checkedMulUnsigned(
+      vertices, 5 * (sizeof(llvm::APInt) + tagBytes) + sizeof(PnrIndex) +
+                    2 * sizeof(std::uint8_t));
+  return classes && values ? llvm::checkedAddUnsigned(*classes, *values)
+                           : std::nullopt;
+}
+
 struct TentativeTagStorageBound final {
   std::uint64_t projection;
   std::uint64_t summaries;
@@ -407,6 +478,7 @@ boundTentativeTagStorage(const FrozenSpatialPnrProblem &problem,
   charge(vertices,
          3 * sizeof(SpatialTagContinuitySegment) + 4 * index + 2 * valueBytes);
   charge(incidences, 2 * index);
+  charge(boundTagRelationWorkspace(problem, vertices, tagBytes), 1);
 
   if (vertices != 0 && !problem.tagConstraints().hasRelations()) {
     // Canonical coloring inputs, component membership and cache comparison
@@ -416,30 +488,8 @@ boundTentativeTagStorage(const FrozenSpatialPnrProblem &problem,
                          14 * sizeof(void *) + 3 * valueBytes);
     charge(incidences, 8 * index);
     charge(domains, sizeof(std::vector<PnrIndex>));
-    // Exact search builds candidates only for one bounded-size component.
-    const auto local =
-        std::min<std::uint64_t>(vertices, spatialTagExactColoringVertexLimit);
-    charge(local, sizeof(std::vector<llvm::APInt>) + 4 * valueBytes);
-    charge(local * local, sizeof(llvm::APInt) + tagBytes);
-    const auto &restrictions = problem.constraints().shard(
-        ::mapping::SpatialConstraintProjection::NetAssignedTagValues);
-    for (auto [net, originCount] : llvm::zip_equal(nets, origins)) {
-      const auto restriction = restrictions.restrictedDomain(
-          ::loom::mapping::SpatialConstraintSubject{net.producer});
-      if (!restriction || originCount == 0)
-        continue;
-      for (const auto &value : *restriction) {
-        const auto *interval =
-            std::get_if<::loom::mapping::SpatialConstraintUnsignedInterval>(
-                &value);
-        if (!interval)
-          continue;
-        const auto words = llvm::divideCeil(interval->lower.getBitWidth(), 64) +
-                           llvm::divideCeil(interval->upper.getBitWidth(), 64);
-        charge(originCount, 6 * (sizeof(SpatialTagColoringInterval) +
-                                 words * sizeof(std::uint64_t)));
-      }
-    }
+    charge(boundExactTagColoringCandidates(vertices, tagBytes), 1);
+    charge(boundTagColoringIntervals(problem, origins, vertices), 6);
   }
   if (!bytes)
     return std::nullopt;
@@ -522,11 +572,22 @@ loom::pnr::detail::spatialTagUpdateStorageBound(
       llvm::divideCeil(maxTagWidth, 64) * sizeof(std::uint64_t);
   const auto projection = boundTentativeTagStorage(
       problem, origins, projectedVertices, projectedIncidences, tagBytes);
-  if (!projection)
+  const auto relationWorkspace =
+      boundTagRelationWorkspace(problem, vertices, tagBytes);
+  if (!projection || !relationWorkspace)
     return std::nullopt;
   if (projectedVertices == 0)
-    return SpatialTagUpdateStorageBound{0, 0, projection->projection,
+    return SpatialTagUpdateStorageBound{0, *relationWorkspace,
+                                        projection->projection,
                                         projection->summaries};
+  const auto coloringIntervals =
+      colorsIndependently ? boundTagColoringIntervals(problem, origins, vertices)
+                          : std::optional<std::uint64_t>(0);
+  const auto exactCandidates =
+      colorsIndependently ? boundExactTagColoringCandidates(vertices, tagBytes)
+                          : std::optional<std::uint64_t>(0);
+  if (!coloringIntervals || !exactCandidates)
+    return std::nullopt;
   std::optional<std::uint64_t> bytes = 0;
   const auto charge = [&](std::uint64_t count, std::uint64_t width) {
     const auto term = llvm::checkedMulUnsigned(count, width);
@@ -550,6 +611,7 @@ loom::pnr::detail::spatialTagUpdateStorageBound(
   charge(4, index);
   if (colorsIndependently) {
     charge(uniquePairs, 4 * index);
+    charge(*coloringIntervals, 2);
     charge(vertices, 2 * sizeof(SpatialTagColoringComponentCache) +
                          sizeof(SpatialTagColoringVertexIdentity) +
                          sizeof(SpatialTagColoringVertex) + 6 * index +
@@ -560,12 +622,16 @@ loom::pnr::detail::spatialTagUpdateStorageBound(
   // During staging, include the buffer being replaced on growth, the
   // changed words and their journal growth, and the coloring workspace.
   bytes = 0;
+  charge(*relationWorkspace, 1);
   charge(domainWords,
          3 * sizeof(SpatialTagConflictWordEdit) + sizeof(std::uint64_t));
   charge(storedPairs, 2 * pairBytes);
   charge(uniquePairs, 4 * index);
   if (colorsIndependently) {
     charge(uniquePairs, 6 * index);
+    // Include the input, the replacement cache and their vector growth.
+    charge(*coloringIntervals, 6);
+    charge(*exactCandidates, 1);
     std::uint64_t maxDomainTagWidth = 0;
     for (const auto &domain : tags.matchDomains())
       maxDomainTagWidth =

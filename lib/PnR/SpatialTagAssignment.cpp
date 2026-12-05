@@ -777,16 +777,20 @@ bool disjointGroupReady(const TagStateStorage &storage, PnrIndex group) {
                       });
 }
 
-std::vector<llvm::APInt> disjointForbiddenValues(const TagStateStorage &storage,
-                                                 PnrIndex equalityClass) {
+std::vector<llvm::APInt>
+disjointForbiddenValues(const TagStateStorage &storage, PnrIndex equalityClass,
+                        llvm::MutableArrayRef<PnrIndex> peerMarks) {
   std::vector<llvm::APInt> result;
   for (PnrIndex group :
        storage.constraints->classDisjointGroups(equalityClass)) {
     if (!disjointGroupReady(storage, group))
       continue;
     for (PnrIndex peer : storage.constraints->disjointGroupMembers(group)) {
-      if (peer == equalityClass || !storage.classBuilt[peer])
+      if (peer == equalityClass || !storage.classBuilt[peer] ||
+          peerMarks[peer] == equalityClass)
         continue;
+      // Each class is built once per pass, so its ordinal marks this visit.
+      peerMarks[peer] = equalityClass;
       for (PnrIndex net : storage.constraints->classMembers(peer))
         for (const auto &value : storage.nets[net].values)
           if (value)
@@ -799,6 +803,7 @@ std::vector<llvm::APInt> disjointForbiddenValues(const TagStateStorage &storage,
 
 llvm::Error buildClass(
     TagStateStorage &storage, PnrIndex equalityClass,
+    llvm::MutableArrayRef<PnrIndex> peerMarks,
     const std::function<std::optional<TagAssignmentPreservationView>(PnrIndex)>
         &oldNet,
     std::vector<PnrIndex> *builtNets = nullptr) {
@@ -824,15 +829,8 @@ llvm::Error buildClass(
              storage.nets[leader].continuity.segments().size() &&
          net < leader))
       leader = net;
-  std::vector<PnrIndex> order;
-  order.reserve(members.size());
-  order.push_back(leader);
-  for (PnrIndex net : members)
-    if (net != leader)
-      order.push_back(net);
-
   const std::vector<llvm::APInt> forbidden =
-      disjointForbiddenValues(storage, equalityClass);
+      disjointForbiddenValues(storage, equalityClass, peerMarks);
   const auto oldLeader = oldNet(leader);
   if (llvm::Error error =
           buildNet(storage, leader, oldLeader, storage.nets[leader],
@@ -842,7 +840,9 @@ llvm::Error buildClass(
     builtNets->push_back(leader);
   const std::vector<llvm::APInt> required =
       projectedValues(storage.nets[leader]);
-  for (PnrIndex net : llvm::drop_begin(order)) {
+  for (PnrIndex net : members) {
+    if (net == leader)
+      continue;
     if (llvm::Error error = buildNet(storage, net, std::nullopt,
                                      storage.nets[net], required, forbidden))
       return error;
@@ -874,6 +874,7 @@ deriveIndependentColoring(
           ::mapping::SpatialConstraintProjection::NetAssignedTagValues);
   for (PnrIndex logicalNet = 0; logicalNet < storage.nets.size();
        ++logicalNet) {
+    const TagNetState &net = storage.nets[logicalNet];
     const auto restriction = tagConstraints.restrictedDomain(
         SpatialConstraintSubject{logicalNets[logicalNet].producer});
     std::vector<::loom::pnr::detail::SpatialTagColoringInterval> localIntervals;
@@ -883,9 +884,9 @@ deriveIndependentColoring(
             std::get_if<SpatialConstraintUnsignedInterval>(&value);
         if (!interval)
           return invalid("tag restriction contains a non-interval value");
-        localIntervals.push_back({interval->lower, interval->upper});
+        if (!net.continuity.segments().empty())
+          localIntervals.push_back({interval->lower, interval->upper});
       }
-    const TagNetState &net = storage.nets[logicalNet];
     for (PnrIndex segment = 0; segment < net.continuity.segments().size();
          ++segment) {
       const auto &descriptor = net.continuity.segments()[segment];
@@ -1007,10 +1008,12 @@ llvm::Error buildAssignments(
         nullptr) {
   if (!storage.constraints->hasRelations())
     return colorIndependentNets(storage, builtNets, previousColoring);
+  std::vector<PnrIndex> peerMarks(storage.constraints->classCount(),
+                                  getInvalidPnrIndex());
   for (PnrIndex equalityClass = 0;
        equalityClass < storage.constraints->classCount(); ++equalityClass)
     if (llvm::Error error = buildClass(
-            storage, equalityClass,
+            storage, equalityClass, peerMarks,
             [&](PnrIndex logicalNet)
                 -> std::optional<TagAssignmentPreservationView> {
               if (!oldNets)
@@ -1580,11 +1583,9 @@ llvm::Expected<TagBatchChanges> SpatialTagAssignmentState::stageRouteUpdates(
     for (PnrIndex logicalNet : transaction.routedNets)
       firstClass =
           std::min(firstClass, storage_->constraints->classOfNet(logicalNet));
-    std::vector<PnrIndex> affectedClasses;
-    affectedClasses.reserve(storage_->constraints->classCount() - firstClass);
+    const PnrIndex classCount = storage_->constraints->classCount();
     for (PnrIndex equalityClass = firstClass;
-         equalityClass < storage_->constraints->classCount(); ++equalityClass) {
-      affectedClasses.push_back(equalityClass);
+         equalityClass < classCount; ++equalityClass) {
       storage_->classBuilt[equalityClass] = 0;
       for (PnrIndex logicalNet :
            storage_->constraints->classMembers(equalityClass))
@@ -1593,9 +1594,12 @@ llvm::Expected<TagBatchChanges> SpatialTagAssignmentState::stageRouteUpdates(
           journalValueOnly(logicalNet);
     }
     llvm::sort(transaction.valueOnlyNets);
-    for (PnrIndex equalityClass : affectedClasses)
+    std::vector<PnrIndex> peerMarks(firstClass < classCount ? classCount : 0,
+                                    getInvalidPnrIndex());
+    for (PnrIndex equalityClass = firstClass; equalityClass < classCount;
+         ++equalityClass)
       if (llvm::Error error = buildClass(
-              *storage_, equalityClass,
+              *storage_, equalityClass, peerMarks,
               [&](PnrIndex logicalNet)
                   -> std::optional<TagAssignmentPreservationView> {
                 if (std::binary_search(transaction.routedNets.begin(),
