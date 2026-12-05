@@ -933,6 +933,19 @@ void exerciseSpatialSeedTagEquality(
          llvm::Twine(boundedTiming.exactRepairReplayExpansions) + " replay)");
   const auto published = take(pnr::finalizeSpatialMappingCandidate(
       *bounded, dataflow, tech.view(), fabric, constraints.view(), store));
+  const auto &valueProducer =
+      problem->transfers().logicalNets()[valueNet].producer;
+  const auto publishedRoutes = published.view().routeTrees();
+  const auto valueRoute =
+      llvm::find_if(publishedRoutes, [&](const auto &route) {
+        return route.logicalNet == valueProducer;
+      });
+  const auto retainedEndpoint = options[inputOption(1)].endpoint;
+  const auto &retainedSource =
+      problem->routing().routingEndpoints()[retainedEndpoint].reference;
+  if (valueRoute == publishedRoutes.end() ||
+      valueRoute->rootEndpoint != retainedSource)
+    fail("the published fallback did not bind the value source to input 1");
   requireSuccess(mapping::admitSpatialMappingConstraints(
       dataflow, tech.view(), fabric, constraints.view(), published.view()));
 }
