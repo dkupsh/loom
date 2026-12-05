@@ -44,7 +44,9 @@ loom::pnr::createSpatialCorrectionStart(FrozenSpatialPnrProblemHandle problem,
     return std::move(error);
 
   const auto apply = [&](const SpatialMappingAction &action) -> llvm::Error {
-    auto probe = executor.probe(*result.candidate, action);
+    auto probe = executor.probe(
+        *result.candidate, action,
+        SpatialActionExecutionContext::LearnedCorrection);
     if (probe)
       return probe->commit();
     return llvm::handleErrors(

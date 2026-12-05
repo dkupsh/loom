@@ -3,6 +3,7 @@ add_library(LoomDSEMappingGenerator
   RootCompleteSystemPnrCandidateGenerator.cpp
   RootCompleteTechMappingCandidateGenerator.cpp
   SpatialPnrCandidateGenerator.cpp
+  SpatialPnrConfig.cpp
 )
 
 target_include_directories(LoomDSEMappingGenerator PUBLIC

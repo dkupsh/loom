@@ -1,4 +1,5 @@
 #include "PnR/EndpointRouter.h"
+#include "PnR/SpatialPnrProblem.h"
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/Support/Error.h"
@@ -813,6 +814,164 @@ void certifiedInputRevisionSkipsValidation() {
     fail(__func__, "a re-certified revision was scanned again");
 }
 
+void capacityLabelsRetainTheFeasibleReconvergingPrefix() {
+  const std::array<EndpointRoutingArc, 5> arcs{{
+      {1, 0, 64, 0},
+      {2, 1, 64, 0},
+      {3, 2, 64, 0},
+      {3, 3, 64, 0},
+      {4, 4, 64, 0},
+  }};
+  const std::array<PnrIndex, 5> arcSources{0, 0, 1, 2, 3};
+  const std::array<PnrIndex, 6> offsets{0, 2, 3, 4, 5, 5};
+  const std::array<PnrIndex, 6> reverseOffsets{0, 0, 1, 2, 4, 5};
+  const std::array<PnrIndex, 5> reverseArcs{0, 1, 2, 3, 4};
+  std::array<PnrIndex, 5> groups;
+  groups.fill(getInvalidPnrIndex());
+  const EndpointRoutingGraphView graph{
+      5, arcs, arcSources, offsets, reverseOffsets, reverseArcs, groups};
+  EndpointRouteSearchScratch scratch;
+  requireSuccess(__func__, scratch.prepare(graph));
+  std::array<FrozenSpatialTraversal, 5> traversals{};
+  traversals[0].routeClaimCount = 1;
+  traversals[1].routeClaimOffset = 1;
+  traversals[1].routeClaimCount = 1;
+  traversals[4].routeClaimOffset = 2;
+  traversals[4].routeClaimCount = 1;
+  std::array<PnrIndex, 3> traversalClaims{0, 1, 1};
+  std::array<FrozenSpatialRouteClaim, 2> claims{};
+  claims[0].amount = 1;
+  claims[1].amount = 1;
+  claims[0].requesterGroup.ordinal = 2;
+  claims[1].requesterGroup.ordinal = 1;
+  std::array<FrozenSpatialCapacityDimension, 2> dimensions{{{1, 0}, {1, 0}}};
+  std::array<std::uint64_t, 2> usage{0, 0};
+  std::array<std::uint64_t, 1> selected{0};
+  const std::array<PnrIndex, 2> ranks{1, 0};
+  const std::array<PnrIndex, 2> sources{0, 3};
+  const std::array<PnrIndex, 1> target{4}, preference{0};
+  const std::array<std::uint64_t, 2> arrivals{0, 0};
+  const std::array<std::uint64_t, 1> terminal{0};
+  const std::array<std::uint64_t, 5> delay{1, 1, 1, 1, 1};
+  const std::array<std::uint8_t, 5> registered{};
+  std::array<RouteCost, 5> cost{1, 2, 1, 1, 1};
+  const std::array<RouteCost, 5> priced{1, 100, 1, 100, 1};
+  EndpointRouteSearchRequest query;
+  query.sourceEndpoints = llvm::ArrayRef(sources).take_front();
+  query.sourceReplicationGroups = llvm::ArrayRef(groups).take_front();
+  query.targetEndpoints = target;
+  query.targetPreferenceRanks = preference;
+  query.endpointExpansionLimit = 6;
+  query.lowerBoundArcCosts = cost;
+  query.currentArcCosts = priced;
+  query.physicalTimingEnabled = true;
+  query.sourceTimingArrivalQuanta = llvm::ArrayRef(arrivals).take_front();
+  query.targetTimingDelayQuanta = terminal;
+  query.arcTimingDelayQuanta = delay;
+  query.arcTimingRegisteredDestination = registered;
+  query.requiredTimingQuanta = 10;
+  constexpr RouteCost arcTiming = (routeCostScale + 9) / 10;
+  query.capacity = EndpointRouteCapacityView{
+      traversals, traversalClaims, claims, dimensions, usage, selected, ranks};
+
+  requirePath(__func__, take(__func__, scratch.search(query)), 0, 4,
+              4 + 3 * arcTiming, {1, 3, 4});
+  if (scratch.endpointExpansionCount() != 6)
+    fail(__func__, "reconverging claim states did not expand independently");
+  query.endpointExpansionLimit = 5;
+  expectFailure(__func__, scratch.search(query),
+                EndpointRouteSearchFailureKind::WorkLimit);
+  query.endpointExpansionLimit = 10;
+
+  usage[0] = 2;
+  auto blocked = scratch.search(query);
+  if (blocked)
+    fail(__func__, "capacity admitted an additional positive increment");
+  llvm::handleAllErrors(
+      blocked.takeError(), [&](const EndpointRouteSearchFailure &error) {
+        if (!error.rejectedCapacityExtension())
+          fail(__func__, "capacity rejection lost its no-route evidence");
+      });
+  selected[0] = 2;
+  requirePath(__func__, take(__func__, scratch.search(query)), 0, 4,
+              4 + 3 * arcTiming, {1, 3, 4});
+
+  usage[0] = 0;
+  selected[0] = 0;
+  dimensions[0].capacity = 2;
+  cost[1] = 1;
+  requirePath(__func__, take(__func__, scratch.search(query)), 0, 4,
+              3 + 3 * arcTiming, {1, 3, 4});
+  query.capacity->canonicalClaimRanks = {};
+  requirePath(__func__, take(__func__, scratch.search(query)), 0, 4,
+              3 + 3 * arcTiming, {1, 3, 4});
+  traversalClaims[0] = 1;
+  requirePath(__func__, take(__func__, scratch.search(query)), 0, 4,
+              3 + 3 * arcTiming, {0, 2, 4});
+
+  query.sourceEndpoints = sources;
+  query.sourceReplicationGroups = llvm::ArrayRef(groups).take_front(2);
+  query.sourceTimingArrivalQuanta = arrivals;
+  requirePath(__func__, take(__func__, scratch.search(query)), 3, 4,
+              1 + arcTiming, {4});
+
+  const std::array<std::uint64_t, 1> emptyCut{0};
+  query.eligibleTraversalBits = emptyCut;
+  expectFailure(__func__, scratch.search(query),
+                EndpointRouteSearchFailureKind::Unreachable);
+  query.eligibleTraversalBits = {};
+  cost[4] = maxFiniteRouteCost;
+  expectFailure(__func__, scratch.search(query),
+                EndpointRouteSearchFailureKind::CostRangeExhausted);
+
+  // Two independent nets share a capacity dimension. Only the first net can
+  // use the detour, so its cheapest path may prevent the second from routing.
+  const std::array<PnrIndex, 1> reconvergence{3}, forcedSource{1};
+  query.targetEndpoints = reconvergence;
+  query.sourceEndpoints = llvm::ArrayRef(sources).take_front();
+  query.sourceReplicationGroups = llvm::ArrayRef(groups).take_front();
+  query.sourceTimingArrivalQuanta = llvm::ArrayRef(arrivals).take_front();
+  dimensions[0].capacity = 1;
+  claims[1].capacityDimension = 1;
+  traversalClaims[0] = 0;
+  traversals[2].routeClaimCount = 1;
+  cost[1] = 2;
+  requirePath(__func__, take(__func__, scratch.search(query)), 0, 3,
+              2 + 2 * arcTiming, {0, 2});
+  usage[0] = 1;
+  query.sourceEndpoints = forcedSource;
+  expectFailure(__func__, scratch.search(query),
+                EndpointRouteSearchFailureKind::Unreachable);
+  usage[0] = 0;
+  requirePath(__func__, take(__func__, scratch.search(query)), 1, 3,
+              1 + arcTiming, {2});
+  usage[0] = 1;
+  query.sourceEndpoints = llvm::ArrayRef(sources).take_front();
+  requirePath(__func__, take(__func__, scratch.search(query)), 0, 3,
+              3 + 2 * arcTiming, {1, 3});
+
+  const std::array<PnrIndex, 2> readyTargets{3, 4}, readyRanks{0, 1};
+  const std::array<std::uint8_t, 2> needsBufferedTraversal{1, 0};
+  const std::array<std::uint64_t, 1> bufferedTraversal{std::uint64_t{1} << 4};
+  const std::array<std::uint64_t, 2> terminalDelays{0, 0};
+  cost[4] = 1;
+  query.targetEndpoints = readyTargets;
+  query.targetPreferenceRanks = readyRanks;
+  query.targetTimingDelayQuanta = terminalDelays;
+  query.targetRequiresTraversal = needsBufferedTraversal;
+  query.requiredTraversalBits = bufferedTraversal;
+  requirePath(__func__, take(__func__, scratch.search(query)), 0, 4,
+              4 + 3 * arcTiming, {1, 3, 4});
+
+  // A claim row wider than the packed mask uses the general label store.
+  // Repeating an already acquired key still leaves its increment at zero.
+  const std::array<PnrIndex, 12> wideRow{0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+  traversals[4].routeClaimCount = 10;
+  query.capacity->traversalClaimKeys = wideRow;
+  requirePath(__func__, take(__func__, scratch.search(query)), 0, 4,
+              4 + 3 * arcTiming, {1, 3, 4});
+}
+
 } // namespace
 
 int main() {
@@ -827,5 +986,6 @@ int main() {
   exactHeuristicCachePreservesWideCosts();
   validatedInputRevisionInvalidation();
   certifiedInputRevisionSkipsValidation();
+  capacityLabelsRetainTheFeasibleReconvergingPrefix();
   return 0;
 }

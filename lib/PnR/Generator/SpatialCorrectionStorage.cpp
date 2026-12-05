@@ -46,7 +46,6 @@ private:
 struct Dimensions final {
   std::uint64_t compute;
   std::uint64_t memory;
-  std::uint64_t anchors;
   std::uint64_t nets;
   std::uint64_t sinks;
   std::uint64_t endpoints;
@@ -61,7 +60,6 @@ Dimensions dimensions(const FrozenSpatialPnrProblem &p) {
   const auto &routing = p.routing();
   Dimensions result{model.computeDecisionCount(),
                     model.memoryDecisionCount(),
-                    p.correctionObservation().anchors,
                     p.transfers().logicalNets().size(),
                     p.transfers().logicalNetSinks().size(),
                     routing.routingEndpoints().size(),
@@ -183,15 +181,36 @@ void addSelections(ByteBound &bytes, const FrozenSpatialPnrProblem &p,
   bytes.add(sizeof(PnrIndex), {d.nets});
 }
 
+enum class RouteStorage { Snapshot, FullPaths };
+
+// The correction admission envelope predates compact branch attachments.
+struct LegacyCorrectionSinkPath final {
+  PnrIndex logicalNet;
+  PnrIndex sink;
+  PnrIndex endpoint;
+  std::size_t pathOffset;
+  std::size_t pathLength;
+};
+
 llvm::Expected<std::uint64_t>
-boundRoutedSnapshot(const FrozenSpatialPnrProblem &p, const Dimensions &d) {
+boundRouteStorage(const FrozenSpatialPnrProblem &p, const Dimensions &d,
+                  RouteStorage layout) {
   ByteBound payload;
   addSelections(payload, p, d);
   payload.add(sizeof(PnrIndex), {d.nets});
-  payload.add(sizeof(SpatialCandidateSnapshot::SinkPath), {d.sinks});
-  // Each source-to-sink path is stored independently. A path cannot visit
-  // an endpoint twice, even if many sinks share the same long prefix.
-  payload.add(sizeof(PnrIndex), {d.sinks, d.endpoints});
+  if (layout == RouteStorage::Snapshot) {
+    payload.add(sizeof(SpatialCandidateSnapshot::SinkPath), {d.sinks});
+    // There is at most one incoming arc for each non-root endpoint in a
+    // tree with a sink. Capture reserves this column once from the live trees.
+    const auto trees = std::min(d.nets, d.sinks);
+    payload.add(sizeof(PnrIndex),
+                {trees, d.endpoints == 0 ? 0 : d.endpoints - 1});
+    // One temporary endpoint mark per frozen endpoint during capture.
+    payload.add(sizeof(PnrIndex), {d.endpoints});
+  } else {
+    payload.add(sizeof(LegacyCorrectionSinkPath), {d.sinks});
+    payload.add(sizeof(PnrIndex), {d.sinks, d.endpoints});
+  }
   payload.add(sizeof(std::size_t), {d.nets + 1});
   payload.add(sizeof(std::optional<llvm::APInt>), {d.nets, d.tagsPerTree});
   payload.add(sizeof(std::uint64_t), {d.nets, d.tagsPerTree, d.tagWords});
@@ -200,8 +219,11 @@ boundRoutedSnapshot(const FrozenSpatialPnrProblem &p, const Dimensions &d) {
     return bytes.takeError();
   ByteBound snapshot;
   snapshot.add(sizeof(SpatialCandidateSnapshot));
-  // The growing snapshot vectors can retain up to twice their logical size.
-  snapshot.add(2, {*bytes});
+  if (layout == RouteStorage::Snapshot)
+    snapshot.add(2 * sizeof(void *));
+  // Compact capture reserves its columns once. The full-path bound includes
+  // the original vector growth used for correction admission and route undo.
+  snapshot.add(layout == RouteStorage::Snapshot ? 1 : 2, {*bytes});
   return snapshot.finish();
 }
 
@@ -273,7 +295,7 @@ boundCandidateCapture(const FrozenSpatialPnrProblem &p, const Dimensions &d) {
   bytes.add(2 * sizeof(PnrIndex), {d.nets, d.tagDomains + 1});
   bytes.add(sizeof(SpatialTagDomainOccupancy) +
                 sizeof(std::vector<SpatialTagVertexRef>) +
-                sizeof(std::vector<SpatialTagConflictPair>) + sizeof(PnrIndex),
+                sizeof(SpatialTagDomainConflicts) + sizeof(PnrIndex),
             {d.tagDomains});
   if (d.tagsPerTree != 0) {
     const auto tagValue =
@@ -292,8 +314,8 @@ boundCandidateCapture(const FrozenSpatialPnrProblem &p, const Dimensions &d) {
                   sizeof(SpatialTemporalSwitchInputSignature) +
                   sizeof(fabric::FabricOrdinal) + sizeof(PnrIndex),
               {d.nets, d.endpoints});
-    // Unique conflict pairs are retained by domain, globally, and in the
-    // interference and coloring CSR. Each region is bounded by all pairs.
+    // Bound the packed domain conflicts, global pairs and both CSR indexes
+    // by the full candidate pair inventory.
     bytes.add(sizeof(SpatialTagConflictPair),
               {d.tagDomains, d.nets, d.tagsPerTree, d.nets, d.tagsPerTree});
     bytes.add(sizeof(SpatialTagConflictPair) + 2 * sizeof(PnrIndex),
@@ -345,40 +367,53 @@ boundCandidateCapture(const FrozenSpatialPnrProblem &p, const Dimensions &d) {
 
 } // namespace
 
+llvm::Expected<std::uint64_t>
+boundRoutedSnapshot(const FrozenSpatialPnrProblem &problem) {
+  return boundRouteStorage(problem, dimensions(problem),
+                           RouteStorage::Snapshot);
+}
+
 llvm::Expected<SpatialCorrectionStorageBounds>
 boundSpatialCorrectionStorage(const FrozenSpatialPnrProblem &problem) {
   const auto d = dimensions(problem);
   const auto &layout = problem.correctionObservation();
+  const auto anchors = layout.anchors;
   auto sharedObservation = boundSharedObservation(layout);
   if (!sharedObservation)
     return sharedObservation.takeError();
   auto observation = boundObservation(problem, d);
   if (!observation)
     return observation.takeError();
-  auto snapshot = boundRoutedSnapshot(problem, d);
+  auto snapshot = boundRouteStorage(problem, d, RouteStorage::Snapshot);
   if (!snapshot)
     return snapshot.takeError();
+  // Preserve the correction worker grant associated with the full-path
+  // reservation while covering the compact snapshots it now retains.
+  auto snapshotReservation =
+      boundRouteStorage(problem, d, RouteStorage::FullPaths);
+  if (!snapshotReservation)
+    return snapshotReservation.takeError();
   auto capture = boundCandidateCapture(problem, d);
   if (!capture)
     return capture.takeError();
   auto steps = spatialCorrectionStepLimit(
-      *problem.config().policy().search.correctionPolicy(), d.anchors);
+      *problem.config().policy().search.correctionPolicy(), anchors);
   if (!steps)
     return steps.takeError();
   ByteBound trace;
-  trace.add(2 * sizeof(SpatialCorrectionAction), {d.anchors ? *steps : 0});
+  trace.add(2 * sizeof(SpatialCorrectionAction), {anchors ? *steps : 0});
   auto decisions = trace.finish();
   if (!decisions)
     return decisions.takeError();
   ByteBound worker;
   worker.add(sizeof(SpatialCorrectionRun));
-  worker.add(2 * sizeof(SpatialCorrectionAnchor), {d.anchors});
+  worker.add(2 * sizeof(SpatialCorrectionAnchor), {anchors});
   worker.add(2 * sizeof(SpatialMappingAction), {d.compute + d.memory});
   worker.add(*observation);
   worker.add(*decisions);
   // Two retained snapshots and one replacement. The capture, live
   // candidate and materialized handoff can coexist briefly during selection.
-  worker.add(3, {*snapshot});
+  worker.add(3, {std::max(*snapshot, *snapshotReservation)});
   worker.add(3, {*capture});
   auto total = worker.finish();
   if (!total)
@@ -386,11 +421,10 @@ boundSpatialCorrectionStorage(const FrozenSpatialPnrProblem &problem) {
   return SpatialCorrectionStorageBounds{*sharedObservation,
                                         *observation,
                                         *decisions,
-                                        *snapshot,
                                         *capture,
                                         *total,
                                         {layout.base.nodes.kind.size(),
-                                         layout.maximumArcs, d.anchors,
+                                         layout.maximumArcs, anchors,
                                          layout.maximumDomain}};
 }
 
@@ -457,9 +491,12 @@ llvm::Expected<std::uint64_t> boundSpatialCorrectionBuiltinScratch(
   // data in transaction rollback, route-cost staging, and cold verification.
   executor.add(4, {correction.candidateCaptureBytes});
   // A negotiation probe can retain undo records from successive route-tree
-  // replacements before the candidate transaction closes.
-  executor.add(8, {correction.routedSnapshotBytes,
-                   search.routing.negotiationIterationLimit});
+  // replacements before the candidate transaction closes. The undo storage
+  // is independent of the compact incumbent representation.
+  auto routeUndo = boundRouteStorage(problem, d, RouteStorage::FullPaths);
+  if (!routeUndo)
+    return routeUndo.takeError();
+  executor.add(8, {*routeUndo, search.routing.negotiationIterationLimit});
   executor.add(indexedRowBytes, {search.routing.noProgressTrendWindow});
   // Relation projection supports index each member's complete choice set.
   executor.add(indexedRowBytes, {choices.back()});

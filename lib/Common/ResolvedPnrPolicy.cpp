@@ -191,6 +191,21 @@ parseResolvedPnrCompletionGoal(llvm::StringRef spelling) {
   return std::nullopt;
 }
 
+bool ResolvedSpatialAnnealingOptions::isBaseline() const {
+  const auto *movement = std::get_if<SpatialMovementAnnealing>(&algorithm);
+  return std::holds_alternative<SpatialGreedyPlacement>(initialPlacement) &&
+         movement && !movement->maximumDistance &&
+         std::holds_alternative<SpatialPathFinderRouting>(routing);
+}
+
+const ResolvedSpatialAnnealingOptions *
+ResolvedPnrSearchPolicy::spatialAnnealingOptions() const {
+  const auto *slot = std::get_if<ResolvedSpatialPnrSlotSearch>(&searchMode);
+  const auto *annealing =
+      slot ? std::get_if<ResolvedSpatialPnrAnnealingSearch>(slot) : nullptr;
+  return annealing && annealing->options ? &*annealing->options : nullptr;
+}
+
 const ResolvedPnrCorrectionPolicy *
 ResolvedPnrSearchPolicy::correctionPolicy() const {
   const auto *slot = std::get_if<ResolvedSpatialPnrSlotSearch>(&searchMode);
@@ -201,8 +216,9 @@ const ResolvedPnrAnnealingSearch &
 ResolvedPnrSearchPolicy::annealingSearch() const {
   if (const auto *system = std::get_if<ResolvedPnrAnnealingSearch>(&searchMode))
     return *system;
-  return std::get<ResolvedPnrAnnealingSearch>(
-      std::get<ResolvedSpatialPnrSlotSearch>(searchMode));
+  return std::get<ResolvedSpatialPnrAnnealingSearch>(
+             std::get<ResolvedSpatialPnrSlotSearch>(searchMode))
+      .search;
 }
 
 ResolvedPnrAnnealingSearch &ResolvedPnrSearchPolicy::annealingSearch() {
@@ -213,31 +229,33 @@ ResolvedPnrAnnealingSearch &ResolvedPnrSearchPolicy::annealingSearch() {
 ResolvedPnrPolicyConfig
 resolvedBuiltinSpatialPnrPolicy(ResolvedProfilePreset preset) {
   const BuiltinLimits limits = limitsFor(preset);
-  return {
-      {ResolvedPnrInitializerPolicy{limits.seeds, limits.assignments},
-       ResolvedPnrRoutingPolicy{
-           limits.endpointExpansions, limits.negotiations,
-           builtinNoProgressIterationLimit, builtinNoProgressTrendWindow,
-           ResolvedPathFinderPolicy{
-               ResolvedPathFinderPriceKernel::Multiplicative, 1,
-               ResolvedExactRatio{3, 2}, 1}},
-       ResolvedSpatialPnrSlotSearch{ResolvedPnrAnnealingSearch{
-           ResolvedPnrActionProposalPolicy{1, 3, 2},
-           ResolvedPnrAnnealingPolicy{
-               limits.calibration, ResolvedExactRatio{3, 4},
-               ResolvedExactRatio{4, 5}, 1024, 1, ResolvedExactRatio{19, 20},
-               limits.temperatureLevels, limits.levelBase, limits.perMovable}}},
-       ResolvedPnrExactRepairPolicy{
-           limits.repairKind, limits.repairDecisions, limits.solverCalls,
-           limits.repairKind == ResolvedPnrExactRepairKind::CpSat
-               ? builtinExactRepairRouteExpansionLimit
-               : 0},
-       ResolvedPnrCompletionGoal::ExhaustConfiguredWork},
-      ResolvedPnrDeterminismPolicy{
-          0, ResolvedPnrPrngProtocol::Sha256SeededXoshiro256StarStar_1_0,
-          ResolvedPnrAcceptanceProtocol::ExpNegativeQ64Table_1_0},
-      allTemporaryViolations(),
-      ResolvedPnrObjectiveSelection{0, 11}};
+  return {{ResolvedPnrInitializerPolicy{limits.seeds, limits.assignments},
+           ResolvedPnrRoutingPolicy{
+               limits.endpointExpansions, limits.negotiations,
+               builtinNoProgressIterationLimit, builtinNoProgressTrendWindow,
+               ResolvedPathFinderPolicy{
+                   ResolvedPathFinderPriceKernel::Multiplicative, 1,
+                   ResolvedExactRatio{3, 2}, 1}},
+           ResolvedSpatialPnrSlotSearch{ResolvedSpatialPnrAnnealingSearch{
+               ResolvedPnrAnnealingSearch{
+                   ResolvedPnrActionProposalPolicy{1, 3, 2},
+                   ResolvedPnrAnnealingPolicy{
+                       limits.calibration, ResolvedExactRatio{3, 4},
+                       ResolvedExactRatio{4, 5}, 1024, 1,
+                       ResolvedExactRatio{19, 20}, limits.temperatureLevels,
+                       limits.levelBase, limits.perMovable}},
+               std::nullopt}},
+           ResolvedPnrExactRepairPolicy{
+               limits.repairKind, limits.repairDecisions, limits.solverCalls,
+               limits.repairKind == ResolvedPnrExactRepairKind::CpSat
+                   ? builtinExactRepairRouteExpansionLimit
+                   : 0},
+           ResolvedPnrCompletionGoal::ExhaustConfiguredWork},
+          ResolvedPnrDeterminismPolicy{
+              0, ResolvedPnrPrngProtocol::Sha256SeededXoshiro256StarStar_1_0,
+              ResolvedPnrAcceptanceProtocol::ExpNegativeQ64Table_1_0},
+          allTemporaryViolations(),
+          ResolvedPnrObjectiveSelection{0, 11}};
 }
 
 ResolvedPnrPolicyConfig
@@ -586,6 +604,19 @@ validateResolvedPnrPolicyConfig(const ResolvedPnrPolicyConfig &policy,
     if (llvm::Error error =
             validateResolvedPnrAnnealingPolicy(annealing.annealing))
       return error;
+  }
+
+  if (const auto *options = policy.search.spatialAnnealingOptions()) {
+    if (options->isBaseline())
+      return invalid("baseline Spatial annealing options must be omitted");
+    if (const auto *force = std::get_if<SpatialForceDirectedPlacement>(
+            &options->initialPlacement))
+      if (force->forceIterations == 0)
+        return invalid("force_iterations must be positive");
+    if (const auto *unbinding =
+            std::get_if<SpatialUnbindingAnnealing>(&options->algorithm))
+      if (unbinding->maxUnbindings == 0)
+        return invalid("max_unbindings must be positive");
   }
 
   const ResolvedPnrRoutingPolicy &routing = policy.search.routing;

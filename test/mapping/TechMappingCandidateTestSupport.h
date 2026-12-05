@@ -13,6 +13,10 @@ namespace mlir {
 class MLIRContext;
 }
 
+namespace loom::pnr {
+struct SpatialPnrGenerationInputs;
+}
+
 namespace loom::test {
 
 void exerciseHandshakeCandidateRefcounts(
@@ -21,7 +25,10 @@ void exerciseHandshakeCandidateRefcounts(
 adg::FinalizedFabricDesign
 buildTemporalCapacityFabric(const ArtifactStore &store);
 adg::FinalizedFabricDesign
-buildSharedBoundaryTemporalCapacityFabric(const ArtifactStore &store);
+buildSharedBoundaryTemporalCapacityFabric(const ArtifactStore &store,
+                                          bool sharedInputSelector = false);
+adg::FinalizedFabricDesign
+buildScopedSweepTemporalCapacityFabric(const ArtifactStore &store);
 void exerciseFrozenRouteReplication(
     const pnr::FrozenSpatialPnrProblemHandle &problem);
 
@@ -74,6 +81,12 @@ void exerciseSpatialProgressWitnessClosure(
 
 void exerciseSpatialAnnealingReplay(
     const pnr::FrozenSpatialPnrProblemHandle &problem, bool warmScratch);
+
+void exerciseSpatialDirectReplay(
+    pnr::SpatialPnrGenerationInputs inputs,
+    const pnr::FrozenSpatialPnrProblemHandle &problem, bool warmProblem,
+    const pnr::FrozenSpatialPnrProblemHandle &foreignProblem,
+    const ArtifactStore &interruptedStore);
 
 void exercisePathFinderFixedTerminalCutRejection(
     pnr::SpatialCandidateState &candidate,

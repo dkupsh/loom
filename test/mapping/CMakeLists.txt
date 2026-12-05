@@ -21,6 +21,7 @@ add_library(loom-tech-mapping-artifact-test-support STATIC
   SpatialProgressWitnessTestSupport.cpp
   TemporalComputeFabricTestSupport.cpp
   TechMappingArtifactTest.cpp
+  SpatialAnnealingReplayTestSupport.cpp
   TechMappingCandidateTestSupport.cpp
   SpatialRouteConstraintTestSupport.cpp
 )
@@ -199,6 +200,9 @@ target_link_libraries(loom-tech-mapping-artifact-test-support PUBLIC
   MLIRMemRefDialect
   MLIRParser
   LLVMSupport
+
+  PRIVATE
+  LoomPnRGenerator
 )
 
 target_link_libraries(loom-tech-mapping-artifact-test PRIVATE

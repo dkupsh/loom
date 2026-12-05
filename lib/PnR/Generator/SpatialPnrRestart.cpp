@@ -379,6 +379,7 @@ SpatialRestartResult runSpatialRestartImpl(
     const FrozenSpatialPnrProblemHandle &problem, std::uint32_t attempt,
     ExecutionControlView executionControl,
     SpatialAnnealingSearchScratch &annealing, SpatialRestartTailScratch &tail,
+    std::uint64_t &seedRoutingStorageBytes,
     SpatialPathFinderSeedHandoffHandle preparedSeedHandoff = nullptr) {
   SpatialPnrGenerationAccounting accounting;
   if (!preparedSeedHandoff && executionControl.stopRequested())
@@ -391,8 +392,8 @@ SpatialRestartResult runSpatialRestartImpl(
   const auto seedBegin = std::chrono::steady_clock::now();
   llvm::Expected<SpatialPathFinderSeed> seed = [&]() {
     if (!preparedSeedHandoff)
-      return createPathFinderSpatialSeed(problem, attempt, seedWork, {},
-                                         executionControl);
+      return createSpatialRestartSeed(problem, attempt, seedWork,
+                                      executionControl);
     if (preparedSeedHandoff->consumed)
       return llvm::Expected<SpatialPathFinderSeed>(llvm::createStringError(
           std::make_error_code(std::errc::invalid_argument),
@@ -419,6 +420,7 @@ SpatialRestartResult runSpatialRestartImpl(
         std::make_error_code(std::errc::invalid_argument),
         "Spatial seed handoff contains neither a seed nor a failure"));
   }();
+  seedRoutingStorageBytes = seedWork.sequentialRoutingStorageBytes;
   SpatialRestartReporter reporter(attempt);
   reporter.seedNanoseconds =
       std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -963,20 +965,31 @@ SpatialRestartResult detail::runSpatialRestart(
     SpatialPathFinderSeedHandoffHandle preparedSeedHandoff) {
   SpatialAnnealingSearchScratch annealing;
   SpatialRestartTailScratch tail;
-  SpatialRestartResult result =
-      runSpatialRestartImpl(problem, attempt, executionControl, annealing, tail,
-                            std::move(preparedSeedHandoff));
-  const std::uint64_t tailBytes = tail.retainedStorageBytes();
-  const auto withTail = [tailBytes](std::uint64_t searchBytes) {
-    return tailBytes +
-           std::min(searchBytes,
-                    std::numeric_limits<std::uint64_t>::max() - tailBytes);
-  };
+  std::uint64_t seedRoutingStorageBytes = 0;
+  SpatialRestartResult result = runSpatialRestartImpl(
+      problem, attempt, executionControl, annealing, tail,
+      seedRoutingStorageBytes, std::move(preparedSeedHandoff));
+  std::uint64_t candidateAndTailBytes = tail.retainedStorageBytes();
+  if (result.candidate &&
+      usesSequentialSpatialRouting(problem->config().policy().search))
+    candidateAndTailBytes += std::min(
+        result.candidate->retainedRoutingStorageBytes(),
+        std::numeric_limits<std::uint64_t>::max() - candidateAndTailBytes);
+  const auto withCandidateAndTail =
+      [candidateAndTailBytes](std::uint64_t searchBytes) {
+        return candidateAndTailBytes +
+               std::min(searchBytes, std::numeric_limits<std::uint64_t>::max() -
+                                         candidateAndTailBytes);
+      };
+  // Seed-local candidate and cost scratch are gone before annealing begins.
+  // A restart that ends during seed construction may never prepare its tail.
   result.workerScratchRetainedBytes =
-      withTail(annealing.retainedStorageBytes());
-  result.workerScratchReservationBytes =
-      withTail(annealing.reservedStorageBytes(
-          problem->config().policy().search.annealingSearch().annealing));
+      std::max(seedRoutingStorageBytes,
+               withCandidateAndTail(annealing.retainedStorageBytes()));
+  result.workerScratchReservationBytes = std::max(
+      seedRoutingStorageBytes,
+      withCandidateAndTail(annealing.reservedStorageBytes(
+          problem->config().policy().search.annealingSearch().annealing)));
   return result;
 }
 

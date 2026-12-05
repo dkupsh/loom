@@ -131,8 +131,8 @@ applyAssignment(SpatialCandidateState &candidate,
     if (binding.domainSize == 1)
       continue;
     const SpatialMappingAction action{binding.action};
-    auto probe = executor.probe(candidate, action,
-                                SpatialActionExecutionContext::Search);
+    auto probe = executor.probe(
+        candidate, action, SpatialActionExecutionContext::LearnedCorrection);
     if (!probe)
       return classifyProbe(probe.takeError());
     if (probe->isSemanticNoop()) {

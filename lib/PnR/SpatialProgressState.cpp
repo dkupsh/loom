@@ -113,23 +113,6 @@ std::size_t retainedSparseBytes(
   return bytes;
 }
 
-bool sparseRefcountsEqual(
-    const std::vector<llvm::DenseMap<PnrIndex, PnrIndex>> &lhs,
-    const std::vector<llvm::DenseMap<PnrIndex, PnrIndex>> &rhs) {
-  if (lhs.size() != rhs.size())
-    return false;
-  for (std::size_t index = 0; index < lhs.size(); ++index) {
-    if (lhs[index].size() != rhs[index].size())
-      return false;
-    for (const auto &[key, value] : lhs[index]) {
-      const auto found = rhs[index].find(key);
-      if (found == rhs[index].end() || found->second != value)
-        return false;
-    }
-  }
-  return true;
-}
-
 std::string capacityProjectionDifference(
     const SpatialProgressNetCapacityProjection &incremental,
     const SpatialProgressNetCapacityProjection &cold) {
@@ -438,8 +421,15 @@ std::size_t SpatialProgressState::retainedStorageBytes() const {
                       retainedBytes(ownerRouteAnchorCounts_) +
                       retainedBytes(capacityProofDebtOwnerBits_);
   for (const SpatialProgressNetCapacityProjection &projection :
-       netCapacityProjections_)
+       netCapacityProjections_) {
     bytes += retainedBytes(projection.owners);
+    for (const auto &owner : projection.owners) {
+      bytes += retainedBytes(owner.queueClasses);
+      for (const llvm::APInt &tag : owner.queueClasses)
+        if (!tag.isSingleWord())
+          bytes += tag.getNumWords() * sizeof(std::uint64_t);
+    }
+  }
   for (const auto &classes : ownerQueueClassRefcounts_)
     bytes += classes.retainedBytes();
   return bytes;
@@ -1086,8 +1076,15 @@ SpatialProgressState::verifyCachedState(
   std::vector<std::uint64_t> expectedFeedbackChannels(ownerCount_, 0);
   std::vector<std::uint64_t> expectedRepeatedNets(ownerCount_, 0);
   std::vector<std::uint64_t> expectedIndeterminateClasses(ownerCount_, 0);
-  std::vector<PhysicalTagKeyedMap<PnrIndex>> expectedQueueClasses(
-      ownerCount_);
+  // Count references by the live queue-class ordinals. The frozen tags
+  // themselves stay in the candidate, including their wide integer words.
+  std::vector<std::size_t> queueClassOffsets;
+  queueClassOffsets.reserve(ownerCount_ + 1);
+  queueClassOffsets.push_back(0);
+  for (const auto &classes : ownerQueueClassRefcounts_)
+    queueClassOffsets.push_back(queueClassOffsets.back() + classes.size());
+  std::vector<PnrIndex> expectedQueueClassCounts(queueClassOffsets.back(), 0);
+  bool queueClassesMatch = true;
   for (const SpatialProgressNetCapacityProjection &projection :
        netCapacityProjections_) {
     PnrIndex previous = getInvalidPnrIndex();
@@ -1115,8 +1112,15 @@ SpatialProgressState::verifyCachedState(
             ::fabric::comparePhysicalTagValues(use.queueClasses[index - 1],
                                                use.queueClasses[index]) >= 0)
           return invalid("capacity proof queue classes are not canonical");
+        const auto &classes = ownerQueueClassRefcounts_[use.owner];
+        const auto found = classes.find(use.queueClasses[index]);
+        if (found == classes.end()) {
+          queueClassesMatch = false;
+          continue;
+        }
         PnrIndex &refcount =
-            expectedQueueClasses[use.owner][use.queueClasses[index]];
+            expectedQueueClassCounts[queueClassOffsets[use.owner] +
+                                     (found - classes.begin())];
         if (refcount == std::numeric_limits<PnrIndex>::max())
           return invalid("capacity proof queue-class refcount exceeds "
                          "PnrIndex");
@@ -1124,12 +1128,17 @@ SpatialProgressState::verifyCachedState(
       }
     }
   }
+  auto expectedQueueCount = expectedQueueClassCounts.begin();
+  for (const auto &classes : ownerQueueClassRefcounts_)
+    for (const auto &[tag, count] : classes) {
+      queueClassesMatch &= count != 0 && count == *expectedQueueCount;
+      ++expectedQueueCount;
+    }
   if (ownerChannelCounts_ != expectedChannels ||
       ownerInitializedFeedbackChannelCounts_ != expectedFeedbackChannels ||
       ownerRepeatedChannelNetCounts_ != expectedRepeatedNets ||
-      ownerIndeterminateQueueClassNetCounts_ !=
-          expectedIndeterminateClasses ||
-      ownerQueueClassRefcounts_ != expectedQueueClasses)
+      ownerIndeterminateQueueClassNetCounts_ != expectedIndeterminateClasses ||
+      !queueClassesMatch)
     return invalid("capacity proof owner aggregate is stale");
 
   std::vector<PnrIndex> expectedRouteAnchors(ownerCount_, 0);
@@ -1227,61 +1236,75 @@ SpatialProgressState::verify(const SpatialCandidateState &candidate) const {
   ProgressTimer verificationTimer(
       &statistics_.coldVerificationCount,
       &statistics_.coldVerificationWallTimeNanoseconds);
-  auto expected = create(candidate);
-  if (!expected)
-    return expected.takeError();
-  if (logicalNetCount_ != expected->logicalNetCount_ ||
-      ownerCount_ != expected->ownerCount_ ||
-      logicalNetWordCount_ != expected->logicalNetWordCount_ ||
-      !sparseRefcountsEqual(netOwnerRefcounts_,
-                            expected->netOwnerRefcounts_) ||
-      ownerLogicalNetCounts_ != expected->ownerLogicalNetCounts_ ||
-      ownerLogicalNetBits_ != expected->ownerLogicalNetBits_ ||
-      conflictingOwnerBits_ != expected->conflictingOwnerBits_ ||
-      netRouteDependencyViolationCounts_ !=
-          expected->netRouteDependencyViolationCounts_ ||
-      sharedFiniteBufferConflictCount_ !=
-          expected->sharedFiniteBufferConflictCount_ ||
-      routeDependencyViolationCount_ !=
-          expected->routeDependencyViolationCount_)
+  // The cached-state check already proves that the owner inventories,
+  // bitsets, capacity totals and route anchors follow from the per-net inputs
+  // and traversal counts. Reconstruct those inputs without cloning the
+  // derived state. Keep the first projection difference for the diagnostic
+  // after checking every net for invalid inputs and base discrepancies.
+  llvm::DenseMap<PnrIndex, PnrIndex> expectedOwnerRefcounts;
+  std::vector<PnrIndex> expectedTraversalCounts(
+      traversalSelectionCounts_.size(), 0);
+  std::uint64_t expectedDependencyTotal = 0;
+  bool baseMatches = true;
+  std::optional<PnrIndex> differingCapacityNet;
+  std::string capacityDifference;
+  for (PnrIndex logicalNet = 0; logicalNet < logicalNetCount_; ++logicalNet) {
+    expectedOwnerRefcounts.clear();
+    if (llvm::Error error = forEachSelectedTraversal(
+            candidate, logicalNet,
+            [&](PnrIndex traversal,
+                const SpatialProgressRouteAnchor &) -> llvm::Error {
+              if (traversal >= expectedTraversalCounts.size())
+                return invalid("traversal delta index is out of range");
+              const PnrIndex owner =
+                  problem_->progressIndex().traversalOwner(traversal);
+              if (owner == getInvalidPnrIndex())
+                return llvm::Error::success();
+              if (owner >= ownerCount_)
+                return invalid("traversal finite-buffer owner is out of range");
+              PnrIndex &ownerCount = expectedOwnerRefcounts[owner];
+              PnrIndex &traversalCount = expectedTraversalCounts[traversal];
+              if (ownerCount == std::numeric_limits<PnrIndex>::max())
+                return invalid("finite-buffer owner refcount addition "
+                               "overflows PnrIndex");
+              if (traversalCount == std::numeric_limits<PnrIndex>::max())
+                return invalid("capacity proof traversal addition overflows "
+                               "PnrIndex");
+              ++ownerCount;
+              ++traversalCount;
+              return llvm::Error::success();
+            }))
+      return error;
+    auto dependencies =
+        projectLogicalNetRouteDependencies(candidate, logicalNet);
+    if (!dependencies)
+      return dependencies.takeError();
+    if (*dependencies >
+        std::numeric_limits<std::uint64_t>::max() - expectedDependencyTotal)
+      return invalid("route dependency violation total exceeds u64");
+    expectedDependencyTotal += *dependencies;
+    baseMatches &=
+        expectedOwnerRefcounts == netOwnerRefcounts_[logicalNet] &&
+        *dependencies == netRouteDependencyViolationCounts_[logicalNet];
+
+    auto capacity = projectSpatialNetCapacityProofInputs(candidate, logicalNet);
+    if (!capacity)
+      return capacity.takeError();
+    const auto &cached = netCapacityProjections_[logicalNet];
+    if (!differingCapacityNet && !(cached == *capacity)) {
+      differingCapacityNet = logicalNet;
+      capacityDifference = capacityProjectionDifference(cached, *capacity);
+    }
+  }
+  if (!baseMatches)
     return invalid("incremental base projection diverges from cold "
                    "reconstruction");
-  if (netCapacityProjections_ != expected->netCapacityProjections_) {
-    for (const auto [logicalNet, projected] :
-         llvm::enumerate(netCapacityProjections_))
-      if (!(projected == expected->netCapacityProjections_[logicalNet]))
-        return invalid("incremental capacity inputs for logical net " +
-                       llvm::Twine(logicalNet) +
-                       " diverge from cold reconstruction: " +
-                       capacityProjectionDifference(
-                           projected,
-                           expected->netCapacityProjections_[logicalNet]));
-    llvm_unreachable("unequal capacity projection has no differing net");
-  }
-  if (ownerChannelCounts_ != expected->ownerChannelCounts_ ||
-      ownerInitializedFeedbackChannelCounts_ !=
-          expected->ownerInitializedFeedbackChannelCounts_ ||
-      ownerRepeatedChannelNetCounts_ !=
-          expected->ownerRepeatedChannelNetCounts_ ||
-      ownerIndeterminateQueueClassNetCounts_ !=
-          expected->ownerIndeterminateQueueClassNetCounts_ ||
-      ownerQueueClassRefcounts_ != expected->ownerQueueClassRefcounts_)
-    return invalid("incremental capacity owner inputs diverge from cold "
-                   "reconstruction");
-  if (traversalSelectionCounts_ != expected->traversalSelectionCounts_ ||
-      ownerRouteAnchorCounts_ != expected->ownerRouteAnchorCounts_)
+  if (differingCapacityNet)
+    return invalid("incremental capacity inputs for logical net " +
+                   llvm::Twine(*differingCapacityNet) +
+                   " diverge from cold reconstruction: " + capacityDifference);
+  if (traversalSelectionCounts_ != expectedTraversalCounts)
     return invalid("incremental capacity anchors diverge from cold "
-                   "reconstruction");
-  if (capacityProofDebtOwnerBits_ !=
-          expected->capacityProofDebtOwnerBits_ ||
-      capacityProofDebtWitnessCount_ !=
-          expected->capacityProofDebtWitnessCount_ ||
-      capacityShortfallOwnerCount_ !=
-          expected->capacityShortfallOwnerCount_ ||
-      capacityShortfall_ != expected->capacityShortfall_ ||
-      capacityObligationRouteAnchorCount_ !=
-          expected->capacityObligationRouteAnchorCount_)
-    return invalid("incremental capacity objective diverges from cold "
                    "reconstruction");
 
   llvm::Expected<std::uint64_t> cold = [&] {

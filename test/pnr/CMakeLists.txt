@@ -103,6 +103,7 @@ add_executable(loom-pnr-routing-negotiation-test
 
 target_link_libraries(loom-pnr-routing-negotiation-test PRIVATE
   LoomPnR
+  LoomPnRGenerator
   LLVMSupport
 )
 

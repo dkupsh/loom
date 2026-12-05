@@ -12,6 +12,7 @@
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/Error.h"
 
@@ -29,6 +30,7 @@ class SpatialSwitchHandshakeProjectionScratch;
 class SpatialMemoryConstraintScratch;
 class SpatialRouteConstraintScratch;
 struct OperandArrivalScratch;
+struct SequentialRoutingValidation;
 } // namespace detail
 
 struct SpatialComputeBindingSelection final {
@@ -59,8 +61,8 @@ struct SpatialCandidateInitialization final {
 
 /// Compact owned replay inputs for one committed candidate, complete or
 /// partial: every selected decision, including unbound ones of a candidate
-/// that supports unbinding, plus each RouteTree flattened to its source, bound
-/// sinks, and forward arc paths. Capturing walks candidate state without
+/// that supports unbinding, plus each RouteTree stored as its source and the
+/// new branch added by each bound sink. Capturing walks candidate state without
 /// mutating it; materialization replays the walk into a fresh candidate,
 /// commits it, and verifies it, so holders of many snapshots pay
 /// materialization only for the one they restore.
@@ -83,19 +85,28 @@ struct SpatialCandidateSnapshot final {
     PnrIndex logicalNet = 0;
     PnrIndex sink = 0;
     PnrIndex endpoint = 0;
+    /// Start of the new branch in the already replayed tree. An invalid
+    /// ordinal denotes a full source-to-sink path from an import.
+    PnrIndex attachment = getInvalidPnrIndex();
     std::size_t pathOffset = 0;
     std::size_t pathLength = 0;
   };
   /// Bound sinks only, grouped by logical net in ascending net then sink
   /// order.
   std::vector<SinkPath> sinkPaths;
-  /// Concatenated source-to-sink forward arc paths.
+  /// Concatenated forward arcs for the sink records.
   std::vector<PnrIndex> arcPaths;
   /// CSR offsets into `routeTagValues`, keyed by logical-net ordinal. Values
   /// retain the exact route-local continuity-segment order and APInt encoding;
   /// register-FIFO nets have an empty slice.
   std::vector<std::size_t> routeTagValueOffsets;
   std::vector<std::optional<llvm::APInt>> routeTagValues;
+
+  /// Visits full source-to-sink paths in replay order. Each view expires when
+  /// the callback returns.
+  void visitSinkPaths(
+      llvm::function_ref<void(const SinkPath &, llvm::ArrayRef<PnrIndex>)>
+          visit) const;
 
   /// Appends the canonical bytes of every member but `problem`, which the
   /// reader supplies. The bytes are canonical for one native build.
@@ -415,6 +426,7 @@ public:
   std::uint64_t routeCapacityOveruse() const {
     return routeResources_.totalCapacityOveruseRaw();
   }
+  std::uint64_t retainedRoutingStorageBytes() const;
   std::uint64_t hardProgressViolation() const {
     return progressState_.hardProgressViolation();
   }
@@ -521,6 +533,7 @@ public:
   std::uint64_t routeCapacityOveruseRaw(PnrIndex capacityDimension) const {
     return routeResources_.capacityOveruseRaw(capacityDimension);
   }
+  EndpointRouteCapacityView endpointRouteCapacity(PnrIndex logicalNet) const;
   llvm::ArrayRef<SpatialTagContinuitySegment>
   tagSegments(PnrIndex logicalNet) const {
     return tagAssignments_.segments(logicalNet);
@@ -820,6 +833,7 @@ public:
   llvm::Error ripUpRouteSubtree(PnrIndex logicalNet,
                                 PnrIndex subtreeRootEndpoint);
   llvm::Error ripUpWholeRoute(PnrIndex logicalNet);
+  llvm::Expected<bool> unchangedRoutingIsClosed() const;
   llvm::Expected<SpatialCandidateRouteProjection> projectCurrentRoutes();
   llvm::Expected<SpatialCandidateRouteProjection>
   projectCurrentRoutes(SpatialTagAssignmentSummary &tagSummary,
@@ -830,6 +844,10 @@ public:
   /// `savepoint`. RouteTree transactions opened since then are released.
   llvm::Error restoreRoutes(SpatialMoveRouteSavepoint &&savepoint);
 
+  /// Capture the committed facts before an enclosing Action can release
+  /// incident routes or change their bindings.
+  llvm::Error captureSequentialRoutingBaseline();
+  llvm::Error stageSequentialRoutingValidation(llvm::ArrayRef<PnrIndex> nets);
   llvm::Expected<bool> close();
   /// Whether a closed move touched a RouteTree or rebuilt any tag segment
   /// automatically.
@@ -928,6 +946,7 @@ private:
   bool routeViolationApplied_ = false;
   bool runtimeCounterexampleStateStaged_ = false;
   bool explicitTagValueChange_ = false;
+  std::unique_ptr<detail::SequentialRoutingValidation> sequentialRouting_;
   std::vector<SpatialTagValueUpdate> physicalTagValueUpdates_;
   std::uint64_t initialUnroutedObligationCount_ = 0;
   std::uint64_t initialAtomicCapacityOveruse_ = 0;

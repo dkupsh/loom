@@ -46,7 +46,10 @@ inline constexpr std::size_t pnrWorkUnitCount =
 llvm::ArrayRef<std::pair<PnrWorkUnit, llvm::StringLiteral>>
 pnrWorkUnitDescriptors();
 
+/// Exact baseline descriptor pinned by the DSE Spatial contracts.
 llvm::ArrayRef<std::uint8_t> resolvedSpatialPnrConfigSchemaDescriptorBytes();
+inline constexpr llvm::StringLiteral spatialAnnealingDescriptor =
+    "loom.spatial_pnr.annealing 2.0";
 llvm::ArrayRef<std::uint8_t> resolvedSystemPnrConfigSchemaDescriptorBytes();
 
 struct DeterministicWorkBudgetEntry final {
@@ -79,6 +82,8 @@ public:
   }
 
   llvm::ArrayRef<std::uint8_t> schemaDescriptorBytes() const;
+  /// Empty for a view without a Spatial Annealing slot.
+  llvm::StringRef spatialAnnealingReplayDescriptor() const;
   llvm::ArrayRef<std::uint8_t> canonicalViewBytes() const {
     return canonicalBytes_;
   }

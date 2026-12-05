@@ -36,7 +36,7 @@ struct OwnedProblem final {
   std::vector<loom::pnr::PnrIndex> domainOffsets;
   std::vector<loom::pnr::PnrIndex> domains;
   std::vector<loom::pnr::PnrIndex> intervalOffsets;
-  std::vector<loom::pnr::detail::SpatialTagColoringInterval> intervals;
+  std::vector<loom::pnr::detail::SpatialTagColoringIntervalView> intervals;
   loom::pnr::PnrIndex domainCount = 0;
 
   loom::pnr::detail::SpatialTagColoringProblemView view() const {
@@ -65,6 +65,25 @@ OwnedProblem makeProblem(std::size_t vertexCount, std::uint32_t tagWidthBits,
 std::uint64_t value(const std::optional<llvm::APInt> &candidate) {
   require(candidate.has_value(), "expected an assigned Physical Tag");
   return candidate->getZExtValue();
+}
+
+void requireComputedColoring(
+    const OwnedProblem &problem,
+    const loom::pnr::detail::SpatialTagColoringResult &indexed,
+    llvm::function_ref<bool(loom::pnr::PnrIndex, loom::pnr::PnrIndex,
+                            loom::pnr::PnrIndex)>
+        domainConflict,
+    llvm::ArrayRef<loom::pnr::detail::SpatialTagColoringVertexIdentity>
+        identities = {},
+    const loom::pnr::detail::SpatialTagColoringCache *previous = nullptr) {
+  const auto computed = take(loom::pnr::detail::colorSpatialTagInterference(
+      problem.view(), identities, previous, domainConflict));
+  require(computed.values == indexed.values &&
+              computed.unassignedCount == indexed.unassignedCount &&
+              computed.conflictCount == indexed.conflictCount &&
+              computed.recomputedIdentities == indexed.recomputedIdentities &&
+              computed.cache.components.empty(),
+          "computed conflicts changed coloring or cache replay");
 }
 
 std::vector<loom::pnr::detail::SpatialTagColoringVertexIdentity>
@@ -134,10 +153,12 @@ void largeColoringMinimizesUnavoidableConflict() {
     colors.insert(value(candidate));
   require(colors.size() == 64 && *colors.begin() == 0 && *colors.rbegin() == 63,
           "large heuristic coloring did not use the representable palette");
+  requireComputedColoring(problem, result,
+                          [](auto, auto, auto) { return true; });
 }
 
 void explicitInterferencePermitsPackedDomainReuse() {
-  OwnedProblem problem = makeProblem(3, 2, {{0}, {0}, {0}}, 1);
+  OwnedProblem problem = makeProblem(3, 2, {{0, 1}, {0, 1}, {0, 1}}, 2);
   const std::vector<loom::pnr::PnrIndex> conflictOffsets{0, 1, 2, 4};
   const std::vector<loom::pnr::PnrIndex> conflicts{2, 2, 0, 1};
   auto view = problem.view();
@@ -150,6 +171,9 @@ void explicitInterferencePermitsPackedDomainReuse() {
   require(value(result.values[0]) == value(result.values[1]) &&
               value(result.values[0]) != value(result.values[2]),
           "compatible domain members did not share one Physical Tag");
+  requireComputedColoring(problem, result, [](auto, auto lhs, auto rhs) {
+    return lhs == 2 || rhs == 2;
+  });
 }
 
 void emptyRestrictionRemainsUnassigned() {
@@ -160,6 +184,36 @@ void emptyRestrictionRemainsUnassigned() {
   require(result.unassignedCount == 1 && result.conflictCount == 0 &&
               !result.values.front(),
           "empty allowed set was not retained as TagUnassigned");
+}
+
+void wideRestrictionsKeepOnlyEncodableCacheBounds() {
+  OwnedProblem problem = makeProblem(2, 6, {{}, {}}, 0);
+  for (auto &vertex : problem.vertices)
+    vertex.restricted = true;
+  const auto wide = llvm::APInt::getOneBitSet(8388608, 8388607);
+  const llvm::APInt paddedMinimum(8388608, 63);
+  const auto pastWide = wide + 1;
+  problem.intervals = {{paddedMinimum, wide}, {wide, pastWide}};
+  problem.intervalOffsets = {0, 1, 2};
+
+  const auto identities = makeIdentities({0, 1});
+  const auto result = take(loom::pnr::detail::colorSpatialTagInterference(
+      problem.view(), identities));
+  require(value(result.values[0]) == 63 && !result.values[1] &&
+              result.unassignedCount == 1,
+          "wide restrictions changed the encodable palette");
+  require(result.cache.components.size() == 2,
+          "wide restriction test did not retain both components");
+  for (const auto &component : result.cache.components)
+    require(component.intervals.size() == 1 &&
+                component.intervals[0].lower.getBitWidth() <= 6 &&
+                component.intervals[0].upper.getBitWidth() <= 6,
+            "coloring cache copied an interval beyond its tag width");
+  const auto replay = take(loom::pnr::detail::colorSpatialTagInterference(
+      problem.view(), identities, &result.cache));
+  require(replay.recomputedIdentities.empty() &&
+              replay.values == result.values,
+          "wide restrictions changed cache replay");
 }
 
 void cachedColoringSurvivesFlattenedOrdinalChanges() {
@@ -216,6 +270,9 @@ void cachedColoringSurvivesFlattenedOrdinalChanges() {
           llvm::all_of(cached.recomputedIdentities,
                        [](const auto identity) { return identity.owner == 0; }),
       "unchanged component was recolored after its ordinal shifted");
+  const auto clique = [](auto, auto, auto) { return true; };
+  requireComputedColoring(updated, cached, clique, updatedIdentities,
+                          &initialResult.cache);
 
   const OwnedProblem workInitial = makeProblem(4, 2, {{0}, {0}, {1}, {1}}, 2);
   auto workInitialView = workInitial.view();
@@ -251,6 +308,8 @@ void cachedColoringSurvivesFlattenedOrdinalChanges() {
               workCached.unassignedCount == workCold.unassignedCount &&
               workCached.conflictCount == workCold.conflictCount,
           "unchanged component was recolored after a changed exact-work prefix");
+  requireComputedColoring(workUpdated, workCached, clique, updatedIdentities,
+                          &workInitialResult.cache);
 
   // A component whose exact search stopped on the shared work limit is never
   // replayed from the cache: more remaining budget could change its result.
@@ -268,6 +327,8 @@ void cachedColoringSurvivesFlattenedOrdinalChanges() {
                                    (!lhs || *lhs == *rhs);
                           }),
           "work-limited cached component was replayed");
+  requireComputedColoring(workUpdated, limitedCached, clique, updatedIdentities,
+                          &limitedCache);
 }
 
 } // namespace
@@ -277,6 +338,7 @@ int main() {
   largeColoringMinimizesUnavoidableConflict();
   explicitInterferencePermitsPackedDomainReuse();
   emptyRestrictionRemainsUnassigned();
+  wideRestrictionsKeepOnlyEncodableCacheBounds();
   cachedColoringSurvivesFlattenedOrdinalChanges();
   llvm::outs() << "spatial tag coloring tests passed\n";
   return EXIT_SUCCESS;

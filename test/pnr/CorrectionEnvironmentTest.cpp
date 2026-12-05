@@ -113,6 +113,21 @@ void checkView(const ResolvedConfig &base, const ResolvedConfig &learned,
             "invalid environment config passed or returned another reason");
   };
   wrong(base, Failure::SlotSearch);
+  auto extended = base;
+  auto &search = extended.dse.spatialPnr.search;
+  search.searchMode =
+      ResolvedSpatialPnrSlotSearch{ResolvedSpatialPnrAnnealingSearch{
+          search.annealingSearch(),
+          ResolvedSpatialAnnealingOptions{SpatialRandomPlacement{},
+                                          SpatialMovementAnnealing{},
+                                          SpatialPathFinderRouting{}}}};
+  const auto extendedCounterpart = counterpartFor(extended, learned);
+  require(
+      sameSpatialPnrConfigOutsideSlotSearch(view.config(), extendedCounterpart),
+      "fixture changed fields outside the counterpart slot search");
+  require(hasFailure(view.adoptCounterpart(configBytes(extendedCounterpart)),
+                     Failure::CounterpartConfig),
+          "learned environment admitted an extended annealing counterpart");
   auto variant = learned;
   variant.dse.spatialPnr.search.completionGoal =
       ResolvedPnrCompletionGoal::FirstVerifiedCandidate;

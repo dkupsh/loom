@@ -134,6 +134,15 @@ struct SpatialTagConflictPair final {
 class SpatialTagInterferenceUpdateScratch;
 struct SpatialTagInterferenceBuilder;
 
+enum class SpatialTagInterferenceStorage { Indexed, Inventory };
+
+using SpatialTagDomainConflicts = std::vector<std::uint64_t>;
+
+struct SpatialTagConflictWordEdit final {
+  std::size_t index;
+  std::uint64_t previous;
+};
+
 /// Exact segment interference after applying Temporal switch row compatibility.
 /// Non-switch match domains remain cliques. The CSR is symmetric and excludes
 /// self edges.
@@ -144,6 +153,7 @@ public:
   }
   llvm::ArrayRef<PnrIndex> conflictOffsets() const { return conflictOffsets_; }
   llvm::ArrayRef<PnrIndex> conflicts() const { return conflicts_; }
+  bool hasConflictIndex() const { return !conflictOffsets_.empty(); }
   llvm::ArrayRef<PnrIndex> conflicts(PnrIndex vertex) const;
   llvm::ArrayRef<SpatialTagVertexRef> domainVertices(PnrIndex domain) const {
     return domainVertices_[domain];
@@ -157,10 +167,11 @@ public:
   bool interferes(SpatialTagVertexRef lhs, SpatialTagVertexRef rhs) const;
   bool interferes(PnrIndex domain, SpatialTagVertexRef lhs,
                   SpatialTagVertexRef rhs) const;
+  // Both ordinals are known members of the domain in a route inventory.
+  bool inventoryMembersInterfere(PnrIndex domain, PnrIndex lhs,
+                                 PnrIndex rhs) const;
   SpatialTagVertexRef vertexRef(PnrIndex vertex) const;
   PnrIndex vertexOrdinal(SpatialTagVertexRef vertex) const;
-  bool
-  equivalentDerivedState(const SpatialTagInterferenceProjection &other) const;
   std::size_t retainedStorageBytes() const;
 
 private:
@@ -170,7 +181,9 @@ private:
   std::vector<PnrIndex> conflicts_;
   std::vector<SpatialTagConflictPair> globalConflicts_;
   std::vector<std::vector<SpatialTagVertexRef>> domainVertices_;
-  std::vector<std::vector<SpatialTagConflictPair>> domainConflicts_;
+  // Packed upper triangles in canonical member order, excluding the diagonal.
+  // Trailing zero words are implicit.
+  std::vector<SpatialTagDomainConflicts> domainConflicts_;
   std::vector<std::vector<PnrIndex>> netDomains_;
   std::vector<std::vector<SpatialTemporalSwitchSegmentDemand>>
       netSwitchDemands_;
@@ -179,7 +192,8 @@ private:
   deriveSpatialTagInterference(
       const FrozenSpatialPnrProblem &problem,
       llvm::ArrayRef<const RouteTreeState *> routes,
-      llvm::ArrayRef<const SpatialTagContinuityProjection *> continuity);
+      llvm::ArrayRef<const SpatialTagContinuityProjection *> continuity,
+      SpatialTagInterferenceStorage storage);
   friend llvm::Error stageSpatialTagInterferenceUpdate(
       const FrozenSpatialPnrProblem &problem,
       llvm::ArrayRef<const RouteTreeState *> routes,
@@ -213,9 +227,9 @@ public:
 
 private:
   struct DomainDelta final {
-    PnrIndex domain = 0;
+    std::size_t previousWordCount = 0;
     std::vector<SpatialTagVertexRef> vertices;
-    std::vector<SpatialTagConflictPair> conflicts;
+    std::vector<SpatialTagConflictWordEdit> words;
   };
   struct NetDemandDelta final {
     PnrIndex logicalNet = 0;
@@ -224,13 +238,13 @@ private:
   };
 
   SpatialTemporalSwitchDemandScratch demandScratch_;
-  std::vector<PnrIndex> cursorScratch_;
   std::vector<PnrIndex> previousNetSegmentOffsets_;
   std::vector<SpatialTagVertexRef> previousVertexRefs_;
   std::vector<PnrIndex> previousConflictOffsets_;
   std::vector<PnrIndex> previousConflicts_;
   std::vector<SpatialTagConflictPair> previousGlobalConflicts_;
   std::vector<PnrIndex> affectedDomains_;
+  // Deltas follow the processed prefix of affectedDomains_.
   std::vector<DomainDelta> domainDeltas_;
   std::vector<NetDemandDelta> netDemandDeltas_;
   bool active_ = false;
@@ -257,6 +271,11 @@ deriveSpatialTemporalSwitchSegmentDemands(
 
 llvm::Expected<std::vector<SpatialTemporalSwitchSegmentDemand>>
 deriveSpatialTemporalSwitchSegmentDemands(
+    const FrozenSpatialPnrProblem &problem,
+    llvm::ArrayRef<const RouteTreeState *> routes);
+
+llvm::Expected<std::vector<SpatialTemporalSwitchSegmentDemand>>
+deriveSpatialTemporalSwitchSegmentDemands(
     const FrozenSpatialPnrProblem &problem, PnrIndex logicalNet,
     const RouteTreeState &route,
     const SpatialTagContinuityProjection &continuity);
@@ -265,10 +284,18 @@ bool compatibleSpatialTemporalSwitchDemands(
     const SpatialTemporalSwitchSegmentDemand &lhs,
     const SpatialTemporalSwitchSegmentDemand &rhs);
 
+llvm::Error verifySpatialTagInterference(
+    const FrozenSpatialPnrProblem &problem,
+    llvm::ArrayRef<const RouteTreeState *> routes,
+    llvm::ArrayRef<const SpatialTagContinuityProjection *> continuity,
+    const SpatialTagInterferenceProjection &cached, bool &matches);
+
 llvm::Expected<SpatialTagInterferenceProjection> deriveSpatialTagInterference(
     const FrozenSpatialPnrProblem &problem,
     llvm::ArrayRef<const RouteTreeState *> routes,
-    llvm::ArrayRef<const SpatialTagContinuityProjection *> continuity);
+    llvm::ArrayRef<const SpatialTagContinuityProjection *> continuity,
+    SpatialTagInterferenceStorage storage =
+        SpatialTagInterferenceStorage::Indexed);
 
 llvm::Error stageSpatialTagInterferenceUpdate(
     const FrozenSpatialPnrProblem &problem,

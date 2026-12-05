@@ -191,7 +191,8 @@ enum class LengtheningFabric {
   SinglePlacement,
   TaggedDetour,
   TwoPlacements,
-  IncumbentSequence
+  IncumbentSequence,
+  SharedMulticastPrefix
 };
 
 loom::fabric::FinalizedFabricRoot buildLengtheningFabric(
@@ -217,7 +218,10 @@ loom::fabric::FinalizedFabricRoot buildLengtheningFabric(
   auto late = take(core.input(0));
   for (unsigned stage = 0; stage != 6; ++stage)
     late = buffered(late, 1);
-  const auto splitA = addSwitch({take(core.input(1))}, 3, {{0}, {0}, {0}});
+  auto multicast = take(core.input(1));
+  if (kind == LengtheningFabric::SharedMulticastPrefix)
+    multicast = addSwitch({multicast}, 1, {{0}})[0];
+  const auto splitA = addSwitch({multicast}, 3, {{0}, {0}, {0}});
   const auto splitB = addSwitch({take(core.input(2))}, 2, {{0}, {0}});
   const bool incumbentSequence = kind == LengtheningFabric::IncumbentSequence;
   const unsigned placements = incumbentSequence                          ? 3
@@ -290,14 +294,15 @@ loom::fabric::FinalizedFabricRoot buildLengtheningFabric(
   return take(std::move(design).finalize()).roots().front();
 }
 
-llvm::ArrayRef<PnrIndex> sinkPath(const SpatialCandidateSnapshot &snapshot,
-                                  PnrIndex net, PnrIndex sink) {
-  const auto found = llvm::find_if(snapshot.sinkPaths, [&](const auto &path) {
-    return path.logicalNet == net && path.sink == sink;
+std::vector<PnrIndex> sinkPath(const SpatialCandidateSnapshot &snapshot,
+                               PnrIndex net, PnrIndex sink) {
+  std::optional<std::vector<PnrIndex>> found;
+  snapshot.visitSinkPaths([&](const auto &record, auto path) {
+    if (record.logicalNet == net && record.sink == sink)
+      found.emplace(path.begin(), path.end());
   });
-  require(found != snapshot.sinkPaths.end(), "missing RouteTree sink");
-  return llvm::ArrayRef<PnrIndex>(snapshot.arcPaths)
-      .slice(found->pathOffset, found->pathLength);
+  require(found.has_value(), "missing RouteTree sink");
+  return std::move(*found);
 }
 
 void checkTaggedLengtheningDetour(
@@ -423,7 +428,7 @@ void checkRouteLengthening(mlir::MLIRContext &context, ArtifactStore &store,
   catalogs.totalOrderings = {{{0}}};
   selection = {0, 1};
   const auto config = take(projectResolvedSpatialPnrConfigView(resolved));
-  const auto module = buildLengtheningFabric(store);
+  const auto module = buildLengtheningFabric(store, LengtheningFabric::SharedMulticastPrefix);
   const auto spatialReference =
       loom::pnr::test::fixture::generateSpatialMapping(dataflow, module,
                                                        resolved, store);
@@ -458,6 +463,20 @@ void checkRouteLengthening(mlir::MLIRContext &context, ArtifactStore &store,
       "lengthening fixture did not start with two early external operands: " +
           llvm::Twine(initialMismatch));
   const auto before = take(seed.candidate->snapshot());
+  std::vector<std::uint8_t> captured;
+  before.encode(captured);
+  llvm::ArrayRef<std::uint8_t> captureBytes = captured;
+  const auto flattened =
+      take(SpatialCandidateSnapshot::decode(problem, captureBytes));
+  auto replayed = take(SpatialCandidateState::materialize(flattened));
+  auto compactReplayed = take(SpatialCandidateState::materialize(before));
+  std::vector<std::uint8_t> replayedBytes;
+  take(replayed->snapshot()).encode(replayedBytes);
+  require(before.arcPaths.size() < flattened.arcPaths.size(),
+          "multicast snapshot duplicated a shared prefix");
+  require(captureBytes.empty() && captured == replayedBytes &&
+              take(compactReplayed->snapshot()).arcPaths == before.arcPaths,
+          "multicast snapshot replay changed");
   auto rankBefore = take(problem->objectiveProgram().evaluate(*seed.candidate));
 
   SpatialRestartTailScratch tail;
@@ -1209,14 +1228,14 @@ void partialCandidateWorkflow(
   take(restored->snapshot()).encode(restoredBytes);
   llvm::ArrayRef<std::uint8_t> encoded = partialBytes;
   auto decoded = take(SpatialCandidateSnapshot::decode(problem, encoded));
-  require(encoded.empty() && partialBytes == restoredBytes &&
-              restored->unplacedCount() == 1 &&
-              restored->supportsUnbinding() &&
-              take(problem->objectiveProgram().evaluate(*restored)).codes() ==
-                  take(problem->objectiveProgram().evaluate(original))
-                      .codes() &&
-              decoded.arcPaths == partial.arcPaths,
-          "a partial candidate snapshot did not round-trip");
+  auto decodedCandidate = take(SpatialCandidateState::materialize(decoded));
+  require(
+      encoded.empty() && partialBytes == restoredBytes &&
+          restored->unplacedCount() == 1 && restored->supportsUnbinding() &&
+          take(problem->objectiveProgram().evaluate(*restored)).codes() ==
+              take(problem->objectiveProgram().evaluate(original)).codes() &&
+          take(decodedCandidate->snapshot()).arcPaths == partial.arcPaths,
+      "partial candidate snapshot replay changed");
   partialOperandIngressRoundTrip(context, store);
   requireFailureContains(
       finalizeSpatialMappingCandidate(original, dataflow, tech.view(),

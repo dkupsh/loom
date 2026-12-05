@@ -8,7 +8,7 @@
 #include "SpatialSwitchRowPacking.h"
 
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/SmallSet.h"
+#include "llvm/ADT/SmallVector.h"
 
 #include <algorithm>
 #include <array>
@@ -850,50 +850,28 @@ llvm::Error SpatialPathFinderRouterScratch::buildCanonicalNetOrder(
   return llvm::Error::success();
 }
 
-llvm::Expected<std::vector<loom::pnr::detail::HandshakeCycleRouteTraversal>>
-loom::pnr::detail::selectedHandshakeCycleRouteTraversals(
+llvm::Error loom::pnr::detail::visitSelectedHandshakeCycleRouteTraversals(
     const SpatialCandidateState &candidate,
-    const SpatialTagAssignmentSummary &tagSummary,
-    llvm::ArrayRef<PnrIndex> frozenWitness,
-    llvm::ArrayRef<PnrIndex> logicalNets) {
-  std::vector<HandshakeCycleRouteTraversal> result;
+    llvm::ArrayRef<PnrIndex> switchFragments,
+    llvm::ArrayRef<PnrIndex> cycleArcs, llvm::ArrayRef<PnrIndex> logicalNets,
+    llvm::function_ref<void(PnrIndex, PnrIndex)> visit) {
   const auto &problem = candidate.problem();
   const auto &handshake = problem.handshake();
   const auto &routing = problem.routing();
-  llvm::SmallSet<PnrIndex, 32> cycleArcs;
-  for (PnrIndex arc : frozenWitness)
-    cycleArcs.insert(arc);
   const auto fragmentOffsets = handshake.projectionFragmentArcOffsets();
   const auto fragmentIntersectsCycle = [&](PnrIndex fragment) {
     return llvm::any_of(
         handshake.projectionFragmentArcs().slice(fragmentOffsets[fragment],
                                                  fragmentOffsets[fragment + 1] -
                                                      fragmentOffsets[fragment]),
-        [&](PnrIndex arc) { return cycleArcs.contains(arc); });
+        [&](PnrIndex arc) { return llvm::binary_search(cycleArcs, arc); });
   };
 
-  // Reuse the switch activation owner with the same provisional routes and
-  // freshly projected tags. The committed candidate handshake can still
-  // describe the routes that preceded this move and is not evidence here.
-  std::vector<const RouteTreeState *> routes;
-  std::vector<llvm::ArrayRef<std::optional<llvm::APInt>>> tags;
-  const auto values = llvm::ArrayRef(tagSummary.netTagValues);
-  for (PnrIndex net = 0; net < problem.transfers().logicalNets().size();
-       ++net) {
-    routes.push_back(&candidate.routeTree(net));
-    const std::size_t begin = tagSummary.netTagValueOffsets[net];
-    tags.push_back(
-        values.slice(begin, tagSummary.netTagValueOffsets[net + 1] - begin));
-  }
-  auto switchFragments =
-      deriveSpatialTemporalSwitchHandshakeFragments(problem, routes, tags);
-  if (!switchFragments)
-    return switchFragments.takeError();
   std::vector<std::uint8_t> cycleTraversals(routing.traversals().size(), 0);
   std::map<PnrIndex,
            std::vector<::loom::fabric::FabricSwitchHandshakeContentionRelation>>
       witnessedContention;
-  for (PnrIndex fragment : *switchFragments) {
+  for (PnrIndex fragment : switchFragments) {
     if (!fragmentIntersectsCycle(fragment))
       continue;
     const auto record = handshake.fragments()[fragment];
@@ -943,7 +921,7 @@ loom::pnr::detail::selectedHandshakeCycleRouteTraversals(
     const auto occurrence = relations.front().occurrence;
     const auto &owner = handshake.ownerModels()[ownerOrdinal];
     selectedCrosspoints.clear();
-    for (PnrIndex fragment : *switchFragments) {
+    for (PnrIndex fragment : switchFragments) {
       const auto record = handshake.fragments()[fragment];
       if (record.owner != ownerOrdinal)
         continue;
@@ -997,7 +975,7 @@ loom::pnr::detail::selectedHandshakeCycleRouteTraversals(
             fragmentIntersectsCycle);
       if (!cycleTraversals[traversal])
         continue;
-      result.push_back({logicalNet, traversal});
+      visit(logicalNet, traversal);
     }
     return llvm::Error::success();
   };
@@ -1005,12 +983,49 @@ loom::pnr::detail::selectedHandshakeCycleRouteTraversals(
     for (PnrIndex logicalNet = 0;
          logicalNet < problem.transfers().logicalNets().size(); ++logicalNet)
       if (llvm::Error error = appendNet(logicalNet))
-        return std::move(error);
+        return error;
   } else {
     for (PnrIndex logicalNet : logicalNets)
       if (llvm::Error error = appendNet(logicalNet))
-        return std::move(error);
+        return error;
   }
+  return llvm::Error::success();
+}
+
+llvm::Expected<std::vector<loom::pnr::detail::HandshakeCycleRouteTraversal>>
+loom::pnr::detail::selectedHandshakeCycleRouteTraversals(
+    const SpatialCandidateState &candidate,
+    const SpatialTagAssignmentSummary &tagSummary,
+    llvm::ArrayRef<PnrIndex> frozenWitness,
+    llvm::ArrayRef<PnrIndex> logicalNets) {
+  // PathFinder can ask about provisional routes and tags before the
+  // transaction installs the corresponding handshake selection.
+  const auto &problem = candidate.problem();
+  const auto values = llvm::ArrayRef(tagSummary.netTagValues);
+  std::vector<const RouteTreeState *> routes;
+  std::vector<llvm::ArrayRef<std::optional<llvm::APInt>>> tags;
+  for (PnrIndex net = 0; net < problem.transfers().logicalNets().size();
+       ++net) {
+    routes.push_back(&candidate.routeTree(net));
+    const auto begin = tagSummary.netTagValueOffsets[net];
+    tags.push_back(
+        values.slice(begin, tagSummary.netTagValueOffsets[net + 1] - begin));
+  }
+  auto switchFragments =
+      deriveSpatialTemporalSwitchHandshakeFragments(problem, routes, tags);
+  if (!switchFragments)
+    return switchFragments.takeError();
+
+  llvm::SmallVector<PnrIndex, 32> cycleArcs(frozenWitness.begin(),
+                                            frozenWitness.end());
+  llvm::sort(cycleArcs);
+  std::vector<HandshakeCycleRouteTraversal> result;
+  if (llvm::Error error = visitSelectedHandshakeCycleRouteTraversals(
+          candidate, *switchFragments, cycleArcs, logicalNets,
+          [&](PnrIndex net, PnrIndex traversal) {
+            result.push_back({net, traversal});
+          }))
+    return error;
   llvm::sort(result, [](const HandshakeCycleRouteTraversal &left,
                         const HandshakeCycleRouteTraversal &right) {
     if (left.logicalNet != right.logicalNet)

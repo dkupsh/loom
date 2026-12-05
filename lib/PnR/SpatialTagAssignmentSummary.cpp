@@ -1,3 +1,4 @@
+#include "SequentialRouting/SequentialRoutingFacts.h"
 #include "SpatialTagAssignmentState.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -5,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <optional>
 #include <vector>
@@ -312,6 +314,90 @@ SpatialTagAssignmentState::summarizeCurrentState(
   return detail::summarizeTagAssignmentState(*storage_, includeDomainDetails);
 }
 
+llvm::Error SpatialTagAssignmentState::captureSequentialFacts(
+    detail::SequentialTagFacts &facts) const {
+  namespace fabric = ::loom::fabric;
+  const auto domains =
+      storage_->problem->routing().tagContinuity().matchDomains();
+  facts.domains.resize(domains.size());
+  using Demand = SpatialTemporalSwitchSegmentDemand;
+  std::vector<std::vector<const Demand *>> domainDemands(domains.size());
+  for (PnrIndex net = 0; net < storage_->nets.size(); ++net) {
+    const auto segments = this->segments(net);
+    const auto values = this->values(net);
+    for (auto [segment, origin] : llvm::enumerate(segments)) {
+      if (!values[segment])
+        facts.unassigned.insert({net, origin.originKind, origin.origin});
+      for (PnrIndex domain : segmentDomains(net, segment)) {
+        auto &nets = facts.domains[domain].logicalNets;
+        if (nets.empty() || nets.back() != net)
+          nets.push_back(net);
+      }
+    }
+    for (const Demand &demand : storage_->interference.switchDemands(net))
+      domainDemands[demand.domain].push_back(&demand);
+  }
+
+  std::vector<fabric::FabricTemporalSwitchRouteSignatureView> signatures;
+  std::vector<fabric::FabricTemporalSwitchCandidateRouteDemandView> views;
+  for (auto [domain, owner] : llvm::enumerate(domains)) {
+    auto &fact = facts.domains[domain];
+    fact.residentOveruse = domainResidentCapacityOveruse(domain);
+    for (auto [group, entry] : llvm::enumerate(storage_->occupancy[domain]))
+      for (const auto vertex : entry.second) {
+        detail::SequentialTagFacts::TaggedVertex tagged{
+            vertex, static_cast<PnrIndex>(group), std::nullopt};
+        if (owner.kind ==
+            fabric::FabricPhysicalTagMatchDomainKind::TemporalSwitchTable) {
+          const auto &interference = storage_->interference;
+          const PnrIndex segment =
+              interference.vertexOrdinal(vertex) -
+              interference.netSegmentOffsets()[vertex.logicalNet];
+          const auto demands = interference.switchDemands(vertex.logicalNet);
+          const auto key = std::make_pair(domain, std::size_t{segment});
+          const auto found = llvm::lower_bound(
+              demands, key, [](const Demand &demand, auto target) {
+                return std::make_pair(std::size_t{demand.domain},
+                                      std::size_t{demand.segment}) < target;
+              });
+          if (found == demands.end() || found->domain != domain ||
+              found->segment != segment)
+            return invalid("tag occupancy has no switch row demand");
+          tagged.switchDemand = *found;
+        }
+        fact.taggedVertices.push_back(std::move(tagged));
+      }
+    llvm::sort(fact.taggedVertices, [](const auto &lhs, const auto &rhs) {
+      return lhs.vertex < rhs.vertex;
+    });
+    if (!owner.residentEntryCapacity || domainDemands[domain].empty())
+      continue;
+    signatures.clear();
+    views.clear();
+    std::size_t signatureCount = 0;
+    for (const Demand *demand : domainDemands[domain])
+      signatureCount += demand->signatures.size();
+    signatures.reserve(signatureCount);
+    for (const Demand *demand : domainDemands[domain]) {
+      const auto begin = signatures.size();
+      for (const auto &signature : demand->signatures)
+        signatures.push_back(
+            {signature.occurrence, signature.input, signature.outputs});
+      const auto &value = values(demand->logicalNet)[demand->segment];
+      views.push_back(
+          {{llvm::ArrayRef(signatures).slice(begin, demand->signatures.size())},
+           value ? &*value : nullptr});
+    }
+    auto rows =
+        fabric::projectFabricTemporalSwitchCandidateRouteRowCount(views);
+    if (!rows)
+      return rows.takeError();
+    fact.packedRowOveruse =
+        tagDomainResidentOveruse(*rows, owner.residentEntryCapacity);
+  }
+  return llvm::Error::success();
+}
+
 llvm::Expected<SpatialTagAssignmentDelta>
 SpatialTagAssignmentState::summarizeCurrentDelta(
     const SpatialTagAssignmentScratch &scratch) const {
@@ -344,4 +430,92 @@ llvm::ArrayRef<PnrIndex> SpatialTagAssignmentState::changedNets(
   if (!scratch.storage_->active)
     return {};
   return scratch.storage_->touchedRoutes;
+}
+
+llvm::Error loom::pnr::detail::synchronizeIndependentColoringCache(
+    SpatialTagAssignmentStateStorage &storage,
+    llvm::ArrayRef<SpatialTagValueUpdate> valueUpdates) {
+  std::vector<PnrIndex> changedComponents;
+  changedComponents.reserve(valueUpdates.size());
+  for (const SpatialTagValueUpdate &update : valueUpdates) {
+    const SpatialTagNetState &net = storage.nets[update.logicalNet];
+    const SpatialTagContinuitySegment &segment =
+        net.continuity.segments()[update.segmentOrdinal];
+    const ::loom::pnr::detail::SpatialTagColoringVertexIdentity identity{
+        update.logicalNet, static_cast<std::uint64_t>(segment.originKind),
+        segment.origin};
+    bool found = false;
+    for (PnrIndex component = 0;
+         component < storage.coloringCache.components.size(); ++component) {
+      auto &cache = storage.coloringCache.components[component];
+      const auto vertex = llvm::find(cache.identities, identity);
+      if (vertex == cache.identities.end())
+        continue;
+      const std::size_t local =
+          static_cast<std::size_t>(vertex - cache.identities.begin());
+      if (cache.values.size() != cache.identities.size() ||
+          local >= cache.values.size())
+        return invalid("Physical Tag coloring cache has inconsistent values");
+      cache.values[local] = ::fabric::canonicalPhysicalTagValue(update.value);
+      changedComponents.push_back(component);
+      found = true;
+      break;
+    }
+    if (!found)
+      return invalid(
+          "route-local Physical Tag segment is absent from its coloring cache");
+  }
+
+  llvm::sort(changedComponents);
+  changedComponents.erase(
+      std::unique(changedComponents.begin(), changedComponents.end()),
+      changedComponents.end());
+  for (PnrIndex component : changedComponents) {
+    auto &cache = storage.coloringCache.components[component];
+    const bool indexed = storage.interference.hasConflictIndex();
+    if (indexed && !cache.validConflictDimensions())
+      return invalid(
+          "Physical Tag coloring cache has inconsistent conflict offsets");
+    cache.unassignedCount = 0;
+    cache.conflictCount = 0;
+    for (PnrIndex vertex = 0; vertex < cache.values.size(); ++vertex) {
+      if (!cache.values[vertex]) {
+        ++cache.unassignedCount;
+        continue;
+      }
+      const auto countConflict = [&](PnrIndex peer) {
+        if (peer > vertex && peer < cache.values.size() && cache.values[peer] &&
+            ::fabric::comparePhysicalTagValues(*cache.values[vertex],
+                                               *cache.values[peer]) == 0)
+          ++cache.conflictCount;
+      };
+      if (indexed) {
+        for (PnrIndex peer : cache.neighbors(vertex))
+          countConflict(peer);
+      } else {
+        const auto left = tagColoringVertexRef(cache.identities[vertex]);
+        for (PnrIndex peer = vertex + 1; peer < cache.values.size(); ++peer)
+          if (storage.interference.interferes(
+                  left, tagColoringVertexRef(cache.identities[peer])))
+            countConflict(peer);
+      }
+    }
+  }
+
+  std::uint64_t cachedUnassigned = 0;
+  std::uint64_t cachedConflicts = 0;
+  for (const auto &component : storage.coloringCache.components) {
+    if (component.unassignedCount >
+            std::numeric_limits<std::uint64_t>::max() - cachedUnassigned ||
+        component.conflictCount >
+            std::numeric_limits<std::uint64_t>::max() - cachedConflicts)
+      return invalid("Physical Tag coloring cache summary exceeds u64");
+    cachedUnassigned += component.unassignedCount;
+    cachedConflicts += component.conflictCount;
+  }
+  if (cachedUnassigned != storage.unassignedCount ||
+      cachedConflicts != storage.conflictCount)
+    return invalid(
+        "exact Physical Tag values disagree with the coloring cache summary");
+  return llvm::Error::success();
 }

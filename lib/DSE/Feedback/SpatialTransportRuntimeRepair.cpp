@@ -1,5 +1,7 @@
 #include "DSE/JointHardwareReopen.h"
 
+#include "DSE/SpatialPnrConfig.h"
+
 #include "../JointHardwareReopenExecution.h"
 
 #include "Common/ArtifactStore.h"
@@ -141,7 +143,7 @@ executeSpatialTransportRuntimeRepair(
     return result;
   }
   auto spatialConfig =
-      pnr::projectResolvedSpatialPnrConfigView(parentPlan.resolvedConfig);
+      projectDseSpatialPnrConfigView(parentPlan.resolvedConfig);
   if (!spatialConfig)
     return spatialConfig.takeError();
   auto physicalTiming =

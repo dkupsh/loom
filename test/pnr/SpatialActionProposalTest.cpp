@@ -1,5 +1,7 @@
 #include "PnR/SpatialAction.h"
 
+#include "../../lib/PnR/Placement/RealizationNeighborhood.h"
+
 #include "llvm/Support/Error.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -150,6 +152,26 @@ void routingNeighborhoodsShareOneChoiceRange() {
           "canonical local routing choice range produced no Action");
 }
 
+void exchangedBindingsUseRecipientLocalKeys() {
+  using namespace loom::pnr;
+  const auto compute = [](PnrIndex decision, PnrIndex placement,
+                          PnrIndex context) {
+    return SpatialMappingAction(SpatialRealizationBindingAction(
+        SpatialComputeBindingAction{decision, placement, context}));
+  };
+  const std::array<SpatialMappingAction, 3> forward{
+      compute(0, 3, 9), compute(1, 4, 10), compute(2, 2, 7)};
+  const std::array<SpatialMappingAction, 3> reverse{
+      compute(0, 4, 10), compute(1, 2, 7), compute(2, 3, 9)};
+  const auto first = detail::spatialBindingBatchKey(forward);
+  const auto second = detail::spatialBindingBatchKey(reverse);
+  require((first < second) != (second < first),
+          "opposite rotations have the same inactive key");
+  const auto pair =
+      detail::spatialBindingBatchKey(llvm::ArrayRef(forward).take_front(2));
+  require(pair < first, "pair key collided with the rotation prefix");
+}
+
 } // namespace
 
 int main() {
@@ -158,6 +180,7 @@ int main() {
   policySumMustFitTheBoundedProtocol();
   actionBatchesRequireCanonicalUniqueAnchors();
   routingNeighborhoodsShareOneChoiceRange();
+  exchangedBindingsUseRecipientLocalKeys();
   llvm::outs() << "spatial action proposal tests passed\n";
   return 0;
 }

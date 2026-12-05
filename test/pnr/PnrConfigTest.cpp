@@ -6,14 +6,19 @@
 #include "Config/ResolvedConfig.h"
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallString.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/FileUtilities.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -211,7 +216,7 @@ void spatialSlotSearchIsClosedAndCanonical() {
     const auto &search = config.dse.spatialPnr.search;
     const auto &slot =
         std::get<ResolvedSpatialPnrSlotSearch>(search.searchMode);
-    require(std::holds_alternative<ResolvedPnrAnnealingSearch>(slot),
+    require(std::holds_alternative<ResolvedSpatialPnrAnnealingSearch>(slot),
             "builtin profile did not select Spatial annealing");
     const auto view = take(projectResolvedSpatialPnrConfigView(config));
     const auto expected = spatialWirePrefix(search);
@@ -535,8 +540,8 @@ void mappingObjectiveRegistryIsClosedAndTyped() {
 }
 
 void resolvedConfigUsesTheIndependentViolationCatalog() {
-  require(loom::ResolvedConfig::artifactSchema.version.major == 12 &&
-              loom::ResolvedConfig::artifactSchema.version.minor == 3,
+  const auto schema = loom::defaultResolvedConfig().artifactSchema();
+  require(schema.version == loom::SchemaVersion{12, 3},
           "ResolvedConfig has the wrong schema version");
   const std::string canonical =
       loom::canonicalResolvedConfigJson(loom::defaultResolvedConfig());
@@ -545,6 +550,277 @@ void resolvedConfigUsesTheIndependentViolationCatalog() {
               !llvm::StringRef(canonical).contains(
                   "hard_service_contract_shortfall"),
           "ResolvedConfig retained a retired Mapping violation spelling");
+}
+
+void spatialAnnealingOptionsUseExactSchemas() {
+  using namespace loom;
+  using namespace loom::pnr;
+
+  auto base = defaultResolvedConfig();
+  base.dse.spatialPnr.search.annealingSearch()
+      .actionProposal.realizationBindingWeight = 0;
+  const auto baseText = canonicalResolvedConfigJson(base);
+  const auto baseView = take(projectResolvedSpatialPnrConfigView(base));
+  const auto systemView = take(projectResolvedSystemPnrConfigView(base));
+  const auto baseBytes = canonicalResolvedConfigBytes(base);
+  require(base.artifactSchema().version == SchemaVersion{12, 3} &&
+              baseView.spatialAnnealingReplayDescriptor() ==
+                  "loom.spatial_pnr.annealing 2.0" &&
+              resolvedConfigIdentity(take(adoptResolvedConfig(
+                  base.artifactSchema(), baseBytes.bytes()))) ==
+                  resolvedConfigIdentity(base),
+          "baseline schema or identity changed on adoption");
+
+  auto textWithOptions = [&](llvm::StringRef options) {
+    auto root = take(llvm::json::parse(baseText));
+    auto &dse = *root.getAsObject()->getObject("dse");
+    auto &slot = *dse.getObject("spatial_pnr")
+                      ->getObject("search_policy")
+                      ->getObject("slot_search");
+    slot["annealing_options"] = take(llvm::json::parse(options));
+    return llvm::formatv("{0}", root).str();
+  };
+  auto author = [&](llvm::StringRef body) {
+    int fd;
+    llvm::SmallString<128> path;
+    if (auto error =
+            llvm::sys::fs::createTemporaryFile("loom-pnr", "cfg", fd, path))
+      fail(error.message());
+    llvm::FileRemover remove(path);
+    {
+      llvm::raw_fd_ostream file(fd, true);
+      file << body;
+    }
+    return take(resolveConfigProfile(path));
+  };
+  const auto checkBaseline = [&](llvm::StringRef options) {
+    auto config = author(textWithOptions(options));
+    auto projected = take(projectResolvedSpatialPnrConfigView(config));
+    require(
+        config.artifactSchema() == base.artifactSchema() &&
+            canonicalResolvedConfigJson(config) == baseText &&
+            resolvedConfigIdentity(config) == resolvedConfigIdentity(base) &&
+            projected.canonicalViewBytes() == baseView.canonicalViewBytes() &&
+            projected.digest() == baseView.digest(),
+        "authored baseline options changed the exact profile");
+  };
+  checkBaseline("{}");
+  checkBaseline(R"({"initial_placement":{"kind":"greedy"},
+                    "algorithm":{"kind":"movement_based","maximum_distance":null},
+                    "routing":{"kind":"pathfinder"}})");
+
+  const auto config = author(textWithOptions(
+      R"({"initial_placement":{"kind":"force_directed","force_iterations":16909060},
+          "algorithm":{"kind":"swap_based","maximum_distance":0,"allow_3_swap":true},
+          "routing":{"kind":"sequential_capacity_constrained"}})"));
+  std::string yaml = baseText;
+  const std::string slotKey = "\"slot_search\": {";
+  const auto slot = yaml.find(slotKey);
+  require(slot != std::string::npos, "baseline has no Spatial slot record");
+  yaml.insert(slot + slotKey.size(), R"(
+      annealing_options: {initial_placement: {kind: force_directed, force_iterations: 16909060},
+                          algorithm: {kind: swap_based, maximum_distance: 0, allow_3_swap: true},
+                          routing: {kind: sequential_capacity_constrained}},)");
+  // Flow-style YAML allows unquoted keys and values in the same mapping.
+  const auto yamlConfig = author(yaml);
+  require(resolvedConfigIdentity(yamlConfig) == resolvedConfigIdentity(config),
+          "equivalent JSON and YAML produced different extended identities");
+
+  const auto bytes = canonicalResolvedConfigBytes(config);
+  const auto view = take(projectResolvedSpatialPnrConfigView(config));
+  const auto exact =
+      take(adoptResolvedConfig(config.artifactSchema(), bytes.bytes()));
+  const auto text = take(parseResolvedConfig(
+      canonicalResolvedConfigJson(config), "extended resolved text"));
+  const auto adopted = take(adoptResolvedSpatialPnrConfigView(
+      view.schemaDescriptorBytes(), view.canonicalViewBytes(), view.digest()));
+  const auto descriptorBytes = view.schemaDescriptorBytes();
+  const llvm::StringRef descriptorText(
+      reinterpret_cast<const char *>(descriptorBytes.data()),
+      descriptorBytes.size());
+  require(config.artifactSchema().version == SchemaVersion{12, 4} &&
+              exact.artifactSchema() == config.artifactSchema() &&
+              text.artifactSchema() == config.artifactSchema() &&
+              resolvedConfigIdentity(exact) == resolvedConfigIdentity(config) &&
+              resolvedConfigIdentity(text) == resolvedConfigIdentity(config) &&
+              descriptorText == "loom.spatial_pnr.config.17.3" &&
+              view.spatialAnnealingReplayDescriptor() ==
+                  "loom.spatial_pnr.annealing 2.1" &&
+              adopted.canonicalViewBytes() == view.canonicalViewBytes() &&
+              adopted.digest() == view.digest() &&
+              take(projectResolvedSystemPnrConfigView(config)).digest() ==
+                  systemView.digest(),
+          "extended adoption changed the schema, canonical closure, or System "
+          "view");
+
+  // The negotiation record is PathFinder in this fixture. The option records
+  // sit between the 96-byte annealing record and the exact repair tag.
+  constexpr unsigned slotOffset = 4 + 8 + 4 * 8 + 2 * 4 + 4 * 8;
+  constexpr unsigned optionsOffset = slotOffset + 4 + 3 * 8 + 12 * 8;
+  const std::array<std::uint8_t, 22> expectedOptions{
+      0, 0, 0, 1, 1, 2, 3, 4,       // Force-directed and its iteration count.
+      0, 0, 0, 1, 1, 0, 0, 0, 0, 1, // Swap, present zero distance, rotations.
+      0, 0, 0, 1};                  // Sequential routing.
+  const auto wire = view.canonicalViewBytes();
+  require(wire.take_front(optionsOffset) ==
+                  baseView.canonicalViewBytes().take_front(optionsOffset) &&
+              wire.slice(optionsOffset, expectedOptions.size()) ==
+                  llvm::ArrayRef(expectedOptions) &&
+              wire.drop_front(optionsOffset + expectedOptions.size()) ==
+                  baseView.canonicalViewBytes().drop_front(optionsOffset),
+          "extended Spatial selectors are out of wire order or width");
+
+  const auto random =
+      author(textWithOptions(R"({"initial_placement":{"kind":"random"}})"));
+  require(llvm::StringRef(canonicalResolvedConfigJson(random))
+              .contains("\"maximum_distance\": null"),
+          "extended policy did not materialize an unrestricted distance");
+  const auto unbinding = author(textWithOptions(
+      R"({"algorithm":{"kind":"unbinding_based","max_unbindings":4294967295}})"));
+  const auto unbindingView =
+      take(projectResolvedSpatialPnrConfigView(unbinding));
+  require(llvm::ArrayRef<std::uint8_t>(
+              {0, 0, 0, 0, 0, 0, 0, 2, 255, 255, 255, 255, 0, 0, 0, 0}) ==
+              unbindingView.canonicalViewBytes().slice(optionsOffset, 16),
+          "unbinding did not encode its independent tag and uint32 count");
+  const auto swapDefault =
+      author(textWithOptions(R"({"algorithm":{"kind":"swap_based"}})"));
+  const auto swapAdopted = take(
+      adoptResolvedConfig(swapDefault.artifactSchema(),
+                          canonicalResolvedConfigBytes(swapDefault).bytes()));
+  const auto *swapOptions =
+      swapAdopted.dse.spatialPnr.search.spatialAnnealingOptions();
+  const auto &swap = std::get<SpatialSwapAnnealing>(swapOptions->algorithm);
+  require(!swap.allowThreeSwap && !swap.maximumDistance,
+          "omitted swap fields did not resolve to false and null");
+
+  requireRejected(adoptResolvedConfig(base.artifactSchema(), bytes.bytes()),
+                  "config_descriptor_mismatch");
+  requireRejected(
+      adoptResolvedConfig(config.artifactSchema(), baseBytes.bytes()),
+      "config_descriptor_mismatch");
+  std::vector<std::uint8_t> trailingText = bytes.bytes().vec();
+  trailingText.push_back('\n');
+  requireRejected(adoptResolvedConfig(config.artifactSchema(), trailingText),
+                  "config_noncanonical_profile");
+
+  const auto rejectWire = [&](llvm::ArrayRef<std::uint8_t> descriptor,
+                              llvm::ArrayRef<std::uint8_t> malformed,
+                              llvm::StringRef message) {
+    auto digest = take(computeComponentViewDigest(descriptor, malformed));
+    requireRejected(
+        adoptResolvedSpatialPnrConfigView(descriptor, malformed, digest),
+        message);
+  };
+  const auto schema = view.schemaDescriptorBytes();
+  for (const auto &[offset, value, diagnostic] :
+       {std::tuple<unsigned, unsigned, llvm::StringRef>{
+            3, 3, "initial-placement tag"},
+        {11, 3, "annealing-algorithm tag"},
+        {12, 2, "Boolean flag"},
+        {17, 2, "Boolean flag"},
+        {21, 2, "annealing-routing tag"}}) {
+    auto malformed = wire.vec();
+    malformed[optionsOffset + offset] = value;
+    rejectWire(schema, malformed, diagnostic);
+  }
+  auto noIterations = wire.vec();
+  std::fill_n(noIterations.begin() + optionsOffset + 4, 4, 0);
+  rejectWire(schema, noIterations, "force_iterations must be positive");
+  auto noUnbindings = unbindingView.canonicalViewBytes().vec();
+  std::fill_n(noUnbindings.begin() + optionsOffset + 8, 4, 0);
+  rejectWire(schema, noUnbindings, "max_unbindings must be positive");
+  auto learnedTag = wire.vec();
+  learnedTag[slotOffset + 3] = 1;
+  rejectWire(schema, learnedTag, "requires an annealing slot");
+  auto baselineRecord = baseView.canonicalViewBytes().vec();
+  baselineRecord.insert(baselineRecord.begin() + optionsOffset, 13, 0);
+  rejectWire(schema, baselineRecord, "baseline Spatial annealing options");
+  auto trailingWire = wire.vec();
+  trailingWire.push_back(0);
+  rejectWire(schema, trailingWire, "trailing bytes");
+  rejectWire(baseView.schemaDescriptorBytes(), wire,
+             "pnr_config_bytes_invalid");
+  requireRejected(
+      adoptResolvedSpatialPnrConfigView(schema, wire, baseView.digest()),
+      "component_view_digest_mismatch");
+
+  const auto rejectText = [&](llvm::StringRef placement,
+                              llvm::StringRef algorithm,
+                              llvm::StringRef routing,
+                              llvm::StringRef diagnostic) {
+    llvm::json::Value options(llvm::json::Object{
+        {"initial_placement", take(llvm::json::parse(placement))},
+        {"algorithm", take(llvm::json::parse(algorithm))},
+        {"routing", take(llvm::json::parse(routing))}});
+    requireRejected(parseResolvedConfig(
+                        textWithOptions(llvm::formatv("{0}", options).str()),
+                        "invalid selectors"),
+                    diagnostic);
+  };
+  constexpr llvm::StringLiteral force(
+      R"({"kind":"force_directed","force_iterations":1})");
+  constexpr llvm::StringLiteral greedy(R"({"kind":"greedy"})");
+  constexpr llvm::StringLiteral movement(
+      R"({"kind":"movement_based","maximum_distance":null})");
+  constexpr llvm::StringLiteral pathfinder(R"({"kind":"pathfinder"})");
+  rejectText(greedy, movement, pathfinder,
+             "baseline Spatial annealing options");
+  rejectText(R"({"kind":"future"})", movement, pathfinder,
+             "config_unknown_union");
+  rejectText(R"({"kind":"greedy","force_iterations":1})", movement, pathfinder,
+             "config_inactive_union_field");
+  rejectText(R"({"kind":"force_directed"})", movement, pathfinder,
+             "force_iterations");
+  rejectText(R"({"kind":"force_directed","force_iterations":0})", movement,
+             pathfinder, "config_range_violation");
+  rejectText(force, R"({"kind":"movement_based"})", pathfinder,
+             "maximum_distance");
+  rejectText(force,
+             R"({"kind":"movement_based","maximum_distance":4294967296})",
+             pathfinder, "config_range_violation");
+  rejectText(force, R"({"kind":"movement_based","maximum_distance":-1})",
+             pathfinder, "config_type_mismatch");
+  rejectText(force, R"({"kind":"swap_based","maximum_distance":null})",
+             pathfinder, "allow_3_swap");
+  rejectText(
+      force,
+      R"({"kind":"swap_based","maximum_distance":null,"allow_3_swap":1})",
+      pathfinder, "expected Boolean");
+  rejectText(force, R"({"kind":"unbinding_based","max_unbindings":0})",
+             pathfinder, "config_range_violation");
+  rejectText(force, movement, R"({"kind":"pathfinder","extra":true})",
+             "config_unknown_key");
+  requireRejected(
+      parseResolvedConfig(textWithOptions("{}"), "missing selectors"),
+      "config_missing_required_profile");
+
+  auto root = take(llvm::json::parse(canonicalResolvedConfigJson(config)));
+  auto &dse = *root.getAsObject()->getObject("dse");
+  auto &spatial = *dse.getObject("spatial_pnr")->getObject("search_policy");
+  auto &system = *dse.getObject("system_pnr")->getObject("search_policy");
+  auto &slotRecord = *spatial.getObject("slot_search");
+  system["annealing_options"] = slotRecord["annealing_options"];
+  requireRejected(
+      parseResolvedConfig(llvm::formatv("{0}", root).str(), "System options"),
+      "system_pnr.search_policy.annealing_options");
+  system.erase("annealing_options");
+  auto savedRouting = *spatial.getObject("routing");
+  spatial.erase("routing");
+  requireRejected(
+      parseResolvedConfig(llvm::formatv("{0}", root).str(), "missing routing"),
+      "routing");
+  savedRouting["negotiation_iteration_limit"] = 0;
+  spatial["routing"] = std::move(savedRouting);
+  requireRejected(
+      parseResolvedConfig(llvm::formatv("{0}", root).str(), "invalid routing"),
+      "routing work limits must be positive");
+  slotRecord["kind"] = "learned_correction";
+  slotRecord.erase("action_proposal");
+  slotRecord.erase("annealing");
+  requireRejected(
+      parseResolvedConfig(llvm::formatv("{0}", root).str(), "learned options"),
+      "slot_search.annealing_options");
 }
 
 void objectiveArithmeticIsPreflightedByThePnrView() {
@@ -625,6 +901,7 @@ int main() {
   routingKernelsConsumeTheProjectedOwnerRecord();
   mappingObjectiveRegistryIsClosedAndTyped();
   resolvedConfigUsesTheIndependentViolationCatalog();
+  spatialAnnealingOptionsUseExactSchemas();
   objectiveArithmeticIsPreflightedByThePnrView();
   domainCapabilitiesFailClosed();
   malformedWireFailsClosed();

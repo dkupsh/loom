@@ -283,8 +283,8 @@ makePlanExecutionFixture(const ArtifactStore &store, std::size_t nodeCount,
                                    {ExactPlanArtifacts{{*source}}},
                                    {0x01},
                                    *digest});
-  auto configIdentity = store.put(ResolvedConfig::artifactSchema,
-                                  canonicalResolvedConfigBytes(config));
+  auto configIdentity =
+      store.put(config.artifactSchema(), canonicalResolvedConfigBytes(config));
   if (!configIdentity)
     return configIdentity.takeError();
   if (*configIdentity != resolvedConfigIdentity(config))

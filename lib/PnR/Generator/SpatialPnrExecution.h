@@ -3,10 +3,13 @@
 
 #include "Common/ExecutionControl.h"
 
+#include "llvm/Support/Error.h"
+
 #include <cstdint>
 #include <optional>
 
 namespace loom::pnr {
+class FrozenSpatialPnrProblem;
 struct SpatialActiveProblemStatistics;
 namespace detail {
 
@@ -26,6 +29,12 @@ struct SpatialPnrWorkerAllocation final {
   bool serialPrefix = false;
   bool memoryCalibrated = false;
 };
+
+std::optional<std::uint64_t> spatialAttachmentReconciliationScratchBound(
+    const FrozenSpatialPnrProblem &problem);
+
+llvm::Expected<std::uint64_t>
+boundSpatialAnnealingOptionScratch(const FrozenSpatialPnrProblem &problem);
 
 std::uint32_t memoryLimitedWorkerCount(std::uint64_t workerMemoryBytes,
                                        std::uint64_t workerReservationBytes);

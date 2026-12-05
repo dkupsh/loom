@@ -1,5 +1,7 @@
 #include "DSE/JointDesignExploration.h"
 
+#include "DSE/SpatialPnrConfig.h"
+
 #include "Common/ArtifactLocalReference.h"
 #include "Common/ArtifactStore.h"
 #include "Common/BlobStore.h"
@@ -561,7 +563,7 @@ llvm::Expected<JointDesignExplorationPlan> buildJointDesignExplorationPlan(
   auto techConfig = mapping::projectResolvedTechMappingConfigView(baseConfig);
   if (!techConfig)
     return techConfig.takeError();
-  auto spatialConfig = pnr::projectResolvedSpatialPnrConfigView(baseConfig);
+  auto spatialConfig = projectDseSpatialPnrConfigView(baseConfig);
   if (!spatialConfig)
     return spatialConfig.takeError();
   auto projectedSystemConfig =

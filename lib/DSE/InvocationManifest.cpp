@@ -278,7 +278,7 @@ runKeyPreimage(const DseProducerSemanticBuildIdentity &producer,
 llvm::Error validateConfigObject(const ResolvedConfig &config,
                                  const ArtifactStore &store) {
   const ArtifactIdentity identity = loom::resolvedConfigIdentity(config);
-  auto stored = store.get(ResolvedConfig::artifactSchema, identity);
+  auto stored = store.get(config.artifactSchema(), identity);
   if (!stored)
     return stored.takeError();
   if (stored->bytes() != canonicalResolvedConfigBytes(config).bytes())
@@ -1229,23 +1229,23 @@ flattenGenerateRecords(const DsePlanGenerateInvocationRecords &records) {
 llvm::Expected<ResolvedConfig>
 importInvocationResolvedConfig(const ArtifactRootReference &reference,
                                const ArtifactStore &artifacts) {
-  if (reference.schemaIdentity != ResolvedConfig::artifactSchema.identity ||
-      reference.schemaVersion != ResolvedConfig::artifactSchema.version)
-    return invalid("manifest reference names a non-ResolvedConfig Artifact");
+  const auto &schema =
+      reference.schemaVersion == ResolvedConfig::extendedArtifactSchema.version
+          ? ResolvedConfig::extendedArtifactSchema
+          : ResolvedConfig::baselineArtifactSchema;
+  if (reference.schemaIdentity != schema.identity ||
+      reference.schemaVersion != schema.version)
+    return invalid(
+        "manifest reference names an unsupported ResolvedConfig Artifact");
   auto stored = artifacts.get(reference);
   if (!stored)
     return stored.takeError();
-  const llvm::ArrayRef<std::uint8_t> bytes = stored->bytes();
-  auto config = parseResolvedConfig(
-      llvm::StringRef(reinterpret_cast<const char *>(bytes.data()),
-                      bytes.size()),
-      "stored invocation ResolvedConfig");
+  auto config = adoptResolvedConfig(schema, stored->bytes());
   if (!config)
     return config.takeError();
-  if (resolvedConfigIdentity(*config) != reference.artifact ||
-      canonicalResolvedConfigBytes(*config).bytes() != bytes)
-    return invalid("manifest ResolvedConfig is not its exact canonical "
-                   "Artifact");
+  if (resolvedConfigIdentity(*config) != reference.artifact)
+    return invalid(
+        "manifest ResolvedConfig identity disagrees with its reference");
   return config;
 }
 
@@ -1555,9 +1555,9 @@ bindInvocationManifestReceipt(InvocationManifestReference reference,
 llvm::Expected<InvocationManifestReference> publishInvocationManifest(
     const InvocationManifest &manifest, const ResolvedConfig &resolvedConfig,
     const ArtifactStore &artifacts, const BlobStore &blobs) {
+  const auto &schema = resolvedConfig.artifactSchema();
   auto configIdentity =
-      artifacts.put(ResolvedConfig::artifactSchema,
-                    canonicalResolvedConfigBytes(resolvedConfig));
+      artifacts.put(schema, canonicalResolvedConfigBytes(resolvedConfig));
   if (!configIdentity)
     return configIdentity.takeError();
   if (*configIdentity != resolvedConfigIdentity(resolvedConfig) ||
@@ -1571,8 +1571,7 @@ llvm::Expected<InvocationManifestReference> publishInvocationManifest(
   if (!blob)
     return blob.takeError();
   return InvocationManifestReference::get(
-      ArtifactRootReference{ResolvedConfig::artifactSchema.identity.str(),
-                            ResolvedConfig::artifactSchema.version,
+      ArtifactRootReference{schema.identity.str(), schema.version,
                             std::move(*configIdentity)},
       std::move(*blob), manifest.occurrence(), artifacts, blobs);
 }

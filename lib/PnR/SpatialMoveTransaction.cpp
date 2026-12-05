@@ -1,7 +1,9 @@
 #include "PnR/SpatialCandidateState.h"
 
 #include "Common/MappingDebugLog.h"
+#include "PnR/SpatialPathFinderRouter.h"
 
+#include "SequentialRouting/SequentialRoutingFacts.h"
 #include "SpatialBindingRelationModel.h"
 #include "SpatialCandidateStateInternal.h"
 #include "SpatialMemoryConstraintModel.h"
@@ -17,6 +19,7 @@
 
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/ScopeExit.h"
 
 #include <algorithm>
 #include <cassert>
@@ -107,6 +110,7 @@ SpatialMoveTransaction::SpatialMoveTransaction(
       runtimeCounterexampleStateStaged_(
           other.runtimeCounterexampleStateStaged_),
       explicitTagValueChange_(other.explicitTagValueChange_),
+      sequentialRouting_(std::move(other.sequentialRouting_)),
       physicalTagValueUpdates_(std::move(other.physicalTagValueUpdates_)),
       initialUnroutedObligationCount_(other.initialUnroutedObligationCount_),
       initialAtomicCapacityOveruse_(other.initialAtomicCapacityOveruse_),
@@ -1388,6 +1392,12 @@ llvm::Expected<bool> SpatialMoveTransaction::close() {
     return candidateError("move is no longer active");
   if (closed_)
     return !cycle_;
+  const bool sequential =
+      sequentialRouting_ && !sequentialRouting_->logicalNets.empty();
+  const llvm::scope_exit rollbackFailedSweep([&] {
+    if (sequential && !closed_)
+      rollback();
+  });
   if (llvm::Error error = collectRouteTraversalDeltas())
     return std::move(error);
   if (!hasPreparedSemanticChange()) {
@@ -1404,9 +1414,15 @@ llvm::Expected<bool> SpatialMoveTransaction::close() {
   if (!tagReadiness.empty())
     if (llvm::Error error = captureSwitchHandshakeBaseline())
       return error;
+  const bool useTagInventory =
+      state_->routeCapacityOveruse() != 0 &&
+      usesSequentialSpatialRouting(
+          state_->problem().config().policy().search) &&
+      !state_->problem().routing().tagContinuity().matchDomains().empty();
   auto tagBatchChanges = state_->tagAssignments_.stageRouteUpdates(
-      state_->routeTrees_, scratch_->routeTransactions_, scratch_->touchedRoutes_,
-      physicalTagValueUpdates_, scratch_->tagScratch_, tagReadiness);
+      state_->routeTrees_, scratch_->routeTransactions_,
+      scratch_->touchedRoutes_, physicalTagValueUpdates_, scratch_->tagScratch_,
+      tagReadiness, useTagInventory);
   if (!tagBatchChanges)
     return tagBatchChanges.takeError();
   tagBatchChanges_ = *tagBatchChanges;
@@ -1487,8 +1503,25 @@ llvm::Expected<bool> SpatialMoveTransaction::close() {
             scratch_->addedSwitchHandshakeFragments_))
       return std::move(error);
   }
+  std::optional<bool> sequentialHandshakeClosure;
+  if (sequential) {
+    auto closure = scratch_->handshakeTransaction_->close(
+        HandshakeCandidateTransaction::CycleEvidence::Required);
+    if (!closure)
+      return closure.takeError();
+    sequentialHandshakeClosure = *closure;
+    auto staged = detail::SequentialRoutingFacts::capture(
+        *state_, state_->tagAssignments_, *scratch_->routeConstraintScratch_,
+        sequentialRouting_->logicalNets, &sequentialRouting_->baseline);
+    if (!staged)
+      return staged.takeError();
+    if (llvm::Error error = sequentialRouting_->baseline.rejectNewViolations(
+            *staged, sequentialRouting_->logicalNets))
+      return error;
+  }
   if (llvm::Error error = validateAffectedState())
-    return std::move(error);
+    return sequential ? detail::classifySequentialRouteFailure(std::move(error))
+                      : std::move(error);
   if (!scratch_->affectedNets_.empty()) {
     for (PnrIndex logicalNet : scratch_->affectedNets_) {
       if (logicalNet >= scratch_->routeViews_.size() ||
@@ -1534,7 +1567,10 @@ llvm::Expected<bool> SpatialMoveTransaction::close() {
       return recurrenceTiming.takeError();
     state_->recurrenceTiming_ = std::move(*recurrenceTiming);
   }
-  auto closure = scratch_->handshakeTransaction_->close();
+  llvm::Expected<bool> closure =
+      sequentialHandshakeClosure
+          ? llvm::Expected<bool>(*sequentialHandshakeClosure)
+          : scratch_->handshakeTransaction_->close();
   if (!closure)
     return closure.takeError();
   closed_ = true;
@@ -1877,6 +1913,7 @@ void SpatialMoveTransaction::rollback() noexcept {
 }
 
 void SpatialMoveTransaction::finish() {
+  sequentialRouting_.reset();
   state_->activeTransaction_ = nullptr;
   scratch_->activeTransaction_ = nullptr;
   scratch_->resetTransaction();

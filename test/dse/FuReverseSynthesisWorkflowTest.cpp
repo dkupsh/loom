@@ -298,7 +298,7 @@ int main(int argc, char **argv) {
   auto configView =
       take(loom::dse::projectResolvedDseConfigView(workflow.resolvedConfig()));
   const auto storedConfig = take(
-      store.put(loom::ResolvedConfig::artifactSchema,
+      store.put(workflow.resolvedConfig().artifactSchema(),
                 loom::canonicalResolvedConfigBytes(workflow.resolvedConfig())));
   require(storedConfig ==
               loom::resolvedConfigIdentity(workflow.resolvedConfig()),

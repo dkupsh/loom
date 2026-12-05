@@ -14,6 +14,7 @@
 #include "SpatialCorrectionStorage.h"
 #include "SpatialPnrAccounting.h"
 #include "SpatialPnrExecution.h"
+#include "SpatialPnrReplay.h"
 #include "SpatialPnrRestart.h"
 
 #include "llvm/ADT/DenseSet.h"
@@ -172,6 +173,8 @@ llvm::StringRef spelling(InternalSpatialPnrGenerationReason reason) {
     return "candidate_finalization";
   case InternalSpatialPnrGenerationReason::AccountingOverflow:
     return "accounting_overflow";
+  case InternalSpatialPnrGenerationReason::ReplayMismatch:
+    return "replay_mismatch";
   }
   llvm_unreachable("unknown Spatial restart termination owner");
 }
@@ -693,7 +696,8 @@ SpatialPnrGenerationOutcome spatialCorrectionBundleFailure(llvm::Error error) {
 SpatialPnrGenerationOutcome
 runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
                             llvm::ThreadPoolInterface *invocationWorkers,
-                            SpatialCorrectionInvocationTrace &trace) {
+                            SpatialCorrectionInvocationTrace &trace,
+                            SpatialPnrReplayPublications &publications) {
   const ExecutionResourceTracker resources;
   SpatialPnrGenerationAccounting accounting;
   if (inputs.maximumCandidatePublications &&
@@ -713,6 +717,9 @@ runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
   if (inputs.executionControl.stopRequested())
     return interruptedOutcome(SpatialPnrInterruptionStage::InputAdmission,
                               std::nullopt, accounting, {}, {}, resources);
+  if (inputs.replayExpectation)
+    if (auto failure = checkSpatialPnrReplayInvocation(inputs))
+      return std::move(*failure);
 
   const auto &search = inputs.config.policy().search;
   const auto *policy = search.correctionPolicy();
@@ -802,7 +809,8 @@ runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
   };
   auto preflight = freezeSpatialPnrRestarts(inputs);
   if (std::holds_alternative<SpatialPnrInterruptionStage>(preflight) ||
-      (replay && inputs.executionControl.stopRequested()))
+      ((replay || inputs.replayExpectation) &&
+       inputs.executionControl.stopRequested()))
     return beforeRestartsInterrupted();
   const auto endBeforeRestarts =
       [&](SpatialPnrGenerationOutcome outcome) -> SpatialPnrGenerationOutcome {
@@ -842,7 +850,8 @@ runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
     }
   }
   auto preRestartFailure = checkSpatialPnrPreRestart(*problem, inputs);
-  if (replay && inputs.executionControl.stopRequested())
+  if ((replay || inputs.replayExpectation) &&
+      inputs.executionControl.stopRequested())
     return beforeRestartsInterrupted();
   if (preRestartFailure)
     return endBeforeRestarts(std::move(*preRestartFailure));
@@ -877,8 +886,14 @@ runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
           "prepared Spatial seed handoff does not bind the exact frozen "
           "problem"};
   }
+  auto optionScratchBytes =
+      detail::boundSpatialAnnealingOptionScratch(*problem);
+  if (!optionScratchBytes)
+    return internal(InternalSpatialPnrGenerationReason::AccountingOverflow,
+                    accounting, optionScratchBytes.takeError());
+
   std::uint64_t correctionScratchBytes = 0;
-  std::uint64_t workerScratchReservationBytes = 0;
+  std::uint64_t workerScratchReservationBytes = *optionScratchBytes;
   std::uint64_t sharedCorrectionBytes = 0;
   std::uint64_t samplingSeed = 0;
   if (policy && executableRestartCount != 0) {
@@ -954,7 +969,9 @@ runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
   }
   const FrozenSpatialPnrProblemHandle &frozenProblem = problem;
   std::vector<SpatialRestartResult> restartResults(restartCount);
+  publications.prepare(restartCount);
   const auto finalizeRestart = [&](SpatialRestartResult &restart,
+                                   std::uint32_t ordinal,
                                    std::uint64_t *admittedPublications) {
     if (restart.disposition != SpatialRestartDisposition::Candidate)
       return;
@@ -996,10 +1013,8 @@ runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
     }
     restart.finalized.emplace(SpatialFinalizedRestart{
         finalized->reference(), summarizeCandidate(*restart.candidate)});
-    if (inputs.observePublication)
-      inputs.observePublication(restart.finalized->reference,
-                                restart.finalized->summary.objective,
-                                std::chrono::steady_clock::now());
+    publications.notify(ordinal, restart.finalized->reference,
+                        restart.finalized->summary.objective);
     restart.candidate.reset();
   };
   std::atomic_uint32_t resultPrefixEnd{restartCount};
@@ -1058,7 +1073,7 @@ runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
                : runSpatialRestart(frozenProblem, attempt, control,
                                    std::move(handoff));
     if (!firstVerifiedCandidate && !inputs.maximumCandidatePublications) {
-      finalizeRestart(result, nullptr);
+      finalizeRestart(result, attempt, nullptr);
       restartResults[attempt] = std::move(result);
       return;
     }
@@ -1069,10 +1084,11 @@ runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
     completedRestarts[attempt] = 1;
     while (nextPublicationOrdinal < resultPrefixEnd.load() &&
            completedRestarts[nextPublicationOrdinal]) {
-      SpatialRestartResult &ready = restartResults[nextPublicationOrdinal++];
+      const std::uint32_t ordinal = nextPublicationOrdinal++;
+      SpatialRestartResult &ready = restartResults[ordinal];
       if (!inputs.maximumCandidatePublications ||
           admittedPublications < *inputs.maximumCandidatePublications)
-        finalizeRestart(ready, &admittedPublications);
+        finalizeRestart(ready, ordinal, &admittedPublications);
       if (firstVerifiedCandidate &&
           (ready.finalized ||
            ready.disposition == SpatialRestartDisposition::ProvenInfeasible)) {
@@ -1086,18 +1102,24 @@ runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
       (!replay || replaySlots.front().has_value());
   std::uint32_t firstPendingRestart = 0;
   const auto reserveWithBuiltinScratch = [&](std::uint64_t builtinBytes) {
-    return correctionScratchBytes +
-           std::min(builtinBytes, std::numeric_limits<std::uint64_t>::max() -
-                                      correctionScratchBytes);
+    const auto reserved =
+        llvm::checkedAddUnsigned(builtinBytes, correctionScratchBytes);
+    return reserved ? llvm::checkedAddUnsigned(*reserved, *optionScratchBytes)
+                    : std::nullopt;
   };
   if (calibrateWorkerMemory) {
     runRestart(0);
-    // Only the ordinary executor and tail supply the builtin estimate.
-    // The observation, trace and incumbent reservation was computed above.
+    // The option allowance covers allocations outside the retained scratch,
+    // even when restart zero returns before preparing its search or tail.
     const auto &restart = restartResults.front();
-    workerScratchReservationBytes = reserveWithBuiltinScratch(
-        policy ? restart.workerScratchRetainedBytes
-               : restart.workerScratchReservationBytes);
+    const auto builtinBytes = policy ? restart.workerScratchRetainedBytes
+                                     : restart.workerScratchReservationBytes;
+    const auto reserved = reserveWithBuiltinScratch(builtinBytes);
+    if (!reserved)
+      return internal(InternalSpatialPnrGenerationReason::AccountingOverflow,
+                      accounting,
+                      "Spatial worker scratch reservation overflows u64");
+    workerScratchReservationBytes = *reserved;
     firstPendingRestart = 1;
   }
   detail::SpatialPnrWorkerAllocation workerAllocation =
@@ -1124,7 +1146,9 @@ runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
   });
 
   const auto keepStartingRestarts = [&] {
-    return (!scorer && !replay) || !inputs.executionControl.stopRequested();
+    return (!scorer && !replay && !inputs.replayExpectation &&
+            !search.spatialAnnealingOptions()) ||
+           !inputs.executionControl.stopRequested();
   };
   if (executableRestartCount == 0) {
     firstPendingRestart = restartCount;
@@ -1197,9 +1221,15 @@ runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
     workerAllocation.maximumObservedWorkerScratchBytes =
         std::max(workerAllocation.maximumObservedWorkerScratchBytes,
                  restart.workerScratchRetainedBytes);
-  if (!scorer && !executionBudget.memoryBytes)
-    workerAllocation.workerScratchReservationBytes = reserveWithBuiltinScratch(
+  if (!scorer && !executionBudget.memoryBytes) {
+    const auto reserved = reserveWithBuiltinScratch(
         workerAllocation.maximumObservedWorkerScratchBytes);
+    if (!reserved)
+      return internal(InternalSpatialPnrGenerationReason::AccountingOverflow,
+                      accounting,
+                      "Spatial worker scratch reservation overflows u64");
+    workerAllocation.workerScratchReservationBytes = *reserved;
+  }
 
   std::vector<ArtifactRootReference> candidates;
   bool semanticLimitReached = false;
@@ -1209,8 +1239,12 @@ runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
   const SpatialRestartResult *semanticLimitRepresentative = nullptr;
   const SpatialRestartResult *interruptedRepresentative = nullptr;
   std::optional<std::uint32_t> interruptedOrdinal;
+  std::optional<SpatialPnrGenerationAccounting> formalAccounting;
   llvm::Error accountingErrors = llvm::Error::success();
   for (const auto indexedRestart : llvm::enumerate(restartResults)) {
+    // Preserve the canonical work before adding any speculative suffix rows.
+    if (indexedRestart.index() == resultRestartCount)
+      formalAccounting = accounting;
     SpatialRestartResult &restart = indexedRestart.value();
     if (restart.disposition == SpatialRestartDisposition::Omitted)
       continue;
@@ -1290,7 +1324,7 @@ runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
         interruptedOrdinal, accounting, std::move(published), resultRestarts,
         resources, &frozenProblem->objectiveProgram());
   };
-  if (replay &&
+  if ((replay || inputs.replayExpectation) &&
       (interruptedRepresentative || inputs.executionControl.stopRequested()))
     return replayInterrupted();
 
@@ -1374,7 +1408,8 @@ runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
           std::move(restart.graphBoundaryEndpointHall),
           hasGraphBoundaryHall
               ? SpatialPnrInfeasibilityProofKind::GraphBoundaryEndpointHall
-              : SpatialPnrInfeasibilityProofKind::InitializerRelation});
+              : SpatialPnrInfeasibilityProofKind::InitializerRelation,
+          std::nullopt, formalAccounting});
     }
     case SpatialRestartDisposition::Incomplete:
     case SpatialRestartDisposition::UnplacedRealizations:
@@ -1425,7 +1460,7 @@ runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
         : semanticLimitReached
             ? PnrGenerationTermination::SemanticLimitReached
             : PnrGenerationTermination::FixedAttemptsCompleted,
-        accounting, std::nullopt, terminationCause});
+        accounting, std::nullopt, terminationCause, formalAccounting});
   }
   if (llvm::none_of(resultRestarts,
                     [](const SpatialRestartResult &restart) {
@@ -1473,7 +1508,12 @@ SpatialPnrGenerationOutcome
 generateSpatialMappingsImpl(const SpatialPnrGenerationInputs &inputs,
                             llvm::ThreadPoolInterface *workers) {
   SpatialCorrectionInvocationTrace trace;
-  auto outcome = runSpatialMappingInvocation(inputs, workers, trace);
+  SpatialPnrReplayPublications publications(inputs);
+  auto outcome =
+      runSpatialMappingInvocation(inputs, workers, trace, publications);
+  if (inputs.replayExpectation)
+    return finishSpatialPnrReplay(inputs.replayExpectation->result,
+                                  std::move(outcome), publications);
   return finishSpatialCorrectionInvocation(inputs, std::move(outcome),
                                            std::move(trace));
 }

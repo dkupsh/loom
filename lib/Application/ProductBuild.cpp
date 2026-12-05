@@ -581,10 +581,10 @@ prepareProductTarget(const ProductBuildOptions &options) {
     config.dse.systemPnr.search.completionGoal =
         ResolvedPnrCompletionGoal::FirstVerifiedCandidate;
   }
-  auto publishedConfig = (*workspace)
-                             ->artifacts()
-                             .put(ResolvedConfig::artifactSchema,
-                                  canonicalResolvedConfigBytes(config));
+  auto publishedConfig =
+      (*workspace)
+          ->artifacts()
+          .put(config.artifactSchema(), canonicalResolvedConfigBytes(config));
   if (!publishedConfig)
     return publishedConfig.takeError();
   if (*publishedConfig != resolvedConfigIdentity(config))

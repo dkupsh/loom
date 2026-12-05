@@ -1,6 +1,7 @@
 #ifndef LOOM_PNR_INITIALIZERRELATIONSOLVER_H
 #define LOOM_PNR_INITIALIZERRELATIONSOLVER_H
 
+#include "Common/ExecutionControl.h"
 #include "PnR/DeterministicSearchProtocol.h"
 #include "PnR/PnrIndex.h"
 #include "PnR/SpatialPnrWorkLedger.h"
@@ -83,6 +84,8 @@ public:
   }
   PnrIndex projectedValue(const InitializerRelationMember &member,
                           PnrIndex localChoice) const {
+    if (!borrowedProjections_.empty())
+      return borrowedProjections_[member.projectedValueOffset][localChoice];
     return projectedValues_[member.projectedValueOffset + localChoice];
   }
   llvm::ArrayRef<std::uint64_t>
@@ -104,6 +107,28 @@ public:
   llvm::Error verifyChoices(llvm::ArrayRef<PnrIndex> choices) const;
 
 private:
+  friend class InitializerRelationSolver;
+
+  struct BorrowedMember final {
+    PnrIndex decision;
+    llvm::ArrayRef<PnrIndex> projectedValues;
+    std::uint64_t demand = 1;
+  };
+  struct BorrowedRelation final {
+    InitializerRelationKind kind;
+    std::vector<BorrowedMember> members;
+    std::vector<std::uint64_t> valueCapacities;
+  };
+  template <typename RelationInput>
+  static llvm::Expected<InitializerRelationModel>
+  createWithProjections(llvm::ArrayRef<PnrIndex> decisionChoiceCounts,
+                        llvm::ArrayRef<RelationInput> relations);
+  static llvm::Expected<InitializerRelationModel>
+  createBorrowing(std::vector<PnrIndex> decisionChoiceCounts,
+                  std::vector<BorrowedRelation> relations);
+  llvm::ArrayRef<PnrIndex>
+  projectedValues(const InitializerRelationMember &member) const;
+
   std::vector<PnrIndex> decisionChoiceOffsets_;
   std::vector<InitializerRelationRecord> relations_;
   std::vector<InitializerRelationMember> relationMembers_;
@@ -111,6 +136,7 @@ private:
   std::vector<std::uint64_t> valueCapacities_;
   std::vector<PnrIndex> decisionRelationOffsets_;
   std::vector<PnrIndex> decisionRelations_;
+  std::vector<llvm::ArrayRef<PnrIndex>> borrowedProjections_;
 };
 
 enum class InitializerRelationSolveFailureKind : std::uint8_t {
@@ -150,6 +176,25 @@ private:
   InitializerRelationSolveFailureKind kind_;
   std::string message_;
   std::optional<InitializerRelationHallWitness> hallWitness_;
+};
+
+class InitializerRelationInterrupted final
+    : public llvm::ErrorInfo<InitializerRelationInterrupted> {
+public:
+  static char ID;
+  void log(llvm::raw_ostream &stream) const override;
+  std::error_code convertToErrorCode() const override;
+};
+
+enum class InitializerChoicePreference : std::uint8_t { First, Last };
+
+struct InitializerChoiceOrdering final {
+  // A full placement ordering also makes these decisions precede attachments.
+  llvm::ArrayRef<std::vector<PnrIndex>> placementOrders = {};
+  llvm::ArrayRef<PnrIndex> preferredChoices = {};
+  InitializerChoicePreference preference = InitializerChoicePreference::First;
+  DeterministicPnrRandomStream *stream = nullptr;
+  bool lazyAttachments = false;
 };
 
 struct InitializerRelationSolveResult final {
@@ -212,6 +257,34 @@ public:
       DeterministicPnrRandomStream &diversificationStream,
       llvm::function_ref<llvm::Expected<bool>(llvm::ArrayRef<PnrIndex>)>
           validateCompleteAssignment);
+
+  llvm::Expected<InitializerRelationSolveResult>
+  solveWithOrdering(std::uint64_t assignmentLimit,
+                    const InitializerChoiceOrdering &ordering,
+                    ExecutionControlView executionControl,
+                    llvm::ArrayRef<PnrIndex> fixedChoices = {});
+
+  llvm::Expected<InitializerRelationSolveResult> solveReleasedWithCurrentLast(
+      std::uint64_t assignmentLimit, llvm::ArrayRef<PnrIndex> currentChoices,
+      llvm::ArrayRef<PnrIndex> releasedDecisions,
+      llvm::function_ref<bool(PnrIndex)> includeRelation,
+      ExecutionControlView executionControl);
+
+  static llvm::Expected<InitializerRelationSolveResult>
+  solveReleasedWithCurrentLast(
+      const InitializerRelationModel &model, std::uint64_t assignmentLimit,
+      llvm::ArrayRef<PnrIndex> currentChoices,
+      llvm::ArrayRef<PnrIndex> releasedDecisions,
+      llvm::function_ref<bool(PnrIndex)> includeRelation,
+      ExecutionControlView executionControl);
+
+  /// Storage for one reduced solve with at most releaseLimit movable decisions
+  /// from the given consecutive decisions of the frozen model.
+  static std::optional<std::uint64_t> releasedChoiceScratchBound(
+      const InitializerRelationModel &model, PnrIndex firstReleaseDecision,
+      PnrIndex endReleaseDecision, std::uint64_t releaseLimit,
+      std::uint64_t assignmentLimit,
+      llvm::function_ref<bool(PnrIndex)> includeRelation);
 
   std::uint64_t assignmentAttempts() const { return assignmentAttempts_; }
   std::size_t retainedStorageBytes() const;
@@ -309,22 +382,23 @@ private:
   bool propagate();
   llvm::Expected<SearchResult>
   search(std::uint64_t assignmentLimit,
-         DeterministicPnrRandomStream *diversificationStream,
-         llvm::ArrayRef<PnrIndex> preferredChoices,
+         const InitializerChoiceOrdering &ordering,
+         ExecutionControlView executionControl,
          llvm::function_ref<llvm::Expected<bool>(llvm::ArrayRef<PnrIndex>)>
              validateCompleteAssignment);
   llvm::ArrayRef<PnrIndex>
-  buildChoiceOrder(PnrIndex decision,
-                   DeterministicPnrRandomStream *diversificationStream,
-                   llvm::ArrayRef<PnrIndex> preferredChoices);
+  buildChoiceOrder(PnrIndex decision, const InitializerChoiceOrdering &ordering,
+                   bool lazy);
   void rollback(std::size_t journalMark);
   PnrIndex soleChoice(PnrIndex decision) const;
   llvm::Expected<InitializerRelationSolveResult>
   solve(std::uint64_t assignmentLimit,
-        DeterministicPnrRandomStream *diversificationStream,
-        llvm::ArrayRef<PnrIndex> preferredChoices,
+        const InitializerChoiceOrdering &ordering,
+        ExecutionControlView executionControl,
+        llvm::ArrayRef<PnrIndex> fixedChoices,
         llvm::function_ref<llvm::Expected<bool>(llvm::ArrayRef<PnrIndex>)>
-            validateCompleteAssignment);
+            validateCompleteAssignment,
+        bool fixedRoot = false);
   llvm::Expected<InitializerRelationSolveResult>
   solveCanonicalWithFixedAndPreferredChoices(
       std::uint64_t assignmentLimit, llvm::ArrayRef<PnrIndex> fixedChoices,
@@ -338,6 +412,18 @@ private:
       llvm::function_ref<llvm::Expected<bool>(llvm::ArrayRef<PnrIndex>)>
           validateCompleteAssignment,
       llvm::function_ref<bool(PnrIndex)> checkBoundSubset);
+
+  static llvm::Expected<InitializerRelationSolveResult> solveReleasedChoices(
+      const InitializerRelationModel &model,
+      llvm::ArrayRef<PnrIndex> decisionChoiceOffsets,
+      SpatialPnrWorkLedgerView workLedger, std::uint64_t &assignmentAttempts,
+      std::uint64_t assignmentLimit, llvm::ArrayRef<PnrIndex> fixedChoices,
+      llvm::ArrayRef<PnrIndex> releasedDecisions,
+      llvm::function_ref<llvm::Expected<bool>(llvm::ArrayRef<PnrIndex>)>
+          validateCompleteAssignment,
+      llvm::function_ref<bool(PnrIndex)> checkBoundSubset,
+      llvm::function_ref<bool(PnrIndex)> includeRelation,
+      ExecutionControlView executionControl);
 
   const InitializerRelationModel *model_ = nullptr;
   std::vector<PnrIndex> decisionChoiceOffsets_;

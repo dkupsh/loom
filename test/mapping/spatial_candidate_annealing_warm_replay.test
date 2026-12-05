@@ -1,1 +1,9 @@
 # RUN: %loom-spatial-candidate-workflow-test annealing-warm-replay
+# RUN: %loom-spatial-candidate-workflow-test annealing-direct-warm-replay
+
+# RUN: env LOOM_VERBOSE_LEVEL=1 %loom-spatial-candidate-workflow-test annealing-direct-extended-warm-replay 2>&1 | FileCheck %s
+
+# CHECK: extended replay reduced grant
+# CHECK: "memory_calibrated":true{{.*}}"memory_limited_worker_count":2,{{.*}}"statistics_kind":"spatial_pnr_execution"{{.*}}"worker_count":2
+# CHECK: extended replay undersized grant
+# CHECK: "memory_budget_bytes":1,{{.*}}"memory_calibrated":true{{.*}}"memory_limited_worker_count":1,{{.*}}"statistics_kind":"spatial_pnr_execution"{{.*}}"worker_count":1

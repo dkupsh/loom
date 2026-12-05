@@ -44,7 +44,7 @@ ModelParameterBundle root of the selected policy, or under replay the
   SpatialCorrectionTrace that names it
 ```
 
-The builtin Spatial annealing descriptor applies when replaying the
+The baseline builtin Spatial annealing descriptor `loom.spatial_pnr.annealing 2.0` applies when replaying the
 annealing counterpart.
 
 The correction descriptor owns the following behaviors:

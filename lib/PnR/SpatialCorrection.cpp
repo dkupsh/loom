@@ -279,9 +279,12 @@ llvm::Expected<SpatialCorrectionStep> SpatialCorrectionRun::apply(
     return SpatialCorrectionStep{Resolution::Refusal, Outcome::NotProbed, {}};
   }
 
+  constexpr auto context = SpatialActionExecutionContext::LearnedCorrection;
   auto probe = mutation.resolution == Resolution::Move
-                   ? executor_.probe(*candidate_, mutation.actions.front())
-                   : executor_.probeBatch(*candidate_, mutation.actions);
+                   ? executor_.probe(*candidate_, mutation.actions.front(),
+                                     context)
+                   : executor_.probeBatch(*candidate_, mutation.actions,
+                                          context);
   if (!probe) {
     Outcome outcome = Outcome::Internal;
     auto unhandled = llvm::handleErrors(

@@ -1,5 +1,7 @@
 #include "DSE/FuReverseSynthesisWorkflow.h"
 
+#include "DSE/SpatialPnrConfig.h"
+
 #include "Common/ArtifactStore.h"
 #include "Common/BlobStore.h"
 #include "DSE/FuReverseSynthesis.h"
@@ -161,8 +163,7 @@ buildFuReverseSynthesisCandidateWorkflow(
       ::loom::mapping::projectResolvedTechMappingConfigView(baseConfig);
   if (!techConfig)
     return techConfig.takeError();
-  auto spatialConfig =
-      ::loom::pnr::projectResolvedSpatialPnrConfigView(baseConfig);
+  auto spatialConfig = projectDseSpatialPnrConfigView(baseConfig);
   if (!spatialConfig)
     return spatialConfig.takeError();
   auto systemConfig =

@@ -77,7 +77,8 @@ llvm::Error
 SpatialNetRouterScratch::prepare(const FrozenSpatialPnrProblem &problem,
                                  SpatialPnrWorkLedgerView workLedger) {
   if (llvm::Error error = endpointSearch_.prepare(
-          endpointRoutingGraphView(problem.routing().topology()), workLedger))
+          endpointRoutingGraphView(problem.routing().topology()), workLedger,
+          usesSequentialSpatialRouting(problem.config().policy().search)))
     return error;
 
   const std::size_t endpointCount = problem.routing().routingEndpoints().size();
@@ -420,9 +421,10 @@ llvm::Error SpatialNetRouterScratch::collectTargetFrontier(
   return llvm::Error::success();
 }
 
-llvm::Error
-SpatialNetRouterScratch::addPathClaims(const FrozenSpatialRoutingGraph &routing,
-                                       llvm::ArrayRef<PnrIndex> forwardArcs) {
+llvm::Error SpatialNetRouterScratch::addPathClaims(
+    const FrozenSpatialRoutingGraph &routing,
+    llvm::ArrayRef<PnrIndex> forwardArcs,
+    llvm::MutableArrayRef<std::uint64_t> usage) {
   for (PnrIndex arc : forwardArcs) {
     if (arc >= routing.routingArcs().size())
       return netRouterError("selected path arc is out of range");
@@ -434,7 +436,17 @@ SpatialNetRouterScratch::addPathClaims(const FrozenSpatialRoutingGraph &routing,
              record.routeClaimOffset, record.routeClaimCount)) {
       if (claim >= routing.routeClaims().size())
         return netRouterError("selected path claim is out of range");
-      prospectiveClaimBits_[claim / 64] |= std::uint64_t{1} << (claim % 64);
+      auto &word = prospectiveClaimBits_[claim / 64];
+      const auto bit = std::uint64_t{1} << (claim % 64);
+      if (!usage.empty() && (word & bit) == 0) {
+        const auto &demand = routing.routeClaims()[claim];
+        if (demand.capacityDimension >= usage.size() ||
+            demand.amount > std::numeric_limits<std::uint64_t>::max() -
+                                usage[demand.capacityDimension])
+          return netRouterError("route capacity reservation is out of range");
+        usage[demand.capacityDimension] += demand.amount;
+      }
+      word |= bit;
     }
   }
   return llvm::Error::success();
@@ -588,23 +600,8 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::routeRootedSubtree(
   const RouteTreeState &tree = candidate.routeTree(logicalNet);
   if (!tree.isRouted() || net.sinkCount > unresolvedSinks_.size())
     return netRouterError("RootedSubtree requires a complete current route");
-  const auto source = tree.sourceEndpoint();
-  const auto rootSlot = tree.findNode(rootEndpoint);
-  if (!source || !rootSlot || rootEndpoint == *source)
-    return netRouterError("subtree root is absent or names the source root");
-
-  beginEndpointMarks();
-  subtreeWorklist_.push_back(*rootSlot);
-  for (std::size_t cursor = 0; cursor < subtreeWorklist_.size(); ++cursor) {
-    const PnrIndex slot = subtreeWorklist_[cursor];
-    if (slot >= tree.nodeStorage().size() || !tree.node(slot).isActive())
-      return netRouterError("subtree contains an inactive RouteTree node");
-    const RouteTreeNode &node = tree.node(slot);
-    endpointMarks_[node.endpoint] = endpointMarkEpoch_;
-    for (PnrIndex child = node.firstChild; child != getInvalidPnrIndex();
-         child = tree.node(child).nextSibling)
-      subtreeWorklist_.push_back(child);
-  }
+  if (llvm::Error error = markSubtree(tree, rootEndpoint))
+    return error;
 
   std::fill(unresolvedSinks_.begin(), unresolvedSinks_.begin() + net.sinkCount,
             0);
@@ -623,6 +620,29 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::routeRootedSubtree(
     return std::move(error);
   return routeSelectedSinks(move, candidate, costs, logicalNet,
                             endpointExpansionLimit, cut);
+}
+
+llvm::Error SpatialNetRouterScratch::markSubtree(const RouteTreeState &tree,
+                                                 PnrIndex rootEndpoint) {
+  const auto source = tree.sourceEndpoint();
+  const auto rootSlot = tree.findNode(rootEndpoint);
+  if (!source || !rootSlot || rootEndpoint == *source)
+    return netRouterError("subtree root is absent or names the source root");
+
+  beginEndpointMarks();
+  subtreeWorklist_.push_back(*rootSlot);
+  for (std::size_t cursor = 0; cursor < subtreeWorklist_.size(); ++cursor) {
+    const PnrIndex slot = subtreeWorklist_[cursor];
+    if (slot >= tree.nodeStorage().size() || !tree.node(slot).isActive())
+      return netRouterError("subtree contains an inactive RouteTree node");
+    const RouteTreeNode &node = tree.node(slot);
+    endpointMarks_[node.endpoint] = endpointMarkEpoch_;
+    for (PnrIndex child = node.firstChild; child != getInvalidPnrIndex();
+         child = tree.node(child).nextSibling)
+      subtreeWorklist_.push_back(child);
+  }
+
+  return llvm::Error::success();
 }
 
 llvm::Expected<RouteCost> SpatialNetRouterScratch::routeSinkSet(
@@ -675,11 +695,12 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::routeSelectedSinks(
     SpatialRouteCostState &costs, PnrIndex logicalNet,
     std::uint64_t endpointExpansionLimit,
     std::optional<SpatialTraversalRouteCut> cut,
-    llvm::ArrayRef<PnrIndex> omittedTraversals) {
+    llvm::ArrayRef<PnrIndex> omittedTraversals,
+    std::optional<llvm::MutableArrayRef<std::uint64_t>> capacityUsage) {
   NoRouteEvidence evidence;
   auto route = searchSelectedSinks(move, candidate, costs, logicalNet,
                                    endpointExpansionLimit, cut,
-                                   omittedTraversals, evidence);
+                                   omittedTraversals, evidence, capacityUsage);
   if (route)
     return route;
   // Only an unreachable query from the empty tree under fixed constraints
@@ -710,7 +731,9 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::routeSelectedSinks(
           reason = "within the finite route-cost range";
           break;
         case EndpointRouteSearchFailureKind::Unreachable:
-          reason = dependence;
+          reason = failure->rejectedCapacityExtension()
+                       ? "under residual capacity constraints"
+                       : dependence;
           break;
         case EndpointRouteSearchFailureKind::Invalid:
         case EndpointRouteSearchFailureKind::ArithmeticOverflow:
@@ -735,7 +758,8 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::searchSelectedSinks(
     SpatialRouteCostState &costs, PnrIndex logicalNet,
     std::uint64_t endpointExpansionLimit,
     std::optional<SpatialTraversalRouteCut> cut,
-    llvm::ArrayRef<PnrIndex> omittedTraversals, NoRouteEvidence &evidence) {
+    llvm::ArrayRef<PnrIndex> omittedTraversals, NoRouteEvidence &evidence,
+    std::optional<llvm::MutableArrayRef<std::uint64_t>> capacityUsage) {
   if (endpointExpansionLimit == 0)
     return netRouterError("endpoint expansion limit must be positive");
   const FrozenSpatialLogicalNet &net =
@@ -759,12 +783,14 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::searchSelectedSinks(
       eligibility->traversalBits;
   if (llvm::Error error = collectCurrentClaims(candidate.routeTree(logicalNet)))
     return std::move(error);
-  if (llvm::Error error =
-          costs.updateSelectedLogicalNetClaims(prospectiveClaimBits_))
-    return std::move(error);
-  if (llvm::Error error =
-          updateCurrentTagUses(candidate.routeTree(logicalNet), costs))
-    return std::move(error);
+  if (!capacityUsage) {
+    if (llvm::Error error =
+            costs.updateSelectedLogicalNetClaims(prospectiveClaimBits_))
+      return error;
+    if (llvm::Error error =
+            updateCurrentTagUses(candidate.routeTree(logicalNet), costs))
+      return error;
+  }
 
   PnrIndex unresolvedCount = 0;
   for (PnrIndex sink = 0; sink < net.sinkCount; ++sink)
@@ -781,6 +807,10 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::searchSelectedSinks(
   RouteCost totalCost = 0;
   const PnrIndex source = candidate.logicalNetSourceEndpoint(logicalNet);
   const FrozenSpatialRoutingGraph &routing = candidate.problem().routing();
+  const auto claimRanks = capacityUsage
+                              ? candidate.endpointRouteCapacity(logicalNet)
+                                    .buildCanonicalClaimRanks()
+                              : std::vector<PnrIndex>();
   while (unresolvedCount != 0) {
     const RouteTreeState &tree = candidate.routeTree(logicalNet);
     for (PnrIndex sink = 0; sink < net.sinkCount; ++sink) {
@@ -908,6 +938,8 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::searchSelectedSinks(
         requiresBufferedTraversal
             ? llvm::ArrayRef<std::uint64_t>(bufferedTraversalBits_)
             : llvm::ArrayRef<std::uint64_t>();
+    // Constraint eligibility starts from the frozen active traversal mask
+    // used to size the Sequential worker's query storage.
     EndpointRouteSearchRequest routeRequest;
     routeRequest.sourceEndpoints = sourceEndpoints_;
     routeRequest.sourceReplicationGroups = sourceReplicationGroups_;
@@ -948,6 +980,12 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::searchSelectedSinks(
     routeRequest.requiredTimingQuanta =
         routing.requiredCombinationalDelayQuanta();
     routeRequest.timingCriticality = timing->structuralCriticality;
+    if (capacityUsage) {
+      routeRequest.capacity = candidate.endpointRouteCapacity(logicalNet);
+      routeRequest.capacity->usage = *capacityUsage;
+      routeRequest.capacity->selectedClaimBits = prospectiveClaimBits_;
+      routeRequest.capacity->canonicalClaimRanks = claimRanks;
+    }
     ++private_->endpointQueryCount;
     auto result = endpointSearch_.search(routeRequest);
     if (!result)
@@ -958,6 +996,8 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::searchSelectedSinks(
     for (auto [index, arc] : llvm::enumerate(result->forwardArcs)) {
       const PnrIndex target = routing.routingArcs()[arc].target;
       if (tree.findNode(target)) {
+        if (capacityUsage)
+          return netRouterError("sequential branch reentered its RouteTree");
         attachment = target;
         pathBegin = index + 1;
       }
@@ -1037,8 +1077,9 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::searchSelectedSinks(
           timing->structuralCriticality);
       if (!traversalCost)
         return traversalCost.takeError();
-      auto arcCost =
-          accumulateRouteCost(costs.currentArcCosts()[arc], *traversalCost);
+      const auto resourceCosts =
+          capacityUsage ? costs.lowerBoundArcCosts() : costs.currentArcCosts();
+      auto arcCost = accumulateRouteCost(resourceCosts[arc], *traversalCost);
       if (!arcCost)
         return arcCost.takeError();
       auto next = accumulateRouteCost(branchCost, *arcCost);
@@ -1100,14 +1141,18 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::searchSelectedSinks(
     if (llvm::Error error =
             move.attachRoutePath(logicalNet, attachment, branch, sink))
       return std::move(error);
-    if (llvm::Error error = addPathClaims(routing, branch))
+    if (llvm::Error error = addPathClaims(
+            routing, branch,
+            capacityUsage.value_or(llvm::MutableArrayRef<std::uint64_t>())))
       return std::move(error);
-    if (llvm::Error error =
-            costs.updateSelectedLogicalNetClaims(prospectiveClaimBits_))
-      return std::move(error);
-    if (llvm::Error error = updateTagUsesForBranch(
-            candidate.routeTree(logicalNet), costs, attachment, branch))
-      return std::move(error);
+    if (!capacityUsage) {
+      if (llvm::Error error =
+              costs.updateSelectedLogicalNetClaims(prospectiveClaimBits_))
+        return error;
+      if (llvm::Error error = updateTagUsesForBranch(
+              candidate.routeTree(logicalNet), costs, attachment, branch))
+        return error;
+    }
     unresolvedSinks_[sink] = 0;
     --unresolvedCount;
     totalCost = *nextTotal;

@@ -23,6 +23,8 @@ class SpatialMoveTransaction;
 namespace detail {
 struct SpatialTagAssignmentScratchStorage;
 struct SpatialTagAssignmentStateStorage;
+struct SequentialTagFacts;
+struct SequentialRoutingFacts;
 
 /// Provenance of the route and tag selections staged by one move.
 struct SpatialTagBatchChanges {
@@ -177,6 +179,8 @@ public:
   std::uint64_t domainResidentCapacityOveruse(PnrIndex domain) const;
   bool segmentConflicts(PnrIndex logicalNet, PnrIndex segment) const;
   bool domainValueConflicts(PnrIndex domain, const llvm::APInt &value) const;
+  std::size_t retainedStorageBytes() const;
+  llvm::Error captureSequentialFacts(detail::SequentialTagFacts &facts) const;
 
 private:
   SpatialTagAssignmentState(const SpatialTagAssignmentState &);
@@ -191,6 +195,7 @@ private:
                         llvm::ArrayRef<std::uint8_t> netReadiness) const;
   llvm::Expected<SpatialTagAssignmentSummary>
   summarizeCurrentState(bool includeDomainDetails) const;
+  friend struct detail::SequentialRoutingFacts;
   llvm::Expected<SpatialTagAssignmentDelta>
   summarizeCurrentDelta(const SpatialTagAssignmentScratch &scratch) const;
   llvm::Expected<SpatialTagAssignmentDelta>
@@ -209,7 +214,7 @@ private:
       llvm::ArrayRef<PnrIndex> touchedRoutes,
       llvm::ArrayRef<SpatialTagValueUpdate> valueUpdates,
       SpatialTagAssignmentScratch &scratch,
-      llvm::ArrayRef<std::uint8_t> netReadiness);
+      llvm::ArrayRef<std::uint8_t> netReadiness, bool useInterferenceInventory);
   void commit(SpatialTagAssignmentScratch &scratch) noexcept;
   void rollback(SpatialTagAssignmentScratch &scratch) noexcept;
 

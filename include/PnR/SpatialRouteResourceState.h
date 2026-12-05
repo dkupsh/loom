@@ -17,6 +17,7 @@ namespace loom::pnr {
 
 class SpatialCandidateState;
 class SpatialMoveTransaction;
+struct EndpointRouteCapacityView;
 
 /// Worker-local exact occupancy induced by selected RouteTrees. One dense
 /// net-by-claim refcount matrix normalizes shared prefixes and owner-defined
@@ -37,6 +38,7 @@ public:
   logicalNetRouteClaimBits(PnrIndex logicalNet) const;
   std::uint64_t capacityUsageRaw(PnrIndex capacityDimension) const;
   std::uint64_t capacityOveruseRaw(PnrIndex capacityDimension) const;
+  EndpointRouteCapacityView endpointRouteCapacity(PnrIndex logicalNet) const;
   std::uint64_t totalCapacityOveruseRaw() const {
     return totalCapacityOveruseRaw_;
   }
@@ -55,6 +57,14 @@ public:
                      llvm::ArrayRef<PnrIndex> registerFifoTransfers) const;
 
 private:
+  static llvm::Expected<SpatialRouteResourceState>
+  create(const FrozenSpatialPnrProblem &problem, bool streamNetRows);
+  llvm::Error projectVerifiedNet(PnrIndex logicalNet, PnrIndex row,
+                                 const RouteTreeState *route,
+                                 PnrIndex localTransfer);
+
+  void clearProjectedNetRow();
+  /// Reconstructs the cross-net aggregates using one transient net row.
   static llvm::Expected<SpatialRouteResourceState>
   projectVerifiedRoutes(const FrozenSpatialPnrProblem &problem,
                         llvm::ArrayRef<const RouteTreeState *> routeTrees,
@@ -87,8 +97,11 @@ private:
 
   llvm::Error applyTraversalDelta(PnrIndex logicalNet, PnrIndex traversal,
                                   PnrIndex removed, PnrIndex added);
-  llvm::Error applyClaimDelta(PnrIndex logicalNet, PnrIndex claim,
-                              PnrIndex removed, PnrIndex added);
+  llvm::Error applyTraversalDelta(PnrIndex logicalNet, PnrIndex row,
+                                  PnrIndex traversal, PnrIndex removed,
+                                  PnrIndex added);
+  llvm::Error applyClaimDelta(PnrIndex row, PnrIndex claim, PnrIndex removed,
+                              PnrIndex added);
   void revertTraversalDelta(PnrIndex logicalNet, PnrIndex traversal,
                             PnrIndex removed, PnrIndex added) noexcept;
 

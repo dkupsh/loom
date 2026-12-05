@@ -2361,10 +2361,14 @@ The bundle is an ordinary exact Artifact plan input.
 The root-complete adapter preserves the resolved completion goal. Under
 `ExhaustConfiguredWork`, it may construct an initial routed candidate for each
 prepared `T`, rank those candidates through the selected Spatial objective,
-and traverse the resulting complete quality order. Under `LearnedCorrection`
-this is the **learned ranking path**:
+and traverse the resulting complete quality order. For Annealing, the seed
+uses Greedy initialization and PathFinder closure with the exact streams and
+budgets of formal restart zero. A transferred seed is charged once by the
+restart owner. Under `LearnedCorrection` this is the **learned ranking path**:
 
-* the adapter builds the ordinal-zero builtin seed for each prepared `T`;
+* the adapter builds the ordinal-zero builtin seed for each prepared `T`,
+  using Greedy initialization and PathFinder closure; a LearnedCorrection
+  config carries no annealing options;
 * it ranks the prepared `T` by that seed's selected Spatial objective;
 * it never transfers the seed, so learned restart zero starts empty; and
 * it charges the seed as executed ranking work, as for any seed it does not
@@ -3142,6 +3146,16 @@ full retained capacity, which may reduce the admitted worker count. Registry
 the PnR correction-step work row. Kind 20 declares the same slot and trace
 output when it is registered. Registry references earlier than 3.5 are
 unsupported.
+
+Every DSE generator contract that consumes a Spatial PnR component view
+requires `loom.spatial_pnr.config.17.2`. This applies to kinds 0, 7, and 8
+and to the nested Spatial view of kind 20 once that kind is registered.
+Plan resolution rejects a node whose Spatial projection requires 17.3.
+Plan admission and generator binding adoption reject a supplied 17.3 view
+before ranking or candidate work. A 12.4 profile may supply other component
+views to DSE nodes that do not consume its Spatial PnR policy. The extended
+Annealing slot is available through direct
+[Spatial PnR](spec-pnr.md#spatial-pnr) invocation.
 
 Kind 0 (implementation semantic identity
 `loom.mapping.spatial_pnr.generator.v24`) and kind 7
@@ -5216,6 +5230,11 @@ Only these stable semantic anchors belong at this boundary:
 - Candidate Generator admission rejects a missing slot, wrong cardinality,
   incompatible contract, or unreadable Artifact/Blob closure before external
   `prepare` is entered.
+- Generator bindings and replay admit the existing Spatial 17.2 views for
+  baseline Annealing and LearnedCorrection. Plan resolution rejects a
+  Spatial-consuming node that requires 17.3, and binding adoption rejects
+  a supplied 17.3 view before candidate work. A 12.4 profile can still
+  resolve nodes that consume only other component views.
 - Equal admitted closure and local binding produce byte-identical bundles;
   `prepare`, caller execution, and `import` remain independently callable and
   expose no Job, scheduler, or process handle.

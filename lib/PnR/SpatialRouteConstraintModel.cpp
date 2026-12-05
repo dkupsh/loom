@@ -1,5 +1,7 @@
 #include "SpatialRouteConstraintModel.h"
 
+#include "llvm/ADT/bit.h"
+
 #include "Dataflow/IR/DataflowReferenceCodec.h"
 #include "Fabric/Identity/FabricRefBytes.h"
 #include "PnR/SpatialCandidateState.h"
@@ -847,6 +849,93 @@ llvm::Error SpatialRouteConstraintScratch::verifyAll(
     if (llvm::Error error = verifyRelation(candidate, relation))
       return error;
   return verifyBoundaryStreams(candidate);
+}
+
+std::pair<std::uint64_t, std::uint64_t>
+SpatialRouteConstraintModel::sequentialFactRowCounts() const {
+  std::uint64_t traversalRows = 0;
+  std::uint64_t stateRows = 0;
+  for (PnrIndex net = 0; net < traversalDomains_.size(); ++net) {
+    bool traversalOperand = false;
+    bool stateOperand = false;
+    for (PnrIndex ordinal : netRelations(net)) {
+      const auto projection = relations_[ordinal].projection;
+      traversalOperand |=
+          projection == SpatialRouteConstraintProjection::Traversal;
+      stateOperand |=
+          projection == SpatialRouteConstraintProjection::ResourceState;
+    }
+    traversalRows += traversalDomains_[net].restricted;
+    traversalRows += traversalOperand;
+    stateRows += resourceStateDomains_[net].restricted;
+    stateRows += stateOperand;
+  }
+  return {traversalRows, stateRows};
+}
+
+llvm::Error SpatialRouteConstraintScratch::captureSequentialFacts(
+    const SpatialCandidateState &candidate,
+    SequentialRouteConstraintFacts &facts) {
+  if (!problem_ || &candidate.problem() != problem_)
+    return runtimeInvalid("verification candidate belongs to another freeze");
+  const auto captureDomains =
+      [&](SpatialRouteConstraintProjection projection,
+          llvm::ArrayRef<SpatialRouteConstraintDomain> domains,
+          llvm::ArrayRef<PnrIndex> values, std::vector<std::uint64_t> &selected,
+          SequentialRouteConstraintFacts::Rows &violations) -> llvm::Error {
+    for (auto [net, domain] : llvm::enumerate(domains)) {
+      if (!domain.restricted)
+        continue;
+      if (llvm::Error error =
+              collectSelected(candidate, net, projection, selected))
+        return error;
+      clearBits(referenceBits_);
+      for (PnrIndex value : values.slice(domain.valueOffset, domain.valueCount))
+        setBit(referenceBits_, value);
+      for (auto [word, bits] : llvm::enumerate(selected))
+        bits &= ~referenceBits_[word];
+      if (llvm::any_of(selected, [](auto word) { return word != 0; }))
+        violations.emplace(net, selected);
+    }
+    return llvm::Error::success();
+  };
+  if (llvm::Error error = captureDomains(
+          SpatialRouteConstraintProjection::Traversal,
+          model_->traversalDomains_, model_->traversalDomainValues_,
+          selectedTraversalBits_, facts.traversals.domainViolations))
+    return error;
+  if (llvm::Error error = captureDomains(
+          SpatialRouteConstraintProjection::ResourceState,
+          model_->resourceStateDomains_, model_->resourceStateDomainValues_,
+          selectedResourceStateBits_, facts.resourceStates.domainViolations))
+    return error;
+
+  facts.relations.resize(model_->relations().size());
+  for (auto [identity, relation] : llvm::enumerate(model_->relations())) {
+    const auto members = model_->relationMembers(relation);
+    if (!llvm::all_of(members, [&](PnrIndex net) {
+          return candidate.netFullyReady(net);
+        }))
+      continue;
+    const bool states =
+        relation.projection == SpatialRouteConstraintProjection::ResourceState;
+    facts.relations[identity] = {members, states,
+                                 relation.kind ==
+                                     SpatialRouteConstraintRelationKind::Equal};
+    auto &operands =
+        states ? facts.resourceStates.operands : facts.traversals.operands;
+    auto &selected =
+        states ? selectedResourceStateBits_ : selectedTraversalBits_;
+    for (PnrIndex net : members) {
+      if (operands.count(net))
+        continue;
+      if (llvm::Error error =
+              collectSelected(candidate, net, relation.projection, selected))
+        return error;
+      operands.emplace(net, selected);
+    }
+  }
+  return llvm::Error::success();
 }
 
 llvm::Error SpatialRouteConstraintScratch::verifyAffected(

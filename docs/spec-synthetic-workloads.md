@@ -230,6 +230,12 @@ Manifests retain the generator identity under which they were produced.
 Every generator version must satisfy the domain, witness, and real-workload
 coverage requirements.
 
+The release contract is `loom.synthetic_workload.generator 1.0`. During
+implementation, each provisional generator uses a distinct `1.0-pre.N`
+identity. Once frontend and corpus release validation is complete, assign the
+release identity consistently and regenerate its deterministic generation and
+admission evidence.
+
 Each generator version fixes
 the oracle profile and the compiler and frontend revisions that admission
 and size retries compile with, so the same identity always produces

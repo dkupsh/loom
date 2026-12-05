@@ -127,6 +127,8 @@ struct GeneratedSpatialMappings final {
   SpatialPnrGenerationAccounting accounting;
   std::optional<ArtifactRootReference> correctionTrace = std::nullopt;
   std::optional<mapping_debug::ClosureStatus> terminationCause = std::nullopt;
+  /// Present when actual accounting also includes speculative restarts.
+  std::optional<SpatialPnrGenerationAccounting> formalAccounting = std::nullopt;
 };
 
 /// Exact graph-boundary all-different deficit observed before Spatial search.
@@ -165,6 +167,8 @@ struct ProvenInfeasibleSpatialMapping final {
       graphBoundaryEndpointHall = std::nullopt;
   SpatialPnrInfeasibilityProofKind proofKind;
   std::optional<ArtifactRootReference> correctionTrace = std::nullopt;
+  /// Present when actual accounting also includes speculative restarts.
+  std::optional<SpatialPnrGenerationAccounting> formalAccounting = std::nullopt;
 };
 
 enum class IncompleteSpatialPnrGenerationReason : std::uint8_t {
@@ -279,6 +283,7 @@ enum class InternalSpatialPnrGenerationReason : std::uint8_t {
   CandidateFinalization,
   AccountingOverflow,
   Correction,
+  ReplayMismatch,
 };
 
 enum class SpatialPnrExecutionAbort {
@@ -300,6 +305,41 @@ using SpatialPnrGenerationOutcome =
                  InterruptedSpatialPnrGeneration,
                  UnsupportedSpatialPnrGeneration, InvalidSpatialPnrGeneration,
                  InternalSpatialPnrGeneration>;
+
+/// Exact semantic inputs to one builtin Spatial annealing invocation.
+struct SpatialPnrReplayInvocation final {
+  ArtifactRootReference dataflow;
+  ArtifactRootReference techMapping;
+  ArtifactRootReference fabric;
+  ArtifactRootReference constraints;
+  std::string configDescriptor;
+  std::vector<std::uint8_t> configBytes;
+  ComponentViewDigest configDigest;
+  std::string annealingDescriptor;
+  std::string freezeDescriptor;
+  std::string timingDescriptor;
+  ComponentViewDigest timingDigest;
+  std::string objectiveRegistry;
+  SchemaVersion objectiveRegistryVersion;
+  std::string solverBuild;
+  std::vector<DeterministicWorkBudgetEntry> workLimits;
+  std::optional<std::uint64_t> maximumCandidatePublications;
+};
+
+struct SpatialPnrReplayResult final {
+  std::vector<ArtifactRootReference> candidates;
+  std::variant<PnrGenerationTermination, SpatialPnrInfeasibilityProofKind,
+               IncompleteSpatialPnrGenerationReason,
+               UnsupportedSpatialPnrGenerationReason>
+      outcome;
+  SpatialPnrGenerationAccounting formalAccounting;
+  std::optional<mapping_debug::ClosureStatus> terminationCause = std::nullopt;
+};
+
+struct SpatialPnrReplayExpectation final {
+  SpatialPnrReplayInvocation invocation;
+  SpatialPnrReplayResult result;
+};
 
 struct SpatialPnrCorrectionInputs;
 
@@ -336,7 +376,18 @@ struct SpatialPnrGenerationInputs final {
   SpatialPathFinderSeedHandoffHandle preparedCanonicalSeed = nullptr;
   const SpatialPnrCorrectionInputs *correction = nullptr;
   SpatialPnrPublicationObserver observePublication = {};
+  /// Checks exact builtin annealing replay before delivering any publication
+  /// callbacks. Learned correction uses its correction trace entry point.
+  const SpatialPnrReplayExpectation *replayExpectation = nullptr;
 };
+
+SpatialPnrReplayInvocation
+describeSpatialPnrReplayInvocation(const SpatialPnrGenerationInputs &inputs);
+
+/// Projects a replayable outcome and its canonical formal work. Interrupted,
+/// invalid, and internal outcomes cannot supply a replay expectation.
+std::optional<SpatialPnrReplayResult>
+describeSpatialPnrReplayResult(const SpatialPnrGenerationOutcome &outcome);
 
 /// Runs the fixed canonical Spatial restart sequence for one exact D/T/F/C/K
 /// invocation. Only independently finalized Mapping references enter the

@@ -25,6 +25,8 @@ class SpatialCandidateTopologyPreference final {
 public:
   static llvm::Expected<SpatialCandidateTopologyPreference>
   create(const FrozenSpatialPnrProblem &problem);
+  static std::optional<std::uint64_t>
+  scratchBound(const FrozenSpatialPnrProblem &problem);
 
   llvm::Expected<SpatialCandidateTopologyScores>
   scoreChoices(PnrIndex root, llvm::ArrayRef<PnrIndex> choicePlacements,

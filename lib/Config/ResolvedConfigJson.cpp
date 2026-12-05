@@ -115,6 +115,51 @@ void addAnnealingSearchJson(llvm::json::Object &json,
        search.annealing.proposalsPerMovableDecision}};
 }
 
+llvm::json::Object
+annealingOptionsJson(const loom::ResolvedSpatialAnnealingOptions &options) {
+  llvm::json::Object placement{{"kind", "greedy"}};
+  if (const auto *force = std::get_if<loom::SpatialForceDirectedPlacement>(
+          &options.initialPlacement))
+    placement =
+        llvm::json::Object{{"kind", "force_directed"},
+                           {"force_iterations", force->forceIterations}};
+  else if (std::holds_alternative<loom::SpatialRandomPlacement>(
+               options.initialPlacement))
+    placement = llvm::json::Object{{"kind", "random"}};
+
+  const auto distanceJson = [](std::optional<std::uint32_t> distance) {
+    return distance ? llvm::json::Value(*distance) : llvm::json::Value(nullptr);
+  };
+  llvm::json::Object algorithm;
+  if (const auto *movement =
+          std::get_if<loom::SpatialMovementAnnealing>(&options.algorithm))
+    algorithm = llvm::json::Object{
+        {"kind", "movement_based"},
+        {"maximum_distance", distanceJson(movement->maximumDistance)}};
+  else if (const auto *swap =
+               std::get_if<loom::SpatialSwapAnnealing>(&options.algorithm))
+    algorithm = llvm::json::Object{
+        {"kind", "swap_based"},
+        {"maximum_distance", distanceJson(swap->maximumDistance)},
+        {"allow_3_swap", swap->allowThreeSwap}};
+  else
+    algorithm = llvm::json::Object{
+        {"kind", "unbinding_based"},
+        {"max_unbindings",
+         std::get<loom::SpatialUnbindingAnnealing>(options.algorithm)
+             .maxUnbindings}};
+
+  return llvm::json::Object{
+      {"initial_placement", std::move(placement)},
+      {"algorithm", std::move(algorithm)},
+      {"routing",
+       llvm::json::Object{
+           {"kind", std::holds_alternative<loom::SpatialPathFinderRouting>(
+                        options.routing)
+                        ? "pathfinder"
+                        : "sequential_capacity_constrained"}}}};
+}
+
 llvm::json::Object pnrPolicyJson(const loom::ResolvedPnrPolicyConfig &policy) {
   const loom::ResolvedPnrSearchPolicy &search = policy.search;
   llvm::json::Array temporaryViolations;
@@ -166,6 +211,8 @@ llvm::json::Object pnrPolicyJson(const loom::ResolvedPnrPolicyConfig &policy) {
   } else {
     llvm::json::Object slot{{"kind", "annealing"}};
     addAnnealingSearchJson(slot, search.annealingSearch());
+    if (const auto *options = search.spatialAnnealingOptions())
+      slot["annealing_options"] = annealingOptionsJson(*options);
     searchJson["slot_search"] = std::move(slot);
   }
   return llvm::json::Object{
@@ -460,6 +507,6 @@ loom::canonicalResolvedConfigBytes(const loom::ResolvedConfig &config) {
 
 loom::ArtifactIdentity
 loom::resolvedConfigIdentity(const loom::ResolvedConfig &config) {
-  return finalizeArtifactIdentity(ResolvedConfig::artifactSchema,
+  return finalizeArtifactIdentity(config.artifactSchema(),
                                   canonicalResolvedConfigBytes(config));
 }

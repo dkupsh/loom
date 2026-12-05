@@ -358,6 +358,37 @@ void exerciseReroutedHandshakeCycle(
       incomplete->accounting.preparedSeeds != 0)
     fail("standalone handshake cycle did not reach a restart semantic limit");
 
+  auto sequentialResolved = resolved;
+  auto &slot = std::get<ResolvedSpatialPnrAnnealingSearch>(
+      std::get<ResolvedSpatialPnrSlotSearch>(
+          sequentialResolved.dse.spatialPnr.search.searchMode));
+  slot.options = ResolvedSpatialAnnealingOptions{
+      SpatialGreedyPlacement{}, SpatialMovementAnnealing{std::nullopt},
+      SpatialSequentialRouting{}};
+  const auto sequentialConfig =
+      take(pnr::projectResolvedSpatialPnrConfigView(sequentialResolved));
+  const auto sequentialProblem = take(pnr::freezeSpatialPnrProblem(
+      dataflow, tech.view(), fabric, sequentialConfig, pinned.view()));
+  pnr::SpatialPathFinderSeedWorkSummary sequentialWork;
+  auto sequentialSeed =
+      pnr::createSpatialRestartSeed(sequentialProblem, 0, sequentialWork);
+  if (sequentialSeed)
+    fail("sequential routing accepted the feedback ring's handshake cycle");
+  requireSuccess(llvm::handleErrors(
+      sequentialSeed.takeError(),
+      [](const pnr::SpatialPathFinderClosureFailure &failure) {
+        if (failure.kind() !=
+                pnr::SpatialPathFinderClosureFailure::Kind::NonClosure ||
+            !llvm::StringRef(failure.message())
+                 .contains("sequential routing introduced a selected handshake "
+                           "cycle"))
+          fail("sequential routing missed the staged handshake cycle: " +
+               failure.message());
+      }));
+  if (sequentialWork.endpointExpansions == 0 ||
+      sequentialWork.negotiationIterations != 0)
+    fail("sequential handshake rejection lost the endpoint work");
+
   const auto permissiveProblem = take(pnr::freezeSpatialPnrProblem(
       dataflow, tech.view(), fabric, config, pinned.view()));
   auto retained = take(

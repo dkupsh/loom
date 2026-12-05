@@ -5,6 +5,7 @@ add_mlir_library(LoomPnRGenerator
   SpatialPnrGenerator.cpp
   SpatialPnrExecution.cpp
   SpatialPnrPreRestart.cpp
+  SpatialPnrReplay.cpp
   SpatialPnrRestart.cpp
   SpatialPnrCorrectionRestart.cpp
   SpatialCorrectionStorage.cpp
@@ -22,4 +23,8 @@ add_mlir_library(LoomPnRGenerator
 
 target_include_directories(LoomPnRGenerator PRIVATE
   ${LOOM_SOURCE_DIR}/lib/PnR
+)
+
+set_source_files_properties(SpatialPnrReplay.cpp PROPERTIES
+  COMPILE_DEFINITIONS "LOOM_ORTOOLS_SOURCE_COMMIT=\"${LOOM_ORTOOLS_SOURCE_COMMIT}\""
 )

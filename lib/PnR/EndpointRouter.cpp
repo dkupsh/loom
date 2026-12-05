@@ -1,5 +1,6 @@
 #include "PnR/EndpointRouter.h"
 
+#include "EndpointLabelSearch.h"
 #include "SpatialPhysicalTiming.h"
 
 #include "llvm/ADT/STLExtras.h"
@@ -19,6 +20,7 @@
 #include <utility>
 
 using namespace loom::pnr;
+using namespace loom::pnr::endpoint_search;
 
 char EndpointRouteSearchFailure::ID;
 
@@ -101,8 +103,10 @@ llvm::StringRef loom::pnr::stringifyEndpointRouteSearchFailureKind(
 }
 
 EndpointRouteSearchFailure::EndpointRouteSearchFailure(
-    EndpointRouteSearchFailureKind kind, std::string message)
-    : kind_(kind), message_(std::move(message)) {}
+    EndpointRouteSearchFailureKind kind, std::string message,
+    bool rejectedCapacityExtension)
+    : kind_(kind), message_(std::move(message)),
+      rejectedCapacityExtension_(rejectedCapacityExtension) {}
 
 void EndpointRouteSearchFailure::log(llvm::raw_ostream &stream) const {
   stream << message_;
@@ -159,78 +163,17 @@ void saturatingIncrement(std::uint64_t &value) {
     ++value;
 }
 
-template <typename... Parts> std::string renderMessage(Parts &&...parts) {
-  std::string message;
-  llvm::raw_string_ostream stream(message);
-  (stream << ... << parts);
-  return message;
-}
-
-template <typename... Parts>
-llvm::Error failure(EndpointRouteSearchFailureKind kind, Parts &&...parts) {
-  return llvm::make_error<EndpointRouteSearchFailure>(
-      kind, renderMessage("endpoint route search: ", parts...));
-}
-
-template <typename... Parts> llvm::Error invalid(Parts &&...parts) {
-  return failure(EndpointRouteSearchFailureKind::Invalid,
-                 std::forward<Parts>(parts)...);
-}
-
-template <typename... Parts> llvm::Error overflow(Parts &&...parts) {
-  return failure(EndpointRouteSearchFailureKind::ArithmeticOverflow,
-                 std::forward<Parts>(parts)...);
-}
-
-llvm::Error
-completeEndpointExpansionFailure(SpatialPnrWorkLedgerView workLedger,
-                                 llvm::Error failure) {
-  bool completed = false;
-  llvm::Error classified = llvm::handleErrors(
-      std::move(failure),
-      [&](std::unique_ptr<EndpointRouteSearchFailure> typed) -> llvm::Error {
-        completed = typed->kind() != EndpointRouteSearchFailureKind::Invalid;
-        return llvm::Error(std::move(typed));
-      });
-  if (!completed)
-    return classified;
-  if (llvm::Error error =
-          workLedger.consume(SpatialPnrWorkKind::EndpointExpansion))
-    return llvm::joinErrors(std::move(classified), std::move(error));
-  return classified;
-}
-
-/// A label whose accumulated cost is not representable is strictly worse than
-/// every finite alternative, so the search drops it instead of failing. The
-/// negotiation prices, not the topology, excluded that path, so a search that
-/// dropped one and reaches no target reports CostRangeExhausted, not
-/// Unreachable.
-std::optional<RouteCost> representableSum(RouteCost lhs, RouteCost rhs) {
-  if (lhs == routeCostInfinity || rhs == routeCostInfinity ||
-      lhs > maxFiniteRouteCost - rhs)
-    return std::nullopt;
-  return lhs + rhs;
-}
-
 bool isCanonicalEndpointSet(llvm::ArrayRef<PnrIndex> endpoints) {
   return std::adjacent_find(endpoints.begin(), endpoints.end(),
                             std::greater_equal<PnrIndex>()) == endpoints.end();
-}
-
-void advanceGeneration(std::vector<std::uint64_t> &epochs,
-                       std::uint64_t &generation) {
-  ++generation;
-  if (generation != 0)
-    return;
-  std::fill(epochs.begin(), epochs.end(), 0);
-  generation = 1;
 }
 
 } // namespace
 
 llvm::Error
 EndpointRouteSearchScratch::prepare(EndpointRoutingGraphView graph,
-                                    SpatialPnrWorkLedgerView workLedger) {
+                                    SpatialPnrWorkLedgerView workLedger,
+                                    bool queryLocalTiming) {
   if constexpr (sizeof(PnrIndex) >= sizeof(std::size_t)) {
     if (graph.endpointCount >
         static_cast<PnrIndex>(std::numeric_limits<std::size_t>::max() - 1))
@@ -288,6 +231,7 @@ EndpointRouteSearchScratch::prepare(EndpointRoutingGraphView graph,
   }
 
   graph_ = graph;
+  queryLocalTiming_ = queryLocalTiming;
   heuristics_.assign(endpointCount, 0);
   heuristicComposition_.clear();
   if (endpointCount > std::numeric_limits<std::size_t>::max() / 2 ||
@@ -315,12 +259,17 @@ EndpointRouteSearchScratch::prepare(EndpointRoutingGraphView graph,
   resetRouteQueue();
   path_.clear();
   path_.reserve(searchStateCount);
-  timingLabels_.clear();
-  timingLabels_.reserve(searchStateCount);
+  if (queryLocalTiming_) {
+    std::vector<TimingSearchLabel>().swap(timingLabels_);
+    std::vector<PnrIndex>().swap(timingHeap_);
+  } else {
+    timingLabels_.clear();
+    timingLabels_.reserve(searchStateCount);
+    timingHeap_.clear();
+    timingHeap_.reserve(searchStateCount);
+  }
   timingStateLabelHeads_.assign(searchStateCount, invalidIndex);
   timingStateLabelEpochs_.assign(searchStateCount, 0);
-  timingHeap_.clear();
-  timingHeap_.reserve(searchStateCount);
   timingArcCosts_.assign(graph.arcs.size(), 0);
   timingArcCostEpochs_.assign(graph.arcs.size(), 0);
   heuristicCache_.clear();
@@ -1064,283 +1013,6 @@ void EndpointRouteSearchScratch::storeCachedHeuristic(
 }
 
 llvm::Expected<EndpointRouteSearchResult>
-EndpointRouteSearchScratch::searchTimingAware(
-    const EndpointRouteSearchRequest &request) {
-  const PnrIndex invalidLabel = getInvalidPnrIndex();
-  advanceGeneration(timingStateLabelEpochs_, timingLabelGeneration_);
-  timingLabels_.clear();
-  timingHeap_.clear();
-  bool costRangePruned = false;
-
-  const auto key = [&](PnrIndex label) {
-    const TimingSearchLabel &value = timingLabels_[label];
-    // Labels retain the checked sum of distance and this query's fixed
-    // heuristic. Derive the tie-breaker without another cached-row lookup.
-    return std::make_tuple(value.priority, value.priority - value.distance,
-                           value.endpoint, value.requirementMet,
-                           value.arrivalQuanta, value.distance, label);
-  };
-  const auto heapWorse = [&](PnrIndex lhs, PnrIndex rhs) {
-    return key(lhs) > key(rhs);
-  };
-  const auto push = [&](PnrIndex label) {
-    timingHeap_.push_back(label);
-    std::push_heap(timingHeap_.begin(), timingHeap_.end(), heapWorse);
-  };
-  const auto pop = [&]() {
-    std::pop_heap(timingHeap_.begin(), timingHeap_.end(), heapWorse);
-    const PnrIndex result = timingHeap_.back();
-    timingHeap_.pop_back();
-    return result;
-  };
-  const auto addLabel =
-      [&](PnrIndex endpoint, bool requirementMet, std::uint64_t arrival,
-          RouteCost distance, PnrIndex predecessorLabel,
-          PnrIndex predecessorArc) -> llvm::Expected<std::optional<PnrIndex>> {
-    const PnrIndex state = searchState(endpoint, requirementMet);
-    if (state >= timingStateLabelHeads_.size())
-      return invalid("physical timing search state is out of range");
-    PnrIndex existingOrdinal =
-        timingStateLabelEpochs_[state] == timingLabelGeneration_
-            ? timingStateLabelHeads_[state]
-            : invalidLabel;
-    for (; existingOrdinal != invalidLabel;
-         existingOrdinal = timingLabels_[existingOrdinal].nextStateLabel) {
-      const TimingSearchLabel &existing = timingLabels_[existingOrdinal];
-      if (existing.active && existing.arrivalQuanta <= arrival &&
-          existing.distance <= distance)
-        return std::optional<PnrIndex>();
-    }
-    existingOrdinal = timingStateLabelEpochs_[state] == timingLabelGeneration_
-                          ? timingStateLabelHeads_[state]
-                          : invalidLabel;
-    for (; existingOrdinal != invalidLabel;
-         existingOrdinal = timingLabels_[existingOrdinal].nextStateLabel) {
-      TimingSearchLabel &existing = timingLabels_[existingOrdinal];
-      if (existing.active && arrival <= existing.arrivalQuanta &&
-          distance <= existing.distance)
-        existing.active = false;
-    }
-    if (timingLabels_.size() >= std::numeric_limits<PnrIndex>::max())
-      return overflow("physical timing label domain exceeds PnrIndex");
-    const RouteCost lowerBound = queryForwardHeuristic(endpoint);
-    if (lowerBound == routeCostInfinity)
-      return std::optional<PnrIndex>();
-    const auto priority = representableSum(distance, lowerBound);
-    if (!priority) {
-      costRangePruned = true;
-      return std::optional<PnrIndex>();
-    }
-    const PnrIndex ordinal = static_cast<PnrIndex>(timingLabels_.size());
-    const PnrIndex oldHead =
-        timingStateLabelEpochs_[state] == timingLabelGeneration_
-            ? timingStateLabelHeads_[state]
-            : invalidLabel;
-    timingLabels_.push_back({endpoint, predecessorLabel, predecessorArc,
-                             oldHead, arrival, distance, *priority,
-                             requirementMet, true});
-    timingStateLabelHeads_[state] = ordinal;
-    timingStateLabelEpochs_[state] = timingLabelGeneration_;
-    push(ordinal);
-    return std::optional<PnrIndex>(ordinal);
-  };
-
-  beginSourceGeneration();
-  for (auto [ordinal, source] : llvm::enumerate(request.sourceEndpoints)) {
-    sourceEpochs_[source] = sourceGeneration_;
-    sourceReplicationGroups_[source] = request.sourceReplicationGroups[ordinal];
-    const std::uint64_t sourceArrival =
-        request.sourceTimingArrivalQuanta[ordinal];
-    const std::uint64_t sourceExcess =
-        sourceArrival > request.requiredTimingQuanta
-            ? sourceArrival - request.requiredTimingQuanta
-            : 0;
-    auto initialCost = detail::physicalTimingDrivenNegativeSlackCost(
-        sourceExcess, request.requiredTimingQuanta, request.timingCriticality);
-    if (!initialCost)
-      return initialCost.takeError();
-    if (*initialCost == routeCostInfinity) {
-      costRangePruned = true;
-      continue;
-    }
-    auto inserted = addLabel(source, false, sourceArrival, *initialCost,
-                             invalidLabel, invalidLabel);
-    if (!inserted)
-      return inserted.takeError();
-  }
-
-  PnrIndex bestTargetLabel = invalidLabel;
-  RouteCost bestCost = routeCostInfinity;
-  std::uint64_t bestTargetArrival = std::numeric_limits<std::uint64_t>::max();
-  std::uint64_t expansions = 0;
-  while (!timingHeap_.empty()) {
-    while (!timingHeap_.empty() && !timingLabels_[timingHeap_.front()].active)
-      (void)pop();
-    if (timingHeap_.empty())
-      break;
-    if (bestTargetLabel != invalidLabel) {
-      const RouteCost nextLowerBound =
-          timingLabels_[timingHeap_.front()].priority;
-      if (nextLowerBound > bestCost)
-        break;
-    }
-    if (expansions == request.endpointExpansionLimit)
-      return failure(
-          EndpointRouteSearchFailureKind::WorkLimit,
-          "endpoint expansion limit reached before timing optimality proof");
-    const PnrIndex labelOrdinal = pop();
-    const TimingSearchLabel label = timingLabels_[labelOrdinal];
-    if (!label.active)
-      continue;
-    if (llvm::Error error =
-            workLedger_.plan(SpatialPnrWorkKind::EndpointExpansion))
-      return std::move(error);
-    if (endpointExpansionCount_ == std::numeric_limits<std::uint64_t>::max())
-      return completeEndpointExpansionFailure(
-          workLedger_,
-          overflow("cumulative endpoint expansion count overflows u64"));
-    ++expansions;
-    ++endpointExpansionCount_;
-
-    if (isTarget(label.endpoint) &&
-        (!targetRequiresTraversal(label.endpoint) || label.requirementMet)) {
-      const auto targetPosition =
-          llvm::lower_bound(request.targetEndpoints, label.endpoint);
-      if (targetPosition == request.targetEndpoints.end() ||
-          *targetPosition != label.endpoint)
-        return completeEndpointExpansionFailure(
-            workLedger_,
-            invalid("physical timing target has no request ordinal"));
-      const std::size_t targetOrdinal =
-          targetPosition - request.targetEndpoints.begin();
-      const std::uint64_t terminalDelay =
-          request.targetTimingDelayQuanta[targetOrdinal];
-      if (terminalDelay >
-          std::numeric_limits<std::uint64_t>::max() - label.arrivalQuanta)
-        return completeEndpointExpansionFailure(
-            workLedger_,
-            overflow("physical timing target arrival exceeds u64"));
-      const std::uint64_t terminalArrival = label.arrivalQuanta + terminalDelay;
-      const std::uint64_t oldExcess =
-          label.arrivalQuanta > request.requiredTimingQuanta
-              ? label.arrivalQuanta - request.requiredTimingQuanta
-              : 0;
-      const std::uint64_t terminalExcess =
-          terminalArrival > request.requiredTimingQuanta
-              ? terminalArrival - request.requiredTimingQuanta
-              : 0;
-      auto terminalPenalty = detail::physicalTimingDrivenNegativeSlackCost(
-          terminalExcess - oldExcess, request.requiredTimingQuanta,
-          request.timingCriticality);
-      if (!terminalPenalty)
-        return completeEndpointExpansionFailure(workLedger_,
-                                                terminalPenalty.takeError());
-      const auto targetCost =
-          representableSum(label.distance, *terminalPenalty);
-      costRangePruned |= !targetCost;
-      if (targetCost &&
-          (*targetCost < bestCost ||
-           (*targetCost == bestCost &&
-            (bestTargetLabel == invalidLabel ||
-             std::make_tuple(targetPreferenceRank(label.endpoint),
-                             label.endpoint, terminalArrival, labelOrdinal) <
-                 std::make_tuple(targetPreferenceRank(
-                                     timingLabels_[bestTargetLabel].endpoint),
-                                 timingLabels_[bestTargetLabel].endpoint,
-                                 bestTargetArrival, bestTargetLabel))))) {
-        bestTargetLabel = labelOrdinal;
-        bestCost = *targetCost;
-        bestTargetArrival = terminalArrival;
-      }
-      if (llvm::Error error =
-              workLedger_.consume(SpatialPnrWorkKind::EndpointExpansion))
-        return std::move(error);
-      continue;
-    }
-
-    const PnrIndex begin = graph_.adjacencyOffsets[label.endpoint];
-    const PnrIndex end = graph_.adjacencyOffsets[label.endpoint + 1];
-    for (PnrIndex arc = begin; arc < end; ++arc) {
-      if (!arcEligible(arc, request, true))
-        continue;
-      const PnrIndex successor = graph_.arcs[arc].target;
-      if (request.forbidSourceReentry && successor != label.endpoint &&
-          (isSource(successor) ||
-           llvm::binary_search(request.excludedAttachmentEndpoints, successor)))
-        continue;
-      if (request.arcTimingDelayQuanta[arc] >
-          std::numeric_limits<std::uint64_t>::max() - label.arrivalQuanta)
-        return completeEndpointExpansionFailure(
-            workLedger_, overflow("physical timing arrival exceeds u64"));
-      const std::uint64_t reached =
-          label.arrivalQuanta + request.arcTimingDelayQuanta[arc];
-      const std::uint64_t oldExcess =
-          label.arrivalQuanta > request.requiredTimingQuanta
-              ? label.arrivalQuanta - request.requiredTimingQuanta
-              : 0;
-      const std::uint64_t newExcess =
-          reached > request.requiredTimingQuanta
-              ? reached - request.requiredTimingQuanta
-              : 0;
-      auto penalty = detail::physicalTimingDrivenNegativeSlackCost(
-          newExcess - oldExcess, request.requiredTimingQuanta,
-          request.timingCriticality);
-      if (!penalty)
-        return completeEndpointExpansionFailure(workLedger_,
-                                                penalty.takeError());
-      auto arcCost = searchArcCost(request, arc, true);
-      if (!arcCost)
-        return completeEndpointExpansionFailure(workLedger_,
-                                                arcCost.takeError());
-      auto distance = representableSum(label.distance, *arcCost);
-      if (distance)
-        distance = representableSum(*distance, *penalty);
-      if (!distance) {
-        costRangePruned = true;
-        continue;
-      }
-      const PnrIndex traversal = graph_.arcs[arc].traversal;
-      const bool selectsRequired =
-          !request.requiredTraversalBits.empty() &&
-          traversal / 64 < request.requiredTraversalBits.size() &&
-          (request.requiredTraversalBits[traversal / 64] &
-           (std::uint64_t{1} << (traversal % 64))) != 0;
-      const std::uint64_t successorArrival =
-          request.arcTimingRegisteredDestination[arc] ? 0 : reached;
-      auto inserted =
-          addLabel(successor, label.requirementMet || selectsRequired,
-                   successorArrival, *distance, labelOrdinal, arc);
-      if (!inserted)
-        return completeEndpointExpansionFailure(workLedger_,
-                                                inserted.takeError());
-    }
-    if (llvm::Error error =
-            workLedger_.consume(SpatialPnrWorkKind::EndpointExpansion))
-      return std::move(error);
-  }
-
-  if (bestTargetLabel == invalidLabel)
-    return noTargetFailure(costRangePruned, "(timing-aware)");
-
-  path_.clear();
-  PnrIndex label = bestTargetLabel;
-  while (timingLabels_[label].predecessorLabel != invalidLabel) {
-    if (timingLabels_[label].predecessorArc == invalidLabel)
-      return invalid("physical timing predecessor chain has no arc");
-    path_.push_back(timingLabels_[label].predecessorArc);
-    label = timingLabels_[label].predecessorLabel;
-    if (label >= timingLabels_.size())
-      return invalid("physical timing predecessor chain is out of range");
-  }
-  const PnrIndex source = timingLabels_[label].endpoint;
-  if (!isSource(source))
-    return invalid("physical timing predecessor chain has no source");
-  std::reverse(path_.begin(), path_.end());
-  return EndpointRouteSearchResult{
-      source, timingLabels_[bestTargetLabel].endpoint, bestCost, path_};
-}
-
-llvm::Expected<EndpointRouteSearchResult>
 EndpointRouteSearchScratch::search(const EndpointRouteSearchRequest &request) {
   if (!prepared_)
     return invalid("scratch must be prepared before search");
@@ -1363,10 +1035,23 @@ EndpointRouteSearchScratch::search(const EndpointRouteSearchRequest &request) {
   if (!request.excludedAttachmentEndpoints.empty() &&
       request.excludedAttachmentEndpoints.back() >= graph_.endpointCount)
     return invalid("excluded attachment endpoint is out of range");
+  const auto currentCosts =
+      request.capacity ? request.lowerBoundArcCosts : request.currentArcCosts;
   if (request.lowerBoundArcCosts.size() != graph_.arcs.size() ||
-      request.currentArcCosts.size() != graph_.arcs.size())
+      currentCosts.size() != graph_.arcs.size())
     return invalid("lower-bound and current cost arrays must contain E rows");
   const bool timingAware = request.physicalTimingEnabled;
+  if (request.capacity &&
+      (!timingAware ||
+       request.capacity->traversals.size() !=
+           graph_.traversalReplicationGroups.size() ||
+       request.capacity->dimensions.size() != request.capacity->usage.size() ||
+       (!request.capacity->canonicalClaimRanks.empty() &&
+        request.capacity->canonicalClaimRanks.size() !=
+            request.capacity->claims.size()) ||
+       request.capacity->selectedClaimBits.size() !=
+           (request.capacity->claims.size() + 63) / 64))
+    return invalid("capacity search arrays have the wrong domain");
   if (!timingAware &&
       (!request.arcTimingDelayQuanta.empty() ||
        !request.arcTimingRegisteredDestination.empty() ||
@@ -1449,18 +1134,22 @@ EndpointRouteSearchScratch::search(const EndpointRouteSearchRequest &request) {
       return invalid("target endpoint is out of range: ", endpoint);
   // The scan is owed once per revision pair unless both owners certified
   // their current revisions, in which case the writer already validated it.
-  if (!arcCostsAlreadyValidated(request) && !arcCostsCertified(request)) {
+  if (request.capacity
+          ? !(request.lowerBoundArcCostRevision &&
+              revisionIsCertified(*request.lowerBoundArcCostRevision))
+          : !arcCostsAlreadyValidated(request) && !arcCostsCertified(request)) {
     validatedArcCosts_ = {};
     saturatingIncrement(arcCostValidationScanCount_);
     for (PnrIndex arc = 0; arc < graph_.arcs.size(); ++arc) {
       const RouteCost lower = request.lowerBoundArcCosts[arc];
-      const RouteCost current = request.currentArcCosts[arc];
+      const RouteCost current = currentCosts[arc];
       if (lower == routeCostInfinity || current == routeCostInfinity)
         return invalid("arc costs must be finite");
       if (current < lower)
         return invalid("current arc cost is below its admissible lower bound");
     }
-    if (request.lowerBoundArcCostRevision && request.currentArcCostRevision &&
+    if (!request.capacity && request.lowerBoundArcCostRevision &&
+        request.currentArcCostRevision &&
         revisionIsCurrent(*request.lowerBoundArcCostRevision) &&
         revisionIsCurrent(*request.currentArcCostRevision))
       rememberValidatedArcCosts(request);
@@ -1491,8 +1180,15 @@ EndpointRouteSearchScratch::search(const EndpointRouteSearchRequest &request) {
       storeCachedHeuristic(request);
     }
   }
-  if (timingAware)
-    return searchTimingAware(request);
+  if (timingAware) {
+    if (!request.capacity || request.capacity->claims.empty() ||
+        !request.capacity->canonicalClaimRanks.empty())
+      return searchTimingAware(request);
+    const auto ranks = request.capacity->buildCanonicalClaimRanks();
+    auto canonicalRequest = request;
+    canonicalRequest.capacity->canonicalClaimRanks = ranks;
+    return searchTimingAware(canonicalRequest);
+  }
 
   resetRouteQueue();
   heapMode_ = HeapMode::ForwardAStar;

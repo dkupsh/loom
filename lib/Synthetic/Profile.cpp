@@ -28,11 +28,11 @@ constexpr StringRef compilerRevision =
 constexpr StringRef clangSha =
     "eb38172a2d5807bee2968217c8ea33b79f2f0c3280fe7629301ef3ab6620e676";
 constexpr StringRef frontendRevision =
-    "94c2db1e8af7b66e6ee4ec1c82375eb05a1d7b5f08cd9edf9cf852c3404a869d";
+    "7cac417698fd186bbb5c29a6dbe60861d68be40446c988dd3481b891a0ebe7dd";
 constexpr StringRef driverLibrariesSha =
-    "6af00c9cd69de65e0589a2d9c3661242e6f797b4c5cc17e527859fd373e0598a";
+    "dd171b6b0c93e2f04a378cef131acb7d705cd9347bceee9a98ee6b8f1d542390";
 constexpr StringRef projectionPassSha =
-    "75a1d670ce4c7b3e65b016c058b1cf422b2e8cea15f055d2c77b8169c699191e";
+    "7b4c377a7be5252902b5dfcc2abe7e3afb1e6def380de1d0d7081d29a6af88b3";
 constexpr StringRef systemRelease =
     "GNU C Library 2.35 (Ubuntu 2.35-0ubuntu3.18)";
 constexpr StringRef frontendTarget = "riscv64-unknown-elf";

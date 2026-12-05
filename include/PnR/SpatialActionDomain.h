@@ -17,6 +17,12 @@ namespace loom::pnr {
 
 namespace detail {
 class SpatialMemoryConstraintScratch;
+class SpatialPlacementDistance;
+
+struct SpatialPlacementDistanceFilter final {
+  SpatialPlacementDistance *distance = nullptr;
+  std::uint32_t maximum = 0;
+};
 }
 
 class FrozenSpatialPnrProblem;
@@ -31,7 +37,8 @@ public:
   ~SpatialActionDomainScratch();
 
   llvm::Error prepare(const FrozenSpatialPnrProblem &problem);
-  llvm::Error rebuild(const SpatialCandidateState &candidate);
+  llvm::Error rebuild(const SpatialCandidateState &candidate,
+                      detail::SpatialPlacementDistanceFilter distance = {});
   /// Rebuilds only the projection state one committed Action can invalidate:
   /// the relation loads and realization segments the changed decisions'
   /// relation values touch, the transport segments of the touched logical
@@ -42,15 +49,20 @@ public:
       const SpatialCandidateState &candidate,
       llvm::ArrayRef<std::pair<SpatialCandidateScratch::DecisionKind, PnrIndex>>
           changedDecisions,
-      llvm::ArrayRef<PnrIndex> touchedLogicalNets);
+      llvm::ArrayRef<PnrIndex> touchedLogicalNets,
+      detail::SpatialPlacementDistanceFilter distance = {});
 
   SpatialActionProposalDomain view() const;
   llvm::Expected<std::optional<SpatialMappingAction>>
   propose(const ResolvedPnrActionProposalPolicy &policy,
           DeterministicPnrRandomStream &proposalStream) const;
   std::uint64_t movableDecisionCount() const;
+  llvm::ArrayRef<PnrIndex> currentRelationChoices() const {
+    return relationChoices_;
+  }
   std::uint64_t selectableMovableDecisionCount(
-      const ResolvedPnrActionProposalPolicy &policy) const;
+      const ResolvedPnrActionProposalPolicy &policy,
+      std::optional<std::uint64_t> realizationCount = std::nullopt) const;
   std::uint64_t examinedRealizationChoiceCount() const {
     return examinedRealizationChoiceCount_;
   }
@@ -71,8 +83,10 @@ private:
   llvm::Error appendRealizationRange(std::size_t offset);
   llvm::Error appendTransportRange(std::size_t offset);
   llvm::Error appendResourceRange(std::size_t offset);
-  llvm::Error emitRealizationSegment(const SpatialCandidateState &candidate,
-                                     PnrIndex decision);
+  llvm::Error
+  emitRealizationSegment(const SpatialCandidateState &candidate,
+                         PnrIndex decision,
+                         detail::SpatialPlacementDistanceFilter distance);
   llvm::Error emitTransportNetSegment(const SpatialCandidateState &candidate,
                                       PnrIndex logicalNet);
   llvm::Error emitTransportWitnessTail(const SpatialCandidateState &candidate,
@@ -95,7 +109,7 @@ private:
   std::vector<PnrIndex> relationValues_;
   std::vector<std::uint64_t> relationValueLoads_;
   std::vector<PnrIndex> relationDistinctValueCounts_;
-  std::vector<std::uint8_t> rootClosedRelations_;
+  std::vector<std::uint8_t> realizationRelations_;
   std::vector<std::size_t> relationDecisionMemberOffsets_;
   std::vector<RelationDecisionMember> relationDecisionMembers_;
   std::vector<PnrIndex> relationDecisionMemberChoiceValueOrdinals_;

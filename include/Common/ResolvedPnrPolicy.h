@@ -93,6 +93,51 @@ struct ResolvedPnrAnnealingSearch final {
   ResolvedPnrAnnealingPolicy annealing;
 };
 
+struct SpatialGreedyPlacement final {};
+struct SpatialForceDirectedPlacement final {
+  std::uint32_t forceIterations;
+};
+struct SpatialRandomPlacement final {};
+
+using SpatialInitialPlacement =
+    std::variant<SpatialGreedyPlacement, SpatialForceDirectedPlacement,
+                 SpatialRandomPlacement>;
+
+struct SpatialMovementAnnealing final {
+  std::optional<std::uint32_t> maximumDistance;
+};
+struct SpatialSwapAnnealing final {
+  std::optional<std::uint32_t> maximumDistance;
+  bool allowThreeSwap = false;
+};
+struct SpatialUnbindingAnnealing final {
+  std::uint32_t maxUnbindings;
+};
+
+using SpatialAnnealingAlgorithm =
+    std::variant<SpatialMovementAnnealing, SpatialSwapAnnealing,
+                 SpatialUnbindingAnnealing>;
+
+struct SpatialPathFinderRouting final {};
+struct SpatialSequentialRouting final {};
+
+using SpatialAnnealingRouting =
+    std::variant<SpatialPathFinderRouting, SpatialSequentialRouting>;
+
+/// Each selector's variant index is its canonical wire tag.
+struct ResolvedSpatialAnnealingOptions final {
+  SpatialInitialPlacement initialPlacement;
+  SpatialAnnealingAlgorithm algorithm;
+  SpatialAnnealingRouting routing;
+
+  bool isBaseline() const;
+};
+
+struct ResolvedSpatialPnrAnnealingSearch final {
+  ResolvedPnrAnnealingSearch search;
+  std::optional<ResolvedSpatialAnnealingOptions> options;
+};
+
 struct ResolvedPnrCorrectionPolicy final {
   std::uint64_t stepLimitFloor;
   std::uint64_t stepsPerAnchor;
@@ -105,7 +150,8 @@ enum class ResolvedSpatialPnrSlotSearchKind : std::uint32_t {
 };
 
 using ResolvedSpatialPnrSlotSearch =
-    std::variant<ResolvedPnrAnnealingSearch, ResolvedPnrCorrectionPolicy>;
+    std::variant<ResolvedSpatialPnrAnnealingSearch,
+                 ResolvedPnrCorrectionPolicy>;
 
 enum class ResolvedPnrExactRepairKind : std::uint32_t {
   Disabled,
@@ -141,6 +187,7 @@ struct ResolvedPnrSearchPolicy final {
       ResolvedPnrCompletionGoal::ExhaustConfiguredWork;
 
   const ResolvedPnrCorrectionPolicy *correctionPolicy() const;
+  const ResolvedSpatialAnnealingOptions *spatialAnnealingOptions() const;
   const ResolvedPnrAnnealingSearch &annealingSearch() const;
   ResolvedPnrAnnealingSearch &annealingSearch();
 };

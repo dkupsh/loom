@@ -101,13 +101,16 @@ bool containsValue(llvm::ArrayRef<llvm::APInt> values,
   return found != values.end() && compareUnsigned(*found, value) == 0;
 }
 
-llvm::Expected<llvm::APInt> nextUnsigned(const llvm::APInt &value) {
+llvm::Expected<bool> advanceUnsigned(llvm::APInt &value, unsigned width) {
   if (value.getBitWidth() == std::numeric_limits<unsigned>::max())
     return invalid("Physical Tag candidate width overflows");
-  llvm::APInt next =
-      value.isAllOnes() ? value.zext(value.getBitWidth() + 1) : value;
-  ++next;
-  return ::fabric::canonicalPhysicalTagValue(next);
+  if (value.isAllOnes()) {
+    if (value.getBitWidth() == width)
+      return false;
+    value = value.zext(value.getBitWidth() + 1);
+  }
+  ++value;
+  return true;
 }
 
 bool isFree(llvm::ArrayRef<PnrIndex> domains, const llvm::APInt &value,
@@ -135,35 +138,32 @@ chooseValue(std::uint32_t tagWidthBits, llvm::ArrayRef<PnrIndex> domains,
             llvm::ArrayRef<TagDomainOccupancy> occupancy) {
   std::optional<llvm::APInt> bestAllowed;
   std::uint64_t bestCost = std::numeric_limits<std::uint64_t>::max();
-  const auto considerRange = [&](llvm::APInt candidate,
+  const auto considerRange = [&](const llvm::APInt &lower,
                                  const llvm::APInt *upper)
       -> llvm::Expected<std::optional<llvm::APInt>> {
-    candidate = ::fabric::canonicalPhysicalTagValue(candidate);
-    while ((!upper || compareUnsigned(candidate, *upper) < 0) &&
-           ::fabric::isRepresentablePhysicalTagValue(tagWidthBits, candidate)) {
-      if (containsValue(forbidden, candidate)) {
-        auto next = nextUnsigned(candidate);
-        if (!next)
-          return next.takeError();
-        candidate = std::move(*next);
-        continue;
+    llvm::APInt candidate = ::fabric::canonicalPhysicalTagValue(lower);
+    while (!upper || compareUnsigned(candidate, *upper) < 0) {
+      if (!containsValue(forbidden, candidate)) {
+        const std::uint64_t cost = conflictCost(domains, candidate, occupancy);
+        if (cost < bestCost) {
+          bestAllowed = candidate;
+          bestCost = cost;
+        }
+        if (cost == 0)
+          return std::optional<llvm::APInt>(std::move(candidate));
       }
-      const std::uint64_t cost = conflictCost(domains, candidate, occupancy);
-      if (cost < bestCost) {
-        bestAllowed = candidate;
-        bestCost = cost;
-      }
-      if (cost == 0)
-        return std::optional<llvm::APInt>(std::move(candidate));
-      auto next = nextUnsigned(candidate);
+      auto next = advanceUnsigned(candidate, tagWidthBits);
       if (!next)
         return next.takeError();
-      candidate = std::move(*next);
+      if (!*next)
+        break;
     }
     return std::optional<llvm::APInt>();
   };
 
   if (!restriction) {
+    if (tagWidthBits == 0)
+      return std::nullopt;
     auto selected = considerRange(llvm::APInt(1, 0), nullptr);
     if (!selected)
       return selected.takeError();
@@ -177,14 +177,14 @@ chooseValue(std::uint32_t tagWidthBits, llvm::ArrayRef<PnrIndex> domains,
         std::get_if<SpatialConstraintUnsignedInterval>(&domainValue);
     if (!interval)
       return invalid("tag restriction contains a non-interval value");
+    if (!::fabric::isRepresentablePhysicalTagValue(tagWidthBits,
+                                                   interval->lower))
+      break;
     auto selected = considerRange(interval->lower, &interval->upper);
     if (!selected)
       return selected.takeError();
     if (*selected)
       return std::move(*selected);
-    if (!::fabric::isRepresentablePhysicalTagValue(tagWidthBits,
-                                                   interval->lower))
-      break;
   }
   return std::move(bestAllowed);
 }
@@ -559,11 +559,11 @@ struct TagAssignmentPreservationView final {
   llvm::ArrayRef<std::optional<llvm::APInt>> values;
 };
 
-std::optional<llvm::APInt>
+const llvm::APInt *
 preservedValue(std::optional<TagAssignmentPreservationView> oldNet,
                const SpatialTagContinuitySegment &segment) {
   if (!oldNet)
-    return std::nullopt;
+    return nullptr;
   const auto oldSegments = oldNet->segments;
   const auto found =
       llvm::lower_bound(oldSegments, segment,
@@ -574,11 +574,11 @@ preservedValue(std::optional<TagAssignmentPreservationView> oldNet,
                         });
   if (found == oldSegments.end() || found->originKind != segment.originKind ||
       found->origin != segment.origin)
-    return std::nullopt;
+    return nullptr;
   const auto index = static_cast<std::size_t>(found - oldSegments.begin());
-  if (index >= oldNet->values.size())
-    return std::nullopt;
-  return oldNet->values[index];
+  if (index >= oldNet->values.size() || !oldNet->values[index])
+    return nullptr;
+  return &*oldNet->values[index];
 }
 
 llvm::Error buildNet(TagStateStorage &storage, PnrIndex logicalNet,
@@ -727,21 +727,20 @@ llvm::Error buildNet(TagStateStorage &storage, PnrIndex logicalNet,
         result.continuity.segments()[ordinal];
     const auto domains =
         ::loom::pnr::detail::tagSegmentDomains(result, ordinal);
-    std::optional<llvm::APInt> selected = preservedValue(oldNet, segment);
-    if (selected && (!::fabric::isRepresentablePhysicalTagValue(
-                         segment.tagWidthBits, *selected) ||
-                     !valueAllowed(*selected, restriction) ||
-                     containsValue(forbiddenValues, *selected) ||
-                     !isFree(domains, *selected, storage.occupancy)))
-      selected.reset();
-    if (!selected) {
+    const llvm::APInt *preserved = preservedValue(oldNet, segment);
+    if (preserved && ::fabric::isRepresentablePhysicalTagValue(
+                         segment.tagWidthBits, *preserved) &&
+        valueAllowed(*preserved, restriction) &&
+        !containsValue(forbiddenValues, *preserved) &&
+        isFree(domains, *preserved, storage.occupancy)) {
+      result.values[ordinal] = ::fabric::canonicalPhysicalTagValue(*preserved);
+    } else {
       auto chosen = chooseValue(segment.tagWidthBits, domains, restriction,
                                 forbiddenValues, storage.occupancy);
       if (!chosen)
         return chosen.takeError();
-      selected = std::move(*chosen);
+      result.values[ordinal] = std::move(*chosen);
     }
-    result.values[ordinal] = std::move(selected);
     if (llvm::Error error = addSegmentState(storage, logicalNet, ordinal,
                                             domains, result.values[ordinal]))
       return error;
@@ -777,16 +776,20 @@ bool disjointGroupReady(const TagStateStorage &storage, PnrIndex group) {
                       });
 }
 
-std::vector<llvm::APInt> disjointForbiddenValues(const TagStateStorage &storage,
-                                                 PnrIndex equalityClass) {
+std::vector<llvm::APInt>
+disjointForbiddenValues(const TagStateStorage &storage, PnrIndex equalityClass,
+                        llvm::MutableArrayRef<PnrIndex> peerMarks) {
   std::vector<llvm::APInt> result;
   for (PnrIndex group :
        storage.constraints->classDisjointGroups(equalityClass)) {
     if (!disjointGroupReady(storage, group))
       continue;
     for (PnrIndex peer : storage.constraints->disjointGroupMembers(group)) {
-      if (peer == equalityClass || !storage.classBuilt[peer])
+      if (peer == equalityClass || !storage.classBuilt[peer] ||
+          peerMarks[peer] == equalityClass)
         continue;
+      // Each class is built once per pass, so its ordinal marks this visit.
+      peerMarks[peer] = equalityClass;
       for (PnrIndex net : storage.constraints->classMembers(peer))
         for (const auto &value : storage.nets[net].values)
           if (value)
@@ -799,6 +802,7 @@ std::vector<llvm::APInt> disjointForbiddenValues(const TagStateStorage &storage,
 
 llvm::Error buildClass(
     TagStateStorage &storage, PnrIndex equalityClass,
+    llvm::MutableArrayRef<PnrIndex> peerMarks,
     const std::function<std::optional<TagAssignmentPreservationView>(PnrIndex)>
         &oldNet,
     std::vector<PnrIndex> *builtNets = nullptr) {
@@ -824,15 +828,8 @@ llvm::Error buildClass(
              storage.nets[leader].continuity.segments().size() &&
          net < leader))
       leader = net;
-  std::vector<PnrIndex> order;
-  order.reserve(members.size());
-  order.push_back(leader);
-  for (PnrIndex net : members)
-    if (net != leader)
-      order.push_back(net);
-
   const std::vector<llvm::APInt> forbidden =
-      disjointForbiddenValues(storage, equalityClass);
+      disjointForbiddenValues(storage, equalityClass, peerMarks);
   const auto oldLeader = oldNet(leader);
   if (llvm::Error error =
           buildNet(storage, leader, oldLeader, storage.nets[leader],
@@ -842,7 +839,9 @@ llvm::Error buildClass(
     builtNets->push_back(leader);
   const std::vector<llvm::APInt> required =
       projectedValues(storage.nets[leader]);
-  for (PnrIndex net : llvm::drop_begin(order)) {
+  for (PnrIndex net : members) {
+    if (net == leader)
+      continue;
     if (llvm::Error error = buildNet(storage, net, std::nullopt,
                                      storage.nets[net], required, forbidden))
       return error;
@@ -856,7 +855,10 @@ llvm::Error buildClass(
 llvm::Expected<::loom::pnr::detail::SpatialTagColoringResult>
 deriveIndependentColoring(
     const TagStateStorage &storage,
-    const ::loom::pnr::detail::SpatialTagColoringCache *previous = nullptr) {
+    const ::loom::pnr::detail::SpatialTagColoringCache *previous,
+    const ::loom::pnr::detail::SpatialTagInterferenceProjection
+        *previousInventory,
+    bool retainInventoryCache = false) {
   if (storage.constraints->hasRelations())
     return invalid("independent coloring received related logical nets");
 
@@ -865,7 +867,7 @@ deriveIndependentColoring(
   std::vector<PnrIndex> domainOffsets;
   std::vector<PnrIndex> domains;
   std::vector<PnrIndex> intervalOffsets;
-  std::vector<::loom::pnr::detail::SpatialTagColoringInterval> intervals;
+  std::vector<::loom::pnr::detail::SpatialTagColoringIntervalView> intervals;
   domainOffsets.push_back(0);
   intervalOffsets.push_back(0);
   const auto logicalNets = storage.problem->transfers().logicalNets();
@@ -874,18 +876,20 @@ deriveIndependentColoring(
           ::mapping::SpatialConstraintProjection::NetAssignedTagValues);
   for (PnrIndex logicalNet = 0; logicalNet < storage.nets.size();
        ++logicalNet) {
+    const TagNetState &net = storage.nets[logicalNet];
     const auto restriction = tagConstraints.restrictedDomain(
         SpatialConstraintSubject{logicalNets[logicalNet].producer});
-    std::vector<::loom::pnr::detail::SpatialTagColoringInterval> localIntervals;
+    std::vector<::loom::pnr::detail::SpatialTagColoringIntervalView>
+        localIntervals;
     if (restriction)
       for (const SpatialConstraintDomainValue &value : *restriction) {
         const auto *interval =
             std::get_if<SpatialConstraintUnsignedInterval>(&value);
         if (!interval)
           return invalid("tag restriction contains a non-interval value");
-        localIntervals.push_back({interval->lower, interval->upper});
+        if (!net.continuity.segments().empty())
+          localIntervals.push_back({interval->lower, interval->upper});
       }
-    const TagNetState &net = storage.nets[logicalNet];
     for (PnrIndex segment = 0; segment < net.continuity.segments().size();
          ++segment) {
       const auto &descriptor = net.continuity.segments()[segment];
@@ -925,11 +929,28 @@ deriveIndependentColoring(
       storage.problem->routing().tagContinuity().matchDomains().size());
   if (!domainCount)
     return domainCount.takeError();
+  const auto &interference = storage.interference;
+  const auto inventoryConflict = [&](PnrIndex domain, PnrIndex lhs,
+                                     PnrIndex rhs) {
+    return interference.inventoryMembersInterfere(domain, lhs, rhs);
+  };
+  const auto previousConflict = [&](auto lhs, auto rhs) {
+    using ::loom::pnr::detail::tagColoringVertexRef;
+    return previousInventory->interferes(tagColoringVertexRef(lhs),
+                                         tagColoringVertexRef(rhs));
+  };
   auto coloring = ::loom::pnr::detail::colorSpatialTagInterference(
       {vertices, domainOffsets, domains, intervalOffsets, intervals,
-       *domainCount, storage.interference.conflictOffsets(),
-       storage.interference.conflicts()},
-      identities, previous);
+       *domainCount, interference.conflictOffsets(), interference.conflicts()},
+      identities, previous,
+      interference.hasConflictIndex()
+          ? nullptr
+          : llvm::function_ref<bool(PnrIndex, PnrIndex, PnrIndex)>(
+                inventoryConflict),
+      previousInventory
+          ? ::loom::pnr::detail::SpatialTagColoringConflict(previousConflict)
+          : nullptr,
+      retainInventoryCache);
   if (!coloring)
     return coloring.takeError();
   if (coloring->values.size() != vertices.size())
@@ -939,8 +960,10 @@ deriveIndependentColoring(
 }
 
 llvm::Error colorIndependentNets(
-    TagStateStorage &storage, std::vector<PnrIndex> *builtNets = nullptr,
-    const ::loom::pnr::detail::SpatialTagColoringCache *previous = nullptr) {
+    TagStateStorage &storage,
+    const ::loom::pnr::detail::SpatialTagColoringCache *previous,
+    const ::loom::pnr::detail::SpatialTagInterferenceProjection
+        *previousInventory) {
   if (storage.unassignedCount != 0 || storage.conflictCount != 0 ||
       storage.residentCapacityOveruse != 0 ||
       llvm::any_of(storage.residentCounts,
@@ -948,7 +971,8 @@ llvm::Error colorIndependentNets(
       llvm::any_of(storage.occupancy,
                    [](const auto &domain) { return !domain.empty(); }))
     return invalid("independent coloring requires empty assignment state");
-  auto coloring = deriveIndependentColoring(storage, previous);
+  auto coloring =
+      deriveIndependentColoring(storage, previous, previousInventory);
   if (!coloring)
     return coloring.takeError();
 
@@ -984,25 +1008,25 @@ llvm::Error colorIndependentNets(
     return invalid("independent tag coloring summary is inconsistent");
   storage.coloringCache = std::move(coloring->cache);
   std::fill(storage.classBuilt.begin(), storage.classBuilt.end(), 1);
-  if (builtNets)
-    for (PnrIndex logicalNet = 0; logicalNet < storage.nets.size();
-         ++logicalNet)
-      builtNets->push_back(logicalNet);
   committed = true;
   return llvm::Error::success();
 }
 
-llvm::Error buildAssignments(
-    TagStateStorage &storage, const std::vector<TagNetState> *oldNets,
-    std::vector<PnrIndex> *builtNets = nullptr,
-    const ::loom::pnr::detail::SpatialTagColoringCache *previousColoring =
-        nullptr) {
+llvm::Error buildAssignments(TagStateStorage &storage,
+                             const std::vector<TagNetState> *oldNets,
+                             const TagStateStorage *previous) {
   if (!storage.constraints->hasRelations())
-    return colorIndependentNets(storage, builtNets, previousColoring);
+    return colorIndependentNets(
+        storage, previous ? &previous->coloringCache : nullptr,
+        previous && !previous->interference.hasConflictIndex()
+            ? &previous->interference
+            : nullptr);
+  std::vector<PnrIndex> peerMarks(storage.constraints->classCount(),
+                                  getInvalidPnrIndex());
   for (PnrIndex equalityClass = 0;
        equalityClass < storage.constraints->classCount(); ++equalityClass)
     if (llvm::Error error = buildClass(
-            storage, equalityClass,
+            storage, equalityClass, peerMarks,
             [&](PnrIndex logicalNet)
                 -> std::optional<TagAssignmentPreservationView> {
               if (!oldNets)
@@ -1010,8 +1034,7 @@ llvm::Error buildAssignments(
               const TagNetState &old = (*oldNets)[logicalNet];
               return TagAssignmentPreservationView{old.continuity.segments(),
                                                    old.values};
-            },
-            builtNets))
+            }))
       return error;
   return llvm::Error::success();
 }
@@ -1061,91 +1084,6 @@ llvm::Error verifyRelations(const TagStateStorage &storage,
   return llvm::Error::success();
 }
 
-llvm::Error synchronizeIndependentColoringCache(
-    TagStateStorage &storage,
-    llvm::ArrayRef<SpatialTagValueUpdate> valueUpdates) {
-  if (storage.constraints->hasRelations() || valueUpdates.empty())
-    return llvm::Error::success();
-
-  std::vector<PnrIndex> changedComponents;
-  changedComponents.reserve(valueUpdates.size());
-  for (const SpatialTagValueUpdate &update : valueUpdates) {
-    const TagNetState &net = storage.nets[update.logicalNet];
-    const SpatialTagContinuitySegment &segment =
-        net.continuity.segments()[update.segmentOrdinal];
-    const ::loom::pnr::detail::SpatialTagColoringVertexIdentity identity{
-        update.logicalNet, static_cast<std::uint64_t>(segment.originKind),
-        segment.origin};
-    bool found = false;
-    for (PnrIndex component = 0;
-         component < storage.coloringCache.components.size(); ++component) {
-      auto &cache = storage.coloringCache.components[component];
-      const auto vertex = llvm::find(cache.identities, identity);
-      if (vertex == cache.identities.end())
-        continue;
-      const std::size_t local =
-          static_cast<std::size_t>(vertex - cache.identities.begin());
-      if (cache.values.size() != cache.identities.size() ||
-          local >= cache.values.size())
-        return invalid("Physical Tag coloring cache has inconsistent values");
-      cache.values[local] = ::fabric::canonicalPhysicalTagValue(update.value);
-      changedComponents.push_back(component);
-      found = true;
-      break;
-    }
-    if (!found)
-      return invalid(
-          "route-local Physical Tag segment is absent from its coloring cache");
-  }
-
-  llvm::sort(changedComponents);
-  changedComponents.erase(
-      std::unique(changedComponents.begin(), changedComponents.end()),
-      changedComponents.end());
-  for (PnrIndex component : changedComponents) {
-    auto &cache = storage.coloringCache.components[component];
-    if (cache.conflictOffsets.size() != cache.values.size() + 1 ||
-        cache.conflictOffsets.empty() || cache.conflictOffsets.front() != 0 ||
-        cache.conflictOffsets.back() != cache.conflicts.size())
-      return invalid(
-          "Physical Tag coloring cache has inconsistent conflict offsets");
-    cache.unassignedCount = 0;
-    cache.conflictCount = 0;
-    for (PnrIndex vertex = 0; vertex < cache.values.size(); ++vertex) {
-      if (!cache.values[vertex]) {
-        ++cache.unassignedCount;
-        continue;
-      }
-      for (PnrIndex incidence = cache.conflictOffsets[vertex];
-           incidence < cache.conflictOffsets[vertex + 1]; ++incidence) {
-        const PnrIndex peer = cache.conflicts[incidence];
-        if (peer <= vertex || peer >= cache.values.size() ||
-            !cache.values[peer])
-          continue;
-        if (compareUnsigned(*cache.values[vertex], *cache.values[peer]) == 0)
-          ++cache.conflictCount;
-      }
-    }
-  }
-
-  std::uint64_t cachedUnassigned = 0;
-  std::uint64_t cachedConflicts = 0;
-  for (const auto &component : storage.coloringCache.components) {
-    if (component.unassignedCount >
-            std::numeric_limits<std::uint64_t>::max() - cachedUnassigned ||
-        component.conflictCount >
-            std::numeric_limits<std::uint64_t>::max() - cachedConflicts)
-      return invalid("Physical Tag coloring cache summary exceeds u64");
-    cachedUnassigned += component.unassignedCount;
-    cachedConflicts += component.conflictCount;
-  }
-  if (cachedUnassigned != storage.unassignedCount ||
-      cachedConflicts != storage.conflictCount)
-    return invalid(
-        "exact Physical Tag values disagree with the coloring cache summary");
-  return llvm::Error::success();
-}
-
 llvm::Expected<SpatialTagContinuityProjection>
 deriveVerifiedSpatialTagContinuity(const RouteTreeState &route) {
   SpatialTagContinuityProjection result;
@@ -1162,14 +1100,13 @@ enum class RouteReadMode : std::uint8_t {
   AlreadyVerified,
 };
 
-llvm::Expected<std::unique_ptr<TagStateStorage>> buildStorage(
-    const FrozenSpatialPnrProblem &problem,
-    llvm::ArrayRef<const RouteTreeState *> routes,
-    const std::vector<TagNetState> *oldNets = nullptr,
-    RouteReadMode routeReadMode = RouteReadMode::Stable,
-    const ::loom::pnr::detail::SpatialTagColoringCache *previousColoring =
-        nullptr,
-    llvm::ArrayRef<std::uint8_t> netReadiness = {}) {
+llvm::Expected<std::unique_ptr<TagStateStorage>>
+buildStorage(const FrozenSpatialPnrProblem &problem,
+             llvm::ArrayRef<const RouteTreeState *> routes,
+             const std::vector<TagNetState> *oldNets = nullptr,
+             RouteReadMode routeReadMode = RouteReadMode::Stable,
+             const TagStateStorage *previous = nullptr,
+             llvm::ArrayRef<std::uint8_t> netReadiness = {}) {
   if (routes.size() != problem.transfers().logicalNets().size())
     return invalid("route count does not match the frozen logical nets");
   if (oldNets && oldNets->size() != routes.size())
@@ -1205,12 +1142,14 @@ llvm::Expected<std::unique_ptr<TagStateStorage>> buildStorage(
   for (const TagNetState &net : storage->nets)
     continuity.push_back(&net.continuity);
   auto interference = ::loom::pnr::detail::deriveSpatialTagInterference(
-      problem, routes, continuity);
+      problem, routes, continuity,
+      routeReadMode == RouteReadMode::Stable
+          ? ::loom::pnr::detail::SpatialTagInterferenceStorage::Indexed
+          : ::loom::pnr::detail::SpatialTagInterferenceStorage::Inventory);
   if (!interference)
     return interference.takeError();
   storage->interference = std::move(*interference);
-  if (llvm::Error error =
-          buildAssignments(*storage, oldNets, nullptr, previousColoring))
+  if (llvm::Error error = buildAssignments(*storage, oldNets, previous))
     return std::move(error);
   if (llvm::Error error = verifyRelations(*storage))
     return std::move(error);
@@ -1339,8 +1278,8 @@ SpatialTagAssignmentState::projectVerifiedRoutes(
   // Components whose continuity, interference, and restrictions are
   // unchanged replay the committed coloring instead of searching again.
   auto projected = buildStorage(*storage_->problem, routes, &storage_->nets,
-                                RouteReadMode::AlreadyVerified,
-                                &storage_->coloringCache, netReadiness);
+                                RouteReadMode::AlreadyVerified, storage_.get(),
+                                netReadiness);
   if (!projected)
     return projected.takeError();
   return SpatialTagAssignmentState(std::move(*projected));
@@ -1352,7 +1291,7 @@ llvm::Expected<TagBatchChanges> SpatialTagAssignmentState::stageRouteUpdates(
     llvm::ArrayRef<PnrIndex> touchedRoutes,
     llvm::ArrayRef<SpatialTagValueUpdate> valueUpdates,
     SpatialTagAssignmentScratch &scratch,
-    llvm::ArrayRef<std::uint8_t> netReadiness) {
+    llvm::ArrayRef<std::uint8_t> netReadiness, bool useInterferenceInventory) {
   auto &transaction = *scratch.storage_;
   if (transaction.active)
     return invalid("Physical Tag transaction is already active");
@@ -1484,7 +1423,22 @@ llvm::Expected<TagBatchChanges> SpatialTagAssignmentState::stageRouteUpdates(
     }
     continuity.push_back(&storage_->nets[logicalNet].continuity);
   }
-  if (!transaction.routedNets.empty())
+  if (useInterferenceInventory == storage_->interference.hasConflictIndex() ||
+      (useInterferenceInventory && !transaction.routedNets.empty())) {
+    using namespace ::loom::pnr::detail;
+    // The indexed form is sized using hard route capacity. An overused
+    // intermediate keeps the same conflicts through the linear inventory.
+    auto replacement = deriveSpatialTagInterference(
+        *storage_->problem, projectedRoutes, continuity,
+        useInterferenceInventory ? SpatialTagInterferenceStorage::Inventory
+                                 : SpatialTagInterferenceStorage::Indexed);
+    if (!replacement) {
+      rollback(scratch);
+      return replacement.takeError();
+    }
+    transaction.previousInterference.emplace(std::move(storage_->interference));
+    storage_->interference = std::move(*replacement);
+  } else if (!transaction.routedNets.empty()) {
     if (llvm::Error error =
             ::loom::pnr::detail::stageSpatialTagInterferenceUpdate(
                 *storage_->problem, projectedRoutes, continuity,
@@ -1493,6 +1447,7 @@ llvm::Expected<TagBatchChanges> SpatialTagAssignmentState::stageRouteUpdates(
       rollback(scratch);
       return error;
     }
+  }
   const auto journalValueOnly = [&](PnrIndex logicalNet) {
     removeNet(*storage_, logicalNet, storage_->nets[logicalNet]);
     std::swap(storage_->nets[logicalNet].values,
@@ -1503,8 +1458,13 @@ llvm::Expected<TagBatchChanges> SpatialTagAssignmentState::stageRouteUpdates(
   };
 
   if (!storage_->constraints->hasRelations()) {
-    auto coloring =
-        deriveIndependentColoring(*storage_, &storage_->coloringCache);
+    const auto &previous = transaction.previousInterference
+                               ? *transaction.previousInterference
+                               : storage_->interference;
+    auto coloring = deriveIndependentColoring(
+        *storage_, &storage_->coloringCache,
+        previous.hasConflictIndex() ? nullptr : &previous,
+        useInterferenceInventory);
     if (!coloring) {
       rollback(scratch);
       return coloring.takeError();
@@ -1573,11 +1533,9 @@ llvm::Expected<TagBatchChanges> SpatialTagAssignmentState::stageRouteUpdates(
     for (PnrIndex logicalNet : transaction.routedNets)
       firstClass =
           std::min(firstClass, storage_->constraints->classOfNet(logicalNet));
-    std::vector<PnrIndex> affectedClasses;
-    affectedClasses.reserve(storage_->constraints->classCount() - firstClass);
+    const PnrIndex classCount = storage_->constraints->classCount();
     for (PnrIndex equalityClass = firstClass;
-         equalityClass < storage_->constraints->classCount(); ++equalityClass) {
-      affectedClasses.push_back(equalityClass);
+         equalityClass < classCount; ++equalityClass) {
       storage_->classBuilt[equalityClass] = 0;
       for (PnrIndex logicalNet :
            storage_->constraints->classMembers(equalityClass))
@@ -1586,9 +1544,12 @@ llvm::Expected<TagBatchChanges> SpatialTagAssignmentState::stageRouteUpdates(
           journalValueOnly(logicalNet);
     }
     llvm::sort(transaction.valueOnlyNets);
-    for (PnrIndex equalityClass : affectedClasses)
+    std::vector<PnrIndex> peerMarks(firstClass < classCount ? classCount : 0,
+                                    getInvalidPnrIndex());
+    for (PnrIndex equalityClass = firstClass; equalityClass < classCount;
+         ++equalityClass)
       if (llvm::Error error = buildClass(
-              *storage_, equalityClass,
+              *storage_, equalityClass, peerMarks,
               [&](PnrIndex logicalNet)
                   -> std::optional<TagAssignmentPreservationView> {
                 if (std::binary_search(transaction.routedNets.begin(),
@@ -1685,15 +1646,17 @@ llvm::Expected<TagBatchChanges> SpatialTagAssignmentState::stageRouteUpdates(
     }
     begin = end;
   }
-  if (!storage_->constraints->hasRelations() && !valueUpdates.empty() &&
-      !transaction.coloringCacheActive) {
-    transaction.stagedColoringCache = storage_->coloringCache;
-    transaction.coloringCacheActive = true;
-  }
-  if (llvm::Error error =
-          synchronizeIndependentColoringCache(*storage_, valueUpdates)) {
-    rollback(scratch);
-    return error;
+  if (!storage_->constraints->hasRelations() && !valueUpdates.empty()) {
+    if (!transaction.coloringCacheActive) {
+      transaction.stagedColoringCache = storage_->coloringCache;
+      transaction.coloringCacheActive = true;
+    }
+    if (llvm::Error error =
+            ::loom::pnr::detail::synchronizeIndependentColoringCache(
+                *storage_, valueUpdates)) {
+      rollback(scratch);
+      return error;
+    }
   }
   if (llvm::Error error = verifyRelations(*storage_, batchChanges)) {
     rollback(scratch);
@@ -1745,6 +1708,7 @@ void SpatialTagAssignmentState::commit(
   }
   ::loom::pnr::detail::commitSpatialTagInterferenceUpdate(
       transaction.interferenceScratch);
+  transaction.previousInterference.reset();
 }
 
 void SpatialTagAssignmentState::rollback(
@@ -1760,6 +1724,10 @@ void SpatialTagAssignmentState::rollback(
     removeNet(*storage_, logicalNet, storage_->nets[logicalNet]);
   ::loom::pnr::detail::rollbackSpatialTagInterferenceUpdate(
       storage_->interference, transaction.interferenceScratch);
+  if (transaction.previousInterference) {
+    storage_->interference = std::move(*transaction.previousInterference);
+    transaction.previousInterference.reset();
+  }
   if (transaction.coloringCacheActive) {
     std::swap(storage_->coloringCache, transaction.stagedColoringCache);
     transaction.stagedColoringCache.components.clear();
@@ -1890,17 +1858,12 @@ llvm::Error SpatialTagAssignmentState::verify(
     rawRoutes.push_back(routes[logicalNet].get());
     continuity.push_back(&storage_->nets[logicalNet].continuity);
   }
-  auto expectedInterference = ::loom::pnr::detail::deriveSpatialTagInterference(
-      *storage_->problem, rawRoutes, continuity);
-  if (!expectedInterference)
-    return expectedInterference.takeError();
-  if (!llvm::equal(expectedInterference->netSegmentOffsets(),
-                   storage_->interference.netSegmentOffsets()) ||
-      !llvm::equal(expectedInterference->conflictOffsets(),
-                   storage_->interference.conflictOffsets()) ||
-      !llvm::equal(expectedInterference->conflicts(),
-                   storage_->interference.conflicts()) ||
-      !expectedInterference->equivalentDerivedState(storage_->interference))
+  bool interferenceMatches = false;
+  if (llvm::Error error = ::loom::pnr::detail::verifySpatialTagInterference(
+          *storage_->problem, rawRoutes, continuity, storage_->interference,
+          interferenceMatches))
+    return error;
+  if (!interferenceMatches)
     return invalid("cached Physical Tag interference has drifted");
   for (PnrIndex logicalNet = 0; logicalNet < storage_->nets.size();
        ++logicalNet) {
@@ -1925,7 +1888,7 @@ llvm::Error SpatialTagAssignmentState::verify(
         }
       }
       if (llvm::Error error = addAssignment(
-              expectedOccupancy, *expectedInterference,
+              expectedOccupancy, storage_->interference,
               segmentVertex(*storage_, logicalNet, segment), expectedUnassigned,
               expectedConflicts, domains, net.values[segment]))
         return error;

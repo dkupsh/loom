@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace loom::pnr {
@@ -40,6 +41,17 @@ struct SpatialNegotiatedRoutePlan final {
   llvm::ArrayRef<PnrIndex> sinkObligations;
 };
 } // namespace detail
+
+struct SpatialSequentialWholeNet final {};
+struct SpatialSequentialSingleSink final {
+  PnrIndex sinkObligation;
+};
+struct SpatialSequentialRootedSubtree final {
+  PnrIndex rootEndpoint;
+};
+using SpatialSequentialRouteScope =
+    std::variant<SpatialSequentialWholeNet, SpatialSequentialSingleSink,
+                 SpatialSequentialRootedSubtree>;
 
 /// Worker-local whole-net routing scratch. The selected logical net must
 /// already be excluded from the supplied cost state. RouteTree and resource
@@ -120,6 +132,29 @@ public:
                std::optional<SpatialTraversalRouteCut> cut = std::nullopt,
                llvm::ArrayRef<PnrIndex> omittedTraversals = {});
 
+  /// Release the requested portion and return its sink obligations in
+  /// canonical order. The sweep releases every requested portion before it
+  /// builds the exact working occupancy.
+  llvm::Error releaseSequentialRoute(SpatialMoveTransaction &move,
+                                     const SpatialCandidateState &candidate,
+                                     PnrIndex logicalNet,
+                                     const SpatialSequentialRouteScope &scope,
+                                     std::vector<PnrIndex> &sinks);
+  llvm::Error
+  reconcileSequentialCapacity(const SpatialCandidateState &candidate,
+                              PnrIndex logicalNet,
+                              llvm::MutableArrayRef<std::uint64_t> usage);
+  /// Search an already released portion. Working occupancy includes the
+  /// retained trees. A completed branch is reserved before the next search.
+  llvm::Expected<RouteCost> routeSequentialReleased(
+      SpatialMoveTransaction &move, const SpatialCandidateState &candidate,
+      SpatialRouteCostState &costs, PnrIndex logicalNet,
+      llvm::ArrayRef<PnrIndex> sinks,
+      llvm::MutableArrayRef<std::uint64_t> usage,
+      std::uint64_t endpointExpansionLimit,
+      std::optional<SpatialTraversalRouteCut> cut = std::nullopt,
+      llvm::ArrayRef<PnrIndex> omittedTraversals = {});
+
   std::uint64_t endpointQueryCount() const;
   std::uint64_t endpointExpansionCount() const {
     return endpointSearch_.endpointExpansionCount();
@@ -194,7 +229,9 @@ private:
                         std::optional<PnrIndex> onlySink = std::nullopt,
                         bool allowEmpty = false);
   llvm::Error addPathClaims(const FrozenSpatialRoutingGraph &routing,
-                            llvm::ArrayRef<PnrIndex> forwardArcs);
+                            llvm::ArrayRef<PnrIndex> forwardArcs,
+                            llvm::MutableArrayRef<std::uint64_t> usage = {});
+  llvm::Error markSubtree(const RouteTreeState &tree, PnrIndex rootEndpoint);
   llvm::Error collectCurrentClaims(const RouteTreeState &tree);
   llvm::Error updateCurrentTagUses(const RouteTreeState &tree,
                                    SpatialRouteCostState &costs);
@@ -210,14 +247,15 @@ private:
       SpatialRouteCostState &costs, PnrIndex logicalNet,
       std::uint64_t endpointExpansionLimit,
       std::optional<SpatialTraversalRouteCut> cut,
-      llvm::ArrayRef<PnrIndex> omittedTraversals = {});
+      llvm::ArrayRef<PnrIndex> omittedTraversals = {},
+      std::optional<llvm::MutableArrayRef<std::uint64_t>> capacityUsage = {});
   llvm::Expected<RouteCost> searchSelectedSinks(
       SpatialMoveTransaction &move, const SpatialCandidateState &candidate,
       SpatialRouteCostState &costs, PnrIndex logicalNet,
       std::uint64_t endpointExpansionLimit,
       std::optional<SpatialTraversalRouteCut> cut,
-      llvm::ArrayRef<PnrIndex> omittedTraversals,
-      NoRouteEvidence &evidence);
+      llvm::ArrayRef<PnrIndex> omittedTraversals, NoRouteEvidence &evidence,
+      std::optional<llvm::MutableArrayRef<std::uint64_t>> capacityUsage);
   void beginEndpointMarks();
 
   EndpointRouteSearchScratch endpointSearch_;

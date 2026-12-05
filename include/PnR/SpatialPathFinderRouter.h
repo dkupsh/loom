@@ -23,6 +23,9 @@ class ObjectiveVector;
 namespace loom::pnr {
 
 struct SpatialTagAssignmentSummary;
+namespace detail {
+struct SpatialRoutedBranchCapture;
+} // namespace detail
 
 struct SpatialPathFinderRoutingLimits final {
   std::uint64_t endpointExpansionLimit = 0;
@@ -41,6 +44,24 @@ struct SpatialPathFinderClosureResult final {
   std::uint64_t completedIterations = 0;
   bool capacityClosed = false;
 };
+
+struct SpatialSequentialRouteRequest final {
+  PnrIndex logicalNet;
+  SpatialSequentialRouteScope scope;
+  std::optional<SpatialTraversalRouteCut> cut;
+  llvm::ArrayRef<PnrIndex> omittedTraversals;
+};
+
+bool usesSequentialSpatialRouting(const ResolvedPnrSearchPolicy &search);
+
+/// Additional peak worker storage beyond ordinary endpoint and move scratch.
+/// Overflow is reported before the caller reserves restart workers.
+std::optional<std::uint64_t>
+spatialSequentialRoutingScratchBound(const FrozenSpatialPnrProblem &problem,
+                                     const SpatialAnnealingRouting &routing,
+                                     std::uint64_t endpointExpansionLimit,
+                                     std::uint64_t attachmentSolveBytes = 0,
+                                     std::uint64_t incumbentSnapshotBytes = 0);
 
 struct SpatialFixedTerminalCutNet final {
   PnrIndex logicalNet = 0;
@@ -180,7 +201,13 @@ public:
                  SpatialPathFinderRoutingLimits limits,
                  llvm::ArrayRef<RouteCost> evaluationPriorities,
                  SpatialRoutingClosureRequirement closureRequirement =
-                     SpatialRoutingClosureRequirement::Final);
+                     SpatialRoutingClosureRequirement::Final,
+                 SpatialAnnealingRouting routing = SpatialPathFinderRouting{});
+
+  /// Keeps already closed routes or rebuilds the entire external net set.
+  llvm::Error routeSequentialToClosureInMove(
+      SpatialMoveTransaction &move, const SpatialCandidateState &candidate,
+      SpatialRouteCostState &costs, std::uint64_t endpointExpansionLimit);
 
   /// Applies negotiated routing inside an already active Mapping move. The
   /// caller owns close, objective evaluation, and commit or rollback. An
@@ -201,6 +228,17 @@ public:
                         const SpatialTraversalRouteCut &cut) const {
     return netRouter_.internalRouteCutHolds(candidate, cut);
   }
+
+  /// Release the requested portions, then rebuild them once in canonical
+  /// logical-net order. On success the enclosing move still owns close and
+  /// admission. Scoped close violations and unsuccessful searches roll it back.
+  /// An enclosing Action calls captureSequentialRoutingBaseline before setters.
+  llvm::Expected<RouteCost>
+  routeSequentialInMove(SpatialMoveTransaction &move,
+                        const SpatialCandidateState &candidate,
+                        SpatialRouteCostState &costs,
+                        llvm::ArrayRef<SpatialSequentialRouteRequest> requests,
+                        std::uint64_t endpointExpansionLimit);
 
   llvm::Expected<RouteCost> routeWholeNetInMove(
       SpatialMoveTransaction &move, const SpatialCandidateState &candidate,
@@ -303,6 +341,12 @@ private:
     std::uint64_t tagConflictCount = 0;
   };
 
+  static bool
+  routingClosureSatisfied(const SpatialCandidateRouteProjection &projection,
+                          const RoutingRegionState &region,
+                          bool deferHandshakeCycleUntilClose,
+                          bool routeCutClosed);
+
   llvm::Expected<NetProjection>
   projectLogicalNet(const SpatialCandidateState &candidate,
                     const SpatialRouteCostState &costs, PnrIndex logicalNet);
@@ -319,7 +363,8 @@ private:
       const dse::ObjectiveVector &expectedObjective,
       const SpatialCandidateRouteProjection &expectedProjection,
       SpatialTagAssignmentSummary &restoredTagSummary,
-      std::vector<PnrIndex> *frozenCycleWitness = nullptr);
+      std::vector<PnrIndex> *frozenCycleWitness = nullptr,
+      const detail::SpatialRoutedBranchCapture *branches = nullptr);
   /// Returns a handshake trial's routes to the baseline through the move's
   /// savepoint and reconciles the route cost owner with the restored trees.
   llvm::Error

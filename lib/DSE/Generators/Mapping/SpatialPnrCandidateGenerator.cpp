@@ -1,5 +1,7 @@
 #include "DSE/MappingCandidateGenerator.h"
 
+#include "DSE/SpatialPnrConfig.h"
+
 #include "Dataflow/IR/DataflowCanonicalArtifact.h"
 #include "Fabric/Artifact/FabricArtifact.h"
 #include "Fabric/Identity/FabricPhysicalTiming.h"
@@ -63,25 +65,13 @@ const std::array<CandidateGeneratorOutputSlotDescriptor, 2> outputSlots = {
      spatialCorrectionTraceOutputSlotDescriptor(
          PlanValueCardinality::ZeroOrOne)}};
 
-llvm::Error validateSpatialConfig(llvm::ArrayRef<std::uint8_t> bytes,
-                                  const ComponentViewDigest &digest) {
-  auto adopted = ::loom::pnr::adoptResolvedSpatialPnrConfigView(
-      ::loom::pnr::resolvedSpatialPnrConfigSchemaDescriptorBytes(), bytes,
-      digest);
-  if (!adopted)
-    return adopted.takeError();
-  return llvm::Error::success();
-}
-
 const CandidateGeneratorDescriptor descriptor{
     spatialPnrCandidateGeneratorKind,
     "mapping.spatial_pnr",
     "loom.mapping.spatial_pnr.generator.v24",
     inputSlots,
     outputSlots,
-    ResolvedDseConfigViewContract{
-        ::loom::pnr::resolvedSpatialPnrConfigSchemaDescriptorBytes(),
-        validateSpatialConfig},
+    dseSpatialPnrConfigViewContract(),
     CandidateGeneratorDeterminism::Deterministic,
     pnrCandidateGeneratorWorkUnits,
     nullptr,
@@ -103,9 +93,8 @@ singleInput(llvm::ArrayRef<CandidateGeneratorInputBinding> inputBindings,
 
 llvm::Expected<::loom::pnr::ResolvedPnrConfigView>
 adoptConfig(const ResolvedCandidateGeneratorBinding &binding) {
-  return ::loom::pnr::adoptResolvedSpatialPnrConfigView(
-      ::loom::pnr::resolvedSpatialPnrConfigSchemaDescriptorBytes(),
-      binding.canonicalConfigBytes(), binding.configDigest());
+  return adoptDseSpatialPnrConfigView(binding.canonicalConfigBytes(),
+                                      binding.configDigest());
 }
 
 /// Strictly imports one exact D/T/F/C/K binding and invokes the Spatial PnR

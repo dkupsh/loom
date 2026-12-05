@@ -1,14 +1,29 @@
 #ifndef LOOM_LIB_PNR_SPATIALPATHFINDERROUTERINTERNAL_H
 #define LOOM_LIB_PNR_SPATIALPATHFINDERROUTERINTERNAL_H
 
+#include "PnR/SpatialCandidateState.h"
 #include "PnR/SpatialPathFinderRouter.h"
 
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Support/JSON.h"
 
 #include <optional>
 
 namespace loom::pnr::detail {
+
+struct SpatialRoutedBranchCapture final {
+  std::vector<SpatialCandidateSnapshot::SinkPath> sinks;
+  std::vector<PnrIndex> arcs;
+};
+
+llvm::Expected<SpatialRoutedBranchCapture>
+captureRoutedBranches(const SpatialCandidateState &candidate,
+                      llvm::ArrayRef<PnrIndex> logicalNets);
+
+std::optional<std::uint64_t>
+routedBranchCaptureBound(const FrozenSpatialPnrProblem &problem,
+                         std::uint64_t regionalDecisionLimit);
 
 llvm::Error pathFinderError(const llvm::Twine &message);
 
@@ -49,6 +64,14 @@ selectedHandshakeCycleRouteTraversals(
     const SpatialTagAssignmentSummary &tagSummary,
     llvm::ArrayRef<PnrIndex> frozenWitness,
     llvm::ArrayRef<PnrIndex> logicalNets = {});
+
+/// Visits the selected RouteTree occurrences for a sorted set of frozen
+/// cycle arcs. A traversal can occur more than once in a net's tree.
+llvm::Error visitSelectedHandshakeCycleRouteTraversals(
+    const SpatialCandidateState &candidate,
+    llvm::ArrayRef<PnrIndex> switchFragments,
+    llvm::ArrayRef<PnrIndex> cycleArcs, llvm::ArrayRef<PnrIndex> logicalNets,
+    llvm::function_ref<void(PnrIndex logicalNet, PnrIndex traversal)> visit);
 
 /// Exact tag segments whose Temporal-switch demands include one selected
 /// repair traversal. The result is diagnostic evidence for an invocation-local

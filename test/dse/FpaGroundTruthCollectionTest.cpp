@@ -345,7 +345,7 @@ void exerciseGroundTruthCampaign() {
     fail("ground-truth collection leaked a calibration partition role");
 
   const ArtifactIdentity storedConfig =
-      take(artifacts.put(ResolvedConfig::artifactSchema,
+      take(artifacts.put(plan.resolvedConfig.artifactSchema(),
                          canonicalResolvedConfigBytes(plan.resolvedConfig)));
   if (storedConfig != resolvedConfigIdentity(plan.resolvedConfig))
     fail("campaign ResolvedConfig publication changed identity");
@@ -532,7 +532,7 @@ void exerciseGroundTruthCampaign() {
   ResolvedGroundTruthPlan modelPlan = take(
       buildGroundTruthPlan(defaultResolvedConfig(), std::move(modelInputs)));
   const ArtifactIdentity storedModelConfig = take(
-      artifacts.put(ResolvedConfig::artifactSchema,
+      artifacts.put(modelPlan.resolvedConfig().artifactSchema(),
                     canonicalResolvedConfigBytes(modelPlan.resolvedConfig())));
   if (storedModelConfig != resolvedConfigIdentity(modelPlan.resolvedConfig()))
     fail("model ResolvedConfig publication changed identity");

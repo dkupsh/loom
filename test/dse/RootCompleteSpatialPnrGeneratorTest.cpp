@@ -11,6 +11,7 @@
 #include "DSE/RootCompleteTechMappingCandidateGenerator.h"
 #include "DSE/SpatialMappingEvaluationAcquisition.h"
 #include "DSE/SpatialMappingFeedbackCandidateGenerator.h"
+#include "DSE/SpatialPnrConfig.h"
 #include "DSE/StructuredOwnership.h"
 #include "DSE/StructuredOwnershipInvocation.h"
 #include "DSE/StructuredOwnershipInvocationInternal.h"
@@ -32,8 +33,8 @@
 #include "PnR/SpatialPnrGenerator.h"
 #include "PnR/SpatialPnrProblem.h"
 #include "RootCompleteSpatialFeedbackTestSupport.h"
-#include "RootCompleteSpatialPnrTestSupport.h"
 #include "RootCompleteSpatialPnrExecutionTest.h"
+#include "RootCompleteSpatialPnrTestSupport.h"
 #include "Simulator/SimulationArtifacts.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -306,9 +307,8 @@ void rootCompleteAdapterPublishesPhysicalMapping() {
       repeatedWork.begin(), repeatedWork.end());
   const loom::ArtifactRootReference selectedMapping =
       repeatedCompleted.resolve(loom::dse::PlanOutputRef{1, 0}).front();
-  const loom::ArtifactIdentity storedConfig =
-      take(store.put(loom::ResolvedConfig::artifactSchema,
-                     loom::canonicalResolvedConfigBytes(resolved)));
+  const loom::ArtifactIdentity storedConfig = take(store.put(
+      resolved.artifactSchema(), loom::canonicalResolvedConfigBytes(resolved)));
   if (storedConfig != loom::resolvedConfigIdentity(resolved))
     fail("Manifest anchor changed the exact ResolvedConfig identity");
   auto manifestRecords =
@@ -430,6 +430,144 @@ void descriptorAndEmptySetAreClosed() {
       !completed->lineageEdges.empty())
     fail("empty TechMapping set did not propagate as completed empty");
   requireSpatialWorkSummary(outcome.workSummary, false);
+}
+
+void spatialConfigBoundariesPinRegisteredKinds() {
+  using namespace loom;
+  using namespace loom::dse;
+  using namespace loom::pnr;
+
+  requireSuccess(registerSpatialPnrCandidateGenerator());
+  requireSuccess(registerRootCompleteSpatialPnrCandidateGenerator());
+  requireSuccess(registerSpatialMappingFeedbackCandidateGenerator());
+  const auto baseline = buildSpatialResolvedConfig();
+  const auto baseView = take(projectResolvedSpatialPnrConfigView(baseline));
+  auto learned = baseline;
+  learned.dse.spatialPnr.search.searchMode =
+      ResolvedSpatialPnrSlotSearch{ResolvedPnrCorrectionPolicy{2, 0, 2}};
+  const auto learnedView = take(projectResolvedSpatialPnrConfigView(learned));
+  auto extended = baseline;
+  auto &search = extended.dse.spatialPnr.search;
+  search.searchMode =
+      ResolvedSpatialPnrSlotSearch{ResolvedSpatialPnrAnnealingSearch{
+          search.annealingSearch(),
+          ResolvedSpatialAnnealingOptions{SpatialRandomPlacement{},
+                                          SpatialMovementAnnealing{},
+                                          SpatialPathFinderRouting{}}}};
+  const auto extendedView = take(projectResolvedSpatialPnrConfigView(extended));
+  const auto reject = [](auto value, llvm::StringRef diagnostic) {
+    if (value)
+      fail("Spatial boundary accepted an incompatible view");
+    const auto message = llvm::toString(value.takeError());
+    if (!llvm::StringRef(message).contains(diagnostic))
+      fail("Spatial boundary returned " + llvm::Twine(message));
+  };
+
+  const std::array resolvers{
+      &resolveSpatialPnrCandidateGeneratorBinding,
+      &resolveRootCompleteSpatialPnrCandidateGeneratorBinding,
+      &resolveSpatialMappingFeedbackCandidateGeneratorBinding};
+  const std::array kinds{spatialPnrCandidateGeneratorKind,
+                         rootCompleteSpatialPnrCandidateGeneratorKind,
+                         spatialMappingFeedbackCandidateGeneratorKind};
+  for (std::size_t i = 0; i < kinds.size(); ++i) {
+    const auto descriptor = take(CandidateGeneratorDescriptorRef::get(
+        candidateGeneratorDescriptorSchema, kinds[i]));
+    if (descriptor.descriptorSchema().version != SchemaVersion{3, 5} ||
+        descriptor.descriptor()->resolvedConfigView.schemaDescriptorBytes !=
+            baseView.schemaDescriptorBytes())
+      fail("registered generator changed its exact Spatial contract");
+    for (const auto *view : {&baseView, &learnedView}) {
+      const auto binding = take(resolvers[i](*view));
+      if (binding.descriptorRef() != descriptor ||
+          binding.canonicalConfigBytes() != view->canonicalViewBytes() ||
+          binding.configDigest() != view->digest())
+        fail("registered generator changed a baseline binding");
+    }
+    reject(resolvers[i](extendedView), "component_view_digest_mismatch");
+    reject(ResolvedCandidateGeneratorBinding::get(
+               descriptor, extendedView.canonicalViewBytes(),
+               extendedView.digest()),
+           "component_view_digest_mismatch");
+
+    auto supplied = extended;
+    supplied.dse.planNodes = {
+        GeneratePlanNodeDefinition{descriptor,
+                                   {},
+                                   extendedView.canonicalViewBytes().vec(),
+                                   extendedView.digest()}};
+    reject(ResolvedDsePlan::get(supplied.dse.planNodes, {},
+                                supplied.dse.objectiveCatalogs, {}),
+           "component_view_digest_mismatch");
+    reject(projectResolvedDseConfigView(supplied), "exact 17.2 component view");
+    supplied.dse.planNodes = {
+        GeneratePlanNodeDefinition{descriptor,
+                                   {},
+                                   baseView.canonicalViewBytes().vec(),
+                                   baseView.digest()}};
+    reject(projectResolvedDseConfigView(supplied), "exact 17.2 component view");
+    reject(parseResolvedConfig(canonicalResolvedConfigJson(supplied),
+                               "prebound Spatial policy"),
+           "exact 17.2 component view");
+  }
+
+  const auto prospective = take(CandidateGeneratorDescriptorRef::get(
+      candidateGeneratorDescriptorSchema, CandidateGeneratorKind(20)));
+  if (prospective.descriptor())
+    fail("prospective kind 20 acquired a production generator");
+  reject(projectDseSpatialPnrConfigView(extended), "exact 17.2 component view");
+  if (take(projectDseSpatialPnrConfigView(baseline)).digest() !=
+      baseView.digest())
+    fail("nested Spatial projection changed the baseline config");
+
+  TemporaryDirectory directory;
+  ArtifactStore store(directory.path());
+  llvm::SmallString<128> blobPath(directory.path());
+  llvm::sys::path::append(blobPath, "blobs");
+  if (std::error_code error = llvm::sys::fs::create_directories(blobPath))
+    fail(error.message());
+  const BlobStore blobs(blobPath);
+  auto context = makeContext();
+  auto fixture =
+      loom::test::buildRootCompleteSpatialPnrFixture(context, store, blobs);
+  const auto &dataflow = fixture.dataflow.view();
+  auto tech = take(
+      loom::mapping::importTechMapping(fixture.techMappingReference, store));
+  auto constraints =
+      take(loom::mapping::finalizeEmptySpatialMappingConstraintSet(
+          dataflow, tech.view(), fixture.fabric.view(), store));
+  const auto timing = take(
+      loom::fabric::projectNormalizedFabricPhysicalTimingProfile(
+          fixture.fabric.view()));
+  const std::array<ResolvedSpatialAnnealingOptions, 6> selectorVariants{{
+      {SpatialForceDirectedPlacement{1}, {}, {}},
+      {SpatialRandomPlacement{}, {}, {}},
+      {{}, SpatialMovementAnnealing{0}, {}},
+      {{}, SpatialSwapAnnealing{}, {}},
+      {{}, SpatialUnbindingAnnealing{1}, {}},
+      {{}, {}, SpatialSequentialRouting{}},
+  }};
+  for (const auto &[ordinal, options] : llvm::enumerate(selectorVariants)) {
+    search.searchMode = ResolvedSpatialPnrSlotSearch{
+        ResolvedSpatialPnrAnnealingSearch{search.annealingSearch(), options}};
+    const auto view = take(projectResolvedSpatialPnrConfigView(extended));
+    const auto result =
+        generateSpatialMappings({dataflow, tech.view(), fixture.fabric.view(),
+                                 timing, view, constraints.view(), store, 1});
+    const auto *generated = std::get_if<GeneratedSpatialMappings>(&result);
+    if (!generated || generated->candidates.empty() ||
+        generated->accounting.seedAttemptSlots !=
+            search.initializer.seedAttemptCount)
+      fail("direct Spatial selector variant " + llvm::Twine(ordinal) +
+           " did not complete its configured restarts with a Mapping");
+    for (const auto &reference : generated->candidates) {
+      const auto mapping =
+          take(loom::mapping::importSpatialMapping(reference, store));
+      requireSuccess(loom::mapping::admitSpatialMappingConstraints(
+          dataflow, tech.view(), fixture.fabric.view(), constraints.view(),
+          mapping.view()));
+    }
+  }
 }
 
 void finiteSetTraversesEveryCanonicalTechMapping() {
@@ -1680,7 +1818,7 @@ void spatialMappingFeedbackReplaysAgainstItsSourceWorkload() {
     fail("functional Evidence did not promote the immutable feedback child");
 
   const loom::ArtifactIdentity storedConfig =
-      take(store.put(loom::ResolvedConfig::artifactSchema,
+      take(store.put(feedbackPlanConfig.artifactSchema(),
                      loom::canonicalResolvedConfigBytes(feedbackPlanConfig)));
   if (storedConfig != loom::resolvedConfigIdentity(feedbackPlanConfig))
     fail("feedback Manifest changed the ResolvedConfig identity");
@@ -1739,6 +1877,8 @@ int main(int argc, char **argv) {
           .Case("root-complete-adapter",
                 rootCompleteAdapterPublishesPhysicalMapping)
           .Case("descriptor-and-empty-set", descriptorAndEmptySetAreClosed)
+          .Case("spatial-config-boundary",
+                spatialConfigBoundariesPinRegisteredKinds)
           .Case("finite-set-traversal",
                 finiteSetTraversesEveryCanonicalTechMapping)
           .Case("first-verified-lazy-ranking",

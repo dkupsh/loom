@@ -713,15 +713,14 @@ void tamperedSemanticBytesAreRejected() {
 }
 
 void resolvedConfigUsesArtifactFinalization() {
+  const ResolvedConfig config = defaultResolvedConfig();
   require(__func__,
-          ResolvedConfig::artifactSchema.identity ==
+          config.artifactSchema().identity ==
               llvm::StringRef("loom.config.resolved"),
           "ResolvedConfig schema identity changed");
-  require(__func__,
-          ResolvedConfig::artifactSchema.version == SchemaVersion{12, 3},
+  require(__func__, config.artifactSchema().version == SchemaVersion{12, 3},
           "ResolvedConfig schema version changed");
 
-  const ResolvedConfig config = defaultResolvedConfig();
   const CanonicalSemanticBytes bytes = canonicalResolvedConfigBytes(config);
   require(__func__,
           std::string(bytes.bytes().begin(), bytes.bytes().end()) ==
@@ -729,7 +728,7 @@ void resolvedConfigUsesArtifactFinalization() {
           "ResolvedConfig canonical bytes diverged from canonical JSON");
   require(__func__,
           resolvedConfigIdentity(config) ==
-              finalizeArtifactIdentity(ResolvedConfig::artifactSchema, bytes),
+              finalizeArtifactIdentity(config.artifactSchema(), bytes),
           "ResolvedConfig did not use the common finalizer");
   constexpr ArtifactSchemaDescriptor legacySchema{"loom.config.resolved",
                                                   SchemaVersion{12, 2}};

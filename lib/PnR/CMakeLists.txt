@@ -1,5 +1,6 @@
 add_mlir_library(LoomPnR
   DeterministicSearchProtocol.cpp
+  EndpointLabelSearch.cpp
   EndpointRouter.cpp
   EndpointRoutingTopology.cpp
   ExpNegativeQ64Table.cpp
@@ -19,6 +20,9 @@ add_mlir_library(LoomPnR
   PnrDerivedContext.cpp
   RouteTreeState.cpp
   RoutingNegotiation.cpp
+  SequentialRouting/SequentialNetRouter.cpp
+  SequentialRouting/SequentialRouter.cpp
+  SequentialRouting/SequentialRoutingFacts.cpp
   SpatialAction.cpp
   SpatialActionDomain.cpp
   SpatialActionExecutor.cpp
@@ -147,6 +151,7 @@ set_source_files_properties(SpatialAnnealingSearch.cpp PROPERTIES
   COMPILE_OPTIONS -fexceptions)
 
 add_subdirectory(CpSat)
+add_subdirectory(Placement)
 add_subdirectory(Generator)
 
 add_subdirectory(Observation)

@@ -139,6 +139,12 @@ template <typename T> std::size_t retainedBytes(const std::vector<T> &values) {
   return values.capacity() * sizeof(T);
 }
 
+bool usesOrdinaryTransitionRules(SpatialActionExecutionContext context) {
+  return context == SpatialActionExecutionContext::Search ||
+         context == SpatialActionExecutionContext::AtomicRepair ||
+         context == SpatialActionExecutionContext::LearnedCorrection;
+}
+
 llvm::Error classifyTransitionFailure(llvm::Error failure,
                                       SpatialActionExecutionContext context) {
   return llvm::handleErrors(
@@ -171,7 +177,7 @@ llvm::Error classifyTransitionFailure(llvm::Error failure,
         const auto kind = closureFailure->kind();
         if ((kind == SpatialPathFinderClosureFailure::Kind::
                          FixedTerminalCapacityCut &&
-             context != SpatialActionExecutionContext::Search) ||
+             !usesOrdinaryTransitionRules(context)) ||
             (context == SpatialActionExecutionContext::ExactRepair &&
              (kind == SpatialPathFinderClosureFailure::Kind::RegionalLimit ||
               kind == SpatialPathFinderClosureFailure::Kind::NonClosure ||
@@ -1249,7 +1255,7 @@ llvm::Error SpatialActionExecutorScratch::reconcileBindingRelations(
 
 llvm::Error SpatialActionExecutorScratch::routeAffectedNets(
     SpatialMoveTransaction &move, SpatialCandidateState &candidate,
-    SpatialActionExecutionContext context) {
+    SpatialActionExecutionContext context, bool sequentialRouting) {
   llvm::sort(affectedNets_);
   const bool admitsUnrouted = llvm::is_contained(
       candidate.problem().config().policy().temporaryViolations.admitted,
@@ -1259,15 +1265,20 @@ llvm::Error SpatialActionExecutorScratch::routeAffectedNets(
           .config()
           .policy()
           .search.routing.endpointExpansionLimit;
-  if (llvm::Error error = router_.beginConstraintSweep(affectedNets_))
+  std::vector<SpatialSequentialRouteRequest> requests;
+  if (sequentialRouting)
+    requests.reserve(affectedNets_.size());
+  else if (llvm::Error error = router_.beginConstraintSweep(affectedNets_))
     return error;
   for (PnrIndex logicalNet : affectedNets_) {
-    if (candidate.supportsUnbinding() && executionControl_.stopRequested())
+    if (!sequentialRouting && candidate.supportsUnbinding() &&
+        executionControl_.stopRequested())
       return llvm::make_error<SpatialActionTransitionFailure>(
           SpatialActionTransitionFailureKind::Interrupted,
           "Spatial routing interrupted before routing a net");
-    if (llvm::Error error = routeCosts_->selectLogicalNet(logicalNet))
-      return error;
+    if (!sequentialRouting)
+      if (llvm::Error error = routeCosts_->selectLogicalNet(logicalNet))
+        return error;
     if (pendingRouteKinds_[logicalNet] == PendingRouteKind::WholeNet ||
         pendingRouteKinds_[logicalNet] == PendingRouteKind::MissingSinks) {
       std::optional<PnrIndex> selectedLocal;
@@ -1323,6 +1334,8 @@ llvm::Error SpatialActionExecutorScratch::routeAffectedNets(
         if (!candidate.routeTree(logicalNet).isUnrouted())
           if (llvm::Error error = move.ripUpWholeRoute(logicalNet))
             return error;
+        if (sequentialRouting)
+          continue;
         for (PnrIndex word : localTransferClaimWords_)
           localTransferClaimBits_[word] = 0;
         localTransferClaimWords_.clear();
@@ -1361,6 +1374,11 @@ llvm::Error SpatialActionExecutorScratch::routeAffectedNets(
       if (llvm::Error error =
               move.setRegisterFifoTransfer(logicalNet, std::nullopt))
         return error;
+    if (sequentialRouting) {
+      if (auto request = sequentialRouteRequest(candidate, logicalNet))
+        requests.push_back(*request);
+      continue;
+    }
     if (candidate.supportsUnbinding() &&
         (pendingRouteKinds_[logicalNet] == PendingRouteKind::WholeNet ||
          pendingRouteKinds_[logicalNet] == PendingRouteKind::MissingSinks)) {
@@ -1411,6 +1429,11 @@ llvm::Error SpatialActionExecutorScratch::routeAffectedNets(
     if (llvm::Error error = router_.finishConstraintNet(logicalNet))
       return error;
   }
+  if (sequentialRouting) {
+    auto swept = router_.routeSequentialInMove(move, candidate, *routeCosts_,
+                                               requests, endpointLimit);
+    return swept.takeError();
+  }
   return llvm::Error::success();
 }
 
@@ -1435,7 +1458,7 @@ llvm::Error SpatialActionExecutorScratch::realizeExplicitLocalDispositions(
     const SpatialWholeNetDispositionKind disposition =
         explicitNetDispositions_[logicalNet];
     if (disposition == SpatialWholeNetDispositionKind::Preferred) {
-      if (context != SpatialActionExecutionContext::Search)
+      if (!usesOrdinaryTransitionRules(context))
         return executorError(
             "explicit exact-repair disposition cannot be Preferred");
       externalNets.push_back(logicalNet);
@@ -1504,11 +1527,9 @@ llvm::Error SpatialActionExecutorScratch::realizeExplicitLocalDispositions(
   return llvm::Error::success();
 }
 
-llvm::Error
-SpatialActionExecutorScratch::restoreAfterFailure(SpatialMoveTransaction &move,
-                                                  llvm::Error failure,
-                                                  bool resetNegotiationState) {
-  if (resetNegotiationState) {
+llvm::Error SpatialActionExecutorScratch::restoreAfterFailure(
+    SpatialMoveTransaction &move, llvm::Error failure, bool resetRouteCosts) {
+  if (resetRouteCosts) {
     move.rollback();
     if (llvm::Error restoration = routeCosts_->resetFromVerifiedCandidate())
       return llvm::joinErrors(std::move(failure), std::move(restoration));
@@ -1644,6 +1665,15 @@ llvm::Expected<SpatialActionProbe> SpatialActionExecutorScratch::probeBatch(
   if (!moveOrError)
     return moveOrError.takeError();
   SpatialMoveTransaction move = std::move(*moveOrError);
+  const bool sequentialRouting =
+      context != SpatialActionExecutionContext::AtomicRepair &&
+      context != SpatialActionExecutionContext::ExactRepair &&
+      context != SpatialActionExecutionContext::LearnedCorrection &&
+      usesSequentialSpatialRouting(
+          candidate.problem().config().policy().search);
+  if (sequentialRouting)
+    if (llvm::Error error = move.captureSequentialRoutingBaseline())
+      return error;
   std::vector<const SpatialMappingAction *> deferredTagActions;
   for (const SpatialMappingAction &action : actions) {
     const auto *transport = std::get_if<SpatialTransportRoutingAction>(&action);
@@ -1699,11 +1729,12 @@ llvm::Expected<SpatialActionProbe> SpatialActionExecutorScratch::probeBatch(
           realizeExplicitLocalDispositions(move, candidate, context))
     return restoreAfterFailure(move, std::move(error), false);
 
-  const bool negotiatedRouting =
+  const bool closureRouting =
       globalRouting_ ||
       ((context == SpatialActionExecutionContext::ExactRepair ||
         context == SpatialActionExecutionContext::FinalClosure) &&
        !affectedNets_.empty());
+  const bool negotiatedRouting = closureRouting && !sequentialRouting;
   const bool deferHandshakeCycleUntilClose =
       context == SpatialActionExecutionContext::ExactRepair &&
       !deferredTagActions.empty();
@@ -1716,14 +1747,23 @@ llvm::Expected<SpatialActionProbe> SpatialActionExecutorScratch::probeBatch(
         executorError(
             "runtime-counterexample route breaker is outside its probe region"),
         false);
-  if (negotiatedRouting && !candidate.isComplete())
+  if (closureRouting && !candidate.isComplete())
     return restoreAfterFailure(
         move, executorError("global routing requires a complete placement"),
         false);
-  if (negotiatedRouting) {
+  const bool resetRouteCosts = negotiatedRouting || sequentialRouting;
+  if (globalRouting_ && sequentialRouting) {
+    const auto &routing = candidate.problem().config().policy().search.routing;
+    if (llvm::Error failure = router_.routeSequentialToClosureInMove(
+            move, candidate, *routeCosts_, routing.endpointExpansionLimit))
+      return restoreAfterFailure(
+          move, classifyTransitionFailure(std::move(failure), context), true);
+  } else if (negotiatedRouting) {
     const auto &routing = candidate.problem().config().policy().search.routing;
     const SpatialRoutingClosureRequirement closureRequirement = [&] {
       switch (context) {
+      case SpatialActionExecutionContext::AtomicRepair:
+      case SpatialActionExecutionContext::LearnedCorrection:
       case SpatialActionExecutionContext::LocalTransferAdoption:
       case SpatialActionExecutionContext::Search:
         return SpatialRoutingClosureRequirement::PolicyAdmittedTemporary;
@@ -1745,9 +1785,11 @@ llvm::Expected<SpatialActionProbe> SpatialActionExecutorScratch::probeBatch(
     if (!closure)
       return restoreAfterFailure(
           move, classifyTransitionFailure(closure.takeError(), context), true);
-  } else if (llvm::Error error = routeAffectedNets(move, candidate, context)) {
+  } else if (llvm::Error error = routeAffectedNets(move, candidate, context,
+                                                   sequentialRouting)) {
     return restoreAfterFailure(
-        move, classifyTransitionFailure(std::move(error), context), false);
+        move, classifyTransitionFailure(std::move(error), context),
+        resetRouteCosts);
   }
 
   std::optional<SpatialCandidateRouteProjection> negotiatedProjection;
@@ -1760,10 +1802,10 @@ llvm::Expected<SpatialActionProbe> SpatialActionExecutorScratch::probeBatch(
 
   for (const SpatialMappingAction *action : deferredTagActions)
     if (llvm::Error error = apply(move, candidate, *action))
-      return restoreAfterFailure(move, std::move(error), negotiatedRouting);
+      return restoreAfterFailure(move, std::move(error), resetRouteCosts);
 
   if (llvm::Error failure = closeActionMove(move, context))
-    return restoreAfterFailure(move, std::move(failure), negotiatedRouting);
+    return restoreAfterFailure(move, std::move(failure), resetRouteCosts);
   if (*routeCut) {
     auto holds = router_.internalRouteCutHolds(candidate, **routeCut);
     if (!holds)
@@ -1832,7 +1874,7 @@ llvm::Expected<SpatialActionProbe> SpatialActionExecutorScratch::probeBatch(
           return restoreAfterFailure(move, std::move(error), true);
     }
   }
-  return finishProbe(candidate, std::move(move), negotiatedRouting);
+  return finishProbe(candidate, std::move(move), resetRouteCosts);
 }
 
 std::size_t SpatialActionExecutorScratch::retainedStorageBytes() const {

@@ -7,7 +7,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <numeric>
 #include <system_error>
 #include <type_traits>
 
@@ -221,89 +220,32 @@ llvm::Error validateKindDomain(llvm::ArrayRef<SpatialActionChoiceRange> anchors,
   return llvm::Error::success();
 }
 
-enum class LiveKind : std::uint8_t {
-  Realization,
-  Transport,
-  Resource,
-};
-
-struct LiveKindRecord final {
-  LiveKind kind;
-  std::uint64_t weight;
-};
-
 llvm::Expected<std::optional<SpatialMappingAction>>
 selectSpatialAction(const ResolvedPnrActionProposalPolicy &policy,
                     SpatialActionProposalDomain domain,
                     DeterministicPnrRandomStream &proposalStream) {
-  std::array<LiveKindRecord, 3> live{};
-  std::size_t liveCount = 0;
-  auto addLive = [&](LiveKind kind, std::uint64_t weight, std::size_t anchors) {
-    if (weight != 0 && anchors != 0)
-      live[liveCount++] = {kind, weight};
+  auto selected = detail::selectSpatialActionClass(
+      policy, domain, !domain.realizationAnchors.empty(), proposalStream);
+  if (!selected)
+    return selected.takeError();
+  if (!*selected)
+    return std::nullopt;
+  const auto select = [&](const auto &anchors, const auto &choices)
+      -> llvm::Expected<std::optional<SpatialMappingAction>> {
+    auto index = detail::selectSpatialActionChoice(anchors, proposalStream);
+    if (!index)
+      return index.takeError();
+    if (!*index)
+      return std::nullopt;
+    return SpatialMappingAction(choices[**index]);
   };
-  addLive(LiveKind::Realization, policy.realizationBindingWeight,
-          domain.realizationAnchors.size());
-  addLive(LiveKind::Transport, policy.transportRoutingWeight,
-          domain.transportAnchors.size());
-  addLive(LiveKind::Resource, policy.resourceAllocationWeight,
-          domain.resourceAnchors.size());
-  if (liveCount == 0)
-    return std::optional<SpatialMappingAction>{};
-
-  std::uint64_t divisor = 0;
-  for (std::size_t index = 0; index < liveCount; ++index)
-    divisor = std::gcd(divisor, live[index].weight);
-  std::uint64_t totalWeight = 0;
-  for (std::size_t index = 0; index < liveCount; ++index) {
-    live[index].weight /= divisor;
-    totalWeight += live[index].weight;
-  }
-  auto selectedWeight = proposalStream.nextBounded(totalWeight);
-  if (!selectedWeight)
-    return selectedWeight.takeError();
-  const LiveKindRecord *selectedKind = nullptr;
-  for (std::size_t index = 0; index < liveCount; ++index) {
-    if (*selectedWeight < live[index].weight) {
-      selectedKind = &live[index];
-      break;
-    }
-    *selectedWeight -= live[index].weight;
-  }
-  if (!selectedKind)
-    return invalid("weighted kind selection escaped the live domain");
-
-  auto select = [&](const auto &anchors,
-                    const auto &choices) -> llvm::Expected<std::size_t> {
-    auto anchor = proposalStream.nextBounded(anchors.size());
-    if (!anchor)
-      return anchor.takeError();
-    const SpatialActionChoiceRange &range = anchors[*anchor];
-    auto choice = proposalStream.nextBounded(range.choiceCount);
-    if (!choice)
-      return choice.takeError();
-    return static_cast<std::size_t>(range.choiceOffset + *choice);
-  };
-
-  switch (selectedKind->kind) {
-  case LiveKind::Realization: {
-    auto choice = select(domain.realizationAnchors, domain.realizationChoices);
-    if (!choice)
-      return choice.takeError();
-    return SpatialMappingAction(domain.realizationChoices[*choice]);
-  }
-  case LiveKind::Transport: {
-    auto choice = select(domain.transportAnchors, domain.transportChoices);
-    if (!choice)
-      return choice.takeError();
-    return SpatialMappingAction(domain.transportChoices[*choice]);
-  }
-  case LiveKind::Resource: {
-    auto choice = select(domain.resourceAnchors, domain.resourceChoices);
-    if (!choice)
-      return choice.takeError();
-    return SpatialMappingAction(domain.resourceChoices[*choice]);
-  }
+  switch (**selected) {
+  case detail::SpatialActionProposalClass::Realization:
+    return select(domain.realizationAnchors, domain.realizationChoices);
+  case detail::SpatialActionProposalClass::Transport:
+    return select(domain.transportAnchors, domain.transportChoices);
+  case detail::SpatialActionProposalClass::Resource:
+    return select(domain.resourceAnchors, domain.resourceChoices);
   }
   llvm_unreachable("all live Spatial Action kinds are handled");
 }

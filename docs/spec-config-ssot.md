@@ -196,7 +196,7 @@ compatible extension. The ResolvedConfig schema owns the canonical composition
 of component domains. Each domain owner defines its fields, types, units,
 defaults, validation rules, and semantic effect exactly once.
 
-The current schema is `loom.config.resolved 12.3`. Version 2.0 was an
+The latest schema is `loom.config.resolved 12.4`. Version 2.0 was an
 incompatible replacement for the earlier provisional schema: it removed the
 authoring-only `config_id`, the free global `addr_bits`, `index_width`, and
 `mem_bus_width` knobs, the string `ranking_policy`, and the floating-point
@@ -444,6 +444,56 @@ and fixed-terminal reachability. Re-resolve 12.1 profiles explicitly.
 Version 12.3 adopts Spatial config descriptor 17.2. A composed reverse
 heuristic preserves each singleton's cost-range evidence and charges the
 sum of the singleton walks. Re-resolve 12.2 profiles explicitly.
+
+Version 12.4 compatibly adds the optional typed Spatial
+`search_policy.slot_search.annealing_options` record. Its three selectors
+and their active fields are:
+
+| Selector | Kind | Additional fields |
+|---|---|---|
+| `initial_placement` | `greedy` | None |
+| `initial_placement` | `force_directed` | Positive `uint32` `force_iterations` |
+| `initial_placement` | `random` | None |
+| `algorithm` | `movement_based` | Optional `uint32` `maximum_distance` |
+| `algorithm` | `swap_based` | Optional `uint32` `maximum_distance`, Boolean `allow_3_swap` |
+| `algorithm` | `unbinding_based` | Positive `uint32` `max_unbindings` |
+| `routing` | `pathfinder` | None |
+| `routing` | `sequential_capacity_constrained` | None |
+
+Each selector is a record with a `kind` plus its active fields. When
+authoring a custom profile, omitted selectors resolve to `greedy`,
+`movement_based`, and `pathfinder` respectively. Omitted
+`maximum_distance` resolves to an unrestricted neighborhood and omitted
+`allow_3_swap` defaults to false. A distance of zero admits
+same-occurrence moves only. The two positive fields are required when
+their corresponding kind is selected. Fields for inactive kinds are
+invalid. `annealing_options` is valid only inside the Spatial Annealing slot
+record; reject the field inside a LearnedCorrection slot or System search
+policy. A complete profile may still contain its ordinary System policy.
+
+Baseline equivalence is syntactic: greedy, movement_based with absent or
+null distance, and pathfinder. Do not simplify using graph diameter, weights,
+or other invocation inputs. Inert options with zero realization weight remain
+valid and retain their selected identity. Authoring accepts explicit null
+distance as unrestricted. The resolver emits the least supported version
+representing the selected profile; 12.4 is the latest supported version.
+Strict adoption rejects annealing_options in 12.3 and baseline-equal option
+records in 12.4 or Spatial 17.3.
+
+An authored selection equivalent to the baseline resolves to the existing
+12.3 form, as do builtin presets and existing 12.3 profiles. Other
+selections resolve to 12.4 and flatten all three selectors and active
+fields into `annealing_options`. Canonical 12.4 JSON uses `null` for an
+unrestricted distance in an active movement or swap record. Strict
+adoption uses the exact schema indicated by the payload. The Spatial
+component projector emits the applicable 17.2 or 17.3 view as defined by
+[Spatial Slot Search](spec-pnr-provider-builtin.md#spatial-slot-search).
+[Simulated Annealing](spec-pnr-provider-builtin.md#simulated-annealing)
+owns the algorithms and work accounting.
+
+The 17.3 projection is for direct Spatial PnR invocation. A DSE plan that
+consumes the Spatial PnR policy must satisfy the 17.2 contract in
+[Candidate Generators](spec-dse-feedback.md#candidate-generators).
 
 ResolvedConfig does not promote runtime feedback or duplicate its provenance.
 Feedback remains invocation-local until the Mapping owner verifies replayed
@@ -787,6 +837,14 @@ Worker completion order, host concurrency, wall time, cache state, paths, and
 licenses may determine whether an attempt completes but not its formal result.
 
 ## Validation Anchors
+
+The annealing-options config joint covers baseline authoring byte identity
+with 12.3/17.2 and canonical round-trip of both versions (including null
+unrestricted distance). It rejects inactive fields, options under
+LearnedCorrection or System, baseline-equal 12.4/17.3 payloads, omitted strict
+12.1 selectors or active fields, an absent record in 12.1, and zero
+positive-field values. A complete
+profile with Spatial options and an ordinary System policy remains valid.
 
 Stable tests cover:
 

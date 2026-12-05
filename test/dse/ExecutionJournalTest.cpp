@@ -132,8 +132,8 @@ struct Fixture final {
 Fixture makeFixture(const ArtifactStore &store, std::uint8_t sourceByte,
                     llvm::StringRef producer) {
   ResolvedConfig config = defaultResolvedConfig();
-  const ArtifactIdentity configIdentity = take(store.put(
-      ResolvedConfig::artifactSchema, canonicalResolvedConfigBytes(config)));
+  const ArtifactIdentity configIdentity = take(
+      store.put(config.artifactSchema(), canonicalResolvedConfigBytes(config)));
   if (configIdentity != resolvedConfigIdentity(config))
     fail("resolved config publication changed its identity");
   ResolvedDseConfigView view = take(projectResolvedDseConfigView(config));

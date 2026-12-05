@@ -58,9 +58,11 @@ enum class SpatialActionTransitionFailureKind : std::uint8_t {
 
 enum class SpatialActionExecutionContext : std::uint8_t {
   Search,
+  AtomicRepair,
   ExactRepair,
   FinalClosure,
   LocalTransferAdoption,
+  LearnedCorrection,
 };
 
 /// Exact-repair selection of one literal from the frozen canonical no-good.
@@ -124,14 +126,14 @@ private:
                      SpatialMoveTransaction move,
                      dse::ObjectiveVector objective,
                      dse::ObjectiveSignedDifference energyDifference,
-                     bool negotiatedRouting, bool routeTagsSynchronized,
+                     bool resetRouteCosts, bool routeTagsSynchronized,
                      bool semanticChange);
 
   SpatialActionExecutorScratch *owner_ = nullptr;
   SpatialMoveTransaction move_;
   dse::ObjectiveVector objective_;
   dse::ObjectiveSignedDifference energyDifference_;
-  bool negotiatedRouting_ = false;
+  bool resetRouteCosts_ = false;
   bool routeTagsSynchronized_ = false;
   bool semanticChange_ = true;
 
@@ -161,6 +163,12 @@ public:
              std::uint64_t exactRegionalLogicalNetLimit = 0,
              std::optional<SpatialRuntimeLiteralBreaker> runtimeBreaker =
                  std::nullopt);
+
+  /// Applies a complete realization neighborhood proposal after checking its
+  /// joint caller constraints and root-closed relations.
+  llvm::Expected<SpatialActionProbe>
+  probeAnnealingBindings(SpatialCandidateState &candidate,
+                         llvm::ArrayRef<SpatialMappingAction> actions);
 
   /// Checks decidable realization root relations on the complete batch
   /// overlay before starting a candidate transaction or charging probe work.
@@ -288,14 +296,18 @@ private:
                                    SpatialCandidateState &candidate);
   llvm::Error routeAffectedNets(SpatialMoveTransaction &move,
                                 SpatialCandidateState &candidate,
-                                SpatialActionExecutionContext context);
+                                SpatialActionExecutionContext context,
+                                bool sequentialRouting);
   llvm::Expected<SpatialActionProbe>
   finishProbe(SpatialCandidateState &candidate, SpatialMoveTransaction move,
-              bool negotiatedRouting);
+              bool resetRouteCosts);
   llvm::Expected<SpatialActionProbe>
   probeLengthenedSink(SpatialCandidateState &candidate, PnrIndex logicalNet,
                       PnrIndex sink,
                       llvm::ArrayRef<PnrIndex> omittedTraversals);
+  std::optional<SpatialSequentialRouteRequest>
+  sequentialRouteRequest(const SpatialCandidateState &candidate,
+                         PnrIndex logicalNet) const;
   llvm::Error realizeExplicitLocalDispositions(
       SpatialMoveTransaction &move, SpatialCandidateState &candidate,
       SpatialActionExecutionContext context);
@@ -316,8 +328,7 @@ private:
                                         PnrIndex logicalNet);
   void beginDependencyClosure();
   llvm::Error restoreAfterFailure(SpatialMoveTransaction &move,
-                                  llvm::Error failure,
-                                  bool resetNegotiationState);
+                                  llvm::Error failure, bool resetRouteCosts);
   llvm::Error
   synchronizeCandidateTags(llvm::ArrayRef<PnrIndex> changedLogicalNets);
   llvm::Error restoreCandidateTagDelta();

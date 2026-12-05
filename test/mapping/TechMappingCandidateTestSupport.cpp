@@ -14,7 +14,6 @@
 #include "PnR/MappingObjective.h"
 #include "PnR/SpatialActionDomain.h"
 #include "PnR/SpatialActionExecutor.h"
-#include "PnR/SpatialAnnealingSearch.h"
 #include "PnR/SpatialCandidateInitializer.h"
 #include "PnR/SpatialCandidateState.h"
 #include "PnR/SpatialCanonicalSeed.h"
@@ -1517,129 +1516,6 @@ void loom::test::exerciseSpatialActionDomainAndObjective(
                             {first->unroutedObligationCount(), capacityOveruse,
                              first->totalSelectedTraversalClaim()}))
     fail("Spatial objective adapter changed a Mapping-owned value");
-}
-
-void loom::test::exerciseSpatialAnnealingReplay(
-    const pnr::FrozenSpatialPnrProblemHandle &problem, bool warmScratch) {
-  const auto &realizations = problem->realizations();
-  auto annealedFirst = take(pnr::createCanonicalSpatialCandidate(problem));
-  auto annealedReplay = take(pnr::createCanonicalSpatialCandidate(problem));
-  const auto firstEntryObjective =
-      take(problem->objectiveProgram().evaluate(*annealedFirst));
-  const bool firstEntryFullyRouted =
-      annealedFirst->unroutedObligationCount() == 0;
-  pnr::SpatialAnnealingSearchScratch firstSearch;
-  const auto firstStatistics = take(firstSearch.run(annealedFirst, 0));
-  const std::size_t warmStorage = firstSearch.retainedStorageBytes();
-  pnr::SpatialAnnealingSearchScratch independentSearch;
-  const auto replayStatistics =
-      warmScratch ? take(firstSearch.run(annealedReplay, 0))
-                  : take(independentSearch.run(annealedReplay, 0));
-  if (!(firstStatistics == replayStatistics))
-    fail("Spatial annealing replay changed its search statistics");
-  if (warmScratch && firstSearch.retainedStorageBytes() != warmStorage)
-    fail("warm Spatial annealing replay changed retained storage");
-  const std::uint64_t configuredCalibration =
-      problem->config()
-          .policy()
-          .search.annealingSearch()
-          .annealing.calibrationProposalCount;
-  if (firstStatistics.calibrationProposalSlots != 0 &&
-      firstStatistics.calibrationProposalSlots != configuredCalibration)
-    fail("Spatial annealing changed its fixed calibration schedule");
-  if (firstStatistics.minimumTemperatureLevelCount != 1 ||
-      firstStatistics.calibrationProposalSlots != configuredCalibration)
-    fail("Spatial annealing did not execute its exact fixed schedule");
-  if (firstStatistics.exactClosureReached &&
-      !firstStatistics.bestFeasibleIncumbentRestored)
-    fail("Spatial annealing did not restore its best feasible incumbent");
-  if (!firstStatistics.exactClosureReached && firstEntryFullyRouted) {
-    if (!firstStatistics.bestSelectedRankIncumbentRestored)
-      fail("Spatial annealing did not restore its best selected-rank "
-           "incumbent");
-    const auto resultObjective =
-        take(problem->objectiveProgram().evaluate(*annealedFirst));
-    if (take(problem->objectiveProgram().compareSelectedRank(
-            resultObjective, {}, firstEntryObjective, {})) > 0)
-      fail("Spatial annealing returned a candidate worse than its entry "
-           "incumbent");
-  }
-  if (firstStatistics.acceptedWorseningActionCount == 0)
-    fail("Spatial annealing never traversed an accepted worsening state");
-
-  const auto requireSameCandidate = [&](const pnr::SpatialCandidateState &lhs,
-                                        const pnr::SpatialCandidateState &rhs) {
-    for (pnr::PnrIndex realization = 0;
-         realization < realizations.computeRealizations().size();
-         ++realization) {
-      const auto &left = lhs.computeBinding(realization);
-      const auto &right = rhs.computeBinding(realization);
-      if (left.placement != right.placement ||
-          left.instructionContext != right.instructionContext)
-        fail("Spatial annealing replay changed a compute binding");
-    }
-    for (pnr::PnrIndex realization = 0;
-         realization < realizations.memoryRealizations().size(); ++realization)
-      if (lhs.memoryBinding(realization).placement !=
-          rhs.memoryBinding(realization).placement)
-        fail("Spatial annealing replay changed a memory binding");
-    for (pnr::PnrIndex demand = 0;
-         demand < problem->ports().portDemands().size(); ++demand)
-      if (lhs.portAttachment(demand) != rhs.portAttachment(demand))
-        fail("Spatial annealing replay changed a port attachment");
-    for (pnr::PnrIndex boundary = 0;
-         boundary < problem->ports().graphBoundaries().size(); ++boundary)
-      if (lhs.graphBoundaryAttachment(boundary) !=
-          rhs.graphBoundaryAttachment(boundary))
-        fail("Spatial annealing replay changed a boundary attachment");
-    for (pnr::PnrIndex actor = 0; actor < realizations.memoryActors().size();
-         ++actor)
-      if (lhs.memoryOperationPlan(actor) != rhs.memoryOperationPlan(actor))
-        fail("Spatial annealing replay changed a memory operation plan");
-    for (pnr::PnrIndex binding = 0;
-         binding < problem->memory().logicalBindings().size(); ++binding) {
-      const auto &left = lhs.logicalMemoryBinding(binding);
-      const auto &right = rhs.logicalMemoryBinding(binding);
-      if (left.target != right.target ||
-          left.physicalOffsetBytes != right.physicalOffsetBytes)
-        fail("Spatial annealing replay changed a logical-memory binding");
-    }
-    for (pnr::PnrIndex use = 0; use < problem->memory().rootedUses().size();
-         ++use)
-      if (lhs.memoryUseDispatch(use) != rhs.memoryUseDispatch(use))
-        fail("Spatial annealing replay changed a memory dispatch");
-    for (pnr::PnrIndex exposure = 0;
-         exposure < problem->memory().exposures().size(); ++exposure)
-      if (lhs.memoryExposureSelection(exposure) !=
-          rhs.memoryExposureSelection(exposure))
-        fail("Spatial annealing replay changed a memory exposure");
-    for (pnr::PnrIndex net = 0; net < problem->transfers().logicalNets().size();
-         ++net) {
-      const auto &left = lhs.routeTree(net);
-      const auto &right = rhs.routeTree(net);
-      if (left.sourceEndpoint() != right.sourceEndpoint() ||
-          !llvm::equal(left.nodeStorage(), right.nodeStorage()))
-        fail("Spatial annealing replay changed a RouteTree");
-      for (pnr::PnrIndex sink = 0;
-           sink < problem->transfers().logicalNets()[net].sinkCount; ++sink)
-        if (left.sinkEndpoint(sink) != right.sinkEndpoint(sink))
-          fail("Spatial annealing replay changed a route sink binding");
-    }
-    const auto leftObjective = take(problem->objectiveProgram().evaluate(lhs));
-    const auto rightObjective = take(problem->objectiveProgram().evaluate(rhs));
-    if (leftObjective.codes() != rightObjective.codes())
-      fail("Spatial annealing replay changed its final objective");
-  };
-  requireSuccess(annealedFirst->verify());
-  requireSuccess(annealedReplay->verify());
-  requireSameCandidate(*annealedFirst, *annealedReplay);
-
-  auto foreignSeed = firstSearch.run(
-      annealedReplay,
-      problem->config().policy().search.initializer.seedAttemptCount);
-  if (foreignSeed)
-    fail("Spatial annealing accepted an out-of-range seed ordinal");
-  llvm::consumeError(foreignSeed.takeError());
 }
 
 void loom::test::exercisePathFinderFixedTerminalCutRejection(

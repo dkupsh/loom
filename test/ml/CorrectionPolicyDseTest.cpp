@@ -890,7 +890,7 @@ PlanRun spatialPlan(const Fixture &fixture,
                     const ArtifactRootReference &bundle) {
   ResolvedConfig resolved = defaultResolvedConfig();
   resolved.dse.planNodes = std::move(nodes);
-  (void)take(fixture.store.put(ResolvedConfig::artifactSchema,
+  (void)take(fixture.store.put(resolved.artifactSchema(),
                                canonicalResolvedConfigBytes(resolved)));
   ResolvedDseConfigView view = take(projectResolvedDseConfigView(resolved));
   const Problem &routed = fixture.routed;

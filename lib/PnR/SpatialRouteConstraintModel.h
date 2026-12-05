@@ -4,6 +4,7 @@
 #include "Mapping/Artifact/SpatialRouteStreamVerification.h"
 #include "PnR/FrozenConstraintIndex.h"
 #include "PnR/PnrIndex.h"
+#include "SequentialRouting/SequentialRoutingFacts.h"
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
@@ -84,6 +85,9 @@ public:
   llvm::ArrayRef<PnrIndex>
   relationMembers(const SpatialRouteConstraintRelation &relation) const;
   bool netHasConstraints(PnrIndex logicalNet) const;
+  // Counts the domain and operand bitmap rows that a sweep can capture in
+  // each projection. Several relations can share the same operand row.
+  std::pair<std::uint64_t, std::uint64_t> sequentialFactRowCounts() const;
   /// Ascending traversals of boundaries with more than one output. Only these
   /// can fork one physical stream onto distinct logical nets.
   llvm::ArrayRef<PnrIndex> boundaryStreamTraversals() const {
@@ -157,6 +161,8 @@ public:
   llvm::Error verifyAll(const SpatialCandidateState &candidate);
   llvm::Error verifyAffected(const SpatialCandidateState &candidate,
                              llvm::ArrayRef<PnrIndex> logicalNets);
+  llvm::Error captureSequentialFacts(const SpatialCandidateState &candidate,
+                                     SequentialRouteConstraintFacts &facts);
   std::size_t retainedStorageBytes() const;
 
 private:

@@ -6,6 +6,7 @@
 #include "SpatialOperandPairingPressure.h"
 #include "SpatialPhysicalTiming.h"
 #include "SpatialProgressAnalysis.h"
+#include "SpatialProgressIndex.h"
 #include "SpatialRecurrenceTimingInternal.h"
 #include "SpatialRouteConstraintModel.h"
 #include "SpatialSwitchHandshakeProjection.h"
@@ -14,6 +15,8 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/Support/CheckedArithmetic.h"
+#include "llvm/Support/MathExtras.h"
 
 #include <algorithm>
 #include <cassert>
@@ -904,28 +907,28 @@ SpatialCandidateState::projectVerifiedRoutes(
       return projectedRecurrence.takeError();
     recurrenceTiming = std::move(*projectedRecurrence);
   }
-  // Rebuild tag continuity and demands once for this independent projection.
-  // Both the tag summary and handshake selection derive from that fresh owner.
-  auto projectedTags =
-      tagAssignments_.projectVerifiedRoutes(routes, tagRelationNetReadiness());
-  if (!projectedTags)
-    return projectedTags.takeError();
-  auto tags = projectedTags->summarizeCurrentState(/*includeDomainDetails=*/true);
-  if (!tags)
-    return tags.takeError();
-  const std::uint64_t tagResidentCapacityOveruse =
-      tags->residentCapacityOveruse;
-  const std::uint64_t tagUnassignedCount = tags->unassignedCount;
-  const std::uint64_t tagConflictCount = tags->conflictCount;
-  const auto tagValues = tagValueViews(*projectedTags, routes.size());
-  auto switchFragmentsByDomain =
-      detail::deriveSpatialTemporalSwitchHandshakeFragmentsByDomain(
-          *problem_, *projectedTags->storage_);
-  if (!switchFragmentsByDomain)
-    return switchFragmentsByDomain.takeError();
+  SpatialTagAssignmentSummary tags;
   std::vector<PnrIndex> switchFragments;
-  for (const auto &fragments : *switchFragmentsByDomain)
-    llvm::append_range(switchFragments, fragments);
+  {
+    // Keep the summary and selected switch fragments after releasing the
+    // tentative continuity, demands, and occupancy.
+    auto projectedTags = tagAssignments_.projectVerifiedRoutes(
+        routes, tagRelationNetReadiness());
+    if (!projectedTags)
+      return projectedTags.takeError();
+    auto summary =
+        projectedTags->summarizeCurrentState(/*includeDomainDetails=*/true);
+    if (!summary)
+      return summary.takeError();
+    tags = std::move(*summary);
+    auto fragmentsByDomain =
+        detail::deriveSpatialTemporalSwitchHandshakeFragmentsByDomain(
+            *problem_, *projectedTags->storage_);
+    if (!fragmentsByDomain)
+      return fragmentsByDomain.takeError();
+    for (const auto &fragments : *fragmentsByDomain)
+      llvm::append_range(switchFragments, fragments);
+  }
   llvm::sort(switchFragments);
   switchFragments.erase(
       std::unique(switchFragments.begin(), switchFragments.end()),
@@ -936,8 +939,9 @@ SpatialCandidateState::projectVerifiedRoutes(
       frozenCycleWitness);
   if (!handshakeAcyclic)
     return handshakeAcyclic.takeError();
+  const SpatialTagAssignmentSummary &tagFacts = tagSummary ? *tagSummary : tags;
   if (tagSummary)
-    *tagSummary = std::move(*tags);
+    *tagSummary = std::move(tags);
   std::uint64_t hardProgressViolation = 0;
   switch (problem_->progressBasis().kind) {
   case ::loom::mapping::MappingDataflowProgressBasisKind::Acyclic:
@@ -950,6 +954,14 @@ SpatialCandidateState::projectVerifiedRoutes(
         "cyclic Dataflow basis requires a typed progress breaker");
   }
 
+  std::vector<llvm::ArrayRef<std::optional<llvm::APInt>>> tagValues;
+  tagValues.reserve(routes.size());
+  for (PnrIndex net = 0; net < routes.size(); ++net) {
+    const auto begin = tagFacts.netTagValueOffsets[net];
+    const auto end = tagFacts.netTagValueOffsets[net + 1];
+    tagValues.push_back(
+        llvm::ArrayRef(tagFacts.netTagValues).slice(begin, end - begin));
+  }
   auto noGoodViolation =
       countRuntimeCounterexampleViolations(routes, tagValues);
   if (!noGoodViolation)
@@ -958,9 +970,9 @@ SpatialCandidateState::projectVerifiedRoutes(
   return SpatialCandidateRouteProjection{
       unrouted,
       routeResources->totalCapacityOveruseRaw(),
-      tagResidentCapacityOveruse,
-      tagUnassignedCount,
-      tagConflictCount,
+      tagFacts.residentCapacityOveruse,
+      tagFacts.unassignedCount,
+      tagFacts.conflictCount,
       hardProgressViolation,
       progressState_.proofDebtWitnessCount(),
       progressState_.capacityShortfall(),
@@ -1253,6 +1265,33 @@ SpatialCandidateState::recomputeAtomicCapacityOveruse() const {
   return total;
 }
 
+std::uint64_t SpatialCandidateState::retainedRoutingStorageBytes() const {
+  std::uint64_t bytes = 0;
+  const auto add = [&](std::uint64_t amount) {
+    bytes +=
+        std::min(amount, std::numeric_limits<std::uint64_t>::max() - bytes);
+  };
+  const auto addVector = [&]<typename T>(const std::vector<T> &values) {
+    add(values.capacity() * sizeof(T));
+  };
+  add(routeResources_.retainedStorageBytes());
+  add(tagAssignments_.retainedStorageBytes());
+  add(progressState_.retainedStorageBytes());
+  add(handshake_->materializationStatistics().retainedBytes);
+  addVector(routeTrees_);
+  for (const auto &tree : routeTrees_) {
+    add(sizeof(*tree));
+    addVector(tree->sinkBindings_);
+    addVector(tree->nodes_);
+    addVector(tree->freeSlots_);
+    addVector(tree->endpointSlots_);
+  }
+  addVector(switchHandshakeFragmentsByDomain_);
+  for (const auto &fragments : switchHandshakeFragmentsByDomain_)
+    addVector(fragments);
+  return bytes;
+}
+
 llvm::Error SpatialCandidateState::verifyCachedState() const {
   if (activeTransaction_)
     return candidateError("cannot verify cached state during a move");
@@ -1339,6 +1378,113 @@ llvm::Error SpatialCandidateState::verifyCachedState() const {
           "switch handshake fragment belongs to multiple match domains");
   }
   return progressState_.verifyCachedState(*this);
+}
+
+std::optional<std::uint64_t>
+loom::pnr::detail::spatialCandidateVerificationScratchBound(
+    const FrozenSpatialPnrProblem &problem) {
+  const auto &routing = problem.routing();
+  const auto &progress = problem.progressIndex();
+  const auto traversals = routing.traversals();
+  const auto owners = progress.finiteBufferOwners();
+  const auto nets = problem.transfers().logicalNets();
+  const std::uint64_t claims = routing.routeClaims().size();
+  const std::uint64_t endpoints = routing.routingEndpoints().size();
+  const auto pathLimit = llvm::checkedAddUnsigned(endpoints, UINT64_C(1));
+  if (!pathLimit)
+    return std::nullopt;
+
+  std::optional<std::uint64_t> bytes = 0;
+  const auto charge = [&](std::optional<std::uint64_t> count,
+                          std::uint64_t width) {
+    const auto term =
+        count ? llvm::checkedMulUnsigned(*count, width) : std::nullopt;
+    bytes =
+        bytes && term ? llvm::checkedAddUnsigned(*bytes, *term) : std::nullopt;
+  };
+  // Sparse row counts below include the minimum table and both bucket
+  // allocations on growth. Each bucket carries two indexes and a used bit.
+  constexpr std::uint64_t index = sizeof(PnrIndex);
+  const auto chargeRefcounts = [&](std::uint64_t entries) {
+    if (entries != 0) {
+      charge(64, 2 * index + 1);
+      charge(entries, 5 * (2 * index + 1));
+    }
+  };
+  // Route verification keeps the frozen interval tables and the cross-net
+  // aggregates, with one claim bit row and two reusable sparse rows.
+  charge(traversals.size(),
+         sizeof(std::uint32_t) + index + sizeof(std::uint64_t));
+  charge(claims, index);
+  charge(problem.resources().capacityDimensions().size(),
+         sizeof(std::uint64_t));
+  if (!nets.empty()) {
+    charge(llvm::divideCeil(claims, 64), sizeof(std::uint64_t));
+    const auto selected = std::min<std::uint64_t>(
+        traversals.size(), std::max(endpoints, UINT64_C(2)));
+    std::uint64_t maxClaimsPerTraversal = 0;
+    for (const auto &traversal : traversals)
+      maxClaimsPerTraversal = std::max<std::uint64_t>(
+          maxClaimsPerTraversal, traversal.routeClaimCount);
+    chargeRefcounts(selected);
+    const auto selectedClaims =
+        llvm::checkedMulUnsigned(selected, maxClaimsPerTraversal);
+    chargeRefcounts(selectedClaims ? std::min(claims, *selectedClaims)
+                                   : claims);
+    charge(2, sizeof(llvm::DenseMap<PnrIndex, PnrIndex>));
+  }
+  const auto routeResources = bytes;
+
+  std::uint64_t virtualTraversals = 0;
+  for (PnrIndex owner : progress.traversalOwnerOrdinals())
+    if (owner != getInvalidPnrIndex() &&
+        progress.ownerQueueDisciplines()[owner] ==
+            ::fabric::FifoQueueDiscipline::PerTagVirtualChannel)
+      ++virtualTraversals;
+  const auto virtualPerPath = std::min(*pathLimit, virtualTraversals);
+  std::uint64_t maxSinks = 0;
+  for (const auto &net : nets)
+    maxSinks = std::max<std::uint64_t>(maxSinks, net.sinkCount);
+
+  // Cached verification uses counters indexed by the live owner and queue
+  // class ordinals. Each class has at least one originating channel mention.
+  bytes = 0;
+  charge(owners.size(),
+         4 * sizeof(std::uint64_t) + sizeof(std::size_t) + index);
+  charge(1, sizeof(std::size_t));
+  charge(llvm::checkedMulUnsigned(
+             std::uint64_t{problem.transfers().logicalNetSinkBindings().size()},
+             virtualPerPath),
+         index);
+  const auto cachedProgress = bytes;
+
+  // The cold traversal scan holds one owner-refcount row and one global
+  // traversal count per traversal. Capacity proof input is rebuilt for one
+  // net and one of its channels, including vector growth and wide tag words.
+  bytes = 0;
+  charge(traversals.size(), index);
+  chargeRefcounts(std::min<std::uint64_t>(
+      owners.size(),
+      llvm::checkedAddUnsigned(endpoints, maxSinks).value_or(UINT64_MAX)));
+  charge(owners.size(), 2 * sizeof(std::uint64_t) + 2);
+  charge(owners.size(), 4 * sizeof(SpatialProgressOwnerCapacityUse) + 240);
+  charge(*pathLimit, 4 * index + 1);
+  if (virtualPerPath != 0) {
+    std::uint64_t maxTagWidth = 0;
+    for (const auto &endpoint : routing.routingEndpoints())
+      if (endpoint.dataPath.kind == ::fabric::DataPathKind::BitsTag)
+        maxTagWidth = std::max<std::uint64_t>(maxTagWidth,
+                                              endpoint.dataPath.tagWidthBits);
+    const auto tagBytes =
+        llvm::divideCeil(maxTagWidth, 64) * sizeof(std::uint64_t);
+    charge(llvm::checkedMulUnsigned(maxSinks, virtualPerPath),
+           4 * (sizeof(llvm::APInt) + tagBytes));
+    charge(virtualPerPath, 4 * (sizeof(llvm::APInt) + tagBytes));
+  }
+  charge(1, 4096);
+  if (!routeResources || !cachedProgress || !bytes)
+    return std::nullopt;
+  return std::max({*routeResources, *cachedProgress, *bytes});
 }
 
 llvm::Error SpatialCandidateState::verify() const {

@@ -11,6 +11,7 @@
 #include "PnR/SpatialCandidateInitializer.h"
 #include "PnR/SpatialCandidateState.h"
 #include "PnR/SpatialExactRepair.h"
+#include "PnR/SpatialPathFinderRouter.h"
 #include "PnR/SpatialPnrGenerator.h"
 #include "PnR/SpatialPnrProblem.h"
 
@@ -24,6 +25,7 @@
 #include <cstdlib>
 #include <string>
 #include <system_error>
+#include <tuple>
 #include <utility>
 
 namespace loom::test::tech_mapping_artifact {
@@ -311,6 +313,230 @@ makeAtomicRepairParent(const pnr::FrozenSpatialPnrProblemHandle &problem) {
   return parent;
 }
 
+void exerciseScopedSinkSweeps(pnr::SpatialCandidateState &pathFinder,
+                              pnr::SpatialCandidateState &sequential) {
+  const auto &problem = sequential.problem();
+  const auto &routing = problem.routing();
+  const auto arcs = routing.routingArcs();
+  std::vector<std::pair<pnr::PnrIndex, pnr::PnrIndex>> directSinks;
+  for (auto [net, record] :
+       llvm::enumerate(problem.transfers().logicalNets())) {
+    if (!std::holds_alternative<dataflow::ActorTokenResultRef>(record.producer))
+      continue;
+    if (record.sinkCount != 1)
+      fail("scoped sweep fixture needs single-sink egress nets");
+    const auto &tree = sequential.routeTree(net);
+    for (auto node = tree.sinkNode(0); node && tree.parentNodeSlot(*node);
+         node = tree.parentNodeSlot(*node)) {
+      const auto traversal = arcs[tree.node(*node).parentArc].traversal;
+      const auto *join =
+          std::get_if<loom::fabric::FabricSwitchTraversalPayload>(
+              &routing.traversals()[traversal].reference.payload);
+      if (!join)
+        continue;
+      if (join->input != 0)
+        fail("repair did not use the direct egress path");
+      directSinks.emplace_back(net, traversal);
+      break;
+    }
+  }
+  if (directSinks.size() != 2 || sequential.routeCapacityOveruse() != 1 ||
+      sequential.tagResidentCapacityOveruse() != 0)
+    fail("scoped sweep fixture needs two direct routes and one excess claim");
+
+  const auto [firstNet, firstDirect] = directSinks[0];
+  const auto [secondNet, secondDirect] = directSinks[1];
+  const auto overuse = [&](const pnr::SpatialCandidateState &candidate) {
+    std::vector<std::uint64_t> result;
+    for (auto [dimension, _] :
+         llvm::enumerate(problem.resources().capacityDimensions()))
+      result.push_back(candidate.routeCapacityOveruseRaw(dimension));
+    return result;
+  };
+  const auto originalOveruse = overuse(sequential);
+  for (auto [claim, demand] : llvm::enumerate(routing.routeClaims()))
+    if (originalOveruse[demand.capacityDimension] != 0 &&
+        (sequential.logicalNetRouteClaimRefcount(firstNet, claim) ||
+         sequential.logicalNetRouteClaimRefcount(secondNet, claim)))
+      fail("scoped egress sweep shares the overused ingress resource");
+
+  const auto encoded = [](const pnr::SpatialCandidateState &candidate) {
+    std::vector<std::uint8_t> bytes;
+    take(candidate.snapshot()).encode(bytes);
+    return bytes;
+  };
+  const auto sweep = [&](pnr::SpatialCandidateState &candidate,
+                         pnr::SpatialCandidateScratch &scratch,
+                         pnr::PnrIndex net, pnr::PnrIndex omitted) {
+    auto costs = take(pnr::SpatialRouteCostState::create(candidate));
+    pnr::SpatialPathFinderRouterScratch router;
+    requireSuccess(router.prepare(candidate.problem()));
+    auto move = take(candidate.beginMove(scratch));
+    const auto &search = candidate.problem().config().policy().search;
+    const auto limit = search.routing.endpointExpansionLimit;
+    if (pnr::usesSequentialSpatialRouting(search)) {
+      const pnr::SpatialSequentialRouteRequest request{
+          net, pnr::SpatialSequentialSingleSink{0}, std::nullopt, omitted};
+      take(
+          router.routeSequentialInMove(move, candidate, costs, request, limit));
+    } else {
+      requireSuccess(router.beginConstraintSweep(net));
+      requireSuccess(costs.selectLogicalNet(net));
+      take(router.routeSingleSinkInMove(move, candidate, costs, net, 0, limit,
+                                        std::nullopt, omitted));
+      requireSuccess(router.finishConstraintNet(net));
+    }
+    return move;
+  };
+
+  pnr::SpatialCandidateScratch sequentialScratch;
+  pnr::SpatialCandidateScratch pathFinderScratch;
+  requireSuccess(sequentialScratch.prepare(problem));
+  requireSuccess(pathFinderScratch.prepare(pathFinder.problem()));
+  const auto original = encoded(sequential);
+  const auto originalPaths = take(sequential.snapshot()).arcPaths;
+  auto probe = sweep(sequential, sequentialScratch, firstNet, firstDirect);
+  if (!take(probe.close()) || overuse(sequential) != originalOveruse ||
+      sequential.tagResidentCapacityOveruse() != 0 ||
+      sequential.tagValues(firstNet).empty() ||
+      sequential.tagUnassignedCount() != 0 ||
+      sequential.tagConflictCount() != 0)
+    fail("scoped sweep did not stage a valid detour with unchanged overuse");
+  probe.rollback();
+  requireSuccess(sequential.verify());
+  if (encoded(sequential) != original || overuse(sequential) != originalOveruse)
+    fail("discarded scoped sweep changed routes, tags, or overuse");
+
+  requireSuccess(
+      sweep(sequential, sequentialScratch, firstNet, firstDirect).commit());
+  requireSuccess(
+      sweep(pathFinder, pathFinderScratch, firstNet, firstDirect).commit());
+  requireSuccess(sequential.verify());
+  requireSuccess(pathFinder.verify());
+  if (take(sequential.snapshot()).arcPaths == originalPaths ||
+      encoded(sequential) != encoded(pathFinder) ||
+      overuse(sequential) != originalOveruse ||
+      overuse(pathFinder) != originalOveruse)
+    fail("committed scoped sweep did not match the PathFinder detour");
+  llvm::outs() << "scoped Sequential detour matched PathFinder with "
+               << sequential.routeCapacityOveruse()
+               << " unchanged excess transport claim\n";
+
+  const auto committed = encoded(sequential);
+  auto rejected = sweep(sequential, sequentialScratch, secondNet, secondDirect);
+  auto closed = rejected.close();
+  if (closed)
+    fail("Sequential admitted an increase in a swept tag owner's overuse");
+  using ClosureFailure = pnr::SpatialPathFinderClosureFailure;
+  llvm::handleAllErrors(
+      closed.takeError(),
+      [](const ClosureFailure &error) {
+        if (error.kind() != ClosureFailure::Kind::NonClosure ||
+            !llvm::StringRef(error.message())
+                 .contains("increased tag-resident"))
+          fail(error.message());
+      },
+      [](const llvm::ErrorInfoBase &error) { fail(error.message()); });
+  requireSuccess(sequential.verify());
+  if (encoded(sequential) != committed ||
+      overuse(sequential) != originalOveruse)
+    fail("rejected scoped sweep changed routes, tags, or overuse");
+
+  requireSuccess(
+      sweep(pathFinder, pathFinderScratch, secondNet, secondDirect).commit());
+  requireSuccess(pathFinder.verify());
+  if (pathFinder.tagResidentCapacityOveruse() != 1 ||
+      overuse(pathFinder) != originalOveruse)
+    fail("PathFinder did not demonstrate the scoped tag-resident increase");
+  llvm::outs() << "scoped Sequential detour rejected "
+               << pathFinder.tagResidentCapacityOveruse()
+               << " excess tag resident entry and restored the candidate\n";
+}
+
+void repairPlacementRouting(
+    const pnr::FrozenSpatialPnrProblemHandle &pathFinder,
+    const pnr::FrozenSpatialPnrProblemHandle &sequential,
+    bool expectTransportOveruse = false) {
+  const auto repair = [&](const pnr::FrozenSpatialPnrProblemHandle &problem) {
+    auto candidate = makeAtomicRepairParent(problem);
+    if (candidate->routeCapacityOveruse() != 0)
+      fail("atomic repair parent already overuses transport capacity");
+    const auto oldPlacement = candidate->computeBinding(0).placement;
+    auto stream = pnr::DeterministicPnrRandomStream::create(
+        problem->config().policy().determinism.masterSeed, 0,
+        pnr::PnrRandomStreamPurpose::ExactRepair);
+    pnr::SpatialExactRepairScratch scratch;
+    const auto &repairPolicy = problem->config().policy().search.exactRepair;
+    auto result = take(scratch.repair(*candidate, 0, repairPolicy.maxSolverCalls,
+                                      repairPolicy.maxRouteExpansions, stream));
+    if (result.kind != pnr::SpatialExactRepairResultKind::Repaired)
+      fail("atomic repair rejected its placement move: " + result.detail);
+    if ((candidate->routeCapacityOveruse() != 0) != expectTransportOveruse)
+      fail("atomic repair retained unexpected transport capacity usage");
+    if (candidate->atomicCapacityOveruse() != 0 ||
+        candidate->computeBinding(0).placement == oldPlacement ||
+        result.endpointExpansions == 0 || result.negotiationIterations != 0)
+      fail("atomic repair did not move and reroute the realization");
+    requireSuccess(candidate->verify());
+    return std::pair{std::move(candidate), std::move(result)};
+  };
+  const auto [expected, expectedWork] = repair(pathFinder);
+  const auto [actual, actualWork] = repair(sequential);
+  const auto work = [](const pnr::SpatialExactRepairResult &result) {
+    return std::tie(result.regionDecisions, result.logicalSolverCalls,
+                    result.actionCount, result.endpointExpansions,
+                    result.routeExpansions, result.fallbackReplayExpansions);
+  };
+  const auto &expectedBinding = expected->computeBinding(0);
+  const auto &actualBinding = actual->computeBinding(0);
+  const auto actualSnapshot = take(actual->snapshot());
+  auto replayed = take(pnr::SpatialCandidateState::materialize(actualSnapshot));
+  if (actualBinding.placement != expectedBinding.placement ||
+      actualBinding.instructionContext != expectedBinding.instructionContext ||
+      actual->routeCapacityOveruse() != expected->routeCapacityOveruse() ||
+      replayed->routeCapacityOveruse() != actual->routeCapacityOveruse() ||
+      work(actualWork) != work(expectedWork))
+    fail("atomic repair routing selection changed the placement or work");
+  if (expectTransportOveruse) {
+    pnr::SpatialCandidateScratch scratch;
+    requireSuccess(scratch.prepare(*sequential));
+    auto move = take(replayed->beginMove(scratch));
+    for (pnr::PnrIndex net = 0;
+         net < sequential->transfers().logicalNets().size(); ++net)
+      requireSuccess(move.ripUpWholeRoute(net));
+    if (!take(move.close()) || replayed->routeCapacityOveruse() != 0)
+      fail("removing the overused routes did not clear transport capacity");
+    move.rollback();
+    requireSuccess(replayed->verify());
+    if (replayed->routeCapacityOveruse() != actual->routeCapacityOveruse())
+      fail("route rollback did not restore the overused candidate");
+  }
+  for (auto [net, record] :
+       llvm::enumerate(pathFinder->transfers().logicalNets())) {
+    if (!llvm::equal(actual->tagValues(net), expected->tagValues(net)) ||
+        !llvm::equal(actual->tagValues(net), replayed->tagValues(net)))
+      fail("atomic repair routing selection changed the Physical Tags");
+    const auto &expectedTree = expected->routeTree(net);
+    const auto &actualTree = actual->routeTree(net);
+    for (pnr::PnrIndex sink = 0; sink < record.sinkCount; ++sink) {
+      auto expectedNode = expectedTree.sinkNode(sink);
+      auto actualNode = actualTree.sinkNode(sink);
+      while (expectedNode && actualNode) {
+        if (expectedTree.node(*expectedNode).parentArc !=
+            actualTree.node(*actualNode).parentArc)
+          fail("atomic repair routing selection changed a route path");
+        expectedNode = expectedTree.parentNodeSlot(*expectedNode);
+        actualNode = actualTree.parentNodeSlot(*actualNode);
+      }
+      if (expectedNode || actualNode ||
+          expectedTree.sinkEndpoint(sink) != actualTree.sinkEndpoint(sink))
+        fail("atomic repair routing selection changed a route terminal");
+    }
+  }
+  if (expectTransportOveruse)
+    exerciseScopedSinkSweeps(*expected, *actual);
+}
+
 void repairAtFirstCompletedLevel(
     const pnr::FrozenSpatialPnrProblemHandle &problem) {
   for (bool expectMemo : {false, true}) {
@@ -442,25 +668,28 @@ void computeBoundaryClosure() {
   auto design = loom::test::buildTemporalCapacityFabric(store);
   const auto &fabricRoot = design.roots().front();
 
-  auto complete = parseTechMapping(
-      context,
-      computeBoundaryMappingText(dataflowView, fabricRoot.view(), true));
-  if (!complete)
-    fail("complete compute TechMapping fixture did not parse");
-  auto completeRoots = complete->getOps<::mapping::TechOp>();
-  auto finalized = take(loom::mapping::finalizeTechMapping(
-      *completeRoots.begin(), dataflowView, fabricRoot.view(), store));
-
-  auto emptyConstraints = parseTechMapping(
-      context, spatialConstraintMappingText(dataflowView, finalized.view(),
-                                            fabricRoot.view(), /*clauses=*/""));
-  if (!emptyConstraints)
-    fail("compute Spatial MappingConstraintSet fixture did not parse");
-  auto constraintRoots =
-      emptyConstraints->getOps<::mapping::ConstraintsSpatialOp>();
-  auto constraints = take(loom::mapping::finalizeSpatialMappingConstraintSet(
-      *constraintRoots.begin(), dataflowView, finalized.view(),
-      fabricRoot.view(), store));
+  const auto prepareFixture = [&](const loom::fabric::FinalizedFabricRoot &root,
+                                  llvm::StringRef fixture) {
+    auto mappingModule = parseTechMapping(
+        context, computeBoundaryMappingText(dataflowView, root.view(), true));
+    if (!mappingModule)
+      fail((fixture + " TechMapping fixture did not parse").str());
+    auto tech = take(loom::mapping::finalizeTechMapping(
+        *mappingModule->getOps<::mapping::TechOp>().begin(), dataflowView,
+        root.view(), store));
+    auto constraintModule = parseTechMapping(
+        context,
+        spatialConstraintMappingText(dataflowView, tech.view(), root.view(), ""));
+    if (!constraintModule)
+      fail((fixture + " Spatial constraints did not parse").str());
+    auto constraints = take(loom::mapping::finalizeSpatialMappingConstraintSet(
+        *constraintModule->getOps<::mapping::ConstraintsSpatialOp>().begin(),
+        dataflowView, tech.view(), root.view(), store));
+    return std::pair(std::move(tech), std::move(constraints));
+  };
+  const auto artifacts = prepareFixture(fabricRoot, "complete compute");
+  const auto &finalized = artifacts.first;
+  const auto &constraints = artifacts.second;
   const loom::pnr::ResolvedPnrConfigView spatialConfig =
       take(loom::pnr::projectResolvedSpatialPnrConfigView(
           loom::test::buildSpatialPnrTestResolvedConfig()));
@@ -491,24 +720,7 @@ void computeBoundaryClosure() {
           llvm::StringRef fixture, const pnr::ResolvedPnrConfigView &config,
           bool exerciseRepair =
               false) -> loom::pnr::FrozenSpatialPnrProblemHandle {
-    auto mappingModule = parseTechMapping(
-        context, computeBoundaryMappingText(dataflowView, root.view(), true));
-    if (!mappingModule)
-      fail((fixture + " TechMapping fixture did not parse").str());
-    auto techRoots = mappingModule->getOps<::mapping::TechOp>();
-    auto tech = take(loom::mapping::finalizeTechMapping(
-        *techRoots.begin(), dataflowView, root.view(), store));
-    auto constraintModule = parseTechMapping(
-        context, spatialConstraintMappingText(dataflowView, tech.view(),
-                                              root.view(), ""));
-    if (!constraintModule)
-      fail((fixture + " Spatial constraints did not parse").str());
-    auto constraintRoots =
-        constraintModule->getOps<::mapping::ConstraintsSpatialOp>();
-    auto alternativeConstraints =
-        take(loom::mapping::finalizeSpatialMappingConstraintSet(
-            *constraintRoots.begin(), dataflowView, tech.view(), root.view(),
-            store));
+    auto [tech, alternativeConstraints] = prepareFixture(root, fixture);
     auto problem = take(loom::pnr::freezeSpatialPnrProblem(
         dataflowView, tech.view(), root.view(), config,
         alternativeConstraints.view()));
@@ -521,10 +733,33 @@ void computeBoundaryClosure() {
   };
 
   auto sharedBoundaryDesign = buildSharedBoundaryTemporalCapacityFabric(store);
-  freezeAlternative(
+  const auto repairProblem = freezeAlternative(
       sharedBoundaryDesign.roots().front(), "capacity-repair-handoff",
       take(pnr::projectResolvedSpatialPnrConfigView(firstVerified)),
       /*exerciseRepair=*/true);
+  auto &slot = std::get<ResolvedSpatialPnrAnnealingSearch>(
+      std::get<ResolvedSpatialPnrSlotSearch>(search.searchMode));
+  slot.options = ResolvedSpatialAnnealingOptions{
+      SpatialGreedyPlacement{}, SpatialMovementAnnealing{std::nullopt},
+      SpatialSequentialRouting{}};
+  repairPlacementRouting(
+      repairProblem,
+      freezeAlternative(
+          sharedBoundaryDesign.roots().front(), "sequential-capacity-repair",
+          take(pnr::projectResolvedSpatialPnrConfigView(firstVerified))));
+  auto sharedInputDesign = buildScopedSweepTemporalCapacityFabric(store);
+  const auto sequentialConfig =
+      take(pnr::projectResolvedSpatialPnrConfigView(firstVerified));
+  slot.options->initialPlacement = SpatialForceDirectedPlacement{2};
+  slot.options->routing = SpatialPathFinderRouting{};
+  repairPlacementRouting(
+      freezeAlternative(
+          sharedInputDesign.roots().front(), "transport-overuse-repair",
+          take(pnr::projectResolvedSpatialPnrConfigView(firstVerified))),
+      freezeAlternative(sharedInputDesign.roots().front(),
+                        "sequential-transport-overuse-repair",
+                        sequentialConfig),
+      /*expectTransportOveruse=*/true);
 
   auto switchDesign = loom::test::buildTemporalSwitchPackingFabric(store);
   auto switchProblem = freezeAlternative(switchDesign.roots().front(),

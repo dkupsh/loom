@@ -73,8 +73,12 @@ struct ResolvedEvaluationConfig final {
 };
 
 struct ResolvedConfig {
-  static constexpr ArtifactSchemaDescriptor artifactSchema{
-      "loom.config.resolved", SchemaVersion{12, 3}};
+  static constexpr ArtifactSchemaDescriptor baselineArtifactSchema{
+      "loom.config.resolved", {12, 3}};
+  static constexpr ArtifactSchemaDescriptor extendedArtifactSchema{
+      baselineArtifactSchema.identity, {12, 4}};
+
+  const ArtifactSchemaDescriptor &artifactSchema() const;
 
   ResolvedHardwareTargetConfig hardwareTarget;
   ResolvedDseConfig dse;
@@ -106,6 +110,11 @@ llvm::Expected<ResolvedConfig> loadResolvedConfig(llvm::StringRef path);
 /// from earlier authoring inputs, resolve the preset or authoring file again.
 llvm::Expected<ResolvedConfig> parseResolvedConfig(llvm::StringRef body,
                                                    llvm::StringRef sourceName);
+
+/// Adopts only canonical payload bytes under the exact artifact descriptor.
+llvm::Expected<ResolvedConfig>
+adoptResolvedConfig(const ArtifactSchemaDescriptor &schema,
+                    llvm::ArrayRef<std::uint8_t> bytes);
 
 std::string canonicalResolvedConfigJson(const ResolvedConfig &config);
 CanonicalSemanticBytes

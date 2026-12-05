@@ -21,6 +21,7 @@
 #include "PnR/SpatialCandidateState.h"
 #include "PnR/SpatialNetRouter.h"
 #include "PnR/SpatialPathFinderRouter.h"
+#include "PnR/SpatialPnrGenerator.h"
 #include "PnR/SpatialPnrProblem.h"
 #include "PnR/SpatialPnrWorkLedger.h"
 #include "PnR/SpatialRouteCostState.h"
@@ -47,6 +48,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -639,7 +641,8 @@ void withSpatialCandidateFixture(
   auto problem = take(loom::pnr::freezeSpatialPnrProblem(
       dataflowView, techMapping.view(), fabricRoot.view(), config,
       finalizedConstraints.view()));
-  exercise(problem);
+  exercise(problem, resolved, dataflowView, techMapping.view(),
+           fabricRoot.view(), finalizedConstraints.view(), directory);
 }
 } // namespace
 
@@ -687,9 +690,17 @@ std::string spatialConstraintMappingText(
 
 void spatialCandidateWorkflow(llvm::StringRef testCase) {
   auto scale = loom::adg::builtinSmallTarget.scale;
+  if (testCase.starts_with("annealing-direct-extended-")) {
+    scale.meshDimension = 2;
+    scale.spatialPeCount = 3;
+    scale.spatialFuOccurrences = loom::adg::builtinBalancedFuOccurrences(3);
+  }
   if (testCase == "progress-witness-shortfall")
     scale.interconnectFifoDepth = 1;
-  withSpatialCandidateFixture([&](const auto &problem) {
+  const auto exercise = [&](const auto &problem, auto resolved,
+                            const auto &dataflow, const auto &techMapping,
+                            const auto &fabric, const auto &constraints,
+                            const TemporaryDirectory &directory) {
     if (testCase == "canonical-initialization")
       loom::test::exerciseCanonicalCandidateInitialization(problem);
     else if (testCase == "initializer-diversification")
@@ -703,14 +714,72 @@ void spatialCandidateWorkflow(llvm::StringRef testCase) {
       loom::test::exerciseSpatialAnnealingReplay(problem, false);
     else if (testCase == "annealing-warm-replay")
       loom::test::exerciseSpatialAnnealingReplay(problem, true);
-    else if (testCase == "action-sequence") {
+    else if (testCase == "annealing-direct-cold-replay" ||
+             testCase == "annealing-direct-warm-replay" ||
+             testCase == "annealing-direct-extended-cold-replay" ||
+             testCase == "annealing-direct-extended-warm-replay") {
+      const bool warm = testCase.ends_with("warm-replay");
+      const bool extended = testCase.starts_with("annealing-direct-extended-");
+      const auto timing = take(
+          loom::fabric::projectNormalizedFabricPhysicalTimingProfile(fabric));
+      auto &search = resolved.dse.spatialPnr.search;
+      search.initializer.seedAttemptCount = 4;
+      if (extended) {
+        auto &slot = std::get<loom::ResolvedSpatialPnrAnnealingSearch>(
+            std::get<loom::ResolvedSpatialPnrSlotSearch>(search.searchMode));
+        slot.options = loom::ResolvedSpatialAnnealingOptions{
+            loom::SpatialForceDirectedPlacement{2},
+            loom::SpatialSwapAnnealing{4, true},
+            loom::SpatialSequentialRouting{}};
+        slot.search.annealing.calibrationProposalCount = 2;
+        slot.search.annealing.temperatureLevelLimit = 2;
+        slot.search.annealing.proposalsPerLevelBase = 4;
+        slot.search.annealing.proposalsPerMovableDecision = 0;
+        search.routing.endpointExpansionLimit = 20000;
+        search.exactRepair = {loom::ResolvedPnrExactRepairKind::Disabled, 0, 0};
+      }
+      const auto exhaustive =
+          take(loom::pnr::projectResolvedSpatialPnrConfigView(resolved));
+      search.completionGoal =
+          loom::ResolvedPnrCompletionGoal::FirstVerifiedCandidate;
+      const auto first =
+          take(loom::pnr::projectResolvedSpatialPnrConfigView(resolved));
+      const auto exhaustiveProblem = take(loom::pnr::freezeSpatialPnrProblem(
+          dataflow, techMapping, fabric, exhaustive, constraints));
+      const auto firstProblem = take(loom::pnr::freezeSpatialPnrProblem(
+          dataflow, techMapping, fabric, first, constraints));
+      const ArtifactStore store(directory.path());
+      TemporaryDirectory interruptedDirectory;
+      // Finalization reopens its upstream artifacts from the output store.
+      std::error_code copyError;
+      std::filesystem::copy(
+          directory.path().str(), interruptedDirectory.path().str(),
+          std::filesystem::copy_options::recursive, copyError);
+      if (copyError)
+        fail("cannot copy Spatial replay inputs: " + copyError.message());
+      const ArtifactStore interruptedStore(interruptedDirectory.path());
+      pnr::SpatialPnrGenerationInputs exhaustiveInputs{
+          dataflow,   techMapping, fabric, timing,
+          exhaustive, constraints, store};
+      pnr::SpatialPnrGenerationInputs firstInputs{
+          dataflow, techMapping, fabric, timing, first, constraints, store};
+      if (extended) {
+        exhaustiveInputs.maximumCandidatePublications = 2;
+        firstInputs.maximumCandidatePublications = 2;
+      }
+      exerciseSpatialDirectReplay(exhaustiveInputs, exhaustiveProblem, warm,
+                                  firstProblem, interruptedStore);
+      exerciseSpatialDirectReplay(firstInputs, firstProblem, warm,
+                                  exhaustiveProblem, interruptedStore);
+    } else if (testCase == "action-sequence") {
       auto candidate =
           take(loom::pnr::createCanonicalSpatialCandidate(problem));
       loom::test::exerciseSpatialActionSequence(problem, *candidate, 512);
     } else {
       fail(("unknown Spatial candidate workflow case: " + testCase).str());
     }
-  }, scale);
+  };
+  withSpatialCandidateFixture(exercise, scale);
 }
 
 void artifactRoundTripAndReferenceValidation() {

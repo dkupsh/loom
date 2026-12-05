@@ -1,5 +1,6 @@
 #include "PnR/SpatialActionDomain.h"
 
+#include "Placement/PlacementDistance.h"
 #include "SpatialActionProposalInternal.h"
 #include "SpatialProgressIndex.h"
 
@@ -250,21 +251,19 @@ SpatialActionDomainScratch::prepare(const FrozenSpatialPnrProblem &problem) {
   relationValueOffsets_.clear();
   relationValues_.clear();
   relationDistinctValueCounts_.clear();
-  rootClosedRelations_.clear();
+  realizationRelations_.clear();
   relationValueOffsets_.reserve(relations.relations().relations().size() + 1);
   relationDistinctValueCounts_.reserve(
       relations.relations().relations().size());
-  rootClosedRelations_.reserve(relations.relations().relations().size());
+  realizationRelations_.reserve(relations.relations().relations().size());
   relationValueOffsets_.push_back(0);
   const auto decisionChoiceOffsets =
       relations.relations().decisionChoiceOffsets();
-  for (const detail::InitializerRelationRecord &relation :
-       relations.relations().relations()) {
+  for (auto [relationIndex, relation] :
+       llvm::enumerate(relations.relations().relations())) {
     std::vector<PnrIndex> values;
-    bool rootClosed = true;
     for (const detail::InitializerRelationMember &member :
          relations.relations().members(relation)) {
-      rootClosed &= member.decision < relations.portDecisionOffset();
       const PnrIndex choiceCount = decisionChoiceOffsets[member.decision + 1] -
                                    decisionChoiceOffsets[member.decision];
       values.reserve(values.size() + choiceCount);
@@ -280,7 +279,8 @@ SpatialActionDomainScratch::prepare(const FrozenSpatialPnrProblem &problem) {
     relationValues_.insert(relationValues_.end(), values.begin(), values.end());
     relationValueOffsets_.push_back(relationValues_.size());
     relationDistinctValueCounts_.push_back(0);
-    rootClosedRelations_.push_back(rootClosed ? 1 : 0);
+    realizationRelations_.push_back(relations.relationAppliesToRealization(
+        static_cast<PnrIndex>(relationIndex)));
   }
   relationValueLoads_.resize(relationValues_.size());
   relationDecisionMemberOffsets_.clear();
@@ -362,8 +362,7 @@ SpatialActionDomainScratch::prepare(const FrozenSpatialPnrProblem &problem) {
       for (auto incidenceRecord :
            llvm::enumerate(relations.decisionRelations(decision))) {
         const PnrIndex relationOrdinal = incidenceRecord.value();
-        if (!relations.relationIsConstraint(relationOrdinal) &&
-            !rootClosedRelations_[relationOrdinal])
+        if (!realizationRelations_[relationOrdinal])
           continue;
         relationPairs.push_back({relationOrdinal, decision});
         const std::size_t incidence =
@@ -487,8 +486,7 @@ bool SpatialActionDomainScratch::relationChoiceIsLegal(
        llvm::enumerate(relations.decisionRelations(decision))) {
     const std::size_t localIncidence = incidenceRecord.index();
     const PnrIndex relationOrdinal = incidenceRecord.value();
-    if (constraintsOnly && !relations.relationIsConstraint(relationOrdinal) &&
-        !rootClosedRelations_[relationOrdinal])
+    if (constraintsOnly && !realizationRelations_[relationOrdinal])
       continue;
     const detail::InitializerRelationRecord &relation =
         relationModel.relations()[relationOrdinal];
@@ -574,7 +572,7 @@ llvm::Error SpatialActionDomainScratch::rebuildRelationLoads(
   const detail::InitializerRelationModel &relationModel = relations.relations();
   if (relationValueOffsets_.size() != relationModel.relations().size() + 1 ||
       relationDistinctValueCounts_.size() != relationModel.relations().size() ||
-      rootClosedRelations_.size() != relationModel.relations().size() ||
+      realizationRelations_.size() != relationModel.relations().size() ||
       relationValueLoads_.size() != relationValues_.size() ||
       relationDecisionMemberOffsets_.size() !=
           relationModel.decisionRelations().size() + 1)
@@ -628,7 +626,8 @@ llvm::Error SpatialActionDomainScratch::rebuildRelationLoads(
 }
 
 llvm::Error SpatialActionDomainScratch::emitRealizationSegment(
-    const SpatialCandidateState &candidate, PnrIndex decision) {
+    const SpatialCandidateState &candidate, PnrIndex decision,
+    detail::SpatialPlacementDistanceFilter filter) {
   const detail::SpatialBindingRelationModel &relations =
       preparedProblem_->bindingRelations();
   const std::size_t offset = realizationChoices_.size();
@@ -640,6 +639,11 @@ llvm::Error SpatialActionDomainScratch::emitRealizationSegment(
       const auto &current = candidate.computeBinding(realization);
       if (current.placement == choice.placement &&
           current.instructionContext == choice.instructionContext)
+        continue;
+      if (filter.distance &&
+          !filter.distance->within(
+              filter.distance->computeVertex(current.placement),
+              filter.distance->computeVertex(choice.placement), filter.maximum))
         continue;
       ++examinedRealizationChoiceCount_;
       if (!relationChoiceIsLegal(realization,
@@ -654,7 +658,13 @@ llvm::Error SpatialActionDomainScratch::emitRealizationSegment(
     const PnrIndex realization = decision - memoryDecisionOffset;
     const auto choices = relations.memoryChoices(realization);
     for (auto [localChoice, choice] : llvm::enumerate(choices)) {
-      if (candidate.memoryBinding(realization).placement == choice.placement)
+      const PnrIndex current = candidate.memoryBinding(realization).placement;
+      if (current == choice.placement)
+        continue;
+      if (filter.distance &&
+          !filter.distance->within(
+              filter.distance->memoryVertex(current),
+              filter.distance->memoryVertex(choice.placement), filter.maximum))
         continue;
       ++examinedRealizationChoiceCount_;
       if (!relationChoiceIsLegal(decision, static_cast<PnrIndex>(localChoice),
@@ -1059,8 +1069,9 @@ llvm::Error SpatialActionDomainScratch::rebuildResourceSection(
   return llvm::Error::success();
 }
 
-llvm::Error
-SpatialActionDomainScratch::rebuild(const SpatialCandidateState &candidate) {
+llvm::Error SpatialActionDomainScratch::rebuild(
+    const SpatialCandidateState &candidate,
+    detail::SpatialPlacementDistanceFilter filter) {
   if (preparedProblem_ == nullptr)
     return invalid("scratch storage was not prepared");
   if (&candidate.problem() != preparedProblem_)
@@ -1087,7 +1098,7 @@ SpatialActionDomainScratch::rebuild(const SpatialCandidateState &candidate) {
             SpatialActionChoiceRange{0, 0});
   for (PnrIndex decision = 0; decision < relations.realizationDecisionCount();
        ++decision)
-    if (llvm::Error error = emitRealizationSegment(candidate, decision))
+    if (llvm::Error error = emitRealizationSegment(candidate, decision, filter))
       return error;
 
   const auto &transfers = preparedProblem_->transfers();
@@ -1113,7 +1124,8 @@ llvm::Error SpatialActionDomainScratch::applyCommitted(
     const SpatialCandidateState &candidate,
     llvm::ArrayRef<std::pair<SpatialCandidateScratch::DecisionKind, PnrIndex>>
         changedDecisions,
-    llvm::ArrayRef<PnrIndex> touchedLogicalNets) {
+    llvm::ArrayRef<PnrIndex> touchedLogicalNets,
+    detail::SpatialPlacementDistanceFilter filter) {
   if (preparedProblem_ == nullptr)
     return invalid("scratch storage was not prepared");
   if (&candidate.problem() != preparedProblem_)
@@ -1123,7 +1135,7 @@ llvm::Error SpatialActionDomainScratch::applyCommitted(
   for (const auto &change : changedDecisions)
     fallback |= change.first == DecisionKind::RegisterFifoTransfer;
   if (fallback)
-    return rebuild(candidate);
+    return rebuild(candidate, filter);
 
   const detail::SpatialBindingRelationModel &relations =
       preparedProblem_->bindingRelations();
@@ -1182,8 +1194,7 @@ llvm::Error SpatialActionDomainScratch::applyCommitted(
           relationModel.relations()[relationOrdinal];
       const std::size_t incidence =
           incidenceOffsets[decision] + incidenceRecord.index();
-      const bool gated = relations.relationIsConstraint(relationOrdinal) ||
-                         rootClosedRelations_[relationOrdinal];
+      const bool gated = realizationRelations_[relationOrdinal];
       const std::size_t base = relationValueOffsets_[relationOrdinal];
       bool valueChanged = false;
       for (const RelationDecisionMember &record :
@@ -1264,7 +1275,8 @@ llvm::Error SpatialActionDomainScratch::applyCommitted(
   for (PnrIndex decision = 0; decision < relations.realizationDecisionCount();
        ++decision) {
     if (realizationAffectedMarks_[decision] == epoch) {
-      if (llvm::Error error = emitRealizationSegment(candidate, decision))
+      if (llvm::Error error =
+              emitRealizationSegment(candidate, decision, filter))
         return error;
       continue;
     }
@@ -1335,7 +1347,7 @@ llvm::Error SpatialActionDomainScratch::applyCommitted(
     const auto appliedResourceAnchors = resourceAnchors_;
     const auto appliedResourceChoices = resourceChoices_;
     const auto appliedLoads = relationValueLoads_;
-    if (llvm::Error error = rebuild(candidate))
+    if (llvm::Error error = rebuild(candidate, filter))
       return error;
     const auto sameAnchors = [](const auto &lhs, const auto &rhs) {
       if (lhs.size() != rhs.size())
@@ -1385,9 +1397,10 @@ std::uint64_t SpatialActionDomainScratch::movableDecisionCount() const {
 }
 
 std::uint64_t SpatialActionDomainScratch::selectableMovableDecisionCount(
-    const ResolvedPnrActionProposalPolicy &policy) const {
+    const ResolvedPnrActionProposalPolicy &policy,
+    std::optional<std::uint64_t> realizationCount) const {
   return (policy.realizationBindingWeight != 0
-              ? realizationMovableDecisionCount_
+              ? realizationCount.value_or(realizationMovableDecisionCount_)
               : 0) +
          (policy.transportRoutingWeight != 0 ? transportMovableDecisionCount_
                                              : 0) +
@@ -1417,7 +1430,7 @@ std::size_t SpatialActionDomainScratch::retainedStorageBytes() const {
          retainedBytes(relationValueOffsets_) + retainedBytes(relationValues_) +
          retainedBytes(relationValueLoads_) +
          retainedBytes(relationDistinctValueCounts_) +
-         retainedBytes(rootClosedRelations_) +
+         retainedBytes(realizationRelations_) +
          retainedBytes(relationDecisionMemberOffsets_) +
          retainedBytes(relationDecisionMembers_) +
          retainedBytes(relationDecisionMemberChoiceValueOrdinals_) +
