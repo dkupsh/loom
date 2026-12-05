@@ -43,9 +43,13 @@ def _training_embedding_backward(
     including every CPU one, is ATen's sorted segment reduction.
     """
     if grad.is_cuda and padding_idx == -1 and not scale_grad_by_freq:
-        from .embedding_backward import GROUPED_TABLE_ROWS, grouped_embedding_backward
+        from .embedding_backward import (
+            GROUPED_MIN_ROWS,
+            GROUPED_TABLE_ROWS,
+            grouped_embedding_backward,
+        )
 
-        if num_weights <= GROUPED_TABLE_ROWS:
+        if num_weights <= GROUPED_TABLE_ROWS and indices.numel() >= GROUPED_MIN_ROWS:
             return grouped_embedding_backward(grad, indices, num_weights)
     return _EMBEDDING_BACKWARD.default(grad, indices, num_weights, padding_idx, scale_grad_by_freq)
 

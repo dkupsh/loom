@@ -22,6 +22,11 @@ from torch import Tensor
 # than ATen's for tables of up to 64 rows and slower for the 99-row operation
 # table at 427k rows.
 GROUPED_TABLE_ROWS = 64
+# The fewest gradient rows the reduction serves. Below it ATen's segment
+# reduction is faster: on an RTX 4090 it takes 6-20 us up to 692 rows, against
+# a launch-bound 35-45 us here. From 8192 rows the reduction is at least as
+# fast for every policy table shape.
+GROUPED_MIN_ROWS = 8192
 _BLOCK_ROWS = 64
 _BLOCK_WIDTH = 64
 # Programs per multiprocessor; more programs add partial sums to reduce.

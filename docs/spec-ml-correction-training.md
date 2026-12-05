@@ -943,12 +943,14 @@ any Inductor mode other than the default.
 * The compiled backward calls the backend's own embedding backward instead of
   Inductor's decomposition, which contends atomic additions into the node
   embeddings' few-row tables. On CUDA, a backward without a padding row or
-  frequency scaling into a table of at most 64 rows is a grouped reduction.
-  Each program reduces a contiguous run of rows into every table row at once:
-  each block of rows is a float32 one-hot product, and the blocks and then the
-  programs' partial sums are added in float64 in a fixed order. The result is deterministic and needs no sorted indices. Every other
-  embedding backward, including every CPU one, is ATen's sorted segment
-  reduction. The training backend maps the operator to that kernel in its
+  frequency scaling into a table of at most 64 rows, from at least 8192
+  gradient rows, is a grouped reduction. Each program reduces a contiguous
+  run of rows into every table row at once: each block of rows is a float32
+  one-hot product, and the blocks and then the programs' partial sums are
+  added in float64 in a fixed order. The result is deterministic and needs no
+  sorted indices. Every other embedding backward, including every CPU one and
+  every smaller one, is ATen's sorted segment reduction, which is faster below
+  that row count. The training backend maps the operator to that kernel in its
   local decomposition table and pins decomposition of every operator and
   joint graph passes. Its guard refuses all raw overloads of the embedding
   backward and any node decomposed from one. Inductor's and AOTAutograd's
