@@ -1130,16 +1130,19 @@ of proposal slots or collapse every non-final level into the same hot regime.
 Spatial `report_only` disables repair. Other Spatial presets select CP-SAT
 with `(max_region_decisions, max_solver_calls)` of `(64,128)`, `(256,1024)`,
 `(512,4096)`, `(1024,8192)`, and `(2048,16384)` respectively. Each enabled
-preset uses `max_route_expansions` of 400,000,000. Every System preset
+preset uses `max_route_expansions` of 4,000,000,000. Every System preset
 disables repair while retaining its other limits.
 
-The pre.15 16×16 calibration used forward expansions only. At 400 million
-that accounting placed the ceiling at approximately p97.7, with three of
-128 restarts above it on one problem. The interrupted uncapped run for the
-historical outlier established a lower bound of 5.2 billion forward
-expansions. The current accounting also charges reverse and cut work.
-Measure each Fabric before its corpus tranche with the ordinary counterpart
-configuration.
+The corrected-meter 16×16 calibration in `ceiling-calibration-16.json`
+replayed four restarts on each of 32 problems. The 4B ceiling is about p94
+on that cohort. Eight of 128 restarts reached it across five problems,
+giving a censored tail of 6.25%. Every problem had at least one restart
+below the ceiling. The p97.7 target is censored at 4B.
+
+Before each 24×24 and 32×32 corpus tranche, measure that Fabric with its
+ordinary counterpart configuration. Use about p97.7 when the 4B ceiling
+leaves that rank uncensored. Report the distribution when the ceiling
+censors that rank.
 
 ```sh
 python -m loomml.train.calibrate_exact_repair POPULATION \
@@ -1149,8 +1152,9 @@ python -m loomml.train.calibrate_exact_repair POPULATION \
 The command samples each dimension in deterministic problem-digest order and
 reports the number of typed budget stops and affected problems, plus p99 and
 maximum charged search expansions. Interrupted problems are counted
-separately if a measurement timeout is supplied. Quantiles summarize reported restarts under the
-configured ceiling, so budget stops censor the upper tail.
+separately if a measurement timeout is supplied. Quantiles summarize
+reported restarts under the configured ceiling, so budget stops censor the
+upper tail.
 
 ## Builtin Objective Closure
 

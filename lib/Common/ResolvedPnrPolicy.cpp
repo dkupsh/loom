@@ -15,7 +15,7 @@ namespace {
 
 constexpr std::uint64_t builtinNoProgressIterationLimit = 8;
 constexpr std::uint64_t builtinNoProgressTrendWindow = 4;
-constexpr std::uint64_t builtinExactRepairRouteExpansionLimit = 400000000;
+constexpr std::uint64_t builtinExactRepairRouteExpansionLimit = 4000000000;
 
 struct BuiltinLimits final {
   std::uint32_t seeds;
