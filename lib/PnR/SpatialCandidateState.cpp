@@ -907,28 +907,28 @@ SpatialCandidateState::projectVerifiedRoutes(
       return projectedRecurrence.takeError();
     recurrenceTiming = std::move(*projectedRecurrence);
   }
-  // Rebuild tag continuity and demands once for this independent projection.
-  // Both the tag summary and handshake selection derive from that fresh owner.
-  auto projectedTags =
-      tagAssignments_.projectVerifiedRoutes(routes, tagRelationNetReadiness());
-  if (!projectedTags)
-    return projectedTags.takeError();
-  auto tags = projectedTags->summarizeCurrentState(/*includeDomainDetails=*/true);
-  if (!tags)
-    return tags.takeError();
-  const std::uint64_t tagResidentCapacityOveruse =
-      tags->residentCapacityOveruse;
-  const std::uint64_t tagUnassignedCount = tags->unassignedCount;
-  const std::uint64_t tagConflictCount = tags->conflictCount;
-  const auto tagValues = tagValueViews(*projectedTags, routes.size());
-  auto switchFragmentsByDomain =
-      detail::deriveSpatialTemporalSwitchHandshakeFragmentsByDomain(
-          *problem_, *projectedTags->storage_);
-  if (!switchFragmentsByDomain)
-    return switchFragmentsByDomain.takeError();
+  SpatialTagAssignmentSummary tags;
   std::vector<PnrIndex> switchFragments;
-  for (const auto &fragments : *switchFragmentsByDomain)
-    llvm::append_range(switchFragments, fragments);
+  {
+    // Keep the summary and selected switch fragments after releasing the
+    // tentative continuity, demands, and occupancy.
+    auto projectedTags = tagAssignments_.projectVerifiedRoutes(
+        routes, tagRelationNetReadiness());
+    if (!projectedTags)
+      return projectedTags.takeError();
+    auto summary =
+        projectedTags->summarizeCurrentState(/*includeDomainDetails=*/true);
+    if (!summary)
+      return summary.takeError();
+    tags = std::move(*summary);
+    auto fragmentsByDomain =
+        detail::deriveSpatialTemporalSwitchHandshakeFragmentsByDomain(
+            *problem_, *projectedTags->storage_);
+    if (!fragmentsByDomain)
+      return fragmentsByDomain.takeError();
+    for (const auto &fragments : *fragmentsByDomain)
+      llvm::append_range(switchFragments, fragments);
+  }
   llvm::sort(switchFragments);
   switchFragments.erase(
       std::unique(switchFragments.begin(), switchFragments.end()),
@@ -939,8 +939,9 @@ SpatialCandidateState::projectVerifiedRoutes(
       frozenCycleWitness);
   if (!handshakeAcyclic)
     return handshakeAcyclic.takeError();
+  const SpatialTagAssignmentSummary &tagFacts = tagSummary ? *tagSummary : tags;
   if (tagSummary)
-    *tagSummary = std::move(*tags);
+    *tagSummary = std::move(tags);
   std::uint64_t hardProgressViolation = 0;
   switch (problem_->progressBasis().kind) {
   case ::loom::mapping::MappingDataflowProgressBasisKind::Acyclic:
@@ -953,6 +954,14 @@ SpatialCandidateState::projectVerifiedRoutes(
         "cyclic Dataflow basis requires a typed progress breaker");
   }
 
+  std::vector<llvm::ArrayRef<std::optional<llvm::APInt>>> tagValues;
+  tagValues.reserve(routes.size());
+  for (PnrIndex net = 0; net < routes.size(); ++net) {
+    const auto begin = tagFacts.netTagValueOffsets[net];
+    const auto end = tagFacts.netTagValueOffsets[net + 1];
+    tagValues.push_back(
+        llvm::ArrayRef(tagFacts.netTagValues).slice(begin, end - begin));
+  }
   auto noGoodViolation =
       countRuntimeCounterexampleViolations(routes, tagValues);
   if (!noGoodViolation)
@@ -961,9 +970,9 @@ SpatialCandidateState::projectVerifiedRoutes(
   return SpatialCandidateRouteProjection{
       unrouted,
       routeResources->totalCapacityOveruseRaw(),
-      tagResidentCapacityOveruse,
-      tagUnassignedCount,
-      tagConflictCount,
+      tagFacts.residentCapacityOveruse,
+      tagFacts.unassignedCount,
+      tagFacts.conflictCount,
       hardProgressViolation,
       progressState_.proofDebtWitnessCount(),
       progressState_.capacityShortfall(),

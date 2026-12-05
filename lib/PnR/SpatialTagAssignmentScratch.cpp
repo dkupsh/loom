@@ -348,7 +348,12 @@ loom::pnr::detail::spatialTagVerificationScratchBound(
 
 namespace {
 
-std::optional<std::uint64_t>
+struct TentativeTagStorageBound final {
+  std::uint64_t projection;
+  std::uint64_t summaries;
+};
+
+std::optional<TentativeTagStorageBound>
 boundTentativeTagStorage(const FrozenSpatialPnrProblem &problem,
                          llvm::ArrayRef<std::uint64_t> origins,
                          std::uint64_t vertices, std::uint64_t incidences,
@@ -359,9 +364,7 @@ boundTentativeTagStorage(const FrozenSpatialPnrProblem &problem,
   const auto nets = problem.transfers().logicalNets();
   constexpr auto index = sizeof(PnrIndex);
   const auto valueBytes = sizeof(std::optional<llvm::APInt>) + tagBytes;
-  // Reuse the cold bounds for one continuity worklist, switch demands and
-  // packing, occupancy and its peer lists, and tag relation validation.
-  auto bytes = spatialTagVerificationScratchBound(problem);
+  std::optional<std::uint64_t> bytes = 0;
   const auto charge = [&](std::optional<std::uint64_t> count,
                           std::uint64_t width) {
     const auto term =
@@ -369,22 +372,41 @@ boundTentativeTagStorage(const FrozenSpatialPnrProblem &problem,
     bytes =
         bytes && term ? llvm::checkedAddUnsigned(*bytes, *term) : std::nullopt;
   };
-  // The projected owner keeps every net's continuity and inventory live.
   // The initial, current, and trial summaries can coexist during negotiation.
+  charge(3, sizeof(SpatialTagAssignmentSummary));
+  charge(nets.size(), 10 * sizeof(std::size_t) +
+                          sizeof(llvm::ArrayRef<std::optional<llvm::APInt>>));
+  charge(domains, 6 * sizeof(std::uint64_t));
+  charge(vertices, 6 * valueBytes);
+  charge(incidences, 6 * (index + sizeof(std::uint64_t)));
+  const auto &handshake = problem.handshake();
+  // Each activation contributes its frozen fragments at most once. Include
+  // both domain-local and flattened lists and growth of their buffers.
+  charge(handshake.switchActivationBaseFragments().size(), 6 * index);
+  charge(handshake.switchTraversalFragments().size(), 6 * index);
+  charge(handshake.switchContentionRelations().size(), 6 * index);
+  const auto summaries = bytes;
+
+  // Reuse the cold bounds for one continuity worklist, switch demands and
+  // packing, occupancy and its peer lists, and tag relation validation.
+  const auto cold = spatialTagVerificationScratchBound(problem);
+  if (!summaries || !cold)
+    return std::nullopt;
+  bytes = llvm::checkedAddUnsigned(*summaries, *cold);
+  // The projected owner keeps every net's continuity and inventory live.
   charge(1, sizeof(SpatialTagAssignmentStateStorage));
   charge(nets.size(), sizeof(SpatialTagNetState) +
                           4 * sizeof(std::vector<PnrIndex>) +
-                          16 * sizeof(std::size_t));
+                          6 * sizeof(std::size_t));
   charge(llvm::checkedMulUnsigned<std::uint64_t>(
              nets.size(), routing.routingEndpoints().size()),
          index);
   charge(llvm::checkedMulUnsigned<std::uint64_t>(nets.size(), domains + 1),
          index);
-  charge(domains,
-         7 * sizeof(std::uint64_t) + 2 * sizeof(std::vector<PnrIndex>));
+  charge(domains, sizeof(std::uint64_t) + 2 * sizeof(std::vector<PnrIndex>));
   charge(vertices,
-         3 * sizeof(SpatialTagContinuitySegment) + 4 * index + 8 * valueBytes);
-  charge(incidences, 8 * index + 6 * sizeof(std::uint64_t));
+         3 * sizeof(SpatialTagContinuitySegment) + 4 * index + 2 * valueBytes);
+  charge(incidences, 2 * index);
 
   if (vertices != 0 && !problem.tagConstraints().hasRelations()) {
     // Canonical coloring inputs, component membership and cache comparison
@@ -419,7 +441,9 @@ boundTentativeTagStorage(const FrozenSpatialPnrProblem &problem,
       }
     }
   }
-  return bytes;
+  if (!bytes)
+    return std::nullopt;
+  return TentativeTagStorageBound{*bytes, *summaries};
 }
 
 } // namespace
@@ -429,7 +453,7 @@ loom::pnr::detail::spatialTagUpdateStorageBound(
     const FrozenSpatialPnrProblem &problem) {
   const auto &tags = problem.routing().tagContinuity();
   if (problem.transfers().logicalNets().empty())
-    return SpatialTagUpdateStorageBound{0, 0, 0};
+    return SpatialTagUpdateStorageBound{0, 0, 0, 0};
 
   const auto origins = boundTagOriginsByNet(problem);
   std::uint64_t projectedVertices = 0;
@@ -501,7 +525,8 @@ loom::pnr::detail::spatialTagUpdateStorageBound(
   if (!projection)
     return std::nullopt;
   if (projectedVertices == 0)
-    return SpatialTagUpdateStorageBound{0, 0, *projection};
+    return SpatialTagUpdateStorageBound{0, 0, projection->projection,
+                                        projection->summaries};
   std::optional<std::uint64_t> bytes = 0;
   const auto charge = [&](std::uint64_t count, std::uint64_t width) {
     const auto term = llvm::checkedMulUnsigned(count, width);
@@ -573,7 +598,8 @@ loom::pnr::detail::spatialTagUpdateStorageBound(
   charge(origins.size(), 4 * sizeof(std::vector<PnrIndex>) + 4 * index);
   if (!live || !bytes)
     return std::nullopt;
-  return SpatialTagUpdateStorageBound{*live, *bytes, *projection};
+  return SpatialTagUpdateStorageBound{*live, *bytes, projection->projection,
+                                      projection->summaries};
 }
 
 std::size_t SpatialTagAssignmentState::retainedStorageBytes() const {

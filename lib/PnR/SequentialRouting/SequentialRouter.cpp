@@ -366,12 +366,17 @@ std::optional<std::uint64_t> loom::pnr::spatialSequentialRoutingScratchBound(
   const auto replay = llvm::checkedAddUnsigned(
       std::max({*staged, *tags, *verification, *candidate}),
       tagUpdate->liveIndex);
-  // Regional PathFinder can hold tentative tags alongside the projected
-  // route aggregates and handshake workspace while the live index is idle.
-  auto tentative =
-      llvm::checkedAddUnsigned(tagUpdate->tentativeProjection, *candidate);
-  if (tentative)
-    tentative = llvm::checkedAddUnsigned(*tentative, *verification);
+  // Regional PathFinder keeps the route aggregates across the tag and
+  // handshake projections. Only summaries and selected fragments carry
+  // over from tentative tag reconstruction to the handshake graph.
+  const auto handshakePeak =
+      llvm::checkedAddUnsigned(tagUpdate->tentativeSummaries, *verification);
+  const auto tentative =
+      handshakePeak
+          ? llvm::checkedAddUnsigned(
+                std::max(tagUpdate->tentativeProjection, *handshakePeak),
+                *candidate)
+          : std::nullopt;
   auto persistent = llvm::checkedAddUnsigned(*shared, *baseline);
   if (persistent)
     persistent = llvm::checkedAddUnsigned(*persistent, tagUpdate->liveIndex);

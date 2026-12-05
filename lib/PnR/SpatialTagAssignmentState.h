@@ -28,6 +28,7 @@ struct SpatialTagUpdateStorageBound final {
   std::uint64_t liveIndex;
   std::uint64_t journal;
   std::uint64_t tentativeProjection;
+  std::uint64_t tentativeSummaries;
 };
 
 std::optional<SpatialTagUpdateStorageBound>
