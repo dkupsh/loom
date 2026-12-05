@@ -667,6 +667,7 @@ void checkCorrectionEnvironmentIncumbent(const ResolvedConfig &annealingBase,
           "reset clock differs from the initial decision counts");
 
   std::optional<dse::ObjectiveVector> incumbent;
+  std::optional<CorrectionObservation> improvedObservation;
   for (const auto &[i, value] : llvm::enumerate(actions)) {
     const SpatialCorrectionAction action{0, value};
     const auto direct = take(provider.step(action));
@@ -696,8 +697,9 @@ void checkCorrectionEnvironmentIncumbent(const ResolvedConfig &annealingBase,
       require(direct.improving &&
                   take(program.compareSelectedRank(provider.objective(), {},
                                                    *incumbent, {})) < 0,
-              "fixture did not replace the first feasible incumbent");
+              "fixture did not improve on the first feasible candidate");
       incumbent = provider.objective();
+      improvedObservation = buildCorrectionObservation(provider);
     }
     require(observed.terminated == (i + 1 == actions.size()) &&
                 !observed.truncated,
@@ -711,15 +713,32 @@ void checkCorrectionEnvironmentIncumbent(const ResolvedConfig &annealingBase,
                     SpatialCorrectionHandoffKind::Feasible &&
                 observed.info.terminal && observed.info.terminal->qualityTarget,
             "terminal action did not tie the retained feasible incumbent");
+    auto handoff = take(provider.handoff());
+    require(handoff &&
+                handoff->kind == SpatialCorrectionHandoffKind::Feasible &&
+                handoff->objective.codes() == incumbent->codes() &&
+                sameObservation(
+                    *improvedObservation,
+                    buildCorrectionObservation(provider, *handoff->candidate)),
+            "feasible handoff did not select the improved snapshot");
+    SpatialPnrGenerationAccounting accounting;
+    SpatialRestartTailScratch tail;
+    auto &candidate = *handoff->candidate;
+    const auto result =
+        tail.run(candidate, 0, SpatialSlotHandoff::Ordinary, accounting);
+    require(result.kind == SpatialRestartTailResult::Kind::Candidate,
+            "improved snapshot did not pass the restart tail");
+    const auto objective = take(program.evaluate(candidate));
+    const auto quality =
+        terminalQuality(view, program, objective, file.record.qualityAnchor);
     const auto &terminal = *observed.info.terminal;
-    const auto quality = terminalQuality(view, program, terminal.objective,
-                                         file.record.qualityAnchor);
     require(
-        terminal.qualityTarget == quality.binary64() &&
+        terminal.objective.codes() == objective.codes() &&
+            terminal.qualityTarget == quality.binary64() &&
             observed.reward ==
                 correction_detail::endingReward(
                     quality, true, 0, provider.anchors().size(), firstFeasible),
-        "terminal reward did not use first feasibility and post-tail quality");
+        "terminal outcome did not score the improved snapshot after the tail");
   }
 }
 
