@@ -289,6 +289,7 @@ EndpointRouteSearchScratch::prepare(EndpointRoutingGraphView graph,
 
   graph_ = graph;
   heuristics_.assign(endpointCount, 0);
+  heuristicComposition_.clear();
   if (endpointCount > std::numeric_limits<std::size_t>::max() / 2 ||
       graph.endpointCount > std::numeric_limits<PnrIndex>::max() / 2)
     return invalid("endpoint count cannot form the required-state product");
@@ -755,58 +756,55 @@ llvm::Expected<bool> EndpointRouteSearchScratch::composeHeuristicFromSingletons(
       heuristicCache_.empty() || !heuristicInputsAreCacheable(request))
     return false;
   EndpointRouteSearchRequest singleton = request;
-  llvm::SmallVector<std::array<std::uint8_t, 32>, 16> singletonDigests;
-  singletonDigests.reserve(request.targetEndpoints.size());
+  heuristicComposition_.assign(graph_.endpointCount, routeCostInfinity);
+  std::uint64_t expansions = 0;
+  bool costRangePruned = false;
   for (const PnrIndex &target : request.targetEndpoints) {
     singleton.targetEndpoints = llvm::ArrayRef<PnrIndex>(&target, 1);
-    singletonDigests.push_back(heuristicCacheKeyDigest(singleton));
-    if (heuristicCacheIndex_.count(singletonDigests.back()) != 0)
-      continue;
-    if (llvm::Error error = buildHeuristic(singleton))
-      return std::move(error);
-    storeCachedHeuristic(singleton);
-  }
-  // Storing one singleton may evict another, so the rows resolve by digest
-  // only after every build has landed. A row lost to eviction here means the
-  // budget cannot hold the working set; fall back to the direct build.
-  llvm::SmallVector<const HeuristicCacheEntry *, 16> singletonEntries;
-  singletonEntries.reserve(singletonDigests.size());
-  for (const auto &digest : singletonDigests) {
-    const auto indexed = heuristicCacheIndex_.find(digest);
-    if (indexed == heuristicCacheIndex_.end() ||
-        indexed->second >= heuristicCache_.size())
-      return false;
-    HeuristicCacheEntry &entry = heuristicCache_[indexed->second];
-    if (!entry.populated || entry.keyDigest != digest ||
-        entry.scaledDistances.size() != graph_.endpointCount)
-      return false;
-    saturatingIncrement(heuristicCacheUseEpoch_);
-    entry.lastUse = heuristicCacheUseEpoch_;
-    singletonEntries.push_back(&entry);
+    std::uint64_t singletonExpansions;
+    if (loadCachedHeuristic(singleton)) {
+      const auto &entry = *activeCachedHeuristic_;
+      singletonExpansions = entry.expansions;
+      if (llvm::Error error =
+              workLedger_.chargeRouteExpansion(entry.expansions))
+        return std::move(error);
+      costRangePruned |= entry.costRangePruned;
+      for (PnrIndex endpoint = 0; endpoint != graph_.endpointCount;
+           ++endpoint) {
+        const std::uint32_t scaled = entry.scaledDistances[endpoint];
+        if (scaled != compactHeuristicInfinity)
+          heuristicComposition_[endpoint] =
+              std::min(heuristicComposition_[endpoint],
+                       static_cast<RouteCost>(scaled) << entry.scaleShift);
+      }
+      for (const auto &wide : entry.wideDistances)
+        heuristicComposition_[wide.endpoint] =
+            std::min(heuristicComposition_[wide.endpoint], wide.distance);
+    } else {
+      if (llvm::Error error = buildHeuristic(singleton))
+        return std::move(error);
+      singletonExpansions = builtHeuristicExpansions_;
+      costRangePruned |= builtHeuristicCostRangePruned_;
+      for (PnrIndex endpoint = 0; endpoint != graph_.endpointCount; ++endpoint)
+        heuristicComposition_[endpoint] =
+            std::min(heuristicComposition_[endpoint], heuristic(endpoint));
+      storeCachedHeuristic(singleton);
+    }
+    auto total = llvm::checkedAddUnsigned(expansions, singletonExpansions);
+    if (!total)
+      return invalid("composed heuristic expansion count overflows");
+    expansions = *total;
   }
 
+  // Accumulate each singleton before the cache can evict it. Cache pressure
+  // cannot discard its cost-range evidence or alter the logical charge.
   activeCachedHeuristic_ = nullptr;
   beginHeuristicGeneration();
-  builtHeuristicCostRangePruned_ = false;
-  std::fill(heuristics_.begin(), heuristics_.end(), routeCostInfinity);
+  heuristics_.swap(heuristicComposition_);
   std::fill(heuristicEpochs_.begin(), heuristicEpochs_.end(),
             heuristicGeneration_);
-  // Stream each compact row once. Wide exceptions are already indexed by
-  // endpoint, so composing them needs no per-endpoint binary search.
-  for (const HeuristicCacheEntry *entry : singletonEntries) {
-    builtHeuristicCostRangePruned_ |= entry->costRangePruned;
-    for (PnrIndex endpoint = 0; endpoint != graph_.endpointCount; ++endpoint) {
-      const std::uint32_t scaled = entry->scaledDistances[endpoint];
-      if (scaled != compactHeuristicInfinity)
-        heuristics_[endpoint] =
-            std::min(heuristics_[endpoint],
-                     static_cast<RouteCost>(scaled) << entry->scaleShift);
-    }
-    for (const HeuristicCacheWideDistance &wide : entry->wideDistances)
-      heuristics_[wide.endpoint] =
-          std::min(heuristics_[wide.endpoint], wide.distance);
-  }
-  builtHeuristicExpansions_ = 0;
+  builtHeuristicCostRangePruned_ = costRangePruned;
+  builtHeuristicExpansions_ = expansions;
   saturatingIncrement(heuristicComposeCount_);
   storeCachedHeuristic(request);
   return true;
@@ -956,13 +954,11 @@ bool EndpointRouteSearchScratch::loadCachedHeuristic(
     return false;
   HeuristicCacheEntry &entry = heuristicCache_[indexed->second];
   if (!entry.populated || entry.keyDigest != digest ||
-      entry.scaledDistances.size() != graph_.endpointCount ||
-      (workLedger_.hasRouteExpansionBudget() && entry.expansions == 0))
+      entry.scaledDistances.size() != graph_.endpointCount)
     return false;
   saturatingIncrement(heuristicCacheUseEpoch_);
   entry.lastUse = heuristicCacheUseEpoch_;
   activeCachedHeuristic_ = &entry;
-  saturatingIncrement(heuristicCacheHitCount_);
   return true;
 }
 
@@ -1481,19 +1477,15 @@ EndpointRouteSearchScratch::search(const EndpointRouteSearchRequest &request) {
             : request.targetRequiresTraversal[ordinal];
   }
   if (loadCachedHeuristic(request)) {
+    saturatingIncrement(heuristicCacheHitCount_);
     if (llvm::Error error = workLedger_.chargeRouteExpansion(
             activeCachedHeuristic_->expansions))
       return std::move(error);
   } else {
-    // Meter the same reverse walk regardless of cache state.
-    bool composed = false;
-    if (!workLedger_.hasRouteExpansionBudget()) {
-      auto result = composeHeuristicFromSingletons(request);
-      if (!result)
-        return result.takeError();
-      composed = *result;
-    }
-    if (!composed) {
+    auto composed = composeHeuristicFromSingletons(request);
+    if (!composed)
+      return composed.takeError();
+    if (!*composed) {
       if (llvm::Error error = buildHeuristic(request))
         return std::move(error);
       storeCachedHeuristic(request);
@@ -1704,7 +1696,9 @@ std::size_t EndpointRouteSearchScratch::retainedStorageBytes() const {
       timingHeap_.capacity() * sizeof(PnrIndex) +
       timingArcCosts_.capacity() * sizeof(RouteCost) +
       timingArcCostEpochs_.capacity() * sizeof(std::uint64_t);
-  return cacheBytes + heuristics_.capacity() * sizeof(RouteCost) +
+  return cacheBytes +
+         (heuristics_.capacity() + heuristicComposition_.capacity()) *
+             sizeof(RouteCost) +
          distances_.capacity() * sizeof(RouteCost) +
          priorities_.capacity() * sizeof(RouteCost) +
          predecessorArcs_.capacity() * sizeof(PnrIndex) +
@@ -1748,7 +1742,7 @@ std::optional<std::uint64_t> EndpointRouteSearchScratch::retainedStorageBound(
   const auto labelBytes = llvm::checkedMulUnsigned(
       labelCount, 2 * (sizeof(TimingSearchLabel) + sizeof(PnrIndex)));
   constexpr auto endpointWidth =
-      5 * sizeof(RouteCost) + 9 * sizeof(std::uint64_t) +
+      6 * sizeof(RouteCost) + 9 * sizeof(std::uint64_t) +
       10 * sizeof(PnrIndex) + 2 * sizeof(std::size_t) +
       2 * sizeof(RouteQueueEntry) + sizeof(std::uint8_t);
   constexpr auto arcWidth =

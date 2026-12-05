@@ -835,7 +835,9 @@ SpatialExactRepairScratch::repairTransportClosureRegion(
   std::uint64_t bestLegalFallbackExpansions = 0;
 
   const auto commitBestLegalFallback =
-      [&](std::string detail) -> llvm::Expected<SpatialExactRepairResult> {
+      [&](std::string detail,
+          bool searchBudgetExceeded =
+              false) -> llvm::Expected<SpatialExactRepairResult> {
     if (!bestLegalFallbackObjective || bestLegalFallbackActions.empty() ||
         bestLegalFallbackAssignment.size() != canonicalVariables.size())
       return executedResult(SpatialExactRepairResultKind::InternalError,
@@ -855,8 +857,14 @@ SpatialExactRepairScratch::repairTransportClosureRegion(
     if (!fallbackProbe) {
       std::string failureDetail;
       std::optional<SpatialActionTransitionFailureKind> transitionFailure;
+      bool replayBudgetExceeded = false;
       llvm::Error unhandled = llvm::handleErrors(
           fallbackProbe.takeError(),
+          [&](const EndpointExpansionBudgetExceeded &failure) {
+            replayBudgetExceeded = true;
+            llvm::raw_string_ostream stream(failureDetail);
+            failure.log(stream);
+          },
           [&](const SpatialActionTransitionFailure &failure) -> llvm::Error {
             llvm::raw_string_ostream stream(failureDetail);
             failure.log(stream);
@@ -868,7 +876,9 @@ SpatialExactRepairScratch::repairTransportClosureRegion(
         failureDetail = llvm::toString(std::move(unhandled));
       SpatialExactRepairResultKind kind =
           SpatialExactRepairResultKind::InternalError;
-      if (!hasUnhandled && transitionFailure) {
+      if (!hasUnhandled && searchBudgetExceeded && replayBudgetExceeded)
+        kind = SpatialExactRepairResultKind::RouteExpansionBudgetExhausted;
+      else if (!hasUnhandled && transitionFailure) {
         if (*transitionFailure == SpatialActionTransitionFailureKind::WorkLimit)
           kind = SpatialExactRepairResultKind::UnknownBudgetExhausted;
         else if (*transitionFailure ==
@@ -959,7 +969,8 @@ SpatialExactRepairScratch::repairTransportClosureRegion(
           SpatialExactRepairResultKind::RouteExpansionBudgetExhausted,
           "transport exact repair exhausted its route-expansion budget");
     auto result = commitBestLegalFallback(
-        "committed the best legal route repair at the route-expansion budget");
+        "committed the best legal route repair at the route-expansion budget",
+        true);
     if (result && result->kind == SpatialExactRepairResultKind::Repaired)
       result->keptFallbackAtRouteExpansionLimit = true;
     return result;

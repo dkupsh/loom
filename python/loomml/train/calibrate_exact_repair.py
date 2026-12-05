@@ -23,8 +23,9 @@ def _replay(directory, counterpart, problem, timeout_ms):
         _core.correction.ArtifactStore(str(directory / "artifact-store")),
         workers=1, timeout_ms=timeout_ms,
     )
-    if isinstance(outcome, core.SpatialPnrInternalError):
-        raise RuntimeError(outcome.diagnostic)
+    if isinstance(outcome, (core.SpatialPnrInternalError, core.SpatialPnrInvalid,
+                            core.SpatialPnrUnsupported)):
+        raise RuntimeError(f"{type(outcome).__name__}: {outcome.diagnostic}")
     if isinstance(outcome, core.SpatialPnrInterrupted):
         print(json.dumps({"interrupted": True,
                           "restart": outcome.snapshot.frontier.restart_ordinal}))

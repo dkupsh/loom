@@ -2,6 +2,7 @@
 #define LOOM_TEST_MAPPING_SPATIALRUNTIMECOUNTEREXAMPLEEXACTREPAIRTESTSUPPORT_H
 
 #include "PnR/PnrIndex.h"
+#include "llvm/ADT/ArrayRef.h"
 
 #include <optional>
 #include <utility>
@@ -37,16 +38,15 @@ namespace test {
 
 /// A MappingConstraintSet that restricts every compute binding and transfer
 /// attachment to the selection of `candidate`, so exact repair searches only
-/// what remains. `alternateSource` admits one more source endpoint for one
-/// logical net.
-mapping::FinalizedSpatialMappingConstraintSet pinRepairBindings(
-    const ArtifactStore &store, mlir::MLIRContext &context,
-    const ::dataflow::CanonicalDataflowProgramView &dataflow,
-    const mapping::TechMappingView &tech,
-    const fabric::FabricArtifactView &fabric,
-    const pnr::SpatialCandidateState &candidate,
-    std::optional<std::pair<pnr::PnrIndex, pnr::PnrIndex>> alternateSource =
-        std::nullopt);
+/// what remains. Alternate sources name a logical net and an extra endpoint.
+mapping::FinalizedSpatialMappingConstraintSet
+pinRepairBindings(const ArtifactStore &store, mlir::MLIRContext &context,
+                  const ::dataflow::CanonicalDataflowProgramView &dataflow,
+                  const mapping::TechMappingView &tech,
+                  const fabric::FabricArtifactView &fabric,
+                  const pnr::SpatialCandidateState &candidate,
+                  llvm::ArrayRef<std::pair<pnr::PnrIndex, pnr::PnrIndex>>
+                      alternateSources = {});
 
 /// Exercises literal-breaking exact repair from a finalized non-tagged parent
 /// Mapping. Every child is reconstructed from the exact parent Mapping, not a

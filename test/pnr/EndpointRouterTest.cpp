@@ -306,6 +306,43 @@ void costRangePruningIsNotUnreachable() {
                 exhausted);
   if (scratch.heuristicComposeCount() != 1)
     fail(__func__, "cost-range evidence was not checked on a composed row");
+
+  // The chain uses two finite arcs but their sum overflows. Seeding both
+  // targets at once would hide that prune because the first target costs
+  // zero. The isolated source makes the lost evidence observable.
+  const std::array<EndpointRoutingArc, 2> chainArcs{
+      {{1, 0, 64, 8}, {2, 1, 64, 8}}};
+  const std::array<PnrIndex, 2> chainSources{0, 1};
+  const std::array<PnrIndex, 5> offsets{0, 1, 2, 2, 2};
+  const std::array<PnrIndex, 5> reverseOffsets{0, 0, 1, 2, 2};
+  const std::array<PnrIndex, 2> reverseArcs{0, 1};
+  const std::array<PnrIndex, 2> groups{Fixture::noReplicationGroup,
+                                       Fixture::noReplicationGroup};
+  const EndpointRoutingGraphView chain{
+      4, chainArcs, chainSources, offsets, reverseOffsets, reverseArcs, groups};
+  const std::array<PnrIndex, 1> isolated{3};
+  const std::array<PnrIndex, 2> chainTargets{1, 2};
+  const std::array<RouteCost, 2> chainCosts{maxFiniteRouteCost, 1};
+  auto chainRequest =
+      request(fixture, isolated, sourceGroups, chainTargets, bothRanks, 1, 64,
+              &lowerBoundRevisionOwner, &currentRevisionOwner);
+  chainRequest.lowerBoundArcCosts = chainCosts;
+  chainRequest.currentArcCosts = chainCosts;
+  EndpointRouteSearchScratch unmetered, metered;
+  requireSuccess(__func__, unmetered.prepare(chain));
+  expectFailure(__func__, unmetered.search(chainRequest), exhausted);
+  std::uint64_t credit = 8;
+  requireSuccess(
+      __func__,
+      metered.prepare(
+          chain,
+          SpatialPnrWorkLedgerView{}.withEndpointExpansionBudget(credit)));
+  expectFailure(__func__, metered.search(chainRequest), exhausted);
+  if (credit != 4)
+    fail(__func__, "cold composition did not charge both singleton walks");
+  expectFailure(__func__, metered.search(chainRequest), exhausted);
+  if (credit != 0 || metered.heuristicCacheHitCount() != 1)
+    fail(__func__, "cached composition changed its route-expansion charge");
 }
 
 void timingAwareArrivalAndBoundary() {

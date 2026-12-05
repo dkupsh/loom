@@ -718,7 +718,7 @@ void resolvedConfigUsesArtifactFinalization() {
               llvm::StringRef("loom.config.resolved"),
           "ResolvedConfig schema identity changed");
   require(__func__,
-          ResolvedConfig::artifactSchema.version == SchemaVersion{12, 2},
+          ResolvedConfig::artifactSchema.version == SchemaVersion{12, 3},
           "ResolvedConfig schema version changed");
 
   const ResolvedConfig config = defaultResolvedConfig();
@@ -732,11 +732,11 @@ void resolvedConfigUsesArtifactFinalization() {
               finalizeArtifactIdentity(ResolvedConfig::artifactSchema, bytes),
           "ResolvedConfig did not use the common finalizer");
   constexpr ArtifactSchemaDescriptor legacySchema{"loom.config.resolved",
-                                                  SchemaVersion{12, 1}};
+                                                  SchemaVersion{12, 2}};
   require(__func__,
           resolvedConfigIdentity(config) !=
               finalizeArtifactIdentity(legacySchema, bytes),
-          "ResolvedConfig 12.1 and 12.2 identities became interchangeable");
+          "ResolvedConfig 12.2 and 12.3 identities became interchangeable");
 
   ResolvedConfig changed = config;
   ++changed.dse.structuredOwnership.scopeExpansionLimit;

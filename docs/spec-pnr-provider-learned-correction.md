@@ -35,7 +35,7 @@ The replay identity combines the shared Spatial descriptors, the correction
 profile descriptor, and the exact policy bundle:
 
 ```text
-loom.spatial_pnr.config.17.1
+loom.spatial_pnr.config.17.2
 loom.spatial_pnr.freeze.2.28
 loom.mapping.pnr.objective 3.5
 selected FabricPhysicalTimingProfile descriptor and digest

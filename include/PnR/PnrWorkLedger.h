@@ -81,10 +81,6 @@ public:
     return view;
   }
 
-  bool hasRouteExpansionBudget() const {
-    return remainingEndpointExpansions_ != nullptr;
-  }
-
   /// Exact repair counts auxiliary routing walks separately from the public
   /// forward endpoint ledger. A cached walk pays its full logical cost.
   llvm::Error chargeRouteExpansion(std::uint64_t amount = 1) const {

@@ -1169,7 +1169,7 @@ mapping::FinalizedSpatialMappingConstraintSet pinRepairBindings(
     const mapping::TechMappingView &tech,
     const fabric::FabricArtifactView &fabric,
     const pnr::SpatialCandidateState &candidate,
-    std::optional<std::pair<pnr::PnrIndex, pnr::PnrIndex>> alternateSource) {
+    llvm::ArrayRef<std::pair<pnr::PnrIndex, pnr::PnrIndex>> alternateSources) {
   mlir::OpBuilder builder(&context);
   const auto loc = builder.getUnknownLoc();
   mlir::OwningOpRef<mlir::ModuleOp> module = mlir::ModuleOp::create(loc);
@@ -1227,8 +1227,10 @@ mapping::FinalizedSpatialMappingConstraintSet pinRepairBindings(
             bytes(fabric::canonicalFabricBytes(endpoints[endpoint].reference)));
       };
       llvm::SmallVector<mlir::Attribute, 2> values{attr(endpoint)};
-      if (!sink && alternateSource && alternateSource->first == logicalNet)
-        values.push_back(attr(alternateSource->second));
+      if (!sink)
+        for (auto [net, alternate] : alternateSources)
+          if (net == logicalNet)
+            values.push_back(attr(alternate));
       restrict(
           Projection::SpatialTransferAttachment,
           ::mapping::SpatialTransferTerminalAttr::get(&context, producer, sink),
@@ -1489,7 +1491,7 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
   requireSuccess(router.prepare(*problem));
   take(router.routeToClosure(*candidate, scratch, costs, {10000, 4, 4, 1}, {}));
   const auto pinned = pinRepairBindings(store, context, dataflow, tech.view(),
-                                        fabric, *candidate, alternate);
+                                        fabric, *candidate, *alternate);
   const auto parent = take(pnr::finalizeSpatialMappingCandidate(
       *candidate, dataflow, tech.view(), fabric, pinned.view(), store));
   const RepairEnvironment environment{dataflow, tech.view(), fabric, pinned,

@@ -383,6 +383,7 @@ private:
 
   EndpointRoutingGraphView graph_;
   std::vector<RouteCost> heuristics_;
+  std::vector<RouteCost> heuristicComposition_;
   std::vector<RouteCost> distances_;
   std::vector<RouteCost> priorities_;
   std::vector<PnrIndex> predecessorArcs_;

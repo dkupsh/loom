@@ -196,7 +196,7 @@ compatible extension. The ResolvedConfig schema owns the canonical composition
 of component domains. Each domain owner defines its fields, types, units,
 defaults, validation rules, and semantic effect exactly once.
 
-The current schema is `loom.config.resolved 12.2`. Version 2.0 was an
+The current schema is `loom.config.resolved 12.3`. Version 2.0 was an
 incompatible replacement for the earlier provisional schema: it removed the
 authoring-only `config_id`, the free global `addr_bits`, `index_width`, and
 `mem_bus_width` knobs, the string `ranking_policy`, and the floating-point
@@ -440,6 +440,10 @@ field.
 Version 12.2 associates the exact-repair ceiling with the expansion
 accounting of Spatial config descriptor 17.1, including reverse heuristics
 and fixed-terminal reachability. Re-resolve 12.1 profiles explicitly.
+
+Version 12.3 adopts Spatial config descriptor 17.2. A composed reverse
+heuristic preserves each singleton's cost-range evidence and charges the
+sum of the singleton walks. Re-resolve 12.2 profiles explicitly.
 
 ResolvedConfig does not promote runtime feedback or duplicate its provenance.
 Feedback remains invocation-local until the Mapping owner verifies replayed

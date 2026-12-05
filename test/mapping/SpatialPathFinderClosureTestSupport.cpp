@@ -16,10 +16,12 @@
 #include "PnR/SpatialCandidateInitializer.h"
 #include "PnR/SpatialCanonicalSeed.h"
 #include "PnR/SpatialExactRepair.h"
+#include "PnR/SpatialMappingMaterializer.h"
 #include "PnR/SpatialNetRouter.h"
 #include "PnR/SpatialPathFinderRouter.h"
 #include "PnR/SpatialPnrGenerator.h"
 #include "PnR/SpatialPnrProblem.h"
+#include "PnR/SpatialPnrStages.h"
 #include "PnR/SpatialRouteCostState.h"
 #include "PnR/SpatialTagAssignment.h"
 #include "SpatialCandidateSelectionTestSupport.h"
@@ -631,7 +633,8 @@ void exerciseSpatialSeedTagEquality(
   const auto tagged = take(PortType::taggedBits(128, 4));
   const std::vector<PortType> types(4, plain);
   DesignBuilder design(store);
-  auto core = take(design.createSpatialCore("seed-tag-equality", types, types));
+  auto core = take(design.createSpatialCore(
+      "seed-tag-equality", std::vector<PortType>(5, plain), types));
   const auto throughTag = [&](SpatialValue input) {
     const auto packed = take(core.addBoundary(
         {input}, BoundarySpec::s2tWithConfiguredTag(plain, tagged)));
@@ -642,9 +645,9 @@ void exerciseSpatialSeedTagEquality(
   const auto split = take(
       core.addSwitch({take(core.input(1))},
                      SwitchSpec::spatial({plain}, {plain, plain}, {{0}, {0}})));
-  const auto value = take(
-      core.addSwitch({split[0], throughTag(split[1])},
-                     SwitchSpec::spatial({plain, plain}, {plain}, {{0, 1}})));
+  const auto value = take(core.addSwitch(
+      {split[0], throughTag(split[1]), take(core.input(4))},
+      SwitchSpec::spatial({plain, plain, plain}, {plain}, {{0, 1, 2}})));
   auto pe = take(core.addPe(
       {startInput, value[0], take(core.input(2)), take(core.input(3))},
       PeSpec::spatial(types, types)));
@@ -824,54 +827,114 @@ void exerciseSpatialSeedTagEquality(
       }));
   requireSuccess(start->verify());
 
-  // Keep the same endpoints and remove the tag equality so the missing
-  // value route can be repaired on its own. Closing it adds traversal claims,
-  // the first selected-rank criterion.
-  const auto constraints =
-      pinRepairBindings(store, context, dataflow, tech.view(), fabric, *start);
+  // The first repair restores an independent start route without adding
+  // traversal claims. Final routing cannot close the value route from input
+  // 3. Exact repair can move its source to either input 1 or input 4, but both
+  // legal assignments add claims and enter the fallback selection.
+  const auto boundaries = problem->ports().graphBoundaries();
+  const auto valueBoundary =
+      llvm::find_if(boundaries, [&](const auto &boundary) {
+        return boundary.logicalNet == valueNet;
+      });
+  if (valueBoundary == boundaries.end())
+    fail("value net has no boundary to reassign");
+  const auto valueSource =
+      static_cast<pnr::PnrIndex>(valueBoundary - boundaries.begin());
+  const auto inputOption = [&](unsigned port) {
+    return take(moduleBoundaryAttachmentOption(
+        fabric, *problem, *valueBoundary, fabric::FabricPortDirection::Input,
+        port));
+  };
+  const auto unattached = inputOption(3);
+  const auto options = problem->ports().attachmentOptions();
+  const std::array alternates{
+      std::pair{valueNet, options[unattached].endpoint},
+      std::pair{valueNet, options[inputOption(4)].endpoint}};
+  const auto constraints = pinRepairBindings(
+      store, context, dataflow, tech.view(), fabric, *start, alternates);
   auto fallbackConfig = resolved;
-  auto &levels = fallbackConfig.dse.objectiveCatalogs.weightedLevels;
-  levels.insert(levels.begin(), {{{2, 1}}});
+  auto &catalogs = fallbackConfig.dse.objectiveCatalogs;
+  catalogs.weightedLevels.insert(catalogs.weightedLevels.begin(), {{{2, 1}}});
+  catalogs.totalOrderings[0].weightedLevels = {0, 1};
   fallbackConfig.dse.spatialPnr.objectiveSelection.selectedSearchEnergy = 1;
   auto routed = take(start->snapshot());
-  routed.problem = take(pnr::freezeSpatialPnrProblem(
-      dataflow, tech.view(), fabric,
-      take(pnr::projectResolvedSpatialPnrConfigView(fallbackConfig)),
-      constraints.view()));
-  auto fallback = take(pnr::SpatialCandidateState::materialize(routed));
-  pnr::SpatialCandidateScratch fallbackScratch;
-  requireSuccess(fallbackScratch.prepare(*routed.problem));
-  auto release = take(fallback->beginMove(fallbackScratch));
-  requireSuccess(release.ripUpWholeRoute(valueNet));
-  requireSuccess(release.commit());
-  const auto repairWith = [&](pnr::SpatialCandidateState &state,
-                              std::uint64_t ceiling) {
-    pnr::SpatialExactRepairScratch repair;
-    const auto &policy = state.problem().config().policy();
-    auto stream = pnr::DeterministicPnrRandomStream::create(
-        policy.determinism.masterSeed, 0,
-        pnr::PnrRandomStreamPurpose::ExactRepair);
-    return take(repair.repair(
-        state, 0, policy.search.exactRepair.maxSolverCalls, ceiling, stream));
+  const auto makeCandidate = [&](std::uint64_t ceiling) {
+    fallbackConfig.dse.spatialPnr.search.exactRepair.maxRouteExpansions =
+        ceiling;
+    routed.problem = take(pnr::freezeSpatialPnrProblem(
+        dataflow, tech.view(), fabric,
+        take(pnr::projectResolvedSpatialPnrConfigView(fallbackConfig)),
+        constraints.view()));
+    auto candidate = take(pnr::SpatialCandidateState::materialize(routed));
+    pnr::SpatialCandidateScratch candidateScratch;
+    requireSuccess(candidateScratch.prepare(*routed.problem));
+    auto release = take(candidate->beginMove(candidateScratch));
+    requireSuccess(release.ripUpWholeRoute(startNet));
+    requireSuccess(release.ripUpWholeRoute(valueNet));
+    requireSuccess(release.setGraphBoundaryAttachment(valueSource, unattached));
+    requireSuccess(release.commit());
+    return candidate;
   };
-  const auto original = take(fallback->snapshot());
-  const auto full = repairWith(
-      *fallback, config.policy().search.exactRepair.maxRouteExpansions);
-  if (full.kind != pnr::SpatialExactRepairResultKind::Repaired ||
-      full.fallbackReplayExpansions == 0)
-    fail("tagged route did not establish the legal fallback: " + full.detail);
-  auto boundedCandidate =
-      take(pnr::SpatialCandidateState::materialize(original));
-  const auto bounded = repairWith(*boundedCandidate, full.routeExpansions);
-  std::vector<std::uint8_t> fullBytes, boundedBytes;
-  take(fallback->snapshot()).encode(fullBytes);
-  take(boundedCandidate->snapshot()).encode(boundedBytes);
-  if (bounded.kind != full.kind || bounded.keptFallbackAtRouteExpansionLimit ||
-      bounded.logicalSolverCalls != full.logicalSolverCalls ||
-      bounded.routeExpansions != full.routeExpansions ||
-      bounded.fallbackReplayExpansions != full.fallbackReplayExpansions ||
-      fullBytes != boundedBytes)
-    fail("exact repair changed the fallback selected at the search ceiling");
+  const auto runTail = [](pnr::SpatialCandidateState &candidate,
+                          pnr::SpatialPnrGenerationAccounting &work,
+                          pnr::SpatialRestartTailTiming &timing) {
+    pnr::SpatialRestartTailScratch tail;
+    return tail.run(candidate, 0, pnr::SpatialSlotHandoff::RepairReady, work,
+                    {}, &timing);
+  };
+  using TailKind = pnr::SpatialRestartTailResult::Kind;
+  auto full =
+      makeCandidate(config.policy().search.exactRepair.maxRouteExpansions);
+  pnr::SpatialPnrGenerationAccounting fullWork;
+  pnr::SpatialRestartTailTiming fullTiming;
+  const auto uncapped = runTail(*full, fullWork, fullTiming);
+  if (uncapped.kind != TailKind::Candidate || uncapped.terminationCause ||
+      fullWork.exactRepairInvocations != 2 ||
+      fullTiming.exactRepairRouteExpansions != 54 ||
+      fullTiming.exactRepairReplayExpansions != 15)
+    fail("tagged routes did not establish a restart fallback: " +
+         uncapped.diagnostic + " (" +
+         llvm::Twine(fullWork.exactRepairInvocations) + " repairs, " +
+         llvm::Twine(fullTiming.exactRepairRouteExpansions) + " search, " +
+         llvm::Twine(fullTiming.exactRepairReplayExpansions) + " replay)");
+  auto critical = makeCandidate(fullTiming.exactRepairRouteExpansions);
+  pnr::SpatialPnrGenerationAccounting criticalWork;
+  pnr::SpatialRestartTailTiming criticalTiming;
+  const auto justEnough = runTail(*critical, criticalWork, criticalTiming);
+  std::vector<std::uint8_t> fullBytes, criticalBytes;
+  take(full->snapshot()).encode(fullBytes);
+  take(critical->snapshot()).encode(criticalBytes);
+  if (justEnough.kind != TailKind::Candidate || justEnough.terminationCause ||
+      criticalWork.exactRepairInvocations != fullWork.exactRepairInvocations ||
+      criticalTiming.exactRepairRouteExpansions !=
+          fullTiming.exactRepairRouteExpansions ||
+      criticalTiming.exactRepairReplayExpansions !=
+          fullTiming.exactRepairReplayExpansions ||
+      criticalBytes != fullBytes)
+    fail("a complete search at the ceiling changed the legal fallback");
+
+  // A smaller budget stops in the second repair's last probe. It retains
+  // the earlier legal fallback, which has a different replay cost.
+  const auto ceiling = fullTiming.exactRepairRouteExpansions - 1;
+  auto bounded = makeCandidate(ceiling);
+  pnr::SpatialPnrGenerationAccounting boundedWork;
+  pnr::SpatialRestartTailTiming boundedTiming;
+  const auto retained = runTail(*bounded, boundedWork, boundedTiming);
+  if (retained.kind != TailKind::Candidate ||
+      retained.terminationCause !=
+          mapping_debug::ClosureStatus::RouteExpansionBudgetExhausted ||
+      boundedWork.exactRepairInvocations != 2 ||
+      boundedTiming.exactRepairRouteExpansions != ceiling ||
+      boundedTiming.exactRepairReplayExpansions != 17)
+    fail("the restart did not publish its retained fallback at the ceiling: " +
+         retained.diagnostic + " (" +
+         llvm::Twine(boundedWork.exactRepairInvocations) + " repairs, " +
+         llvm::Twine(boundedTiming.exactRepairRouteExpansions) + " search, " +
+         llvm::Twine(boundedTiming.exactRepairReplayExpansions) + " replay)");
+  const auto published = take(pnr::finalizeSpatialMappingCandidate(
+      *bounded, dataflow, tech.view(), fabric, constraints.view(), store));
+  requireSuccess(mapping::admitSpatialMappingConstraints(
+      dataflow, tech.view(), fabric, constraints.view(), published.view()));
 }
 
 } // namespace

@@ -10,7 +10,7 @@ The replay identity is the exact tuple of component descriptors and digests:
 
 ```text
 Spatial:
-  loom.spatial_pnr.config.17.1
+  loom.spatial_pnr.config.17.2
   loom.spatial_pnr.freeze.2.28
   loom.spatial_pnr.annealing 2.0
   loom.mapping.pnr.objective 3.5
@@ -31,7 +31,7 @@ arm. Version 2.0 introduces the fixed calibration reservation ceiling.
 
 ## Spatial Slot Search
 
-The Spatial search policy of `loom.spatial_pnr.config.17.1` holds a closed
+The Spatial search policy of `loom.spatial_pnr.config.17.2` holds a closed
 slot-search union. The slot search is the work a Spatial restart slot does
 from its start until the incumbent handoff:
 
@@ -57,7 +57,7 @@ The initializer record stays outside the union because both arms use it:
 `assignment_attempt_limit_per_seed` bounds relation initialization in the
 `Annealing` arm and every binding probe's dependency-closure reconciliation
 of attachments and logical memory bindings in both
-arms. In the canonical bytes of `loom.spatial_pnr.config.17.1`, the search
+arms. In the canonical bytes of `loom.spatial_pnr.config.17.2`, the search
 policy encodes the initializer record, then the routing record with its
 negotiation, then the slot-search union, then exact repair and the completion
 goal. The union is its tag as a big-endian
@@ -791,8 +791,9 @@ reverse endpoint expansion, timing-label expansion, and endpoint expanded
 by a fixed-terminal reachability walk. This covers the reverse heuristic,
 capacity-conflict analysis, and CP-SAT cut encoding, including work
 within projected handshake-cycle route trials. A cached reverse heuristic
-charges the expansion count of its original walk, so cache warmth does not
-change the ceiling or the cost of replaying a probe. The budget spans probes,
+charges the expansion count of its original walk. A composition charges the
+sum of its singleton walks and retains their cost-range pruning evidence.
+Cache warmth leaves the charge and failure classification deterministic. The budget spans probes,
 expanded regions, and repair invocations. Ordinary per-search limits still
 apply to forward expansions, and each probe has its own negotiation limit.
 One solver assignment can start a full negotiation, and one negotiation
