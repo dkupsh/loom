@@ -7,28 +7,11 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
-#include <numeric>
 #include <string>
 #include <system_error>
 #include <utility>
 
 using namespace loom::pnr;
-
-namespace loom::pnr {
-
-struct EndpointRouteSearchScratchTestAccess {
-  static void limitCacheRows(EndpointRouteSearchScratch &scratch,
-                             std::size_t rows) {
-    scratch.heuristicCache_.resize(rows);
-  }
-
-  static std::uint64_t
-  builtHeuristicExpansions(const EndpointRouteSearchScratch &scratch) {
-    return scratch.builtHeuristicExpansions_;
-  }
-};
-
-} // namespace loom::pnr
 
 namespace {
 
@@ -326,61 +309,79 @@ void costRangePruningIsNotUnreachable() {
 
   // The chain uses two finite arcs but their sum overflows. Seeding both
   // targets at once would hide that prune because the first target costs
-  // zero. The isolated source makes the lost evidence observable, and
-  // isolated targets force the singleton cache to evict rows.
-  constexpr PnrIndex endpointCount = 18;
+  // zero. The isolated source makes the lost evidence observable.
   const std::array<EndpointRoutingArc, 2> chainArcs{
-      {{1, 0, 64, 8}, {2, 1, 64, 8}}};
-  const std::array<PnrIndex, 2> chainSources{0, 1};
-  std::array<PnrIndex, endpointCount + 1> offsets, reverseOffsets;
-  offsets.fill(2);
-  offsets[0] = 0;
-  offsets[1] = 1;
-  reverseOffsets.fill(2);
-  reverseOffsets[0] = 0;
-  reverseOffsets[1] = 0;
-  reverseOffsets[2] = 1;
-  const std::array<PnrIndex, 2> reverseArcs{0, 1};
+      {{2, 0, 64, 8}, {1, 1, 64, 8}}};
+  const std::array<PnrIndex, 2> chainSources{0, 2};
+  const std::array<PnrIndex, 5> offsets{0, 1, 1, 2, 2};
+  const std::array<PnrIndex, 5> reverseOffsets{0, 0, 1, 2, 2};
+  const std::array<PnrIndex, 2> reverseArcs{1, 0};
   const std::array<PnrIndex, 2> groups{Fixture::noReplicationGroup,
                                        Fixture::noReplicationGroup};
   const EndpointRoutingGraphView chain{
-      endpointCount,  chainArcs,   chainSources, offsets,
-      reverseOffsets, reverseArcs, groups};
+      4, chainArcs, chainSources, offsets, reverseOffsets, reverseArcs, groups};
   const std::array<PnrIndex, 1> isolated{3};
-  std::array<PnrIndex, 16> chainTargets{1, 2};
-  std::iota(chainTargets.begin() + 2, chainTargets.end(), PnrIndex{4});
-  std::array<PnrIndex, chainTargets.size()> chainRanks;
-  std::iota(chainRanks.begin(), chainRanks.end(), PnrIndex{0});
+  const std::array<PnrIndex, 2> chainTargets{1, 2};
   const std::array<RouteCost, 2> chainCosts{maxFiniteRouteCost, 1};
   auto chainRequest =
-      request(fixture, isolated, sourceGroups, chainTargets, chainRanks, 1, 64,
+      request(fixture, isolated, sourceGroups, chainTargets, bothRanks, 1, 64,
               &lowerBoundRevisionOwner, &currentRevisionOwner);
   chainRequest.lowerBoundArcCosts = chainCosts;
   chainRequest.currentArcCosts = chainCosts;
-  constexpr std::uint64_t expectedExpansions = 18;
+  const auto singleton = [&] {
+    auto query = chainRequest;
+    query.targetEndpoints = query.targetEndpoints.take_front();
+    query.targetPreferenceRanks = query.targetPreferenceRanks.take_front();
+    return query;
+  }();
+  constexpr std::uint32_t firstFillerWidth = 65;
+  constexpr std::uint32_t fillerWidthLimit = 8192;
+  constexpr std::uint64_t expectedExpansions = 4;
   for (bool hasBudget : {false, true}) {
-    for (bool evictsSingletons : {false, true}) {
+    for (bool fillCache : {false, true}) {
       EndpointRouteSearchScratch cache;
-      std::uint64_t credit = 2 * expectedExpansions;
+      std::uint64_t credit = fillerWidthLimit + 2 * expectedExpansions;
       SpatialPnrWorkLedgerView ledger;
       if (hasBudget)
         ledger = ledger.withEndpointExpansionBudget(credit);
       requireSuccess(__func__, cache.prepare(chain, ledger));
-      if (evictsSingletons)
-        EndpointRouteSearchScratchTestAccess::limitCacheRows(cache, 2);
-      expectFailure(__func__, cache.search(chainRequest), exhausted);
-      if (cache.heuristicBuildCount() != chainTargets.size() ||
+      if (fillCache) {
+        // Evict one row so the cached overflow singleton is now the oldest.
+        // Inserting the missing singleton can displace that evidence if
+        // composition waits to read its cached rows until after all builds.
+        auto filler = singleton;
+        filler.requiredPayloadWidthBits = firstFillerWidth;
+        constexpr auto unreachable =
+            EndpointRouteSearchFailureKind::Unreachable;
+        expectFailure(__func__, cache.search(filler), unreachable);
+        expectFailure(__func__, cache.search(singleton), exhausted);
+        for (++filler.requiredPayloadWidthBits;
+             filler.requiredPayloadWidthBits < fillerWidthLimit &&
+             cache.heuristicCacheEvictionCount() == 0;
+             ++filler.requiredPayloadWidthBits)
+          expectFailure(__func__, cache.search(filler), unreachable);
+        if (cache.heuristicCacheEvictionCount() != 1)
+          fail(__func__, "singleton searches did not fill the cache");
+      }
+
+      const auto evictions = cache.heuristicCacheEvictionCount();
+      const auto builds = cache.heuristicBuildCount();
+      const auto initialCredit = credit;
+      expectFailure(fillCache ? "cost-range composition with cache eviction"
+                              : __func__,
+                    cache.search(chainRequest), exhausted);
+      if (cache.heuristicBuildCount() - builds != (fillCache ? 1 : 2) ||
           cache.heuristicComposeCount() != 1 ||
-          (cache.heuristicCacheEvictionCount() != 0) != evictsSingletons)
+          (cache.heuristicCacheEvictionCount() > evictions) != fillCache)
         fail(__func__, "composition did not exercise the requested cache");
-      if (EndpointRouteSearchScratchTestAccess::builtHeuristicExpansions(
-              cache) != expectedExpansions ||
-          cache.endpointExpansionCount() != 0 ||
-          (hasBudget && credit != expectedExpansions))
-        fail(__func__, "cache capacity changed the route-expansion charge");
+      const auto expectedCharge = hasBudget ? expectedExpansions : 0;
+      if (cache.endpointExpansionCount() != 0 ||
+          initialCredit - credit != expectedCharge)
+        fail(__func__, "cache pressure changed the route-expansion charge");
       expectFailure(__func__, cache.search(chainRequest), exhausted);
-      if (cache.heuristicCacheHitCount() != 1 || (hasBudget && credit != 0))
-        fail(__func__, "cached composition changed its route-expansion charge");
+      if (cache.heuristicCacheHitCount() != 1 ||
+          initialCredit - credit != 2 * expectedCharge)
+        fail(__func__, "cached composition changed the route-expansion charge");
     }
   }
 }

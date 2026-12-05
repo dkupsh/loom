@@ -238,7 +238,6 @@ public:
                        std::uint64_t endpointExpansionLimit);
 
 private:
-  friend struct EndpointRouteSearchScratchTestAccess;
   friend class SpatialNetRouterScratch;
 
   void restoreExpansionCount(std::uint64_t count) {
