@@ -345,7 +345,7 @@ private:
   routingClosureSatisfied(const SpatialCandidateRouteProjection &projection,
                           const RoutingRegionState &region,
                           bool deferHandshakeCycleUntilClose,
-                          bool routeCutHolds);
+                          bool routeCutClosed);
 
   llvm::Expected<NetProjection>
   projectLogicalNet(const SpatialCandidateState &candidate,

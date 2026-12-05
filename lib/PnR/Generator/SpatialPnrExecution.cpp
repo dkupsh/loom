@@ -149,7 +149,7 @@ boundSpatialAnnealingOptionScratch(const FrozenSpatialPnrProblem &problem) {
       spatialAttachmentReconciliationScratchBound(problem);
   std::optional<std::uint64_t> routing;
   if (attachmentSolve) {
-    if (std::holds_alternative<SpatialPathFinderRouting>(options->routing)) {
+    if (!usesSequentialSpatialRouting(search)) {
       const auto tags = spatialTagVerificationScratchBound(problem);
       const auto candidate = spatialCandidateVerificationScratchBound(problem);
       const auto tagUpdate = spatialTagUpdateStorageBound(problem);

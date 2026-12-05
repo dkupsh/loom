@@ -665,25 +665,28 @@ void computeBoundaryClosure() {
   auto design = loom::test::buildTemporalCapacityFabric(store);
   const auto &fabricRoot = design.roots().front();
 
-  auto complete = parseTechMapping(
-      context,
-      computeBoundaryMappingText(dataflowView, fabricRoot.view(), true));
-  if (!complete)
-    fail("complete compute TechMapping fixture did not parse");
-  auto completeRoots = complete->getOps<::mapping::TechOp>();
-  auto finalized = take(loom::mapping::finalizeTechMapping(
-      *completeRoots.begin(), dataflowView, fabricRoot.view(), store));
-
-  auto emptyConstraints = parseTechMapping(
-      context, spatialConstraintMappingText(dataflowView, finalized.view(),
-                                            fabricRoot.view(), /*clauses=*/""));
-  if (!emptyConstraints)
-    fail("compute Spatial MappingConstraintSet fixture did not parse");
-  auto constraintRoots =
-      emptyConstraints->getOps<::mapping::ConstraintsSpatialOp>();
-  auto constraints = take(loom::mapping::finalizeSpatialMappingConstraintSet(
-      *constraintRoots.begin(), dataflowView, finalized.view(),
-      fabricRoot.view(), store));
+  const auto prepareFixture = [&](const loom::fabric::FinalizedFabricRoot &root,
+                                  llvm::StringRef fixture) {
+    auto mappingModule = parseTechMapping(
+        context, computeBoundaryMappingText(dataflowView, root.view(), true));
+    if (!mappingModule)
+      fail((fixture + " TechMapping fixture did not parse").str());
+    auto tech = take(loom::mapping::finalizeTechMapping(
+        *mappingModule->getOps<::mapping::TechOp>().begin(), dataflowView,
+        root.view(), store));
+    auto constraintModule = parseTechMapping(
+        context,
+        spatialConstraintMappingText(dataflowView, tech.view(), root.view(), ""));
+    if (!constraintModule)
+      fail((fixture + " Spatial constraints did not parse").str());
+    auto constraints = take(loom::mapping::finalizeSpatialMappingConstraintSet(
+        *constraintModule->getOps<::mapping::ConstraintsSpatialOp>().begin(),
+        dataflowView, tech.view(), root.view(), store));
+    return std::pair(std::move(tech), std::move(constraints));
+  };
+  const auto artifacts = prepareFixture(fabricRoot, "complete compute");
+  const auto &finalized = artifacts.first;
+  const auto &constraints = artifacts.second;
   const loom::pnr::ResolvedPnrConfigView spatialConfig =
       take(loom::pnr::projectResolvedSpatialPnrConfigView(
           loom::test::buildSpatialPnrTestResolvedConfig()));
@@ -714,24 +717,7 @@ void computeBoundaryClosure() {
           llvm::StringRef fixture, const pnr::ResolvedPnrConfigView &config,
           bool exerciseRepair =
               false) -> loom::pnr::FrozenSpatialPnrProblemHandle {
-    auto mappingModule = parseTechMapping(
-        context, computeBoundaryMappingText(dataflowView, root.view(), true));
-    if (!mappingModule)
-      fail((fixture + " TechMapping fixture did not parse").str());
-    auto techRoots = mappingModule->getOps<::mapping::TechOp>();
-    auto tech = take(loom::mapping::finalizeTechMapping(
-        *techRoots.begin(), dataflowView, root.view(), store));
-    auto constraintModule = parseTechMapping(
-        context, spatialConstraintMappingText(dataflowView, tech.view(),
-                                              root.view(), ""));
-    if (!constraintModule)
-      fail((fixture + " Spatial constraints did not parse").str());
-    auto constraintRoots =
-        constraintModule->getOps<::mapping::ConstraintsSpatialOp>();
-    auto alternativeConstraints =
-        take(loom::mapping::finalizeSpatialMappingConstraintSet(
-            *constraintRoots.begin(), dataflowView, tech.view(), root.view(),
-            store));
+    auto [tech, alternativeConstraints] = prepareFixture(root, fixture);
     auto problem = take(loom::pnr::freezeSpatialPnrProblem(
         dataflowView, tech.view(), root.view(), config,
         alternativeConstraints.view()));

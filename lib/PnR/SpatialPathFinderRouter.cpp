@@ -445,8 +445,10 @@ SpatialPathFinderRouterScratch::routeToClosure(
     return moveOrError.takeError();
   SpatialMoveTransaction move = std::move(*moveOrError);
 
+  const bool sequential =
+      std::holds_alternative<SpatialSequentialRouting>(routing);
   auto result = [&]() -> llvm::Expected<SpatialPathFinderClosureResult> {
-    if (std::holds_alternative<SpatialPathFinderRouting>(routing))
+    if (!sequential)
       return routeToClosureInMove(move, candidate, costs, limits, {},
                                   evaluationPriorities, closureRequirement);
     if (llvm::Error error = routeSequentialToClosureInMove(
@@ -460,7 +462,7 @@ SpatialPathFinderRouterScratch::routeToClosure(
     return rollbackIteration(move, costs, std::move(failure));
   if (llvm::Error error = move.commit())
     return error;
-  if (std::holds_alternative<SpatialSequentialRouting>(routing)) {
+  if (sequential) {
     if (llvm::Error error = costs.resetFromCandidate())
       return error;
     result->capacityClosed = !candidate.hasTransportClosureViolation();
@@ -471,7 +473,7 @@ SpatialPathFinderRouterScratch::routeToClosure(
 bool SpatialPathFinderRouterScratch::routingClosureSatisfied(
     const SpatialCandidateRouteProjection &projection,
     const RoutingRegionState &region, bool deferHandshakeCycleUntilClose,
-    bool routeCutHolds) {
+    bool routeCutClosed) {
   return projection.routeTerminalsCompatible &&
          (projection.selectedHandshakeAcyclic ||
           deferHandshakeCycleUntilClose) &&
@@ -479,7 +481,7 @@ bool SpatialPathFinderRouterScratch::routingClosureSatisfied(
          region.routeCapacityOveruse == 0 &&
          region.tagResidentCapacityOveruse == 0 &&
          region.tagUnassignedCount == 0 && region.tagConflictCount == 0 &&
-         !routeCutHolds;
+         routeCutClosed;
 }
 
 llvm::Expected<SpatialPathFinderClosureResult>
@@ -594,16 +596,16 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
           candidate, *initialProjection);
   if (!initialObjective)
     return initialObjective.takeError();
-  bool initialRouteCutHolds = false;
+  bool initialRouteCutClosed = true;
   if (routeCut) {
     auto holds = netRouter_.internalRouteCutHolds(candidate, *routeCut);
     if (!holds)
       return holds.takeError();
-    initialRouteCutHolds = *holds;
+    initialRouteCutClosed = !*holds;
   }
   if (routingClosureSatisfied(*initialProjection, *initialRegion,
                               deferHandshakeCycleUntilClose,
-                              initialRouteCutHolds))
+                              initialRouteCutClosed))
     return SpatialPathFinderClosureResult{0, true};
 
   std::optional<dse::ObjectiveVector> bestRankObjective;
@@ -1666,10 +1668,8 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
     const bool deferredHandshakeValidation =
         deferHandshakeCycleUntilClose && !projection->selectedHandshakeAcyclic;
     const bool routingClosed =
-        projection->routeTerminalsCompatible &&
-        (projection->selectedHandshakeAcyclic || deferredHandshakeValidation) &&
-        region->unroutedObligationCount == 0 && !hasCapacityOveruse &&
-        routeCutClosed &&
+        routingClosureSatisfied(*projection, *region,
+                                deferHandshakeCycleUntilClose, routeCutClosed) &&
         (!regionalRouting || selectedRankImprovedFromInitial || routeCut ||
          (closureRequirement == SpatialRoutingClosureRequirement::ExactRegional &&
           (mappingViolationsZero || deferredHandshakeValidation)));

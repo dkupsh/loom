@@ -723,6 +723,26 @@ std::optional<std::uint64_t> dequeStorageBound(std::uint64_t count,
                : std::nullopt;
 }
 
+struct TimingSearchCounts final {
+  std::uint64_t labels;
+  std::uint64_t queued;
+};
+
+std::optional<TimingSearchCounts>
+boundTimingSearchCounts(std::uint64_t sources, std::uint64_t fanout,
+                        std::uint64_t expansionLimit) {
+  const auto successors = llvm::checkedMulUnsigned(expansionLimit, fanout);
+  if (!successors)
+    return std::nullopt;
+  const auto labels = llvm::checkedAddUnsigned(sources, *successors);
+  // Each expansion removes one label before it can enqueue its successors.
+  const auto queued = llvm::checkedAddUnsigned(
+      sources, fanout ? *successors - expansionLimit : 0);
+  if (!labels || !queued)
+    return std::nullopt;
+  return TimingSearchCounts{*labels, *queued};
+}
+
 } // namespace
 
 std::optional<EndpointRouteSearchScratch::QueryLocalStorage>
@@ -752,21 +772,15 @@ EndpointRouteSearchScratch::retainedStorageBound(
                                  return activeTraversals[arc.traversal] != 0;
                                }));
   }
-  const auto successors =
-      llvm::checkedMulUnsigned(endpointExpansionLimit, fanout);
-  if (!successors)
+  const auto counts = boundTimingSearchCounts(graph.endpointCount, fanout,
+                                              endpointExpansionLimit);
+  if (!counts)
     return std::nullopt;
-  const auto sources = std::uint64_t{graph.endpointCount};
-  const auto labels = llvm::checkedAddUnsigned(sources, *successors);
-  const auto queued = llvm::checkedAddUnsigned(
-      sources, fanout ? *successors - endpointExpansionLimit : 0);
-  if (!labels || !queued)
-    return std::nullopt;
-  const auto timingBytes =
-      dequeStorageBound(*labels, CompactTimingLabels::supports(graph)
-                                     ? sizeof(CompactTimingLabels::Record)
-                                     : sizeof(TimingSearchLabel));
-  const auto heapBytes = dequeStorageBound(*queued, sizeof(PnrIndex));
+  const auto timingBytes = dequeStorageBound(
+      counts->labels, CompactTimingLabels::supports(graph)
+                          ? sizeof(CompactTimingLabels::Record)
+                          : sizeof(TimingSearchLabel));
+  const auto heapBytes = dequeStorageBound(counts->queued, sizeof(PnrIndex));
   if (!timingBytes || !heapBytes)
     return std::nullopt;
   const auto timingQuery = llvm::checkedAddUnsigned(*timingBytes, *heapBytes);
@@ -802,22 +816,15 @@ EndpointRouteSearchScratch::sequentialSearchStorageBound(
     fanout = std::max(fanout, activeArcs);
     claimsPerExpansion = std::max(claimsPerExpansion, claims);
   }
-  const auto successors =
-      llvm::checkedMulUnsigned(endpointExpansionLimit, fanout);
-  if (!successors)
-    return std::nullopt;
-  const auto sources = std::uint64_t{graph.endpointCount};
-  const auto labels = llvm::checkedAddUnsigned(sources, *successors);
-  // Each expansion removes one label before it can enqueue its successors.
-  const auto queued = llvm::checkedAddUnsigned(
-      sources, fanout ? *successors - endpointExpansionLimit : 0);
-  if (!labels || !queued)
+  const auto counts = boundTimingSearchCounts(graph.endpointCount, fanout,
+                                              endpointExpansionLimit);
+  if (!counts)
     return std::nullopt;
 
-  const auto timing =
-      dequeStorageBound(*labels, compact ? sizeof(CompactTimingLabels::Record)
-                                         : sizeof(TimingSearchLabel));
-  const auto heap = dequeStorageBound(*queued, sizeof(PnrIndex));
+  const auto timing = dequeStorageBound(
+      counts->labels,
+      compact ? sizeof(CompactTimingLabels::Record) : sizeof(TimingSearchLabel));
+  const auto heap = dequeStorageBound(counts->queued, sizeof(PnrIndex));
   if (!timing || !heap)
     return std::nullopt;
   auto labelBytes = timing;
@@ -828,7 +835,7 @@ EndpointRouteSearchScratch::sequentialSearchStorageBound(
   };
   if (!compact) {
     charge(dequeStorageBound(
-        *labels,
+        counts->labels,
         sizeof(CapacityLabelArena<std::deque<TimingSearchLabel>>::Delta)));
     const auto addedClaims =
         llvm::checkedMulUnsigned(endpointExpansionLimit, claimsPerExpansion);

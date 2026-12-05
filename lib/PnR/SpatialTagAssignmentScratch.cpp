@@ -263,6 +263,14 @@ std::optional<std::uint64_t> pairCount(std::uint64_t members) {
              : llvm::checkedMulUnsigned(members, (members - 1) / 2);
 }
 
+std::uint64_t maxEndpointTagWidth(const FrozenSpatialRoutingGraph &routing) {
+  std::uint64_t width = 0;
+  for (const auto &endpoint : routing.routingEndpoints())
+    if (endpoint.dataPath.kind == ::fabric::DataPathKind::BitsTag)
+      width = std::max<std::uint64_t>(width, endpoint.dataPath.tagWidthBits);
+  return width;
+}
+
 } // namespace
 
 std::optional<std::uint64_t>
@@ -294,13 +302,8 @@ loom::pnr::detail::spatialTagVerificationScratchBound(
   charge(endpoints.size(), 6 * index);
   charge(domains.size() + 1, index);
 
-  std::uint64_t origins = 0;
-  std::uint64_t maxTagWidth = 0;
-  for (const auto &endpoint : endpoints)
-    if (endpoint.dataPath.kind == ::fabric::DataPathKind::BitsTag)
-      maxTagWidth =
-          std::max<std::uint64_t>(maxTagWidth, endpoint.dataPath.tagWidthBits);
-  origins += maxTagWidth != 0;
+  std::uint64_t maxTagWidth = maxEndpointTagWidth(routing);
+  std::uint64_t origins = maxTagWidth != 0;
   for (const auto &point : continuity.points()) {
     origins += point.outputTagWidthBits != 0;
     maxTagWidth =
@@ -565,13 +568,9 @@ loom::pnr::detail::spatialTagUpdateStorageBound(
       problem.config().policy().search.spatialAnnealingOptions() ? uniquePairs
                                                                  : domainPairs;
   const bool colorsIndependently = !problem.tagConstraints().hasRelations();
-  std::uint64_t maxTagWidth = 0;
-  for (const auto &endpoint : problem.routing().routingEndpoints())
-    if (endpoint.dataPath.kind == ::fabric::DataPathKind::BitsTag)
-      maxTagWidth =
-          std::max<std::uint64_t>(maxTagWidth, endpoint.dataPath.tagWidthBits);
   const auto tagBytes =
-      llvm::divideCeil(maxTagWidth, 64) * sizeof(std::uint64_t);
+      llvm::divideCeil(maxEndpointTagWidth(problem.routing()), 64) *
+      sizeof(std::uint64_t);
   const auto projection = boundTentativeTagStorage(
       problem, origins, projectedVertices, projectedIncidences, tagBytes);
   const auto relationWorkspace =
