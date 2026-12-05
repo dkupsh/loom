@@ -5,6 +5,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/CheckedArithmetic.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/MathExtras.h"
 
 #include <algorithm>
 #include <cassert>
@@ -230,20 +231,22 @@ std::size_t SpatialTemporalSwitchDemandScratch::retainedStorageBytes() const {
   return bytes;
 }
 
-llvm::ArrayRef<PnrIndex>
+SpatialTagNeighbors
 SpatialTagInterferenceProjection::conflicts(PnrIndex vertex) const {
+  if (const auto *dense = denseConflicts())
+    return dense->neighbors(vertex);
   assert(vertex + 1 < conflictOffsets_.size());
-  return llvm::ArrayRef(conflicts_)
-      .slice(conflictOffsets_[vertex],
-             conflictOffsets_[vertex + 1] - conflictOffsets_[vertex]);
+  return SpatialTagNeighbors(
+      llvm::ArrayRef(conflicts_)
+          .slice(conflictOffsets_[vertex],
+                 conflictOffsets_[vertex + 1] - conflictOffsets_[vertex]));
 }
 
 bool SpatialTagInterferenceProjection::interferes(PnrIndex lhs,
                                                   PnrIndex rhs) const {
-  if (lhs == rhs || lhs + 1 >= conflictOffsets_.size() ||
-      rhs + 1 >= conflictOffsets_.size())
+  if (lhs == rhs || lhs >= vertexRefs_.size() || rhs >= vertexRefs_.size())
     return false;
-  return std::binary_search(conflicts(lhs).begin(), conflicts(lhs).end(), rhs);
+  return conflicts(lhs).contains(rhs);
 }
 
 bool SpatialTagInterferenceProjection::interferes(PnrIndex domain, PnrIndex lhs,
@@ -256,24 +259,30 @@ bool SpatialTagInterferenceProjection::interferes(PnrIndex domain, PnrIndex lhs,
 
 bool SpatialTagInterferenceProjection::interferes(
     SpatialTagVertexRef lhs, SpatialTagVertexRef rhs) const {
-  if (lhs == rhs)
-    return false;
-  SpatialTagConflictPair pair{lhs, rhs};
-  if (pair.rhs < pair.lhs)
-    std::swap(pair.lhs, pair.rhs);
-  return std::binary_search(globalConflicts_.begin(), globalConflicts_.end(),
-                            pair);
+  return interferes(vertexOrdinal(lhs), vertexOrdinal(rhs));
 }
 
 bool SpatialTagInterferenceProjection::interferes(
     PnrIndex domain, SpatialTagVertexRef lhs, SpatialTagVertexRef rhs) const {
   if (lhs == rhs || domain >= domainConflicts_.size())
     return false;
-  SpatialTagConflictPair pair{lhs, rhs};
-  if (pair.rhs < pair.lhs)
-    std::swap(pair.lhs, pair.rhs);
-  return std::binary_search(domainConflicts_[domain].begin(),
-                            domainConflicts_[domain].end(), pair);
+  const auto members = domainVertices(domain);
+  const auto left = llvm::lower_bound(members, std::min(lhs, rhs));
+  const auto right = llvm::lower_bound(members, std::max(lhs, rhs));
+  if (left == members.end() || !(*left == std::min(lhs, rhs)) ||
+      right == members.end() || !(*right == std::max(lhs, rhs)))
+    return false;
+  const std::size_t leftIndex = left - members.begin();
+  const std::size_t rightIndex = right - members.begin();
+  // Sum the row lengths preceding leftIndex without multiplying by two.
+  const std::size_t fullRows = members.size() - 1;
+  const std::size_t preceding =
+      leftIndex * (fullRows - leftIndex) +
+      (leftIndex % 2 == 0 ? leftIndex / 2 * (leftIndex + 1)
+                          : leftIndex * ((leftIndex + 1) / 2));
+  const std::size_t bit = preceding + rightIndex - leftIndex - 1;
+  const auto &words = domainConflicts_[domain].words;
+  return bit / 64 < words.size() && ((words[bit / 64] >> (bit % 64)) & 1);
 }
 
 SpatialTagVertexRef
@@ -297,16 +306,16 @@ std::size_t SpatialTagInterferenceProjection::retainedStorageBytes() const {
       conflictOffsets_.capacity() * sizeof(PnrIndex) +
       conflicts_.capacity() * sizeof(PnrIndex) +
       globalConflicts_.capacity() * sizeof(SpatialTagConflictPair) +
+      denseConflicts_.retainedBytes() +
       domainVertices_.capacity() * sizeof(std::vector<SpatialTagVertexRef>) +
-      domainConflicts_.capacity() *
-          sizeof(std::vector<SpatialTagConflictPair>) +
+      domainConflicts_.capacity() * sizeof(SpatialTagDomainConflicts) +
       netDomains_.capacity() * sizeof(std::vector<PnrIndex>) +
       netSwitchDemands_.capacity() *
           sizeof(std::vector<SpatialTemporalSwitchSegmentDemand>);
   for (const auto &vertices : domainVertices_)
     bytes += vertices.capacity() * sizeof(SpatialTagVertexRef);
   for (const auto &conflicts : domainConflicts_)
-    bytes += conflicts.capacity() * sizeof(SpatialTagConflictPair);
+    bytes += conflicts.words.capacity() * sizeof(std::uint64_t);
   for (const auto &domains : netDomains_)
     bytes += domains.capacity() * sizeof(PnrIndex);
   for (const auto &demands : netSwitchDemands_) {
@@ -329,15 +338,23 @@ std::size_t SpatialTagInterferenceUpdateScratch::retainedStorageBytes() const {
       demandScratch_.retainedStorageBytes() +
       previousNetSegmentOffsets_.capacity() * sizeof(PnrIndex) +
       previousVertexRefs_.capacity() * sizeof(SpatialTagVertexRef) +
-      previousConflictOffsets_.capacity() * sizeof(PnrIndex) +
-      previousConflicts_.capacity() * sizeof(PnrIndex) +
-      previousGlobalConflicts_.capacity() * sizeof(SpatialTagConflictPair) +
       affectedDomains_.capacity() * sizeof(PnrIndex) +
-      domainDeltas_.capacity() * sizeof(DomainDelta) +
       netDemandDeltas_.capacity() * sizeof(NetDemandDelta);
+  if (preserveLegacyReservation_) {
+    // DomainDelta previously held two vector headers, like NetDemandDelta.
+    bytes += domainDeltas_.capacity() * sizeof(NetDemandDelta) +
+             (legacyReservation_.offsets + legacyReservation_.neighbors) *
+                 sizeof(PnrIndex) +
+             legacyReservation_.pairs * sizeof(SpatialTagConflictPair);
+  } else {
+    bytes +=
+        domainDeltas_.capacity() * sizeof(DomainDelta) +
+        cursorScratch_.capacity() * sizeof(PnrIndex) +
+        mergeScratch_.capacity() * sizeof(decltype(mergeScratch_)::value_type);
+  }
   for (const DomainDelta &delta : domainDeltas_)
     bytes += delta.vertices.capacity() * sizeof(SpatialTagVertexRef) +
-             delta.conflicts.capacity() * sizeof(SpatialTagConflictPair);
+             delta.words.capacity() * sizeof(SpatialTagConflictWordEdit);
   for (const NetDemandDelta &delta : netDemandDeltas_) {
     bytes +=
         delta.domains.capacity() * sizeof(PnrIndex) +
@@ -581,6 +598,50 @@ loom::pnr::detail::deriveSpatialTemporalSwitchSegmentDemands(
                                                    continuity, scratch);
 }
 
+namespace {
+
+struct DomainConflictCursor final {
+  llvm::ArrayRef<SpatialTagVertexRef> members;
+  std::vector<const SpatialTemporalSwitchSegmentDemand *> switchDemands;
+  std::size_t left = 0;
+  std::size_t right = 1;
+
+  bool hasNext() const { return left + 1 < members.size(); }
+  SpatialTagConflictPair pair() const {
+    return {members[left], members[right]};
+  }
+  bool advance() {
+    const auto lhs = left;
+    const auto rhs = right;
+    if (++right == members.size()) {
+      ++left;
+      right = left + 1;
+    }
+    return switchDemands.empty() ||
+           !compatibleSpatialTemporalSwitchDemands(*switchDemands[lhs],
+                                                   *switchDemands[rhs]);
+  }
+};
+
+} // namespace
+
+bool SpatialTagInterferenceUpdateScratch::DomainPairCursor::advance() {
+  while (left + 1 < members.size() && bit / 64 < words.size()) {
+    const auto lhs = left;
+    const auto rhs = right;
+    if (++right == members.size()) {
+      ++left;
+      right = left + 1;
+    }
+    const auto current = bit++;
+    if ((words[current / 64] >> (current % 64)) & 1) {
+      pair = {members[lhs], members[rhs]};
+      return true;
+    }
+  }
+  return false;
+}
+
 struct loom::pnr::detail::SpatialTagInterferenceBuilder final {
   static llvm::Expected<PnrIndex> segmentOrdinal(
       SpatialTagVertexRef vertex,
@@ -671,6 +732,9 @@ struct loom::pnr::detail::SpatialTagInterferenceBuilder final {
     return demands;
   }
 
+  using DomainPairCursor =
+      SpatialTagInterferenceUpdateScratch::DomainPairCursor;
+
   static llvm::Expected<SpatialTagInterferenceProjection> deriveInventory(
       const FrozenSpatialPnrProblem &problem,
       llvm::ArrayRef<const RouteTreeState *> routes,
@@ -682,7 +746,7 @@ struct loom::pnr::detail::SpatialTagInterferenceBuilder final {
          llvm::ArrayRef<const SpatialTagContinuityProjection *> continuity,
          const SpatialTagInterferenceProjection &cached, bool &matches);
 
-  static llvm::Error rebuildDomain(
+  static llvm::Expected<DomainConflictCursor> domainCursor(
       const FrozenSpatialPnrProblem &problem, PnrIndex domain,
       llvm::ArrayRef<const SpatialTagContinuityProjection *> continuity,
       SpatialTagInterferenceProjection &result) {
@@ -693,31 +757,158 @@ struct loom::pnr::detail::SpatialTagInterferenceBuilder final {
     auto &members = result.domainVertices_[domain];
     llvm::sort(members);
     members.erase(std::unique(members.begin(), members.end()), members.end());
-    auto &conflicts = result.domainConflicts_[domain];
-    conflicts.clear();
     auto switchDemands =
         gatherSwitchDemands(problem, domain, continuity, result);
     if (!switchDemands)
       return switchDemands.takeError();
-    for (std::size_t left = 0; left != members.size(); ++left)
-      for (std::size_t right = left + 1; right != members.size(); ++right)
-        if (switchDemands->empty() ||
-            !compatibleSpatialTemporalSwitchDemands(*(*switchDemands)[left],
-                                                    *(*switchDemands)[right]))
-          conflicts.push_back({members[left], members[right]});
+    return DomainConflictCursor{members, std::move(*switchDemands)};
+  }
+
+  static llvm::Error rebuildDomainPairs(
+      const FrozenSpatialPnrProblem &problem, PnrIndex domain,
+      llvm::ArrayRef<const SpatialTagContinuityProjection *> continuity,
+      SpatialTagInterferenceProjection &result,
+      std::vector<SpatialTagConflictWordEdit> *journal = nullptr) {
+    auto cursor = domainCursor(problem, domain, continuity, result);
+    if (!cursor)
+      return cursor.takeError();
+    const auto members = cursor->members.size();
+    if (members > 1 &&
+        !llvm::checkedMulUnsigned(members / 2, members - (members % 2 == 0)))
+      return invalid("tag interference domain size overflows");
+    auto &row = result.domainConflicts_[domain];
+    auto &words = row.words;
+    const auto previousSize = words.size();
+    std::size_t lastUsedWord = 0;
+    row.count = 0;
+    std::size_t wordIndex = 0;
+    while (cursor->hasNext()) {
+      std::uint64_t word = 0;
+      for (unsigned bit = 0; bit < 64 && cursor->hasNext(); ++bit)
+        if (cursor->advance())
+          word |= std::uint64_t{1} << bit;
+      if (journal && wordIndex < previousSize && words[wordIndex] != word)
+        journal->push_back({wordIndex, words[wordIndex]});
+      if (word != 0) {
+        lastUsedWord = wordIndex + 1;
+        if (words.size() < lastUsedWord)
+          words.resize(lastUsedWord, 0);
+        row.count += llvm::popcount(word);
+      }
+      if (wordIndex < words.size())
+        words[wordIndex] = word;
+      ++wordIndex;
+    }
+    if (journal)
+      for (; wordIndex < previousSize; ++wordIndex)
+        if (words[wordIndex] != 0)
+          journal->push_back({wordIndex, words[wordIndex]});
+    words.resize(lastUsedWord);
     return llvm::Error::success();
   }
 
-  static llvm::Error rebuildGlobal(SpatialTagInterferenceProjection &result,
-                                   std::vector<PnrIndex> &cursorScratch) {
+  static void
+  recordLegacyPairReservation(SpatialTagInterferenceProjection &result) {
+    std::size_t size = 0;
+    auto &capacity = result.legacyReservation_.pairs;
+    for (const auto &domain : result.domainConflicts_) {
+      // The former union appended each full domain before deduplicating.
+      // Mirror range insertion into that previously retained capacity.
+      if (domain.count > capacity - size) {
+#ifdef _LIBCPP_VERSION
+        capacity = std::max(2 * capacity, size + domain.count);
+#else
+        capacity = size + std::max(size, domain.count);
+#endif
+      }
+      size += domain.count;
+    }
+  }
+
+  static void
+  recordLegacyCsrReservation(SpatialTagInterferenceProjection &result) {
+    auto &reservation = result.legacyReservation_;
+    reservation.offsets =
+        std::max(reservation.offsets, result.vertexRefs_.size() + 1);
+    reservation.neighbors =
+        std::max(reservation.neighbors, result.conflicts_.size());
+  }
+
+  static llvm::Error rebuildDense(SpatialTagInterferenceProjection &result) {
+    auto &graph = result.denseConflicts_;
+    if (!graph.reset(result.vertexRefs_.size()))
+      return invalid("tag interference incidence size overflows");
+    std::vector<SpatialTagConflictPair>().swap(result.globalConflicts_);
+    std::vector<PnrIndex>().swap(result.conflicts_);
+    std::vector<PnrIndex>().swap(result.conflictOffsets_);
+    std::size_t total = 0;
+    for (auto [domain, row] : llvm::enumerate(result.domainConflicts_)) {
+      DomainPairCursor cursor{
+          result.domainVertices_[domain], row.words, 0, 1, 0, {}};
+      while (cursor.advance()) {
+        const PnrIndex lhs = result.vertexOrdinal(cursor.pair.lhs);
+        const PnrIndex rhs = result.vertexOrdinal(cursor.pair.rhs);
+        if (lhs == getInvalidPnrIndex() || rhs == getInvalidPnrIndex() ||
+            lhs == rhs)
+          return invalid("tag conflict names an absent canonical vertex");
+        if (!graph.insert(lhs, rhs))
+          continue;
+        graph.insert(rhs, lhs);
+        if (total > std::numeric_limits<std::size_t>::max() - 2)
+          return invalid("tag interference incidence size overflows");
+        total += 2;
+      }
+    }
+    auto offset = checkedIndex(total, "tag interference incidence inventory");
+    if (!offset)
+      return offset.takeError();
+    return llvm::Error::success();
+  }
+
+  static llvm::Error rebuildGlobal(
+      SpatialTagInterferenceProjection &result,
+      std::vector<PnrIndex> &cursorScratch,
+      std::vector<SpatialTagInterferenceUpdateScratch::DomainPairCursor>
+          &mergeScratch,
+      bool permitDense) {
+    if (permitDense) {
+      const auto vertices = result.vertexRefs_.size();
+      if (vertices > spatialTagDenseConflictThreshold)
+        return rebuildDense(result);
+      const auto words = vertices * llvm::divideCeil(vertices, 64);
+      std::size_t domainPairs = 0;
+      for (const auto &row : result.domainConflicts_)
+        domainPairs += row.count;
+      if (domainPairs >
+          words * sizeof(std::uint64_t) /
+              (sizeof(SpatialTagConflictPair) + 2 * sizeof(PnrIndex)))
+        return rebuildDense(result);
+    }
+    result.denseConflicts_.release();
+    const auto later = [](const auto &lhs, const auto &rhs) {
+      return rhs.pair < lhs.pair;
+    };
+    mergeScratch.clear();
+    mergeScratch.reserve(result.domainConflicts_.size());
+    for (auto [domain, row] : llvm::enumerate(result.domainConflicts_)) {
+      SpatialTagInterferenceUpdateScratch::DomainPairCursor cursor{
+          result.domainVertices_[domain], row.words, 0, 1, 0, {}};
+      if (cursor.advance())
+        mergeScratch.push_back(std::move(cursor));
+    }
+    std::make_heap(mergeScratch.begin(), mergeScratch.end(), later);
     result.globalConflicts_.clear();
-    for (const auto &domain : result.domainConflicts_)
-      result.globalConflicts_.insert(result.globalConflicts_.end(),
-                                     domain.begin(), domain.end());
-    llvm::sort(result.globalConflicts_);
-    result.globalConflicts_.erase(std::unique(result.globalConflicts_.begin(),
-                                              result.globalConflicts_.end()),
-                                  result.globalConflicts_.end());
+    while (!mergeScratch.empty()) {
+      std::pop_heap(mergeScratch.begin(), mergeScratch.end(), later);
+      auto &cursor = mergeScratch.back();
+      if (result.globalConflicts_.empty() ||
+          !(result.globalConflicts_.back() == cursor.pair))
+        result.globalConflicts_.push_back(cursor.pair);
+      if (!cursor.advance())
+        mergeScratch.pop_back();
+      else
+        std::push_heap(mergeScratch.begin(), mergeScratch.end(), later);
+    }
     // Two counting passes fill the incidence in place: unique canonical pairs
     // cannot produce duplicate neighbors, so per-vertex slices only need an
     // in-place sort and no per-vertex storage.
@@ -826,47 +1017,24 @@ loom::pnr::detail::deriveSpatialTagInterference(
     return result.takeError();
   result->domainConflicts_.resize(result->domainVertices_.size());
   for (PnrIndex domain = 0; domain < result->domainVertices_.size(); ++domain)
-    if (llvm::Error error = SpatialTagInterferenceBuilder::rebuildDomain(
+    if (llvm::Error error = SpatialTagInterferenceBuilder::rebuildDomainPairs(
             problem, domain, continuity, *result))
       return error;
   std::vector<PnrIndex> cursorScratch;
-  if (llvm::Error error =
-          SpatialTagInterferenceBuilder::rebuildGlobal(*result, cursorScratch))
+  std::vector<SpatialTagInterferenceBuilder::DomainPairCursor> mergeScratch;
+  if (llvm::Error error = SpatialTagInterferenceBuilder::rebuildGlobal(
+          *result, cursorScratch, mergeScratch,
+          problem.config().policy().search.spatialAnnealingOptions() !=
+              nullptr))
     return error;
+  if (!problem.config().policy().search.spatialAnnealingOptions()) {
+    SpatialTagInterferenceBuilder::recordLegacyPairReservation(*result);
+    SpatialTagInterferenceBuilder::recordLegacyCsrReservation(*result);
+  }
   return result;
 }
 
 namespace {
-
-struct DomainConflictCursor final {
-  llvm::ArrayRef<SpatialTagVertexRef> members;
-  std::vector<const SpatialTemporalSwitchSegmentDemand *> switchDemands;
-  llvm::ArrayRef<SpatialTagConflictPair> cached;
-  std::size_t left = 0;
-  std::size_t right = 1;
-  std::size_t checked = 0;
-
-  std::optional<SpatialTagConflictPair> next(bool &matches) {
-    while (left + 1 < members.size()) {
-      if (right == members.size()) {
-        ++left;
-        right = left + 1;
-        continue;
-      }
-      const std::size_t peer = right++;
-      if (!switchDemands.empty() &&
-          compatibleSpatialTemporalSwitchDemands(*switchDemands[left],
-                                                 *switchDemands[peer]))
-        continue;
-      const SpatialTagConflictPair pair{members[left], members[peer]};
-      matches &= checked < cached.size() && cached[checked] == pair;
-      ++checked;
-      return pair;
-    }
-    matches &= checked == cached.size();
-    return std::nullopt;
-  }
-};
 
 } // namespace
 
@@ -900,18 +1068,49 @@ llvm::Error SpatialTagInterferenceBuilder::verify(
   const std::size_t domains = expected->domainVertices_.size();
   std::vector<PendingPair> pending;
   pending.reserve(domains);
-  std::vector<DomainConflictCursor> cursors;
+  struct CheckCursor final {
+    DomainConflictCursor expected;
+    llvm::ArrayRef<std::uint64_t> cached;
+    std::size_t bit = 0;
+    std::size_t checked = 0;
+    std::size_t cachedCount = 0;
+
+    std::optional<SpatialTagConflictPair> next(bool &matches) {
+      while (expected.hasNext()) {
+        const auto pair = expected.pair();
+        const bool conflict = expected.advance();
+        const bool cachedConflict =
+            bit / 64 < cached.size() && ((cached[bit / 64] >> (bit % 64)) & 1);
+        ++bit;
+        matches &= conflict == cachedConflict;
+        if (conflict) {
+          ++checked;
+          return pair;
+        }
+      }
+      matches &= checked == cachedCount &&
+                 cached.size() <= llvm::divideCeil(bit, 64) &&
+                 (cached.empty() || cached.back() != 0);
+      if (bit % 64 != 0 && cached.size() == llvm::divideCeil(bit, 64))
+        matches &= (cached.back() >> (bit % 64)) == 0;
+      return std::nullopt;
+    }
+  };
+  std::vector<CheckCursor> cursors;
   cursors.reserve(domains);
   for (PnrIndex domain = 0; domain < domains; ++domain) {
     auto demands = gatherSwitchDemands(problem, domain, continuity, *expected);
     if (!demands)
       return demands.takeError();
-    const auto cachedPairs =
-        domain < cached.domainConflicts_.size()
-            ? llvm::ArrayRef(cached.domainConflicts_[domain])
-            : llvm::ArrayRef<SpatialTagConflictPair>{};
-    cursors.push_back(
-        {expected->domainVertices_[domain], std::move(*demands), cachedPairs});
+    const auto *cachedRow = domain < cached.domainConflicts_.size()
+                                ? &cached.domainConflicts_[domain]
+                                : nullptr;
+    cursors.push_back({{expected->domainVertices_[domain], std::move(*demands)},
+                       cachedRow ? llvm::ArrayRef(cachedRow->words)
+                                 : llvm::ArrayRef<std::uint64_t>{},
+                       0,
+                       0,
+                       cachedRow ? cachedRow->count : 0});
     if (auto pair = cursors.back().next(matches))
       pending.push_back({*pair, domain});
   }
@@ -919,8 +1118,12 @@ llvm::Error SpatialTagInterferenceBuilder::verify(
   std::vector<PnrIndex> checked(expected->vertexRefs_.size(), 0);
   const auto offsets = cached.conflictOffsets();
   const auto neighbors = cached.conflicts();
+  const auto *dense = cached.denseConflicts();
   const auto checkNeighbor = [&](PnrIndex vertex, PnrIndex neighbor) {
-    if (vertex + 1 < offsets.size()) {
+    if (dense) {
+      matches &=
+          vertex < dense->size() && dense->neighbors(vertex).contains(neighbor);
+    } else if (vertex + 1 < offsets.size()) {
       const auto position =
           llvm::checkedAddUnsigned(offsets[vertex], checked[vertex]);
       matches &= position && *position < offsets[vertex + 1] &&
@@ -942,9 +1145,11 @@ llvm::Error SpatialTagInterferenceBuilder::verify(
     if (previous && *previous == pair)
       continue;
     previous = pair;
-    matches &= uniquePairs < cached.globalConflicts_.size() &&
-               cached.globalConflicts_[uniquePairs] == pair;
-    ++uniquePairs;
+    if (!dense) {
+      matches &= uniquePairs < cached.globalConflicts_.size() &&
+                 cached.globalConflicts_[uniquePairs] == pair;
+      ++uniquePairs;
+    }
     const PnrIndex lhs = expected->vertexOrdinal(pair.lhs);
     const PnrIndex rhs = expected->vertexOrdinal(pair.rhs);
     if (lhs == getInvalidPnrIndex() || rhs == getInvalidPnrIndex() ||
@@ -953,8 +1158,13 @@ llvm::Error SpatialTagInterferenceBuilder::verify(
     checkNeighbor(lhs, rhs);
     checkNeighbor(rhs, lhs);
   }
-  matches &= uniquePairs == cached.globalConflicts_.size();
-  matches &= offsets.size() == checked.size() + 1 && offsets.front() == 0;
+  if (dense) {
+    matches &= dense->size() == checked.size() && offsets.empty() &&
+               neighbors.empty() && cached.globalConflicts_.empty();
+  } else {
+    matches &= uniquePairs == cached.globalConflicts_.size();
+    matches &= offsets.size() == checked.size() + 1 && offsets.front() == 0;
+  }
   std::size_t total = 0;
   for (auto [vertex, degree] : llvm::enumerate(checked)) {
     if (degree > std::numeric_limits<std::size_t>::max() - total)
@@ -963,9 +1173,14 @@ llvm::Error SpatialTagInterferenceBuilder::verify(
     auto offset = checkedIndex(total, "tag interference incidence inventory");
     if (!offset)
       return offset.takeError();
-    matches &= vertex + 1 < offsets.size() && offsets[vertex + 1] == *offset;
+    if (dense)
+      matches &=
+          vertex < dense->size() && dense->neighbors(vertex).size() == degree;
+    else
+      matches &= vertex + 1 < offsets.size() && offsets[vertex + 1] == *offset;
   }
-  matches &= total == neighbors.size();
+  if (!dense)
+    matches &= total == neighbors.size();
   return llvm::Error::success();
 }
 
@@ -1014,11 +1229,13 @@ llvm::Error loom::pnr::detail::stageSpatialTagInterferenceUpdate(
                                  scratch.affectedDomains_.end());
 
   scratch.active_ = true;
+  scratch.preserveLegacyReservation_ =
+      !problem.config().policy().search.spatialAnnealingOptions();
+  scratch.permitDenseConflicts_ = !scratch.preserveLegacyReservation_;
+  if (scratch.preserveLegacyReservation_)
+    std::swap(scratch.legacyReservation_, projection.legacyReservation_);
   std::swap(scratch.previousNetSegmentOffsets_, projection.netSegmentOffsets_);
   std::swap(scratch.previousVertexRefs_, projection.vertexRefs_);
-  std::swap(scratch.previousConflictOffsets_, projection.conflictOffsets_);
-  std::swap(scratch.previousConflicts_, projection.conflicts_);
-  std::swap(scratch.previousGlobalConflicts_, projection.globalConflicts_);
   const auto fail = [&](llvm::Error error) {
     rollbackSpatialTagInterferenceUpdate(projection, scratch);
     return error;
@@ -1053,10 +1270,11 @@ llvm::Error loom::pnr::detail::stageSpatialTagInterferenceUpdate(
     if (domain >= projection.domainVertices_.size() ||
         domain >= projection.domainConflicts_.size())
       return fail(invalid("tag interference update domain is out of range"));
-    scratch.domainDeltas_.push_back({domain, {}, {}});
+    const auto &oldPairs = projection.domainConflicts_[domain];
+    scratch.domainDeltas_.push_back(
+        {domain, {}, oldPairs.words.size(), oldPairs.count, {}});
     auto &delta = scratch.domainDeltas_.back();
     std::swap(delta.vertices, projection.domainVertices_[domain]);
-    std::swap(delta.conflicts, projection.domainConflicts_[domain]);
     auto &members = projection.domainVertices_[domain];
     for (SpatialTagVertexRef vertex : delta.vertices)
       if (!std::binary_search(touched.begin(), touched.end(),
@@ -1078,13 +1296,31 @@ llvm::Error loom::pnr::detail::stageSpatialTagInterferenceUpdate(
           SpatialTagInterferenceBuilder::rebuildCanonicalInventory(continuity,
                                                                    projection))
     return fail(std::move(error));
-  for (PnrIndex domain : scratch.affectedDomains_)
-    if (llvm::Error error = SpatialTagInterferenceBuilder::rebuildDomain(
-            problem, domain, continuity, projection))
+  bool unionDirty = projection.vertexRefs_ != scratch.previousVertexRefs_;
+  for (auto &delta : scratch.domainDeltas_) {
+    if (llvm::Error error = SpatialTagInterferenceBuilder::rebuildDomainPairs(
+            problem, delta.domain, continuity, projection, &delta.words))
       return fail(std::move(error));
-  if (llvm::Error error = SpatialTagInterferenceBuilder::rebuildGlobal(
-          projection, scratch.cursorScratch_))
-    return fail(std::move(error));
+    const auto &pairs = projection.domainConflicts_[delta.domain];
+    unionDirty |= !delta.words.empty() ||
+                  delta.previousWordCount != pairs.words.size() ||
+                  delta.vertices != projection.domainVertices_[delta.domain];
+  }
+  if (scratch.preserveLegacyReservation_)
+    SpatialTagInterferenceBuilder::recordLegacyPairReservation(projection);
+  if (unionDirty) {
+    // The union and CSR depend only on the canonical vertices and domain
+    // pairs. Refill their existing buffers on rollback, including any rows
+    // whose ordinal moved when a net gained or lost a segment.
+    scratch.cursorScratch_.reserve(scratch.previousVertexRefs_.size());
+    scratch.rebuildUnionOnRollback_ = true;
+    if (llvm::Error error = SpatialTagInterferenceBuilder::rebuildGlobal(
+            projection, scratch.cursorScratch_, scratch.mergeScratch_,
+            scratch.permitDenseConflicts_))
+      return fail(std::move(error));
+  }
+  if (scratch.preserveLegacyReservation_)
+    SpatialTagInterferenceBuilder::recordLegacyCsrReservation(projection);
   return llvm::Error::success();
 }
 
@@ -1095,9 +1331,7 @@ void loom::pnr::detail::commitSpatialTagInterferenceUpdate(
   scratch.active_ = false;
   scratch.previousNetSegmentOffsets_.clear();
   scratch.previousVertexRefs_.clear();
-  scratch.previousConflictOffsets_.clear();
-  scratch.previousConflicts_.clear();
-  scratch.previousGlobalConflicts_.clear();
+  scratch.rebuildUnionOnRollback_ = false;
   scratch.affectedDomains_.clear();
   scratch.domainDeltas_.clear();
   for (auto &delta : scratch.netDemandDeltas_)
@@ -1116,13 +1350,21 @@ void loom::pnr::detail::rollbackSpatialTagInterferenceUpdate(
     std::swap(delta.demands, projection.netSwitchDemands_[delta.logicalNet]);
   for (auto &delta : scratch.domainDeltas_) {
     std::swap(delta.vertices, projection.domainVertices_[delta.domain]);
-    std::swap(delta.conflicts, projection.domainConflicts_[delta.domain]);
+    auto &row = projection.domainConflicts_[delta.domain];
+    row.words.resize(delta.previousWordCount, 0);
+    for (const auto &word : delta.words)
+      row.words[word.index] = word.previous;
+    row.count = delta.previousPairCount;
   }
+  if (scratch.preserveLegacyReservation_)
+    std::swap(scratch.legacyReservation_, projection.legacyReservation_);
   std::swap(scratch.previousNetSegmentOffsets_, projection.netSegmentOffsets_);
   std::swap(scratch.previousVertexRefs_, projection.vertexRefs_);
-  std::swap(scratch.previousConflictOffsets_, projection.conflictOffsets_);
-  std::swap(scratch.previousConflicts_, projection.conflicts_);
-  std::swap(scratch.previousGlobalConflicts_, projection.globalConflicts_);
+  if (scratch.rebuildUnionOnRollback_)
+    llvm::cantFail(SpatialTagInterferenceBuilder::rebuildGlobal(
+        projection, scratch.cursorScratch_, scratch.mergeScratch_,
+        scratch.permitDenseConflicts_));
+  scratch.rebuildUnionOnRollback_ = false;
   scratch.active_ = false;
   scratch.affectedDomains_.clear();
   scratch.domainDeltas_.clear();

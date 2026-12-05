@@ -2,6 +2,7 @@
 #define LOOM_LIB_PNR_SPATIALTAGCOLORING_H
 
 #include "PnR/PnrIndex.h"
+#include "SpatialTagConflictGraph.h"
 
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ArrayRef.h"
@@ -9,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <tuple>
 #include <vector>
@@ -76,6 +78,23 @@ struct SpatialTagColoringComponentCache final {
   bool exactWorkLimited = false;
   std::uint64_t unassignedCount = 0;
   std::uint64_t conflictCount = 0;
+  std::shared_ptr<const SpatialTagConflictGraph> denseConflicts;
+
+  bool validConflictDimensions() const {
+    if (denseConflicts)
+      return denseConflicts->size() == values.size();
+    return conflictOffsets.size() == values.size() + 1 &&
+           !conflictOffsets.empty() && conflictOffsets.front() == 0 &&
+           conflictOffsets.back() == conflicts.size();
+  }
+
+  SpatialTagNeighbors neighbors(PnrIndex vertex) const {
+    if (denseConflicts)
+      return denseConflicts->neighbors(vertex);
+    return SpatialTagNeighbors(llvm::ArrayRef(conflicts).slice(
+        conflictOffsets[vertex],
+        conflictOffsets[vertex + 1] - conflictOffsets[vertex]));
+  }
 };
 
 struct SpatialTagColoringCache final {
@@ -91,6 +110,7 @@ struct SpatialTagColoringProblemView final {
   PnrIndex domainCount = 0;
   llvm::ArrayRef<PnrIndex> vertexConflictOffsets;
   llvm::ArrayRef<PnrIndex> vertexConflicts;
+  const SpatialTagConflictGraph *denseConflicts = nullptr;
 };
 
 struct SpatialTagColoringResult final {

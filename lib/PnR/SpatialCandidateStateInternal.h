@@ -10,6 +10,9 @@
 
 namespace loom::pnr::detail {
 
+std::optional<std::uint64_t> spatialCandidateVerificationScratchBound(
+    const FrozenSpatialPnrProblem &problem);
+
 inline llvm::Error candidateError(const llvm::Twine &message) {
   return llvm::make_error<llvm::StringError>(
       ("invalid Spatial candidate state: " + message).str(),

@@ -152,6 +152,48 @@ void explicitInterferencePermitsPackedDomainReuse() {
           "compatible domain members did not share one Physical Tag");
 }
 
+void denseInterferenceReusesSparseColoring() {
+  using namespace loom::pnr;
+  using namespace loom::pnr::detail;
+  const auto problem =
+      makeProblem(70, 2, std::vector<std::vector<PnrIndex>>(70), 0);
+  std::vector<PnrIndex> offsets(71, 0);
+  std::vector<PnrIndex> neighbors;
+  SpatialTagConflictGraph graph;
+  require(graph.reset(70), "could not allocate dense fixture");
+  for (PnrIndex vertex = 0; vertex < 70; ++vertex) {
+    for (PnrIndex peer : {PnrIndex{0}, PnrIndex{64}, PnrIndex{69}}) {
+      if (peer == vertex || (vertex != 0 && vertex != 64 && vertex != 69))
+        continue;
+      neighbors.push_back(peer);
+      graph.insert(vertex, peer);
+    }
+    offsets[vertex + 1] = neighbors.size();
+  }
+  std::vector<SpatialTagColoringVertexIdentity> identities;
+  for (PnrIndex vertex = 0; vertex < 70; ++vertex)
+    identities.push_back({vertex, 0, 0});
+  auto sparseView = problem.view();
+  sparseView.vertexConflictOffsets = offsets;
+  sparseView.vertexConflicts = neighbors;
+  const auto sparse = take(colorSpatialTagInterference(sparseView, identities));
+  auto denseView = problem.view();
+  denseView.denseConflicts = &graph;
+  const auto dense = take(colorSpatialTagInterference(denseView, identities));
+  const auto reused =
+      take(colorSpatialTagInterference(denseView, identities, &sparse.cache));
+  const auto restored =
+      take(colorSpatialTagInterference(sparseView, identities, &dense.cache));
+  require(sparse.values == dense.values &&
+              sparse.conflictCount == dense.conflictCount &&
+              sparse.unassignedCount == dense.unassignedCount &&
+              sparse.values == reused.values &&
+              sparse.values == restored.values &&
+              reused.recomputedIdentities.empty() &&
+              restored.recomputedIdentities.empty(),
+          "dense interference changed the coloring or cache reuse");
+}
+
 void emptyRestrictionRemainsUnassigned() {
   OwnedProblem problem = makeProblem(1, 3, {{}}, 0);
   problem.vertices.front().restricted = true;
@@ -276,6 +318,7 @@ int main() {
   exactColoringUsesLocalInterference();
   largeColoringMinimizesUnavoidableConflict();
   explicitInterferencePermitsPackedDomainReuse();
+  denseInterferenceReusesSparseColoring();
   emptyRestrictionRemainsUnassigned();
   cachedColoringSurvivesFlattenedOrdinalChanges();
   llvm::outs() << "spatial tag coloring tests passed\n";

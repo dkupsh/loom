@@ -928,7 +928,7 @@ deriveIndependentColoring(
   auto coloring = ::loom::pnr::detail::colorSpatialTagInterference(
       {vertices, domainOffsets, domains, intervalOffsets, intervals,
        *domainCount, storage.interference.conflictOffsets(),
-       storage.interference.conflicts()},
+       storage.interference.conflicts(), storage.interference.denseConflicts()},
       identities, previous);
   if (!coloring)
     return coloring.takeError();
@@ -1104,9 +1104,7 @@ llvm::Error synchronizeIndependentColoringCache(
       changedComponents.end());
   for (PnrIndex component : changedComponents) {
     auto &cache = storage.coloringCache.components[component];
-    if (cache.conflictOffsets.size() != cache.values.size() + 1 ||
-        cache.conflictOffsets.empty() || cache.conflictOffsets.front() != 0 ||
-        cache.conflictOffsets.back() != cache.conflicts.size())
+    if (!cache.validConflictDimensions())
       return invalid(
           "Physical Tag coloring cache has inconsistent conflict offsets");
     cache.unassignedCount = 0;
@@ -1116,9 +1114,7 @@ llvm::Error synchronizeIndependentColoringCache(
         ++cache.unassignedCount;
         continue;
       }
-      for (PnrIndex incidence = cache.conflictOffsets[vertex];
-           incidence < cache.conflictOffsets[vertex + 1]; ++incidence) {
-        const PnrIndex peer = cache.conflicts[incidence];
+      for (PnrIndex peer : cache.neighbors(vertex)) {
         if (peer <= vertex || peer >= cache.values.size() ||
             !cache.values[peer])
           continue;

@@ -1,5 +1,6 @@
 #include "PnR/SpatialPathFinderRouter.h"
 
+#include "../SpatialCandidateStateInternal.h"
 #include "../SpatialTagAssignmentState.h"
 #include "PnR/SpatialCandidateState.h"
 #include "PnR/SpatialCandidateTopologyPreference.h"
@@ -349,15 +350,25 @@ std::optional<std::uint64_t> loom::pnr::spatialSequentialRoutingScratchBound(
       detail::SpatialCandidateTopologyPreference::scratchBound(problem);
 
   const auto tags = detail::spatialTagVerificationScratchBound(problem);
+  const auto tagUpdate = detail::spatialTagUpdateStorageBound(problem);
+  const auto candidate =
+      detail::spatialCandidateVerificationScratchBound(problem);
   const auto searchPeak =
       llvm::checkedAddUnsigned(search->labels, search->heap);
   if (!shared || !baseline || !validation || !verification || !topology ||
-      !searchPeak || !tags)
+      !searchPeak || !tags || !tagUpdate || !candidate)
     return std::nullopt;
-  const auto persistent = llvm::checkedAddUnsigned(*shared, *baseline);
-  return persistent ? llvm::checkedAddUnsigned(
-                          *persistent,
-                          std::max({*searchPeak, *validation, *verification,
-                                    *topology, *tags, attachmentSolveBytes}))
-                    : std::nullopt;
+  const auto staged = llvm::checkedAddUnsigned(*validation, tagUpdate->journal);
+  // Snapshot replay materializes a second candidate while the current one
+  // still owns its live index. It does not also hold a staged route journal.
+  const auto replay = llvm::checkedAddUnsigned(
+      std::max({*tags, *verification, *candidate}), tagUpdate->liveIndex);
+  auto persistent = llvm::checkedAddUnsigned(*shared, *baseline);
+  if (persistent)
+    persistent = llvm::checkedAddUnsigned(*persistent, tagUpdate->liveIndex);
+  if (!staged || !replay || !persistent)
+    return std::nullopt;
+  return llvm::checkedAddUnsigned(*persistent,
+                                  std::max({*searchPeak, *staged, *replay,
+                                            *topology, attachmentSolveBytes}));
 }

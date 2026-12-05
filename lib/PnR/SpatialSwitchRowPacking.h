@@ -4,6 +4,7 @@
 #include "Fabric/Identity/FabricTemporalSwitchRoute.h"
 #include "PnR/RouteTreeState.h"
 #include "PnR/SpatialTagContinuity.h"
+#include "SpatialTagConflictGraph.h"
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/Support/Error.h"
@@ -134,6 +135,27 @@ struct SpatialTagConflictPair final {
 class SpatialTagInterferenceUpdateScratch;
 struct SpatialTagInterferenceBuilder;
 
+// The older policy calibrates against the capacity of the transaction's
+// previous index. Track that capacity in counters for the same admission
+// calculation after removing the previous index buffers.
+struct SpatialTagInterferenceReservation final {
+  std::size_t offsets = 0;
+  std::size_t neighbors = 0;
+  std::size_t pairs = 0;
+};
+
+struct SpatialTagDomainConflicts final {
+  // Upper triangle in canonical member order, excluding the diagonal.
+  // Trailing zero words are implicit.
+  std::vector<std::uint64_t> words;
+  std::size_t count = 0;
+};
+
+struct SpatialTagConflictWordEdit final {
+  std::size_t index;
+  std::uint64_t previous;
+};
+
 /// Exact segment interference after applying Temporal switch row compatibility.
 /// Non-switch match domains remain cliques. The CSR is symmetric and excludes
 /// self edges.
@@ -144,7 +166,10 @@ public:
   }
   llvm::ArrayRef<PnrIndex> conflictOffsets() const { return conflictOffsets_; }
   llvm::ArrayRef<PnrIndex> conflicts() const { return conflicts_; }
-  llvm::ArrayRef<PnrIndex> conflicts(PnrIndex vertex) const;
+  const SpatialTagConflictGraph *denseConflicts() const {
+    return denseConflicts_.size() == 0 ? nullptr : &denseConflicts_;
+  }
+  SpatialTagNeighbors conflicts(PnrIndex vertex) const;
   llvm::ArrayRef<SpatialTagVertexRef> domainVertices(PnrIndex domain) const {
     return domainVertices_[domain];
   }
@@ -162,13 +187,15 @@ public:
   std::size_t retainedStorageBytes() const;
 
 private:
+  SpatialTagInterferenceReservation legacyReservation_;
   std::vector<PnrIndex> netSegmentOffsets_;
   std::vector<SpatialTagVertexRef> vertexRefs_;
   std::vector<PnrIndex> conflictOffsets_;
   std::vector<PnrIndex> conflicts_;
   std::vector<SpatialTagConflictPair> globalConflicts_;
+  SpatialTagConflictGraph denseConflicts_;
   std::vector<std::vector<SpatialTagVertexRef>> domainVertices_;
-  std::vector<std::vector<SpatialTagConflictPair>> domainConflicts_;
+  std::vector<SpatialTagDomainConflicts> domainConflicts_;
   std::vector<std::vector<PnrIndex>> netDomains_;
   std::vector<std::vector<SpatialTemporalSwitchSegmentDemand>>
       netSwitchDemands_;
@@ -213,7 +240,9 @@ private:
   struct DomainDelta final {
     PnrIndex domain = 0;
     std::vector<SpatialTagVertexRef> vertices;
-    std::vector<SpatialTagConflictPair> conflicts;
+    std::size_t previousWordCount = 0;
+    std::size_t previousPairCount = 0;
+    std::vector<SpatialTagConflictWordEdit> words;
   };
   struct NetDemandDelta final {
     PnrIndex logicalNet = 0;
@@ -225,14 +254,28 @@ private:
   std::vector<PnrIndex> cursorScratch_;
   std::vector<PnrIndex> previousNetSegmentOffsets_;
   std::vector<SpatialTagVertexRef> previousVertexRefs_;
-  std::vector<PnrIndex> previousConflictOffsets_;
-  std::vector<PnrIndex> previousConflicts_;
-  std::vector<SpatialTagConflictPair> previousGlobalConflicts_;
+  struct DomainPairCursor final {
+    llvm::ArrayRef<SpatialTagVertexRef> members;
+    llvm::ArrayRef<std::uint64_t> words;
+    std::size_t left = 0;
+    std::size_t right = 1;
+    std::size_t bit = 0;
+    SpatialTagConflictPair pair;
+
+    bool advance();
+  };
+  // One cursor per nonempty domain streams the union into the live index.
+  std::vector<DomainPairCursor> mergeScratch_;
+  SpatialTagInterferenceReservation legacyReservation_;
+  bool preserveLegacyReservation_ = false;
+  bool rebuildUnionOnRollback_ = false;
+  bool permitDenseConflicts_ = false;
   std::vector<PnrIndex> affectedDomains_;
   std::vector<DomainDelta> domainDeltas_;
   std::vector<NetDemandDelta> netDemandDeltas_;
   bool active_ = false;
 
+  friend struct SpatialTagInterferenceBuilder;
   friend llvm::Error stageSpatialTagInterferenceUpdate(
       const FrozenSpatialPnrProblem &problem,
       llvm::ArrayRef<const RouteTreeState *> routes,

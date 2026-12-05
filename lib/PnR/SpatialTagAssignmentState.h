@@ -24,6 +24,14 @@ class SpatialTagConstraintModel;
 std::optional<std::uint64_t>
 spatialTagVerificationScratchBound(const FrozenSpatialPnrProblem &problem);
 
+struct SpatialTagUpdateStorageBound final {
+  std::uint64_t liveIndex;
+  std::uint64_t journal;
+};
+
+std::optional<SpatialTagUpdateStorageBound>
+spatialTagUpdateStorageBound(const FrozenSpatialPnrProblem &problem);
+
 /// Sorted-by-value occupancy of one match domain: the tag vertices resident
 /// under each Physical Tag value.
 using SpatialTagDomainOccupancy =

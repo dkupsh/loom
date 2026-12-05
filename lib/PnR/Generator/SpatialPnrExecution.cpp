@@ -1,6 +1,7 @@
 #include "SpatialPnrExecution.h"
 
 #include "../SpatialBindingRelationModel.h"
+#include "../SpatialCandidateStateInternal.h"
 #include "../SpatialTagAssignmentState.h"
 #include "Common/MappingDebugLog.h"
 #include "Placement/PlacementDistance.h"
@@ -138,8 +139,18 @@ boundSpatialAnnealingOptionScratch(const FrozenSpatialPnrProblem &problem) {
   std::optional<std::uint64_t> routing;
   if (attachmentSolve) {
     if (std::holds_alternative<SpatialPathFinderRouting>(options->routing)) {
-      if (const auto tags = spatialTagVerificationScratchBound(problem))
-        routing = std::max(*tags, *attachmentSolve);
+      const auto tags = spatialTagVerificationScratchBound(problem);
+      const auto candidate = spatialCandidateVerificationScratchBound(problem);
+      const auto tagUpdate = spatialTagUpdateStorageBound(problem);
+      if (tags && candidate && tagUpdate) {
+        const auto staged = llvm::checkedAddUnsigned(*tags, tagUpdate->journal);
+        const auto replay = llvm::checkedAddUnsigned(
+            std::max(*tags, *candidate), tagUpdate->liveIndex);
+        if (staged && replay)
+          routing = llvm::checkedAddUnsigned(
+              tagUpdate->liveIndex,
+              std::max({*staged, *replay, *attachmentSolve}));
+      }
     } else {
       routing = spatialSequentialRoutingScratchBound(
           problem, options->routing, search.routing.endpointExpansionLimit,
