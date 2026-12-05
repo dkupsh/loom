@@ -214,7 +214,7 @@ private:
       llvm::ArrayRef<PnrIndex> touchedRoutes,
       llvm::ArrayRef<SpatialTagValueUpdate> valueUpdates,
       SpatialTagAssignmentScratch &scratch,
-      llvm::ArrayRef<std::uint8_t> netReadiness);
+      llvm::ArrayRef<std::uint8_t> netReadiness, bool useInterferenceInventory);
   void commit(SpatialTagAssignmentScratch &scratch) noexcept;
   void rollback(SpatialTagAssignmentScratch &scratch) noexcept;
 

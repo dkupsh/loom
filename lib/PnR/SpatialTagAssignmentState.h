@@ -29,6 +29,7 @@ struct SpatialTagUpdateStorageBound final {
   std::uint64_t journal;
   std::uint64_t tentativeProjection;
   std::uint64_t tentativeSummaries;
+  std::uint64_t liveInventory;
 };
 
 std::optional<SpatialTagUpdateStorageBound>
@@ -57,6 +58,7 @@ struct SpatialTagAssignmentScratchStorage final {
   std::vector<std::uint8_t> oldNetReadiness;
   SpatialTagContinuityScratch continuityScratch;
   SpatialTagInterferenceUpdateScratch interferenceScratch;
+  std::optional<SpatialTagInterferenceProjection> previousInterference;
   SpatialTagColoringCache stagedColoringCache;
   bool coloringCacheActive = false;
   bool active = false;
@@ -85,6 +87,18 @@ inline llvm::ArrayRef<PnrIndex> tagSegmentDomains(const SpatialTagNetState &net,
   return net.continuity.segmentDomains().slice(
       offsets[segment], offsets[segment + 1] - offsets[segment]);
 }
+
+inline SpatialTagVertexRef
+tagColoringVertexRef(SpatialTagColoringVertexIdentity identity) {
+  return {static_cast<PnrIndex>(identity.owner),
+          static_cast<SpatialTagContinuityOriginKind>(identity.originKind),
+          static_cast<PnrIndex>(identity.origin)};
+}
+
+llvm::Error synchronizeIndependentColoringCache(
+    SpatialTagAssignmentStateStorage &storage,
+    llvm::ArrayRef<SpatialTagValueUpdate> valueUpdates);
+
 inline std::uint64_t
 tagDomainResidentOveruse(PnrIndex count,
                          std::optional<std::uint64_t> capacity) {

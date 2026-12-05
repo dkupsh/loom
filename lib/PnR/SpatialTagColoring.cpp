@@ -107,11 +107,13 @@ enum class ExactColoringResult : std::uint8_t {
 
 class ColoringState final {
 public:
-  static llvm::Expected<ColoringState> create(
-      const SpatialTagColoringProblemView &problem,
-      llvm::ArrayRef<SpatialTagColoringVertexIdentity> identities,
-      const SpatialTagColoringCache *previous,
-      llvm::function_ref<bool(PnrIndex, PnrIndex, PnrIndex)> domainConflict) {
+  static llvm::Expected<ColoringState>
+  create(const SpatialTagColoringProblemView &problem,
+         llvm::ArrayRef<SpatialTagColoringVertexIdentity> identities,
+         const SpatialTagColoringCache *previous,
+         llvm::function_ref<bool(PnrIndex, PnrIndex, PnrIndex)> domainConflict,
+         SpatialTagColoringConflict previousInventoryConflict,
+         bool retainInventoryCache) {
     const std::size_t vertexCount = problem.vertices.size();
     if (vertexCount > getPnrIndexMax())
       return invalid("vertex inventory exceeds PnrIndex");
@@ -136,7 +138,8 @@ public:
           problem.vertexIntervalOffsets[vertex + 1] > problem.intervals.size())
         return invalid("vertex CSR offsets are not canonical");
 
-    ColoringState state(problem, identities, domainConflict);
+    ColoringState state(problem, identities, domainConflict,
+                        previousInventoryConflict, retainInventoryCache);
     state.pressure_.assign(vertexCount, 0);
     DisjointSet components(vertexCount);
     for (PnrIndex vertex = 0; vertex < vertexCount; ++vertex) {
@@ -255,7 +258,7 @@ public:
   }
 
   llvm::Expected<SpatialTagColoringResult> color() {
-    if (!identities_.empty() && !domainConflict_)
+    if (!identities_.empty() && retainCache_)
       result_.cache.components.reserve(components_.size());
     for (const auto &component : components_) {
       std::optional<SpatialTagColoringComponentCache> componentCache;
@@ -268,7 +271,7 @@ public:
         if (!reused)
           return reused.takeError();
         if (*reused) {
-          if (!domainConflict_)
+          if (retainCache_)
             result_.cache.components.push_back(std::move(*componentCache));
           continue;
         }
@@ -301,7 +304,7 @@ public:
       if (!solvedExactly)
         if (llvm::Error error = heuristicColor(component))
           return std::move(error);
-      if (componentCache && !domainConflict_) {
+      if (componentCache && retainCache_) {
         componentCache->exactWorkAfter = exactWork_;
         componentCache->unassignedCount =
             result_.unassignedCount - unassignedBefore;
@@ -319,7 +322,9 @@ private:
   explicit ColoringState(
       const SpatialTagColoringProblemView &problem,
       llvm::ArrayRef<SpatialTagColoringVertexIdentity> identities,
-      llvm::function_ref<bool(PnrIndex, PnrIndex, PnrIndex)> domainConflict)
+      llvm::function_ref<bool(PnrIndex, PnrIndex, PnrIndex)> domainConflict,
+      SpatialTagColoringConflict previousInventoryConflict,
+      bool retainInventoryCache)
       : problem_(problem), result_{std::vector<std::optional<llvm::APInt>>(
                                        problem.vertices.size()),
                                    {},
@@ -329,7 +334,9 @@ private:
         colored_(problem.vertices.size(), 0),
         saturationValueCounts_(domainConflict ? 0 : problem.vertices.size()),
         domainVertices_(problem.domainCount), identities_(identities),
-        domainConflict_(domainConflict) {}
+        domainConflict_(domainConflict),
+        previousInventoryConflict_(previousInventoryConflict),
+        retainCache_(!domainConflict || retainInventoryCache) {}
 
   // The computed graph uses a single reusable row. The marks deduplicate
   // neighbors shared by several domains before the row is sorted.
@@ -408,6 +415,17 @@ private:
         current.intervalOffsets != previous.intervalOffsets ||
         current.intervals != previous.intervals)
       return false;
+    if (previousInventoryConflict_) {
+      for (auto [local, vertex] : llvm::enumerate(component)) {
+        const auto row = neighbors(vertex);
+        for (std::size_t peer = local + 1; peer < component.size(); ++peer)
+          if (llvm::binary_search(row, component[peer]) !=
+              previousInventoryConflict_(current.identities[local],
+                                         current.identities[peer]))
+            return false;
+      }
+      return true;
+    }
     if (!domainConflict_)
       return current.conflictOffsets == previous.conflictOffsets &&
              current.conflicts == previous.conflicts;
@@ -460,7 +478,7 @@ private:
             previous.unassignedCount ||
         result_.conflictCount - conflictsBefore != previous.conflictCount)
       return invalid("cached coloring component summary is inconsistent");
-    if (!domainConflict_)
+    if (retainCache_)
       cache.values = previous.values;
     cache.exactWorkBefore = exactWork_;
     exactWork_ += consumed;
@@ -759,6 +777,8 @@ private:
   std::vector<std::size_t> pressure_;
   llvm::ArrayRef<SpatialTagColoringVertexIdentity> identities_;
   llvm::function_ref<bool(PnrIndex, PnrIndex, PnrIndex)> domainConflict_;
+  SpatialTagColoringConflict previousInventoryConflict_;
+  bool retainCache_;
   mutable std::vector<std::uint8_t> neighborMarks_;
   mutable std::vector<PnrIndex> neighborRow_;
   mutable PnrIndex neighborRowVertex_ = getInvalidPnrIndex();
@@ -776,9 +796,12 @@ loom::pnr::detail::colorSpatialTagInterference(
     const SpatialTagColoringProblemView &problem,
     llvm::ArrayRef<SpatialTagColoringVertexIdentity> identities,
     const SpatialTagColoringCache *previous,
-    llvm::function_ref<bool(PnrIndex, PnrIndex, PnrIndex)> domainConflict) {
+    llvm::function_ref<bool(PnrIndex, PnrIndex, PnrIndex)> domainConflict,
+    SpatialTagColoringConflict previousInventoryConflict,
+    bool retainInventoryCache) {
   auto state =
-      ColoringState::create(problem, identities, previous, domainConflict);
+      ColoringState::create(problem, identities, previous, domainConflict,
+                            previousInventoryConflict, retainInventoryCache);
   if (!state)
     return state.takeError();
   return state->color();

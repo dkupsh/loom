@@ -230,6 +230,31 @@ std::uint64_t boundSequentialTagOrigins(const FrozenSpatialPnrProblem &problem,
   return origins;
 }
 
+std::uint64_t
+countTaggedSwitchEndpoints(const FrozenSpatialRoutingGraph &routing) {
+  const auto endpoints = routing.routingEndpoints();
+  const auto endpointDomains =
+      routing.tagContinuity().endpointMatchDomainOrdinals();
+  std::uint64_t switchEndpoints = 0;
+  const auto offsets = routing.topology().reverseAdjacencyOffsets();
+  const auto sources = routing.arcSources();
+  const auto arcs = routing.routingArcs();
+  const auto traversals = routing.traversals();
+  const auto reverse = routing.topology().reverseArcOrdinals();
+  for (PnrIndex endpoint = 0; endpoint < endpoints.size(); ++endpoint)
+    if (llvm::any_of(
+            reverse.slice(offsets[endpoint],
+                          offsets[endpoint + 1] - offsets[endpoint]),
+            [&](PnrIndex arc) {
+              return endpointDomains[sources[arc]] != getInvalidPnrIndex() &&
+                     std::holds_alternative<
+                         ::loom::fabric::FabricSwitchTraversalPayload>(
+                         traversals[arcs[arc].traversal].reference.payload);
+            }))
+      ++switchEndpoints;
+  return switchEndpoints;
+}
+
 std::optional<std::uint64_t> pairCount(std::uint64_t members) {
   if (members == 0)
     return 0;
@@ -309,23 +334,7 @@ loom::pnr::detail::spatialTagVerificationScratchBound(
               2 * index + pointer) +
              tagWords);
 
-  std::uint64_t switchEndpoints = 0;
-  const auto offsets = routing.topology().reverseAdjacencyOffsets();
-  const auto sources = routing.arcSources();
-  const auto arcs = routing.routingArcs();
-  const auto traversals = routing.traversals();
-  const auto reverse = routing.topology().reverseArcOrdinals();
-  for (PnrIndex endpoint = 0; endpoint < endpoints.size(); ++endpoint)
-    if (llvm::any_of(
-            reverse.slice(offsets[endpoint],
-                          offsets[endpoint + 1] - offsets[endpoint]),
-            [&](PnrIndex arc) {
-              return endpointDomains[sources[arc]] != getInvalidPnrIndex() &&
-                     std::holds_alternative<
-                         ::loom::fabric::FabricSwitchTraversalPayload>(
-                         traversals[arcs[arc].traversal].reference.payload);
-            }))
-      ++switchEndpoints;
+  const auto switchEndpoints = countTaggedSwitchEndpoints(routing);
   // A selected crosspoint can supply one output, one signature and one
   // demand. The bound includes both cold demand derivations, the nested
   // map nodes, signature views, and Fabric's row and member projections.
@@ -495,7 +504,7 @@ loom::pnr::detail::spatialTagUpdateStorageBound(
     const FrozenSpatialPnrProblem &problem) {
   const auto &tags = problem.routing().tagContinuity();
   if (problem.transfers().logicalNets().empty())
-    return SpatialTagUpdateStorageBound{0, 0, 0, 0};
+    return SpatialTagUpdateStorageBound{0, 0, 0, 0, 0};
 
   const auto origins = boundTagOriginsByNet(problem);
   std::uint64_t projectedVertices = 0;
@@ -507,11 +516,12 @@ loom::pnr::detail::spatialTagUpdateStorageBound(
   }
   // Only the index and journal use the hard capacity cap. PathFinder
   // projections can exceed it and keep only linear inventory and scratch.
-  const auto vertices =
+  const bool mayUseInventory =
       projectedVertices != 0 && !tags.matchDomains().empty() &&
-              usesSequentialSpatialRouting(problem.config().policy().search)
-          ? boundSequentialTagOrigins(problem, projectedVertices)
-          : projectedVertices;
+      usesSequentialSpatialRouting(problem.config().policy().search);
+  const auto vertices =
+      mayUseInventory ? boundSequentialTagOrigins(problem, projectedVertices)
+                      : projectedVertices;
 
   std::vector<std::uint64_t> domainEndpoints(tags.matchDomains().size(), 0);
   for (PnrIndex domain : tags.endpointMatchDomainOrdinals())
@@ -571,7 +581,7 @@ loom::pnr::detail::spatialTagUpdateStorageBound(
   if (projectedVertices == 0)
     return SpatialTagUpdateStorageBound{0, *relationWorkspace,
                                         projection->projection,
-                                        projection->summaries};
+                                        projection->summaries, 0};
   const auto coloringIntervals =
       colorsIndependently
           ? boundTagColoringIntervals(problem, origins, vertices, tagBytes)
@@ -657,8 +667,46 @@ loom::pnr::detail::spatialTagUpdateStorageBound(
   charge(origins.size(), 4 * sizeof(std::vector<PnrIndex>) + 4 * index);
   if (!live || !bytes)
     return std::nullopt;
-  return SpatialTagUpdateStorageBound{*live, *bytes, projection->projection,
-                                      projection->summaries};
+  const auto journal = *bytes;
+
+  // A policy-admitted PathFinder result can outlive its probe in a
+  // Sequential worker. The compact owner holds the incidence lists,
+  // switch demands and reusable coloring input without pair or CSR arrays.
+  bytes = 0;
+  if (mayUseInventory) {
+    charge(origins.size(),
+           sizeof(PnrIndex) + sizeof(std::vector<PnrIndex>) +
+               sizeof(std::vector<SpatialTemporalSwitchSegmentDemand>));
+    charge(1, sizeof(PnrIndex));
+    charge(tags.matchDomains().size(),
+           sizeof(std::vector<SpatialTagVertexRef>));
+    charge(projectedVertices, 2 * sizeof(SpatialTagVertexRef));
+    charge(projectedIncidences, 2 * (sizeof(SpatialTagVertexRef) + index));
+    const auto switchUses = llvm::checkedMulUnsigned<std::uint64_t>(
+        origins.size(), countTaggedSwitchEndpoints(problem.routing()));
+    if (!switchUses)
+      return std::nullopt;
+    charge(*switchUses, 2 * (sizeof(SpatialTemporalSwitchSegmentDemand) +
+                             sizeof(SpatialTemporalSwitchInputSignature) +
+                             sizeof(::loom::fabric::FabricOrdinal) + index));
+    if (colorsIndependently) {
+      charge(projectedVertices,
+             sizeof(SpatialTagColoringComponentCache) +
+                 sizeof(SpatialTagColoringVertexIdentity) +
+                 sizeof(SpatialTagColoringVertex) + 4 * index +
+                 sizeof(std::optional<llvm::APInt>) + tagBytes);
+      charge(projectedIncidences, 2 * index);
+      const auto intervals = boundTagColoringIntervals(
+          problem, origins, projectedVertices, tagBytes);
+      if (!intervals)
+        return std::nullopt;
+      charge(*intervals, 2);
+    }
+  }
+  if (!bytes)
+    return std::nullopt;
+  return SpatialTagUpdateStorageBound{*live, journal, projection->projection,
+                                      projection->summaries, *bytes};
 }
 
 std::size_t SpatialTagAssignmentState::retainedStorageBytes() const {
@@ -737,6 +785,8 @@ std::size_t SpatialTagAssignmentScratch::retainedStorageBytes() const {
       storage_->continuityScratch.retainedStorageBytes() +
       storage_->interferenceScratch.retainedStorageBytes() +
       retainedBytes(storage_->stagedColoringCache);
+  if (storage_->previousInterference)
+    bytes += storage_->previousInterference->retainedStorageBytes();
   for (const auto &net : storage_->stagedNets)
     bytes += retainedBytes(net);
   for (const auto &values : storage_->stagedValues)

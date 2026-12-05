@@ -1106,8 +1106,13 @@ llvm::Error SpatialTagInterferenceBuilder::verify(
             expected->vertexRefs_ == cached.vertexRefs_ &&
             expected->domainVertices_ == cached.domainVertices_ &&
             expected->netDomains_ == cached.netDomains_ &&
-            expected->netSwitchDemands_ == cached.netSwitchDemands_ &&
-            expected->domainVertices_.size() == cached.domainConflicts_.size();
+            expected->netSwitchDemands_ == cached.netSwitchDemands_;
+  if (!cached.hasConflictIndex()) {
+    matches &= cached.domainConflicts_.empty() && cached.conflicts_.empty() &&
+               cached.globalConflicts_.empty();
+    return validateInventoryConflicts(problem, continuity, *expected);
+  }
+  matches &= expected->domainVertices_.size() == cached.domainConflicts_.size();
 
   // Stream each domain in canonical order, and merge the streams to verify
   // the global union and symmetric CSR using only one cursor per domain and

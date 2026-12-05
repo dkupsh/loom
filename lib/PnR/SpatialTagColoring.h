@@ -123,12 +123,17 @@ struct SpatialTagColoringResult final {
   SpatialTagColoringCache cache;
 };
 
+using SpatialTagColoringConflict = llvm::function_ref<bool(
+    SpatialTagColoringVertexIdentity, SpatialTagColoringVertexIdentity)>;
+
 llvm::Expected<SpatialTagColoringResult> colorSpatialTagInterference(
     const SpatialTagColoringProblemView &problem,
     llvm::ArrayRef<SpatialTagColoringVertexIdentity> identities = {},
     const SpatialTagColoringCache *previous = nullptr,
     llvm::function_ref<bool(PnrIndex domain, PnrIndex lhs, PnrIndex rhs)>
-        domainConflict = nullptr);
+        domainConflict = nullptr,
+    SpatialTagColoringConflict previousInventoryConflict = nullptr,
+    bool retainInventoryCache = false);
 
 } // namespace loom::pnr::detail
 

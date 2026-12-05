@@ -435,9 +435,14 @@ std::optional<std::uint64_t> loom::pnr::spatialSequentialRoutingScratchBound(
   auto persistent = llvm::checkedAddUnsigned(*shared, *baseline);
   if (persistent)
     persistent = llvm::checkedAddUnsigned(*persistent, tagUpdate->liveIndex);
+  if (persistent)
+    persistent =
+        llvm::checkedAddUnsigned(*persistent, tagUpdate->liveInventory);
   if (!replay || !tentative || !persistent || !trialPeak)
     return std::nullopt;
   // Both endpoint label arenas belong to the active query.
+  // The retained compact owner can overlap with a replacement, whose
+  // construction is covered by the tentative workspace.
   return llvm::checkedAddUnsigned(
       *persistent, std::max({*searchPeak, *staged, *replay, *tentative,
                              *topology, attachmentSolveBytes,

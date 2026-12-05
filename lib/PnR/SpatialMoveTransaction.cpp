@@ -1404,10 +1404,9 @@ llvm::Expected<bool> SpatialMoveTransaction::close() {
     closed_ = true;
     return true;
   }
-  // Replay and exact repair share this entry point with ordinary sweeps.
-  // The live tag index on a Sequential restart is sized for hard capacity.
-  if (state_->routeResources_.totalCapacityOveruseRaw() != 0 &&
-      usesSequentialSpatialRouting(state_->problem().config().policy().search))
+  const bool routeCapacityOverused =
+      state_->routeResources_.totalCapacityOveruseRaw() != 0;
+  if (sequentialRouting_ && routeCapacityOverused)
     return llvm::make_error<SpatialPathFinderClosureFailure>(
         SpatialPathFinderClosureFailure::Kind::NonClosure,
         "Sequential route capacity must close before staging Physical Tags");
@@ -1421,9 +1420,15 @@ llvm::Expected<bool> SpatialMoveTransaction::close() {
   if (!tagReadiness.empty())
     if (llvm::Error error = captureSwitchHandshakeBaseline())
       return error;
+  const bool useTagInventory =
+      routeCapacityOverused &&
+      usesSequentialSpatialRouting(
+          state_->problem().config().policy().search) &&
+      !state_->problem().routing().tagContinuity().matchDomains().empty();
   auto tagBatchChanges = state_->tagAssignments_.stageRouteUpdates(
-      state_->routeTrees_, scratch_->routeTransactions_, scratch_->touchedRoutes_,
-      physicalTagValueUpdates_, scratch_->tagScratch_, tagReadiness);
+      state_->routeTrees_, scratch_->routeTransactions_,
+      scratch_->touchedRoutes_, physicalTagValueUpdates_, scratch_->tagScratch_,
+      tagReadiness, useTagInventory);
   if (!tagBatchChanges)
     return tagBatchChanges.takeError();
   tagBatchChanges_ = *tagBatchChanges;

@@ -314,9 +314,12 @@ makeAtomicRepairParent(const pnr::FrozenSpatialPnrProblemHandle &problem) {
 
 void repairPlacementRouting(
     const pnr::FrozenSpatialPnrProblemHandle &pathFinder,
-    const pnr::FrozenSpatialPnrProblemHandle &sequential) {
-  const auto repair = [](const pnr::FrozenSpatialPnrProblemHandle &problem) {
+    const pnr::FrozenSpatialPnrProblemHandle &sequential,
+    bool expectTransportOveruse = false) {
+  const auto repair = [&](const pnr::FrozenSpatialPnrProblemHandle &problem) {
     auto candidate = makeAtomicRepairParent(problem);
+    if (candidate->routeCapacityOveruse() != 0)
+      fail("atomic repair parent already overuses transport capacity");
     const auto oldPlacement = candidate->computeBinding(0).placement;
     auto stream = pnr::DeterministicPnrRandomStream::create(
         problem->config().policy().determinism.masterSeed, 0,
@@ -325,8 +328,11 @@ void repairPlacementRouting(
     const auto callLimit =
         problem->config().policy().search.exactRepair.maxSolverCalls;
     auto result = take(scratch.repair(*candidate, 0, callLimit, stream));
-    if (result.kind != pnr::SpatialExactRepairResultKind::Repaired ||
-        candidate->atomicCapacityOveruse() != 0 ||
+    if (result.kind != pnr::SpatialExactRepairResultKind::Repaired)
+      fail("atomic repair rejected its placement move: " + result.detail);
+    if ((candidate->routeCapacityOveruse() != 0) != expectTransportOveruse)
+      fail("atomic repair retained unexpected transport capacity usage");
+    if (candidate->atomicCapacityOveruse() != 0 ||
         candidate->computeBinding(0).placement == oldPlacement ||
         result.endpointExpansions == 0 || result.negotiationIterations != 0)
       fail("atomic repair did not move and reroute the realization");
@@ -341,12 +347,33 @@ void repairPlacementRouting(
   };
   const auto &expectedBinding = expected->computeBinding(0);
   const auto &actualBinding = actual->computeBinding(0);
+  const auto actualSnapshot = take(actual->snapshot());
+  auto replayed = take(pnr::SpatialCandidateState::materialize(actualSnapshot));
   if (actualBinding.placement != expectedBinding.placement ||
       actualBinding.instructionContext != expectedBinding.instructionContext ||
+      actual->routeCapacityOveruse() != expected->routeCapacityOveruse() ||
+      replayed->routeCapacityOveruse() != actual->routeCapacityOveruse() ||
       work(actualWork) != work(expectedWork))
     fail("atomic repair routing selection changed the placement or work");
+  if (expectTransportOveruse) {
+    pnr::SpatialCandidateScratch scratch;
+    requireSuccess(scratch.prepare(*sequential));
+    auto move = take(replayed->beginMove(scratch));
+    for (pnr::PnrIndex net = 0;
+         net < sequential->transfers().logicalNets().size(); ++net)
+      requireSuccess(move.ripUpWholeRoute(net));
+    if (!take(move.close()) || replayed->routeCapacityOveruse() != 0)
+      fail("removing the overused routes did not clear transport capacity");
+    move.rollback();
+    requireSuccess(replayed->verify());
+    if (replayed->routeCapacityOveruse() != actual->routeCapacityOveruse())
+      fail("route rollback did not restore the overused candidate");
+  }
   for (auto [net, record] :
        llvm::enumerate(pathFinder->transfers().logicalNets())) {
+    if (!llvm::equal(actual->tagValues(net), expected->tagValues(net)) ||
+        !llvm::equal(actual->tagValues(net), replayed->tagValues(net)))
+      fail("atomic repair routing selection changed the Physical Tags");
     const auto &expectedTree = expected->routeTree(net);
     const auto &actualTree = actual->routeTree(net);
     for (pnr::PnrIndex sink = 0; sink < record.sinkCount; ++sink) {
@@ -588,6 +615,21 @@ void computeBoundaryClosure() {
       freezeAlternative(
           sharedBoundaryDesign.roots().front(), "sequential-capacity-repair",
           take(pnr::projectResolvedSpatialPnrConfigView(firstVerified))));
+  auto sharedInputDesign =
+      buildSharedBoundaryTemporalCapacityFabric(store,
+                                                /*sharedInputSelector=*/true);
+  const auto sequentialConfig =
+      take(pnr::projectResolvedSpatialPnrConfigView(firstVerified));
+  slot.options->initialPlacement = SpatialForceDirectedPlacement{2};
+  slot.options->routing = SpatialPathFinderRouting{};
+  repairPlacementRouting(
+      freezeAlternative(
+          sharedInputDesign.roots().front(), "transport-overuse-repair",
+          take(pnr::projectResolvedSpatialPnrConfigView(firstVerified))),
+      freezeAlternative(sharedInputDesign.roots().front(),
+                        "sequential-transport-overuse-repair",
+                        sequentialConfig),
+      /*expectTransportOveruse=*/true);
 
   auto switchDesign = loom::test::buildTemporalSwitchPackingFabric(store);
   auto switchProblem = freezeAlternative(switchDesign.roots().front(),

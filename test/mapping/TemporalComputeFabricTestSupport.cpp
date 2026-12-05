@@ -38,10 +38,9 @@ enum class TemporalComputeRoutingKind : std::uint8_t {
   FeedbackCycle,
 };
 
-loom::adg::FinalizedFabricDesign
-buildTemporalComputeFabric(const loom::ArtifactStore &store,
-                           TemporalComputeRoutingKind routingKind,
-                           std::uint64_t residentRows = 2) {
+loom::adg::FinalizedFabricDesign buildTemporalComputeFabric(
+    const loom::ArtifactStore &store, TemporalComputeRoutingKind routingKind,
+    std::uint64_t residentRows = 2, bool sharedInputSelector = false) {
   using namespace loom::adg;
 
   DesignBuilder design(store);
@@ -92,6 +91,27 @@ buildTemporalComputeFabric(const loom::ArtifactStore &store,
                              ? sharedInputs[peOrdinal * 5 + input]
                              : take(spatial.input(peOrdinal * 5 + input)));
     if (sharedBoundary && peOrdinal == 1) {
+      if (sharedInputSelector) {
+        // Two unrelated inputs claim the same Spatial selector output
+        // after repair moves compute onto this PE.
+        const std::vector<PortType> plainOutput{bits128};
+        auto left = take(spatial.addBoundary(
+            {peInputs[0]}, BoundarySpec::t2s(tagged128, plainOutput)));
+        auto right = take(spatial.addBoundary(
+            {peInputs[1]}, BoundarySpec::t2s(tagged128, plainOutput)));
+        auto merged = take(spatial.addSwitch(
+            {left[0], right[0]},
+            SwitchSpec::spatial({bits128, bits128}, {bits128}, {{0, 1}})));
+        auto tagged = take(spatial.addBoundary(
+            {merged[0]},
+            BoundarySpec::s2tWithConfiguredTag(bits128, tagged128)));
+        auto demux = take(spatial.addSwitch(
+            {tagged[0]},
+            SwitchSpec::temporal({tagged128}, {tagged128, tagged128},
+                                 {{0}, {0}}, 2, std::nullopt)));
+        peInputs[0] = demux[0];
+        peInputs[1] = demux[1];
+      }
       // Reconverging paths distinguish the atomic repair's PathFinder work
       // from a capacity-constrained sweep after the move to this PE.
       auto split = take(spatial.addSwitch(
@@ -171,9 +191,10 @@ loom::test::buildTemporalCapacityFabric(const ArtifactStore &store) {
 
 loom::adg::FinalizedFabricDesign
 loom::test::buildSharedBoundaryTemporalCapacityFabric(
-    const ArtifactStore &store) {
+    const ArtifactStore &store, bool sharedInputSelector) {
   return buildTemporalComputeFabric(store,
-                                    TemporalComputeRoutingKind::SharedBoundary);
+                                    TemporalComputeRoutingKind::SharedBoundary,
+                                    2, sharedInputSelector);
 }
 
 loom::adg::FinalizedFabricDesign
