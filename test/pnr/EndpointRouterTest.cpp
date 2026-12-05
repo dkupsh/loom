@@ -7,11 +7,28 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <numeric>
 #include <string>
 #include <system_error>
 #include <utility>
 
 using namespace loom::pnr;
+
+namespace loom::pnr {
+
+struct EndpointRouteSearchScratchTestAccess {
+  static void limitCacheRows(EndpointRouteSearchScratch &scratch,
+                             std::size_t rows) {
+    scratch.heuristicCache_.resize(rows);
+  }
+
+  static std::uint64_t
+  builtHeuristicExpansions(const EndpointRouteSearchScratch &scratch) {
+    return scratch.builtHeuristicExpansions_;
+  }
+};
+
+} // namespace loom::pnr
 
 namespace {
 
@@ -309,40 +326,63 @@ void costRangePruningIsNotUnreachable() {
 
   // The chain uses two finite arcs but their sum overflows. Seeding both
   // targets at once would hide that prune because the first target costs
-  // zero. The isolated source makes the lost evidence observable.
+  // zero. The isolated source makes the lost evidence observable, and
+  // isolated targets force the singleton cache to evict rows.
+  constexpr PnrIndex endpointCount = 18;
   const std::array<EndpointRoutingArc, 2> chainArcs{
       {{1, 0, 64, 8}, {2, 1, 64, 8}}};
   const std::array<PnrIndex, 2> chainSources{0, 1};
-  const std::array<PnrIndex, 5> offsets{0, 1, 2, 2, 2};
-  const std::array<PnrIndex, 5> reverseOffsets{0, 0, 1, 2, 2};
+  std::array<PnrIndex, endpointCount + 1> offsets, reverseOffsets;
+  offsets.fill(2);
+  offsets[0] = 0;
+  offsets[1] = 1;
+  reverseOffsets.fill(2);
+  reverseOffsets[0] = 0;
+  reverseOffsets[1] = 0;
+  reverseOffsets[2] = 1;
   const std::array<PnrIndex, 2> reverseArcs{0, 1};
   const std::array<PnrIndex, 2> groups{Fixture::noReplicationGroup,
                                        Fixture::noReplicationGroup};
   const EndpointRoutingGraphView chain{
-      4, chainArcs, chainSources, offsets, reverseOffsets, reverseArcs, groups};
+      endpointCount,  chainArcs,   chainSources, offsets,
+      reverseOffsets, reverseArcs, groups};
   const std::array<PnrIndex, 1> isolated{3};
-  const std::array<PnrIndex, 2> chainTargets{1, 2};
+  std::array<PnrIndex, 16> chainTargets{1, 2};
+  std::iota(chainTargets.begin() + 2, chainTargets.end(), PnrIndex{4});
+  std::array<PnrIndex, chainTargets.size()> chainRanks;
+  std::iota(chainRanks.begin(), chainRanks.end(), PnrIndex{0});
   const std::array<RouteCost, 2> chainCosts{maxFiniteRouteCost, 1};
   auto chainRequest =
-      request(fixture, isolated, sourceGroups, chainTargets, bothRanks, 1, 64,
+      request(fixture, isolated, sourceGroups, chainTargets, chainRanks, 1, 64,
               &lowerBoundRevisionOwner, &currentRevisionOwner);
   chainRequest.lowerBoundArcCosts = chainCosts;
   chainRequest.currentArcCosts = chainCosts;
-  EndpointRouteSearchScratch unmetered, metered;
-  requireSuccess(__func__, unmetered.prepare(chain));
-  expectFailure(__func__, unmetered.search(chainRequest), exhausted);
-  std::uint64_t credit = 8;
-  requireSuccess(
-      __func__,
-      metered.prepare(
-          chain,
-          SpatialPnrWorkLedgerView{}.withEndpointExpansionBudget(credit)));
-  expectFailure(__func__, metered.search(chainRequest), exhausted);
-  if (credit != 4)
-    fail(__func__, "cold composition did not charge both singleton walks");
-  expectFailure(__func__, metered.search(chainRequest), exhausted);
-  if (credit != 0 || metered.heuristicCacheHitCount() != 1)
-    fail(__func__, "cached composition changed its route-expansion charge");
+  constexpr std::uint64_t expectedExpansions = 18;
+  for (bool hasBudget : {false, true}) {
+    for (bool evictsSingletons : {false, true}) {
+      EndpointRouteSearchScratch cache;
+      std::uint64_t credit = 2 * expectedExpansions;
+      SpatialPnrWorkLedgerView ledger;
+      if (hasBudget)
+        ledger = ledger.withEndpointExpansionBudget(credit);
+      requireSuccess(__func__, cache.prepare(chain, ledger));
+      if (evictsSingletons)
+        EndpointRouteSearchScratchTestAccess::limitCacheRows(cache, 2);
+      expectFailure(__func__, cache.search(chainRequest), exhausted);
+      if (cache.heuristicBuildCount() != chainTargets.size() ||
+          cache.heuristicComposeCount() != 1 ||
+          (cache.heuristicCacheEvictionCount() != 0) != evictsSingletons)
+        fail(__func__, "composition did not exercise the requested cache");
+      if (EndpointRouteSearchScratchTestAccess::builtHeuristicExpansions(
+              cache) != expectedExpansions ||
+          cache.endpointExpansionCount() != 0 ||
+          (hasBudget && credit != expectedExpansions))
+        fail(__func__, "cache capacity changed the route-expansion charge");
+      expectFailure(__func__, cache.search(chainRequest), exhausted);
+      if (cache.heuristicCacheHitCount() != 1 || (hasBudget && credit != 0))
+        fail(__func__, "cached composition changed its route-expansion charge");
+    }
+  }
 }
 
 void timingAwareArrivalAndBoundary() {

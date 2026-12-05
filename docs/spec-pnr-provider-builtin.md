@@ -612,9 +612,11 @@ in the forward search or in its heuristic, including a cached or composed
 heuristic row that dropped one when it was built, therefore returns the
 typed `CostRangeExhausted` failure rather than `Unreachable`, and the net
 router reports that route as `NonClosure`. Only a search that dropped
-nothing and reaches no target is `Unreachable`. System routing, which
-shares the endpoint search, treats `CostRangeExhausted` as a semantic work
-limit in Actions and initialization, never as proof that no route exists;
+nothing and reaches no target is `Unreachable`. For composed heuristics,
+classification and cost-range evidence are independent of singleton-cache
+capacity. System routing, which shares the endpoint search, treats
+`CostRangeExhausted` as a semantic work limit in Actions and initialization,
+never as proof that no route exists;
 System config descriptor `loom.system_pnr.config.8.7` covers that outcome.
 
 The route cost owner validates the arc cost arrays it publishes at every

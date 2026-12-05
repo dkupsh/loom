@@ -238,6 +238,7 @@ public:
                        std::uint64_t endpointExpansionLimit);
 
 private:
+  friend struct EndpointRouteSearchScratchTestAccess;
   friend class SpatialNetRouterScratch;
 
   void restoreExpansionCount(std::uint64_t count) {
@@ -295,9 +296,9 @@ private:
   /// Composes the multi-target heuristic as the elementwise minimum of
   /// cached singleton-target rows: the reverse shortest distance to a target
   /// set is exactly the minimum of the singleton distances, so composition
-  /// reproduces buildHeuristic() value for value. Builds and caches missing
-  /// singleton rows first; returns false when the request is outside the
-  /// composition bounds or a singleton row could not be retained.
+  /// reproduces buildHeuristic() value for value. Builds missing singleton
+  /// rows and accumulates their evidence and logical charge even if the cache
+  /// cannot retain all rows. Returns false when composition does not apply.
   llvm::Expected<bool>
   composeHeuristicFromSingletons(const EndpointRouteSearchRequest &request);
   llvm::Expected<EndpointRouteSearchResult>
