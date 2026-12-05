@@ -612,55 +612,30 @@ struct DomainConflictCursor final {
   }
 };
 
-// A forward range lets vector append a domain's pairs in one insertion
-// directly from its packed triangle.
-class PackedDomainPairIterator final
-    : public llvm::iterator_facade_base<PackedDomainPairIterator,
-                                        std::forward_iterator_tag,
-                                        const SpatialTagConflictPair> {
-public:
-  PackedDomainPairIterator() = default;
-  PackedDomainPairIterator(llvm::ArrayRef<SpatialTagVertexRef> members,
-                           llvm::ArrayRef<std::uint64_t> words)
-      : members_(members), words_(words) {
-    ++*this;
-  }
+struct PackedDomainPairCursor final {
+  llvm::ArrayRef<SpatialTagVertexRef> members;
+  llvm::ArrayRef<std::uint64_t> words;
+  std::size_t left = 0;
+  std::size_t right = 1;
+  std::size_t bit = 0;
+  SpatialTagConflictPair pair;
 
-  const SpatialTagConflictPair &operator*() const { return pair_; }
-
-  PackedDomainPairIterator &operator++() {
-    while (left_ + 1 < members_.size() && bit_ / 64 < words_.size()) {
-      const auto lhs = left_;
-      const auto rhs = right_;
-      if (++right_ == members_.size()) {
-        ++left_;
-        right_ = left_ + 1;
+  bool advance() {
+    while (left + 1 < members.size() && bit / 64 < words.size()) {
+      const auto lhs = left;
+      const auto rhs = right;
+      if (++right == members.size()) {
+        ++left;
+        right = left + 1;
       }
-      const auto current = bit_++;
-      if ((words_[current / 64] >> (current % 64)) & 1) {
-        pair_ = {members_[lhs], members_[rhs]};
-        atEnd_ = false;
-        return *this;
+      const auto current = bit++;
+      if ((words[current / 64] >> (current % 64)) & 1) {
+        pair = {members[lhs], members[rhs]};
+        return true;
       }
     }
-    atEnd_ = true;
-    return *this;
+    return false;
   }
-
-  bool operator==(const PackedDomainPairIterator &other) const {
-    if (atEnd_ || other.atEnd_)
-      return atEnd_ == other.atEnd_;
-    return bit_ == other.bit_ && words_.data() == other.words_.data();
-  }
-
-private:
-  llvm::ArrayRef<SpatialTagVertexRef> members_;
-  llvm::ArrayRef<std::uint64_t> words_;
-  SpatialTagConflictPair pair_;
-  std::size_t left_ = 0;
-  std::size_t right_ = 1;
-  std::size_t bit_ = 0;
-  bool atEnd_ = true;
 };
 
 } // namespace
@@ -829,13 +804,21 @@ struct loom::pnr::detail::SpatialTagInterferenceBuilder final {
     auto &pairs = result.globalConflicts_;
     pairs.clear();
     if (appendBeforeDeduplication) {
-      // The original search admission reads the capacity resulting from
-      // appending each domain's full range before deduplicating.
-      for (auto [domain, words] : llvm::enumerate(result.domainConflicts_))
-        pairs.insert(
-            pairs.end(),
-            PackedDomainPairIterator(result.domainVertices_[domain], words),
-            PackedDomainPairIterator());
+      // Append each full domain before deduplicating. Insert the exact
+      // range size in one operation, then decode directly into those slots.
+      for (auto [domain, words] : llvm::enumerate(result.domainConflicts_)) {
+        std::size_t count = 0;
+        for (const auto word : words)
+          count += llvm::popcount(word);
+        const auto begin = pairs.size();
+        pairs.insert(pairs.end(), count, SpatialTagConflictPair{});
+        auto out = pairs.begin() + begin;
+        PackedDomainPairCursor cursor{
+            result.domainVertices_[domain], words, 0, 1, 0, {}};
+        while (cursor.advance())
+          *out++ = cursor.pair;
+        assert(out == pairs.end());
+      }
       llvm::sort(pairs);
       pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
       return;
@@ -844,24 +827,24 @@ struct loom::pnr::detail::SpatialTagInterferenceBuilder final {
     // Merge canonical domain streams so a pair shared by several domains
     // occupies one slot even while assembling the union.
     const auto later = [](const auto &lhs, const auto &rhs) {
-      return *rhs < *lhs;
+      return rhs.pair < lhs.pair;
     };
-    std::vector<PackedDomainPairIterator> pending;
+    std::vector<PackedDomainPairCursor> pending;
     pending.reserve(result.domainConflicts_.size());
-    const PackedDomainPairIterator end;
     for (auto [domain, words] : llvm::enumerate(result.domainConflicts_)) {
-      PackedDomainPairIterator first(result.domainVertices_[domain], words);
-      if (first != end)
-        pending.push_back(first);
+      PackedDomainPairCursor cursor{
+          result.domainVertices_[domain], words, 0, 1, 0, {}};
+      if (cursor.advance())
+        pending.push_back(cursor);
     }
     std::priority_queue queue(later, std::move(pending));
     while (!queue.empty()) {
-      auto current = queue.top();
+      auto cursor = queue.top();
       queue.pop();
-      if (pairs.empty() || !(pairs.back() == *current))
-        pairs.push_back(*current);
-      if (++current != end)
-        queue.push(current);
+      if (pairs.empty() || !(pairs.back() == cursor.pair))
+        pairs.push_back(cursor.pair);
+      if (cursor.advance())
+        queue.push(cursor);
     }
   }
 
