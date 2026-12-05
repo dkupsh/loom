@@ -24,7 +24,8 @@ std::int32_t potential(std::uint64_t anchors, std::uint64_t unplaced,
                        const CorrectionViolationCounts &violations);
 double shapingReward(std::int32_t previous, std::int32_t next);
 double endingReward(const CorrectionRational &saturation, bool feasible,
-                    std::int32_t previous);
+                    std::int32_t previous, std::uint64_t anchors,
+                    std::uint64_t firstFeasibleStep);
 
 } // namespace loom::pnr::correction_detail
 

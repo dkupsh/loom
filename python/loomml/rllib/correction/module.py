@@ -11,6 +11,7 @@ from ray.rllib.core.rl_module.torch import TorchRLModule
 from ray.rllib.utils.spaces.ragged import RaggedBatch
 
 from loomml._core import correction as native
+from loomml.env.correction import CLOCK, contract_observation
 
 from .actor import (
     OPERATION_TABLE_FILENAME,
@@ -22,7 +23,7 @@ from .actor import (
 from .distribution import CANDIDATE_SET, CorrectionActionDistribution, action_inputs
 from .outcome_targets import OUTCOME_PRIORS, _OutcomePriors
 from .training_compile import training_backend, training_settings
-from .value import OutcomeHeads, ScalarCritic, pool_nodes
+from .value import OutcomeHeads, ScalarCritic
 
 
 # The environment and archive use different spellings for the same columns.
@@ -91,9 +92,10 @@ def _candidate_union(candidates, anchors):
 
 
 def _native_candidates(observations, anchors):
+    columns = contract_observation(observations)
     sets = [
         native.candidate_set(
-            {key: column[row].numpy() for key, column in observations.items()}, anchor
+            {key: column[row].numpy() for key, column in columns.items()}, anchor
         )
         for row, anchor in enumerate(anchors.tolist())
     ]
@@ -123,7 +125,8 @@ def act(actor, critic, observations, generator=None):
     default generator when it is None.
     """
     device = actor.core.logit_scale_unconstrained.device
-    graphs, encoding = encode_batch(actor, _to_device(observations, device))
+    device_observations = _to_device(observations, device)
+    graphs, encoding = encode_batch(actor, device_observations)
 
     def score_values(anchors):
         candidates = _native_candidates(observations, anchors)
@@ -143,7 +146,10 @@ def act(actor, critic, observations, generator=None):
         Columns.ACTIONS: actions,
         Columns.ACTION_LOGP: logp,
         Columns.ACTION_DIST_INPUTS: logits,
-        Columns.VF_PREDS: critic(pool_nodes(graphs, encoding.nodes)).cpu(),
+        Columns.VF_PREDS: critic(
+            encoding.context[:, :actor.core.encoder.pool_width],
+            device_observations["global"], device_observations[CLOCK],
+        ).cpu(),
     }
 
 
@@ -166,10 +172,11 @@ class CorrectionRLModule(TorchRLModule, ValueFunctionAPI, InferenceOnlyAPI):
     def setup(self):
         table = Path(__file__).with_name(OPERATION_TABLE_FILENAME)
         self.actor = CorrectionActor(table)
+        pool_width = self.actor.core.encoder.pool_width
         # A runner's critic weights always arrive by weight sync. Its
         # initialization leaves the runner's seeded sampling stream unchanged.
         with torch.random.fork_rng(devices=[]) if self.inference_only else nullcontext():
-            self.critic = ScalarCritic()
+            self.critic = ScalarCritic(pool_width)
         if self.inference_only:
             return
         config = self.model_config
@@ -178,7 +185,7 @@ class CorrectionRLModule(TorchRLModule, ValueFunctionAPI, InferenceOnlyAPI):
             raise CorrectionTrainingConfigError(
                 "correction training requires outcome_priors_from_manifest(Train manifest)"
             )
-        self.outcomes = OutcomeHeads(priors)
+        self.outcomes = OutcomeHeads(priors, pool_width)
 
     def compile(self, compile_config):
         """Compile the training forward's tensor computation for a learner.
@@ -214,11 +221,12 @@ class CorrectionRLModule(TorchRLModule, ValueFunctionAPI, InferenceOnlyAPI):
             raise ValueError(f"missing correction inference weights: {missing}")
 
     def compute_values(self, batch, embeddings=None):
+        observations = batch[Columns.OBS]
         if embeddings is None:
             with torch.no_grad():
-                graphs, encoding = encode_batch(self.actor, batch[Columns.OBS])
-                embeddings = pool_nodes(graphs, encoding.nodes)
-        return self.critic(embeddings)
+                _, encoding = encode_batch(self.actor, observations)
+                embeddings = encoding.context[:, :self.actor.core.encoder.pool_width]
+        return self.critic(embeddings, observations["global"], observations[CLOCK])
 
     def get_inference_action_dist_cls(self):
         return CorrectionActionDistribution
@@ -250,5 +258,5 @@ class CorrectionRLModule(TorchRLModule, ValueFunctionAPI, InferenceOnlyAPI):
         )
         return {
             Columns.ACTION_DIST_INPUTS: logits,
-            Columns.EMBEDDINGS: pool_nodes(graphs, encoding.nodes),
+            Columns.EMBEDDINGS: encoding.context[:, :self.actor.core.encoder.pool_width],
         }

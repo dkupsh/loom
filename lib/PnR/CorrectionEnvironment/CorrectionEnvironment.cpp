@@ -9,6 +9,7 @@
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/SHA256.h"
 
+#include <cmath>
 #include <limits>
 
 namespace loom::pnr {
@@ -200,11 +201,26 @@ struct CorrectionEnvironment::Episode final {
   explicit Episode(const CorrectionCorpus::Entry &root)
       : root(root), run(restartOrdinal(root.identity.recipe)) {}
 
+  void updateClock(CorrectionEnvironmentClock &clock) {
+    const auto steps = run.decisions().size();
+    if (!firstFeasibleStep && run.hasFeasibleIncumbent())
+      firstFeasibleStep = steps;
+    const auto *policy = run.candidate().problem().config().policy()
+                             .search.correctionPolicy();
+    const auto logCount = [](std::uint64_t count) {
+      return static_cast<float>(std::log1p(static_cast<long double>(count)));
+    };
+    clock = {logCount(steps), logCount(run.stepLimit() - steps),
+             logCount(policy->noProgressStepLimit - run.nonImprovingSteps()),
+             logCount(firstFeasibleStep.value_or(0))};
+  }
+
   const CorrectionCorpus::Entry &root;
   SpatialPnrGenerationAccounting accounting;
   SpatialCorrectionRun run;
   std::vector<dse::ObjectiveWideValue> infeasibleAnchors;
   std::int32_t phi = 0;
+  std::optional<std::uint64_t> firstFeasibleStep;
   bool active = true;
 };
 
@@ -316,9 +332,10 @@ CorrectionEnvironment::reset(std::optional<CorrectionFileSha256> overrideRoot) {
   llvm::append_range(episode->infeasibleAnchors,
                      root.prepared->record_.qualityAnchor);
   observation_ = buildCorrectionObservation(run);
+  episode->updateClock(clock_);
   episode_ = std::move(episode);
   ++nextEpisode_.localEpisodeIndex;
-  return CorrectionResetResult{&observation_, {root.identity}};
+  return CorrectionResetResult{&observation_, &clock_, {root.identity}};
 }
 
 const CorrectionObservation *CorrectionEnvironment::activeObservation() const {
@@ -346,6 +363,7 @@ CorrectionEnvironment::step(SpatialCorrectionAction action) {
         Failure::OwnerInternal, "uncontrolled correction step was interrupted",
         Owner::Correction);
   }
+  episode.updateClock(clock_);
   const auto ending = run.statistics().ending;
   const bool committed =
       transition->outcome == SpatialCorrectionProbeOutcome::Committed;
@@ -368,10 +386,8 @@ CorrectionEnvironment::step(SpatialCorrectionAction action) {
       reward = shapingReward(episode.phi, next);
       episode.phi = next;
       observation_ = buildCorrectionObservation(run);
-    } else {
-      updateCorrectionObservationCounters(observation_, run);
     }
-    return CorrectionStepResult{&observation_, reward, false, false,
+    return CorrectionStepResult{&observation_, &clock_, reward, false, false,
                                 std::move(info)};
   }
 
@@ -411,12 +427,14 @@ CorrectionEnvironment::step(SpatialCorrectionAction action) {
   auto saturation = nestedSaturation(*values, anchors);
   if (!saturation)
     return saturation.takeError();
-  const auto reward = endingReward(*saturation, feasible, episode.phi);
+  const auto reward =
+      endingReward(*saturation, feasible, episode.phi, run.anchors().size(),
+                   episode.firstFeasibleStep.value_or(run.decisions().size()));
   observation_ = buildCorrectionObservation(run, *outcome);
   info.terminal.emplace(CorrectionTerminalInfo{
       std::move(*objective), *violations,
       feasible ? std::optional(saturation->binary64()) : std::nullopt});
-  return CorrectionStepResult{&observation_, reward, true, false,
+  return CorrectionStepResult{&observation_, &clock_, reward, true, false,
                               std::move(info)};
 }
 

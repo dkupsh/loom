@@ -33,6 +33,7 @@ from loomml._core import corpus as native
 from loomml._core import correction as core
 from loomml._core.correction import ArtifactRootReference, ArtifactStore, ConfigBytes
 from loomml._core.correction import EnvironmentView, ProblemRef
+from loomml.env.correction import contract_observation
 from loomml.real_inventory import RealFailure, StaleRealInventory
 
 from . import _corpus_codec as codec
@@ -405,7 +406,9 @@ def _rollout_action(observation, step):
     anchors = int(np.count_nonzero(observation["node_movable"] == 1))
     for offset in range(anchors):
         anchor = (step + offset) % anchors
-        supported = np.flatnonzero(core.candidate_set(observation, anchor)["supported"])
+        supported = np.flatnonzero(
+            core.candidate_set(contract_observation(observation), anchor)["supported"]
+        )
         if supported.size:
             return anchor, int(supported[(7 * step) % supported.size])
     return None

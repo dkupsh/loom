@@ -108,7 +108,7 @@ static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
 struct CorrectionObservation final {
   CorrectionNodeColumns nodes;
   CorrectionArcColumns arcs;
-  std::array<float, 43> global{};
+  std::array<float, 41> global{};
   /// One byte-aligned row per occurrence, low bit first by class ordinal.
   std::vector<std::uint8_t> classSupport;
   CorrectionDomainExclusions domainExclusions;

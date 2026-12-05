@@ -26,13 +26,18 @@ from correction_actor_joint import _batch, actor_cases, correction_manifest
 from loomml._core import correction as native
 from loomml.env.correction import (
     ACTION_SPACE,
+    CLOCK,
     OBSERVATION_SPACE,
     QUALITY_TARGET,
     QUALITY_TARGET_PRESENT,
     VIOLATIONS,
 )
-from loomml.rllib.correction.actor import GraphUnion, script_actor
-from loomml.rllib.correction.module import CorrectionRLModule, CorrectionTrainingConfigError
+from loomml.rllib.correction.actor import script_actor
+from loomml.rllib.correction.module import (
+    CorrectionRLModule,
+    CorrectionTrainingConfigError,
+    encode_batch,
+)
 from loomml.rllib.correction.outcome_targets import (
     COUNT_CHANNELS,
     OUTCOME_PRIORS,
@@ -40,25 +45,7 @@ from loomml.rllib.correction.outcome_targets import (
     AddCorrectionOutcomeTargets,
     outcome_priors_from_manifest,
 )
-from loomml.rllib.correction.value import pool_nodes
 from loomml.train.corpus import Split
-
-
-def check_pooling():
-    owners = torch.tensor([0, 0, 2])
-    offsets = torch.tensor([0, 2, 2, 3])
-    graphs = GraphUnion({}, owners, offsets, owners[:0], torch.zeros_like(offsets))
-    nodes = torch.tensor([[-4., 2.], [-2., 6.], [8., -9.]], requires_grad=True)
-    expected = torch.tensor([
-        [-3., 4., -6. / 2**0.5, 8. / 2**0.5, -2., 6.],
-        [0., 0., 0., 0., 0., 0.],
-        [8., -9., 8., -9., 8., -9.],
-    ])
-    pooled = pool_nodes(graphs, nodes)
-    torch.testing.assert_close(pooled, expected)
-    torch.testing.assert_close(pool_nodes(graphs, nodes[[1, 0, 2]]), expected)
-    pooled.sum().backward()
-    assert nodes.grad.isfinite().all()
 
 
 def check_priors():
@@ -124,6 +111,9 @@ def check_setup(priors):
 
 
 def check_heads(module, batch, priors):
+    obs = batch[Columns.OBS]
+    globals_, clock = obs["global"], obs[CLOCK]
+    encoder = module.actor.core.encoder
     acting = module.forward_exploration(batch)
     # The acting forward records the learner's value of each observation.
     torch.testing.assert_close(acting[Columns.VF_PREDS], module.compute_values(batch))
@@ -140,28 +130,42 @@ def check_heads(module, batch, priors):
     assert all(p.grad is None for p in module.outcomes.parameters())
 
     outcome_heads = module.outcomes.heads
-    normalizers = [module.critic.network[0], *(head[0] for head in outcome_heads.values())]
+    heads = (module.critic.network, *outcome_heads.values())
+    normalizers = [head.pool_norm for head in heads]
     assert len({id(norm.weight) for norm in normalizers}) == len(normalizers)
-    predictions = module.outcomes(pooled).predictions
+    assert pooled.shape == (2, encoder.pool_width)
+    predictions = module.outcomes(pooled, globals_, clock).predictions
     for channel, (count, _) in zip(COUNT_CHANNELS, priors.counts):
         name = channel.value
         head = outcome_heads[name]
-        assert head[-1].weight.count_nonzero() == 0
+        assert head.readout.weight.count_nonzero() == 0
         torch.testing.assert_close(predictions[name][:, 0], torch.full((2,), count))
         probability = {"overuse": 0.001, "other": 0.5, "unrouted": 0.999}[name]
         torch.testing.assert_close(predictions[name][:, 1].sigmoid(),
                                    torch.full((2,), probability))
-    assert outcome_heads["quality"][-1].weight.count_nonzero() == 0
+    assert outcome_heads["quality"].readout.weight.count_nonzero() == 0
     torch.testing.assert_close(predictions["quality"], torch.full((2,), 0.5))
 
     # Start the readouts away from zero so a missing detach would reach
     # the encoder. Each head can also supply its own explicit channel.
     with torch.no_grad():
         for head in outcome_heads.values():
-            head[-1].weight.normal_()
+            head.readout.weight.normal_()
+        alternate = {**obs, "global": 1 - globals_, CLOCK: clock + 1}
+        _, encoding = encode_batch(module.actor, alternate)
+        torch.testing.assert_close(encoding.context[:, :encoder.pool_width], pooled, rtol=0, atol=0)
+        assert all(head.state_projection.weight.count_nonzero() == 0 for head in heads)
+        torch.testing.assert_close(
+            module.compute_values({Columns.OBS: alternate}), values, rtol=0, atol=0,
+        )
+        torch.testing.assert_close(
+            module.outcomes(pooled, globals_, clock).predictions,
+            module.outcomes(pooled, alternate["global"], alternate[CLOCK]).predictions,
+            rtol=0, atol=0,
+        )
     for name, head in outcome_heads.items():
         module.zero_grad(set_to_none=True)
-        leaf, predictions = module.outcomes(pooled)
+        leaf, predictions = module.outcomes(pooled, globals_, clock)
         assert leaf.is_leaf and leaf.requires_grad
         predictions[name].sum().backward()
         assert leaf.grad is not None and leaf.grad.count_nonzero()
@@ -172,7 +176,10 @@ def check_heads(module, batch, priors):
                 assert all(p.grad is None for p in unrelated.parameters())
         torch.autograd.backward(pooled, leaf.grad, retain_graph=True)
         assert any(p.grad is not None and p.grad.count_nonzero()
-                   for p in module.actor.core.encoder.parameters())
+                   for p in encoder.embedding.parameters())
+        for isolated in (encoder.global_projection, module.actor.core.context_norm):
+            assert all(p.grad is None or not p.grad.count_nonzero()
+                       for p in isolated.parameters())
 
 
 def episode(observation, steps, counts, quality, **kwargs):
@@ -260,10 +267,10 @@ def check_targets_and_gae(module, observations):
     baseline = estimate(recorded)
     with torch.no_grad():
         for head in gae_module.outcomes.heads.values():
-            head[-1].bias.add_(50)
+            head.readout.bias.add_(50)
     assert torch.equal(record(), recorded)
     with torch.no_grad():
-        gae_module.critic.network[-1].bias.add_(50)
+        gae_module.critic.network.readout.bias.add_(50)
     # GAE reads the recorded values, not the learner's critic after acting.
     torch.testing.assert_close(estimate(recorded), baseline, rtol=0, atol=0)
     assert not torch.equal(estimate(record())[0], baseline[0])
@@ -333,7 +340,6 @@ def check_export(module):
 
 
 torch.manual_seed(29)
-check_pooling()
 priors = check_priors()
 module = check_setup(priors)
 observations = actor_cases()

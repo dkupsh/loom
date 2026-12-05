@@ -8,7 +8,7 @@
 namespace loom::pnr {
 
 inline constexpr llvm::StringLiteral correctionEnvironmentDescriptor =
-    "loom.ml.correction_environment 1.0";
+    "loom.ml.correction_environment 2.0";
 
 enum class CorrectionEnvironmentFailure : std::uint8_t {
   MalformedView,

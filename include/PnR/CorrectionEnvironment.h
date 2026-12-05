@@ -164,13 +164,18 @@ struct CorrectionStepInfo final {
   std::optional<CorrectionTerminalInfo> terminal;
 };
 
+/// Logged decision counts for the training value heads.
+using CorrectionEnvironmentClock = std::array<float, 4>;
+
 struct CorrectionResetResult final {
   const CorrectionObservation *observation;
+  const CorrectionEnvironmentClock *clock;
   CorrectionResetInfo info;
 };
 
 struct CorrectionStepResult final {
   const CorrectionObservation *observation;
+  const CorrectionEnvironmentClock *clock;
   double reward;
   bool terminated;
   bool truncated;
@@ -220,6 +225,7 @@ private:
   std::unique_ptr<Episode> episode_;
   CorrectionResetStatistics statistics_;
   CorrectionObservation observation_;
+  CorrectionEnvironmentClock clock_{};
 };
 
 } // namespace loom::pnr

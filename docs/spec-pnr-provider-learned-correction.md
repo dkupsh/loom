@@ -80,7 +80,7 @@ The resolver emits every value explicitly. Under this stage, the Spatial
 invocation takes exactly one more exact input, as
 [Spatial PnR](spec-pnr.md#spatial-pnr) defines: a policy bundle `P` for
 inference, or a decision trace `Q` for replay. This descriptor accepts exactly
-the Mapping-provider-policy contract `("loom.pnr.correction_policy", 1.0, 0)`
+the Mapping-provider-policy contract `("loom.pnr.correction_policy", 2.0, 0)`
 for `P`.
 
 Bundle cardinality and this descriptor's contract acceptance are checked

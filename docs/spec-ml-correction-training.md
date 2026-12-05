@@ -607,12 +607,25 @@ encoder:
   quality targets across the learners leaves the quality head's optimizer
   state and weights untouched.
 
-The pooled embedding concatenates the mean, the sum divided by the square
-root of the row count, and the elementwise maximum over a graph's encoded
-node rows. Each reduction gives a zero vector for an empty graph. Each head
-has its own affine layer norm over the concatenation, one hidden layer at
-encoder width with GELU, and a readout. Pooling is invariant to node order,
-and the layer norm normalizes the head's input scale.
+The value heads share the raw typed pool from the final normalized node
+states. It is the first `encoder.pool_width` features of the encoder context
+and is independent of the global row when the node and arc inputs are fixed.
+Each head applies its own affine LayerNorm to the detached pool and projects
+it to the encoder width. The head adds a bias-free, zero-initialized
+projection of its state features before GELU and the readout. State features
+are used at their raw scale.
+
+The critic's state projection reads the 41 global features followed by the
+four environment clock columns. Each outcome head's state projection reads
+the feasible-incumbent flag and the two logged remaining counts from the
+clock. The node features and incumbent flag can carry violation information
+to those heads. Raising the budget extends the range of the clock features
+and the value heads refit within training.
+
+The acting forward and `compute_values` use the same critic inputs.
+`Columns.EMBEDDINGS` carries the raw typed pool, and `compute_values` reads
+the row-aligned global and clock columns even when PPO provides that pool.
+The learner passes the same row-aligned inputs to the outcome heads.
 
 Each outcome readout starts with zero weights and a bias set from the
 target's prior. A count head's priors are the means, over the admitted Train
@@ -632,10 +645,13 @@ replaces it, so a seeded runner samples the same actions as without it.
 
 The actor, encoder, and scalar critic train through RLlib's PPO loss, the
 **main channel**. Each outcome head's own parameters train only on its own
-loss. The outcome heads read a detached leaf of the pooled embedding. The
-training forward exposes the original differentiable embedding, so the
+loss. The critic detaches the raw typed pool at its boundary. The outcome
+heads share a detached, differentiable leaf of the pool. The training
+forward exposes the original differentiable pool, so the
 learner can propagate each loss's gradient on the leaf into the shared
-encoder separately. Each **outcome channel** has a priority and budget.
+encoder separately. This path reaches the node encoder and leaves the
+actor's global projection and context LayerNorm untouched. Each **outcome
+channel** has a priority and budget.
 For distributed PPO, each outcome gradient is reduced across the learner
 ranks before projection. Each loss is normalized by the global count of
 valid transitions with a target for that head. PPO row weighting wraps
@@ -677,7 +693,7 @@ A tensor contributes zero if any dot product is negative or its sign cannot
 be certified as nonnegative.
 
 The outcome heads' own parameters, and the actor hardware head's
-anchor-conditioned terms (the bilinear term and `PairResidual`), each form an
+compatibility terms (the anchor and context queries, key, and `PairResidual`), each form an
 optimizer parameter group at 10 times the scheduled learning rate. At the
 base rate they stay near their initialization. Every other parameter uses
 the scheduled rate. The learner applies the multipliers when RLlib sets the
@@ -972,12 +988,25 @@ memory. A learner process spends about one and a half minutes compiling.
   output layer start at zero.
 * Exchange gates start at one, so each branch starts silent but receives
   gradient.
+* The hardware anchor query's weight and bias, the hardware context query's
+  weight, and the hardware MLP's readout weight and bias start at zero. The
+  key and hidden layers use their default initialization. Every supported
+  hardware logit starts at exactly zero and every masked logit at negative
+  infinity, giving a uniform factor over the supported values.
 * The actor's raw scale parameter starts at zero, which the
   [policy's sigmoid parameterization](spec-ml-correction-policy.md#recipe)
   maps to the midpoint of `[1, 8]`.
-* Outcome readouts start at their priors, as above.
+* Value-head state projections start at zero. Outcome readouts start at
+  their priors, as above.
 * All other tensors use the framework's default initialization under the run
   seed.
+
+On a two-candidate domain with distinct keys and hardware MLP hidden rows,
+and nonzero anchor and normalized context rows, the chosen-action negative
+log-probability gives finite, nonzero first gradients to both query weights,
+the anchor query bias, and the hardware MLP readout weight. The hardware
+MLP and `PairResidual` readout biases add a constant to both logits, so their
+contributions cancel in exact arithmetic.
 
 ## Sampling
 

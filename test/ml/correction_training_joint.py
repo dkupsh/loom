@@ -39,7 +39,7 @@ from torch.nn import functional as F
 from correction_actor_joint import actor_cases
 from correction_learner_joint import recipe, sample_episode
 from correction_sampling_joint import UnpicklableFilter
-from loomml.env.correction import ACTION_SPACE, OBSERVATION_SPACE, QUALITY_TARGET_PRESENT
+from loomml.env.correction import ACTION_SPACE, CLOCK, OBSERVATION_SPACE, QUALITY_TARGET_PRESENT
 from loomml.rllib.correction.connectors import ACTING_WEIGHTS, EpisodeShortageError
 from loomml.rllib.correction.diagnostics import STALE_EPISODES
 from loomml.rllib.correction.gradient_channels import OUTCOME_CHANNELS
@@ -88,7 +88,8 @@ def _reference_gradients(learner, module_id, batch, *, count_weight=1, quality_w
         strict=True,
     ))
     pooled = fwd_out[Columns.EMBEDDINGS]
-    leaf, predictions = module.outcomes(pooled)
+    observations = batch[Columns.OBS]
+    leaf, predictions = module.outcomes(pooled, observations["global"], observations[CLOCK])
     targets = batch[OUTCOME_TARGETS]
     raw_channels = {}
     outcome_losses = []
@@ -259,7 +260,7 @@ def _install_audit(learner):
         # A fresh zero-weight readout would make the first encoder gradient
         # trivially zero even if its reduction used the wrong denominator.
         for head in module.outcomes.heads.values():
-            weight = head[-1].weight
+            weight = head.readout.weight
             weight.copy_(torch.linspace(-0.1, 0.1, weight.numel()).reshape_as(weight))
     learner.reference_audit = _LearnerAudit(learner)
 

@@ -2195,7 +2195,7 @@ The root-complete adapter and the direct constrained Spatial provider each
 declare one static input slot,
 `policy_bundle: ZeroOrOne loom.model_parameter_bundle 1.0`. The slot carries
 the exact Mapping-provider-policy contract
-`("loom.pnr.correction_policy", 1.0, 0)`.
+`("loom.pnr.correction_policy", 2.0, 0)`.
 
 Every plan builder and caller binds the slot explicitly: the empty binding
 under `Annealing`, and one bundle under `LearnedCorrection`. That includes
@@ -4844,7 +4844,7 @@ Evaluation model-input slot, and no in-plan trainer descriptor produces one.
 its payloads are trained and authored.
 
 The current Mapping-provider-policy contract is
-`ModelParameterContractRef("loom.pnr.correction_policy", 1.0, 0)`, owned by
+`ModelParameterContractRef("loom.pnr.correction_policy", 2.0, 0)`, owned by
 [Correction Policy Contract](spec-ml-correction-policy.md).
 
 The complete contract-reference canonical key uses the shared owner-local

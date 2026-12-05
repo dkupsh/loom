@@ -47,12 +47,20 @@ def _member_space(dtype, length):
     return gym.spaces.Sequence(element, stack=True)
 
 
+_CONTRACT_MEMBERS = tuple(name for name, _, _ in core.OBSERVATION_MEMBERS)
+CLOCK, _, CLOCK_WIDTH = core.ENVIRONMENT_CLOCK_MEMBER
+
 OBSERVATION_SPACE = gym.spaces.Dict(
     {
         name: _member_space(dtype, length)
-        for name, dtype, length in core.OBSERVATION_MEMBERS
-    }
+        for name, dtype, length in (*core.OBSERVATION_MEMBERS, core.ENVIRONMENT_CLOCK_MEMBER)
+    },
 )
+
+
+def contract_observation(observation):
+    """Project an environment observation onto the native policy contract."""
+    return {name: observation[name] for name in _CONTRACT_MEMBERS}
 
 
 def _precondition(message):

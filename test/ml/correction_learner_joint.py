@@ -34,6 +34,7 @@ from correction_sampling_joint import prepare_corpus
 from loomml._core import correction as native
 from loomml.env.correction import (
     ACTION_SPACE,
+    CLOCK,
     OBSERVATION_SPACE,
     QUALITY_TARGET,
     QUALITY_TARGET_PRESENT,
@@ -365,7 +366,7 @@ def sample_episode(module, observation, rewards, quality, *, episode_index=None)
     size = len(rewards)
     observations = []
     for t in range(size + 1):
-        row = {key: column if key == "global" else column.view(RaggedArray)
+        row = {key: column if key in ("global", CLOCK) else column.view(RaggedArray)
                for key, column in observation.items()}
         if episode_index is not None:
             row["global"] = row["global"].copy()
@@ -570,7 +571,7 @@ def check_accumulation_equivalence(config):
     with torch.no_grad():
         # Zero readouts would make every outcome channel's encoder gradient zero.
         for head in module.outcomes.heads.values():
-            weight = head[-1].weight
+            weight = head.readout.weight
             weight.copy_(torch.linspace(-0.1, 0.1, weight.numel()).reshape_as(weight))
     episodes = [
         sample_episode(module, compute, [0.2, -0.6, 1.5], None, episode_index=0),

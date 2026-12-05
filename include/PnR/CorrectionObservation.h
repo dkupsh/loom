@@ -67,10 +67,6 @@ buildCorrectionObservation(const SpatialCorrectionRun &run,
 void updateCorrectionObservationGlobal(CorrectionObservation &observation,
                                        const SpatialCorrectionRun &run);
 
-/// Update only the two budget counters after a non-advancing step.
-void updateCorrectionObservationCounters(CorrectionObservation &observation,
-                                         const SpatialCorrectionRun &run);
-
 /// The ordinal is relative to the Movable nodes in observation order.
 CorrectionCandidateSet
 buildCorrectionCandidateSet(const CorrectionObservation &observation,

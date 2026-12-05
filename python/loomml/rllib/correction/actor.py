@@ -1,4 +1,4 @@
-"""The scriptable actor for CorrectionPolicyRecipe 1.0."""
+"""The scriptable actor for CorrectionPolicyRecipe 2.0."""
 
 import io
 import json
@@ -19,6 +19,7 @@ from .cpu_scoring import ActorExportError, ActorExportFailure, run_canonical_cpu
 
 OPERATION_TABLE_FILENAME = "correction-policy-operations.1.0.json"
 _WIDTH = 64
+_GLOBAL_WIDTH = 41
 _HEADS = 4
 _CPU_PROJECTION_ROWS = 64
 
@@ -194,8 +195,8 @@ def _embedding(entries: int, width: int) -> nn.Embedding:
     return embedding
 
 
-def _row_norm() -> nn.LayerNorm:
-    norm = nn.LayerNorm(_WIDTH)
+def _row_norm(width: int) -> nn.LayerNorm:
+    norm = nn.LayerNorm(width)
     norm.__constants__ = ["normalized_shape"]
     return norm
 
@@ -276,12 +277,12 @@ class _GraphAttention(nn.Module):
         self.head_width = _WIDTH // _HEADS
         self.width = _WIDTH
         self.attention_scale = 1.0 / math.sqrt(self.head_width)
-        self.attention_norm = _row_norm()
+        self.attention_norm = _row_norm(_WIDTH)
         self.qkv = _RowLinear(_WIDTH, 3 * _WIDTH)
         self.arc_kind = _embedding(9, 2 * _WIDTH)
         self.arc_attribute = _RowLinear(2, 2 * _WIDTH, bias=False)
         self.update = _RowLinear(_WIDTH, _WIDTH)
-        self.ffn_norm = _row_norm()
+        self.ffn_norm = _row_norm(_WIDTH)
         self.ffn = nn.Sequential(
             _RowLinear(_WIDTH, 256), nn.GELU(), _RowLinear(256, _WIDTH)
         )
@@ -365,7 +366,8 @@ class _GraphEncoder(nn.Module):
         self.pool_width = self.block_count * (2 * _WIDTH + 2)
         self.exchange_after_two = _TypedExchange(self.block_count, self.pool_width)
         self.exchange_after_four = _TypedExchange(self.block_count, self.pool_width)
-        self.global_projection = _RowLinear(43, _WIDTH)
+        self.final_norm = _row_norm(_WIDTH)
+        self.global_projection = _RowLinear(_GLOBAL_WIDTH, _WIDTH)
         self.context_width = self.pool_width + _WIDTH
 
     def forward(self, graphs: GraphUnion) -> GraphEncoding:
@@ -400,6 +402,7 @@ class _GraphEncoder(nn.Module):
                 )
                 nodes = self.exchange_after_four(nodes, pooled, groups)
 
+        nodes = self.final_norm(nodes)
         pooled = _typed_pool(nodes, pool_groups, pool_order).reshape(
             graph_count, self.pool_width
         )
@@ -412,19 +415,25 @@ def _readout(inputs: int, hidden: int) -> nn.Sequential:
 
 
 class _HardwareCompatibility(nn.Module):
-    def __init__(self):
+    def __init__(self, context_width: int):
         super().__init__()
         self.query = _RowLinear(_WIDTH, _WIDTH)
+        self.context_query = _RowLinear(context_width, _WIDTH, bias=False)
         self.key = _RowLinear(_WIDTH, _WIDTH)
         self.bilinear_scale = 1.0 / math.sqrt(_WIDTH)
         self.pair_residual = _readout(4 * _WIDTH + 11, 128)
+        nn.init.zeros_(self.query.weight)
+        nn.init.zeros_(self.query.bias)
+        nn.init.zeros_(self.context_query.weight)
         nn.init.zeros_(self.pair_residual[-1].weight)
         nn.init.zeros_(self.pair_residual[-1].bias)
 
     def forward(
-        self, anchors: Tensor, values: Tensor, query_rows: Tensor, features: Tensor
+        self, anchors: Tensor, context: Tensor, values: Tensor,
+        candidate_graph: Tensor, features: Tensor,
     ) -> Tensor:
-        q = self.query(anchors).index_select(0, query_rows)
+        q = self.query(anchors).index_select(0, candidate_graph)
+        q = q + self.context_query(context).index_select(0, candidate_graph)
         k = self.key(values)
         product = q * k
         bilinear = product.sum(-1) * self.bilinear_scale
@@ -438,10 +447,13 @@ class CorrectionActorCore(nn.Module):
     def __init__(self, operations: int):
         super().__init__()
         self.encoder = _GraphEncoder(operations)
+        self.context_norm = _row_norm(self.encoder.context_width)
         self.anchor_head = _readout(_WIDTH + self.encoder.context_width, _WIDTH)
         self.context_state = _embedding(3, _WIDTH)
         self.hardware_head = _readout(_WIDTH, _WIDTH)
-        self.hardware_compatibility = _HardwareCompatibility()
+        self.hardware_compatibility = _HardwareCompatibility(self.encoder.context_width)
+        nn.init.zeros_(self.hardware_head[-1].weight)
+        nn.init.zeros_(self.hardware_head[-1].bias)
         self.logit_scale_unconstrained = nn.Parameter(torch.zeros(()))
 
     def score_scale(self) -> Tensor:
@@ -452,10 +464,11 @@ class CorrectionActorCore(nn.Module):
 
     def score_anchors(self, graphs: GraphUnion, encoding: GraphEncoding) -> Tensor:
         anchors = graphs.anchor_nodes
+        context = self.context_norm(encoding.context)
         features = torch.cat(
             [
                 encoding.nodes.index_select(0, anchors),
-                encoding.context.index_select(0, graphs.node_graph.index_select(0, anchors)),
+                context.index_select(0, graphs.node_graph.index_select(0, anchors)),
             ],
             dim=-1,
         )
@@ -481,10 +494,11 @@ class CorrectionActorCore(nn.Module):
         occurrences = (
             graphs.node_offsets.index_select(0, candidate_graph) + candidates["occurrence"].long()
         )
-        context = self.context_state(candidates["context_state"].long())
-        values = encoding.nodes.index_select(0, occurrences) + context
+        context_state = self.context_state(candidates["context_state"].long())
+        values = encoding.nodes.index_select(0, occurrences) + context_state
+        context = self.context_norm(encoding.context)
         scores = self.hardware_head(values).squeeze(-1) + self.hardware_compatibility(
-            queries, values, candidate_graph, candidates["features"]
+            queries, context, values, candidate_graph, candidates["features"]
         )
         return (scores * self.score_scale()).masked_fill(
             ~candidates["supported"], float("-inf")

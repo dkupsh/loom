@@ -1,5 +1,7 @@
 #include "CorrectionEnvironmentInternal.h"
 
+#include "LearnedPolicy/CorrectionPolicyContract.h"
+
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Endian.h"
 
@@ -15,10 +17,7 @@ llvm::ArrayRef<std::uint8_t> bytesOf(llvm::StringRef value) {
 }
 
 const evaluation::ModelParameterContractRef &policyContractRef() {
-  static const auto contract =
-      llvm::cantFail(evaluation::ModelParameterContractRef::get(
-          "loom.pnr.correction_policy", {1, 0}, 0));
-  return contract;
+  return learned::correctionPolicyContract().reference;
 }
 
 std::vector<std::uint8_t> encodeView(const ComponentViewDigest &digest) {

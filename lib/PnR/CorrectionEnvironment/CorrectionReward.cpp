@@ -163,7 +163,8 @@ double shapingReward(std::int32_t previous, std::int32_t next) {
 }
 
 double endingReward(const CorrectionRational &saturation, bool feasible,
-                    std::int32_t previous) {
+                    std::int32_t previous, std::uint64_t anchors,
+                    std::uint64_t firstFeasibleStep) {
   assert(previous <= 0);
   const auto offset =
       static_cast<std::uint64_t>(-static_cast<std::int64_t>(previous));
@@ -172,7 +173,14 @@ double endingReward(const CorrectionRational &saturation, bool feasible,
     const auto numerator = add(
         multiply(saturation.denominator, word(2 * (potentialScale + offset))),
         shift(saturation.numerator, potentialBits));
-    return CorrectionRational{numerator, denominator}.binary64();
+    const auto speedNumerator = add(word(anchors), word(1));
+    const auto speedDenominator =
+        multiply(word(20), add(word(firstFeasibleStep), speedNumerator));
+    return CorrectionRational{
+        add(multiply(numerator, speedDenominator),
+            multiply(speedNumerator, denominator)),
+        multiply(denominator, speedDenominator)}
+        .binary64();
   }
   const auto left = add(multiply(saturation.denominator, word(offset)),
                         shift(saturation.numerator, potentialBits));

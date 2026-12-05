@@ -11,7 +11,7 @@ namespace loom::learned {
 namespace {
 
 constexpr llvm::StringLiteral identity = "loom.pnr.correction_policy";
-constexpr SchemaVersion version{1, 0};
+constexpr SchemaVersion version{2, 0};
 constexpr std::uint32_t kind = 0;
 #include "CorrectionPolicyArchitectureDigest.inc"
 

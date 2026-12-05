@@ -27,7 +27,7 @@ add_dependencies(LoomEvaluation LoomImplementationFamiliesIncGen
   LoomOperationSchemasIncGen MLIRDataflowEnumsIncGen MLIRFabricEnumsIncGen)
 
 function(loom_read_policy_digest variable name)
-  set(path "${LOOM_SOURCE_DIR}/config/ml/correction-policy-${name}.1.0.sha256")
+  set(path "${LOOM_SOURCE_DIR}/config/ml/correction-policy-${name}.2.0.sha256")
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
   file(STRINGS "${path}" digest)
   string(LENGTH "${digest}" length)

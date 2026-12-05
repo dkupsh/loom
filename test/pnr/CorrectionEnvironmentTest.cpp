@@ -41,6 +41,17 @@ environmentView(const ResolvedConfig &config) {
   return take(ResolvedCorrectionEnvironmentView::project(configBytes(spatial)));
 }
 
+correction_detail::CorrectionRational
+terminalQuality(const ResolvedCorrectionEnvironmentView &view,
+                const MappingObjectiveProgram &program,
+                const dse::ObjectiveVector &objective,
+                llvm::ArrayRef<dse::ObjectiveWideValue> anchor) {
+  std::vector<dse::ObjectiveWideValue> values;
+  for (auto ordinal : view.measureLevels())
+    values.push_back(take(program.weightedLevelValue(objective, ordinal)));
+  return take(correction_detail::nestedSaturation(values, anchor));
+}
+
 void checkExactReward() {
   using namespace correction_detail;
   using Wide = dse::ObjectiveWideValue;
@@ -60,6 +71,18 @@ void checkExactReward() {
           "deep exact nesting lost the decisive high-priority level");
 
   using llvm::APInt;
+  const CorrectionRational early{APInt(64, 199), APInt(64, 150)};
+  const CorrectionRational late{APInt(64, 337), APInt(64, 255)};
+  require((early.numerator * late.denominator)
+                  .ugt(late.numerator * early.denominator) &&
+              early.binary64() > late.binary64() &&
+              endingReward(saturation, true, 0, 64, 10) == early.binary64() &&
+              endingReward(saturation, true, 0, 64, 20) == late.binary64(),
+          "equal quality did not reward the earlier feasible incumbent");
+  require(endingReward(tiny, true, 0, 64, max) >
+              endingReward(CorrectionRational{APInt(64, 1), APInt(64, 1)},
+                           false, 0, 64, 0),
+          "speed crossed the feasible reward boundary");
   const APInt one(1130, 1);
   require(CorrectionRational{(one << 53) + 1, one << 53}.binary64() == 1.0 &&
               CorrectionRational{(one << 53) + 3, one << 53}.binary64() ==
@@ -155,7 +178,8 @@ void checkView(const ResolvedConfig &base, const ResolvedConfig &learned,
                      Failure::PolicyContract),
           "foreign policy contract was admitted");
   require(hasFailure(ResolvedCorrectionEnvironmentView::adopt(
-                         "loom.ml.correction_environment 2.0", bytes,
+                         "loom.ml.correction_environment 1.0",
+                         view.canonicalViewBytes(),
                          configBytes(view.config())),
                      Failure::MalformedView),
           "foreign environment descriptor was admitted");
@@ -418,6 +442,45 @@ void checkCorrectionEnvironmentRoots(
       "terminal observation or objective did not describe the post-tail "
       "candidate");
 
+  auto repaired = learned;
+  repaired.dse.spatialPnr.search.exactRepair = {
+      ResolvedPnrExactRepairKind::CpSat, 256, 1024};
+  const auto repairView = environmentView(repaired);
+  const auto repairCounterpart = counterpartFor(annealingBase, repaired);
+  const auto repairRef = correctionProblemRef(unconstrained, timing);
+  const auto repairRoot = take(CorrectionRootCache::process().prepare(
+      repairView, repairRef, CorrectionEmpty{0}, store));
+  const CorrectionTestRootFile repairFile{
+      {31}, repairRoot->record(CorrectionFeasibilityLabel::Unknown)};
+  const auto repairCorpus = take(replayTestCorpus(
+      repairView, repairCounterpart, CorrectionSplit::Train, repairFile, store));
+  auto repairEnv = take(CorrectionEnvironment::create(
+      repairView, repairCorpus, CorrectionSplit::Train, {3, 0, 0, 0},
+      repairView.identity()));
+  const auto repairReset = take(repairEnv->reset(repairFile.input().fileSha256));
+  const auto repairPhi =
+      correction_detail::potential(1, repairRoot->facts().unplaced,
+                                   repairRoot->facts().violations);
+  require(repairReset.observation->global.back() == 0,
+          "repair fixture already retained a feasible incumbent");
+  const auto repairStep = take(repairEnv->step(action));
+  require(repairStep.terminated &&
+              repairStep.info.handoff == SpatialCorrectionHandoffKind::Complete &&
+              repairStep.info.terminal->qualityTarget &&
+              repairStep.observation->global.back() == 0 &&
+              repairStep.clock->back() == 0,
+          "repair fixture did not first become feasible in the restart tail");
+  const auto repairProgram = take(MappingObjectiveProgram::get(
+      repairView.config().selectedObjectiveCatalogs(),
+      repairView.config().policy().objectiveSelection));
+  const auto repairedQuality =
+      terminalQuality(repairView, repairProgram, repairStep.info.terminal->objective,
+                      repairFile.record.qualityAnchor);
+  require(repairStep.info.terminal->qualityTarget == repairedQuality.binary64() &&
+              repairStep.reward == correction_detail::endingReward(
+                                       repairedQuality, true, repairPhi, 1, 1),
+          "tail-only feasibility did not use ending-step speed and post-tail quality");
+
   auto limited = learned;
   limited.dse.spatialPnr.search.routing.endpointExpansionLimit = 1;
   const auto limitedView = environmentView(limited);
@@ -523,6 +586,7 @@ void checkCorrectionEnvironmentTail(const ResolvedConfig &annealingBase,
               provider.domainSize(provider.anchors().front()) == 2,
           "lengthening root lacks its two-placement anchor");
   const auto current = provider.currentValue(provider.anchors().front());
+  const auto firstFeasibleStep = provider.hasFeasibleIncumbent() ? 0 : 1;
   require(current.has_value(), "lengthening root anchor is unbound");
   const SpatialCorrectionAction action{0, 1 - *current};
   take(provider.step(action));
@@ -553,15 +617,14 @@ void checkCorrectionEnvironmentTail(const ResolvedConfig &annealingBase,
           "environment scored pre-tail or unchanged routes in the lengthening "
           "fixture");
   const auto objective = take(problem->objectiveProgram().evaluate(post));
-  std::vector<dse::ObjectiveWideValue> values;
-  for (auto ordinal : view.measureLevels())
-    values.push_back(take(
-        problem->objectiveProgram().weightedLevelValue(objective, ordinal)));
   const auto quality =
-      take(nestedSaturation(values, file.record.qualityAnchor));
+      terminalQuality(view, problem->objectiveProgram(), objective,
+                      file.record.qualityAnchor);
   require(step.info.terminal->objective.codes() == objective.codes() &&
               step.info.terminal->qualityTarget == quality.binary64() &&
-              step.reward == endingReward(quality, true, 0),
+              step.reward == endingReward(quality, true, 0,
+                                          provider.anchors().size(),
+                                          firstFeasibleStep),
           "terminal quality or reward did not score lengthened routes");
 }
 

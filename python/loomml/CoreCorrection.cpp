@@ -427,16 +427,21 @@ const std::array<ObservationMember, 28> observationMembers = {{
     column<&Exclusions::context>("domain_exclusion_context"),
 }};
 
+constexpr char environmentClockMember[] = "clock";
+
 /// Each export runs Python through numpy.asarray, so checkProcess runs
 /// after every member before the next export starts.
 template <typename CheckProcess>
 nb::dict observationViews(const CorrectionObservation &observation,
+                          const CorrectionEnvironmentClock &clock,
                           nb::handle owner, CheckProcess checkProcess) {
   nb::dict views;
   for (const auto &member : observationMembers) {
     views[member.name] = member.view(observation, owner);
     checkProcess();
   }
+  views[environmentClockMember] = arrayView(clock.data(), clock.size(), owner);
+  checkProcess();
   return views;
 }
 
@@ -680,9 +685,10 @@ nb::object reset(nb::handle self, nb::handle root) {
   auto result = use.finish(
       unlocked([&] { return environment.native().reset(override); }));
   return use.deliver([&] {
-    return nb::make_tuple(observationViews(*result.observation, self,
-                                           [&] { use.checkProcess(); }),
-                          bytesOf(result.info.root.fileSha256));
+    return nb::make_tuple(
+        observationViews(*result.observation, *result.clock, self,
+                         [&] { use.checkProcess(); }),
+        bytesOf(result.info.root.fileSha256));
   });
 }
 
@@ -723,10 +729,10 @@ nb::object step(nb::handle self, nb::handle anchor, nb::handle value) {
   auto result =
       use.finish(unlocked([&] { return environment.native().step(action); }));
   return use.deliver([&] {
-    return nb::make_tuple(observationViews(*result.observation, self,
-                                           [&] { use.checkProcess(); }),
-                          result.reward, result.terminated, result.truncated,
-                          std::move(result.info));
+    return nb::make_tuple(
+        observationViews(*result.observation, *result.clock, self,
+                         [&] { use.checkProcess(); }),
+        result.reward, result.terminated, result.truncated, std::move(result.info));
   });
 }
 
@@ -1467,6 +1473,10 @@ void bindEnvironment(nb::module_ &module) {
         nb::make_tuple(member.name, member.dtype,
                        member.length ? nb::cast(member.length) : nb::none()));
   module.attr("OBSERVATION_MEMBERS") = nb::tuple(members);
+  module.attr("ENVIRONMENT_CLOCK_MEMBER") =
+      nb::make_tuple(environmentClockMember,
+                     dtypeName<CorrectionEnvironmentClock::value_type>(),
+                     std::tuple_size_v<CorrectionEnvironmentClock>);
   module.attr("ENVIRONMENT_DESCRIPTOR") = correctionEnvironmentDescriptor.str();
 }
 

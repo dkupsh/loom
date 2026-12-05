@@ -9,7 +9,7 @@ from ray.rllib.core.columns import Columns
 from ray.rllib.utils.spaces.ragged import RaggedBatch
 
 from loomml._core import correction as native
-from loomml.env.correction import ACTION_SPACE, OBSERVATION_SPACE
+from loomml.env.correction import ACTION_SPACE, CLOCK, OBSERVATION_SPACE, contract_observation
 from loomml.train import _corpus_codec as codec
 from loomml.train.corpus import CorrectionCorpus, Split
 
@@ -135,7 +135,9 @@ def _check_parity(module, adopted, panel):
         states = panel[start:start + _BATCH_SIZE]
         candidates = _tensor_columns([state.candidates for state in states])
         batch = {
-            Columns.OBS: _tensor_columns([state.observation for state in states], stack=("global",)),
+            Columns.OBS: _tensor_columns(
+                [state.observation for state in states], stack=("global", CLOCK)
+            ),
             Columns.ACTIONS: torch.tensor(
                 [[state.anchor, 0] for state in states], dtype=torch.int32, device="cpu",
             ),
@@ -143,7 +145,7 @@ def _check_parity(module, adopted, panel):
         }
         learner = module.forward_train(batch)[Columns.ACTION_DIST_INPUTS]
         for index, state in enumerate(states):
-            anchor, value = adopted.score(state.observation, state.anchor)
+            anchor, value = adopted.score(contract_observation(state.observation), state.anchor)
             anchor_logits = learner["anchor"][index]
             _compare_logits(
                 anchor_logits, torch.from_numpy(anchor.copy()),

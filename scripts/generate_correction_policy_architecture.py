@@ -9,8 +9,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DIGEST = ROOT / "config/ml/correction-policy-architecture.1.0.sha256"
-LOAD_RECORDS = DIGEST.with_name("correction-policy-load-records.1.0.sha256")
+DIGEST = ROOT / "config/ml/correction-policy-architecture.2.0.sha256"
+LOAD_RECORDS = DIGEST.with_name("correction-policy-load-records.2.0.sha256")
 
 
 def native_digests(tool: Path, archive: bytes) -> tuple[str, str]:

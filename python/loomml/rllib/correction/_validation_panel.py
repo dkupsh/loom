@@ -6,6 +6,7 @@ from hashlib import sha256
 import numpy as np
 
 from loomml._core import correction as native
+from loomml.env.correction import contract_observation
 from loomml.train import _corpus_codec as codec
 
 
@@ -26,8 +27,7 @@ class _PanelState:
 
 def _observation_identity(observation):
     digest = sha256()
-    for name in sorted(observation):
-        values = observation[name]
+    for _, values in sorted(contract_observation(observation).items()):
         digest.update(values.nbytes.to_bytes(8, "big"))
         digest.update(values.tobytes())
     return digest.digest()
@@ -36,9 +36,10 @@ def _observation_identity(observation):
 def _exchange_anchor(environment, root, observation):
     """Find an anchor with a supported occupied value that commits an Exchange."""
     bound = observation["node_bound"][observation["node_movable"] == 1]
+    policy_observation = contract_observation(observation)
     for index in np.flatnonzero(bound == 1):
         anchor = int(index)
-        candidates = native.candidate_set(observation, anchor)
+        candidates = native.candidate_set(policy_observation, anchor)
         occupied = candidates["context_state"] == native.ContextState.OCCUPIED.value
         for value in np.flatnonzero(occupied & candidates["supported"]):
             environment.reset(root)
@@ -77,7 +78,7 @@ def validation_panel(directory, start_directory, manifest, view):
             exchange = True
         elif len(panel) < _PANEL_SIZE:
             anchor = len(panel) % anchors
-            candidates = native.candidate_set(observation, anchor)
+            candidates = native.candidate_set(contract_observation(observation), anchor)
         else:
             continue
 

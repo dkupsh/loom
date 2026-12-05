@@ -37,11 +37,6 @@ float countFraction(std::uint64_t value, std::size_t anchors) {
   return wide / (wide + anchors);
 }
 
-float remainingFraction(std::uint64_t limit, std::uint64_t used) {
-  assert(limit > 0 && used <= limit);
-  return static_cast<long double>(limit - used) / limit;
-}
-
 Tag tagState(const SpatialCandidateState &candidate, PnrIndex net) {
   auto state = Tag::Untagged;
   const auto tags = candidate.tagValues(net);
@@ -262,16 +257,6 @@ detail::projectCorrectionMeasures(const SpatialCandidateState &candidate) {
   return result;
 }
 
-void updateCorrectionObservationCounters(CorrectionObservation &observation,
-                                         const SpatialCorrectionRun &run) {
-  const auto *policy = run.candidate().problem().config().policy()
-                           .search.correctionPolicy();
-  observation.global[40] =
-      remainingFraction(run.stepLimit(), run.decisions().size());
-  observation.global[41] =
-      remainingFraction(policy->noProgressStepLimit, run.nonImprovingSteps());
-}
-
 static void projectGlobal(CorrectionObservation &observation,
                           const SpatialCorrectionRun &run,
                           const SpatialCandidateState &candidate) {
@@ -298,8 +283,6 @@ static void projectGlobal(CorrectionObservation &observation,
   *output++ = std::log1p(static_cast<long double>(unplaced));
   *output++ = countFraction(unplaced, anchors);
   assert(output == observation.global.begin() + 40);
-  updateCorrectionObservationCounters(observation, run);
-  output += 2;
   *output++ = run.hasFeasibleIncumbent();
   assert(output == observation.global.end());
 }

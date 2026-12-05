@@ -158,7 +158,10 @@ def same(left, right):
 
 
 def check_observation(observation):
-    members = {name: (dtype, length) for name, dtype, length in core.OBSERVATION_MEMBERS}
+    members = {
+        name: (dtype, length)
+        for name, dtype, length in (*core.OBSERVATION_MEMBERS, core.ENVIRONMENT_CLOCK_MEMBER)
+    }
     assert observation.keys() == members.keys() == env.OBSERVATION_SPACE.keys()
     for name, array in observation.items():
         dtype, length = members[name]
@@ -695,7 +698,7 @@ def check_failures(fixture, corpus, roots):
         core.MalformedViewError,
         core.Failure.MALFORMED_VIEW,
         lambda: core.EnvironmentView.adopt(
-            "loom.ml.correction_environment 2.0", view.canonical_bytes, fixture.config
+            "loom.ml.correction_environment 1.0", view.canonical_bytes, fixture.config
         ),
     )
     adopted = core.EnvironmentView.adopt(
@@ -895,7 +898,7 @@ def check_candidate_sets(fixture, corpus, roots):
     for root in roots:
         observation, _ = gym_env.reset(options={env.START_ROOT: root})
         domain, bound = anchor_state(observation)
-        copy = snapshot(observation)
+        copy = env.contract_observation(snapshot(observation))
         candidates = core.candidate_set(copy, 0)
         assert candidates.keys() == CANDIDATE_COLUMNS.keys() | {"features"}
         for name, dtype in CANDIDATE_COLUMNS.items():
@@ -904,7 +907,7 @@ def check_candidate_sets(fixture, corpus, roots):
         assert features.dtype == np.float32 and features.shape == (domain, 11)
         # Every value but the current binding is supported.
         assert int(candidates["supported"].sum()) == domain - int(bound)
-        live = core.candidate_set(observation, 0)
+        live = core.candidate_set(env.contract_observation(observation), 0)
         assert all(np.array_equal(live[name], candidates[name]) for name in live)
         observed[root] = (copy, {name: array.copy() for name, array in candidates.items()})
         for anchor in (1, -1, True, 1.0):
@@ -914,7 +917,8 @@ def check_candidate_sets(fixture, corpus, roots):
     # The scored copy keeps its candidates after the environment moves on.
     copy, expected = observed[restart]
     supported = int(np.flatnonzero(expected["supported"])[0])
-    gym_env.reset(options={env.START_ROOT: restart})
+    full, _ = gym_env.reset(options={env.START_ROOT: restart})
+    full = snapshot(full)
     gym_env.step([0, supported])
     again = core.candidate_set(copy, 0)
     assert all(np.array_equal(again[name], expected[name]) for name in again)
@@ -973,7 +977,7 @@ def check_candidate_sets(fixture, corpus, roots):
         "domain_exclusion_context": np.array([999], np.int16),
     }
     for malformed in (
-        [copy], dict(list(copy.items())[:-1]), {**copy, "extra": copy["global"]},
+        [copy], dict(list(copy.items())[:-1]), {**copy, "extra": copy["global"]}, full,
         altered(node_kind=copy["node_kind"].astype(np.int16)),
         altered(node_kind=copy["node_kind"][:-1]),
         altered(node_kind=copy["node_kind"].tolist()),
@@ -1305,7 +1309,7 @@ def check_fork_between_exports(fixture, corpus, roots):
         return result + b";exports=%d" % (EXPORT_HOOK.calls - before)
 
     parent, child = report_from_child(run)
-    exports = len(core.OBSERVATION_MEMBERS)
+    exports = len(core.OBSERVATION_MEMBERS) + 1
     assert parent == b"admitted;exports=%d" % exports, parent
     assert child == b"refused;exports=1", child
 

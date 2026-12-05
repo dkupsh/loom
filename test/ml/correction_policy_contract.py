@@ -150,7 +150,7 @@ def main():
         b"".join(struct.pack("!I", len(name)) + name for name in operation_bytes)
     ).hexdigest()
     contract = subprocess.check_output([adoption_tool, "--contract"], text=True).strip()
-    assert contract == "loom.pnr.correction_policy 1.0 " + operation_digest, contract
+    assert contract == "loom.pnr.correction_policy 2.0 " + operation_digest, contract
 
     torch.manual_seed(17)
     actor = CorrectionActor(operation_table)

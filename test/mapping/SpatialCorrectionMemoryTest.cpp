@@ -227,6 +227,14 @@ void checkEnvironmentEpisode(const pnr::ResolvedPnrConfigView &config,
       !sameObservation(*initial.observation,
                        buildCorrectionObservation(provider)))
     fail("memory environment start differs from provider");
+  const auto logCount = [](std::uint64_t count) {
+    return static_cast<float>(std::log1p(static_cast<long double>(count)));
+  };
+  const auto *policy = config.policy().search.correctionPolicy();
+  if (*initial.clock != CorrectionEnvironmentClock{
+                            0, logCount(policy->stepLimitFloor),
+                            logCount(policy->noProgressStepLimit), 0})
+    fail("memory environment clock differs from reset counts");
   const auto phi =
       potential(2, root->facts().unplaced, root->facts().violations);
   double shaped = 0;
@@ -239,11 +247,20 @@ void checkEnvironmentEpisode(const pnr::ResolvedPnrConfigView &config,
       {0, 2},
       {0, 2},
   }};
+  std::optional<std::size_t> firstFeasible;
   for (std::size_t i = 0; i != actions.size(); ++i) {
     const auto expected = take(provider.step(actions[i]));
+    if (!firstFeasible && provider.hasFeasibleIncumbent())
+      firstFeasible = i + 1;
     const auto before = *initial.observation;
     const auto *nodeStorage = initial.observation->nodes.kind.data();
     const auto step = take(env->step(actions[i]));
+    if (*step.clock != CorrectionEnvironmentClock{
+                           logCount(i + 1), logCount(actions.size() - i - 1),
+                           logCount(policy->noProgressStepLimit -
+                                    provider.nonImprovingSteps()),
+                           logCount(firstFeasible.value_or(0))})
+      fail("memory environment clock differs from the consumed decisions");
     if (step.info.outcome != expected.outcome ||
         step.info.resolution != expected.resolution ||
         step.info.energyDifferenceSign != expected.energyDifference.sign ||
@@ -260,13 +277,10 @@ void checkEnvironmentEpisode(const pnr::ResolvedPnrConfigView &config,
                            buildCorrectionObservation(provider)))
         fail("nonterminal memory observation differs from provider");
       if (i == 3) {
-        auto countersOnly = before;
-        countersOnly.global[40] = step.observation->global[40];
-        countersOnly.global[41] = step.observation->global[41];
         if (step.reward != 0 ||
             nodeStorage != step.observation->nodes.kind.data() ||
-            !sameObservation(countersOnly, *step.observation))
-          fail("nonterminal refusal rewrote more than its counters");
+            !sameObservation(before, *step.observation))
+          fail("nonterminal refusal changed the contract observation");
       }
       shaped += step.reward;
       continue;
@@ -314,7 +328,8 @@ void checkEnvironmentEpisode(const pnr::ResolvedPnrConfigView &config,
       values.push_back(take(program.weightedLevelValue(objective, ordinal)));
     llvm::append_range(anchors, file.record.qualityAnchor);
     const auto quality = take(nestedSaturation(values, anchors));
-    const auto total = endingReward(quality, feasible, phi);
+    const auto total = endingReward(quality, feasible, phi, provider.anchors().size(),
+                                    firstFeasible.value_or(actions.size()));
     if ((feasible &&
          *step.info.terminal->qualityTarget != quality.binary64()) ||
         std::abs(shaped + step.reward - total) >
@@ -343,10 +358,19 @@ void checkPartialEnvironmentEnding(
       replayTestCorpus(view, counterpart, CorrectionSplit::Train, file, store));
   auto env = take(CorrectionEnvironment::create(
       view, corpus, CorrectionSplit::Train, {17, 0, 0, 0}, view.identity()));
-  auto initial = *take(env->reset(file.input().fileSha256)).observation;
+  const auto reset = take(env->reset(file.input().fileSha256));
+  const auto initial = *reset.observation;
+  const auto initialClock = *reset.clock;
   const auto result = take(env->step({0, 0}));
-  initial.global[40] = result.observation->global[40];
-  initial.global[41] = result.observation->global[41];
+  const auto *policy = config.policy().search.correctionPolicy();
+  const auto remaining = policy->stepLimitFloor - 1;
+  if (initialClock != CorrectionEnvironmentClock{
+                          0, static_cast<float>(std::log1p(policy->stepLimitFloor)),
+                          static_cast<float>(std::log(2.0)), 0} ||
+      *result.clock != CorrectionEnvironmentClock{
+                           static_cast<float>(std::log(2.0)),
+                           static_cast<float>(std::log1p(remaining)), 0, 0})
+    fail("terminal refusal clock differs from the consumed decision");
   if (root->facts().unplaced != 1 || !result.terminated || result.truncated ||
       result.info.ending != ending || result.info.handoff ||
       result.info.resolution != SpatialCorrectionResolution::Refusal ||

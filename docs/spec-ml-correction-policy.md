@@ -1,7 +1,7 @@
 # Correction Policy Contract
 
 This document owns the parameter contract
-`ModelParameterContractRef("loom.pnr.correction_policy", 1.0, 0)`. That
+`ModelParameterContractRef("loom.pnr.correction_policy", 2.0, 0)`. That
 contract defines what a correction policy bundle means:
 
 * the observation the policy reads;
@@ -31,7 +31,7 @@ One contract version pins all of the following together:
 * the observation catalog, including the closed enums below;
 * the operation table;
 * the candidate-feature definition;
-* `CorrectionPolicyRecipe 1.0`, pinned by the architecture digest; and
+* `CorrectionPolicyRecipe 2.0`, pinned by the architecture digest; and
 * the module interface.
 
 A bundle is meaningful only under the exact contract it was encoded for.
@@ -40,11 +40,10 @@ requires a new contract version. Bundles are never migrated between versions.
 
 The **operation table** is the canonical list of Dataflow operation names in
 the checked-in file `config/ml/correction-policy-operations.1.0.json`, a JSON
-array of strings. The file is its only owner and is immutable under this
-contract version. It is written when the contract's native implementation
-registers version 1.0, and holds every Dataflow operation name that the
-TechMapping owner can realize at that revision, in lexicographic order of
-UTF-8 bytes. Version 1.0 cannot be registered without it. The table ends with one reserved entry, `Composite`. Its
+array of strings first registered with contract 1.0 and retained in 2.0.
+The file holds every Dataflow operation name that the TechMapping owner
+could realize at that revision, in lexicographic order of UTF-8 bytes.
+The table ends with one reserved entry, `Composite`. Its
 **operation-table digest** is the SHA-256 of its canonical bytes: the names
 in table order, each as a big-endian `uint32` length followed by its UTF-8
 bytes. The native build compiles the table from that file.
@@ -84,13 +83,13 @@ attributes and tensor shapes, so the digest pins them. Parameter values
 are free. Scoring cost is a function of observation size for a fixed
 architecture.
 
-The native implementation takes the registered 1.0 digest from the reference
+The native implementation takes the registered 2.0 digest from the reference
 export of the recipe's pinned module source at
 `python/loomml/rllib/correction/actor.py`. The generator constructs the actor
 from that source and passes the canonical operation table from `config/ml`.
 The registered value is compiled from
-`config/ml/correction-policy-architecture.1.0.sha256`. The reference export
-also pins the loader inputs in `correction-policy-load-records.1.0.sha256`
+`config/ml/correction-policy-architecture.2.0.sha256`. The reference export
+also pins the loader inputs in `correction-policy-load-records.2.0.sha256`
 in the same directory. Generate both files
 with `scripts/generate_correction_policy_architecture.py`, passing the
 `build/lib/LearnedPolicy/loom-correction-policy-digest` executable from a
@@ -110,7 +109,7 @@ Actor layers declare at most one TorchScript constant each. Projection
 widths form an ordered pair in one constant, so Python hash order cannot
 change the scripted code records.
 The module path is part of the architecture pin because moving or renaming
-the source changes the digest. Version 1.0 may regenerate the two digests only
+the source changes the digest. Version 2.0 may regenerate the two digests only
 before the full training run starts. Smoke bundles are discarded. Both
 digests are frozen from the start of the full training run. Any change after
 that point, including a PyTorch pin change that alters the code records,
@@ -130,8 +129,7 @@ The observation is a pure function of three inputs:
 
 * the frozen Spatial problem;
 * the current `SpatialCandidateState`; and
-* the correction run state: its counters, run-start objective, and
-  feasible-incumbent flag.
+* the run-start objective and the retained feasible-incumbent flag.
 
 ```text
 ObservationOutcome = Observation(CorrectionObservation)
@@ -255,7 +253,7 @@ a pending sink contributes none. A net on a selected register-FIFO local
 transfer has `RoutedOver` arcs to the option's write and read traversals,
 and its sinks count as routed.
 
-The global features have a fixed width of 43 values, in this order:
+The 41 global features appear in the following order.
 
 1. For each of the 8 closed violation kinds of objective registry 3.5, in
    registry order: `log1p(v)` and `v / (v + N)`, where `N` is the anchor
@@ -265,9 +263,10 @@ The global features have a fixed width of 43 values, in this order:
    ordering, and `log((v + 1) / (a + 1))`, where `a` is the run-start value.
    The log term is `0` when the measure does not appear.
 3. The unplaced count `p`: `log1p(p)` and `p / (p + N)`.
-4. The remaining fraction of the correction step limit.
-5. The remaining fraction of the no-progress limit.
-6. Whether a feasible incumbent exists.
+4. Whether a feasible incumbent exists.
+
+The correction step budget caps the episode. The actor uses a stationary
+policy and receives neither the budget nor the step and no-progress counts.
 
 For the count fractions `v / (v + N)` and `p / (p + N)`, a zero
 denominator gives `0`. Thus a `NoAnchors` observation has a fraction of
@@ -364,7 +363,7 @@ of the contract.
 
 ## Recipe
 
-`CorrectionPolicyRecipe 1.0` has the following structure. The module source
+`CorrectionPolicyRecipe 2.0` has the following structure. The module source
 is the sole owner of the exact equations: activation functions, MLP depths,
 embedding widths, the attention form and how it reads arc attributes,
 pooling, and logit-scale parameterization. The contract's architecture digest
@@ -379,14 +378,18 @@ encoder:
   typed global exchange after blocks 2 and 4:
     per (graph, node block) mean, max, log-count, presence
     -> gated broadcast update
-  context = pooled node blocks ++ projection(global features)
+  final width-64 LayerNorm after block 6, before the pool and every node readout
+  context = typed pool (520) ++ projection(global features, 41 -> 64)
 
 heads:
-  anchor:    MLP(anchor embedding ++ context) -> scalar per anchor
+  c_norm = row-wise LayerNorm(context, width 584), owned by the actor core
+  anchor:    MLP(anchor embedding ++ c_norm) -> scalar per anchor
   hardware:  MLP(value embedding)
-             + bilinear(anchor query, value key) / sqrt(64)
+             + dot(query, key) / sqrt(64)
              + PairResidual(query, key, CandidateFeatures)
              -> scalar per supported value
+  query = W_q h_a + W_c c_norm with the W_q bias included in the anchor term
+  key = projection(value embedding)
   value embedding = occurrence embedding + context_state embedding
   PairResidual = MLP width 128 over [q, k, q*k, q-k, CandidateFeatures]
   logit_scale in [1, 8] multiplies anchor and hardware scores
@@ -398,6 +401,26 @@ normalizes over incoming arcs at each destination and head, and typed
 exchange reduces only within a graph and node block. Absent blocks have
 zero mean, maximum, log-count, and presence. Both exported methods are
 single-graph calls into this same actor core.
+
+The core normalizes each context row in its scoring methods. The anchor
+head and the bias-free hardware context projection `W_c` read the normalized
+row. Hardware scoring projects context once per graph and gathers the anchor
+and context query terms separately to candidate rows before adding them.
+The encoder returns the raw context for the training value heads' typed-pool
+input.
+
+The context LayerNorm standardizes each row before applying learned affine
+parameters. On the 8x8 to 32x32 fixtures, the four standardized log-count
+columns range from 4.4 to 7.0 and carry 39–55% of the normalized row's norm.
+On synthetic 427k-node log-count variants they reach 8.5 and 68%. Before the
+affine transform, the magnitude of any standardized column is at most
+√583, about 24.1. A real typed pool reached 16.3. The learned affine
+parameters can exceed that bound. The global segment carries 14–40% of the
+anchor input on the 8x8 to 32x32 fixtures and 12–33% on the synthetic
+427k-node variants, compared with 4–15% on the fixtures before context
+normalization. The shaping potential remains linearly recoverable from the
+global segment with R² at least 0.989, compared with 0.907 under
+per-segment normalization.
 
 On the canonical CPU path, the scripted single-graph methods and the batched
 core yield identical logit bits at the same dtype.
@@ -503,7 +526,7 @@ value_logits(input: Dict[str, Tensor], anchor: int,
 | `arc.source`, `arc.target` | `int32 [arcs]` | node indices |
 | `arc.kind` | `int8 [arcs]` | `CorrectionArcKind` ordinal |
 | `arc.attribute` | `int16 [arcs]` | arc attribute |
-| `global` | `float32 [43]` | global features |
+| `global` | `float32 [41]` | global features |
 
 `anchor` is the anchor ordinal: the index among realization nodes with
 `Movable` equal to 1, in node order. `candidates` holds the selected
@@ -565,7 +588,7 @@ clamped.
 
 The payload is the TorchScript archive written by `torch.jit.save`, with one
 extra file `loom_contract`. Its bytes are exactly the UTF-8 text
-`loom.pnr.correction_policy 1.0 ` followed by the 64 lowercase hexadecimal
+`loom.pnr.correction_policy 2.0 ` followed by the 64 lowercase hexadecimal
 digits of the operation-table digest, with no trailing newline, and `adopt`
 compares them byte for byte. It contains only the actor.
 Training-only heads are never exported.

@@ -18,8 +18,8 @@ from ray.rllib.core.columns import Columns
 from ray.rllib.utils.spaces.ragged import RaggedBatch
 
 from loomml._core import correction as native
-from loomml.env.correction import ACTION_SPACE, OBSERVATION_SPACE
-from loomml.rllib.correction.actor import GraphUnion, _groups, _typed_pool, script_actor
+from loomml.env.correction import ACTION_SPACE, CLOCK, OBSERVATION_SPACE, contract_observation
+from loomml.rllib.correction.actor import _groups, _typed_pool, disjoint_union, script_actor
 from loomml.rllib.correction.cpu_scoring import (
     ActorExportError,
     ActorExportFailure,
@@ -30,12 +30,16 @@ from loomml.rllib.correction.distribution import (
     CorrectionActionDistribution,
     action_inputs,
 )
-from loomml.rllib.correction.module import CorrectionRLModule, actor_input, encode_batch
+from loomml.rllib.correction.module import (
+    CorrectionRLModule,
+    _candidate_union,
+    actor_input,
+    encode_batch,
+)
 from loomml.rllib.correction.outcome_targets import (
     OUTCOME_PRIORS,
     outcome_priors_from_manifest,
 )
-from loomml.rllib.correction.value import pool_nodes
 from loomml.train._corpus_codec import canonical_bytes
 from loomml.train.corpus import CorrectionCorpusManifest, Split
 
@@ -62,7 +66,7 @@ def observation(kinds, arcs, **columns):
         arc_attribute=attribute,
     )
     result = {}
-    for name, dtype, length in native.OBSERVATION_MEMBERS:
+    for name, dtype, length in (*native.OBSERVATION_MEMBERS, native.ENVIRONMENT_CLOCK_MEMBER):
         if name in columns:
             result[name] = np.asarray(columns[name], dtype=dtype)
         elif name.startswith("node_"):
@@ -117,7 +121,7 @@ def _batch(observations):
     return {
         Columns.OBS: {
             key: torch.stack([row[key] for row in observations])
-            if key == "global"
+            if key in ("global", CLOCK)
             else RaggedBatch(row[key] for row in observations)
             for key in observations[0]
         }
@@ -159,6 +163,7 @@ def check_actor(assert_scores):
     assert not pair_output.weight.count_nonzero()
     assert not pair_output.bias.count_nonzero()
     with torch.no_grad():
+        actor.core.hardware_compatibility.context_query.weight.normal_(std=0.01)
         pair_output.weight.normal_(std=0.01)
         assert actor.core.logit_scale_unconstrained.item() == 0
         midpoint = actor.core.score_scale().item()
@@ -208,7 +213,7 @@ def check_actor(assert_scores):
     for index, obs in enumerate(observations):
         anchor, value = actions[index].tolist()
         candidates = {key: rows[index] for key, rows in behavior[CANDIDATE_SET].items()}
-        reference = native.candidate_set(raw[index], anchor)
+        reference = native.candidate_set(contract_observation(raw[index]), anchor)
         for key, tensor in candidates.items():
             assert tensor.numpy().dtype == reference[key].dtype
             np.testing.assert_array_equal(tensor.numpy(), reference[key])
@@ -225,6 +230,34 @@ def check_actor(assert_scores):
         assert torch.equal(value_logits.isneginf(), ~candidates["supported"])
     assert behavior[CANDIDATE_SET]["supported"][0].tolist() == [True, True]
     assert (~behavior[CANDIDATE_SET]["supported"][1]).sum() == 1
+
+    # Include a graph that owns no anchors or candidates in the scripted union.
+    candidate_rows = behavior[CANDIDATE_SET]
+    flat, owners, lengths = _candidate_union(candidate_rows, actions[:, 0])
+    no_anchors = actor_input({
+        **observations[-1], "node_movable": torch.zeros_like(observations[-1]["node_movable"]),
+    })
+    union = disjoint_union([*(actor_input(row) for row in observations), no_anchors])
+    taken = torch.cat((actions[:, 0].long(), torch.zeros(1, dtype=torch.long)))
+    _, batch_anchors, batch_values = scripted.core(union, taken, flat, owners)
+    for index, (anchor_logits, value_logits) in enumerate(zip(
+        batch_anchors.split(union.anchor_offsets.diff().tolist()),
+        batch_values.split([*lengths, 0]),
+        strict=True,
+    )):
+        if index == len(observations):
+            assert_scores(scripted.anchor_logits(no_anchors), anchor_logits)
+            assert_scores(
+                scripted.value_logits(no_anchors, 0, {name: rows[:0] for name, rows in flat.items()}),
+                value_logits,
+            )
+        else:
+            singleton = actor_input(observations[index])
+            candidates = {name: rows[index] for name, rows in candidate_rows.items()}
+            assert_scores(scripted.anchor_logits(singleton), anchor_logits)
+            assert_scores(
+                scripted.value_logits(singleton, int(taken[index]), candidates), value_logits
+            )
 
     # The offset metadata also exposes each graph's rows to training-only heads.
     graphs, encoding = encode_batch(actor, batch[Columns.OBS])
@@ -404,9 +437,8 @@ def check_distribution():
 
 def check_pooled_max_ties():
     # Two nodes tie for their group's maximum. A negative upstream gradient
-    # still splits evenly between them, in typed pooling with interleaved
-    # block owners and in value pooling over each graph. The second feature
-    # is -inf everywhere, so its ties also equal a -inf initializer.
+    # still splits evenly between them, with interleaved block owners.
+    # The second feature is -inf everywhere, so its ties also equal a -inf initializer.
     inf = float("inf")
     nodes = torch.tensor([[1.0, -inf], [0.0, -inf], [1.0, -inf]], requires_grad=True)
     owners = torch.tensor([0, 1, 0])
@@ -414,11 +446,44 @@ def check_pooled_max_ties():
     (-2 * pooled[:, 2:4]).sum().backward()
     assert torch.equal(nodes.grad, torch.tensor([[-1.0, -1.0], [-2.0, -2.0], [-1.0, -1.0]]))
 
-    nodes = torch.tensor([[1.0, -inf], [1.0, -inf], [0.0, -inf]], requires_grad=True)
-    empty = torch.zeros(0, dtype=torch.long)
-    graphs = GraphUnion({}, torch.tensor([0, 0, 1]), torch.tensor([0, 2, 3]), empty, empty)
-    (-2 * pool_nodes(graphs, nodes)[:, 4:6]).sum().backward()
-    assert torch.equal(nodes.grad, torch.tensor([[-1.0, -1.0], [-1.0, -1.0], [-2.0, -2.0]]))
+
+def check_uniform_hardware():
+    torch.manual_seed(27)
+    actor = CorrectionRLModule(
+        observation_space=OBSERVATION_SPACE, action_space=ACTION_SPACE, inference_only=True,
+    ).actor
+    raw = actor_cases()[1]
+    observation = actor_input({key: torch.from_numpy(column) for key, column in raw.items()})
+    candidates = {
+        name: torch.from_numpy(array.copy())
+        for name, array in native.candidate_set(contract_observation(raw), 0).items()
+    }
+    supported = candidates["supported"]
+    assert supported.sum() == 2 and (~supported).any()
+    core = actor.core
+    graphs = disjoint_union([observation])
+    encoding = core.encode(graphs)
+    assert encoding.nodes[graphs.anchor_nodes[0]].count_nonzero()
+    assert core.context_norm(encoding.context).count_nonzero()
+    rows = torch.zeros_like(supported, dtype=torch.long)
+    logits = core.score_values(graphs, encoding, torch.tensor([0]), candidates, rows)
+    assert (logits[supported] == 0).all() and logits[~supported].isneginf().all()
+
+    loss = -logits[supported].log_softmax(dim=0)[0]
+    (logit_grad,) = torch.autograd.grad(loss, logits, retain_graph=True)
+    contributions = logit_grad[supported] * core.score_scale().detach()
+    loss.backward()
+    compatibility = core.hardware_compatibility
+    for parameter in (
+        compatibility.query.weight,
+        compatibility.context_query.weight,
+        compatibility.query.bias,
+        core.hardware_head[-1].weight,
+    ):
+        assert parameter.grad.isfinite().all() and parameter.grad.count_nonzero()
+    for bias in (core.hardware_head[-1].bias, compatibility.pair_residual[-1].bias):
+        bound = 4 * torch.finfo(bias.dtype).eps * contributions.abs().sum()
+        assert bias.grad.abs().max() <= bound
 
 
 def check_canonical_parity():
@@ -427,6 +492,7 @@ def check_canonical_parity():
     assert not torch.backends.mkldnn.enabled
     assert torch.are_deterministic_algorithms_enabled()
     check_actor(assert_exact_scores)
+    check_uniform_hardware()
     check_distribution()
 
 

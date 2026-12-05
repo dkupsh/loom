@@ -45,7 +45,7 @@ ordinary final closure and verification.
 ## Environment View And Fingerprint
 
 ```text
-ResolvedCorrectionEnvironmentView  // loom.ml.correction_environment 1.0
+ResolvedCorrectionEnvironmentView  // loom.ml.correction_environment 2.0
 {
   spatial_pnr_config_digest       // C; selects LearnedCorrection
   policy_contract: ModelParameterContractRef
@@ -73,7 +73,7 @@ complete infeasible state has a positive value in some violation level, so
 its tuple is strictly worse. A partial state's unplaced count ranks it, as
 [Reward](#reward) defines.
 
-The **environment descriptor** is `loom.ml.correction_environment 1.0`. It
+The **environment descriptor** is `loom.ml.correction_environment 2.0`. It
 versions both this view and the reward constants below. The environment
 fingerprint is the digest of the view's canonical bytes, the environment
 descriptor version, and the correction profile descriptor. A root
@@ -90,20 +90,19 @@ of the fingerprint.
 
 ## Observation
 
-The observation is the contract's
+The policy-visible observation follows the contract's
 [Observation](spec-ml-correction-policy.md#observation), which owns its
-exact columns, enums, and encoding. It is a pure function of the frozen
-problem, the current candidate state, and the correction run state, and it
-describes:
+exact columns, enums, and encoding. It describes the frozen problem, the
+current candidate state, and the retained incumbent:
 
 * **The mapping as one graph.** Fabric occurrences, routing links,
   realizations, and nets are typed nodes. Fabric, dataflow, placement, and
   routing relations are typed arcs, so the current placement and routing
   appear as arcs of the graph.
 * **Global run state.** Fixed-width features of the episode: the current
-  violation counts, the measure values relative to the run start, the step
-  and no-progress budgets remaining, and whether a feasible incumbent
-  exists.
+  violation and unplaced counts, the measure values relative to the run
+  start, and whether a feasible incumbent exists. The environment clock
+  carries the remaining correction and no-progress budgets.
 * **Domains, computed.** Per-occurrence hardware-class sets and a sparse
   exclusion list, from which each anchor's type-compatible values are
   computed exactly. With the anchor's current binding, they determine its
@@ -121,15 +120,24 @@ episodes, and sample batches, and are widened only where a computation
 requires it.
 
 The observation space is a Gymnasium `Dict` with one member per contract
-member:
+member and one environment-owned clock:
 
 * one variable-length member per node column and per arc field, each at its
   contract width;
-* `global`: a fixed-shape `Box`; and
+* `global`: a fixed-shape `Box`;
 * `class_support`, a variable-length member at its contract width; and
 * `domain_exclusions`, carried as three parallel variable-length members,
   the anchor ordinal (int32), the occurrence node index (int32), and the
-  instruction-context ordinal (int16), as arc fields are.
+  instruction-context ordinal (int16), as arc fields are; and
+* `clock`, a dense float32 `Box` of shape `(4,)` for the training value
+  heads.
+
+The clock holds `log1p` of the number of consumed steps, the remaining
+correction steps, the remaining no-progress steps, and the step of the
+first retained feasible incumbent. The last column is zero until the run
+retains an incumbent. The environment emits the clock at reset and after
+every consumed step, including refusals and the terminal step. Native
+policy decoding and scoring receive only the contract members.
 
 Variable-length members are carried unpadded by the pinned fork's
 ragged-batch support. A homogeneous Gymnasium `Graph` is not used, because it
@@ -139,9 +147,9 @@ Observations handed to RLlib are copies taken before the next `step`, every
 member included. No RLlib episode retains a buffer by reference.
 
 Observation buffers are zero-copy views and stay valid until the next `step`
-or `reset`. A refused step that ends no episode rewrites only the counters
-in place. The observation returned with a terminating step describes the
-episode outcome that the step scores.
+or `reset`. A non-terminating refused step rewrites only the clock. A
+terminating step returns the post-tail observation and the clock at the
+correction ending.
 
 ## Actions
 
@@ -187,29 +195,38 @@ mutation or work charge. It is never coerced.
 
 ## Reward
 
-Reward is a training signal. Every ranking and incumbent comparison uses
-exact `ObjectiveVector` integers.
+Reward is a training signal. Incumbent selection uses exact
+`ObjectiveVector` integers.
 
-The reward favors better-performing and more efficient schedules, and never
-at the cost of validity:
-
-* every feasible outcome scores above every infeasible outcome, whatever
-  their quality;
-* among feasible outcomes, the measure levels of `C`'s selected total
-  ordering rank them, in that ordering's priority, such as timing before
-  routing usage; and
-* because the handoff takes the best feasible incumbent, a step taken after
-  feasibility can improve the outcome but never lose its validity.
+* Every feasible outcome scores above every infeasible outcome.
+* For the builtin Spatial ordering, the quality term gives performance
+  priority over efficiency.
+* A feasible outcome earns a bonus of at most 0.05 for reaching its first
+  feasible incumbent earlier. Later improvements can increase the quality
+  term while keeping that bonus.
 
 Feasibility requires every realization bound and zero violations. Let `p` be
 the outcome's unplaced count, `V` the exact integer values of the violation
-levels, and `M` those of the measure levels, each in `C`'s order. The
-terminal reward is:
+levels, and `M` those of the measure levels, each in `C`'s order. Let `N`
+be the anchor count and `s_F` the number of consumed decisions when the
+run first retains a feasible incumbent. The terminal reward is
 
 ```text
-feasible:   R_T =  1 + (1/2) * NestedSaturation(M)
+feasible:   R_T =  1 + (1/2) * NestedSaturation(M) + (1/20) * f_N(s_F)
 infeasible: R_T = -2 + NestedSaturation(p ++ V ++ M)
+f_N(s) = (N + 1) / (s + N + 1)
 ```
+
+Feasible terminal rewards lie in `(1, 1.55]` and infeasible terminal rewards
+lie in `(-2, -1]` in exact arithmetic.
+
+The environment records `s_F` once, at reset or after a consumed step.
+A feasible reset gives `s_F = 0`. Refusals before the first feasible
+incumbent count toward `s_F`. If the restart tail first makes the
+outcome feasible, the terminal reward uses the ending decision count.
+The final observation still has a false incumbent flag and a zero last
+clock column. The quality target is `NestedSaturation(M)` of the post-tail
+outcome.
 
 Because `p` leads the infeasible tuple, an outcome with unplaced
 realizations ranks below every complete outcome.
@@ -242,21 +259,21 @@ For integer values, the half-open per-level intervals `(lo, hi]` are
 disjoint and ordered. Nesting therefore makes the result strictly decreasing
 in the tuple's lexicographic order.
 
-This ordering holds within one root, where the anchors are fixed. Within a
-root, the terminal reward ranks outcomes as the weighted-level comparison of
-`C`'s selected total ordering does among outcomes of the same feasibility
-class and, for infeasible outcomes, the same unplaced count; across those
-classes, feasibility and then a lower unplaced count decide. Across roots,
-equal objectives may receive different rewards. Reward never compares roots.
+Within a root, the infeasible reward follows the order of `p ++ V ++ M`
+and equal tuples earn equal rewards. For feasible outcomes with equal
+`s_F`, the builtin Spatial ordering gives performance strict priority
+over efficiency in exact arithmetic. A difference greater than 0.05 in the
+quality term wins at any speed. Smaller differences can trade against speed.
+Equal feasible tuples with equal `s_F` earn equal exact rewards. With
+different `s_F` they separate in exact arithmetic and can tie after
+binary64 rounding. Across roots, the quality anchors can give equal
+objectives different rewards.
 
-This ranking guarantee is stated for exact level values. It omits the final
-comparison of the canonical candidate semantic key that [Objectives and Quality
-Gates](spec-dse-feedback.md#objectives-and-quality-gates) applies after the
-weighted levels. Equal tuples therefore receive equal rewards.
-
-The environment evaluates every reward in exact rationals and rounds each
-step reward to binary64 once. Levels that binary64 cannot resolve are lost to
-the reward. They are never lost to ranking.
+The environment composes saturation, speed, and the shaping offset in exact
+rationals, then rounds the step reward to binary64 once. Deep quality levels
+can tie after rounding. Feasible terminal rewards remain above infeasible
+terminal rewards after rounding. Candidate ranking and incumbent selection
+retain the full exact ordering and its canonical semantic tie-break.
 
 Shaping is potential-based, with discount 1 and `N` the anchor count, which
 is positive by root admission:
@@ -279,8 +296,8 @@ step with an ending:     r = R_T - Phi(s)        // s: the state before
 
 Shaping differences are dyadic, so they are exact in binary64. The
 undiscounted return of a terminated episode therefore equals
-`R_T - Phi(s_0)`, up to the one rounding of the final step reward, and it is
-independent of episode length.
+`R_T - Phi(s_0)`, up to the one rounding of the final step reward. Length
+enters only through the feasible speed band.
 
 ## Step
 
@@ -291,8 +308,9 @@ independent of episode length.
    exactly as in the profile's
    [Transition](spec-pnr-provider-learned-correction.md#transition).
    * A committed action changes the state.
-   * A refused action keeps or restores the exact prior state. The step is
-     non-advancing: only the counters change.
+   * A refused action keeps or restores the exact prior state. A
+     non-terminating refused step rewrites only the clock. A terminating
+     refusal returns the post-tail observation.
 3. Run the profile's after-step termination checks.
 4. When a termination condition holds, finish the episode, as
    [Termination Conditions](#termination-conditions) defines.

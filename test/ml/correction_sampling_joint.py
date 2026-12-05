@@ -73,12 +73,14 @@ from ray.train._internal.storage import StorageContext
 from loomml._core import BlobStore, correction as native
 from loomml.env.correction import (
     ACTION_SPACE,
+    CLOCK,
     ENDING,
     OBJECTIVE,
     OBSERVATION_SPACE,
     QUALITY_TARGET_PRESENT,
     ROOT_SHA256,
     VIOLATIONS,
+    contract_observation,
 )
 from loomml.rllib.correction.acting import (
     ACTING_GROUP,
@@ -839,7 +841,7 @@ def check_batch(config, episodes):
             anchor, value = batch[Columns.ACTIONS][row].tolist()
             recorded = episode.get_extra_model_outputs(Columns.ACTION_DIST_INPUTS, t)
             raw = {key: whole(column[t]) for key, column in obs.items()}
-            expected = native.candidate_set(raw, anchor)
+            expected = native.candidate_set(contract_observation(raw), anchor)
             assert inputs["anchor"][row].dtype == inputs["value"][row].dtype == torch.float32
             assert inputs["anchor"][row].numel() == np.count_nonzero(raw["node_movable"] == 1)
             for factor in ("anchor", "value"):
@@ -1218,7 +1220,7 @@ def check_learner_acting(scratch, native_config, binding, roots):
         # Each learner acts and records values as the CPU forward of its own
         # weights with the same seed.
         actor = CorrectionActor(Path(correction_module.__file__).with_name(OPERATION_TABLE_FILENAME))
-        critic = ScalarCritic()
+        critic = ScalarCritic(actor.core.encoder.pool_width)
         weights = algo.learner_group.get_weights()[DEFAULT_MODULE_ID]
         for part, prefix in ((actor, "actor."), (critic, "critic.")):
             part.load_state_dict({
@@ -1226,7 +1228,7 @@ def check_learner_acting(scratch, native_config, binding, roots):
                 for name, weight in weights.items() if name.startswith(prefix)
             })
         observations = {
-            key: torch.from_numpy(np.array(whole(column)))[None] if key == "global"
+            key: torch.from_numpy(np.array(whole(column)))[None] if key in ("global", CLOCK)
             else RaggedBatch([torch.from_numpy(np.array(whole(column)))])
             for key, column in episode.get_observations(1).items()
         }
@@ -1435,7 +1437,7 @@ def check_acting_exclusion(scratch, native_config, binding, roots):
             lambda learner: ray.get_runtime_context().current_actor
         )]
         arrays = observation_arrays({
-            key: torch.from_numpy(np.array(whole(column)))[None] if key == "global"
+            key: torch.from_numpy(np.array(whole(column)))[None] if key in ("global", CLOCK)
             else RaggedBatch([torch.from_numpy(np.array(whole(column)))])
             for key, column in episodes[0].get_observations(0).items()
         })

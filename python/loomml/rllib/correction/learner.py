@@ -19,7 +19,7 @@ from ray.rllib.policy.sample_batch import MultiAgentBatch, SampleBatch
 from ray.rllib.utils.metrics import NUM_AGENT_STEPS_TRAINED, NUM_AGENT_STEPS_TRAINED_LIFETIME
 from torch.nn import functional as F
 
-from loomml.env.correction import QUALITY_TARGET_PRESENT
+from loomml.env.correction import CLOCK, QUALITY_TARGET_PRESENT
 
 from .acting import (
     ACTING_GROUP,
@@ -553,7 +553,8 @@ class CorrectionPPOTorchLearner(PPOTorchLearner):
         )
         module = self.module[module_id].unwrapped()
         pooled = fwd_out[Columns.EMBEDDINGS]
-        leaf, predictions = module.outcomes(pooled)
+        observations = batch[Columns.OBS]
+        leaf, predictions = module.outcomes(pooled, observations["global"], observations[CLOCK])
         log_learner_rows(self.metrics, module_id, module, config, batch, fwd_out, predictions)
         scale = self.minibatch_scale
         losses = _outcome_losses(
