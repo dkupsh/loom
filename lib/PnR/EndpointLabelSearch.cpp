@@ -324,7 +324,7 @@ private:
 llvm::Expected<EndpointRouteSearchResult>
 EndpointRouteSearchScratch::searchTimingAware(
     const EndpointRouteSearchRequest &request) {
-  if (!request.capacity && !activeTraversals_)
+  if (!request.capacity && !queryLocalTiming_)
     return searchTimingLabels(request, timingLabels_, timingHeap_);
 
   // Sequential routing and its PathFinder queries can share the same peak

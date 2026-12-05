@@ -244,8 +244,7 @@ public:
 
   llvm::Error prepare(EndpointRoutingGraphView graph,
                       SpatialPnrWorkLedgerView workLedger = {},
-                      std::optional<llvm::ArrayRef<std::uint8_t>>
-                          activeTraversals = std::nullopt);
+                      bool queryLocalTiming = false);
   llvm::Expected<EndpointRouteSearchResult>
   search(const EndpointRouteSearchRequest &request);
   std::uint64_t endpointExpansionCount() const {
@@ -449,7 +448,6 @@ private:
   eligibleTraversalMaskDigest(const EndpointRouteSearchRequest &request) const;
 
   EndpointRoutingGraphView graph_;
-  std::optional<llvm::ArrayRef<std::uint8_t>> activeTraversals_;
   std::vector<RouteCost> heuristics_;
   std::vector<RouteCost> distances_;
   std::vector<RouteCost> priorities_;
@@ -481,6 +479,7 @@ private:
   const HeuristicCacheEntry *activeCachedHeuristic_ = nullptr;
   /// Cost-range pruning of the heuristic built or composed in heuristics_.
   bool builtHeuristicCostRangePruned_ = false;
+  bool queryLocalTiming_ = false;
   std::size_t heuristicCacheDistanceByteBudget_ = 0;
   std::size_t heuristicCacheDistanceBytes_ = 0;
   std::uint64_t heuristicCacheUseEpoch_ = 0;

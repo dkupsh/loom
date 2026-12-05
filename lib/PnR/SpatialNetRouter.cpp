@@ -76,12 +76,9 @@ SpatialNetRouterScratch::~SpatialNetRouterScratch() = default;
 llvm::Error
 SpatialNetRouterScratch::prepare(const FrozenSpatialPnrProblem &problem,
                                  SpatialPnrWorkLedgerView workLedger) {
-  std::optional<llvm::ArrayRef<std::uint8_t>> activeTraversals;
-  if (usesSequentialSpatialRouting(problem.config().policy().search))
-    activeTraversals = problem.activeRouting().activeTraversals();
   if (llvm::Error error = endpointSearch_.prepare(
           endpointRoutingGraphView(problem.routing().topology()), workLedger,
-          activeTraversals))
+          usesSequentialSpatialRouting(problem.config().policy().search)))
     return error;
 
   const std::size_t endpointCount = problem.routing().routingEndpoints().size();
@@ -949,6 +946,8 @@ llvm::Expected<RouteCost> SpatialNetRouterScratch::searchSelectedSinks(
         requiresBufferedTraversal
             ? llvm::ArrayRef<std::uint64_t>(bufferedTraversalBits_)
             : llvm::ArrayRef<std::uint64_t>();
+    // Constraint eligibility starts from the frozen active traversal mask
+    // used to size the Sequential worker's query storage.
     EndpointRouteSearchRequest routeRequest;
     routeRequest.sourceEndpoints = sourceEndpoints_;
     routeRequest.sourceReplicationGroups = sourceReplicationGroups_;

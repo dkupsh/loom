@@ -170,12 +170,10 @@ bool isCanonicalEndpointSet(llvm::ArrayRef<PnrIndex> endpoints) {
 
 } // namespace
 
-llvm::Error EndpointRouteSearchScratch::prepare(
-    EndpointRoutingGraphView graph, SpatialPnrWorkLedgerView workLedger,
-    std::optional<llvm::ArrayRef<std::uint8_t>> activeTraversals) {
-  if (activeTraversals &&
-      activeTraversals->size() != graph.traversalReplicationGroups.size())
-    return invalid("active traversal domain has the wrong width");
+llvm::Error
+EndpointRouteSearchScratch::prepare(EndpointRoutingGraphView graph,
+                                    SpatialPnrWorkLedgerView workLedger,
+                                    bool queryLocalTiming) {
   if constexpr (sizeof(PnrIndex) >= sizeof(std::size_t)) {
     if (graph.endpointCount >
         static_cast<PnrIndex>(std::numeric_limits<std::size_t>::max() - 1))
@@ -233,7 +231,7 @@ llvm::Error EndpointRouteSearchScratch::prepare(
   }
 
   graph_ = graph;
-  activeTraversals_ = activeTraversals;
+  queryLocalTiming_ = queryLocalTiming;
   heuristics_.assign(endpointCount, 0);
   if (endpointCount > std::numeric_limits<std::size_t>::max() / 2 ||
       graph.endpointCount > std::numeric_limits<PnrIndex>::max() / 2)
@@ -260,7 +258,7 @@ llvm::Error EndpointRouteSearchScratch::prepare(
   resetRouteQueue();
   path_.clear();
   path_.reserve(searchStateCount);
-  if (activeTraversals_) {
+  if (queryLocalTiming_) {
     std::vector<TimingSearchLabel>().swap(timingLabels_);
     std::vector<PnrIndex>().swap(timingHeap_);
   } else {
@@ -617,8 +615,6 @@ bool EndpointRouteSearchScratch::arcEligible(
       graph_.arcs[arc].tagCapacityBits < request.requiredTagWidthBits)
     return false;
   const PnrIndex traversal = graph_.arcs[arc].traversal;
-  if (activeTraversals_ && !(*activeTraversals_)[traversal])
-    return false;
   if (!request.eligibleTraversalBits.empty() &&
       (traversal / 64 >= request.eligibleTraversalBits.size() ||
        (request.eligibleTraversalBits[traversal / 64] &

@@ -211,8 +211,8 @@ boundRouteStorage(const FrozenSpatialPnrProblem &p, const Dimensions &d,
   snapshot.add(sizeof(SpatialCandidateSnapshot));
   if (layout == RouteStorage::Snapshot)
     snapshot.add(2 * sizeof(void *));
-  // Snapshot capture reserves the columns once. The full-path bound still
-  // covers the growing vectors of correction's negotiation undo workspace.
+  // Compact capture reserves its columns once. The full-path bound includes
+  // the original vector growth used for correction admission and route undo.
   snapshot.add(layout == RouteStorage::Snapshot ? 1 : 2, {*bytes});
   return snapshot.finish();
 }
@@ -377,6 +377,12 @@ boundSpatialCorrectionStorage(const FrozenSpatialPnrProblem &problem) {
   auto snapshot = boundRouteStorage(problem, d, RouteStorage::Snapshot);
   if (!snapshot)
     return snapshot.takeError();
+  // Preserve the correction worker grant associated with the full-path
+  // reservation while covering the compact snapshots it now retains.
+  auto snapshotReservation =
+      boundRouteStorage(problem, d, RouteStorage::FullPaths);
+  if (!snapshotReservation)
+    return snapshotReservation.takeError();
   auto capture = boundCandidateCapture(problem, d);
   if (!capture)
     return capture.takeError();
@@ -397,7 +403,7 @@ boundSpatialCorrectionStorage(const FrozenSpatialPnrProblem &problem) {
   worker.add(*decisions);
   // Two retained snapshots and one replacement. The capture, live
   // candidate and materialized handoff can coexist briefly during selection.
-  worker.add(3, {*snapshot});
+  worker.add(3, {std::max(*snapshot, *snapshotReservation)});
   worker.add(3, {*capture});
   auto total = worker.finish();
   if (!total)
