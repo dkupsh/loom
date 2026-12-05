@@ -1,6 +1,5 @@
 #include "SpatialTagAssignmentState.h"
 
-#include "PnR/SpatialPathFinderRouter.h"
 #include "PnR/SpatialPnrProblem.h"
 
 #include "SpatialTagConstraintModel.h"
@@ -137,99 +136,6 @@ boundTagOriginsByNet(const FrozenSpatialPnrProblem &problem) {
   return result;
 }
 
-// Sequential routing allocates route claim capacity before attaching a
-// path. For each writer, walk upstream to the first capacity-limited arcs.
-// Its users must enter across that cut or have a source inside it. Count a
-// tagged source separately, since it can start a segment without a traversal.
-std::uint64_t boundSequentialTagOrigins(const FrozenSpatialPnrProblem &problem,
-                                        std::uint64_t originLimit) {
-  const auto &routing = problem.routing();
-  const auto &tags = routing.tagContinuity();
-  const auto points = tags.points();
-  const auto endpoints = routing.routingEndpoints();
-  const auto bindings = problem.transfers().logicalNetSourceBindings();
-  const auto arcs = routing.routingArcs();
-  const auto arcSources = routing.arcSources();
-  const auto reverseOffsets = routing.reverseAdjacencyOffsets();
-  const auto reverseArcs = routing.reverseArcOrdinals();
-  const auto claims = routing.routeClaims();
-  const auto dimensions = problem.resources().capacityDimensions();
-  const std::uint64_t nets = bindings.size();
-
-  std::vector<PnrIndex> lastSourceNet(endpoints.size(), getInvalidPnrIndex());
-  std::vector<std::uint64_t> sourceNets(endpoints.size(), 0);
-  std::uint64_t taggedRoots = 0;
-  for (PnrIndex net = 0; net < bindings.size(); ++net) {
-    bool tagged = false;
-    visitSourceAttachments(problem.ports(), bindings[net],
-                           [&](PnrIndex endpoint) {
-                             if (lastSourceNet[endpoint] != net) {
-                               lastSourceNet[endpoint] = net;
-                               ++sourceNets[endpoint];
-                             }
-                             tagged |= endpoints[endpoint].dataPath.kind ==
-                                       ::fabric::DataPathKind::BitsTag;
-                           });
-    taggedRoots += tagged;
-  }
-  if (taggedRoots >= originLimit)
-    return originLimit;
-
-  std::vector<std::uint64_t> traversalUsers(routing.traversals().size(), nets);
-  for (auto [traversal, record] : llvm::enumerate(routing.traversals()))
-    for (PnrIndex key : routing.traversalClaimKeys().slice(
-             record.routeClaimOffset, record.routeClaimCount)) {
-      const auto &claim = claims[key];
-      if (claim.amount != 0)
-        traversalUsers[traversal] = std::min<std::uint64_t>(
-            traversalUsers[traversal],
-            dimensions[claim.capacityDimension].capacity / claim.amount);
-    }
-  if (llvm::all_of(traversalUsers,
-                   [&](std::uint64_t count) { return count == nets; }))
-    return originLimit;
-
-  std::vector<std::vector<PnrIndex>> writerInputs(points.size());
-  for (auto [arc, edge] : llvm::enumerate(arcs)) {
-    const auto point = tags.traversalPointOrdinals()[edge.traversal];
-    if (point != getInvalidPnrIndex() && points[point].outputTagWidthBits != 0)
-      writerInputs[point].push_back(arcSources[arc]);
-  }
-
-  std::vector<PnrIndex> visited(endpoints.size(), getInvalidPnrIndex());
-  std::vector<PnrIndex> pending;
-  std::uint64_t origins = taggedRoots;
-  for (PnrIndex writer = 0; writer < points.size(); ++writer) {
-    pending.clear();
-    const auto visit = [&](PnrIndex endpoint) {
-      if (visited[endpoint] != writer) {
-        visited[endpoint] = writer;
-        pending.push_back(endpoint);
-      }
-    };
-    for (PnrIndex endpoint : writerInputs[writer])
-      visit(endpoint);
-    std::uint64_t users = 0;
-    for (std::size_t next = 0; next < pending.size() && users < nets; ++next) {
-      const auto endpoint = pending[next];
-      users += std::min(nets - users, sourceNets[endpoint]);
-      for (PnrIndex index = reverseOffsets[endpoint];
-           index < reverseOffsets[endpoint + 1] && users < nets; ++index) {
-        const auto arc = reverseArcs[index];
-        const auto capacity = traversalUsers[arcs[arc].traversal];
-        if (capacity == nets)
-          visit(arcSources[arc]);
-        else
-          users += std::min(nets - users, capacity);
-      }
-    }
-    origins += std::min(originLimit - origins, users);
-    if (origins == originLimit)
-      break;
-  }
-  return origins;
-}
-
 std::optional<std::uint64_t> pairCount(std::uint64_t members) {
   if (members == 0)
     return 0;
@@ -353,6 +259,8 @@ loom::pnr::detail::spatialTagUpdateStorageBound(
   if (problem.transfers().logicalNets().empty())
     return SpatialTagUpdateStorageBound{0, 0};
 
+  // Exact repair can project tentative PathFinder routes before checking
+  // capacity, even when the restart uses Sequential routing.
   const auto origins = boundTagOriginsByNet(problem);
   std::uint64_t vertices = 0;
   for (const auto count : origins) {
@@ -363,9 +271,6 @@ loom::pnr::detail::spatialTagUpdateStorageBound(
   }
   if (vertices == 0)
     return SpatialTagUpdateStorageBound{0, 0};
-  if (!tags.matchDomains().empty() &&
-      usesSequentialSpatialRouting(problem.config().policy().search))
-    vertices = boundSequentialTagOrigins(problem, vertices);
 
   std::vector<std::uint64_t> domainEndpoints(tags.matchDomains().size(), 0);
   for (PnrIndex domain : tags.endpointMatchDomainOrdinals())
