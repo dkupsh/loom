@@ -146,6 +146,37 @@ private:
 
 } // namespace
 
+void SpatialCandidateSnapshot::visitSinkPaths(
+    llvm::function_ref<void(const SinkPath &, llvm::ArrayRef<PnrIndex>)> visit)
+    const {
+  std::vector<PnrIndex> parentArcs;
+  std::vector<PnrIndex> path;
+  for (const auto &sink : sinkPaths) {
+    const auto branch =
+        llvm::ArrayRef(arcPaths).slice(sink.pathOffset, sink.pathLength);
+    if (sink.attachment == getInvalidPnrIndex()) {
+      visit(sink, branch);
+      continue;
+    }
+    const auto &routing = problem->routing();
+    if (parentArcs.empty())
+      parentArcs.resize(routing.routingEndpoints().size(),
+                        getInvalidPnrIndex());
+    path.clear();
+    const auto root = routeSources[sink.logicalNet];
+    for (auto endpoint = sink.attachment; endpoint != root;) {
+      const auto arc = parentArcs[endpoint];
+      path.push_back(arc);
+      endpoint = routing.arcSources()[arc];
+    }
+    std::reverse(path.begin(), path.end());
+    path.insert(path.end(), branch.begin(), branch.end());
+    for (const auto arc : branch)
+      parentArcs[routing.routingArcs()[arc].target] = arc;
+    visit(sink, path);
+  }
+}
+
 void SpatialCandidateSnapshot::encode(std::vector<std::uint8_t> &bytes) const {
   CaptureWriter writer(bytes);
   writer.integer<std::uint8_t>(supportsUnbinding);
@@ -170,14 +201,34 @@ void SpatialCandidateSnapshot::encode(std::vector<std::uint8_t> &bytes) const {
   writer.indices(memoryExposureSelections);
   writer.indices(registerFifoTransfers);
   writer.indices(routeSources);
-  writer.list(llvm::ArrayRef(sinkPaths), [&](const SinkPath &path) {
-    writer.integer(path.logicalNet);
-    writer.integer(path.sink);
-    writer.integer(path.endpoint);
-    writer.integer<std::uint64_t>(path.pathOffset);
-    writer.integer<std::uint64_t>(path.pathLength);
-  });
-  writer.indices(arcPaths);
+  if (sinkPaths.empty() ||
+      sinkPaths.front().attachment == getInvalidPnrIndex()) {
+    writer.list(llvm::ArrayRef(sinkPaths), [&](const SinkPath &path) {
+      writer.integer(path.logicalNet);
+      writer.integer(path.sink);
+      writer.integer(path.endpoint);
+      writer.integer<std::uint64_t>(path.pathOffset);
+      writer.integer<std::uint64_t>(path.pathLength);
+    });
+    writer.indices(arcPaths);
+  } else {
+    // Keep the full paths in the capture wire format for existing readers.
+    writer.integer<std::uint64_t>(sinkPaths.size());
+    std::uint64_t offset = 0;
+    visitSinkPaths([&](const SinkPath &sink, llvm::ArrayRef<PnrIndex> path) {
+      writer.integer(sink.logicalNet);
+      writer.integer(sink.sink);
+      writer.integer(sink.endpoint);
+      writer.integer(offset);
+      writer.integer<std::uint64_t>(path.size());
+      offset += path.size();
+    });
+    writer.integer(offset);
+    visitSinkPaths([&](const SinkPath &, llvm::ArrayRef<PnrIndex> path) {
+      for (const auto arc : path)
+        writer.integer(arc);
+    });
+  }
   writer.list(llvm::ArrayRef(routeTagValueOffsets), [&](std::size_t offset) {
     writer.integer<std::uint64_t>(offset);
   });
@@ -338,9 +389,27 @@ SpatialCandidateState::snapshot() const {
   const FrozenSpatialRoutingGraph &routing = problem_->routing();
   const auto arcs = routing.routingArcs();
   snapshot.routeSources.assign(routeTrees_.size(), getInvalidPnrIndex());
+  snapshot.sinkPaths.reserve(problem_->transfers().logicalNetSinks().size());
   snapshot.routeTagValueOffsets.reserve(routeTrees_.size() + 1);
   snapshot.routeTagValueOffsets.push_back(0);
-  std::vector<PnrIndex> reversePath;
+  std::size_t arcCount = 0;
+  std::size_t tagCount = 0;
+  for (PnrIndex net = 0; net != routeTrees_.size(); ++net) {
+    if (usesRegisterFifo(net))
+      continue;
+    const auto nodes = routeTree(net).activeNodeCount();
+    const auto branches = nodes ? nodes - 1 : 0;
+    const auto tags = tagValues(net).size();
+    if (branches > snapshot.arcPaths.max_size() - arcCount ||
+        tags > snapshot.routeTagValues.max_size() - tagCount)
+      return candidateError("candidate snapshot exceeds host vector size");
+    arcCount += branches;
+    tagCount += tags;
+  }
+  snapshot.arcPaths.reserve(arcCount);
+  snapshot.routeTagValues.reserve(tagCount);
+  std::vector<PnrIndex> capturedForNet(routing.routingEndpoints().size(),
+                                       getInvalidPnrIndex());
   for (PnrIndex logicalNet = 0; logicalNet != routeTrees_.size();
        ++logicalNet) {
     if (usesRegisterFifo(logicalNet)) {
@@ -349,8 +418,10 @@ SpatialCandidateState::snapshot() const {
     }
     const RouteTreeState &sourceTree = routeTree(logicalNet);
     const auto source = sourceTree.sourceEndpoint();
-    if (source)
+    if (source) {
       snapshot.routeSources[logicalNet] = *source;
+      capturedForNet[*source] = logicalNet;
+    }
 
     const PnrIndex sinkCount =
         problem_->transfers().logicalNets()[logicalNet].sinkCount;
@@ -361,28 +432,33 @@ SpatialCandidateState::snapshot() const {
       if (!source)
         return candidateError("snapshot RouteTree binds a sink without source");
 
-      auto slot = sourceTree.findNode(*endpoint);
+      auto slot = sourceTree.sinkNode(sink);
       if (!slot)
         return candidateError("snapshot sink is absent from its RouteTree");
-      reversePath.clear();
+      const auto offset = snapshot.arcPaths.size();
+      PnrIndex attachment = getInvalidPnrIndex();
       for (std::size_t depth = 0;; ++depth) {
         if (depth > sourceTree.nodeStorage().size())
           return candidateError("snapshot RouteTree contains a cycle");
         const RouteTreeNode &node = sourceTree.node(*slot);
-        if (node.parentArc == getInvalidPnrIndex())
+        if (capturedForNet[node.endpoint] == logicalNet) {
+          attachment = node.endpoint;
           break;
+        }
         if (node.parentArc >= arcs.size())
           return candidateError("snapshot RouteTree arc is out of range");
-        reversePath.push_back(node.parentArc);
+        snapshot.arcPaths.push_back(node.parentArc);
         slot = sourceTree.parentNodeSlot(*slot);
         if (!slot)
           return candidateError("snapshot RouteTree parent is absent");
       }
-      snapshot.sinkPaths.push_back({logicalNet, sink, *endpoint,
-                                    snapshot.arcPaths.size(),
-                                    reversePath.size()});
-      snapshot.arcPaths.insert(snapshot.arcPaths.end(), reversePath.rbegin(),
-                               reversePath.rend());
+      const auto branch =
+          llvm::MutableArrayRef(snapshot.arcPaths).drop_front(offset);
+      std::reverse(branch.begin(), branch.end());
+      for (const auto arc : branch)
+        capturedForNet[arcs[arc].target] = logicalNet;
+      snapshot.sinkPaths.push_back(
+          {logicalNet, sink, *endpoint, attachment, offset, branch.size()});
     }
     const auto values = tagValues(logicalNet);
     snapshot.routeTagValues.insert(snapshot.routeTagValues.end(),
@@ -448,6 +524,12 @@ SpatialCandidateState::materialize(const SpatialCandidateSnapshot &snapshot) {
       const llvm::ArrayRef<PnrIndex> forwardPath =
           llvm::ArrayRef<PnrIndex>(snapshot.arcPaths)
               .slice(record.pathOffset, record.pathLength);
+      if (record.attachment != getInvalidPnrIndex()) {
+        if (llvm::Error error = move->attachRoutePath(
+                logicalNet, record.attachment, forwardPath, record.sink))
+          return std::move(error);
+        continue;
+      }
       PnrIndex attachment = source;
       std::size_t pathBegin = 0;
       const RouteTreeState &targetTree = (*cloned)->routeTree(logicalNet);

@@ -155,7 +155,8 @@ llvm::Expected<RouteCost> SpatialPathFinderRouterScratch::routeSequentialInMove(
 std::optional<std::uint64_t> loom::pnr::spatialSequentialRoutingScratchBound(
     const FrozenSpatialPnrProblem &problem,
     const SpatialAnnealingRouting &routing,
-    std::uint64_t endpointExpansionLimit, std::uint64_t attachmentSolveBytes) {
+    std::uint64_t endpointExpansionLimit, std::uint64_t attachmentSolveBytes,
+    std::uint64_t incumbentSnapshotBytes) {
   if (std::holds_alternative<SpatialPathFinderRouting>(routing))
     return 0;
   const auto &routingGraph = problem.routing();
@@ -194,25 +195,32 @@ std::optional<std::uint64_t> loom::pnr::spatialSequentialRoutingScratchBound(
   const std::uint64_t domains = continuity.matchDomains().size();
   const std::uint64_t relations = constraints.relations().size();
 
-  // The seed-local router is gone before annealing. The annealing, closure,
-  // and exact repair routers can retain their prepared workspaces together.
-  // A timing-label arena belongs to the active query in any of these owners.
-  constexpr std::uint64_t retainedRouters = 3;
-  charge(endpointStorage->retained, retainedRouters);
-  charge(retainedRouters, sizeof(SpatialPathFinderRouterScratch));
+  charge(endpointStorage->retained, 1);
+  charge(1, sizeof(SpatialPathFinderRouterScratch));
   // Prepared net, capacity, cut, pruning, timing, and continuity indexes.
   // The row widths include vector growth in each retained router.
-  charge(endpoints, retainedRouters * 320);
-  charge(graph.arcs.size(), retainedRouters * 48);
-  charge(nets, retainedRouters * 256);
-  charge(sinks, retainedRouters * 128);
-  charge(domains, retainedRouters * 80);
-  charge(traversals, retainedRouters * 32);
-  charge(claims, retainedRouters * 48);
-  charge(capacities, retainedRouters * 48);
-  charge(states, retainedRouters * 16);
-  charge(relations, retainedRouters * 32);
-  charge(routingGraph.traversalResourceStates().size(), retainedRouters * 8);
+  charge(endpoints, 320);
+  charge(graph.arcs.size(), 48);
+  charge(nets, 256);
+  charge(sinks, 128);
+  charge(domains, 80);
+  charge(traversals, 32);
+  charge(claims, 48);
+  charge(capacities, 48);
+  charge(states, 16);
+  charge(relations, 32);
+  charge(routingGraph.traversalResourceStates().size(), 8);
+  if (!total)
+    return std::nullopt;
+  // The seed router leaves before annealing, and incumbent snapshots leave
+  // before closure and repair can prepare their routers. The annealing
+  // router stays live across the tail.
+  const auto retainedRouters = llvm::checkedMulUnsigned(*total, UINT64_C(3));
+  const auto retainedIncumbents =
+      llvm::checkedAddUnsigned(*total, incumbentSnapshotBytes);
+  if (!retainedRouters || !retainedIncumbents)
+    return std::nullopt;
+  total = std::max(*retainedRouters, *retainedIncumbents);
 
   // One sweep owns the requests, sink lists, and provisional capacity.
   charge(nets, 2 * (sizeof(SpatialSequentialRouteRequest) +
@@ -388,6 +396,7 @@ std::optional<std::uint64_t> loom::pnr::spatialSequentialRoutingScratchBound(
     persistent = llvm::checkedAddUnsigned(*persistent, tagUpdate->liveIndex);
   if (!replay || !tentative || !persistent)
     return std::nullopt;
+  // Both endpoint label arenas belong to the active query.
   return llvm::checkedAddUnsigned(
       *persistent,
       std::max({*searchPeak, *staged, *replay, *tentative, *topology,

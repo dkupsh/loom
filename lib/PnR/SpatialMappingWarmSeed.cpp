@@ -1265,7 +1265,8 @@ projectRoutesAndTags(const ::loom::mapping::SpatialMappingView &mapping,
       snapshot.arcPaths.insert(snapshot.arcPaths.end(), reverseArcs.rbegin(),
                                reverseArcs.rend());
       snapshot.sinkPaths.push_back({logicalNet, localSink, *sinkEndpoint,
-                                    pathOffset, reverseArcs.size()});
+                                    getInvalidPnrIndex(), pathOffset,
+                                    reverseArcs.size()});
       accounting.routeArcs += reverseArcs.size();
     }
     if (coveredNodes.size() != route->nodes.size())

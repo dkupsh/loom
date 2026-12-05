@@ -1,4 +1,5 @@
 #include "SpatialPnrExecution.h"
+#include "SpatialCorrectionStorage.h"
 
 #include "../SpatialBindingRelationModel.h"
 #include "../SpatialCandidateStateInternal.h"
@@ -156,9 +157,16 @@ boundSpatialAnnealingOptionScratch(const FrozenSpatialPnrProblem &problem) {
         }
       }
     } else {
-      routing = spatialSequentialRoutingScratchBound(
-          problem, options->routing, search.routing.endpointExpansionLimit,
-          *attachmentSolve);
+      // Selected-rank and feasible incumbents can be distinct, with a third
+      // snapshot being captured before either previous owner is released.
+      auto snapshot = boundRoutedSnapshot(problem);
+      if (!snapshot)
+        return snapshot.takeError();
+      const auto incumbents = llvm::checkedMulUnsigned(*snapshot, UINT64_C(3));
+      if (incumbents)
+        routing = spatialSequentialRoutingScratchBound(
+            problem, options->routing, search.routing.endpointExpansionLimit,
+            *attachmentSolve, *incumbents);
     }
   }
   auto total = llvm::checkedAddUnsigned<std::uint64_t>(*distance, *batches);

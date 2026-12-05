@@ -12,6 +12,7 @@
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/Error.h"
 
@@ -60,8 +61,8 @@ struct SpatialCandidateInitialization final {
 
 /// Compact owned replay inputs for one committed candidate, complete or
 /// partial: every selected decision, including unbound ones of a candidate
-/// that supports unbinding, plus each RouteTree flattened to its source, bound
-/// sinks, and forward arc paths. Capturing walks candidate state without
+/// that supports unbinding, plus each RouteTree stored as its source and the
+/// new branch added by each bound sink. Capturing walks candidate state without
 /// mutating it; materialization replays the walk into a fresh candidate,
 /// commits it, and verifies it, so holders of many snapshots pay
 /// materialization only for the one they restore.
@@ -84,19 +85,28 @@ struct SpatialCandidateSnapshot final {
     PnrIndex logicalNet = 0;
     PnrIndex sink = 0;
     PnrIndex endpoint = 0;
+    /// Start of the new branch in the already replayed tree. An invalid
+    /// ordinal denotes a full source-to-sink path from an import.
+    PnrIndex attachment = getInvalidPnrIndex();
     std::size_t pathOffset = 0;
     std::size_t pathLength = 0;
   };
   /// Bound sinks only, grouped by logical net in ascending net then sink
   /// order.
   std::vector<SinkPath> sinkPaths;
-  /// Concatenated source-to-sink forward arc paths.
+  /// Concatenated forward arcs for the sink records.
   std::vector<PnrIndex> arcPaths;
   /// CSR offsets into `routeTagValues`, keyed by logical-net ordinal. Values
   /// retain the exact route-local continuity-segment order and APInt encoding;
   /// register-FIFO nets have an empty slice.
   std::vector<std::size_t> routeTagValueOffsets;
   std::vector<std::optional<llvm::APInt>> routeTagValues;
+
+  /// Visits full source-to-sink paths in replay order. Each view expires when
+  /// the callback returns.
+  void visitSinkPaths(
+      llvm::function_ref<void(const SinkPath &, llvm::ArrayRef<PnrIndex>)>
+          visit) const;
 
   /// Appends the canonical bytes of every member but `problem`, which the
   /// reader supplies. The bytes are canonical for one native build.
