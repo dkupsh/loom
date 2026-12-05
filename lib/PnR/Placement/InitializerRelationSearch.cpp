@@ -298,7 +298,11 @@ InitializerRelationSolver::releasedChoiceScratchBound(
   constexpr auto choiceBytes =
       sizeof(std::uint8_t) + sizeof(RemovedChoice) + 3 * index;
   charge(bytes, releaseLimit, decisionBytes);
-  charge(bytes, llvm::checkedMulUnsigned(releaseLimit, largestChoiceCount),
+  const std::uint64_t frozenChoices =
+      offsets[endReleaseDecision] - offsets[firstReleaseDecision];
+  const auto boundedChoices =
+      llvm::checkedMulUnsigned(releaseLimit, largestChoiceCount);
+  charge(bytes, std::min(frozenChoices, boundedChoices.value_or(frozenChoices)),
          choiceBytes);
   // Search reuses the choice and journal arrays on backtracking. Only the
   // call stack grows with the attempt limit, and fixed roots add no branch.
@@ -392,8 +396,27 @@ InitializerRelationSolver::releasedChoiceScratchBound(
     if (relation.kind != InitializerRelationKind::Capacity)
       charge(relationBytes, members, decisionBytes + choiceBytes);
     if (relation.kind == InitializerRelationKind::Disjoint) {
+      if (!values)
+        return std::nullopt;
+      // Matching allocates one count per distinct projected value in each
+      // member row. Fixed choices and released domains both draw from the
+      // original relation's value range.
+      PnrIndex firstValue = getPnrIndexMax();
+      PnrIndex lastValue = 0;
+      for (const auto &member : relationMembers) {
+        const auto choiceCount =
+            offsets[member.decision + 1] - offsets[member.decision];
+        for (PnrIndex choice = 0; choice != choiceCount; ++choice) {
+          const auto value = model.projectedValue(member, choice);
+          firstValue = std::min(firstValue, value);
+          lastValue = std::max(lastValue, value);
+        }
+      }
+      const auto valueRange =
+          llvm::checkedAddUnsigned<std::uint64_t>(lastValue - firstValue, 1);
       charge(relationBytes,
-             values ? llvm::checkedMulUnsigned(members, *values) : std::nullopt,
+             llvm::checkedMulUnsigned(
+                 members, std::min(*values, valueRange.value_or(*values))),
              3 * index);
       // Matching can recurse through at most the relation's member count.
       charge(relationBytes, members, 256);
