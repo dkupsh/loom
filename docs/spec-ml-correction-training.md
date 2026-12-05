@@ -949,9 +949,10 @@ any Inductor mode other than the default.
   block of rows is a float32 one-hot product, and the blocks and then the
   programs' partial sums are added in float64 in a fixed order. Infinite and
   NaN gradients combine as in IEEE summation, as ATen's do. The result is
-  bitwise identical on the same device model and needs no sorted indices. Every other embedding backward, including every CPU one and
-  every smaller one, is ATen's sorted segment reduction, which is faster below
-  that row count. The training backend maps the operator to that kernel in its
+  bitwise identical on the same device model and needs no sorted indices.
+  Every other embedding backward, including every CPU one and every smaller
+  one, is ATen's sorted segment reduction, which is faster below that row
+  count. The training backend maps the operator to that kernel in its
   local decomposition table and pins decomposition of every operator and
   joint graph passes. Its guard refuses all raw overloads of the embedding
   backward and any node decomposed from one. Inductor's and AOTAutograd's

@@ -77,9 +77,9 @@ def _partial_sums(
     # The product adds 0 x value for every other table row, so an infinite or
     # NaN gradient makes its column NaN in at least one table row (there are
     # always at least _DOT_MIN_ROWS). Only then is the run reduced again with
-    # the non-finite values kept out of the product, and each table row takes
-    # the IEEE sum of what it received: NaN for any NaN or for infinities of
-    # both signs, otherwise the infinity, otherwise the finite sum.
+    # the non-finite values kept out of the product. Each table row then adds
+    # the infinities it received to its finite sum, as IEEE summation does,
+    # and is NaN if it received a NaN.
     if tl.max((total != total).to(tl.int32)) > 0:
         total = tl.zeros((ENTRIES, BLOCK_WIDTH), dtype=tl.float64)
         nan = tl.zeros((ENTRIES, BLOCK_WIDTH), dtype=tl.float32)
@@ -95,8 +95,8 @@ def _partial_sums(
             positive = tl.dot(selected, (infinite & (values > 0)).to(tl.float32), positive, input_precision="ieee")
             negative = tl.dot(selected, (infinite & (values < 0)).to(tl.float32), negative, input_precision="ieee")
         infinity = tl.full((ENTRIES, BLOCK_WIDTH), _INFINITY, dtype=tl.float64)
-        total = tl.where(positive > 0, infinity, tl.where(negative > 0, -infinity, total))
-        total = tl.where((nan > 0) | ((positive > 0) & (negative > 0)), infinity - infinity, total)
+        total += tl.where(positive > 0, infinity, 0.0) + tl.where(negative > 0, -infinity, 0.0)
+        total = tl.where(nan > 0, infinity - infinity, total)
     tl.store(
         partials + (program * ENTRIES + entries[:, None]) * width + columns[None, :],
         total,

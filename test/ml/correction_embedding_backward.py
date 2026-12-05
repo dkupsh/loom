@@ -67,6 +67,11 @@ def main():
     grad = torch.zeros(130, 1)
     grad[0], grad[5], grad[129] = INF, 3.0, -INF
     check(grad, torch.zeros(130, dtype=torch.long), 2, 3, "opposite infinities across programs")
+    # A block whose finite float32 product overflows to +inf, then -inf in a
+    # later block: the infinities add to NaN.
+    grad = torch.zeros(130, 1)
+    grad[0], grad[1], grad[100] = 3e38, 3e38, -INF
+    check(grad, torch.zeros(130, dtype=torch.long), 1, 1, "block overflow then opposite infinity")
 
 
 main()
