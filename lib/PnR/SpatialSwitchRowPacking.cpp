@@ -448,6 +448,33 @@ loom::pnr::detail::deriveSpatialTemporalSwitchSegmentDemands(
   return materializeDemands(std::move(selected));
 }
 
+llvm::Expected<std::vector<SpatialTemporalSwitchSegmentDemand>>
+loom::pnr::detail::deriveSpatialTemporalSwitchSegmentDemands(
+    const FrozenSpatialPnrProblem &problem,
+    llvm::ArrayRef<const RouteTreeState *> routes) {
+  if (routes.size() != problem.transfers().logicalNets().size())
+    return invalid("route and continuity inventories disagree");
+  // Cold handshake reconstruction needs only the collected switch demands
+  // from each net. Reuse the dense continuity indexes for the next route.
+  SpatialTagContinuityProjection continuity;
+  SpatialTagContinuityScratch scratch;
+  std::map<DemandKey, InputOutputs> selected;
+  for (auto [logicalNet, route] : llvm::enumerate(routes)) {
+    if (!route || &route->routingGraph() != &problem.routing())
+      return invalid("route belongs to another frozen problem");
+    if (llvm::Error error =
+            rebuildSpatialTagContinuityUnchecked(*route, continuity, scratch))
+      return std::move(error);
+    if (llvm::Error error =
+            appendRouteDemands(problem, logicalNet, *route, continuity, selected))
+      return std::move(error);
+    if (llvm::Error error =
+            verifyDemandCoverage(problem, logicalNet, continuity, selected))
+      return std::move(error);
+  }
+  return materializeDemands(std::move(selected));
+}
+
 namespace {
 
 using FlatCrosspoint = ::loom::pnr::detail::SpatialTemporalSwitchCrosspoint;

@@ -271,6 +271,11 @@ deriveSpatialTemporalSwitchSegmentDemands(
 
 llvm::Expected<std::vector<SpatialTemporalSwitchSegmentDemand>>
 deriveSpatialTemporalSwitchSegmentDemands(
+    const FrozenSpatialPnrProblem &problem,
+    llvm::ArrayRef<const RouteTreeState *> routes);
+
+llvm::Expected<std::vector<SpatialTemporalSwitchSegmentDemand>>
+deriveSpatialTemporalSwitchSegmentDemands(
     const FrozenSpatialPnrProblem &problem, PnrIndex logicalNet,
     const RouteTreeState &route,
     const SpatialTagContinuityProjection &continuity);

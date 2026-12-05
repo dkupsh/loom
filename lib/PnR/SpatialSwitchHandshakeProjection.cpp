@@ -399,22 +399,7 @@ loom::pnr::detail::deriveSpatialTemporalSwitchHandshakeFragments(
       tagValues.size() != routes.size())
     return invalid("route or Physical Tag inventory has the wrong size");
 
-  std::vector<SpatialTagContinuityProjection> continuityStorage;
-  std::vector<const SpatialTagContinuityProjection *> continuity;
-  continuityStorage.reserve(routes.size());
-  continuity.reserve(routes.size());
-  SpatialTagContinuityScratch continuityScratch;
-  for (const RouteTreeState *route : routes) {
-    if (!route || &route->routingGraph() != &problem.routing())
-      return invalid("route belongs to another frozen problem");
-    continuityStorage.emplace_back();
-    if (llvm::Error error = rebuildSpatialTagContinuityUnchecked(
-            *route, continuityStorage.back(), continuityScratch))
-      return std::move(error);
-    continuity.push_back(&continuityStorage.back());
-  }
-  auto demands =
-      deriveSpatialTemporalSwitchSegmentDemands(problem, routes, continuity);
+  auto demands = deriveSpatialTemporalSwitchSegmentDemands(problem, routes);
   if (!demands)
     return demands.takeError();
   const auto matchDomains = problem.routing().tagContinuity().matchDomains();
