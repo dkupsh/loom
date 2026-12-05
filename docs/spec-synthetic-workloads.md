@@ -225,7 +225,7 @@ A workload's **identity** is the tuple:
 (generator version, requested composition tree, target size T, seed)
 ```
 
-The current generator identity is `loom.synthetic_workload.generator 1.0-pre.21`.
+The current generator identity is `loom.synthetic_workload.generator 1.0-pre.22`.
 Manifests retain the generator identity under which they were produced.
 Every generator version must satisfy the domain, witness, and real-workload
 coverage requirements.
