@@ -239,17 +239,60 @@ SpatialTagInterferenceProjection::conflicts(PnrIndex vertex) const {
              conflictOffsets_[vertex + 1] - conflictOffsets_[vertex]);
 }
 
+namespace {
+
+const SpatialTemporalSwitchSegmentDemand *
+findSwitchDemand(llvm::ArrayRef<SpatialTemporalSwitchSegmentDemand> demands,
+                 PnrIndex domain, PnrIndex segment) {
+  const auto key = std::make_pair(domain, segment);
+  const auto found = llvm::lower_bound(
+      demands, key, [](const auto &demand, const auto target) {
+        return std::make_pair(demand.domain, demand.segment) < target;
+      });
+  return found != demands.end() && found->domain == domain &&
+                 found->segment == segment
+             ? &*found
+             : nullptr;
+}
+
+} // namespace
+
+bool SpatialTagInterferenceProjection::inventoryMembersInterfere(
+    PnrIndex domain, PnrIndex lhs, PnrIndex rhs) const {
+  const auto demand = [&](PnrIndex vertex) {
+    const PnrIndex net = vertexRef(vertex).logicalNet;
+    return findSwitchDemand(switchDemands(net), domain,
+                            vertex - netSegmentOffsets_[net]);
+  };
+  // Inventory construction verifies that every Temporal member has a demand.
+  const auto *left = demand(lhs);
+  if (!left)
+    return true;
+  const auto *right = demand(rhs);
+  assert(right);
+  return !compatibleSpatialTemporalSwitchDemands(*left, *right);
+}
+
 bool SpatialTagInterferenceProjection::interferes(PnrIndex lhs,
                                                   PnrIndex rhs) const {
   if (lhs == rhs || lhs >= vertexRefs_.size() || rhs >= vertexRefs_.size())
     return false;
+  if (!hasConflictIndex()) {
+    const auto left = vertexRefs_[lhs];
+    const auto right = vertexRefs_[rhs];
+    const auto &rightDomains = netDomains_[right.logicalNet];
+    return llvm::any_of(netDomains_[left.logicalNet], [&](PnrIndex domain) {
+      return llvm::binary_search(rightDomains, domain) &&
+             interferes(domain, left, right);
+    });
+  }
   const auto row = conflicts(lhs);
   return std::binary_search(row.begin(), row.end(), rhs);
 }
 
 bool SpatialTagInterferenceProjection::interferes(PnrIndex domain, PnrIndex lhs,
                                                   PnrIndex rhs) const {
-  if (lhs == rhs || domain >= domainConflicts_.size() ||
+  if (lhs == rhs || domain >= domainVertices_.size() ||
       lhs >= vertexRefs_.size() || rhs >= vertexRefs_.size())
     return false;
   return interferes(domain, vertexRefs_[lhs], vertexRefs_[rhs]);
@@ -262,7 +305,7 @@ bool SpatialTagInterferenceProjection::interferes(
 
 bool SpatialTagInterferenceProjection::interferes(
     PnrIndex domain, SpatialTagVertexRef lhs, SpatialTagVertexRef rhs) const {
-  if (lhs == rhs || domain >= domainConflicts_.size())
+  if (lhs == rhs || domain >= domainVertices_.size())
     return false;
   const auto members = domainVertices(domain);
   const auto left = llvm::lower_bound(members, std::min(lhs, rhs));
@@ -270,6 +313,9 @@ bool SpatialTagInterferenceProjection::interferes(
   if (left == members.end() || !(*left == std::min(lhs, rhs)) ||
       right == members.end() || !(*right == std::max(lhs, rhs)))
     return false;
+  if (!hasConflictIndex())
+    return inventoryMembersInterfere(domain, vertexOrdinal(lhs),
+                                     vertexOrdinal(rhs));
   const std::size_t leftIndex = left - members.begin();
   const std::size_t rightIndex = right - members.begin();
   // Sum the row lengths preceding leftIndex without multiplying by two.
@@ -698,16 +744,8 @@ struct loom::pnr::detail::SpatialTagInterferenceBuilder final {
         llvm::consumeError(segment.takeError());
       return nullptr;
     }
-    const auto &demands = projection.netSwitchDemands_[vertex.logicalNet];
-    const auto key = std::make_pair(domain, *segment);
-    const auto found = llvm::lower_bound(
-        demands, key, [](const auto &demand, const auto target) {
-          return std::make_pair(demand.domain, demand.segment) < target;
-        });
-    return found == demands.end() || found->domain != domain ||
-                   found->segment != *segment
-               ? nullptr
-               : &*found;
+    return findSwitchDemand(projection.switchDemands(vertex.logicalNet), domain,
+                            *segment);
   }
 
   static llvm::Expected<std::vector<const SpatialTemporalSwitchSegmentDemand *>>
@@ -952,11 +990,22 @@ llvm::Expected<SpatialTagInterferenceProjection>
 loom::pnr::detail::deriveSpatialTagInterference(
     const FrozenSpatialPnrProblem &problem,
     llvm::ArrayRef<const RouteTreeState *> routes,
-    llvm::ArrayRef<const SpatialTagContinuityProjection *> continuity) {
+    llvm::ArrayRef<const SpatialTagContinuityProjection *> continuity,
+    SpatialTagInterferenceStorage storage) {
   auto result = SpatialTagInterferenceBuilder::deriveInventory(problem, routes,
                                                                continuity);
   if (!result)
     return result.takeError();
+  if (storage == SpatialTagInterferenceStorage::Inventory) {
+    for (PnrIndex domain = 0; domain < result->domainVertices_.size();
+         ++domain) {
+      auto demands = SpatialTagInterferenceBuilder::gatherSwitchDemands(
+          problem, domain, continuity, *result);
+      if (!demands)
+        return demands.takeError();
+    }
+    return result;
+  }
   result->domainConflicts_.resize(result->domainVertices_.size());
   for (PnrIndex domain = 0; domain < result->domainVertices_.size(); ++domain)
     if (llvm::Error error = SpatialTagInterferenceBuilder::rebuildDomainPairs(

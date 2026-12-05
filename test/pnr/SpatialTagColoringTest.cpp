@@ -67,6 +67,25 @@ std::uint64_t value(const std::optional<llvm::APInt> &candidate) {
   return candidate->getZExtValue();
 }
 
+void requireComputedColoring(
+    const OwnedProblem &problem,
+    const loom::pnr::detail::SpatialTagColoringResult &indexed,
+    llvm::function_ref<bool(loom::pnr::PnrIndex, loom::pnr::PnrIndex,
+                            loom::pnr::PnrIndex)>
+        domainConflict,
+    llvm::ArrayRef<loom::pnr::detail::SpatialTagColoringVertexIdentity>
+        identities = {},
+    const loom::pnr::detail::SpatialTagColoringCache *previous = nullptr) {
+  const auto computed = take(loom::pnr::detail::colorSpatialTagInterference(
+      problem.view(), identities, previous, domainConflict));
+  require(computed.values == indexed.values &&
+              computed.unassignedCount == indexed.unassignedCount &&
+              computed.conflictCount == indexed.conflictCount &&
+              computed.recomputedIdentities == indexed.recomputedIdentities &&
+              computed.cache.components.empty(),
+          "computed conflicts changed coloring or cache replay");
+}
+
 std::vector<loom::pnr::detail::SpatialTagColoringVertexIdentity>
 makeIdentities(std::initializer_list<std::uint64_t> owners) {
   std::vector<loom::pnr::detail::SpatialTagColoringVertexIdentity> result;
@@ -134,10 +153,12 @@ void largeColoringMinimizesUnavoidableConflict() {
     colors.insert(value(candidate));
   require(colors.size() == 64 && *colors.begin() == 0 && *colors.rbegin() == 63,
           "large heuristic coloring did not use the representable palette");
+  requireComputedColoring(problem, result,
+                          [](auto, auto, auto) { return true; });
 }
 
 void explicitInterferencePermitsPackedDomainReuse() {
-  OwnedProblem problem = makeProblem(3, 2, {{0}, {0}, {0}}, 1);
+  OwnedProblem problem = makeProblem(3, 2, {{0, 1}, {0, 1}, {0, 1}}, 2);
   const std::vector<loom::pnr::PnrIndex> conflictOffsets{0, 1, 2, 4};
   const std::vector<loom::pnr::PnrIndex> conflicts{2, 2, 0, 1};
   auto view = problem.view();
@@ -150,6 +171,9 @@ void explicitInterferencePermitsPackedDomainReuse() {
   require(value(result.values[0]) == value(result.values[1]) &&
               value(result.values[0]) != value(result.values[2]),
           "compatible domain members did not share one Physical Tag");
+  requireComputedColoring(problem, result, [](auto, auto lhs, auto rhs) {
+    return lhs == 2 || rhs == 2;
+  });
 }
 
 void emptyRestrictionRemainsUnassigned() {
@@ -216,6 +240,9 @@ void cachedColoringSurvivesFlattenedOrdinalChanges() {
           llvm::all_of(cached.recomputedIdentities,
                        [](const auto identity) { return identity.owner == 0; }),
       "unchanged component was recolored after its ordinal shifted");
+  const auto clique = [](auto, auto, auto) { return true; };
+  requireComputedColoring(updated, cached, clique, updatedIdentities,
+                          &initialResult.cache);
 
   const OwnedProblem workInitial = makeProblem(4, 2, {{0}, {0}, {1}, {1}}, 2);
   auto workInitialView = workInitial.view();
@@ -251,6 +278,8 @@ void cachedColoringSurvivesFlattenedOrdinalChanges() {
               workCached.unassignedCount == workCold.unassignedCount &&
               workCached.conflictCount == workCold.conflictCount,
           "unchanged component was recolored after a changed exact-work prefix");
+  requireComputedColoring(workUpdated, workCached, clique, updatedIdentities,
+                          &workInitialResult.cache);
 
   // A component whose exact search stopped on the shared work limit is never
   // replayed from the cache: more remaining budget could change its result.
@@ -268,6 +297,8 @@ void cachedColoringSurvivesFlattenedOrdinalChanges() {
                                    (!lhs || *lhs == *rhs);
                           }),
           "work-limited cached component was replayed");
+  requireComputedColoring(workUpdated, limitedCached, clique, updatedIdentities,
+                          &limitedCache);
 }
 
 } // namespace

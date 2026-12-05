@@ -98,10 +98,11 @@ enum class ExactColoringResult : std::uint8_t {
 
 class ColoringState final {
 public:
-  static llvm::Expected<ColoringState>
-  create(const SpatialTagColoringProblemView &problem,
-         llvm::ArrayRef<SpatialTagColoringVertexIdentity> identities,
-         const SpatialTagColoringCache *previous) {
+  static llvm::Expected<ColoringState> create(
+      const SpatialTagColoringProblemView &problem,
+      llvm::ArrayRef<SpatialTagColoringVertexIdentity> identities,
+      const SpatialTagColoringCache *previous,
+      llvm::function_ref<bool(PnrIndex, PnrIndex, PnrIndex)> domainConflict) {
     const std::size_t vertexCount = problem.vertices.size();
     if (vertexCount > getPnrIndexMax())
       return invalid("vertex inventory exceeds PnrIndex");
@@ -126,8 +127,7 @@ public:
           problem.vertexIntervalOffsets[vertex + 1] > problem.intervals.size())
         return invalid("vertex CSR offsets are not canonical");
 
-    ColoringState state(problem, identities);
-    state.conflictVertices_.resize(vertexCount);
+    ColoringState state(problem, identities, domainConflict);
     state.pressure_.assign(vertexCount, 0);
     DisjointSet components(vertexCount);
     for (PnrIndex vertex = 0; vertex < vertexCount; ++vertex) {
@@ -164,9 +164,15 @@ public:
           return invalid("tag restriction intervals overlap");
       }
     }
-    if (problem.vertexConflictOffsets.empty()) {
+    if (domainConflict) {
+      if (!problem.vertexConflictOffsets.empty() ||
+          !problem.vertexConflicts.empty())
+        return invalid("computed conflicts also carry a CSR index");
+      state.neighborMarks_.resize(vertexCount, 0);
+    } else if (problem.vertexConflictOffsets.empty()) {
       if (!problem.vertexConflicts.empty())
         return invalid("conflict incidence has no CSR offsets");
+      state.conflictVertices_.resize(vertexCount);
       for (const auto &members : state.domainVertices_)
         for (std::size_t lhs = 0; lhs != members.size(); ++lhs)
           for (std::size_t rhs = lhs + 1; rhs != members.size(); ++rhs) {
@@ -174,6 +180,7 @@ public:
             state.conflictVertices_[members[rhs]].push_back(members[lhs]);
           }
     } else {
+      state.conflictVertices_.resize(vertexCount);
       if (problem.vertexConflictOffsets.size() != vertexCount + 1 ||
           problem.vertexConflictOffsets.front() != 0 ||
           problem.vertexConflictOffsets.back() !=
@@ -204,9 +211,14 @@ public:
                                   vertex))
             return invalid("conflict adjacency is not symmetric");
     }
+    std::uint64_t incidenceCount = 0;
     for (PnrIndex vertex = 0; vertex < vertexCount; ++vertex) {
-      state.pressure_[vertex] = state.conflictVertices_[vertex].size();
-      for (PnrIndex neighbor : state.conflictVertices_[vertex])
+      const auto neighbors = state.neighbors(vertex);
+      state.pressure_[vertex] = neighbors.size();
+      incidenceCount += neighbors.size();
+      if (domainConflict && incidenceCount > getPnrIndexMax())
+        return invalid("tag interference incidence inventory exceeds PnrIndex");
+      for (PnrIndex neighbor : neighbors)
         components.unite(vertex, neighbor);
     }
     std::map<PnrIndex, std::vector<PnrIndex>> componentMap;
@@ -238,7 +250,7 @@ public:
   }
 
   llvm::Expected<SpatialTagColoringResult> color() {
-    if (!identities_.empty())
+    if (!identities_.empty() && !domainConflict_)
       result_.cache.components.reserve(components_.size());
     for (const auto &component : components_) {
       std::optional<SpatialTagColoringComponentCache> componentCache;
@@ -251,7 +263,8 @@ public:
         if (!reused)
           return reused.takeError();
         if (*reused) {
-          result_.cache.components.push_back(std::move(*componentCache));
+          if (!domainConflict_)
+            result_.cache.components.push_back(std::move(*componentCache));
           continue;
         }
         componentCache->exactWorkBefore = exactWork_;
@@ -283,7 +296,7 @@ public:
       if (!solvedExactly)
         if (llvm::Error error = heuristicColor(component))
           return std::move(error);
-      if (componentCache) {
+      if (componentCache && !domainConflict_) {
         componentCache->exactWorkAfter = exactWork_;
         componentCache->unassignedCount =
             result_.unassignedCount - unassignedBefore;
@@ -300,7 +313,8 @@ public:
 private:
   explicit ColoringState(
       const SpatialTagColoringProblemView &problem,
-      llvm::ArrayRef<SpatialTagColoringVertexIdentity> identities)
+      llvm::ArrayRef<SpatialTagColoringVertexIdentity> identities,
+      llvm::function_ref<bool(PnrIndex, PnrIndex, PnrIndex)> domainConflict)
       : problem_(problem), result_{std::vector<std::optional<llvm::APInt>>(
                                        problem.vertices.size()),
                                    {},
@@ -308,8 +322,31 @@ private:
                                    0,
                                    {}},
         colored_(problem.vertices.size(), 0),
-        saturationValueCounts_(problem.vertices.size()),
-        domainVertices_(problem.domainCount), identities_(identities) {}
+        saturationValueCounts_(domainConflict ? 0 : problem.vertices.size()),
+        domainVertices_(problem.domainCount), identities_(identities),
+        domainConflict_(domainConflict) {}
+
+  // The computed graph uses a single reusable row. The marks deduplicate
+  // neighbors shared by several domains before the row is sorted.
+  llvm::ArrayRef<PnrIndex> neighbors(PnrIndex vertex) const {
+    if (!domainConflict_)
+      return conflictVertices_[vertex];
+    if (vertex == neighborRowVertex_)
+      return neighborRow_;
+    neighborRowVertex_ = vertex;
+    for (PnrIndex neighbor : neighborRow_)
+      neighborMarks_[neighbor] = 0;
+    neighborRow_.clear();
+    for (PnrIndex domain : domains(vertex))
+      for (PnrIndex peer : domainVertices_[domain])
+        if (peer != vertex && !neighborMarks_[peer] &&
+            domainConflict_(domain, vertex, peer)) {
+          neighborMarks_[peer] = 1;
+          neighborRow_.push_back(peer);
+        }
+    llvm::sort(neighborRow_);
+    return neighborRow_;
+  }
 
   llvm::Expected<SpatialTagColoringComponentCache>
   buildComponentCache(llvm::ArrayRef<PnrIndex> component) const {
@@ -318,10 +355,12 @@ private:
     cache.vertices.reserve(component.size());
     cache.domainOffsets.reserve(component.size() + 1);
     cache.intervalOffsets.reserve(component.size() + 1);
-    cache.conflictOffsets.reserve(component.size() + 1);
+    if (!domainConflict_) {
+      cache.conflictOffsets.reserve(component.size() + 1);
+      cache.conflictOffsets.push_back(0);
+    }
     cache.domainOffsets.push_back(0);
     cache.intervalOffsets.push_back(0);
-    cache.conflictOffsets.push_back(0);
     for (PnrIndex vertex : component) {
       cache.identities.push_back(identities_[vertex]);
       cache.vertices.push_back(problem_.vertices[vertex]);
@@ -335,7 +374,9 @@ private:
                              localIntervals.end());
       cache.intervalOffsets.push_back(
           static_cast<PnrIndex>(cache.intervals.size()));
-      for (PnrIndex neighbor : conflictVertices_[vertex]) {
+      if (domainConflict_)
+        continue;
+      for (PnrIndex neighbor : neighbors(vertex)) {
         const auto found = llvm::lower_bound(component, neighbor);
         if (found == component.end() || *found != neighbor)
           return invalid("coloring component is not conflict-closed");
@@ -348,15 +389,38 @@ private:
     return cache;
   }
 
-  static bool sameComponentInput(const SpatialTagColoringComponentCache &lhs,
-                                 const SpatialTagColoringComponentCache &rhs) {
-    return lhs.identities == rhs.identities && lhs.vertices == rhs.vertices &&
-           lhs.domainOffsets == rhs.domainOffsets &&
-           lhs.domains == rhs.domains &&
-           lhs.intervalOffsets == rhs.intervalOffsets &&
-           lhs.intervals == rhs.intervals &&
-           lhs.conflictOffsets == rhs.conflictOffsets &&
-           lhs.conflicts == rhs.conflicts;
+  bool
+  sameComponentInput(llvm::ArrayRef<PnrIndex> component,
+                     const SpatialTagColoringComponentCache &current,
+                     const SpatialTagColoringComponentCache &previous) const {
+    if (current.identities != previous.identities ||
+        current.vertices != previous.vertices ||
+        current.domainOffsets != previous.domainOffsets ||
+        current.domains != previous.domains ||
+        current.intervalOffsets != previous.intervalOffsets ||
+        current.intervals != previous.intervals)
+      return false;
+    if (!domainConflict_)
+      return current.conflictOffsets == previous.conflictOffsets &&
+             current.conflicts == previous.conflicts;
+    if (!previous.validConflictDimensions() ||
+        previous.values.size() != component.size())
+      return false;
+    for (auto [local, vertex] : llvm::enumerate(component)) {
+      const auto begin = previous.conflictOffsets[local];
+      const auto end = previous.conflictOffsets[local + 1];
+      const auto row = neighbors(vertex);
+      if (begin > end || end > previous.conflicts.size() ||
+          end - begin != row.size())
+        return false;
+      if (!std::equal(
+              row.begin(), row.end(), previous.conflicts.begin() + begin,
+              [&](PnrIndex peer, PnrIndex cached) {
+                return cached < component.size() && peer == component[cached];
+              }))
+        return false;
+    }
+    return true;
   }
 
   llvm::Expected<bool> reuseComponent(llvm::ArrayRef<PnrIndex> component,
@@ -365,7 +429,7 @@ private:
     if (found == previousComponents_.end())
       return false;
     const SpatialTagColoringComponentCache &previous = *found->second;
-    if (!sameComponentInput(cache, previous))
+    if (!sameComponentInput(component, cache, previous))
       return false;
     if (previous.values.size() != component.size() ||
         previous.exactWorkAfter < previous.exactWorkBefore ||
@@ -388,7 +452,8 @@ private:
             previous.unassignedCount ||
         result_.conflictCount - conflictsBefore != previous.conflictCount)
       return invalid("cached coloring component summary is inconsistent");
-    cache.values = previous.values;
+    if (!domainConflict_)
+      cache.values = previous.values;
     cache.exactWorkBefore = exactWork_;
     exactWork_ += consumed;
     cache.exactWorkAfter = exactWork_;
@@ -446,14 +511,14 @@ private:
   }
 
   bool isFree(PnrIndex vertex, const llvm::APInt &value) const {
-    return llvm::all_of(conflictVertices_[vertex], [&](PnrIndex neighbor) {
+    return llvm::all_of(neighbors(vertex), [&](PnrIndex neighbor) {
       return !colored_[neighbor] || !result_.values[neighbor] ||
              compareUnsigned(*result_.values[neighbor], value) != 0;
     });
   }
 
   std::uint64_t conflictCost(PnrIndex vertex, const llvm::APInt &value) const {
-    return llvm::count_if(conflictVertices_[vertex], [&](PnrIndex neighbor) {
+    return llvm::count_if(neighbors(vertex), [&](PnrIndex neighbor) {
       return colored_[neighbor] && result_.values[neighbor] &&
              compareUnsigned(*result_.values[neighbor], value) == 0;
     });
@@ -475,7 +540,9 @@ private:
         std::numeric_limits<std::uint64_t>::max() - result_.conflictCount)
       return invalid("tag conflict count overflows u64");
     result_.conflictCount += conflicts;
-    for (PnrIndex neighbor : conflictVertices_[vertex]) {
+    if (domainConflict_)
+      return llvm::Error::success();
+    for (PnrIndex neighbor : neighbors(vertex)) {
       auto &counts = saturationValueCounts_[neighbor];
       const auto found =
           std::lower_bound(counts.begin(), counts.end(), *value,
@@ -500,28 +567,42 @@ private:
     const std::uint64_t conflicts = conflictCost(vertex, value);
     assert(conflicts <= result_.conflictCount);
     result_.conflictCount -= conflicts;
-    for (PnrIndex neighbor : conflictVertices_[vertex]) {
-      auto &counts = saturationValueCounts_[neighbor];
-      const auto saturation =
-          std::lower_bound(counts.begin(), counts.end(), value,
-                           [](const std::pair<llvm::APInt, PnrIndex> &entry,
-                              const llvm::APInt &target) {
-                             return compareUnsigned(entry.first, target) < 0;
-                           });
-      assert(saturation != counts.end() &&
-             compareUnsigned(saturation->first, value) == 0 &&
-             saturation->second != 0);
-      if (saturation->second == 1)
-        counts.erase(saturation);
-      else
-        --saturation->second;
-    }
+    if (!domainConflict_)
+      for (PnrIndex neighbor : neighbors(vertex)) {
+        auto &counts = saturationValueCounts_[neighbor];
+        const auto saturation =
+            std::lower_bound(counts.begin(), counts.end(), value,
+                             [](const std::pair<llvm::APInt, PnrIndex> &entry,
+                                const llvm::APInt &target) {
+                               return compareUnsigned(entry.first, target) < 0;
+                             });
+        assert(saturation != counts.end() &&
+               compareUnsigned(saturation->first, value) == 0 &&
+               saturation->second != 0);
+        if (saturation->second == 1)
+          counts.erase(saturation);
+        else
+          --saturation->second;
+      }
     result_.values[vertex].reset();
     colored_[vertex] = 0;
   }
 
   std::size_t saturation(PnrIndex vertex) const {
-    return saturationValueCounts_[vertex].size();
+    if (!domainConflict_)
+      return saturationValueCounts_[vertex].size();
+    neighborValues_.clear();
+    for (PnrIndex peer : neighbors(vertex))
+      if (result_.values[peer])
+        neighborValues_.push_back(&*result_.values[peer]);
+    llvm::sort(neighborValues_, [](const llvm::APInt *a, const llvm::APInt *b) {
+      return compareUnsigned(*a, *b) < 0;
+    });
+    return std::unique(neighborValues_.begin(), neighborValues_.end(),
+                       [](const llvm::APInt *a, const llvm::APInt *b) {
+                         return compareUnsigned(*a, *b) == 0;
+                       }) -
+           neighborValues_.begin();
   }
 
   PnrIndex
@@ -662,6 +743,11 @@ private:
   std::vector<std::vector<PnrIndex>> components_;
   std::vector<std::size_t> pressure_;
   llvm::ArrayRef<SpatialTagColoringVertexIdentity> identities_;
+  llvm::function_ref<bool(PnrIndex, PnrIndex, PnrIndex)> domainConflict_;
+  mutable std::vector<std::uint8_t> neighborMarks_;
+  mutable std::vector<PnrIndex> neighborRow_;
+  mutable PnrIndex neighborRowVertex_ = getInvalidPnrIndex();
+  mutable std::vector<const llvm::APInt *> neighborValues_;
   std::map<SpatialTagColoringVertexIdentity,
            const SpatialTagColoringComponentCache *>
       previousComponents_;
@@ -674,8 +760,10 @@ llvm::Expected<SpatialTagColoringResult>
 loom::pnr::detail::colorSpatialTagInterference(
     const SpatialTagColoringProblemView &problem,
     llvm::ArrayRef<SpatialTagColoringVertexIdentity> identities,
-    const SpatialTagColoringCache *previous) {
-  auto state = ColoringState::create(problem, identities, previous);
+    const SpatialTagColoringCache *previous,
+    llvm::function_ref<bool(PnrIndex, PnrIndex, PnrIndex)> domainConflict) {
+  auto state =
+      ColoringState::create(problem, identities, previous, domainConflict);
   if (!state)
     return state.takeError();
   return state->color();

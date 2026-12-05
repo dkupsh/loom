@@ -5,6 +5,7 @@
 
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/Support/Error.h"
 
 #include <cstddef>
@@ -116,7 +117,9 @@ struct SpatialTagColoringResult final {
 llvm::Expected<SpatialTagColoringResult> colorSpatialTagInterference(
     const SpatialTagColoringProblemView &problem,
     llvm::ArrayRef<SpatialTagColoringVertexIdentity> identities = {},
-    const SpatialTagColoringCache *previous = nullptr);
+    const SpatialTagColoringCache *previous = nullptr,
+    llvm::function_ref<bool(PnrIndex domain, PnrIndex lhs, PnrIndex rhs)>
+        domainConflict = nullptr);
 
 } // namespace loom::pnr::detail
 

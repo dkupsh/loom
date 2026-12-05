@@ -134,6 +134,8 @@ struct SpatialTagConflictPair final {
 class SpatialTagInterferenceUpdateScratch;
 struct SpatialTagInterferenceBuilder;
 
+enum class SpatialTagInterferenceStorage { Indexed, Inventory };
+
 using SpatialTagDomainConflicts = std::vector<std::uint64_t>;
 
 struct SpatialTagConflictWordEdit final {
@@ -151,6 +153,7 @@ public:
   }
   llvm::ArrayRef<PnrIndex> conflictOffsets() const { return conflictOffsets_; }
   llvm::ArrayRef<PnrIndex> conflicts() const { return conflicts_; }
+  bool hasConflictIndex() const { return !conflictOffsets_.empty(); }
   llvm::ArrayRef<PnrIndex> conflicts(PnrIndex vertex) const;
   llvm::ArrayRef<SpatialTagVertexRef> domainVertices(PnrIndex domain) const {
     return domainVertices_[domain];
@@ -164,6 +167,9 @@ public:
   bool interferes(SpatialTagVertexRef lhs, SpatialTagVertexRef rhs) const;
   bool interferes(PnrIndex domain, SpatialTagVertexRef lhs,
                   SpatialTagVertexRef rhs) const;
+  // Both ordinals are known members of the domain in a route inventory.
+  bool inventoryMembersInterfere(PnrIndex domain, PnrIndex lhs,
+                                 PnrIndex rhs) const;
   SpatialTagVertexRef vertexRef(PnrIndex vertex) const;
   PnrIndex vertexOrdinal(SpatialTagVertexRef vertex) const;
   std::size_t retainedStorageBytes() const;
@@ -186,7 +192,8 @@ private:
   deriveSpatialTagInterference(
       const FrozenSpatialPnrProblem &problem,
       llvm::ArrayRef<const RouteTreeState *> routes,
-      llvm::ArrayRef<const SpatialTagContinuityProjection *> continuity);
+      llvm::ArrayRef<const SpatialTagContinuityProjection *> continuity,
+      SpatialTagInterferenceStorage storage);
   friend llvm::Error stageSpatialTagInterferenceUpdate(
       const FrozenSpatialPnrProblem &problem,
       llvm::ArrayRef<const RouteTreeState *> routes,
@@ -281,7 +288,9 @@ llvm::Error verifySpatialTagInterference(
 llvm::Expected<SpatialTagInterferenceProjection> deriveSpatialTagInterference(
     const FrozenSpatialPnrProblem &problem,
     llvm::ArrayRef<const RouteTreeState *> routes,
-    llvm::ArrayRef<const SpatialTagContinuityProjection *> continuity);
+    llvm::ArrayRef<const SpatialTagContinuityProjection *> continuity,
+    SpatialTagInterferenceStorage storage =
+        SpatialTagInterferenceStorage::Indexed);
 
 llvm::Error stageSpatialTagInterferenceUpdate(
     const FrozenSpatialPnrProblem &problem,

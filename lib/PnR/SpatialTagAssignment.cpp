@@ -925,11 +925,19 @@ deriveIndependentColoring(
       storage.problem->routing().tagContinuity().matchDomains().size());
   if (!domainCount)
     return domainCount.takeError();
+  const auto &interference = storage.interference;
+  const auto inventoryConflict = [&](PnrIndex domain, PnrIndex lhs,
+                                     PnrIndex rhs) {
+    return interference.inventoryMembersInterfere(domain, lhs, rhs);
+  };
   auto coloring = ::loom::pnr::detail::colorSpatialTagInterference(
       {vertices, domainOffsets, domains, intervalOffsets, intervals,
-       *domainCount, storage.interference.conflictOffsets(),
-       storage.interference.conflicts()},
-      identities, previous);
+       *domainCount, interference.conflictOffsets(), interference.conflicts()},
+      identities, previous,
+      interference.hasConflictIndex()
+          ? nullptr
+          : llvm::function_ref<bool(PnrIndex, PnrIndex, PnrIndex)>(
+                inventoryConflict));
   if (!coloring)
     return coloring.takeError();
   if (coloring->values.size() != vertices.size())
@@ -1201,7 +1209,10 @@ llvm::Expected<std::unique_ptr<TagStateStorage>> buildStorage(
   for (const TagNetState &net : storage->nets)
     continuity.push_back(&net.continuity);
   auto interference = ::loom::pnr::detail::deriveSpatialTagInterference(
-      problem, routes, continuity);
+      problem, routes, continuity,
+      routeReadMode == RouteReadMode::Stable
+          ? ::loom::pnr::detail::SpatialTagInterferenceStorage::Indexed
+          : ::loom::pnr::detail::SpatialTagInterferenceStorage::Inventory);
   if (!interference)
     return interference.takeError();
   storage->interference = std::move(*interference);
