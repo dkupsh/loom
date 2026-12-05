@@ -84,6 +84,8 @@ public:
   }
   PnrIndex projectedValue(const InitializerRelationMember &member,
                           PnrIndex localChoice) const {
+    if (!borrowedProjections_.empty())
+      return borrowedProjections_[member.projectedValueOffset][localChoice];
     return projectedValues_[member.projectedValueOffset + localChoice];
   }
   llvm::ArrayRef<std::uint64_t>
@@ -105,6 +107,28 @@ public:
   llvm::Error verifyChoices(llvm::ArrayRef<PnrIndex> choices) const;
 
 private:
+  friend class InitializerRelationSolver;
+
+  struct BorrowedMember final {
+    PnrIndex decision;
+    llvm::ArrayRef<PnrIndex> projectedValues;
+    std::uint64_t demand = 1;
+  };
+  struct BorrowedRelation final {
+    InitializerRelationKind kind;
+    std::vector<BorrowedMember> members;
+    std::vector<std::uint64_t> valueCapacities;
+  };
+  template <typename RelationInput>
+  static llvm::Expected<InitializerRelationModel>
+  createWithProjections(llvm::ArrayRef<PnrIndex> decisionChoiceCounts,
+                        llvm::ArrayRef<RelationInput> relations);
+  static llvm::Expected<InitializerRelationModel>
+  createBorrowing(std::vector<PnrIndex> decisionChoiceCounts,
+                  std::vector<BorrowedRelation> relations);
+  llvm::ArrayRef<PnrIndex>
+  projectedValues(const InitializerRelationMember &member) const;
+
   std::vector<PnrIndex> decisionChoiceOffsets_;
   std::vector<InitializerRelationRecord> relations_;
   std::vector<InitializerRelationMember> relationMembers_;
@@ -112,6 +136,7 @@ private:
   std::vector<std::uint64_t> valueCapacities_;
   std::vector<PnrIndex> decisionRelationOffsets_;
   std::vector<PnrIndex> decisionRelations_;
+  std::vector<llvm::ArrayRef<PnrIndex>> borrowedProjections_;
 };
 
 enum class InitializerRelationSolveFailureKind : std::uint8_t {

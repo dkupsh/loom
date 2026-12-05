@@ -10,6 +10,7 @@
 #include <iterator>
 #include <limits>
 #include <system_error>
+#include <type_traits>
 
 using namespace loom::pnr;
 using namespace loom::pnr::detail;
@@ -50,6 +51,33 @@ template <typename T> std::size_t retainedBytes(const std::vector<T> &values) {
 llvm::Expected<InitializerRelationModel> InitializerRelationModel::create(
     std::vector<PnrIndex> decisionChoiceCounts,
     std::vector<InitializerRelationInput> relationInputs) {
+  return createWithProjections(decisionChoiceCounts,
+                               llvm::ArrayRef(relationInputs));
+}
+
+llvm::Expected<InitializerRelationModel>
+InitializerRelationModel::createBorrowing(
+    std::vector<PnrIndex> decisionChoiceCounts,
+    std::vector<BorrowedRelation> relationInputs) {
+  return createWithProjections(decisionChoiceCounts,
+                               llvm::ArrayRef(relationInputs));
+}
+
+llvm::ArrayRef<PnrIndex> InitializerRelationModel::projectedValues(
+    const InitializerRelationMember &member) const {
+  if (!borrowedProjections_.empty())
+    return borrowedProjections_[member.projectedValueOffset];
+  return llvm::ArrayRef(projectedValues_)
+      .slice(member.projectedValueOffset,
+             decisionChoiceOffsets_[member.decision + 1] -
+                 decisionChoiceOffsets_[member.decision]);
+}
+
+template <typename RelationInput>
+llvm::Expected<InitializerRelationModel>
+InitializerRelationModel::createWithProjections(
+    llvm::ArrayRef<PnrIndex> decisionChoiceCounts,
+    llvm::ArrayRef<RelationInput> relationInputs) {
   InitializerRelationModel model;
   if (decisionChoiceCounts.size() > getPnrIndexMax())
     return modelError("decision count overflows PnrIndex");
@@ -71,9 +99,10 @@ llvm::Expected<InitializerRelationModel> InitializerRelationModel::create(
     return modelError("relation count overflows PnrIndex");
   std::vector<std::vector<PnrIndex>> decisionRelations(decisionCount);
   model.relations_.reserve(relationInputs.size());
+  PnrIndex projectedValueCount = 0;
   for (PnrIndex relationOrdinal = 0; relationOrdinal < relationInputs.size();
        ++relationOrdinal) {
-    InitializerRelationInput &input = relationInputs[relationOrdinal];
+    const RelationInput &input = relationInputs[relationOrdinal];
     if (input.members.empty() ||
         (input.kind != InitializerRelationKind::Capacity &&
          input.members.size() < 2))
@@ -92,7 +121,7 @@ llvm::Expected<InitializerRelationModel> InitializerRelationModel::create(
             "a relation value capacity is outside the nonnegative i64 domain");
       std::vector<PnrIndex> decisions;
       decisions.reserve(input.members.size());
-      for (const InitializerRelationMemberInput &member : input.members)
+      for (const auto &member : input.members)
         decisions.push_back(member.decision);
       llvm::sort(decisions);
       if (std::adjacent_find(decisions.begin(), decisions.end()) !=
@@ -108,7 +137,7 @@ llvm::Expected<InitializerRelationModel> InitializerRelationModel::create(
         static_cast<PnrIndex>(model.relationMembers_.size());
     const PnrIndex valueCapacityOffset =
         static_cast<PnrIndex>(model.valueCapacities_.size());
-    for (InitializerRelationMemberInput &member : input.members) {
+    for (const auto &member : input.members) {
       if (member.decision >= decisionCount)
         return modelError("a relation member names a foreign decision");
       if (member.demand == 0 ||
@@ -129,13 +158,20 @@ llvm::Expected<InitializerRelationModel> InitializerRelationModel::create(
         return modelError(
             "a capacity projection names a value without capacity");
       if (member.projectedValues.size() >
-          getPnrIndexMax() - model.projectedValues_.size())
+          getPnrIndexMax() - projectedValueCount)
         return modelError("projected relation values overflow PnrIndex");
-      const PnrIndex projectedValueOffset =
-          static_cast<PnrIndex>(model.projectedValues_.size());
-      model.projectedValues_.insert(model.projectedValues_.end(),
-                                    member.projectedValues.begin(),
-                                    member.projectedValues.end());
+      PnrIndex projectedValueOffset = projectedValueCount;
+      projectedValueCount +=
+          static_cast<PnrIndex>(member.projectedValues.size());
+      if constexpr (std::is_same_v<RelationInput, BorrowedRelation>) {
+        projectedValueOffset =
+            static_cast<PnrIndex>(model.borrowedProjections_.size());
+        model.borrowedProjections_.push_back(member.projectedValues);
+      } else {
+        model.projectedValues_.insert(model.projectedValues_.end(),
+                                      member.projectedValues.begin(),
+                                      member.projectedValues.end());
+      }
       model.relationMembers_.push_back(
           {member.decision, projectedValueOffset, member.demand});
       decisionRelations[member.decision].push_back(relationOrdinal);

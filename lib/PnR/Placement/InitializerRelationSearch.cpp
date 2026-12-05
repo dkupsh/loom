@@ -310,7 +310,6 @@ InitializerRelationSolver::releasedChoiceScratchBound(
   charge(bytes, 1,
          4096); // Solver objects, outer search call and failure diagnostics.
 
-  charge(bytes, model.relations().size(), sizeof(InitializerRelationInput));
   const auto releasable = [&](PnrIndex decision) {
     return decision >= firstReleaseDecision && decision < endReleaseDecision;
   };
@@ -341,11 +340,12 @@ InitializerRelationSolver::releasedChoiceScratchBound(
       hasReleasedMember = true;
       const std::uint64_t extra = offsets[decision + 1] - offsets[decision] - 1;
       const auto sum = llvm::checkedAddUnsigned(projectedExtras, extra);
-      if (!sum)
+      auto &decisionExtras = addedChoices[decision - firstReleaseDecision];
+      const auto decisionSum = llvm::checkedAddUnsigned(decisionExtras, extra);
+      if (!sum || !decisionSum)
         return std::nullopt;
       projectedExtras = *sum;
-      auto &decisionExtras = addedChoices[decision - firstReleaseDecision];
-      decisionExtras += extra;
+      decisionExtras = *decisionSum;
       maxDecisionExtras = std::max(maxDecisionExtras, decisionExtras);
     }
     for (const auto &member : relationMembers)
@@ -365,61 +365,95 @@ InitializerRelationSolver::releasedChoiceScratchBound(
       continue;
 
     std::optional<std::uint64_t> relationBytes = 0;
+    const auto members = std::uint64_t(relation.memberCount);
+    // Incrementally built vectors can overlap their old and new buffers.
+    // Input members and the reduced model each keep only a borrowed row.
+    charge(relationBytes, 1,
+           3 * sizeof(InitializerRelationModel::BorrowedRelation) +
+               sizeof(InitializerRelationRecord) + sizeof(BinaryEqualSupport) +
+               sizeof(AllDifferentRelationSupport) + index + 2);
+    charge(relationBytes, members,
+           3 * (sizeof(InitializerRelationModel::BorrowedMember) +
+                sizeof(InitializerRelationMember) +
+                sizeof(llvm::ArrayRef<PnrIndex>) + 2 * index));
     charge(relationBytes, relation.valueCapacityCount,
            5 * sizeof(std::uint64_t));
-    charge(relationBytes, relation.memberCount, index);
-
-    // One release can expand multiple members of the same relation. Use the
-    // smaller of the whole relation and the cap times the largest expansion
-    // of any decision. Fixed members each contribute at most one value.
-    const auto members = std::uint64_t(relation.memberCount);
-    const auto cappedExtras =
-        llvm::checkedMulUnsigned(releaseLimit, maxDecisionExtras);
-    const auto values = llvm::checkedAddUnsigned(
-        members,
-        std::min(projectedExtras, cappedExtras.value_or(projectedExtras)));
-    charge(relationBytes, 1,
-           sizeof(InitializerRelationRecord) + sizeof(BinaryEqualSupport) +
-               sizeof(AllDifferentRelationSupport) + index + 2);
-    // Member input vectors, flattened model members and their incidence,
-    // value lookup support, queues, cursors and Hall witnesses. A growing
-    // vector can hold old and new buffers totaling three live row widths.
-    charge(relationBytes, members,
-           3 * (sizeof(InitializerRelationMemberInput) +
-                sizeof(InitializerRelationMember) +
-                sizeof(AllDifferentMemberSupport) + 8 * index));
-    charge(relationBytes, values,
-           3 * (sizeof(AllDifferentChoiceOccurrence) +
-                2 * sizeof(BinaryEqualDepletedValue) +
-                sizeof(AllDifferentForcedValue) + 4 * sizeof(std::size_t) +
-                16 * index + 3));
     if (relation.kind != InitializerRelationKind::Capacity)
       charge(relationBytes, members, decisionBytes + choiceBytes);
-    if (relation.kind == InitializerRelationKind::Disjoint) {
-      if (!values)
+
+    if (relation.kind != InitializerRelationKind::Capacity) {
+      // A released choice can occur in several members of a relation.
+      // Retained members contribute at most one value each.
+      const auto cappedExtras =
+          llvm::checkedMulUnsigned(releaseLimit, maxDecisionExtras);
+      const auto incidences = llvm::checkedAddUnsigned(
+          members,
+          std::min(projectedExtras, cappedExtras.value_or(projectedExtras)));
+      if (!incidences)
         return std::nullopt;
-      // Matching allocates one count per distinct projected value in each
-      // member row. Fixed choices and released domains both draw from the
-      // original relation's value range.
       PnrIndex firstValue = getPnrIndexMax();
       PnrIndex lastValue = 0;
-      for (const auto &member : relationMembers) {
-        const auto choiceCount =
-            offsets[member.decision + 1] - offsets[member.decision];
-        for (PnrIndex choice = 0; choice != choiceCount; ++choice) {
-          const auto value = model.projectedValue(member, choice);
+      for (const auto &member : relationMembers)
+        for (PnrIndex value : model.projectedValues(member)) {
           firstValue = std::min(firstValue, value);
           lastValue = std::max(lastValue, value);
         }
-      }
       const auto valueRange =
           llvm::checkedAddUnsigned<std::uint64_t>(lastValue - firstValue, 1);
-      charge(relationBytes,
-             llvm::checkedMulUnsigned(
-                 members, std::min(*values, valueRange.value_or(*values))),
-             3 * index);
-      // Matching can recurse through at most the relation's member count.
-      charge(relationBytes, members, 256);
+      const auto values =
+          std::min(*incidences, valueRange.value_or(*incidences));
+
+      // The support builders share temporary sorting rows and cursors.
+      std::optional<std::uint64_t> buildScratch = 0;
+      charge(buildScratch, *incidences, 2 * index);
+      charge(buildScratch, values, 2 * sizeof(std::size_t));
+      if (relation.kind == InitializerRelationKind::Equal) {
+        // Choice ordinals and occurrences, then two sets of value counts,
+        // occurrence offsets, and depletion flags and queue entries.
+        charge(relationBytes, *incidences, 6 * index);
+        charge(relationBytes, values,
+               2 * (3 * (index + sizeof(std::size_t)) +
+                    sizeof(BinaryEqualDepletedValue) + sizeof(std::uint8_t)));
+        charge(relationBytes, 1, 6 * sizeof(std::size_t));
+      } else {
+        charge(buildScratch, members, sizeof(InitializerRelationMember));
+        // Choice ordinals and occurrences, value and matching rows, and
+        // one active choice count for each member and distinct value.
+        charge(relationBytes, *incidences,
+               3 * (index + sizeof(AllDifferentChoiceOccurrence)));
+        charge(relationBytes, values,
+               3 * (3 * index + sizeof(std::size_t) +
+                    sizeof(AllDifferentForcedValue)) +
+                   2 * sizeof(std::uint8_t));
+        charge(relationBytes, llvm::checkedMulUnsigned(members, values),
+               3 * index);
+        charge(relationBytes, 1, 3 * sizeof(std::size_t));
+        // Forced-value reserve, matching scratch and stack, and Hall
+        // witnesses. Fixed disjoint members also need a row of views.
+        charge(relationBytes, members,
+               3 * (sizeof(AllDifferentMemberSupport) +
+                    sizeof(AllDifferentForcedValue)) +
+                   sizeof(llvm::ArrayRef<PnrIndex>) + 9 * index + 256);
+        charge(relationBytes, values, 7 * index);
+        // At most one Hall witness is emitted. Its JSON arrays and rendered
+        // decimal ordinals overlap the retained support and witness rows.
+        constexpr auto diagnosticBytes =
+            3 * sizeof(llvm::json::Value) +
+            3 * (std::numeric_limits<PnrIndex>::digits10 + 2);
+        std::optional<std::uint64_t> diagnosticScratch = 0;
+        charge(diagnosticScratch, members, diagnosticBytes);
+        charge(diagnosticScratch, values, diagnosticBytes);
+        if (!diagnosticScratch)
+          return std::nullopt;
+        retainedRelationCheck =
+            std::max(retainedRelationCheck, *diagnosticScratch);
+      }
+      if (!buildScratch)
+        return std::nullopt;
+      retainedRelationCheck = std::max(retainedRelationCheck, *buildScratch);
+    } else {
+      // Model construction checks for a repeated capacity member.
+      charge(relationBytes, members, index);
     }
     if (!relationBytes)
       return std::nullopt;
@@ -534,34 +568,33 @@ InitializerRelationSolver::solveReleasedChoices(
                                   decisionChoiceOffsets[decision]);
   }
 
-  const auto appendReleasedMember = [&](const InitializerRelationMember &member,
-                                        InitializerRelationInput &relation) {
-    std::vector<PnrIndex> projectedValues;
-    const PnrIndex choiceCount = decisionChoiceOffsets[member.decision + 1] -
-                                 decisionChoiceOffsets[member.decision];
-    projectedValues.reserve(choiceCount);
-    for (PnrIndex choice = 0; choice < choiceCount; ++choice)
-      projectedValues.push_back(model.projectedValue(member, choice));
-    relation.members.push_back({reducedDecision[member.decision],
-                                std::move(projectedValues), member.demand});
-  };
+  const auto appendReleasedMember =
+      [&](const InitializerRelationMember &member,
+          InitializerRelationModel::BorrowedRelation &relation) {
+        relation.members.push_back({reducedDecision[member.decision],
+                                    model.projectedValues(member),
+                                    member.demand});
+      };
   const auto appendFixedValue =
-      [&](PnrIndex value, InitializerRelationInput &relation) -> llvm::Error {
-    if (reducedChoiceCounts.size() == getPnrIndexMax())
-      return modelError("projected decision count overflows PnrIndex");
-    const PnrIndex decision = static_cast<PnrIndex>(reducedChoiceCounts.size());
-    reducedChoiceCounts.push_back(1);
-    relation.members.push_back({decision, {value}});
-    return llvm::Error::success();
-  };
+      [&](llvm::ArrayRef<PnrIndex> projection,
+          InitializerRelationModel::BorrowedRelation &relation) -> llvm::Error {
+        if (reducedChoiceCounts.size() == getPnrIndexMax())
+          return modelError("projected decision count overflows PnrIndex");
+        const PnrIndex decision =
+            static_cast<PnrIndex>(reducedChoiceCounts.size());
+        reducedChoiceCounts.push_back(1);
+        relation.members.push_back({decision, projection});
+        return llvm::Error::success();
+      };
   const auto fixedInfeasible = [](const llvm::Twine &message) -> llvm::Error {
     return llvm::make_error<InitializerRelationSolveFailure>(
         InitializerRelationSolveFailureKind::FixedRootInfeasible,
         message.str());
   };
 
-  std::vector<InitializerRelationInput> reducedRelations;
-  reducedRelations.reserve(model.relations().size());
+  // The parent model outlives the reduced solve. Borrow its projection rows
+  // and only allocate relation records for decisions that were released.
+  std::vector<InitializerRelationModel::BorrowedRelation> reducedRelations;
   const auto modelFixedChoices = fixedChoices.take_front(model.decisionCount());
   for (PnrIndex relationOrdinal = 0; relationOrdinal < model.relations().size();
        ++relationOrdinal) {
@@ -589,8 +622,7 @@ InitializerRelationSolver::solveReleasedChoices(
       continue;
     }
 
-    InitializerRelationInput reduced;
-    reduced.kind = record.kind;
+    InitializerRelationModel::BorrowedRelation reduced{record.kind, {}, {}};
     if (record.kind == InitializerRelationKind::Capacity) {
       const auto capacities = model.valueCapacities(record);
       reduced.valueCapacities.assign(capacities.begin(), capacities.end());
@@ -612,8 +644,8 @@ InitializerRelationSolver::solveReleasedChoices(
       continue;
     }
 
-    std::optional<PnrIndex> equalFixedValue;
-    std::vector<PnrIndex> disjointFixedValues;
+    llvm::ArrayRef<PnrIndex> equalFixedValue;
+    std::vector<llvm::ArrayRef<PnrIndex>> disjointFixedValues;
     if (record.kind == InitializerRelationKind::Disjoint)
       disjointFixedValues.reserve(members.size());
     for (const InitializerRelationMember &member : members) {
@@ -623,10 +655,11 @@ InitializerRelationSolver::solveReleasedChoices(
         appendReleasedMember(member, reduced);
         continue;
       }
-      const PnrIndex value =
-          model.projectedValue(member, fixedChoices[member.decision]);
+      const auto value =
+          model.projectedValues(member).slice(fixedChoices[member.decision], 1);
       if (record.kind == InitializerRelationKind::Equal) {
-        if (equalFixedValue && *equalFixedValue != value)
+        if (!equalFixedValue.empty() &&
+            equalFixedValue.front() != value.front())
           return fixedInfeasible(
               "retained initializer choices violate equality");
         equalFixedValue = value;
@@ -637,18 +670,18 @@ InitializerRelationSolver::solveReleasedChoices(
             "retained initializer choices violate disjointness");
       disjointFixedValues.push_back(value);
     }
-    if (equalFixedValue) {
-      if (llvm::Error error = appendFixedValue(*equalFixedValue, reduced))
+    if (!equalFixedValue.empty()) {
+      if (llvm::Error error = appendFixedValue(equalFixedValue, reduced))
         return std::move(error);
     } else {
-      for (PnrIndex value : disjointFixedValues)
+      for (auto value : disjointFixedValues)
         if (llvm::Error error = appendFixedValue(value, reduced))
           return std::move(error);
     }
     reducedRelations.push_back(std::move(reduced));
   }
 
-  auto reducedModel = InitializerRelationModel::create(
+  auto reducedModel = InitializerRelationModel::createBorrowing(
       std::move(reducedChoiceCounts), std::move(reducedRelations));
   if (!reducedModel)
     return reducedModel.takeError();
