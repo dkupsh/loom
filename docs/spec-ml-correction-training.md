@@ -607,25 +607,21 @@ encoder:
   quality targets across the learners leaves the quality head's optimizer
   state and weights untouched.
 
-The value heads share the raw typed pool from the final normalized node
-states. It is the first `encoder.pool_width` features of the encoder context
-and is independent of the global row when the node and arc inputs are fixed.
-Each head applies its own affine LayerNorm to the detached pool and projects
-it to the encoder width. The head adds a bias-free, zero-initialized
-projection of its state features before GELU and the readout. State features
-are used at their raw scale.
+The raw typed pool occupies the first `encoder.pool_width` columns of the
+encoder context. It pools the final normalized nodes and depends only on node
+and arc inputs. Each value head normalizes the detached pool with its own
+affine LayerNorm, projects it to encoder width, and adds a bias-free,
+zero-initialized projection of the raw state inputs before GELU and readout.
 
-The critic's state projection reads the 41 global features followed by the
-four environment clock columns. Each outcome head's state projection reads
-the feasible-incumbent flag and the two logged remaining counts from the
-clock. The node features and incumbent flag can carry violation information
-to those heads. Raising the budget extends the range of the clock features
-and the value heads refit within training.
+The critic reads all 41 globals and four clock columns. The outcome heads
+read the feasible-incumbent flag and the two logged remaining counts. Node
+features and the flag can carry violation information to those heads. The
+value heads refit to the wider clock range when training raises the budget.
 
-The acting forward and `compute_values` use the same critic inputs.
-`Columns.EMBEDDINGS` carries the raw typed pool, and `compute_values` reads
-the row-aligned global and clock columns even when PPO provides that pool.
-The learner passes the same row-aligned inputs to the outcome heads.
+Acting and `compute_values` use the same critic inputs. `Columns.EMBEDDINGS`
+carries the raw pool. `compute_values` still reads the row-aligned global and
+clock when PPO supplies the pool. The learner passes the same inputs to the
+outcome heads.
 
 Each outcome readout starts with zero weights and a bias set from the
 target's prior. A count head's priors are the means, over the admitted Train

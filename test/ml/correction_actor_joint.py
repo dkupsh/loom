@@ -33,6 +33,7 @@ from loomml.rllib.correction.distribution import (
 from loomml.rllib.correction.module import (
     CorrectionRLModule,
     _candidate_union,
+    act,
     actor_input,
     encode_batch,
 )
@@ -230,6 +231,23 @@ def check_actor(assert_scores):
         assert torch.equal(value_logits.isneginf(), ~candidates["supported"])
     assert behavior[CANDIDATE_SET]["supported"][0].tolist() == [True, True]
     assert (~behavior[CANDIDATE_SET]["supported"][1]).sum() == 1
+
+    # The learner's clock can change while the policy observation and draw stay fixed.
+    twin_observations = batch[Columns.OBS]
+    later_clock = twin_observations[CLOCK].new_tensor([2.0, 1.0, 3.0, 0.5])
+    twin = {**twin_observations, CLOCK: twin_observations[CLOCK] + later_clock}
+    with torch.no_grad():
+        at_reset, later = [act(actor, module.critic, obs, torch.Generator().manual_seed(32))
+                           for obs in (twin_observations, twin)]
+    assert torch.equal(at_reset[Columns.ACTIONS], later[Columns.ACTIONS])
+    at_reset = at_reset[Columns.ACTION_DIST_INPUTS]
+    later = later[Columns.ACTION_DIST_INPUTS]
+    for factor in ("anchor", "value"):
+        for left, right in zip(at_reset[factor], later[factor], strict=True):
+            assert torch.equal(left.view(torch.int32), right.view(torch.int32))
+    for left, right in zip(at_reset[CANDIDATE_SET]["supported"],
+                           later[CANDIDATE_SET]["supported"], strict=True):
+        assert torch.equal(left, right)
 
     # Include a graph that owns no anchors or candidates in the scripted union.
     candidate_rows = behavior[CANDIDATE_SET]

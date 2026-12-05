@@ -187,9 +187,16 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
   return take(::dataflow::finalizeCanonicalDataflow(*module));
 }
 
-loom::fabric::FinalizedFabricRoot
-buildLengtheningFabric(ArtifactStore &store, bool twoPlacements = false,
-                       bool tagFirstDetour = false) {
+enum class LengtheningFabric {
+  SinglePlacement,
+  TaggedDetour,
+  TwoPlacements,
+  IncumbentSequence
+};
+
+loom::fabric::FinalizedFabricRoot buildLengtheningFabric(
+    ArtifactStore &store,
+    LengtheningFabric kind = LengtheningFabric::SinglePlacement) {
   const auto bits = take(adg::PortType::bits(128));
   const auto narrow = take(adg::PortType::bits(32));
   adg::DesignBuilder design(store);
@@ -212,11 +219,15 @@ buildLengtheningFabric(ArtifactStore &store, bool twoPlacements = false,
     late = buffered(late, 1);
   const auto splitA = addSwitch({take(core.input(1))}, 3, {{0}, {0}, {0}});
   const auto splitB = addSwitch({take(core.input(2))}, 2, {{0}, {0}});
-  const std::vector<std::vector<std::uint32_t>> alternatives(
-      twoPlacements ? 2 : 1, {0, 1});
+  const bool incumbentSequence = kind == LengtheningFabric::IncumbentSequence;
+  const unsigned placements = incumbentSequence                          ? 3
+                              : kind == LengtheningFabric::TwoPlacements ? 2
+                                                                         : 1;
+  const std::vector<std::vector<std::uint32_t>> alternatives(placements,
+                                                             {0, 1});
   const auto firstShort = buffered(splitA[0], 1);
   auto firstDetour = buffered(buffered(splitA[1], 1), 1);
-  if (tagFirstDetour) {
+  if (kind == LengtheningFabric::TaggedDetour) {
     const auto tagged = take(adg::PortType::taggedBits(128, 4));
     const auto packed = take(core.addBoundary(
         {firstDetour}, adg::BoundarySpec::s2tWithConfiguredTag(bits, tagged)));
@@ -253,7 +264,19 @@ buildLengtheningFabric(ArtifactStore &store, bool twoPlacements = false,
     return std::array{take(pe.output(0)), take(pe.output(1)), take(pe.output(2))};
   };
   std::array<adg::SpatialValue, 3> output;
-  if (!twoPlacements) {
+  if (incumbentSequence) {
+    // The three placements allow a routed refusal, a feasible commit, and a
+    // feasible commit with less operand-arrival mismatch.
+    const auto branch = addSwitch({late}, 3, {{0}, {0}, {0}});
+    auto delayed = first[0];
+    for (unsigned i = 0; i != 4; ++i)
+      delayed = buffered(delayed, 1);
+    const auto a = addSync({branch[0], delayed, second[0]});
+    const auto b = addSync({branch[1], first[1], second[1]});
+    const auto c = addSync({branch[2], first[2], second[2]});
+    for (unsigned i = 0; i != output.size(); ++i)
+      output[i] = addSwitch({a[i], b[i], c[i]}, 2, {{0, 1}, {2}})[0];
+  } else if (placements == 1) {
     output = addSync({late, first[0], second[0]});
   } else {
     const auto branch0 = addSwitch({late}, 2, {{0}, {0}});
@@ -283,8 +306,8 @@ void checkTaggedLengtheningDetour(
     const ResolvedConfig &resolved, const ResolvedPnrConfigView &config) {
   using loom::pnr::test::fixture::bytesAttr;
   using loom::pnr::test::fixture::constraintDataflowAttr;
-  const auto module = buildLengtheningFabric(store, /*twoPlacements=*/false,
-                                             /*tagFirstDetour=*/true);
+  const auto module =
+      buildLengtheningFabric(store, LengtheningFabric::TaggedDetour);
   const auto spatial = take(loom::mapping::importSpatialMapping(
       loom::pnr::test::fixture::generateSpatialMapping(dataflow, module,
                                                        resolved, store),
@@ -1671,20 +1694,6 @@ void partialCandidateWorkflow(
     });
   };
 
-  const auto tailFabric = buildLengtheningFabric(store, true);
-  const auto tailMapping = take(loom::mapping::importSpatialMapping(
-      generateSpatialMapping(dataflow, tailFabric, resolved, store), store));
-  const auto tailTech = take(loom::mapping::importTechMapping(
-      {loom::mapping::mappingArtifactSchema.identity.str(),
-       loom::mapping::mappingArtifactSchema.version,
-       tailMapping.view().techMappingIdentity()}, store));
-  const auto tailConstraints =
-      take(loom::mapping::finalizeEmptySpatialMappingConstraintSet(
-          dataflow, tailTech.view(), tailFabric.view(), store));
-  const auto tailTiming = take(
-      loom::fabric::projectNormalizedFabricPhysicalTimingProfile(tailFabric.view()));
-  const auto tailTimingRef = take(
-      loom::fabric::publishFabricPhysicalTimingProfile(tailTiming, store));
   auto tailConfig = learned;
   {
     auto &catalogs = tailConfig.dse.objectiveCatalogs;
@@ -1695,13 +1704,128 @@ void partialCandidateWorkflow(
     catalogs.totalOrderings = {{{1, 0}}};
     selection = {0, 1};
   }
-  const auto tailProblem = take(freezeSpatialPnrProblem(
-      dataflow, tailTech.view(), tailFabric.view(), tailTiming,
-      take(projectResolvedSpatialPnrConfigView(tailConfig)),
-      tailConstraints.view()));
-  loom::pnr::test::checkCorrectionEnvironmentTail(
-      resolved, tailConfig,
-      loom::pnr::test::correctionProblemRef(*tailProblem, tailTimingRef), store);
+  const auto checkLengthening = [&](LengtheningFabric kind) {
+    auto fixtureConfig = tailConfig;
+    const auto tailFabric = buildLengtheningFabric(store, kind);
+    const auto tailMapping = take(loom::mapping::importSpatialMapping(
+        generateSpatialMapping(dataflow, tailFabric, resolved, store), store));
+    const auto tailTech = take(loom::mapping::importTechMapping(
+        {loom::mapping::mappingArtifactSchema.identity.str(),
+         loom::mapping::mappingArtifactSchema.version,
+         tailMapping.view().techMappingIdentity()},
+        store));
+    auto constraints =
+        take(loom::mapping::finalizeEmptySpatialMappingConstraintSet(
+            dataflow, tailTech.view(), tailFabric.view(), store));
+    const auto timing =
+        take(loom::fabric::projectNormalizedFabricPhysicalTimingProfile(
+            tailFabric.view()));
+    const auto timingRef =
+        take(loom::fabric::publishFabricPhysicalTimingProfile(timing, store));
+    if (kind == LengtheningFabric::IncumbentSequence) {
+      llvm::erase(fixtureConfig.dse.spatialPnr.temporaryViolations.admitted,
+                  ResolvedPnrViolationKind::UnroutedObligation);
+      fixtureConfig.dse.spatialPnr.search.searchMode =
+          ResolvedSpatialPnrSlotSearch{ResolvedPnrCorrectionPolicy{5, 0, 8}};
+      const auto routed = take(freezeSpatialPnrProblem(
+          dataflow, tailTech.view(), tailFabric.view(), timing,
+          take(projectResolvedSpatialPnrConfigView(resolved)),
+          constraints.view()));
+      const auto seed =
+          take(projectFinalizedSpatialMappingWarmSeed(tailMapping, routed));
+      const auto published = take(seed.materializeCandidate());
+      const auto endpoint = [&](PnrIndex option) -> const auto & {
+        return routed->routing()
+            .routingEndpoints()
+                [routed->ports().attachmentOptions()[option].endpoint]
+            .reference;
+      };
+      // Pin external attachments while keeping the corresponding inputs on each
+      // PE.
+      std::string clauses;
+      const auto constrain = [&](const auto &transfer,
+                                 llvm::ArrayRef<PnrIndex> options) {
+        const auto &net =
+            routed->transfers().logicalNets()[transfer.logicalNet];
+        clauses += "mapping.constraint.domain_restriction "
+                   "projection(spatial_transfer_attachment) "
+                   "subject(#mapping.spatial_transfer_terminal<producer = "
+                   "#mapping.graph_producer_endpoint_ref<" +
+                   byteList(take(::dataflow::encodeDataflowReference(
+                       dataflow.identity(), net.producer))) +
+                   ">";
+        std::visit(
+            [&](const auto &terminal) {
+              using Terminal = std::decay_t<decltype(terminal)>;
+              if constexpr (std::is_same_v<Terminal,
+                                           ::dataflow::GraphEgressTokenRef> ||
+                            std::is_same_v<Terminal,
+                                           ::dataflow::ActorTokenOperandRef>)
+                clauses +=
+                    ", consumer = #mapping.graph_consumer_endpoint_ref<" +
+                    byteList(take(::dataflow::encodeDataflowReference(
+                        dataflow.identity(),
+                        ::dataflow::CanonicalGraphConsumerEndpointRef(
+                            terminal)))) +
+                    ">";
+            },
+            transfer.terminal);
+        clauses += ">) admissible_domain([";
+        llvm::raw_string_ostream output(clauses);
+        llvm::interleaveComma(options, output, [&](PnrIndex option) {
+          output << "#mapping.fabric_transport_endpoint_ref<"
+                 << byteList(
+                        loom::fabric::canonicalFabricBytes(endpoint(option)))
+                 << ">";
+        });
+        output << "])\n";
+      };
+      for (const auto &[i, boundary] :
+           llvm::enumerate(routed->ports().graphBoundaries()))
+        constrain(boundary, std::array{published->graphBoundaryAttachment(i)});
+      for (const auto &[i, port] :
+           llvm::enumerate(routed->ports().portDemands())) {
+        const auto ordinal = endpoint(published->portAttachment(i)).ordinal;
+        llvm::SmallVector<PnrIndex> matching;
+        for (PnrIndex option :
+             routed->bindingRelations().portAttachmentChoices(i))
+          if (endpoint(option).ordinal == ordinal)
+            matching.push_back(option);
+        constrain(port, matching);
+      }
+      const auto identity = [](const ArtifactIdentity &value) {
+        return "#mapping.artifact_identity<" + byteList(value.bytes()) + ">";
+      };
+      auto module = mlir::parseSourceString<mlir::ModuleOp>(
+          "module { mapping.constraints.spatial dataflow(" +
+              identity(dataflow.identity()) + ") tech_mapping(" +
+              identity(tailTech.view().identity()) + ") fabric(" +
+              identity(tailFabric.view().identity()) + ") {\n" + clauses +
+              "} }",
+          &context);
+      require(static_cast<bool>(module),
+              "cannot parse incumbent fixture constraints");
+      constraints = take(loom::mapping::finalizeSpatialMappingConstraintSet(
+          *module->getOps<::mapping::ConstraintsSpatialOp>().begin(), dataflow,
+          tailTech.view(), tailFabric.view(), store));
+    }
+    const auto tailProblem = take(freezeSpatialPnrProblem(
+        dataflow, tailTech.view(), tailFabric.view(), timing,
+        take(projectResolvedSpatialPnrConfigView(fixtureConfig)),
+        constraints.view()));
+    const auto ref =
+        loom::pnr::test::correctionProblemRef(*tailProblem, timingRef);
+    if (kind == LengtheningFabric::IncumbentSequence)
+      loom::pnr::test::checkCorrectionEnvironmentIncumbent(
+          resolved, fixtureConfig, ref, store);
+    else
+      loom::pnr::test::checkCorrectionEnvironmentTail(resolved, fixtureConfig,
+                                                      ref, store);
+    return constraints.reference();
+  };
+  const auto tailConstraints =
+      checkLengthening(LengtheningFabric::TwoPlacements);
+  checkLengthening(LengtheningFabric::IncumbentSequence);
 
   const auto exhaustive = freeze(learned, portClauses);
   const auto environmentTiming = take(
@@ -1763,8 +1887,8 @@ void partialCandidateWorkflow(
   const auto recordedInputs = recorded(trace);
   auto bothInputs = recordedInputs;
   const loom::BlobStore unusedBlobs("unused");
-  bothInputs.policyBundle.emplace(SpatialCorrectionPolicyInput{
-      tailConstraints.reference(), std::cref(unusedBlobs)});
+  bothInputs.policyBundle.emplace(
+      SpatialCorrectionPolicyInput{tailConstraints, std::cref(unusedBlobs)});
   const auto both = invoke(exhaustive, bothInputs, std::nullopt);
   const auto *badCardinality = std::get_if<InvalidSpatialPnrGeneration>(&both);
   require(badCardinality &&

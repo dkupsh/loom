@@ -19,6 +19,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <cfenv>
+#include <cmath>
 #include <thread>
 
 namespace loom::pnr::test {
@@ -626,6 +627,100 @@ void checkCorrectionEnvironmentTail(const ResolvedConfig &annealingBase,
                                           provider.anchors().size(),
                                           firstFeasibleStep),
           "terminal quality or reward did not score lengthened routes");
+}
+
+void checkCorrectionEnvironmentIncumbent(const ResolvedConfig &annealingBase,
+                                         const ResolvedConfig &learned,
+                                         const CorrectionProblemRef &ref,
+                                         const ArtifactStore &store) {
+  const auto view = environmentView(learned);
+  const auto counterpart = counterpartFor(annealingBase, learned);
+  const auto root = take(CorrectionRootCache::process().prepare(
+      view, ref, CorrectionEmpty{0}, store));
+  const CorrectionTestRootFile file{
+      {37}, root->record(CorrectionFeasibilityLabel::Unknown)};
+  const auto corpus = take(
+      replayTestCorpus(view, counterpart, CorrectionSplit::Train, file, store));
+  auto env = take(CorrectionEnvironment::create(
+      view, corpus, CorrectionSplit::Train, {19, 0, 0, 0}, view.identity()));
+  const auto prepared =
+      take(CorrectionRootCache::process().prepareProblem(view, ref, store));
+  const auto problem = std::get<FrozenSpatialPnrProblemHandle>(prepared);
+  SpatialCorrectionRun provider(0);
+  require(take(provider.start(problem, {})) ==
+              SpatialCorrectionStartKind::Ready,
+          "incumbent clock provider did not start");
+  const auto &program = problem->objectiveProgram();
+  const auto reset = take(env->reset(file.input().fileSha256));
+  const auto initialObservation = *reset.observation;
+  const auto logCount = [](std::size_t count) {
+    return static_cast<float>(std::log1p(static_cast<long double>(count)));
+  };
+  const std::array<PnrIndex, 5> actions{2, 1, 0, 1, 0};
+  const std::array<unsigned, 5> noProgressRemaining{7, 8, 8, 7, 6};
+  constexpr unsigned firstFeasible = 2;
+  require(*reset.clock == CorrectionEnvironmentClock{0,
+                                                     logCount(actions.size()),
+                                                     logCount(8), 0} &&
+              sameObservation(initialObservation,
+                              buildCorrectionObservation(provider)),
+          "reset clock differs from the initial decision counts");
+
+  std::optional<dse::ObjectiveVector> incumbent;
+  for (const auto &[i, value] : llvm::enumerate(actions)) {
+    const SpatialCorrectionAction action{0, value};
+    const auto direct = take(provider.step(action));
+    const auto observed = take(env->step(action));
+    const bool retainsFeasible = i + 1 >= firstFeasible;
+    require((direct.outcome == SpatialCorrectionProbeOutcome::Committed) ==
+                    (i != 0) &&
+                observed.info.outcome == direct.outcome &&
+                provider.hasFeasibleIncumbent() == retainsFeasible &&
+                observed.observation->global.back() == retainsFeasible,
+            "fixture did not refuse the first action then retain feasibility");
+    require(
+        *observed.clock ==
+            CorrectionEnvironmentClock{
+                logCount(i + 1), logCount(actions.size() - i - 1),
+                logCount(noProgressRemaining[i]),
+                retainsFeasible ? logCount(firstFeasible) : 0},
+        "clock lost a consumed decision or changed the first feasibility time");
+    if (i == 0)
+      require(
+          sameObservation(initialObservation, *observed.observation) &&
+              observed.reward == 0,
+          "consumed refusal changed the policy observation or shaping reward");
+    if (i == 1)
+      incumbent = provider.objective();
+    if (i == 2) {
+      require(direct.improving &&
+                  take(program.compareSelectedRank(provider.objective(), {},
+                                                   *incumbent, {})) < 0,
+              "fixture did not replace the first feasible incumbent");
+      incumbent = provider.objective();
+    }
+    require(observed.terminated == (i + 1 == actions.size()) &&
+                !observed.truncated,
+            "incumbent fixture ended outside its configured decision cap");
+    if (!observed.terminated)
+      continue;
+    require(!direct.improving &&
+                take(program.compareSelectedRank(provider.objective(), {},
+                                                 *incumbent, {})) == 0 &&
+                observed.info.handoff ==
+                    SpatialCorrectionHandoffKind::Feasible &&
+                observed.info.terminal && observed.info.terminal->qualityTarget,
+            "terminal action did not tie the retained feasible incumbent");
+    const auto &terminal = *observed.info.terminal;
+    const auto quality = terminalQuality(view, program, terminal.objective,
+                                         file.record.qualityAnchor);
+    require(
+        terminal.qualityTarget == quality.binary64() &&
+            observed.reward ==
+                correction_detail::endingReward(
+                    quality, true, 0, provider.anchors().size(), firstFeasible),
+        "terminal reward did not use first feasibility and post-tail quality");
+  }
 }
 
 namespace {

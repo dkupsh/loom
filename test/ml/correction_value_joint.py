@@ -112,28 +112,18 @@ def check_setup(priors):
 
 def check_heads(module, batch, priors):
     obs = batch[Columns.OBS]
-    globals_, clock = obs["global"], obs[CLOCK]
+    globals_, clock = obs["global"], obs[CLOCK].clone()
+    clock[:, 1] = clock.new_tensor([1.0, 3.0])
+    obs = {**obs, CLOCK: clock}
+    batch = {**batch, Columns.OBS: obs}
     encoder = module.actor.core.encoder
     acting = module.forward_exploration(batch)
-    # The acting forward records the learner's value of each observation.
-    torch.testing.assert_close(acting[Columns.VF_PREDS], module.compute_values(batch))
-    with patch.object(module.actor.core, "encode", wraps=module.actor.core.encode) as encode:
-        output = module.forward_train({**batch, **acting})
-        pooled = output[Columns.EMBEDDINGS]
-        values = module.compute_values(batch, embeddings=pooled)
-        assert encode.call_count == 1
-    assert values.shape == (2,)
-    torch.testing.assert_close(values, module.compute_values(batch))
-    values.sum().backward()
-    assert all(p.grad is not None for p in module.critic.parameters())
-    assert all(p.grad is None for p in module.actor.parameters())
-    assert all(p.grad is None for p in module.outcomes.parameters())
+    pooled = module.forward_train({**batch, **acting})[Columns.EMBEDDINGS]
 
     outcome_heads = module.outcomes.heads
     heads = (module.critic.network, *outcome_heads.values())
     normalizers = [head.pool_norm for head in heads]
     assert len({id(norm.weight) for norm in normalizers}) == len(normalizers)
-    assert pooled.shape == (2, encoder.pool_width)
     predictions = module.outcomes(pooled, globals_, clock).predictions
     for channel, (count, _) in zip(COUNT_CHANNELS, priors.counts):
         name = channel.value
@@ -156,13 +146,32 @@ def check_heads(module, batch, priors):
         torch.testing.assert_close(encoding.context[:, :encoder.pool_width], pooled, rtol=0, atol=0)
         assert all(head.state_projection.weight.count_nonzero() == 0 for head in heads)
         torch.testing.assert_close(
-            module.compute_values({Columns.OBS: alternate}), values, rtol=0, atol=0,
+            module.compute_values({Columns.OBS: alternate}), acting[Columns.VF_PREDS],
+            rtol=0, atol=0,
         )
         torch.testing.assert_close(
             module.outcomes(pooled, globals_, clock).predictions,
             module.outcomes(pooled, alternate["global"], alternate[CLOCK]).predictions,
             rtol=0, atol=0,
         )
+        critic = module.critic.network
+        critic.state_projection.weight[0, globals_.shape[-1] + 1] = 1.0
+        critic.readout.weight[0, 0] = 1.0
+        expected = module.critic(pooled, globals_, clock)
+        swapped = module.critic(pooled, globals_, clock.flip(0))
+        assert torch.all(expected != swapped)
+    # The acting value must stay aligned with its own clock row when PPO reuses the pool.
+    with patch.object(module.actor.core, "encode", wraps=module.actor.core.encode) as encode:
+        values = module.compute_values(batch, embeddings=pooled)
+        encode.assert_not_called()
+    for actual in (module.forward_exploration(batch)[Columns.VF_PREDS],
+                   module.compute_values(batch), values):
+        assert torch.equal(actual, expected)
+    values.sum().backward()
+    assert all(p.grad is not None for p in module.critic.parameters())
+    assert all(p.grad is None for p in module.actor.parameters())
+    assert all(p.grad is None for p in module.outcomes.parameters())
+
     for name, head in outcome_heads.items():
         module.zero_grad(set_to_none=True)
         leaf, predictions = module.outcomes(pooled, globals_, clock)

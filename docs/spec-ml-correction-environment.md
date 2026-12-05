@@ -272,8 +272,10 @@ objectives different rewards.
 The environment composes saturation, speed, and the shaping offset in exact
 rationals, then rounds the step reward to binary64 once. Deep quality levels
 can tie after rounding. Feasible terminal rewards remain above infeasible
-terminal rewards after rounding. Candidate ranking and incumbent selection
-retain the full exact ordering and its canonical semantic tie-break.
+terminal rewards after rounding. Candidate ranking uses exact weighted levels
+and the canonical semantic tie-break. Incumbent retention replaces an
+incumbent only when its exact weighted levels improve, keeping the first
+incumbent on a tie.
 
 Shaping is potential-based, with discount 1 and `N` the anchor count, which
 is positive by root admission:

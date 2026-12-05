@@ -121,6 +121,11 @@ void checkCorrectionEnvironmentTail(const ResolvedConfig &annealingBase,
                                     const CorrectionProblemRef &problem,
                                     const ArtifactStore &store);
 
+void checkCorrectionEnvironmentIncumbent(const ResolvedConfig &annealingBase,
+                                         const ResolvedConfig &learned,
+                                         const CorrectionProblemRef &problem,
+                                         const ArtifactStore &store);
+
 } // namespace loom::pnr::test
 
 #endif
