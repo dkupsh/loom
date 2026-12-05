@@ -211,13 +211,9 @@ public:
                                   vertex))
             return invalid("conflict adjacency is not symmetric");
     }
-    std::uint64_t incidenceCount = 0;
     for (PnrIndex vertex = 0; vertex < vertexCount; ++vertex) {
       const auto neighbors = state.neighbors(vertex);
       state.pressure_[vertex] = neighbors.size();
-      incidenceCount += neighbors.size();
-      if (domainConflict && incidenceCount > getPnrIndexMax())
-        return invalid("tag interference incidence inventory exceeds PnrIndex");
       for (PnrIndex neighbor : neighbors)
         components.unite(vertex, neighbor);
     }

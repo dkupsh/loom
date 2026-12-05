@@ -773,6 +773,58 @@ struct loom::pnr::detail::SpatialTagInterferenceBuilder final {
       llvm::ArrayRef<const RouteTreeState *> routes,
       llvm::ArrayRef<const SpatialTagContinuityProjection *> continuity);
 
+  static llvm::Error validateInventoryConflicts(
+      const FrozenSpatialPnrProblem &problem,
+      llvm::ArrayRef<const SpatialTagContinuityProjection *> continuity,
+      const SpatialTagInterferenceProjection &result) {
+    const std::uint64_t pairLimit = (getInvalidPnrIndex() - 1) / 2;
+    std::uint64_t remaining = pairLimit;
+    bool mayOverflow = false;
+    for (auto [domain, members] : llvm::enumerate(result.domainVertices_)) {
+      auto demands = gatherSwitchDemands(problem, domain, continuity, result);
+      if (!demands)
+        return demands.takeError();
+      const auto count = members.size();
+      if (count < 2)
+        continue;
+      const auto pairs =
+          llvm::checkedMulUnsigned(count / 2, count - (count % 2 == 0));
+      if (!pairs)
+        return invalid("tag interference domain size overflows");
+      mayOverflow |= *pairs > remaining;
+      remaining -= std::min<std::uint64_t>(remaining, *pairs);
+    }
+    if (!mayOverflow)
+      return llvm::Error::success();
+
+    // Preserve the indexed graph's incidence limit. When the sum of domain
+    // sizes can exceed it, count each pair in its first conflicting domain.
+    remaining = pairLimit;
+    for (auto [domain, members] : llvm::enumerate(result.domainVertices_)) {
+      auto demands = gatherSwitchDemands(problem, domain, continuity, result);
+      if (!demands)
+        return demands.takeError();
+      DomainConflictCursor cursor{members, std::move(*demands)};
+      while (cursor.hasNext()) {
+        const auto pair = cursor.pair();
+        if (!cursor.advance())
+          continue;
+        const auto &domains = result.netDomains_[pair.lhs.logicalNet];
+        const auto earlier = llvm::ArrayRef(domains).take_front(
+            llvm::lower_bound(domains, domain) - domains.begin());
+        if (llvm::any_of(earlier, [&](PnrIndex peerDomain) {
+              return result.interferes(peerDomain, pair.lhs, pair.rhs);
+            }))
+          continue;
+        if (remaining == 0)
+          return invalid(
+              "tag interference incidence inventory exceeds PnrIndex");
+        --remaining;
+      }
+    }
+    return llvm::Error::success();
+  }
+
   static llvm::Error
   verify(const FrozenSpatialPnrProblem &problem,
          llvm::ArrayRef<const RouteTreeState *> routes,
@@ -997,13 +1049,10 @@ loom::pnr::detail::deriveSpatialTagInterference(
   if (!result)
     return result.takeError();
   if (storage == SpatialTagInterferenceStorage::Inventory) {
-    for (PnrIndex domain = 0; domain < result->domainVertices_.size();
-         ++domain) {
-      auto demands = SpatialTagInterferenceBuilder::gatherSwitchDemands(
-          problem, domain, continuity, *result);
-      if (!demands)
-        return demands.takeError();
-    }
+    if (llvm::Error error =
+            SpatialTagInterferenceBuilder::validateInventoryConflicts(
+                problem, continuity, *result))
+      return error;
     return result;
   }
   result->domainConflicts_.resize(result->domainVertices_.size());
