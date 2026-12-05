@@ -588,10 +588,16 @@ each rule lands in IR.
    the event while every `dataflow.demux` result and `dataflow.mux` data
    operand on it agrees with the lane the path already chose for the same SSA
    selector. The exact search identifies two partial paths at one value when
-   they chose the same lanes for every selector of a Demux or Mux reachable
-   from that value. A lane chosen for any other selector can constrain no
-   continuation, so the verdict is unchanged while the search state grows
-   only with the selectors still ahead of the path, not with its history.
+   they chose the same lanes for every selector it cannot prove unreachable
+   from that value. Strongly connected components of the use graph are
+   numbered in Tarjan completion order, so every component reachable from a
+   value completes no later than the value's users. A selector whose every
+   Demux or Mux consumer completes later than all users of the value is
+   therefore unreachable, and a lane chosen for it can constrain no
+   continuation; dropping it leaves the verdict unchanged. The bound is
+   conservative: a selector consumed only on an unrelated branch with an
+   earlier completion number stays in the state, so retained choices can
+   still multiply search states.
 4. The HostCore-to-AccCore data plane is the explicit ordinary-operand segment
    of `dataflow.thread.launch`. Values, memrefs, dynamic source lower bounds,
    source steps, and other launch parameters cross directly as typed SSA
