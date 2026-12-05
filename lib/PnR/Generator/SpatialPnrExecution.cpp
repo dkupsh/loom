@@ -144,12 +144,16 @@ boundSpatialAnnealingOptionScratch(const FrozenSpatialPnrProblem &problem) {
       const auto tagUpdate = spatialTagUpdateStorageBound(problem);
       if (tags && candidate && tagUpdate) {
         const auto staged = llvm::checkedAddUnsigned(*tags, tagUpdate->journal);
-        const auto replay = llvm::checkedAddUnsigned(
-            std::max(*tags, *candidate), tagUpdate->liveIndex);
-        if (staged && replay)
-          routing = llvm::checkedAddUnsigned(
-              tagUpdate->liveIndex,
-              std::max({*staged, *replay, *attachmentSolve}));
+        const auto tentative = llvm::checkedAddUnsigned(
+            tagUpdate->tentativeProjection, *candidate);
+        if (staged && tentative) {
+          const auto replay = llvm::checkedAddUnsigned(
+              std::max(*staged, *candidate), tagUpdate->liveIndex);
+          if (replay)
+            routing = llvm::checkedAddUnsigned(
+                tagUpdate->liveIndex,
+                std::max({*staged, *replay, *tentative, *attachmentSolve}));
+        }
       }
     } else {
       routing = spatialSequentialRoutingScratchBound(

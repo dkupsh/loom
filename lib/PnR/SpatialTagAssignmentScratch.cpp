@@ -1,5 +1,6 @@
 #include "SpatialTagAssignmentState.h"
 
+#include "PnR/SpatialPathFinderRouter.h"
 #include "PnR/SpatialPnrProblem.h"
 
 #include "SpatialTagConstraintModel.h"
@@ -136,6 +137,99 @@ boundTagOriginsByNet(const FrozenSpatialPnrProblem &problem) {
   return result;
 }
 
+// Sequential routing allocates route claim capacity before attaching a
+// path. For each writer, walk upstream to the first capacity-limited arcs.
+// Its users must enter across that cut or have a source inside it. Count a
+// tagged source separately, since it can start a segment without a traversal.
+std::uint64_t boundSequentialTagOrigins(const FrozenSpatialPnrProblem &problem,
+                                        std::uint64_t originLimit) {
+  const auto &routing = problem.routing();
+  const auto &tags = routing.tagContinuity();
+  const auto points = tags.points();
+  const auto endpoints = routing.routingEndpoints();
+  const auto bindings = problem.transfers().logicalNetSourceBindings();
+  const auto arcs = routing.routingArcs();
+  const auto arcSources = routing.arcSources();
+  const auto reverseOffsets = routing.reverseAdjacencyOffsets();
+  const auto reverseArcs = routing.reverseArcOrdinals();
+  const auto claims = routing.routeClaims();
+  const auto dimensions = problem.resources().capacityDimensions();
+  const std::uint64_t nets = bindings.size();
+
+  std::vector<PnrIndex> lastSourceNet(endpoints.size(), getInvalidPnrIndex());
+  std::vector<std::uint64_t> sourceNets(endpoints.size(), 0);
+  std::uint64_t taggedRoots = 0;
+  for (PnrIndex net = 0; net < bindings.size(); ++net) {
+    bool tagged = false;
+    visitSourceAttachments(problem.ports(), bindings[net],
+                           [&](PnrIndex endpoint) {
+                             if (lastSourceNet[endpoint] != net) {
+                               lastSourceNet[endpoint] = net;
+                               ++sourceNets[endpoint];
+                             }
+                             tagged |= endpoints[endpoint].dataPath.kind ==
+                                       ::fabric::DataPathKind::BitsTag;
+                           });
+    taggedRoots += tagged;
+  }
+  if (taggedRoots >= originLimit)
+    return originLimit;
+
+  std::vector<std::uint64_t> traversalUsers(routing.traversals().size(), nets);
+  for (auto [traversal, record] : llvm::enumerate(routing.traversals()))
+    for (PnrIndex key : routing.traversalClaimKeys().slice(
+             record.routeClaimOffset, record.routeClaimCount)) {
+      const auto &claim = claims[key];
+      if (claim.amount != 0)
+        traversalUsers[traversal] = std::min<std::uint64_t>(
+            traversalUsers[traversal],
+            dimensions[claim.capacityDimension].capacity / claim.amount);
+    }
+  if (llvm::all_of(traversalUsers,
+                   [&](std::uint64_t count) { return count == nets; }))
+    return originLimit;
+
+  std::vector<std::vector<PnrIndex>> writerInputs(points.size());
+  for (auto [arc, edge] : llvm::enumerate(arcs)) {
+    const auto point = tags.traversalPointOrdinals()[edge.traversal];
+    if (point != getInvalidPnrIndex() && points[point].outputTagWidthBits != 0)
+      writerInputs[point].push_back(arcSources[arc]);
+  }
+
+  std::vector<PnrIndex> visited(endpoints.size(), getInvalidPnrIndex());
+  std::vector<PnrIndex> pending;
+  std::uint64_t origins = taggedRoots;
+  for (PnrIndex writer = 0; writer < points.size(); ++writer) {
+    pending.clear();
+    const auto visit = [&](PnrIndex endpoint) {
+      if (visited[endpoint] != writer) {
+        visited[endpoint] = writer;
+        pending.push_back(endpoint);
+      }
+    };
+    for (PnrIndex endpoint : writerInputs[writer])
+      visit(endpoint);
+    std::uint64_t users = 0;
+    for (std::size_t next = 0; next < pending.size() && users < nets; ++next) {
+      const auto endpoint = pending[next];
+      users += std::min(nets - users, sourceNets[endpoint]);
+      for (PnrIndex index = reverseOffsets[endpoint];
+           index < reverseOffsets[endpoint + 1] && users < nets; ++index) {
+        const auto arc = reverseArcs[index];
+        const auto capacity = traversalUsers[arcs[arc].traversal];
+        if (capacity == nets)
+          visit(arcSources[arc]);
+        else
+          users += std::min(nets - users, capacity);
+      }
+    }
+    origins += std::min(originLimit - origins, users);
+    if (origins == originLimit)
+      break;
+  }
+  return origins;
+}
+
 std::optional<std::uint64_t> pairCount(std::uint64_t members) {
   if (members == 0)
     return 0;
@@ -252,25 +346,106 @@ loom::pnr::detail::spatialTagVerificationScratchBound(
   return bytes;
 }
 
+namespace {
+
+std::optional<std::uint64_t>
+boundTentativeTagStorage(const FrozenSpatialPnrProblem &problem,
+                         llvm::ArrayRef<std::uint64_t> origins,
+                         std::uint64_t vertices, std::uint64_t incidences,
+                         std::uint64_t tagBytes) {
+  using namespace loom::pnr::detail;
+  const auto &routing = problem.routing();
+  const std::uint64_t domains = routing.tagContinuity().matchDomains().size();
+  const auto nets = problem.transfers().logicalNets();
+  constexpr auto index = sizeof(PnrIndex);
+  const auto valueBytes = sizeof(std::optional<llvm::APInt>) + tagBytes;
+  // Reuse the cold bounds for one continuity worklist, switch demands and
+  // packing, occupancy and its peer lists, and tag relation validation.
+  auto bytes = spatialTagVerificationScratchBound(problem);
+  const auto charge = [&](std::optional<std::uint64_t> count,
+                          std::uint64_t width) {
+    const auto term =
+        count ? llvm::checkedMulUnsigned(*count, width) : std::nullopt;
+    bytes =
+        bytes && term ? llvm::checkedAddUnsigned(*bytes, *term) : std::nullopt;
+  };
+  // The projected owner keeps every net's continuity and inventory live.
+  // The initial, current, and trial summaries can coexist during negotiation.
+  charge(1, sizeof(SpatialTagAssignmentStateStorage));
+  charge(nets.size(), sizeof(SpatialTagNetState) +
+                          4 * sizeof(std::vector<PnrIndex>) +
+                          16 * sizeof(std::size_t));
+  charge(llvm::checkedMulUnsigned<std::uint64_t>(
+             nets.size(), routing.routingEndpoints().size()),
+         index);
+  charge(llvm::checkedMulUnsigned<std::uint64_t>(nets.size(), domains + 1),
+         index);
+  charge(domains,
+         7 * sizeof(std::uint64_t) + 2 * sizeof(std::vector<PnrIndex>));
+  charge(vertices,
+         3 * sizeof(SpatialTagContinuitySegment) + 4 * index + 8 * valueBytes);
+  charge(incidences, 8 * index + 6 * sizeof(std::uint64_t));
+
+  if (vertices != 0 && !problem.tagConstraints().hasRelations()) {
+    // Canonical coloring inputs, component membership and cache comparison
+    // metadata, one neighbor row, and one row of assigned value pointers.
+    charge(vertices, 4 * sizeof(SpatialTagColoringVertexIdentity) +
+                         4 * sizeof(SpatialTagColoringVertex) + 12 * index +
+                         14 * sizeof(void *) + 3 * valueBytes);
+    charge(incidences, 8 * index);
+    charge(domains, sizeof(std::vector<PnrIndex>));
+    // Exact search builds candidates only for one bounded-size component.
+    const auto local =
+        std::min<std::uint64_t>(vertices, spatialTagExactColoringVertexLimit);
+    charge(local, sizeof(std::vector<llvm::APInt>) + 4 * valueBytes);
+    charge(local * local, sizeof(llvm::APInt) + tagBytes);
+    const auto &restrictions = problem.constraints().shard(
+        ::mapping::SpatialConstraintProjection::NetAssignedTagValues);
+    for (auto [net, originCount] : llvm::zip_equal(nets, origins)) {
+      const auto restriction = restrictions.restrictedDomain(
+          ::loom::mapping::SpatialConstraintSubject{net.producer});
+      if (!restriction || originCount == 0)
+        continue;
+      for (const auto &value : *restriction) {
+        const auto *interval =
+            std::get_if<::loom::mapping::SpatialConstraintUnsignedInterval>(
+                &value);
+        if (!interval)
+          continue;
+        const auto words = llvm::divideCeil(interval->lower.getBitWidth(), 64) +
+                           llvm::divideCeil(interval->upper.getBitWidth(), 64);
+        charge(originCount, 6 * (sizeof(SpatialTagColoringInterval) +
+                                 words * sizeof(std::uint64_t)));
+      }
+    }
+  }
+  return bytes;
+}
+
+} // namespace
+
 std::optional<loom::pnr::detail::SpatialTagUpdateStorageBound>
 loom::pnr::detail::spatialTagUpdateStorageBound(
     const FrozenSpatialPnrProblem &problem) {
   const auto &tags = problem.routing().tagContinuity();
   if (problem.transfers().logicalNets().empty())
-    return SpatialTagUpdateStorageBound{0, 0};
+    return SpatialTagUpdateStorageBound{0, 0, 0};
 
-  // Exact repair can project tentative PathFinder routes before checking
-  // capacity, even when the restart uses Sequential routing.
   const auto origins = boundTagOriginsByNet(problem);
-  std::uint64_t vertices = 0;
+  std::uint64_t projectedVertices = 0;
   for (const auto count : origins) {
-    const auto next = llvm::checkedAddUnsigned(vertices, count);
+    const auto next = llvm::checkedAddUnsigned(projectedVertices, count);
     if (!next)
       return std::nullopt;
-    vertices = *next;
+    projectedVertices = *next;
   }
-  if (vertices == 0)
-    return SpatialTagUpdateStorageBound{0, 0};
+  // Only the index and journal use the hard capacity cap. PathFinder
+  // projections can exceed it and keep only linear inventory and scratch.
+  const auto vertices =
+      projectedVertices != 0 && !tags.matchDomains().empty() &&
+              usesSequentialSpatialRouting(problem.config().policy().search)
+          ? boundSequentialTagOrigins(problem, projectedVertices)
+          : projectedVertices;
 
   std::vector<std::uint64_t> domainEndpoints(tags.matchDomains().size(), 0);
   for (PnrIndex domain : tags.endpointMatchDomainOrdinals())
@@ -280,10 +455,16 @@ loom::pnr::detail::spatialTagUpdateStorageBound(
   std::uint64_t domainWords = 0;
   std::uint64_t domainPairs = 0;
   std::uint64_t incidences = 0;
+  std::uint64_t projectedIncidences = 0;
   for (const auto endpoints : domainEndpoints) {
     std::uint64_t members = 0;
     for (const auto perNet : origins)
       members += std::min(perNet, endpoints);
+    const auto nextProjected =
+        llvm::checkedAddUnsigned(projectedIncidences, members);
+    if (!nextProjected)
+      return std::nullopt;
+    projectedIncidences = *nextProjected;
     members = std::min(members, vertices);
     const auto pairs = pairCount(members);
     const auto nextPairs =
@@ -315,6 +496,12 @@ loom::pnr::detail::spatialTagUpdateStorageBound(
           std::max<std::uint64_t>(maxTagWidth, endpoint.dataPath.tagWidthBits);
   const auto tagBytes =
       llvm::divideCeil(maxTagWidth, 64) * sizeof(std::uint64_t);
+  const auto projection = boundTentativeTagStorage(
+      problem, origins, projectedVertices, projectedIncidences, tagBytes);
+  if (!projection)
+    return std::nullopt;
+  if (projectedVertices == 0)
+    return SpatialTagUpdateStorageBound{0, 0, *projection};
   std::optional<std::uint64_t> bytes = 0;
   const auto charge = [&](std::uint64_t count, std::uint64_t width) {
     const auto term = llvm::checkedMulUnsigned(count, width);
@@ -386,7 +573,7 @@ loom::pnr::detail::spatialTagUpdateStorageBound(
   charge(origins.size(), 4 * sizeof(std::vector<PnrIndex>) + 4 * index);
   if (!live || !bytes)
     return std::nullopt;
-  return SpatialTagUpdateStorageBound{*live, *bytes};
+  return SpatialTagUpdateStorageBound{*live, *bytes, *projection};
 }
 
 std::size_t SpatialTagAssignmentState::retainedStorageBytes() const {

@@ -27,6 +27,7 @@ spatialTagVerificationScratchBound(const FrozenSpatialPnrProblem &problem);
 struct SpatialTagUpdateStorageBound final {
   std::uint64_t liveIndex;
   std::uint64_t journal;
+  std::uint64_t tentativeProjection;
 };
 
 std::optional<SpatialTagUpdateStorageBound>

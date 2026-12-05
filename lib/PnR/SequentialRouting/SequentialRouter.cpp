@@ -359,16 +359,25 @@ std::optional<std::uint64_t> loom::pnr::spatialSequentialRoutingScratchBound(
       !searchPeak || !tags || !tagUpdate || !candidate)
     return std::nullopt;
   const auto staged = llvm::checkedAddUnsigned(*validation, tagUpdate->journal);
-  // Snapshot replay materializes a second candidate while the current one
-  // still owns its live index. It does not also hold a staged route journal.
+  if (!staged)
+    return std::nullopt;
+  // Snapshot replay stages capacity-checked routes in a second candidate.
+  // Its temporary journal is released before the replayed candidate returns.
   const auto replay = llvm::checkedAddUnsigned(
-      std::max({*tags, *verification, *candidate}), tagUpdate->liveIndex);
+      std::max({*staged, *tags, *verification, *candidate}),
+      tagUpdate->liveIndex);
+  // Regional PathFinder can hold tentative tags alongside the projected
+  // route aggregates and handshake workspace while the live index is idle.
+  auto tentative =
+      llvm::checkedAddUnsigned(tagUpdate->tentativeProjection, *candidate);
+  if (tentative)
+    tentative = llvm::checkedAddUnsigned(*tentative, *verification);
   auto persistent = llvm::checkedAddUnsigned(*shared, *baseline);
   if (persistent)
     persistent = llvm::checkedAddUnsigned(*persistent, tagUpdate->liveIndex);
-  if (!staged || !replay || !persistent)
+  if (!replay || !tentative || !persistent)
     return std::nullopt;
-  return llvm::checkedAddUnsigned(*persistent,
-                                  std::max({*searchPeak, *staged, *replay,
-                                            *topology, attachmentSolveBytes}));
+  return llvm::checkedAddUnsigned(
+      *persistent, std::max({*searchPeak, *staged, *replay, *tentative,
+                             *topology, attachmentSolveBytes}));
 }

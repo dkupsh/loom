@@ -1,6 +1,7 @@
 #include "PnR/SpatialCandidateState.h"
 
 #include "Common/MappingDebugLog.h"
+#include "PnR/SpatialPathFinderRouter.h"
 
 #include "SequentialRouting/SequentialRoutingFacts.h"
 #include "SpatialBindingRelationModel.h"
@@ -1403,6 +1404,13 @@ llvm::Expected<bool> SpatialMoveTransaction::close() {
     closed_ = true;
     return true;
   }
+  // Replay and exact repair share this entry point with ordinary sweeps.
+  // The live tag index on a Sequential restart is sized for hard capacity.
+  if (state_->routeResources_.totalCapacityOveruseRaw() != 0 &&
+      usesSequentialSpatialRouting(state_->problem().config().policy().search))
+    return llvm::make_error<SpatialPathFinderClosureFailure>(
+        SpatialPathFinderClosureFailure::Kind::NonClosure,
+        "Sequential route capacity must close before staging Physical Tags");
   if (state_->supportsUnbinding_) {
     auto pressure = state_->measureReadyOperandIngressPressure();
     if (!pressure)
