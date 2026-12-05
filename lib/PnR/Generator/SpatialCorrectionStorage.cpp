@@ -267,20 +267,36 @@ boundCandidateCapture(const FrozenSpatialPnrProblem &p, const Dimensions &d) {
                    d.tagWords * sizeof(std::uint64_t)),
               {d.sinks, d.endpoints});
 
-  bytes.add(sizeof(SpatialTagAssignmentStateStorage));
+  const bool legacyTagReservation =
+      !p.config().policy().search.spatialAnnealingOptions();
+  // The legacy policy reserves the original tag layout. Its array bounds
+  // still cover the compact state and must yield the same worker admission.
+  const auto tagStateBytes =
+      sizeof(SpatialTagAssignmentStateStorage) -
+      (legacyTagReservation ? sizeof(SpatialTagInterferenceReservation) +
+                                  sizeof(SpatialTagConflictGraph)
+                            : 0);
+  const auto domainConflictBytes =
+      legacyTagReservation ? sizeof(std::vector<SpatialTagConflictPair>)
+                           : sizeof(SpatialTagDomainConflicts);
+  const auto coloringComponentBytes =
+      sizeof(SpatialTagColoringComponentCache) -
+      (legacyTagReservation
+           ? sizeof(SpatialTagColoringComponentCache::denseConflicts)
+           : 0);
+  bytes.add(tagStateBytes);
   bytes.add(sizeof(SpatialTagNetState), {d.nets});
   bytes.add(sizeof(PnrIndex), {d.nets, d.endpoints});
   bytes.add(2 * sizeof(PnrIndex), {d.nets, d.tagDomains + 1});
   bytes.add(sizeof(SpatialTagDomainOccupancy) +
-                sizeof(std::vector<SpatialTagVertexRef>) +
-                sizeof(std::vector<SpatialTagConflictPair>) + sizeof(PnrIndex),
+                sizeof(std::vector<SpatialTagVertexRef>) + domainConflictBytes +
+                sizeof(PnrIndex),
             {d.tagDomains});
   if (d.tagsPerTree != 0) {
     const auto tagValue =
         sizeof(std::optional<llvm::APInt>) + d.tagWords * sizeof(std::uint64_t);
     bytes.add(sizeof(SpatialTagContinuitySegment) +
-                  sizeof(SpatialTagVertexRef) +
-                  sizeof(SpatialTagColoringComponentCache) +
+                  sizeof(SpatialTagVertexRef) + coloringComponentBytes +
                   sizeof(SpatialTagColoringVertexIdentity) +
                   sizeof(SpatialTagColoringVertex) + 8 * sizeof(PnrIndex) +
                   2 * tagValue,
