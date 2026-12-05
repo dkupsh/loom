@@ -225,14 +225,10 @@ A workload's **identity** is the tuple:
 (generator version, requested composition tree, target size T, seed)
 ```
 
-The release contract is `loom.synthetic_workload.generator 1.0`. During
-implementation, provisional generators use distinct `1.0-pre.N` versions;
-the current provisional version is `1.0-pre.18`. Their manifests retain
-those identities and are never relabeled as release manifests. Once frontend
-and corpus release validation is complete, the release identity must be
-assigned consistently and its deterministic generation and admission
-evidence regenerated. A provisional version does not waive any domain,
-witness, or real-workload coverage requirement.
+The current generator identity is `loom.synthetic_workload.generator 1.0-pre.19`.
+Manifests retain the generator identity under which they were produced.
+Every generator version must satisfy the domain, witness, and real-workload
+coverage requirements.
 
 Each generator version fixes
 the oracle profile and the compiler and frontend revisions that admission

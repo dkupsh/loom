@@ -1170,7 +1170,15 @@ def _construct_problem(problem_row, split, view, config, counterpart, seed, list
     admitted, rejected, names = [], [], {}
     recordable = True
     try:
-        witnesses = construction.counterpart_witnesses(view, problem, store, counterpart)
+        result = construction.counterpart_result(view, problem, store, counterpart)
+        witnesses = result.witnesses
+        if result.termination_cause is not None:
+            kind = core.RecipeKind.ASSIGNMENT
+            rejected.append(((kind.value, -1), {
+                "problem": problem_row,
+                "source": codec.SOURCE_NAMES[kind],
+                "reason": _native_reason(result.termination_cause),
+            }))
     except core.OwnerInternalError as error:
         recordable = _recordable_outcome(error)
         kind = core.RecipeKind.ASSIGNMENT

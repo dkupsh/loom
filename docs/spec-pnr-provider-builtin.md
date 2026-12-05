@@ -10,7 +10,7 @@ The replay identity is the exact tuple of component descriptors and digests:
 
 ```text
 Spatial:
-  loom.spatial_pnr.config.17.0
+  loom.spatial_pnr.config.17.1
   loom.spatial_pnr.freeze.2.28
   loom.spatial_pnr.annealing 2.0
   loom.mapping.pnr.objective 3.5
@@ -31,7 +31,7 @@ arm. Version 2.0 introduces the fixed calibration reservation ceiling.
 
 ## Spatial Slot Search
 
-The Spatial search policy of `loom.spatial_pnr.config.17.0` holds a closed
+The Spatial search policy of `loom.spatial_pnr.config.17.1` holds a closed
 slot-search union. The slot search is the work a Spatial restart slot does
 from its start until the incumbent handoff:
 
@@ -57,7 +57,7 @@ The initializer record stays outside the union because both arms use it:
 `assignment_attempt_limit_per_seed` bounds relation initialization in the
 `Annealing` arm and every binding probe's dependency-closure reconciliation
 of attachments and logical memory bindings in both
-arms. In the canonical bytes of `loom.spatial_pnr.config.17.0`, the search
+arms. In the canonical bytes of `loom.spatial_pnr.config.17.1`, the search
 policy encodes the initializer record, then the routing record with its
 negotiation, then the slot-search union, then exact repair and the completion
 goal. The union is its tag as a big-endian
@@ -786,24 +786,29 @@ by the solver before termination, including whether it performed branching.
 
 The CP-SAT record requires a positive `max_route_expansions`. Its canonical
 encoding is a big-endian `uint64` after `max_solver_calls` in the enabled arm.
-The disabled arm carries only its tag. The restart spends this budget on
-every forward endpoint-search expansion executed by exact repair, including
-timing-label expansions and expansions during projected handshake-cycle route
-trials. The budget is shared across probes, expanded regions, and repair
-invocations. Ordinary endpoint limits apply to each search, and the
-negotiation limit applies to each probe. A negotiation can try several
-traversal omissions for one cycle, and a solver assignment can trigger an
-entire negotiation before the next solver call.
+The disabled arm carries only its tag. The restart charges each forward or
+reverse endpoint expansion, timing-label expansion, and endpoint expanded
+by a fixed-terminal reachability walk. This covers the reverse heuristic,
+capacity-conflict analysis, and CP-SAT cut encoding, including work
+within projected handshake-cycle route trials. A cached reverse heuristic
+charges the expansion count of its original walk, so cache warmth does not
+change the ceiling or the cost of replaying a probe. The budget spans probes,
+expanded regions, and repair invocations. Ordinary per-search limits still
+apply to forward expansions, and each probe has its own negotiation limit.
+One solver assignment can start a full negotiation, and one negotiation
+iteration can try several traversal omissions for a projected cycle.
 
-The endpoint router stops before an expansion that would exceed the shared
-budget. The open probe rolls back and reports
-`RouteExpansionBudgetExhausted`. An already verified legal fallback is kept.
-The repair reserves its observed replay cost while it searches for a better
-assignment, or commits the active legal probe if there is insufficient credit
-to replay it later. Slots whose fallback closes may publish it after ordinary
-final verification. Summary mapping diagnostics report the per-restart count
-and exact-repair wall and calling-thread CPU times. Calls from runtime CEGAR
-use the same configured ceiling for each standalone exact repair.
+A route search stops before executing an expansion beyond the budget. An
+open probe rolls back and reports `RouteExpansionBudgetExhausted`. Searching
+for a better assignment spends the full configured credit. A retained legal
+fallback can be replayed once using separate credit bounded by its original
+probe's recorded expansion count. The source probes of these replays spend
+disjoint portions of the search budget, so total charged work including
+replays is at most twice the ceiling. A retained fallback can publish after
+ordinary final verification. Summary diagnostics report charged search
+and replay expansions per restart and exact-repair invocation, as well as
+exact-repair wall and calling-thread CPU times. Runtime CEGAR uses the
+configured ceiling for each standalone exact repair.
 
 The result vocabulary is:
 
@@ -1127,13 +1132,24 @@ with `(max_region_decisions, max_solver_calls)` of `(64,128)`, `(256,1024)`,
 preset uses `max_route_expansions` of 400,000,000. Every System preset
 disables repair while retaining its other limits.
 
-In the pre.15 16×16 correction-corpus replay, 125 of 128 restarts stayed
-within 400,000,000 expansions, placing the ceiling at about the 97.7th
-percentile of that sample. All three restarts above it came from one
-problem. Their uncapped measurements stopped after establishing lower
-bounds, with the historical outlier above 5.2 billion expansions. The
-other fabrics in the bounded replay did not provide enough completed
-restarts to calibrate a percentile.
+The pre.15 16×16 calibration used forward expansions only. At 400 million
+that accounting placed the ceiling at approximately p97.7, with three of
+128 restarts above it on one problem. The interrupted uncapped run for the
+historical outlier established a lower bound of 5.2 billion forward
+expansions. The current accounting also charges reverse and cut work.
+Measure each Fabric before its corpus tranche with the ordinary counterpart
+configuration.
+
+```sh
+python -m loomml.train.calibrate_exact_repair POPULATION \
+  --dimension 24 --dimension 32 --problems-per-fabric 3 --workers 2
+```
+
+The command samples each dimension in deterministic problem-digest order and
+reports the number of typed budget stops and affected problems, plus p99 and
+maximum charged search expansions. Interrupted problems are counted
+separately if a measurement timeout is supplied. Quantiles summarize reported restarts under the
+configured ceiling, so budget stops censor the upper tail.
 
 ## Builtin Objective Closure
 

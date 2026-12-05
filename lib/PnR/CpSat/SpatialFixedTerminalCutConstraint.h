@@ -12,6 +12,8 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/Support/Error.h"
 
+#include "PnR/SpatialPnrWorkLedger.h"
+
 #include <cstdint>
 #include <vector>
 
@@ -35,7 +37,7 @@ addSpatialFixedTerminalCutEscapeConstraint(
     const SpatialFixedTerminalCutCertificate &certificate,
     std::vector<std::uint8_t> &blockedTraversals,
     std::vector<std::uint8_t> &reachableEndpoints,
-    std::vector<PnrIndex> &worklist);
+    std::vector<PnrIndex> &worklist, SpatialPnrWorkLedgerView workLedger);
 
 } // namespace loom::pnr::detail
 

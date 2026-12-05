@@ -28,7 +28,7 @@ constexpr StringRef compilerRevision =
 constexpr StringRef clangSha =
     "eb38172a2d5807bee2968217c8ea33b79f2f0c3280fe7629301ef3ab6620e676";
 constexpr StringRef frontendRevision =
-    "c0c525b05bc035aa62dc07b358bbbd8a93f9a6cea3c24acf64f37c096dc1eb3d";
+    "1b1d427fd9e47a28fd71beaccf8e293d2903f38f8d3a2869b0ef805dd6086b9e";
 constexpr StringRef driverLibrariesSha =
     "6af00c9cd69de65e0589a2d9c3661242e6f797b4c5cc17e527859fd373e0598a";
 constexpr StringRef projectionPassSha =

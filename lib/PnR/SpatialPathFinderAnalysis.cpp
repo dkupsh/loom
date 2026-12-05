@@ -268,6 +268,8 @@ SpatialPathFinderRouterScratch::analyzeCapacityConflicts(
       cutReachableEndpoints_[source] = 1;
       cutWorklist_.push_back(source);
       for (std::size_t cursor = 0; cursor < cutWorklist_.size(); ++cursor) {
+        if (llvm::Error error = workLedger_.chargeRouteExpansion())
+          return std::move(error);
         const PnrIndex endpoint = cutWorklist_[cursor];
         if (endpoint + 1 >= adjacencyOffsets.size())
           return pathFinderError("cut adjacency entry is out of range");

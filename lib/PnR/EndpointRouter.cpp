@@ -709,6 +709,7 @@ llvm::Error EndpointRouteSearchScratch::buildHeuristic(
   heapMode_ = HeapMode::ReverseDistance;
   beginHeuristicGeneration();
   builtHeuristicCostRangePruned_ = false;
+  builtHeuristicExpansions_ = 0;
   for (PnrIndex target : request.targetEndpoints) {
     heuristics_[target] = 0;
     heuristicEpochs_[target] = heuristicGeneration_;
@@ -716,6 +717,9 @@ llvm::Error EndpointRouteSearchScratch::buildHeuristic(
   }
 
   while (!routeQueueEmpty()) {
+    if (llvm::Error error = workLedger_.chargeRouteExpansion())
+      return error;
+    ++builtHeuristicExpansions_;
     const PnrIndex endpoint = popMinimum();
     const RouteCost endpointCost = heuristics_[endpoint];
     const PnrIndex begin = graph_.reverseAdjacencyOffsets[endpoint];
@@ -802,6 +806,7 @@ llvm::Expected<bool> EndpointRouteSearchScratch::composeHeuristicFromSingletons(
       heuristics_[wide.endpoint] =
           std::min(heuristics_[wide.endpoint], wide.distance);
   }
+  builtHeuristicExpansions_ = 0;
   saturatingIncrement(heuristicComposeCount_);
   storeCachedHeuristic(request);
   return true;
@@ -951,7 +956,8 @@ bool EndpointRouteSearchScratch::loadCachedHeuristic(
     return false;
   HeuristicCacheEntry &entry = heuristicCache_[indexed->second];
   if (!entry.populated || entry.keyDigest != digest ||
-      entry.scaledDistances.size() != graph_.endpointCount)
+      entry.scaledDistances.size() != graph_.endpointCount ||
+      (workLedger_.hasRouteExpansionBudget() && entry.expansions == 0))
     return false;
   saturatingIncrement(heuristicCacheUseEpoch_);
   entry.lastUse = heuristicCacheUseEpoch_;
@@ -987,18 +993,24 @@ void EndpointRouteSearchScratch::storeCachedHeuristic(
     return;
   const auto digest = heuristicCacheKeyDigest(request);
   std::size_t selected = 0;
-  for (std::size_t slot = 0; slot != heuristicCache_.size(); ++slot) {
-    if (!heuristicCache_[slot].populated) {
-      selected = slot;
-      break;
+  if (auto existing = heuristicCacheIndex_.find(digest);
+      existing != heuristicCacheIndex_.end()) {
+    selected = existing->second;
+  } else {
+    for (std::size_t slot = 0; slot != heuristicCache_.size(); ++slot) {
+      if (!heuristicCache_[slot].populated) {
+        selected = slot;
+        break;
+      }
+      if (heuristicCache_[slot].lastUse < heuristicCache_[selected].lastUse)
+        selected = slot;
     }
-    if (heuristicCache_[slot].lastUse < heuristicCache_[selected].lastUse)
-      selected = slot;
   }
   evictHeuristicCacheEntry(selected);
   HeuristicCacheEntry &entry = heuristicCache_[selected];
   entry.keyDigest = digest;
   entry.costRangePruned = builtHeuristicCostRangePruned_;
+  entry.expansions = builtHeuristicExpansions_;
   unsigned commonShift = std::numeric_limits<RouteCost>::digits;
   for (PnrIndex endpoint = 0; endpoint != graph_.endpointCount; ++endpoint) {
     const RouteCost value = heuristic(endpoint);
@@ -1468,11 +1480,20 @@ EndpointRouteSearchScratch::search(const EndpointRouteSearchRequest &request) {
             ? 0
             : request.targetRequiresTraversal[ordinal];
   }
-  if (!loadCachedHeuristic(request)) {
-    auto composed = composeHeuristicFromSingletons(request);
-    if (!composed)
-      return composed.takeError();
-    if (!*composed) {
+  if (loadCachedHeuristic(request)) {
+    if (llvm::Error error = workLedger_.chargeRouteExpansion(
+            activeCachedHeuristic_->expansions))
+      return std::move(error);
+  } else {
+    // Meter the same reverse walk regardless of cache state.
+    bool composed = false;
+    if (!workLedger_.hasRouteExpansionBudget()) {
+      auto result = composeHeuristicFromSingletons(request);
+      if (!result)
+        return result.takeError();
+      composed = *result;
+    }
+    if (!composed) {
       if (llvm::Error error = buildHeuristic(request))
         return std::move(error);
       storeCachedHeuristic(request);

@@ -61,7 +61,7 @@ void projectionAndAdoptionAreDomainTyped() {
   require(llvm::StringRef(reinterpret_cast<const char *>(
                               spatial.schemaDescriptorBytes().data()),
                           spatial.schemaDescriptorBytes().size()) ==
-              "loom.spatial_pnr.config.17.0",
+              "loom.spatial_pnr.config.17.1",
           "Spatial PnR view has the wrong schema descriptor");
   require(llvm::StringRef(reinterpret_cast<const char *>(
                               system.schemaDescriptorBytes().data()),
@@ -536,7 +536,7 @@ void mappingObjectiveRegistryIsClosedAndTyped() {
 
 void resolvedConfigUsesTheIndependentViolationCatalog() {
   require(loom::ResolvedConfig::artifactSchema.version.major == 12 &&
-              loom::ResolvedConfig::artifactSchema.version.minor == 1,
+              loom::ResolvedConfig::artifactSchema.version.minor == 2,
           "ResolvedConfig has the wrong schema version");
   const std::string canonical =
       loom::canonicalResolvedConfigJson(loom::defaultResolvedConfig());

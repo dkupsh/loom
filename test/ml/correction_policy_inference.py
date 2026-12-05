@@ -79,7 +79,7 @@ def run_worker(site, fixture, mapping_fixture, work):
             "schema_version": (1, 0),
             "artifact": valid,
         })
-        semantic += descriptor("loom.spatial_pnr.config", 17, 0)
+        semantic += descriptor("loom.spatial_pnr.config", 17, 1)
         semantic += bytes.fromhex(config["digest"])
         semantic += descriptor("loom.fabric.physical_timing_profile", 1, 0)
         semantic += bytes.fromhex(root["physical_timing_digest"])

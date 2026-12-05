@@ -535,6 +535,11 @@ int main(int argc, char **argv) {
         .annealing.proposalsPerLevelBase = 16;
     output["limited_counterpart"] = encode(limited);
     output["limited_config"] = encode(learnedConfig(limited, 4));
+    auto routeBudget = limited;
+    routeBudget.dse.spatialPnr.search.exactRepair = {
+        loom::ResolvedPnrExactRepairKind::CpSat, 256, 1024, 1};
+    output["route_budget_counterpart"] = encode(routeBudget);
+    output["route_budget_config"] = encode(learnedConfig(routeBudget, 4));
     // An AnnealingFailure root does not name its counterpart, so this
     // counterpart admits the same root digests with different starts.
     auto recalibrated = limited;

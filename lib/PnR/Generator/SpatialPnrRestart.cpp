@@ -243,6 +243,8 @@ public:
               tailTiming.exactRepairThreadCpuNanoseconds;
           fields["exact_repair_route_expansions"] =
               tailTiming.exactRepairRouteExpansions;
+          fields["exact_repair_replay_expansions"] =
+              tailTiming.exactRepairReplayExpansions;
           if (terminationCause)
             fields["termination_cause"] =
                 mapping_debug::closureStatusSpelling(*terminationCause);
@@ -717,8 +719,7 @@ SpatialRestartTailResult SpatialRestartTailScratch::run(
 
     if (hasAtomicCapacityOveruse || transportRepairRequested) {
       transportRepairRequested = false;
-      if (keptFallbackAtRouteExpansionLimit ||
-          routeExpansions == search.exactRepair.maxRouteExpansions)
+      if (keptFallbackAtRouteExpansionLimit)
         return routeExpansionBudgetExhausted(
             "restart exact repair exhausted its route-expansion budget");
       if (accounting.exactRepairSolverCalls >=
@@ -749,15 +750,21 @@ SpatialRestartTailResult SpatialRestartTailScratch::run(
       if (!repaired)
         return internal(InternalSpatialPnrGenerationReason::ExactRepair,
                         repaired.takeError());
-      if (llvm::Error error = checkedSpatialPnrAdd(
-              repaired->endpointExpansions, routeExpansions,
-              "exact-repair route expansions"))
+      if (llvm::Error error =
+              checkedSpatialPnrAdd(repaired->routeExpansions, routeExpansions,
+                                   "exact-repair route expansions"))
         return internal(InternalSpatialPnrGenerationReason::AccountingOverflow,
                         std::move(error));
       if (routeExpansions > search.exactRepair.maxRouteExpansions)
         return internal(InternalSpatialPnrGenerationReason::ExactRepair,
                         "exact repair exceeded the route-expansion budget");
       time.exactRepairRouteExpansions = routeExpansions;
+      if (llvm::Error error =
+              checkedSpatialPnrAdd(repaired->fallbackReplayExpansions,
+                                   time.exactRepairReplayExpansions,
+                                   "exact-repair replay expansions"))
+        return internal(InternalSpatialPnrGenerationReason::AccountingOverflow,
+                        std::move(error));
       keptFallbackAtRouteExpansionLimit =
           repaired->keptFallbackAtRouteExpansionLimit;
       mapping_debug::emit(
@@ -772,7 +779,11 @@ SpatialRestartTailResult SpatialRestartTailScratch::run(
               fields["closure_status"] = mapping_debug::closureStatusSpelling(
                   mapping_debug::ClosureStatus::RouteExpansionBudgetExhausted);
             fields["logical_solver_calls"] = repaired->logicalSolverCalls;
-            fields["route_expansions"] = repaired->endpointExpansions;
+            fields["route_expansions"] = repaired->routeExpansions;
+            fields["forward_endpoint_expansions"] =
+                repaired->endpointExpansions;
+            fields["fallback_replay_expansions"] =
+                repaired->fallbackReplayExpansions;
             fields["negotiation_iterations"] = repaired->negotiationIterations;
             fields["restart_route_expansions"] = routeExpansions;
             fields["max_route_expansions"] =
@@ -878,10 +889,13 @@ SpatialRestartTailResult SpatialRestartTailScratch::run(
     }
 
     AttemptFailure failure = std::move(*closureFailure);
-    if (!exactRepairEnabled || !candidate.hasTransportClosureViolation())
+    if (!exactRepairEnabled || !candidate.hasTransportClosureViolation()) {
+      if (keptFallbackAtRouteExpansionLimit)
+        return routeExpansionBudgetExhausted(failure.diagnostic);
       return incomplete(InternalSpatialPnrGenerationReason::FinalClosure,
                         failure.kind == AttemptFailureKind::SemanticLimit,
                         std::move(failure.diagnostic));
+    }
     transportRepairRequested = true;
   }
 
@@ -912,9 +926,13 @@ SpatialRestartTailResult SpatialRestartTailScratch::run(
   if (!violation)
     return internal(InternalSpatialPnrGenerationReason::CandidateVerification,
                     violation.takeError());
-  if (*violation)
+  if (*violation) {
+    auto diagnostic = violationDiagnostic(**violation);
+    if (keptFallbackAtRouteExpansionLimit)
+      return routeExpansionBudgetExhausted(diagnostic);
     return incomplete(InternalSpatialPnrGenerationReason::CandidateVerification,
-                      false, violationDiagnostic(**violation));
+                      false, std::move(diagnostic));
+  }
   if (executionControl.stopRequested())
     return interrupted(SpatialPnrInterruptionStage::CandidateVerification);
   SpatialRestartTailResult completed;

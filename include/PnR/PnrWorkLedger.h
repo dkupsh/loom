@@ -44,13 +44,23 @@ class EndpointExpansionBudgetExceeded final
 public:
   inline static char ID = 0;
 
+  explicit EndpointExpansionBudgetExceeded(bool handshakeTrial = false)
+      : handshakeTrial_(handshakeTrial) {}
+
+  bool duringHandshakeTrial() const { return handshakeTrial_; }
+
   void log(llvm::raw_ostream &stream) const override {
     stream << "exact repair exhausted its route-expansion budget";
+    if (handshakeTrial_)
+      stream << " during a handshake route trial";
   }
 
   std::error_code convertToErrorCode() const override {
     return std::make_error_code(std::errc::resource_unavailable_try_again);
   }
+
+private:
+  bool handshakeTrial_;
 };
 
 /// Non-owning access to an invocation's canonical work counters. A semantic
@@ -69,6 +79,23 @@ public:
     PnrWorkLedgerView view = *this;
     view.remainingEndpointExpansions_ = &remaining;
     return view;
+  }
+
+  bool hasRouteExpansionBudget() const {
+    return remainingEndpointExpansions_ != nullptr;
+  }
+
+  /// Exact repair counts auxiliary routing walks separately from the public
+  /// forward endpoint ledger. A cached walk pays its full logical cost.
+  llvm::Error chargeRouteExpansion(std::uint64_t amount = 1) const {
+    if (remainingEndpointExpansions_) {
+      if (amount > *remainingEndpointExpansions_) {
+        *remainingEndpointExpansions_ = 0;
+        return llvm::make_error<EndpointExpansionBudgetExceeded>();
+      }
+      *remainingEndpointExpansions_ -= amount;
+    }
+    return llvm::Error::success();
   }
 
   llvm::Error plan(PnrWorkKind kind, std::uint64_t amount = 1) const {

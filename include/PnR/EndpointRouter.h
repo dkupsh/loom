@@ -327,6 +327,7 @@ private:
     std::vector<std::uint32_t> scaledDistances;
     std::vector<HeuristicCacheWideDistance> wideDistances;
     std::uint64_t lastUse = 0;
+    std::uint64_t expansions = 0;
     std::uint8_t scaleShift = 0;
     /// The reverse search that produced the row dropped a candidate distance
     /// outside the finite route-cost range.
@@ -412,6 +413,7 @@ private:
   const HeuristicCacheEntry *activeCachedHeuristic_ = nullptr;
   /// Cost-range pruning of the heuristic built or composed in heuristics_.
   bool builtHeuristicCostRangePruned_ = false;
+  std::uint64_t builtHeuristicExpansions_ = 0;
   std::size_t heuristicCacheDistanceByteBudget_ = 0;
   std::size_t heuristicCacheDistanceBytes_ = 0;
   std::uint64_t heuristicCacheUseEpoch_ = 0;

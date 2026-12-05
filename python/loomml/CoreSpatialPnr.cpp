@@ -24,10 +24,11 @@ nb::class_<Outcome> bindOutcome(nb::module_ &module, const char *name) {
 }
 
 template <typename Outcome>
-void bindFailure(nb::module_ &module, const char *name) {
-  bindOutcome<Outcome>(module, name)
-      .def_ro("reason", &Outcome::reason)
+auto bindFailure(nb::module_ &module, const char *name) {
+  auto cls = bindOutcome<Outcome>(module, name);
+  cls.def_ro("reason", &Outcome::reason)
       .def_ro("diagnostic", &Outcome::diagnostic);
+  return cls;
 }
 
 void bindInterruption(nb::module_ &module) {
@@ -138,6 +139,11 @@ void bindSpatialPnrOutcomes(nb::module_ &module) {
       .def_ro("final_closure_attempts", &Work::finalClosureAttempts)
       .def_ro("finalized_restarts", &Work::finalizedRestarts)
       .def_ro("publication_slots", &Work::publicationSlots);
+  using Cause = loom::mapping_debug::ClosureStatus;
+  constexpr auto budgetCause = Cause::RouteExpansionBudgetExhausted;
+  nb::enum_<Cause>(module, "SpatialPnrClosureStatus")
+      .value(loom::mapping_debug::closureStatusSpelling(budgetCause).data(),
+             budgetCause);
   using Termination = PnrGenerationTermination;
   nb::enum_<Termination>(module, "SpatialPnrTermination")
       .value("FixedAttemptsCompleted", Termination::FixedAttemptsCompleted)
@@ -145,13 +151,16 @@ void bindSpatialPnrOutcomes(nb::module_ &module) {
       .value("ProofNotEstablished", Termination::ProofNotEstablished);
   bindOutcome<GeneratedSpatialMappings>(module, "SpatialPnrGenerated")
       .def_ro("candidates", &GeneratedSpatialMappings::candidates)
-      .def_ro("termination", &GeneratedSpatialMappings::termination);
+      .def_ro("termination", &GeneratedSpatialMappings::termination)
+      .def_ro("termination_cause", &GeneratedSpatialMappings::terminationCause);
   bindOutcome<ProvenInfeasibleSpatialMapping>(module,
                                               "SpatialPnrProvenInfeasible")
       .def_ro("diagnostic", &ProvenInfeasibleSpatialMapping::diagnostic)
       .def_ro("proof_kind", &ProvenInfeasibleSpatialMapping::proofKind);
   bindInterruption(module);
-  bindFailure<IncompleteSpatialPnrGeneration>(module, "SpatialPnrIncomplete");
+  bindFailure<IncompleteSpatialPnrGeneration>(module, "SpatialPnrIncomplete")
+      .def_ro("termination_cause",
+              &IncompleteSpatialPnrGeneration::terminationCause);
   bindFailure<UnsupportedSpatialPnrGeneration>(module, "SpatialPnrUnsupported");
   bindFailure<InvalidSpatialPnrGeneration>(module, "SpatialPnrInvalid");
   using Abort = SpatialPnrExecutionAbort;

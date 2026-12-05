@@ -3,6 +3,7 @@
 
 #include "Common/ArtifactStore.h"
 #include "Common/ExecutionControl.h"
+#include "Common/MappingDebugLog.h"
 #include "Dataflow/IR/DataflowCanonicalArtifact.h"
 #include "Fabric/Identity/FabricPhysicalTiming.h"
 #include "Fabric/Identity/FabricRefImport.h"
@@ -125,6 +126,7 @@ struct GeneratedSpatialMappings final {
   PnrGenerationTermination termination;
   SpatialPnrGenerationAccounting accounting;
   std::optional<ArtifactRootReference> correctionTrace = std::nullopt;
+  std::optional<mapping_debug::ClosureStatus> terminationCause = std::nullopt;
 };
 
 /// Exact graph-boundary all-different deficit observed before Spatial search.
@@ -182,6 +184,7 @@ struct IncompleteSpatialPnrGeneration final {
   std::optional<SpatialFifoCapacitySuggestion> fifoCapacityShortfall =
       std::nullopt;
   std::optional<ArtifactRootReference> correctionTrace = std::nullopt;
+  std::optional<mapping_debug::ClosureStatus> terminationCause = std::nullopt;
 };
 
 enum class SpatialPnrInterruptionStage : std::uint8_t {

@@ -190,6 +190,11 @@ struct CorrectionWitness final {
   std::vector<std::size_t> anchorBindings;
 };
 
+struct CorrectionCounterpartResult final {
+  std::vector<CorrectionWitness> witnesses;
+  std::optional<mapping_debug::ClosureStatus> terminationCause;
+};
+
 /// Sizes the corpus problem pool for one counterpart calibration per worker.
 /// The counterpart has already passed structural validation.
 std::uint32_t
@@ -220,11 +225,11 @@ public:
 
   /// Run the ordinary counterpart once and project only its published
   /// mappings. Anchor positions are in canonical frozen realization order.
-  llvm::Expected<std::vector<CorrectionWitness>>
-  counterpartWitnesses(const ResolvedCorrectionEnvironmentView &view,
-                       const CorrectionProblemRef &problem,
-                       const ArtifactStore &store,
-                       const ResolvedPnrConfigView &counterpart);
+  llvm::Expected<CorrectionCounterpartResult>
+  counterpartResult(const ResolvedCorrectionEnvironmentView &view,
+                    const CorrectionProblemRef &problem,
+                    const ArtifactStore &store,
+                    const ResolvedPnrConfigView &counterpart);
 
   llvm::Expected<PreparedCorrectionRootHandle>
   prepare(const ResolvedCorrectionEnvironmentView &view,

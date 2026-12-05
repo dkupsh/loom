@@ -1349,7 +1349,10 @@ runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
   if (recordedInterruption)
     return finish(replayInterrupted());
 
+  std::optional<mapping_debug::ClosureStatus> terminationCause;
   for (SpatialRestartResult &restart : resultRestarts) {
+    if (restart.terminationCause)
+      terminationCause = restart.terminationCause;
     switch (restart.disposition) {
     case SpatialRestartDisposition::Candidate:
       semanticLimitReached |= restart.semanticLimitReached;
@@ -1422,7 +1425,7 @@ runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
         : semanticLimitReached
             ? PnrGenerationTermination::SemanticLimitReached
             : PnrGenerationTermination::FixedAttemptsCompleted,
-        accounting});
+        accounting, std::nullopt, terminationCause});
   }
   if (llvm::none_of(resultRestarts,
                     [](const SpatialRestartResult &restart) {
@@ -1463,7 +1466,7 @@ runSpatialMappingInvocation(const SpatialPnrGenerationInputs &inputs,
       : !representative
           ? "no fixed restart reached independent final verification"
           : representative->diagnostic,
-      std::move(*fifoCapacityShortfall)});
+      std::move(*fifoCapacityShortfall), std::nullopt, terminationCause});
 }
 
 SpatialPnrGenerationOutcome

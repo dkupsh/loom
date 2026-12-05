@@ -471,8 +471,8 @@ llvm::Expected<CorrectionProblemAdmission> CorrectionRootCache::prepareProblem(
   });
 }
 
-llvm::Expected<std::vector<CorrectionWitness>>
-CorrectionRootCache::counterpartWitnesses(
+llvm::Expected<CorrectionCounterpartResult>
+CorrectionRootCache::counterpartResult(
     const ResolvedCorrectionEnvironmentView &view,
     const CorrectionProblemRef &ref, const ArtifactStore &store,
     const ResolvedPnrConfigView &counterpart) {
@@ -489,7 +489,7 @@ CorrectionRootCache::counterpartWitnesses(
   return withProblemInputs(
       ref, store, counterpart,
       [&](SpatialPnrGenerationInputs inputs)
-          -> llvm::Expected<std::vector<CorrectionWitness>> {
+          -> llvm::Expected<CorrectionCounterpartResult> {
         auto outcome = generateSpatialMappings(inputs);
         if (const auto *error =
                 std::get_if<InternalSpatialPnrGeneration>(&outcome))
@@ -499,9 +499,13 @@ CorrectionRootCache::counterpartWitnesses(
               Failure::OwnerInternal,
               "uncontrolled counterpart was interrupted", Owner::Annealing);
         const auto *generated = std::get_if<GeneratedSpatialMappings>(&outcome);
-        std::vector<CorrectionWitness> witnesses;
+        CorrectionCounterpartResult result;
+        if (const auto *incomplete =
+                std::get_if<IncompleteSpatialPnrGeneration>(&outcome))
+          result.terminationCause = incomplete->terminationCause;
         if (!generated)
-          return witnesses;
+          return result;
+        result.terminationCause = generated->terminationCause;
         for (const auto &reference : generated->candidates) {
           auto mapped = mapping::importSpatialMapping(reference, store);
           if (!mapped)
@@ -527,9 +531,9 @@ CorrectionRootCache::counterpartWitnesses(
               witness.anchorBindings.push_back(witness.bindings.size());
             witness.bindings.push_back(binding.key);
           }
-          witnesses.push_back(std::move(witness));
+          result.witnesses.push_back(std::move(witness));
         }
-        return witnesses;
+        return result;
       });
 }
 

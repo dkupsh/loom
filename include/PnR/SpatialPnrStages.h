@@ -61,6 +61,7 @@ struct SpatialRestartTailTiming final {
   std::uint64_t exactRepairNanoseconds = 0;
   std::uint64_t exactRepairThreadCpuNanoseconds = 0;
   std::uint64_t exactRepairRouteExpansions = 0;
+  std::uint64_t exactRepairReplayExpansions = 0;
   std::uint64_t finalClosureNanoseconds = 0;
   std::uint64_t verificationNanoseconds = 0;
 };

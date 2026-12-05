@@ -47,6 +47,8 @@ struct SpatialExactRepairResult final {
   /// A legal fallback was committed when the route-expansion budget stopped
   /// assignment search.
   bool keptFallbackAtRouteExpansionLimit = false;
+  std::uint64_t routeExpansions = 0;
+  std::uint64_t fallbackReplayExpansions = 0;
 };
 
 /// Returns the exact reason that the selected repair provider cannot encode
@@ -91,21 +93,20 @@ private:
 
   llvm::Expected<SpatialExactRepairResult> repairTransportClosure(
       SpatialCandidateState &candidate, std::uint64_t restartOrdinal,
-      std::uint64_t solverCallLimit, std::uint64_t routeExpansionLimit,
-      std::int32_t solverSeed,
+      std::uint64_t solverCallLimit, std::int32_t solverSeed,
       std::optional<PnrIndex> runtimeCounterexampleClause,
       llvm::ArrayRef<PnrIndex> preferredBindingDecisions = {});
 
   llvm::Expected<SpatialExactRepairResult> repairTransportClosureRegion(
       SpatialCandidateState &candidate, std::uint64_t restartOrdinal,
-      std::uint64_t solverCallLimit, std::uint64_t routeExpansionLimit,
-      std::int32_t solverSeed,
+      std::uint64_t solverCallLimit, std::int32_t solverSeed,
       llvm::ArrayRef<SpatialFixedTerminalCutCertificate> certificates,
       std::vector<PnrIndex> &handshakeCycleNets, bool &requiresRegionExpansion,
       const detail::SpatialRuntimeCounterexampleBreaker *runtimeBreaker =
           nullptr);
 
   std::uint64_t remainingRouteExpansions_ = 0;
+  std::uint64_t fallbackReplayExpansions_ = 0;
   SpatialActionExecutorScratch actionExecutor_;
   std::vector<std::uint8_t> decisionIncluded_;
   std::vector<std::uint8_t> relationIncluded_;

@@ -319,6 +319,10 @@ bool exactRepairResultsEqual(const pnr::SpatialExactRepairResult &lhs,
          lhs.logicalSolverCalls == rhs.logicalSolverCalls &&
          lhs.actionCount == rhs.actionCount &&
          lhs.endpointExpansions == rhs.endpointExpansions &&
+         lhs.routeExpansions == rhs.routeExpansions &&
+         lhs.fallbackReplayExpansions == rhs.fallbackReplayExpansions &&
+         lhs.keptFallbackAtRouteExpansionLimit ==
+             rhs.keptFallbackAtRouteExpansionLimit &&
          lhs.negotiationIterations == rhs.negotiationIterations &&
          lhs.detail == rhs.detail;
 }
@@ -1517,7 +1521,6 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
       {3, routeBudget, ResultKind::UnknownBudgetExhausted},
       {4, routeBudget, ResultKind::RegionInfeasibleUnderFixedBoundary},
       {4, 1, ResultKind::RouteExpansionBudgetExhausted},
-      {4, 1, ResultKind::RouteExpansionBudgetExhausted},
   };
   for (const auto &test : cases) {
     std::uint64_t planned = 0;
@@ -1547,7 +1550,7 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 64>>} {
     const bool routeBudgetExceeded =
         test.expected == ResultKind::RouteExpansionBudgetExhausted;
     if (result.kind != test.expected ||
-        (routeBudgetExceeded ? result.endpointExpansions != test.routeExpansions
+        (routeBudgetExceeded ? result.routeExpansions != test.routeExpansions
                              : result.logicalSolverCalls != test.solverCalls) ||
         result.logicalSolverCalls != planned || planned != consumed ||
         result.endpointExpansions != consumedEndpoints ||

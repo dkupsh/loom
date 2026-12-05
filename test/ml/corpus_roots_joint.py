@@ -115,7 +115,7 @@ def verify_roots(work, serial_workers, fixture, store):
                for path in (work / "construction-records").glob("*.json")]
     assert len(records) == len(corpus.Split)
     for record in records:
-        assert record["schema"] == "loom.ml.correction_construction_record 1.3"
+        assert record["schema"] == "loom.ml.correction_construction_record 1.4"
         assert record["exact_repair_max_route_expansions"] is None
     train, validation, test = result.manifests
     for manifest, name in ((train, "crossbar"), (validation, "problem")):
@@ -318,6 +318,27 @@ def verify_rejections(work, fixture):
     assert len(candidates(rejected, validation, "Empty")[0]) == view.restart_count
 
     verify_witness_failure(rejected, fixture, limited, listed)
+
+    write_populations(rejected, fixture, "route_budget_config", "route_budget_counterpart")
+    budget_records = rejected / "route-budget-records"
+    result = corpus.construct_roots(rejected, workers=2, records=budget_records)
+    cause = core.SpatialPnrClosureStatus.route_expansion_budget_exhausted
+    for manifest in result.manifests:
+        payload = json.loads(manifest.canonical_bytes)
+        assert payload["admitted"]
+        assert all(row["feasibility"] == "Unknown" for row in payload["admitted"])
+        assert {
+            "problem": payload["problems"][0]["problem"],
+            "source": "Assignment",
+            "reason": {"kind": type(cause).__name__, "code": cause.name},
+        } in payload["rejected"]
+    records = [json.loads(path.read_bytes()) for path in budget_records.glob("*.json")]
+    assert len(records) == len(corpus.Split)
+    for record in records:
+        assert record["exact_repair_max_route_expansions"] == 1
+        assert any(row["reason"]["code"] == cause.name for _, row in record["rejected"])
+    reused = corpus.construct_roots(rejected, workers=1, records=budget_records)
+    assert result.digest == reused.digest
 
     write_populations(rejected, fixture, "overflow_config", "counterpart")
     overflow = corpus.construct_roots(rejected, workers=2).manifest(corpus.Split.TRAIN)

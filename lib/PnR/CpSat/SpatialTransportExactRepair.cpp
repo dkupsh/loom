@@ -90,8 +90,7 @@ bool insertCutCertificate(
 llvm::Expected<SpatialExactRepairResult>
 SpatialExactRepairScratch::repairTransportClosureRegion(
     SpatialCandidateState &candidate, std::uint64_t restartOrdinal,
-    std::uint64_t solverCallLimit, std::uint64_t routeExpansionLimit,
-    std::int32_t solverSeed,
+    std::uint64_t solverCallLimit, std::int32_t solverSeed,
     llvm::ArrayRef<SpatialFixedTerminalCutCertificate> certificates,
     std::vector<PnrIndex> &handshakeCycleNets, bool &requiresRegionExpansion,
     const detail::SpatialRuntimeCounterexampleBreaker *runtimeBreaker) {
@@ -714,17 +713,29 @@ SpatialExactRepairScratch::repairTransportClosureRegion(
           detail::SpatialRuntimeCounterexampleBreakerKind::MappingIdentity)
     model.AddGreaterOrEqual(mutationCount->objective, 1);
 
+  const auto routingWork =
+      workLedger_.withEndpointExpansionBudget(remainingRouteExpansions_);
   bool currentAssignmentSatisfiesCertificates = true;
   for (const SpatialFixedTerminalCutCertificate &certificate : certificates) {
     auto encoded = detail::addSpatialFixedTerminalCutEscapeConstraint(
         model, candidate, bindings, variables, decisionVariables_,
         legalValueOffsets_, legalValues_, *localDispositions, certificate,
         routeCutBlockedTraversals_, routeCutReachableEndpoints_,
-        routeCutWorklist_);
-    if (!encoded)
+        routeCutWorklist_, routingWork);
+    if (!encoded) {
+      auto error = encoded.takeError();
+      if (error.isA<EndpointExpansionBudgetExceeded>()) {
+        const auto diagnostic = llvm::toString(std::move(error));
+        if (auto accountingError = consumePendingRegionDecisions())
+          return accountingError;
+        return repairResult(
+            SpatialExactRepairResultKind::RouteExpansionBudgetExhausted,
+            canonicalRegionDecisionCount, 0, 0, diagnostic);
+      }
       return repairResult(SpatialExactRepairResultKind::InternalError,
                           canonicalRegionDecisionCount, 0, 0,
-                          llvm::toString(encoded.takeError()));
+                          llvm::toString(std::move(error)));
+    }
     if (!encoded->encoded)
       return repairResult(SpatialExactRepairResultKind::InternalError,
                           canonicalRegionDecisionCount, 0, 0,
@@ -744,11 +755,8 @@ SpatialExactRepairScratch::repairTransportClosureRegion(
   accountedRegionDecisions_ = decisionIncluded_;
   accountedRegionNets_ = netIncluded_;
 
-  remainingRouteExpansions_ = routeExpansionLimit;
-  if (llvm::Error error = actionExecutor_.prepare(
-          candidate,
-          workLedger_.withEndpointExpansionBudget(remainingRouteExpansions_),
-          executionControl_))
+  if (llvm::Error error =
+          actionExecutor_.prepare(candidate, routingWork, executionControl_))
     return repairResult(SpatialExactRepairResultKind::InternalError,
                         canonicalRegionDecisionCount, 0, 0,
                         llvm::toString(std::move(error)));
@@ -824,6 +832,7 @@ SpatialExactRepairScratch::repairTransportClosureRegion(
   std::vector<SpatialMappingAction> bestLegalFallbackActions;
   std::vector<std::int64_t> bestLegalFallbackAssignment;
   std::optional<dse::ObjectiveVector> bestLegalFallbackObjective;
+  std::uint64_t bestLegalFallbackExpansions = 0;
 
   const auto commitBestLegalFallback =
       [&](std::string detail) -> llvm::Expected<SpatialExactRepairResult> {
@@ -833,11 +842,16 @@ SpatialExactRepairScratch::repairTransportClosureRegion(
                             "route repair lost its legal fallback");
 
     actions_ = bestLegalFallbackActions;
-    remainingRouteExpansions_ =
-        routeExpansionLimit - actionExecutor_.endpointExpansionCount();
+    // Replay can only commit a result already found by the search. Its
+    // separate credit is the observed cost of that one probe.
+    const std::uint64_t searchCredit = remainingRouteExpansions_;
+    remainingRouteExpansions_ = bestLegalFallbackExpansions;
     auto fallbackProbe = actionExecutor_.probeBatch(
         candidate, actions_, SpatialActionExecutionContext::ExactRepair,
         policy.maxRegionDecisions - decisions_.size(), routeBreaker);
+    fallbackReplayExpansions_ +=
+        bestLegalFallbackExpansions - remainingRouteExpansions_;
+    remainingRouteExpansions_ = searchCredit;
     if (!fallbackProbe) {
       std::string failureDetail;
       std::optional<SpatialActionTransitionFailureKind> transitionFailure;
@@ -956,8 +970,6 @@ SpatialExactRepairScratch::repairTransportClosureRegion(
       return executedResult(
           SpatialExactRepairResultKind::TimedOut,
           "route exact repair reached its deadline between assignments");
-    if (remainingRouteExpansions_ == 0)
-      return routeBudgetStop();
     auto solved =
         proveCurrentAssignment
             ? detail::solveFixedCpSatAssignment(
@@ -1232,8 +1244,7 @@ SpatialExactRepairScratch::repairTransportClosureRegion(
           fields["local_dispositions"] = std::move(selectedDispositions);
         });
 
-    const std::uint64_t expansionsBeforeProbe =
-        actionExecutor_.endpointExpansionCount();
+    const std::uint64_t creditBeforeProbe = remainingRouteExpansions_;
     auto attemptedProbe = actionExecutor_.probeBatch(
         candidate, actions_, SpatialActionExecutionContext::ExactRepair,
         policy.maxRegionDecisions - decisions_.size(), routeBreaker);
@@ -1562,12 +1573,6 @@ SpatialExactRepairScratch::repairTransportClosureRegion(
           return executedResult(SpatialExactRepairResultKind::InternalError,
                                 llvm::toString(std::move(error)));
       } else {
-        const std::uint64_t totalExpansions =
-            actionExecutor_.endpointExpansionCount();
-        const std::uint64_t probeExpansions =
-            totalExpansions - expansionsBeforeProbe;
-        // Retain replay capacity when keeping a legal fallback. Commit the
-        // active probe if it is better and would leave too little to replay.
         bool replaceFallback = false;
         if (*selectedRank > 0) {
           replaceFallback = !bestLegalFallbackObjective;
@@ -1592,10 +1597,7 @@ SpatialExactRepairScratch::repairTransportClosureRegion(
               replaceFallback = true;
           }
         }
-        const bool commitAtRouteBudget =
-            replaceFallback &&
-            probeExpansions > routeExpansionLimit - totalExpansions;
-        if (*selectedRank <= 0 || commitAtRouteBudget) {
+        if (*selectedRank <= 0) {
           // Commit the legal closure before releasing its verified routes.
           if (llvm::Error error = probe->commit())
             return executedResult(SpatialExactRepairResultKind::InternalError,
@@ -1630,16 +1632,14 @@ SpatialExactRepairScratch::repairTransportClosureRegion(
                 fields["solver_calls"] = solverCalls;
                 fields["logical_solver_calls"] = logicalSolverCalls;
               });
-          auto result = executedResult(SpatialExactRepairResultKind::Repaired);
-          result.keptFallbackAtRouteExpansionLimit = commitAtRouteBudget;
-          return result;
+          return executedResult(SpatialExactRepairResultKind::Repaired);
         }
         if (replaceFallback) {
           bestLegalFallbackActions = actions_;
           bestLegalFallbackAssignment = solved->assignment;
           bestLegalFallbackObjective = probe->objective();
-          remainingRouteExpansions_ =
-              routeExpansionLimit - totalExpansions - probeExpansions;
+          bestLegalFallbackExpansions =
+              creditBeforeProbe - remainingRouteExpansions_;
         }
         objectiveOnlyRejection = true;
         rejectAssignment = true;
@@ -1710,10 +1710,16 @@ SpatialExactRepairScratch::repairTransportClosureRegion(
           model, candidate, bindings, variables, decisionVariables_,
           legalValueOffsets_, legalValues_, *localDispositions,
           routeCutCertificate_, routeCutBlockedTraversals_,
-          routeCutReachableEndpoints_, routeCutWorklist_);
-      if (!encoded)
+          routeCutReachableEndpoints_, routeCutWorklist_, routingWork);
+      if (!encoded) {
+        auto error = encoded.takeError();
+        if (error.isA<EndpointExpansionBudgetExceeded>()) {
+          llvm::consumeError(std::move(error));
+          return routeBudgetStop();
+        }
         return executedResult(SpatialExactRepairResultKind::InternalError,
-                              llvm::toString(encoded.takeError()));
+                              llvm::toString(std::move(error)));
+      }
       if (!encoded->encoded) {
         requiresRegionExpansion = true;
         return executedResult(

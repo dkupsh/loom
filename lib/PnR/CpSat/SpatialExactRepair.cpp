@@ -123,9 +123,17 @@ llvm::Expected<SpatialExactRepairResult> SpatialExactRepairScratch::repair(
     return repairError("CpSat_3_0 is not selected by SearchPolicy");
   if (solverCallLimit == 0 || solverCallLimit > policy.maxSolverCalls)
     return repairError("solver-call limit exceeds SearchPolicy");
-  if (routeExpansionLimit == 0 ||
-      routeExpansionLimit > policy.maxRouteExpansions)
+  if (routeExpansionLimit > policy.maxRouteExpansions)
     return repairError("route-expansion limit exceeds SearchPolicy");
+  remainingRouteExpansions_ = routeExpansionLimit;
+  fallbackReplayExpansions_ = 0;
+  const auto finish = [&](llvm::Expected<SpatialExactRepairResult> result) {
+    if (result) {
+      result->routeExpansions = routeExpansionLimit - remainingRouteExpansions_;
+      result->fallbackReplayExpansions = fallbackReplayExpansions_;
+    }
+    return result;
+  };
   const std::int32_t solverSeed =
       detail::projectCpSatRandomSeed(exactRepairStream.nextU64());
   if (executionControl_.stopRequested())
@@ -144,10 +152,9 @@ llvm::Expected<SpatialExactRepairResult> SpatialExactRepairScratch::repair(
           SpatialExactRepairResultKind::ProofNotEstablished, 0, 0, 0,
           "runtime-counterexample repair parent has an unrelated atomic "
           "capacity violation");
-    return repairTransportClosure(candidate, restartOrdinal, solverCallLimit,
-                                  routeExpansionLimit, solverSeed,
-                                  runtimeCounterexampleClause,
-                                  preferredRuntimeBindingDecisions);
+    return finish(repairTransportClosure(
+        candidate, restartOrdinal, solverCallLimit, solverSeed,
+        runtimeCounterexampleClause, preferredRuntimeBindingDecisions));
   }
   if (candidate.progressProofDebtWitnessCount() != 0 &&
       candidate.hardProgressViolation() == 0 &&
@@ -161,9 +168,8 @@ llvm::Expected<SpatialExactRepairResult> SpatialExactRepairScratch::repair(
         "route or hardware proposal");
   if (candidate.atomicCapacityOveruse() == 0 &&
       candidate.hasTransportClosureViolation())
-    return repairTransportClosure(candidate, restartOrdinal, solverCallLimit,
-                                  routeExpansionLimit, solverSeed,
-                                  std::nullopt);
+    return finish(repairTransportClosure(
+        candidate, restartOrdinal, solverCallLimit, solverSeed, std::nullopt));
   if (candidate.atomicCapacityOveruse() == 0)
     return repairResult(SpatialExactRepairResultKind::UnsupportedEncoding, 0, 0,
                         0, "candidate has no supported exact-repair witness");
@@ -436,7 +442,6 @@ llvm::Expected<SpatialExactRepairResult> SpatialExactRepairScratch::repair(
     return solvedResult(SpatialExactRepairResultKind::InternalError, 0,
                         "exact repair produced an empty ActionBatch");
 
-  remainingRouteExpansions_ = routeExpansionLimit;
   if (llvm::Error error = actionExecutor_.prepare(
           candidate,
           workLedger_.withEndpointExpansionBudget(remainingRouteExpansions_),
@@ -445,9 +450,9 @@ llvm::Expected<SpatialExactRepairResult> SpatialExactRepairScratch::repair(
                         actions_.size(), llvm::toString(std::move(error)));
   const auto executedResult = [&](SpatialExactRepairResultKind kind,
                                   std::string detail = {}) {
-    return solvedResult(kind, actions_.size(), std::move(detail),
-                        actionExecutor_.endpointExpansionCount(),
-                        actionExecutor_.negotiationIterationCount());
+    return finish(solvedResult(kind, actions_.size(), std::move(detail),
+                               actionExecutor_.endpointExpansionCount(),
+                               actionExecutor_.negotiationIterationCount()));
   };
   const std::uint64_t initialOveruse = candidate.atomicCapacityOveruse();
   auto probe = actionExecutor_.probeBatch(candidate, actions_);

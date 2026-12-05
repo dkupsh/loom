@@ -454,6 +454,23 @@ void bindRoots(nb::module_ &module) {
           [](const Corpus &corpus) { return corpus.handle->identity(); })
       .def_prop_ro("split",
                    [](const Corpus &corpus) { return corpus.handle->split(); });
+  const auto counterpartResult =
+      [](CorrectionRootCache &cache,
+         const ResolvedCorrectionEnvironmentView &view,
+         const CorrectionProblemRef &problem, const ArtifactStore &store,
+         const ConfigBytes &counterpart) {
+        return take(
+            unlocked([&]() -> llvm::Expected<CorrectionCounterpartResult> {
+              auto config = view.adoptCounterpart(counterpart.view());
+              if (!config)
+                return config.takeError();
+              return cache.counterpartResult(view, problem, store, *config);
+            }));
+      };
+  nb::class_<CorrectionCounterpartResult>(module, "CounterpartResult")
+      .def_ro("witnesses", &CorrectionCounterpartResult::witnesses)
+      .def_ro("termination_cause",
+              &CorrectionCounterpartResult::terminationCause);
   nb::class_<CorrectionRootCache>(module, "RootConstruction")
       .def(nb::init<>())
       .def("prepare_root", &prepareRoot, nb::arg("view"), nb::arg("problem"),
@@ -461,20 +478,17 @@ void bindRoots(nb::module_ &module) {
            nb::arg("counterpart") = nb::none())
       .def("check_problem", &checkProblem, nb::arg("view"), nb::arg("problem"),
            nb::arg("store"))
+      .def("counterpart_result", counterpartResult, nb::arg("view"),
+           nb::arg("problem"), nb::arg("store"), nb::arg("counterpart"))
       .def(
           "counterpart_witnesses",
-          [](CorrectionRootCache &cache,
-             const ResolvedCorrectionEnvironmentView &view,
-             const CorrectionProblemRef &problem, const ArtifactStore &store,
-             const ConfigBytes &counterpart) {
-            return take(unlocked(
-                [&]() -> llvm::Expected<std::vector<CorrectionWitness>> {
-                  auto config = view.adoptCounterpart(counterpart.view());
-                  if (!config)
-                    return config.takeError();
-                  return cache.counterpartWitnesses(view, problem, store,
-                                                    *config);
-                }));
+          [counterpartResult](CorrectionRootCache &cache,
+                              const ResolvedCorrectionEnvironmentView &view,
+                              const CorrectionProblemRef &problem,
+                              const ArtifactStore &store,
+                              const ConfigBytes &counterpart) {
+            return counterpartResult(cache, view, problem, store, counterpart)
+                .witnesses;
           },
           nb::arg("view"), nb::arg("problem"), nb::arg("store"),
           nb::arg("counterpart"))

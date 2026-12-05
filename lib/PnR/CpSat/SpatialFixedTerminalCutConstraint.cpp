@@ -33,7 +33,7 @@ loom::pnr::detail::addSpatialFixedTerminalCutEscapeConstraint(
     const SpatialFixedTerminalCutCertificate &certificate,
     std::vector<std::uint8_t> &blockedTraversals_,
     std::vector<std::uint8_t> &reachableEndpoints_,
-    std::vector<PnrIndex> &worklist_) {
+    std::vector<PnrIndex> &worklist_, SpatialPnrWorkLedgerView workLedger) {
   const FrozenSpatialPnrProblem &problem = candidate.problem();
   const FrozenSpatialRoutingGraph &routing = problem.routing();
   const FrozenSpatialPortIndex &ports = problem.ports();
@@ -131,6 +131,8 @@ loom::pnr::detail::addSpatialFixedTerminalCutEscapeConstraint(
     reachableEndpoints_[source] = 1;
     worklist_.push_back(source);
     for (std::size_t cursor = 0; cursor < worklist_.size(); ++cursor) {
+      if (llvm::Error error = workLedger.chargeRouteExpansion())
+        return error;
       const PnrIndex endpoint = worklist_[cursor];
       if (endpoint + 1 >= adjacencyOffsets.size())
         return cutConstraintError("routing adjacency is malformed");

@@ -15,6 +15,7 @@
 #include "PnR/SpatialActionExecutor.h"
 #include "PnR/SpatialCandidateInitializer.h"
 #include "PnR/SpatialCanonicalSeed.h"
+#include "PnR/SpatialExactRepair.h"
 #include "PnR/SpatialNetRouter.h"
 #include "PnR/SpatialPathFinderRouter.h"
 #include "PnR/SpatialPnrGenerator.h"
@@ -389,6 +390,29 @@ void exerciseReroutedHandshakeCycle(
       fail("rejected Global routing did not restore the unrouted candidate");
     requireSuccess(candidate->verify());
   }
+
+  const auto unroutedSnapshot = take(candidate->snapshot());
+  // The ordinary sweep reaches the projected cycle before this limit.
+  // The next reverse search belongs to an attempted traversal omission.
+  std::uint64_t remaining = 58;
+  pnr::SpatialActionExecutorScratch metered;
+  requireSuccess(metered.prepare(
+      *candidate,
+      pnr::SpatialPnrWorkLedgerView{}.withEndpointExpansionBudget(remaining)));
+  auto interrupted =
+      metered.probeBatch(*candidate, global, ExecutionContext::ExactRepair, 0);
+  if (interrupted)
+    fail("metered feedback ring unexpectedly completed");
+  requireSuccess(llvm::handleErrors(
+      interrupted.takeError(),
+      [&](const pnr::EndpointExpansionBudgetExceeded &failure) {
+        if (!failure.duringHandshakeTrial() || remaining != 0)
+          fail("feedback ring did not exhaust its budget in a handshake trial");
+      }));
+  if (take(candidate->snapshot()).arcPaths != unroutedSnapshot.arcPaths ||
+      candidate->selectedHandshakeViolation() != 0)
+    fail("interrupted handshake trial retained a provisional route");
+  requireSuccess(candidate->verify());
 
   const auto traversals = problem->routing().traversals();
   const auto leg = [](const auto &traversal) {
@@ -799,6 +823,55 @@ void exerciseSpatialSeedTagEquality(
           fail("pinned reroute tag relation did not report a work limit");
       }));
   requireSuccess(start->verify());
+
+  // Keep the same endpoints and remove the tag equality so the missing
+  // value route can be repaired on its own. Closing it adds traversal claims,
+  // the first selected-rank criterion.
+  const auto constraints =
+      pinRepairBindings(store, context, dataflow, tech.view(), fabric, *start);
+  auto fallbackConfig = resolved;
+  auto &levels = fallbackConfig.dse.objectiveCatalogs.weightedLevels;
+  levels.insert(levels.begin(), {{{2, 1}}});
+  fallbackConfig.dse.spatialPnr.objectiveSelection.selectedSearchEnergy = 1;
+  auto routed = take(start->snapshot());
+  routed.problem = take(pnr::freezeSpatialPnrProblem(
+      dataflow, tech.view(), fabric,
+      take(pnr::projectResolvedSpatialPnrConfigView(fallbackConfig)),
+      constraints.view()));
+  auto fallback = take(pnr::SpatialCandidateState::materialize(routed));
+  pnr::SpatialCandidateScratch fallbackScratch;
+  requireSuccess(fallbackScratch.prepare(*routed.problem));
+  auto release = take(fallback->beginMove(fallbackScratch));
+  requireSuccess(release.ripUpWholeRoute(valueNet));
+  requireSuccess(release.commit());
+  const auto repairWith = [&](pnr::SpatialCandidateState &state,
+                              std::uint64_t ceiling) {
+    pnr::SpatialExactRepairScratch repair;
+    const auto &policy = state.problem().config().policy();
+    auto stream = pnr::DeterministicPnrRandomStream::create(
+        policy.determinism.masterSeed, 0,
+        pnr::PnrRandomStreamPurpose::ExactRepair);
+    return take(repair.repair(
+        state, 0, policy.search.exactRepair.maxSolverCalls, ceiling, stream));
+  };
+  const auto original = take(fallback->snapshot());
+  const auto full = repairWith(
+      *fallback, config.policy().search.exactRepair.maxRouteExpansions);
+  if (full.kind != pnr::SpatialExactRepairResultKind::Repaired ||
+      full.fallbackReplayExpansions == 0)
+    fail("tagged route did not establish the legal fallback: " + full.detail);
+  auto boundedCandidate =
+      take(pnr::SpatialCandidateState::materialize(original));
+  const auto bounded = repairWith(*boundedCandidate, full.routeExpansions);
+  std::vector<std::uint8_t> fullBytes, boundedBytes;
+  take(fallback->snapshot()).encode(fullBytes);
+  take(boundedCandidate->snapshot()).encode(boundedBytes);
+  if (bounded.kind != full.kind || bounded.keptFallbackAtRouteExpansionLimit ||
+      bounded.logicalSolverCalls != full.logicalSolverCalls ||
+      bounded.routeExpansions != full.routeExpansions ||
+      bounded.fallbackReplayExpansions != full.fallbackReplayExpansions ||
+      fullBytes != boundedBytes)
+    fail("exact repair changed the fallback selected at the search ceiling");
 }
 
 } // namespace

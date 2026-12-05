@@ -1212,6 +1212,10 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
           if (!completeTrial) {
             llvm::Error failure = llvm::handleErrors(
                 trialRoute.takeError(),
+                [](const EndpointExpansionBudgetExceeded &) -> llvm::Error {
+                  return llvm::make_error<EndpointExpansionBudgetExceeded>(
+                      true);
+                },
                 [](std::unique_ptr<EndpointRouteSearchFailure> failure)
                     -> llvm::Error {
                   if (failure->kind() ==

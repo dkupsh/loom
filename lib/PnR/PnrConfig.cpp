@@ -33,7 +33,7 @@ struct ResolvedPnrConfigViewAccess final {
 namespace {
 
 constexpr llvm::StringLiteral spatialDescriptor =
-    "loom.spatial_pnr.config.17.0";
+    "loom.spatial_pnr.config.17.1";
 constexpr llvm::StringLiteral systemDescriptor = "loom.system_pnr.config.8.7";
 
 llvm::Error invalid(const llvm::Twine &detail) {

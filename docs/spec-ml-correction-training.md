@@ -303,9 +303,9 @@ construction record schema, the complete problem row and split, the
 correction and counterpart config byte digests, the corpus seed, both
 replay descriptors, the loaded native module's SHA-256, the environment
 fingerprint, the sorted construction work limits, and the problem's listed
-assignment recipes in order. Construction record 1.3 also includes
-`exact_repair_max_route_expansions` from the resolved Spatial policy shared
-by both configurations. Disabled exact repair is represented by JSON `null`.
+assignment recipes in order. The construction record schema is 1.4. The
+key includes `exact_repair_max_route_expansions` from the resolved Spatial
+policy shared by both configurations. Disabled exact repair is represented by JSON `null`.
 The key also covers the installed LoomML
 Python source snapshot and executing construction entry point, the Python and
 NumPy versions, and the effective native index width and Spatial verification
@@ -321,6 +321,10 @@ reusing or writing a record. Changes raise `ConstructionSourceError` and
 require a new process. An installation with LoomML modules that have no
 source, such as a bytecode-only package, also raises it, because their code
 cannot be pinned.
+
+A counterpart that reaches the exact-repair ceiling contributes a typed
+Assignment rejection row. Its completed construction record can be reused.
+Published witnesses and the other root recipes remain eligible for admission.
 
 When a problem finishes, construction hard-links its root and verified
 start files into the shared pool. It then atomically publishes the record

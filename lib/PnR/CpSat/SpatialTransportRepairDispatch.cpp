@@ -22,8 +22,7 @@ using loom::pnr::detail::SpatialTransportWitness;
 llvm::Expected<SpatialExactRepairResult>
 SpatialExactRepairScratch::repairTransportClosure(
     SpatialCandidateState &candidate, std::uint64_t restartOrdinal,
-    std::uint64_t solverCallLimit, std::uint64_t routeExpansionLimit,
-    std::int32_t solverSeed,
+    std::uint64_t solverCallLimit, std::int32_t solverSeed,
     std::optional<PnrIndex> runtimeCounterexampleClause,
     llvm::ArrayRef<PnrIndex> preferredBindingDecisions) {
   std::uint64_t maximumRegionDecisionCount = 0;
@@ -116,16 +115,6 @@ SpatialExactRepairScratch::repairTransportClosure(
             "between exact assignments",
             totalEndpointExpansions, totalNegotiationIterations,
             totalLogicalSolverCalls);
-      // Each region attempt and finite breaker branch draws on the same
-      // invocation-wide remaining route-expansion budget.
-      if (totalEndpointExpansions >= routeExpansionLimit)
-        return repairResult(
-            SpatialExactRepairResultKind::RouteExpansionBudgetExhausted,
-            maximumRegionDecisionCount, totalSolverCalls, lastActionCount,
-            "route exact repair reached its restart route-expansion budget "
-            "before another repair region",
-            totalEndpointExpansions, totalNegotiationIterations,
-            totalLogicalSolverCalls);
       const std::size_t certificateCountBefore = certificates.size();
       const std::size_t handshakeCycleNetCountBefore =
           handshakeCycleNets.size();
@@ -133,8 +122,7 @@ SpatialExactRepairScratch::repairTransportClosure(
           candidate, restartOrdinal,
           branchSolverCallLimit -
               (totalLogicalSolverCalls - branchStartLogicalSolverCalls),
-          routeExpansionLimit - totalEndpointExpansions, solverSeed,
-          certificates, handshakeCycleNets, requiresRegionExpansion,
+          solverSeed, certificates, handshakeCycleNets, requiresRegionExpansion,
           runtimeBreaker);
       if (!attempt)
         return attempt.takeError();
