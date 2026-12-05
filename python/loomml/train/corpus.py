@@ -462,8 +462,10 @@ class CorrectionCorpus:
     def __post_init__(self):
         if tuple(manifest.split for manifest in self.manifests) != tuple(Split):
             raise ValueError("a corpus requires Train, Validation, and Test manifests in order")
-        _check_shared_config([json.loads(manifest.canonical_bytes)
-                              for manifest in self.manifests])
+        payloads = [json.loads(manifest.canonical_bytes) for manifest in self.manifests]
+        _check_shared_config(payloads)
+        if payloads[0]["environment_descriptor_version"] != core.ENVIRONMENT_DESCRIPTOR:
+            raise ValueError("corpus environment descriptor mismatch")
 
     @property
     def digest(self) -> str:

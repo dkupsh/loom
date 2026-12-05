@@ -630,10 +630,24 @@ def main():
             subprocess.run([*command, "--order", order], check=True)
         serial, concurrent = (args.work / order for order in ("torch-first", "core-first"))
         sys.path.insert(0, str(args.site.resolve(strict=True)))
-        from loomml.train import corpus
+        from loomml.train import _corpus_codec as codec, corpus
         first = corpus.CorrectionCorpus.open(serial)
         second = corpus.CorrectionCorpus.open(concurrent)
         assert first == second
+        stale = args.work / "old-environment"
+        stale.mkdir()
+        for manifest in first.manifests:
+            payload = json.loads(manifest.canonical_bytes)
+            payload["environment_descriptor_version"] = "loom.ml.correction_environment 1.0"
+            (stale / f"{manifest.split.value.lower()}.manifest.json").write_bytes(
+                codec.canonical_bytes(payload),
+            )
+        try:
+            corpus.CorrectionCorpus.open(stale)
+        except ValueError as error:
+            assert str(error) == "corpus environment descriptor mismatch"
+        else:
+            raise AssertionError("opened a corpus with the old environment descriptor")
         for a, b in zip(first.manifests, second.manifests, strict=True):
             assert receipt_starts(serial, a) == receipt_starts(concurrent, b)
         paths = [path.relative_to(serial) for path in (serial / "roots").iterdir()]
