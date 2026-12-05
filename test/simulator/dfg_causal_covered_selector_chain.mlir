@@ -1,9 +1,11 @@
-// RUN: not timeout --signal=TERM --kill-after=%loom-timeout-ultrafast %loom-timeout-ultrafast loom-dfg-sim %s --graph covered_beside_selector_chain --output %t.chain.json 2>&1 | FileCheck %s
-// RUN: not timeout --signal=TERM --kill-after=%loom-timeout-ultrafast %loom-timeout-ultrafast loom-dfg-sim %s --graph blocked_ladder_beside_direct --output %t.ladder.json 2>&1 | FileCheck %s
+// RUN: split-file %s %t
+// RUN: not timeout --signal=TERM --kill-after=%loom-timeout-ultrafast %loom-timeout-ultrafast loom-dfg-sim %t/chain.mlir --graph covered_beside_selector_chain --output %t/chain.json 2>&1 | FileCheck %s
+// RUN: not timeout --signal=TERM --kill-after=%loom-timeout-ultrafast %loom-timeout-ultrafast loom-dfg-sim %t/ladder.mlir --graph blocked_ladder_beside_direct --output %t/ladder.json 2>&1 | FileCheck %s
 
 // Each graph proves its load covered and then reports its uncovered store.
 // The store diagnostic appears only after the load query is decided, and
-// only if the load is covered.
+// only if the load is covered. Validation stops at the first graph error,
+// so each graph is its own module.
 //
 // covered_beside_selector_chain: the load done event reaches the completion
 // through one sync, and also feeds a selector chain that never reaches it.
@@ -16,6 +18,7 @@
 // must not branch over the later rungs.
 // CHECK: retirement frontier does not causally cover dataflow.store done
 
+//--- chain.mlir
 module {
   dataflow.graph private @covered_beside_selector_chain(
       %start: none,
@@ -83,7 +86,10 @@ module {
     dataflow.graph.return values() streams() memories()
         complete(%retired : none)
   }
+}
 
+//--- ladder.mlir
+module {
   dataflow.graph private @blocked_ladder_beside_direct(
       %start: none,
       %s0: i1, %s1: i1, %s2: i1, %s3: i1,
