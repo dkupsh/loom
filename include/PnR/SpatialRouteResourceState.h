@@ -58,6 +58,14 @@ public:
 
 private:
   static llvm::Expected<SpatialRouteResourceState>
+  create(const FrozenSpatialPnrProblem &problem, bool streamNetRows);
+  llvm::Error projectVerifiedNet(PnrIndex logicalNet, PnrIndex row,
+                                 const RouteTreeState *route,
+                                 PnrIndex localTransfer);
+
+  void clearProjectedNetRow();
+  /// Reconstructs the cross-net aggregates using one transient net row.
+  static llvm::Expected<SpatialRouteResourceState>
   projectVerifiedRoutes(const FrozenSpatialPnrProblem &problem,
                         llvm::ArrayRef<const RouteTreeState *> routeTrees,
                         llvm::ArrayRef<PnrIndex> registerFifoTransfers);
@@ -89,8 +97,11 @@ private:
 
   llvm::Error applyTraversalDelta(PnrIndex logicalNet, PnrIndex traversal,
                                   PnrIndex removed, PnrIndex added);
-  llvm::Error applyClaimDelta(PnrIndex logicalNet, PnrIndex claim,
-                              PnrIndex removed, PnrIndex added);
+  llvm::Error applyTraversalDelta(PnrIndex logicalNet, PnrIndex row,
+                                  PnrIndex traversal, PnrIndex removed,
+                                  PnrIndex added);
+  llvm::Error applyClaimDelta(PnrIndex row, PnrIndex claim, PnrIndex removed,
+                              PnrIndex added);
   void revertTraversalDelta(PnrIndex logicalNet, PnrIndex traversal,
                             PnrIndex removed, PnrIndex added) noexcept;
 

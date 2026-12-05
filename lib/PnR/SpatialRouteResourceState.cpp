@@ -153,27 +153,16 @@ std::size_t retainedSparseRefcountBytes(
   return bytes;
 }
 
-bool sparseRefcountsEqual(
-    const std::vector<llvm::DenseMap<PnrIndex, PnrIndex>> &lhs,
-    const std::vector<llvm::DenseMap<PnrIndex, PnrIndex>> &rhs) {
-  if (lhs.size() != rhs.size())
-    return false;
-  for (std::size_t index = 0; index < lhs.size(); ++index) {
-    if (lhs[index].size() != rhs[index].size())
-      return false;
-    for (const auto &[key, value] : lhs[index]) {
-      const auto found = rhs[index].find(key);
-      if (found == rhs[index].end() || found->second != value)
-        return false;
-    }
-  }
-  return true;
-}
-
 } // namespace
 
 llvm::Expected<SpatialRouteResourceState>
 SpatialRouteResourceState::create(const FrozenSpatialPnrProblem &problem) {
+  return create(problem, false);
+}
+
+llvm::Expected<SpatialRouteResourceState>
+SpatialRouteResourceState::create(const FrozenSpatialPnrProblem &problem,
+                                  bool streamNetRows) {
   auto logicalNetCount = checkedPnrIndex(
       netCountContext, problem.transfers().logicalNets().size());
   if (!logicalNetCount)
@@ -215,12 +204,15 @@ SpatialRouteResourceState::create(const FrozenSpatialPnrProblem &problem) {
         static_cast<PnrIndex>(found - initiationIntervals.begin()));
   }
 
+  const PnrIndex storedNetCount = streamNetRows
+                                      ? std::min<PnrIndex>(1, *logicalNetCount)
+                                      : *logicalNetCount;
   std::vector<llvm::DenseMap<PnrIndex, PnrIndex>> netClaimRefcounts(
-      *logicalNetCount);
+      storedNetCount);
   std::vector<llvm::DenseMap<PnrIndex, PnrIndex>> netTraversalRefcounts(
-      *logicalNetCount);
+      storedNetCount);
   std::vector<std::uint64_t> netClaimActiveBits(
-      static_cast<std::size_t>(*logicalNetCount) * routeClaimWordCount, 0);
+      static_cast<std::size_t>(storedNetCount) * routeClaimWordCount, 0);
   std::vector<PnrIndex> claimSelectionCounts(*routeClaimCount, 0);
   std::vector<std::uint64_t> capacityUsageRaw;
   capacityUsageRaw.reserve(problem.resources().capacityDimensions().size());
@@ -251,7 +243,7 @@ SpatialRouteResourceState::projectVerifiedRoutes(
     const FrozenSpatialPnrProblem &problem,
     llvm::ArrayRef<const RouteTreeState *> routeTrees,
     llvm::ArrayRef<PnrIndex> registerFifoTransfers) {
-  auto state = create(problem);
+  auto state = create(problem, true);
   if (!state)
     return state.takeError();
   if (routeTrees.size() != state->logicalNetCount_ ||
@@ -261,43 +253,56 @@ SpatialRouteResourceState::projectVerifiedRoutes(
 
   for (PnrIndex logicalNet = 0; logicalNet < state->logicalNetCount_;
        ++logicalNet) {
-    const RouteTreeState *route = routeTrees[logicalNet];
-    if (!route || &route->routingGraph() != &problem.routing())
-      return routeResourceError(
-          "RouteTree does not belong to the frozen routing graph");
-    const PnrIndex localTransfer = registerFifoTransfers[logicalNet];
-    if (localTransfer != getInvalidPnrIndex()) {
-      if (localTransfer >= problem.localTransfers().options().size())
-        return routeResourceError(
-            "register-FIFO transfer option is out of range");
-      if (!route->isUnrouted())
-        return routeResourceError(
-            "register-FIFO transfer also has an external route");
-      const auto &option = problem.localTransfers().options()[localTransfer];
-      if (option.logicalNet != logicalNet)
-        return routeResourceError(
-            "register-FIFO transfer belongs to another logical net");
-      if (llvm::Error error = state->applyTraversalDelta(
-              logicalNet, option.writeTraversal, 0, 1))
-        return std::move(error);
-      if (llvm::Error error = state->applyTraversalDelta(
-              logicalNet, option.readTraversal, 0, 1))
-        return std::move(error);
-      continue;
-    }
-    for (const RouteTreeNode &node : route->nodeStorage()) {
-      if (!node.isActive() || node.parentArc == getInvalidPnrIndex())
-        continue;
-      if (node.parentArc >= problem.routing().routingArcs().size())
-        return routeResourceError("RouteTree parent arc is out of range");
-      const PnrIndex traversal =
-          problem.routing().routingArcs()[node.parentArc].traversal;
-      if (llvm::Error error =
-              state->applyTraversalDelta(logicalNet, traversal, 0, 1))
-        return std::move(error);
-    }
+    if (llvm::Error error =
+            state->projectVerifiedNet(logicalNet, 0, routeTrees[logicalNet],
+                                      registerFifoTransfers[logicalNet]))
+      return error;
+    state->clearProjectedNetRow();
   }
   return state;
+}
+
+llvm::Error
+SpatialRouteResourceState::projectVerifiedNet(PnrIndex logicalNet, PnrIndex row,
+                                              const RouteTreeState *route,
+                                              PnrIndex localTransfer) {
+  if (!route || &route->routingGraph() != &problem_->routing())
+    return routeResourceError(
+        "RouteTree does not belong to the frozen routing graph");
+  if (localTransfer != getInvalidPnrIndex()) {
+    if (localTransfer >= problem_->localTransfers().options().size())
+      return routeResourceError(
+          "register-FIFO transfer option is out of range");
+    if (!route->isUnrouted())
+      return routeResourceError(
+          "register-FIFO transfer also has an external route");
+    const auto &option = problem_->localTransfers().options()[localTransfer];
+    if (option.logicalNet != logicalNet)
+      return routeResourceError(
+          "register-FIFO transfer belongs to another logical net");
+    if (llvm::Error error =
+            applyTraversalDelta(logicalNet, row, option.writeTraversal, 0, 1))
+      return error;
+    return applyTraversalDelta(logicalNet, row, option.readTraversal, 0, 1);
+  }
+  for (const RouteTreeNode &node : route->nodeStorage()) {
+    if (!node.isActive() || node.parentArc == getInvalidPnrIndex())
+      continue;
+    if (node.parentArc >= problem_->routing().routingArcs().size())
+      return routeResourceError("RouteTree parent arc is out of range");
+    const PnrIndex traversal =
+        problem_->routing().routingArcs()[node.parentArc].traversal;
+    if (llvm::Error error =
+            applyTraversalDelta(logicalNet, row, traversal, 0, 1))
+      return error;
+  }
+  return llvm::Error::success();
+}
+
+void SpatialRouteResourceState::clearProjectedNetRow() {
+  netTraversalRefcounts_.front().clear();
+  netClaimRefcounts_.front().clear();
+  llvm::fill(netClaimActiveBits_, 0);
 }
 
 PnrIndex
@@ -349,13 +354,13 @@ std::size_t SpatialRouteResourceState::retainedStorageBytes() const {
          retainedBytes(capacityUsageRaw_);
 }
 
-llvm::Error SpatialRouteResourceState::applyClaimDelta(PnrIndex logicalNet,
+llvm::Error SpatialRouteResourceState::applyClaimDelta(PnrIndex row,
                                                        PnrIndex claim,
                                                        PnrIndex removed,
                                                        PnrIndex added) {
-  if (logicalNet >= logicalNetCount_ || claim >= routeClaimCount_)
+  if (row >= netClaimRefcounts_.size() || claim >= routeClaimCount_)
     return routeResourceError("claim delta index is out of range");
-  auto &refcounts = netClaimRefcounts_[logicalNet];
+  auto &refcounts = netClaimRefcounts_[row];
   const auto found = refcounts.find(claim);
   const PnrIndex refcount = found == refcounts.end() ? 0 : found->second;
   if (removed > refcount)
@@ -379,8 +384,7 @@ llvm::Error SpatialRouteResourceState::applyClaimDelta(PnrIndex logicalNet,
   PnrIndex &selectionCount = claimSelectionCounts_[claim];
   std::uint64_t &usage = capacityUsageRaw_[record.capacityDimension];
   std::uint64_t &activeWord =
-      netClaimActiveBits_[static_cast<std::size_t>(logicalNet) *
-                              routeClaimWordCount_ +
+      netClaimActiveBits_[static_cast<std::size_t>(row) * routeClaimWordCount_ +
                           claim / 64];
   const std::uint64_t activeMask = std::uint64_t{1} << (claim % 64);
   const std::uint64_t capacity =
@@ -435,13 +439,21 @@ llvm::Error SpatialRouteResourceState::applyTraversalDelta(PnrIndex logicalNet,
                                                            PnrIndex traversal,
                                                            PnrIndex removed,
                                                            PnrIndex added) {
+  return applyTraversalDelta(logicalNet, logicalNet, traversal, removed, added);
+}
+
+llvm::Error SpatialRouteResourceState::applyTraversalDelta(PnrIndex logicalNet,
+                                                           PnrIndex row,
+                                                           PnrIndex traversal,
+                                                           PnrIndex removed,
+                                                           PnrIndex added) {
   if (logicalNet >= logicalNetCount_ || traversal >= traversalCount_)
     return routeResourceError("traversal delta index is out of range");
   const FrozenSpatialTraversal &record =
       problem_->routing().traversals()[traversal];
   if (record.minimumInitiationIntervalCycles == 0)
     return routeResourceError("traversal has a zero initiation interval");
-  auto &refcounts = netTraversalRefcounts_[logicalNet];
+  auto &refcounts = netTraversalRefcounts_[row];
   const auto found = refcounts.find(traversal);
   const PnrIndex refcount = found == refcounts.end() ? 0 : found->second;
   if (removed > refcount)
@@ -510,10 +522,9 @@ llvm::Error SpatialRouteResourceState::applyTraversalDelta(PnrIndex logicalNet,
       record.routeClaimOffset, record.routeClaimCount);
   for (std::size_t index = 0; index < claims.size(); ++index) {
     if (llvm::Error error =
-            applyClaimDelta(logicalNet, claims[index], removed, added)) {
+            applyClaimDelta(row, claims[index], removed, added)) {
       for (std::size_t undo = index; undo != 0; --undo)
-        llvm::cantFail(
-            applyClaimDelta(logicalNet, claims[undo - 1], added, removed));
+        llvm::cantFail(applyClaimDelta(row, claims[undo - 1], added, removed));
       return error;
     }
   }
@@ -555,23 +566,36 @@ llvm::Error SpatialRouteResourceState::verify(
           static_cast<std::size_t>(logicalNetCount_) * routeClaimWordCount_)
     return routeResourceError("state dimensions disagree with the freeze");
 
-  std::vector<const RouteTreeState *> rawRoutes;
-  rawRoutes.reserve(routeTrees.size());
-  for (const RouteTreeStateHandle &route : routeTrees)
-    rawRoutes.push_back(route.get());
-  auto expected =
-      projectVerifiedRoutes(*problem_, rawRoutes, registerFifoTransfers);
+  auto expected = create(*problem_, true);
   if (!expected)
     return expected.takeError();
+  if (routeTrees.size() != expected->logicalNetCount_ ||
+      registerFifoTransfers.size() != expected->logicalNetCount_)
+    return routeResourceError(
+        "route count does not match the frozen logical nets");
 
-  if (!sparseRefcountsEqual(netTraversalRefcounts_,
-                            expected->netTraversalRefcounts_) ||
-      initiationIntervals_ != expected->initiationIntervals_ ||
+  // Keep the cross-net aggregates across rows, but use only one row of
+  // claim bits and sparse refcounts. Finish reconstruction before reporting
+  // a cache mismatch so an invalid selected route keeps its diagnostic.
+  bool rowsMatch = true;
+  for (PnrIndex logicalNet = 0; logicalNet < logicalNetCount_; ++logicalNet) {
+    if (llvm::Error error = expected->projectVerifiedNet(
+            logicalNet, 0, routeTrees[logicalNet].get(),
+            registerFifoTransfers[logicalNet]))
+      return error;
+    rowsMatch &= netTraversalRefcounts_[logicalNet] ==
+                     expected->netTraversalRefcounts_.front() &&
+                 netClaimRefcounts_[logicalNet] ==
+                     expected->netClaimRefcounts_.front() &&
+                 logicalNetRouteClaimBits(logicalNet) ==
+                     llvm::ArrayRef(expected->netClaimActiveBits_);
+    expected->clearProjectedNetRow();
+  }
+
+  if (!rowsMatch || initiationIntervals_ != expected->initiationIntervals_ ||
       traversalIntervalOrdinals_ != expected->traversalIntervalOrdinals_ ||
       activeInitiationIntervalCounts_ !=
           expected->activeInitiationIntervalCounts_ ||
-      !sparseRefcountsEqual(netClaimRefcounts_, expected->netClaimRefcounts_) ||
-      netClaimActiveBits_ != expected->netClaimActiveBits_ ||
       claimSelectionCounts_ != expected->claimSelectionCounts_ ||
       capacityUsageRaw_ != expected->capacityUsageRaw_ ||
       totalCapacityOveruseRaw_ != expected->totalCapacityOveruseRaw_ ||
