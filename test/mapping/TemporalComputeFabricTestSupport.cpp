@@ -91,7 +91,20 @@ buildTemporalComputeFabric(const loom::ArtifactStore &store,
       peInputs.push_back(sharedBoundary
                              ? sharedInputs[peOrdinal * 5 + input]
                              : take(spatial.input(peOrdinal * 5 + input)));
-    if (routingKind == TemporalComputeRoutingKind::PackedSwitch) {
+    if (sharedBoundary && peOrdinal == 1) {
+      // Reconverging paths distinguish the atomic repair's PathFinder work
+      // from a capacity-constrained sweep after the move to this PE.
+      auto split = take(spatial.addSwitch(
+          {peInputs.front()},
+          SwitchSpec::temporal({tagged128}, {tagged128, tagged128},
+                               {{0}, {0}}, 2, std::nullopt)));
+      auto join = take(spatial.addSwitch(
+          {split[0], split[1]},
+          SwitchSpec::temporal({tagged128, tagged128}, {tagged128},
+                               {{0, 1}}, 2,
+                               ::fabric::TemporalSwitchFixedPriority{{0, 1}})));
+      peInputs.front() = join[0];
+    } else if (routingKind == TemporalComputeRoutingKind::PackedSwitch) {
       const std::vector<PortType> switchTypes(5, tagged128);
       const std::vector<std::uint32_t> switchInputsByPriority{0, 1, 2, 3, 4};
       const std::vector<std::vector<std::uint32_t>> sourcesByOutput(

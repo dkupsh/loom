@@ -442,7 +442,8 @@ llvm::Expected<SpatialExactRepairResult> SpatialExactRepairScratch::repair(
                         actionExecutor_.negotiationIterationCount());
   };
   const std::uint64_t initialOveruse = candidate.atomicCapacityOveruse();
-  auto probe = actionExecutor_.probeBatch(candidate, actions_);
+  auto probe = actionExecutor_.probeBatch(
+      candidate, actions_, SpatialActionExecutionContext::AtomicRepair);
   if (!probe) {
     std::string detail;
     std::optional<SpatialActionTransitionFailureKind> transitionFailure;

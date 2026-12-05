@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <string>
 #include <system_error>
+#include <tuple>
 #include <utility>
 
 namespace loom::test::tech_mapping_artifact {
@@ -311,6 +312,60 @@ makeAtomicRepairParent(const pnr::FrozenSpatialPnrProblemHandle &problem) {
   return parent;
 }
 
+void repairPlacementRouting(
+    const pnr::FrozenSpatialPnrProblemHandle &pathFinder,
+    const pnr::FrozenSpatialPnrProblemHandle &sequential) {
+  const auto repair = [](const pnr::FrozenSpatialPnrProblemHandle &problem) {
+    auto candidate = makeAtomicRepairParent(problem);
+    const auto oldPlacement = candidate->computeBinding(0).placement;
+    auto stream = pnr::DeterministicPnrRandomStream::create(
+        problem->config().policy().determinism.masterSeed, 0,
+        pnr::PnrRandomStreamPurpose::ExactRepair);
+    pnr::SpatialExactRepairScratch scratch;
+    const auto callLimit =
+        problem->config().policy().search.exactRepair.maxSolverCalls;
+    auto result = take(scratch.repair(*candidate, 0, callLimit, stream));
+    if (result.kind != pnr::SpatialExactRepairResultKind::Repaired ||
+        candidate->atomicCapacityOveruse() != 0 ||
+        candidate->computeBinding(0).placement == oldPlacement ||
+        result.endpointExpansions == 0 || result.negotiationIterations != 0)
+      fail("atomic repair did not move and reroute the realization");
+    requireSuccess(candidate->verify());
+    return std::pair{std::move(candidate), std::move(result)};
+  };
+  const auto [expected, expectedWork] = repair(pathFinder);
+  const auto [actual, actualWork] = repair(sequential);
+  const auto work = [](const pnr::SpatialExactRepairResult &result) {
+    return std::tie(result.regionDecisions, result.logicalSolverCalls,
+                    result.actionCount, result.endpointExpansions);
+  };
+  const auto &expectedBinding = expected->computeBinding(0);
+  const auto &actualBinding = actual->computeBinding(0);
+  if (actualBinding.placement != expectedBinding.placement ||
+      actualBinding.instructionContext != expectedBinding.instructionContext ||
+      work(actualWork) != work(expectedWork))
+    fail("atomic repair routing selection changed the placement or work");
+  for (auto [net, record] :
+       llvm::enumerate(pathFinder->transfers().logicalNets())) {
+    const auto &expectedTree = expected->routeTree(net);
+    const auto &actualTree = actual->routeTree(net);
+    for (pnr::PnrIndex sink = 0; sink < record.sinkCount; ++sink) {
+      auto expectedNode = expectedTree.sinkNode(sink);
+      auto actualNode = actualTree.sinkNode(sink);
+      while (expectedNode && actualNode) {
+        if (expectedTree.node(*expectedNode).parentArc !=
+            actualTree.node(*actualNode).parentArc)
+          fail("atomic repair routing selection changed a route path");
+        expectedNode = expectedTree.parentNodeSlot(*expectedNode);
+        actualNode = actualTree.parentNodeSlot(*actualNode);
+      }
+      if (expectedNode || actualNode ||
+          expectedTree.sinkEndpoint(sink) != actualTree.sinkEndpoint(sink))
+        fail("atomic repair routing selection changed a route terminal");
+    }
+  }
+}
+
 void repairAtFirstCompletedLevel(
     const pnr::FrozenSpatialPnrProblemHandle &problem) {
   for (bool expectMemo : {false, true}) {
@@ -519,10 +574,20 @@ void computeBoundaryClosure() {
   };
 
   auto sharedBoundaryDesign = buildSharedBoundaryTemporalCapacityFabric(store);
-  freezeAlternative(
+  const auto repairProblem = freezeAlternative(
       sharedBoundaryDesign.roots().front(), "capacity-repair-handoff",
       take(pnr::projectResolvedSpatialPnrConfigView(firstVerified)),
       /*exerciseRepair=*/true);
+  auto &slot = std::get<ResolvedSpatialPnrAnnealingSearch>(
+      std::get<ResolvedSpatialPnrSlotSearch>(search.searchMode));
+  slot.options = ResolvedSpatialAnnealingOptions{
+      SpatialGreedyPlacement{}, SpatialMovementAnnealing{std::nullopt},
+      SpatialSequentialRouting{}};
+  repairPlacementRouting(
+      repairProblem,
+      freezeAlternative(
+          sharedBoundaryDesign.roots().front(), "sequential-capacity-repair",
+          take(pnr::projectResolvedSpatialPnrConfigView(firstVerified))));
 
   auto switchDesign = loom::test::buildTemporalSwitchPackingFabric(store);
   auto switchProblem = freezeAlternative(switchDesign.roots().front(),

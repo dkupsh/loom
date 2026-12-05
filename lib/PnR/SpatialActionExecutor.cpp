@@ -139,6 +139,12 @@ template <typename T> std::size_t retainedBytes(const std::vector<T> &values) {
   return values.capacity() * sizeof(T);
 }
 
+bool usesOrdinaryTransitionRules(SpatialActionExecutionContext context) {
+  return context == SpatialActionExecutionContext::Search ||
+         context == SpatialActionExecutionContext::AtomicRepair ||
+         context == SpatialActionExecutionContext::LearnedCorrection;
+}
+
 llvm::Error classifyTransitionFailure(llvm::Error failure,
                                       SpatialActionExecutionContext context) {
   return llvm::handleErrors(
@@ -171,7 +177,7 @@ llvm::Error classifyTransitionFailure(llvm::Error failure,
         const auto kind = closureFailure->kind();
         if ((kind == SpatialPathFinderClosureFailure::Kind::
                          FixedTerminalCapacityCut &&
-             context != SpatialActionExecutionContext::Search) ||
+             !usesOrdinaryTransitionRules(context)) ||
             (context == SpatialActionExecutionContext::ExactRepair &&
              (kind == SpatialPathFinderClosureFailure::Kind::RegionalLimit ||
               kind == SpatialPathFinderClosureFailure::Kind::NonClosure ||
@@ -1452,7 +1458,7 @@ llvm::Error SpatialActionExecutorScratch::realizeExplicitLocalDispositions(
     const SpatialWholeNetDispositionKind disposition =
         explicitNetDispositions_[logicalNet];
     if (disposition == SpatialWholeNetDispositionKind::Preferred) {
-      if (context != SpatialActionExecutionContext::Search)
+      if (!usesOrdinaryTransitionRules(context))
         return executorError(
             "explicit exact-repair disposition cannot be Preferred");
       externalNets.push_back(logicalNet);
@@ -1660,7 +1666,9 @@ llvm::Expected<SpatialActionProbe> SpatialActionExecutorScratch::probeBatch(
     return moveOrError.takeError();
   SpatialMoveTransaction move = std::move(*moveOrError);
   const bool sequentialRouting =
+      context != SpatialActionExecutionContext::AtomicRepair &&
       context != SpatialActionExecutionContext::ExactRepair &&
+      context != SpatialActionExecutionContext::LearnedCorrection &&
       usesSequentialSpatialRouting(
           candidate.problem().config().policy().search);
   if (sequentialRouting)
@@ -1754,6 +1762,8 @@ llvm::Expected<SpatialActionProbe> SpatialActionExecutorScratch::probeBatch(
     const auto &routing = candidate.problem().config().policy().search.routing;
     const SpatialRoutingClosureRequirement closureRequirement = [&] {
       switch (context) {
+      case SpatialActionExecutionContext::AtomicRepair:
+      case SpatialActionExecutionContext::LearnedCorrection:
       case SpatialActionExecutionContext::LocalTransferAdoption:
       case SpatialActionExecutionContext::Search:
         return SpatialRoutingClosureRequirement::PolicyAdmittedTemporary;

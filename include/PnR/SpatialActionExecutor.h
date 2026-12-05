@@ -58,9 +58,11 @@ enum class SpatialActionTransitionFailureKind : std::uint8_t {
 
 enum class SpatialActionExecutionContext : std::uint8_t {
   Search,
+  AtomicRepair,
   ExactRepair,
   FinalClosure,
   LocalTransferAdoption,
+  LearnedCorrection,
 };
 
 /// Exact-repair selection of one literal from the frozen canonical no-good.
