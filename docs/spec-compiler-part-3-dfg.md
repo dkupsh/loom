@@ -584,6 +584,14 @@ each rule lands in IR.
    across the close queries for one graph. Reusing a cached result consumes no
    expansion. Exhausting the budget before the search can finish produces the
    distinct `validation budget exceeded` diagnostic.
+   A causal dependency holds when some use path from the prerequisite reaches
+   the event while every `dataflow.demux` result and `dataflow.mux` data
+   operand on it agrees with the lane the path already chose for the same SSA
+   selector. The exact search identifies two partial paths at one value when
+   they chose the same lanes for every selector of a Demux or Mux reachable
+   from that value. A lane chosen for any other selector can constrain no
+   continuation, so the verdict is unchanged while the search state grows
+   only with the selectors still ahead of the path, not with its history.
 4. The HostCore-to-AccCore data plane is the explicit ordinary-operand segment
    of `dataflow.thread.launch`. Values, memrefs, dynamic source lower bounds,
    source steps, and other launch parameters cross directly as typed SSA

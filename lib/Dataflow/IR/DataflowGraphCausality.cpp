@@ -3,6 +3,7 @@
 #include "Dataflow/IR/DataflowActorSemantics.h"
 #include "Dataflow/IR/DataflowOps.h"
 
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -25,7 +26,7 @@ template <typename... Ts> unsigned denseMapKeyHash(const Ts &...values) {
 
 struct CausalConstraintTransition {
   unsigned parent;
-  mlir::Value selector;
+  unsigned selector;
   unsigned lane;
 
   bool operator==(const CausalConstraintTransition &other) const {
@@ -36,14 +37,13 @@ struct CausalConstraintTransition {
 
 struct CausalConstraintTransitionInfo {
   static CausalConstraintTransition getEmptyKey() {
-    return {std::numeric_limits<unsigned>::max(), {}, 0};
+    return {std::numeric_limits<unsigned>::max(), 0, 0};
   }
   static CausalConstraintTransition getTombstoneKey() {
-    return {std::numeric_limits<unsigned>::max() - 1, {}, 0};
+    return {std::numeric_limits<unsigned>::max() - 1, 0, 0};
   }
   static unsigned getHashValue(const CausalConstraintTransition &key) {
-    return denseMapKeyHash(key.parent, key.selector.getAsOpaquePointer(),
-                           key.lane);
+    return denseMapKeyHash(key.parent, key.selector, key.lane);
   }
   static bool isEqual(const CausalConstraintTransition &lhs,
                       const CausalConstraintTransition &rhs) {
@@ -75,11 +75,140 @@ struct CausalMemoKeyInfo {
   }
 };
 
+// Selectors that a path may still consult after it reaches a value. A path
+// leaving a value passes only through its users and the operations reachable
+// from them, so it can constrain only the selectors of the Mux and Demux
+// operations among those. Operations of one strongly connected component of
+// the use graph share one set. Each component is computed once per graph, on
+// first need.
+class SelectorLiveness {
+public:
+  unsigned selector(mlir::Value selector) {
+    return selectorIds.try_emplace(selector, selectorIds.size()).first->second;
+  }
+
+  // The index of the set of selectors that a path leaving value may consult.
+  unsigned of(mlir::Value value) {
+    if (auto known = valueSets.find(value); known != valueSets.end())
+      return known->second;
+    llvm::BitVector selectors;
+    for (mlir::Operation *user : value.getUsers())
+      selectors |= sets[ofOperation(user)];
+    unsigned set = sets.size();
+    sets.push_back(std::move(selectors));
+    valueSets.try_emplace(value, set);
+    return set;
+  }
+
+  bool contains(unsigned set, unsigned selector) const {
+    const llvm::BitVector &selectors = sets[set];
+    return selector < selectors.size() && selectors.test(selector);
+  }
+
+private:
+  // An operation whose users are being walked: each result in turn, then
+  // each use of that result.
+  struct Visit {
+    mlir::Operation *op;
+    unsigned result = 0;
+    mlir::Value::use_iterator use;
+  };
+
+  llvm::DenseMap<mlir::Value, unsigned> selectorIds;
+  llvm::DenseMap<mlir::Value, unsigned> valueSets;
+  llvm::DenseMap<mlir::Operation *, unsigned> opSets;
+  llvm::SmallVector<llvm::BitVector> sets;
+
+  // The set of op itself and of every operation reachable from it, found by
+  // an iterative Tarjan search over the operations not yet assigned a set.
+  unsigned ofOperation(mlir::Operation *root) {
+    if (auto known = opSets.find(root); known != opSets.end())
+      return known->second;
+    llvm::DenseMap<mlir::Operation *, unsigned> order;
+    llvm::SmallVector<unsigned> lowLink;
+    llvm::SmallVector<mlir::Operation *> stack;
+    llvm::SmallVector<Visit> visits;
+    auto discover = [&](mlir::Operation *op) {
+      order.try_emplace(op, lowLink.size());
+      lowLink.push_back(lowLink.size());
+      stack.push_back(op);
+      Visit visit{op, 0, {}};
+      if (op->getNumResults() != 0)
+        visit.use = op->getResult(0).use_begin();
+      visits.push_back(visit);
+    };
+    // The next user of the visited operation's results, if any remains.
+    auto next = [](Visit &visit) -> mlir::Operation * {
+      while (visit.result != visit.op->getNumResults()) {
+        if (visit.use != visit.op->getResult(visit.result).use_end())
+          return (visit.use++)->getOwner();
+        if (++visit.result != visit.op->getNumResults())
+          visit.use = visit.op->getResult(visit.result).use_begin();
+      }
+      return nullptr;
+    };
+
+    discover(root);
+    while (!visits.empty()) {
+      Visit &visit = visits.back();
+      if (mlir::Operation *user = next(visit)) {
+        if (opSets.contains(user))
+          continue;
+        if (auto seen = order.find(user); seen != order.end()) {
+          unsigned &low = lowLink[order.lookup(visit.op)];
+          low = std::min(low, seen->second);
+          continue;
+        }
+        discover(user);
+        continue;
+      }
+      mlir::Operation *op = visit.op;
+      visits.pop_back();
+      unsigned index = order.lookup(op);
+      if (!visits.empty()) {
+        unsigned &parentLow = lowLink[order.lookup(visits.back().op)];
+        parentLow = std::min(parentLow, lowLink[index]);
+      }
+      if (lowLink[index] != index)
+        continue;
+
+      // The component is op and every operation above it on the stack.
+      size_t begin = stack.size() - 1;
+      while (stack[begin] != op)
+        --begin;
+      llvm::BitVector selectors;
+      for (mlir::Operation *member : llvm::drop_begin(stack, begin)) {
+        mlir::Value sel;
+        if (auto mux = llvm::dyn_cast<dataflow::MuxOp>(member))
+          sel = mux.getSel();
+        else if (auto demux = llvm::dyn_cast<dataflow::DemuxOp>(member))
+          sel = demux.getSel();
+        if (sel) {
+          unsigned id = selector(sel);
+          if (id >= selectors.size())
+            selectors.resize(id + 1);
+          selectors.set(id);
+        }
+        for (mlir::Value result : member->getResults())
+          for (mlir::Operation *user : result.getUsers())
+            if (auto other = opSets.find(user); other != opSets.end())
+              selectors |= sets[other->second];
+      }
+      unsigned set = sets.size();
+      sets.push_back(std::move(selectors));
+      for (mlir::Operation *member : llvm::drop_begin(stack, begin))
+        opSets.try_emplace(member, set);
+      stack.truncate(begin);
+    }
+    return opSets.lookup(root);
+  }
+};
+
 // Lane assignments of one event's searches. A state is a sorted set of
 // (selector, lane) choices; equal sets share one ordinal.
 class LaneAssignments {
 public:
-  LaneAssignments() {
+  explicit LaneAssignments(SelectorLiveness &liveness) : liveness(liveness) {
     states.emplace_back();
     statesByHash[hash(states.front())].push_back(0);
   }
@@ -88,8 +217,7 @@ public:
   // already chose another lane for it.
   std::optional<unsigned> constrain(unsigned state, mlir::Value selector,
                                     unsigned lane) {
-    unsigned selectorId =
-        selectorIds.try_emplace(selector, selectorIds.size()).first->second;
+    unsigned selectorId = liveness.selector(selector);
     std::uint64_t assignment =
         (static_cast<std::uint64_t>(selectorId) << 32) | lane;
     const auto &current = states[state];
@@ -100,7 +228,7 @@ public:
       return current[position] == assignment ? std::optional<unsigned>(state)
                                              : std::nullopt;
 
-    CausalConstraintTransition transition{state, selector, lane};
+    CausalConstraintTransition transition{state, selectorId, lane};
     auto known = transitions.find(transition);
     if (known != transitions.end())
       return known->second;
@@ -111,13 +239,35 @@ public:
     return ordinal;
   }
 
+  // The canonical state of a path at value: the choices of state whose
+  // selectors a path leaving value may still consult. Two paths that reach
+  // value with the same canonical state have the same continuations.
+  unsigned live(unsigned state, mlir::Value value) {
+    if (states[state].empty())
+      return state;
+    unsigned set = liveness.of(value);
+    auto [known, inserted] = restrictions.try_emplace({state, set}, state);
+    if (!inserted)
+      return known->second;
+    llvm::SmallVector<std::uint64_t, 4> kept;
+    for (std::uint64_t assignment : states[state])
+      if (liveness.contains(set, assignment >> 32))
+        kept.push_back(assignment);
+    if (kept.size() == states[state].size())
+      return state;
+    unsigned ordinal = intern(std::move(kept));
+    restrictions[{state, set}] = ordinal;
+    return ordinal;
+  }
+
 private:
-  llvm::DenseMap<mlir::Value, unsigned> selectorIds;
+  SelectorLiveness &liveness;
   llvm::SmallVector<llvm::SmallVector<std::uint64_t, 4>, 8> states;
   llvm::DenseMap<std::uint64_t, llvm::SmallVector<unsigned, 1>> statesByHash;
   llvm::DenseMap<CausalConstraintTransition, unsigned,
                  CausalConstraintTransitionInfo>
       transitions;
+  llvm::DenseMap<std::pair<unsigned, unsigned>, unsigned> restrictions;
 
   static std::uint64_t hash(llvm::ArrayRef<std::uint64_t> assignments) {
     std::uint64_t hash = 1469598103934665603ULL;
@@ -193,9 +343,11 @@ private:
 
 // One resumable depth-first search over (value, lane assignment) states. A
 // path reaches the event only if every Demux result and Mux data lane on it
-// agrees with the lanes chosen earlier on the same path. The memo outlives a
-// query: a reached state stays reached, and a failed query proves its whole
-// explored closure unreachable.
+// agrees with the lanes chosen earlier on the same path. A state keeps only
+// the choices that a continuation may consult, so paths that differ only in
+// the lanes of selectors they left behind share one state and one future.
+// The memo outlives a query: a reached state stays reached, and a failed
+// query proves its whole explored closure unreachable.
 //
 // Without a distance, the search follows use-list order and walks each
 // state's uses lazily. With a distance, it first completes the event's
@@ -203,7 +355,8 @@ private:
 // successors closest to the event first. It gathers those successors into
 // buckets keyed by distance, expanding each user operation once per edge
 // lane state, since repeated uses of one operation reach the same results.
-// Every step does bounded work.
+// Every step does bounded work, apart from the selector liveness that the
+// first step to need it computes once for each operation of the graph.
 class LaneConsistentSearch {
 public:
   LaneConsistentSearch(mlir::Value event, LaneAssignments &lanes,
@@ -365,7 +518,7 @@ private:
       }
     }
 
-    CausalMemoKey key{value, state};
+    CausalMemoKey key{value, lanes.live(state, value)};
     auto known = memo.find(key);
     if (known != memo.end()) {
       if (known->second.state == MemoState::True)
@@ -419,8 +572,8 @@ private:
 // other's.
 class CausalDependencyAnalysis {
 public:
-  explicit CausalDependencyAnalysis(mlir::Value event)
-      : distance(event), useList(event, lanes, nullptr),
+  CausalDependencyAnalysis(mlir::Value event, SelectorLiveness &liveness)
+      : distance(event), lanes(liveness), useList(event, lanes, nullptr),
         towardEvent(event, lanes, &distance) {}
 
   bool dependsOn(mlir::Value prerequisite) {
@@ -472,11 +625,12 @@ public:
       return false;
     auto [it, inserted] = analyses.try_emplace(event);
     if (inserted)
-      it->second = std::make_unique<CausalDependencyAnalysis>(event);
+      it->second = std::make_unique<CausalDependencyAnalysis>(event, liveness);
     return it->second->dependsOn(prerequisite);
   }
 
 private:
+  SelectorLiveness liveness;
   llvm::DenseMap<mlir::Value, std::unique_ptr<CausalDependencyAnalysis>>
       analyses;
 };
