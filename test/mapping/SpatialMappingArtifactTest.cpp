@@ -708,6 +708,8 @@ void completeCandidateRoundTrip(
       take(loom::pnr::projectResolvedSpatialPnrConfigView(pnrResolved));
   auto problem = take(loom::pnr::freezeSpatialPnrProblem(
       dataflow, tech.view(), fabric.view(), pnrConfig, constraints.view()));
+  if (boundaryWrapped && !forceTagConflict)
+    requireSuccess(loom::test::verifyTagScratchAdmission(problem));
   if (problem->routing().tagContinuity().traversalPointOrdinals().size() !=
       problem->routing().traversals().size())
     fail("Spatial freeze omitted its traversal-dense tag-continuity index");
