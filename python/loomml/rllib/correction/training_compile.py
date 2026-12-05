@@ -38,11 +38,13 @@ def _training_embedding_backward(
 ) -> Tensor:
     """The training graphs' embedding backward, which Inductor calls as an opaque kernel.
 
-    On CUDA, a backward without a padding row or frequency scaling into a
-    table the grouped reduction serves is that reduction. Any other backward,
-    including every CPU one, is ATen's sorted segment reduction.
+    On CUDA, a float32 backward without a padding row or frequency scaling,
+    into a table the grouped reduction serves and from enough rows, is that
+    reduction. Any other backward, including every CPU one, is ATen's sorted
+    segment reduction.
     """
-    if grad.is_cuda and padding_idx == -1 and not scale_grad_by_freq:
+    plain = padding_idx == -1 and not scale_grad_by_freq
+    if grad.is_cuda and grad.dtype == torch.float32 and grad.size(-1) > 0 and plain:
         from .embedding_backward import (
             GROUPED_MIN_ROWS,
             GROUPED_TABLE_ROWS,

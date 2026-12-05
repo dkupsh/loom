@@ -1,0 +1,2 @@
+# REQUIRES: loomml-installed, triton-python
+# RUN: env CUDA_VISIBLE_DEVICES= TRITON_INTERPRET=1 OMP_NUM_THREADS=1 %python -I %S/correction_embedding_backward.py %loomml_site
