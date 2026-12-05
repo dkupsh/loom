@@ -303,7 +303,10 @@ construction record schema, the complete problem row and split, the
 correction and counterpart config byte digests, the corpus seed, both
 replay descriptors, the loaded native module's SHA-256, the environment
 fingerprint, the sorted construction work limits, and the problem's listed
-assignment recipes in order. The key also covers the installed LoomML
+assignment recipes in order. Construction record 1.3 also includes
+`exact_repair_max_route_expansions` from the resolved Spatial policy shared
+by both configurations. Disabled exact repair is represented by JSON `null`.
+The key also covers the installed LoomML
 Python source snapshot and executing construction entry point, the Python and
 NumPy versions, and the effective native index width and Spatial verification
 settings. Construction records

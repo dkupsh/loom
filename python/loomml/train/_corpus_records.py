@@ -14,7 +14,7 @@ from . import _corpus_codec as codec
 from ._corpus_starts import _sync_directory, _write_atomically, start_name
 
 
-_SCHEMA = "loom.ml.correction_construction_record 1.2"
+_SCHEMA = "loom.ml.correction_construction_record 1.3"
 _RESULT_FIELDS = {"admitted", "rejected", "starts"}
 
 # Process-launch inputs read by index lowering, diagnostics, and Spatial PnR

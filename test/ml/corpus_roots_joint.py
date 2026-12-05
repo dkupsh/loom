@@ -111,6 +111,12 @@ def verify_roots(work, serial_workers, fixture, store):
     conflict = conflicting_assignment(crossbar, witnesses[0])
 
     result = corpus.construct_roots(work, assignments=(conflict,), workers=serial_workers)
+    records = [json.loads(path.read_bytes())
+               for path in (work / "construction-records").glob("*.json")]
+    assert len(records) == len(corpus.Split)
+    for record in records:
+        assert record["schema"] == "loom.ml.correction_construction_record 1.3"
+        assert record["exact_repair_max_route_expansions"] is None
     train, validation, test = result.manifests
     for manifest, name in ((train, "crossbar"), (validation, "problem")):
         for kind in ("Empty", "RestartStart"):

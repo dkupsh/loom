@@ -1326,6 +1326,7 @@ def construct_roots(
         "native_environment": core.construction_native_environment(),
         "numpy_version": np.__version__,
         "environment_fingerprint": view.identity.fingerprint.hex(),
+        "exact_repair_max_route_expansions": view.exact_repair_max_route_expansions,
         "construction_work_limits": [[unit.name, limit] for unit, limit in limits],
     }
 

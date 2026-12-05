@@ -1308,6 +1308,15 @@ void bindValues(nb::module_ &module) {
                    })
       .def_prop_ro("identity", &ResolvedCorrectionEnvironmentView::identity)
       .def_prop_ro(
+          "exact_repair_max_route_expansions",
+          [](const ResolvedCorrectionEnvironmentView &view)
+              -> std::optional<std::uint64_t> {
+            const auto &repair = view.config().policy().search.exactRepair;
+            if (repair.kind == ResolvedPnrExactRepairKind::Disabled)
+              return std::nullopt;
+            return repair.maxRouteExpansions;
+          })
+      .def_prop_ro(
           "restart_count",
           [](const ResolvedCorrectionEnvironmentView &view) {
             return view.config().policy().search.initializer.seedAttemptCount;

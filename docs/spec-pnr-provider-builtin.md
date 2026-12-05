@@ -1127,6 +1127,14 @@ with `(max_region_decisions, max_solver_calls)` of `(64,128)`, `(256,1024)`,
 preset uses `max_route_expansions` of 400,000,000. Every System preset
 disables repair while retaining its other limits.
 
+In the pre.15 16×16 correction-corpus replay, 125 of 128 restarts stayed
+within 400,000,000 expansions, placing the ceiling at about the 97.7th
+percentile of that sample. All three restarts above it came from one
+problem. Their uncapped measurements stopped after establishing lower
+bounds, with the historical outlier above 5.2 billion expansions. The
+other fabrics in the bounded replay did not provide enough completed
+restarts to calibrate a percentile.
+
 ## Builtin Objective Closure
 
 This section is the sole owner of the builtin weighted levels and total
