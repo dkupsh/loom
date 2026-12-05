@@ -76,8 +76,12 @@ SpatialNetRouterScratch::~SpatialNetRouterScratch() = default;
 llvm::Error
 SpatialNetRouterScratch::prepare(const FrozenSpatialPnrProblem &problem,
                                  SpatialPnrWorkLedgerView workLedger) {
+  std::optional<llvm::ArrayRef<std::uint8_t>> activeTraversals;
+  if (usesSequentialSpatialRouting(problem.config().policy().search))
+    activeTraversals = problem.activeRouting().activeTraversals();
   if (llvm::Error error = endpointSearch_.prepare(
-          endpointRoutingGraphView(problem.routing().topology()), workLedger))
+          endpointRoutingGraphView(problem.routing().topology()), workLedger,
+          activeTraversals))
     return error;
 
   const std::size_t endpointCount = problem.routing().routingEndpoints().size();

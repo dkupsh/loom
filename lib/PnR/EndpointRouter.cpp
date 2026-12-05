@@ -170,9 +170,12 @@ bool isCanonicalEndpointSet(llvm::ArrayRef<PnrIndex> endpoints) {
 
 } // namespace
 
-llvm::Error
-EndpointRouteSearchScratch::prepare(EndpointRoutingGraphView graph,
-                                    SpatialPnrWorkLedgerView workLedger) {
+llvm::Error EndpointRouteSearchScratch::prepare(
+    EndpointRoutingGraphView graph, SpatialPnrWorkLedgerView workLedger,
+    std::optional<llvm::ArrayRef<std::uint8_t>> activeTraversals) {
+  if (activeTraversals &&
+      activeTraversals->size() != graph.traversalReplicationGroups.size())
+    return invalid("active traversal domain has the wrong width");
   if constexpr (sizeof(PnrIndex) >= sizeof(std::size_t)) {
     if (graph.endpointCount >
         static_cast<PnrIndex>(std::numeric_limits<std::size_t>::max() - 1))
@@ -230,6 +233,7 @@ EndpointRouteSearchScratch::prepare(EndpointRoutingGraphView graph,
   }
 
   graph_ = graph;
+  activeTraversals_ = activeTraversals;
   heuristics_.assign(endpointCount, 0);
   if (endpointCount > std::numeric_limits<std::size_t>::max() / 2 ||
       graph.endpointCount > std::numeric_limits<PnrIndex>::max() / 2)
@@ -256,12 +260,17 @@ EndpointRouteSearchScratch::prepare(EndpointRoutingGraphView graph,
   resetRouteQueue();
   path_.clear();
   path_.reserve(searchStateCount);
-  timingLabels_.clear();
-  timingLabels_.reserve(searchStateCount);
+  if (activeTraversals_) {
+    std::vector<TimingSearchLabel>().swap(timingLabels_);
+    std::vector<PnrIndex>().swap(timingHeap_);
+  } else {
+    timingLabels_.clear();
+    timingLabels_.reserve(searchStateCount);
+    timingHeap_.clear();
+    timingHeap_.reserve(searchStateCount);
+  }
   timingStateLabelHeads_.assign(searchStateCount, invalidIndex);
   timingStateLabelEpochs_.assign(searchStateCount, 0);
-  timingHeap_.clear();
-  timingHeap_.reserve(searchStateCount);
   timingArcCosts_.assign(graph.arcs.size(), 0);
   timingArcCostEpochs_.assign(graph.arcs.size(), 0);
   heuristicCache_.clear();
@@ -608,6 +617,8 @@ bool EndpointRouteSearchScratch::arcEligible(
       graph_.arcs[arc].tagCapacityBits < request.requiredTagWidthBits)
     return false;
   const PnrIndex traversal = graph_.arcs[arc].traversal;
+  if (activeTraversals_ && !(*activeTraversals_)[traversal])
+    return false;
   if (!request.eligibleTraversalBits.empty() &&
       (traversal / 64 >= request.eligibleTraversalBits.size() ||
        (request.eligibleTraversalBits[traversal / 64] &

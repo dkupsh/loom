@@ -166,6 +166,11 @@ std::optional<std::uint64_t> loom::pnr::spatialSequentialRoutingScratchBound(
       routingGraph.routeClaims().size(), endpointExpansionLimit);
   if (!search)
     return std::nullopt;
+  const auto endpointStorage = EndpointRouteSearchScratch::retainedStorageBound(
+      graph, endpointExpansionLimit,
+      problem.activeRouting().activeTraversals());
+  if (!endpointStorage)
+    return std::nullopt;
   std::optional<std::uint64_t> total = 0;
   const auto charge = [&](std::optional<std::uint64_t> count,
                           std::uint64_t width) {
@@ -189,24 +194,25 @@ std::optional<std::uint64_t> loom::pnr::spatialSequentialRoutingScratchBound(
   const std::uint64_t domains = continuity.matchDomains().size();
   const std::uint64_t relations = constraints.relations().size();
 
-  // The seed-local router is released before annealing and closure, which
-  // can retain their fixed workspaces together. The growing sequential
-  // labels, claim arena and heap belong to a single active query.
-  charge(EndpointRouteSearchScratch::retainedStorageBound(graph, 0), 2);
-  charge(2, sizeof(SpatialPathFinderRouterScratch));
+  // The seed-local router is gone before annealing. The annealing, closure,
+  // and exact repair routers can retain their prepared workspaces together.
+  // A timing-label arena belongs to the active query in any of these owners.
+  constexpr std::uint64_t retainedRouters = 3;
+  charge(endpointStorage->retained, retainedRouters);
+  charge(retainedRouters, sizeof(SpatialPathFinderRouterScratch));
   // Prepared net, capacity, cut, pruning, timing, and continuity indexes.
-  // The per-owner widths include both retained routers and vector growth.
-  charge(endpoints, 640);
-  charge(graph.arcs.size(), 96);
-  charge(nets, 512);
-  charge(sinks, 256);
-  charge(domains, 160);
-  charge(traversals, 64);
-  charge(claims, 96);
-  charge(capacities, 96);
-  charge(states, 32);
-  charge(relations, 64);
-  charge(routingGraph.traversalResourceStates().size(), 16);
+  // The row widths include vector growth in each retained router.
+  charge(endpoints, retainedRouters * 320);
+  charge(graph.arcs.size(), retainedRouters * 48);
+  charge(nets, retainedRouters * 256);
+  charge(sinks, retainedRouters * 128);
+  charge(domains, retainedRouters * 80);
+  charge(traversals, retainedRouters * 32);
+  charge(claims, retainedRouters * 48);
+  charge(capacities, retainedRouters * 48);
+  charge(states, retainedRouters * 16);
+  charge(relations, retainedRouters * 32);
+  charge(routingGraph.traversalResourceStates().size(), retainedRouters * 8);
 
   // One sweep owns the requests, sink lists, and provisional capacity.
   charge(nets, 2 * (sizeof(SpatialSequentialRouteRequest) +
@@ -383,6 +389,7 @@ std::optional<std::uint64_t> loom::pnr::spatialSequentialRoutingScratchBound(
   if (!replay || !tentative || !persistent)
     return std::nullopt;
   return llvm::checkedAddUnsigned(
-      *persistent, std::max({*searchPeak, *staged, *replay, *tentative,
-                             *topology, attachmentSolveBytes}));
+      *persistent,
+      std::max({*searchPeak, *staged, *replay, *tentative, *topology,
+                attachmentSolveBytes, endpointStorage->timingQuery}));
 }

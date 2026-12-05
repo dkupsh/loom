@@ -42,7 +42,7 @@ public:
   static_assert(sizeof(Record) == 32);
 
   static bool supports(EndpointRoutingGraphView graph,
-                       llvm::ArrayRef<FrozenSpatialTraversal> traversals) {
+                       llvm::ArrayRef<FrozenSpatialTraversal> traversals = {}) {
     return sizeof(PnrIndex) == sizeof(std::uint32_t) &&
            graph.endpointCount <= indexMask + 1 &&
            graph.arcs.size() <= indexMask + 1 &&
@@ -324,14 +324,16 @@ private:
 llvm::Expected<EndpointRouteSearchResult>
 EndpointRouteSearchScratch::searchTimingAware(
     const EndpointRouteSearchRequest &request) {
-  if (!request.capacity)
+  if (!request.capacity && !activeTraversals_)
     return searchTimingLabels(request, timingLabels_, timingHeap_);
 
-  // Capacity search can produce many more labels than a timing-only query.
-  // Keep its segmented storage local to the active query so idle routers do
-  // not retain independent copies of its full high-water mark.
+  // Sequential routing and its PathFinder queries can share the same peak
+  // allowance. Their segmented storage is released before the query returns.
   std::deque<PnrIndex> heap;
-  if (CompactTimingLabels::supports(graph_, request.capacity->traversals)) {
+  if (CompactTimingLabels::supports(
+          graph_, request.capacity
+                      ? request.capacity->traversals
+                      : llvm::ArrayRef<FrozenSpatialTraversal>())) {
     CompactTimingLabels labels(graph_);
     return searchTimingLabels(request, labels, heap);
   }
@@ -705,6 +707,74 @@ EndpointRouteSearchScratch::searchTimingLabels(
                                    bestCost, path_};
 }
 
+namespace {
+
+std::optional<std::uint64_t> dequeStorageBound(std::uint64_t count,
+                                               std::uint64_t width) {
+  // Values never move. Include partially occupied end blocks and overlapping
+  // index allocations when the block map grows.
+  const auto blocks = llvm::divideCeil(count, 512 / width);
+  const auto values = llvm::checkedMulUnsigned(count, width);
+  const auto index =
+      llvm::checkedMulUnsigned(blocks, std::uint64_t{8 * sizeof(void *)});
+  auto total = values && index ? llvm::checkedAddUnsigned(*values, *index)
+                               : std::nullopt;
+  return total ? llvm::checkedAddUnsigned(*total, UINT64_C(16384))
+               : std::nullopt;
+}
+
+} // namespace
+
+std::optional<EndpointRouteSearchScratch::QueryLocalStorage>
+EndpointRouteSearchScratch::retainedStorageBound(
+    EndpointRoutingGraphView graph, std::uint64_t endpointExpansionLimit,
+    llvm::ArrayRef<std::uint8_t> activeTraversals) {
+  if (activeTraversals.size() != graph.traversalReplicationGroups.size())
+    return std::nullopt;
+  const auto fixed = retainedStorageBound(graph, 0);
+  // The returned path outlives the query; each predecessor was expanded.
+  // Its old and new vector buffers can coexist during growth.
+  const auto path = llvm::checkedMulUnsigned(
+      endpointExpansionLimit, std::uint64_t{3 * sizeof(PnrIndex)});
+  if (!fixed || !path)
+    return std::nullopt;
+  const auto retained = llvm::checkedAddUnsigned(*fixed, *path);
+  if (!retained)
+    return std::nullopt;
+
+  std::uint64_t fanout = 0;
+  for (std::size_t row = 1; row < graph.adjacencyOffsets.size(); ++row) {
+    const auto begin = graph.adjacencyOffsets[row - 1];
+    const auto end = graph.adjacencyOffsets[row];
+    fanout = std::max<std::uint64_t>(
+        fanout, llvm::count_if(graph.arcs.slice(begin, end - begin),
+                               [&](const EndpointRoutingArc &arc) {
+                                 return activeTraversals[arc.traversal] != 0;
+                               }));
+  }
+  const auto successors =
+      llvm::checkedMulUnsigned(endpointExpansionLimit, fanout);
+  if (!successors)
+    return std::nullopt;
+  const auto sources = std::uint64_t{graph.endpointCount};
+  const auto labels = llvm::checkedAddUnsigned(sources, *successors);
+  const auto queued = llvm::checkedAddUnsigned(
+      sources, fanout ? *successors - endpointExpansionLimit : 0);
+  if (!labels || !queued)
+    return std::nullopt;
+  const auto timingBytes =
+      dequeStorageBound(*labels, CompactTimingLabels::supports(graph)
+                                     ? sizeof(CompactTimingLabels::Record)
+                                     : sizeof(TimingSearchLabel));
+  const auto heapBytes = dequeStorageBound(*queued, sizeof(PnrIndex));
+  if (!timingBytes || !heapBytes)
+    return std::nullopt;
+  const auto timingQuery = llvm::checkedAddUnsigned(*timingBytes, *heapBytes);
+  if (!timingQuery)
+    return std::nullopt;
+  return QueryLocalStorage{*retained, *timingQuery};
+}
+
 std::optional<EndpointRouteSearchScratch::SequentialSearchStorage>
 EndpointRouteSearchScratch::sequentialSearchStorageBound(
     EndpointRoutingGraphView graph,
@@ -744,24 +814,10 @@ EndpointRouteSearchScratch::sequentialSearchStorageBound(
   if (!labels || !queued)
     return std::nullopt;
 
-  // The deque values never move. Allow for partially occupied end blocks
-  // and the overlapping index allocations when the block map grows.
-  const auto dequeBytes =
-      [](std::uint64_t count,
-         std::uint64_t width) -> std::optional<std::uint64_t> {
-    const auto blocks = llvm::divideCeil(count, 512 / width);
-    const auto values = llvm::checkedMulUnsigned(count, width);
-    const auto index =
-        llvm::checkedMulUnsigned(blocks, std::uint64_t{8 * sizeof(void *)});
-    auto total = values && index ? llvm::checkedAddUnsigned(*values, *index)
-                                 : std::nullopt;
-    return total ? llvm::checkedAddUnsigned(*total, UINT64_C(16384))
-                 : std::nullopt;
-  };
   const auto timing =
-      dequeBytes(*labels, compact ? sizeof(CompactTimingLabels::Record)
-                                  : sizeof(TimingSearchLabel));
-  const auto heap = dequeBytes(*queued, sizeof(PnrIndex));
+      dequeStorageBound(*labels, compact ? sizeof(CompactTimingLabels::Record)
+                                         : sizeof(TimingSearchLabel));
+  const auto heap = dequeStorageBound(*queued, sizeof(PnrIndex));
   if (!timing || !heap)
     return std::nullopt;
   auto labelBytes = timing;
@@ -771,14 +827,14 @@ EndpointRouteSearchScratch::sequentialSearchStorageBound(
                      : std::nullopt;
   };
   if (!compact) {
-    charge(dequeBytes(
+    charge(dequeStorageBound(
         *labels,
         sizeof(CapacityLabelArena<std::deque<TimingSearchLabel>>::Delta)));
     const auto addedClaims =
         llvm::checkedMulUnsigned(endpointExpansionLimit, claimsPerExpansion);
     if (!addedClaims)
       return std::nullopt;
-    charge(dequeBytes(*addedClaims, sizeof(PnrIndex)));
+    charge(dequeStorageBound(*addedClaims, sizeof(PnrIndex)));
   }
   // Four temporary claim views and two endpoint/traversal views can hold
   // their old and new vector buffers during growth.

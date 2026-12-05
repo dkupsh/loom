@@ -243,7 +243,9 @@ public:
   ~EndpointRouteSearchScratch() = default;
 
   llvm::Error prepare(EndpointRoutingGraphView graph,
-                      SpatialPnrWorkLedgerView workLedger = {});
+                      SpatialPnrWorkLedgerView workLedger = {},
+                      std::optional<llvm::ArrayRef<std::uint8_t>>
+                          activeTraversals = std::nullopt);
   llvm::Expected<EndpointRouteSearchResult>
   search(const EndpointRouteSearchRequest &request);
   std::uint64_t endpointExpansionCount() const {
@@ -278,6 +280,15 @@ public:
   static std::optional<std::uint64_t>
   retainedStorageBound(EndpointRoutingGraphView graph,
                        std::uint64_t endpointExpansionLimit);
+  struct QueryLocalStorage final {
+    std::uint64_t retained;
+    std::uint64_t timingQuery;
+  };
+  /// Bounds a router whose timing labels and heap are owned by each query.
+  static std::optional<QueryLocalStorage>
+  retainedStorageBound(EndpointRoutingGraphView graph,
+                       std::uint64_t endpointExpansionLimit,
+                       llvm::ArrayRef<std::uint8_t> activeTraversals);
   struct SequentialSearchStorage final {
     std::uint64_t labels;
     std::uint64_t heap;
@@ -438,6 +449,7 @@ private:
   eligibleTraversalMaskDigest(const EndpointRouteSearchRequest &request) const;
 
   EndpointRoutingGraphView graph_;
+  std::optional<llvm::ArrayRef<std::uint8_t>> activeTraversals_;
   std::vector<RouteCost> heuristics_;
   std::vector<RouteCost> distances_;
   std::vector<RouteCost> priorities_;
