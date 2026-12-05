@@ -3,7 +3,6 @@
 #include "Dataflow/IR/DataflowActorSemantics.h"
 #include "Dataflow/IR/DataflowOps.h"
 
-#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -78,34 +77,47 @@ struct CausalMemoKeyInfo {
 // Selectors that a path may still consult after it reaches a value. A path
 // leaving a value passes only through its users and the operations reachable
 // from them, so it can constrain only the selectors of the Mux and Demux
-// operations among those. Operations of one strongly connected component of
-// the use graph share one set. Each component is computed once per graph, on
-// first need.
+// operations among those.
+//
+// The strongly connected components of the use graph are ranked in the order
+// an iterative Tarjan search completes them, which is reverse topological: an
+// operation reaches only operations of its own rank or lower. A path leaving
+// a value therefore reaches no operation ranked above the highest-ranked user
+// of that value, its horizon, and a selector whose lowest-ranked consumer lies
+// above the horizon is dead there. The test may keep a selector that no path
+// reaches but never drops one that a path may consult. Components are ranked
+// once per graph, on first need, and the analysis keeps one rank per
+// operation, one horizon per value, and one lowest consumer rank per
+// selector.
 class SelectorLiveness {
 public:
   unsigned selector(mlir::Value selector) {
-    return selectorIds.try_emplace(selector, selectorIds.size()).first->second;
+    unsigned id =
+        selectorIds.try_emplace(selector, selectorIds.size()).first->second;
+    if (id == lowestConsumer.size())
+      lowestConsumer.push_back(unranked);
+    return id;
   }
 
-  // The index of the set of selectors that a path leaving value may consult.
-  unsigned of(mlir::Value value) {
-    if (auto known = valueSets.find(value); known != valueSets.end())
+  // One more than the highest rank a path leaving value may reach, or zero
+  // when value has no user.
+  unsigned horizon(mlir::Value value) {
+    if (auto known = horizons.find(value); known != horizons.end())
       return known->second;
-    llvm::BitVector selectors;
+    unsigned bound = 0;
     for (mlir::Operation *user : value.getUsers())
-      selectors |= sets[ofOperation(user)];
-    unsigned set = sets.size();
-    sets.push_back(std::move(selectors));
-    valueSets.try_emplace(value, set);
-    return set;
+      bound = std::max(bound, rank(user) + 1);
+    horizons.try_emplace(value, bound);
+    return bound;
   }
 
-  bool contains(unsigned set, unsigned selector) const {
-    const llvm::BitVector &selectors = sets[set];
-    return selector < selectors.size() && selectors.test(selector);
+  bool isLive(unsigned horizon, unsigned selector) const {
+    return lowestConsumer[selector] < horizon;
   }
 
 private:
+  static constexpr unsigned unranked = std::numeric_limits<unsigned>::max();
+
   // An operation whose users are being walked: each result in turn, then
   // each use of that result.
   struct Visit {
@@ -115,14 +127,15 @@ private:
   };
 
   llvm::DenseMap<mlir::Value, unsigned> selectorIds;
-  llvm::DenseMap<mlir::Value, unsigned> valueSets;
-  llvm::DenseMap<mlir::Operation *, unsigned> opSets;
-  llvm::SmallVector<llvm::BitVector> sets;
+  llvm::SmallVector<unsigned> lowestConsumer;
+  llvm::DenseMap<mlir::Value, unsigned> horizons;
+  llvm::DenseMap<mlir::Operation *, unsigned> ranks;
+  unsigned components = 0;
 
-  // The set of op itself and of every operation reachable from it, found by
-  // an iterative Tarjan search over the operations not yet assigned a set.
-  unsigned ofOperation(mlir::Operation *root) {
-    if (auto known = opSets.find(root); known != opSets.end())
+  // The rank of root's component, ranking every unranked operation reachable
+  // from root.
+  unsigned rank(mlir::Operation *root) {
+    if (auto known = ranks.find(root); known != ranks.end())
       return known->second;
     llvm::DenseMap<mlir::Operation *, unsigned> order;
     llvm::SmallVector<unsigned> lowLink;
@@ -152,7 +165,7 @@ private:
     while (!visits.empty()) {
       Visit &visit = visits.back();
       if (mlir::Operation *user = next(visit)) {
-        if (opSets.contains(user))
+        if (ranks.contains(user))
           continue;
         if (auto seen = order.find(user); seen != order.end()) {
           unsigned &low = lowLink[order.lookup(visit.op)];
@@ -172,35 +185,27 @@ private:
       if (lowLink[index] != index)
         continue;
 
-      // The component is op and every operation above it on the stack.
+      // The component is op and every operation above it on the stack. Ranks
+      // only grow, so the first ranked consumer of a selector is its lowest.
       size_t begin = stack.size() - 1;
       while (stack[begin] != op)
         --begin;
-      llvm::BitVector selectors;
+      unsigned component = components++;
       for (mlir::Operation *member : llvm::drop_begin(stack, begin)) {
+        ranks.try_emplace(member, component);
         mlir::Value sel;
         if (auto mux = llvm::dyn_cast<dataflow::MuxOp>(member))
           sel = mux.getSel();
         else if (auto demux = llvm::dyn_cast<dataflow::DemuxOp>(member))
           sel = demux.getSel();
         if (sel) {
-          unsigned id = selector(sel);
-          if (id >= selectors.size())
-            selectors.resize(id + 1);
-          selectors.set(id);
+          unsigned &lowest = lowestConsumer[selector(sel)];
+          lowest = std::min(lowest, component);
         }
-        for (mlir::Value result : member->getResults())
-          for (mlir::Operation *user : result.getUsers())
-            if (auto other = opSets.find(user); other != opSets.end())
-              selectors |= sets[other->second];
       }
-      unsigned set = sets.size();
-      sets.push_back(std::move(selectors));
-      for (mlir::Operation *member : llvm::drop_begin(stack, begin))
-        opSets.try_emplace(member, set);
       stack.truncate(begin);
     }
-    return opSets.lookup(root);
+    return ranks.lookup(root);
   }
 };
 
@@ -245,18 +250,18 @@ public:
   unsigned live(unsigned state, mlir::Value value) {
     if (states[state].empty())
       return state;
-    unsigned set = liveness.of(value);
-    auto [known, inserted] = restrictions.try_emplace({state, set}, state);
+    unsigned horizon = liveness.horizon(value);
+    auto [known, inserted] = restrictions.try_emplace({state, horizon}, state);
     if (!inserted)
       return known->second;
     llvm::SmallVector<std::uint64_t, 4> kept;
     for (std::uint64_t assignment : states[state])
-      if (liveness.contains(set, assignment >> 32))
+      if (liveness.isLive(horizon, assignment >> 32))
         kept.push_back(assignment);
     if (kept.size() == states[state].size())
       return state;
     unsigned ordinal = intern(std::move(kept));
-    restrictions[{state, set}] = ordinal;
+    restrictions[{state, horizon}] = ordinal;
     return ordinal;
   }
 
@@ -355,8 +360,8 @@ private:
 // successors closest to the event first. It gathers those successors into
 // buckets keyed by distance, expanding each user operation once per edge
 // lane state, since repeated uses of one operation reach the same results.
-// Every step does bounded work, apart from the selector liveness that the
-// first step to need it computes once for each operation of the graph.
+// Every step does bounded work, apart from the component ranks that the
+// first step to need them computes once for each operation of the graph.
 class LaneConsistentSearch {
 public:
   LaneConsistentSearch(mlir::Value event, LaneAssignments &lanes,
