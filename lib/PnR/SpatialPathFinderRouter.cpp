@@ -245,7 +245,8 @@ llvm::Error SpatialPathFinderRouterScratch::restoreCapturedRoutes(
     const dse::ObjectiveVector &expectedObjective,
     const SpatialCandidateRouteProjection &expectedProjection,
     SpatialTagAssignmentSummary &restoredTagSummary,
-    std::vector<PnrIndex> *frozenCycleWitness) {
+    std::vector<PnrIndex> *frozenCycleWitness,
+    const detail::SpatialRoutedBranchCapture *branches) {
   const FrozenSpatialRoutingGraph &routing = candidate.problem().routing();
   const auto arcs = routing.routingArcs();
   std::size_t sinkPath = 0;
@@ -272,6 +273,18 @@ llvm::Error SpatialPathFinderRouterScratch::restoreCapturedRoutes(
               logicalNet, sink,
               candidate.logicalNetSinkEndpoint(logicalNet, sink)))
         return error;
+      if (branches) {
+        if (sinkPath >= branches->sinks.size())
+          return pathFinderError("captured route branch domain is truncated");
+        const auto &branch = branches->sinks[sinkPath];
+        if (llvm::Error error = move.attachRoutePath(
+                logicalNet, branch.attachment,
+                llvm::ArrayRef(branches->arcs)
+                    .slice(branch.pathOffset, branch.pathLength),
+                sink))
+          return error;
+        continue;
+      }
       if (sinkPath + 1 >= capturedSinkPathOffsets_.size())
         return pathFinderError("captured route path domain is truncated");
       const std::size_t begin = capturedSinkPathOffsets_[sinkPath];
@@ -316,7 +329,8 @@ llvm::Error SpatialPathFinderRouterScratch::restoreCapturedRoutes(
       if (llvm::Error error = restoreLogicalNet(logicalNet))
         return error;
   }
-  if (sinkPath + 1 != capturedSinkPathOffsets_.size())
+  if (branches ? sinkPath != branches->sinks.size()
+               : sinkPath + 1 != capturedSinkPathOffsets_.size())
     return pathFinderError("captured route path domain has trailing entries");
   auto restoredProjection =
       move.projectCurrentRoutes(restoredTagSummary, frozenCycleWitness);
@@ -1144,8 +1158,7 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
         std::vector<PnrIndex> logicalNets;
         dse::ObjectiveVector objective;
         SpatialCandidateRouteProjection projection;
-        std::vector<std::size_t> sinkPathOffsets;
-        std::vector<PnrIndex> forwardArcs;
+        detail::SpatialRoutedBranchCapture routes;
       };
       std::optional<HandshakeTrial> bestTrial;
       // Removing one net's use cannot remove a crosspoint still selected by
@@ -1287,17 +1300,12 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
               bestSoFar = *comparison < 0;
             }
             if (bestSoFar) {
-              // The existing path codec captures the selected alternative so
-              // the winner is installed without replaying any search.
-              if (llvm::Error error =
-                      captureCurrentRoutes(candidate, trialNets))
-                return completeIterationFailure(std::move(error));
-              bestTrial = HandshakeTrial{omittedTraversal,
-                                         trialNets,
-                                         std::move(*trialObjective),
-                                         std::move(*trialProjection),
-                                         std::move(capturedSinkPathOffsets_),
-                                         std::move(capturedForwardArcs_)};
+              auto routes = detail::captureRoutedBranches(candidate, trialNets);
+              if (!routes)
+                return completeIterationFailure(routes.takeError());
+              bestTrial = HandshakeTrial{
+                  omittedTraversal, trialNets, std::move(*trialObjective),
+                  std::move(*trialProjection), std::move(*routes)};
             }
           }
         }
@@ -1364,15 +1372,13 @@ SpatialPathFinderRouterScratch::routeToClosureInMove(
         if (executionControl_.stopRequested())
           return completeIterationFailure(
               interrupted("before installing the selected handshake trial"));
-        capturedSinkPathOffsets_ = std::move(bestTrial->sinkPathOffsets);
-        capturedForwardArcs_ = std::move(bestTrial->forwardArcs);
         // Reuse the same reconstruction and independent projection checks as
         // baseline restoration, including incremental capacity and tag state.
         const auto restoreStart = std::chrono::steady_clock::now();
         llvm::Error restored = restoreCapturedRoutes(
             move, candidate, costs, bestTrial->logicalNets,
             bestTrial->objective, bestTrial->projection, tagSummary,
-            &frozenHandshakeCycle);
+            &frozenHandshakeCycle, &bestTrial->routes);
         handshakeAdmissionRestoreNanoseconds +=
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - restoreStart)

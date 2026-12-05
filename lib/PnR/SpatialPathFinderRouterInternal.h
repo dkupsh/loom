@@ -1,6 +1,7 @@
 #ifndef LOOM_LIB_PNR_SPATIALPATHFINDERROUTERINTERNAL_H
 #define LOOM_LIB_PNR_SPATIALPATHFINDERROUTERINTERNAL_H
 
+#include "PnR/SpatialCandidateState.h"
 #include "PnR/SpatialPathFinderRouter.h"
 
 #include "llvm/ADT/STLFunctionalExtras.h"
@@ -10,6 +11,19 @@
 #include <optional>
 
 namespace loom::pnr::detail {
+
+struct SpatialRoutedBranchCapture final {
+  std::vector<SpatialCandidateSnapshot::SinkPath> sinks;
+  std::vector<PnrIndex> arcs;
+};
+
+llvm::Expected<SpatialRoutedBranchCapture>
+captureRoutedBranches(const SpatialCandidateState &candidate,
+                      llvm::ArrayRef<PnrIndex> logicalNets);
+
+std::optional<std::uint64_t>
+routedBranchCaptureBound(const FrozenSpatialPnrProblem &problem,
+                         std::uint64_t regionalDecisionLimit);
 
 llvm::Error pathFinderError(const llvm::Twine &message);
 

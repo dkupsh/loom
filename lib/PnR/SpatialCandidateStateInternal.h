@@ -13,6 +13,13 @@ namespace loom::pnr::detail {
 std::optional<std::uint64_t> spatialCandidateVerificationScratchBound(
     const FrozenSpatialPnrProblem &problem);
 
+/// Append the new branch from the nearest previously captured endpoint.
+llvm::Expected<SpatialCandidateSnapshot::SinkPath>
+captureRoutedSinkBranch(const RouteTreeState &tree, PnrIndex logicalNet,
+                        PnrIndex sink,
+                        llvm::MutableArrayRef<PnrIndex> capturedForNet,
+                        std::vector<PnrIndex> &arcPaths);
+
 inline llvm::Error candidateError(const llvm::Twine &message) {
   return llvm::make_error<llvm::StringError>(
       ("invalid Spatial candidate state: " + message).str(),

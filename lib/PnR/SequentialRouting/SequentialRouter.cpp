@@ -215,9 +215,32 @@ std::optional<std::uint64_t> loom::pnr::spatialSequentialRoutingScratchBound(
   // The seed router leaves before annealing, and incumbent snapshots leave
   // before closure and repair can prepare their routers. The annealing
   // router stays live across the tail.
-  const auto retainedRouters = llvm::checkedMulUnsigned(*total, UINT64_C(3));
+  auto retainedRouters = llvm::checkedMulUnsigned(*total, UINT64_C(3));
   const auto retainedIncumbents =
       llvm::checkedAddUnsigned(*total, incumbentSnapshotBytes);
+  const auto &policy = problem.config().policy().search;
+  const bool exactRepair =
+      policy.exactRepair.kind != ResolvedPnrExactRepairKind::Disabled;
+  // Only exact repair negotiates in a Sequential worker. Its router and
+  // learned cuts remain prepared between probes.
+  if (exactRepair) {
+    if (policy.routing.noProgressTrendWindow >
+        std::vector<std::uint8_t>().max_size())
+      return std::nullopt;
+    total = retainedRouters;
+    charge(policy.routing.noProgressTrendWindow, sizeof(std::uint8_t));
+    // A failed assignment can learn one certificate. Region expansion
+    // copies the learned set into the dispatch owner before rebuilding the
+    // model. Include vector growth and the certificate being copied.
+    if (nets != 0 && capacities != 0) {
+      const auto calls = policy.exactRepair.maxSolverCalls;
+      charge(calls, 6 * sizeof(SpatialFixedTerminalCutCertificate));
+      charge(llvm::checkedMulUnsigned(calls, nets),
+             3 * sizeof(SpatialFixedTerminalCutNet));
+      charge(nets, 3 * sizeof(SpatialFixedTerminalCutNet));
+    }
+    retainedRouters = total;
+  }
   if (!retainedRouters || !retainedIncumbents)
     return std::nullopt;
   total = std::max(*retainedRouters, *retainedIncumbents);
@@ -391,14 +414,32 @@ std::optional<std::uint64_t> loom::pnr::spatialSequentialRoutingScratchBound(
                 std::max(tagUpdate->tentativeProjection, *handshakePeak),
                 *candidate)
           : std::nullopt;
+  std::optional<std::uint64_t> trialPeak = 0;
+  if (exactRepair && handshakeArcs != 0) {
+    const auto capture = detail::routedBranchCaptureBound(
+        problem, policy.exactRepair.maxRegionDecisions);
+    // A winner stays live through the next search and its projections.
+    // A replacement capture holds both branch arrays and an endpoint mark
+    // per frozen endpoint, after the search has released its arenas.
+    total = 0;
+    charge(capture, 2);
+    charge(endpoints, sizeof(PnrIndex));
+    const auto replacement = total;
+    if (!replacement || !tentative || !capture)
+      return std::nullopt;
+    trialPeak = llvm::checkedAddUnsigned(
+        *capture, std::max(endpointStorage->timingQuery, *tentative));
+    if (trialPeak)
+      trialPeak = std::max(*trialPeak, *replacement);
+  }
   auto persistent = llvm::checkedAddUnsigned(*shared, *baseline);
   if (persistent)
     persistent = llvm::checkedAddUnsigned(*persistent, tagUpdate->liveIndex);
-  if (!replay || !tentative || !persistent)
+  if (!replay || !tentative || !persistent || !trialPeak)
     return std::nullopt;
   // Both endpoint label arenas belong to the active query.
   return llvm::checkedAddUnsigned(
-      *persistent,
-      std::max({*searchPeak, *staged, *replay, *tentative, *topology,
-                attachmentSolveBytes, endpointStorage->timingQuery}));
+      *persistent, std::max({*searchPeak, *staged, *replay, *tentative,
+                             *topology, attachmentSolveBytes,
+                             endpointStorage->timingQuery, *trialPeak}));
 }

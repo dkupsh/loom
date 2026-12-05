@@ -23,6 +23,9 @@ class ObjectiveVector;
 namespace loom::pnr {
 
 struct SpatialTagAssignmentSummary;
+namespace detail {
+struct SpatialRoutedBranchCapture;
+} // namespace detail
 
 struct SpatialPathFinderRoutingLimits final {
   std::uint64_t endpointExpansionLimit = 0;
@@ -360,7 +363,8 @@ private:
       const dse::ObjectiveVector &expectedObjective,
       const SpatialCandidateRouteProjection &expectedProjection,
       SpatialTagAssignmentSummary &restoredTagSummary,
-      std::vector<PnrIndex> *frozenCycleWitness = nullptr);
+      std::vector<PnrIndex> *frozenCycleWitness = nullptr,
+      const detail::SpatialRoutedBranchCapture *branches = nullptr);
   /// Returns a handshake trial's routes to the baseline through the move's
   /// savepoint and reconciles the route cost owner with the restored trees.
   llvm::Error

@@ -3,7 +3,9 @@
 
 #include "SpatialActionExecutorInternal.h"
 #include "SpatialCandidateStateInternal.h"
+#include "SpatialPathFinderRouterInternal.h"
 
+#include "llvm/Support/CheckedArithmetic.h"
 #include "llvm/Support/Endian.h"
 
 #include <utility>
@@ -368,6 +370,103 @@ SpatialCandidateSnapshot::decode(FrozenSpatialPnrProblemHandle problem,
   return snapshot;
 }
 
+llvm::Expected<SpatialCandidateSnapshot::SinkPath>
+detail::captureRoutedSinkBranch(const RouteTreeState &tree, PnrIndex logicalNet,
+                                PnrIndex sink,
+                                llvm::MutableArrayRef<PnrIndex> capturedForNet,
+                                std::vector<PnrIndex> &arcPaths) {
+  const auto endpoint = tree.sinkEndpoint(sink);
+  if (!endpoint)
+    return candidateError("cannot capture an unbound sink");
+  const auto arcs = tree.routingGraph().routingArcs();
+  auto slot = tree.sinkNode(sink);
+  if (!slot)
+    return candidateError("snapshot sink is absent from its RouteTree");
+  const auto offset = arcPaths.size();
+  PnrIndex attachment = getInvalidPnrIndex();
+  for (std::size_t depth = 0;; ++depth) {
+    if (depth > tree.nodeStorage().size())
+      return candidateError("snapshot RouteTree contains a cycle");
+    const RouteTreeNode &node = tree.node(*slot);
+    if (capturedForNet[node.endpoint] == logicalNet) {
+      attachment = node.endpoint;
+      break;
+    }
+    if (node.parentArc >= arcs.size())
+      return candidateError("snapshot RouteTree arc is out of range");
+    arcPaths.push_back(node.parentArc);
+    slot = tree.parentNodeSlot(*slot);
+    if (!slot)
+      return candidateError("snapshot RouteTree parent is absent");
+  }
+  const auto branch = llvm::MutableArrayRef(arcPaths).drop_front(offset);
+  std::reverse(branch.begin(), branch.end());
+  for (const auto arc : branch)
+    capturedForNet[arcs[arc].target] = logicalNet;
+  return SpatialCandidateSnapshot::SinkPath{logicalNet, sink,   *endpoint,
+                                            attachment, offset, branch.size()};
+}
+
+llvm::Expected<detail::SpatialRoutedBranchCapture>
+detail::captureRoutedBranches(const SpatialCandidateState &candidate,
+                              llvm::ArrayRef<PnrIndex> logicalNets) {
+  const auto nets = candidate.problem().transfers().logicalNets();
+  SpatialRoutedBranchCapture capture;
+  std::size_t sinkCount = 0;
+  std::size_t arcCount = 0;
+  for (PnrIndex net : logicalNets) {
+    if (candidate.usesRegisterFifo(net))
+      continue;
+    const auto nodes = candidate.routeTree(net).activeNodeCount();
+    if (nodes == 0)
+      return candidateError("branch capture requires routed nets");
+    if (nets[net].sinkCount > capture.sinks.max_size() - sinkCount ||
+        nodes - 1 > capture.arcs.max_size() - arcCount)
+      return candidateError("branch capture exceeds host vector size");
+    sinkCount += nets[net].sinkCount;
+    arcCount += nodes - 1;
+  }
+  capture.sinks.reserve(sinkCount);
+  capture.arcs.reserve(arcCount);
+  std::vector<PnrIndex> capturedForNet(
+      candidate.problem().routing().routingEndpoints().size(),
+      getInvalidPnrIndex());
+  for (PnrIndex net : logicalNets) {
+    if (candidate.usesRegisterFifo(net))
+      continue;
+    const auto &tree = candidate.routeTree(net);
+    capturedForNet[*tree.sourceEndpoint()] = net;
+    for (PnrIndex sink = 0; sink != nets[net].sinkCount; ++sink) {
+      auto branch = captureRoutedSinkBranch(tree, net, sink, capturedForNet,
+                                            capture.arcs);
+      if (!branch)
+        return branch.takeError();
+      capture.sinks.push_back(*branch);
+    }
+  }
+  return capture;
+}
+
+std::optional<std::uint64_t>
+detail::routedBranchCaptureBound(const FrozenSpatialPnrProblem &problem,
+                                 std::uint64_t regionalDecisionLimit) {
+  const std::uint64_t sinks = problem.transfers().logicalNetSinks().size();
+  const std::uint64_t endpoints = problem.routing().routingEndpoints().size();
+  const auto trees =
+      std::min({std::uint64_t(problem.transfers().logicalNets().size()), sinks,
+                regionalDecisionLimit});
+  const auto arcs =
+      llvm::checkedMulUnsigned(trees, endpoints == 0 ? 0 : endpoints - 1);
+  const auto arcBytes =
+      arcs ? llvm::checkedMulUnsigned(*arcs, std::uint64_t(sizeof(PnrIndex)))
+           : std::nullopt;
+  const auto sinkBytes = llvm::checkedMulUnsigned(
+      sinks, std::uint64_t(sizeof(SpatialCandidateSnapshot::SinkPath)));
+  if (!arcBytes || !sinkBytes)
+    return std::nullopt;
+  return llvm::checkedAddUnsigned(*arcBytes, *sinkBytes);
+}
+
 llvm::Expected<SpatialCandidateSnapshot>
 SpatialCandidateState::snapshot() const {
   if (activeTransaction_)
@@ -387,7 +486,6 @@ SpatialCandidateState::snapshot() const {
   snapshot.registerFifoTransfers = registerFifoTransfers_;
 
   const FrozenSpatialRoutingGraph &routing = problem_->routing();
-  const auto arcs = routing.routingArcs();
   snapshot.routeSources.assign(routeTrees_.size(), getInvalidPnrIndex());
   snapshot.sinkPaths.reserve(problem_->transfers().logicalNetSinks().size());
   snapshot.routeTagValueOffsets.reserve(routeTrees_.size() + 1);
@@ -432,33 +530,11 @@ SpatialCandidateState::snapshot() const {
       if (!source)
         return candidateError("snapshot RouteTree binds a sink without source");
 
-      auto slot = sourceTree.sinkNode(sink);
-      if (!slot)
-        return candidateError("snapshot sink is absent from its RouteTree");
-      const auto offset = snapshot.arcPaths.size();
-      PnrIndex attachment = getInvalidPnrIndex();
-      for (std::size_t depth = 0;; ++depth) {
-        if (depth > sourceTree.nodeStorage().size())
-          return candidateError("snapshot RouteTree contains a cycle");
-        const RouteTreeNode &node = sourceTree.node(*slot);
-        if (capturedForNet[node.endpoint] == logicalNet) {
-          attachment = node.endpoint;
-          break;
-        }
-        if (node.parentArc >= arcs.size())
-          return candidateError("snapshot RouteTree arc is out of range");
-        snapshot.arcPaths.push_back(node.parentArc);
-        slot = sourceTree.parentNodeSlot(*slot);
-        if (!slot)
-          return candidateError("snapshot RouteTree parent is absent");
-      }
-      const auto branch =
-          llvm::MutableArrayRef(snapshot.arcPaths).drop_front(offset);
-      std::reverse(branch.begin(), branch.end());
-      for (const auto arc : branch)
-        capturedForNet[arcs[arc].target] = logicalNet;
-      snapshot.sinkPaths.push_back(
-          {logicalNet, sink, *endpoint, attachment, offset, branch.size()});
+      auto branch = detail::captureRoutedSinkBranch(
+          sourceTree, logicalNet, sink, capturedForNet, snapshot.arcPaths);
+      if (!branch)
+        return branch.takeError();
+      snapshot.sinkPaths.push_back(*branch);
     }
     const auto values = tagValues(logicalNet);
     snapshot.routeTagValues.insert(snapshot.routeTagValues.end(),
