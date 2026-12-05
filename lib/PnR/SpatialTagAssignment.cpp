@@ -928,7 +928,7 @@ deriveIndependentColoring(
   auto coloring = ::loom::pnr::detail::colorSpatialTagInterference(
       {vertices, domainOffsets, domains, intervalOffsets, intervals,
        *domainCount, storage.interference.conflictOffsets(),
-       storage.interference.conflicts(), storage.interference.denseConflicts()},
+       storage.interference.conflicts()},
       identities, previous);
   if (!coloring)
     return coloring.takeError();

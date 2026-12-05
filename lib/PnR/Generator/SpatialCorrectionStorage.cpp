@@ -267,36 +267,20 @@ boundCandidateCapture(const FrozenSpatialPnrProblem &p, const Dimensions &d) {
                    d.tagWords * sizeof(std::uint64_t)),
               {d.sinks, d.endpoints});
 
-  const bool legacyTagReservation =
-      !p.config().policy().search.spatialAnnealingOptions();
-  // The legacy policy reserves the original tag layout. Its array bounds
-  // still cover the compact state and must yield the same worker admission.
-  const auto tagStateBytes =
-      sizeof(SpatialTagAssignmentStateStorage) -
-      (legacyTagReservation ? sizeof(SpatialTagInterferenceReservation) +
-                                  sizeof(SpatialTagConflictGraph)
-                            : 0);
-  const auto domainConflictBytes =
-      legacyTagReservation ? sizeof(std::vector<SpatialTagConflictPair>)
-                           : sizeof(SpatialTagDomainConflicts);
-  const auto coloringComponentBytes =
-      sizeof(SpatialTagColoringComponentCache) -
-      (legacyTagReservation
-           ? sizeof(SpatialTagColoringComponentCache::denseConflicts)
-           : 0);
-  bytes.add(tagStateBytes);
+  bytes.add(sizeof(SpatialTagAssignmentStateStorage));
   bytes.add(sizeof(SpatialTagNetState), {d.nets});
   bytes.add(sizeof(PnrIndex), {d.nets, d.endpoints});
   bytes.add(2 * sizeof(PnrIndex), {d.nets, d.tagDomains + 1});
   bytes.add(sizeof(SpatialTagDomainOccupancy) +
-                sizeof(std::vector<SpatialTagVertexRef>) + domainConflictBytes +
-                sizeof(PnrIndex),
+                sizeof(std::vector<SpatialTagVertexRef>) +
+                sizeof(SpatialTagDomainConflicts) + sizeof(PnrIndex),
             {d.tagDomains});
   if (d.tagsPerTree != 0) {
     const auto tagValue =
         sizeof(std::optional<llvm::APInt>) + d.tagWords * sizeof(std::uint64_t);
     bytes.add(sizeof(SpatialTagContinuitySegment) +
-                  sizeof(SpatialTagVertexRef) + coloringComponentBytes +
+                  sizeof(SpatialTagVertexRef) +
+                  sizeof(SpatialTagColoringComponentCache) +
                   sizeof(SpatialTagColoringVertexIdentity) +
                   sizeof(SpatialTagColoringVertex) + 8 * sizeof(PnrIndex) +
                   2 * tagValue,
@@ -308,8 +292,8 @@ boundCandidateCapture(const FrozenSpatialPnrProblem &p, const Dimensions &d) {
                   sizeof(SpatialTemporalSwitchInputSignature) +
                   sizeof(fabric::FabricOrdinal) + sizeof(PnrIndex),
               {d.nets, d.endpoints});
-    // Unique conflict pairs are retained by domain, globally, and in the
-    // interference and coloring CSR. Each region is bounded by all pairs.
+    // Bound the packed domain conflicts, global pairs and both CSR indexes
+    // by the full candidate pair inventory.
     bytes.add(sizeof(SpatialTagConflictPair),
               {d.tagDomains, d.nets, d.tagsPerTree, d.nets, d.tagsPerTree});
     bytes.add(sizeof(SpatialTagConflictPair) + 2 * sizeof(PnrIndex),
