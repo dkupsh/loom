@@ -398,6 +398,10 @@ std::optional<std::uint64_t> loom::pnr::spatialSequentialRoutingScratchBound(
   const auto staged = llvm::checkedAddUnsigned(*validation, tagUpdate->journal);
   if (!staged)
     return std::nullopt;
+  // Scoped validation can run while both the replacement tag inventory and
+  // the previous inventory journaled for rollback are live.
+  const auto sweepClose =
+      llvm::checkedAddUnsigned(*staged, tagUpdate->liveInventory);
   // Snapshot replay stages capacity-checked routes in a second candidate.
   // Its temporary journal is released before the replayed candidate returns.
   const auto replay = llvm::checkedAddUnsigned(
@@ -438,13 +442,13 @@ std::optional<std::uint64_t> loom::pnr::spatialSequentialRoutingScratchBound(
   if (persistent)
     persistent =
         llvm::checkedAddUnsigned(*persistent, tagUpdate->liveInventory);
-  if (!replay || !tentative || !persistent || !trialPeak)
+  if (!sweepClose || !replay || !tentative || !persistent || !trialPeak)
     return std::nullopt;
   // Both endpoint label arenas belong to the active query.
   // The retained compact owner can overlap with a replacement, whose
   // construction is covered by the tentative workspace.
   return llvm::checkedAddUnsigned(
-      *persistent, std::max({*searchPeak, *staged, *replay, *tentative,
+      *persistent, std::max({*searchPeak, *sweepClose, *replay, *tentative,
                              *topology, attachmentSolveBytes,
                              endpointStorage->timingQuery, *trialPeak}));
 }

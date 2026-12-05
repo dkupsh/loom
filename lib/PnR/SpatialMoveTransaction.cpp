@@ -1404,12 +1404,6 @@ llvm::Expected<bool> SpatialMoveTransaction::close() {
     closed_ = true;
     return true;
   }
-  const bool routeCapacityOverused =
-      state_->routeResources_.totalCapacityOveruseRaw() != 0;
-  if (sequentialRouting_ && routeCapacityOverused)
-    return llvm::make_error<SpatialPathFinderClosureFailure>(
-        SpatialPathFinderClosureFailure::Kind::NonClosure,
-        "Sequential route capacity must close before staging Physical Tags");
   if (state_->supportsUnbinding_) {
     auto pressure = state_->measureReadyOperandIngressPressure();
     if (!pressure)
@@ -1421,7 +1415,7 @@ llvm::Expected<bool> SpatialMoveTransaction::close() {
     if (llvm::Error error = captureSwitchHandshakeBaseline())
       return error;
   const bool useTagInventory =
-      routeCapacityOverused &&
+      state_->routeCapacityOveruse() != 0 &&
       usesSequentialSpatialRouting(
           state_->problem().config().policy().search) &&
       !state_->problem().routing().tagContinuity().matchDomains().empty();

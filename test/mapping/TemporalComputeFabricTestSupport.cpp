@@ -34,6 +34,7 @@ void requireSuccess(llvm::Error error) {
 enum class TemporalComputeRoutingKind : std::uint8_t {
   Direct,
   SharedBoundary,
+  ScopedSinkDetours,
   PackedSwitch,
   FeedbackCycle,
 };
@@ -47,7 +48,8 @@ loom::adg::FinalizedFabricDesign buildTemporalComputeFabric(
   const PortType bits128 = take(PortType::bits(128));
   const PortType tagged128 = take(PortType::taggedBits(128, 4));
   const bool sharedBoundary =
-      routingKind == TemporalComputeRoutingKind::SharedBoundary;
+      routingKind == TemporalComputeRoutingKind::SharedBoundary ||
+      routingKind == TemporalComputeRoutingKind::ScopedSinkDetours;
   const std::vector<PortType> moduleInputs(sharedBoundary ? 5 : 10, tagged128);
   const std::vector<PortType> moduleOutputs(sharedBoundary ? 4 : 8, tagged128);
   llvm::StringRef name;
@@ -57,6 +59,9 @@ loom::adg::FinalizedFabricDesign buildTemporalComputeFabric(
     break;
   case TemporalComputeRoutingKind::SharedBoundary:
     name = "shared-boundary-capacity-envelope";
+    break;
+  case TemporalComputeRoutingKind::ScopedSinkDetours:
+    name = "scoped-sink-detours";
     break;
   case TemporalComputeRoutingKind::PackedSwitch:
     name = "switch-row-packing";
@@ -178,6 +183,26 @@ loom::adg::FinalizedFabricDesign buildTemporalComputeFabric(
                      ::fabric::TemporalSwitchFixedPriority{priorities})));
     outputs.assign(fanin.values().begin(), fanin.values().end());
   }
+  if (routingKind == TemporalComputeRoutingKind::ScopedSinkDetours) {
+    // Each egress has a direct path and a detour. The detours use distinct
+    // transport resources but share one resident switch row.
+    auto split = take(spatial.addSwitch(
+        outputs,
+        SwitchSpec::temporal(moduleOutputs, std::vector<PortType>(8, tagged128),
+                             {{0}, {1}, {2}, {3}, {0}, {1}, {2}, {3}}, 4,
+                             std::nullopt)));
+    auto detours = take(spatial.addSwitch(
+        split.values().drop_front(4),
+        SwitchSpec::temporal(moduleOutputs, moduleOutputs, {{0}, {1}, {2}, {3}},
+                             1, std::nullopt)));
+    for (unsigned output = 0; output != outputs.size(); ++output) {
+      auto join = take(spatial.addSwitch(
+          {split[output], detours[output]},
+          SwitchSpec::temporal({tagged128, tagged128}, {tagged128}, {{0, 1}}, 2,
+                               ::fabric::TemporalSwitchFixedPriority{{0, 1}})));
+      outputs[output] = join[0];
+    }
+  }
   requireSuccess(spatial.close(outputs));
   return take(std::move(design).finalize());
 }
@@ -195,6 +220,13 @@ loom::test::buildSharedBoundaryTemporalCapacityFabric(
   return buildTemporalComputeFabric(store,
                                     TemporalComputeRoutingKind::SharedBoundary,
                                     2, sharedInputSelector);
+}
+
+loom::adg::FinalizedFabricDesign
+loom::test::buildScopedSweepTemporalCapacityFabric(const ArtifactStore &store) {
+  return buildTemporalComputeFabric(
+      store, TemporalComputeRoutingKind::ScopedSinkDetours, 2,
+      /*sharedInputSelector=*/true);
 }
 
 loom::adg::FinalizedFabricDesign

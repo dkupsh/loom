@@ -11,6 +11,7 @@
 #include "PnR/SpatialCandidateInitializer.h"
 #include "PnR/SpatialCandidateState.h"
 #include "PnR/SpatialExactRepair.h"
+#include "PnR/SpatialPathFinderRouter.h"
 #include "PnR/SpatialPnrGenerator.h"
 #include "PnR/SpatialPnrProblem.h"
 
@@ -312,6 +313,146 @@ makeAtomicRepairParent(const pnr::FrozenSpatialPnrProblemHandle &problem) {
   return parent;
 }
 
+void exerciseScopedSinkSweeps(pnr::SpatialCandidateState &pathFinder,
+                              pnr::SpatialCandidateState &sequential) {
+  const auto &problem = sequential.problem();
+  const auto &routing = problem.routing();
+  const auto arcs = routing.routingArcs();
+  std::vector<std::pair<pnr::PnrIndex, pnr::PnrIndex>> directSinks;
+  for (auto [net, record] :
+       llvm::enumerate(problem.transfers().logicalNets())) {
+    if (!std::holds_alternative<dataflow::ActorTokenResultRef>(record.producer))
+      continue;
+    if (record.sinkCount != 1)
+      fail("scoped sweep fixture needs single-sink egress nets");
+    const auto &tree = sequential.routeTree(net);
+    for (auto node = tree.sinkNode(0); node && tree.parentNodeSlot(*node);
+         node = tree.parentNodeSlot(*node)) {
+      const auto traversal = arcs[tree.node(*node).parentArc].traversal;
+      const auto *join =
+          std::get_if<loom::fabric::FabricSwitchTraversalPayload>(
+              &routing.traversals()[traversal].reference.payload);
+      if (!join)
+        continue;
+      if (join->input != 0)
+        fail("repair did not use the direct egress path");
+      directSinks.emplace_back(net, traversal);
+      break;
+    }
+  }
+  if (directSinks.size() != 2 || sequential.routeCapacityOveruse() != 1 ||
+      sequential.tagResidentCapacityOveruse() != 0)
+    fail("scoped sweep fixture needs two direct routes and one excess claim");
+
+  const auto [firstNet, firstDirect] = directSinks[0];
+  const auto [secondNet, secondDirect] = directSinks[1];
+  const auto overuse = [&](const pnr::SpatialCandidateState &candidate) {
+    std::vector<std::uint64_t> result;
+    for (auto [dimension, _] :
+         llvm::enumerate(problem.resources().capacityDimensions()))
+      result.push_back(candidate.routeCapacityOveruseRaw(dimension));
+    return result;
+  };
+  const auto originalOveruse = overuse(sequential);
+  for (auto [claim, demand] : llvm::enumerate(routing.routeClaims()))
+    if (originalOveruse[demand.capacityDimension] != 0 &&
+        (sequential.logicalNetRouteClaimRefcount(firstNet, claim) ||
+         sequential.logicalNetRouteClaimRefcount(secondNet, claim)))
+      fail("scoped egress sweep shares the overused ingress resource");
+
+  const auto encoded = [](const pnr::SpatialCandidateState &candidate) {
+    std::vector<std::uint8_t> bytes;
+    take(candidate.snapshot()).encode(bytes);
+    return bytes;
+  };
+  const auto sweep = [&](pnr::SpatialCandidateState &candidate,
+                         pnr::SpatialCandidateScratch &scratch,
+                         pnr::PnrIndex net, pnr::PnrIndex omitted) {
+    auto costs = take(pnr::SpatialRouteCostState::create(candidate));
+    pnr::SpatialPathFinderRouterScratch router;
+    requireSuccess(router.prepare(candidate.problem()));
+    auto move = take(candidate.beginMove(scratch));
+    const auto &search = candidate.problem().config().policy().search;
+    const auto limit = search.routing.endpointExpansionLimit;
+    if (pnr::usesSequentialSpatialRouting(search)) {
+      const pnr::SpatialSequentialRouteRequest request{
+          net, pnr::SpatialSequentialSingleSink{0}, std::nullopt, omitted};
+      take(
+          router.routeSequentialInMove(move, candidate, costs, request, limit));
+    } else {
+      requireSuccess(router.beginConstraintSweep(net));
+      requireSuccess(costs.selectLogicalNet(net));
+      take(router.routeSingleSinkInMove(move, candidate, costs, net, 0, limit,
+                                        std::nullopt, omitted));
+      requireSuccess(router.finishConstraintNet(net));
+    }
+    return move;
+  };
+
+  pnr::SpatialCandidateScratch sequentialScratch;
+  pnr::SpatialCandidateScratch pathFinderScratch;
+  requireSuccess(sequentialScratch.prepare(problem));
+  requireSuccess(pathFinderScratch.prepare(pathFinder.problem()));
+  const auto original = encoded(sequential);
+  const auto originalPaths = take(sequential.snapshot()).arcPaths;
+  auto probe = sweep(sequential, sequentialScratch, firstNet, firstDirect);
+  if (!take(probe.close()) || overuse(sequential) != originalOveruse ||
+      sequential.tagResidentCapacityOveruse() != 0 ||
+      sequential.tagValues(firstNet).empty() ||
+      sequential.tagUnassignedCount() != 0 ||
+      sequential.tagConflictCount() != 0)
+    fail("scoped sweep did not stage a valid detour with unchanged overuse");
+  probe.rollback();
+  requireSuccess(sequential.verify());
+  if (encoded(sequential) != original || overuse(sequential) != originalOveruse)
+    fail("discarded scoped sweep changed routes, tags, or overuse");
+
+  requireSuccess(
+      sweep(sequential, sequentialScratch, firstNet, firstDirect).commit());
+  requireSuccess(
+      sweep(pathFinder, pathFinderScratch, firstNet, firstDirect).commit());
+  requireSuccess(sequential.verify());
+  requireSuccess(pathFinder.verify());
+  if (take(sequential.snapshot()).arcPaths == originalPaths ||
+      encoded(sequential) != encoded(pathFinder) ||
+      overuse(sequential) != originalOveruse ||
+      overuse(pathFinder) != originalOveruse)
+    fail("committed scoped sweep did not match the PathFinder detour");
+  llvm::outs() << "scoped Sequential detour matched PathFinder with "
+               << sequential.routeCapacityOveruse()
+               << " unchanged excess transport claim\n";
+
+  const auto committed = encoded(sequential);
+  auto rejected = sweep(sequential, sequentialScratch, secondNet, secondDirect);
+  auto closed = rejected.close();
+  if (closed)
+    fail("Sequential admitted an increase in a swept tag owner's overuse");
+  using ClosureFailure = pnr::SpatialPathFinderClosureFailure;
+  llvm::handleAllErrors(
+      closed.takeError(),
+      [](const ClosureFailure &error) {
+        if (error.kind() != ClosureFailure::Kind::NonClosure ||
+            !llvm::StringRef(error.message())
+                 .contains("increased tag-resident"))
+          fail(error.message());
+      },
+      [](const llvm::ErrorInfoBase &error) { fail(error.message()); });
+  requireSuccess(sequential.verify());
+  if (encoded(sequential) != committed ||
+      overuse(sequential) != originalOveruse)
+    fail("rejected scoped sweep changed routes, tags, or overuse");
+
+  requireSuccess(
+      sweep(pathFinder, pathFinderScratch, secondNet, secondDirect).commit());
+  requireSuccess(pathFinder.verify());
+  if (pathFinder.tagResidentCapacityOveruse() != 1 ||
+      overuse(pathFinder) != originalOveruse)
+    fail("PathFinder did not demonstrate the scoped tag-resident increase");
+  llvm::outs() << "scoped Sequential detour rejected "
+               << pathFinder.tagResidentCapacityOveruse()
+               << " excess tag resident entry and restored the candidate\n";
+}
+
 void repairPlacementRouting(
     const pnr::FrozenSpatialPnrProblemHandle &pathFinder,
     const pnr::FrozenSpatialPnrProblemHandle &sequential,
@@ -391,6 +532,8 @@ void repairPlacementRouting(
         fail("atomic repair routing selection changed a route terminal");
     }
   }
+  if (expectTransportOveruse)
+    exerciseScopedSinkSweeps(*expected, *actual);
 }
 
 void repairAtFirstCompletedLevel(
@@ -615,9 +758,7 @@ void computeBoundaryClosure() {
       freezeAlternative(
           sharedBoundaryDesign.roots().front(), "sequential-capacity-repair",
           take(pnr::projectResolvedSpatialPnrConfigView(firstVerified))));
-  auto sharedInputDesign =
-      buildSharedBoundaryTemporalCapacityFabric(store,
-                                                /*sharedInputSelector=*/true);
+  auto sharedInputDesign = buildScopedSweepTemporalCapacityFabric(store);
   const auto sequentialConfig =
       take(pnr::projectResolvedSpatialPnrConfigView(firstVerified));
   slot.options->initialPlacement = SpatialForceDirectedPlacement{2};

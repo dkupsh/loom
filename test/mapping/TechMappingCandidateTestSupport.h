@@ -27,6 +27,8 @@ buildTemporalCapacityFabric(const ArtifactStore &store);
 adg::FinalizedFabricDesign
 buildSharedBoundaryTemporalCapacityFabric(const ArtifactStore &store,
                                           bool sharedInputSelector = false);
+adg::FinalizedFabricDesign
+buildScopedSweepTemporalCapacityFabric(const ArtifactStore &store);
 void exerciseFrozenRouteReplication(
     const pnr::FrozenSpatialPnrProblemHandle &problem);
 

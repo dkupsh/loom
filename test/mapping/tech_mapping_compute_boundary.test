@@ -2,4 +2,6 @@
 # RUN: FileCheck %s < %t
 #
 # CHECK: "logical_solver_calls":2,"remaining_solver_calls":0,"restart":0,"search_scope":"restart_exact_repair","solver_calls":0
+# CHECK: scoped Sequential detour matched PathFinder with 1 unchanged excess transport claim
+# CHECK: scoped Sequential detour rejected 1 excess tag resident entry and restored the candidate
 # CHECK: tech mapping compute boundary tests passed
