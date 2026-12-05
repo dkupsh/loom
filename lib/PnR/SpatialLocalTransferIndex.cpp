@@ -5,6 +5,7 @@
 #include "Mapping/Artifact/SpatialPhysicalDemandProjection.h"
 #include "PnR/PnrIndex.h"
 #include "PnR/SpatialCandidateState.h"
+#include "SpatialBindingRelationModel.h"
 #include "SpatialPnrHandshakeIndex.h"
 #include "SpatialRouteConstraintModel.h"
 
@@ -335,6 +336,24 @@ loom::pnr::detail::findPreferredAvailableSpatialLocalTransfer(
   return std::optional<PnrIndex>{};
 }
 
+bool loom::pnr::detail::spatialLocalTransferMayRelocate(
+    const FrozenSpatialPnrProblem &problem, PnrIndex logicalNet) {
+  if (problem.routeConstraints().netHasConstraints(logicalNet))
+    return false;
+  const auto canMoveTo = [&](PnrIndex realization, PnrIndex placement) {
+    const auto choices = problem.bindingRelations().computeChoices(realization);
+    return llvm::any_of(choices, [&](const auto &choice) {
+      return choice.placement != placement;
+    });
+  };
+  return llvm::any_of(
+      problem.localTransfers().options(logicalNet), [&](const auto &option) {
+        return canMoveTo(option.producerRealization,
+                         option.producerPlacement) ||
+               canMoveTo(option.consumerRealization, option.consumerPlacement);
+      });
+}
+
 llvm::Error loom::pnr::detail::enumerateSpatialLocalTransferAdoptions(
     const FrozenSpatialPnrProblem &problem,
     llvm::ArrayRef<SpatialComputeBindingSelection> computeBindings,
@@ -405,6 +424,9 @@ llvm::Error loom::pnr::detail::enumerateSpatialLocalTransferAdoptions(
       adoptions.push_back(
           {static_cast<PnrIndex>(domain.optionOffset + local), std::nullopt});
   }
+  if (legalComputeChoices.empty() ||
+      !spatialLocalTransferMayRelocate(problem, logicalNet))
+    return llvm::Error::success();
   for (auto [local, option] : llvm::enumerate(domainOptions)) {
     if (!admitted(option))
       continue;

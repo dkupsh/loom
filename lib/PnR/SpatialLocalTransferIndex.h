@@ -40,6 +40,11 @@ findPreferredAvailableSpatialLocalTransfer(
     llvm::ArrayRef<SpatialComputeBindingSelection> computeBindings,
     llvm::ArrayRef<PnrIndex> selections, PnrIndex logicalNet);
 
+/// Whether the frozen adoption domain can move one endpoint. The current
+/// bindings, relation-legal choices and FIFO ownership can narrow it further.
+bool spatialLocalTransferMayRelocate(const FrozenSpatialPnrProblem &problem,
+                                     PnrIndex logicalNet);
+
 /// Enumerates the adoptions of `logicalNet` in canonical order: options
 /// resident under the current placements first, then options reachable by
 /// relocating exactly one endpoint through the first relation-legal compute

@@ -3,6 +3,7 @@
 
 #include "../SpatialBindingRelationModel.h"
 #include "../SpatialCandidateStateInternal.h"
+#include "../SpatialLocalTransferIndex.h"
 #include "../SpatialTagAssignmentState.h"
 #include "Common/MappingDebugLog.h"
 #include "Placement/PlacementDistance.h"
@@ -25,7 +26,7 @@ namespace {
 
 std::uint64_t
 attachmentReleaseLimit(const FrozenSpatialPnrProblem &problem,
-                       const SpatialAnnealingAlgorithm &algorithm) {
+                       const SpatialAnnealingAlgorithm *algorithm) {
   const auto &bindings = problem.bindingRelations();
   const auto &model = bindings.relations();
   const auto firstAttachment = bindings.portDecisionOffset();
@@ -68,10 +69,9 @@ attachmentReleaseLimit(const FrozenSpatialPnrProblem &problem,
   // neighborhood. Summing the largest reachable count per root is safe
   // even when several changed roots can reach the same attachments.
   std::uint64_t maxRoots = 1;
-  if (const auto *swap = std::get_if<SpatialSwapAnnealing>(&algorithm))
+  if (const auto *swap = std::get_if<SpatialSwapAnnealing>(algorithm))
     maxRoots = swap->allowThreeSwap ? 3 : 2;
-  if (const auto *unbinding =
-          std::get_if<SpatialUnbindingAnnealing>(&algorithm))
+  if (const auto *unbinding = std::get_if<SpatialUnbindingAnnealing>(algorithm))
     maxRoots = unbinding->maxUnbindings;
   std::uint64_t maxPorts = 0;
   std::vector<PnrIndex> components;
@@ -93,8 +93,9 @@ attachmentReleaseLimit(const FrozenSpatialPnrProblem &problem,
   const auto &ports = problem.ports();
   countReachable(ports.computeRealizationDemandOffsets(),
                  ports.computeRealizationDemands());
-  countReachable(ports.memoryRealizationDemandOffsets(),
-                 ports.memoryRealizationDemands());
+  if (algorithm)
+    countReachable(ports.memoryRealizationDemandOffsets(),
+                   ports.memoryRealizationDemands());
   const auto released = llvm::checkedMulUnsigned(maxRoots, maxPorts);
   return std::min<std::uint64_t>(attachments, released.value_or(attachments));
 }
@@ -105,15 +106,24 @@ std::optional<std::uint64_t> spatialAttachmentReconciliationScratchBound(
     const FrozenSpatialPnrProblem &problem) {
   const auto &search = problem.config().policy().search;
   const auto *options = search.spatialAnnealingOptions();
-  if (!options ||
-      (!search.annealingSearch().actionProposal.realizationBindingWeight &&
-       search.exactRepair.kind == ResolvedPnrExactRepairKind::Disabled))
+  if (!options)
+    return 0;
+  const bool realizationProposals =
+      search.annealingSearch().actionProposal.realizationBindingWeight != 0;
+  const auto transferDomains = problem.localTransfers().domains();
+  if (!realizationProposals &&
+      search.exactRepair.kind == ResolvedPnrExactRepairKind::Disabled &&
+      llvm::none_of(llvm::seq<PnrIndex>(0, transferDomains.size()),
+                    [&](PnrIndex net) {
+                      return spatialLocalTransferMayRelocate(problem, net);
+                    }))
     return 0;
   const auto &bindings = problem.bindingRelations();
   const auto &model = bindings.relations();
   return InitializerRelationSolver::releasedChoiceScratchBound(
       model, bindings.portDecisionOffset(), model.decisionCount(),
-      attachmentReleaseLimit(problem, options->algorithm),
+      attachmentReleaseLimit(problem, realizationProposals ? &options->algorithm
+                                                           : nullptr),
       search.initializer.assignmentAttemptLimitPerSeed,
       [](PnrIndex) { return true; });
 }
