@@ -444,8 +444,8 @@ void checkCorrectionEnvironmentRoots(
       "candidate");
 
   auto repaired = learned;
-  repaired.dse.spatialPnr.search.exactRepair = {
-      ResolvedPnrExactRepairKind::CpSat, 256, 1024};
+  repaired.dse.spatialPnr.search.exactRepair =
+      defaultResolvedConfig().dse.spatialPnr.search.exactRepair;
   const auto repairView = environmentView(repaired);
   const auto repairCounterpart = counterpartFor(annealingBase, repaired);
   const auto repairRef = correctionProblemRef(unconstrained, timing);
