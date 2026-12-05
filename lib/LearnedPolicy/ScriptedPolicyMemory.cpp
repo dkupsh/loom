@@ -142,6 +142,8 @@ ScriptedPolicyMemory::bound(CorrectionInferenceShape shape) const noexcept {
     work.tensors(2, nodes, feedForwardWidth); // GELU and its input
     projection(nodes, feedForwardWidth, width);
   }
+  work.tensors(1, nodes, width); // final node LayerNorm output
+  work.tensors(2, nodes);        // final node LayerNorm mean and rstd
   const auto pool = poolBlocks * (2 * width + 2);
   for (int pass = 0; pass != 3; ++pass) {
     work.tensors(4, nodes, width); // typed gathers and exchange updates
@@ -150,6 +152,8 @@ ScriptedPolicyMemory::bound(CorrectionInferenceShape shape) const noexcept {
   }
   projection(1, std::tuple_size_v<decltype(pnr::CorrectionObservation::global)>,
              width);
+  work.tensors(2, 1, pool + width); // context LayerNorm outputs in both heads
+  work.tensors(4, 1);               // context LayerNorm means and rstds
   work.tensors(3, anchors, anchorInputWidth);
   projection(anchors, anchorInputWidth, anchorHiddenWidth);
   work.tensors(2, anchors, anchorHiddenWidth);
@@ -158,8 +162,10 @@ ScriptedPolicyMemory::bound(CorrectionInferenceShape shape) const noexcept {
 
   work.tensors(10, domain);        // candidate column/index tensors and mask
   work.tensors(12, domain, width); // context, queries, keys, products and sums
+  work.tensors(2, domain, width);  // context query gather and combined query
   work.tensors(2, domain, pairInputWidth);
   projection(1, width, width);
+  projection(1, pool + width, width); // panel-padded context query
   projection(domain, width, width);
   projection(domain, width, hardwareHiddenWidth);
   work.tensors(2, domain, hardwareHiddenWidth);
