@@ -34,8 +34,16 @@ int compareUnsigned(const llvm::APInt &lhs, const llvm::APInt &rhs) {
   return ::fabric::comparePhysicalTagValues(lhs, rhs);
 }
 
-llvm::APInt canonicalUnsigned(const llvm::APInt &value) {
-  return value.zextOrTrunc(std::max(1u, value.getActiveBits()));
+SpatialTagColoringInterval
+encodableInterval(SpatialTagColoringIntervalView interval, unsigned width) {
+  if (!::fabric::isRepresentablePhysicalTagValue(width, interval.lower))
+    return {llvm::APInt(1, 1), llvm::APInt(1, 0)};
+  auto lower = ::fabric::canonicalPhysicalTagValue(interval.lower);
+  if (!::fabric::isRepresentablePhysicalTagValue(width, interval.upper))
+    return {std::move(lower), llvm::APInt::getMaxValue(width)};
+  auto upper = ::fabric::canonicalPhysicalTagValue(interval.upper);
+  --upper;
+  return {std::move(lower), ::fabric::canonicalPhysicalTagValue(upper)};
 }
 
 bool unsignedLess(const llvm::APInt &lhs, const llvm::APInt &rhs) {
@@ -43,8 +51,6 @@ bool unsignedLess(const llvm::APInt &lhs, const llvm::APInt &rhs) {
 }
 
 void normalizeValues(std::vector<llvm::APInt> &values) {
-  for (llvm::APInt &value : values)
-    value = canonicalUnsigned(value);
   llvm::sort(values, unsignedLess);
   values.erase(std::unique(values.begin(), values.end(),
                            [](const llvm::APInt &lhs, const llvm::APInt &rhs) {
@@ -53,13 +59,16 @@ void normalizeValues(std::vector<llvm::APInt> &values) {
                values.end());
 }
 
-llvm::Expected<llvm::APInt> nextUnsigned(const llvm::APInt &value) {
+llvm::Expected<bool> advanceUnsigned(llvm::APInt &value, unsigned width) {
   if (value.getBitWidth() == std::numeric_limits<unsigned>::max())
     return invalid("Physical Tag candidate width overflows");
-  llvm::APInt next =
-      value.isAllOnes() ? value.zext(value.getBitWidth() + 1) : value;
-  ++next;
-  return canonicalUnsigned(next);
+  if (value.isAllOnes()) {
+    if (value.getBitWidth() == width)
+      return false;
+    value = value.zext(value.getBitWidth() + 1);
+  }
+  ++value;
+  return true;
 }
 
 class DisjointSet final {
@@ -366,8 +375,11 @@ private:
       cache.domainOffsets.push_back(
           static_cast<PnrIndex>(cache.domains.size()));
       const auto localIntervals = intervals(vertex);
-      cache.intervals.insert(cache.intervals.end(), localIntervals.begin(),
-                             localIntervals.end());
+      cache.intervals.resize(cache.intervals.size() + localIntervals.size());
+      auto destination = cache.intervals.end() - localIntervals.size();
+      for (auto interval : localIntervals)
+        *destination++ =
+            encodableInterval(interval, problem_.vertices[vertex].tagWidthBits);
       cache.intervalOffsets.push_back(
           static_cast<PnrIndex>(cache.intervals.size()));
       if (domainConflict_)
@@ -466,7 +478,8 @@ private:
             problem_.vertexDomainOffsets[vertex]);
   }
 
-  llvm::ArrayRef<SpatialTagColoringInterval> intervals(PnrIndex vertex) const {
+  llvm::ArrayRef<SpatialTagColoringIntervalView>
+  intervals(PnrIndex vertex) const {
     return problem_.intervals.slice(problem_.vertexIntervalOffsets[vertex],
                                     problem_.vertexIntervalOffsets[vertex + 1] -
                                         problem_.vertexIntervalOffsets[vertex]);
@@ -476,18 +489,20 @@ private:
   allowedPrefix(PnrIndex vertex, std::size_t limit) const {
     std::vector<llvm::APInt> result;
     result.reserve(limit);
-    const auto appendRange = [&](llvm::APInt candidate,
+    const auto width = problem_.vertices[vertex].tagWidthBits;
+    const auto appendRange = [&](const llvm::APInt &lower,
                                  const llvm::APInt *upper) -> llvm::Error {
-      candidate = canonicalUnsigned(candidate);
+      if (!::fabric::isRepresentablePhysicalTagValue(width, lower))
+        return llvm::Error::success();
+      auto candidate = ::fabric::canonicalPhysicalTagValue(lower);
       while (result.size() != limit &&
-             (!upper || compareUnsigned(candidate, *upper) < 0) &&
-             ::fabric::isRepresentablePhysicalTagValue(
-                 problem_.vertices[vertex].tagWidthBits, candidate)) {
+             (!upper || compareUnsigned(candidate, *upper) < 0)) {
         result.push_back(candidate);
-        auto next = nextUnsigned(candidate);
+        auto next = advanceUnsigned(candidate, width);
         if (!next)
           return next.takeError();
-        candidate = std::move(*next);
+        if (!*next)
+          break;
       }
       return llvm::Error::success();
     };
@@ -496,7 +511,8 @@ private:
         return std::move(error);
     } else {
       for (const auto &interval : intervals(vertex)) {
-        if (llvm::Error error = appendRange(interval.lower, &interval.upper))
+        if (llvm::Error error =
+                appendRange(interval.lower, &interval.upper.get()))
           return std::move(error);
         if (result.size() == limit)
           break;
@@ -682,12 +698,13 @@ private:
   chooseHeuristicValue(PnrIndex vertex) const {
     std::optional<llvm::APInt> best;
     std::uint64_t bestCost = std::numeric_limits<std::uint64_t>::max();
-    const auto considerRange = [&](llvm::APInt candidate,
+    const auto width = problem_.vertices[vertex].tagWidthBits;
+    const auto considerRange = [&](const llvm::APInt &lower,
                                    const llvm::APInt *upper) -> llvm::Error {
-      candidate = canonicalUnsigned(candidate);
-      while ((!upper || compareUnsigned(candidate, *upper) < 0) &&
-             ::fabric::isRepresentablePhysicalTagValue(
-                 problem_.vertices[vertex].tagWidthBits, candidate)) {
+      if (!::fabric::isRepresentablePhysicalTagValue(width, lower))
+        return llvm::Error::success();
+      auto candidate = ::fabric::canonicalPhysicalTagValue(lower);
+      while (!upper || compareUnsigned(candidate, *upper) < 0) {
         const std::uint64_t cost = conflictCost(vertex, candidate);
         if (cost < bestCost) {
           best = candidate;
@@ -695,10 +712,11 @@ private:
           if (cost == 0)
             return llvm::Error::success();
         }
-        auto next = nextUnsigned(candidate);
+        auto next = advanceUnsigned(candidate, width);
         if (!next)
           return next.takeError();
-        candidate = std::move(*next);
+        if (!*next)
+          break;
       }
       return llvm::Error::success();
     };
@@ -707,7 +725,8 @@ private:
         return std::move(error);
     } else {
       for (const auto &interval : intervals(vertex)) {
-        if (llvm::Error error = considerRange(interval.lower, &interval.upper))
+        if (llvm::Error error =
+                considerRange(interval.lower, &interval.upper.get()))
           return std::move(error);
         if (bestCost == 0)
           break;

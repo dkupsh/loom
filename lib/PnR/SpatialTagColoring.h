@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <tuple>
 #include <vector>
@@ -29,13 +30,21 @@ struct SpatialTagColoringVertex final {
   }
 };
 
+struct SpatialTagColoringIntervalView final {
+  std::reference_wrapper<const llvm::APInt> lower;
+  std::reference_wrapper<const llvm::APInt> upper;
+};
+
+// Inclusive encodable bounds. The empty intersection is represented by [1, 0].
 struct SpatialTagColoringInterval final {
   llvm::APInt lower;
   llvm::APInt upper;
 
   friend bool operator==(const SpatialTagColoringInterval &lhs,
                          const SpatialTagColoringInterval &rhs) {
-    return lhs.lower == rhs.lower && lhs.upper == rhs.upper;
+    return lhs.lower.getBitWidth() == rhs.lower.getBitWidth() &&
+           lhs.upper.getBitWidth() == rhs.upper.getBitWidth() &&
+           lhs.lower == rhs.lower && lhs.upper == rhs.upper;
   }
 };
 
@@ -100,7 +109,7 @@ struct SpatialTagColoringProblemView final {
   llvm::ArrayRef<PnrIndex> vertexDomainOffsets;
   llvm::ArrayRef<PnrIndex> vertexDomains;
   llvm::ArrayRef<PnrIndex> vertexIntervalOffsets;
-  llvm::ArrayRef<SpatialTagColoringInterval> intervals;
+  llvm::ArrayRef<SpatialTagColoringIntervalView> intervals;
   PnrIndex domainCount = 0;
   llvm::ArrayRef<PnrIndex> vertexConflictOffsets;
   llvm::ArrayRef<PnrIndex> vertexConflicts;

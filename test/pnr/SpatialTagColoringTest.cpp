@@ -36,7 +36,7 @@ struct OwnedProblem final {
   std::vector<loom::pnr::PnrIndex> domainOffsets;
   std::vector<loom::pnr::PnrIndex> domains;
   std::vector<loom::pnr::PnrIndex> intervalOffsets;
-  std::vector<loom::pnr::detail::SpatialTagColoringInterval> intervals;
+  std::vector<loom::pnr::detail::SpatialTagColoringIntervalView> intervals;
   loom::pnr::PnrIndex domainCount = 0;
 
   loom::pnr::detail::SpatialTagColoringProblemView view() const {
@@ -186,6 +186,36 @@ void emptyRestrictionRemainsUnassigned() {
           "empty allowed set was not retained as TagUnassigned");
 }
 
+void wideRestrictionsKeepOnlyEncodableCacheBounds() {
+  OwnedProblem problem = makeProblem(2, 6, {{}, {}}, 0);
+  for (auto &vertex : problem.vertices)
+    vertex.restricted = true;
+  const auto wide = llvm::APInt::getOneBitSet(8388608, 8388607);
+  const llvm::APInt paddedMinimum(8388608, 63);
+  const auto pastWide = wide + 1;
+  problem.intervals = {{paddedMinimum, wide}, {wide, pastWide}};
+  problem.intervalOffsets = {0, 1, 2};
+
+  const auto identities = makeIdentities({0, 1});
+  const auto result = take(loom::pnr::detail::colorSpatialTagInterference(
+      problem.view(), identities));
+  require(value(result.values[0]) == 63 && !result.values[1] &&
+              result.unassignedCount == 1,
+          "wide restrictions changed the encodable palette");
+  require(result.cache.components.size() == 2,
+          "wide restriction test did not retain both components");
+  for (const auto &component : result.cache.components)
+    require(component.intervals.size() == 1 &&
+                component.intervals[0].lower.getBitWidth() <= 6 &&
+                component.intervals[0].upper.getBitWidth() <= 6,
+            "coloring cache copied an interval beyond its tag width");
+  const auto replay = take(loom::pnr::detail::colorSpatialTagInterference(
+      problem.view(), identities, &result.cache));
+  require(replay.recomputedIdentities.empty() &&
+              replay.values == result.values,
+          "wide restrictions changed cache replay");
+}
+
 void cachedColoringSurvivesFlattenedOrdinalChanges() {
   const OwnedProblem empty = makeProblem(0, 2, {}, 0);
   const auto emptyInitial =
@@ -308,6 +338,7 @@ int main() {
   largeColoringMinimizesUnavoidableConflict();
   explicitInterferencePermitsPackedDomainReuse();
   emptyRestrictionRemainsUnassigned();
+  wideRestrictionsKeepOnlyEncodableCacheBounds();
   cachedColoringSurvivesFlattenedOrdinalChanges();
   llvm::outs() << "spatial tag coloring tests passed\n";
   return EXIT_SUCCESS;

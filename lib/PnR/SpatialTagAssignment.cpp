@@ -101,13 +101,16 @@ bool containsValue(llvm::ArrayRef<llvm::APInt> values,
   return found != values.end() && compareUnsigned(*found, value) == 0;
 }
 
-llvm::Expected<llvm::APInt> nextUnsigned(const llvm::APInt &value) {
+llvm::Expected<bool> advanceUnsigned(llvm::APInt &value, unsigned width) {
   if (value.getBitWidth() == std::numeric_limits<unsigned>::max())
     return invalid("Physical Tag candidate width overflows");
-  llvm::APInt next =
-      value.isAllOnes() ? value.zext(value.getBitWidth() + 1) : value;
-  ++next;
-  return ::fabric::canonicalPhysicalTagValue(next);
+  if (value.isAllOnes()) {
+    if (value.getBitWidth() == width)
+      return false;
+    value = value.zext(value.getBitWidth() + 1);
+  }
+  ++value;
+  return true;
 }
 
 bool isFree(llvm::ArrayRef<PnrIndex> domains, const llvm::APInt &value,
@@ -135,35 +138,32 @@ chooseValue(std::uint32_t tagWidthBits, llvm::ArrayRef<PnrIndex> domains,
             llvm::ArrayRef<TagDomainOccupancy> occupancy) {
   std::optional<llvm::APInt> bestAllowed;
   std::uint64_t bestCost = std::numeric_limits<std::uint64_t>::max();
-  const auto considerRange = [&](llvm::APInt candidate,
+  const auto considerRange = [&](const llvm::APInt &lower,
                                  const llvm::APInt *upper)
       -> llvm::Expected<std::optional<llvm::APInt>> {
-    candidate = ::fabric::canonicalPhysicalTagValue(candidate);
-    while ((!upper || compareUnsigned(candidate, *upper) < 0) &&
-           ::fabric::isRepresentablePhysicalTagValue(tagWidthBits, candidate)) {
-      if (containsValue(forbidden, candidate)) {
-        auto next = nextUnsigned(candidate);
-        if (!next)
-          return next.takeError();
-        candidate = std::move(*next);
-        continue;
+    llvm::APInt candidate = ::fabric::canonicalPhysicalTagValue(lower);
+    while (!upper || compareUnsigned(candidate, *upper) < 0) {
+      if (!containsValue(forbidden, candidate)) {
+        const std::uint64_t cost = conflictCost(domains, candidate, occupancy);
+        if (cost < bestCost) {
+          bestAllowed = candidate;
+          bestCost = cost;
+        }
+        if (cost == 0)
+          return std::optional<llvm::APInt>(std::move(candidate));
       }
-      const std::uint64_t cost = conflictCost(domains, candidate, occupancy);
-      if (cost < bestCost) {
-        bestAllowed = candidate;
-        bestCost = cost;
-      }
-      if (cost == 0)
-        return std::optional<llvm::APInt>(std::move(candidate));
-      auto next = nextUnsigned(candidate);
+      auto next = advanceUnsigned(candidate, tagWidthBits);
       if (!next)
         return next.takeError();
-      candidate = std::move(*next);
+      if (!*next)
+        break;
     }
     return std::optional<llvm::APInt>();
   };
 
   if (!restriction) {
+    if (tagWidthBits == 0)
+      return std::nullopt;
     auto selected = considerRange(llvm::APInt(1, 0), nullptr);
     if (!selected)
       return selected.takeError();
@@ -177,14 +177,14 @@ chooseValue(std::uint32_t tagWidthBits, llvm::ArrayRef<PnrIndex> domains,
         std::get_if<SpatialConstraintUnsignedInterval>(&domainValue);
     if (!interval)
       return invalid("tag restriction contains a non-interval value");
+    if (!::fabric::isRepresentablePhysicalTagValue(tagWidthBits,
+                                                   interval->lower))
+      break;
     auto selected = considerRange(interval->lower, &interval->upper);
     if (!selected)
       return selected.takeError();
     if (*selected)
       return std::move(*selected);
-    if (!::fabric::isRepresentablePhysicalTagValue(tagWidthBits,
-                                                   interval->lower))
-      break;
   }
   return std::move(bestAllowed);
 }
@@ -559,11 +559,11 @@ struct TagAssignmentPreservationView final {
   llvm::ArrayRef<std::optional<llvm::APInt>> values;
 };
 
-std::optional<llvm::APInt>
+const llvm::APInt *
 preservedValue(std::optional<TagAssignmentPreservationView> oldNet,
                const SpatialTagContinuitySegment &segment) {
   if (!oldNet)
-    return std::nullopt;
+    return nullptr;
   const auto oldSegments = oldNet->segments;
   const auto found =
       llvm::lower_bound(oldSegments, segment,
@@ -574,11 +574,11 @@ preservedValue(std::optional<TagAssignmentPreservationView> oldNet,
                         });
   if (found == oldSegments.end() || found->originKind != segment.originKind ||
       found->origin != segment.origin)
-    return std::nullopt;
+    return nullptr;
   const auto index = static_cast<std::size_t>(found - oldSegments.begin());
-  if (index >= oldNet->values.size())
-    return std::nullopt;
-  return oldNet->values[index];
+  if (index >= oldNet->values.size() || !oldNet->values[index])
+    return nullptr;
+  return &*oldNet->values[index];
 }
 
 llvm::Error buildNet(TagStateStorage &storage, PnrIndex logicalNet,
@@ -727,21 +727,20 @@ llvm::Error buildNet(TagStateStorage &storage, PnrIndex logicalNet,
         result.continuity.segments()[ordinal];
     const auto domains =
         ::loom::pnr::detail::tagSegmentDomains(result, ordinal);
-    std::optional<llvm::APInt> selected = preservedValue(oldNet, segment);
-    if (selected && (!::fabric::isRepresentablePhysicalTagValue(
-                         segment.tagWidthBits, *selected) ||
-                     !valueAllowed(*selected, restriction) ||
-                     containsValue(forbiddenValues, *selected) ||
-                     !isFree(domains, *selected, storage.occupancy)))
-      selected.reset();
-    if (!selected) {
+    const llvm::APInt *preserved = preservedValue(oldNet, segment);
+    if (preserved && ::fabric::isRepresentablePhysicalTagValue(
+                         segment.tagWidthBits, *preserved) &&
+        valueAllowed(*preserved, restriction) &&
+        !containsValue(forbiddenValues, *preserved) &&
+        isFree(domains, *preserved, storage.occupancy)) {
+      result.values[ordinal] = ::fabric::canonicalPhysicalTagValue(*preserved);
+    } else {
       auto chosen = chooseValue(segment.tagWidthBits, domains, restriction,
                                 forbiddenValues, storage.occupancy);
       if (!chosen)
         return chosen.takeError();
-      selected = std::move(*chosen);
+      result.values[ordinal] = std::move(*chosen);
     }
-    result.values[ordinal] = std::move(selected);
     if (llvm::Error error = addSegmentState(storage, logicalNet, ordinal,
                                             domains, result.values[ordinal]))
       return error;
@@ -865,7 +864,7 @@ deriveIndependentColoring(
   std::vector<PnrIndex> domainOffsets;
   std::vector<PnrIndex> domains;
   std::vector<PnrIndex> intervalOffsets;
-  std::vector<::loom::pnr::detail::SpatialTagColoringInterval> intervals;
+  std::vector<::loom::pnr::detail::SpatialTagColoringIntervalView> intervals;
   domainOffsets.push_back(0);
   intervalOffsets.push_back(0);
   const auto logicalNets = storage.problem->transfers().logicalNets();
@@ -877,7 +876,8 @@ deriveIndependentColoring(
     const TagNetState &net = storage.nets[logicalNet];
     const auto restriction = tagConstraints.restrictedDomain(
         SpatialConstraintSubject{logicalNets[logicalNet].producer});
-    std::vector<::loom::pnr::detail::SpatialTagColoringInterval> localIntervals;
+    std::vector<::loom::pnr::detail::SpatialTagColoringIntervalView>
+        localIntervals;
     if (restriction)
       for (const SpatialConstraintDomainValue &value : *restriction) {
         const auto *interval =

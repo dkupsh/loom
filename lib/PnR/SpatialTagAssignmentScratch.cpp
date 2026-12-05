@@ -348,40 +348,32 @@ loom::pnr::detail::spatialTagVerificationScratchBound(
 
 namespace {
 
-// Independent coloring flattens each net's frozen restriction into an
-// interval row for each of its vertices. Cache components copy those rows.
+// Independent coloring flattens views of each net's frozen restriction for
+// every vertex. Cache components own only the encodable bounds.
 std::optional<std::uint64_t> boundTagColoringIntervals(
     const FrozenSpatialPnrProblem &problem,
-    llvm::ArrayRef<std::uint64_t> origins, std::uint64_t vertices) {
+    llvm::ArrayRef<std::uint64_t> origins, std::uint64_t vertices,
+    std::uint64_t tagBytes) {
   const auto &restrictions = problem.constraints().shard(
       ::mapping::SpatialConstraintProjection::NetAssignedTagValues);
+  const auto intervalBytes =
+      sizeof(detail::SpatialTagColoringInterval) + 2 * tagBytes;
   std::uint64_t bytes = 0;
   for (auto [net, originCount] :
        llvm::zip_equal(problem.transfers().logicalNets(), origins)) {
-    if (originCount == 0)
-      continue;
     const auto restriction = restrictions.restrictedDomain(
         ::loom::mapping::SpatialConstraintSubject{net.producer});
     if (!restriction)
       continue;
-    for (const auto &value : *restriction) {
-      const auto *interval =
-          std::get_if<::loom::mapping::SpatialConstraintUnsignedInterval>(
-              &value);
-      if (!interval)
-        continue;
-      const auto words = llvm::divideCeil(interval->lower.getBitWidth(), 64) +
-                         llvm::divideCeil(interval->upper.getBitWidth(), 64);
-      const auto rowBytes = llvm::checkedMulUnsigned(
-          std::min(originCount, vertices),
-          sizeof(detail::SpatialTagColoringInterval) +
-              words * sizeof(std::uint64_t));
-      const auto total =
-          rowBytes ? llvm::checkedAddUnsigned(bytes, *rowBytes) : std::nullopt;
-      if (!total)
-        return std::nullopt;
-      bytes = *total;
-    }
+    const auto rows = llvm::checkedMulUnsigned<std::uint64_t>(
+        std::min(originCount, vertices), restriction->size());
+    const auto rowBytes =
+        rows ? llvm::checkedMulUnsigned(*rows, intervalBytes) : std::nullopt;
+    const auto total =
+        rowBytes ? llvm::checkedAddUnsigned(bytes, *rowBytes) : std::nullopt;
+    if (!total)
+      return std::nullopt;
+    bytes = *total;
   }
   return bytes;
 }
@@ -489,7 +481,7 @@ boundTentativeTagStorage(const FrozenSpatialPnrProblem &problem,
     charge(incidences, 8 * index);
     charge(domains, sizeof(std::vector<PnrIndex>));
     charge(boundExactTagColoringCandidates(vertices, tagBytes), 1);
-    charge(boundTagColoringIntervals(problem, origins, vertices), 6);
+    charge(boundTagColoringIntervals(problem, origins, vertices, tagBytes), 6);
   }
   if (!bytes)
     return std::nullopt;
@@ -581,8 +573,9 @@ loom::pnr::detail::spatialTagUpdateStorageBound(
                                         projection->projection,
                                         projection->summaries};
   const auto coloringIntervals =
-      colorsIndependently ? boundTagColoringIntervals(problem, origins, vertices)
-                          : std::optional<std::uint64_t>(0);
+      colorsIndependently
+          ? boundTagColoringIntervals(problem, origins, vertices, tagBytes)
+          : std::optional<std::uint64_t>(0);
   const auto exactCandidates =
       colorsIndependently ? boundExactTagColoringCandidates(vertices, tagBytes)
                           : std::optional<std::uint64_t>(0);

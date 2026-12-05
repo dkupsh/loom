@@ -34,13 +34,16 @@ bool unsignedLess(const llvm::APInt &lhs, const llvm::APInt &rhs) {
   return compareUnsigned(lhs, rhs) < 0;
 }
 
-llvm::Expected<llvm::APInt> nextUnsigned(const llvm::APInt &value) {
+llvm::Expected<bool> advanceUnsigned(llvm::APInt &value, unsigned width) {
   if (value.getBitWidth() == std::numeric_limits<unsigned>::max())
     return invalid("Physical Tag alternative width overflows");
-  llvm::APInt next =
-      value.isAllOnes() ? value.zext(value.getBitWidth() + 1) : value;
-  ++next;
-  return ::fabric::canonicalPhysicalTagValue(next);
+  if (value.isAllOnes()) {
+    if (value.getBitWidth() == width)
+      return false;
+    value = value.zext(value.getBitWidth() + 1);
+  }
+  ++value;
+  return true;
 }
 
 bool valueAllowed(
@@ -82,16 +85,15 @@ llvm::Expected<std::vector<llvm::APInt>> enumerateTagAlternatives(
                                                          nets[literal.logicalNet]
                                                              .producer});
   std::vector<llvm::APInt> alternatives;
-  const auto remember = [&](llvm::APInt value) {
-    value = ::fabric::canonicalPhysicalTagValue(value);
-    if (compareUnsigned(value, *literal.tagValue) == 0 ||
-        !::fabric::isRepresentablePhysicalTagValue(width, value) ||
+  const auto remember = [&](const llvm::APInt &value) {
+    if (!::fabric::isRepresentablePhysicalTagValue(width, value) ||
+        compareUnsigned(value, *literal.tagValue) == 0 ||
         !valueAllowed(value, restriction) ||
         llvm::any_of(domains, [&](PnrIndex domain) {
           return candidate.tagDomainValueConflicts(domain, value);
         }))
       return;
-    alternatives.push_back(std::move(value));
+    alternatives.push_back(::fabric::canonicalPhysicalTagValue(value));
   };
 
   std::uint64_t segmentCount = 0;
@@ -110,18 +112,20 @@ llvm::Expected<std::vector<llvm::APInt>> enumerateTagAlternatives(
           ? std::numeric_limits<std::uint64_t>::max()
           : segmentCount + 2;
   std::uint64_t probes = 0;
-  const auto probeRange = [&](llvm::APInt value, const llvm::APInt *upper)
+  const auto probeRange = [&](const llvm::APInt &lower, const llvm::APInt *upper)
       -> llvm::Error {
-    value = ::fabric::canonicalPhysicalTagValue(value);
+    if (!::fabric::isRepresentablePhysicalTagValue(width, lower))
+      return llvm::Error::success();
+    auto value = ::fabric::canonicalPhysicalTagValue(lower);
     while (probes < probeLimit &&
-           (!upper || compareUnsigned(value, *upper) < 0) &&
-           ::fabric::isRepresentablePhysicalTagValue(width, value)) {
+           (!upper || compareUnsigned(value, *upper) < 0)) {
       remember(value);
       ++probes;
-      auto next = nextUnsigned(value);
+      auto next = advanceUnsigned(value, width);
       if (!next)
         return next.takeError();
-      value = std::move(*next);
+      if (!*next)
+        break;
     }
     return llvm::Error::success();
   };
