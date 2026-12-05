@@ -183,14 +183,23 @@ void addSelections(ByteBound &bytes, const FrozenSpatialPnrProblem &p,
 
 enum class RouteStorage { Snapshot, FullPaths };
 
+// The correction admission envelope predates compact branch attachments.
+struct LegacyCorrectionSinkPath final {
+  PnrIndex logicalNet;
+  PnrIndex sink;
+  PnrIndex endpoint;
+  std::size_t pathOffset;
+  std::size_t pathLength;
+};
+
 llvm::Expected<std::uint64_t>
 boundRouteStorage(const FrozenSpatialPnrProblem &p, const Dimensions &d,
                   RouteStorage layout) {
   ByteBound payload;
   addSelections(payload, p, d);
   payload.add(sizeof(PnrIndex), {d.nets});
-  payload.add(sizeof(SpatialCandidateSnapshot::SinkPath), {d.sinks});
   if (layout == RouteStorage::Snapshot) {
+    payload.add(sizeof(SpatialCandidateSnapshot::SinkPath), {d.sinks});
     // There is at most one incoming arc for each non-root endpoint in a
     // tree with a sink. Capture reserves this column once from the live trees.
     const auto trees = std::min(d.nets, d.sinks);
@@ -199,6 +208,7 @@ boundRouteStorage(const FrozenSpatialPnrProblem &p, const Dimensions &d,
     // One temporary endpoint mark per frozen endpoint during capture.
     payload.add(sizeof(PnrIndex), {d.endpoints});
   } else {
+    payload.add(sizeof(LegacyCorrectionSinkPath), {d.sinks});
     payload.add(sizeof(PnrIndex), {d.sinks, d.endpoints});
   }
   payload.add(sizeof(std::size_t), {d.nets + 1});
