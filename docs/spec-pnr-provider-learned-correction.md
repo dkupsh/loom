@@ -8,9 +8,10 @@ contract in [Place And Route](spec-pnr.md).
 It reuses every stage of the
 [Builtin Mapping PnR Replay Profile](spec-pnr-provider-builtin.md) except the
 slot search of a Spatial restart slot. In that search, a learned policy
-starts from an empty mapping and binds one realization at a time, whether it
-is unbound or already bound. One action space and one loop both build the
-mapping and correct it, so construction mistakes are fixed by later steps.
+binds one realization at a time, whether it is unbound or already bound,
+from the cold or admitted carried start defined in [Restart Slot](#restart-slot).
+One action space and one loop both build the mapping and correct it, so
+construction mistakes are fixed by later steps.
 The run must end with every realization bound.
 
 This document does not redefine Mapping legality, Fabric semantics,
@@ -80,7 +81,7 @@ The resolver emits every value explicitly. Under this stage, the Spatial
 invocation takes exactly one more exact input, as
 [Spatial PnR](spec-pnr.md#spatial-pnr) defines: a policy bundle `P` for
 inference, or a decision trace `Q` for replay. This descriptor accepts exactly
-the Mapping-provider-policy contract `("loom.pnr.correction_policy", 2.0, 0)`
+the Mapping-provider-policy contract `("loom.pnr.correction_policy", 3.0, 0)`
 for `P`.
 
 Bundle cardinality and this descriptor's contract acceptance are checked
@@ -123,13 +124,30 @@ ordinal reduction, worker allocation, publication caps, and interruption
 rules. Each slot executes:
 
 ```text
-empty start
+cold or carried start
   -> learned correction
   -> incumbent handoff
   -> bounded repair/global-closure loop
   -> route lengthening
   -> candidate invariant verification
 ```
+
+The profile uses an admitted
+[carried start](spec-pnr.md#in-process-invocation-controls) in place of the
+cold start. The Spatial owner restores the partial candidate through
+candidate capture. The ordinary partial-state rules still govern unbound
+realizations, dependent decisions, and ready routes. The restored state then
+receives the [cold start state](#partial-candidate-states)'s initialization
+for what the carry leaves open: each still-unbound realization whose frozen
+domain has exactly one value is bound in canonical realization order, and
+every ready obligation that no binding has routed is routed, with the
+ordinary charges. If one of those bindings is refused, its probe rolls
+back, or a ready route fails without being retainable, the carried start
+is a rejected preference with its typed disposition under
+[Place And Route](spec-pnr.md#in-process-invocation-controls),
+and the slot runs from the cold start state under the same invocation
+constraints and remaining work cap. An empty carry thus initializes exactly
+as the cold start state does.
 
 The stages after handoff are the builtin stages under the same `C`, with
 exact repair's restart-keyed stream. Restart zero accepts no transferred
@@ -161,22 +179,22 @@ profile requires the Spatial owner to support partial states as follows:
   endpoint is a bound realization or a graph boundary. An obligation whose
   endpoints are all graph boundaries, such as one from a graph's start
   boundary straight to its completion frontier, is ready from the start,
-  even on a net whose other sinks are pending. After its fixed bindings, the
-  start state routes every ready obligation that no binding has routed, in
-  canonical net and then sink order, through the ordinary routing action
-  over each net's ready sink subset and its dependency closure, with the
-  ordinary charges.
-* A retainable routing failure, at the start state or in a binding's probe,
-  is a route the router could not find within its ordinary bounds. It leaves
-  its obligation an `UnroutedObligation` only when `C` admits that violation
-  as temporary. Otherwise the start state's failure ends the slot before
-  correction as `UnplacedRealizations`, reaching a semantic limit exactly
-  when the failure is `WorkLimit`, as for a start-state binding, and a
-  probe's failure rolls the step back as `IntrinsicInvalid` or `WorkLimit`,
-  by the router's failure kind. An interruption
-  or internal error during routing is never retainable; it follows
-  [Transition](#transition) and the interruption rules of
-  [Work Units](#work-units) unchanged.
+  even on a net whose other sinks are pending. After the fixed bindings,
+  both cold and carried initialization route every ready obligation that
+  no binding has routed, in canonical net and then sink order, through the
+  ordinary routing action over each net's ready sink subset and its
+  dependency closure, with the ordinary charges.
+* If the router cannot find a route within its ordinary bounds, it leaves
+  the obligation an `UnroutedObligation` only when `C` admits that violation
+  as temporary. A non-retainable failure rolls back a binding probe as
+  `IntrinsicInvalid` or `WorkLimit`, according to the router's failure kind.
+  In the ready-route pass, a non-retainable failure from the cold start
+  state ends the slot before correction as `UnplacedRealizations`,
+  reaching a semantic limit exactly when the failure is `WorkLimit`.
+  The corresponding failure during carried initialization takes the
+  fallback in [Restart Slot](#restart-slot). Routing interruptions and
+  internal errors propagate under [Transition](#transition) and
+  [Work Units](#work-units).
 * **Unbinding** is an owner-typed mutation of one realization. It removes the
   binding and releases its dependency closure, and it composes with binding
   actions in one batch.
@@ -208,12 +226,12 @@ correction quantity, not an objective violation kind.
 A partial state is never an incumbent, never handed to repair, and never
 published.
 
-The **start state** binds every realization whose frozen domain has exactly
-one value, in canonical realization order through the executor, and leaves
-every other realization unbound. When one of those bindings is refused,
+The **cold start state** binds every realization whose frozen domain has
+exactly one value, in canonical realization order through the executor, and
+leaves every other realization unbound. When one of those bindings is refused,
 including through a root relation check of
 [Correction Choices](#correction-choices), or its probe rolls back as
-`IntrinsicInvalid` or `WorkLimit`, no later start-state binding is attempted,
+`IntrinsicInvalid` or `WorkLimit`, no later cold start binding is attempted,
 the realization stays unbound, and the slot
 ends before correction as the typed incomplete slot result
 `UnplacedRealizations` of [Incumbent Handoff](#incumbent-handoff). It keeps
@@ -315,14 +333,13 @@ clauses, are checked on each binding's complete transaction overlay:
   logical memory root, is complete when every binding it aggregates and
   their dependent selections are resolved, as its projection owner defines.
 
-These checks apply to every binding, including the start state's bindings
-and the environment's root construction, not only to correction steps. The
-start state's routing pass checks clauses like a binding probe; a clause
-rollback there ends the slot before correction as `UnplacedRealizations`,
-reaching a semantic limit exactly for a route relation's `WorkLimit`, as for
-a start-state binding. A
-binding outside a correction step has no Exchange or displacement: when its
-value lacks room, it is refused before the probe.
+These checks apply to every binding, including cold and carried
+initialization and the environment's root construction. Both initialization
+routing passes check clauses like a binding probe. A clause rollback
+follows the corresponding ready-route failure rule in
+[Partial Candidate States](#partial-candidate-states). A binding outside a
+correction step has no Exchange or displacement. When its value lacks room,
+the executor refuses it before the probe.
 Exact `K` admission of the finalized Mapping is unchanged.
 
 Correction never adds a value to `D_s(a)`.
@@ -438,9 +455,14 @@ publication finalization. The invocation reducer owns slot stop
 classification after finalization and prefix closure, including
 interruption during a pending finalization.
 
-Every inference invocation that passes Input Admission publishes its slots'
-traces as one `SpatialCorrectionTrace` Artifact with its terminal outcome,
-whatever the outcome class and whether or not it retained a candidate. An
+An in-process inference invocation inside
+[Hardware Search](spec-dse-hardware-search.md) publishes no
+`SpatialCorrectionTrace`. It returns its ordinary unpublished candidate
+result and accounting.
+
+Every publishing inference invocation that passes Input Admission publishes
+its slots' traces as one `SpatialCorrectionTrace` Artifact with its terminal
+outcome, whatever the outcome class and whether or not it retained a candidate. An
 invocation that ends before executing any restart slot, such as one whose
 problem fails the observation's static checks or has a whole-domain freeze
 proof, publishes a trace with no slots. The pre-restart checks run in one
@@ -683,9 +705,9 @@ a learned slot states its two facts as follows:
 * It **prepared a seed** exactly when correction handed a complete state off.
 * It **reached a semantic limit** when it ended as `UnplacedRealizations`
   after a correction ending, which exhausts the configured correction work,
-  or when a start-state probe returned `WorkLimit`. A start-state refusal or
-  `IntrinsicInvalid` rollback reaches none. A correction ending followed by a
-  handoff is completed configured work, not a semantic limit; the restart
+  or when cold initialization ends the slot with `WorkLimit`. A cold binding
+  refusal or `IntrinsicInvalid` rollback reaches none. A correction ending
+  followed by a handoff counts as completed configured work. The restart
   tail then reports its own limits as in the builtin.
 
 When the handoff is the best feasible incumbent, the provider then performs

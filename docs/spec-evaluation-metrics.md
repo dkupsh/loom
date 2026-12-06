@@ -8,13 +8,13 @@ artifact or report schema.
 
 ## Ownership
 
-The exact Evaluation registry schema 3.2 owns every `MetricKind`,
-`FindingKind`, `EvaluationConditionKind`, case, model, scope-form, and related
-registry ordinal. Its typed Metric and Finding registries are the semantic
-source of truth for compilation analysis, Mapping guidance, simulation, RTL
-and EDA models, training, calibration, and user-facing projections. Query and
-Artifact-root wire schemas remain separate owners and do not renumber these
-registry domains.
+The [Evaluation registry](spec-dse-feedback.md#cross-stack-subject-profiles)
+owns every `MetricKind`, `FindingKind`, `EvaluationConditionKind`, case,
+model, scope-form, and related registry ordinal. Its typed Metric and
+Finding registries are the semantic source of truth for compilation
+analysis, Mapping guidance, simulation, RTL and EDA models, training,
+calibration, and user-facing projections. Query and Artifact-root wire
+schemas remain separate owners and do not renumber these registry domains.
 
 A model descriptor declares which registered queries it supports. It does not
 copy their definitions. A DSE policy selects objectives, thresholds, weights,
@@ -250,9 +250,8 @@ admission and Evidence validation use this one domain value; a model cannot add
 a private bound check or widen it. The five prediction-error kinds use
 `ClosedDecimalInterval[0,2]`.
 
-Every registered MetricKind has a nonempty scope-form table. Evaluation
-registry 3.2 gives each metric one owner-defined form at
-`ScopeFormRef(0)`:
+Every registered MetricKind has a nonempty scope-form table. The registry
+gives each metric one owner-defined form at `ScopeFormRef(0)`:
 
 ```text
 CycleCount            form 0: WholeExactCase
@@ -278,10 +277,10 @@ locally. A later clock-domain-specific form uses an exact target pattern rather
 than changing form 0. An empty scope-form table, an unknown form ordinal, or a
 model capability naming a form not owned by the MetricKind is invalid.
 
-The Evaluation registry 3.2 requirements are exact: `CycleCount` form 0 and
-`ClockPeriod` form 0 use `ExactCaseUniqueReferenceCycle`; every other form 0
-uses `NotRequired`. These descriptor fields, not duplicated switches in model
-registration or Request validation, control admissibility.
+`CycleCount` form 0 and `ClockPeriod` form 0 use
+`ExactCaseUniqueReferenceCycle`. Every other form 0 uses `NotRequired`.
+These descriptor fields control admissibility during model registration
+and Request validation.
 
 The initial physical metric semantics and canonical units are:
 
@@ -437,8 +436,7 @@ concrete witness instance remains owned by the referenced
 their Finding-registry-owned inline occurrence codecs and have no terminal
 witness codec.
 
-Evaluation registry 3.2 retains finding ordinal `0` for
-`functional_mismatch`. Its only
+The registry assigns finding ordinal `0` to `functional_mismatch`. Its only
 scope form is `WholeExactCase`, and its occurrence schema is
 `evaluation.functional_mismatch.1.0`. The occurrence is a zero-field typed
 singleton. `Present` contains exactly that one occurrence when two exact
@@ -450,7 +448,7 @@ diagnostic string. A comparison that cannot establish the required relation
 uses the existing `NotApplicable` or non-Completed outcome rather than
 reporting a mismatch.
 
-Evaluation registry 3.2 declares finding ordinal `1` for `cgra_closed_wait`.
+The registry assigns finding ordinal `1` to `cgra_closed_wait`.
 Its only scope form is `WholeExactCase`; its occurrence codec is the
 Simulation-owned `loom.terminal_witness_ref 1.0`, and its terminal-witness
 schema is `loom.cgra_closed_wait_certificate 1.1`. The witness owns the exact
@@ -574,7 +572,7 @@ For a Base pattern stored by a case signature, the pattern's exact
 patterns retain the explicit signature because their registry owners can serve
 more than one case.
 
-Evaluation registry 3.2 has these condition kinds:
+The registry defines the following condition kinds.
 
 ```text
 ProcessCorner {
@@ -649,10 +647,10 @@ must prove that its model accepts the selected payload kind, window, coverage,
 and exact source-to-target lineage. Missing targets in a partial summary are
 unknown and cannot be interpreted as zero or filled by a hidden default.
 
-Evaluation registry 3.2 contains the typed `ExecutionActivity` source form.
-Consuming it requires an activity-summary adopter for
-`loom.simulation_execution 3.1`, an ordinal resolver, same-Request validation,
-and exact source-to-target lineage validation. The SimulationExecution root,
+Consuming the typed `ExecutionActivity` source form requires an
+activity-summary adopter for `loom.simulation_execution 3.1`, an ordinal
+resolver, same-Request validation, and exact source-to-target lineage
+validation. The SimulationExecution root,
 publisher, and importer do not by themselves provide that Evaluation adapter.
 When the adapter is unavailable, authoring, Request finalization, and import
 fail with a typed owner-unavailable error. Parsing or printing the closed
@@ -665,8 +663,8 @@ transition density is nonnegative and is measured per selected clock. An
 assumption requiring richer activity must use an exact execution summary or be
 introduced later as a new typed condition, never as an opaque property bag.
 
-`Quantile` is request-specific and Metric-only in Evaluation registry 3.2. Its
-probability is in `[0,1]`. Sample aggregation uses nearest-rank semantics:
+`Quantile` is request-specific and Metric-only. Its probability is in
+`[0,1]`. Sample aggregation uses nearest-rank semantics:
 after canonical sorting of a nonempty sample set, `q = 0` selects the first
 sample and otherwise selects zero-based index `ceil(q * N) - 1`. A different
 quantile definition requires a distinct registered condition contract.
@@ -677,9 +675,9 @@ MetricRequest condition set and is rejected in Base and FindingRequest
 condition sets before request canonicalization. Finding descriptors and models
 cannot widen that location set through their capability tables.
 
-The other six kinds are Base-only in Evaluation registry 3.2. Their assignment
-keys are, respectively, target, power domain, thermal domain or root, clock
-domain, ordered clock pair, and activity target. `Quantile` has one empty
+The other six kinds are Base-only. Their assignment keys are, respectively,
+target, power domain, thermal domain or root, clock domain, ordered clock
+pair, and activity target. `Quantile` has one empty
 assignment key within its containing request.
 
 Condition collections sort by:
@@ -810,11 +808,11 @@ Metric, finding, scope, condition, Decimal, and result encodings are reusable
 value schemas inside `evaluation.request.1.0` and
 `evaluation.evidence.1.0`. Standalone query wires have their own exact roots:
 `evaluation.metric_query 1.0` and `evaluation.finding_query 1.0`. Those wire
-owners carry Evaluation registry 3.2 kind and scope-form references without
-owning or renumbering the referenced registries. `ExactRatio` is the same
-canonical scalar wire wherever an exact typed reference-cycle coordinate or
-phase is required, including `SimulationExecution`; consumers must not
-redefine it. None of these schemas creates an independent Metric, Finding,
+owners carry kind and scope-form references under the exact version
+admitted by the [Evaluation registry](spec-dse-feedback.md#cross-stack-subject-profiles).
+The same canonical `ExactRatio` scalar wire encodes exact typed
+reference-cycle coordinates and phases, including those in
+`SimulationExecution`. None of these schemas creates an independent Metric, Finding,
 condition, query-set, or report artifact family. Canonical encoders use fixed
 field ordering and enum spellings, integer JSON tokens for integer values,
 Decimal components, and

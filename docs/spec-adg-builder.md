@@ -503,6 +503,28 @@ explicit cyclic SSA relation. This single primitive is sufficient for rings,
 torus-like links, feedback pipelines, and arbitrary verifier-legal cyclic
 topology without introducing a second connection graph.
 
+### Atomic Spatial Occurrence Erasure
+
+`SpatialCoreBuilder::eraseOccurrenceWithRewiring(target, rewiring)` applies
+to a derived SpatialCore draft. The target is an exact typed physical owner
+reference. A rewiring entry pairs an exact consumer input or Module output
+ordinal with the exact transport source currently feeding an input of the
+target. The entries are ordered by canonical destination and give each
+surviving use of the target's outputs exactly one replacement. Each source
+must survive the erasure, be distinct, match the destination's exact physical
+type, and for a consumer input belong to a different occurrence from the
+consumer. Only sources freed by erasing the target are eligible. Ordinary
+owner and erasure checks still apply, including the minimum FU inventory of
+a surviving PE.
+
+The Builder re-sources the named uses and erases the occurrence, including
+its input connections, in one failure-atomic operation. The operation keeps
+the consumer input and Module output types and ordinals unchanged. On
+failure the draft, including its domain relation and output selections,
+remains unchanged. An empty rewiring uses the ordinary
+`eraseOccurrence` behavior. Finalization checks the complete draft with
+the ordinary Fabric verifier.
+
 ## Failure-Atomic Finalization
 
 Finalization consumes the draft design. Its conceptual public boundary is:
@@ -1875,7 +1897,10 @@ The stable Builder anchors are deliberately small:
     two PEs in the same parent and rejects an incompatible PE input inventory.
     Temporal operand-buffer mode and positive entries-per-allocation-unit
     mutations change exactly one parent-selected PE even when child canonical
-    labeling assigns different occurrence ordinals.
+    labeling assigns different occurrence ordinals. Atomic erase with rewiring
+    closes for both a routed switch and an occurrence that supplies a Module
+    output. A sequence of separately finalized rewrites fails for the same
+    connected removals.
 20. System composition can add, remove, and replace heterogeneous AccCore
     occurrences while preserving ISA/ABI cohort, attachment, transport,
     service, and occurrence-qualified resource invariants through ordinary

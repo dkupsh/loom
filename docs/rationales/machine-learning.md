@@ -4,8 +4,13 @@ Normative contracts are owned by
 [Machine Learning Boundary](../spec-ml-boundary.md),
 [Learned Correction PnR Profile](../spec-pnr-provider-learned-correction.md),
 [Correction Policy Contract](../spec-ml-correction-policy.md),
-[Correction Training Environment](../spec-ml-correction-environment.md), and
-[Correction Policy Training](../spec-ml-correction-training.md).
+[Correction Training Environment](../spec-ml-correction-environment.md),
+[Correction Policy Training](../spec-ml-correction-training.md),
+[Graph Policy Core](../spec-ml-graph-policy.md),
+[Hardware Search](../spec-dse-hardware-search.md),
+[Hardware Search Policy Contract](../spec-ml-dse-policy.md),
+[Hardware Search Training Environment](../spec-ml-dse-environment.md), and
+[Hardware Search Policy Training](../spec-ml-dse-training.md).
 
 ## Learned Error Correction
 
@@ -131,6 +136,21 @@ Training efficiency decides how much a policy can learn in a given budget.
 * **Benchmark improvements.** A change is an improvement only when it yields
   more or better verified Mappings than the baseline in the same time.
 
+### Correction Context Normalization
+
+The context LayerNorm standardizes each row before applying learned affine
+parameters. On the 8×8 to 32×32 fixtures, the four standardized log-count
+columns range from 4.4 to 7.0 and carry 39–55% of the normalized row's norm.
+On synthetic 427k-node log-count variants they reach 8.5 and 68%. Before the
+affine transform, the magnitude of any standardized column is at most
+√583, about 24.1. A real typed pool reached 16.3. The learned affine
+parameters can exceed that bound. The global segment carries 14–40% of the
+anchor input on the 8×8 to 32×32 fixtures and 12–33% on the synthetic
+427k-node variants, compared with 4–15% on the fixtures before context
+normalization. The shaping potential remains linearly recoverable from the
+global segment with R² at least 0.989, compared with 0.907 under
+per-segment normalization.
+
 ## Data
 
 A policy is only as good as the data it trains on. Training data should be
@@ -144,3 +164,58 @@ bulk before training rather than on demand. Training uses only synthetic
 workloads, and real workloads are kept for evaluation alone. A result on real
 workloads is then a fair measure of transfer, not of what the policy already
 saw, and no near-copy of a real kernel is allowed into training.
+
+## High-Level Hardware Search Actions
+
+Deleting hardware, moving a binding, and rewriting a workload give the policy
+choices with distinct consequences for the design. The resulting schedule
+supplies the evidence needed for rewiring, resizing, and trimming capabilities.
+Making each of those parameters a choice would multiply the action space and
+make the policy rediscover decisions the hardware and Mapping owners can
+derive from exact facts.
+
+## Scoring The Settled Projection
+
+A spare host can give a later move somewhere to land. Keeping it in the
+editable design preserves that option. Scoring the verified settled
+projection credits slack when the schedule creates it. This also avoids a
+large improvement awarded only at termination when an unpriced prune
+finally takes effect.
+
+## Incumbent Reward
+
+A move that worsens the current design can open a path to a better result.
+Annealing's winning paths in the prior experiments often included such moves.
+Reward based on the incumbent credits improvements to the design that could
+actually be delivered. Detours spend work while leaving earned improvement
+intact, and a terminal bonus is unnecessary.
+
+## Shared Search Transition
+
+All arms face the same action domain, closure procedure, derived parameters,
+and scoring. This makes the equal-work comparison sensitive to how the
+arms propose and accept actions. Giving an arm extra cleanup or different
+work accounting would make its final result reflect those advantages as well.
+
+## Hardware Search Termination
+
+In earlier experiments, the policy failed to learn when to stop when Stop
+shared the distribution over ordinary actions. A separate Stop head ended
+almost every training episode and was masked at evaluation. The work reservation and
+available actions give training and deployment the same termination rules.
+
+## Hardware Search Risks And Open Questions
+
+* **System-scope work.** Affected workloads each need System PnR, and a
+  shared Module change can require earlier closures to be repeated. Per-stage
+  accounting and the carried-start comparison expose this cost. A curriculum
+  that starts with one AccCore can reduce the initial training expense.
+* **Projection cost.** Verifying each attempted slack decision can dominate a
+  transition. A cache and equivalent batch verification with a serial
+  fallback can reduce elapsed time. Projection work counts for every arm.
+* **Analytic area.** The comparison optimizes a low-confidence area estimate.
+  Reporting calibrated FPA and EDA results alongside it can expose
+  improvements that depend on the analytic model's coefficients.
+* **PnR view sensitivity.** Different PnR profiles leave different carried
+  schedules. Transfer results show whether training across multiple views
+  would help.

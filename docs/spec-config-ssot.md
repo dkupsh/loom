@@ -491,8 +491,9 @@ component projector emits the applicable 17.2 or 17.3 view as defined by
 [Simulated Annealing](spec-pnr-provider-builtin.md#simulated-annealing)
 owns the algorithms and work accounting.
 
-The 17.3 projection is for direct Spatial PnR invocation. A DSE plan that
-consumes the Spatial PnR policy must satisfy the 17.2 contract in
+The 17.3 projection is for direct Spatial PnR invocation and for the
+hardware search's in-loop profile. A DSE plan that consumes the Spatial PnR
+policy must satisfy the per-kind Spatial view admission in
 [Candidate Generators](spec-dse-feedback.md#candidate-generators).
 
 ResolvedConfig does not promote runtime feedback or duplicate its provenance.

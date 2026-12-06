@@ -284,25 +284,27 @@ model at any point in the stack. The initial production profiles are:
 | physical implementation analysis | HardwareImplementation |
 | system simulation | Deployment, Gem5 Simulation Binding |
 
-Evaluation registry schema 3.2 owns every case, model, MetricKind,
+Evaluation registry schema 3.3 owns every case, model, MetricKind,
 FindingKind, condition-kind, capability-enum, scope-form, and related registry
 ordinal. It registers these exact case signatures used by the pre-Mapping,
 DFG-simulation, FPA, and system-simulation flows described here:
 
-Registry 3.2 is the exact current catalog. Its case and model descriptors bind
-the current Fabric, ConfigurationABI, occurrence-scoped HardwareImplementation,
-Deployment, and runtime contracts. It retains `cgra_closed_wait` as a mandatory
-terminal Finding of `cgra_simulator` and binds the corrected CGRA and System-CGRA
-transport and round-robin execution implementations. Updating an implementation
-string alone cannot change the immutable descriptor selected by a persisted
-registry reference. Exact 2.0, 2.1, 3.0, and 3.1 references are unsupported by an
-ordinary 3.2 importer. A prior Request must be reconstructed from its authoring
-case, exact inputs, and ResolvedConfig under the 3.2 descriptor, and its Evidence
-must be rerun. An old Evidence root cannot be relabeled. The
+Registry 3.3 is the exact current catalog. It retains the other 3.2
+ordinals and semantics under 3.3 references, including the current Fabric,
+ConfigurationABI, occurrence-scoped HardwareImplementation, Deployment,
+and runtime contracts. It retains `cgra_closed_wait` as a mandatory terminal
+Finding of `cgra_simulator` and binds the corrected CGRA and System-CGRA
+transport and round-robin execution implementations. Model kind 13 selects
+`loom.fabric.low_confidence.v2` beginning in 3.3. The immutable 3.2
+descriptor for that kind selects `loom.fabric.low_confidence.v1`.
+An ordinary 3.3 importer accepts only exact 3.3 references. A prior Request
+must be reconstructed from its authoring case, exact inputs, and
+ResolvedConfig under the 3.3 descriptor, and its Evidence must be rerun.
+An old Evidence root cannot be relabeled. The
 `evaluation.request.1.0` and
 `evaluation.evidence.1.0` root record shapes remain unchanged because they
 already carry exact versioned descriptor and Artifact references; newly
-constructed roots use registry-3.2 refs.
+constructed roots use registry-3.3 refs.
 
 | Case kind | Stable spelling | Ordered roles | Workload/runtime input |
 | --- | --- | --- | --- |
@@ -334,7 +336,7 @@ The matching initial model descriptors are:
 | 9 | `cgra_simulator` | 7 | deterministic Simulation of the exact mapped Spatial workload, with one `SimulationExecution` output, exact whole-case CycleCount, and the mandatory whole-case `cgra_closed_wait` terminal finding |
 | 10 | `simulation_execution_comparison` | 8 | deterministic comparison of compatible execution observations for the whole-case `functional_mismatch` finding |
 | 12 | `cadence_voltus_static_rail` | 5 | deterministic ToolMeasurement point observation of whole-case `MaximumVoltageDrop` using the shared static rail-analysis contract |
-| 13 | `fabric_low_confidence` | 10 | deterministic Analytic point estimates for limiting clock frequency, total area, dynamic power, and leakage power over exact hardware structure and admitted activity conditions |
+| 13 | `fabric_low_confidence` | 10 | deterministic Analytic point estimates for limiting clock frequency, total area, dynamic power, and leakage power using the [magnitude-aware descriptor](spec-fpa-estimation.md#complete-low-confidence-architecture-model) over exact hardware structure and admitted activity conditions |
 | 14 | `fabric_calibrated_fpa` | 10 | deterministic Analytic predictions for the same four FPA metrics using one exact FPA parameter bundle |
 | 15 | `system_runtime_model_parameter_calibration` | 11 | deterministic Analytic `RuntimePredictionError` quantiles over one exact System Runtime parameter bundle and one exact gem5-CGRA ground-truth Evidence set |
 | 16 | `gem5_cgra_system_runtime_predictor` | 6 | deterministic Analytic point prediction of whole-case Runtime using one exact System Runtime parameter bundle |
@@ -919,7 +921,7 @@ FindingRequest {
 
 `MetricQuery` also uses `EvaluationScope`. Standalone query serialization is
 owned by `evaluation.metric_query 1.0` and `evaluation.finding_query 1.0`;
-those wire roots carry registry-3.2 references and do not own their ordinals.
+those wire roots carry registry-3.3 references and do not own their ordinals.
 The two request sets are independent. Their total cardinality must be nonzero
 unless the selected model descriptor declares at least one output slot whose
 `Completed` cardinality is `ExactlyOne` or `OneOrMore`. In that one case the
@@ -981,7 +983,7 @@ ProviderForm =
   | ExternalPrepareImport  // tag 1
 ```
 
-Evaluation registry schema 3.2 owns the following capability enums and retains
+Evaluation registry schema 3.3 owns the following capability enums and retains
 their stable zero-based `uint32` wire tags:
 
 ```text
@@ -1885,6 +1887,32 @@ are additionally enumerated only for the first missing actor in canonical
 Dataflow actor order, so Fabric affects candidate generation but never the
 rewrite's software legality.
 
+An anchored enumeration takes the exact parent, one anchor scope, a maximum
+prefix length, and a work bound. An actor scope is a canonical set of exact
+`ActorRef` values. A decision with actor references matches that scope when
+its lowest canonical `ActorRef` is a member. A graph scope is one exact
+`GraphRef` and matches a `GraphDefinitionRefactor` decision by the graph of
+`Split` or the lower graph of `Merge`. One scope may be the union of an actor
+scope and a graph scope. A union admits matches from either and uses one
+canonical prefix and one work bound for the combined enumeration. Scope and
+bounds restrict enumeration only. The catalog owns decision legality and the
+normalized bytes.
+The actor scope includes `ElementwiseVectorDecompose` (catalog kind 7)
+using the per-actor domain below.
+
+The owner visits matches in the same canonical order as the unbounded
+catalog enumeration restricted to that scope. It returns the resulting
+prefix, its exact work charge, and whether the prefix length, scope
+exhaustion, or work bound stopped enumeration. The owner charges each
+canonical enumeration attempt and each elementary legality proof unit before
+execution, including attempts and proof work that produce no decision. A
+work-limited proof cannot cause the owner to skip a still-undecided match and
+return later decisions. Enumeration stops at the prefix or work bound and
+never constructs decisions beyond the requested prefix, including the
+remaining launch bipartitions of a graph split. Its metered search is
+separate from the `dataflowRewriteExpansionCost` of attempting a returned
+decision.
+
 An enumeration that leaves a stream completion phase split unproven because
 its shared retirement-close budget ran out still offers its proved decisions.
 The generator then finishes its search and returns an incomplete result with
@@ -2091,10 +2119,12 @@ An input binds either an explicit canonical set of exact static Artifacts or an
 earlier `PlanOutputRef`. Resolution checks role, exact Artifact schema,
 cardinality, parameter-contract compatibility when applicable,
 calibration-partition compatibility when applicable, producer-before-consumer
-ordering, and acyclicity. Independent nodes may execute in parallel, but
-canonical inputs and node policy alone
-determine each output. Artifact Store scans, `latest` selection, implicit model
-recursion, and mutation of a resolved plan are invalid dependency mechanisms.
+ordering, and acyclicity. Independent nodes may execute in parallel.
+Canonical inputs and node policy determine outputs for deterministic
+descriptors. For kind 24, materialization also takes the recorded path defined by
+[Hardware Search](spec-dse-hardware-search.md). Artifact Store scans,
+`latest` selection, implicit model recursion, and mutation of a resolved
+plan are invalid dependency mechanisms.
 
 Slot descriptors are not copied into resolved nodes. A Generate node derives
 them from its exact `CandidateGeneratorDescriptor`. The built-in Promote
@@ -2195,7 +2225,7 @@ The root-complete adapter and the direct constrained Spatial provider each
 declare one static input slot,
 `policy_bundle: ZeroOrOne loom.model_parameter_bundle 1.0`. The slot carries
 the exact Mapping-provider-policy contract
-`("loom.pnr.correction_policy", 2.0, 0)`.
+`("loom.pnr.correction_policy", 3.0, 0)`.
 
 Every plan builder and caller binds the slot explicitly: the empty binding
 under `Annealing`, and one bundle under `LearnedCorrection`. That includes
@@ -2546,6 +2576,23 @@ only a Completed `Point` observation. A non-scalar Point, `Interval`,
 outcome makes that objective source `ObjectiveUnavailable`; no midpoint,
 bound, zero, infinity, NaN, or provider fallback is permitted.
 
+For a `MappingMeasureSource` dimension over an ordered workload set,
+`Sum` takes the raw integer measure from the Mapping the consuming owner
+designates for each slot, in input
+order and adds them with checked `uint64` arithmetic. The normal quantization
+and direction apply once to the sum. Every slot contributes, including
+distinct slots with the same final Dataflow identity. An absent measure makes
+the dimension `ObjectiveUnavailable`. Overflow is a contract failure.
+
+Inside kind 24 only, an `EvaluationMetricSource` may obtain its Completed
+Point from the model owner by evaluating the exact bound obligation in
+process against a verified, unpublished closure. The admitted model domain
+is owned by [Hardware Search](spec-dse-hardware-search.md). The request,
+metric normalization, admissible observation form, and objective
+quantization have the same semantics as on the Evidence-backed path. The
+owner supplies the exact value and there is no Evidence Artifact. All
+other uses of the source keep the ordinary Evidence requirement.
+
 The quantization record is:
 
 ```text
@@ -2618,6 +2665,8 @@ set, then its canonical ArtifactRootReference. `TopK` references one TotalOrderi
 comparison over the corresponding ObjectiveVector codes. A domain search
 policy that needs annealing energy or reward references one SearchEnergyRef;
 energy is that one WeightedLevel value and reward is its signed difference.
+A search owner may designate the incumbent's energy as the state whose
+successive values are differenced.
 
 Objective facts and normalized dimension codes therefore have one owner, but
 total rank, Pareto dominance, and local search energy remain distinct derived
@@ -3129,7 +3178,7 @@ Candidate generation preserves domain semantics while using one central plan.
 Generator capability is registered through a static typed descriptor rather
 than a persistent Artifact:
 
-Candidate-generator descriptor registry schema 3.5 is the public, default
+Candidate-generator descriptor registry schema 3.6 is the public, default
 registry namespace. A
 descriptor reference uses the shared owner-local registry framing with
 `loom.candidate_generator_descriptor`, its exact registry version, and the
@@ -3144,18 +3193,22 @@ full retained capacity, which may reduce the admitted worker count. Registry
 3.5 adds the Spatial `policy_bundle` slot to kinds 0 and 7, the
 `SpatialCorrectionTrace` output of those kinds under learned correction, and
 the PnR correction-step work row. Kind 20 declares the same slot and trace
-output when it is registered. Registry references earlier than 3.5 are
-unsupported.
+output when it is registered. Registry 3.6 registers kind 24 after kind 23
+(`fu_reverse_synthesis`), binds the kind 13 rewiring and correspondence
+contract, and binds correction policy 3.0 in the Spatial policy slot.
+Registry references earlier than 3.6 are unsupported.
 
-Every DSE generator contract that consumes a Spatial PnR component view
-requires `loom.spatial_pnr.config.17.2`. This applies to kinds 0, 7, and 8
-and to the nested Spatial view of kind 20 once that kind is registered.
-Plan resolution rejects a node whose Spatial projection requires 17.3.
-Plan admission and generator binding adoption reject a supplied 17.3 view
-before ranking or candidate work. A 12.4 profile may supply other component
-views to DSE nodes that do not consume its Spatial PnR policy. The extended
+Kinds 0, 7, and 8, and kind 20 when registered, require
+`loom.spatial_pnr.config.17.2` for their Spatial PnR component view. Plan
+resolution rejects a node of those kinds whose Spatial projection requires
+17.3. Their plan admission and generator binding adoption reject a supplied
+17.3 view before ranking or candidate work. A 12.4 profile may supply other
+component views to DSE nodes that do not consume its Spatial PnR policy. The extended
 Annealing slot is available through direct
-[Spatial PnR](spec-pnr.md#spatial-pnr) invocation.
+[Spatial PnR](spec-pnr.md#spatial-pnr) invocation. Kind 24 admits any
+Spatial view supported by its selected in-loop profile under the
+[Hardware Search](spec-dse-hardware-search.md) invocation contract, including
+the 17.2 and 17.3 builtin views when the selected arm supports them.
 
 Kind 0 (implementation semantic identity
 `loom.mapping.spatial_pnr.generator.v24`) and kind 7
@@ -3526,6 +3579,90 @@ kinds 0 through 11:
 | 19 | `joint_dataflow_frontier` | finalized Canonical Dataflow children produced for an explicit bounded Dataflow/System frontier |
 | 20 | `joint_mapping_frontier` | finalized System children, TechMapping, SpatialMapping, and SystemMapping roots plus the exact successfully mapped Dataflow and System roots |
 | 23 | `fu_reverse_synthesis` | one explicit bounded FU Module, its deterministic one-AccCore System shell, the Module's normalized physical timing profile, the System ConfigurationABI, exact per-graph TechMapping roots, and one exact whole-domain TechMapping for a strictly admitted complete Canonical Dataflow graph domain |
+| 24 | `hardware_search` | one delivered System, its non-base Modules, the complete set of final Canonical Dataflow workloads, and one `HardwareSearchTrace` |
+
+Kind 24 is an `InProcess` generator with implementation semantic identity
+`loom.dse.hardware_search.generator.v1`. Its exact resolved config view
+uses `loom.dse.hardware_search.config.1.0` and binds the search configuration
+and in-loop views owned by [Hardware Search](spec-dse-hardware-search.md).
+Its determinism contract is `IndependentReplicates`. The recorded
+materialization path replays deterministically.
+
+Its input slots use the `CandidateSet` role.
+
+| Slot | Name | Exact root and cardinality |
+| ---: | --- | --- |
+| 0 | `base` | finalized `fabric.system`, `ExactlyOne` |
+| 1 | `workloads` | finalized Canonical Dataflow, `NonEmptySet` |
+| 2 | `policy_bundle` | `loom.model_parameter_bundle 1.0` under the registered search-policy contract, `ZeroOrOne`, required for `Learned` |
+| 3 | `spatial_policy_bundle` | the Spatial `policy_bundle` form of kinds 0 and 7, `ZeroOrOne`, with cardinality and contract checked against the exact Spatial view |
+
+An in-loop profile that consumes a bundle must bind it through a
+descriptor-declared slot of the same exact-contract form. The builtin
+TechMapping and System PnR views have no bundle input. The workload slots
+follow the canonical order of the exact input binding.
+
+Its output slots use the `CandidateSet` role and are `Complete`.
+
+| Slot | Name | Exact root and cardinality |
+| ---: | --- | --- |
+| 0 | `system` | finalized `fabric.system`, `ExactlyOne` |
+| 1 | `modules` | finalized `fabric.module`, `FiniteSet`, using kind 23's `fabric_module` role and schema |
+| 2 | `workloads` | finalized Canonical Dataflow, `NonEmptySet` |
+| 3 | `trace` | `HardwareSearchTrace` (`loom.dse.hardware_search_trace 1.0`), `ExactlyOne` |
+
+A typed seed reset failure from [Hardware Search](spec-dse-hardware-search.md#state-and-invariants),
+including an unavailable seed objective under
+[Objective And Floor](spec-dse-hardware-search.md#objective-and-floor),
+returns `Incomplete(ProofNotEstablished)` with dense empty bindings for
+`system`, `modules`, `workloads`, and `trace`, and no lineage contributions.
+A PnR failure during reset is scoped to the attempted frontier.
+
+An execution stop under the [in-loop invocation contract](spec-dse-hardware-search.md#interchangeable-in-loop-pnr)
+returns `Incomplete(CancelledOrTimeout)` with the exact `planned` and
+`consumed` counts in the work rows below at the stop. Retain
+only fully finalized kind 24 outputs and their lineage. Before the delivered
+design is finalized, use the same dense empty bindings and empty lineage as
+for seed reset failure.
+
+The owner lineage payload contract `loom.dse.hardware_search_path 1.0`
+binds the canonical materialization path defined by
+[Hardware Search](spec-dse-hardware-search.md). The descriptor registers
+the following edge membership. Each edge names its output slot and one
+exact child.
+
+| Output | Edge | Exact parents |
+|---|---|---|
+| Each new Module in `modules` | `CandidateDecision` with the path | Base System and all input workloads |
+| A changed System in `system` | `CandidateDecision` with the path | Base System, all input workloads, and all new final Modules |
+| Each new workload in `workloads` | `CandidateDecision` with the path | Base System and all input workloads |
+| The `trace` | `MechanicalDerivation` | Empty parent set |
+
+Retained inputs and intermediate identities contribute no edges. The
+validator adopts the path against the edge's exact parents, replays its
+typed entries through their ordinary owners, and compares the exact child
+against the replayed roots for that slot. A mismatch is an owner internal
+failure.
+
+Kind 24 reports the following public work rows in ordinal order. The search
+owner defines the debits. Each Mapping invocation row reports separate
+checked sums of the owner's reported `planned` and `consumed` public work
+across all covered invocations, including seed invocations and any interrupted
+call. The remaining rows increment `planned` at admission and `consumed` at
+completion of each atomic work unit under the convention in
+[Semantic Work Units](spec-pnr-provider-builtin.md#semantic-work-units).
+
+| Ordinal | Work row | Charge |
+| ---: | --- | --- |
+| 0 | `rewrite_enumeration` | metered anchored enumeration, including proofs |
+| 1 | `search_step` | one unit per attempted search transition |
+| 2 | `rewrite_expansion` | selected catalog decision's expansion cost |
+| 3 | `tech_mapping_work` | in-loop TechMapping work |
+| 4 | `spatial_pnr_work` | in-loop Spatial PnR work |
+| 5 | `system_pnr_work` | in-loop System PnR work |
+| 6 | `mapping_rebase` | Mapping rebase work in carry and projection |
+| 7 | `projection_attempt` | one unit per attempted projection decision |
+| 8 | `fpa_evaluation` | one logical charge per distinct resolved FPA request per scoring pass, including projection tries refused by the Builder before an FPA subject exists |
 
 The hardware and frontier kinds use the following descriptor-owned typed
 configuration roots:
@@ -3692,10 +3829,44 @@ The topology generator consumes a finite canonical set of `fabric.module`
 parents. Each generated decision names and changes exactly one parent. Its
 closed decision union is `AddOccurrence`, `RemoveOccurrence`,
 `ReplacePointConnection`, `AdjustParallelConnectionCount`, and
-`ChangeBoundaryInventory`. Each decision uses an exact typed PE, switch,
-memory, FIFO, or boundary prototype and exact Fabric local references; there is
-no generic node record. It changes connectivity, occurrence inventory, or
+`ChangeBoundaryInventory`. Decisions use exact Fabric local references to
+typed PE, FU, switch, memory, FIFO, or boundary entities as applicable. It changes connectivity, occurrence inventory, or
 module interface, but not an occurrence's internal implementation policy.
+
+The kind 13 configuration descriptor is
+`loom.spatial_topology_rewrite.config.1.1`, the candidate-decision
+descriptor is `loom.spatial_topology_candidate_decision.2.0`, and the
+provider identity is `loom.spatial_topology_rewrite.generator.v2`.
+The `RemoveOccurrenceDomain` arm of `SpatialTopologyDecisionDomain` holds
+a nonempty finite set of `(target, rewiring)` pairs and expands one
+`RemoveOccurrence` decision per pair under the ordinary canonical decision
+ordering. Each rewiring entry pairs a surviving consumer input or Module
+output with the exact transport source currently feeding an input of the
+target. All references resolve against the exact parent Module. The resolver
+validates the matching under the Builder rules in
+[Atomic Spatial Occurrence Erasure](spec-adg-builder.md#atomic-spatial-occurrence-erasure).
+The generator applies the whole decision to one derived draft through
+`SpatialCoreBuilder::eraseOccurrenceWithRewiring` and finalizes once. An
+empty rewiring uses the ordinary `eraseOccurrence` behavior.
+
+Config 1.1 and decision 2.0 use the same `RemoveOccurrence` body. After
+the existing decision tag (1) and framed `FabricModulePhysicalOwnerRef`
+target, encode the rewiring count as big-endian `uint64`. Each entry
+encodes its destination and then its source. The destination begins with
+a big-endian `uint32` tag. Tag 0 names a consumer input and is followed by
+a framed `FabricTransportEndpointRef`. Tag 1 names a Module output and is
+followed by its zero-based `FabricOrdinal` as big-endian `uint64`. The
+source is a framed `FabricTransportEndpointRef` in either case. Frame each
+Fabric reference as in `ReplacePointConnection`, with a big-endian `uint64`
+byte length followed by its `canonicalFabricBytes`. Entries are strictly
+ordered lexicographically by the encoded destination bytes including the
+tag. A zero count encodes an empty rewiring.
+
+Decision lineage appends the complete finalizer-produced
+`FabricModuleEntityCorrespondence` immediately after the topology decision
+body, using kind 14's `writeModuleEntityCorrespondence` and
+`readModuleEntityCorrespondence` codec. Strict import replays the decision
+and verifies both the exact child identity and the complete correspondence.
 
 The spatial-microarchitecture generator has the same finite-parent input and
 one-exact-parent decision rule. Its closed decision union is `ChangePeKind`,
@@ -4838,28 +5009,45 @@ MappingProviderPolicyContractDescriptor {
 }
 ```
 
+A contract whose consumer is a candidate generator's search registers in the
+**Search-policy** form.
+
+```text
+SearchPolicyContractDescriptor {
+  reference: ModelParameterContractRef
+  semantic_definition
+  maximum_payload_bytes: positive uint64
+  adopt(canonical payload bytes) -> owner-typed immutable parameters
+  encode(owner-typed immutable parameters) -> canonical payload bytes
+}
+```
+
 One reference resolves to exactly one form.
 
-A Mapping-provider-policy contract has no prediction cases, ground-truth
-models, feature projection, inference outcome, target key, or sample-group
-key.
+Mapping-provider-policy and search-policy contracts have no prediction
+cases, ground-truth models, or Evaluation feature projection, inference
+outcome, target key, or sample-group key.
 
 The prediction, feature-projection, inference, calibration, ground-truth-key,
 model-slot, and trainer rules of this section apply only to the
 Evaluation-predictor form. The registry framing, bundle schema, authoring,
-import, and identity rules apply to both forms.
+import, and identity rules apply to all forms.
 
 The contract's owner document owns the policy's input view and native
-inference kernel. The consuming provider profile owns how scores drive
-search. Its bundles use the bundle schema, authoring, and import rules
-below without change. A Mapping-provider-policy bundle is never bound to an
-Evaluation model-input slot, and no in-plan trainer descriptor produces one.
+inference kernel. The consuming provider profile or candidate generator
+owns how scores drive search. Their bundles use the bundle schema,
+authoring, and import rules below. Neither policy form binds to an
+Evaluation model-input slot or is produced by an in-plan trainer.
 [Machine Learning Boundary](spec-ml-boundary.md#training-boundary) owns how
-its payloads are trained and authored.
+these payloads are trained and authored.
 
 The current Mapping-provider-policy contract is
-`ModelParameterContractRef("loom.pnr.correction_policy", 2.0, 0)`, owned by
-[Correction Policy Contract](spec-ml-correction-policy.md).
+`ModelParameterContractRef("loom.pnr.correction_policy", 3.0, 0)`, owned by
+[Correction Policy Contract](spec-ml-correction-policy.md). The registered
+search-policy contract is
+`ModelParameterContractRef("loom.dse.hardware_search_policy", 1.0, 0)`,
+owned by [Hardware Search Policy Contract](spec-ml-dse-policy.md) and
+consumed by kind 24.
 
 The complete contract-reference canonical key uses the shared owner-local
 registry reference framing with `owner_local_contract_kind` as its final
@@ -5230,11 +5418,15 @@ Only these stable semantic anchors belong at this boundary:
 - Candidate Generator admission rejects a missing slot, wrong cardinality,
   incompatible contract, or unreadable Artifact/Blob closure before external
   `prepare` is entered.
-- Generator bindings and replay admit the existing Spatial 17.2 views for
-  baseline Annealing and LearnedCorrection. Plan resolution rejects a
-  Spatial-consuming node that requires 17.3, and binding adoption rejects
-  a supplied 17.3 view before candidate work. A 12.4 profile can still
-  resolve nodes that consume only other component views.
+- Ordinary Spatial-consuming generator bindings and replay admit the
+  Spatial 17.2 views for baseline Annealing and LearnedCorrection.
+  Their plan resolution and binding adoption refuse 17.3 before candidate
+  work. Kind 24 admits views supported by its selected in-loop profile,
+  including extended builtin Annealing. A 12.4 profile can still resolve
+  ordinary nodes that consume only other component views.
+- Strict import of a kind 13 removal round-trips the exact child and
+  finalizer correspondence. A bounded graph-split prefix agrees with
+  the corresponding head of the full enumeration.
 - Equal admitted closure and local binding produce byte-identical bundles;
   `prepare`, caller execution, and `import` remain independently callable and
   expose no Job, scheduler, or process handle.

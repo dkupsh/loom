@@ -96,8 +96,7 @@ the learner's pinned annealing counterpart uses the baseline 2.0 descriptor.
 
 The `Annealing` arm is this document's relation initialization, coupled
 initial route closure, and transactional annealing. The `LearnedCorrection`
-arm replaces all three: a learned policy builds the mapping from an empty
-start and corrects it, as
+arm replaces all three with learned correction from its slot's start, as
 [Learned Correction PnR Profile](spec-pnr-provider-learned-correction.md)
 owns. Both arms use the same restart tail. Ordinary global routing in that
 tail uses the router selected for an Annealing slot and the existing PathFinder
@@ -216,11 +215,12 @@ The selected protocol is
 restart ordinal, and one typed purpose:
 
 ```text
-InitializerDiversification
-Calibration
-ActionProposal
-Acceptance
-ExactRepair
+InitializerDiversification = 0
+Calibration = 1
+ActionProposal = 2
+Acceptance = 3
+ExactRepair = 4
+CorrectionSampling = 5
 ```
 
 Purposes never share state. `nextBounded` uses rejection sampling, so modulo
@@ -429,6 +429,16 @@ All three modes use the same hard relation solver and assignment-attempt
 budget. The solver chooses the minimum current domain first, breaking ties
 by canonical typed key. Placement preferences order choices within each
 domain.
+
+Spatial Annealing uses the [carried start](spec-pnr.md#in-process-invocation-controls)
+when supplied. Relation initialization starts from the admitted partial
+candidate and binds only its unbound remainder under the same frozen
+relation. If relation initialization fails with the carried bindings held,
+the slot records the carry as a rejected preference and starts cold under
+the same invocation constraints and remaining work cap. An execution stop
+follows the ordinary interruption rules. The ordinary route closure and
+annealing then run on the completed initialization. The carried bindings are
+preferences and annealing can change them within the hard domain.
 
 1. **Greedy** uses the existing relation initialization. Restart ordinal zero uses
    canonical value order. Later restart ordinals use a without-replacement
@@ -1333,6 +1343,11 @@ and exact `K` admission then run during finalization. Only the resulting
 Artifact reference enters the canonical candidate set.
 
 ## System Restart Sequence
+
+The System provider uses a [carried start](spec-pnr.md#in-process-invocation-controls)
+through its admitted finalized migration seed. The migration initializer
+starts with its retained decisions and binds the released remainder before
+the ordinary route preparation and annealing.
 
 The System provider allocates one isolated restart slot per configured fresh
 seed attempt, plus one migration slot when a migration projection is present.

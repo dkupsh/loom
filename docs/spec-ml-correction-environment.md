@@ -25,11 +25,11 @@ action. The following are the profile's, executed by the same native code:
 * termination; and
 * incumbent handoff.
 
-This document does not own the corpus generation policy, curriculum, or
-training algorithm; those are owned by
-[Correction Policy Training](spec-ml-correction-training.md). The boundary
-rules every learned environment obeys are owned by
-[Machine Learning Boundary](spec-ml-boundary.md).
+[Correction Policy Training](spec-ml-correction-training.md) owns the
+corpus and curriculum. The [Graph Policy Core](spec-ml-graph-policy.md)
+owns the shared training and observation transport architecture.
+The [Machine Learning Boundary](spec-ml-boundary.md) governs the
+environment's obligations.
 
 ## Nonsemantic Status
 
@@ -52,6 +52,9 @@ ResolvedCorrectionEnvironmentView  // loom.ml.correction_environment 2.0
 }
 ```
 
+Adoption requires the
+[correction policy contract](spec-ml-correction-policy.md)
+`ModelParameterContractRef("loom.pnr.correction_policy", 3.0, 0)`.
 Adoption rejects a `C` whose search completion goal is not
 `ExhaustConfiguredWork`, so that an episode keeps improving a schedule after
 it becomes feasible. Adoption also rejects a `C` whose selected total
@@ -76,9 +79,13 @@ its tuple is strictly worse. A partial state's unplaced count ranks it, as
 The **environment descriptor** is `loom.ml.correction_environment 2.0`. It
 versions both this view and the reward constants below. The environment
 fingerprint is the digest of the view's canonical bytes, the environment
-descriptor version, and the correction profile descriptor. A root
-capture, curriculum, or checkpoint made under another fingerprint is refused,
-and nothing is migrated.
+descriptor version, and the correction profile descriptor. Training and
+resume require matching fingerprints for root captures, curricula, and
+checkpoints. [Bundle Export](spec-ml-correction-training.md#bundle-export)
+defines the export-only restoration of verified Validation starts from a
+2.0 policy checkpoint under the 3.0 view. A persisted start contains only
+the candidate capture and construction work, as [Capture](#capture)
+defines. Its payload is independent of `policy_contract`.
 
 An environment refuses a corpus manifest whose `C` digest or environment
 descriptor version differs from its own. The environment, its root
@@ -90,34 +97,9 @@ of the fingerprint.
 
 ## Observation
 
-The policy-visible observation follows the contract's
-[Observation](spec-ml-correction-policy.md#observation), which owns its
-exact columns, enums, and encoding. It describes the frozen problem, the
-current candidate state, and the retained incumbent:
-
-* **The mapping as one graph.** Fabric occurrences, routing links,
-  realizations, and nets are typed nodes. Fabric, dataflow, placement, and
-  routing relations are typed arcs, so the current placement and routing
-  appear as arcs of the graph.
-* **Global run state.** Fixed-width features of the episode: the current
-  violation and unplaced counts, the measure values relative to the run
-  start, and whether a feasible incumbent exists. The environment clock
-  carries the remaining correction and no-progress budgets.
-* **Domains, computed.** Per-occurrence hardware-class sets and a sparse
-  exclusion list, from which each anchor's type-compatible values are
-  computed exactly. With the anchor's current binding, they determine its
-  choices, so the observation stores neither domain lists nor an action
-  mask.
-
-The observation has no size cap and no padding.
-
-Every member uses the narrowest representation that holds it exactly, as the
-contract's member widths fix: small enums in one byte, and indices and
-counts in 32 bits. Anything the policy can compute from the observation,
-such as its action mask, is computed rather than stored. Members keep those
-widths through environment buffers, RLlib
-episodes, and sample batches, and are widened only where a computation
-requires it.
+The policy-visible observation follows the
+[correction schema](spec-ml-correction-policy.md#observation). The
+environment also exposes its clock to the training-only heads.
 
 The observation space is a Gymnasium `Dict` with one member per contract
 member and one environment-owned clock:
@@ -139,12 +121,8 @@ retains an incumbent. The environment emits the clock at reset and after
 every consumed step, including refusals and the terminal step. Native
 policy decoding and scoring receive only the contract members.
 
-Variable-length members are carried unpadded by the pinned fork's
-ragged-batch support. A homogeneous Gymnasium `Graph` is not used, because it
-cannot keep the columns' distinct widths.
-
-Observations handed to RLlib are copies taken before the next `step`, every
-member included. No RLlib episode retains a buffer by reference.
+The core's [Sampling](spec-ml-graph-policy.md#sampling) rules govern
+copying, unpadded transport, and storage of observations in RLlib.
 
 Observation buffers are zero-copy views and stay valid until the next `step`
 or `reset`. A non-terminating refused step rewrites only the clock. A
@@ -163,14 +141,11 @@ CorrectionAction: Box(int32, shape = 2) = (anchor ordinal, value ordinal)
 * The value ordinal indexes that anchor's frozen domain `D_s(a)` in canonical
   order.
 
-An action is one environment step that carries both the software element, an
-anchor realization, and the hardware element, one of that anchor's supported
-values: an occurrence, together with an instruction context for a compute
-anchor. The policy encodes the action autoregressively: its
-[Action Distribution](spec-ml-correction-policy.md#action-distribution)
-factors the joint choice into the software element and the hardware element
-given that software element. Both factors are chosen within the same step;
-the environment receives the completed pair.
+The environment receives both ordinals in one step. The policy chooses
+them with the core's
+[anchored pointer distribution](spec-ml-graph-policy.md#anchored-pointer-distribution)
+and correction's
+[support encoding](spec-ml-correction-policy.md#action-distribution).
 
 An action asks for that anchor to be bound to that value, whether the anchor
 is unbound or already bound: one action space both builds and corrects the
@@ -375,7 +350,7 @@ episode.
 Training runs the environment without execution control: it observes no
 deadline or cancellation, so an episode is never interrupted. Harness
 shutdown discards the episodes in progress, which never reach a learner,
-as [Sampling](spec-ml-correction-training.md#sampling) requires.
+under the core's [Sampling](spec-ml-graph-policy.md#sampling) rules.
 
 ## Reset
 
@@ -558,8 +533,7 @@ loomml._core.correction    problem cache, root construction, capture and
                            its start encoding, correction stage, observation
                            buffers, candidate set, reward
 loomml.env.correction      gymnasium.Env over one native instance
-loomml.rllib.correction    RLlib extensions: env creator, RLModule, action
-                           distribution, PPO learner, and callbacks
+loomml.rllib.correction    correction bindings of the Graph Policy Core
 ```
 
 `Corpus.replay` admits roots by constructing them and serves only

@@ -324,10 +324,11 @@ SpatialPnr(D, T, F, C, K, Q)   // replay
 `P` is one `ModelParameterBundle` under a Mapping-provider-policy contract
 accepted by
 [Learned Correction PnR Profile](spec-pnr-provider-learned-correction.md).
-An inference invocation publishes one `SpatialCorrectionTrace` `Q` beside its
-results, recording every learned decision, for every outcome that
+A publishing inference invocation returns one `SpatialCorrectionTrace` `Q`
+beside its results for every outcome that
 [Decision Trace](spec-pnr-provider-learned-correction.md#decision-trace)
-says publishes one. A replay invocation takes such a
+says publishes one. In-process invocations inside
+[Hardware Search](spec-dse-hardware-search.md) publish no Artifacts. A replay invocation takes such a
 `Q` instead of `P` and re-executes the recorded decisions without inference,
 as [Decision Trace](spec-pnr-provider-learned-correction.md#decision-trace)
 defines. `Q` names the bundle that made its decisions, but replay needs
@@ -447,12 +448,15 @@ survives in the child. The child importer validates the complete correspondence
 and rebases every retained Mapping reference before this invocation-local
 preference reaches PnR.
 
-The same seed owns schedule-preserving repair on an unchanged System. In that
-case the exact equal System identity mechanically supplies the identity
-correspondence, and the seed additionally carries a canonical set of Dataflow
-root invalidation roots. System PnR releases only thread and graph decisions
-owned by those roots, preserves the remaining execution decisions, and reopens
-the dependent System service/route cone. The initial route projection is
+The finalized migration seed can carry a canonical set of Dataflow root
+invalidation roots with either a changed-System correspondence from typed
+hardware lineage or the mechanical identity correspondence of an unchanged
+System. The Dataflow identity must be unchanged, the roots must belong to
+both exact invocation scopes, and the child frontier must contain every
+SpatialMapping selected outside the invalidation roots. In addition to
+rebasing through the correspondence, System PnR releases the thread and graph
+choices owned by those roots, preserves the remaining execution decisions,
+and reopens the dependent System service/route cone. The initial route projection is
 conservative and reopens every System service leg when a schedule root changes;
 it must not claim finer locality until the service dependency projection proves
 it. This is still incremental repair rather than legality reuse: the resulting
@@ -531,6 +535,46 @@ Each published result must be a finalized SystemMapping that closes thread and
 graph binding, SpatialMapping selection, service realization, System transport,
 resource capacity, and progress for the exact root-launch closure. System RTL
 or whole-System physical implementation is not implied by SystemMapping.
+
+### In-Process Invocation Controls
+
+A **carried start** is an optional restart-slot preference. It supplies
+a partial candidate for the exact admitted child problem through the Mapping
+owner's partial-state and candidate-capture machinery. A Spatial start
+reuses the [Partial Candidate States](spec-pnr-provider-learned-correction.md#partial-candidate-states)
+and candidate capture of the Spatial owner. System PnR can use its finalized
+migration seed. The provider admits the carried decisions against the
+frozen child tuple and all hard constraints before using them. Any completed
+candidate still goes through ordinary closure and independent verification.
+
+A profile declares whether it uses carried starts. A profile that does not
+use them starts cold and records that disposition. A rejected preference
+also starts cold with a typed disposition. A carried start never restricts
+the admissible result domain. An empty carry has the same start
+behavior as a cold slot under the same invocation inputs and stream.
+
+A nonpublishing in-process TechMapping, Spatial PnR, or System PnR invocation
+may specify a hard cap on the checked sum of consumed units in the profile's
+public work catalog. The owner checks the cap before admitting work and
+shares it across all stages and restart workers, including any work outside
+a retained result prefix. The next atomic charge must fit within the
+unreserved remainder. Reservations for concurrent work count against that
+remainder until settled. A capped invocation admits restart work against
+the cap in canonical restart-ordinal order and in the owner's stage order
+within each slot: a later slot admits no work while an earlier slot can
+still admit work. Serial execution of restart slots in ordinal order is the
+simplest conforming schedule.
+
+This cap is independent of existing per-stage limits and holds even when a
+work bound depends on the child problem size. When the cap prevents
+completion, the owner returns its ordinary limit outcome with exact
+accounting. Spatial and System PnR use `SemanticLimitReached`. TechMapping
+uses `ProofNotEstablished` for an incomplete outcome under
+[Work And Outcomes](spec-tech-mapping.md#work-and-outcomes).
+This exhaustion cannot prove infeasibility.
+
+A nonpublishing Spatial or System invocation may also take the local clauses
+defined in [MappingConstraintSet Artifact Family](#mappingconstraintset-artifact-family).
 
 ### Input Admission
 
@@ -758,6 +802,15 @@ projections; each literal is self-describing. The clause asserts that the
 listed exact Mapping choices may not all hold simultaneously, so at least one
 literal must change. It is legal only under a Spatial root.
 
+A nonpublishing in-process invocation may supply a finite canonical set of
+invocation-local `DomainRestriction` clauses scoped to the exact invocation
+tuple. The clauses have the same typed reference, admissible-domain,
+canonicalization, and validation rules as the corresponding persistent
+clauses. The provider applies them conjunctively with `K` during freeze
+and verifies them against every returned candidate. Every profile admits
+this clause kind. The clauses apply only to the invocation, and create no
+constraint Artifact or Mapping identity field.
+
 The closed Spatial no-good literal catalog is:
 
 ```text
@@ -824,9 +877,9 @@ comparison, or the Request-scoped invariant is unavailable, feedback returns
 clause, and publishes no constraint Artifact. Explicitly authored no-goods
 omit runtime lineage and remain valid ordinary admission inputs.
 
-The durable runtime carrier has one ownership chain. Evaluation registry 3.2
-owns `cgra_closed_wait`; the exact `SimulationExecution::Halted` terminal owns
-its `loom.cgra_closed_wait_certificate 1.1` witness; Completed Evidence owns
+The [Evaluation registry](spec-dse-feedback.md#cross-stack-subject-profiles)
+owns `cgra_closed_wait`. The exact `SimulationExecution::Halted` terminal owns
+its `loom.cgra_closed_wait_certificate 1.1` witness. Completed Evidence owns
 only a `TerminalWitnessRef` to that execution output. Persistent feedback
 strict-imports that chain from the Evidence root, reconstructs the exact CGRA
 Request from stored roots, deterministically replays the model, and requires
@@ -1579,18 +1632,22 @@ provider/replay profile, and semantic work limits, the canonical candidate set, 
 of the canonical result prefix, and publication order must be independent of
 worker count, task completion order, cache hits, allocator behavior, host
 topology, and wall-clock timing, for an execution that is not interrupted.
-Work that speculative slots beyond the prefix executed is
-execution-dependent; it is reported in full as actual work and is never part
-of this guarantee. An interrupted execution preserves canonical work order
+For a capped in-process invocation, this guarantee covers all work charged
+to the cap under [In-Process Invocation Controls](#in-process-invocation-controls).
+In other invocations, work executed by speculative slots beyond the prefix
+is execution-dependent and is reported in full as actual work.
+An interrupted execution preserves canonical work order
 and reports its actual stop frontier, but its class, work, and retained
 candidates depend on when it stopped.
 
-Learned correction meets this requirement through its trace. Its policy
-inference may vary between runs, so an inference invocation is not
-reproducible by itself. It publishes the `Q` it took whenever its outcome
-publishes one, and the replay invocation over that `Q` is deterministic in
-every respect above, for the slots and under the interruption rule of
+Publishing learned correction meets this requirement through its trace.
+Policy inference may vary between runs. When an outcome publishes a `Q`,
+the replay invocation over that `Q` is deterministic in every respect
+above, for the slots and under the interruption rule of
 [Decision Trace](spec-pnr-provider-learned-correction.md#decision-trace).
+In-process learned correction in [Hardware Search](spec-dse-hardware-search.md)
+is subject to the [ML Inference Boundary](spec-ml-boundary.md#inference-boundary)
+rule for unpublished carried schedules.
 
 The provider profile owns every behavior that can change a bounded candidate
 prefix, including candidate order, PRNG protocol, action order, router and
@@ -1747,6 +1804,10 @@ must cover:
   contradictions to `ProofNotEstablished`; and
 * preservation of ordinary completed empty output, timeout, and
   `ProofNotEstablished` without reclassification as infeasible.
+
+The in-process invocation anchors cover empty-carry equivalence to a cold
+start, invocation-local pins under both Spatial slot-search profiles, and
+the aggregate work cap across stages and restarts.
 
 Schema-only fixtures and mock success paths do not replace a real application
 tuple. Integration acceptance requires a fresh, independently verified

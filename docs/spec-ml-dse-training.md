@@ -1,0 +1,271 @@
+# Hardware Search Policy Training
+
+This document owns the hardware search corpus and splits, curriculum and
+recipe, checkpoint selection, bundle export inputs, diagnostics, comparison
+against annealing, and run record. Training runs over the
+[Hardware Search Training Environment](spec-ml-dse-environment.md) and
+produces bundles under the [Hardware Search Policy Contract](spec-ml-dse-policy.md).
+The [Graph Policy Core](spec-ml-graph-policy.md) owns the shared learning and
+export machinery. [Hardware Search](spec-dse-hardware-search.md) owns the
+native search, objective, and deployment.
+
+Training follows the [Training Boundary](spec-ml-boundary.md#training-boundary).
+The exported `ModelParameterBundle` is its semantic output.
+
+## Corpus And Splits
+
+A corpus selects base Systems and ordered workload sets. Each set has
+between 1 and the configured maximum `k` workloads, inclusive. Train and
+Validation use only [Synthetic Workloads](spec-synthetic-workloads.md).
+Test uses only real workload sets on held-out fabric interconnect variants.
+Admitted Train roots use the environment's `TemplateBase` and
+`AnnealingWaypoint` sources. Evaluation cases are exact base and input
+workload tuples.
+
+Before generation, assign each fabric interconnect variant and each
+synthetic lineage to a single split, using the isolation rules in
+[Correction Splits](spec-ml-correction-training.md#splits). A workload
+family's members stay in one split. A case pairs only a base and workloads
+of the same split. Apply the correction collision exclusions at the whole
+workload and graph levels using the signatures in
+[Synthetic Workload Identity And Signatures](spec-synthetic-workloads.md#identity-and-signatures).
+A case using an excluded workload or graph is excluded.
+
+Each split manifest records the exact selected bases and ordered workload
+sets, fabric variants, workload families and lineages, admitted roots and
+their receipts where applicable, and the exclusions. Selection reads only
+these manifests. The corpus digest binds all three split manifests in Train,
+Validation, Test order using the digest convention in
+[Correction Manifests](spec-ml-correction-training.md#manifests).
+
+For the core's sampling reservation, sum the retained problem data and
+prepared start sizes in the adopted Train corpus. Count shared problem
+data once per exact base, ordered workload set, and view tuple, and count
+each prepared root's retained data. Root admission guarantees at least one
+transition, so `m = 1`. With restart budget `B`, the upper episode-length
+bound `L` is the smaller of the configured step horizon and `B`, or `B`
+alone when the horizon is unset. Each attempted step spends at least one
+unit of `B`.
+
+Bound observation and candidate shapes from the restored Dataflows of each
+admitted root, including rewrites already present in a waypoint. For a graph,
+count one unit for the graph, one for each graph-local operation, and one for
+each of its operand and result positions and each graph argument. Let `S0`
+be the maximum of this count over the root's graphs, or 1 for an empty set.
+Let `p` be the maximum of 4 and the largest Compute operand count in those
+graphs. The rewrites preserve the arity of cloned Compute actors and the
+new vector extract, insert, shuffle, and constant actors have at most four
+operands.
+
+The training recipe sets a per-graph structural size threshold `S_trunc`
+at least as large as the largest `S0` over admitted Train roots. The
+environment applies it under [Episode Ending](spec-ml-dse-environment.md#episode-ending).
+
+Use `g = 16 * (p + 1)`. A non-vector rewrite increases the maximum number
+of structural units per graph by at most a factor of `g`. A definition
+split copies a body, a rendezvous tree grows with its input count, a
+cardinality commute adds at most one adapter per Compute operand, and a
+fanout replication makes at most one copy per existing consumer operand.
+The other non-vector rewrites remove structure, keep it, or add one stream.
+A vector rewrite adds at most `g * e` units, where `e` is its charged
+`dataflowRewriteExpansionCost`. This covers one input synchronization and
+the per-chunk or per-element extractions, Compute copy, and result assembly.
+Thus a maximum graph size `s` remains bounded by `g * (s + e)` after a
+rewrite, with `e = 0` for this calculation on non-vector rewrites. The
+[Hardware Search step reservation](spec-dse-hardware-search.md#budget-restarts-and-delivery)
+gives the per-step bound `expansion_bound`, the maximum offered rewrite
+expansion charge. Use a uniform upper bound `e_max` on that term across
+steps that pass reservation. The reservation includes the attempt unit
+and the final scoring pass for `F` resolved FPA requests, giving
+`max(0, B - 1 - F)` as a ceiling when a tighter uniform bound is
+unavailable. The [anchored enumeration](spec-dse-feedback.md#deterministic-work-candidate-sets-and-cache)
+meters the scan separately under `rewrite_work`.
+
+The reset observation and every observation from which training takes a
+step have maximum graph size at most `S_trunc`. Each step applies at most
+one rewrite, so every graph in any observation has structural size
+`s <= S`, where `S = g * (S_trunc + e_max)`. This includes the observation
+returned on truncation or termination.
+
+Convert the bound to observation and candidate sizes using the policy
+schema. Use the base's AccCore count `A` and an upper bound `H` on hardware
+nodes from the base inventory, including the endpoint choices available to
+rewiring and the maximum traversal counts under the admitted hardware
+modes and legal magnitudes. Let `U` and `T` be the total numbers of rooted
+graph launches and rooted threads in the root's slots. Rewrites preserve
+those counts. A launch contributes one `GraphExecution` and at most `S`
+realizations and `S` nets. Use `N = H + U * (1 + 2 * S)` for node rows and
+`6 * H + U * (2 + (8 + H) * S)` for arc rows. The arc bound covers hardware
+incidences and containment, each launch's placement, realization containment
+and placement, the two directions of each dataflow incidence, and at most
+one `RoutedOver` arc per net and traversal node.
+
+Let `D` bound a Spatial domain by counting every FU and representable
+context pair and every memory occurrence in a base attachment, using the
+legal context limit to account for instruction-store growth, and taking the
+largest such count across attachments. The entire candidate snapshot has at
+most `H + U * S * D + T * A + N * rewrite_fan` rows. A selected anchor has
+at most `1 + D + T * A + rewrite_fan` rows. Include masked rows, the native
+snapshot's offset arrays, and its payload bytes. Bound each payload by the
+largest of its owner wire forms using at most `S` actor references or the
+initial static graph-launch count for a decision's launch set. Use checked
+arithmetic, the policy's declared widths, and the componentwise maxima
+across roots for the core's [sampling reservation](spec-ml-graph-policy.md#sampling).
+Existing owner bounds can tighten these estimates.
+
+## Curriculum And Recipe
+
+A curriculum cell is the tuple `(mesh size, AccCore count, workload count,
+root source)`. The axes describe the root's base System and input workload
+set. The training controller installs a distribution over admitted Train
+roots and advances cells through the [Graph Policy Core](spec-ml-graph-policy.md)
+gates. The curriculum configuration records the cell distribution and gate
+criteria used by the run.
+
+The default in-loop view set uses the builtin `Annealing` Spatial view
+with its default settings and the builtin System view, with the selected
+TechMapping view recorded alongside them. Training with a wider set of
+tuples changes the resolved environment view and fingerprint.
+
+The recipe uses the core's online PPO with `gamma = 1`. Remaining tunable
+settings start from the [Correction recipe](spec-ml-correction-training.md#learning-algorithm)
+and are tuned on Validation. The consumer outcome channels are those of the
+[Hardware Search Policy Contract](spec-ml-dse-policy.md). Annealing waypoints
+serve as episode starts. Training collects actions online from the policy.
+
+## Checkpoints And Bundle Export
+
+Checkpoints bind the corpus digest, environment fingerprint, effective
+recipe, and curriculum through the core's checkpoint and restore contract.
+An eligible checkpoint supplies verified learner weights and the exact
+hardware search policy contract to bundle export. The exporter restores the
+checkpoint's admitted Validation captures for its parity panel. The panel
+contains 64 distinct scorable observations with one selected anchor each.
+Distinctness compares the contract members of the observation. Across its
+selected anchors, the panel must include a supported row of every value
+kind supported at any anchor of a scorable observation from those captures.
+It must also include a masked row if any such anchor has one. Choose the
+lexicographically first sequence of observation and anchor pairs meeting
+these requirements, using root-digest order for observations and native
+order for anchors. Coverage is insufficient when no such sequence exists,
+including when fewer than 64 distinct scorable observations have anchors.
+The [Graph Policy Core](spec-ml-graph-policy.md) defines the scoring
+comparison, adoption, and export.
+
+Validation runs the ordinary learned search with each eligible checkpoint's
+bundle. With the baseline and comparison settings frozen, rank by lowest
+geometric-mean energy ratio to Annealing using the scoring below. Ties go
+to the earlier checkpoint. Record the selection, its Validation evidence,
+and the exact evaluated bundle root. Test is opened once per selected
+candidate bundle and its outcomes never enter checkpoint or recipe
+selection.
+
+## Diagnostics
+
+Retain the core's diagnostic breakdowns and report the following hardware
+search measurements.
+
+* Outcome mix per value kind.
+* Closure-round rates and the rates of carried and cold re-solve.
+* Re-solve and projection work per step.
+* A histogram of incumbent improvements.
+* The share of the delivered path attributable to each value kind, from
+  the attempted actions on the delivered incumbent's ancestry in the trace.
+* Unused reserved work.
+* Episode truncation count due to the structural size threshold.
+
+Validation evidence includes a short PPO audit of GAE bootstrapping on
+truncated fragments, advantage normalization over unmasked values,
+checkpoint restore round trips, bounded observation memory, and per-head
+explained variance.
+
+## Evaluation Protocol Against Annealing
+
+The protocol compares the arms defined by
+[Hardware Search](spec-dse-hardware-search.md) under its comparison objective
+and floor. Three arms run in a campaign.
+
+| Arm | Use |
+|---|---|
+| `Learned` | The selected candidate bundle through the deployed search consumer. |
+| `Annealing` | The baseline with settings tuned on Validation. |
+| `RandomProposal` | The diagnostic proposal baseline. |
+
+### Validation Freeze
+
+Before Test is opened, freeze the restart work budget, restart count `R`,
+proposal class weights, annealing parameters, `closure_rounds`,
+`rewrite_fan`, and `rewrite_work` on Validation. Settings and work fractions
+are relative to the exact in-loop view tuple.
+
+For a candidate budget, run fresh annealing campaigns at that budget and
+twice that budget, tuning annealing parameters at each budget tested. Both
+runs use the same solved seed for each case and view. The plateau
+criterion is the geometric mean of the per-case ratios
+`(E_2x + 1) / (E_1x + 1)` in the closed band `[0.995, 1.005]`. A ratio in
+the band counts only when every 1× restart completed calibration and entered
+annealing, or a completed native scan and mask evaluation established
+`ExhaustedActions`. This evidence is required even for a case that appears
+to offer no initial action. Double the budget regardless of the ratio when a
+reservation cuts a restart off before calibration completes, including a
+`ScanReservationCutoff`. Double the budget also when the geometric mean is
+outside either side of the band. The qualifying 1× budget and its tuned
+settings define the frozen baseline.
+
+### Matched Campaigns And Scoring
+
+Run every arm fresh within the same campaign over the same bases, input
+workload sets, in-loop views, and configured work budget. Seed each case
+and view once. All arms start from that exact solved seed and floor
+anchors, including when the in-loop PnR samples. Report each view
+separately.
+
+Score each delivered design with the same ordinary downstream TechMapping,
+Spatial PnR, System PnR, and Evaluation. Run a separate downstream Generate
+and Promote evaluation per input workload with the delivered System and
+that input's exact final workload, using the association recorded by kind
+24. Check each resulting System Mapping tuple against its original input
+slot's floor anchor. A downstream mapping failure or any floor miss
+counts as an arm failure and
+scores the entire case at the downstream-verified base energy. Each scored
+case therefore requires a downstream-verified base energy.
+
+### Results And Claim
+
+For each view, report the following on Test's real workload sets and
+held-out fabric variants.
+
+* Per-case ratios to Annealing, `(E_arm + 1) / (E_Annealing + 1)`.
+* Win, tie, and loss counts, geometric-mean ratios, and worst-case gap.
+* Arm failures and breakdowns by workload family, mesh size, and AccCore
+  count.
+* Anytime curves from separate fresh runs at 0.25×, 0.5×, 1×, and 2× the
+  frozen budget. Matched arms share the same settings at each budget.
+* Wall-clock time, including uncharged policy inference.
+* Calibrated FPA and EDA results for the delivered designs where available,
+  alongside the analytic comparison as companion results.
+
+Estimate uncertainty with a clustered bootstrap over workload families,
+retaining matched cases across arms in each resample. Cases sharing a
+family stay in the same resampling cluster, including when an input set
+joins several families. At the 1× budget under the views the bundle trained
+with, a learned improvement is established when the clustered 95% upper
+bound of the learned arm's geometric-mean energy ratio to Annealing is
+strictly below 1. Results under other views are reported as transfer.
+
+## Training Run Record
+
+The core's non-Artifact run record binds the environment fingerprint,
+manifest and corpus digests, effective recipe, run seed, source and
+dependency revisions, resources, checkpoint lineage, and exported bundle
+roots. The hardware search record also identifies the curriculum cells and
+root sources used and retains the diagnostics above.
+
+Evaluation records bind the selected checkpoint and bundle, the exact
+configuration and view digests, Validation budget trials and plateau
+evidence, and the frozen settings used for Test. For each case and budget,
+retain the manifest case identity, solved seed identity, floor-anchor
+identities and exact tuples in workload slot order, each arm's outcome
+and `HardwareSearchTrace` reference when published, downstream verification
+and scoring results, and wall-clock time. Record the view and family
+groupings and the results and uncertainty of each comparison.

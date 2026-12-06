@@ -257,7 +257,10 @@ rank, promote, or select samples but cannot reject a candidate as impossible.
 Software and hardware candidate batches alternate in a finite resolved DSE
 plan. Cross-pair evaluation occurs only through an explicit bounded frontier
 join; there is no implicit Cartesian product, mutable joint candidate, or
-runtime-owned best design.
+runtime-owned best design. [Hardware Search](spec-dse-hardware-search.md)
+owns the bounded in-process candidate generator for hardware exploration
+over a fixed workload set. It returns ordinary Fabric and Dataflow outputs
+to the shared plan.
 
 The public driver composes these owners through one invocation-local
 `ApplicationBuild`. It consumes the LLVM module and selected-input report from
@@ -450,8 +453,14 @@ policy contract, training environment, and training are owned by
 [Correction Policy Contract](spec-ml-correction-policy.md),
 [Correction Training Environment](spec-ml-correction-environment.md), and
 [Correction Policy Training](spec-ml-correction-training.md), under the
-boundary set by [Machine Learning Boundary](spec-ml-boundary.md). Native
-state layout remains an implementation detail. The production
+boundary set by [Machine Learning Boundary](spec-ml-boundary.md).
+[Graph Policy Core](spec-ml-graph-policy.md) owns the model and training
+architecture shared with learned hardware search. The search's exact
+bundle contract, environment, and training are owned by
+[Hardware Search Policy Contract](spec-ml-dse-policy.md),
+[Hardware Search Training Environment](spec-ml-dse-environment.md), and
+[Hardware Search Policy Training](spec-ml-dse-training.md).
+Native state layout remains an implementation detail. The production
 semantic-realization generator is owned by
 [TechMapping Generation](spec-tech-mapping.md).
 Focused Mapping specs are derived views of those owners, not parallel schemas.

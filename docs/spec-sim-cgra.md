@@ -116,9 +116,9 @@ ground-truth target key derive the implementation identity from the registered
 model descriptor; they cannot reuse the prior implementation's tool result or
 mix its calibration target with the corrected model's target. Artifact and
 configuration schemas remain unchanged.
-Evaluation registry 3.2 binds these implementations in the persisted descriptor
-reference; prior registry references require newly authored Requests and fresh
-Evidence.
+Persisted descriptor references bind these implementations under the exact
+version admitted by the [Evaluation registry](spec-dse-feedback.md#cross-stack-subject-profiles).
+Prior registry references require newly authored Requests and fresh Evidence.
 
 At quiescence, each selected operand queue reports its exact FIFO head
 provenance as producer binding, occurrence, ordered producer-sequence position,

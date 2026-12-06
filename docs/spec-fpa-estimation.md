@@ -81,7 +81,8 @@ derive HardwareImplementation -> evaluate that exact implementation
 ## Metrics
 
 Metric kinds, dimensions, canonical units, scopes, and observation forms are
-owned by Evaluation registry 3.2. The initial FPA prediction view covers
+owned by the [Evaluation registry](spec-dse-feedback.md#cross-stack-subject-profiles).
+The initial FPA prediction view covers
 `LimitingClockFrequency`, `TotalArea`, `DynamicPower`, and `LeakagePower`.
 `MaximumVoltageDrop` is an ordinary shared physical MetricKind but is outside
 that initial parameter-bundle and calibration contract. Critical-path delay,
@@ -318,6 +319,18 @@ structure-derived activity. Relative ordering must remain physically sensible,
 including greater cost for floating-point than integer arithmetic at equal
 width and increasing cost with vector or physical payload width.
 
+The magnitude-aware hardware descriptor is `EvaluationModelDescriptorRef(3.3, 13)`,
+the `loom.fabric.low_confidence.v2` implementation registered for model kind 13
+under the `fabric_hardware_analysis` case. Its projection includes magnitude-dependent
+cost terms for FIFO depth, instruction-store capacity, memory bytes, Temporal
+switch route-table entries, and Temporal PE operand-buffer entries. It reads
+the declared physical capacity from each Fabric owner. Operands are counted
+over the physical allocation units of the selected buffer mode. System
+terms count each attached hardware occurrence with its actual multiplicity.
+With all other inputs fixed, each applicable area term grows with its
+magnitude over the owner's legal domain. The exact model descriptor owns
+the coefficients and checked arithmetic for these terms.
+
 An EDA-backed model returns the same metric kinds and numeric domains with a
 different descriptor, method, conditions, and uncertainty. Calibration may
 therefore compare or replace estimates without changing EvaluationRequest,
@@ -348,6 +361,27 @@ Central DSE consumes normalized Evidence and owns objectives, gates, promotion,
 Pareto selection, and model-training orchestration. Mapping may query an exact
 resolved model through its shared Evaluation adapter, but Mapping does not own
 area, frequency, power, energy, or fallback formulas.
+
+For [Hardware Search](spec-dse-hardware-search.md), the magnitude-aware
+descriptor evaluates a bound hardware-only obligation on a verified,
+unpublished System closure in process. The caller supplies the exact model
+descriptor, case and subject binding, conditions, and metric request. The
+owner applies the same admission, feature projection, and metric normalization
+used for the ordinary published subject. The result is the same typed
+observation that the same obligation would produce in Promote. [Objectives
+and Quality Gates](spec-dse-feedback.md#objectives-and-quality-gates) owns
+its use as an objective source. This invocation produces no Evidence Artifact.
+
+The [magnitude-aware descriptor](#complete-low-confidence-architecture-model)
+exposes an invocation-local projection of its additive costs by exact
+Fabric entity and point connection. Spatial terms in a System are qualified
+by AccCore occurrence. FU capability cost
+belongs to its FU occurrence, and each magnitude term belongs to its
+physical owner. Each additive term is attributed once and can be summed
+over a caller-selected set in its original physical units, using the
+model's checked arithmetic. Summing all area contributions reconstructs the
+model's total area before quantization. Feature consumers use this projection
+through the model owner.
 
 Application bounded-quality selection imports a frozen
 `EdaPredictionModelWeight` and evaluates its parameter-backed descriptor
@@ -405,5 +439,8 @@ predictor and independent validator, condition-sensitive feature projection,
 preservation of each ground-truth Evidence case pairing, exact target-key
 separation across providers and fidelities, typed out-of-distribution
 rejection, rejection of non-Point calibration samples, and rejection of cross-
-partition sample-group leakage.
+partition sample-group leakage. The magnitude-aware model is monotone in
+each added area term, its area projection sums to the exact reported area,
+and an admitted in-process observation matches the same obligation evaluated
+on the published closure.
 Tests do not pin vendor log text or a tool-by-tool report matrix.
