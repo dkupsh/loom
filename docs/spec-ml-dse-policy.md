@@ -35,6 +35,13 @@ The native observation projects the occupied design, each slot's carried
 schedule, the settled projection, and the restart's incumbent and accounting.
 Training and deployment use the same native projection and candidate set.
 Column, index, and count overflow is a typed representability failure.
+One policy accepts variable-length graphs for any representable nonempty
+workload set. For a given state, the observation is a function of the
+workload set independent of caller enumeration. The actor reads structural
+membership through arcs. No actor feature encodes a workload slot or root
+thread ordinal. Per-block mean, maximum, log-count, and presence pooling
+in the [Graph Policy Core](spec-ml-graph-policy.md) introduces no positional
+dependence.
 
 This contract instantiates the [Observation Schema](spec-ml-graph-policy.md#observation-schema)
 record with the fields below. It inherits correction's node and arc tensor
@@ -46,16 +53,21 @@ false. The anchor column key is `node.HasAction`.
 
 The four blocks retain their order, kinds, and inherited columns from the
 [Correction observation](spec-ml-correction-policy.md#observation), with the
-additions below. `AccCore`, `PointConnection`, and `GraphExecution` append
-to the inherited kind vocabulary in that order. Nodes
-within a block use canonical owner-key order, with the qualifiers below
-compared before their local keys.
+additions below. `AccCore`, `PointConnection`, `GraphExecution`, `Workload`,
+and `RootThread` append to the inherited kind vocabulary in that order.
+Nodes within a block use canonical owner-key order, with the qualifiers
+below compared before their local keys. Workload-qualified nodes use the
+canonical slot order defined by [Hardware Search](spec-dse-hardware-search.md).
+Within each slot in the `Realization` block, visit rooted graph launches
+in canonical order and place each `GraphExecution` after its realizations.
+After the launches, place the slot's `Workload` node, then its `RootThread`
+nodes in canonical `RootThreadLaunchRef` order.
 
 | Block | Scope and appended kinds |
 |---|---|
 | `FabricOccurrence` | Each Spatial occurrence is qualified by its AccCore. `AccCore` adds one node per AccCore in the design. |
 | `FabricLink` | Each `RoutingLink` retains its traversal meaning and is qualified by AccCore. `PointConnection` adds one node per connected destination input, keyed by AccCore and destination endpoint. |
-| `Realization` | Each compute or memory realization is qualified by workload slot and `RootedGraphLaunchRef`, using the selected SpatialMapping for that launch. `GraphExecution` adds one node per rooted graph launch in each slot. |
+| `Realization` | Each compute or memory realization is qualified by workload slot and `RootedGraphLaunchRef`, using the selected SpatialMapping for that launch. `GraphExecution` adds one node per rooted graph launch, `Workload` adds one node per slot, and `RootThread` adds one node per slot and root thread launch, including InstructionCore-only threads. |
 | `Net` | The carried logical nets share the block across workloads and are qualified by workload slot and rooted graph launch. |
 
 Inherited columns read the corresponding carried Spatial facts at the
@@ -76,28 +88,37 @@ applicable values as follows.
 | `RoutePressure` | Maximum | 0 on a `RoutingLink`, otherwise `-1`. |
 | `RouteHeadroom` | Minimum over nonnegative values | `-1` when no selected Mapping supplies an applicable headroom value. |
 
-The following actor columns are appended in table order. `Workload` is a
-numeric ordinal, and these columns add no categorical vocabulary. Columns
-with a single component have shape `[nodes]`. Signed integers use
-`-1` for inapplicable facts. A present count or claim may be zero.
-The appended columns declare `-1` absence except `HasAction` and
-`RejectedHere`, which have `null` absence.
+The following actor columns are appended in table order and add no
+categorical vocabulary. Single-component columns have shape `[nodes]`.
+Signed integers use `-1` for inapplicable facts. A present count or claim
+may be zero.
+`HasAction`, `RejectedHere`, and `FloorMargin` declare `null` absence.
+The other appended columns declare `-1` absence.
 
 | Column | Width | Meaning |
 |---|---|---|
-| `Workload` | `int32` | Workload slot ordinal on `Realization` and `Net` nodes, including `GraphExecution`. |
 | `HardwareCost` | `binary32` | The analytic area contribution of the node's exact physical entity or point connection in the current design. Use `-1` where the node has no corresponding area fact. |
 | `Claim` | `int64` per magnitude | Claimed capacity defined by the [settled projection](spec-dse-hardware-search.md#settled-projection), in the magnitude's native units. |
 | `Slack` | `int64` per magnitude | Current design magnitude minus `Claim` when that claim is present. |
-| `RealizedLoad` | `int64` | Sum of `CoveredOperations` over the carried realizations at the node, with zero for an empty sum on an applicable node. A realization contributes its own count, a `GraphExecution` contributes its contained realizations, a Fabric occurrence contributes the realizations placed on it or its contained FUs, and an AccCore contributes the realizations in the launches it hosts. |
+| `RealizedLoad` | `int64` | Sum of `CoveredOperations` over the carried realizations at the node, with zero for an empty sum on an applicable node. A realization contributes its own count, a `GraphExecution` contributes its contained realizations, a `Workload` or `RootThread` contributes the realizations in its graph launches, a Fabric occurrence contributes the realizations placed on it or its contained FUs, and an AccCore contributes the realizations in the launches of the threads it hosts. |
 | `InProjection` | `int8` | On hardware nodes, 1 if the entity survives in the current settled projection through the owner correspondences, otherwise 0. |
 | `HasAction` | `int8` | On every node, 1 exactly when the native masked value set is nonempty, otherwise 0. |
 | `RejectedHere` | `int32` | On every node, the number of distinct payloads at that anchor in the native rejection memory for the current state. |
+| `FloorMargin` | `binary32 [nodes, 11]` | Per-measure floor margins for the slot on its `Workload` node, and zero on other node kinds. |
 
 `Claim` and `Slack` each have shape `[nodes, 5]`. Their components are FIFO
 depth, instruction-store capacity, memory bytes, route-table entries, and
 operand-buffer entries, in that order. A component is absent where its
 magnitude is inapplicable to the node.
+
+The `FloorMargin` components follow the eleven `loom.mapping.pnr.objective`
+3.5 measure kinds in registry order. At each floor level, subtract the
+slot's settled-projection level value from its floor-anchor level value.
+Each component takes the minimum difference over levels naming that kind,
+or zero if the kind is absent. A kind is present exactly when some level
+in the configured floor ordering names it. The node kind gives
+applicability.
+[Hardware Search](spec-dse-hardware-search.md) defines the floor tuple comparison.
 
 The contract pins `EvaluationModelDescriptorRef(3.3, 13)` for both
 `HardwareCost` and candidate removed cost, including when
@@ -116,10 +137,14 @@ Within an AccCore, a `PointConnection` uses the `FabricForward` and
 through the connection node to the destination occurrence.
 
 `Contains` connects a PE to each of its FU occurrences, an AccCore to each
-of its Spatial occurrence instances, and a `GraphExecution` to each
-realization of its selected SpatialMapping. Each has the inverse
-`ContainedIn` arc. A `GraphExecution` is `PlacedOn` its selected AccCore,
-with inverse `Hosts`. The added arcs have attribute `-1`.
+of its Spatial occurrence instances, a `Workload` to each of its
+`RootThread` nodes, a `RootThread` to each `GraphExecution` it launches,
+and a `GraphExecution` to each realization and net of its selected
+SpatialMapping. Each has the inverse `ContainedIn` arc. A `RootThread`
+is `PlacedOn` its carried schedule's AccCore, with inverse `Hosts`. Its graph
+launches execute on the same AccCore by the in-loop System binding rule in
+[Hardware Search](spec-dse-hardware-search.md). The added arcs have
+attribute `-1`.
 
 Inherited dataflow incidence and placement attributes retain their correction
 meaning within the qualified scopes. `RoutedOver` continues to name carried
@@ -136,12 +161,9 @@ The `global` tensor is a closed `binary32 [16]` table in this order.
 | Work remaining | Remaining restart work divided by the configured restart budget. |
 | Rejection rate | Fraction of attempted actions in this restart that produced a non-advancing outcome admitted to rejection memory. |
 | Closure-round rate | Mean number of closure rounds used per attempted action in this restart. |
-| Floor margins | One entry for each of the eleven `loom.mapping.pnr.objective` 3.5 measures, in ordinal order. For each floor level, take the minimum over workload slots of the slot's floor-anchor level value minus the corresponding settled-projection level value. Each kind takes the minimum margin of the levels in which it appears, or zero if absent. |
+| Floor margins | One entry per `FloorMargin` component, in the same order, taking the minimum over workload slots. |
 
-Rates with a zero denominator are zero. A measure kind's presence is fixed
-by the configured floor ordering. The kind is present if any measure level
-in the floor projection names it. [Hardware Search](spec-dse-hardware-search.md)
-defines the floor tuple comparison.
+Rates with a zero denominator are zero.
 
 The schema names these entries `current_energy`, `incumbent_energy`,
 `work_remaining`, `rejection_rate`, `closure_round_rate`, and
@@ -184,7 +206,7 @@ supplies these candidate fields.
 |---|---|---|
 | `target` | `int32 [n]` | `target` |
 | `value_kind`, `context_state`, `rewrite_kind` | each `int8 [n]` | `categorical` |
-| `features` | `binary32 [n, 25]` | `numeric` |
+| `features` | `binary32 [n, 24]` | `numeric` |
 | `supported` | `bool [n]` | `support` |
 
 Value kind uses the native order in Hardware Search.
@@ -204,19 +226,15 @@ use `null` for `vocabulary`.
 
 ### Numeric Features
 
-The following `binary32` features occur in group order and in the order
-listed within each group. An inapplicable feature is `-1`.
+The 24 `binary32` features occur in group order and in the order listed
+within each group. An inapplicable feature is `-1`.
 
 1. The [eleven correction features](spec-ml-correction-policy.md#candidate-features)
    for `SpatialMove`. They use the qualified launch and AccCore and count
    `RoutingLink` traversals in distances and placement pressure. All eleven
    are `-1` for `SystemMove`.
-2. For `SystemMove`, the moved thread's zero-based ordinal divided by the
-   number of root threads across all slots, followed by its
-   InstructionCore-resident `ResourceUse` count. Thread ordinals are
-   slot-major, then in canonical root-launch order within the slot. This
-   also distinguishes graphless threads sharing an AccCore anchor across
-   workloads.
+2. For `SystemMove`, the moved thread's InstructionCore-resident
+   `ResourceUse` count.
 3. For every value, the count of displaced realizations, the count of
    released routes, the analytic cost removed, and Delete rewiring's
    route-derived coverage. Displacement and release count the bindings and

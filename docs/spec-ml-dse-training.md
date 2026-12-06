@@ -14,13 +14,14 @@ The exported `ModelParameterBundle` is its semantic output.
 
 ## Corpus And Splits
 
-A corpus selects base Systems and ordered workload sets. Each set has
+A corpus selects base Systems and canonical workload sets. Each set has
 between 1 and the configured maximum `k` workloads, inclusive. Train and
+evaluate one policy across workload sets of varying size. Train and
 Validation use only [Synthetic Workloads](spec-synthetic-workloads.md).
 Test uses only real workload sets on held-out fabric interconnect variants.
 Admitted Train roots use the environment's `TemplateBase` and
-`AnnealingWaypoint` sources. Evaluation cases are exact base and input
-workload tuples.
+`AnnealingWaypoint` sources. Evaluation cases pair an exact base with a
+canonical input workload set.
 
 Before generation, assign each fabric interconnect variant and each
 synthetic lineage to a single split, using the isolation rules in
@@ -31,7 +32,7 @@ workload and graph levels using the signatures in
 [Synthetic Workload Identity And Signatures](spec-synthetic-workloads.md#identity-and-signatures).
 A case using an excluded workload or graph is excluded.
 
-Each split manifest records the exact selected bases and ordered workload
+Each split manifest records the exact selected bases and canonical workload
 sets, fabric variants, workload families and lineages, admitted roots and
 their receipts where applicable, and the exclusions. Selection reads only
 these manifests. The corpus digest binds all three split manifests in Train,
@@ -40,7 +41,7 @@ Validation, Test order using the digest convention in
 
 For the core's sampling reservation, sum the retained problem data and
 prepared start sizes in the adopted Train corpus. Count shared problem
-data once per exact base, ordered workload set, and view tuple, and count
+data once per exact base, canonical workload set, and view tuple, and count
 each prepared root's retained data. Root admission guarantees at least one
 transition, so `m = 1`. With restart budget `B`, the upper episode-length
 bound `L` is the smaller of the configured step horizon and `B`, or `B`
@@ -91,21 +92,23 @@ Convert the bound to observation and candidate sizes using the policy
 schema. Use the base's AccCore count `A` and an upper bound `H` on hardware
 nodes from the base inventory, including the endpoint choices available to
 rewiring and the maximum traversal counts under the admitted hardware
-modes and legal magnitudes. Let `U` and `T` be the total numbers of rooted
-graph launches and rooted threads in the root's slots. Rewrites preserve
-those counts. A launch contributes one `GraphExecution` and at most `S`
-realizations and `S` nets. Use `N = H + U * (1 + 2 * S)` for node rows and
-`6 * H + U * (2 + (8 + H) * S)` for arc rows. The arc bound covers hardware
-incidences and containment, each launch's placement, realization containment
-and placement, the two directions of each dataflow incidence, and at most
-one `RoutedOver` arc per net and traversal node.
+modes and legal magnitudes. Let `W` be the number of workload slots and
+`U` and `T` the total numbers of rooted graph launches and root threads in
+those slots. Rewrites preserve those counts. Each slot and root thread
+contributes one node. A graph launch contributes one `GraphExecution` and
+at most `S` realizations and `S` nets. Use `N = H + W + T + U * (1 + 2 * S)`
+for node rows and `6 * H + 4 * T + U * (2 + (10 + H) * S)` for arc rows.
+The arc bound covers hardware incidences and containment, workload-to-thread
+containment and thread placement, launch, realization, and net containment,
+realization placement, both directions of each dataflow incidence, and at
+most one `RoutedOver` arc per net and traversal node.
 
 Let `D` bound a Spatial domain by counting every FU and representable
 context pair and every memory occurrence in a base attachment, using the
 legal context limit to account for instruction-store growth, and taking the
 largest such count across attachments. The entire candidate snapshot has at
 most `H + U * S * D + T * A + N * rewrite_fan` rows. A selected anchor has
-at most `1 + D + T * A + rewrite_fan` rows. Include masked rows, the native
+at most `max(1, D + rewrite_fan, A)` rows. Include masked rows, the native
 snapshot's offset arrays, and its payload bytes. Bound each payload by the
 largest of its owner wire forms using at most `S` actor references or the
 initial static graph-launch count for a decision's launch set. Use checked
@@ -178,6 +181,13 @@ Validation evidence includes a short PPO audit of GAE bootstrapping on
 truncated fragments, advantage normalization over unmasked values,
 checkpoint restore round trips, bounded observation memory, and per-head
 explained variance.
+
+Validation runs fresh searches from the same base with permutations of
+the caller's enumeration of the same input workload set. Hold the search
+configuration, random seeds, and scorer runtime fixed, using deterministic
+in-loop PnR. Require byte-identical observations, candidate sets, traces,
+and delivered designs. Verify that the policy contract has no actor input
+that encodes a workload slot or root thread ordinal.
 
 ## Evaluation Protocol Against Annealing
 

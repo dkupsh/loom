@@ -28,11 +28,12 @@ is outside the view set also fails admission.
 
 ## Roots And Reset
 
-A root identity binds the exact base System, ordered input workload set,
+A root identity binds the exact base System, canonical input workload set,
 restart ordinal, selected view tuple, source kind, and SHA-256 of the
-captured start bytes. An `AnnealingWaypoint` also binds the zero-based
-ordinal of the step after which it was captured. A `TemplateBase`
-identifies the cold seed of its named restart.
+captured start bytes. The workload set uses Hardware Search's canonical
+slot order. An `AnnealingWaypoint` also binds the zero-based ordinal of
+the step after which it was captured. A `TemplateBase` identifies the cold
+seed of its named restart.
 
 | Source | Captured start |
 |---|---|

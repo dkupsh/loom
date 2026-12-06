@@ -2576,13 +2576,13 @@ only a Completed `Point` observation. A non-scalar Point, `Interval`,
 outcome makes that objective source `ObjectiveUnavailable`; no midpoint,
 bound, zero, infinity, NaN, or provider fallback is permitted.
 
-For a `MappingMeasureSource` dimension over an ordered workload set,
-`Sum` takes the raw integer measure from the Mapping the consuming owner
-designates for each slot, in input
-order and adds them with checked `uint64` arithmetic. The normal quantization
-and direction apply once to the sum. Every slot contributes, including
-distinct slots with the same final Dataflow identity. An absent measure makes
-the dimension `ObjectiveUnavailable`. Overflow is a contract failure.
+For a `MappingMeasureSource` dimension over a workload set, `Sum` takes
+the raw integer measure from the Mapping the consuming owner designates for
+each slot and adds them in canonical slot order with checked `uint64`
+arithmetic. The normal quantization and direction apply once to the sum.
+Every slot contributes, including distinct slots with the same final
+Dataflow identity. An absent measure makes the dimension
+`ObjectiveUnavailable`. Overflow is a contract failure.
 
 Inside kind 24 only, an `EvaluationMetricSource` may obtain its Completed
 Point from the model owner by evaluating the exact bound obligation in
@@ -3599,8 +3599,9 @@ Its input slots use the `CandidateSet` role.
 
 An in-loop profile that consumes a bundle must bind it through a
 descriptor-declared slot of the same exact-contract form. The builtin
-TechMapping and System PnR views have no bundle input. The workload slots
-follow the canonical order of the exact input binding.
+TechMapping and System PnR views have no bundle input. The `workloads`
+binding uses the canonical `ArtifactRootReference` order required of
+Generate input bindings.
 
 Its output slots use the `CandidateSet` role and are `Complete`.
 

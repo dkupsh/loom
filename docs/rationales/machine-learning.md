@@ -174,6 +174,16 @@ Making each of those parameters a choice would multiply the action space and
 make the policy rediscover decisions the hardware and Mapping owners can
 derive from exact facts.
 
+## Workload Membership In Hardware Search
+
+Workload and root thread nodes carry membership through graph arcs. A
+workload node holds its own floor margins, and its thread nodes anchor
+System moves. The same features and relations apply at every workload
+count, and caller enumeration has no effect on the policy inputs. An ordinal
+would not transfer: its meaning shifts with the size of the workload set
+and with how a caller enumerates it, while membership arcs and per-workload
+node state mean the same thing at every count.
+
 ## Scoring The Settled Projection
 
 A spare host can give a later move somewhere to land. Keeping it in the

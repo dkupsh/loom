@@ -9,7 +9,7 @@ Search Policy Contract](spec-ml-dse-policy.md), which owns its policy interface.
 
 ## Base And Inventory Bound
 
-The **base** is one root-complete `fabric.system` with a fixed, ordered,
+The **base** is one root-complete `fabric.system` with a fixed
 nonempty set of Canonical Dataflow input workloads. A Module-scoped entry
 uses a root-complete one-AccCore System shell derived through ordinary
 Fabric authoring as the base. Generator kind 12, `fabric_template`,
@@ -34,11 +34,15 @@ evaluate or refine delivered designs downstream.
 
 ## State And Invariants
 
-A **workload slot** is a position in the ordered input list. It holds the
+A **workload slot** is a position in the `workloads` binding's canonical
+`ArtifactRootReference` order, as required for [Generate input
+bindings](spec-dse-feedback.md#candidate-content-order). It holds the
 current Dataflow, its **carried schedule**, and its floor anchor. The
 carried schedule is the complete set of closed TechMappings and selected
 SpatialMappings and its closed SystemMapping against the design. Slots
-remain distinct when their current Dataflow identities coincide.
+remain distinct when their current Dataflow identities coincide. With
+execution conditions fixed, the search result, trace, and delivered
+design are independent of how the caller enumerates the input set.
 
 An entity is **realized** when the selected SystemMapping or a
 SpatialMapping it selects names the entity in a binding, a RouteTree
@@ -85,7 +89,7 @@ follow observation node order.
 |---|---|---|
 | `Delete` | AccCore-qualified Spatial occurrence or realized AccCore | One removal of the named entity |
 | `SpatialMove` | Realization qualified by workload slot and rooted launch | The correction `candidate_set` in canonical frozen-domain order with the current binding masked |
-| `SystemMove` | `GraphExecution` of the thread's canonically lowest rooted graph launch, or the current AccCore of an InstructionCore-only thread | Targets in the thread's frozen `thread_target_acc_core` domain with its current target masked |
+| `SystemMove` | The thread's `RootThread` node | Targets in the thread's frozen `thread_target_acc_core` domain with its current target masked |
 | `Rewrite` | Realization or `GraphExecution` as assigned below | The bounded canonical prefix of decisions assigned to the anchor |
 
 The ordinals are deterministic for the current state and its rejection
@@ -94,10 +98,8 @@ ordinals. A `Delete` names the entity, including its AccCore for a Spatial
 occurrence.
 A move names the slot, exact binding subject, and target host, including the
 chosen instruction context when applicable. A `Rewrite` names the slot,
-exact current Dataflow, and normalized catalog decision bytes. A thread
-offers its System move at exactly one anchor. If multiple threads share
-that anchor, System move values are ordered by slot, canonical root-thread
-launch, and canonical target.
+exact current Dataflow, and normalized catalog decision bytes. Each
+root thread offers System moves at its own anchor in canonical target order.
 
 A Spatial occurrence offers a Delete when it is realized on at least one
 AccCore that attaches its Module, even if its particular instance is
@@ -370,7 +372,7 @@ failed rebase consumes its System carry charge for that pass.
 ## Re-Solve
 
 **Re-solve** is the bounded procedure that closes carried starts. Visit
-touched workload slots in input order and process work-set pairs in
+touched workload slots in canonical slot order and process work-set pairs in
 canonical order. Obtain all required TechMappings, run Spatial PnR for
 each work-set pair under its applicable pins, then run System PnR.
 Occurrence qualification governs carry only. System PnR receives the
@@ -477,8 +479,8 @@ The **incumbent** is the lowest-energy occupied state in a restart,
 including the seed. When energies tie, order candidates by their canonical
 projection key under [Candidate Content
 Order](spec-dse-feedback.md#candidate-content-order), then compare the
-ordered final workload keys lexicographically. When the full keys agree,
-retain the earlier incumbent.
+final workload keys lexicographically in canonical slot order. When the
+full keys agree, retain the earlier incumbent.
 Derivation, objective decisions, acceptance, incumbent selection,
 and work accounting use exact arithmetic. Floating point is confined
 to the policy input projection, scores, and sampling decode.
@@ -544,7 +546,7 @@ only these sources.
   sources.
 * `MappingMeasureSource` reduced by the checked `Sum` defined in
   [Objectives and Quality Gates](spec-dse-feedback.md#objectives-and-quality-gates)
-  over slots in input order. Each slot contributes the raw measure
+  over workload slots. Each slot contributes the raw measure
   of its exact settled `SystemMapping`, read from that verified Mapping's
   candidate state through `systemMappingMeasureValue` under Mapping's [Objective Projection](spec-pnr.md#objective-projection).
   Slots with equal Dataflow identity each contribute.
@@ -731,8 +733,8 @@ deliver the one from the lowest restart ordinal.
 
 Kind 24, `hardware_search`, runs in process. Its descriptor, input and
 output slots, bundle bindings, and public work rows are registered under
-[Candidate Generators](spec-dse-feedback.md#candidate-generators). Use the
-descriptor's workload order throughout search and replay.
+[Candidate Generators](spec-dse-feedback.md#candidate-generators). Use
+canonical workload slot order throughout search and replay.
 
 The schema descriptor bytes are the ASCII spelling of
 `loom.dse.hardware_search.config.1.0` with no terminator. The view encodes
@@ -793,9 +795,9 @@ Protocol](spec-ml-dse-training.md#evaluation-protocol-against-annealing) owns th
 
 The owner lineage payload contract `loom.dse.hardware_search_path 1.0`
 carries a counted list of path entries in replay order. The exact base
-and input workloads come from the lineage parents in descriptor workload
-order. Each entry begins with a one-byte tag and has the following fields
-in order.
+and input workloads come from the lineage parents. Read the workloads in
+canonical slot order. Each entry begins with a one-byte tag and has the
+following fields in order.
 
 | Tag | Entry | Fields |
 |---:|---|---|
@@ -890,13 +892,15 @@ available (1), profile starts cold (2), and carry rejected by owner (3).
 
 The closed action tag set is Delete (0), Rewrite (16), and Move (17).
 
-Anchor tags are AccCore (0), Spatial occurrence (1), realization (2), and
-graph execution (3). Encode a hardware anchor by its exact AccCore reference
-and, for a Spatial occurrence, its exact occurrence reference. Encode a
-workload anchor by slot ordinal and exact rooted launch reference, followed
-by the exact realization reference for a realization anchor. In a realization
-anchor or Spatial pin, encode the realization as the exact TechMapping root
-reference followed by the `SpatialCorrectionTrace` anchor encoding from
+Anchor tags are AccCore (0), Spatial occurrence (1), realization (2),
+graph execution (3), and root thread (4). Encode a hardware anchor by its
+exact AccCore reference and, for a Spatial occurrence, its exact occurrence
+reference. Encode a graph execution or realization anchor by slot ordinal
+and exact rooted graph launch reference, followed by the exact realization
+reference for a realization anchor. Encode a root thread anchor by slot
+ordinal and exact `RootThreadLaunchRef`. In a realization anchor or Spatial
+pin, encode the realization as the exact TechMapping root reference
+followed by the `SpatialCorrectionTrace` anchor encoding from
 [Decision Trace](spec-pnr-provider-learned-correction.md#decision-trace).
 A Delete action tag is followed by the full tagged anchor encoding, either
 AccCore tag 0 and its reference or Spatial occurrence tag 1 and both references.
@@ -924,8 +928,9 @@ Boundary](spec-ml-boundary.md#inference-boundary).
 
 ## Worked Example
 
-AccCores `a0` and `a1` attach the same 3×3 mesh `M`. Workloads
-`A` and `B` each launch one graph on `a1`. Switch `s5` carries
+AccCores `a0` and `a1` attach the same 3×3 mesh `M`. In canonical slot
+order, workload `A` launches `gA` from root thread `tA`, and workload `B`
+launches `gB`. Both graphs run on `a1`. Switch `s5` carries
 `gA`'s route from `p1` to `p6`. Another output of `s5` feeds
 `s8.in_n`, unused by routes. VC FIFO `f2` has depth 4, reserves two
 channels, and carries two selected logical nets in `gA`. `B` uses temporal
@@ -938,7 +943,7 @@ shrinks `f2` to depth 2.
 | `Delete(a1/s5)` | One `RemoveOccurrence` assigns `p1.out_e` to `p6.in_w` and the lowest-ordinal remaining admissible freed source to `s8.in_n`. `ReplaceSpatialAttachment` attaches `M1` to `a1`. Both slots rebase their TechMappings and re-close on `M1`. `A` releases the route through `s5`. System starts cold because `a0` still attaches `M`. The projection keeps the prior `s8` removal and FIFO shrink, and can save `s5`'s area after the two floor checks. |
 | `Delete(a1/p3)` | Remove `p3` with complete rewiring and attach `M2`. `B` releases its `p3` placements. The rebased cover fails compute-context admission and Tech regeneration returns a Hall witness. `ResizeInstructionStores` raises `p7` to five slots, invalidates `A`'s closure on `M2`, and resumes re-solve from `A`. The projection prices the reduced PE inventory and larger store. |
 | `SpatialMove(r in gB, (a1/p7, ctx 4))` | Pin the selected FU and context 4 in Spatial PnR, and pin the enclosing thread to `a1` and the rooted launch to the pinned invocation's frontier in System PnR. Carry releases `r` and the context's occupant. Only `B` runs PnR, using its existing TechMapping. An eligible PE made unrealized by the move can leave the projection. |
-| `SystemMove(gA -> a0)` | Release and pin `A`'s thread to `a0`. Obtain a fresh cover and cold Spatial start on `M` before System PnR. The projection now keeps `a0` and can delete hardware on `a1` that only `gA` used. `Learned` and `RandomProposal` occupy this child even if energy rises. |
+| `SystemMove(tA -> a0)` | Release and pin `A`'s thread to `a0`. Obtain a fresh cover and cold Spatial start on `M` before System PnR. The projection now keeps `a0` and can delete hardware on `a1` that only `gA` used. `Learned` and `RandomProposal` occupy this child even if energy rises. |
 | `Rewrite(A, PureComputeFanoutRefactor::Factor{...})` | Apply the catalog decision to exact input `A`. Re-solve `A'` cold and check its projection tuple against `A`'s anchor. Debit the rewrite expansion cost in addition to normal search work. |
 
 Every row pays one step unit, its actual carry and PnR work, and its
