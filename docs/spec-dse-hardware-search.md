@@ -104,10 +104,8 @@ root thread offers System moves at its own anchor in canonical target order.
 A Spatial occurrence offers a Delete when it is realized on at least one
 AccCore that attaches its Module, even if its particular instance is
 unrealized. A Delete derives a Module child and applies
-`ReplaceSpatialAttachment` just to the anchor's AccCore. An entity
-without a complete Delete rewiring assignment, a memory occurrence with a
-System service attachment, and the last AccCore have no Delete value.
-Builder legality governs each attempted removal.
+`ReplaceSpatialAttachment` just to the anchor's AccCore. A pre-mask Delete
+row remains in the native snapshot when the feasibility checks mask it.
 
 A move changes bindings through invocation-local `DomainRestriction`
 clauses from [MappingConstraintSet](spec-pnr.md#mappingconstraintset-artifact-family).
@@ -145,11 +143,47 @@ the enumeration stops at its bounds without expanding all
 `2^(n-1) - 1` possible splits of a graph with `n` callers.
 
 One native implementation of the value set and mask extends correction's
-`candidate_set` by value kind. It masks structurally impossible values and
-payloads in the current state's rejection memory. Each node's anchor column
-is set from the resulting nonempty test. Every arm uses these same values
-and masks. Magnitudes, endpoints, modes, and prototypes are supplied by
-schedule derivations. A restart has no Stop action.
+`candidate_set` by value kind. It applies the checks below, then excludes
+payloads in the current state's rejection memory. The policy's
+[`HasAction`](spec-ml-dse-policy.md#node-blocks) column reports which nodes
+retain a supported value. Every arm and the training
+environment use the same implementation. Magnitudes, endpoints, modes, and
+prototypes are supplied by schedule derivations. A restart has no Stop action.
+
+### Static Feasibility Checks
+
+After applying the Spatial candidate-set and current-target masks, the
+scan applies the following closed list in order by row and stops at the
+first failure for that row. A failed check proves owner refusal or absence
+of a closed child. A masked row consumes no step work.
+
+| Check | Rows | Proof | Scan charge |
+|---|---|---|---|
+| Delete legality | `Delete` | Check that the ordinary owner admits the atomic removal, including a complete [Delete Rewiring](#delete-rewiring) assignment where applicable. This includes the Builder's minimum FU inventory and System rules for required boundaries and attachments, such as retaining an attached memory occurrence and the last AccCore. A missing complete assignment or an exact owner prohibition proves refusal. | One unit per Delete row checked, including rewiring and owner legality. |
+| Delete coverage | `Delete` passing legality | For each graph launch in every slot, test the remaining target AccCores and the capability inventories after removal. If any launch has no target covering its graph, TechMapping cannot close that launch. A Spatial removal affects only its anchor's attachment. An AccCore removal excludes that AccCore. | One unit per Delete row checked. |
+| SystemMove coverage | `SystemMove` to a different target | Test each graph launched by the moved thread against the pinned AccCore's Module. If the Module lacks coverage for any graph, the pin cannot close. | One unit per SystemMove row checked. |
+| Rewrite coverage | `Rewrite` | Test the result graph of each rooted launch in the rewritten slot against the launch's possible child targets. If any launch has no target covering its result graph, the rewritten slot cannot close. | One unit per Rewrite row checked. |
+
+Coverage is a necessary condition from [TechMapping Typed Match Rows](spec-tech-mapping.md#typed-match-rows).
+On a target Module, each non-memory actor's exact `OperationSchemaId`
+must be enabled by an operation of some surviving concrete FU. Each
+addressed memory actor or fence must be in the actor-contract schema
+inventory of some surviving Memory Operation Engine port. Use the owner
+projections, including when a realization could fuse several actors.
+Each launch needs coverage on one AccCore because System PnR is
+unpartitioned. For an unpinned launch, use the `thread_target_acc_core`
+domain from the surviving AccCore inventory and the exact frozen thread
+constraints that apply in the child. For this proof, include targets
+whose membership depends on the rebuilt frontier. The closure derivations
+can change capacities or FIFO discipline and cannot supply a missing
+operation schema.
+
+For a Rewrite, project the distinct actor schema IDs by rooted launch from
+the catalog's deterministic result construction. Clone multiplicity is
+irrelevant to this projection. Use exact schema IDs for inserted and
+replaced actors, including vector forms and adapters, without materializing
+the expanded actor body. Only exact absence from all eligible targets
+fails coverage.
 
 ## Schedule-Derived Parameters
 
@@ -237,6 +271,12 @@ decides whether the carried schedules still hold at the smaller size.
 | Memory bytes | The largest exclusive end of a selected [`LocalRegion` binding](spec-mapping-memory.md#memorybinding) in the occurrence's Local Memory Service. Each end is the region's `address_base_bytes` plus the binding's physical byte offset within the region plus the finite extent of its logical interval. |
 | Switch route-table entries | The number of exact [packed resident rows](spec-pnr.md#temporal-switch-row-packing) at the Temporal switch, derived from its selected routes and their Physical Tags. |
 | Temporal PE operand-buffer entries | The largest entry demand of any selected [atomic ingress match group](spec-pnr.md#temporal-pe-ingress) on any one [allocation unit](spec-fabric-pe-temporal.md#operand-buffer-modes), with one entry per distinct logical queue in that group on the unit. An admitted group selects at most one queue per unit. |
+
+In an occupied state, each claim is at most its current magnitude. Closed
+bindings fit their context and region ranges, packed switch rows fit the
+resident table, and an ingress group needs at most one entry per unit. The
+closed FIFO obligation fits the reserved VC channels or the one guaranteed
+StrictFifo slot, both bounded by physical depth.
 
 Slack derivation applies the following candidate decisions to a copy of
 the design and carried schedules.
@@ -641,19 +681,28 @@ restart. Debit the following for a step.
 | Carry | One rebase unit per Mapping rebase attempted, including a TechMapping's context-supply admission, a SpatialMapping's verification, or the slot's System seed or rebase. |
 | Projection | One unit per decision try, one rebase unit per Mapping rebase and verification attempted, and one unit per distinct resolved FPA request per scoring pass. Each try includes a scoring pass. The final energy uses a separate scoring pass. |
 
-Debit a separate scan charge for the owner's metered rewrite enumeration
-that supplies a state's anchors and masks, including attempts and proofs
-that produce no decisions. Each anchor's enumeration has the
-`rewrite_work` limit. Cache hits carry the same logical charges as
-misses. Policy inference consumes no search work. Report wall-clock
-time separately.
+Debit a separate scan charge equal to the owner's metered rewrite
+enumeration, including attempts and proofs that produce no decisions,
+plus the units for the static feasibility checks actually run. Each
+anchor's enumeration has the `rewrite_work` limit. Cache hits carry
+the same logical charges as misses. Policy inference consumes no search
+work. Report wall-clock time separately.
+
+Let `J` count pre-mask rewrite-eligible anchors, `X` count pre-mask
+Delete rows, and `Y` bound the pre-mask SystemMove rows by the sum of the
+threads' frozen target domain sizes, including current targets. These
+counts are available before rewrite enumeration. With checked arithmetic,
+the scan bound is `J * (rewrite_work + rewrite_fan) + 2 * X + Y`. A
+Rewrite has at most one check per row and at most `rewrite_fan` rows per
+eligible anchor. A Delete has at most two checks, and a SystemMove has at
+most one. The existing SpatialMove, current-target and rejection-memory
+masks add no new scan units.
 
 Reserve work at two boundaries.
 
-1. Before enumeration, require remaining work at least the number of
-   pre-mask rewrite-eligible anchors times `rewrite_work`. Then debit
-   the metered scan charge. A failed reservation ends the restart
-   without enumeration (`ScanReservationCutoff`).
+1. Before enumeration or static feasibility checks, require remaining
+   work at least the scan bound. Then debit the metered scan charge. A
+   failed reservation ends the restart without a scan (`ScanReservationCutoff`).
 2. Before a proposal, require remaining work at least the maximum step
    charge from the current state and the offered values. This bound
    excludes the scan charge. A failed reservation ends the restart
@@ -855,7 +904,8 @@ decisions and starts follow execution order. Step ordinals start at zero.
 An absent incumbent or delivered step points to its restart's seed.
 Record every sampled `Learned` action and the applied owner decisions,
 including decisions on a branch that fails to advance. The work row for
-`rewrite_enumeration` records the scan before the step. `final_scan_work`
+`rewrite_enumeration` records enumeration and static feasibility checks
+in the scan before the step. `final_scan_work`
 records the charge of the scan that ends the restart, or zero if the scan
 reservation fails. `binding` pins the exact resolved kind 24 generator
 binding through the ordinary DSE `CandidateGeneratorBindingIdentity`.
@@ -974,3 +1024,9 @@ uses `(System, A')` against `A`'s floor and `(System, B)` against
   the unused reservation. For views declaring carried-start use,
   compare carried and cold re-solve on the same children. The
   carried-start gate requires lower median work for carried re-solve.
+* Exercise each static mask under identical training and deployed scans.
+  Cover a refused erasure, loss of the last capable target for a launch,
+  an unsupported pinned target, and a rewrite introducing an unsupported
+  schema. Keep feasible alternatives when another AccCore can cover the
+  launch after re-solve. Verify the scan reservation bounds the charged
+  checks and that masked rows retain their native ordinals.

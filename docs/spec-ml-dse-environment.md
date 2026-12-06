@@ -51,8 +51,9 @@ already been rewritten. Reset restores the capture into a new `Learned`
 restart with that root's restart ordinal and fresh restart accounting and
 rejection memory.
 
-Before admitting a capture to a training manifest, use the native search
-to check whether the restored start with fresh accounting can reach its
+Before admitting a capture to a training manifest, apply the policy
+contract's static observation check, then use the native search to check
+whether the restored start with fresh accounting can reach its
 first proposal. Admission requires the initial scan reservation, a nonempty
 anchor column after enumeration and masking, and the first proposal's step
 reservation after the scan charge. Exclude a start that would terminate
@@ -68,7 +69,8 @@ owners before exposing the initial observation. Missing or mismatched
 receipts, invalid captures, starts that fail root admission, and base
 mapping failures are typed reset failures. Reset restores valid captures
 without reconstructing or repairing them. The reset information identifies
-the root by digest for the training controller.
+the root by digest for the training controller. Reset repeats the policy
+contract's static observation check before exposing the observation.
 
 ## Actions And Step
 

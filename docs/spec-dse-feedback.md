@@ -3619,6 +3619,10 @@ returns `Incomplete(ProofNotEstablished)` with dense empty bindings for
 `system`, `modules`, `workloads`, and `trace`, and no lineage contributions.
 A PnR failure during reset is scoped to the attempted frontier.
 
+A learned root that fails the [Hardware Search Policy Contract](spec-ml-dse-policy.md)
+observation representability check returns `Incomplete(Unsupported)` with
+the same empty bindings and lineage.
+
 An execution stop under the [in-loop invocation contract](spec-dse-hardware-search.md#interchangeable-in-loop-pnr)
 returns `Incomplete(CancelledOrTimeout)` with the exact `planned` and
 `consumed` counts in the work rows below at the stop. Retain
@@ -3655,7 +3659,7 @@ completion of each atomic work unit under the convention in
 
 | Ordinal | Work row | Charge |
 | ---: | --- | --- |
-| 0 | `rewrite_enumeration` | metered anchored enumeration, including proofs |
+| 0 | `rewrite_enumeration` | metered anchored enumeration, including proofs, and static feasibility checks in the state scan |
 | 1 | `search_step` | one unit per attempted search transition |
 | 2 | `rewrite_expansion` | selected catalog decision's expansion cost |
 | 3 | `tech_mapping_work` | in-loop TechMapping work |

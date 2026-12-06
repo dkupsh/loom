@@ -34,7 +34,31 @@ digests. Changing either requires a new contract version.
 The native observation projects the occupied design, each slot's carried
 schedule, the settled projection, and the restart's incumbent and accounting.
 Training and deployment use the same native projection and candidate set.
-Column, index, and count overflow is a typed representability failure.
+Each observation and candidate member uses the narrowest fixed dtype that
+holds its full admitted range over every state reachable from a root.
+Integer facts use integer dtypes, with unsigned storage for nonnegative
+members without an absence sentinel, except that members whose only exact
+bound grows with the reachable graph size `S` and is not implied by an
+admitted index check use `int64`. Inherited correction members keep their registered dtypes, except
+`arc.attribute` under [Arcs](#arcs). Real-valued features use `binary32`, including the
+numeric candidate vector required by the core. A count-valued entry in
+that vector is the correctly rounded `binary32` of the exact count.
+
+The native admission and reset check uses the reachable bounds in
+[Corpus And Splits](spec-ml-dse-training.md#corpus-and-splits), the base
+inventory, and the owner magnitude limits below. It validates every
+member's range and reports `ObservationUnrepresentable { member }` if
+a bound cannot be represented. This includes inherited correction fields
+whose bounds change through qualification, rewritten graph size, or
+derived magnitudes. Apply the correction field checks to those reachable
+bounds, including port and instruction-context ordinals, per-launch
+coverage and net counts, capacity and route-resource projections, and
+Spatial domain and class sizes. Reductions across qualified launches
+preserve the per-mapping maximum bound. Check the typed failure before
+exposing a root observation or starting a learned search. Training
+excludes a failing root, and deployment returns the typed `Unsupported`
+outcome. Admitted runs cannot overflow a field mid-restart.
+
 One policy accepts variable-length graphs for any representable nonempty
 workload set. For a given state, the observation is a function of the
 workload set independent of caller enumeration. The actor reads structural
@@ -45,7 +69,7 @@ dependence.
 
 This contract instantiates the [Observation Schema](spec-ml-graph-policy.md#observation-schema)
 record with the fields below. It inherits correction's node and arc tensor
-keys, ordering, dtypes, vocabularies, and absence encodings, with the
+keys, vocabularies, and absence encodings, with the
 changes declared here. `HardwareClass` is the only node column with `actor`
 false. The anchor column key is `node.HasAction`.
 
@@ -92,24 +116,33 @@ The following actor columns are appended in table order and add no
 categorical vocabulary. Single-component columns have shape `[nodes]`.
 Signed integers use `-1` for inapplicable facts. A present count or claim
 may be zero.
-`HasAction`, `RejectedHere`, and `FloorMargin` declare `null` absence.
-The other appended columns declare `-1` absence.
+The table gives each column's absence encoding.
 
-| Column | Width | Meaning |
-|---|---|---|
-| `HardwareCost` | `binary32` | The analytic area contribution of the node's exact physical entity or point connection in the current design. Use `-1` where the node has no corresponding area fact. |
-| `Claim` | `int64` per magnitude | Claimed capacity defined by the [settled projection](spec-dse-hardware-search.md#settled-projection), in the magnitude's native units. |
-| `Slack` | `int64` per magnitude | Current design magnitude minus `Claim` when that claim is present. |
-| `RealizedLoad` | `int64` | Sum of `CoveredOperations` over the carried realizations at the node, with zero for an empty sum on an applicable node. A realization contributes its own count, a `GraphExecution` contributes its contained realizations, a `Workload` or `RootThread` contributes the realizations in its graph launches, a Fabric occurrence contributes the realizations placed on it or its contained FUs, and an AccCore contributes the realizations in the launches of the threads it hosts. |
-| `InProjection` | `int8` | On hardware nodes, 1 if the entity survives in the current settled projection through the owner correspondences, otherwise 0. |
-| `HasAction` | `int8` | On every node, 1 exactly when the native masked value set is nonempty, otherwise 0. |
-| `RejectedHere` | `int32` | On every node, the number of distinct payloads at that anchor in the native rejection memory for the current state. |
-| `FloorMargin` | `binary32 [nodes, 11]` | Per-measure floor margins for the slot on its `Workload` node, and zero on other node kinds. |
+| Column | Dtype | Absence | Meaning |
+|---|---|---|---|
+| `HardwareCost` | `binary32` | `-1` | Analytic area contribution of the node's exact physical entity or point connection in the current design. |
+| `Claim<suffix>` | per magnitude | per magnitude | Claimed capacity from the [settled projection](spec-dse-hardware-search.md#settled-projection), in the magnitude's native units. |
+| `Slack<suffix>` | per magnitude | per magnitude | Current design magnitude minus the claim, which is nonnegative for every occupied state. |
+| `HasLocalMemory` | `bool` | `null` | True exactly for a memory occurrence with a Local Memory Service. |
+| `RealizedLoad` | `int32` | `-1` | Sum of `CoveredOperations` over the carried realizations at the node, with zero for an empty sum on an applicable node. A realization contributes its own count, a `GraphExecution` its contained realizations, a `Workload` or `RootThread` the realizations in its graph launches, a Fabric occurrence the realizations placed on it or its contained FUs, and an AccCore the realizations in the launches of the threads it hosts. The sum is at most `U * S`, below `2^30` because the node count `N` includes `2 * U * S` and admission checks `N - 1` against signed 32-bit arc endpoints. |
+| `InProjection` | `bool` | `null` | True exactly for a hardware node whose entity survives in the settled projection through the owner correspondences. |
+| `HasAction` | `bool` | `null` | True exactly when the node has a supported value after the native masks and rejection memory. |
+| `RejectedHere` | `uint32` | `null` | Number of distinct payloads at the anchor in the native rejection memory for the current state. Its bound is the smaller of the restart budget and the pre-mask row bound per anchor. |
+| `FloorMargin` | `binary32 [nodes, 11]` | `null` | Per-measure floor margins for the slot on its `Workload` node, and zero on other node kinds. |
 
-`Claim` and `Slack` each have shape `[nodes, 5]`. Their components are FIFO
-depth, instruction-store capacity, memory bytes, route-table entries, and
-operand-buffer entries, in that order. A component is absent where its
-magnitude is inapplicable to the node.
+Expand all `Claim<suffix>` columns in table order, then all `Slack<suffix>`
+columns in the same order. Each column is scalar per node. The signed
+columns use `-1` where the magnitude is inapplicable. For the two memory
+columns, `HasLocalMemory` gives applicability and an inapplicable value
+is zero. This preserves the full byte range and a present zero.
+
+| Suffix | Claim dtype | Slack dtype | Absence | Owner bound |
+|---|---|---|---|---|
+| `FifoDepth` | `int32` | `int32` | `-1` | FIFO `max_depth` is a positive `i32` in [`Fabric_FifoOp`](../include/Fabric/IR/FabricOps.td). |
+| `InstructionStore` | `int32` | `int32` | `-1` | [Temporal PE `num_instruction`](spec-fabric-pe-temporal.md#hardware-parameters) is a positive `i32`. |
+| `MemoryBytes` | `uint64` | `uint64` | `null` | [`Fabric_LocalMemoryServiceAttr`](../include/Fabric/IR/FabricAttrs.td) `capacity_bytes` spans positive `uint64`. |
+| `RouteTable` | `int32` | `int32` | `-1` | [Temporal switch `route_table_size`](spec-fabric-switch.md#route_table_size-temporal-only) is a positive `i32`. |
+| `OperandBuffer` | `int8` | `int32` | `-1` | An admitted ingress group selects at most one queue per allocation unit. [Temporal PE `operand_buffer_size`](spec-fabric-pe-temporal.md#hardware-parameters) is a positive `i32`. |
 
 The `FloorMargin` components follow the eleven `loom.mapping.pnr.objective`
 3.5 measure kinds in registry order. At each floor level, subtract the
@@ -129,9 +162,13 @@ quantization.
 
 ### Arcs
 
-The observation retains the nine correction arc kinds and their column
-widths. The `arc.source` and `arc.target` columns are `int32` node indices,
-`arc.kind` is the `int8` kind ordinal, and `arc.attribute` is `int16`.
+The observation retains the nine correction arc kinds and correction's
+`int32` source and target node indices, bounded by `N - 1`, and `int8`
+kind ordinal. `arc.attribute` is `int32`, including `-1`, because derived
+instruction-store growth can carry a context ordinal past `int16` up to
+the Fabric's `int32` capacity limit. Sort arc rows in ascending
+lexicographic order by kind ordinal, source node index, target node index,
+then signed attribute.
 Within an AccCore, a `PointConnection` uses the `FabricForward` and
 `FabricReverse` incidences of a directed connection, from source occurrence
 through the connection node to the destination occurrence.
@@ -196,7 +233,7 @@ typed payload. This recovery reads the recorded scan result without running
 rewrite enumeration, recomputing support, charging scan work, or consulting
 live environment state. When a scan reservation cuts off the restart before
 enumeration, the terminal observation has zero candidate rows and all
-`HasAction` values are zero.
+`HasAction` values are false.
 
 The actor reads the actor-visible `node.<Column>` entries, the four arc
 columns, and `global`. For `n` values of the selected anchor, the builder
@@ -205,17 +242,24 @@ supplies these candidate fields.
 | Entry | Type and shape | Role |
 |---|---|---|
 | `target` | `int32 [n]` | `target` |
-| `value_kind`, `context_state`, `rewrite_kind` | each `int8 [n]` | `categorical` |
+| `value_kind` | `uint8 [n]` | `categorical` |
+| `context_state`, `rewrite_kind` | each `int8 [n]` | `categorical` |
 | `features` | `binary32 [n, 24]` | `numeric` |
 | `supported` | `bool [n]` | `support` |
 
-Value kind uses the native order in Hardware Search.
+Value kind uses the four native ordinals in Hardware Search.
 `context_state` uses the [Correction context states](spec-ml-correction-policy.md#candidate-features)
 for `SpatialMove`. `rewrite_kind` is the kind ordinal of the
 [Canonical Dataflow Rewrite Catalog](spec-compiler-part-3-dfg.md#canonical-dataflow-rewrite-catalog)
-for `Rewrite`. Inapplicable categories are `-1`. A move row targets its
-host node by index. `Delete` and `Rewrite` use `-1` for the Graph Policy
-Core's absent target.
+for `Rewrite`. Inapplicable categories are `-1`. A move row targets its host
+node by index, bounded by `H - 1` because the hardware blocks come first.
+`Delete` and `Rewrite` use `-1` for the Graph Policy Core's absent target.
+`supported` is true exactly when the row survives the native masks,
+including the static checks and rejection memory.
+
+A row with `supported` false has every numeric feature at the `-1`
+absence, so its bytes do not depend on which checks or owner results an
+implementation computed.
 
 The schema lists the candidate keys in table order, expanding the three
 categorical keys in their listed order and using their exact owner names as
@@ -227,7 +271,9 @@ use `null` for `vocabulary`.
 ### Numeric Features
 
 The 24 `binary32` features occur in group order and in the order listed
-within each group. An inapplicable feature is `-1`.
+within each group. An inapplicable feature is `-1`. Every applicable
+feature is nonnegative, so the sentinel lies outside each applicable
+range.
 
 1. The [eleven correction features](spec-ml-correction-policy.md#candidate-features)
    for `SpatialMove`. They use the qualified launch and AccCore and count
@@ -247,8 +293,11 @@ within each group. An inapplicable feature is `-1`.
    Values without rewiring use the absence marker for coverage.
 4. For `Rewrite`, the catalog's normalized direction, variant, or mode
    ordinal, the cardinality of its actor set and its launch set in separate
-   entries, `log2(C)` for a chunk extent `C`, and the child-minus-parent
-   actor-count delta. A decision selecting a launch or actor set also
+   entries, `log2(C)` for a chunk extent `C`, and the actor-count quotient: the
+   total actor count over the distinct graph definitions of the rewritten
+   slot in the child, divided by that total in the parent, as the
+   correctly rounded `binary32` quotient of the exact totals, or 1 when
+   the parent total is zero. A decision selecting a launch or actor set also
    supplies that set's share of the graph's `RealizedLoad` and its distinct
    AccCore count. A static launch set selects its rooted instances. An actor
    set selects the realizations covering those actors, counted once per

@@ -207,6 +207,16 @@ and scoring. This makes the equal-work comparison sensitive to how the
 arms propose and accept actions. Giving an arm extra cleanup or different
 work accounting would make its final result reflect those advantages as well.
 
+## Hardware Search Feasibility Masks
+
+Training and deployed search use the same native checks and pay the same
+scan charges. Proving an owner refusal or a missing capability during a
+scan saves transition work and concentrates proposals on choices that can
+still close. A heuristic feasibility mask could hide the route to the
+best feasible design. The checks do not count capability classes because
+realization counts change when TechMapping selects a different cover, and
+compute contexts and memory rows are shared across alternatives.
+
 ## Hardware Search Termination
 
 In earlier experiments, the policy failed to learn when to stop when Stop

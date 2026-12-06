@@ -44,8 +44,9 @@ TensorField {
 The `key` is the exact dictionary key, such as `node.Kind` or
 `arc.source`. `anchor_column` and `candidate_target` name keys in the
 node and candidate tables respectively. `dtype` uses the spellings `bool`,
-`int8`, `int16`, `int32`, `int64`, `uint8`, and `binary32`. The
-`trailing_shape` excludes the leading node, arc, or candidate count. It is
+`int8`, `int16`, `int32`, `int64`, `uint8`, `uint32`, `uint64`, and
+`binary32`. The `trailing_shape` excludes the leading node, arc, or
+candidate count. It is
 empty for a scalar per row. For `global` it is the full fixed tensor shape,
 with one ordered `global_features` entry per scalar. A vocabulary lists the
 exact value names by zero-based ordinal. `node_blocks.kinds` lists the
@@ -132,8 +133,10 @@ heads can read the typed pool.
 
 The numeric projection applies `sign(x) * log1p(abs(x))` to present node
 values and supplies zero for absent values, then appends the absence
-indicators. Node categorical embeddings are added in schema order before
-adding the numeric projection.
+indicators. Convert unsigned numeric columns directly to the floating
+compute type without signed reinterpretation. Boolean numeric columns
+enter this projection as 0 or 1. Node categorical embeddings are added
+in schema order before adding the numeric projection.
 
 A value's target is the encoded target node when present. When the schema
 allows a target to be absent, a learned absence embedding supplies the
@@ -194,7 +197,7 @@ defined under [Bundle Export](#bundle-export).
 
 An **anchored pointer distribution** factors one action into a pointer to
 an anchor in the graph and a pointer to one value offered by that anchor.
-The anchor column equals 1 exactly on nodes with a nonempty supported
+The anchor column is 1 or true exactly on nodes with a nonempty supported
 value set. Anchors are indexed in observation node order. The consumer orders
 each anchor's candidate rows, and the value ordinal is the row index in
 that order. The native candidate builder supplies the selected anchor's

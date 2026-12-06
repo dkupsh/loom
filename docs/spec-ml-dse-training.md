@@ -34,9 +34,10 @@ A case using an excluded workload or graph is excluded.
 
 Each split manifest records the exact selected bases and canonical workload
 sets, fabric variants, workload families and lineages, admitted roots and
-their receipts where applicable, and the exclusions. Selection reads only
-these manifests. The corpus digest binds all three split manifests in Train,
-Validation, Test order using the digest convention in
+their receipts where applicable, and the exclusions. Record the typed
+reason for each root excluded by the policy contract's static observation
+check. Selection reads only these manifests. The corpus digest binds all
+three split manifests in Train, Validation, Test order using the digest convention in
 [Correction Manifests](spec-ml-correction-training.md#manifests).
 
 For the core's sampling reservation, sum the retained problem data and
@@ -59,7 +60,8 @@ new vector extract, insert, shuffle, and constant actors have at most four
 operands.
 
 The training recipe sets a per-graph structural size threshold `S_trunc`
-at least as large as the largest `S0` over admitted Train roots. The
+at least as large as the largest `S0` over admitted Train and Validation
+roots. The
 environment applies it under [Episode Ending](spec-ml-dse-environment.md#episode-ending).
 
 Use `g = 16 * (p + 1)`. A non-vector rewrite increases the maximum number
@@ -88,6 +90,22 @@ one rewrite, so every graph in any observation has structural size
 `s <= S`, where `S = g * (S_trunc + e_max)`. This includes the observation
 returned on truncation or termination.
 
+For deployment, use the same structural units, `S0`, `g`, and `e_max`
+without a training truncation threshold. A budget-only upper bound for
+`S` is obtained from `S0` by iterating `s := g * (s + e_max)` at most
+`floor(B / (2 + F))` times. A rewrite spends at least one scan check,
+one attempt unit, and the final scoring pass. Every selected row of a
+TechMapping cover consumes a match-row attempt, so also bound a rewritten
+graph by its preserved boundary size plus the effective
+[`match_row_attempt_limit`](spec-tech-mapping.md) times the largest
+actor-and-port inventory of one admissible row. Use the base
+FU templates for compute rows and the base engine port and resident
+capacity contracts for memory rows. Every occupied rewrite has a fresh
+complete cover, and rebasing cannot add actors to it. Take the smaller of
+the two bounds, keeping `S` at least `S0`. Bound calculations saturate. A
+saturated value is unbounded, so the smaller of two bounds is the other
+bound, and a representability check on a saturated value fails.
+
 Convert the bound to observation and candidate sizes using the policy
 schema. Use the base's AccCore count `A` and an upper bound `H` on hardware
 nodes from the base inventory, including the endpoint choices available to
@@ -103,18 +121,40 @@ containment and thread placement, launch, realization, and net containment,
 realization placement, both directions of each dataflow incidence, and at
 most one `RoutedOver` arc per net and traversal node.
 
-Let `D` bound a Spatial domain by counting every FU and representable
-context pair and every memory occurrence in a base attachment, using the
-legal context limit to account for instruction-store growth, and taking the
-largest such count across attachments. The entire candidate snapshot has at
-most `H + U * S * D + T * A + N * rewrite_fan` rows. A selected anchor has
-at most `max(1, D + rewrite_fan, A)` rows. Include masked rows, the native
-snapshot's offset arrays, and its payload bytes. Bound each payload by the
-largest of its owner wire forms using at most `S` actor references or the
-initial static graph-launch count for a decision's launch set. Use checked
-arithmetic, the policy's declared widths, and the componentwise maxima
-across roots for the core's [sampling reservation](spec-ml-graph-policy.md#sampling).
-Existing owner bounds can tighten these estimates.
+Let `D` bound a Spatial domain by counting every FU and instruction-context
+pair and every memory occurrence in a base attachment, taking the largest
+such count across attachments. A root capacity is the magnitude in the
+root's occupied design: the base for a base root, or the restored design
+for an `AnnealingWaypoint`. Bound each instruction store by its root
+capacity when closure derivations are disabled, or the larger of that
+capacity and `S`, capped by the Fabric limit, otherwise. In the Hall
+relation each compatible demand can use every context of its compatible
+PE. A PE with at least as many contexts as there are demands cannot
+improve matching by adding another context, and the growth rule only
+adds contexts that improve matching. Demand in a singleton cover is at
+most `S`. FIFO growth is bounded by the larger of its root depth and `S`,
+capped by the FIFO owner's depth limit. Other magnitudes are bounded by
+their root values or owner limits. These bounds also apply to the inherited
+correction projections, including the instruction-context arc attribute
+and domain-size column.
+
+Use `C = H + U * S * D + T * A + N * rewrite_fan` as the candidate row bound
+and `Q = max(1, D + rewrite_fan, A)` as the per-anchor row bound. They include
+masked rows, including Delete rows refused by a static feasibility check.
+The offset arrays have at most `N + 1` and `C + 1` entries. The payload
+byte bound `P` sums, over value kinds, each kind's row term in `C` times
+its largest owner wire form. For a rewrite payload use at most `S` actor
+references or the initial static graph-launch count for a decision's
+launch set.
+
+Admission checks `C` and `P` against signed 64-bit offset storage,
+`min(B, Q)` against unsigned 32-bit rejection-count storage, `N - 1` against signed 32-bit arc endpoints, and `H - 1` against
+signed 32-bit move targets. It also checks the environment's signed action
+ordinals using `N - 1` and `Q - 1`. The representability check uses
+exactly the bounds stated in this section. Use checked arithmetic, the
+policy's declared widths, and the componentwise maxima across roots for
+the core's [sampling reservation](spec-ml-graph-policy.md#sampling).
+Existing owner bounds can tighten the sampling reservation.
 
 ## Curriculum And Recipe
 
@@ -169,6 +209,10 @@ Retain the core's diagnostic breakdowns and report the following hardware
 search measurements.
 
 * Outcome mix per value kind.
+* Fraction of pre-mask candidate rows masked in each completed state scan,
+  by the first failed static feasibility check, by the native move masks,
+  and by rejection memory. Use the pre-mask row total for all fractions and
+  report zero for a scan with no rows.
 * Closure-round rates and the rates of carried and cold re-solve.
 * Re-solve and projection work per step.
 * A histogram of incumbent improvements.
